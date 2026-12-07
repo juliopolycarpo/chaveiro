@@ -107,6 +107,16 @@ impl AuditEvent {
     }
 }
 
+/// An [`AuditEvent`] as stored: one line of the audit log.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AuditRecord {
+    /// When it happened, RFC 3339 in UTC: `2026-12-07T17:09:14.123Z`.
+    pub time: String,
+    /// What happened.
+    #[serde(flatten)]
+    pub event: AuditEvent,
+}
+
 /// Receives audit records. Implementations must not block for long: the agent calls this
 /// on the thread that serves the request.
 pub trait AuditSink: Send + Sync {
@@ -125,6 +135,23 @@ mod tests {
             serde_json::to_string(&event).unwrap(),
             r#"{"action":"lock","outcome":"allowed"}"#
         );
+    }
+
+    #[test]
+    fn stored_record_puts_the_time_first_and_the_event_beside_it() {
+        let record = AuditRecord {
+            time: "2026-12-07T17:09:14.123Z".into(),
+            event: AuditEvent {
+                subject: Some("work".into()),
+                ..AuditEvent::new(AuditAction::Sign, AuditOutcome::Allowed)
+            },
+        };
+        let json = serde_json::to_string(&record).unwrap();
+        assert_eq!(
+            json,
+            r#"{"time":"2026-12-07T17:09:14.123Z","action":"sign","outcome":"allowed","subject":"work"}"#
+        );
+        assert_eq!(serde_json::from_str::<AuditRecord>(&json).unwrap(), record);
     }
 
     #[test]

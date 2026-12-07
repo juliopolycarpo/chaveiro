@@ -111,7 +111,7 @@ pub enum AccountWarning {
 /// anything; accept only when the user changed the account's KDF on purpose.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum KdfChange {
-    /// Refuse weaker settings, another algorithm that is not an upgrade, or another salt.
+    /// Refuse weaker settings, another algorithm, or another salt.
     #[default]
     RefuseWeaker,
     /// Accept whatever the server offers above the minimum, with a
@@ -189,6 +189,18 @@ pub enum AccountError {
         /// The salt differs from the cached one.
         salt_changed: bool,
     },
+    /// The server names another KDF algorithm than the cached one, which is neither
+    /// stronger nor weaker. Nothing was sent. At login, retry with [`KdfChange::AcceptAny`]
+    /// only if the account's KDF was changed on purpose; a sync that meets it also marks
+    /// the account as needing a login, the only place the change can be accepted.
+    KdfAlgorithmChanged {
+        /// The settings in the cache.
+        known: Kdf,
+        /// The settings the server offers.
+        offered: Kdf,
+        /// The change came from a sync rather than a login.
+        in_sync: bool,
+    },
     /// The server's answer does not fit this account.
     Inconsistent {
         /// What.
@@ -227,6 +239,19 @@ impl fmt::Display for AccountError {
                     "(server KDF): expected {known} or stronger, with the cached salt | received: \
                      {offered}{salt}; refused, accept the change only if the account's KDF was \
                      changed on purpose"
+                )
+            }
+            Self::KdfAlgorithmChanged { known, offered, in_sync } => {
+                let remedy = if *in_sync {
+                    "log in again to accept it"
+                } else {
+                    "retry the login accepting any KDF change to accept it"
+                };
+                write!(
+                    f,
+                    "(server KDF algorithm): expected {known} | received: {offered}; refused, \
+                     another algorithm is not comparable; {remedy}, only if the account's KDF \
+                     was changed on purpose"
                 )
             }
             Self::Inconsistent { what, expected, received } => {
@@ -476,8 +501,9 @@ where
     /// [`Account::login_with_password`] first.
     ///
     /// # Errors
-    /// As the prelogin and email calls; [`AccountError::KdfBelowMinimum`] and
-    /// [`AccountError::KdfDowngrade`] as for a login.
+    /// As the prelogin and email calls; [`AccountError::KdfBelowMinimum`],
+    /// [`AccountError::KdfDowngrade`] and [`AccountError::KdfAlgorithmChanged`] as for a
+    /// login.
     pub fn send_two_factor_email(
         &self,
         email: &str,
@@ -526,13 +552,14 @@ where
     ///
     /// Before anything is derived or sent, the prelogin KDF is checked: below the minimum
     /// it is refused, and when the cache holds this account, settings weaker than the
-    /// cached ones or another salt are refused unless `kdf_change` accepts them. Stronger
-    /// settings with the same salt pass with [`AccountWarning::KdfChanged`].
+    /// cached ones, another algorithm or another salt are refused unless `kdf_change`
+    /// accepts them. Stronger settings of the same algorithm with the same salt pass with
+    /// [`AccountWarning::KdfChanged`].
     ///
     /// # Errors
     /// [`ApiError::WrongCredentials`], [`ApiError::TwoFactorRequired`] and the other
-    /// server errors; [`AccountError::KdfBelowMinimum`] and [`AccountError::KdfDowngrade`]
-    /// for a refused KDF; [`AccountError::Inconsistent`] when the sync names another KDF
+    /// server errors; [`AccountError::KdfBelowMinimum`], [`AccountError::KdfDowngrade`] and
+    /// [`AccountError::KdfAlgorithmChanged`] for a refused KDF; [`AccountError::Inconsistent`] when the sync names another KDF
     /// than prelogin did; [`CryptoError::WrongPassword`] if the server accepts the password
     /// but the user key does not decrypt; cache and token store failures.
     pub fn login_with_password(
@@ -647,8 +674,10 @@ where
     /// [`AccountError::LoginRequired`] when the session cannot be renewed or the server
     /// ended it; [`AccountError::WrongState`] unless unlocked; [`AccountError::Inconsistent`]
     /// when the sync names another user id, or another email under the same security
-    /// stamp; server, cache and token store failures. All of these leave the cache as it
-    /// was.
+    /// stamp; [`AccountError::KdfDowngrade`] for a weaker KDF or another salt, and
+    /// [`AccountError::KdfAlgorithmChanged`] for another algorithm, which also marks the
+    /// account as needing a login; server, cache and token store failures. All of these
+    /// leave the cache as it was.
     pub fn sync(&mut self) -> Result<Report, AccountError> {
         if !matches!(self.state, State::Unlocked { .. }) {
             return Err(self.wrong_state("sync", "unlocked"));
@@ -715,7 +744,15 @@ where
         // A weaker KDF cached now would be the reference the next login compares prelogin
         // with, so it is refused here too; a login that accepts the change replaces it.
         let known = old.kdf.to_kdf().ok().map(|known| (known, old.salt.clone()));
-        let kdf_changed = check_kdf_change(known, kdf, &salt, KdfChange::RefuseWeaker)?;
+        let kdf_changed = match check_kdf_change(known, kdf, &salt, KdfChange::RefuseWeaker) {
+            Ok(changed) => changed,
+            // A sync has no way to accept the change; a login does, so it asks for one.
+            Err(AccountError::KdfAlgorithmChanged { known, offered, .. }) => {
+                self.mark_login_required();
+                return Err(AccountError::KdfAlgorithmChanged { known, offered, in_sync: true });
+            }
+            Err(error) => return Err(error),
+        };
         let account =
             match unlock_with_user_key(user_key, &sync.profile.account_key_record().as_wrapped()) {
                 Ok(account) => account,
@@ -860,12 +897,17 @@ where
     }
 
     fn require_login(&mut self, reason: &str) -> AccountError {
+        self.mark_login_required();
+        AccountError::LoginRequired { reason: reason.to_owned() }
+    }
+
+    /// Makes [`Account::status`] report that a login is needed; the session is kept.
+    fn mark_login_required(&mut self) {
         if let State::Locked { login_required, .. } | State::Unlocked { login_required, .. } =
             &mut self.state
         {
             *login_required = true;
         }
-        AccountError::LoginRequired { reason: reason.to_owned() }
     }
 
     fn wrong_state(&self, operation: &'static str, expected: &'static str) -> AccountError {
@@ -897,7 +939,9 @@ fn same_email(first: &str, second: &str) -> bool {
 /// or anything when `kdf_change` accepts it.
 ///
 /// # Errors
-/// [`AccountError::KdfDowngrade`] for weaker settings, or another salt, unless accepted.
+/// Unless accepted: [`AccountError::KdfAlgorithmChanged`] for another algorithm, and
+/// [`AccountError::KdfDowngrade`] for weaker settings or another salt. Both say they come
+/// from a login; `sync()` marks its own.
 fn check_kdf_change(
     known: Option<(Kdf, String)>,
     offered: Kdf,
@@ -909,6 +953,9 @@ fn check_kdf_change(
     match (offered.compare_with(&known), salt_changed, kdf_change) {
         (KdfComparison::Same, false, _) => Ok(false),
         (KdfComparison::Stronger, false, _) | (_, _, KdfChange::AcceptAny) => Ok(true),
+        (KdfComparison::DifferentAlgorithm, _, KdfChange::RefuseWeaker) => {
+            Err(AccountError::KdfAlgorithmChanged { known, offered, in_sync: false })
+        }
         _ => Err(AccountError::KdfDowngrade { known, offered, salt_changed }),
     }
 }

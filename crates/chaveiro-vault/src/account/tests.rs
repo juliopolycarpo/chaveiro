@@ -29,7 +29,7 @@ type TestAccount<'a> = Account<Arc<ScriptedServer>, &'a MemoryTokenStore, &'a Ma
 /// The account as the server holds it.
 struct ServerAccount {
     rng: HashRng,
-    iterations: u32,
+    kdf: Kdf,
     user_key: SymmetricKey,
     wrapped_user_key: String,
     keys: TestAccountKeys,
@@ -46,7 +46,7 @@ impl ServerAccount {
         let keys = test_account_keys(&user_key, &mut rng);
         let mut account = Self {
             rng,
-            iterations: 5000,
+            kdf: Kdf::Pbkdf2 { iterations: 5000 },
             user_key,
             wrapped_user_key: String::new(),
             keys,
@@ -65,19 +65,25 @@ impl ServerAccount {
         account
     }
 
-    /// Re-wraps the user key under a master key with `iterations`, as a KDF change does.
+    /// Re-wraps the user key under a master key with PBKDF2 `iterations`.
     fn set_iterations(&mut self, iterations: u32) {
-        self.iterations = iterations;
-        let master_key = MasterKey::derive(PASSWORD, EMAIL, &Kdf::Pbkdf2 { iterations }).unwrap();
+        self.set_kdf(Kdf::Pbkdf2 { iterations });
+    }
+
+    /// Re-wraps the user key under a master key derived with `kdf`, as a KDF change does.
+    fn set_kdf(&mut self, kdf: Kdf) {
+        self.kdf = kdf;
+        let master_key = MasterKey::derive(PASSWORD, EMAIL, &kdf).unwrap();
         self.wrapped_user_key =
             self.user_key.wrap_with(&master_key.stretch(), &mut self.rng).unwrap().to_string();
     }
 
     fn prelogin(&self) -> String {
-        prelogin_answer(self.iterations, None)
+        prelogin_answer_for(self.kdf, None)
     }
 
     fn sync(&self) -> String {
+        let (kdf_type, iterations, memory, parallelism) = kdf_wire(self.kdf);
         json!({
             "object": "sync",
             "profile": {
@@ -86,7 +92,7 @@ impl ServerAccount {
                 "organizations": [],
             },
             "userDecryption": {"masterPasswordUnlock": {
-                "kdf": {"kdfType": 0, "iterations": self.iterations, "memory": null, "parallelism": null},
+                "kdf": {"kdfType": kdf_type, "iterations": iterations, "memory": memory, "parallelism": parallelism},
                 "salt": EMAIL, "masterKeyEncryptedUserKey": self.wrapped_user_key,
             }},
             "folders": [], "collections": [], "ciphers": [self.ssh_item],
@@ -97,8 +103,27 @@ impl ServerAccount {
 
 /// A prelogin answer with PBKDF2 `iterations` and `salt` (the email when `None`).
 fn prelogin_answer(iterations: u32, salt: Option<&str>) -> String {
-    json!({"kdf": 0, "kdfIterations": iterations, "kdfMemory": null, "kdfParallelism": null, "salt": salt}).to_string()
+    prelogin_answer_for(Kdf::Pbkdf2 { iterations }, salt)
 }
+
+/// A prelogin answer with `kdf` and `salt` (the email when `None`).
+fn prelogin_answer_for(kdf: Kdf, salt: Option<&str>) -> String {
+    let (kdf_type, iterations, memory, parallelism) = kdf_wire(kdf);
+    json!({"kdf": kdf_type, "kdfIterations": iterations, "kdfMemory": memory, "kdfParallelism": parallelism, "salt": salt}).to_string()
+}
+
+/// `kdf` as the wire's type, iterations, memory and parallelism.
+fn kdf_wire(kdf: Kdf) -> (u8, u32, Option<u32>, Option<u32>) {
+    match kdf {
+        Kdf::Pbkdf2 { iterations } => (0, iterations, None, None),
+        Kdf::Argon2id { iterations, memory_mib, parallelism } => {
+            (1, iterations, Some(memory_mib), Some(parallelism))
+        }
+    }
+}
+
+/// The cheapest Argon2id accepted, to keep tests fast.
+const ARGON2ID: Kdf = Kdf::Argon2id { iterations: 2, memory_mib: 16, parallelism: 1 };
 
 fn tokens(access: &str, refresh: Option<&str>) -> String {
     json!({"access_token": access, "expires_in": 3600, "token_type": "Bearer", "refresh_token": refresh, "scope": "api offline_access"}).to_string()
@@ -531,6 +556,80 @@ fn a_sync_with_a_weaker_kdf_is_refused_and_leaves_the_cache() {
     assert!(matches!(account.sync(), Err(AccountError::KdfDowngrade { .. })));
     let index = CacheDir::open(&harness.dir.0).unwrap().load().unwrap().0;
     assert_eq!(index.kdf.iterations, 600_000);
+}
+
+#[test]
+fn an_argon2id_account_logs_in_unlocks_offline_and_syncs() {
+    let harness = Harness::new("argon2id");
+    harness.remote.borrow_mut().set_kdf(ARGON2ID);
+    let mut account = harness.logged_in();
+    account.lock();
+    let report = account.unlock(PASSWORD).unwrap();
+    assert!(report.warnings.is_empty(), "{:?}", report.warnings);
+    harness.server.expect(Method::Get, SYNC, 200, &harness.remote().sync());
+    let report = account.sync().unwrap();
+    assert!(report.warnings.is_empty(), "{:?}", report.warnings);
+    let index = CacheDir::open(&harness.dir.0).unwrap().load().unwrap().0;
+    assert_eq!(index.kdf.to_kdf().unwrap(), ARGON2ID);
+}
+
+/// Regression: Argon2id counted as stronger than any PBKDF2, so a server could move a
+/// strong PBKDF2 account to the cheapest Argon2id at login without consent.
+#[test]
+fn another_kdf_algorithm_at_login_is_refused_unless_the_change_is_accepted() {
+    let harness = Harness::new("kdf-algorithm-login");
+    harness.remote.borrow_mut().set_iterations(600_000);
+    let mut account = harness.logged_in();
+    let sent_before = harness.server.requests().len();
+    harness.server.expect(Method::Post, PRELOGIN, 200, &prelogin_answer_for(ARGON2ID, None));
+    let error =
+        account.login_with_password(EMAIL, PASSWORD, None, KdfChange::RefuseWeaker).unwrap_err();
+    assert_eq!(
+        error,
+        AccountError::KdfAlgorithmChanged {
+            known: Kdf::Pbkdf2 { iterations: 600_000 },
+            offered: ARGON2ID,
+            in_sync: false,
+        }
+    );
+    assert_eq!(
+        error.to_string(),
+        "(server KDF algorithm): expected PBKDF2-SHA256 with 600000 iterations | received: \
+         Argon2id with 2 iterations, 16 MiB and parallelism 1; refused, another algorithm is \
+         not comparable; retry the login accepting any KDF change to accept it, only if the \
+         account's KDF was changed on purpose"
+    );
+    assert_eq!(harness.server.requests().len(), sent_before + 1, "only the prelogin went out");
+    harness.server.assert_done();
+
+    harness.remote.borrow_mut().set_kdf(ARGON2ID);
+    harness.script_password_login("access-2");
+    let report = account.login_with_password(EMAIL, PASSWORD, None, KdfChange::AcceptAny).unwrap();
+    assert_eq!(report.warnings, [AccountWarning::KdfChanged]);
+    let index = CacheDir::open(&harness.dir.0).unwrap().load().unwrap().0;
+    assert_eq!(index.kdf.to_kdf().unwrap(), ARGON2ID);
+}
+
+#[test]
+fn another_kdf_algorithm_in_a_sync_is_refused_and_requires_a_login() {
+    let harness = Harness::new("kdf-algorithm-sync");
+    harness.remote.borrow_mut().set_iterations(600_000);
+    let mut account = harness.logged_in();
+    harness.remote.borrow_mut().set_kdf(ARGON2ID);
+    harness.server.expect(Method::Get, SYNC, 200, &harness.remote().sync());
+    let error = account.sync().unwrap_err();
+    assert_eq!(
+        error,
+        AccountError::KdfAlgorithmChanged {
+            known: Kdf::Pbkdf2 { iterations: 600_000 },
+            offered: ARGON2ID,
+            in_sync: true,
+        }
+    );
+    assert!(error.to_string().contains("; log in again to accept it, only if"), "{error}");
+    assert_eq!(account.status(), unlocked(true));
+    let index = CacheDir::open(&harness.dir.0).unwrap().load().unwrap().0;
+    assert_eq!(index.kdf.to_kdf().unwrap(), Kdf::Pbkdf2 { iterations: 600_000 });
 }
 
 /// Regression: a sync could rename the cached email under the same security stamp; the

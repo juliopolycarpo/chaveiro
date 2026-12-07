@@ -1,32 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 use super::*;
-use crate::crypto::cbor::write;
-use crate::crypto::encoding::b64_encode;
 use crate::crypto::test_rng::ScriptedRng;
+use crate::crypto::test_support::fake_signed_object;
 use crate::crypto::test_vectors::{PASSWORD, legacy, sha256_hex, v1, v2};
-
-/// A structurally valid COSE_Sign1 in `namespace` with a dummy signature, standing in for
-/// the server's signed objects, whose signatures this crate does not verify.
-fn fake_signed_object(namespace: i64) -> String {
-    let mut protected = Vec::new();
-    write::map(&mut protected, 4);
-    write::int(&mut protected, 1);
-    write::int(&mut protected, -48);
-    write::int(&mut protected, 3);
-    write::int(&mut protected, 60);
-    write::int(&mut protected, 4);
-    write::bytes(&mut protected, &[0; 16]);
-    write::int(&mut protected, -80_000);
-    write::int(&mut protected, namespace);
-    let mut out = Vec::new();
-    write::array(&mut out, 4);
-    write::bytes(&mut out, &protected);
-    write::map(&mut out, 0);
-    write::bytes(&mut out, &[0xa0]);
-    write::bytes(&mut out, &[0; 8]);
-    b64_encode(&out)
-}
 
 fn v2_keys<'a>(signed_public_key: &'a str, security_state: &'a str) -> WrappedAccountKeys<'a> {
     WrappedAccountKeys {

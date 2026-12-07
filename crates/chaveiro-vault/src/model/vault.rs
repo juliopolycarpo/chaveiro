@@ -1,0 +1,559 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+//! An unlocked vault: the keys, the item summaries, and one secret at a time on demand.
+
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::fmt;
+
+use rand_core::CryptoRng;
+use serde_json::Value;
+use zeroize::Zeroizing;
+
+use super::VaultError;
+use super::policy::{POLICY_FIELD_PREFIX, policy_from_fields};
+use super::ssh::{check_fingerprint, check_public_key_line};
+use super::summary::{
+    CardSummary, Collection, FieldKind, FieldSummary, Folder, ItemFormat, ItemSummary, ItemType,
+    Readability, SecretField, SshKeySummary, TotpCode,
+};
+use super::wire::{BlobCipher, CipherWire, FieldText, FieldWire, SyncResponse, TypeFields};
+use crate::api::camel_case_keys;
+use crate::crypto::CryptoError;
+use crate::crypto::cipher::{ItemKey, item_key, open_sealed_blob, owner_key};
+use crate::crypto::keys::SymmetricKey;
+use crate::crypto::totp::Totp;
+use crate::crypto::unlock::{AccountVersion, UnlockedAccount, decrypt_organization_key};
+
+/// An item's fields, wherever they are stored.
+struct View<'a, S> {
+    name: Option<&'a S>,
+    notes: Option<&'a S>,
+    data: Option<&'a TypeFields<S>>,
+    fields: &'a [FieldWire<S>],
+}
+
+/// The readable content of an item: field-level EncStrings, or an opened sealed blob.
+enum Content<'a> {
+    FieldLevel(View<'a, String>),
+    SealedBlob(Box<BlobCipher>),
+}
+
+impl BlobCipher {
+    fn view(&self) -> View<'_, super::wire::SecretText> {
+        View {
+            name: self.name.as_ref(),
+            notes: self.notes.as_ref(),
+            data: self.type_data.as_ref(),
+            fields: &self.fields,
+        }
+    }
+}
+
+struct Item {
+    summary: ItemSummary,
+    /// `None` when the item's JSON did not parse; such an item can only be listed.
+    wire: Option<CipherWire>,
+}
+
+/// An unlocked vault.
+///
+/// Holds the user key, the private key and the organization keys, the item summaries,
+/// and each item still encrypted. Secrets are decrypted one at a time by
+/// [`Vault::reveal`] and returned in a zeroizing string; nothing else of an item's
+/// secrets stays in memory. Dropping the vault wipes the keys.
+pub struct Vault {
+    account: UnlockedAccount,
+    organization_keys: HashMap<String, SymmetricKey>,
+    items: Vec<Item>,
+    folders: Vec<Folder>,
+    collections: Vec<Collection>,
+    warnings: Vec<String>,
+}
+
+impl fmt::Debug for Vault {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Vault")
+            .field("version", &self.account.version())
+            .field("organizations", &self.organization_keys.len())
+            .field("items", &self.items.len())
+            .field("folders", &self.folders.len())
+            .field("collections", &self.collections.len())
+            .field("warnings", &self.warnings.len())
+            .finish()
+    }
+}
+
+impl Vault {
+    /// Reads a sync response (the JSON as the server sent it) with an unlocked account.
+    /// `rng` blinds the RSA operations that open organization keys.
+    ///
+    /// Items that cannot be read are listed as unsupported with a reason; an organization
+    /// key that does not open is a vault warning. Neither fails the call.
+    ///
+    /// # Errors
+    /// [`VaultError::Malformed`] when the body is not a sync response at all.
+    pub fn from_sync_json(
+        sync_json: &[u8],
+        account: UnlockedAccount,
+        rng: &mut impl CryptoRng,
+    ) -> Result<Self, VaultError> {
+        Ok(Self::from_sync(parse_sync(sync_json)?, account, rng))
+    }
+
+    pub(crate) fn from_sync(
+        sync: SyncResponse,
+        account: UnlockedAccount,
+        rng: &mut impl CryptoRng,
+    ) -> Self {
+        let mut warnings = Vec::new();
+        let mut organization_keys = HashMap::new();
+        for organization in &sync.profile.organizations {
+            let Some(wrapped) = &organization.key else { continue };
+            let opened = account
+                .private_key()
+                .and_then(|private_key| decrypt_organization_key(private_key, wrapped, rng));
+            match opened {
+                Ok(key) => {
+                    organization_keys.insert(organization.id.clone(), key);
+                }
+                Err(error) => warnings
+                    .push(format!("organization {}: key unavailable: {error}", organization.id)),
+            }
+        }
+
+        let user_key = account.user_key();
+        let folders = sync
+            .folders
+            .iter()
+            .map(|folder| Folder {
+                id: folder.id.clone(),
+                name: decrypt_name(folder.name.as_deref(), user_key, &mut warnings, &folder.id),
+            })
+            .collect();
+        let collections = sync
+            .collections
+            .iter()
+            .map(|collection| {
+                let key =
+                    collection.organization_id.as_deref().and_then(|id| organization_keys.get(id));
+                let name = match (&collection.default_user_collection_email, key) {
+                    (Some(email), _) => email.clone(),
+                    (None, Some(key)) => {
+                        decrypt_name(collection.name.as_deref(), key, &mut warnings, &collection.id)
+                    }
+                    (None, None) => {
+                        warnings.push(format!(
+                            "collection {}: name unavailable without its organization key",
+                            collection.id
+                        ));
+                        String::new()
+                    }
+                };
+                Collection {
+                    id: collection.id.clone(),
+                    organization_id: collection.organization_id.clone(),
+                    name,
+                }
+            })
+            .collect();
+
+        let mut vault =
+            Self { account, organization_keys, items: Vec::new(), folders, collections, warnings };
+        vault.items = sync.ciphers.into_iter().map(|value| vault.read_item(value)).collect();
+        vault
+    }
+
+    /// The account version (field-level only, or with sealed blobs too).
+    #[must_use]
+    pub fn account_version(&self) -> AccountVersion {
+        self.account.version()
+    }
+
+    /// Every item, in sync order.
+    pub fn items(&self) -> impl Iterator<Item = &ItemSummary> {
+        self.items.iter().map(|item| &item.summary)
+    }
+
+    /// The item with `id`.
+    #[must_use]
+    pub fn item(&self, id: &str) -> Option<&ItemSummary> {
+        self.items.iter().find(|item| item.summary.id == id).map(|item| &item.summary)
+    }
+
+    /// The folders.
+    #[must_use]
+    pub fn folders(&self) -> &[Folder] {
+        &self.folders
+    }
+
+    /// The collections.
+    #[must_use]
+    pub fn collections(&self) -> &[Collection] {
+        &self.collections
+    }
+
+    /// Problems that affect more than one item, such as an organization key that did not
+    /// open.
+    #[must_use]
+    pub fn warnings(&self) -> &[String] {
+        &self.warnings
+    }
+
+    /// Decrypts one secret of item `id`.
+    ///
+    /// # Errors
+    /// [`VaultError::ItemNotFound`], [`VaultError::FieldAbsent`] when the item has no such
+    /// field, [`VaultError::Unreadable`] when its keys or the field do not decrypt.
+    pub fn reveal(&self, id: &str, field: SecretField) -> Result<Zeroizing<String>, VaultError> {
+        let item = self
+            .items
+            .iter()
+            .find(|item| item.summary.id == id)
+            .ok_or_else(|| VaultError::ItemNotFound { id: id.to_owned() })?;
+        let wire = item.wire.as_ref().ok_or_else(|| VaultError::Unreadable {
+            id: id.to_owned(),
+            reason: unsupported_reason(&item.summary),
+        })?;
+        let unreadable = |error: CryptoError| VaultError::Unreadable {
+            id: id.to_owned(),
+            reason: error.to_string(),
+        };
+        let key = self.item_key(wire).map_err(unreadable)?;
+        let item_type = item.summary.item_type;
+        let text = match open_content(wire, &key).map_err(unreadable)? {
+            Content::FieldLevel(view) => select(&view, field).map(|value| value.text(&key)),
+            Content::SealedBlob(blob) => select(&blob.view(), field).map(|value| value.text(&key)),
+        };
+        match text {
+            None => Err(VaultError::FieldAbsent { id: id.to_owned(), field, item_type }),
+            Some(Ok(text)) => Ok(text),
+            Some(Err(error)) => Err(unreadable(error)),
+        }
+    }
+
+    /// The current TOTP code of login `id`, for the Unix time `unix_seconds`.
+    ///
+    /// # Errors
+    /// As [`Vault::reveal`] for [`SecretField::Totp`], and [`VaultError::Unreadable`] when
+    /// the stored secret is not a TOTP secret.
+    pub fn totp(&self, id: &str, unix_seconds: u64) -> Result<TotpCode, VaultError> {
+        let secret = self.reveal(id, SecretField::Totp)?;
+        let totp = Totp::parse(&secret).map_err(|error| VaultError::Unreadable {
+            id: id.to_owned(),
+            reason: error.to_string(),
+        })?;
+        Ok(TotpCode {
+            code: totp.generate(unix_seconds),
+            seconds_remaining: totp.seconds_remaining(unix_seconds),
+        })
+    }
+
+    fn item_key(&self, wire: &CipherWire) -> Result<ItemKey<'_>, CryptoError> {
+        let owner = owner_key(self.account.user_key(), wire.organization_id.as_deref(), |id| {
+            self.organization_keys.get(id)
+        })?;
+        item_key(owner, wire.key.as_deref())
+    }
+
+    fn read_item(&self, mut value: Value) -> Item {
+        camel_case_keys(&mut value);
+        let id = value.get("id").and_then(Value::as_str).unwrap_or_default().to_owned();
+        let wire: CipherWire = match serde_json::from_value(value) {
+            Ok(wire) => wire,
+            Err(error) => {
+                let mut summary = skeleton(&id, None);
+                summary.readability = Readability::Unsupported {
+                    reason: format!(
+                        "(item JSON): expected the item shape | received: {}",
+                        crate::api::sanitize_message(&error.to_string())
+                    ),
+                };
+                return Item { summary, wire: None };
+            }
+        };
+        let mut summary = skeleton(&wire.id, Some(&wire));
+        match self.item_key(&wire).and_then(|key| {
+            let content = open_content(&wire, &key)?;
+            match &content {
+                Content::FieldLevel(view) => fill(&mut summary, view, &key),
+                Content::SealedBlob(blob) => fill(&mut summary, &blob.view(), &key),
+            }
+            Ok(())
+        }) {
+            Ok(()) => {}
+            Err(error) => {
+                summary.readability = Readability::Unsupported { reason: error.to_string() };
+            }
+        }
+        if let ItemType::Unknown(number) = summary.item_type {
+            summary.readability = Readability::Unsupported {
+                reason: format!("(item type): expected 1 to 8 | received: {number}"),
+            };
+        }
+        Item { summary, wire: Some(wire) }
+    }
+}
+
+/// Parses a sync response body.
+pub(crate) fn parse_sync(sync_json: &[u8]) -> Result<SyncResponse, VaultError> {
+    let mut value: Value =
+        serde_json::from_slice(sync_json).map_err(|_| VaultError::Malformed {
+            what: "sync response",
+            expected: "JSON",
+            received: format!("{} bytes that are not JSON", sync_json.len()),
+        })?;
+    camel_case_keys(&mut value);
+    serde_json::from_value(value).map_err(|error| VaultError::Malformed {
+        what: "sync response",
+        expected: "an object with a profile, and lists of folders, collections and ciphers",
+        received: crate::api::sanitize_message(&error.to_string()),
+    })
+}
+
+fn unsupported_reason(summary: &ItemSummary) -> String {
+    match &summary.readability {
+        Readability::Unsupported { reason } => reason.clone(),
+        _ => "the item did not parse".to_owned(),
+    }
+}
+
+fn decrypt_name(
+    name: Option<&str>,
+    key: &SymmetricKey,
+    warnings: &mut Vec<String>,
+    id: &str,
+) -> String {
+    match name.map(|name| name.to_owned().text(key)) {
+        Some(Ok(text)) => String::from(text.as_str()),
+        Some(Err(error)) => {
+            warnings.push(format!("{id}: name unavailable: {error}"));
+            String::new()
+        }
+        None => String::new(),
+    }
+}
+
+/// The summary fields that need no decryption.
+fn skeleton(id: &str, wire: Option<&CipherWire>) -> ItemSummary {
+    ItemSummary {
+        id: id.to_owned(),
+        organization_id: wire.and_then(|wire| wire.organization_id.clone()),
+        folder_id: wire.and_then(|wire| wire.folder_id.clone()),
+        collection_ids: wire.map(|wire| wire.collection_ids.clone()).unwrap_or_default(),
+        item_type: ItemType::from_wire(wire.and_then(|wire| wire.item_type).unwrap_or(0)),
+        name: String::new(),
+        subtitle: None,
+        uris: Vec::new(),
+        favorite: wire.is_some_and(|wire| wire.favorite),
+        revision_date: wire.and_then(|wire| wire.revision_date.clone()),
+        deleted: wire.is_some_and(|wire| wire.deleted_date.is_some()),
+        archived: wire.is_some_and(|wire| wire.archived_date.is_some()),
+        has_password: false,
+        has_totp: false,
+        card: None,
+        ssh_key: None,
+        fields: Vec::new(),
+        format: if wire.is_some_and(|wire| wire.sealed_blob().is_some()) {
+            ItemFormat::SealedBlob
+        } else {
+            ItemFormat::FieldLevel
+        },
+        readability: Readability::Full,
+        warnings: Vec::new(),
+    }
+}
+
+/// Opens an item's content: the sealed blob when `data` holds one, else the field-level
+/// object of its type.
+fn open_content<'a>(wire: &'a CipherWire, key: &ItemKey<'_>) -> Result<Content<'a>, CryptoError> {
+    if let Some(data) = wire.sealed_blob() {
+        let content = open_sealed_blob(key, data)?;
+        let blob: BlobCipher =
+            serde_json::from_str(content.json()).map_err(|error| CryptoError::Malformed {
+                what: "sealed blob content",
+                expected: "a CipherBlobV1 object",
+                received: format!("JSON that does not fit ({:?})", error.classify()),
+            })?;
+        return Ok(Content::SealedBlob(Box::new(blob)));
+    }
+    let data = match ItemType::from_wire(wire.item_type.unwrap_or(0)) {
+        ItemType::Login => wire.login.as_ref(),
+        ItemType::Card => wire.card.as_ref(),
+        ItemType::Identity => wire.identity.as_ref(),
+        ItemType::SshKey => wire.ssh_key.as_ref(),
+        ItemType::BankAccount => wire.bank_account.as_ref(),
+        ItemType::DriversLicense => wire.drivers_license.as_ref(),
+        ItemType::Passport => wire.passport.as_ref(),
+        ItemType::SecureNote | ItemType::Unknown(_) => None,
+    };
+    Ok(Content::FieldLevel(View {
+        name: wire.name.as_ref(),
+        notes: wire.notes.as_ref(),
+        data,
+        fields: &wire.fields,
+    }))
+}
+
+/// The stored value behind `field`, if the item has one.
+fn select<'a, S>(view: &View<'a, S>, field: SecretField) -> Option<&'a S> {
+    let data = view.data;
+    let pick = |get: fn(&'a TypeFields<S>) -> Option<&'a S>| data.and_then(get);
+    match field {
+        SecretField::Password => pick(|data| data.password.as_ref()),
+        SecretField::Totp => pick(|data| data.totp.as_ref()),
+        SecretField::Notes => view.notes,
+        SecretField::CardNumber => pick(|data| data.number.as_ref()),
+        SecretField::CardCode => pick(|data| data.code.as_ref()),
+        SecretField::SshPrivateKey => pick(|data| data.private_key.as_ref()),
+        SecretField::CustomField(index) => {
+            view.fields.get(index).and_then(|custom| custom.value.as_ref())
+        }
+        SecretField::Ssn => pick(|data| data.ssn.as_ref()),
+        SecretField::PassportNumber => pick(|data| data.passport_number.as_ref()),
+        SecretField::LicenseNumber => pick(|data| data.license_number.as_ref()),
+        SecretField::AccountNumber => pick(|data| data.account_number.as_ref()),
+        SecretField::Pin => pick(|data| data.pin.as_ref()),
+    }
+}
+
+/// Decrypts the non-secret text of an item into `summary`. Fields that do not decrypt are
+/// recorded and make the item partially readable.
+fn fill<S: FieldText>(summary: &mut ItemSummary, view: &View<'_, S>, key: &SymmetricKey) {
+    // Shared by `read` and the card number below, which both record failures.
+    let problems = RefCell::new(Vec::new());
+    let read =
+        |label: &str, value: Option<&S>| read_text(&mut problems.borrow_mut(), key, label, value);
+    let present = |value: Option<&S>| value.is_some_and(|value| !value.is_blank());
+
+    summary.name = read("name", view.name).unwrap_or_default();
+    let empty = TypeFields::default();
+    let data = view.data.unwrap_or(&empty);
+    let join = |first: Option<String>, last: Option<String>| {
+        let joined: Vec<String> =
+            [first, last].into_iter().flatten().filter(|part| !part.is_empty()).collect();
+        (!joined.is_empty()).then(|| joined.join(" "))
+    };
+    match summary.item_type {
+        ItemType::Login => {
+            summary.subtitle = read("username", data.username.as_ref());
+            summary.uris = data
+                .uris
+                .iter()
+                .enumerate()
+                .filter_map(|(index, uri)| read(&format!("uri {index}"), uri.uri.as_ref()))
+                .collect();
+            summary.has_password = present(data.password.as_ref());
+            summary.has_totp = present(data.totp.as_ref());
+        }
+        ItemType::Card => {
+            let brand = read("card brand", data.brand.as_ref());
+            // The number is decrypted only to keep its last four digits.
+            let last_four = data.number.as_ref().and_then(|number| match number.text(key) {
+                Ok(number) => {
+                    let digits: Vec<char> = number.chars().filter(char::is_ascii_digit).collect();
+                    let start = digits.len().saturating_sub(4);
+                    (digits.len() >= 4)
+                        .then(|| digits.get(start..).unwrap_or_default().iter().collect())
+                }
+                Err(error) => {
+                    problems.borrow_mut().push(format!("card number: {error}"));
+                    None
+                }
+            });
+            summary.subtitle = match (&brand, &last_four) {
+                (Some(brand), Some(last)) => Some(format!("{brand}, *{last}")),
+                (None, Some(last)) => Some(format!("*{last}")),
+                (Some(brand), None) => Some(brand.clone()),
+                (None, None) => None,
+            };
+            summary.card = Some(CardSummary { brand, last_four });
+        }
+        ItemType::Identity | ItemType::DriversLicense => {
+            summary.subtitle = join(
+                read("first name", data.first_name.as_ref()),
+                read("last name", data.last_name.as_ref()),
+            );
+        }
+        ItemType::Passport => {
+            summary.subtitle = join(
+                read("given name", data.given_name.as_ref()),
+                read("surname", data.surname.as_ref()),
+            );
+        }
+        ItemType::BankAccount => summary.subtitle = read("bank name", data.bank_name.as_ref()),
+        ItemType::SshKey => {
+            let public_key = read("SSH public key", data.public_key.as_ref()).and_then(|line| {
+                check_public_key_line(&line)
+                    .map(str::to_owned)
+                    .map_err(|error| summary.warnings.push(error))
+                    .ok()
+            });
+            let fingerprint = read("SSH fingerprint", data.fingerprint.as_ref()).and_then(|text| {
+                check_fingerprint(&text)
+                    .map(str::to_owned)
+                    .map_err(|error| summary.warnings.push(error))
+                    .ok()
+            });
+            if public_key.is_none() && data.public_key.is_none() {
+                summary.warnings.push(
+                    "(SSH public key): expected a public key line | received: none".to_owned(),
+                );
+            }
+            summary.subtitle = fingerprint.clone();
+            summary.ssh_key = Some(SshKeySummary {
+                public_key,
+                fingerprint,
+                policy: chaveiro_core::policy::KeyPolicy::vault_default(),
+                policy_fields: Vec::new(),
+            });
+        }
+        ItemType::SecureNote | ItemType::Unknown(_) => {}
+    }
+
+    let mut policy_fields = Vec::new();
+    for (index, field) in view.fields.iter().enumerate() {
+        let name = read(&format!("field {index} name"), field.name.as_ref()).unwrap_or_default();
+        let kind = FieldKind::from_wire(field.kind.unwrap_or(0));
+        if summary.item_type == ItemType::SshKey
+            && name.starts_with(POLICY_FIELD_PREFIX)
+            && kind != FieldKind::Linked
+        {
+            // Policy values are configuration text, not secrets.
+            let value = read(&format!("field {index} ({name}) value"), field.value.as_ref());
+            policy_fields.push((name.clone(), value.unwrap_or_default()));
+        }
+        summary.fields.push(FieldSummary { name, kind });
+    }
+    if let Some(ssh) = &mut summary.ssh_key {
+        let (policy, warnings) = policy_from_fields(&policy_fields);
+        ssh.policy = policy;
+        ssh.policy_fields = policy_fields;
+        summary.warnings.extend(warnings);
+    }
+
+    let problems = problems.into_inner();
+    if !problems.is_empty() {
+        summary.readability = Readability::Partial { reasons: problems };
+    }
+}
+
+/// Decrypts `value` to plain text for a summary, or records why it did not decrypt.
+fn read_text<S: FieldText>(
+    problems: &mut Vec<String>,
+    key: &SymmetricKey,
+    label: &str,
+    value: Option<&S>,
+) -> Option<String> {
+    match value.map(|value| value.text(key)) {
+        Some(Ok(text)) => Some(String::from(text.as_str())),
+        Some(Err(error)) => {
+            problems.push(format!("{label}: {error}"));
+            None
+        }
+        None => None,
+    }
+}
+
+#[cfg(test)]
+mod tests;

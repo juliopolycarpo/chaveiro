@@ -33,3 +33,6 @@ pub use error::{ApiError, TwoFactorProvider};
 pub use server_url::ServerUrl;
 pub use transport::{HttpRequest, HttpResponse, HttpTransport, Method, TransportError};
 pub use ureq_transport::UreqTransport;
+
+pub(crate) use error::sanitize_message;
+pub(crate) use wire::camel_case_keys;

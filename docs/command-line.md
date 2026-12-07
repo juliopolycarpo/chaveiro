@@ -1,0 +1,87 @@
+# Command line
+
+Three programs:
+
+| Program | What it is |
+| --- | --- |
+| `chaveiro-agent` | The daemon. It holds the keys, serves the ssh-agent protocol and asks before it signs. One per user. |
+| `chaveiro` | Talks to the daemon. |
+| `chaveiro-prompt` | The approval dialog. The daemon starts it for each question; you never run it yourself. |
+
+## `chaveiro-agent`
+
+```text
+chaveiro-agent [--config <file>]
+```
+
+It stays in the foreground and logs to standard error. A second copy exits with status 3
+and leaves the first one alone.
+
+## `chaveiro`
+
+```text
+chaveiro status              How the agent is doing: endpoints, keys, problems
+chaveiro ssh keys            The SSH keys with their state and policy
+chaveiro ssh lock [<key>]    Lock one SSH key, or all of them
+chaveiro ssh setup           How to point ssh at the agent
+chaveiro log                 The latest entries of the audit log
+chaveiro reload              Read the configuration and the keys again
+chaveiro stop                Lock every key and stop the agent
+```
+
+`--json` prints machine-readable output for `status`, `ssh keys` and `log`. Colour is used on
+a terminal only, and never when `NO_COLOR` is set.
+
+```console
+$ chaveiro status
+chaveiro-agent 0.1.0 · pid 79497 · up 2h 14m
+  keys      2 served, 1 unlocked
+  agent     /run/user/1000/chaveiro/agent.sock
+  config    /home/ana/.config/chaveiro/config.toml
+
+problems
+  old  (key file): expected a readable file at /home/ana/.ssh/id_old | received: No such file or directory (os error 2)
+
+$ chaveiro ssh keys
+NAME    TYPE      STATE            GATE        RETAIN  ORIGINS
+infra   ED25519   unlocked 7h 59m  confirm     8h      local, forwarded:*.example.com
+legacy  RSA 3072  locked           passphrase  never   local
+
+$ chaveiro log -n 2
+TIME (UTC)      RESULT   WHAT  KEY    FOR                               FROM   HOW         BY
+12-07 21:02:17  allowed  sign  infra  login deploy at web1.example.com  local  passphrase  ssh (79510)
+12-07 21:04:40  denied   sign  infra  signature git                     local  confirm     ssh-keygen (79733)
+```
+
+`chaveiro ssh keys --public` prints the public keys as `authorized_keys` lines.
+
+`chaveiro reload` applies a changed configuration without stopping: settings, keys and
+policies. A file with a problem changes nothing and the problems are printed. A key that is
+unlocked stays unlocked, unless its new policy forbids that.
+
+### Exit status
+
+| Status | Meaning |
+| --- | --- |
+| 0 | Done. |
+| 1 | The agent answered with an error, or the answer could not be printed. |
+| 2 | The command line was not understood. |
+| 3 | The agent is not running. |
+
+## The audit log
+
+Every signature, refusal, lock and unlock is one JSON line in `audit.jsonl`
+([where](configuration.md#locations)). Entries carry names, fingerprints and hosts, never a
+secret. The file is rotated at 10 MiB; four files and 90 days are kept. The agent does not
+start when it cannot write the log.
+
+```json
+{"time":"2026-12-07T21:02:17.131Z","action":"sign","outcome":"allowed","subject":"infra","subject_id":"SHA256:ZanicJayWZmrKTySGA+rZVt8YOuq4TJc4IYi2SW99sc","purpose":"login deploy","host":"web1.example.com","origin":"local","approval":"passphrase","process":{"pid":79510,"name":"ssh","executable":"/usr/bin/ssh","ancestors":["git","bash"]}}
+```
+
+| Field | Values |
+| --- | --- |
+| `action` | `sign`, `unlock`, `lock`, `reveal`, `mutate` (an `ssh-add` that tried to change the agent; always refused) |
+| `outcome` | `allowed`, `denied` (you said no or did not answer), `refused` (a rule said no before you were asked), `failed` |
+| `reason` | Why, for anything but a plain success: `origin-not-allowed`, `user-denied`, `timeout`, `wrong-secret`, `sha1-refused`, `agent-is-read-only`, ... |
+| `approval` | `none`, `confirm`, `passphrase`, `master-password`, `burst` |

@@ -25,11 +25,13 @@ confidence-threshold = 0.93
 allow = [
     "MIT",
     "Apache-2.0",
+    "BSD-3-Clause",
     "Unicode-3.0",
 ]
 # The application crates. A crate missing from this list must be permissively licensed.
 exceptions = [
     { allow = ["GPL-3.0-or-later"], crate = "chaveiro-core" },
+    { allow = ["GPL-3.0-or-later"], crate = "chaveiro-ssh" },
 ]
 
 [licenses.private]

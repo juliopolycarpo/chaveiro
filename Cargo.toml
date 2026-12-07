@@ -39,10 +39,23 @@ chaveiro-prompt-proto = { path = "crates/chaveiro-prompt-proto", version = "0.1.
 chaveiro-ssh-parse = { path = "crates/chaveiro-ssh-parse", version = "0.1.0" }
 
 # External crates. Features stay minimal; each crate turns on what it needs.
+hmac = "0.13"
 libc = "0.2.191"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
-toml = { version = "1.2", default-features = false, features = ["std", "parse", "serde"] }
+sha1 = "0.11"
+signature = { version = "3", default-features = false }
+# No `dsa` and no `sk-` signing: both are outside the supported algorithms.
+ssh-key = { version = "0.7", default-features = false, features = [
+    "std",
+    "encryption",
+    "ed25519",
+    "p256",
+    "p384",
+    "p521",
+    "rsa",
+] }
+toml ={ version = "1.2", default-features = false, features = ["std", "parse", "serde"] }
 windows-sys = "0.101.0"
 zeroize = "1.9"
 

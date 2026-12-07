@@ -1,0 +1,428 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+//! Keys as the agent sees them: a public half that is always available, and a private half
+//! that a [`KeySource`] produces when the right secret is typed.
+
+use std::fmt;
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+
+use chaveiro_core::engine::Protection;
+use chaveiro_core::secret::SecretBytes;
+use ssh_key::private::KeypairData;
+use ssh_key::public::KeyData;
+use ssh_key::{EcdsaCurve, HashAlg, PrivateKey, PublicKey};
+
+/// Largest private key file read. An RSA 16384 key in OpenSSH format is under 13 KiB.
+const MAX_KEY_FILE_SIZE: u64 = 64 * 1024;
+
+/// The public half of a key, in the forms the agent needs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PublicKeyInfo {
+    /// The key in SSH wire encoding, as listed to clients and named in sign requests.
+    pub blob: Vec<u8>,
+    /// `SHA256:...` fingerprint.
+    pub fingerprint: String,
+    /// Human-readable algorithm: `ED25519`, `ECDSA P-256`, `RSA 3072`.
+    pub algorithm: String,
+    /// The comment stored with the key. Empty for an encrypted key file, which keeps its
+    /// comment in the encrypted part; the agent lists such a key under its configured name.
+    pub comment: String,
+}
+
+impl PublicKeyInfo {
+    /// Describes `public_key`.
+    ///
+    /// Fails for algorithms the agent does not sign with: DSA, FIDO-backed `sk-` keys and
+    /// anything newer than this build knows.
+    pub fn new(public_key: &PublicKey) -> Result<Self, KeyError> {
+        let algorithm = match public_key.key_data() {
+            KeyData::Ed25519(_) => "ED25519".to_owned(),
+            KeyData::Ecdsa(ecdsa) => match ecdsa.curve() {
+                EcdsaCurve::NistP256 => "ECDSA P-256".to_owned(),
+                EcdsaCurve::NistP384 => "ECDSA P-384".to_owned(),
+                EcdsaCurve::NistP521 => "ECDSA P-521".to_owned(),
+            },
+            KeyData::Rsa(rsa) => format!("RSA {}", rsa.key_size()),
+            other => return Err(KeyError::UnsupportedAlgorithm(other.algorithm().to_string())),
+        };
+        let blob = public_key
+            .to_bytes()
+            .map_err(|error| KeyError::Malformed(format!("public key does not encode: {error}")))?;
+        Ok(Self {
+            blob,
+            fingerprint: public_key.fingerprint(HashAlg::Sha256).to_string(),
+            algorithm,
+            comment: public_key.comment().as_str_lossy().to_owned(),
+        })
+    }
+}
+
+/// Why a key could not be loaded.
+#[derive(Debug)]
+pub enum KeyError {
+    /// The file could not be read.
+    Io {
+        /// The file.
+        path: PathBuf,
+        /// The underlying error.
+        error: io::Error,
+    },
+    /// The contents are not a private key this agent can read.
+    Malformed(String),
+    /// The key is of a kind the agent does not sign with.
+    UnsupportedAlgorithm(String),
+    /// The file is not passphrase-encrypted and the key entry does not set
+    /// `allow_unencrypted = true`.
+    Unencrypted,
+    /// The file is readable by other users.
+    InsecurePermissions {
+        /// The file's permission bits.
+        mode: u32,
+    },
+}
+
+impl fmt::Display for KeyError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Io { path, error } => {
+                write!(f, "(key file): expected a readable file at {} | received: {error}", path.display())
+            }
+            Self::Malformed(reason) => {
+                write!(f, "(key file): expected an OpenSSH private key | received: {reason}")
+            }
+            Self::UnsupportedAlgorithm(algorithm) => write!(
+                f,
+                "(key algorithm): expected ssh-ed25519 | ecdsa-sha2-nistp256/384/521 | ssh-rsa | received: {algorithm}"
+            ),
+            Self::Unencrypted => f.write_str(
+                "(key file): expected a passphrase-encrypted key | received: an unencrypted key (set allow_unencrypted = true to accept it)",
+            ),
+            Self::InsecurePermissions { mode } => write!(
+                f,
+                "(key file): expected permissions that deny group and others (0600) | received: {mode:04o}"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for KeyError {}
+
+/// Why a key could not be unlocked.
+#[derive(Debug)]
+pub enum UnlockError {
+    /// The passphrase or master password is wrong. The user may try again.
+    WrongSecret,
+    /// The source needs a secret and none was given.
+    SecretRequired,
+    /// The key behind the source is no longer the one that was listed, for example because
+    /// the file was replaced. Nothing is signed with a key the user did not see.
+    KeyChanged,
+    /// Anything else: the file vanished, the vault is unreachable.
+    Unavailable(String),
+}
+
+impl fmt::Display for UnlockError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::WrongSecret => f.write_str("wrong passphrase"),
+            Self::SecretRequired => f.write_str("a passphrase is required"),
+            Self::KeyChanged => f.write_str("the key changed since it was listed"),
+            Self::Unavailable(reason) => write!(f, "the key is unavailable: {reason}"),
+        }
+    }
+}
+
+impl std::error::Error for UnlockError {}
+
+/// Where a private key comes from.
+///
+/// The agent never holds a source's secret; it asks the source for the private key each
+/// time one is needed and keeps the result only as long as the key's retention allows.
+pub trait KeySource: Send + Sync {
+    /// What protects the key at rest, which decides what the user is asked for.
+    fn protection(&self) -> Protection;
+
+    /// The private key, if the source can give it right now without a secret. A vault key
+    /// returns it while the vault is unlocked; a file key never does.
+    fn ready(&self) -> Option<SecretBytes> {
+        None
+    }
+
+    /// Produces the private key in OpenSSH binary encoding, given the secret that
+    /// [`KeySource::protection`] names.
+    fn unlock(&self, secret: Option<&str>) -> Result<SecretBytes, UnlockError>;
+}
+
+/// A private key in an OpenSSH file, read in place every time it is unlocked.
+#[derive(Debug)]
+pub struct FileKeySource {
+    path: PathBuf,
+    public_blob: Vec<u8>,
+    encrypted: bool,
+}
+
+impl FileKeySource {
+    /// Reads the public half of the key at `path` without decrypting anything.
+    ///
+    /// The public part of an OpenSSH private key file is not encrypted, so the key can be
+    /// listed while it is locked. An unencrypted file is refused unless `allow_unencrypted`
+    /// is set.
+    pub fn open(path: &Path, allow_unencrypted: bool) -> Result<(Self, PublicKeyInfo), KeyError> {
+        let private_key = read_private_key(path)?;
+        let encrypted = private_key.is_encrypted();
+        if !encrypted && !allow_unencrypted {
+            return Err(KeyError::Unencrypted);
+        }
+        let public = PublicKeyInfo::new(private_key.public_key())?;
+        Ok((Self { path: path.to_path_buf(), public_blob: public.blob.clone(), encrypted }, public))
+    }
+}
+
+impl KeySource for FileKeySource {
+    fn protection(&self) -> Protection {
+        if self.encrypted { Protection::Passphrase } else { Protection::Unprotected }
+    }
+
+    fn unlock(&self, secret: Option<&str>) -> Result<SecretBytes, UnlockError> {
+        let stored = read_private_key(&self.path)
+            .map_err(|error| UnlockError::Unavailable(error.to_string()))?;
+        // The file is read again on every unlock, so check it still holds the key that was
+        // listed before decrypting anything with the user's passphrase.
+        let same_key = stored.public_key().to_bytes().is_ok_and(|blob| blob == self.public_blob);
+        if !same_key || stored.is_encrypted() != self.encrypted {
+            return Err(UnlockError::KeyChanged);
+        }
+        let private_key = if stored.is_encrypted() {
+            let passphrase = secret.ok_or(UnlockError::SecretRequired)?;
+            // Any failure here is reported as a wrong passphrase: the cipher and KDF were
+            // already parsed, so what is left to go wrong is the key check.
+            stored.decrypt(passphrase).map_err(|_| UnlockError::WrongSecret)?
+        } else {
+            stored
+        };
+        encode_private_key(&private_key)
+    }
+}
+
+/// Serializes a decrypted key into the buffer the agent retains.
+pub(crate) fn encode_private_key(private_key: &PrivateKey) -> Result<SecretBytes, UnlockError> {
+    let bytes = private_key
+        .to_bytes()
+        .map_err(|error| UnlockError::Unavailable(format!("the key does not encode: {error}")))?;
+    Ok(SecretBytes::new(bytes.to_vec()))
+}
+
+/// Checks that `private_key` is of a kind the agent signs with.
+pub(crate) fn ensure_supported(private_key: &PrivateKey) -> Result<(), KeyError> {
+    match private_key.key_data() {
+        KeypairData::Ed25519(_)
+        | KeypairData::Ecdsa(_)
+        | KeypairData::Rsa(_)
+        | KeypairData::Encrypted(_) => Ok(()),
+        other => Err(KeyError::UnsupportedAlgorithm(
+            other
+                .algorithm()
+                .map_or_else(|_| "unknown".to_owned(), |algorithm| algorithm.to_string()),
+        )),
+    }
+}
+
+fn read_private_key(path: &Path) -> Result<PrivateKey, KeyError> {
+    let io_error = |error| KeyError::Io { path: path.to_path_buf(), error };
+    let metadata = fs::metadata(path).map_err(io_error)?;
+    if metadata.len() > MAX_KEY_FILE_SIZE {
+        return Err(KeyError::Malformed(format!(
+            "a file of {} bytes, more than the {MAX_KEY_FILE_SIZE} byte limit",
+            metadata.len()
+        )));
+    }
+    check_permissions(&metadata)?;
+    let pem = zeroize::Zeroizing::new(fs::read(path).map_err(io_error)?);
+    let private_key = PrivateKey::from_openssh(pem.as_slice())
+        .map_err(|error| KeyError::Malformed(error.to_string()))?;
+    ensure_supported(&private_key)?;
+    Ok(private_key)
+}
+
+/// Refuses a key file that other users can read, as `ssh` does.
+#[cfg(unix)]
+fn check_permissions(metadata: &fs::Metadata) -> Result<(), KeyError> {
+    use std::os::unix::fs::PermissionsExt;
+    let mode = metadata.permissions().mode() & 0o7777;
+    if mode & 0o077 == 0 { Ok(()) } else { Err(KeyError::InsecurePermissions { mode }) }
+}
+
+/// On Windows the file's ACL decides who can read it, and a profile directory is private
+/// to its user by default; there are no mode bits to check.
+#[cfg(not(unix))]
+#[expect(clippy::unnecessary_wraps, reason = "the Unix variant of this function can fail")]
+const fn check_permissions(_metadata: &fs::Metadata) -> Result<(), KeyError> {
+    Ok(())
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+
+    pub(crate) const PASSPHRASE: &str = "correct horse battery staple";
+
+    /// Copies a fixture key into a private temporary file, because a checkout does not
+    /// preserve the 0600 mode the loader requires.
+    pub(crate) struct FixtureKey {
+        pub(crate) path: PathBuf,
+    }
+
+    impl FixtureKey {
+        pub(crate) fn new(name: &str) -> Self {
+            let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures").join(name);
+            let unique = format!(
+                "chaveiro-ssh-test-{}-{name}-{:?}",
+                std::process::id(),
+                std::thread::current().id()
+            );
+            let path = std::env::temp_dir().join(unique);
+            fs::copy(&source, &path).unwrap();
+            Self::restrict(&path);
+            Self { path }
+        }
+
+        #[cfg(unix)]
+        fn restrict(path: &Path) {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
+        }
+
+        #[cfg(not(unix))]
+        fn restrict(_path: &Path) {}
+    }
+
+    impl Drop for FixtureKey {
+        fn drop(&mut self) {
+            let _ = fs::remove_file(&self.path);
+        }
+    }
+
+    pub(crate) fn fixture_public_blob(name: &str) -> Vec<u8> {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures")
+            .join(format!("{name}.pub"));
+        PublicKey::from_openssh(&fs::read_to_string(path).unwrap()).unwrap().to_bytes().unwrap()
+    }
+
+    #[test]
+    fn opens_every_supported_algorithm_while_encrypted() {
+        for (name, algorithm) in [
+            ("id_ed25519", "ED25519"),
+            ("id_ed25519_gcm", "ED25519"),
+            ("id_ecdsa_p256", "ECDSA P-256"),
+            ("id_ecdsa_p384", "ECDSA P-384"),
+            ("id_ecdsa_p521", "ECDSA P-521"),
+            ("id_rsa", "RSA 2048"),
+        ] {
+            let fixture = FixtureKey::new(name);
+            let (source, public) = FileKeySource::open(&fixture.path, false).unwrap();
+            assert_eq!(public.algorithm, algorithm, "key {name}");
+            // The comment sits in the encrypted part of the file.
+            assert_eq!(public.comment, "", "key {name}");
+            assert_eq!(public.blob, fixture_public_blob(name), "key {name}");
+            assert!(public.fingerprint.starts_with("SHA256:"), "received: {}", public.fingerprint);
+            assert_eq!(source.protection(), Protection::Passphrase);
+            assert!(source.ready().is_none());
+        }
+    }
+
+    #[test]
+    fn unlocks_with_the_passphrase_and_rejects_a_wrong_one() {
+        for name in ["id_ed25519", "id_ed25519_gcm", "id_ecdsa_p256", "id_rsa"] {
+            let fixture = FixtureKey::new(name);
+            let (source, public) = FileKeySource::open(&fixture.path, false).unwrap();
+
+            let material = source.unlock(Some(PASSPHRASE)).unwrap();
+            let private_key = PrivateKey::from_bytes(material.expose()).unwrap();
+            assert!(!private_key.is_encrypted());
+            assert_eq!(private_key.public_key().to_bytes().unwrap(), public.blob);
+
+            assert!(matches!(source.unlock(Some("wrong")), Err(UnlockError::WrongSecret)));
+            assert!(matches!(source.unlock(None), Err(UnlockError::SecretRequired)));
+        }
+    }
+
+    #[test]
+    fn unencrypted_file_is_refused_without_the_opt_in() {
+        let fixture = FixtureKey::new("id_ed25519_plain");
+        let error = FileKeySource::open(&fixture.path, false).unwrap_err();
+        assert!(matches!(error, KeyError::Unencrypted), "received: {error:?}");
+        assert_eq!(
+            error.to_string(),
+            "(key file): expected a passphrase-encrypted key | received: an unencrypted key (set allow_unencrypted = true to accept it)"
+        );
+
+        let (source, public) = FileKeySource::open(&fixture.path, true).unwrap();
+        assert_eq!(source.protection(), Protection::Unprotected);
+        let material = source.unlock(None).unwrap();
+        let private_key = PrivateKey::from_bytes(material.expose()).unwrap();
+        assert_eq!(private_key.public_key().to_bytes().unwrap(), public.blob);
+    }
+
+    #[test]
+    fn a_replaced_file_is_not_unlocked() {
+        let fixture = FixtureKey::new("id_ed25519");
+        let (source, _) = FileKeySource::open(&fixture.path, false).unwrap();
+        let other = FixtureKey::new("id_ed25519_gcm");
+        fs::copy(&other.path, &fixture.path).unwrap();
+        assert!(matches!(source.unlock(Some(PASSPHRASE)), Err(UnlockError::KeyChanged)));
+    }
+
+    #[test]
+    fn a_deleted_file_is_unavailable() {
+        let fixture = FixtureKey::new("id_ed25519");
+        let (source, _) = FileKeySource::open(&fixture.path, false).unwrap();
+        fs::remove_file(&fixture.path).unwrap();
+        let error = source.unlock(Some(PASSPHRASE)).unwrap_err();
+        assert!(matches!(error, UnlockError::Unavailable(_)), "received: {error:?}");
+    }
+
+    #[test]
+    fn missing_and_malformed_files_name_what_was_expected() {
+        let missing = std::env::temp_dir().join("chaveiro-ssh-test-no-such-key");
+        let error = FileKeySource::open(&missing, false).unwrap_err();
+        assert!(matches!(error, KeyError::Io { .. }), "received: {error:?}");
+        assert!(error.to_string().starts_with("(key file): expected a readable file at "));
+
+        let fixture = FixtureKey::new("id_ed25519.pub");
+        let error = FileKeySource::open(&fixture.path, false).unwrap_err();
+        assert!(matches!(error, KeyError::Malformed(_)), "received: {error:?}");
+        assert!(
+            error
+                .to_string()
+                .starts_with("(key file): expected an OpenSSH private key | received: ")
+        );
+    }
+
+    #[test]
+    fn oversized_file_is_refused_before_it_is_read() {
+        let fixture = FixtureKey::new("id_ed25519");
+        fs::write(&fixture.path, vec![b'A'; 70_000]).unwrap();
+        FixtureKey::restrict(&fixture.path);
+        let error = FileKeySource::open(&fixture.path, false).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "(key file): expected an OpenSSH private key | received: a file of 70000 bytes, more than the 65536 byte limit"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn group_readable_file_is_refused() {
+        use std::os::unix::fs::PermissionsExt;
+        let fixture = FixtureKey::new("id_ed25519");
+        fs::set_permissions(&fixture.path, fs::Permissions::from_mode(0o640)).unwrap();
+        let error = FileKeySource::open(&fixture.path, false).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "(key file): expected permissions that deny group and others (0600) | received: 0640"
+        );
+    }
+}

@@ -1,0 +1,22 @@
+[package]
+name = "chaveiro-ssh"
+description = "The chaveiro SSH agent: key sources, signing, origin classification and policy enforcement"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+chaveiro-core = { workspace = true }
+chaveiro-prompt-proto = { workspace = true }
+chaveiro-ssh-parse = { workspace = true }
+hmac = { workspace = true }
+sha1 = { workspace = true }
+signature = { workspace = true }
+ssh-key = { workspace = true }
+zeroize = { workspace = true }
+
+[lints]
+workspace = true

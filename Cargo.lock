@@ -836,7 +836,9 @@ dependencies = [
  "chaveiro-session",
  "chaveiro-ssh",
  "chaveiro-ssh-parse",
+ "chaveiro-vault",
  "serde_json",
+ "zeroize",
 ]
 
 [[package]]

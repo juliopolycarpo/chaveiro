@@ -22,7 +22,6 @@
 //! or behind a lock.
 
 use std::fmt;
-use std::io::Write;
 use std::path::Path;
 
 use rand_core::CryptoRng;
@@ -293,6 +292,28 @@ impl Session {
             client_id: api_key.map(|(id, _)| id.to_owned()),
             client_secret: api_key.map(|(_, secret)| Zeroizing::new(secret.to_owned())),
         }
+    }
+
+    /// An upper bound on the length of the session's JSON: JSON writes a byte as at most
+    /// six (`\u00XX`), and the names, punctuation and expiry take less than 256.
+    fn json_capacity(&self) -> usize {
+        let text_lengths = [
+            Some(self.access_token.len()),
+            self.refresh_token.as_ref().map(|token| token.len()),
+            self.client_id.as_ref().map(String::len),
+            self.client_secret.as_ref().map(|secret| secret.len()),
+        ];
+        let total: usize = text_lengths.into_iter().flatten().sum();
+        total.saturating_mul(6).saturating_add(256)
+    }
+
+    /// The session as JSON in a zeroizing buffer sized up front: a buffer that grew would
+    /// leave an unwiped copy of the tokens behind.
+    fn to_json(&self) -> Result<Zeroizing<Vec<u8>>, AccountError> {
+        let mut bytes = Zeroizing::new(Vec::with_capacity(self.json_capacity()));
+        serde_json::to_writer(&mut *bytes, self)
+            .map_err(|error| AccountError::Cache { detail: error.to_string() })?;
+        Ok(bytes)
     }
 }
 
@@ -811,11 +832,7 @@ where
     }
 
     fn save_session(&self, session: &Session) -> Result<(), AccountError> {
-        let mut bytes = Zeroizing::new(Vec::with_capacity(4096));
-        serde_json::to_writer(&mut *bytes, session)
-            .map_err(|error| AccountError::Cache { detail: error.to_string() })?;
-        bytes.flush()?;
-        Ok(self.tokens.set(SESSION, &bytes)?)
+        Ok(self.tokens.set(SESSION, &session.to_json()?)?)
     }
 
     /// Deletes the session and marks the account as needing a login.

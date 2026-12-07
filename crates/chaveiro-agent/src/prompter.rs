@@ -10,10 +10,12 @@ use std::io::{self, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
+use std::sync::{Mutex, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use chaveiro_core::engine::Prompter;
+use chaveiro_platform::display::{self, DisplayEnvironment};
 use chaveiro_prompt_proto::{self as proto, PromptRequest, PromptResponse, Verdict};
 use chaveiro_ssh::agent::{Approver, AskOutcome};
 
@@ -26,11 +28,20 @@ const POLL_INTERVAL: Duration = Duration::from_millis(50);
 /// it is killed.
 const PROCESS_GRACE: Duration = Duration::from_secs(5);
 
+/// How long an answer about the display is reused. Finding the display of a daemon that
+/// started before the session runs a program, and both the question "can anyone be
+/// asked?" and the dialog that follows it need the answer.
+const DISPLAY_FRESHNESS: Duration = Duration::from_secs(5);
+
+/// Says how a prompter gets to the user's display. See [`chaveiro_platform::display`].
+pub type DisplayFinder = Box<dyn Fn() -> DisplayEnvironment + Send + Sync>;
+
 /// Runs a prompter program for each question.
 pub struct ProcessApprover {
     program: PathBuf,
     arguments: Vec<String>,
-    has_graphical_session: Box<dyn Fn() -> bool + Send + Sync>,
+    find_display: DisplayFinder,
+    recent_display: Mutex<Option<(Instant, DisplayEnvironment)>>,
 }
 
 impl std::fmt::Debug for ProcessApprover {
@@ -43,16 +54,27 @@ impl ProcessApprover {
     /// Uses `program` as the prompter, wherever this system can show a window.
     #[must_use]
     pub fn new(program: PathBuf) -> Self {
-        Self::with_session_check(program, Box::new(graphical_session_is_present))
+        Self::with_display(program, Box::new(display::display_environment))
     }
 
-    /// Like [`ProcessApprover::new`], with the check for a graphical session replaced.
+    /// Like [`ProcessApprover::new`], with the search for the user's display replaced.
     #[must_use]
-    pub fn with_session_check(
-        program: PathBuf,
-        has_graphical_session: Box<dyn Fn() -> bool + Send + Sync>,
-    ) -> Self {
-        Self { program, arguments: Vec::new(), has_graphical_session }
+    pub fn with_display(program: PathBuf, find_display: DisplayFinder) -> Self {
+        Self { program, arguments: Vec::new(), find_display, recent_display: Mutex::new(None) }
+    }
+
+    /// How a prompter gets to the user's display: the answer of a moment ago, or a new
+    /// one. A login or a logout is noticed [`DISPLAY_FRESHNESS`] later at most.
+    fn display(&self) -> DisplayEnvironment {
+        let mut recent = self.recent_display.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some((found_at, display)) = recent.as_ref()
+            && found_at.elapsed() < DISPLAY_FRESHNESS
+        {
+            return display.clone();
+        }
+        let display = (self.find_display)();
+        *recent = Some((Instant::now(), display.clone()));
+        display
     }
 
     /// Passes `arguments` to the prompter on every run.
@@ -72,6 +94,9 @@ impl ProcessApprover {
         let mut command = Command::new(&self.program);
         command.args(&self.arguments);
         command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::inherit());
+        // A daemon that started before the graphical session tells the prompter where
+        // the session is.
+        command.envs(self.display().variables().iter().map(|(name, value)| (name, value)));
         #[cfg(windows)]
         {
             use std::os::windows::process::CommandExt;
@@ -85,20 +110,12 @@ impl ProcessApprover {
     }
 }
 
-/// Whether a dialog can be shown: always on Windows and macOS, and on other systems when
-/// the daemon's environment names a display.
-fn graphical_session_is_present() -> bool {
-    if cfg!(any(windows, target_os = "macos")) {
-        return true;
-    }
-    ["WAYLAND_DISPLAY", "DISPLAY"]
-        .iter()
-        .any(|name| std::env::var_os(name).is_some_and(|value| !value.is_empty()))
-}
-
 impl Approver for ProcessApprover {
+    /// A dialog can be shown when the program is there and the user's display is: always
+    /// on Windows and macOS, and elsewhere when the daemon's environment names one or the
+    /// session can be found.
     fn available(&self) -> Prompter {
-        if (self.has_graphical_session)() && self.program.is_file() {
+        if self.program.is_file() && self.display().is_present() {
             Prompter::Graphical
         } else {
             Prompter::Unavailable
@@ -265,9 +282,24 @@ mod tests {
         script: &str,
         timeout_ms: u64,
         cancelled: &dyn Fn() -> bool,
+        verdict_for: impl FnMut(&PromptResponse) -> Verdict,
+    ) -> (AskOutcome, Vec<(Decision, Option<String>)>) {
+        let approver = ProcessApprover::with_display(
+            scripted_prompter(),
+            Box::new(|| DisplayEnvironment::Inherited),
+        );
+        ask_through(&approver, script, timeout_ms, cancelled, verdict_for)
+    }
+
+    /// Like [`ask_with`], through `approver`, about a key named `key_name`.
+    fn ask_through(
+        approver: &ProcessApprover,
+        key_name: &str,
+        timeout_ms: u64,
+        cancelled: &dyn Fn() -> bool,
         mut verdict_for: impl FnMut(&PromptResponse) -> Verdict,
     ) -> (AskOutcome, Vec<(Decision, Option<String>)>) {
-        let approver = ProcessApprover::with_session_check(scripted_prompter(), Box::new(|| true));
+        let script = key_name;
         let request = PromptRequest {
             version: proto::PROTOCOL_VERSION,
             id: "42".into(),
@@ -330,8 +362,11 @@ mod tests {
     fn arguments_reach_the_prompter() {
         // The scripted prompter takes its script from its first argument when it has one,
         // so the key name below is not what it follows.
-        let approver = ProcessApprover::with_session_check(scripted_prompter(), Box::new(|| true))
-            .with_arguments(vec!["secret:from the argument".to_owned()]);
+        let approver = ProcessApprover::with_display(
+            scripted_prompter(),
+            Box::new(|| DisplayEnvironment::Inherited),
+        )
+        .with_arguments(vec!["secret:from the argument".to_owned()]);
         let request = PromptRequest {
             version: proto::PROTOCOL_VERSION,
             id: "7".into(),
@@ -409,27 +444,74 @@ mod tests {
     #[test]
     fn missing_program_is_unavailable_and_fails_to_ask() {
         let missing = std::env::temp_dir().join("chaveiro-no-such-prompter");
-        let approver = ProcessApprover::with_session_check(missing.clone(), Box::new(|| true));
+        let approver = ProcessApprover::with_display(
+            missing.clone(),
+            Box::new(|| DisplayEnvironment::Inherited),
+        );
         assert_eq!(approver.available(), Prompter::Unavailable);
         assert_eq!(approver.program(), missing);
     }
 
     #[test]
     fn availability_needs_both_a_session_and_the_program() {
-        let with_session =
-            ProcessApprover::with_session_check(scripted_prompter(), Box::new(|| true));
+        let with_session = ProcessApprover::with_display(
+            scripted_prompter(),
+            Box::new(|| DisplayEnvironment::Inherited),
+        );
         assert_eq!(with_session.available(), Prompter::Graphical);
-        let without_session =
-            ProcessApprover::with_session_check(scripted_prompter(), Box::new(|| false));
+        let without_session = ProcessApprover::with_display(
+            scripted_prompter(),
+            Box::new(|| DisplayEnvironment::Absent),
+        );
         assert_eq!(without_session.available(), Prompter::Unavailable);
     }
 
     #[test]
-    fn default_session_check_is_true_where_a_window_can_always_open() {
-        if cfg!(any(windows, target_os = "macos")) {
-            assert!(graphical_session_is_present());
-        }
+    fn default_display_is_there_where_a_window_can_always_open() {
+        let approver = ProcessApprover::new(scripted_prompter());
         // Elsewhere it depends on the environment the tests run in; it must not panic.
-        let _ = ProcessApprover::new(scripted_prompter()).available();
+        let available = approver.available();
+        if cfg!(any(windows, target_os = "macos")) {
+            assert_eq!(available, Prompter::Graphical);
+        }
+    }
+
+    #[test]
+    fn a_found_display_reaches_the_prompter_in_its_environment() {
+        // The scripted prompter takes its script from this variable before it looks at
+        // the key's name, so an approval proves the variable arrived.
+        let found = DisplayEnvironment::Found(vec![(
+            "CHAVEIRO_SCRIPTED_PROMPTER".to_owned(),
+            "secret:from-the-environment".to_owned(),
+        )]);
+        let approver =
+            ProcessApprover::with_display(scripted_prompter(), Box::new(move || found.clone()));
+
+        let (outcome, seen) =
+            ask_through(&approver, "deny", 10_000, &|| false, |_| Verdict::Accepted);
+
+        assert_eq!(outcome, AskOutcome::Answered);
+        assert_eq!(seen, [(Decision::Approve, Some("from-the-environment".to_owned()))]);
+    }
+
+    #[test]
+    fn the_display_is_searched_once_for_a_question_and_its_dialog() {
+        let searches = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = std::sync::Arc::clone(&searches);
+        let approver = ProcessApprover::with_display(
+            scripted_prompter(),
+            Box::new(move || {
+                counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                DisplayEnvironment::Found(Vec::new())
+            }),
+        );
+
+        assert_eq!(approver.available(), Prompter::Graphical);
+        let (outcome, _) =
+            ask_through(&approver, "approve", 10_000, &|| false, |_| Verdict::Accepted);
+
+        assert_eq!(outcome, AskOutcome::Answered);
+        let searched = searches.load(std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(searched, 1, "(display searches): expected 1 | received: {searched}");
     }
 }

@@ -471,6 +471,7 @@ fn start_session_monitor(agent: &Arc<Agent>) -> Option<SessionMonitor> {
 pub(crate) mod tests {
     use std::io::{Read, Write};
 
+    use chaveiro_platform::display::DisplayEnvironment;
     use chaveiro_platform::ipc::Stream;
     use chaveiro_platform::paths::System;
     use chaveiro_ssh::agent::KeyState;
@@ -573,8 +574,11 @@ pub(crate) mod tests {
 
     /// An approver that runs the scripted prompter with `script`.
     pub(crate) fn scripted(script: &str) -> Option<Box<dyn Approver>> {
-        let approver = ProcessApprover::with_session_check(scripted_prompter(), Box::new(|| true))
-            .with_arguments(vec![script.to_owned()]);
+        let approver = ProcessApprover::with_display(
+            scripted_prompter(),
+            Box::new(|| DisplayEnvironment::Inherited),
+        )
+        .with_arguments(vec![script.to_owned()]);
         Some(Box::new(approver))
     }
 
@@ -653,8 +657,11 @@ pub(crate) mod tests {
     #[test]
     fn request_is_refused_without_a_dialog_when_there_is_no_session_to_show_one_in() {
         let sandbox = Sandbox::new("headless", &config_with_key("work"));
-        let headless = ProcessApprover::with_session_check(scripted_prompter(), Box::new(|| false))
-            .with_arguments(vec![PASSPHRASE_SCRIPT.to_owned()]);
+        let headless = ProcessApprover::with_display(
+            scripted_prompter(),
+            Box::new(|| DisplayEnvironment::Absent),
+        )
+        .with_arguments(vec![PASSPHRASE_SCRIPT.to_owned()]);
         let _daemon = Daemon::start_with(&sandbox.options, Some(Box::new(headless))).unwrap();
         assert_eq!(sandbox.sign_a_file(), [5]);
         let audit = fs::read_to_string(sandbox.options.paths.audit_log()).unwrap();

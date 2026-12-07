@@ -21,6 +21,7 @@ use chaveiro_ssh::agent::{KeyState, KeyStatus};
 use crate::acceptor::accept_each;
 use crate::daemon::{DaemonState, StopReason};
 use crate::diagnostics;
+use crate::hardening;
 use crate::keys::KeyProblem;
 use crate::timestamp::rfc3339_utc;
 
@@ -68,15 +69,16 @@ fn serve_connection(stream: Stream, state: &DaemonState) {
 /// Carries out one request.
 pub(crate) fn respond(state: &DaemonState, request: &Request) -> Response {
     match request {
-        Request::Status => Response::Status(status(state)),
+        Request::Status => Response::Status(Box::new(status(state))),
         Request::SshKeys => {
             Response::SshKeys { keys: state.agent.statuses().iter().map(ssh_key).collect() }
         }
         Request::SshLock { key } => lock(state, key.as_deref()),
         Request::Reload => match state.reload() {
-            Ok(keys) => {
-                Response::Reloaded { keys: count(keys), problems: problems(&state.problems()) }
-            }
+            Ok(keys) => Response::Reloaded {
+                keys: count(keys),
+                problems: problems(&state.problems(), Vec::new()),
+            },
             Err(error) => Response::Error(ControlError::new(
                 ErrorCode::InvalidConfiguration,
                 format!("{error}\nThe daemon keeps the configuration it had."),
@@ -100,10 +102,15 @@ fn count(number: usize) -> u32 {
     u32::try_from(number).unwrap_or(u32::MAX)
 }
 
-fn problems(problems: &[KeyProblem]) -> Vec<Problem> {
-    problems
-        .iter()
+/// The key problems, then what is wrong with the daemon's own protection.
+fn problems(keys: &[KeyProblem], hardening: Vec<String>) -> Vec<Problem> {
+    keys.iter()
         .map(|problem| Problem { subject: problem.name.clone(), message: problem.message.clone() })
+        .chain(
+            hardening
+                .into_iter()
+                .map(|message| Problem { subject: "hardening".to_owned(), message }),
+        )
         .collect()
 }
 
@@ -125,7 +132,8 @@ fn status(state: &DaemonState) -> DaemonStatus {
         unlocked_keys: count(
             keys.iter().filter(|key| matches!(key.state, KeyState::Unlocked { .. })).count(),
         ),
-        problems: problems(&state.problems()),
+        hardening: hardening::measures_in_effect(),
+        problems: problems(&state.problems(), hardening::problems()),
     }
 }
 
@@ -214,6 +222,23 @@ mod tests {
         assert_eq!((status.keys, status.unlocked_keys), (1, 0));
         assert_eq!(status.problems.len(), 1);
         assert_eq!(status.problems[0].subject, "gone");
+        // A test process is not hardened: the measures cannot be undone.
+        assert_eq!(status.hardening, [] as [String; 0]);
+    }
+
+    #[test]
+    fn problems_list_the_keys_and_then_the_hardening() {
+        let keys = [KeyProblem { name: "gone".into(), message: "no such file".into() }];
+        let listed = problems(&keys, vec!["(not_dumpable): expected it to apply".into()]);
+
+        let pairs: Vec<(&str, &str)> = listed
+            .iter()
+            .map(|problem| (problem.subject.as_str(), problem.message.as_str()))
+            .collect();
+        assert_eq!(
+            pairs,
+            [("gone", "no such file"), ("hardening", "(not_dumpable): expected it to apply")]
+        );
     }
 
     #[test]

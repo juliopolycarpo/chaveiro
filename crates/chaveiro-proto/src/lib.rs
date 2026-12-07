@@ -80,8 +80,8 @@ impl Request {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "response", rename_all = "kebab-case")]
 pub enum Response {
-    /// Answer to [`Request::Status`].
-    Status(DaemonStatus),
+    /// Answer to [`Request::Status`]. Boxed: it is several times the size of the others.
+    Status(Box<DaemonStatus>),
     /// Answer to [`Request::SshKeys`].
     SshKeys {
         /// The keys, in the order `ssh` is offered them.
@@ -184,14 +184,19 @@ pub struct DaemonStatus {
     pub keys: u32,
     /// How many of them are unlocked.
     pub unlocked_keys: u32,
-    /// Keys of the configuration that are not served, and why.
+    /// The measures that protect the daemon's own process, by name: `not_dumpable`,
+    /// `process_access_restricted` and so on. Empty when none is in effect.
+    #[serde(default)]
+    pub hardening: Vec<String>,
+    /// What does not work: keys of the configuration that are not served, hardening
+    /// measures that did not apply, secrets that could not be kept out of swap.
     pub problems: Vec<Problem>,
 }
 
-/// Something that is configured and does not work.
+/// Something that does not work.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Problem {
-    /// What it is about: a key name.
+    /// What it is about: a key name, or `hardening`.
     pub subject: String,
     /// What is wrong.
     pub message: String,
@@ -521,13 +526,14 @@ mod tests {
             prompter_available: true,
             keys: 2,
             unlocked_keys: 1,
+            hardening: vec!["not_dumpable".into()],
             problems: vec![Problem { subject: "old".into(), message: "no such file".into() }],
         }
     }
 
     fn every_response() -> Vec<Response> {
         vec![
-            Response::Status(sample_status()),
+            Response::Status(Box::new(sample_status())),
             Response::SshKeys { keys: vec![sample_key()] },
             Response::SshLocked { locked: 2 },
             Response::Reloaded { keys: 3, problems: Vec::new() },

@@ -11,10 +11,12 @@
 //! - [`policy`]: gate, retention, origins and how a local entry tightens a synced policy.
 //! - [`engine`]: [`engine::decide`], the single place where "sign, ask or deny" is decided.
 //! - [`burst`]: grants behind "allow this process for 30 s".
+//! - [`audit`]: the record written for every use and refusal.
 //! - [`secret`]: buffers for key material.
 
 #![forbid(unsafe_code)]
 
+pub mod audit;
 pub mod burst;
 pub mod config;
 pub mod duration;

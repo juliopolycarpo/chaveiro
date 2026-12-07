@@ -20,7 +20,7 @@ use super::{CredentialStore, MAX_SECRET_LENGTH, validate_name, validate_secret_l
 /// the old one, so a crash leaves the old secret or the new one, never half of either.
 ///
 /// On Windows the files inherit the access list of the state directory in the user's
-/// profile; the default store there is [`super::CredentialManagerStore`].
+/// profile; the default store there is `CredentialManagerStore`.
 #[derive(Debug)]
 pub struct FileCredentialStore {
     directory: PathBuf,

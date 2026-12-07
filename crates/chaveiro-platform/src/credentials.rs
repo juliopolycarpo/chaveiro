@@ -3,7 +3,7 @@
 //! A small store for the few named secrets that must survive a restart, such as the API
 //! key and the refresh token.
 //!
-//! On Windows the secrets go to Credential Manager ([`CredentialManagerStore`]), which
+//! On Windows the secrets go to Credential Manager (`CredentialManagerStore`), which
 //! encrypts them with the user's logon credentials. Elsewhere they are files only the user
 //! can read ([`FileCredentialStore`]); the Secret Service over D-Bus is a later step.
 //!

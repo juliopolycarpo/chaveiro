@@ -356,6 +356,7 @@ fn write_json_string(text: &str, out: &mut impl fmt::Write) -> fmt::Result {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::crypto::keys::KeyId;
     use crate::crypto::test_rng::ScriptedRng;
     use crate::crypto::test_vectors::blob;
 
@@ -417,6 +418,103 @@ mod tests {
         assert_eq!(
             open_sealed_blob(&ItemKey::Item(blob_item_key()), &tampered).unwrap_err(),
             CryptoError::Unauthentic { what: "sealed blob envelope" }
+        );
+    }
+
+    /// The envelope header fields a test can vary.
+    struct EnvelopeHeader<'a> {
+        alg: i64,
+        kid: &'a [u8],
+        safe_namespace: i64,
+        content_namespace: i64,
+    }
+
+    /// The reference vector with its protected header rebuilt from `header`, keeping the
+    /// nonce and ciphertext.
+    fn sealed_with_header(header: &EnvelopeHeader<'_>) -> String {
+        let container: serde_json::Value = serde_json::from_str(blob::SEALED).unwrap();
+        let envelope = b64_decode("t", container["envelope"].as_str().unwrap()).unwrap();
+        let message = Encrypt0::parse("t", &envelope).unwrap();
+        let mut protected = Vec::new();
+        cbor::write::map(&mut protected, 5);
+        cbor::write::int(&mut protected, 1);
+        cbor::write::int(&mut protected, header.alg);
+        cbor::write::int(&mut protected, 3);
+        cbor::write::text(&mut protected, "application/x.bitwarden.cbor-padded");
+        cbor::write::int(&mut protected, 4);
+        cbor::write::bytes(&mut protected, header.kid);
+        cbor::write::int(&mut protected, -80_002);
+        cbor::write::int(&mut protected, header.safe_namespace);
+        cbor::write::int(&mut protected, -80_001);
+        cbor::write::int(&mut protected, header.content_namespace);
+        let rebuilt = cose::encode_encrypt0(&protected, message.nonce, message.ciphertext);
+        blob::SEALED.replace(
+            container["envelope"].as_str().unwrap(),
+            &crate::crypto::encoding::b64_encode(&rebuilt),
+        )
+    }
+
+    fn vector_cek_id() -> KeyId {
+        let container: serde_json::Value = serde_json::from_str(blob::SEALED).unwrap();
+        let wrapped = container["wrapped_cek"].as_str().unwrap().parse().unwrap();
+        SymmetricKey::unwrap_with(&blob_item_key(), &wrapped).unwrap().id()
+    }
+
+    /// Each envelope header check refuses on its own, before the AEAD runs.
+    #[test]
+    fn envelope_header_mismatches_are_refused() {
+        let kid = vector_cek_id();
+        let good =
+            EnvelopeHeader { alg: 3, kid: kid.as_bytes(), safe_namespace: 2, content_namespace: 1 };
+        // The rebuilt header is byte-identical to the vector's, so it still opens.
+        open_sealed_blob(&ItemKey::Item(blob_item_key()), &sealed_with_header(&good)).unwrap();
+
+        let other_kid = [0x11; 16];
+        let cases = [
+            ("kid", EnvelopeHeader { kid: &other_kid, ..good }),
+            ("alg", EnvelopeHeader { alg: -70_010, ..good }),
+            ("safe namespace", EnvelopeHeader { safe_namespace: 3, ..good }),
+            ("content namespace", EnvelopeHeader { content_namespace: 2, ..good }),
+        ];
+        for (name, header) in cases {
+            let error =
+                open_sealed_blob(&ItemKey::Item(blob_item_key()), &sealed_with_header(&header))
+                    .unwrap_err();
+            let refused_by_its_check = match name {
+                "kid" | "alg" => {
+                    matches!(error, CryptoError::WrongKey { what: "sealed blob envelope", .. })
+                }
+                _ => matches!(error, CryptoError::Malformed { what: "sealed blob envelope", .. }),
+            };
+            assert!(refused_by_its_check, "{name}: expected the {name} check | received: {error}");
+        }
+    }
+
+    /// A `wrapped_cek` that unwraps to an AES-CBC-HMAC key is not used as the CEK.
+    #[test]
+    fn a_cbc_hmac_content_key_is_refused() {
+        let mut rng = ScriptedRng::new(&[]);
+        let item_key = blob_item_key();
+        let cbc_cek = SymmetricKey::generate_aes256_cbc_hmac(&mut rng);
+        let wrapped = cbc_cek.wrap_with(&item_key, &mut rng).unwrap().to_string();
+        let container: serde_json::Value = serde_json::from_str(blob::SEALED).unwrap();
+        let sealed = blob::SEALED.replace(container["wrapped_cek"].as_str().unwrap(), &wrapped);
+        assert_eq!(
+            open_sealed_blob(&ItemKey::Item(item_key), &sealed).unwrap_err().to_string(),
+            "(sealed blob content key): expected AES-256-GCM | received: AES-256-CBC-HMAC"
+        );
+    }
+
+    /// An item key that unwraps to 32 bytes (AES-CBC without a MAC key) is refused.
+    #[test]
+    fn a_32_byte_item_key_is_refused() {
+        let mut rng = ScriptedRng::new(&[]);
+        let owner = SymmetricKey::generate_aes256_cbc_hmac(&mut rng);
+        let wrapped =
+            EncString::encrypt(&owner, &[9; 32], ContentFormat::OctetStream, &mut rng).unwrap();
+        assert_eq!(
+            item_key(&owner, Some(&wrapped.to_string())).unwrap_err().to_string(),
+            "(symmetric key): expected a 64-byte AES-CBC-HMAC key or a padded COSE key | received: a 32-byte AES-CBC key without MAC"
         );
     }
 

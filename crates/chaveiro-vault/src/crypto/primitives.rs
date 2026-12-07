@@ -338,6 +338,69 @@ mod tests {
         assert_eq!(opened.as_slice(), b"XAES-256-GCM");
     }
 
+    /// XAES-256-GCM written straight from the C2SP text, with the CMAC subkey doubling done
+    /// byte by byte, as an independent check of [`xaes_derive_key`]'s `u128` arithmetic.
+    /// Returns the sealed output and whether `L`'s top bit was set (the `0x87` branch).
+    fn reference_xaes_encrypt(
+        key: &[u8; 32],
+        nonce: &[u8; 24],
+        plaintext: &[u8],
+    ) -> (Vec<u8>, bool) {
+        let cipher = Aes256::new_from_slice(key).unwrap();
+        let mut l = Array::from([0u8; BLOCK]);
+        cipher.encrypt_block(&mut l);
+        let top_bit_set = l[0] & 0x80 != 0;
+        let mut k1 = [0u8; BLOCK];
+        for index in 0..BLOCK {
+            let carry_in = l.get(index + 1).map_or(0, |next| next >> 7);
+            k1[index] = (l[index] << 1) | carry_in;
+        }
+        if top_bit_set {
+            k1[BLOCK - 1] ^= 0x87;
+        }
+        let mut derived = [0u8; 32];
+        for (counter, half) in [(1u8, 0..16), (2, 16..32)] {
+            let mut block = [0u8; BLOCK];
+            block[1] = counter;
+            block[2] = b'X';
+            block[4..].copy_from_slice(&nonce[..12]);
+            for (byte, subkey) in block.iter_mut().zip(k1) {
+                *byte ^= subkey;
+            }
+            let mut block = Array::from(block);
+            cipher.encrypt_block(&mut block);
+            derived[half].copy_from_slice(&block);
+        }
+        (aes256_gcm_encrypt(&derived, &nonce[12..], b"", plaintext).unwrap(), top_bit_set)
+    }
+
+    /// The C2SP accumulated vector needs SHAKE-128, which this crate does not depend on.
+    /// Instead, keys that put `L`'s top bit on each side are found and both derivation
+    /// branches are checked against the byte-wise reference above.
+    #[test]
+    fn xaes_256_gcm_matches_an_independent_derivation_on_both_carry_branches() {
+        let nonce = *b"ABCDEFGHIJKLMNOPQRSTUVWX";
+        let mut seen = [false; 2];
+        for fill in 0..=u8::MAX {
+            let key = [fill; 32];
+            let (expected, top_bit_set) = reference_xaes_encrypt(&key, &nonce, b"carry");
+            let index = usize::from(top_bit_set);
+            if seen[index] {
+                continue;
+            }
+            seen[index] = true;
+            assert_eq!(
+                xaes256_gcm_encrypt(&key, &nonce, b"", b"carry").unwrap(),
+                expected,
+                "key fill {fill:#04x}, top bit set: {top_bit_set}"
+            );
+            if seen == [true, true] {
+                return;
+            }
+        }
+        panic!("expected keys for both carry branches | received: only top bit set = {seen:?}");
+    }
+
     #[test]
     fn xaes_256_gcm_rejects_a_changed_tag_and_a_short_nonce() {
         let key = [1u8; 32];

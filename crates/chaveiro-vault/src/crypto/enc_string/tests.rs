@@ -228,6 +228,71 @@ fn type7_tampering_is_detected() {
     );
 }
 
+/// Which part of a type 7 message a tampering case changes.
+#[derive(Debug, Clone, Copy)]
+enum Tamper {
+    FirstCiphertextByte,
+    LastByte,
+    FirstNonceByte,
+    /// Re-encodes the protected header's first label (`01`, alg) in the two-byte form
+    /// `18 01`. The header parses to the same values, so only an AAD over the raw header
+    /// bytes notices.
+    HeaderEncoding,
+}
+
+/// Rebuilds the type 7 `text` with one change.
+fn tampered_type7(text: &str, tamper: Tamper) -> EncString {
+    let EncString::CoseEncrypt0 { data } = text.parse().unwrap() else { unreachable!() };
+    let message = Encrypt0::parse("t", &data).unwrap();
+    let mut protected = message.protected_raw.to_vec();
+    let mut nonce = message.nonce.to_vec();
+    let mut ciphertext = message.ciphertext.to_vec();
+    match tamper {
+        Tamper::FirstCiphertextByte => ciphertext[0] ^= 1,
+        Tamper::LastByte => *ciphertext.last_mut().unwrap() ^= 1,
+        Tamper::FirstNonceByte => nonce[0] ^= 1,
+        Tamper::HeaderEncoding => {
+            assert_eq!(protected[1], 0x01, "expected label 1 first in the header");
+            protected.splice(1..2, [0x18, 0x01]);
+        }
+    }
+    EncString::CoseEncrypt0 { data: cose::encode_encrypt0(&protected, &nonce, &ciphertext) }
+}
+
+/// Every part of an AES-256-CBC-HMAC AEAD message (alg -70011) is authenticated: the
+/// ciphertext, the MAC at its end, the nonce and the raw protected header.
+#[test]
+fn type7_cbc_hmac_aead_detects_every_kind_of_tampering() {
+    let key = key_0_to_64();
+    for tamper in [
+        Tamper::FirstCiphertextByte,
+        Tamper::LastByte,
+        Tamper::FirstNonceByte,
+        Tamper::HeaderEncoding,
+    ] {
+        let tampered = tampered_type7(test_vectors::CBC_HMAC_COSE_ENC_STRING, tamper);
+        assert_eq!(
+            tampered.decrypt(&key).unwrap_err(),
+            CryptoError::Unauthentic { what: "type 7 EncString" },
+            "{tamper:?}"
+        );
+    }
+}
+
+/// The XAES-256-GCM tag covers the ciphertext, the nonce and the raw protected header.
+#[test]
+fn type7_xaes_detects_every_kind_of_tampering() {
+    let key = v2_user_key();
+    for tamper in [Tamper::FirstCiphertextByte, Tamper::FirstNonceByte, Tamper::HeaderEncoding] {
+        let tampered = tampered_type7(v2::WRAPPED_PRIVATE_KEY, tamper);
+        assert_eq!(
+            tampered.decrypt(&key).unwrap_err(),
+            CryptoError::Unauthentic { what: "type 7 EncString" },
+            "{tamper:?}"
+        );
+    }
+}
+
 #[test]
 fn encrypting_needs_the_encrypt_operation() {
     let mut rng = ScriptedRng::new(&[]);

@@ -17,6 +17,17 @@ use super::CryptoError;
 /// Deepest nesting of arrays and maps the reader accepts. The formats here need four.
 pub(crate) const MAX_DEPTH: usize = 16;
 
+/// Most slots an array or map reserves up front. A declared count is only bounded by the
+/// remaining input, and each slot is far larger than the byte it may stand for, so sizing
+/// from the wire would let a few megabytes of nested headers reserve gigabytes. Larger
+/// containers grow as their items actually parse.
+const PRESIZE_LIMIT: usize = 64;
+
+/// The capacity to reserve for a container that declares `count` items.
+fn initial_capacity(count: usize) -> usize {
+    count.min(PRESIZE_LIMIT)
+}
+
 /// A decoded CBOR data item.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) enum Value<'a> {
@@ -183,7 +194,7 @@ impl<'a> Reader<'a> {
             4 => {
                 let count = self.length(argument)?;
                 self.enter(depth, count)?;
-                let mut items = Vec::with_capacity(count);
+                let mut items = Vec::with_capacity(initial_capacity(count));
                 for _ in 0..count {
                     items.push(self.item(depth + 1)?);
                 }
@@ -191,9 +202,9 @@ impl<'a> Reader<'a> {
             }
             5 => {
                 let count = self.length(argument)?;
-                // Each entry needs at least two bytes, which also bounds the allocation.
+                // Each entry needs at least two bytes.
                 self.enter(depth, count.saturating_mul(2))?;
-                let mut entries = Vec::with_capacity(count);
+                let mut entries = Vec::with_capacity(initial_capacity(count));
                 for _ in 0..count {
                     let key = self.item(depth + 1)?;
                     let value = self.item(depth + 1)?;
@@ -409,6 +420,42 @@ mod tests {
                 "{name}: expected an error starting with {expected:?} | received: {error}"
             );
         }
+    }
+
+    /// Regression: a container's declared count used to size its allocation, so 16 nested
+    /// headers each claiming almost the whole remaining input reserved about 2 GB from a
+    /// 4 MB field before failing.
+    #[test]
+    fn declared_counts_do_not_size_allocations() {
+        assert_eq!(initial_capacity(0), 0);
+        assert_eq!(initial_capacity(3), 3);
+        assert_eq!(initial_capacity(4_000_000), PRESIZE_LIMIT);
+        assert_eq!(initial_capacity(usize::MAX), PRESIZE_LIMIT);
+
+        const INPUT_SIZE: usize = 4 << 20;
+        // 15 nested arrays then a map, each declaring a count of one byte less than the
+        // input left after its 5-byte head, then filler that is not a valid item.
+        let mut input = Vec::with_capacity(INPUT_SIZE);
+        for level in 0..MAX_DEPTH {
+            let remaining = INPUT_SIZE - input.len() - 5;
+            let major = if level + 1 == MAX_DEPTH { 0xba } else { 0x9a };
+            let count = if major == 0xba { remaining / 2 } else { remaining };
+            input.push(major);
+            input.extend_from_slice(&u32::try_from(count).unwrap().to_be_bytes());
+        }
+        input.resize(INPUT_SIZE, 0xff);
+
+        let started = std::time::Instant::now();
+        let error = decode("nested headers", &input).unwrap_err().to_string();
+        let elapsed = started.elapsed();
+        assert!(
+            error.starts_with("(nested headers): expected a definite length"),
+            "expected a parse error at the filler | received: {error}"
+        );
+        assert!(
+            elapsed < std::time::Duration::from_secs(2),
+            "expected a fast failure | received: {elapsed:?}"
+        );
     }
 
     /// Every truncation and every single-byte change of a valid message decodes or fails

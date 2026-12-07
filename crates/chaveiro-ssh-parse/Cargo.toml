@@ -1,0 +1,14 @@
+[package]
+name = "chaveiro-ssh-parse"
+description = "Sans-I/O ssh-agent protocol codec and sign-request analysis: SSHSIG, userauth blobs and session-bind@openssh.com"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+license = "MIT OR Apache-2.0"
+readme = "README.md"
+keywords = ["ssh", "ssh-agent", "sshsig", "openssh", "parser"]
+categories = ["parser-implementations", "authentication", "network-programming"]
+
+[lints]
+workspace = true

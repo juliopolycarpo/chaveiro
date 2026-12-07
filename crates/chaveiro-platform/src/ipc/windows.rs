@@ -23,15 +23,14 @@ use std::time::{Duration, Instant};
 use chaveiro_peercred::Peer;
 use windows_sys::Win32::Foundation::{
     ERROR_ACCESS_DENIED, ERROR_BROKEN_PIPE, ERROR_NO_DATA, ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED,
-    ERROR_PIPE_NOT_CONNECTED, ERROR_SUCCESS, HANDLE, INVALID_HANDLE_VALUE, LocalFree,
+    ERROR_PIPE_NOT_CONNECTED, ERROR_SUCCESS, INVALID_HANDLE_VALUE,
 };
 use windows_sys::Win32::Security::Authorization::{
-    ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, GetSecurityInfo,
-    SDDL_REVISION_1, SE_KERNEL_OBJECT,
+    ConvertStringSecurityDescriptorToSecurityDescriptorW, GetSecurityInfo, SDDL_REVISION_1,
+    SE_KERNEL_OBJECT,
 };
 use windows_sys::Win32::Security::{
-    EqualSid, GetTokenInformation, OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID,
-    SECURITY_ATTRIBUTES, TOKEN_QUERY, TOKEN_USER, TokenUser,
+    EqualSid, OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID, SECURITY_ATTRIBUTES,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     FILE_FLAG_FIRST_PIPE_INSTANCE, PIPE_ACCESS_DUPLEX, SECURITY_IDENTIFICATION,
@@ -40,10 +39,10 @@ use windows_sys::Win32::System::Pipes::{
     ConnectNamedPipe, CreateNamedPipeW, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS,
     PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES, PIPE_WAIT, PeekNamedPipe, WaitNamedPipeW,
 };
-use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 
 use super::unsupported_endpoint;
 use crate::paths::Endpoint;
+use crate::win32::{CurrentUser, LocalAllocation, last_error, wide};
 
 /// Threads waiting for a client, each on its own pipe instance. A client that arrives
 /// while one instance is being handed over finds another, instead of "pipe busy".
@@ -57,94 +56,6 @@ fn pipe_path(endpoint: &Endpoint) -> io::Result<String> {
     match endpoint {
         Endpoint::NamedPipe(name) => Ok(format!(r"\\.\pipe\{name}")),
         Endpoint::UnixSocket(_) => Err(unsupported_endpoint(endpoint, "a named pipe")),
-    }
-}
-
-/// `text` as a NUL-terminated UTF-16 string.
-fn wide(text: &str) -> Vec<u16> {
-    text.encode_utf16().chain(std::iter::once(0)).collect()
-}
-
-fn last_error(call: &str) -> io::Error {
-    let error = io::Error::last_os_error();
-    io::Error::new(error.kind(), format!("({call}): expected success | received: {error}"))
-}
-
-/// A buffer from the system's local heap, freed on drop.
-struct LocalAllocation(*mut core::ffi::c_void);
-
-impl Drop for LocalAllocation {
-    fn drop(&mut self) {
-        // SAFETY: the pointer came from a system call documented to allocate with
-        // `LocalAlloc`, and is freed exactly once.
-        unsafe { LocalFree(self.0) };
-    }
-}
-
-/// The user this process runs as: the `TOKEN_USER` structure with the SID it points into.
-struct CurrentUser {
-    // u64 elements give the alignment `TOKEN_USER` needs. 128 bytes hold the structure
-    // and the largest possible SID (68 bytes).
-    buffer: [u64; 16],
-}
-
-impl CurrentUser {
-    fn query() -> io::Result<Self> {
-        let mut token: HANDLE = ptr::null_mut();
-        // SAFETY: the pseudo handle of the current process is always valid.
-        let process = unsafe { GetCurrentProcess() };
-        // SAFETY: `token` is a writable handle slot.
-        if unsafe { OpenProcessToken(process, TOKEN_QUERY, &raw mut token) } == 0 {
-            return Err(last_error("OpenProcessToken"));
-        }
-        // SAFETY: `OpenProcessToken` succeeded, so `token` is an open handle this code owns.
-        let token = unsafe { OwnedHandle::from_raw_handle(token) };
-
-        let mut user = Self { buffer: [0; 16] };
-        let mut written = 0_u32;
-        // SAFETY: the buffer is writable for the length passed and aligned for TOKEN_USER.
-        let ok = unsafe {
-            GetTokenInformation(
-                token.as_raw_handle(),
-                TokenUser,
-                user.buffer.as_mut_ptr().cast(),
-                size_of_val(&user.buffer) as u32,
-                &raw mut written,
-            )
-        };
-        if ok == 0 {
-            return Err(last_error("GetTokenInformation(TokenUser)"));
-        }
-        Ok(user)
-    }
-
-    fn sid(&self) -> PSID {
-        // SAFETY: `query` filled the buffer with a TOKEN_USER, for which it is aligned.
-        unsafe { (*self.buffer.as_ptr().cast::<TOKEN_USER>()).User.Sid }
-    }
-
-    /// The SID in its `S-1-5-21-...` form.
-    fn sid_string(&self) -> io::Result<String> {
-        let mut text: *mut u16 = ptr::null_mut();
-        // SAFETY: the SID is valid while `self` lives, and `text` is a writable slot.
-        if unsafe { ConvertSidToStringSidW(self.sid(), &raw mut text) } == 0 {
-            return Err(last_error("ConvertSidToStringSidW"));
-        }
-        let _free = LocalAllocation(text.cast());
-        let mut length = 0;
-        loop {
-            // SAFETY: the system returned a NUL-terminated string and the loop stops at
-            // the NUL, so the offset stays inside the allocation.
-            let unit = unsafe { text.add(length) };
-            // SAFETY: `unit` points at a code unit of that string or at its NUL.
-            if unsafe { *unit } == 0 {
-                break;
-            }
-            length += 1;
-        }
-        // SAFETY: `length` code units before the NUL were just read from this allocation.
-        let units = unsafe { std::slice::from_raw_parts(text, length) };
-        Ok(String::from_utf16_lossy(units))
     }
 }
 
@@ -450,12 +361,6 @@ mod tests {
     use crate::ipc::tests::unique_endpoint;
 
     #[test]
-    fn current_user_sid_is_an_account_sid() {
-        let sid = CurrentUser::query().unwrap().sid_string().unwrap();
-        assert!(sid.starts_with("S-1-"), "(sid): expected S-1-... | received: {sid}");
-    }
-
-    #[test]
     fn pipe_created_without_the_owner_rule_is_still_ours_and_passes_the_check() {
         // The listener's pipe names the user as owner; the connecting side accepts it.
         let endpoint = unique_endpoint("owner");
@@ -478,10 +383,5 @@ mod tests {
         };
         let _instance = squatter.create_instance(true).unwrap();
         assert_eq!(Listener::bind(&endpoint).unwrap_err().kind(), io::ErrorKind::AddrInUse);
-    }
-
-    #[test]
-    fn wide_strings_end_in_nul() {
-        assert_eq!(wide("ab"), [97, 98, 0]);
     }
 }

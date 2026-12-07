@@ -9,3 +9,5 @@
 
 pub mod ipc;
 pub mod paths;
+#[cfg(windows)]
+mod win32;

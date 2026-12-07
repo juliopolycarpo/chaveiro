@@ -60,11 +60,13 @@ impl fmt::Display for KdfShortfall {
 pub enum KdfComparison {
     /// The same settings.
     Same,
-    /// At least as costly in every parameter, and more costly in one; or Argon2id where
-    /// PBKDF2 was.
+    /// The same algorithm, at least as costly in every parameter and more costly in one.
     Stronger,
-    /// Cheaper in some parameter, or PBKDF2 where Argon2id was.
+    /// The same algorithm, cheaper in some parameter.
     Weaker,
+    /// Another algorithm. PBKDF2 iterations and Argon2id passes, memory and lanes have no
+    /// common measure, so neither is called stronger.
+    DifferentAlgorithm,
 }
 
 /// Validated KDF settings of an account.
@@ -150,9 +152,8 @@ impl Kdf {
     /// Compares `self`, as offered now, with `known`, the settings seen before.
     #[must_use]
     pub fn compare_with(&self, known: &Kdf) -> KdfComparison {
-        use std::cmp::Ordering::{Equal, Greater, Less};
-        // Every parameter compared one to one; Argon2id against PBKDF2 is a change of
-        // algorithm, which only counts as stronger in that direction.
+        use std::cmp::Ordering::{Equal, Less};
+        // Every parameter compared one to one, within one algorithm.
         let orders: Vec<std::cmp::Ordering> = match (*self, *known) {
             (Kdf::Pbkdf2 { iterations: now }, Kdf::Pbkdf2 { iterations: before }) => {
                 vec![now.cmp(&before)]
@@ -169,8 +170,10 @@ impl Kdf {
                 memory_mib.cmp(&memory_before),
                 parallelism.cmp(&parallelism_before),
             ],
-            (Kdf::Argon2id { .. }, Kdf::Pbkdf2 { .. }) => vec![Greater],
-            (Kdf::Pbkdf2 { .. }, Kdf::Argon2id { .. }) => vec![Less],
+            (Kdf::Argon2id { .. }, Kdf::Pbkdf2 { .. })
+            | (Kdf::Pbkdf2 { .. }, Kdf::Argon2id { .. }) => {
+                return KdfComparison::DifferentAlgorithm;
+            }
         };
         if orders.contains(&Less) {
             KdfComparison::Weaker
@@ -529,7 +532,7 @@ mod tests {
     }
 
     #[test]
-    fn comparison_orders_every_parameter_and_only_upgrades_to_argon2id() {
+    fn comparison_orders_every_parameter_within_one_algorithm() {
         let pbkdf2 = |iterations| Kdf::Pbkdf2 { iterations };
         let argon = |iterations, memory_mib, parallelism| Kdf::Argon2id {
             iterations,
@@ -544,11 +547,24 @@ mod tests {
             (argon(4, 64, 4), argon(3, 64, 4), KdfComparison::Stronger),
             (argon(4, 32, 4), argon(3, 64, 4), KdfComparison::Weaker),
             (argon(3, 64, 1), argon(3, 64, 4), KdfComparison::Weaker),
-            (argon(3, 64, 4), pbkdf2(600_000), KdfComparison::Stronger),
-            (pbkdf2(2_000_000), argon(2, 16, 1), KdfComparison::Weaker),
         ];
         for (offered, known, expected) in cases {
             assert_eq!(offered.compare_with(&known), expected, "offered {offered} | known {known}");
+        }
+    }
+
+    /// Regression: Argon2id counted as stronger than any PBKDF2, so a sync could switch
+    /// a strong PBKDF2 account to the cheapest Argon2id without consent.
+    #[test]
+    fn a_change_of_algorithm_is_neither_stronger_nor_weaker() {
+        let cheapest_argon = Kdf::Argon2id { iterations: 2, memory_mib: 16, parallelism: 1 };
+        let strong_pbkdf2 = Kdf::Pbkdf2 { iterations: 2_000_000 };
+        for (offered, known) in [(cheapest_argon, strong_pbkdf2), (strong_pbkdf2, cheapest_argon)] {
+            assert_eq!(
+                offered.compare_with(&known),
+                KdfComparison::DifferentAlgorithm,
+                "offered {offered} | known {known}"
+            );
         }
     }
 

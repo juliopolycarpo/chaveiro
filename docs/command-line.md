@@ -15,7 +15,8 @@ chaveiro-agent [--config <file>]
 ```
 
 It stays in the foreground and logs to standard error. A second copy exits with status 3
-and leaves the first one alone.
+and leaves the first one alone. `chaveiro stop`, `SIGTERM` and Ctrl+C all end it the same
+way: keys wiped, sockets removed, exit status 0.
 
 ## `chaveiro`
 

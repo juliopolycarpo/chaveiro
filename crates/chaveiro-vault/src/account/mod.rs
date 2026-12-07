@@ -334,6 +334,10 @@ impl State {
 }
 
 /// One account on one server, with its cache directory, token store, clock and RNG.
+///
+/// One process owns a cache directory: in practice the daemon. There is no lock file, so
+/// two processes, or two `Account`s in one process, that log in or sync over the same
+/// directory race: each replaces the index and removes the sync files the other wrote.
 pub struct Account<T, S, C, R> {
     client: ApiClient<T>,
     tokens: S,

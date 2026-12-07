@@ -37,6 +37,10 @@ fingerprint.
   Windows it takes the keyboard only when the program in front is the one that asked, or one
   that started it: a request out of the background waits for a click and cannot catch what
   you are typing elsewhere.
+- On Linux, an agent that started before the desktop (a service at login) finds the display
+  when a dialog is due: from what the session imported into the systemd user manager
+  (`DISPLAY`, `WAYLAND_DISPLAY`, `XAUTHORITY`), or else from the Wayland and X11 sockets of
+  your user. With no display at all, a key that needs an approval is refused.
 
 ## Trying it without an agent
 

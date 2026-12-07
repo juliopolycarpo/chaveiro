@@ -11,10 +11,13 @@
 //! - [`process`]: starting children with the user's normal access from a hardened daemon.
 //! - [`credentials`]: the few named secrets kept across restarts, in Credential Manager on
 //!   Windows and in private files elsewhere.
+//! - [`display`]: finding the user's display from a daemon that started before the
+//!   graphical session.
 //! - [`screen`]: where a dialog belongs on the monitor the user is working on.
 //! - [`termination`]: hearing `SIGTERM`, Ctrl+C and a closing console in time to clean up.
 
 pub mod credentials;
+pub mod display;
 pub mod ipc;
 pub mod memory;
 pub mod paths;

@@ -25,6 +25,9 @@ chaveiro status              How the agent is doing: endpoints, keys, problems
 chaveiro ssh keys            The SSH keys with their state and policy
 chaveiro ssh lock [<key>]    Lock one SSH key, or all of them
 chaveiro ssh setup           How to point ssh at the agent
+chaveiro vault               How the vault is doing: account, state, keys
+chaveiro vault unlock        Unlock the vault; the agent asks for the master password
+chaveiro vault lock          Lock the vault and every key it holds
 chaveiro log                 The latest entries of the audit log
 chaveiro reload              Read the configuration and the keys again
 chaveiro stop                Lock every key and stop the agent
@@ -33,8 +36,8 @@ chaveiro autostart enable    Start the agent at login, and now
 chaveiro autostart disable   Stop starting it at login (a running agent keeps running)
 ```
 
-`--json` prints machine-readable output for `status`, `ssh keys` and `log`. Colour is used on
-a terminal only, and never when `NO_COLOR` is set.
+`--json` prints machine-readable output for `status`, `ssh keys`, `vault` and `log`. Colour
+is used on a terminal only, and never when `NO_COLOR` is set.
 
 ```console
 $ chaveiro status
@@ -64,6 +67,28 @@ TIME (UTC)      RESULT   WHAT  KEY    FOR                               FROM   H
 `chaveiro reload` applies a changed configuration without stopping: settings, keys and
 policies. A file with a problem changes nothing and the problems are printed. A key that is
 unlocked stays unlocked, unless its new policy forbids that.
+
+### The vault
+
+`chaveiro vault unlock` never sees the master password. It asks the agent, the agent opens
+its dialog, and the command waits for the outcome; Ctrl+C closes the dialog. A signature
+with a vault key asks for the master password the same way, so unlocking ahead is a
+convenience, not a requirement.
+
+```console
+$ chaveiro vault
+vault https://vault.example.com
+  state     locked
+  account   ana@example.com
+  ssh keys  2 SSH keys served
+
+$ chaveiro vault unlock
+Type the master password in the chaveiro dialog.
+Vault unlocked: ana@example.com, 2 SSH keys at hand.
+```
+
+A vault key is at hand exactly while the vault is unlocked: `chaveiro vault lock` locks
+all of them, and so does `chaveiro ssh lock` when it names one.
 
 ### Starting at login
 

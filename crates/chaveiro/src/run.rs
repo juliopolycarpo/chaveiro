@@ -5,7 +5,7 @@
 use std::fmt;
 use std::io::{Read, Write};
 
-use chaveiro_proto::{CallError, Client, Request, Response};
+use chaveiro_proto::{CallError, Client, Request, Response, VaultState};
 
 use crate::cli::{Command, KeysFormat};
 use crate::render::{self, Style};
@@ -49,7 +49,12 @@ fn pretty_json<T: serde::Serialize>(value: &T) -> String {
     serde_json::to_string_pretty(value).map_or_else(|_| String::new(), |json| json + "\n")
 }
 
-/// Sends what `command` needs to the daemon and returns the text to print.
+/// What `chaveiro vault unlock` says while the agent's dialog is open: the dialog may be
+/// behind other windows, and the command would look stuck.
+pub const UNLOCK_NOTICE: &str = "Type the master password in the chaveiro dialog.";
+
+/// Sends what `command` needs to the daemon and returns the text to print. `notice` is
+/// given what the user should read while a request is still being carried out.
 ///
 /// # Errors
 ///
@@ -59,11 +64,30 @@ pub fn execute<S: Read + Write>(
     command: &Command,
     client: &mut Client<S>,
     style: Style,
+    notice: &mut dyn FnMut(&str),
 ) -> Result<String, Failure> {
     let request = match command {
         Command::Status { .. } => Request::Status,
         Command::SshKeys { .. } => Request::SshKeys,
         Command::SshLock { key } => Request::SshLock { key: key.clone() },
+        Command::VaultStatus { .. } => Request::VaultStatus,
+        Command::VaultUnlock => {
+            // Ask first: an unlocked vault opens no dialog, and a locked one opens it
+            // somewhere the user may not be looking.
+            match client.call(&Request::VaultStatus)? {
+                Response::Vault(vault) if vault.state == VaultState::Unlocked => {
+                    return Ok(render::vault_unlocked(&vault, false));
+                }
+                Response::Vault(vault) if vault.state == VaultState::Locked => {
+                    notice(UNLOCK_NOTICE);
+                }
+                // A logged-out vault: the unlock itself says what is missing.
+                Response::Vault(_) => {}
+                _ => return Err(Failure::UnexpectedAnswer { request: "vault-status" }),
+            }
+            Request::VaultUnlock
+        }
+        Command::VaultLock => Request::VaultLock,
         Command::Log { lines, .. } => Request::AuditTail { limit: *lines },
         Command::Reload => Request::Reload,
         Command::Stop => Request::Stop,
@@ -85,6 +109,12 @@ pub fn execute<S: Read + Write>(
         (Command::SshLock { key }, Response::SshLocked { locked }) => {
             render::locked(key.as_deref(), locked)
         }
+        (Command::VaultStatus { json: true }, Response::Vault(vault)) => pretty_json(&vault),
+        (Command::VaultStatus { json: false }, Response::Vault(vault)) => {
+            render::vault_status(style, &vault)
+        }
+        (Command::VaultUnlock, Response::Vault(vault)) => render::vault_unlocked(&vault, true),
+        (Command::VaultLock, Response::Vault(vault)) => render::vault_locked(&vault),
         (Command::Log { json: true, .. }, Response::AuditTail { records }) => {
             render::audit_json_lines(&records)
         }
@@ -108,7 +138,7 @@ mod tests {
 
     use chaveiro_proto::{
         ControlError, DaemonStatus, ErrorCode, Problem, SshKey, SshKeyPolicy, SshKeySource,
-        SshKeyState, write_response,
+        SshKeyState, VaultStatus, write_response,
     };
 
     use super::*;
@@ -123,10 +153,95 @@ mod tests {
 
     impl ScriptedDaemon {
         fn answering(response: &Response) -> Client<Self> {
+            Self::answering_each(std::slice::from_ref(response))
+        }
+
+        fn answering_each(responses: &[Response]) -> Client<Self> {
             let mut answers = Vec::new();
-            write_response(&mut answers, response).unwrap();
+            for response in responses {
+                write_response(&mut answers, response).unwrap();
+            }
             Client::new(Self { answers: Cursor::new(answers), received: Vec::new() })
         }
+    }
+
+    /// Runs `command` against a daemon that gives `responses` in turn. Returns the result,
+    /// what the daemon was sent and what the user was told meanwhile.
+    fn converse(
+        command: &Command,
+        responses: &[Response],
+    ) -> (Result<String, Failure>, String, Vec<String>) {
+        let mut client = ScriptedDaemon::answering_each(responses);
+        let mut notices = Vec::new();
+        let result =
+            execute(command, &mut client, Style::PLAIN, &mut |text| notices.push(text.to_owned()));
+        (result, String::from_utf8(client.into_inner().received).unwrap(), notices)
+    }
+
+    fn sample_vault(state: VaultState) -> VaultStatus {
+        VaultStatus {
+            server: "https://vault.example.com".into(),
+            state,
+            account: (state != VaultState::LoggedOut).then(|| "ana@example.com".into()),
+            login_required: false,
+            reason: None,
+            ssh_keys: 2,
+        }
+    }
+
+    #[test]
+    fn vault_unlock_tells_the_user_where_to_type_and_then_what_happened() {
+        let locked = Response::Vault(sample_vault(VaultState::Locked));
+        let unlocked = Response::Vault(sample_vault(VaultState::Unlocked));
+
+        let (result, sent, notices) =
+            converse(&Command::VaultUnlock, &[locked.clone(), unlocked.clone()]);
+        assert_eq!(result.unwrap(), "Vault unlocked: ana@example.com, 2 SSH keys at hand.\n");
+        assert_eq!(
+            sent,
+            "{\"version\":1,\"request\":\"vault-status\"}\n{\"version\":1,\"request\":\"vault-unlock\"}\n"
+        );
+        assert_eq!(notices, [UNLOCK_NOTICE]);
+
+        // An unlocked vault opens no dialog: nothing more is asked of the daemon.
+        let (result, sent, notices) = converse(&Command::VaultUnlock, &[unlocked]);
+        assert_eq!(result.unwrap(), "The vault is already unlocked.\n");
+        assert_eq!(sent, "{\"version\":1,\"request\":\"vault-status\"}\n");
+        assert!(notices.is_empty(), "received: {notices:?}");
+
+        // A refusal after the dialog is the failure.
+        let refused = Response::Error(ControlError::new(
+            ErrorCode::NotApproved,
+            "(vault unlock): expected the master password in the dialog | received: the dialog was denied",
+        ));
+        let (result, _, notices) = converse(&Command::VaultUnlock, &[locked, refused]);
+        assert!(result.unwrap_err().to_string().ends_with("the dialog was denied"));
+        assert_eq!(notices, [UNLOCK_NOTICE]);
+
+        // No account: the dialog would not open, so nothing announces one.
+        let logged_out = Response::Vault(sample_vault(VaultState::LoggedOut));
+        let no_account =
+            Response::Error(ControlError::new(ErrorCode::VaultLoggedOut, "logged out"));
+        let (result, _, notices) = converse(&Command::VaultUnlock, &[logged_out, no_account]);
+        assert_eq!(result.unwrap_err().to_string(), "logged out");
+        assert!(notices.is_empty(), "received: {notices:?}");
+    }
+
+    #[test]
+    fn vault_status_and_lock_print_the_vault() {
+        let locked = [Response::Vault(sample_vault(VaultState::Locked))];
+        let (result, sent, _) = converse(&Command::VaultStatus { json: false }, &locked);
+        assert!(result.unwrap().starts_with("vault https://vault.example.com\n"));
+        assert_eq!(sent, "{\"version\":1,\"request\":\"vault-status\"}\n");
+
+        let (result, _, _) = converse(&Command::VaultStatus { json: true }, &locked);
+        let parsed: VaultStatus = serde_json::from_str(&result.unwrap()).unwrap();
+        assert_eq!(parsed, sample_vault(VaultState::Locked));
+
+        let (result, sent, notices) = converse(&Command::VaultLock, &locked);
+        assert_eq!(result.unwrap(), "The vault is locked.\n");
+        assert_eq!(sent, "{\"version\":1,\"request\":\"vault-lock\"}\n");
+        assert!(notices.is_empty());
     }
 
     impl Read for ScriptedDaemon {
@@ -147,7 +262,7 @@ mod tests {
     }
 
     fn run(command: &Command, response: &Response) -> Result<String, Failure> {
-        execute(command, &mut ScriptedDaemon::answering(response), Style::PLAIN)
+        converse(command, std::slice::from_ref(response)).0
     }
 
     fn sample_key() -> SshKey {
@@ -185,6 +300,7 @@ mod tests {
             keys: 1,
             unlocked_keys: 0,
             hardening: Vec::new(),
+            vault: None,
             problems: Vec::new(),
         }
     }
@@ -221,7 +337,7 @@ mod tests {
         ];
         for (command, response, expected) in cases {
             let mut client = ScriptedDaemon::answering(&response);
-            execute(&command, &mut client, Style::PLAIN).unwrap();
+            execute(&command, &mut client, Style::PLAIN, &mut |_| {}).unwrap();
             let sent = String::from_utf8(client.into_inner().received).unwrap();
             assert_eq!(sent, expected, "command {command:?}");
         }
@@ -296,7 +412,7 @@ mod tests {
             Command::Autostart(AutostartAction::Enable),
         ] {
             let mut client = ScriptedDaemon::answering(&Response::Stopping);
-            let failure = execute(&command, &mut client, Style::PLAIN).unwrap_err();
+            let failure = execute(&command, &mut client, Style::PLAIN, &mut |_| {}).unwrap_err();
             assert!(matches!(failure, Failure::NotForTheDaemon), "received: {failure}");
             assert!(client.into_inner().received.is_empty());
         }

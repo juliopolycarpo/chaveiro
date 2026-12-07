@@ -103,7 +103,9 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    match run::execute(&command, &mut Client::new(stream), style) {
+    // What to read while the agent works goes to stderr: stdout is the command's answer.
+    let mut notice = |text: &str| eprintln!("{text}");
+    match run::execute(&command, &mut Client::new(stream), style, &mut notice) {
         Ok(text) => print(&text),
         Err(failure) => {
             eprintln!("chaveiro: {failure}");

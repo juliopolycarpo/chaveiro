@@ -11,7 +11,8 @@ use std::path::Path;
 use chaveiro_platform::autostart::AutostartState;
 use chaveiro_platform::paths::Endpoint;
 use chaveiro_proto::{
-    AuditAction, AuditOutcome, AuditRecord, DaemonStatus, Problem, SshKey, SshKeyState,
+    AuditAction, AuditOutcome, AuditRecord, DaemonStatus, Problem, SshKey, SshKeyState, VaultState,
+    VaultStatus,
 };
 
 /// How to decorate the text.
@@ -132,7 +133,16 @@ pub fn status(style: Style, status: &DaemonStatus) -> String {
             style.paint(Tone::Warning, "(cannot ask: requests that need an approval are refused)")
         )
     };
-    let mut rows = vec![("keys", keys), ("agent", status.agent_endpoint.clone())];
+    let mut rows = vec![("keys", keys)];
+    if let Some(vault) = &status.vault {
+        let (state, tone) = vault_state_word(vault);
+        let whose = vault.account.as_ref().map_or_else(
+            || vault.server.clone(),
+            |account| format!("{account} at {}", vault.server),
+        );
+        rows.push(("vault", format!("{} · {whose}", style.paint(tone, state))));
+    }
+    rows.push(("agent", status.agent_endpoint.clone()));
     if let Some(wsl) = &status.wsl_endpoint {
         rows.push(("wsl", wsl.clone()));
     }
@@ -144,6 +154,66 @@ pub fn status(style: Style, status: &DaemonStatus) -> String {
     }
     out.push_str(&problems_section(style, &status.problems));
     out
+}
+
+const fn vault_state_word(vault: &VaultStatus) -> (&'static str, Tone) {
+    match vault.state {
+        VaultState::LoggedOut => ("logged out", Tone::Warning),
+        VaultState::Locked => ("locked", Tone::Dim),
+        VaultState::Unlocked => ("unlocked", Tone::Good),
+    }
+}
+
+fn ssh_keys_of_the_vault(count: u32) -> String {
+    match count {
+        0 => "no SSH keys".to_owned(),
+        1 => "1 SSH key".to_owned(),
+        count => format!("{count} SSH keys"),
+    }
+}
+
+/// `chaveiro vault`.
+#[must_use]
+pub fn vault_status(style: Style, vault: &VaultStatus) -> String {
+    let (state, tone) = vault_state_word(vault);
+    let mut rows = vec![("state", style.paint(tone, state))];
+    if let Some(account) = &vault.account {
+        rows.push(("account", account.clone()));
+    }
+    if let Some(reason) = &vault.reason {
+        rows.push(("why", reason.clone()));
+    }
+    rows.push(("ssh keys", format!("{} served", ssh_keys_of_the_vault(vault.ssh_keys))));
+    if vault.login_required {
+        rows.push((
+            "sync",
+            style.paint(Tone::Warning, "the server wants a new login before it syncs again"),
+        ));
+    }
+    let mut out = format!("{} {}\n", style.paint(Tone::Strong, "vault"), vault.server);
+    for (label, value) in rows {
+        let _ = writeln!(out, "  {}  {value}", style.paint(Tone::Dim, &format!("{label:<8}")));
+    }
+    out
+}
+
+/// `chaveiro vault unlock`. `now` says whether this command unlocked it.
+#[must_use]
+pub fn vault_unlocked(vault: &VaultStatus, now: bool) -> String {
+    if !now {
+        return "The vault is already unlocked.\n".to_owned();
+    }
+    let account = vault.account.as_deref().unwrap_or(&vault.server);
+    format!("Vault unlocked: {account}, {} at hand.\n", ssh_keys_of_the_vault(vault.ssh_keys))
+}
+
+/// `chaveiro vault lock`.
+#[must_use]
+pub fn vault_locked(vault: &VaultStatus) -> String {
+    match vault.state {
+        VaultState::LoggedOut => "No account is logged in: there is nothing to lock.\n".to_owned(),
+        VaultState::Locked | VaultState::Unlocked => "The vault is locked.\n".to_owned(),
+    }
 }
 
 /// How much of the daemon's self-protection is in effect. The names are in `--json`.
@@ -410,8 +480,85 @@ mod tests {
             keys: 2,
             unlocked_keys: 1,
             hardening: vec!["not_dumpable".into(), "core_size_zeroed".into()],
+            vault: None,
             problems: Vec::new(),
         }
+    }
+
+    fn sample_vault(state: VaultState) -> VaultStatus {
+        VaultStatus {
+            server: "https://vault.example.com".into(),
+            state,
+            account: (state != VaultState::LoggedOut).then(|| "ana@example.com".into()),
+            login_required: false,
+            reason: None,
+            ssh_keys: 2,
+        }
+    }
+
+    #[test]
+    fn status_has_a_line_for_the_vault_when_there_is_one() {
+        let with = |state| DaemonStatus { vault: Some(sample_vault(state)), ..sample_status() };
+        let unlocked = status(Style::PLAIN, &with(VaultState::Unlocked));
+        assert!(
+            unlocked.contains(
+                "  keys      2 served, 1 unlocked\n  vault     unlocked · ana@example.com at https://vault.example.com\n  agent  "
+            ),
+            "received:\n{unlocked}"
+        );
+        let logged_out = status(Style::PLAIN, &with(VaultState::LoggedOut));
+        assert!(
+            logged_out.contains("  vault     logged out · https://vault.example.com\n"),
+            "received:\n{logged_out}"
+        );
+    }
+
+    #[test]
+    fn vault_status_shows_what_it_takes_to_use_it() {
+        assert_eq!(
+            vault_status(Style::PLAIN, &sample_vault(VaultState::Locked)),
+            "vault https://vault.example.com\n\
+             \x20 state     locked\n\
+             \x20 account   ana@example.com\n\
+             \x20 ssh keys  2 SSH keys served\n"
+        );
+        let stale =
+            VaultStatus { login_required: true, ssh_keys: 1, ..sample_vault(VaultState::Unlocked) };
+        assert_eq!(
+            vault_status(Style::PLAIN, &stale),
+            "vault https://vault.example.com\n\
+             \x20 state     unlocked\n\
+             \x20 account   ana@example.com\n\
+             \x20 ssh keys  1 SSH key served\n\
+             \x20 sync      the server wants a new login before it syncs again\n"
+        );
+        let ended = VaultStatus {
+            reason: Some("the server ended the session".into()),
+            ssh_keys: 0,
+            ..sample_vault(VaultState::LoggedOut)
+        };
+        assert_eq!(
+            vault_status(Style::PLAIN, &ended),
+            "vault https://vault.example.com\n\
+             \x20 state     logged out\n\
+             \x20 why       the server ended the session\n\
+             \x20 ssh keys  no SSH keys served\n"
+        );
+    }
+
+    #[test]
+    fn vault_changes_say_what_happened() {
+        let unlocked = sample_vault(VaultState::Unlocked);
+        assert_eq!(
+            vault_unlocked(&unlocked, true),
+            "Vault unlocked: ana@example.com, 2 SSH keys at hand.\n"
+        );
+        assert_eq!(vault_unlocked(&unlocked, false), "The vault is already unlocked.\n");
+        assert_eq!(vault_locked(&sample_vault(VaultState::Locked)), "The vault is locked.\n");
+        assert_eq!(
+            vault_locked(&sample_vault(VaultState::LoggedOut)),
+            "No account is logged in: there is nothing to lock.\n"
+        );
     }
 
     #[test]

@@ -17,7 +17,10 @@ Commands:
   ssh keys            The SSH keys with their state and policy
   ssh lock [<key>]    Lock one SSH key, or all of them
   ssh setup           How to point ssh at the agent
-  log                 The latest entries of the audit log
+  vault               How the vault is doing: account, state, keys
+  vault unlock        Unlock the vault; the agent asks for the master password
+  vault lock          Lock the vault and every key it holds
+  log                The latest entries of the audit log
   reload              Read the configuration and the keys again
   stop                Lock every key and stop the agent
   autostart           Whether the agent starts at login
@@ -25,7 +28,7 @@ Commands:
   autostart disable   Stop starting it at login (a running agent keeps running)
 
 Options:
-      --json          Print machine-readable JSON (status, ssh keys, log)
+      --json          Print machine-readable JSON (status, ssh keys, vault, log)
       --public        Print the public keys as authorized_keys lines (ssh keys)
   -n, --lines <n>     How many log entries to show (log; default 20)
   -V, --version       Print the version
@@ -59,6 +62,15 @@ pub enum Command {
     },
     /// `chaveiro ssh setup`.
     SshSetup,
+    /// `chaveiro vault`.
+    VaultStatus {
+        /// Print JSON.
+        json: bool,
+    },
+    /// `chaveiro vault unlock`.
+    VaultUnlock,
+    /// `chaveiro vault lock`.
+    VaultLock,
     /// `chaveiro log`.
     Log {
         /// How many entries.
@@ -97,8 +109,8 @@ pub enum KeysFormat {
 }
 
 /// Every command, for the error that answers an unknown one.
-const COMMANDS: &str = "status | ssh keys | ssh lock [<key>] | ssh setup | log | reload | stop | \
-                        autostart [enable | disable]";
+const COMMANDS: &str = "status | ssh keys | ssh lock [<key>] | ssh setup | vault [unlock | lock] | \
+                        log | reload | stop | autostart [enable | disable]";
 
 fn option_misplaced(option: &str, belongs_to: &str, words: &[String]) -> String {
     format!("({option}): expected it with {belongs_to} | received: it with \"{}\"", words.join(" "))
@@ -159,6 +171,9 @@ pub fn parse(arguments: impl IntoIterator<Item = OsString>) -> Result<Command, S
         ["ssh", "lock"] => Command::SshLock { key: None },
         ["ssh", "lock", key] => Command::SshLock { key: Some((*key).to_owned()) },
         ["ssh", "setup"] => Command::SshSetup,
+        ["vault"] | ["vault", "status"] => Command::VaultStatus { json },
+        ["vault", "unlock"] => Command::VaultUnlock,
+        ["vault", "lock"] => Command::VaultLock,
         ["log"] => Command::Log { lines: lines.unwrap_or(DEFAULT_LOG_LINES), json },
         ["reload"] => Command::Reload,
         ["stop"] => Command::Stop,
@@ -174,10 +189,15 @@ pub fn parse(arguments: impl IntoIterator<Item = OsString>) -> Result<Command, S
     };
 
     // An option that the command ignores is a mistake worth saying, not swallowing.
-    let takes_json =
-        matches!(command, Command::Status { .. } | Command::SshKeys { .. } | Command::Log { .. });
+    let takes_json = matches!(
+        command,
+        Command::Status { .. }
+            | Command::SshKeys { .. }
+            | Command::VaultStatus { .. }
+            | Command::Log { .. }
+    );
     if json && !takes_json {
-        return Err(option_misplaced("--json", "status, ssh keys or log", &words));
+        return Err(option_misplaced("--json", "status, ssh keys, vault or log", &words));
     }
     if public && !matches!(command, Command::SshKeys { .. }) {
         return Err(option_misplaced("--public", "ssh keys", &words));
@@ -198,7 +218,11 @@ mod tests {
 
     #[test]
     fn every_command_is_recognized() {
-        let cases: [(&[&str], Command); 16] = [
+        let cases: [(&[&str], Command); 20] = [
+            (&["vault"], Command::VaultStatus { json: false }),
+            (&["vault", "status"], Command::VaultStatus { json: false }),
+            (&["vault", "unlock"], Command::VaultUnlock),
+            (&["vault", "lock"], Command::VaultLock),
             (&["autostart"], Command::Autostart(AutostartAction::Status)),
             (&["autostart", "enable"], Command::Autostart(AutostartAction::Enable)),
             (&["autostart", "disable"], Command::Autostart(AutostartAction::Disable)),
@@ -237,6 +261,7 @@ mod tests {
             assert_eq!(parse_all(spelling), Ok(Command::Log { lines: 5, json: false }));
         }
         assert_eq!(parse_all(&["log", "--json"]), Ok(Command::Log { lines: 20, json: true }));
+        assert_eq!(parse_all(&["vault", "--json"]), Ok(Command::VaultStatus { json: true }));
     }
 
     #[test]
@@ -250,8 +275,9 @@ mod tests {
     fn unknown_command_names_the_known_ones() {
         assert_eq!(
             parse_all(&["ssh", "unlock"]).unwrap_err(),
-            "(command): expected status | ssh keys | ssh lock [<key>] | ssh setup | log | reload | stop | autostart [enable | disable] | received: \"ssh unlock\""
+            "(command): expected status | ssh keys | ssh lock [<key>] | ssh setup | vault [unlock | lock] | log | reload | stop | autostart [enable | disable] | received: \"ssh unlock\""
         );
+        assert!(parse_all(&["vault", "open"]).unwrap_err().contains("received: \"vault open\""));
         assert!(
             parse_all(&["autostart", "now"]).unwrap_err().contains("received: \"autostart now\"")
         );
@@ -285,7 +311,11 @@ mod tests {
     fn option_on_a_command_that_ignores_it_is_refused() {
         assert_eq!(
             parse_all(&["stop", "--json"]).unwrap_err(),
-            "(--json): expected it with status, ssh keys or log | received: it with \"stop\""
+            "(--json): expected it with status, ssh keys, vault or log | received: it with \"stop\""
+        );
+        assert_eq!(
+            parse_all(&["vault", "unlock", "--json"]).unwrap_err(),
+            "(--json): expected it with status, ssh keys, vault or log | received: it with \"vault unlock\""
         );
         assert_eq!(
             parse_all(&["status", "--public"]).unwrap_err(),
@@ -308,6 +338,9 @@ mod tests {
             "ssh keys",
             "ssh lock",
             "ssh setup",
+            "vault  ",
+            "vault unlock",
+            "vault lock",
             "log",
             "reload",
             "stop",

@@ -3,7 +3,8 @@
 //! The control channel: what the CLI and the GUI ask of the daemon.
 //!
 //! The endpoint can be opened by the user's own processes only, like the agent's. Nothing
-//! here hands out a secret: these requests show state, lock, reload and stop.
+//! here hands out a secret or takes one: these requests show state, lock, reload and
+//! stop, and an unlock is typed into the daemon's own dialog.
 
 use std::io::{self, BufReader};
 use std::sync::Arc;
@@ -14,16 +15,18 @@ use chaveiro_platform::ipc::{Listener, Stream};
 use chaveiro_prompt_proto::KeySource;
 use chaveiro_proto::{
     ControlError, DaemonStatus, ErrorCode, Problem, Request, Response, SshKey, SshKeyPolicy,
-    SshKeySource, SshKeyState, read_request, write_response,
+    SshKeySource, SshKeyState, VaultStatus, read_request, write_response,
 };
-use chaveiro_ssh::agent::{KeyState, KeyStatus};
+use chaveiro_ssh::agent::{KeyState, KeyStatus, Requester};
 
 use crate::acceptor::accept_each;
 use crate::daemon::{DaemonState, StopReason};
 use crate::diagnostics;
 use crate::hardening;
 use crate::keys::KeyProblem;
+use crate::requester::requester_of;
 use crate::timestamp::rfc3339_utc;
+use crate::vault::commands;
 
 /// Control connections served at once: a GUI, a few CLI calls, and room to spare.
 const MAX_CONNECTIONS: usize = 16;
@@ -39,8 +42,18 @@ pub(crate) fn serve_control(listener: &Listener, state: &Arc<DaemonState>) -> io
     })
 }
 
+/// The client of one control connection.
+pub(crate) struct Caller<'a> {
+    /// Its process, for the dialog and the audit log.
+    pub(crate) requester: &'a Requester,
+    /// True once it has gone away: nobody waits for the answer any more.
+    pub(crate) hung_up: &'a dyn Fn() -> bool,
+}
+
 /// Answers the requests of one client until it disconnects.
 fn serve_connection(stream: Stream, state: &DaemonState) {
+    // Identify the peer before anything else: the record is taken at connect time.
+    let requester = stream.peer().map_or_else(|_| Requester::default(), |peer| requester_of(&peer));
     let mut stream = BufReader::new(stream);
     loop {
         let request = match read_request(&mut stream) {
@@ -52,7 +65,10 @@ fn serve_connection(stream: Stream, state: &DaemonState) {
             }
         };
         let response = match &request {
-            Ok(request) => respond(state, request),
+            Ok(request) => {
+                let hung_up = || stream.get_ref().peer_has_hung_up();
+                respond(state, request, &Caller { requester: &requester, hung_up: &hung_up })
+            }
             Err(error) => Response::Error(error.clone()),
         };
         if write_response(stream.get_mut(), &response).is_err() {
@@ -67,13 +83,20 @@ fn serve_connection(stream: Stream, state: &DaemonState) {
 }
 
 /// Carries out one request.
-pub(crate) fn respond(state: &DaemonState, request: &Request) -> Response {
+pub(crate) fn respond(state: &DaemonState, request: &Request, caller: &Caller<'_>) -> Response {
+    let vault = |result: Result<VaultStatus, ControlError>| match result {
+        Ok(status) => Response::Vault(status),
+        Err(error) => Response::Error(error),
+    };
     match request {
         Request::Status => Response::Status(Box::new(status(state))),
         Request::SshKeys => {
             Response::SshKeys { keys: state.agent.statuses().iter().map(ssh_key).collect() }
         }
-        Request::SshLock { key } => lock(state, key.as_deref()),
+        Request::SshLock { key } => lock(state, key.as_deref(), caller),
+        Request::VaultStatus => vault(commands::status(state)),
+        Request::VaultUnlock => vault(commands::unlock(state, caller)),
+        Request::VaultLock => vault(commands::lock(state, caller)),
         Request::Reload => match state.reload() {
             Ok(keys) => Response::Reloaded {
                 keys: count(keys),
@@ -133,24 +156,41 @@ fn status(state: &DaemonState) -> DaemonStatus {
             keys.iter().filter(|key| matches!(key.state, KeyState::Unlocked { .. })).count(),
         ),
         hardening: hardening::measures_in_effect(),
+        vault: state.vault.as_ref().map(|vault| commands::status_of(state, vault)),
         problems: problems(&state.problems(), hardening::problems()),
     }
 }
 
-fn lock(state: &DaemonState, key: Option<&str>) -> Response {
-    if let Some(name) = key {
-        let served: Vec<String> =
-            state.agent.statuses().into_iter().map(|status| status.name).collect();
-        if !served.iter().any(|served| served == name) {
-            let expected =
-                if served.is_empty() { "no key is served".to_owned() } else { served.join(" | ") };
-            return Response::Error(ControlError::new(
-                ErrorCode::UnknownKey,
-                format!("(key): expected one of: {expected} | received: {name:?}"),
-            ));
-        }
+fn lock(state: &DaemonState, key: Option<&str>, caller: &Caller<'_>) -> Response {
+    let served = state.agent.statuses();
+    if let Some(name) = key
+        && !served.iter().any(|served| served.name == name)
+    {
+        let names: Vec<&str> = served.iter().map(|served| served.name.as_str()).collect();
+        let expected =
+            if names.is_empty() { "no key is served".to_owned() } else { names.join(" | ") };
+        return Response::Error(ControlError::new(
+            ErrorCode::UnknownKey,
+            format!("(key): expected one of: {expected} | received: {name:?}"),
+        ));
     }
-    Response::SshLocked { locked: count(state.agent.lock(key)) }
+    let mut locked = state.agent.lock(key);
+    // A vault key is at hand exactly while the vault is unlocked, so locking one means
+    // locking the vault, and with it the vault's other keys.
+    let from_vault = |served: &&KeyStatus| served.kind == KeySource::Vault;
+    let asked_for_a_vault_key =
+        served.iter().filter(from_vault).any(|served| key.is_none_or(|name| served.name == name));
+    if asked_for_a_vault_key
+        && let Some(vault) = &state.vault
+        && commands::lock_on_request(state, vault, caller)
+    {
+        locked += served
+            .iter()
+            .filter(from_vault)
+            .filter(|served| matches!(served.state, KeyState::Unlocked { .. }))
+            .count();
+    }
+    Response::SshLocked { locked: count(locked) }
 }
 
 /// A key as the control channel shows it, policy values in configuration syntax.
@@ -190,9 +230,15 @@ mod tests {
 
     use chaveiro_proto::CallError;
 
+    use chaveiro_core::policy::{Gate, KeyPolicy};
+    use chaveiro_proto::VaultState;
+
     use super::*;
     use crate::daemon::Daemon;
-    use crate::daemon::tests::{PASSPHRASE_SCRIPT, Sandbox, config_with_key, scripted};
+    use crate::daemon::tests::{
+        PASSPHRASE_SCRIPT, Sandbox, VAULT_SECTION, config_with_key, scripted, start_with_vault,
+    };
+    use crate::vault::tests::{FakeVaultAccount, MASTER_PASSWORD};
 
     fn refusal(result: Result<Response, CallError>) -> ControlError {
         match result {
@@ -358,6 +404,184 @@ mod tests {
             assert_eq!(record.event.approval.as_deref(), Some("none"));
             assert_eq!(record.event.subject.as_deref(), Some("work"));
         }
+    }
+
+    fn vault_config() -> String {
+        format!("{}{VAULT_SECTION}", config_with_key("work"))
+    }
+
+    fn account_with_a_key() -> FakeVaultAccount {
+        let free = KeyPolicy { gate: Gate::None, ..KeyPolicy::vault_default() };
+        FakeVaultAccount::locked().with_key("item-1", "deploy", free)
+    }
+
+    fn vault_of(response: Result<Response, CallError>) -> VaultStatus {
+        match response {
+            Ok(Response::Vault(vault)) => vault,
+            other => panic!("expected the vault | received: {other:?}"),
+        }
+    }
+
+    fn audit_lines(sandbox: &Sandbox) -> Vec<String> {
+        let audit = std::fs::read_to_string(sandbox.options.paths.audit_log()).unwrap_or_default();
+        audit.lines().map(str::to_owned).collect()
+    }
+
+    #[test]
+    fn the_vault_unlocks_through_the_dialog_and_locks_on_request() {
+        let sandbox = Sandbox::new("control-vault", &vault_config());
+        let script = format!("secret:wrong,secret:{MASTER_PASSWORD}");
+        let _daemon = start_with_vault(&sandbox, &script, account_with_a_key());
+        let mut control = sandbox.control();
+        let vault_key_gate = |control: &mut chaveiro_proto::Client<Stream>| {
+            let Response::SshKeys { keys } = control.call(&Request::SshKeys).unwrap() else {
+                panic!("expected the keys");
+            };
+            let key = keys.into_iter().find(|key| key.name == "deploy").unwrap();
+            (key.state, key.policy.gate)
+        };
+
+        let locked = vault_of(control.call(&Request::VaultStatus));
+        assert_eq!(
+            locked,
+            VaultStatus {
+                server: "https://vault.example.com".into(),
+                state: VaultState::Locked,
+                account: Some("ana@example.com".into()),
+                login_required: false,
+                reason: None,
+                ssh_keys: 1,
+            }
+        );
+        assert_eq!(vault_key_gate(&mut control), (SshKeyState::Locked, "confirm".to_owned()));
+
+        // A wrong password first: the dialog asks again and the second one opens it.
+        let unlocked = vault_of(control.call(&Request::VaultUnlock));
+        assert_eq!(unlocked, VaultStatus { state: VaultState::Unlocked, ..locked.clone() });
+        // The answer comes after the keys took the policies the vault revealed.
+        assert_eq!(
+            vault_key_gate(&mut control),
+            (SshKeyState::Unlocked { remaining_seconds: None }, "none".to_owned())
+        );
+        let Response::Status(status) = control.call(&Request::Status).unwrap() else {
+            panic!("expected a status");
+        };
+        assert_eq!(status.vault, Some(unlocked.clone()));
+        assert_eq!((status.keys, status.unlocked_keys), (2, 1));
+
+        // Unlocking what is unlocked asks nobody: the script has no answer left to give.
+        assert_eq!(vault_of(control.call(&Request::VaultUnlock)), unlocked);
+
+        assert_eq!(vault_of(control.call(&Request::VaultLock)), locked);
+        assert_eq!(vault_key_gate(&mut control), (SshKeyState::Locked, "confirm".to_owned()));
+        // Locking what is locked is not an event.
+        assert_eq!(vault_of(control.call(&Request::VaultLock)), locked);
+
+        let audit = audit_lines(&sandbox);
+        assert_eq!(audit.len(), 2, "received: {audit:?}");
+        assert!(
+            audit[0].contains(r#""action":"unlock","outcome":"allowed""#)
+                && audit[0].contains(r#""subject":"ana@example.com""#)
+                && audit[0].contains(r#""approval":"master-password""#)
+                && audit[0].contains(r#""process":{"pid":"#),
+            "received: {}",
+            audit[0]
+        );
+        assert!(
+            audit[1].contains(r#""action":"lock","outcome":"allowed","reason":"user""#),
+            "received: {}",
+            audit[1]
+        );
+    }
+
+    #[test]
+    fn a_vault_unlock_that_the_user_does_not_finish_leaves_it_locked_and_says_why() {
+        let cases = [
+            ("deny", "the dialog was denied", "denied", "user-denied"),
+            (
+                "secret:a,secret:b,secret:c",
+                "a wrong password too many times",
+                "denied",
+                "too-many-attempts",
+            ),
+        ];
+        for (index, (script, received, outcome, reason)) in cases.into_iter().enumerate() {
+            let sandbox = Sandbox::new(&format!("control-vault-no-{index}"), &vault_config());
+            let _daemon = start_with_vault(&sandbox, script, account_with_a_key());
+            let mut control = sandbox.control();
+
+            let error = refusal(control.call(&Request::VaultUnlock));
+
+            assert_eq!(error.code, ErrorCode::NotApproved);
+            assert_eq!(
+                error.message,
+                format!(
+                    "(vault unlock): expected the master password in the dialog | received: {received}"
+                )
+            );
+            assert_eq!(vault_of(control.call(&Request::VaultStatus)).state, VaultState::Locked);
+            let audit = audit_lines(&sandbox);
+            assert_eq!(audit.len(), 1, "received: {audit:?}");
+            assert!(
+                audit[0].contains(&format!(
+                    r#""action":"unlock","outcome":"{outcome}","reason":"{reason}""#
+                )),
+                "received: {}",
+                audit[0]
+            );
+        }
+    }
+
+    #[test]
+    fn locking_the_ssh_keys_locks_the_vault_that_holds_some_of_them() {
+        let sandbox = Sandbox::new("control-vault-ssh-lock", &vault_config());
+        let script = format!("secret:{MASTER_PASSWORD}");
+        let _daemon = start_with_vault(&sandbox, &script, account_with_a_key());
+        let mut control = sandbox.control();
+        vault_of(control.call(&Request::VaultUnlock));
+
+        // The key from a file is locked already; only the vault's is counted.
+        let locked = control.call(&Request::SshLock { key: Some("work".into()) }).unwrap();
+        assert_eq!(locked, Response::SshLocked { locked: 0 });
+        assert_eq!(vault_of(control.call(&Request::VaultStatus)).state, VaultState::Unlocked);
+
+        let locked = control.call(&Request::SshLock { key: Some("deploy".into()) }).unwrap();
+        assert_eq!(locked, Response::SshLocked { locked: 1 });
+        assert_eq!(vault_of(control.call(&Request::VaultStatus)).state, VaultState::Locked);
+    }
+
+    #[test]
+    fn vault_requests_say_when_there_is_no_vault_or_no_account() {
+        let sandbox = Sandbox::new("control-no-vault", &config_with_key("work"));
+        let _daemon = Daemon::start_with(&sandbox.options, scripted("deny")).unwrap();
+        let mut control = sandbox.control();
+        for request in [Request::VaultStatus, Request::VaultUnlock, Request::VaultLock] {
+            let error = refusal(control.call(&request));
+            assert_eq!(error.code, ErrorCode::NoVault, "received for {request:?}: {error}");
+            assert!(
+                error.message.starts_with("(vault): expected a [vault] section"),
+                "received: {error}"
+            );
+        }
+        let Response::Status(status) = control.call(&Request::Status).unwrap() else {
+            panic!("expected a status");
+        };
+        assert_eq!(status.vault, None);
+
+        let sandbox = Sandbox::new("control-vault-logged-out", &vault_config());
+        let _daemon = start_with_vault(&sandbox, "deny", FakeVaultAccount::logged_out());
+        let mut control = sandbox.control();
+        let status = vault_of(control.call(&Request::VaultStatus));
+        assert_eq!(
+            (status.state, status.account, status.ssh_keys),
+            (VaultState::LoggedOut, None, 0)
+        );
+        let error = refusal(control.call(&Request::VaultUnlock));
+        assert_eq!(error.code, ErrorCode::VaultLoggedOut);
+        assert_eq!(
+            error.message,
+            "(vault https://vault.example.com): expected a logged-in account to unlock | received: logged out"
+        );
     }
 
     #[test]

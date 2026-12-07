@@ -24,10 +24,11 @@ use super::transport::{HttpRequest, HttpResponse, HttpTransport, Method, Transpo
 /// - Connecting has its own timeout, and the whole exchange including the body has
 ///   another.
 /// - Proxies from the environment (`ALL_PROXY`, `HTTPS_PROXY`, `HTTP_PROXY` and
-///   `NO_PROXY`) are honoured, except for loopback servers (`localhost`, `*.localhost`,
-///   127.0.0.0/8, `::1`), which are always reached directly. `ureq` applies those
-///   variables to every scheme with no loopback exemption, so a password hash for
-///   `http://localhost:…` would otherwise travel in clear to the proxy.
+///   `NO_PROXY`) are honoured for `https://` requests to hosts other than loopback
+///   (`localhost`, `*.localhost`, 127.0.0.0/8, `::1`). Loopback servers and every
+///   `http://` request are reached directly. `ureq` applies those variables to every
+///   scheme with no loopback exemption, so a password hash for `http://localhost:…` would
+///   otherwise travel in clear to the proxy.
 /// - Secrets are wiped where this crate holds them: the request's header values and body,
 ///   and the response body it returns. `ureq`, `http` and rustls copy headers and bodies
 ///   into their own buffers (header maps, write buffers, TLS records) and do not wipe
@@ -85,6 +86,16 @@ fn build_agent(proxy: Option<Proxy>) -> Agent {
         .new_agent()
 }
 
+/// True when `url` must not go through a proxy: any `http://` URL, or a loopback host.
+///
+/// [`super::ServerUrl`] allows `http://` for loopback hosts only, but its loopback test is
+/// not this one. Never proxying plain http keeps a hash from crossing a proxy in clear
+/// even where the two disagree.
+fn bypasses_proxy(url: &str) -> bool {
+    url.get(..7).is_some_and(|scheme| scheme.eq_ignore_ascii_case("http://"))
+        || is_loopback_url(url)
+}
+
 /// True when `url` names a loopback host: `localhost`, a name under `.localhost`, or a
 /// loopback IPv4 or IPv6 address (including IPv4-mapped IPv6). A URL that does not parse
 /// is not loopback; the request then fails in `ureq` as it would have.
@@ -117,7 +128,7 @@ impl HttpTransport for UreqTransport {
         for (name, value) in &request.headers {
             builder = builder.header(*name, value.as_str());
         }
-        let agent = if is_loopback_url(&request.url) { &self.direct } else { &self.agent };
+        let agent = if bypasses_proxy(&request.url) { &self.direct } else { &self.agent };
         let response = match request.method {
             Method::Get => builder.body(()).map(|built| agent.run(built)),
             Method::Post => builder.body(request.body.as_slice()).map(|built| agent.run(built)),
@@ -346,6 +357,27 @@ mod tests {
             "not a url",
         ] {
             assert!(!is_loopback_url(url), "expected not loopback | received: loopback for {url}");
+        }
+    }
+
+    /// Regression: `ServerUrl` let `http://127.0.0.01` through as loopback, but
+    /// `is_loopback_url` did not, so that plain http request went to the proxy.
+    #[test]
+    fn plain_http_never_goes_through_the_proxy() {
+        for url in [
+            "http://127.0.0.01:8222/api",
+            "http://127.000.000.001/",
+            "HTTP://vault.example.com/",
+            "http://10.0.0.1/",
+            "https://localhost/",
+        ] {
+            assert!(bypasses_proxy(url), "expected a direct request | received: proxied for {url}");
+        }
+        for url in ["https://vault.example.com/", "https://127.0.0.01/", "not a url"] {
+            assert!(
+                !bypasses_proxy(url),
+                "expected a proxied request | received: direct for {url}"
+            );
         }
     }
 

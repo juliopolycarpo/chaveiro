@@ -207,6 +207,28 @@ pub fn vault_unlocked(vault: &VaultStatus, now: bool) -> String {
     format!("Vault unlocked: {account}, {} at hand.\n", ssh_keys_of_the_vault(vault.ssh_keys))
 }
 
+/// `chaveiro vault login`. `now` says whether this command logged in.
+#[must_use]
+pub fn vault_logged_in(vault: &VaultStatus, now: bool) -> String {
+    let account = vault.account.as_deref().unwrap_or(&vault.server);
+    match (now, vault.state) {
+        (true, _) => format!(
+            "Logged in as {account}: the vault is unlocked, {} at hand.\n",
+            ssh_keys_of_the_vault(vault.ssh_keys)
+        ),
+        (false, VaultState::Unlocked) => format!("Already logged in as {account}.\n"),
+        (false, VaultState::Locked | VaultState::LoggedOut) => format!(
+            "Already logged in as {account}. The vault is locked; `chaveiro vault unlock` opens it.\n"
+        ),
+    }
+}
+
+/// `chaveiro vault logout`.
+#[must_use]
+pub fn vault_logged_out() -> String {
+    "Logged out: the account's offline copy and session are off this device.\n".to_owned()
+}
+
 /// `chaveiro vault lock`.
 #[must_use]
 pub fn vault_locked(vault: &VaultStatus) -> String {
@@ -271,6 +293,8 @@ const fn action_word(action: AuditAction) -> &'static str {
         AuditAction::Reveal => "reveal",
         AuditAction::Unlock => "unlock",
         AuditAction::Lock => "lock",
+        AuditAction::Login => "login",
+        AuditAction::Logout => "logout",
         AuditAction::Mutate => "mutate",
     }
 }
@@ -559,6 +583,19 @@ mod tests {
             vault_locked(&sample_vault(VaultState::LoggedOut)),
             "No account is logged in: there is nothing to lock.\n"
         );
+        assert_eq!(
+            vault_logged_in(&unlocked, true),
+            "Logged in as ana@example.com: the vault is unlocked, 2 SSH keys at hand.\n"
+        );
+        assert_eq!(vault_logged_in(&unlocked, false), "Already logged in as ana@example.com.\n");
+        assert_eq!(
+            vault_logged_in(&sample_vault(VaultState::Locked), false),
+            "Already logged in as ana@example.com. The vault is locked; `chaveiro vault unlock` opens it.\n"
+        );
+        assert_eq!(
+            vault_logged_out(),
+            "Logged out: the account's offline copy and session are off this device.\n"
+        );
     }
 
     #[test]
@@ -813,6 +850,8 @@ mod tests {
             (AuditAction::Reveal, "reveal"),
             (AuditAction::Unlock, "unlock"),
             (AuditAction::Lock, "lock"),
+            (AuditAction::Login, "login"),
+            (AuditAction::Logout, "logout"),
             (AuditAction::Mutate, "mutate"),
         ];
         for (action, word) in actions {

@@ -65,6 +65,23 @@ pub enum Request {
     VaultUnlock,
     /// Locks the vault, and with it every SSH key it holds.
     VaultLock,
+    /// Logs in to the vault's account on this device: the vault is downloaded and
+    /// unlocked. The daemon asks for the master password, and for a code when the server
+    /// wants one, in dialogs of its own. The answer comes when they end.
+    VaultLogin {
+        /// The account. `None` takes the one of the configuration, or the one this device
+        /// already holds.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        email: Option<String>,
+        /// Go on when the server offers weaker key derivation settings than this device
+        /// knows for the account, or other ones. Only for an account whose settings were
+        /// changed on purpose: a server that lies about them gets a password hash that is
+        /// cheaper to guess.
+        #[serde(default, skip_serializing_if = "is_false")]
+        accept_kdf_change: bool,
+    },
+    /// Removes the account from this device: its offline copy and its session.
+    VaultLogout,
     /// Locks every key and ends the daemon.
     Stop,
 }
@@ -82,6 +99,8 @@ impl Request {
             Self::VaultStatus => "vault-status",
             Self::VaultUnlock => "vault-unlock",
             Self::VaultLock => "vault-lock",
+            Self::VaultLogin { .. } => "vault-login",
+            Self::VaultLogout => "vault-logout",
             Self::Stop => "stop",
         }
     }
@@ -115,8 +134,7 @@ pub enum Response {
         /// The records, oldest first.
         records: Vec<AuditRecord>,
     },
-    /// Answer to [`Request::VaultStatus`], [`Request::VaultUnlock`] and
-    /// [`Request::VaultLock`]: the vault as the request left it.
+    /// Answer to every vault request: the vault as the request left it.
     Vault(VaultStatus),
     /// Answer to [`Request::Stop`]. The daemon ends after sending it.
     Stopping,
@@ -170,6 +188,8 @@ pub enum ErrorCode {
     /// The user did not approve: the dialog was denied, timed out or could not be shown,
     /// or the secret was wrong too often.
     NotApproved,
+    /// A login met key derivation settings it refuses unless told to accept the change.
+    KdfChanged,
     /// The daemon tried and failed.
     Failed,
     /// A code from a newer daemon.
@@ -446,7 +466,7 @@ fn decode_request(line: &[u8]) -> Result<Request, ControlError> {
 }
 
 /// Every request name, for the error that answers an unknown one.
-const KNOWN_REQUESTS: [&str; 9] = [
+const KNOWN_REQUESTS: [&str; 11] = [
     "status",
     "ssh-keys",
     "ssh-lock",
@@ -455,8 +475,15 @@ const KNOWN_REQUESTS: [&str; 9] = [
     "vault-status",
     "vault-unlock",
     "vault-lock",
+    "vault-login",
+    "vault-logout",
     "stop",
 ];
+
+#[expect(clippy::trivially_copy_pass_by_ref, reason = "serde passes the field by reference")]
+const fn is_false(value: &bool) -> bool {
+    !*value
+}
 
 /// Writes `response` as one line.
 pub fn write_response(sink: &mut impl Write, response: &Response) -> io::Result<()> {
@@ -557,8 +584,26 @@ mod tests {
             Request::VaultStatus,
             Request::VaultUnlock,
             Request::VaultLock,
+            Request::VaultLogin { email: None, accept_kdf_change: false },
+            Request::VaultLogin { email: Some("ana@example.com".into()), accept_kdf_change: true },
+            Request::VaultLogout,
             Request::Stop,
         ]
+    }
+
+    #[test]
+    fn a_login_request_leaves_out_what_it_does_not_set() {
+        assert_eq!(
+            request_line(&Request::VaultLogin { email: None, accept_kdf_change: false }),
+            "{\"version\":1,\"request\":\"vault-login\"}\n"
+        );
+        assert_eq!(
+            request_line(&Request::VaultLogin {
+                email: Some("ana@example.com".into()),
+                accept_kdf_change: true
+            }),
+            "{\"version\":1,\"request\":\"vault-login\",\"email\":\"ana@example.com\",\"accept_kdf_change\":true}\n"
+        );
     }
 
     fn sample_vault() -> VaultStatus {

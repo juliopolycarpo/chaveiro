@@ -16,6 +16,10 @@ pub enum AuditAction {
     Unlock,
     /// A lock, by the user, a timeout or a session event.
     Lock,
+    /// A login to the vault's account on this device.
+    Login,
+    /// A logout: the account's cache and session leave this device.
+    Logout,
     /// A request to add or remove keys or to lock the agent through the ssh-agent
     /// protocol. These are always refused.
     Mutate,

@@ -8,15 +8,17 @@ use std::path::Path;
 use chaveiro_core::secret::SecretBytes;
 use chaveiro_platform::credentials::{CredentialStore, MAX_SECRET_LENGTH};
 use chaveiro_vault::account::{
-    Account, AccountError, AccountStatus, SystemClock, SystemRng, TokenStore, TokenStoreError,
-    system_rng,
+    Account, AccountError, AccountStatus, KdfChange, SystemClock, SystemRng, TokenStore,
+    TokenStoreError, system_rng,
 };
-use chaveiro_vault::api::{ServerUrl, UreqTransport};
+use chaveiro_vault::api::{ApiError, SecondFactor, ServerUrl, TwoFactorProvider, UreqTransport};
 use chaveiro_vault::crypto::CryptoError;
 use chaveiro_vault::model::SecretField;
 use zeroize::Zeroizing;
 
-use super::{VaultAccount, VaultError, VaultSshKey, VaultState};
+use super::{
+    CodeRequest, LoginCode, LoginError, VaultAccount, VaultError, VaultSshKey, VaultState,
+};
 
 /// Most parts one token is stored in: 40 KiB, several times the largest session a server
 /// issues.
@@ -229,6 +231,97 @@ impl VaultAccount for ClientAccount {
             .map_err(|error| VaultError::Unavailable(error.to_string()))?;
         Ok(SecretBytes::new(text.as_bytes().to_vec()))
     }
+
+    fn login(
+        &mut self,
+        email: &str,
+        password: &str,
+        code: Option<&LoginCode>,
+        accept_kdf_change: bool,
+    ) -> Result<(), LoginError> {
+        self.account
+            .login_with_password(
+                email,
+                password,
+                code.map(second_factor),
+                kdf_change(accept_kdf_change),
+            )
+            .map(drop)
+            .map_err(|error| login_error(&error))
+    }
+
+    fn send_login_email(
+        &self,
+        email: &str,
+        password: &str,
+        accept_kdf_change: bool,
+    ) -> Result<(), LoginError> {
+        self.account
+            .send_two_factor_email(email, password, kdf_change(accept_kdf_change))
+            .map_err(|error| login_error(&error))
+    }
+
+    fn logout(&mut self) -> Result<(), VaultError> {
+        self.account.logout().map_err(|error| vault_error(&error))
+    }
+}
+
+const fn kdf_change(accept: bool) -> KdfChange {
+    if accept { KdfChange::AcceptAny } else { KdfChange::RefuseWeaker }
+}
+
+/// A typed code, as the client sends it. No remember token is asked for: the device then
+/// keeps nothing that stands in for the second factor.
+fn second_factor(code: &LoginCode) -> SecondFactor {
+    let text = Zeroizing::new(code.code.clone());
+    let from = |provider| SecondFactor::Code { provider, code: text.clone(), remember: false };
+    match code.request {
+        CodeRequest::Authenticator => from(TwoFactorProvider::Authenticator),
+        CodeRequest::Email { .. } => from(TwoFactorProvider::Email),
+        CodeRequest::NewDevice => SecondFactor::NewDeviceCode(text.clone()),
+    }
+}
+
+/// The second step the daemon can ask the user for, out of the ones the server offers. An
+/// authenticator app comes first: its code is at hand, an email has to arrive.
+fn code_request(
+    providers: &[TwoFactorProvider],
+    email_hint: Option<&String>,
+) -> Result<CodeRequest, LoginError> {
+    if providers.contains(&TwoFactorProvider::Authenticator) {
+        Ok(CodeRequest::Authenticator)
+    } else if providers.contains(&TwoFactorProvider::Email) {
+        Ok(CodeRequest::Email { address: email_hint.cloned() })
+    } else {
+        let offered: Vec<String> =
+            providers.iter().map(|provider| format!("{provider:?}")).collect();
+        Err(LoginError::Unavailable(format!(
+            "(second factor): expected an authenticator app or an email code | received: \
+             only {}; add one of the two to the account, or log in with an API key",
+            offered.join(", ")
+        )))
+    }
+}
+
+/// A client error at login, in the daemon's terms.
+fn login_error(error: &AccountError) -> LoginError {
+    match error {
+        AccountError::Api(ApiError::WrongCredentials) => LoginError::WrongCredentials,
+        AccountError::Api(ApiError::TwoFactorRequired { providers, email_hint }) => {
+            match code_request(providers, email_hint.as_ref()) {
+                Ok(request) => LoginError::CodeRequired(request),
+                Err(unsupported) => unsupported,
+            }
+        }
+        AccountError::Api(ApiError::NewDeviceVerificationRequired) => {
+            LoginError::CodeRequired(CodeRequest::NewDevice)
+        }
+        AccountError::Api(ApiError::TwoFactorCodeRejected) => LoginError::WrongCode,
+        AccountError::KdfDowngrade { .. } | AccountError::KdfAlgorithmChanged { .. } => {
+            LoginError::KdfChanged(error.to_string())
+        }
+        other => LoginError::Unavailable(other.to_string()),
+    }
 }
 
 #[cfg(test)]
@@ -377,6 +470,71 @@ mod tests {
             matches!(&other, VaultError::Unavailable(reason) if reason.contains("the cache is gone")),
             "received: {other:?}"
         );
+    }
+
+    #[test]
+    fn login_errors_say_what_the_user_can_do_next() {
+        let api = |error| login_error(&AccountError::Api(error));
+        assert_eq!(api(ApiError::WrongCredentials), LoginError::WrongCredentials);
+        assert_eq!(api(ApiError::TwoFactorCodeRejected), LoginError::WrongCode);
+        assert_eq!(
+            api(ApiError::NewDeviceVerificationRequired),
+            LoginError::CodeRequired(CodeRequest::NewDevice)
+        );
+        let both = ApiError::TwoFactorRequired {
+            providers: vec![TwoFactorProvider::Email, TwoFactorProvider::Authenticator],
+            email_hint: Some("a***@example.com".into()),
+        };
+        assert_eq!(api(both), LoginError::CodeRequired(CodeRequest::Authenticator));
+        let email_only = ApiError::TwoFactorRequired {
+            providers: vec![TwoFactorProvider::Email],
+            email_hint: Some("a***@example.com".into()),
+        };
+        assert_eq!(
+            api(email_only),
+            LoginError::CodeRequired(CodeRequest::Email {
+                address: Some("a***@example.com".into())
+            })
+        );
+        let hardware_only = ApiError::TwoFactorRequired {
+            providers: vec![TwoFactorProvider::Duo, TwoFactorProvider::YubiKey],
+            email_hint: None,
+        };
+        assert_eq!(
+            api(hardware_only),
+            LoginError::Unavailable(
+                "(second factor): expected an authenticator app or an email code | received: \
+                 only Duo, YubiKey; add one of the two to the account, or log in with an API key"
+                    .into()
+            )
+        );
+        // Anything the user cannot answer in a dialog is passed on in the client's words.
+        let other = api(ApiError::Timeout);
+        assert!(
+            matches!(&other, LoginError::Unavailable(reason) if reason.contains("expected")),
+            "received: {other:?}"
+        );
+    }
+
+    #[test]
+    fn a_typed_code_goes_to_the_server_as_what_it_answers_and_is_never_remembered() {
+        let code = |request| second_factor(&LoginCode { request, code: "246813".into() });
+        for (request, expected) in [
+            (CodeRequest::Authenticator, TwoFactorProvider::Authenticator),
+            (CodeRequest::Email { address: None }, TwoFactorProvider::Email),
+        ] {
+            match code(request) {
+                SecondFactor::Code { provider, code, remember } => {
+                    assert_eq!((provider, code.as_str(), remember), (expected, "246813", false));
+                }
+                other => panic!("expected a code of {expected:?} | received: {other:?}"),
+            }
+        }
+        assert!(
+            matches!(code(CodeRequest::NewDevice), SecondFactor::NewDeviceCode(code) if code.as_str() == "246813")
+        );
+        assert_eq!(kdf_change(false), KdfChange::RefuseWeaker);
+        assert_eq!(kdf_change(true), KdfChange::AcceptAny);
     }
 
     #[test]

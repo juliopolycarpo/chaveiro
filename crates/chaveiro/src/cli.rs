@@ -20,6 +20,9 @@ Commands:
   vault               How the vault is doing: account, state, keys
   vault unlock        Unlock the vault; the agent asks for the master password
   vault lock          Lock the vault and every key it holds
+  vault login [<email>]
+                      Log in on this device; the agent asks for the master password
+  vault logout        Remove the account from this device
   log                The latest entries of the audit log
   reload              Read the configuration and the keys again
   stop                Lock every key and stop the agent
@@ -31,6 +34,9 @@ Options:
       --json          Print machine-readable JSON (status, ssh keys, vault, log)
       --public        Print the public keys as authorized_keys lines (ssh keys)
   -n, --lines <n>     How many log entries to show (log; default 20)
+      --accept-kdf-change
+                      Log in although the server offers weaker key derivation
+                      settings than this device knows (vault login)
   -V, --version       Print the version
   -h, --help          Print this help
 ";
@@ -71,6 +77,15 @@ pub enum Command {
     VaultUnlock,
     /// `chaveiro vault lock`.
     VaultLock,
+    /// `chaveiro vault login [<email>]`.
+    VaultLogin {
+        /// The account. `None` leaves the choice to the agent.
+        email: Option<String>,
+        /// Go on past changed key derivation settings.
+        accept_kdf_change: bool,
+    },
+    /// `chaveiro vault logout`.
+    VaultLogout,
     /// `chaveiro log`.
     Log {
         /// How many entries.
@@ -109,8 +124,9 @@ pub enum KeysFormat {
 }
 
 /// Every command, for the error that answers an unknown one.
-const COMMANDS: &str = "status | ssh keys | ssh lock [<key>] | ssh setup | vault [unlock | lock] | \
-                        log | reload | stop | autostart [enable | disable]";
+const COMMANDS: &str = "status | ssh keys | ssh lock [<key>] | ssh setup | \
+                        vault [unlock | lock | login [<email>] | logout] | log | reload | stop | \
+                        autostart [enable | disable]";
 
 fn option_misplaced(option: &str, belongs_to: &str, words: &[String]) -> String {
     format!("({option}): expected it with {belongs_to} | received: it with \"{}\"", words.join(" "))
@@ -124,7 +140,7 @@ fn option_misplaced(option: &str, belongs_to: &str, words: &[String]) -> String 
 pub fn parse(arguments: impl IntoIterator<Item = OsString>) -> Result<Command, String> {
     let mut parser = lexopt::Parser::from_args(arguments);
     let mut words: Vec<String> = Vec::new();
-    let (mut json, mut public) = (false, false);
+    let (mut json, mut public, mut accept_kdf_change) = (false, false, false);
     let mut lines: Option<u32> = None;
 
     while let Some(argument) = parser.next().map_err(|error| error.to_string())? {
@@ -133,6 +149,7 @@ pub fn parse(arguments: impl IntoIterator<Item = OsString>) -> Result<Command, S
             Short('V') | Long("version") => return Ok(Command::Version),
             Long("json") => json = true,
             Long("public") => public = true,
+            Long("accept-kdf-change") => accept_kdf_change = true,
             Short('n') | Long("lines") => {
                 let value = parser.value().map_err(|_| {
                     "(--lines): expected a number after it | received: nothing".to_owned()
@@ -145,7 +162,7 @@ pub fn parse(arguments: impl IntoIterator<Item = OsString>) -> Result<Command, S
             Value(word) => words.push(word.to_string_lossy().into_owned()),
             Short(_) | Long(_) => {
                 return Err(format!(
-                    "(option): expected --json | --public | --lines <n> | --version | --help | received: {}",
+                    "(option): expected --json | --public | --lines <n> | --accept-kdf-change | --version | --help | received: {}",
                     argument.unexpected()
                 ));
             }
@@ -174,6 +191,11 @@ pub fn parse(arguments: impl IntoIterator<Item = OsString>) -> Result<Command, S
         ["vault"] | ["vault", "status"] => Command::VaultStatus { json },
         ["vault", "unlock"] => Command::VaultUnlock,
         ["vault", "lock"] => Command::VaultLock,
+        ["vault", "login"] => Command::VaultLogin { email: None, accept_kdf_change },
+        ["vault", "login", email] => {
+            Command::VaultLogin { email: Some((*email).to_owned()), accept_kdf_change }
+        }
+        ["vault", "logout"] => Command::VaultLogout,
         ["log"] => Command::Log { lines: lines.unwrap_or(DEFAULT_LOG_LINES), json },
         ["reload"] => Command::Reload,
         ["stop"] => Command::Stop,
@@ -205,6 +227,9 @@ pub fn parse(arguments: impl IntoIterator<Item = OsString>) -> Result<Command, S
     if lines.is_some() && !matches!(command, Command::Log { .. }) {
         return Err(option_misplaced("--lines", "log", &words));
     }
+    if accept_kdf_change && !matches!(command, Command::VaultLogin { .. }) {
+        return Err(option_misplaced("--accept-kdf-change", "vault login", &words));
+    }
     Ok(command)
 }
 
@@ -218,7 +243,16 @@ mod tests {
 
     #[test]
     fn every_command_is_recognized() {
-        let cases: [(&[&str], Command); 20] = [
+        let cases: [(&[&str], Command); 23] = [
+            (&["vault", "login"], Command::VaultLogin { email: None, accept_kdf_change: false }),
+            (
+                &["vault", "login", "ana@example.com", "--accept-kdf-change"],
+                Command::VaultLogin {
+                    email: Some("ana@example.com".into()),
+                    accept_kdf_change: true,
+                },
+            ),
+            (&["vault", "logout"], Command::VaultLogout),
             (&["vault"], Command::VaultStatus { json: false }),
             (&["vault", "status"], Command::VaultStatus { json: false }),
             (&["vault", "unlock"], Command::VaultUnlock),
@@ -275,7 +309,7 @@ mod tests {
     fn unknown_command_names_the_known_ones() {
         assert_eq!(
             parse_all(&["ssh", "unlock"]).unwrap_err(),
-            "(command): expected status | ssh keys | ssh lock [<key>] | ssh setup | vault [unlock | lock] | log | reload | stop | autostart [enable | disable] | received: \"ssh unlock\""
+            "(command): expected status | ssh keys | ssh lock [<key>] | ssh setup | vault [unlock | lock | login [<email>] | logout] | log | reload | stop | autostart [enable | disable] | received: \"ssh unlock\""
         );
         assert!(parse_all(&["vault", "open"]).unwrap_err().contains("received: \"vault open\""));
         assert!(
@@ -326,6 +360,10 @@ mod tests {
             "(--lines): expected it with log | received: it with \"ssh lock\""
         );
         assert_eq!(
+            parse_all(&["vault", "unlock", "--accept-kdf-change"]).unwrap_err(),
+            "(--accept-kdf-change): expected it with vault login | received: it with \"vault unlock\""
+        );
+        assert_eq!(
             parse_all(&["ssh", "keys", "--json", "--public"]).unwrap_err(),
             "(--json, --public): expected one output format | received: both"
         );
@@ -341,6 +379,9 @@ mod tests {
             "vault  ",
             "vault unlock",
             "vault lock",
+            "vault login [<email>]",
+            "vault logout",
+            "--accept-kdf-change",
             "log",
             "reload",
             "stop",

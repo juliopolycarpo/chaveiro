@@ -24,6 +24,7 @@ use crate::keys::{KeyProblem, LoadedKeys};
 
 pub mod client;
 pub(crate) mod commands;
+pub(crate) mod login;
 
 /// What state the account is in.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -110,6 +111,65 @@ impl fmt::Display for VaultError {
 
 impl std::error::Error for VaultError {}
 
+/// The code a server asks for as the second step of a login.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CodeRequest {
+    /// From an authenticator app.
+    Authenticator,
+    /// From an email that [`VaultAccount::send_login_email`] asks the server to send.
+    Email {
+        /// Where it goes, as far as the server reveals it: `j***@example.com`.
+        address: Option<String>,
+    },
+    /// From an email the server already sent, because it has not seen this device before.
+    NewDevice,
+}
+
+/// A code the user typed for a [`CodeRequest`].
+#[derive(Clone, PartialEq, Eq)]
+pub struct LoginCode {
+    /// What the code answers.
+    pub request: CodeRequest,
+    /// The code. Short-lived, and still not for logs.
+    pub code: String,
+}
+
+impl fmt::Debug for LoginCode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("LoginCode").field("request", &self.request).finish_non_exhaustive()
+    }
+}
+
+/// Why a login did not go through. Never carries a secret.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LoginError {
+    /// The server does not know this email with this master password.
+    WrongCredentials,
+    /// The password was right; the server wants this code as well.
+    CodeRequired(CodeRequest),
+    /// The code was refused.
+    WrongCode,
+    /// The server offers weaker key derivation settings than the ones this device knows
+    /// for the account, or other ones. Nothing was sent. The text says which; a login
+    /// told to accept the change goes through.
+    KdfChanged(String),
+    /// Anything else, in words that name what was expected and what was found.
+    Unavailable(String),
+}
+
+impl fmt::Display for LoginError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::WrongCredentials => f.write_str("wrong email or master password"),
+            Self::CodeRequired(request) => write!(f, "a code is required: {request:?}"),
+            Self::WrongCode => f.write_str("the code was refused"),
+            Self::KdfChanged(reason) | Self::Unavailable(reason) => f.write_str(reason),
+        }
+    }
+}
+
+impl std::error::Error for LoginError {}
+
 /// One account on one server, as much of it as the daemon needs.
 pub trait VaultAccount: Send {
     /// The state the account is in.
@@ -130,6 +190,29 @@ pub trait VaultAccount: Send {
     /// The private key of the SSH key item `item_id`, as the OpenSSH text the item stores.
     /// Needs an unlocked vault.
     fn ssh_private_key(&self, item_id: &str) -> Result<SecretBytes, VaultError>;
+
+    /// Logs in to the server, downloads the vault and unlocks it, replacing what this
+    /// device held. `code` answers an earlier [`LoginError::CodeRequired`].
+    /// `accept_kdf_change` goes past [`LoginError::KdfChanged`].
+    fn login(
+        &mut self,
+        email: &str,
+        password: &str,
+        code: Option<&LoginCode>,
+        accept_kdf_change: bool,
+    ) -> Result<(), LoginError>;
+
+    /// Asks the server to email the code for [`CodeRequest::Email`].
+    fn send_login_email(
+        &self,
+        email: &str,
+        password: &str,
+        accept_kdf_change: bool,
+    ) -> Result<(), LoginError>;
+
+    /// Removes the account from this device: its offline copy and its session. The
+    /// account is logged out afterwards even when something could not be removed.
+    fn logout(&mut self) -> Result<(), VaultError>;
 }
 
 /// The account, shared by the control channel and the keys the agent serves.
@@ -205,6 +288,38 @@ impl VaultService {
             self.announce_change();
         }
         was_unlocked
+    }
+
+    /// Logs in, as [`VaultAccount::login`]. The account stays locked for everyone else
+    /// while the server answers.
+    pub fn login(
+        &self,
+        email: &str,
+        password: &str,
+        code: Option<&LoginCode>,
+        accept_kdf_change: bool,
+    ) -> Result<(), LoginError> {
+        let result = self.account().login(email, password, code, accept_kdf_change);
+        // A login that fails late may still have changed what the device holds.
+        self.announce_change();
+        result
+    }
+
+    /// Asks the server to email a login code, as [`VaultAccount::send_login_email`].
+    pub fn send_login_email(
+        &self,
+        email: &str,
+        password: &str,
+        accept_kdf_change: bool,
+    ) -> Result<(), LoginError> {
+        self.account().send_login_email(email, password, accept_kdf_change)
+    }
+
+    /// Removes the account from this device, as [`VaultAccount::logout`].
+    pub fn logout(&self) -> Result<(), VaultError> {
+        let result = self.account().logout();
+        self.announce_change();
+        result
     }
 
     /// The policy the SSH key item `item_id` carries. `None` while the vault is locked,
@@ -433,6 +548,7 @@ fn unique_name(name: &str, item_id: &str, taken: impl Fn(&str) -> bool) -> Strin
 #[cfg(test)]
 pub(crate) mod tests {
     use std::path::Path;
+    use std::sync::atomic::{AtomicU32, Ordering};
 
     use chaveiro_core::policy::{Gate, OriginRule, Retention};
 
@@ -441,12 +557,22 @@ pub(crate) mod tests {
     /// The master password of [`FakeVaultAccount`].
     pub(crate) const MASTER_PASSWORD: &str = "open sesame";
 
-    /// A vault account in memory: a fixed set of SSH key items behind one password.
+    /// The code [`FakeVaultAccount`]'s server accepts as the second step of a login.
+    pub(crate) const LOGIN_CODE: &str = "246813";
+
+    /// A vault account in memory: a fixed set of SSH key items behind one password, on a
+    /// server that knows one email.
     pub(crate) struct FakeVaultAccount {
         email: String,
         unlocked: bool,
         logged_in: bool,
         items: Vec<FakeItem>,
+        /// The code the server wants after the password, if any.
+        second_step: Option<CodeRequest>,
+        /// The server offers other key derivation settings than the device knows.
+        kdf_changed: bool,
+        /// How many login emails the server was asked for.
+        emails_sent: Arc<AtomicU32>,
     }
 
     struct FakeItem {
@@ -468,12 +594,52 @@ pub(crate) mod tests {
                 unlocked: false,
                 logged_in: true,
                 items: Vec::new(),
+                second_step: None,
+                kdf_changed: false,
+                emails_sent: Arc::new(AtomicU32::new(0)),
             }
         }
 
         /// An account that was never logged in.
         pub(crate) fn logged_out() -> Self {
             Self { logged_in: false, ..Self::locked() }
+        }
+
+        /// Makes the server ask for `request` after the password.
+        pub(crate) fn asking_for(mut self, request: CodeRequest) -> Self {
+            self.second_step = Some(request);
+            self
+        }
+
+        /// Makes the server offer key derivation settings the device refuses by default.
+        pub(crate) fn with_changed_kdf(mut self) -> Self {
+            self.kdf_changed = true;
+            self
+        }
+
+        /// A counter of the login emails the server was asked for, to read after the
+        /// account went into a service.
+        pub(crate) fn emails_sent(&self) -> Arc<AtomicU32> {
+            Arc::clone(&self.emails_sent)
+        }
+
+        /// What the server makes of the email, the password and its key derivation.
+        fn check_credentials(
+            &self,
+            email: &str,
+            password: &str,
+            accept_kdf_change: bool,
+        ) -> Result<(), LoginError> {
+            if self.kdf_changed && !accept_kdf_change {
+                return Err(LoginError::KdfChanged(
+                    "(server KDF): expected the cached settings or stronger | received: weaker ones"
+                        .into(),
+                ));
+            }
+            if email != self.email || password != MASTER_PASSWORD {
+                return Err(LoginError::WrongCredentials);
+            }
+            Ok(())
         }
 
         /// Adds an SSH key item holding the unencrypted fixture key, with `policy`.
@@ -558,6 +724,45 @@ pub(crate) mod tests {
                         "(vault item): expected {item_id} | received: no such item"
                     ))
                 })
+        }
+
+        fn login(
+            &mut self,
+            email: &str,
+            password: &str,
+            code: Option<&LoginCode>,
+            accept_kdf_change: bool,
+        ) -> Result<(), LoginError> {
+            self.check_credentials(email, password, accept_kdf_change)?;
+            match (&self.second_step, code) {
+                (Some(request), None) => return Err(LoginError::CodeRequired(request.clone())),
+                (Some(request), Some(code))
+                    if code.request != *request || code.code != LOGIN_CODE =>
+                {
+                    return Err(LoginError::WrongCode);
+                }
+                _ => {}
+            }
+            self.logged_in = true;
+            self.unlocked = true;
+            Ok(())
+        }
+
+        fn send_login_email(
+            &self,
+            email: &str,
+            password: &str,
+            accept_kdf_change: bool,
+        ) -> Result<(), LoginError> {
+            self.check_credentials(email, password, accept_kdf_change)?;
+            self.emails_sent.fetch_add(1, Ordering::Relaxed);
+            Ok(())
+        }
+
+        fn logout(&mut self) -> Result<(), VaultError> {
+            self.logged_in = false;
+            self.unlocked = false;
+            Ok(())
         }
     }
 

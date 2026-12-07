@@ -5,7 +5,7 @@
 use std::fmt;
 use std::io::{Read, Write};
 
-use chaveiro_proto::{CallError, Client, Request, Response, VaultState};
+use chaveiro_proto::{CallError, Client, ControlError, ErrorCode, Request, Response, VaultState};
 
 use crate::cli::{Command, KeysFormat};
 use crate::render::{self, Style};
@@ -15,6 +15,8 @@ use crate::render::{self, Style};
 pub enum Failure {
     /// The call failed, or the daemon refused the request.
     Call(CallError),
+    /// A login met key derivation settings the daemon refuses unless told otherwise.
+    KdfChanged(ControlError),
     /// The daemon answered with a response of another kind than the request's.
     UnexpectedAnswer {
         /// The request that was sent.
@@ -28,6 +30,12 @@ impl fmt::Display for Failure {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Call(error) => write!(f, "{error}"),
+            Self::KdfChanged(refusal) => write!(
+                f,
+                "{refusal}\nNothing was sent to the server. If you changed these settings in the \
+                 web vault yourself, run `chaveiro vault login --accept-kdf-change`; if you did \
+                 not, the server may not be the one you think it is."
+            ),
             Self::UnexpectedAnswer { request } => write!(
                 f,
                 "(control response): expected the answer to \"{request}\" | received: an answer of another kind"
@@ -52,6 +60,10 @@ fn pretty_json<T: serde::Serialize>(value: &T) -> String {
 /// What `chaveiro vault unlock` says while the agent's dialog is open: the dialog may be
 /// behind other windows, and the command would look stuck.
 pub const UNLOCK_NOTICE: &str = "Type the master password in the chaveiro dialog.";
+
+/// What `chaveiro vault login` says while the agent's dialogs are open.
+pub const LOGIN_NOTICE: &str = "Type the master password in the chaveiro dialog. \
+                                It asks for a code next if the account needs one.";
 
 /// Sends what `command` needs to the daemon and returns the text to print. `notice` is
 /// given what the user should read while a request is still being carried out.
@@ -88,6 +100,26 @@ pub fn execute<S: Read + Write>(
             Request::VaultUnlock
         }
         Command::VaultLock => Request::VaultLock,
+        Command::VaultLogin { email, accept_kdf_change } => {
+            let Response::Vault(vault) = client.call(&Request::VaultStatus)? else {
+                return Err(Failure::UnexpectedAnswer { request: "vault-status" });
+            };
+            let session_is_good = vault.state != VaultState::LoggedOut && !vault.login_required;
+            let same_account = match (email, &vault.account) {
+                (Some(asked), Some(held)) => held.eq_ignore_ascii_case(asked.trim()),
+                _ => true,
+            };
+            if session_is_good && same_account {
+                return Ok(render::vault_logged_in(&vault, false));
+            }
+            // Another account than the one on the device opens no dialog: the agent
+            // answers that a logout comes first.
+            if !session_is_good {
+                notice(LOGIN_NOTICE);
+            }
+            Request::VaultLogin { email: email.clone(), accept_kdf_change: *accept_kdf_change }
+        }
+        Command::VaultLogout => Request::VaultLogout,
         Command::Log { lines, .. } => Request::AuditTail { limit: *lines },
         Command::Reload => Request::Reload,
         Command::Stop => Request::Stop,
@@ -95,7 +127,12 @@ pub fn execute<S: Read + Write>(
             return Err(Failure::NotForTheDaemon);
         }
     };
-    let response = client.call(&request)?;
+    let response = client.call(&request).map_err(|error| match error {
+        CallError::Refused(refusal) if refusal.code == ErrorCode::KdfChanged => {
+            Failure::KdfChanged(refusal)
+        }
+        other => Failure::Call(other),
+    })?;
     let text = match (command, response) {
         (Command::Status { json: true }, Response::Status(status)) => pretty_json(&status),
         (Command::Status { json: false }, Response::Status(status)) => {
@@ -115,6 +152,10 @@ pub fn execute<S: Read + Write>(
         }
         (Command::VaultUnlock, Response::Vault(vault)) => render::vault_unlocked(&vault, true),
         (Command::VaultLock, Response::Vault(vault)) => render::vault_locked(&vault),
+        (Command::VaultLogin { .. }, Response::Vault(vault)) => {
+            render::vault_logged_in(&vault, true)
+        }
+        (Command::VaultLogout, Response::Vault(_)) => render::vault_logged_out(),
         (Command::Log { json: true, .. }, Response::AuditTail { records }) => {
             render::audit_json_lines(&records)
         }
@@ -225,6 +266,87 @@ mod tests {
         let (result, _, notices) = converse(&Command::VaultUnlock, &[logged_out, no_account]);
         assert_eq!(result.unwrap_err().to_string(), "logged out");
         assert!(notices.is_empty(), "received: {notices:?}");
+    }
+
+    #[test]
+    fn vault_login_asks_the_agent_only_when_a_login_is_due() {
+        let login = |email: Option<&str>| Command::VaultLogin {
+            email: email.map(str::to_owned),
+            accept_kdf_change: false,
+        };
+        let logged_out = Response::Vault(sample_vault(VaultState::LoggedOut));
+        let locked = Response::Vault(sample_vault(VaultState::Locked));
+        let unlocked = Response::Vault(sample_vault(VaultState::Unlocked));
+
+        let (result, sent, notices) =
+            converse(&login(Some("ana@example.com")), &[logged_out, unlocked.clone()]);
+        assert_eq!(
+            result.unwrap(),
+            "Logged in as ana@example.com: the vault is unlocked, 2 SSH keys at hand.\n"
+        );
+        assert_eq!(
+            sent,
+            "{\"version\":1,\"request\":\"vault-status\"}\n{\"version\":1,\"request\":\"vault-login\",\"email\":\"ana@example.com\"}\n"
+        );
+        assert_eq!(notices, [LOGIN_NOTICE]);
+
+        // A good session, named in other letters or not named at all: nothing to do.
+        for email in [None, Some("ANA@example.com ")] {
+            let (result, sent, notices) = converse(&login(email), std::slice::from_ref(&locked));
+            assert!(result.unwrap().starts_with("Already logged in as ana@example.com."));
+            assert_eq!(sent, "{\"version\":1,\"request\":\"vault-status\"}\n");
+            assert!(notices.is_empty(), "received: {notices:?}");
+        }
+
+        // The server wants a new login although the device holds the account.
+        let stale = Response::Vault(VaultStatus {
+            login_required: true,
+            ..sample_vault(VaultState::Unlocked)
+        });
+        let (result, sent, notices) = converse(&login(None), &[stale, unlocked.clone()]);
+        assert!(result.unwrap().starts_with("Logged in as ana@example.com"));
+        assert!(
+            sent.ends_with("{\"version\":1,\"request\":\"vault-login\"}\n"),
+            "received: {sent}"
+        );
+        assert_eq!(notices, [LOGIN_NOTICE]);
+
+        // Another account: the agent is asked, and says a logout comes first. No dialog
+        // opens for that, so nothing announces one.
+        let other = Response::Error(ControlError::new(ErrorCode::Failed, "log out first"));
+        let (result, _, notices) = converse(&login(Some("bob@example.com")), &[unlocked, other]);
+        assert_eq!(result.unwrap_err().to_string(), "log out first");
+        assert!(notices.is_empty(), "received: {notices:?}");
+    }
+
+    #[test]
+    fn a_login_refused_for_its_key_derivation_says_how_to_accept_it() {
+        let logged_out = Response::Vault(sample_vault(VaultState::LoggedOut));
+        let refused = Response::Error(ControlError::new(
+            ErrorCode::KdfChanged,
+            "(server KDF): expected PBKDF2 600000 or stronger | received: PBKDF2 5000",
+        ));
+        let login = Command::VaultLogin { email: None, accept_kdf_change: false };
+        let (result, _, _) = converse(&login, &[logged_out, refused]);
+        assert_eq!(
+            result.unwrap_err().to_string(),
+            "(server KDF): expected PBKDF2 600000 or stronger | received: PBKDF2 5000\n\
+             Nothing was sent to the server. If you changed these settings in the web vault \
+             yourself, run `chaveiro vault login --accept-kdf-change`; if you did not, the \
+             server may not be the one you think it is."
+        );
+    }
+
+    #[test]
+    fn vault_logout_says_what_left_the_device() {
+        let logged_out = [Response::Vault(sample_vault(VaultState::LoggedOut))];
+        let (result, sent, notices) = converse(&Command::VaultLogout, &logged_out);
+        assert_eq!(
+            result.unwrap(),
+            "Logged out: the account's offline copy and session are off this device.\n"
+        );
+        assert_eq!(sent, "{\"version\":1,\"request\":\"vault-logout\"}\n");
+        assert!(notices.is_empty());
     }
 
     #[test]

@@ -35,6 +35,11 @@ multiple_unsafe_ops_per_block = "warn"
 # Workspace crates.
 chaveiro-prompt-proto = { path = "crates/chaveiro-prompt-proto", version = "0.1.0" }
 chaveiro-ssh-parse = { path = "crates/chaveiro-ssh-parse", version = "0.1.0" }
+chaveiro-peercred = { path = "crates/chaveiro-peercred", version = "0.1.0" }
+
+# External crates. Features are chosen by each member.
+libc = "0.2.191"
+windows-sys = "0.101.0"
 
 # External crates. Features stay minimal; each crate turns on what it needs.
 serde = { version = "1.0", features = ["derive"] }

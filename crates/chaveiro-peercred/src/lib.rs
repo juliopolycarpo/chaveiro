@@ -1,0 +1,274 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+//! Who is on the other end of a local socket or pipe.
+//!
+//! A local server that makes access decisions per client needs to name the client process
+//! and to be sure that the name still belongs to that client when it is shown. A process ID
+//! alone does not give that: the client can exit and the ID can be handed to an unrelated
+//! process before the server reads `/proc` or opens the process.
+//!
+//! [`Peer`] captures the client at accept time together with an OS handle that pins its
+//! identity:
+//!
+//! - Linux: `SO_PEERCRED` for the PID, UID and GID, and a pidfd from `SO_PEERPIDFD`
+//!   (kernel 6.5 or later). On older kernels the start time read from `/proc/<pid>/stat`
+//!   at accept time stands in for the pidfd.
+//! - Windows: `GetNamedPipeClientProcessId`, then a process handle opened immediately.
+//!   Windows does not reuse a PID while a handle to its process is open.
+//!
+//! [`Peer::process`] returns a [`ProcessInfo`] snapshot only after checking it against the
+//! pinned identity, and fails once the peer has exited. [`ProcessInfo::ancestors`] walks the
+//! parent chain for process-tree policies. Other platforms compile, and every call there
+//! returns [`std::io::ErrorKind::Unsupported`].
+//!
+//! ```
+//! # #[cfg(target_os = "linux")]
+//! # fn main() -> std::io::Result<()> {
+//! use chaveiro_peercred::Peer;
+//! use std::os::unix::net::UnixStream;
+//!
+//! let (server_end, _client_end) = UnixStream::pair()?;
+//! let peer = Peer::of_unix_stream(&server_end)?;
+//! assert_eq!(peer.process_id(), std::process::id());
+//! assert!(peer.is_alive());
+//!
+//! let process = peer.process()?;
+//! let parents = process.ancestors(8);
+//! println!("{} ({}), started by {:?}", process.name, process.process_id, parents.first());
+//! # Ok(())
+//! # }
+//! # #[cfg(not(target_os = "linux"))]
+//! # fn main() {}
+//! ```
+
+use std::io;
+use std::path::PathBuf;
+
+#[cfg(target_os = "linux")]
+mod linux;
+#[cfg(any(target_os = "linux", test))]
+mod proc_stat;
+// Two attributes, because clippy only treats a bare `cfg(test)` as test code.
+#[cfg(test)]
+#[cfg(any(target_os = "linux", windows))]
+mod test_support;
+#[cfg(not(any(target_os = "linux", windows)))]
+mod unsupported;
+#[cfg(windows)]
+mod windows;
+
+#[cfg(target_os = "linux")]
+use linux as sys;
+#[cfg(not(any(target_os = "linux", windows)))]
+use unsupported as sys;
+#[cfg(windows)]
+use windows as sys;
+
+/// Identity of the process at the other end of a local connection, captured at accept time.
+///
+/// Holds an OS handle (a pidfd on Linux, a process handle on Windows) for as long as it
+/// lives, so drop it when the connection closes.
+#[derive(Debug)]
+pub struct Peer {
+    process_id: u32,
+    user_id: Option<u32>,
+    group_id: Option<u32>,
+    pin: sys::Pin,
+}
+
+impl Peer {
+    /// Identifies the process on the other end of a connected Unix stream socket.
+    ///
+    /// Call it right after `accept`: the kernel records the peer when it connects, and the
+    /// pidfd taken here keeps that record from going stale. If the peer has already exited
+    /// the call still succeeds, and [`Peer::is_alive`] reports `false`.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the socket has no peer credentials, if the peer's PID is not visible in this
+    /// PID namespace, and with [`io::ErrorKind::Unsupported`] on Unixes other than Linux.
+    #[cfg(unix)]
+    pub fn of_unix_stream(stream: &std::os::unix::net::UnixStream) -> io::Result<Peer> {
+        sys::peer_of_unix_stream(stream)
+    }
+
+    /// Identifies the client of a connected named pipe, given the server end.
+    ///
+    /// Call it right after `ConnectNamedPipe`. The client process is opened immediately;
+    /// a client that exited before this call and whose PID was already reused cannot be
+    /// told apart, so a server that cares should exchange a message first.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the handle is not a connected pipe server end or the client process cannot
+    /// be opened with `PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE`.
+    #[cfg(windows)]
+    pub fn of_named_pipe(server_end: std::os::windows::io::BorrowedHandle<'_>) -> io::Result<Peer> {
+        sys::peer_of_named_pipe(server_end)
+    }
+
+    /// PID of the peer as reported by the kernel at connect time.
+    pub fn process_id(&self) -> u32 {
+        self.process_id
+    }
+
+    /// Effective UID of the peer at connect time. `None` on Windows.
+    pub fn user_id(&self) -> Option<u32> {
+        self.user_id
+    }
+
+    /// Effective GID of the peer at connect time. `None` on Windows.
+    pub fn group_id(&self) -> Option<u32> {
+        self.group_id
+    }
+
+    /// Whether the peer process is still running. A zombie counts as exited.
+    pub fn is_alive(&self) -> bool {
+        sys::is_alive(&self.pin, self.process_id)
+    }
+
+    /// Snapshot of the peer process, verified against the pinned handle so a recycled PID
+    /// is never described.
+    ///
+    /// # Errors
+    ///
+    /// Fails with [`io::ErrorKind::NotFound`] once the peer has exited or its PID belongs to
+    /// another process, and with the underlying error if the process cannot be read.
+    pub fn process(&self) -> io::Result<ProcessInfo> {
+        sys::describe_pinned(&self.pin, self.process_id)
+    }
+}
+
+/// A snapshot of one process.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProcessInfo {
+    /// The process ID.
+    pub process_id: u32,
+    /// The parent's PID; `None` when the process has no parent (PID 0 on either OS).
+    pub parent_process_id: Option<u32>,
+    /// File name of the executable. On Linux, the kernel's 15-byte `comm` when the
+    /// executable link cannot be read (another user's process, a kernel thread, a zombie).
+    pub name: String,
+    /// Full path of the executable, when readable. On Linux a deleted executable keeps the
+    /// kernel's ` (deleted)` suffix.
+    pub executable: Option<PathBuf>,
+    /// Arguments, starting with `argv[0]`; `None` when unreadable or empty.
+    pub command_line: Option<Vec<String>>,
+    /// Opaque start time, only comparable between processes on the same host: clock ticks
+    /// since boot on Linux, the creation `FILETIME` on Windows.
+    pub start_time: Option<u64>,
+    /// Process group ID. Unix only.
+    pub process_group_id: Option<u32>,
+    /// Unix session ID, or the Windows terminal-services session ID.
+    pub session_id: Option<u32>,
+}
+
+impl ProcessInfo {
+    /// Reads the process with this PID now.
+    ///
+    /// Nothing pins the PID, so the result describes whichever process holds it at the time
+    /// of the call. Use [`Peer::process`] for a connection's peer.
+    ///
+    /// # Errors
+    ///
+    /// Fails if no process has this PID, if it cannot be opened or read, and with
+    /// [`io::ErrorKind::Unsupported`] on platforms other than Linux and Windows.
+    pub fn of(process_id: u32) -> io::Result<ProcessInfo> {
+        sys::describe(process_id)
+    }
+
+    /// Parent, grandparent, and so on, nearest first, at most `limit` entries.
+    ///
+    /// Stops before PID 0 and 1, at a process that cannot be read, and at a "parent" that
+    /// started after its child: Windows hands an exited parent's PID to new processes, and
+    /// a PID that changed hands is not part of this tree.
+    pub fn ancestors(&self, limit: usize) -> Vec<ProcessInfo> {
+        let mut chain: Vec<ProcessInfo> = Vec::new();
+        let mut child_id = self.process_id;
+        let mut child_start = self.start_time;
+        let mut next = self.parent_process_id;
+        while chain.len() < limit {
+            let Some(parent_id) = next.filter(|&id| id > 1 && id != child_id) else {
+                break;
+            };
+            let Ok(parent) = ProcessInfo::of(parent_id) else {
+                break;
+            };
+            if !started_no_later(parent.start_time, child_start) {
+                break;
+            }
+            child_id = parent.process_id;
+            child_start = parent.start_time;
+            next = parent.parent_process_id;
+            chain.push(parent);
+        }
+        chain
+    }
+}
+
+/// Whether a parent with start time `parent` can have created a child started at `child`.
+/// An unknown start time cannot rule out a reused PID, so it fails the check.
+fn started_no_later(parent: Option<u64>, child: Option<u64>) -> bool {
+    matches!((parent, child), (Some(parent), Some(child)) if parent <= child)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parent_started_after_child_is_rejected() {
+        assert!(started_no_later(Some(10), Some(10)));
+        assert!(started_no_later(Some(9), Some(10)));
+        assert!(!started_no_later(Some(11), Some(10)));
+        assert!(!started_no_later(None, Some(10)));
+        assert!(!started_no_later(Some(10), None));
+    }
+}
+
+/// Tests that read real processes, on the platforms that have a backend.
+#[cfg(test)]
+#[cfg(any(target_os = "linux", windows))]
+mod live_tests {
+    use super::*;
+
+    #[test]
+    fn describes_the_current_process() {
+        let info = ProcessInfo::of(std::process::id()).unwrap();
+        assert_eq!(info.process_id, std::process::id());
+        assert_eq!(info.name, test_support::current_executable_name());
+        assert!(info.start_time.is_some(), "expected a start time | received: {info:?}");
+        assert!(info.parent_process_id.is_some(), "expected a parent | received: {info:?}");
+        assert!(
+            info.command_line.as_ref().is_some_and(|arguments| !arguments.is_empty()),
+            "expected a non-empty command line | received: {info:?}"
+        );
+    }
+
+    #[test]
+    fn unknown_process_id_is_an_error_naming_it() {
+        let error = ProcessInfo::of(u32::MAX).unwrap_err();
+        assert!(
+            error.to_string().contains(&u32::MAX.to_string()),
+            "expected the PID in the message | received: {error}"
+        );
+    }
+
+    #[test]
+    fn ancestors_start_at_the_parent_and_respect_the_limit() {
+        let info = ProcessInfo::of(std::process::id()).unwrap();
+        assert!(info.ancestors(0).is_empty());
+
+        let parents = info.ancestors(1);
+        assert_eq!(parents.len(), 1, "expected the test runner as parent | received: {parents:?}");
+        assert_eq!(Some(parents[0].process_id), info.parent_process_id);
+        assert!(parents[0].start_time <= info.start_time);
+
+        let chain = info.ancestors(64);
+        assert!(chain.len() <= 64);
+        assert!(chain.iter().all(|ancestor| ancestor.process_id > 1));
+        for pair in chain.windows(2) {
+            assert_eq!(Some(pair[1].process_id), pair[0].parent_process_id);
+        }
+    }
+}

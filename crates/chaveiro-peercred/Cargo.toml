@@ -1,0 +1,36 @@
+[package]
+name = "chaveiro-peercred"
+description = "Identify the process on the other end of a Unix socket or Windows named pipe, pinned so a recycled PID is never described"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+license = "MIT OR Apache-2.0"
+readme = "README.md"
+keywords = ["peercred", "named-pipe", "unix-socket", "process", "pidfd"]
+categories = ["os", "os::linux-apis", "os::windows-apis"]
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true, features = [
+    "Wdk_System_Threading",
+    "Win32_Foundation",
+    "Win32_System_Kernel",
+    "Win32_System_Pipes",
+    "Win32_System_RemoteDesktop",
+    "Win32_System_Threading",
+    "Win32_UI_Shell",
+] }
+
+[target.'cfg(windows)'.dev-dependencies]
+# The tests create their own pipe servers.
+windows-sys = { workspace = true, features = [
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_IO",
+] }
+
+[lints]
+workspace = true

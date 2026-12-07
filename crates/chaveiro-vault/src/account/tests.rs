@@ -530,6 +530,31 @@ fn a_sync_with_a_weaker_kdf_is_refused_and_leaves_the_cache() {
     assert_eq!(index.kdf.iterations, 600_000);
 }
 
+/// Regression: the session was written into a fixed 4096-byte buffer; a larger session
+/// made it grow and left an unwiped copy of the tokens behind.
+#[test]
+fn a_large_session_is_written_without_growing_its_buffer() {
+    // Control characters are the worst case: JSON writes each as six bytes.
+    let token = "\u{1}".repeat(8000);
+    let session = Session {
+        access_token: Zeroizing::new(token.clone()),
+        expires_at: u64::MAX,
+        refresh_token: None,
+        client_id: Some("user.1".into()),
+        client_secret: Some(Zeroizing::new(token)),
+    };
+    let bytes = session.to_json().unwrap();
+    assert_eq!(
+        bytes.capacity(),
+        session.json_capacity(),
+        "expected a buffer that never grew | received: {} bytes of JSON in a capacity of {}",
+        bytes.len(),
+        bytes.capacity()
+    );
+    let parsed: Session = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(parsed.access_token.len(), 8000);
+}
+
 #[test]
 fn api_key_logins_renew_with_the_key() {
     let harness = Harness::new("apikey");

@@ -38,6 +38,8 @@ chaveiro-agent 0.1.0 · pid 79497 · up 2h 14m
   keys      2 served, 1 unlocked
   agent     /run/user/1000/chaveiro/agent.sock
   config    /home/ana/.config/chaveiro/config.toml
+  prompter  /usr/bin/chaveiro-prompt
+  hardened  2 measures in effect
 
 problems
   old  (key file): expected a readable file at /home/ana/.ssh/id_old | received: No such file or directory (os error 2)

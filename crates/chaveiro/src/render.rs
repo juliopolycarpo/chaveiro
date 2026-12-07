@@ -136,11 +136,21 @@ pub fn status(style: Style, status: &DaemonStatus) -> String {
     }
     rows.push(("config", status.config_file.clone()));
     rows.push(("prompter", prompter));
+    rows.push(("hardened", hardening(style, &status.hardening)));
     for (label, value) in rows {
         let _ = writeln!(out, "  {}  {value}", style.paint(Tone::Dim, &format!("{label:<8}")));
     }
     out.push_str(&problems_section(style, &status.problems));
     out
+}
+
+/// How much of the daemon's self-protection is in effect. The names are in `--json`.
+fn hardening(style: Style, measures: &[String]) -> String {
+    match measures.len() {
+        0 => style.paint(Tone::Warning, "no (other programs of yours can read the agent's memory)"),
+        1 => "1 measure in effect".to_owned(),
+        count => format!("{count} measures in effect"),
+    }
 }
 
 /// `chaveiro ssh keys`.
@@ -353,6 +363,7 @@ mod tests {
             prompter_available: true,
             keys: 2,
             unlocked_keys: 1,
+            hardening: vec!["not_dumpable".into(), "core_size_zeroed".into()],
             problems: Vec::new(),
         }
     }
@@ -383,8 +394,21 @@ mod tests {
              \x20 keys      2 served, 1 unlocked\n\
              \x20 agent     /run/user/1000/chaveiro/agent.sock\n\
              \x20 config    /home/ana/.config/chaveiro/config.toml\n\
-             \x20 prompter  /usr/bin/chaveiro-prompt\n"
+             \x20 prompter  /usr/bin/chaveiro-prompt\n\
+             \x20 hardened  2 measures in effect\n"
         );
+    }
+
+    #[test]
+    fn status_warns_when_the_daemon_is_not_hardened() {
+        let unprotected = DaemonStatus { hardening: Vec::new(), ..sample_status() };
+        let text = status(Style::PLAIN, &unprotected);
+        assert!(
+            text.contains("  hardened  no (other programs of yours can read the agent's memory)\n"),
+            "received:\n{text}"
+        );
+        let one = DaemonStatus { hardening: vec!["not_dumpable".into()], ..sample_status() };
+        assert!(status(Style::PLAIN, &one).contains("  hardened  1 measure in effect\n"));
     }
 
     #[test]

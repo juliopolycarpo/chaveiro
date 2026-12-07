@@ -183,6 +183,7 @@ mod tests {
             prompter_available: true,
             keys: 1,
             unlocked_keys: 0,
+            hardening: Vec::new(),
             problems: Vec::new(),
         }
     }
@@ -192,7 +193,7 @@ mod tests {
         let cases = [
             (
                 Command::Status { json: false },
-                Response::Status(sample_status()),
+                Response::Status(Box::new(sample_status())),
                 "{\"version\":1,\"request\":\"status\"}\n",
             ),
             (
@@ -236,7 +237,7 @@ mod tests {
         let parsed: Vec<SshKey> = serde_json::from_str(&json).unwrap();
         assert_eq!(parsed, [sample_key()]);
 
-        let status = Response::Status(sample_status());
+        let status = Response::Status(Box::new(sample_status()));
         let text = run(&Command::Status { json: false }, &status).unwrap();
         assert!(text.starts_with("chaveiro-agent 0.1.0 · pid 7 · up 1m\n"), "received: {text}");
         let json = run(&Command::Status { json: true }, &status).unwrap();

@@ -9,6 +9,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use chaveiro_core::engine::Protection;
+use chaveiro_core::policy::KeyPolicy;
 use chaveiro_core::secret::SecretBytes;
 use ssh_key::private::KeypairData;
 use ssh_key::public::KeyData;
@@ -184,6 +185,18 @@ pub trait KeySource: Send + Sync {
     /// Produces the private key in OpenSSH binary encoding, given the secret that
     /// [`KeySource::protection`] names.
     fn unlock(&self, secret: Option<&str>) -> Result<SecretBytes, UnlockError>;
+
+    /// The policy the key carries, when the source knows it better than whoever listed
+    /// the key.
+    ///
+    /// A vault key is listed with a cautious default while the vault is locked, because
+    /// the item's own policy cannot be trusted before the vault is decrypted. Once it is,
+    /// the source answers with the real one, and the agent decides with that from then
+    /// on, even for a request whose dialog did the unlocking. `None` means the listed
+    /// policy stands.
+    fn policy_now(&self) -> Option<KeyPolicy> {
+        None
+    }
 }
 
 /// A private key in an OpenSSH file, read in place every time it is unlocked.

@@ -1,0 +1,293 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+//! Unix: a stream socket inside a directory only its owner can enter.
+
+#![allow(unsafe_code)]
+
+use std::fs::{self, DirBuilder, Permissions};
+use std::io::{self, Read, Write};
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, PermissionsExt};
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::{Path, PathBuf};
+
+use chaveiro_peercred::Peer;
+
+use super::unsupported_endpoint;
+use crate::paths::Endpoint;
+
+/// The effective user id of this process.
+pub(crate) fn effective_user_id() -> u32 {
+    // SAFETY: `geteuid` takes no arguments, touches no memory and cannot fail.
+    unsafe { libc::geteuid() }
+}
+
+fn socket_path(endpoint: &Endpoint) -> io::Result<&Path> {
+    match endpoint {
+        Endpoint::UnixSocket(path) => Ok(path),
+        Endpoint::NamedPipe(_) => Err(unsupported_endpoint(endpoint, "a Unix socket path")),
+    }
+}
+
+#[derive(Debug)]
+pub(super) struct Listener {
+    listener: UnixListener,
+    path: PathBuf,
+    // Device and inode of the socket this listener created, so dropping it never removes
+    // a socket a newer listener bound at the same path.
+    identity: (u64, u64),
+}
+
+impl Listener {
+    pub(super) fn bind(endpoint: &Endpoint) -> io::Result<Self> {
+        let path = socket_path(endpoint)?;
+        let directory =
+            path.parent().filter(|parent| !parent.as_os_str().is_empty()).ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!(
+                        "(socket path): expected a path inside a directory | received: {}",
+                        path.display()
+                    ),
+                )
+            })?;
+        prepare_private_directory(directory)?;
+
+        match fs::symlink_metadata(path) {
+            Ok(metadata) if metadata.file_type().is_socket() => {
+                if UnixStream::connect(path).is_ok() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::AddrInUse,
+                        format!(
+                            "(socket {}): expected no listener | received: one is accepting connections",
+                            path.display()
+                        ),
+                    ));
+                }
+                // Left behind by a listener that did not exit cleanly.
+                fs::remove_file(path)?;
+            }
+            Ok(_) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    format!(
+                        "(socket path {}): expected a socket or nothing | received: another kind of file",
+                        path.display()
+                    ),
+                ));
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+
+        let listener = UnixListener::bind(path)?;
+        // The directory already keeps other users out; the mode is for anything that
+        // inspects the socket itself.
+        fs::set_permissions(path, Permissions::from_mode(0o600))?;
+        let metadata = fs::symlink_metadata(path)?;
+        Ok(Self { listener, path: path.to_owned(), identity: (metadata.dev(), metadata.ino()) })
+    }
+
+    pub(super) fn accept(&self) -> io::Result<Stream> {
+        self.listener.accept().map(|(stream, _address)| Stream { stream })
+    }
+}
+
+impl Drop for Listener {
+    fn drop(&mut self) {
+        let still_ours = fs::symlink_metadata(&self.path)
+            .is_ok_and(|metadata| (metadata.dev(), metadata.ino()) == self.identity);
+        if still_ours {
+            let _ = fs::remove_file(&self.path);
+        }
+    }
+}
+
+/// Creates `directory` for this user alone, or checks that an existing one is.
+fn prepare_private_directory(directory: &Path) -> io::Result<()> {
+    DirBuilder::new().recursive(true).mode(0o700).create(directory)?;
+    // `symlink_metadata`: a symlink planted where the directory should be is refused, not
+    // followed.
+    let metadata = fs::symlink_metadata(directory)?;
+    let refuse = |what: &str, expected: String, received: String| {
+        Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "({what} of {}): expected {expected} | received: {received}",
+                directory.display()
+            ),
+        ))
+    };
+    if !metadata.is_dir() {
+        return refuse("kind", "a directory".to_owned(), "something else".to_owned());
+    }
+    let user_id = effective_user_id();
+    if metadata.uid() != user_id {
+        return refuse("owner", format!("uid {user_id}"), format!("uid {}", metadata.uid()));
+    }
+    if metadata.mode() & 0o077 != 0 {
+        // Ours but open to others, as a directory made by hand often is.
+        fs::set_permissions(directory, Permissions::from_mode(0o700))?;
+    }
+    Ok(())
+}
+
+#[derive(Debug)]
+pub(super) struct Stream {
+    stream: UnixStream,
+}
+
+impl Stream {
+    pub(super) fn connect(endpoint: &Endpoint) -> io::Result<Self> {
+        let path = socket_path(endpoint)?;
+        let stream = UnixStream::connect(path)?;
+        let user_id = effective_user_id();
+        // Who is listening, from the kernel where it tells, else from the owner of the
+        // socket file: only that user can have bound it.
+        let listener_user_id = match Peer::of_unix_stream(&stream) {
+            Ok(peer) => peer.user_id(),
+            Err(error) if error.kind() == io::ErrorKind::Unsupported => None,
+            Err(error) => return Err(error),
+        };
+        let listener_user_id = match listener_user_id {
+            Some(listener_user_id) => listener_user_id,
+            None => fs::metadata(path)?.uid(),
+        };
+        if listener_user_id != user_id {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!(
+                    "(listener of {}): expected uid {user_id} | received: uid {listener_user_id}",
+                    path.display()
+                ),
+            ));
+        }
+        Ok(Self { stream })
+    }
+
+    pub(super) fn peer(&self) -> io::Result<Peer> {
+        Peer::of_unix_stream(&self.stream)
+    }
+
+    pub(super) fn peer_has_hung_up(&self) -> bool {
+        let mut poll = libc::pollfd { fd: self.stream.as_raw_fd(), events: 0, revents: 0 };
+        // SAFETY: `poll` points to one valid pollfd for the duration of the call, and a
+        // zero timeout returns at once.
+        let ready = unsafe { libc::poll(&raw mut poll, 1, 0) };
+        // POLLHUP means both directions are closed. A client that only shut down its
+        // writing side after sending a request is still waiting for the reply.
+        ready > 0 && poll.revents & (libc::POLLHUP | libc::POLLERR) != 0
+    }
+}
+
+impl Read for Stream {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        self.stream.read(buffer)
+    }
+}
+
+impl Write for Stream {
+    fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
+        self.stream.write(buffer)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.stream.flush()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::Shutdown;
+
+    use super::*;
+    use crate::ipc::tests::{remove, unique_endpoint};
+
+    fn path_of(endpoint: &Endpoint) -> &Path {
+        socket_path(endpoint).unwrap()
+    }
+
+    #[test]
+    fn socket_and_directory_are_private_to_the_user() {
+        let endpoint = unique_endpoint("modes");
+        let _listener = Listener::bind(&endpoint).unwrap();
+        let path = path_of(&endpoint);
+        assert_eq!(fs::metadata(path).unwrap().mode() & 0o777, 0o600);
+        assert_eq!(fs::metadata(path.parent().unwrap()).unwrap().mode() & 0o777, 0o700);
+        remove(&endpoint);
+    }
+
+    #[test]
+    fn directory_open_to_others_is_tightened() {
+        let endpoint = unique_endpoint("loose");
+        let directory = path_of(&endpoint).parent().unwrap();
+        fs::create_dir_all(directory).unwrap();
+        fs::set_permissions(directory, Permissions::from_mode(0o755)).unwrap();
+        let _listener = Listener::bind(&endpoint).unwrap();
+        assert_eq!(fs::metadata(directory).unwrap().mode() & 0o777, 0o700);
+        remove(&endpoint);
+    }
+
+    #[test]
+    fn symlink_in_place_of_the_directory_is_refused() {
+        let endpoint = unique_endpoint("symlink");
+        let directory = path_of(&endpoint).parent().unwrap();
+        let target = directory.with_extension("target");
+        fs::create_dir_all(&target).unwrap();
+        std::os::unix::fs::symlink(&target, directory).unwrap();
+
+        let error = Listener::bind(&endpoint).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+        assert!(error.to_string().contains("expected a directory"), "received: {error}");
+        fs::remove_file(directory).unwrap();
+        fs::remove_dir_all(target).unwrap();
+    }
+
+    #[test]
+    fn stale_socket_is_replaced_and_other_files_are_not() {
+        let endpoint = unique_endpoint("stale");
+        let path = path_of(&endpoint);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        // A bound socket whose listener is gone.
+        drop(UnixListener::bind(path).unwrap());
+        assert!(path.exists());
+        drop(Listener::bind(&endpoint).unwrap());
+
+        fs::write(path, b"not a socket").unwrap();
+        let error = Listener::bind(&endpoint).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::AlreadyExists, "received: {error}");
+        assert_eq!(fs::read(path).unwrap(), b"not a socket");
+        remove(&endpoint);
+    }
+
+    #[test]
+    fn dropping_the_listener_removes_its_socket() {
+        let endpoint = unique_endpoint("cleanup");
+        let listener = Listener::bind(&endpoint).unwrap();
+        assert!(path_of(&endpoint).exists());
+        drop(listener);
+        assert!(!path_of(&endpoint).exists());
+        remove(&endpoint);
+    }
+
+    #[test]
+    fn half_closed_client_is_not_a_hang_up() {
+        let endpoint = unique_endpoint("halfclose");
+        let listener = Listener::bind(&endpoint).unwrap();
+        let client = Stream::connect(&endpoint).unwrap();
+        let server = listener.accept().unwrap();
+
+        client.stream.shutdown(Shutdown::Write).unwrap();
+        assert!(!server.peer_has_hung_up());
+        remove(&endpoint);
+    }
+
+    #[test]
+    fn effective_user_id_matches_the_owner_of_a_new_file() {
+        let endpoint = unique_endpoint("uid");
+        let directory = path_of(&endpoint).parent().unwrap();
+        fs::create_dir_all(directory).unwrap();
+        assert_eq!(fs::metadata(directory).unwrap().uid(), effective_user_id());
+        remove(&endpoint);
+    }
+}

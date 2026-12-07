@@ -131,6 +131,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "chaveiro-platform"
+version = "0.1.0"
+dependencies = [
+ "chaveiro-peercred",
+ "libc",
+ "windows-sys",
+]
+
+[[package]]
 name = "chaveiro-prompt-proto"
 version = "0.1.0"
 dependencies = [

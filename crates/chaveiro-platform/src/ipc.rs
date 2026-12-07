@@ -1,0 +1,274 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+//! The local transport: a byte stream between two processes of the same user.
+//!
+//! On Unix it is a socket in a directory only the user can enter. On Windows it is a named
+//! pipe whose access list names the user alone and which refuses remote clients. In both
+//! cases the connecting side checks that the listener belongs to the same user before it
+//! sends anything, because a pipe name or a `/tmp` path can be taken by someone else first.
+
+use std::io::{self, Read, Write};
+
+use chaveiro_peercred::Peer;
+
+use crate::paths::Endpoint;
+
+#[cfg(unix)]
+mod unix;
+#[cfg(windows)]
+mod windows;
+
+#[cfg(unix)]
+use unix as sys;
+#[cfg(windows)]
+use windows as sys;
+
+#[cfg(unix)]
+pub(crate) use unix::effective_user_id;
+
+/// Accepts connections on an [`Endpoint`].
+#[derive(Debug)]
+pub struct Listener {
+    inner: sys::Listener,
+}
+
+impl Listener {
+    /// Starts listening.
+    ///
+    /// # Errors
+    ///
+    /// [`io::ErrorKind::AddrInUse`] when something already listens there, and
+    /// [`io::ErrorKind::Unsupported`] for an endpoint of another system's kind.
+    pub fn bind(endpoint: &Endpoint) -> io::Result<Self> {
+        sys::Listener::bind(endpoint).map(|inner| Self { inner })
+    }
+
+    /// Waits for the next client.
+    pub fn accept(&self) -> io::Result<Stream> {
+        self.inner.accept().map(|inner| Stream { inner })
+    }
+}
+
+/// One connection.
+#[derive(Debug)]
+pub struct Stream {
+    inner: sys::Stream,
+}
+
+impl Stream {
+    /// Connects to a listener owned by the current user.
+    ///
+    /// # Errors
+    ///
+    /// [`io::ErrorKind::NotFound`] or [`io::ErrorKind::ConnectionRefused`] when nothing
+    /// listens, and [`io::ErrorKind::PermissionDenied`] when the listener belongs to
+    /// another user.
+    pub fn connect(endpoint: &Endpoint) -> io::Result<Self> {
+        sys::Stream::connect(endpoint).map(|inner| Self { inner })
+    }
+
+    /// Identifies the process on the other end. Call it on an accepted connection, right
+    /// after accepting.
+    pub fn peer(&self) -> io::Result<Peer> {
+        self.inner.peer()
+    }
+
+    /// Whether the other end has closed the connection, checked without reading.
+    ///
+    /// A request that waits on the user polls this, so a dialog does not outlive the
+    /// client that asked for it.
+    #[must_use]
+    pub fn peer_has_hung_up(&self) -> bool {
+        self.inner.peer_has_hung_up()
+    }
+}
+
+impl Read for Stream {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        self.inner.read(buffer)
+    }
+}
+
+impl Write for Stream {
+    fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
+        self.inner.write(buffer)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+/// The error for an endpoint this system cannot serve.
+fn unsupported_endpoint(endpoint: &Endpoint, expected: &str) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::Unsupported,
+        format!("(endpoint): expected {expected} | received: {endpoint}"),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    use std::thread;
+    use std::time::{Duration, Instant};
+
+    use super::*;
+
+    /// An endpoint no other test or process uses.
+    pub(super) fn unique_endpoint(label: &str) -> Endpoint {
+        static COUNTER: AtomicU32 = AtomicU32::new(0);
+        let name = format!(
+            "chaveiro-test-{label}-{}-{}",
+            std::process::id(),
+            COUNTER.fetch_add(1, Ordering::Relaxed)
+        );
+        if cfg!(windows) {
+            Endpoint::NamedPipe(name)
+        } else {
+            Endpoint::UnixSocket(std::env::temp_dir().join(name).join("test.sock"))
+        }
+    }
+
+    pub(super) fn remove(endpoint: &Endpoint) {
+        if let Endpoint::UnixSocket(path) = endpoint
+            && let Some(directory) = path.parent()
+        {
+            let _ = std::fs::remove_dir_all(directory);
+        }
+    }
+
+    fn wait_until(what: &str, condition: impl Fn() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !condition() {
+            assert!(
+                Instant::now() < deadline,
+                "(wait): expected {what} within 5s | received: timeout"
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn bytes_travel_both_ways_and_the_peer_is_this_process() {
+        let endpoint = unique_endpoint("echo");
+        let listener = Listener::bind(&endpoint).unwrap();
+
+        let client = thread::spawn({
+            let endpoint = endpoint.clone();
+            move || {
+                let mut stream = Stream::connect(&endpoint).unwrap();
+                stream.write_all(b"ping").unwrap();
+                let mut reply = [0_u8; 4];
+                stream.read_exact(&mut reply).unwrap();
+                reply
+            }
+        });
+
+        let mut server = listener.accept().unwrap();
+        assert_eq!(server.peer().unwrap().process_id(), std::process::id());
+        let mut request = [0_u8; 4];
+        server.read_exact(&mut request).unwrap();
+        assert_eq!(&request, b"ping");
+        server.write_all(b"pong").unwrap();
+        assert_eq!(&client.join().unwrap(), b"pong");
+        remove(&endpoint);
+    }
+
+    #[test]
+    fn several_clients_are_served_one_after_another() {
+        let endpoint = unique_endpoint("many");
+        let listener = Listener::bind(&endpoint).unwrap();
+        let clients: Vec<_> = (0..8_u8)
+            .map(|index| {
+                let endpoint = endpoint.clone();
+                thread::spawn(move || {
+                    let mut stream = Stream::connect(&endpoint).unwrap();
+                    stream.write_all(&[index]).unwrap();
+                    let mut reply = [0_u8; 1];
+                    stream.read_exact(&mut reply).unwrap();
+                    assert_eq!(reply[0], index + 100);
+                })
+            })
+            .collect();
+        for _ in 0..8 {
+            let mut server = listener.accept().unwrap();
+            let mut request = [0_u8; 1];
+            server.read_exact(&mut request).unwrap();
+            server.write_all(&[request[0] + 100]).unwrap();
+        }
+        for client in clients {
+            client.join().unwrap();
+        }
+        remove(&endpoint);
+    }
+
+    #[test]
+    fn hang_up_is_seen_without_reading() {
+        let endpoint = unique_endpoint("hangup");
+        let listener = Listener::bind(&endpoint).unwrap();
+        let client = Stream::connect(&endpoint).unwrap();
+        let server = listener.accept().unwrap();
+
+        assert!(!server.peer_has_hung_up());
+        drop(client);
+        wait_until("the server to see the client gone", || server.peer_has_hung_up());
+        remove(&endpoint);
+    }
+
+    #[test]
+    fn data_sent_before_closing_is_still_readable() {
+        let endpoint = unique_endpoint("drain");
+        let listener = Listener::bind(&endpoint).unwrap();
+        let client = Stream::connect(&endpoint).unwrap();
+        let mut server = listener.accept().unwrap();
+        server.write_all(b"last words").unwrap();
+        drop(server);
+
+        let mut client = client;
+        let mut received = Vec::new();
+        client.read_to_end(&mut received).unwrap();
+        assert_eq!(received, b"last words");
+        remove(&endpoint);
+    }
+
+    #[test]
+    fn second_listener_on_the_same_endpoint_is_refused() {
+        let endpoint = unique_endpoint("taken");
+        let _listener = Listener::bind(&endpoint).unwrap();
+        let error = Listener::bind(&endpoint).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::AddrInUse, "received: {error}");
+        remove(&endpoint);
+    }
+
+    #[test]
+    fn connecting_to_nothing_fails_as_not_found_or_refused() {
+        let endpoint = unique_endpoint("nobody");
+        let error = Stream::connect(&endpoint).unwrap_err();
+        assert!(
+            matches!(error.kind(), io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused),
+            "(connect error): expected NotFound | ConnectionRefused | received: {error:?}"
+        );
+    }
+
+    #[test]
+    fn endpoint_of_the_other_systems_kind_is_unsupported() {
+        let foreign = if cfg!(windows) {
+            Endpoint::UnixSocket("/run/user/1000/chaveiro/agent.sock".into())
+        } else {
+            Endpoint::NamedPipe("chaveiro-test".into())
+        };
+        assert_eq!(Listener::bind(&foreign).unwrap_err().kind(), io::ErrorKind::Unsupported);
+        assert_eq!(Stream::connect(&foreign).unwrap_err().kind(), io::ErrorKind::Unsupported);
+    }
+
+    #[test]
+    fn endpoint_is_free_again_after_the_listener_is_dropped() {
+        let endpoint = unique_endpoint("rebind");
+        drop(Listener::bind(&endpoint).unwrap());
+        let listener = Listener::bind(&endpoint).unwrap();
+        let _client = Stream::connect(&endpoint).unwrap();
+        listener.accept().unwrap();
+        remove(&endpoint);
+    }
+}

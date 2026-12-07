@@ -308,11 +308,13 @@ pub fn ssh_setup(style: Style, agent: &Endpoint) -> String {
         Endpoint::NamedPipe(name) => {
             let _ = write!(
                 out,
-                "{}\n\n    setx SSH_AUTH_SOCK \\\\.\\pipe\\{name}\n\n{}\n\n    git config --global core.sshCommand C:/Windows/System32/OpenSSH/ssh.exe\n",
+                "{}\n\n    setx SSH_AUTH_SOCK \\\\.\\pipe\\{name}\n\n{}\n\n    git config --global core.sshCommand C:/Windows/System32/OpenSSH/ssh.exe\n    git config --global gpg.ssh.program C:/Windows/System32/OpenSSH/ssh-keygen.exe\n",
                 style.paint(Tone::Strong, "Or, for programs that only read the environment:"),
+                // Two settings: git signs commits with ssh-keygen, which the first one
+                // does not cover.
                 style.paint(
                     Tone::Strong,
-                    "Git for Windows ships its own ssh, which cannot open a pipe. Make git use the Windows one:"
+                    "Git for Windows ships its own ssh and ssh-keygen, which cannot open a pipe. Make git use the Windows ones:"
                 ),
             );
         }
@@ -634,5 +636,17 @@ mod tests {
             "{text}"
         );
         assert!(text.contains("git config --global core.sshCommand"), "{text}");
+    }
+
+    #[test]
+    fn setup_on_windows_covers_commit_signing_too() {
+        // git signs with ssh-keygen, and the one it ships cannot reach a pipe either.
+        let text = ssh_setup(Style::PLAIN, &Endpoint::NamedPipe("chaveiro-ana-agent".into()));
+        assert!(
+            text.contains(
+                "    git config --global gpg.ssh.program C:/Windows/System32/OpenSSH/ssh-keygen.exe\n"
+            ),
+            "expected the gpg.ssh.program setting | received:\n{text}"
+        );
     }
 }

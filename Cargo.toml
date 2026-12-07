@@ -51,6 +51,7 @@ base64 = { version = "0.23.1", default-features = false }
 cbc = { version = "0.2.1", default-features = false }
 hkdf = { version = "0.13.0", default-features = false }
 hmac = { version = "0.13.0", default-features = false }
+lexopt = "0.3.2"
 libc = "0.2.191"
 pbkdf2 = { version = "0.13.0", default-features = false }
 rand_core = { version = "0.10.1", default-features = false }

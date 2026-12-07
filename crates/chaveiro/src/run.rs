@@ -1,0 +1,297 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+//! Carrying out a command against the daemon.
+
+use std::fmt;
+use std::io::{Read, Write};
+
+use chaveiro_proto::{CallError, Client, Request, Response};
+
+use crate::cli::{Command, KeysFormat};
+use crate::render::{self, Style};
+
+/// Why a command produced nothing to print.
+#[derive(Debug)]
+pub enum Failure {
+    /// The call failed, or the daemon refused the request.
+    Call(CallError),
+    /// The daemon answered with a response of another kind than the request's.
+    UnexpectedAnswer {
+        /// The request that was sent.
+        request: &'static str,
+    },
+    /// The command is not one the daemon carries out.
+    NotForTheDaemon,
+}
+
+impl fmt::Display for Failure {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Call(error) => write!(f, "{error}"),
+            Self::UnexpectedAnswer { request } => write!(
+                f,
+                "(control response): expected the answer to \"{request}\" | received: an answer of another kind"
+            ),
+            Self::NotForTheDaemon => {
+                f.write_str("(command): expected one the agent carries out | received: a local one")
+            }
+        }
+    }
+}
+
+impl From<CallError> for Failure {
+    fn from(error: CallError) -> Self {
+        Self::Call(error)
+    }
+}
+
+fn pretty_json<T: serde::Serialize>(value: &T) -> String {
+    serde_json::to_string_pretty(value).map_or_else(|_| String::new(), |json| json + "\n")
+}
+
+/// Sends what `command` needs to the daemon and returns the text to print.
+///
+/// # Errors
+///
+/// See [`Failure`]. Commands that need no daemon (`help`, `ssh setup`) are
+/// [`Failure::NotForTheDaemon`]; the caller handles them before connecting.
+pub fn execute<S: Read + Write>(
+    command: &Command,
+    client: &mut Client<S>,
+    style: Style,
+) -> Result<String, Failure> {
+    let request = match command {
+        Command::Status { .. } => Request::Status,
+        Command::SshKeys { .. } => Request::SshKeys,
+        Command::SshLock { key } => Request::SshLock { key: key.clone() },
+        Command::Log { lines, .. } => Request::AuditTail { limit: *lines },
+        Command::Reload => Request::Reload,
+        Command::Stop => Request::Stop,
+        Command::Help | Command::Version | Command::SshSetup => {
+            return Err(Failure::NotForTheDaemon);
+        }
+    };
+    let response = client.call(&request)?;
+    let text = match (command, response) {
+        (Command::Status { json: true }, Response::Status(status)) => pretty_json(&status),
+        (Command::Status { json: false }, Response::Status(status)) => {
+            render::status(style, &status)
+        }
+        (Command::SshKeys { format }, Response::SshKeys { keys }) => match format {
+            KeysFormat::Table => render::keys_table(style, &keys),
+            KeysFormat::Json => pretty_json(&keys),
+            KeysFormat::Public => render::public_keys(&keys),
+        },
+        (Command::SshLock { key }, Response::SshLocked { locked }) => {
+            render::locked(key.as_deref(), locked)
+        }
+        (Command::Log { json: true, .. }, Response::AuditTail { records }) => {
+            render::audit_json_lines(&records)
+        }
+        (Command::Log { json: false, .. }, Response::AuditTail { records }) => {
+            render::audit_table(style, &records)
+        }
+        (Command::Reload, Response::Reloaded { keys, problems }) => {
+            render::reloaded(style, keys, &problems)
+        }
+        (Command::Stop, Response::Stopping) => {
+            "The agent locked its keys and is stopping.\n".to_owned()
+        }
+        _ => return Err(Failure::UnexpectedAnswer { request: request.name() }),
+    };
+    Ok(text)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::{self, Cursor};
+
+    use chaveiro_proto::{
+        ControlError, DaemonStatus, ErrorCode, Problem, SshKey, SshKeyPolicy, SshKeySource,
+        SshKeyState, write_response,
+    };
+
+    use super::*;
+
+    /// A daemon that answers each request with the next prepared response and keeps what
+    /// it was sent.
+    struct ScriptedDaemon {
+        answers: Cursor<Vec<u8>>,
+        received: Vec<u8>,
+    }
+
+    impl ScriptedDaemon {
+        fn answering(response: &Response) -> Client<Self> {
+            let mut answers = Vec::new();
+            write_response(&mut answers, response).unwrap();
+            Client::new(Self { answers: Cursor::new(answers), received: Vec::new() })
+        }
+    }
+
+    impl Read for ScriptedDaemon {
+        fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+            self.answers.read(buffer)
+        }
+    }
+
+    impl Write for ScriptedDaemon {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.received.extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn run(command: &Command, response: &Response) -> Result<String, Failure> {
+        execute(command, &mut ScriptedDaemon::answering(response), Style::PLAIN)
+    }
+
+    fn sample_key() -> SshKey {
+        SshKey {
+            name: "work".into(),
+            fingerprint: "SHA256:abc".into(),
+            algorithm: "ED25519".into(),
+            public_key: "ssh-ed25519 AAAA work".into(),
+            source: SshKeySource::File,
+            state: SshKeyState::Locked,
+            policy: SshKeyPolicy {
+                gate: "confirm".into(),
+                retain: "8h".into(),
+                max_retain: "session".into(),
+                relock_on: Vec::new(),
+                origins: vec!["local".into()],
+                gui_only: false,
+                burst: true,
+            },
+        }
+    }
+
+    fn sample_status() -> DaemonStatus {
+        DaemonStatus {
+            version: "0.1.0".into(),
+            pid: 7,
+            started: "2026-12-07T09:12:00.000Z".into(),
+            uptime_seconds: 60,
+            config_file: "/c/config.toml".into(),
+            agent_endpoint: "/run/agent.sock".into(),
+            identity_agent: "/run/agent.sock".into(),
+            wsl_endpoint: None,
+            prompter: "/usr/bin/chaveiro-prompt".into(),
+            prompter_available: true,
+            keys: 1,
+            unlocked_keys: 0,
+            problems: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn each_command_sends_its_request() {
+        let cases = [
+            (
+                Command::Status { json: false },
+                Response::Status(sample_status()),
+                "{\"version\":1,\"request\":\"status\"}\n",
+            ),
+            (
+                Command::SshKeys { format: KeysFormat::Table },
+                Response::SshKeys { keys: Vec::new() },
+                "{\"version\":1,\"request\":\"ssh-keys\"}\n",
+            ),
+            (
+                Command::SshLock { key: Some("work".into()) },
+                Response::SshLocked { locked: 1 },
+                "{\"version\":1,\"request\":\"ssh-lock\",\"key\":\"work\"}\n",
+            ),
+            (
+                Command::Log { lines: 7, json: false },
+                Response::AuditTail { records: Vec::new() },
+                "{\"version\":1,\"request\":\"audit-tail\",\"limit\":7}\n",
+            ),
+            (
+                Command::Reload,
+                Response::Reloaded { keys: 0, problems: Vec::new() },
+                "{\"version\":1,\"request\":\"reload\"}\n",
+            ),
+            (Command::Stop, Response::Stopping, "{\"version\":1,\"request\":\"stop\"}\n"),
+        ];
+        for (command, response, expected) in cases {
+            let mut client = ScriptedDaemon::answering(&response);
+            execute(&command, &mut client, Style::PLAIN).unwrap();
+            let sent = String::from_utf8(client.into_inner().received).unwrap();
+            assert_eq!(sent, expected, "command {command:?}");
+        }
+    }
+
+    #[test]
+    fn answers_are_printed_in_the_format_asked_for() {
+        let keys = Response::SshKeys { keys: vec![sample_key()] };
+        let table = run(&Command::SshKeys { format: KeysFormat::Table }, &keys).unwrap();
+        assert!(table.starts_with("NAME  TYPE"), "received: {table}");
+        let public = run(&Command::SshKeys { format: KeysFormat::Public }, &keys).unwrap();
+        assert_eq!(public, "ssh-ed25519 AAAA work\n");
+        let json = run(&Command::SshKeys { format: KeysFormat::Json }, &keys).unwrap();
+        let parsed: Vec<SshKey> = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed, [sample_key()]);
+
+        let status = Response::Status(sample_status());
+        let text = run(&Command::Status { json: false }, &status).unwrap();
+        assert!(text.starts_with("chaveiro-agent 0.1.0 · pid 7 · up 1m\n"), "received: {text}");
+        let json = run(&Command::Status { json: true }, &status).unwrap();
+        assert_eq!(serde_json::from_str::<DaemonStatus>(&json).unwrap(), sample_status());
+
+        assert_eq!(
+            run(&Command::SshLock { key: None }, &Response::SshLocked { locked: 2 }).unwrap(),
+            "Locked 2 keys.\n"
+        );
+        let problem = Problem { subject: "old".into(), message: "not found".into() };
+        assert_eq!(
+            run(&Command::Reload, &Response::Reloaded { keys: 1, problems: vec![problem] })
+                .unwrap(),
+            "Configuration reloaded: 1 key served.\n\nproblems\n  old  not found\n"
+        );
+        assert_eq!(
+            run(&Command::Stop, &Response::Stopping).unwrap(),
+            "The agent locked its keys and is stopping.\n"
+        );
+        assert_eq!(
+            run(
+                &Command::Log { lines: 5, json: true },
+                &Response::AuditTail { records: Vec::new() }
+            )
+            .unwrap(),
+            ""
+        );
+    }
+
+    #[test]
+    fn refusal_from_the_daemon_is_the_failure() {
+        let refused = Response::Error(ControlError::new(
+            ErrorCode::UnknownKey,
+            "(key): expected one of: work | received: \"wrok\"",
+        ));
+        let failure = run(&Command::SshLock { key: Some("wrok".into()) }, &refused).unwrap_err();
+        assert_eq!(failure.to_string(), "(key): expected one of: work | received: \"wrok\"");
+    }
+
+    #[test]
+    fn answer_of_another_kind_is_named_with_the_request() {
+        let failure = run(&Command::Reload, &Response::Stopping).unwrap_err();
+        assert_eq!(
+            failure.to_string(),
+            "(control response): expected the answer to \"reload\" | received: an answer of another kind"
+        );
+    }
+
+    #[test]
+    fn local_commands_never_reach_the_daemon() {
+        for command in [Command::Help, Command::Version, Command::SshSetup] {
+            let mut client = ScriptedDaemon::answering(&Response::Stopping);
+            let failure = execute(&command, &mut client, Style::PLAIN).unwrap_err();
+            assert!(matches!(failure, Failure::NotForTheDaemon), "received: {failure}");
+            assert!(client.into_inner().received.is_empty());
+        }
+    }
+}

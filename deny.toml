@@ -30,6 +30,7 @@ allow = [
 ]
 # The application crates. A crate missing from this list must be permissively licensed.
 exceptions = [
+    { allow = ["GPL-3.0-or-later"], crate = "chaveiro" },
     { allow = ["GPL-3.0-or-later"], crate = "chaveiro-agent" },
     { allow = ["GPL-3.0-or-later"], crate = "chaveiro-core" },
     { allow = ["GPL-3.0-or-later"], crate = "chaveiro-platform" },

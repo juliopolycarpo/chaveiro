@@ -1,0 +1,614 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+//! Turning the daemon's answers into text for a terminal.
+//!
+//! Everything here is a pure function from data to a `String`, so the layout is tested
+//! without a daemon or a terminal.
+
+use std::fmt::Write as _;
+
+use chaveiro_platform::paths::Endpoint;
+use chaveiro_proto::{
+    AuditAction, AuditOutcome, AuditRecord, DaemonStatus, Problem, SshKey, SshKeyState,
+};
+
+/// How to decorate the text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Style {
+    /// Whether to use ANSI colors.
+    pub color: bool,
+}
+
+/// The colors in use. Meaning first: green is fine, yellow wants attention, red was
+/// stopped, dim is secondary.
+#[derive(Debug, Clone, Copy)]
+enum Tone {
+    Good,
+    Warning,
+    Bad,
+    Dim,
+    Strong,
+}
+
+impl Style {
+    /// Plain text.
+    pub const PLAIN: Self = Self { color: false };
+
+    fn paint(self, tone: Tone, text: &str) -> String {
+        if !self.color {
+            return text.to_owned();
+        }
+        let code = match tone {
+            Tone::Good => "32",
+            Tone::Warning => "33",
+            Tone::Bad => "31",
+            Tone::Dim => "2",
+            Tone::Strong => "1",
+        };
+        format!("\u{1b}[{code}m{text}\u{1b}[0m")
+    }
+}
+
+/// A span of time in at most two units: `45s`, `12m`, `3h 12m`, `2d 4h`.
+#[must_use]
+pub fn human_duration(seconds: u64) -> String {
+    let (days, hours, minutes) = (seconds / 86_400, seconds % 86_400 / 3600, seconds % 3600 / 60);
+    match (days, hours, minutes) {
+        (0, 0, 0) => format!("{seconds}s"),
+        (0, 0, minutes) => format!("{minutes}m"),
+        (0, hours, 0) => format!("{hours}h"),
+        (0, hours, minutes) => format!("{hours}h {minutes}m"),
+        (days, 0, _) => format!("{days}d"),
+        (days, hours, _) => format!("{days}d {hours}h"),
+    }
+}
+
+/// Lays `rows` out in columns, each as wide as its widest cell, two spaces apart. A cell
+/// is its text and the tone to paint it with; the padding is computed on the plain text,
+/// so colors do not shift the columns.
+fn table(style: Style, rows: &[Vec<(String, Option<Tone>)>]) -> String {
+    let columns = rows.iter().map(Vec::len).max().unwrap_or(0);
+    let widths: Vec<usize> = (0..columns)
+        .map(|column| {
+            rows.iter()
+                .filter_map(|row| row.get(column))
+                .map(|(text, _)| text.chars().count())
+                .max()
+                .unwrap_or(0)
+        })
+        .collect();
+    let mut out = String::new();
+    for row in rows {
+        let last = row.len().saturating_sub(1);
+        for (column, (text, tone)) in row.iter().enumerate() {
+            let painted = tone.map_or_else(|| text.clone(), |tone| style.paint(tone, text));
+            out.push_str(&painted);
+            if column < last {
+                let width = widths.get(column).copied().unwrap_or(0);
+                let padding = width.saturating_sub(text.chars().count()) + 2;
+                out.push_str(&" ".repeat(padding));
+            }
+        }
+        out.push('\n');
+    }
+    out
+}
+
+fn problems_section(style: Style, problems: &[Problem]) -> String {
+    if problems.is_empty() {
+        return String::new();
+    }
+    let mut out = format!("\n{}\n", style.paint(Tone::Warning, "problems"));
+    for problem in problems {
+        let _ =
+            writeln!(out, "  {}  {}", style.paint(Tone::Strong, &problem.subject), problem.message);
+    }
+    out
+}
+
+/// `chaveiro status`.
+#[must_use]
+pub fn status(style: Style, status: &DaemonStatus) -> String {
+    let mut out = format!(
+        "{} {} · pid {} · up {}\n",
+        style.paint(Tone::Strong, "chaveiro-agent"),
+        status.version,
+        status.pid,
+        human_duration(status.uptime_seconds),
+    );
+    let keys = match (status.keys, status.unlocked_keys) {
+        (0, _) => "none served".to_owned(),
+        (served, 0) => format!("{served} served, all locked"),
+        (served, unlocked) => format!("{served} served, {unlocked} unlocked"),
+    };
+    let prompter = if status.prompter_available {
+        status.prompter.clone()
+    } else {
+        format!(
+            "{}  {}",
+            status.prompter,
+            style.paint(Tone::Warning, "(cannot ask: requests that need an approval are refused)")
+        )
+    };
+    let mut rows = vec![("keys", keys), ("agent", status.agent_endpoint.clone())];
+    if let Some(wsl) = &status.wsl_endpoint {
+        rows.push(("wsl", wsl.clone()));
+    }
+    rows.push(("config", status.config_file.clone()));
+    rows.push(("prompter", prompter));
+    for (label, value) in rows {
+        let _ = writeln!(out, "  {}  {value}", style.paint(Tone::Dim, &format!("{label:<8}")));
+    }
+    out.push_str(&problems_section(style, &status.problems));
+    out
+}
+
+/// `chaveiro ssh keys`.
+#[must_use]
+pub fn keys_table(style: Style, keys: &[SshKey]) -> String {
+    if keys.is_empty() {
+        return "No SSH keys are served. Add one to the configuration file as [keys.<name>] \
+                with a path, then run `chaveiro reload`. `chaveiro status` shows where the \
+                file is.\n"
+            .to_owned();
+    }
+    let header = ["NAME", "TYPE", "STATE", "GATE", "RETAIN", "ORIGINS"];
+    let mut rows =
+        vec![header.iter().map(|title| ((*title).to_owned(), Some(Tone::Dim))).collect()];
+    for key in keys {
+        let (state, tone) = match key.state {
+            SshKeyState::Locked => ("locked".to_owned(), Tone::Dim),
+            SshKeyState::Unlocked { remaining_seconds: Some(seconds) } => {
+                (format!("unlocked {}", human_duration(seconds)), Tone::Good)
+            }
+            SshKeyState::Unlocked { remaining_seconds: None } => {
+                ("unlocked".to_owned(), Tone::Good)
+            }
+        };
+        rows.push(vec![
+            (key.name.clone(), Some(Tone::Strong)),
+            (key.algorithm.clone(), None),
+            (state, Some(tone)),
+            (key.policy.gate.clone(), None),
+            (key.policy.retain.clone(), None),
+            (key.policy.origins.join(", "), None),
+        ]);
+    }
+    table(style, &rows)
+}
+
+/// `chaveiro ssh keys --public`: one `authorized_keys` line per key.
+#[must_use]
+pub fn public_keys(keys: &[SshKey]) -> String {
+    keys.iter().map(|key| format!("{}\n", key.public_key)).collect()
+}
+
+const fn action_word(action: AuditAction) -> &'static str {
+    match action {
+        AuditAction::Sign => "sign",
+        AuditAction::Reveal => "reveal",
+        AuditAction::Unlock => "unlock",
+        AuditAction::Lock => "lock",
+        AuditAction::Mutate => "mutate",
+    }
+}
+
+const fn outcome_word(outcome: AuditOutcome) -> (&'static str, Tone) {
+    match outcome {
+        AuditOutcome::Allowed => ("allowed", Tone::Good),
+        AuditOutcome::Denied => ("denied", Tone::Bad),
+        AuditOutcome::Refused => ("refused", Tone::Bad),
+        AuditOutcome::Failed => ("failed", Tone::Warning),
+    }
+}
+
+/// `2026-12-07T17:09:14.123Z` as `12-07 17:09:14`: the year and the fraction say little
+/// in a list of recent entries. Anything of another shape is shown as it is.
+fn short_time(time: &str) -> &str {
+    time.get(5..19).filter(|_| time.len() >= 20).unwrap_or(time)
+}
+
+/// `chaveiro log`: one line per record, oldest first. Times are UTC.
+#[must_use]
+pub fn audit_table(style: Style, records: &[AuditRecord]) -> String {
+    if records.is_empty() {
+        return "The audit log is empty.\n".to_owned();
+    }
+    let header = ["TIME (UTC)", "RESULT", "WHAT", "KEY", "FOR", "FROM", "HOW", "BY"];
+    let mut rows =
+        vec![header.iter().map(|title| ((*title).to_owned(), Some(Tone::Dim))).collect()];
+    for record in records {
+        let event = &record.event;
+        let (outcome, tone) = outcome_word(event.outcome);
+        let purpose = match (&event.purpose, &event.host) {
+            (Some(purpose), Some(host)) => format!("{purpose} at {host}"),
+            (Some(purpose), None) => purpose.clone(),
+            (None, Some(host)) => host.clone(),
+            (None, None) => "-".to_owned(),
+        };
+        // An allowed use shows how it was approved; anything else shows why not.
+        let how = event.reason.clone().or_else(|| event.approval.clone());
+        let by =
+            event.process.as_ref().map(|process| format!("{} ({})", process.name, process.pid));
+        let dash = || "-".to_owned();
+        rows.push(vec![
+            (short_time(&record.time).replace('T', " "), Some(Tone::Dim)),
+            (outcome.to_owned(), Some(tone)),
+            (action_word(event.action).to_owned(), None),
+            (event.subject.clone().unwrap_or_else(dash), Some(Tone::Strong)),
+            (purpose, None),
+            (event.origin.clone().unwrap_or_else(dash), None),
+            (how.unwrap_or_else(dash), None),
+            (by.unwrap_or_else(dash), Some(Tone::Dim)),
+        ]);
+    }
+    table(style, &rows)
+}
+
+/// `chaveiro log --json`: the records as JSON Lines, the format of the log file.
+#[must_use]
+pub fn audit_json_lines(records: &[AuditRecord]) -> String {
+    records
+        .iter()
+        .filter_map(|record| serde_json::to_string(record).ok())
+        .map(|line| line + "\n")
+        .collect()
+}
+
+/// `chaveiro ssh lock`.
+#[must_use]
+pub fn locked(key: Option<&str>, locked: u32) -> String {
+    match (key, locked) {
+        (Some(key), 0) => format!("{key} was already locked.\n"),
+        (Some(key), _) => format!("Locked {key}.\n"),
+        (None, 0) => "No key was unlocked.\n".to_owned(),
+        (None, 1) => "Locked 1 key.\n".to_owned(),
+        (None, locked) => format!("Locked {locked} keys.\n"),
+    }
+}
+
+/// `chaveiro reload`.
+#[must_use]
+pub fn reloaded(style: Style, keys: u32, problems: &[Problem]) -> String {
+    let served = match keys {
+        0 => "no keys".to_owned(),
+        1 => "1 key".to_owned(),
+        keys => format!("{keys} keys"),
+    };
+    format!("Configuration reloaded: {served} served.\n{}", problems_section(style, problems))
+}
+
+/// `chaveiro ssh setup`: how to point `ssh` at `agent`.
+#[must_use]
+pub fn ssh_setup(style: Style, agent: &Endpoint) -> String {
+    let identity_agent = agent.identity_agent();
+    let mut out = format!(
+        "{}\n\n    Host *\n        IdentityAgent {identity_agent}\n\n",
+        style.paint(Tone::Strong, "Add to ~/.ssh/config, above any other Host block:"),
+    );
+    match agent {
+        Endpoint::UnixSocket(path) => {
+            let _ = write!(
+                out,
+                "{}\n\n    export SSH_AUTH_SOCK={}\n",
+                style.paint(Tone::Strong, "Or, for programs that only read the environment:"),
+                path.display(),
+            );
+        }
+        Endpoint::NamedPipe(name) => {
+            let _ = write!(
+                out,
+                "{}\n\n    setx SSH_AUTH_SOCK \\\\.\\pipe\\{name}\n\n{}\n\n    git config --global core.sshCommand C:/Windows/System32/OpenSSH/ssh.exe\n",
+                style.paint(Tone::Strong, "Or, for programs that only read the environment:"),
+                style.paint(
+                    Tone::Strong,
+                    "Git for Windows ships its own ssh, which cannot open a pipe. Make git use the Windows one:"
+                ),
+            );
+        }
+    }
+    out.push_str("\nThen `ssh-add -l` lists the keys the agent serves.\n");
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use chaveiro_proto::{AuditEvent, AuditProcess, SshKeyPolicy, SshKeySource};
+
+    use super::*;
+
+    fn key(name: &str, algorithm: &str, state: SshKeyState, origins: &[&str]) -> SshKey {
+        SshKey {
+            name: name.into(),
+            fingerprint: "SHA256:abc".into(),
+            algorithm: algorithm.into(),
+            public_key: format!("ssh-ed25519 AAAA {name}"),
+            source: SshKeySource::File,
+            state,
+            policy: SshKeyPolicy {
+                gate: "confirm".into(),
+                retain: "8h".into(),
+                max_retain: "session".into(),
+                relock_on: Vec::new(),
+                origins: origins.iter().map(|origin| (*origin).to_owned()).collect(),
+                gui_only: false,
+                burst: true,
+            },
+        }
+    }
+
+    fn sample_status() -> DaemonStatus {
+        DaemonStatus {
+            version: "0.1.0".into(),
+            pid: 4242,
+            started: "2026-12-07T09:12:00.000Z".into(),
+            uptime_seconds: 11_520,
+            config_file: "/home/ana/.config/chaveiro/config.toml".into(),
+            agent_endpoint: "/run/user/1000/chaveiro/agent.sock".into(),
+            identity_agent: "/run/user/1000/chaveiro/agent.sock".into(),
+            wsl_endpoint: None,
+            prompter: "/usr/bin/chaveiro-prompt".into(),
+            prompter_available: true,
+            keys: 2,
+            unlocked_keys: 1,
+            problems: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn durations_use_at_most_two_units() {
+        let cases = [
+            (0, "0s"),
+            (45, "45s"),
+            (60, "1m"),
+            (725, "12m"),
+            (3600, "1h"),
+            (11_520, "3h 12m"),
+            (86_400, "1d"),
+            (187_200, "2d 4h"),
+            (86_400 + 59 * 60, "1d"),
+        ];
+        for (seconds, expected) in cases {
+            assert_eq!(human_duration(seconds), expected, "seconds {seconds}");
+        }
+    }
+
+    #[test]
+    fn status_shows_the_daemon_at_a_glance() {
+        assert_eq!(
+            status(Style::PLAIN, &sample_status()),
+            "chaveiro-agent 0.1.0 · pid 4242 · up 3h 12m\n\
+             \x20 keys      2 served, 1 unlocked\n\
+             \x20 agent     /run/user/1000/chaveiro/agent.sock\n\
+             \x20 config    /home/ana/.config/chaveiro/config.toml\n\
+             \x20 prompter  /usr/bin/chaveiro-prompt\n"
+        );
+    }
+
+    #[test]
+    fn status_points_out_what_does_not_work() {
+        let broken = DaemonStatus {
+            keys: 1,
+            unlocked_keys: 0,
+            wsl_endpoint: Some(r"\\.\pipe\chaveiro-ana-wsl".into()),
+            prompter_available: false,
+            problems: vec![Problem {
+                subject: "old".into(),
+                message: "(key file): expected a readable file | received: not found".into(),
+            }],
+            ..sample_status()
+        };
+        let text = status(Style::PLAIN, &broken);
+        assert!(text.contains("  keys      1 served, all locked\n"), "received:\n{text}");
+        assert!(text.contains("  wsl       \\\\.\\pipe\\chaveiro-ana-wsl\n"), "received:\n{text}");
+        assert!(text.contains("(cannot ask: requests that need an approval are refused)"));
+        assert!(
+            text.ends_with(
+                "\nproblems\n  old  (key file): expected a readable file | received: not found\n"
+            ),
+            "received:\n{text}"
+        );
+        let none = DaemonStatus { keys: 0, unlocked_keys: 0, ..sample_status() };
+        assert!(status(Style::PLAIN, &none).contains("  keys      none served\n"));
+    }
+
+    #[test]
+    fn keys_are_aligned_in_columns() {
+        let keys = [
+            key(
+                "work",
+                "ED25519",
+                SshKeyState::Unlocked { remaining_seconds: Some(28_320) },
+                &["local"],
+            ),
+            key("deploy-prod", "RSA 3072", SshKeyState::Locked, &["local", "forwarded:bastion"]),
+            key("ci", "ECDSA P-256", SshKeyState::Unlocked { remaining_seconds: None }, &["wsl"]),
+        ];
+        assert_eq!(
+            keys_table(Style::PLAIN, &keys),
+            "NAME         TYPE         STATE            GATE     RETAIN  ORIGINS\n\
+             work         ED25519      unlocked 7h 52m  confirm  8h      local\n\
+             deploy-prod  RSA 3072     locked           confirm  8h      local, forwarded:bastion\n\
+             ci           ECDSA P-256  unlocked         confirm  8h      wsl\n"
+        );
+    }
+
+    #[test]
+    fn colors_do_not_shift_the_columns() {
+        let keys = [
+            key(
+                "work",
+                "ED25519",
+                SshKeyState::Unlocked { remaining_seconds: Some(60) },
+                &["local"],
+            ),
+            key("deploy", "RSA 3072", SshKeyState::Locked, &["local"]),
+        ];
+        let colored = keys_table(Style { color: true }, &keys);
+        assert!(colored.contains("\u{1b}[32munlocked 1m\u{1b}[0m"), "received: {colored:?}");
+        // Without the escape sequences the text is the plain table.
+        let mut stripped = String::new();
+        let mut rest = colored.as_str();
+        while let Some(start) = rest.find('\u{1b}') {
+            stripped.push_str(&rest[..start]);
+            rest = &rest[start..];
+            rest = &rest[rest.find('m').unwrap() + 1..];
+        }
+        stripped.push_str(rest);
+        assert_eq!(stripped, keys_table(Style::PLAIN, &keys));
+    }
+
+    #[test]
+    fn no_keys_says_how_to_add_one() {
+        let text = keys_table(Style::PLAIN, &[]);
+        assert!(text.starts_with("No SSH keys are served."), "received: {text}");
+        assert!(text.contains("[keys.<name>]") && text.contains("chaveiro reload"));
+    }
+
+    #[test]
+    fn public_keys_are_authorized_keys_lines() {
+        let keys = [
+            key("work", "ED25519", SshKeyState::Locked, &["local"]),
+            key("ci", "ED25519", SshKeyState::Locked, &["local"]),
+        ];
+        assert_eq!(public_keys(&keys), "ssh-ed25519 AAAA work\nssh-ed25519 AAAA ci\n");
+        assert_eq!(public_keys(&[]), "");
+    }
+
+    fn records() -> Vec<AuditRecord> {
+        vec![
+            AuditRecord {
+                time: "2026-12-07T17:36:40.123Z".into(),
+                event: AuditEvent {
+                    subject: Some("work".into()),
+                    purpose: Some("login tester".into()),
+                    host: Some("[localhost]:2222".into()),
+                    origin: Some("local".into()),
+                    approval: Some("passphrase".into()),
+                    process: Some(AuditProcess {
+                        pid: 46_208,
+                        name: "ssh".into(),
+                        executable: None,
+                        ancestors: Vec::new(),
+                    }),
+                    ..AuditEvent::new(AuditAction::Sign, AuditOutcome::Allowed)
+                },
+            },
+            AuditRecord {
+                time: "2026-12-07T17:36:41.000Z".into(),
+                event: AuditEvent {
+                    subject: Some("work".into()),
+                    purpose: Some("signature git".into()),
+                    origin: Some("forwarded:[localhost]:2223".into()),
+                    reason: Some("origin-not-allowed".into()),
+                    ..AuditEvent::new(AuditAction::Sign, AuditOutcome::Refused)
+                },
+            },
+            AuditRecord {
+                time: "2026-12-07T18:00:00.000Z".into(),
+                event: AuditEvent {
+                    reason: Some("screen-lock".into()),
+                    ..AuditEvent::new(AuditAction::Lock, AuditOutcome::Allowed)
+                },
+            },
+        ]
+    }
+
+    #[test]
+    fn audit_records_read_as_sentences_in_columns() {
+        assert_eq!(
+            audit_table(Style::PLAIN, &records()),
+            "TIME (UTC)      RESULT   WHAT  KEY   FOR                               FROM                        HOW                 BY\n\
+             12-07 17:36:40  allowed  sign  work  login tester at [localhost]:2222  local                       passphrase          ssh (46208)\n\
+             12-07 17:36:41  refused  sign  work  signature git                     forwarded:[localhost]:2223  origin-not-allowed  -\n\
+             12-07 18:00:00  allowed  lock  -     -                                 -                           screen-lock         -\n"
+        );
+        assert_eq!(audit_table(Style::PLAIN, &[]), "The audit log is empty.\n");
+    }
+
+    #[test]
+    fn time_of_another_shape_is_shown_as_it_is() {
+        assert_eq!(short_time("2026-12-07T17:36:40.123Z"), "12-07T17:36:40");
+        assert_eq!(short_time("yesterday"), "yesterday");
+        assert_eq!(short_time(""), "");
+    }
+
+    #[test]
+    fn audit_json_is_one_record_per_line() {
+        let lines = audit_json_lines(&records());
+        assert_eq!(lines.lines().count(), 3);
+        assert!(
+            lines.starts_with(
+                r#"{"time":"2026-12-07T17:36:40.123Z","action":"sign","outcome":"allowed""#
+            ),
+            "received: {lines}"
+        );
+    }
+
+    #[test]
+    fn every_outcome_and_action_has_a_word() {
+        let outcomes = [
+            (AuditOutcome::Allowed, "allowed"),
+            (AuditOutcome::Denied, "denied"),
+            (AuditOutcome::Refused, "refused"),
+            (AuditOutcome::Failed, "failed"),
+        ];
+        for (outcome, word) in outcomes {
+            assert_eq!(outcome_word(outcome).0, word);
+        }
+        let actions = [
+            (AuditAction::Sign, "sign"),
+            (AuditAction::Reveal, "reveal"),
+            (AuditAction::Unlock, "unlock"),
+            (AuditAction::Lock, "lock"),
+            (AuditAction::Mutate, "mutate"),
+        ];
+        for (action, word) in actions {
+            assert_eq!(action_word(action), word);
+        }
+    }
+
+    #[test]
+    fn lock_and_reload_say_what_changed() {
+        assert_eq!(locked(Some("work"), 1), "Locked work.\n");
+        assert_eq!(locked(Some("work"), 0), "work was already locked.\n");
+        assert_eq!(locked(None, 0), "No key was unlocked.\n");
+        assert_eq!(locked(None, 1), "Locked 1 key.\n");
+        assert_eq!(locked(None, 3), "Locked 3 keys.\n");
+
+        assert_eq!(reloaded(Style::PLAIN, 2, &[]), "Configuration reloaded: 2 keys served.\n");
+        assert_eq!(reloaded(Style::PLAIN, 1, &[]), "Configuration reloaded: 1 key served.\n");
+        let problem = Problem { subject: "old".into(), message: "not found".into() };
+        assert_eq!(
+            reloaded(Style::PLAIN, 0, &[problem]),
+            "Configuration reloaded: no keys served.\n\nproblems\n  old  not found\n"
+        );
+    }
+
+    #[test]
+    fn setup_gives_the_lines_to_paste_for_each_kind_of_endpoint() {
+        let socket = Endpoint::UnixSocket(PathBuf::from("/run/user/1000/chaveiro/agent.sock"));
+        let text = ssh_setup(Style::PLAIN, &socket);
+        assert!(
+            text.contains("        IdentityAgent /run/user/1000/chaveiro/agent.sock\n"),
+            "{text}"
+        );
+        assert!(
+            text.contains("    export SSH_AUTH_SOCK=/run/user/1000/chaveiro/agent.sock\n"),
+            "{text}"
+        );
+        assert!(!text.contains("git config"), "{text}");
+
+        let pipe = Endpoint::NamedPipe("chaveiro-ana-agent".into());
+        let text = ssh_setup(Style::PLAIN, &pipe);
+        // Forward slashes: the OpenSSH configuration parser eats a backslash.
+        assert!(text.contains("        IdentityAgent //./pipe/chaveiro-ana-agent\n"), "{text}");
+        assert!(
+            text.contains("    setx SSH_AUTH_SOCK \\\\.\\pipe\\chaveiro-ana-agent\n"),
+            "{text}"
+        );
+        assert!(text.contains("git config --global core.sshCommand"), "{text}");
+    }
+}

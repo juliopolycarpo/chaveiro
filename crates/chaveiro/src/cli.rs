@@ -1,0 +1,297 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+//! The command line: what the user typed, as a [`Command`].
+
+use std::ffi::OsString;
+
+use lexopt::prelude::*;
+
+/// The usage text.
+pub const USAGE: &str = "\
+chaveiro: talk to the chaveiro agent
+
+Usage: chaveiro <command> [options]
+
+Commands:
+  status              How the agent is doing: endpoints, keys, problems
+  ssh keys            The SSH keys with their state and policy
+  ssh lock [<key>]    Lock one SSH key, or all of them
+  ssh setup           How to point ssh at the agent
+  log                 The latest entries of the audit log
+  reload              Read the configuration and the keys again
+  stop                Lock every key and stop the agent
+
+Options:
+      --json          Print machine-readable JSON (status, ssh keys, log)
+      --public        Print the public keys as authorized_keys lines (ssh keys)
+  -n, --lines <n>     How many log entries to show (log; default 20)
+  -V, --version       Print the version
+  -h, --help          Print this help
+";
+
+/// How many log entries `chaveiro log` shows unless told otherwise.
+pub const DEFAULT_LOG_LINES: u32 = 20;
+
+/// What the user asked for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Command {
+    /// Print the usage text.
+    Help,
+    /// Print the version.
+    Version,
+    /// `chaveiro status`.
+    Status {
+        /// Print JSON.
+        json: bool,
+    },
+    /// `chaveiro ssh keys`.
+    SshKeys {
+        /// How to print the keys.
+        format: KeysFormat,
+    },
+    /// `chaveiro ssh lock [<key>]`.
+    SshLock {
+        /// The key to lock. `None` locks all.
+        key: Option<String>,
+    },
+    /// `chaveiro ssh setup`.
+    SshSetup,
+    /// `chaveiro log`.
+    Log {
+        /// How many entries.
+        lines: u32,
+        /// Print JSON Lines.
+        json: bool,
+    },
+    /// `chaveiro reload`.
+    Reload,
+    /// `chaveiro stop`.
+    Stop,
+}
+
+/// How `chaveiro ssh keys` prints.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeysFormat {
+    /// A table for people.
+    Table,
+    /// JSON.
+    Json,
+    /// `authorized_keys` lines.
+    Public,
+}
+
+/// Every command, for the error that answers an unknown one.
+const COMMANDS: &str = "status | ssh keys | ssh lock [<key>] | ssh setup | log | reload | stop";
+
+fn option_misplaced(option: &str, belongs_to: &str, words: &[String]) -> String {
+    format!("({option}): expected it with {belongs_to} | received: it with \"{}\"", words.join(" "))
+}
+
+/// Parses the arguments after the program name.
+///
+/// # Errors
+///
+/// A message naming the argument that was not understood and what was expected.
+pub fn parse(arguments: impl IntoIterator<Item = OsString>) -> Result<Command, String> {
+    let mut parser = lexopt::Parser::from_args(arguments);
+    let mut words: Vec<String> = Vec::new();
+    let (mut json, mut public) = (false, false);
+    let mut lines: Option<u32> = None;
+
+    while let Some(argument) = parser.next().map_err(|error| error.to_string())? {
+        match argument {
+            Short('h') | Long("help") => return Ok(Command::Help),
+            Short('V') | Long("version") => return Ok(Command::Version),
+            Long("json") => json = true,
+            Long("public") => public = true,
+            Short('n') | Long("lines") => {
+                let value = parser.value().map_err(|_| {
+                    "(--lines): expected a number after it | received: nothing".to_owned()
+                })?;
+                let text = value.to_string_lossy();
+                lines = Some(text.parse().ok().filter(|lines| *lines > 0).ok_or_else(|| {
+                    format!("(--lines): expected a number from 1 up | received: {text:?}")
+                })?);
+            }
+            Value(word) => words.push(word.to_string_lossy().into_owned()),
+            Short(_) | Long(_) => {
+                return Err(format!(
+                    "(option): expected --json | --public | --lines <n> | --version | --help | received: {}",
+                    argument.unexpected()
+                ));
+            }
+        }
+    }
+
+    let words_borrowed: Vec<&str> = words.iter().map(String::as_str).collect();
+    let command = match words_borrowed.as_slice() {
+        [] | ["help"] => Command::Help,
+        ["status"] => Command::Status { json },
+        // `ssh status` is the name the key list had in early notes; both work.
+        ["ssh"] | ["ssh", "keys" | "status"] => Command::SshKeys {
+            format: match (json, public) {
+                (true, true) => {
+                    return Err("(--json, --public): expected one output format | received: both"
+                        .to_owned());
+                }
+                (true, false) => KeysFormat::Json,
+                (false, true) => KeysFormat::Public,
+                (false, false) => KeysFormat::Table,
+            },
+        },
+        ["ssh", "lock"] => Command::SshLock { key: None },
+        ["ssh", "lock", key] => Command::SshLock { key: Some((*key).to_owned()) },
+        ["ssh", "setup"] => Command::SshSetup,
+        ["log"] => Command::Log { lines: lines.unwrap_or(DEFAULT_LOG_LINES), json },
+        ["reload"] => Command::Reload,
+        ["stop"] => Command::Stop,
+        _ => {
+            return Err(format!(
+                "(command): expected {COMMANDS} | received: \"{}\"",
+                words.join(" ")
+            ));
+        }
+    };
+
+    // An option that the command ignores is a mistake worth saying, not swallowing.
+    let takes_json =
+        matches!(command, Command::Status { .. } | Command::SshKeys { .. } | Command::Log { .. });
+    if json && !takes_json {
+        return Err(option_misplaced("--json", "status, ssh keys or log", &words));
+    }
+    if public && !matches!(command, Command::SshKeys { .. }) {
+        return Err(option_misplaced("--public", "ssh keys", &words));
+    }
+    if lines.is_some() && !matches!(command, Command::Log { .. }) {
+        return Err(option_misplaced("--lines", "log", &words));
+    }
+    Ok(command)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse_all(arguments: &[&str]) -> Result<Command, String> {
+        parse(arguments.iter().map(OsString::from))
+    }
+
+    #[test]
+    fn every_command_is_recognized() {
+        let cases: [(&[&str], Command); 13] = [
+            (&[], Command::Help),
+            (&["help"], Command::Help),
+            (&["status"], Command::Status { json: false }),
+            (&["ssh"], Command::SshKeys { format: KeysFormat::Table }),
+            (&["ssh", "keys"], Command::SshKeys { format: KeysFormat::Table }),
+            (&["ssh", "status"], Command::SshKeys { format: KeysFormat::Table }),
+            (&["ssh", "lock"], Command::SshLock { key: None }),
+            (&["ssh", "lock", "work"], Command::SshLock { key: Some("work".into()) }),
+            (&["ssh", "setup"], Command::SshSetup),
+            (&["log"], Command::Log { lines: DEFAULT_LOG_LINES, json: false }),
+            (&["reload"], Command::Reload),
+            (&["stop"], Command::Stop),
+            (&["--version"], Command::Version),
+        ];
+        for (arguments, expected) in cases {
+            assert_eq!(parse_all(arguments), Ok(expected), "arguments {arguments:?}");
+        }
+    }
+
+    #[test]
+    fn options_are_accepted_before_and_after_the_command() {
+        assert_eq!(parse_all(&["--json", "status"]), Ok(Command::Status { json: true }));
+        assert_eq!(parse_all(&["status", "--json"]), Ok(Command::Status { json: true }));
+        assert_eq!(
+            parse_all(&["ssh", "keys", "--public"]),
+            Ok(Command::SshKeys { format: KeysFormat::Public })
+        );
+        assert_eq!(
+            parse_all(&["ssh", "--json", "keys"]),
+            Ok(Command::SshKeys { format: KeysFormat::Json })
+        );
+        for spelling in [&["log", "-n", "5"][..], &["log", "-n5"], &["log", "--lines=5"]] {
+            assert_eq!(parse_all(spelling), Ok(Command::Log { lines: 5, json: false }));
+        }
+        assert_eq!(parse_all(&["log", "--json"]), Ok(Command::Log { lines: 20, json: true }));
+    }
+
+    #[test]
+    fn help_and_version_win_over_what_follows() {
+        assert_eq!(parse_all(&["--help", "teleport"]), Ok(Command::Help));
+        assert_eq!(parse_all(&["-h"]), Ok(Command::Help));
+        assert_eq!(parse_all(&["-V"]), Ok(Command::Version));
+    }
+
+    #[test]
+    fn unknown_command_names_the_known_ones() {
+        assert_eq!(
+            parse_all(&["ssh", "unlock"]).unwrap_err(),
+            "(command): expected status | ssh keys | ssh lock [<key>] | ssh setup | log | reload | stop | received: \"ssh unlock\""
+        );
+        assert!(
+            parse_all(&["ssh", "lock", "a", "b"])
+                .unwrap_err()
+                .contains("received: \"ssh lock a b\"")
+        );
+    }
+
+    #[test]
+    fn unknown_option_and_bad_values_are_named() {
+        let unknown = parse_all(&["status", "--verbose"]).unwrap_err();
+        assert!(unknown.starts_with("(option): expected --json"), "received: {unknown}");
+        assert!(unknown.contains("--verbose"), "received: {unknown}");
+        assert_eq!(
+            parse_all(&["log", "-n", "many"]).unwrap_err(),
+            "(--lines): expected a number from 1 up | received: \"many\""
+        );
+        assert_eq!(
+            parse_all(&["log", "-n", "0"]).unwrap_err(),
+            "(--lines): expected a number from 1 up | received: \"0\""
+        );
+        assert_eq!(
+            parse_all(&["log", "-n"]).unwrap_err(),
+            "(--lines): expected a number after it | received: nothing"
+        );
+    }
+
+    #[test]
+    fn option_on_a_command_that_ignores_it_is_refused() {
+        assert_eq!(
+            parse_all(&["stop", "--json"]).unwrap_err(),
+            "(--json): expected it with status, ssh keys or log | received: it with \"stop\""
+        );
+        assert_eq!(
+            parse_all(&["status", "--public"]).unwrap_err(),
+            "(--public): expected it with ssh keys | received: it with \"status\""
+        );
+        assert_eq!(
+            parse_all(&["ssh", "lock", "-n", "3"]).unwrap_err(),
+            "(--lines): expected it with log | received: it with \"ssh lock\""
+        );
+        assert_eq!(
+            parse_all(&["ssh", "keys", "--json", "--public"]).unwrap_err(),
+            "(--json, --public): expected one output format | received: both"
+        );
+    }
+
+    #[test]
+    fn usage_mentions_every_command_and_option() {
+        for word in [
+            "status",
+            "ssh keys",
+            "ssh lock",
+            "ssh setup",
+            "log",
+            "reload",
+            "stop",
+            "--json",
+            "--public",
+            "--lines",
+            "--version",
+            "--help",
+        ] {
+            assert!(USAGE.contains(word), "usage lacks {word}");
+        }
+    }
+}

@@ -18,6 +18,10 @@ const LABEL_ALG: i128 = 1;
 const LABEL_CONTENT_TYPE: i128 = 3;
 const LABEL_KID: i128 = 4;
 const LABEL_IV: i128 = 5;
+/// Private-use header: which kind of safe object this is.
+pub(crate) const LABEL_SAFE_NAMESPACE: i128 = -80_002;
+/// Private-use header: what the safe object's content is.
+pub(crate) const LABEL_CONTENT_NAMESPACE: i128 = -80_001;
 
 const UTF8_PADDED: &str = "application/x.bitwarden.utf8-padded";
 const SPKI_PUBLIC_KEY: &str = "application/x.bitwarden.spki-public-key";
@@ -91,6 +95,8 @@ pub(crate) struct Encrypt0<'a> {
     pub(crate) alg: Option<i128>,
     pub(crate) content_format: Result<ContentFormat, CryptoError>,
     pub(crate) kid: Option<&'a [u8]>,
+    pub(crate) safe_namespace: Option<i128>,
+    pub(crate) content_namespace: Option<i128>,
     pub(crate) nonce: &'a [u8],
     pub(crate) ciphertext: &'a [u8],
 }
@@ -143,6 +149,8 @@ impl<'a> Encrypt0<'a> {
             }
         };
         let alg = int(LABEL_ALG)?;
+        let safe_namespace = int(LABEL_SAFE_NAMESPACE)?;
+        let content_namespace = int(LABEL_CONTENT_NAMESPACE)?;
         let content_format = ContentFormat::parse(Value::map_get_int(header, LABEL_CONTENT_TYPE));
         let kid = match Value::map_get_int(header, LABEL_KID) {
             None => None,
@@ -166,7 +174,16 @@ impl<'a> Encrypt0<'a> {
                 ));
             }
         };
-        Ok(Self { protected_raw, alg, content_format, kid, nonce, ciphertext })
+        Ok(Self {
+            protected_raw,
+            alg,
+            content_format,
+            kid,
+            safe_namespace,
+            content_namespace,
+            nonce,
+            ciphertext,
+        })
     }
 
     /// The AAD: CBOR of `["Encrypt0", protected, h'']`.

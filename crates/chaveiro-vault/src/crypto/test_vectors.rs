@@ -66,6 +66,15 @@ pub(crate) const CBC_HMAC_COSE_ENC_STRING: &str = "7.g1g/owE6AAERegN4I2FwcGxpY2F
 pub(crate) const TYPE2_PLAINTEXT: &str = "chaveiro type 2 vector";
 pub(crate) const TYPE2_ENC_STRING: &str = "2.AQIDBAUGBwgJCgsMDQ4PEA==|Sq3DTNjefw+kuN49lDh/Z0ddyH8qarPOKzpQ1lqYYEs=|T2vyRZIyXD3koeVHsLpv/U5R57eZYdOZg+qM+Y/GgVM=";
 
+/// A sealed item blob and the 64-byte key that wraps its CEK.
+pub(crate) mod blob {
+    pub(crate) const ITEM_KEY: &str =
+        "ytx2yTeNHMbFXIV0Et+PdH12TP6Od/SSJPryvQPqh3xacJI6Z1f3fyRjvNa5mhq/jncIN6KRkv+2j3EaS2D9cA==";
+    pub(crate) const SEALED: &str = r#"{"format_version":1,"wrapped_cek":"2.lWM2PaWJINJGmKz4FMN8ew==|bZ5qtkbxjniS1098TVzm63IKQOUgffznGkPP9LqvT5i7Y9wLjlhpxAB2h3icZvgGGtlMBWv5I21GnlcNjG830EBFyC+VaaeJtJoslu0+zpo=|jy4zv45oVDgbBV9N+E38I1KKHgMbZ+agJvGgHH+82Ls=","envelope":"g1hHpQEDA3gjYXBwbGljYXRpb24veC5iaXR3YXJkZW4uY2Jvci1wYWRkZWQEUOsIztihvsPzeLfnHjp76pY6AAE4gQI6AAE4gAGhBUzhTmCubZnEmR36ZJtYcUPFbv7gfSbFKNpQVoO/LB0Rc+xusns6bnK5oX972HnKQ6JRX4lYGrHoXxQFU15WJFqEVFR9QJf3wb3UjdVQ9d0aIGZuPr3H+TGr8rNk0UrEDcPsPrLEoEMkPgXqCwpd9aevAJM/6UqnzsqEK4NSBBTT"}"#;
+    /// The blob's `content`, as JSON.
+    pub(crate) const CONTENT_JSON: &str = r#"{"name":"Test Cipher","notes":"Some notes","typeData":{"type":"secureNote","secureNoteType":0}}"#;
+}
+
 pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
     use sha2::Digest;
     super::encoding::hex_encode(&sha2::Sha256::digest(bytes))

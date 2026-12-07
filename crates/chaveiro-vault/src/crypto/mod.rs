@@ -7,11 +7,13 @@
 //! - [`keys`]: symmetric keys with their ids and serialized forms, the RSA private key.
 //! - [`unlock`]: from the server's fields and the master password to the user key and the
 //!   private key, for V1 and V2 accounts, and organization keys.
+//! - [`cipher`]: item key selection, field decryption and sealed item blobs.
 //!
 //! Functions that need randomness take it as a [`rand_core::CryptoRng`] argument. Every
 //! error is a [`CryptoError`], which never carries key bytes or plaintext.
 
 mod cbor;
+pub mod cipher;
 mod cose;
 mod enc_string;
 mod encoding;

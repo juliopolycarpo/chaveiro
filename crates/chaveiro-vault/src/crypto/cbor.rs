@@ -56,6 +56,17 @@ impl<'a> Value<'a> {
         entries.iter().find(|(key, _)| *key == Value::Int(label)).map(|(_, value)| value)
     }
 
+    /// The value under text key `key`, if any.
+    pub(crate) fn map_get_text<'m>(
+        entries: &'m [(Value<'a>, Value<'a>)],
+        key: &str,
+    ) -> Option<&'m Value<'a>> {
+        entries
+            .iter()
+            .find(|(candidate, _)| matches!(candidate, Value::Text(text) if *text == key))
+            .map(|(_, value)| value)
+    }
+
     /// A short description of the item's type for error messages. Never includes content.
     pub(crate) fn kind(&self) -> String {
         match self {
@@ -308,6 +319,17 @@ mod tests {
         assert_eq!(Value::map_get_int(entries, -1), Some(&Value::Text("a")));
         assert_eq!(entries[5], (Value::Text("k"), Value::Null));
         assert_eq!(entries[6], (Value::Text("t"), Value::Bool(true)));
+    }
+
+    #[test]
+    fn text_keys_are_looked_up_by_value() {
+        // {"version": "1", 1: "x"}
+        let input = hex("a2 67 76657273696f6e 61 31 01 61 78");
+        let value = decode("t", &input).unwrap();
+        let entries = value.as_map("t").unwrap();
+        assert_eq!(Value::map_get_text(entries, "version"), Some(&Value::Text("1")));
+        assert_eq!(Value::map_get_text(entries, "content"), None);
+        assert_eq!(Value::map_get_int(entries, 1), Some(&Value::Text("x")));
     }
 
     #[test]

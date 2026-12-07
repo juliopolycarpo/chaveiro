@@ -49,6 +49,7 @@ aes-gcm = { version = "0.11.1", default-features = false }
 argon2 = { version = "0.6.0", default-features = false }
 base64 = { version = "0.23.1", default-features = false }
 cbc = { version = "0.2.1", default-features = false }
+getrandom = { version = "0.4.4", default-features = false }
 hkdf = { version = "0.13.0", default-features = false }
 hmac = { version = "0.13.0", default-features = false }
 lexopt = "0.3.2"

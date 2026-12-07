@@ -170,6 +170,11 @@ impl Vault {
         self.account.version()
     }
 
+    /// The unlocked account, to re-check a later sync against the same user key.
+    pub(crate) fn account(&self) -> &UnlockedAccount {
+        &self.account
+    }
+
     /// Every item, in sync order.
     pub fn items(&self) -> impl Iterator<Item = &ItemSummary> {
         self.items.iter().map(|item| &item.summary)

@@ -11,8 +11,12 @@
 //! - [`model`]: a sync response read with an unlocked account: item summaries without
 //!   secrets, one secret at a time on demand, and the policy of SSH key items.
 
+//! - [`account`]: login, offline unlock, sync and logout of one account, with an offline
+//!   cache and a token store.
+
 #![forbid(unsafe_code)]
 
+pub mod account;
 pub mod api;
 pub mod crypto;
 pub mod model;

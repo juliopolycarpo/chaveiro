@@ -1,0 +1,7 @@
+# Commits git-cliff leaves out of the changelog, one hash per line.
+
+# Two commits recorded under the messages of earlier commits, and their revert. The
+# changes returned as eee5ec0 and 394dcf5.
+81e15005fddbfda7465953e7ca6cf95e99afaa8f
+9c3971d31cf388c3615c1cb4ba07c454255d914e
+acbb8dbc9585cc1d5019f61412b74c70568d9493

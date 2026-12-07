@@ -8,6 +8,7 @@
 //!
 //! - [`daemon`]: start-up and wiring.
 //! - [`server`]: the ssh-agent listener.
+//! - `control`: the control channel, for the CLI and the GUI.
 //! - [`prompter`]: running the prompter program.
 //! - [`requester`]: describing the process behind a connection.
 //! - [`keys`]: loading the configured keys.
@@ -17,8 +18,10 @@
 
 #![forbid(unsafe_code)]
 
+mod acceptor;
 pub mod arguments;
 pub mod audit_log;
+mod control;
 pub mod daemon;
 pub mod diagnostics;
 pub mod keys;

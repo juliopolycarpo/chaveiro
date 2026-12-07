@@ -166,6 +166,7 @@ dependencies = [
  "chaveiro-peercred",
  "chaveiro-platform",
  "chaveiro-prompt-proto",
+ "chaveiro-proto",
  "chaveiro-session",
  "chaveiro-ssh",
  "chaveiro-ssh-parse",

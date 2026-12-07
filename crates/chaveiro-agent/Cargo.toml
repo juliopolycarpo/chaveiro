@@ -13,6 +13,7 @@ chaveiro-core = { workspace = true }
 chaveiro-peercred = { workspace = true }
 chaveiro-platform = { workspace = true }
 chaveiro-prompt-proto = { workspace = true }
+chaveiro-proto = { workspace = true }
 chaveiro-session = { workspace = true }
 chaveiro-ssh = { workspace = true }
 chaveiro-ssh-parse = { workspace = true }

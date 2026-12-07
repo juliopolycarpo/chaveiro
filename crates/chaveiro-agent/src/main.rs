@@ -9,7 +9,7 @@
 use std::process::ExitCode;
 
 use chaveiro_agent::arguments::{self, Invocation};
-use chaveiro_agent::daemon::{Daemon, Options, StartError};
+use chaveiro_agent::daemon::{Daemon, Options, StartError, StopReason};
 use chaveiro_agent::diagnostics;
 use chaveiro_platform::paths::Paths;
 
@@ -55,11 +55,16 @@ fn main() -> ExitCode {
     let options =
         Options { config_file: config_file.unwrap_or_else(|| paths.config_file()), paths, home };
     match Daemon::start(&options) {
-        Ok(daemon) => {
-            let stopped = daemon.wait();
-            diagnostics::error(format_args!("the agent listener stopped: {stopped}"));
-            ExitCode::FAILURE
-        }
+        Ok(daemon) => match daemon.wait() {
+            reason @ StopReason::Requested => {
+                diagnostics::info(format_args!("stopping: {reason}"));
+                ExitCode::SUCCESS
+            }
+            reason @ StopReason::ListenerFailed { .. } => {
+                diagnostics::error(format_args!("stopping: {reason}"));
+                ExitCode::FAILURE
+            }
+        },
         Err(error @ StartError::AlreadyRunning(_)) => {
             diagnostics::info(format_args!("{error}"));
             ExitCode::from(EXIT_ALREADY_RUNNING)

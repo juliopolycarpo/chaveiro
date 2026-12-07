@@ -1,6 +1,6 @@
 [package]
 name = "chaveiro-platform"
-description = "Operating system glue for chaveiro: native paths, local IPC and memory hardening"
+description = "Operating system glue for chaveiro: native paths, local IPC, memory hardening and stored credentials"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -11,6 +11,7 @@ publish = false
 [dependencies]
 chaveiro-core = { workspace = true }
 chaveiro-peercred = { workspace = true }
+zeroize = { workspace = true }
 
 [target.'cfg(unix)'.dependencies]
 libc = { workspace = true }
@@ -20,6 +21,7 @@ windows-sys = { workspace = true, features = [
     "Win32_Foundation",
     "Win32_Security",
     "Win32_Security_Authorization",
+    "Win32_Security_Credentials",
     "Win32_Storage_FileSystem",
     "Win32_System_Diagnostics_Debug",
     "Win32_System_Diagnostics_ToolHelp",

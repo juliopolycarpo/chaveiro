@@ -3,6 +3,15 @@
 slow-timeout = { period = "20s", terminate-after = 3 }
 fail-fast = false
 
+# Credential Manager loses writes and deletes when several processes change it at the same
+# time, so the tests that use it run one at a time.
+[test-groups]
+credential-manager = { max-threads = 1 }
+
+[[profile.default.overrides]]
+filter = 'package(chaveiro-platform) & test(/credential_manager|default_store/)'
+test-group = 'credential-manager'
+
 [profile.ci]
 fail-fast = false
 retries = 0

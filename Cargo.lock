@@ -210,6 +210,7 @@ dependencies = [
  "chaveiro-peercred",
  "libc",
  "windows-sys",
+ "zeroize",
 ]
 
 [[package]]

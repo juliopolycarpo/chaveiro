@@ -24,7 +24,7 @@ use unix as sys;
 use windows as sys;
 
 #[cfg(unix)]
-pub(crate) use unix::effective_user_id;
+pub(crate) use unix::{effective_user_id, prepare_private_directory};
 
 /// Accepts connections on an [`Endpoint`].
 #[derive(Debug)]

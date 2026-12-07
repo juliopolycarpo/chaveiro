@@ -9,7 +9,10 @@
 //! - [`memory`]: secret buffers pinned in RAM, and the process-wide hardening against core
 //!   dumps, crash reports and other processes of the same user reading the daemon's memory.
 //! - [`process`]: starting children with the user's normal access from a hardened daemon.
+//! - [`credentials`]: the few named secrets kept across restarts, in Credential Manager on
+//!   Windows and in private files elsewhere.
 
+pub mod credentials;
 pub mod ipc;
 pub mod memory;
 pub mod paths;

@@ -104,7 +104,7 @@ impl Drop for Listener {
 }
 
 /// Creates `directory` for this user alone, or checks that an existing one is.
-fn prepare_private_directory(directory: &Path) -> io::Result<()> {
+pub(crate) fn prepare_private_directory(directory: &Path) -> io::Result<()> {
     DirBuilder::new().recursive(true).mode(0o700).create(directory)?;
     // `symlink_metadata`: a symlink planted where the directory should be is refused, not
     // followed.

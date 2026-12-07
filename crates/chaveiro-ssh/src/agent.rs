@@ -5,7 +5,7 @@
 
 use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use chaveiro_core::audit::{AuditAction, AuditEvent, AuditOutcome, AuditProcess, AuditSink};
@@ -185,6 +185,8 @@ pub struct Agent {
     // Held while a dialog is open, so there is one dialog at a time and a request that
     // waited decides again with what the previous dialog changed.
     prompt_turn: Mutex<()>,
+    // Signalled, with `state` locked, whenever a key is retained.
+    retention_changed: Condvar,
     approver: Box<dyn Approver>,
     audit: Box<dyn AuditSink>,
     resolver: Box<dyn HostResolver>,
@@ -239,6 +241,7 @@ impl Agent {
         Self {
             state: Mutex::new(State::default()),
             prompt_turn: Mutex::new(()),
+            retention_changed: Condvar::new(),
             approver,
             audit,
             resolver,
@@ -365,14 +368,35 @@ impl Agent {
     /// caller's timer can sleep exactly that long. Retention is also checked at every use;
     /// the sweep exists so an expired key does not sit in memory until then.
     pub fn sweep(&self) -> Option<Instant> {
+        Self::sweep_locked(&mut self.state(), self.clock.now())
+    }
+
+    /// Wipes expired keys, then sleeps until the next one expires, a key is retained, or
+    /// `longest_wait` has passed, whichever comes first.
+    ///
+    /// A thread that calls this in a loop wipes every key within moments of its expiry
+    /// and otherwise stays asleep: with nothing retained it wakes once per `longest_wait`.
+    pub fn sweep_and_wait(&self, longest_wait: Duration) {
         let now = self.clock.now();
         let mut state = self.state();
+        let wait = Self::sweep_locked(&mut state, now)
+            .map_or(longest_wait, |next| next.saturating_duration_since(now).min(longest_wait));
+        // The lock is released only inside the wait, so a retention applied after the
+        // sweep above cannot slip by unnoticed.
+        drop(
+            self.retention_changed
+                .wait_timeout(state, wait)
+                .unwrap_or_else(PoisonError::into_inner),
+        );
+    }
+
+    fn sweep_locked(state: &mut State, now: Instant) -> Option<Instant> {
         let mut next: Option<Instant> = None;
         for slot in &mut state.slots {
             match slot.retained.as_ref().and_then(|retained| retained.expires_at) {
                 Some(expires_at) if expires_at <= now => slot.retained = None,
                 Some(expires_at) => {
-                    next = Some(next.map_or(expires_at, |next| next.min(expires_at)))
+                    next = Some(next.map_or(expires_at, |next| next.min(expires_at)));
                 }
                 None => {}
             }
@@ -797,6 +821,7 @@ impl Agent {
                 Retention::Never | Retention::Session => None,
             };
             slot.retained = Some(Retained { material: approved.material.duplicate(), expires_at });
+            self.retention_changed.notify_all();
         }
         if approved.burst
             && let Some(lineage) = lineage

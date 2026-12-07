@@ -570,6 +570,43 @@ fn sweep_wipes_expired_keys_and_reports_the_next_expiry() {
 }
 
 #[test]
+fn sweeper_sleeps_no_longer_than_asked_and_wipes_what_expired() {
+    let harness = Harness::with_key("id_ed25519", policy(Gate::None, Retention::For(EIGHT_HOURS)));
+    harness.approver.answer(Answer::secret(PASSPHRASE));
+    call(&mut harness.local(), sign_request(&ed25519(), &sshsig_data("git"), 0));
+
+    harness.clock.advance(EIGHT_HOURS);
+    let started = Instant::now();
+    harness.agent.sweep_and_wait(Duration::from_millis(20));
+    assert!(started.elapsed() < Duration::from_secs(5), "received: {:?}", started.elapsed());
+    // Nothing is left to expire: the key was wiped by the call above.
+    assert_eq!(harness.agent.sweep(), None);
+    assert_eq!(harness.agent.statuses()[0].state, KeyState::Locked);
+}
+
+#[test]
+fn sweeper_wakes_when_a_key_is_retained() {
+    let harness = Harness::with_key("id_ed25519", policy(Gate::None, Retention::For(EIGHT_HOURS)));
+    harness.approver.answer(Answer::secret(PASSPHRASE));
+    let started = Instant::now();
+    std::thread::scope(|scope| {
+        // With nothing retained the sweeper would sleep the full minute.
+        let sweeper = scope.spawn(|| harness.agent.sweep_and_wait(Duration::from_secs(60)));
+        while !sweeper.is_finished() {
+            // Each signature retains the key again and signals the sweeper, so the loop
+            // ends whether the sweeper started waiting before or after the first one.
+            call(&mut harness.local(), sign_request(&ed25519(), &sshsig_data("git"), 0));
+            harness.agent.lock(None);
+            harness.approver.answer(Answer::secret(PASSPHRASE));
+            assert!(
+                started.elapsed() < Duration::from_secs(30),
+                "(sweeper): expected a wake-up | received: none in 30s"
+            );
+        }
+    });
+}
+
+#[test]
 fn burst_grant_covers_the_same_process_and_nobody_else() {
     let harness = Harness::with_key("id_ed25519", policy(Gate::Confirm, Retention::Session));
     let data = sshsig_data("git");

@@ -41,7 +41,7 @@ use crate::api::{
     ApiClient, ApiError, Device, DeviceType, HttpTransport, SecondFactor, ServerUrl, Tokens,
 };
 use crate::crypto::CryptoError;
-use crate::crypto::kdf::{Kdf, MasterKey};
+use crate::crypto::kdf::{Kdf, KdfComparison, KdfShortfall, MasterKey};
 use crate::crypto::unlock::{decrypt_user_key, unlock_with_user_key};
 use crate::model::wire::{KdfRecord, SyncResponse};
 use crate::model::{Vault, VaultError, parse_sync, policy_from_fields};
@@ -98,9 +98,26 @@ pub enum AccountWarning {
         /// The account's iteration count.
         iterations: u32,
     },
-    /// The KDF settings or the salt changed on the server since the last sync. The cache
-    /// now has the new ones, so the next offline unlock uses them.
+    /// The KDF settings or the salt changed on the server since the last sync: an upgrade,
+    /// or a change the caller accepted with [`KdfChange::AcceptAny`]. The cache now has
+    /// the new ones, so the next offline unlock uses them.
     KdfChanged,
+}
+
+/// What to do when the server's KDF settings or salt differ from the cached ones in a way
+/// that is not an upgrade.
+///
+/// A server that answers prelogin with a cheaper KDF, or another salt, gets a password
+/// hash that is cheaper to brute-force. The default refuses before deriving or sending
+/// anything; accept only when the user changed the account's KDF on purpose.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum KdfChange {
+    /// Refuse weaker settings, another algorithm that is not an upgrade, or another salt.
+    #[default]
+    RefuseWeaker,
+    /// Accept whatever the server offers above the minimum, with a
+    /// [`AccountWarning::KdfChanged`] warning.
+    AcceptAny,
 }
 
 /// The outcome of a login, unlock or sync.
@@ -160,6 +177,20 @@ pub enum AccountError {
         /// Why.
         reason: String,
     },
+    /// Prelogin offered KDF settings below the accepted minimum; nothing was derived or
+    /// sent.
+    KdfBelowMinimum(KdfShortfall),
+    /// The server's KDF settings or salt are weaker than, or differ from, the cached ones
+    /// for this account. Nothing was sent. Retry with [`KdfChange::AcceptAny`] only if the
+    /// account's KDF was changed on purpose.
+    KdfDowngrade {
+        /// The settings in the cache.
+        known: Kdf,
+        /// The settings the server offers.
+        offered: Kdf,
+        /// The salt differs from the cached one.
+        salt_changed: bool,
+    },
     /// The server's answer does not fit this account.
     Inconsistent {
         /// What.
@@ -187,6 +218,19 @@ impl fmt::Display for AccountError {
             Self::LoginRequired { reason } => {
                 write!(f, "(session): expected a valid login | received: {reason}; log in again")
             }
+            Self::KdfBelowMinimum(shortfall) => write!(
+                f,
+                "{shortfall} in the prelogin KDF; refused before deriving or sending the password hash"
+            ),
+            Self::KdfDowngrade { known, offered, salt_changed } => {
+                let salt = if *salt_changed { " with another salt" } else { "" };
+                write!(
+                    f,
+                    "(server KDF): expected {known} or stronger, with the cached salt | received: \
+                     {offered}{salt}; refused, accept the change only if the account's KDF was \
+                     changed on purpose"
+                )
+            }
             Self::Inconsistent { what, expected, received } => {
                 write!(f, "({what}): expected {expected} | received: {received}")
             }
@@ -198,7 +242,10 @@ impl std::error::Error for AccountError {}
 
 impl From<ApiError> for AccountError {
     fn from(error: ApiError) -> Self {
-        Self::Api(error)
+        match error {
+            ApiError::KdfBelowMinimum(shortfall) => Self::KdfBelowMinimum(shortfall),
+            other => Self::Api(other),
+        }
     }
 }
 
@@ -401,14 +448,50 @@ where
     /// Asks the server to email a two-factor code, after a login answered
     /// [`ApiError::TwoFactorRequired`] with the email provider.
     ///
+    /// The request carries the password hash, so the prelogin KDF is checked as in
+    /// [`Account::login_with_password`] first.
+    ///
     /// # Errors
-    /// As the prelogin and email calls.
-    pub fn send_two_factor_email(&self, email: &str, password: &str) -> Result<(), AccountError> {
-        let prelogin = self.client.prelogin(email)?;
-        let salt = prelogin.salt.unwrap_or_else(|| email.to_owned());
-        let master_key = MasterKey::derive(password, &salt, &prelogin.kdf)?;
+    /// As the prelogin and email calls; [`AccountError::KdfBelowMinimum`] and
+    /// [`AccountError::KdfDowngrade`] as for a login.
+    pub fn send_two_factor_email(
+        &self,
+        email: &str,
+        password: &str,
+        kdf_change: KdfChange,
+    ) -> Result<(), AccountError> {
+        let (kdf, salt, _) = self.checked_prelogin(email, kdf_change)?;
+        let master_key = MasterKey::derive(password, &salt, &kdf)?;
         let hash = master_key.server_password_hash(password);
         Ok(self.client.send_email_login_code(email, &hash)?)
+    }
+
+    /// Prelogin, refused when it offers less than the minimum or, against a cached index
+    /// of the same account, a downgrade. Returns the KDF, the salt and the warnings about
+    /// them.
+    fn checked_prelogin(
+        &self,
+        email: &str,
+        kdf_change: KdfChange,
+    ) -> Result<(Kdf, String, Vec<AccountWarning>), AccountError> {
+        let prelogin = self.client.prelogin(email)?;
+        let salt = prelogin.salt.unwrap_or_else(|| email.to_owned());
+        let known = self.known_kdf(|index| same_email(&index.email, email));
+        let changed = check_kdf_change(known, prelogin.kdf, &salt, kdf_change)?;
+        // The prelogin KDF is the one that protects the hash on the wire.
+        Ok((prelogin.kdf, salt, kdf_warnings(prelogin.kdf, changed)))
+    }
+
+    /// The KDF and salt of the cached index, when there is one, it is valid and `matches`
+    /// says it belongs to the same account.
+    fn known_kdf(&self, matches: impl Fn(&CacheIndex) -> bool) -> Option<(Kdf, String)> {
+        match &self.state {
+            State::Locked { index, .. } | State::Unlocked { index, .. } if matches(index) => {
+                // An index whose KDF does not validate gives no reference to compare with.
+                index.kdf.to_kdf().ok().map(|kdf| (kdf, index.salt.clone()))
+            }
+            _ => None,
+        }
     }
 
     /// Logs in with email and master password, syncs, unlocks and replaces the cache.
@@ -417,19 +500,26 @@ where
     /// is one; if the server no longer accepts it, it is deleted and the error is
     /// [`ApiError::TwoFactorRequired`] as usual.
     ///
+    /// Before anything is derived or sent, the prelogin KDF is checked: below the minimum
+    /// it is refused, and when the cache holds this account, settings weaker than the
+    /// cached ones or another salt are refused unless `kdf_change` accepts them. Stronger
+    /// settings with the same salt pass with [`AccountWarning::KdfChanged`].
+    ///
     /// # Errors
     /// [`ApiError::WrongCredentials`], [`ApiError::TwoFactorRequired`] and the other
-    /// server errors; [`CryptoError::WrongPassword`] if the server accepts the password
+    /// server errors; [`AccountError::KdfBelowMinimum`] and [`AccountError::KdfDowngrade`]
+    /// for a refused KDF; [`AccountError::Inconsistent`] when the sync names another KDF
+    /// than prelogin did; [`CryptoError::WrongPassword`] if the server accepts the password
     /// but the user key does not decrypt; cache and token store failures.
     pub fn login_with_password(
         &mut self,
         email: &str,
         password: &str,
         second_factor: Option<SecondFactor>,
+        kdf_change: KdfChange,
     ) -> Result<Report, AccountError> {
-        let prelogin = self.client.prelogin(email)?;
-        let salt = prelogin.salt.clone().unwrap_or_else(|| email.to_owned());
-        let master_key = MasterKey::derive(password, &salt, &prelogin.kdf)?;
+        let (kdf, salt, warnings) = self.checked_prelogin(email, kdf_change)?;
+        let master_key = MasterKey::derive(password, &salt, &kdf)?;
         let hash = master_key.server_password_hash(password);
 
         let remembered = match second_factor {
@@ -453,12 +543,16 @@ where
             self.tokens.set(REMEMBER, token.as_bytes())?;
         }
         let session = Session::new(tokens, self.clock.now_unix(), None);
-        self.finish_login(&session, Some((master_key, prelogin.kdf, salt)), password)
+        self.finish_login(&session, Login::Password { master_key, kdf, salt, warnings }, password)
     }
 
     /// Logs in with a personal API key, then unlocks with the master password, syncs and
     /// replaces the cache. The key is kept in the token store: API key sessions have no
     /// refresh token, so an expired one logs in again with it.
+    ///
+    /// No password hash is sent, but the KDF of the sync is checked against the cache as
+    /// in [`Account::login_with_password`]: a weaker one cached now would make the next
+    /// password login accept it.
     ///
     /// # Errors
     /// As [`Account::login_with_password`].
@@ -467,10 +561,11 @@ where
         client_id: &str,
         client_secret: &str,
         password: &str,
+        kdf_change: KdfChange,
     ) -> Result<Report, AccountError> {
         let tokens = self.client.login_with_api_key(client_id, client_secret)?;
         let session = Session::new(tokens, self.clock.now_unix(), Some((client_id, client_secret)));
-        self.finish_login(&session, None, password)
+        self.finish_login(&session, Login::ApiKey { kdf_change }, password)
     }
 
     /// Unlocks from the cache, without the network.
@@ -576,8 +671,11 @@ where
                 sync.profile.key.clone().unwrap_or(old.wrapped_user_key),
             ),
         };
-        let kdf_changed = kdf_record != old.kdf || salt != old.salt;
         let kdf = kdf_record.to_kdf()?;
+        // A weaker KDF cached now would be the reference the next login compares prelogin
+        // with, so it is refused here too; a login that accepts the change replaces it.
+        let known = old.kdf.to_kdf().ok().map(|known| (known, old.salt.clone()));
+        let kdf_changed = check_kdf_change(known, kdf, &salt, KdfChange::RefuseWeaker)?;
         let account =
             match unlock_with_user_key(user_key, &sync.profile.account_key_record().as_wrapped()) {
                 Ok(account) => account,
@@ -620,7 +718,7 @@ where
     fn finish_login(
         &mut self,
         session: &Session,
-        prelogin: Option<(MasterKey, Kdf, String)>,
+        login: Login,
         password: &str,
     ) -> Result<Report, AccountError> {
         let bytes = self.client.sync(&session.access_token)?;
@@ -634,9 +732,9 @@ where
                         expected: "the master-key-wrapped user key".into(),
                         received: "none".into(),
                     })?;
-                let (kdf, salt) = match &prelogin {
-                    Some((_, kdf, salt)) => (*kdf, salt.clone()),
-                    None => {
+                let (kdf, salt) = match &login {
+                    Login::Password { kdf, salt, .. } => (*kdf, salt.clone()),
+                    Login::ApiKey { .. } => {
                         let answer = self.client.prelogin(&sync.profile.email)?;
                         (answer.kdf, answer.salt.unwrap_or_else(|| sync.profile.email.clone()))
                     }
@@ -645,11 +743,29 @@ where
             }
         };
         let kdf = kdf_record.to_kdf()?;
-        let master_key = match prelogin {
-            Some((master_key, used_kdf, used_salt)) if used_kdf == kdf && used_salt == salt => {
-                master_key
+        let (master_key, warnings) = match login {
+            Login::Password { master_key, kdf: used_kdf, salt: used_salt, warnings } => {
+                // The hash already went out under the prelogin KDF. A sync that names
+                // another one means the server told two stories; re-deriving with the
+                // second would hide that.
+                if used_kdf != kdf || !same_salt(&used_salt, &salt) {
+                    let salt_note =
+                        if same_salt(&used_salt, &salt) { "" } else { ", another salt" };
+                    return Err(AccountError::Inconsistent {
+                        what: "sync KDF",
+                        expected: format!("the KDF and salt prelogin offered ({used_kdf})"),
+                        received: format!(
+                            "{kdf}{salt_note}; the server gave two different answers"
+                        ),
+                    });
+                }
+                (master_key, warnings)
             }
-            _ => MasterKey::derive(password, &salt, &kdf)?,
+            Login::ApiKey { kdf_change } => {
+                let known = self.known_kdf(|index| index.user_id == sync.profile.id);
+                let changed = check_kdf_change(known, kdf, &salt, kdf_change)?;
+                (MasterKey::derive(password, &salt, &kdf)?, kdf_warnings(kdf, changed))
+            }
         };
         let user_key = decrypt_user_key(&master_key, &wrapped_user_key)?;
         let account =
@@ -667,7 +783,7 @@ where
         self.cache.store(&mut index, &bytes)?;
         self.save_session(session)?;
         self.state = State::Unlocked { index, vault: Box::new(vault), login_required: false };
-        Ok(Report { warnings: kdf_warnings(kdf, false) })
+        Ok(Report { warnings })
     }
 
     /// Gets a new access token with the refresh token, or the API key.
@@ -718,6 +834,46 @@ where
 
     fn wrong_state(&self, operation: &'static str, expected: &'static str) -> AccountError {
         AccountError::WrongState { operation, expected, received: self.state.name() }
+    }
+}
+
+/// How a login got its session, and what it already derived.
+enum Login {
+    /// The password grant: the master key, KDF and salt from prelogin, and the warnings
+    /// about them.
+    Password { master_key: MasterKey, kdf: Kdf, salt: String, warnings: Vec<AccountWarning> },
+    /// The API key grant, which sends no hash; the KDF comes from the sync.
+    ApiKey { kdf_change: KdfChange },
+}
+
+/// Salts compare as the KDF uses them: trimmed and lowercased.
+fn same_salt(first: &str, second: &str) -> bool {
+    first.trim().to_lowercase() == second.trim().to_lowercase()
+}
+
+/// Emails compare without case or surrounding blanks.
+fn same_email(first: &str, second: &str) -> bool {
+    same_salt(first, second)
+}
+
+/// Checks `offered` and `salt` against the `known` KDF and salt of the same account.
+/// Returns whether they changed in a way that was accepted: an upgrade with the same salt,
+/// or anything when `kdf_change` accepts it.
+///
+/// # Errors
+/// [`AccountError::KdfDowngrade`] for weaker settings, or another salt, unless accepted.
+fn check_kdf_change(
+    known: Option<(Kdf, String)>,
+    offered: Kdf,
+    salt: &str,
+    kdf_change: KdfChange,
+) -> Result<bool, AccountError> {
+    let Some((known, known_salt)) = known else { return Ok(false) };
+    let salt_changed = !same_salt(&known_salt, salt);
+    match (offered.compare_with(&known), salt_changed, kdf_change) {
+        (KdfComparison::Same, false, _) => Ok(false),
+        (KdfComparison::Stronger, false, _) | (_, _, KdfChange::AcceptAny) => Ok(true),
+        _ => Err(AccountError::KdfDowngrade { known, offered, salt_changed }),
     }
 }
 

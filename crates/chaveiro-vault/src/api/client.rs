@@ -13,6 +13,7 @@ use super::error::sanitize_message;
 use super::transport::{HttpRequest, HttpResponse, HttpTransport, Method};
 use super::wire::{form_body, json_body, parse_json, text_at};
 use super::{ApiError, ServerUrl, TwoFactorProvider};
+use crate::crypto::CryptoError;
 use crate::crypto::kdf::Kdf;
 
 /// The `Bitwarden-Client-Version` this client sends: the protocol level it implements.
@@ -230,13 +231,22 @@ impl<T: HttpTransport> ApiClient<T> {
             .ok_or_else(|| ApiError::incompatible(WHAT, "a numeric kdfType", "none"))?;
         let iterations = as_u32(number("iterations", "kdfIterations"))
             .ok_or_else(|| ApiError::incompatible(WHAT, "a numeric iteration count", "none"))?;
-        let kdf = Kdf::from_wire(
+        let invalid = |error: CryptoError| {
+            ApiError::incompatible(WHAT, "valid KDF settings", error.to_string())
+        };
+        let kdf = Kdf::parse_wire(
             kdf_type,
             iterations,
             as_u32(number("memory", "kdfMemory")),
             as_u32(number("parallelism", "kdfParallelism")),
         )
-        .map_err(|error| ApiError::incompatible(WHAT, "valid KDF settings", error.to_string()))?;
+        .map_err(invalid)?;
+        // A cheap KDF makes the hash sent next cheap to brute-force, so it gets its own
+        // error, which the account layer reports as a refused downgrade.
+        if let Some(shortfall) = kdf.shortfall() {
+            return Err(ApiError::KdfBelowMinimum(shortfall));
+        }
+        kdf.validate().map_err(invalid)?;
         let salt = text_at(&value, "/salt").map(str::to_owned);
         Ok(Prelogin { kdf, salt })
     }

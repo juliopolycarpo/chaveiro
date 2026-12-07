@@ -5,6 +5,7 @@
 use std::fmt;
 
 use super::TransportError;
+use crate::crypto::kdf::KdfShortfall;
 
 /// A two-factor method the server offers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -131,6 +132,9 @@ pub enum ApiError {
         /// The server's message.
         message: String,
     },
+    /// Prelogin offered KDF settings below the accepted minimum. Nothing was derived or
+    /// sent: a cheap KDF would make the password hash sent next cheap to brute-force.
+    KdfBelowMinimum(KdfShortfall),
     /// The answer does not look like a compatible server's.
     Incompatible {
         /// What was being read.
@@ -234,6 +238,10 @@ impl fmt::Display for ApiError {
             Self::Rejected { status, message } => {
                 write!(f, "(server): expected success | received: HTTP {status}: {message}")
             }
+            Self::KdfBelowMinimum(shortfall) => write!(
+                f,
+                "{shortfall} in the prelogin KDF; refused before deriving or sending the password hash"
+            ),
             Self::Incompatible { what, expected, received } => {
                 write!(f, "({what}): expected {expected} | received: {received}")
             }

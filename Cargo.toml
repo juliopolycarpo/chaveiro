@@ -1,0 +1,52 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+repository = "https://github.com/juliopolycarpo/chaveiro"
+# The app is GPL. The five reusable crates override this with "MIT OR Apache-2.0";
+# deny.toml enforces the boundary.
+license = "GPL-3.0-or-later"
+
+[workspace.lints.rust]
+# FFI modules opt back in with a module-level `#![allow(unsafe_code)]` and a SAFETY comment
+# on every block.
+unsafe_code = "deny"
+missing_docs = "warn"
+unreachable_pub = "warn"
+unused_qualifications = "warn"
+
+[workspace.lints.clippy]
+all = { level = "deny", priority = -1 }
+dbg_macro = "deny"
+todo = "deny"
+unimplemented = "deny"
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+indexing_slicing = "warn"
+undocumented_unsafe_blocks = "deny"
+multiple_unsafe_ops_per_block = "warn"
+
+[workspace.dependencies]
+# Workspace crates.
+chaveiro-ssh-parse = { path = "crates/chaveiro-ssh-parse", version = "0.1.0" }
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+# A daemon that holds keys does not limp on after a broken invariant.
+panic = "abort"
+strip = "symbols"
+
+[profile.dev]
+# Line tables are enough for backtraces and keep the Windows link step short.
+debug = "line-tables-only"
+
+# Key derivation and RSA are unusably slow unoptimized; this keeps test runs fast.
+[profile.dev.package."*"]
+opt-level = 2

@@ -1,0 +1,5 @@
+[toolchain]
+channel = "1.100.1"
+# rust-analyzer is listed so the pinned toolchain ships the language server the editor and
+# Claude Code plugins expect on PATH.
+components = ["rustfmt", "clippy", "rust-analyzer", "rust-src"]

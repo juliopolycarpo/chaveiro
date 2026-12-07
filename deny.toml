@@ -1,0 +1,55 @@
+# cargo-deny policy. Run `cargo deny check`.
+
+[graph]
+targets = [
+    "x86_64-pc-windows-msvc",
+    "aarch64-pc-windows-msvc",
+    "x86_64-unknown-linux-gnu",
+    "aarch64-unknown-linux-gnu",
+    "x86_64-apple-darwin",
+    "aarch64-apple-darwin",
+]
+all-features = true
+
+[advisories]
+version = 2
+yanked = "deny"
+ignore = []
+
+[licenses]
+version = 2
+confidence-threshold = 0.93
+# Permissive licences any crate in the graph may carry. Copyleft is not in this list on
+# purpose: it enters only through the named exceptions below, so one of the five reusable
+# crates can never pick up a GPL licence or a GPL-only dependency by accident.
+allow = [
+    "MIT",
+    "Apache-2.0",
+]
+
+[licenses.private]
+# Workspace crates are checked like any other, published or not.
+ignore = false
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+allow-wildcard-paths = true
+deny = [
+    # Bitwarden's SDK crates offer a GPL option, but their dependency tree (HTTP stack, async
+    # runtime, more than 200 crates) and their `bitwarden_license` subtree stay out.
+    { crate = "bitwarden-crypto", reason = "vault cryptography is implemented in chaveiro-vault" },
+    { crate = "bitwarden-core", reason = "vault cryptography is implemented in chaveiro-vault" },
+    { crate = "bitwarden-vault", reason = "vault cryptography is implemented in chaveiro-vault" },
+    # One TLS stack and one async-free HTTP client.
+    { crate = "openssl-sys", reason = "TLS goes through rustls" },
+    { crate = "native-tls", reason = "TLS goes through rustls" },
+    { crate = "aws-lc-sys", reason = "needs a C toolchain and NASM on Windows; rustls uses ring" },
+    { crate = "tokio", reason = "the daemon is thread-per-connection; no async runtime" },
+]
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []

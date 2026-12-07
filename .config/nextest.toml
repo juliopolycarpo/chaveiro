@@ -1,0 +1,12 @@
+[profile.default]
+# A hung socket or pipe test must fail, not stall the run.
+slow-timeout = { period = "20s", terminate-after = 3 }
+fail-fast = false
+
+[profile.ci]
+fail-fast = false
+retries = 0
+failure-output = "immediate-final"
+
+[profile.ci.junit]
+path = "junit.xml"

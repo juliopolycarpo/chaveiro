@@ -11,7 +11,7 @@ use serde_json::Value;
 use zeroize::Zeroizing;
 
 use super::VaultError;
-use super::policy::{POLICY_FIELD_PREFIX, no_looser_than_default, policy_from_fields};
+use super::policy::{no_looser_than_default, policy_from_fields, policy_setting};
 use super::ssh::{check_fingerprint, check_public_key_line};
 use super::summary::{
     CardSummary, Collection, FieldKind, FieldSummary, Folder, ItemFormat, ItemSummary, ItemType,
@@ -522,7 +522,7 @@ fn fill<S: FieldText>(summary: &mut ItemSummary, view: &View<'_, S>, key: &Symme
         let name = read(&format!("field {index} name"), field.name.as_ref()).unwrap_or_default();
         let kind = FieldKind::from_wire(field.kind.unwrap_or(0));
         if summary.item_type == ItemType::SshKey
-            && name.starts_with(POLICY_FIELD_PREFIX)
+            && policy_setting(&name).is_some()
             && kind != FieldKind::Linked
         {
             // Policy values are configuration text, not secrets.

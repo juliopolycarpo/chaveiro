@@ -534,6 +534,23 @@ fn an_undecryptable_field_on_an_ssh_item_makes_its_policy_strict() {
     }
 }
 
+/// Regression: the vault only passed fields named exactly `chaveiro.*` to the policy, so
+/// `Chaveiro.gate=master` on an item was dropped and the one-click default applied.
+#[test]
+fn a_policy_field_with_another_case_or_blanks_still_sets_the_policy() {
+    for name in ["Chaveiro.gate", "chaveiro.gate ", " CHAVEIRO.Gate"] {
+        let mut fixture = Fixture::new(false);
+        let item = ssh_item_with_fields(&mut fixture, &[(name, "master")]);
+        let vault = fixture.vault(vec![item]);
+        let policy = &vault.item("ssh").unwrap().ssh_key.as_ref().unwrap().policy;
+        assert_eq!(
+            policy.gate,
+            Gate::Master,
+            "field {name:?}: expected gate master | received: {policy:?}"
+        );
+    }
+}
+
 /// Regression: an SSH item of an organization could loosen its policy like a personal one,
 /// and a hostile server can add the user to an organization whose key it knows.
 #[test]

@@ -15,8 +15,18 @@ use chaveiro_core::policy::{
     Gate, KeyPolicy, OriginRule, PolicyOverride, PromptMode, RelockEvent, Retention,
 };
 
-/// Custom field names that carry policy start with this.
-pub(crate) const POLICY_FIELD_PREFIX: &str = "chaveiro.";
+/// Custom field names that carry policy start with this, in any ASCII case and after
+/// surrounding blanks; see [`policy_setting`].
+const POLICY_FIELD_PREFIX: &str = "chaveiro.";
+
+/// The setting part of a policy field name, or `None` for any other field. The name is
+/// trimmed and the prefix matched without ASCII case: `Chaveiro.Gate ` is a misspelled
+/// policy field, and reading it as an unrelated field would give the looser default.
+pub(crate) fn policy_setting(name: &str) -> Option<&str> {
+    let name = name.trim();
+    let prefix = name.get(..POLICY_FIELD_PREFIX.len())?;
+    prefix.eq_ignore_ascii_case(POLICY_FIELD_PREFIX).then(|| name[prefix.len()..].trim())
+}
 
 /// Longest fixed retention a synced field may set. Longer durations parse (up to
 /// `u64::MAX` seconds) but mean nothing a user wants, and one large enough cannot be added
@@ -48,7 +58,10 @@ fn strict_policy() -> KeyPolicy {
 /// Builds the policy of an SSH key item from its `chaveiro.*` fields, given as (name,
 /// value) pairs in item order. `damaged` says that a custom field of the item did not
 /// decrypt; such a field cannot be told apart from a damaged `chaveiro.*` field, so every
-/// setting then takes its strict value.
+/// setting then takes its strict value. A field under the prefix that names no known
+/// setting is treated the same way.
+///
+/// Field names are trimmed, and the prefix and the setting compare without ASCII case.
 ///
 /// Starts from [`KeyPolicy::vault_default`] and applies each setting:
 ///
@@ -86,18 +99,26 @@ pub(crate) fn policy_from_fields(
 
     // The values of each known setting, in item order.
     let mut values: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    let mut unknown_setting = false;
     for (name, value) in fields {
-        let Some(setting) = name.strip_prefix(POLICY_FIELD_PREFIX) else {
+        let Some(setting) = policy_setting(name) else {
             continue;
         };
-        if SETTINGS.contains(&setting) {
-            values.entry(setting).or_default().push(value.trim());
+        if let Some(known) = SETTINGS.iter().find(|known| known.eq_ignore_ascii_case(setting)) {
+            values.entry(*known).or_default().push(value.trim());
         } else {
+            // A misspelled setting may have meant to tighten one; like a damaged field,
+            // it cannot be told which.
+            unknown_setting = true;
             warnings.push(format!(
-                "({name}): expected one of {} | received: {setting:?}; the field is ignored",
+                "({name:?}): expected one of {} | received: {setting:?}; every setting takes \
+                 its strict value",
                 SETTINGS.join(", ")
             ));
         }
+    }
+    if unknown_setting {
+        return (strict_policy(), warnings);
     }
 
     let mut policy = KeyPolicy::vault_default();
@@ -359,7 +380,6 @@ mod tests {
                 ("chaveiro.relock_on", "lid-close"),
                 ("chaveiro.prompt", "tty"),
                 ("chaveiro.burst", "maybe"),
-                ("chaveiro.colour", "blue"),
             ]),
             false,
         );
@@ -367,7 +387,6 @@ mod tests {
         assert_eq!(
             warnings,
             [
-                "(chaveiro.colour): expected one of gate, retain, max_retain, origins, relock_on, prompt, burst | received: \"colour\"; the field is ignored",
                 "(chaveiro.burst): expected true | false | received: \"maybe\"; the strict value false applies",
                 "(chaveiro.gate): expected none | confirm | passphrase | master | received: \"strict\"; the strict value master applies",
                 "(chaveiro.max_retain): expected never | session | a duration such as 15m or 8h | received: \"a while\"; the strict value never applies",
@@ -377,6 +396,41 @@ mod tests {
                 "(chaveiro.retain): expected never | session | a duration such as 15m or 8h | received: \"forever\"; the strict value never applies",
             ]
         );
+    }
+
+    /// Regression: `chaveiro.gate ` and `Chaveiro.gate` were not policy fields, and
+    /// `chaveiro.Gate` or `chaveiro.colour` were ignored, so a misspelled field gave the
+    /// looser default.
+    #[test]
+    fn misspelled_field_names_read_as_the_setting_or_make_everything_strict() {
+        for name in [" chaveiro.gate ", "Chaveiro.gate", "chaveiro.Gate", "CHAVEIRO.GATE"] {
+            let (policy, warnings) = policy_from_fields(&fields(&[(name, "confirm")]), false);
+            assert_eq!(policy.gate, Gate::Confirm, "field {name:?}");
+            assert!(warnings.is_empty(), "field {name:?}: {warnings:?}");
+        }
+        for name in ["chaveiro.colour", "Chaveiro.gat", "chaveiro.gate.x", "chaveiro."] {
+            let (policy, warnings) =
+                policy_from_fields(&fields(&[(name, "none"), ("chaveiro.gate", "none")]), false);
+            assert_eq!(policy, strict_policy(), "field {name:?}");
+            let setting = policy_setting(name).unwrap();
+            assert_eq!(
+                warnings,
+                [format!(
+                    "({name:?}): expected one of gate, retain, max_retain, origins, relock_on, \
+                     prompt, burst | received: {setting:?}; every setting takes its strict value"
+                )]
+            );
+        }
+    }
+
+    #[test]
+    fn policy_setting_trims_and_ignores_the_prefix_case() {
+        assert_eq!(policy_setting(" Chaveiro.retain\t"), Some("retain"));
+        assert_eq!(policy_setting("CHAVEIRO. gate"), Some("gate"));
+        assert_eq!(policy_setting("chaveiro."), Some(""));
+        for name in ["notes", "chaveiro", "xchaveiro.gate", "", "çhaveiro.gate"] {
+            assert_eq!(policy_setting(name), None, "expected no policy field | received: {name:?}");
+        }
     }
 
     #[test]

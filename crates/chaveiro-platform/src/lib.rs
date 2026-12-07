@@ -9,6 +9,8 @@
 //! - [`memory`]: secret buffers pinned in RAM, and the process-wide hardening against core
 //!   dumps, crash reports and other processes of the same user reading the daemon's memory.
 //! - [`process`]: starting children with the user's normal access from a hardened daemon.
+//! - [`autostart`]: starting the agent at login, with a systemd user unit on Linux and
+//!   the per-user `Run` key on Windows.
 //! - [`credentials`]: the few named secrets kept across restarts, in Credential Manager on
 //!   Windows and in private files elsewhere.
 //! - [`display`]: finding the user's display from a daemon that started before the
@@ -16,6 +18,7 @@
 //! - [`screen`]: where a dialog belongs on the monitor the user is working on.
 //! - [`termination`]: hearing `SIGTERM`, Ctrl+C and a closing console in time to clean up.
 
+pub mod autostart;
 pub mod credentials;
 pub mod display;
 pub mod ipc;

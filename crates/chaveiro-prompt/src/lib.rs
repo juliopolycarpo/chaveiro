@@ -9,9 +9,11 @@
 //! - [`arguments`]: the command line.
 //! - [`view`]: the words the dialog shows for a request.
 //! - [`session`]: what each click, key and verdict leads to.
+//! - [`attention`]: whether the dialog may take the keyboard.
 
 #![forbid(unsafe_code)]
 
 pub mod arguments;
+pub mod attention;
 pub mod session;
 pub mod view;

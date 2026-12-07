@@ -1,0 +1,152 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+//! `chaveiro autostart`: registering the agent beside this command to start at login. It
+//! works whether or not the agent runs, so it never needs the control channel to answer.
+
+use std::path::{Path, PathBuf};
+use std::thread;
+use std::time::Duration;
+
+use chaveiro_platform::autostart;
+use chaveiro_platform::ipc::Stream;
+use chaveiro_platform::paths::Endpoint;
+
+use crate::cli::AutostartAction;
+use crate::render;
+
+/// The agent's file name on this system.
+const AGENT_FILE_NAME: &str = if cfg!(windows) { "chaveiro-agent.exe" } else { "chaveiro-agent" };
+
+/// How long `enable` waits for the agent it started to answer.
+const START_ATTEMPTS: u32 = 30;
+const START_INTERVAL: Duration = Duration::from_millis(100);
+
+/// The agent in the directory of `executable`, the running `chaveiro`. The daemon finds
+/// `chaveiro-prompt` the same way.
+///
+/// # Errors
+///
+/// A message naming the path where the agent was expected.
+pub fn agent_beside(executable: &Path) -> Result<PathBuf, String> {
+    let agent = executable.parent().unwrap_or(Path::new(".")).join(AGENT_FILE_NAME);
+    if agent.is_file() {
+        return Ok(agent);
+    }
+    Err(format!(
+        "(agent program): expected {AGENT_FILE_NAME} beside chaveiro | received: no file at {}",
+        agent.display()
+    ))
+}
+
+/// Calls `check` up to `attempts` times, `interval` apart, until it returns true.
+pub fn wait_until(attempts: u32, interval: Duration, mut check: impl FnMut() -> bool) -> bool {
+    for attempt in 0..attempts {
+        if check() {
+            return true;
+        }
+        if attempt + 1 < attempts {
+            thread::sleep(interval);
+        }
+    }
+    false
+}
+
+/// Carries out `action` and returns the text to print. `control` is the daemon's control
+/// endpoint, used to tell whether the agent runs after `enable`.
+///
+/// # Errors
+///
+/// A message naming what failed: the agent missing beside this command, or the system
+/// refusing to read or change the registration.
+pub fn execute(action: AutostartAction, control: &Endpoint) -> Result<String, String> {
+    let executable = std::env::current_exe()
+        .map_err(|error| format!("(current executable): expected its path | received: {error}"))?;
+    match action {
+        AutostartAction::Status => {
+            let state = autostart::status().map_err(|error| error.to_string())?;
+            Ok(render::autostart_status(&state, agent_beside(&executable).ok().as_deref()))
+        }
+        AutostartAction::Enable => {
+            let agent = agent_beside(&executable)?;
+            autostart::enable(&agent).map_err(|error| error.to_string())?;
+            let running =
+                wait_until(START_ATTEMPTS, START_INTERVAL, || Stream::connect(control).is_ok());
+            Ok(render::autostart_enabled(running))
+        }
+        AutostartAction::Disable => {
+            let removed = autostart::disable().map_err(|error| error.to_string())?;
+            Ok(render::autostart_disabled(removed))
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+
+    use super::*;
+
+    /// A fresh directory under the system's temporary directory, removed on drop.
+    struct ScratchInstallDirectory(PathBuf);
+
+    impl ScratchInstallDirectory {
+        fn new(label: &str) -> Self {
+            let path = std::env::temp_dir()
+                .join(format!("chaveiro-autostart-test-{}-{label}", std::process::id()));
+            fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+    }
+
+    impl Drop for ScratchInstallDirectory {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn agent_is_found_beside_the_command() {
+        let install = ScratchInstallDirectory::new("found");
+        let agent = install.0.join(AGENT_FILE_NAME);
+        fs::write(&agent, b"").unwrap();
+        assert_eq!(agent_beside(&install.0.join("chaveiro")), Ok(agent));
+    }
+
+    #[test]
+    fn missing_agent_names_the_expected_path() {
+        let install = ScratchInstallDirectory::new("missing");
+        let error = agent_beside(&install.0.join("chaveiro")).unwrap_err();
+        let expected = install.0.join(AGENT_FILE_NAME);
+        assert!(
+            error.ends_with(&format!("received: no file at {}", expected.display())),
+            "(missing agent error): expected the path it looked at | received: {error}"
+        );
+    }
+
+    #[test]
+    fn wait_until_stops_at_the_first_success_or_the_last_attempt() {
+        let mut calls = 0;
+        assert!(wait_until(5, Duration::ZERO, || {
+            calls += 1;
+            calls == 3
+        }));
+        assert_eq!(calls, 3, "(checks until success): expected 3 | received: {calls}");
+
+        let mut calls = 0;
+        assert!(!wait_until(4, Duration::ZERO, || {
+            calls += 1;
+            false
+        }));
+        assert_eq!(calls, 4, "(checks without success): expected 4 | received: {calls}");
+    }
+
+    #[test]
+    fn status_never_fails_for_a_missing_agent() {
+        // Read-only: the registration is looked at, never changed.
+        let result = execute(AutostartAction::Status, &Endpoint::NamedPipe("unused".into()));
+        // Linux machines without a user manager have no state to read.
+        if cfg!(windows) {
+            assert!(result.is_ok(), "(autostart status): expected text | received: {result:?}");
+        }
+    }
+}

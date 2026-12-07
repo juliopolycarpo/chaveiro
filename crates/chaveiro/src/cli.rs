@@ -20,6 +20,9 @@ Commands:
   log                 The latest entries of the audit log
   reload              Read the configuration and the keys again
   stop                Lock every key and stop the agent
+  autostart           Whether the agent starts at login
+  autostart enable    Start the agent at login, and now
+  autostart disable   Stop starting it at login (a running agent keeps running)
 
 Options:
       --json          Print machine-readable JSON (status, ssh keys, log)
@@ -67,6 +70,19 @@ pub enum Command {
     Reload,
     /// `chaveiro stop`.
     Stop,
+    /// `chaveiro autostart [enable | disable]`.
+    Autostart(AutostartAction),
+}
+
+/// What `chaveiro autostart` does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AutostartAction {
+    /// Say whether the agent starts at login.
+    Status,
+    /// Start the agent at login, and now.
+    Enable,
+    /// Stop starting the agent at login.
+    Disable,
 }
 
 /// How `chaveiro ssh keys` prints.
@@ -81,7 +97,8 @@ pub enum KeysFormat {
 }
 
 /// Every command, for the error that answers an unknown one.
-const COMMANDS: &str = "status | ssh keys | ssh lock [<key>] | ssh setup | log | reload | stop";
+const COMMANDS: &str = "status | ssh keys | ssh lock [<key>] | ssh setup | log | reload | stop | \
+                        autostart [enable | disable]";
 
 fn option_misplaced(option: &str, belongs_to: &str, words: &[String]) -> String {
     format!("({option}): expected it with {belongs_to} | received: it with \"{}\"", words.join(" "))
@@ -145,6 +162,9 @@ pub fn parse(arguments: impl IntoIterator<Item = OsString>) -> Result<Command, S
         ["log"] => Command::Log { lines: lines.unwrap_or(DEFAULT_LOG_LINES), json },
         ["reload"] => Command::Reload,
         ["stop"] => Command::Stop,
+        ["autostart"] => Command::Autostart(AutostartAction::Status),
+        ["autostart", "enable"] => Command::Autostart(AutostartAction::Enable),
+        ["autostart", "disable"] => Command::Autostart(AutostartAction::Disable),
         _ => {
             return Err(format!(
                 "(command): expected {COMMANDS} | received: \"{}\"",
@@ -178,7 +198,10 @@ mod tests {
 
     #[test]
     fn every_command_is_recognized() {
-        let cases: [(&[&str], Command); 13] = [
+        let cases: [(&[&str], Command); 16] = [
+            (&["autostart"], Command::Autostart(AutostartAction::Status)),
+            (&["autostart", "enable"], Command::Autostart(AutostartAction::Enable)),
+            (&["autostart", "disable"], Command::Autostart(AutostartAction::Disable)),
             (&[], Command::Help),
             (&["help"], Command::Help),
             (&["status"], Command::Status { json: false }),
@@ -227,7 +250,10 @@ mod tests {
     fn unknown_command_names_the_known_ones() {
         assert_eq!(
             parse_all(&["ssh", "unlock"]).unwrap_err(),
-            "(command): expected status | ssh keys | ssh lock [<key>] | ssh setup | log | reload | stop | received: \"ssh unlock\""
+            "(command): expected status | ssh keys | ssh lock [<key>] | ssh setup | log | reload | stop | autostart [enable | disable] | received: \"ssh unlock\""
+        );
+        assert!(
+            parse_all(&["autostart", "now"]).unwrap_err().contains("received: \"autostart now\"")
         );
         assert!(
             parse_all(&["ssh", "lock", "a", "b"])
@@ -285,6 +311,9 @@ mod tests {
             "log",
             "reload",
             "stop",
+            "autostart",
+            "autostart enable",
+            "autostart disable",
             "--json",
             "--public",
             "--lines",

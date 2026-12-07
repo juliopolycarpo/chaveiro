@@ -9,7 +9,7 @@ use std::process::ExitCode;
 
 use chaveiro::cli::{self, Command};
 use chaveiro::render::{self, Style};
-use chaveiro::run;
+use chaveiro::{autostart, run};
 use chaveiro_platform::ipc::Stream;
 use chaveiro_platform::paths::Paths;
 use chaveiro_proto::Client;
@@ -67,6 +67,15 @@ fn main() -> ExitCode {
     let style = style_for_stdout();
     if command == Command::SshSetup {
         return print(&render::ssh_setup(style, &paths.agent));
+    }
+    if let Command::Autostart(action) = command {
+        return match autostart::execute(action, &paths.control) {
+            Ok(text) => print(&text),
+            Err(message) => {
+                eprintln!("chaveiro: {message}");
+                ExitCode::FAILURE
+            }
+        };
     }
 
     let stream = match Stream::connect(&paths.control) {

@@ -6,7 +6,9 @@
 //! without a daemon or a terminal.
 
 use std::fmt::Write as _;
+use std::path::Path;
 
+use chaveiro_platform::autostart::AutostartState;
 use chaveiro_platform::paths::Endpoint;
 use chaveiro_proto::{
     AuditAction, AuditOutcome, AuditRecord, DaemonStatus, Problem, SshKey, SshKeyState,
@@ -288,6 +290,48 @@ pub fn reloaded(style: Style, keys: u32, problems: &[Problem]) -> String {
     format!("Configuration reloaded: {served} served.\n{}", problems_section(style, problems))
 }
 
+/// `chaveiro autostart`: whether the agent starts at login. `agent` is the agent beside
+/// this command, when there is one, so a registration of another program is pointed out.
+#[must_use]
+pub fn autostart_status(state: &AutostartState, agent: Option<&Path>) -> String {
+    match (state, agent) {
+        (AutostartState::NotRegistered, _) => {
+            "The agent does not start at login. Enable it with `chaveiro autostart enable`.\n"
+                .to_owned()
+        }
+        (AutostartState::Registered { program }, Some(agent)) if program != agent => format!(
+            "The agent starts at login from {}, not from {}.\nRun `chaveiro autostart enable` to start this one instead.\n",
+            program.display(),
+            agent.display(),
+        ),
+        (AutostartState::Registered { program }, _) => {
+            format!("The agent starts at login ({}).\n", program.display())
+        }
+    }
+}
+
+/// `chaveiro autostart enable`. `running` says whether the agent answered afterwards.
+#[must_use]
+pub fn autostart_enabled(running: bool) -> String {
+    if running {
+        "The agent starts at login, and is running now.\n".to_owned()
+    } else {
+        "The agent starts at login, but it has not answered yet. `chaveiro status` shows whether it started.\n"
+            .to_owned()
+    }
+}
+
+/// `chaveiro autostart disable`. `was_registered` says whether anything was removed.
+#[must_use]
+pub fn autostart_disabled(was_registered: bool) -> String {
+    if was_registered {
+        "The agent no longer starts at login. A running agent keeps running until `chaveiro stop`.\n"
+            .to_owned()
+    } else {
+        "The agent did not start at login; nothing changed.\n".to_owned()
+    }
+}
+
 /// `chaveiro ssh setup`: how to point `ssh` at `agent`.
 #[must_use]
 pub fn ssh_setup(style: Style, agent: &Endpoint) -> String {
@@ -368,6 +412,39 @@ mod tests {
             hardening: vec!["not_dumpable".into(), "core_size_zeroed".into()],
             problems: Vec::new(),
         }
+    }
+
+    #[test]
+    fn autostart_status_points_out_a_moved_agent() {
+        let here = PathBuf::from("/opt/chaveiro/chaveiro-agent");
+        let registered = AutostartState::Registered { program: here.clone() };
+        assert_eq!(
+            autostart_status(&AutostartState::NotRegistered, Some(&here)),
+            "The agent does not start at login. Enable it with `chaveiro autostart enable`.\n"
+        );
+        assert_eq!(
+            autostart_status(&registered, Some(&here)),
+            "The agent starts at login (/opt/chaveiro/chaveiro-agent).\n"
+        );
+        assert_eq!(
+            autostart_status(&registered, None),
+            "The agent starts at login (/opt/chaveiro/chaveiro-agent).\n"
+        );
+        assert_eq!(
+            autostart_status(&registered, Some(Path::new("/usr/bin/chaveiro-agent"))),
+            "The agent starts at login from /opt/chaveiro/chaveiro-agent, not from /usr/bin/chaveiro-agent.\nRun `chaveiro autostart enable` to start this one instead.\n"
+        );
+    }
+
+    #[test]
+    fn autostart_changes_say_what_happened() {
+        assert_eq!(autostart_enabled(true), "The agent starts at login, and is running now.\n");
+        assert!(autostart_enabled(false).contains("has not answered yet"));
+        assert!(autostart_disabled(true).contains("keeps running until `chaveiro stop`"));
+        assert_eq!(
+            autostart_disabled(false),
+            "The agent did not start at login; nothing changed.\n"
+        );
     }
 
     #[test]

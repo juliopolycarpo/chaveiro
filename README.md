@@ -46,6 +46,7 @@ Start the agent and point `ssh` at it:
 target/release/chaveiro-agent &
 target/release/chaveiro ssh setup     # prints the lines for ~/.ssh/config
 ssh-add -l                            # the keys the agent serves
+target/release/chaveiro autostart enable   # start it at every login
 ```
 
 The next `ssh` or `git commit -S` opens the dialog.
@@ -67,7 +68,8 @@ The next `ssh` or `git commit -S` opens the dialog.
 | Ed25519, ECDSA P-256/384/521, RSA with SHA-2 | yes | yes |
 | Approval dialog | yes | yes |
 | Lock on screen lock, suspend, logout | logind | yes |
-| Vault keys, password manager window, WSL relay, start at login | planned | planned |
+| Start at login | systemd | yes |
+| Vault keys, password manager window, WSL relay | planned | planned |
 
 On Windows, `ssh` is the one that ships with the system (OpenSSH for Windows). Git for
 Windows brings its own, which cannot reach an agent on a named pipe; `chaveiro ssh setup`

@@ -49,6 +49,11 @@ impl ServerUrl {
         if host.is_empty() {
             return Err(invalid("a host"));
         }
+        // `127.0.0.01` reads as loopback here but not to `IpAddr`, and some resolvers
+        // read a leading zero as octal. Refused, so every parser sees the same address.
+        if has_leading_zero_octet(host) {
+            return Err(invalid("IPv4 octets without leading zeros"));
+        }
         let is_loopback = matches!(host.to_ascii_lowercase().as_str(), "localhost" | "[::1]")
             || host.starts_with("127.")
                 && host.split('.').count() == 4
@@ -82,6 +87,14 @@ impl ServerUrl {
             .split_once("://")
             .map_or("", |(_, rest)| rest.split('/').next().unwrap_or_default())
     }
+}
+
+/// True when `host` is all digits and dots, with some part longer than one digit that
+/// starts with `0`.
+fn has_leading_zero_octet(host: &str) -> bool {
+    let mut parts = host.split('.');
+    parts.clone().all(|part| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit()))
+        && parts.any(|part| part.len() > 1 && part.starts_with('0'))
 }
 
 impl fmt::Debug for ServerUrl {
@@ -132,6 +145,9 @@ mod tests {
             ("https://vault.example.com /", "no spaces or control characters"),
             ("http://127.0.0.1.evil.example", "https (http only for a loopback host)"),
             ("http://127.evil.example.com", "https (http only for a loopback host)"),
+            ("http://127.0.0.01", "IPv4 octets without leading zeros"),
+            ("http://127.000.000.001:8222", "IPv4 octets without leading zeros"),
+            ("https://010.0.0.1", "IPv4 octets without leading zeros"),
         ];
         for (input, reason) in cases {
             let error = ServerUrl::parse(input).unwrap_err();
@@ -139,6 +155,22 @@ mod tests {
                 error.to_string(),
                 format!("(server URL): expected {reason} | received: {input:?}"),
                 "input {input}"
+            );
+        }
+    }
+
+    #[test]
+    fn leading_zero_octets_are_told_from_plain_zeros_and_names() {
+        for host in ["127.0.0.01", "127.000.000.001", "00.1.2.3", "1.2.3.007"] {
+            assert!(
+                has_leading_zero_octet(host),
+                "expected a leading zero | received: none in {host}"
+            );
+        }
+        for host in ["127.0.0.1", "10.0.0.0", "0.0.0.0", "vault01.example", "01.example", "[::1]"] {
+            assert!(
+                !has_leading_zero_octet(host),
+                "expected no leading zero | received: one in {host}"
             );
         }
     }

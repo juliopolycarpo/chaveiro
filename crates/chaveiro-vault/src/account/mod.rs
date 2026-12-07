@@ -645,8 +645,10 @@ where
     ///
     /// # Errors
     /// [`AccountError::LoginRequired`] when the session cannot be renewed or the server
-    /// ended it; [`AccountError::WrongState`] unless unlocked; server, cache and token
-    /// store failures, which leave the cache as it was.
+    /// ended it; [`AccountError::WrongState`] unless unlocked; [`AccountError::Inconsistent`]
+    /// when the sync names another user id, or another email under the same security
+    /// stamp; server, cache and token store failures. All of these leave the cache as it
+    /// was.
     pub fn sync(&mut self) -> Result<Report, AccountError> {
         if !matches!(self.state, State::Unlocked { .. }) {
             return Err(self.wrong_state("sync", "unlocked"));
@@ -689,6 +691,17 @@ where
             let error = self.end_session("the security stamp changed");
             self.lock();
             return Err(error);
+        }
+        // The cached email is the key a later login looks the cached KDF up by; another
+        // email cached here would switch the downgrade check off. A real email change
+        // rotates the security stamp, handled above, so one under the same stamp is not
+        // believed.
+        if !same_email(&sync.profile.email, &old.email) {
+            return Err(AccountError::Inconsistent {
+                what: "sync profile email",
+                expected: format!("{} under an unchanged security stamp", old.email),
+                received: sync.profile.email.clone(),
+            });
         }
         let (kdf_record, salt, wrapped_user_key) = match sync.master_password_unlock() {
             Some(unlock) => unlock,

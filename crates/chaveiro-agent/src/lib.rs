@@ -14,6 +14,7 @@
 //! - [`keys`]: loading the configured keys.
 //! - [`audit_log`]: the audit log on disk.
 //! - [`diagnostics`]: the daemon's own log.
+//! - [`hardening`]: keeping the daemon's memory to itself.
 //! - [`arguments`]: the command line.
 
 #![forbid(unsafe_code)]
@@ -24,6 +25,7 @@ pub mod audit_log;
 mod control;
 pub mod daemon;
 pub mod diagnostics;
+pub mod hardening;
 pub mod keys;
 pub mod prompter;
 pub mod requester;

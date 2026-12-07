@@ -79,7 +79,9 @@ impl ProcessApprover {
             // console window before its dialog.
             command.creation_flags(0x0800_0000);
         }
-        command.spawn()
+        // The hardened daemon gives new objects a restricted access list; the prompter
+        // and its pipes need the user's normal one.
+        chaveiro_platform::process::spawn_with_default_access(&mut command)
     }
 }
 

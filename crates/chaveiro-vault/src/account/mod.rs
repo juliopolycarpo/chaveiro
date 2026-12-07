@@ -19,10 +19,14 @@
 //! cleartext**.
 //!
 //! Every call blocks. An account is `Send + Sync` and is meant to be owned by one thread
-//! or behind a lock.
+//! or behind a lock. A caller that keeps it behind a lock can sync without holding the
+//! lock over the network: [`Account::start_sync`] and [`Account::finish_sync`] are short,
+//! and [`SyncTicket::fetch`] between them does not touch the account.
 
 use std::fmt;
 use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use rand_core::CryptoRng;
 use serde::{Deserialize, Serialize};
@@ -213,6 +217,14 @@ pub enum AccountError {
         /// What arrived.
         received: String,
     },
+    /// A sync result reached [`Account::finish_sync`] after the account changed since its
+    /// [`Account::start_sync`]; nothing was applied.
+    StaleSync {
+        /// The user id the sync was started for.
+        user_id: String,
+        /// What the account is now.
+        received: String,
+    },
 }
 
 impl fmt::Display for AccountError {
@@ -263,6 +275,11 @@ impl fmt::Display for AccountError {
             Self::Inconsistent { what, expected, received } => {
                 write!(f, "({what}): expected {expected} | received: {received}")
             }
+            Self::StaleSync { user_id, received } => write!(
+                f,
+                "(sync result): expected the account of user id {user_id} unchanged since the \
+                 sync started | received: {received}; nothing applied, sync again"
+            ),
         }
     }
 }
@@ -370,12 +387,22 @@ impl State {
 /// two processes, or two `Account`s in one process, that log in or sync over the same
 /// directory race: each replaces the index and removes the sync files the other wrote.
 pub struct Account<T, S, C, R> {
-    client: ApiClient<T>,
+    /// Shared with the [`SyncTicket`]s, which use it without the account.
+    client: Arc<ApiClient<T>>,
     tokens: S,
     clock: C,
     rng: R,
     cache: CacheDir,
     state: State,
+    /// Changes, to a value unique in the process, whenever the state or the stored session
+    /// does. A sync result fetched under another generation is stale.
+    generation: u64,
+}
+
+/// A generation no other account state in this process had.
+fn next_generation() -> u64 {
+    static LAST_GENERATION: AtomicU64 = AtomicU64::new(0);
+    LAST_GENERATION.fetch_add(1, Ordering::Relaxed).wrapping_add(1)
 }
 
 impl<T, S, C, R> fmt::Debug for Account<T, S, C, R> {
@@ -435,12 +462,13 @@ where
         let device =
             Device { identifier, name: DEVICE_NAME.to_owned(), device_type: DeviceType::current() };
         Ok(Self {
-            client: ApiClient::new(transport, server, device),
+            client: Arc::new(ApiClient::new(transport, server, device)),
             tokens,
             clock,
             rng,
             cache,
             state,
+            generation: next_generation(),
         })
     }
 
@@ -638,11 +666,11 @@ where
         let (mut index, sync) = match self.cache.load() {
             Ok(loaded) => loaded,
             Err(CacheProblem::Empty) => {
-                self.state = State::LoggedOut { reason: None };
+                self.set_state(State::LoggedOut { reason: None });
                 return Err(AccountError::Cache { detail: "the cache is gone".into() });
             }
             Err(CacheProblem::Unusable(reason)) => {
-                self.state = State::LoggedOut { reason: Some(reason.clone()) };
+                self.set_state(State::LoggedOut { reason: Some(reason.clone()) });
                 return Err(AccountError::Cache { detail: reason });
             }
         };
@@ -654,7 +682,7 @@ where
         // The index is cleartext anyone with access to the directory can edit; once the
         // vault is decrypted and authenticated, the key list comes from it instead.
         index.ssh_keys = ssh_index(&vault);
-        self.state = State::Unlocked { index, vault: Box::new(vault), login_required };
+        self.set_state(State::Unlocked { index, vault: Box::new(vault), login_required });
         Ok(Report { warnings: kdf_warnings(kdf, false) })
     }
 
@@ -685,6 +713,7 @@ where
         let state = std::mem::replace(&mut self.state, State::LoggedOut { reason: None });
         self.state = match state {
             State::Unlocked { index, login_required, .. } => {
+                self.generation = next_generation();
                 State::Locked { index, login_required }
             }
             other => other,
@@ -706,32 +735,95 @@ where
     /// [`AccountError::KdfAlgorithmChanged`] for another algorithm, both of which also
     /// mark the account as needing a login; server, cache and token store failures. All of these
     /// leave the cache as it was.
+    ///
+    /// This is [`Account::start_sync`], [`SyncTicket::fetch`] and [`Account::finish_sync`]
+    /// in a row, holding the account throughout; split them to keep it free during the
+    /// network calls.
     pub fn sync(&mut self) -> Result<Report, AccountError> {
-        if !matches!(self.state, State::Unlocked { .. }) {
+        let fetched = self.start_sync()?.fetch();
+        self.finish_sync(fetched)
+    }
+
+    /// Takes what a sync needs from the account: the client, the stored session and the
+    /// account's generation. Run [`SyncTicket::fetch`] on the ticket, without the account,
+    /// then hand the result to [`Account::finish_sync`].
+    ///
+    /// # Errors
+    /// [`AccountError::WrongState`] unless unlocked; [`AccountError::LoginRequired`] when
+    /// there is no stored session, which also marks the account as needing a login; token
+    /// store failures.
+    pub fn start_sync(&mut self) -> Result<SyncTicket<T>, AccountError> {
+        let State::Unlocked { index, .. } = &self.state else {
             return Err(self.wrong_state("sync", "unlocked"));
-        }
-        let mut session = match self.tokens.get(SESSION)? {
+        };
+        let user_id = index.user_id.clone();
+        let session = match self.tokens.get(SESSION)? {
             Some(bytes) => serde_json::from_slice::<Session>(&bytes).ok(),
             None => None,
         }
         .ok_or_else(|| self.require_login("no stored session"))?;
-        if session.expires_at <= self.clock.now_unix().saturating_add(RENEW_MARGIN_SECONDS) {
-            self.renew(&mut session)?;
-        }
-        let bytes = match self.client.sync(&session.access_token) {
-            Err(ApiError::Unauthorized) => {
-                self.renew(&mut session)?;
-                match self.client.sync(&session.access_token) {
-                    Err(ApiError::Unauthorized) => {
-                        return Err(self.end_session("the server refused a fresh access token"));
-                    }
-                    result => result?,
-                }
-            }
-            result => result?,
-        };
-        let sync = parse_sync(&bytes)?;
+        Ok(SyncTicket {
+            client: Arc::clone(&self.client),
+            session,
+            now: self.clock.now_unix(),
+            origin: SyncOrigin { generation: self.generation, user_id },
+        })
+    }
 
+    /// Applies a sync fetched by [`SyncTicket::fetch`]: persists a renewed session, ends a
+    /// session the server ended, or checks the vault against the unlocked keys and
+    /// replaces the cache, all as [`Account::sync`] does.
+    ///
+    /// A result whose ticket was taken before the account last changed (locked, logged
+    /// out, logged in again, synced, or anything else) is refused and changes nothing,
+    /// not even the session; sync again.
+    ///
+    /// # Errors
+    /// [`AccountError::StaleSync`] for such a result; otherwise as [`Account::sync`].
+    pub fn finish_sync(&mut self, fetched: FetchedSync) -> Result<Report, AccountError> {
+        let FetchedSync { origin, renewed, outcome } = fetched;
+        self.check_sync_origin(&origin)?;
+        match outcome {
+            // The renewed session, if any, is deleted with the rest.
+            SyncFetchOutcome::SessionEnded { reason } => Err(self.end_session(reason)),
+            SyncFetchOutcome::Failed(error) => {
+                if let Some(session) = &renewed {
+                    self.save_session(session)?;
+                }
+                Err(*error)
+            }
+            SyncFetchOutcome::Fetched { bytes, sync } => {
+                if let Some(session) = &renewed {
+                    self.save_session(session)?;
+                }
+                self.apply_sync_response(&bytes, *sync)
+            }
+        }
+    }
+
+    /// Refuses a sync result fetched for another generation of the account.
+    fn check_sync_origin(&self, origin: &SyncOrigin) -> Result<(), AccountError> {
+        if origin.generation == self.generation {
+            return Ok(());
+        }
+        let received = match &self.state {
+            State::LoggedOut { .. } => "the account logged out".to_owned(),
+            State::Locked { index, .. } | State::Unlocked { index, .. }
+                if index.user_id != origin.user_id =>
+            {
+                format!("the account of user id {}", index.user_id)
+            }
+            state => format!("the account {}, changed since", state.name()),
+        };
+        Err(AccountError::StaleSync { user_id: origin.user_id.clone(), received })
+    }
+
+    /// The checks and the cache replacement of a sync, on a fetched and parsed response.
+    fn apply_sync_response(
+        &mut self,
+        bytes: &[u8],
+        sync: SyncResponse,
+    ) -> Result<Report, AccountError> {
         let State::Unlocked { index, vault, .. } = &self.state else {
             return Err(self.wrong_state("sync", "unlocked"));
         };
@@ -808,9 +900,12 @@ where
         );
         let vault = Vault::from_sync(sync, account, &mut self.rng);
         new_index.ssh_keys = ssh_index(&vault);
-        self.cache.store(&mut new_index, &bytes)?;
-        self.state =
-            State::Unlocked { index: new_index, vault: Box::new(vault), login_required: false };
+        self.cache.store(&mut new_index, bytes)?;
+        self.set_state(State::Unlocked {
+            index: new_index,
+            vault: Box::new(vault),
+            login_required: false,
+        });
         Ok(Report { warnings: kdf_warnings(kdf, kdf_changed) })
     }
 
@@ -820,7 +915,7 @@ where
     /// The first cache or token store failure; the rest is still attempted and the
     /// account is logged out either way.
     pub fn logout(&mut self) -> Result<(), AccountError> {
-        self.state = State::LoggedOut { reason: None };
+        self.set_state(State::LoggedOut { reason: None });
         let results = [
             self.tokens.delete(SESSION).map_err(AccountError::from),
             self.tokens.delete(REMEMBER).map_err(AccountError::from),
@@ -896,38 +991,25 @@ where
         index.ssh_keys = ssh_index(&vault);
         self.cache.store(&mut index, &bytes)?;
         self.save_session(session)?;
-        self.state = State::Unlocked { index, vault: Box::new(vault), login_required: false };
+        self.set_state(State::Unlocked { index, vault: Box::new(vault), login_required: false });
         Ok(Report { warnings })
     }
 
-    /// Gets a new access token with the refresh token, or the API key.
-    fn renew(&mut self, session: &mut Session) -> Result<(), AccountError> {
-        let result = match (&session.refresh_token, &session.client_id, &session.client_secret) {
-            (Some(refresh), _, _) => self.client.refresh(refresh),
-            (None, Some(id), Some(secret)) => self.client.login_with_api_key(id, secret),
-            _ => return Err(self.end_session("the session has no way to renew")),
-        };
-        let tokens = match result {
-            Ok(tokens) => tokens,
-            Err(ApiError::LoginRequired | ApiError::Unauthorized | ApiError::WrongCredentials) => {
-                return Err(self.end_session("the server refused to renew the session"));
-            }
-            Err(other) => return Err(other.into()),
-        };
-        session.expires_at = self.clock.now_unix().saturating_add(tokens.expires_in);
-        session.access_token = tokens.access_token;
-        if let Some(refresh) = tokens.refresh_token {
-            session.refresh_token = Some(refresh);
-        }
-        self.save_session(session)
+    /// Replaces the state; any sync fetched before is stale from now on.
+    fn set_state(&mut self, state: State) {
+        self.state = state;
+        self.generation = next_generation();
     }
 
-    fn save_session(&self, session: &Session) -> Result<(), AccountError> {
+    fn save_session(&mut self, session: &Session) -> Result<(), AccountError> {
+        // Another sync in flight carries the session this one replaces.
+        self.generation = next_generation();
         Ok(self.tokens.set(SESSION, &session.to_json()?)?)
     }
 
     /// Deletes the session and marks the account as needing a login.
     fn end_session(&mut self, reason: &str) -> AccountError {
+        self.generation = next_generation();
         // The session is unusable anyway; a store that fails to delete it changes nothing.
         let _ = self.tokens.delete(SESSION);
         self.require_login(reason)
@@ -944,12 +1026,167 @@ where
             &mut self.state
         {
             *login_required = true;
+            self.generation = next_generation();
         }
     }
 
     fn wrong_state(&self, operation: &'static str, expected: &'static str) -> AccountError {
         AccountError::WrongState { operation, expected, received: self.state.name() }
     }
+}
+
+/// Which account, at which point, a sync was started on.
+struct SyncOrigin {
+    generation: u64,
+    user_id: String,
+}
+
+/// What a sync needs for its network calls, taken from the account by
+/// [`Account::start_sync`]. [`SyncTicket::fetch`] runs them without the account.
+///
+/// It holds the session's tokens, wiped when it is dropped.
+pub struct SyncTicket<T> {
+    client: Arc<ApiClient<T>>,
+    session: Session,
+    /// The clock when the ticket was taken; the session expiry is checked and renewed
+    /// against it.
+    now: u64,
+    origin: SyncOrigin,
+}
+
+impl<T> fmt::Debug for SyncTicket<T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SyncTicket")
+            .field("client", &self.client)
+            .field("user_id", &self.origin.user_id)
+            .finish_non_exhaustive()
+    }
+}
+
+impl<T: HttpTransport> SyncTicket<T> {
+    /// Fetches the vault: renews the access token when it is about to expire, calls
+    /// `GET /sync`, and after a 401 renews once and calls it again. It parses the answer
+    /// but decrypts nothing, and touches neither the account nor the token store; what
+    /// happened, a renewed session included, goes to [`Account::finish_sync`].
+    #[must_use]
+    pub fn fetch(self) -> FetchedSync {
+        let Self { client, mut session, now, origin } = self;
+        let mut renewed = false;
+        let outcome = fetch_sync(&client, &mut session, now, &mut renewed);
+        FetchedSync { origin, renewed: renewed.then_some(session), outcome }
+    }
+}
+
+/// The result of [`SyncTicket::fetch`], to hand to [`Account::finish_sync`].
+///
+/// It holds the session's tokens when they were renewed, wiped when it is dropped.
+pub struct FetchedSync {
+    origin: SyncOrigin,
+    /// The session with a new access token, to persist.
+    renewed: Option<Session>,
+    outcome: SyncFetchOutcome,
+}
+
+impl fmt::Debug for FetchedSync {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let outcome = match &self.outcome {
+            SyncFetchOutcome::Fetched { .. } => "fetched",
+            SyncFetchOutcome::SessionEnded { .. } => "session ended",
+            SyncFetchOutcome::Failed(_) => "failed",
+        };
+        f.debug_struct("FetchedSync")
+            .field("user_id", &self.origin.user_id)
+            .field("renewed", &self.renewed.is_some())
+            .field("outcome", &outcome)
+            .finish_non_exhaustive()
+    }
+}
+
+enum SyncFetchOutcome {
+    /// The raw answer, for the cache, and its parse.
+    Fetched {
+        bytes: Zeroizing<Vec<u8>>,
+        sync: Box<SyncResponse>,
+    },
+    /// The server refused the session or its renewal; the session must be ended.
+    SessionEnded {
+        reason: &'static str,
+    },
+    Failed(Box<AccountError>),
+}
+
+/// The network part of a sync. Sets `renewed` when `session` got a new access token.
+fn fetch_sync<T: HttpTransport>(
+    client: &ApiClient<T>,
+    session: &mut Session,
+    now: u64,
+    renewed: &mut bool,
+) -> SyncFetchOutcome {
+    let failed = |error: AccountError| SyncFetchOutcome::Failed(Box::new(error));
+    if session.expires_at <= now.saturating_add(RENEW_MARGIN_SECONDS) {
+        if let Err(outcome) = renew_session(client, session, now) {
+            return outcome;
+        }
+        *renewed = true;
+    }
+    let bytes = match client.sync(&session.access_token) {
+        Err(ApiError::Unauthorized) => {
+            if let Err(outcome) = renew_session(client, session, now) {
+                return outcome;
+            }
+            *renewed = true;
+            match client.sync(&session.access_token) {
+                Err(ApiError::Unauthorized) => {
+                    return SyncFetchOutcome::SessionEnded {
+                        reason: "the server refused a fresh access token",
+                    };
+                }
+                Err(error) => return failed(error.into()),
+                Ok(bytes) => bytes,
+            }
+        }
+        Err(error) => return failed(error.into()),
+        Ok(bytes) => bytes,
+    };
+    match parse_sync(&bytes) {
+        Ok(sync) => SyncFetchOutcome::Fetched { bytes, sync: Box::new(sync) },
+        Err(error) => failed(error.into()),
+    }
+}
+
+/// Gets `session` a new access token with its refresh token, or its API key.
+///
+/// # Errors
+/// The outcome to report instead: the session ended, or another failure.
+fn renew_session<T: HttpTransport>(
+    client: &ApiClient<T>,
+    session: &mut Session,
+    now: u64,
+) -> Result<(), SyncFetchOutcome> {
+    let result = match (&session.refresh_token, &session.client_id, &session.client_secret) {
+        (Some(refresh), _, _) => client.refresh(refresh),
+        (None, Some(id), Some(secret)) => client.login_with_api_key(id, secret),
+        _ => {
+            return Err(SyncFetchOutcome::SessionEnded {
+                reason: "the session has no way to renew",
+            });
+        }
+    };
+    let tokens = match result {
+        Ok(tokens) => tokens,
+        Err(ApiError::LoginRequired | ApiError::Unauthorized | ApiError::WrongCredentials) => {
+            return Err(SyncFetchOutcome::SessionEnded {
+                reason: "the server refused to renew the session",
+            });
+        }
+        Err(other) => return Err(SyncFetchOutcome::Failed(Box::new(other.into()))),
+    };
+    session.expires_at = now.saturating_add(tokens.expires_in);
+    session.access_token = tokens.access_token;
+    if let Some(refresh) = tokens.refresh_token {
+        session.refresh_token = Some(refresh);
+    }
+    Ok(())
 }
 
 /// How a login got its session, and what it already derived.

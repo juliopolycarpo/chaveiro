@@ -34,6 +34,8 @@ struct ServerAccount {
     wrapped_user_key: String,
     keys: TestAccountKeys,
     security_stamp: String,
+    /// The user id the sync profile names.
+    user_id: String,
     /// The email the sync profile names.
     profile_email: String,
     ssh_item: Value,
@@ -51,6 +53,7 @@ impl ServerAccount {
             wrapped_user_key: String::new(),
             keys,
             security_stamp: "stamp-1".into(),
+            user_id: "user-1".into(),
             profile_email: EMAIL.into(),
             ssh_item: Value::Null,
         };
@@ -87,7 +90,7 @@ impl ServerAccount {
         json!({
             "object": "sync",
             "profile": {
-                "id": "user-1", "email": self.profile_email, "securityStamp": self.security_stamp,
+                "id": self.user_id, "email": self.profile_email, "securityStamp": self.security_stamp,
                 "key": self.wrapped_user_key, "privateKey": self.keys.wrapped_private_key,
                 "organizations": [],
             },
@@ -879,4 +882,212 @@ fn operations_name_the_state_they_need() {
     account.lock();
     assert_eq!(account.status(), AccountStatus::LoggedOut { reason: None });
     assert!(format!("{account:?}").starts_with("Account { client: ApiClient"));
+}
+
+/// The access token of the stored session, if any.
+fn stored_access_token(harness: &Harness) -> Option<String> {
+    let bytes = harness.store.get(SESSION).unwrap()?;
+    let session: Value = serde_json::from_slice(&bytes).unwrap();
+    Some(session["accessToken"].as_str().expect("accessToken is a string").to_owned())
+}
+
+/// When the cache last stored a sync, and its file name and digest. The name and digest
+/// follow the content, so only the time tells two stores of the same vault apart.
+fn cached_sync_record(harness: &Harness) -> Option<(u64, String, String)> {
+    let (index, _) = CacheDir::open(&harness.dir.0).unwrap().load().ok()?;
+    Some((index.last_sync, index.sync_file, index.sync_sha256))
+}
+
+/// Finishes `fetched`, expects it refused as stale with `received`, and checks that the
+/// status, the stored session and the cache did not change.
+fn assert_refused_as_stale(
+    harness: &Harness,
+    account: &mut TestAccount<'_>,
+    fetched: FetchedSync,
+    received: &str,
+) {
+    let status = account.status();
+    let session = harness.store.get(SESSION).unwrap();
+    let cache = cached_sync_record(harness);
+    let error = account.finish_sync(fetched).unwrap_err();
+    assert_eq!(
+        error,
+        AccountError::StaleSync { user_id: "user-1".into(), received: received.into() },
+        "(finish_sync): expected a stale sync refused | received: {error}"
+    );
+    assert_eq!(account.status(), status, "a stale sync changed the status");
+    assert_eq!(harness.store.get(SESSION).unwrap(), session, "a stale sync changed the session");
+    assert_eq!(cached_sync_record(harness), cache, "a stale sync changed the cache");
+}
+
+#[test]
+fn sync_tickets_and_their_results_are_send() {
+    fn assert_send<T: Send>() {}
+    assert_send::<SyncTicket<Arc<ScriptedServer>>>();
+    assert_send::<SyncTicket<crate::api::UreqTransport>>();
+    assert_send::<FetchedSync>();
+}
+
+#[test]
+fn a_split_sync_fetches_without_the_account_and_applies_like_sync() {
+    let harness = Harness::new("split-sync");
+    let mut account = harness.logged_in();
+    let cache_before = cached_sync_record(&harness);
+    harness.clock.advance(3600 - 30);
+    harness.server.expect(Method::Post, TOKEN, 200, &tokens("access-2", Some("refresh-2"))).expect(
+        Method::Get,
+        SYNC,
+        200,
+        &harness.remote().sync(),
+    );
+
+    let ticket = account.start_sync().unwrap();
+    let ticket_debug = format!("{ticket:?}");
+    assert!(
+        !ticket_debug.contains("access-1") && !ticket_debug.contains("refresh-1"),
+        "(SyncTicket debug): expected no token | received: {ticket_debug}"
+    );
+    let fetched = ticket.fetch();
+    let fetched_debug = format!("{fetched:?}");
+    assert!(
+        !fetched_debug.contains("access-2") && !fetched_debug.contains("refresh-2"),
+        "(FetchedSync debug): expected no token | received: {fetched_debug}"
+    );
+    assert_eq!(
+        stored_access_token(&harness).as_deref(),
+        Some("access-1"),
+        "the fetch must leave the token store to finish_sync"
+    );
+    assert_eq!(cached_sync_record(&harness), cache_before, "the fetch must leave the cache");
+
+    let report = account.finish_sync(fetched).unwrap();
+    assert_eq!(report.warnings, [AccountWarning::KdfBelowRecommended { iterations: 5000 }]);
+    assert_eq!(account.status(), unlocked(false));
+    assert_eq!(stored_access_token(&harness).as_deref(), Some("access-2"));
+    assert_ne!(cached_sync_record(&harness), cache_before, "the cache holds the new sync");
+    harness.server.assert_done();
+}
+
+#[test]
+fn a_sync_result_is_refused_after_the_account_locks_or_logs_out() {
+    let harness = Harness::new("stale-lock");
+    let mut account = harness.logged_in();
+    for _ in 0..3 {
+        harness.server.expect(Method::Get, SYNC, 200, &harness.remote().sync());
+    }
+
+    let fetched = account.start_sync().unwrap().fetch();
+    account.lock();
+    assert_refused_as_stale(&harness, &mut account, fetched, "the account locked, changed since");
+
+    // Unlocking again does not bring a result from before the lock back to life.
+    account.unlock(PASSWORD).unwrap();
+    let fetched = account.start_sync().unwrap().fetch();
+    account.lock();
+    account.unlock(PASSWORD).unwrap();
+    let error = account.finish_sync(fetched).unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "(sync result): expected the account of user id user-1 unchanged since the sync \
+         started | received: the account unlocked, changed since; nothing applied, sync again"
+    );
+
+    let fetched = account.start_sync().unwrap().fetch();
+    account.logout().unwrap();
+    assert_refused_as_stale(&harness, &mut account, fetched, "the account logged out");
+    harness.server.assert_done();
+}
+
+#[test]
+fn a_sync_result_is_refused_after_a_new_login_of_the_same_or_another_user() {
+    let harness = Harness::new("stale-login");
+    let mut account = harness.logged_in();
+
+    harness.server.expect(Method::Get, SYNC, 200, &harness.remote().sync());
+    let fetched = account.start_sync().unwrap().fetch();
+    harness.script_password_login("access-2");
+    account.login_with_password(EMAIL, PASSWORD, None, KdfChange::RefuseWeaker).unwrap();
+    assert_refused_as_stale(&harness, &mut account, fetched, "the account unlocked, changed since");
+    assert_eq!(stored_access_token(&harness).as_deref(), Some("access-2"));
+
+    harness.server.expect(Method::Get, SYNC, 200, &harness.remote().sync());
+    let fetched = account.start_sync().unwrap().fetch();
+    harness.remote.borrow_mut().user_id = "user-2".into();
+    harness.script_password_login("access-3");
+    account.login_with_password(EMAIL, PASSWORD, None, KdfChange::RefuseWeaker).unwrap();
+    assert_refused_as_stale(&harness, &mut account, fetched, "the account of user id user-2");
+    assert_eq!(stored_access_token(&harness).as_deref(), Some("access-3"));
+    harness.server.assert_done();
+}
+
+#[test]
+fn of_two_syncs_in_flight_only_the_first_to_finish_applies() {
+    let harness = Harness::new("stale-concurrent");
+    let mut account = harness.logged_in();
+    harness.server.expect(Method::Get, SYNC, 200, &harness.remote().sync()).expect(
+        Method::Get,
+        SYNC,
+        200,
+        &harness.remote().sync(),
+    );
+    let first = account.start_sync().unwrap();
+    let second = account.start_sync().unwrap();
+    let first = first.fetch();
+    let second = second.fetch();
+    account.finish_sync(second).unwrap();
+    assert_refused_as_stale(&harness, &mut account, first, "the account unlocked, changed since");
+    harness.server.assert_done();
+}
+
+#[test]
+fn a_stale_result_neither_ends_nor_replaces_the_session() {
+    let harness = Harness::new("stale-session");
+    let mut account = harness.logged_in();
+
+    harness.server.expect(Method::Get, SYNC, 401, "").expect(
+        Method::Post,
+        TOKEN,
+        400,
+        r#"{"error":"invalid_grant"}"#,
+    );
+    let ended = account.start_sync().unwrap().fetch();
+    assert_eq!(stored_access_token(&harness).as_deref(), Some("access-1"));
+    account.lock();
+    assert_refused_as_stale(&harness, &mut account, ended, "the account locked, changed since");
+    assert_eq!(account.status(), locked(false), "a stale session end must not require a login");
+
+    account.unlock(PASSWORD).unwrap();
+    harness.clock.advance(3600 - 30);
+    harness.server.expect(Method::Post, TOKEN, 200, &tokens("access-2", Some("refresh-2"))).expect(
+        Method::Get,
+        SYNC,
+        200,
+        &harness.remote().sync(),
+    );
+    let renewed = account.start_sync().unwrap().fetch();
+    account.lock();
+    assert_refused_as_stale(&harness, &mut account, renewed, "the account locked, changed since");
+    assert_eq!(stored_access_token(&harness).as_deref(), Some("access-1"));
+    harness.server.assert_done();
+}
+
+#[test]
+fn a_session_ended_during_a_split_sync_ends_it_at_finish() {
+    let harness = Harness::new("split-session-end");
+    let mut account = harness.logged_in();
+    harness
+        .server
+        .expect(Method::Get, SYNC, 401, "")
+        .expect(Method::Post, TOKEN, 200, &tokens("access-2", Some("refresh-2")))
+        .expect(Method::Get, SYNC, 401, "");
+    let fetched = account.start_sync().unwrap().fetch();
+    assert_eq!(account.status(), unlocked(false), "the fetch must leave the account");
+    assert_eq!(stored_access_token(&harness).as_deref(), Some("access-1"));
+    assert_eq!(
+        account.finish_sync(fetched).unwrap_err(),
+        AccountError::LoginRequired { reason: "the server refused a fresh access token".into() }
+    );
+    assert_eq!(account.status(), unlocked(true));
+    assert_eq!(harness.store.get(SESSION).unwrap(), None);
+    harness.server.assert_done();
 }

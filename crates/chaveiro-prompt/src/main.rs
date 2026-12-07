@@ -13,9 +13,11 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use chaveiro_peercred::ProcessInfo;
 use chaveiro_platform::memory::{HardeningScope, harden_process};
 use chaveiro_platform::screen;
 use chaveiro_prompt::arguments::{self, Invocation};
+use chaveiro_prompt::attention;
 use chaveiro_prompt::session::{Session, Step};
 use chaveiro_prompt::view::{self, PromptView};
 use chaveiro_prompt_proto::{PROTOCOL_VERSION, PromptRequest, Verdict, read_message};
@@ -136,6 +138,15 @@ fn ask(request_file: Option<&Path>) -> Result<(), String> {
     });
     dialog.show_time_left(timeout.saturating_sub(received.elapsed()));
 
+    // Runs on the first turn of the event loop, when the window exists.
+    let requester = request.process.as_ref().map(|process| process.pid);
+    Timer::single_shot(Duration::ZERO, move || {
+        if requester.is_some_and(user_is_waiting_for) {
+            // The window stays on top either way; without the keyboard it waits for a click.
+            let _ = screen::take_keyboard();
+        }
+    });
+
     if from_daemon {
         listen_for_verdicts(&dialog)?;
     }
@@ -143,6 +154,19 @@ fn ask(request_file: Option<&Path>) -> Result<(), String> {
     window.run().map_err(|error| format!("(window): expected it to run | received: {error}"))?;
     let failure = dialog.failure.lock().unwrap_or_else(PoisonError::into_inner).take();
     failure.map_or(Ok(()), Err)
+}
+
+/// Whether the program in front of the user is `requester` or one that started it. A
+/// requester that is gone, or cannot be read, counts as nobody waiting.
+fn user_is_waiting_for(requester: u32) -> bool {
+    let ancestors = ProcessInfo::of(requester)
+        .map(|process| process.ancestors(attention::LINEAGE_LIMIT))
+        .unwrap_or_default();
+    attention::user_is_waiting(
+        screen::foreground_process_id(),
+        requester,
+        ancestors.iter().map(|ancestor| ancestor.process_id),
+    )
 }
 
 fn read_request(request_file: Option<&Path>) -> Result<PromptRequest, String> {

@@ -61,9 +61,60 @@ pub fn active_work_area() -> Option<WorkArea> {
     }
 }
 
+/// The process that owns the window with the keyboard.
+///
+/// A dialog uses it to tell a request the user is waiting for, made by the program in front
+/// or one it started, from a request out of the background. `None` when no window has the
+/// keyboard, and on systems that do not tell.
+#[must_use]
+pub fn foreground_process_id() -> Option<u32> {
+    #[cfg(windows)]
+    {
+        windows::foreground_process_id()
+    }
+    #[cfg(not(windows))]
+    {
+        None
+    }
+}
+
+/// Gives the keyboard to the window this process has on screen, and reports whether it now
+/// has it.
+///
+/// Windows hands the keyboard to a new window only when the process in front started the
+/// program that opens it. A dialog opened by a daemon never qualifies, so it would show on
+/// top and leave the keys going to the window underneath. This asks for the keyboard the
+/// way the system accepts from any process; call it only for a request the user is waiting
+/// for, because it takes the keyboard from whatever they are typing in.
+///
+/// Elsewhere it does nothing and returns `false`: the window system decides.
+#[must_use]
+pub fn take_keyboard() -> bool {
+    #[cfg(windows)]
+    {
+        windows::take_keyboard()
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn foreground_process_is_a_real_process_when_there_is_one() {
+        // Whether a window has the keyboard depends on the desktop; a process id never is 0.
+        assert_ne!(foreground_process_id(), Some(0));
+    }
+
+    #[test]
+    fn process_without_a_window_cannot_take_the_keyboard() {
+        // The test runner has no window of its own; a console it may sit in is not one.
+        assert!(!take_keyboard());
+    }
 
     const FULL_HD: WorkArea = WorkArea { x: 0, y: 0, width: 1920, height: 1032, scale: 1.0 };
 

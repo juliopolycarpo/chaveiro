@@ -1,23 +1,152 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-//! The work area of the active monitor, from the Win32 monitor functions.
+//! The work area of the active monitor and the window with the keyboard, from Win32.
 
 #![allow(unsafe_code)]
 
 use std::mem;
 
-use windows_sys::Win32::Foundation::POINT;
+use windows_sys::Win32::Foundation::{HWND, LPARAM, POINT};
 use windows_sys::Win32::Graphics::Gdi::{
     GetMonitorInfoW, HMONITOR, MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromPoint,
     MonitorFromWindow,
 };
+use windows_sys::Win32::System::Threading::GetCurrentProcessId;
 use windows_sys::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
-use windows_sys::Win32::UI::WindowsAndMessaging::{GetCursorPos, GetForegroundWindow};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+    INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBD_EVENT_FLAGS, KEYBDINPUT, KEYEVENTF_KEYUP,
+    SendInput, VK_MENU,
+};
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    EnumWindows, GetClassNameW, GetCursorPos, GetForegroundWindow, GetWindowThreadProcessId,
+    IsWindowVisible, SetForegroundWindow,
+};
+use windows_sys::core::BOOL;
 
 use super::WorkArea;
 
 /// Dots per inch at a scale of 100 %.
 const BASE_DPI: f32 = 96.0;
+
+/// Window class of a console. A program that sits in one is reported as its owner, but it
+/// is not a window the program drew.
+const CONSOLE_WINDOW_CLASS: &str = "ConsoleWindowClass";
+
+pub(super) fn foreground_process_id() -> Option<u32> {
+    // SAFETY: the call takes no arguments and returns a window handle or null.
+    let foreground = unsafe { GetForegroundWindow() };
+    if foreground.is_null() {
+        return None;
+    }
+    process_of(foreground)
+}
+
+pub(super) fn take_keyboard() -> bool {
+    let Some(window) = own_visible_window() else {
+        return false;
+    };
+    if is_in_front(window) {
+        return true;
+    }
+    // The system lets a process set the foreground window when it received the last input
+    // event. An input event that moves nothing and presses nothing satisfies that without
+    // the user or any program noticing it.
+    // SAFETY: an all-zero INPUT is a valid value of this plain C struct.
+    let mut nothing: INPUT = unsafe { mem::zeroed() };
+    nothing.r#type = INPUT_MOUSE;
+    send(&[nothing]);
+    if set_in_front(window) {
+        return true;
+    }
+    // When that is not enough, a tap of the Alt key is what the system documents as lifting
+    // its lock on the foreground window. The program in front sees the tap, which at worst
+    // highlights its menu bar for the moment before the dialog covers it.
+    send(&[alt_key(0), alt_key(KEYEVENTF_KEYUP)]);
+    set_in_front(window)
+}
+
+/// Asks for `window` to be the foreground window and reports whether it now is. The
+/// system's own answer is not used: it says "done" when it only flashed the taskbar.
+fn set_in_front(window: HWND) -> bool {
+    // SAFETY: `window` is a handle `EnumWindows` reported; one that closed meanwhile makes
+    // the call fail.
+    unsafe { SetForegroundWindow(window) };
+    is_in_front(window)
+}
+
+fn is_in_front(window: HWND) -> bool {
+    // SAFETY: the call takes no arguments and returns a window handle or null.
+    unsafe { GetForegroundWindow() == window }
+}
+
+fn send(inputs: &[INPUT]) {
+    let (Ok(count), Ok(size)) = (u32::try_from(inputs.len()), i32::try_from(size_of::<INPUT>()))
+    else {
+        return;
+    };
+    // SAFETY: `inputs` is `count` readable INPUT values of the size given.
+    unsafe { SendInput(count, inputs.as_ptr(), size) };
+}
+
+/// The Alt key going down, or up with `KEYEVENTF_KEYUP`.
+fn alt_key(flags: KEYBD_EVENT_FLAGS) -> INPUT {
+    INPUT {
+        r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 {
+            ki: KEYBDINPUT { wVk: VK_MENU, wScan: 0, dwFlags: flags, time: 0, dwExtraInfo: 0 },
+        },
+    }
+}
+
+fn process_of(window: HWND) -> Option<u32> {
+    let mut process = 0_u32;
+    // SAFETY: `window` came from the system and `process` is a writable u32.
+    unsafe { GetWindowThreadProcessId(window, &raw mut process) };
+    (process != 0).then_some(process)
+}
+
+/// What [`visit_window`] looks for and where it leaves what it found.
+struct WindowSearch {
+    process: u32,
+    found: HWND,
+}
+
+/// The first visible top-level window this process drew.
+fn own_visible_window() -> Option<HWND> {
+    // SAFETY: the call takes no arguments.
+    let process = unsafe { GetCurrentProcessId() };
+    let mut search = WindowSearch { process, found: std::ptr::null_mut() };
+    // SAFETY: `visit_window` matches the callback signature, and `search` outlives the
+    // call, which is the only time the callback runs.
+    unsafe { EnumWindows(Some(visit_window), &raw mut search as LPARAM) };
+    (!search.found.is_null()).then_some(search.found)
+}
+
+/// `EnumWindows` callback: stops at the first visible window of the searched process that
+/// is not a console.
+unsafe extern "system" fn visit_window(window: HWND, parameter: LPARAM) -> BOOL {
+    // SAFETY: `parameter` is the `WindowSearch` that `own_visible_window` passed, alive and
+    // not otherwise accessed for the duration of `EnumWindows`.
+    let search = unsafe { &mut *(parameter as *mut WindowSearch) };
+    // SAFETY: `window` is a live handle for the duration of the callback.
+    let visible = unsafe { IsWindowVisible(window) } != 0;
+    if !visible || process_of(window) != Some(search.process) || is_console(window) {
+        return 1;
+    }
+    search.found = window;
+    0
+}
+
+fn is_console(window: HWND) -> bool {
+    let mut class = [0_u16; 64];
+    let Ok(capacity) = i32::try_from(class.len()) else {
+        return false;
+    };
+    // SAFETY: `class` is writable for `capacity` code units.
+    let length = unsafe { GetClassNameW(window, class.as_mut_ptr(), capacity) };
+    let name = usize::try_from(length).ok().and_then(|length| class.get(..length));
+    name.is_some_and(|name| String::from_utf16_lossy(name) == CONSOLE_WINDOW_CLASS)
+}
 
 pub(super) fn active_work_area() -> Option<WorkArea> {
     let monitor = active_monitor();

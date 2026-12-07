@@ -124,9 +124,38 @@ pub trait AuditSink: Send + Sync {
     fn record(&self, event: AuditEvent);
 }
 
+/// A shared sink records like the sink itself, so the log the agent writes to can also
+/// be read by whoever shows it.
+impl<T: AuditSink + ?Sized> AuditSink for std::sync::Arc<T> {
+    fn record(&self, event: AuditEvent) {
+        (**self).record(event);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A sink that keeps what it is given.
+    #[derive(Default)]
+    struct CollectingSink(std::sync::Mutex<Vec<AuditEvent>>);
+
+    impl AuditSink for CollectingSink {
+        fn record(&self, event: AuditEvent) {
+            self.0.lock().unwrap().push(event);
+        }
+    }
+
+    #[test]
+    fn shared_sink_records_into_the_sink_it_shares() {
+        let sink = std::sync::Arc::new(CollectingSink::default());
+        let boxed: Box<dyn AuditSink> = Box::new(std::sync::Arc::clone(&sink));
+        boxed.record(AuditEvent::new(AuditAction::Lock, AuditOutcome::Allowed));
+        assert_eq!(
+            *sink.0.lock().unwrap(),
+            [AuditEvent::new(AuditAction::Lock, AuditOutcome::Allowed)]
+        );
+    }
 
     #[test]
     fn minimal_record_serializes_to_two_fields() {

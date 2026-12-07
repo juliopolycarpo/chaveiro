@@ -28,6 +28,10 @@ use super::transport::{HttpRequest, HttpResponse, HttpTransport, Method, Transpo
 ///   127.0.0.0/8, `::1`), which are always reached directly. `ureq` applies those
 ///   variables to every scheme with no loopback exemption, so a password hash for
 ///   `http://localhost:…` would otherwise travel in clear to the proxy.
+/// - Secrets are wiped where this crate holds them: the request's header values and body,
+///   and the response body it returns. `ureq`, `http` and rustls copy headers and bodies
+///   into their own buffers (header maps, write buffers, TLS records) and do not wipe
+///   them, so a password hash or token sent or received can stay in freed memory.
 pub struct UreqTransport {
     /// Through the proxy from the environment, if any.
     agent: Agent,
@@ -148,7 +152,8 @@ impl HttpTransport for UreqTransport {
 
 /// Reads at most `limit` bytes into a zeroizing buffer, failing on more. The buffer never
 /// grows in place: when it fills, the contents move to a buffer twice the size and the old
-/// one is wiped, so a token in the body leaves no unwiped copy behind.
+/// one is wiped, so this function leaves no unwiped copy of a token in the body. The
+/// buffers `ureq` and rustls read through hold their own copies, which are not wiped.
 fn read_capped(
     mut reader: impl Read,
     limit: usize,

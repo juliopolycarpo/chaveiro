@@ -455,12 +455,7 @@ fn fill<S: FieldText>(summary: &mut ItemSummary, view: &View<'_, S>, key: &Symme
             let brand = read("card brand", data.brand.as_ref());
             // The number is decrypted only to keep its last four digits.
             let last_four = data.number.as_ref().and_then(|number| match number.text(key) {
-                Ok(number) => {
-                    let digits: Vec<char> = number.chars().filter(char::is_ascii_digit).collect();
-                    let start = digits.len().saturating_sub(4);
-                    (digits.len() >= 4)
-                        .then(|| digits.get(start..).unwrap_or_default().iter().collect())
-                }
+                Ok(number) => last_four_digits(&number),
                 Err(error) => {
                     problems.borrow_mut().push(format!("card number: {error}"));
                     None
@@ -569,6 +564,16 @@ fn fill<S: FieldText>(summary: &mut ItemSummary, view: &View<'_, S>, key: &Symme
     if !problems.is_empty() {
         summary.readability = Readability::Partial { reasons: problems };
     }
+}
+
+/// The last four digits of a card number, ignoring spaces and dashes; `None` with fewer.
+/// Reads the number backwards and stops after four digits, so no copy of the rest of the
+/// number is made; the zeroizing string it comes in is the only one.
+fn last_four_digits(number: &str) -> Option<String> {
+    // ASCII digits are single bytes in UTF-8 and never part of a longer character.
+    let reversed: String =
+        number.bytes().rev().filter(u8::is_ascii_digit).take(4).map(char::from).collect();
+    (reversed.len() == 4).then(|| reversed.chars().rev().collect())
 }
 
 /// Decrypts `value` to plain text for a summary, or records why it did not decrypt.

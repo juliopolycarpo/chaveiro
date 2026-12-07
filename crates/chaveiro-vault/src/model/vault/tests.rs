@@ -633,6 +633,21 @@ fn a_body_that_is_not_a_sync_response_is_malformed() {
 }
 
 #[test]
+fn last_four_digits_skip_separators_and_need_four() {
+    let cases = [
+        ("4111 1111-1111 1234", Some("1234")),
+        ("1234", Some("1234")),
+        ("12 3", None),
+        ("", None),
+        ("５５５５ 9876", Some("9876")),
+        ("1x2y3z4", Some("1234")),
+    ];
+    for (number, expected) in cases {
+        assert_eq!(last_four_digits(number).as_deref(), expected, "number {number:?}");
+    }
+}
+
+#[test]
 fn debug_output_holds_counts_not_content() {
     let mut fixture = Fixture::new(false);
     let item = fixture.field_item("login", 1, json!({"name": "Secret name"}), false);

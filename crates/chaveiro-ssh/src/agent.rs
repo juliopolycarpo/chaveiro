@@ -895,7 +895,10 @@ impl Agent {
             && let Some(slot) = state.slot_mut(entry)
         {
             let expires_at = match retain {
-                Retention::For(duration) => Some(now + duration),
+                // A duration from configuration or the vault can be too large to add to
+                // the clock; such a deadline is as good as never, so the key stays for
+                // the session instead of the addition panicking under the state lock.
+                Retention::For(duration) => now.checked_add(duration),
                 Retention::Never | Retention::Session => None,
             };
             slot.retained = Some(Retained { material: approved.material.duplicate(), expires_at });

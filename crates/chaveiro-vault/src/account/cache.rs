@@ -5,8 +5,10 @@
 //! - `index.json`: the cleartext index. Server URL, email, user id, KDF settings and
 //!   salt, the wrapped user key and account keys, the security stamp, the last sync time,
 //!   the name and SHA-256 of the sync file, and per SSH key item its id, **name in
-//!   cleartext**, public key line, fingerprint and policy fields. The index lets a locked
-//!   client list SSH keys; anyone who can read the directory can read those names.
+//!   cleartext**, public key line and fingerprint. The index lets a locked client list SSH
+//!   keys; anyone who can read the directory can read those names, and anyone who can
+//!   write it can change them, so nothing in the index decides policy. Indexes written by
+//!   earlier versions also hold `policyFields`, which is ignored.
 //! - `sync-<16 hex>.json`: the sync response as received, still encrypted.
 //! - `device-id`: the random device UUID, kept across logouts.
 //!
@@ -37,7 +39,6 @@ pub(crate) struct CachedSshKey {
     pub(crate) name: String,
     pub(crate) public_key: Option<String>,
     pub(crate) fingerprint: Option<String>,
-    pub(crate) policy_fields: Vec<(String, String)>,
 }
 
 /// The cleartext index.
@@ -286,7 +287,6 @@ pub(crate) mod tests {
                 name: "Deploy".into(),
                 public_key: None,
                 fingerprint: None,
-                policy_fields: vec![("chaveiro.gate".into(), "none".into())],
             }],
         }
     }

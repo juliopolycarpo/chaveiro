@@ -200,7 +200,6 @@ fn login_caches_the_account_and_a_reopened_cache_unlocks_offline() {
     let keys = account.ssh_keys();
     assert_eq!(keys.len(), 1);
     assert_eq!((keys[0].id.as_str(), keys[0].name.as_str()), ("ssh-1", "Deploy key"));
-    assert_eq!(keys[0].policy.gate, Gate::None);
     let device = account.device().identifier.clone();
     drop(account);
 
@@ -227,8 +226,38 @@ fn login_caches_the_account_and_a_reopened_cache_unlocks_offline() {
     assert_eq!(reopened.status(), locked(false));
     let report = reopened.unlock(PASSWORD).unwrap();
     assert_eq!(report.warnings, [AccountWarning::KdfBelowRecommended { iterations: 5000 }]);
-    assert_eq!(reopened.vault().unwrap().item("ssh-1").unwrap().name, "Deploy key");
+    let item = reopened.vault().unwrap().item("ssh-1").unwrap();
+    assert_eq!(item.name, "Deploy key");
+    assert_eq!(item.ssh_key.as_ref().unwrap().policy.gate, Gate::None);
     assert!(harness.server.requests().len() == 3, "offline unlock makes no request");
+}
+
+/// Regression: the SSH key list and its policy came from the cleartext index even after
+/// unlock, so another process could edit the index and loosen a key's policy.
+#[test]
+fn unlock_lists_ssh_keys_from_the_decrypted_vault_not_the_index() {
+    let harness = Harness::new("index-edit");
+    drop(harness.logged_in());
+    let cache = CacheDir::open(&harness.dir.0).unwrap();
+    let mut index = cache.load().unwrap().0;
+    index.ssh_keys[0].name = "Edited".into();
+    index.ssh_keys.push(CachedSshKey {
+        id: "planted".into(),
+        name: "Planted".into(),
+        public_key: None,
+        fingerprint: None,
+    });
+    cache.store_index(&index).unwrap();
+
+    let mut account = harness.open();
+    let names = |account: &TestAccount<'_>| -> Vec<String> {
+        account.ssh_keys().into_iter().map(|key| key.name).collect()
+    };
+    assert_eq!(names(&account), ["Edited", "Planted"], "the locked list is the index's");
+    account.unlock(PASSWORD).unwrap();
+    assert_eq!(names(&account), ["Deploy key"], "the unlocked list is the vault's");
+    account.lock();
+    assert_eq!(names(&account), ["Deploy key"], "locking keeps the vault's list");
 }
 
 #[test]

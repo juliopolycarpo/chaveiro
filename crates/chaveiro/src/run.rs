@@ -53,7 +53,7 @@ fn pretty_json<T: serde::Serialize>(value: &T) -> String {
 ///
 /// # Errors
 ///
-/// See [`Failure`]. Commands that need no daemon (`help`, `ssh setup`) are
+/// See [`Failure`]. Commands that need no daemon (`help`, `ssh setup`, `autostart`) are
 /// [`Failure::NotForTheDaemon`]; the caller handles them before connecting.
 pub fn execute<S: Read + Write>(
     command: &Command,
@@ -67,7 +67,7 @@ pub fn execute<S: Read + Write>(
         Command::Log { lines, .. } => Request::AuditTail { limit: *lines },
         Command::Reload => Request::Reload,
         Command::Stop => Request::Stop,
-        Command::Help | Command::Version | Command::SshSetup => {
+        Command::Help | Command::Version | Command::SshSetup | Command::Autostart(_) => {
             return Err(Failure::NotForTheDaemon);
         }
     };
@@ -112,6 +112,7 @@ mod tests {
     };
 
     use super::*;
+    use crate::cli::AutostartAction;
 
     /// A daemon that answers each request with the next prepared response and keeps what
     /// it was sent.
@@ -288,7 +289,12 @@ mod tests {
 
     #[test]
     fn local_commands_never_reach_the_daemon() {
-        for command in [Command::Help, Command::Version, Command::SshSetup] {
+        for command in [
+            Command::Help,
+            Command::Version,
+            Command::SshSetup,
+            Command::Autostart(AutostartAction::Enable),
+        ] {
             let mut client = ScriptedDaemon::answering(&Response::Stopping);
             let failure = execute(&command, &mut client, Style::PLAIN).unwrap_err();
             assert!(matches!(failure, Failure::NotForTheDaemon), "received: {failure}");

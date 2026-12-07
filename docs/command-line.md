@@ -28,6 +28,9 @@ chaveiro ssh setup           How to point ssh at the agent
 chaveiro log                 The latest entries of the audit log
 chaveiro reload              Read the configuration and the keys again
 chaveiro stop                Lock every key and stop the agent
+chaveiro autostart           Whether the agent starts at login
+chaveiro autostart enable    Start the agent at login, and now
+chaveiro autostart disable   Stop starting it at login (a running agent keeps running)
 ```
 
 `--json` prints machine-readable output for `status`, `ssh keys` and `log`. Colour is used on
@@ -61,6 +64,20 @@ TIME (UTC)      RESULT   WHAT  KEY    FOR                               FROM   H
 `chaveiro reload` applies a changed configuration without stopping: settings, keys and
 policies. A file with a problem changes nothing and the problems are printed. A key that is
 unlocked stays unlocked, unless its new policy forbids that.
+
+### Starting at login
+
+`chaveiro autostart enable` registers the `chaveiro-agent` next to `chaveiro` and starts
+it. Run it again after moving the programs: `chaveiro autostart` says when the registered
+agent is not the one beside it. These commands work whether or not the agent runs.
+
+- **Linux:** a systemd user unit, `~/.config/systemd/user/chaveiro-agent.service`
+  (`$XDG_CONFIG_HOME` when set). It starts with `default.target`, so it runs on a desktop,
+  under a plain window manager, in WSL and on a machine you only reach over SSH. The agent
+  then is older than the graphical session; it finds the display when a dialog is due.
+- **Windows:** the value `chaveiro-agent` under
+  `HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Run`. No administrator
+  rights are needed.
 
 ### Exit status
 

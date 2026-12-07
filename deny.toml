@@ -25,8 +25,12 @@ confidence-threshold = 0.93
 allow = [
     "MIT",
     "Apache-2.0",
+    "BSD-2-Clause",
     "BSD-3-Clause",
+    "BSL-1.0",
+    "ISC",
     "Unicode-3.0",
+    "Zlib",
 ]
 # The application crates. A crate missing from this list must be permissively licensed.
 exceptions = [
@@ -34,9 +38,22 @@ exceptions = [
     { allow = ["GPL-3.0-or-later"], crate = "chaveiro-agent" },
     { allow = ["GPL-3.0-or-later"], crate = "chaveiro-core" },
     { allow = ["GPL-3.0-or-later"], crate = "chaveiro-platform" },
+    { allow = ["GPL-3.0-or-later"], crate = "chaveiro-prompt" },
     { allow = ["GPL-3.0-or-later"], crate = "chaveiro-proto" },
     { allow = ["GPL-3.0-or-later"], crate = "chaveiro-ssh" },
     { allow = ["GPL-3.0-or-later"], crate = "chaveiro-vault" },
+    # Slint is used under its GPL option, which makes every executable that links it
+    # GPL-3.0-only. Only the windowed programs depend on it.
+    { allow = ["GPL-3.0-only"], crate = "slint" },
+    { allow = ["GPL-3.0-only"], crate = "slint-build" },
+    { allow = ["GPL-3.0-only"], crate = "slint-macros" },
+    { allow = ["GPL-3.0-only"], crate = "i-slint-backend-selector" },
+    { allow = ["GPL-3.0-only"], crate = "i-slint-backend-winit" },
+    { allow = ["GPL-3.0-only"], crate = "i-slint-common" },
+    { allow = ["GPL-3.0-only"], crate = "i-slint-compiler" },
+    { allow = ["GPL-3.0-only"], crate = "i-slint-core" },
+    { allow = ["GPL-3.0-only"], crate = "i-slint-core-macros" },
+    { allow = ["GPL-3.0-only"], crate = "i-slint-renderer-software" },
 ]
 
 [licenses.private]

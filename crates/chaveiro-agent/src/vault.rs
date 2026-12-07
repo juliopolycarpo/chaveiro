@@ -14,13 +14,15 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError, mpsc};
 
 use chaveiro_core::config::{Config, KeySource as ConfiguredSource, VaultKeySelector};
 use chaveiro_core::engine::Protection;
-use chaveiro_core::policy::KeyPolicy;
+use chaveiro_core::policy::{KeyPolicy, PolicyOverride};
 use chaveiro_core::secret::SecretBytes;
 use chaveiro_prompt_proto as proto;
 use chaveiro_ssh::agent::KeyEntry;
 use chaveiro_ssh::key::{KeySource, PublicKeyInfo, UnlockError, private_key_from_openssh_text};
 
 use crate::keys::{KeyProblem, LoadedKeys};
+
+pub mod client;
 
 /// What state the account is in.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -186,6 +188,12 @@ impl VaultService {
         was_unlocked
     }
 
+    /// The policy the SSH key item `item_id` carries. `None` while the vault is locked,
+    /// and for an item that is gone.
+    fn carried_policy(&self, item_id: &str) -> Option<KeyPolicy> {
+        self.account().ssh_keys().into_iter().find(|item| item.id == item_id)?.policy
+    }
+
     /// The private key of `item_id`, ready to sign with, after checking it belongs to the
     /// public key that was listed.
     fn private_key(
@@ -207,17 +215,33 @@ impl VaultService {
     }
 }
 
+/// The policy of a vault key: what the item carries, or the default of a vault key while
+/// nothing vouches for the item (`None`), made stricter by the local entry.
+fn effective_policy(carried: Option<KeyPolicy>, tighten: &PolicyOverride) -> KeyPolicy {
+    carried.unwrap_or_else(KeyPolicy::vault_default).tightened_by(tighten)
+}
+
 /// The private key of one vault item.
 #[derive(Debug)]
 pub struct VaultKeySource {
     service: Arc<VaultService>,
     item_id: String,
     public_blob: Vec<u8>,
+    /// What the local entry for this item restricts; nothing without an entry.
+    tighten: PolicyOverride,
 }
 
 impl KeySource for VaultKeySource {
     fn protection(&self) -> Protection {
         Protection::MasterPassword
+    }
+
+    /// The item's own policy, from the moment the vault is unlocked: the key was listed
+    /// with the default one if the vault was locked then.
+    fn policy_now(&self) -> Option<KeyPolicy> {
+        self.service
+            .carried_policy(&self.item_id)
+            .map(|carried| effective_policy(Some(carried), &self.tighten))
     }
 
     fn ready(&self) -> Option<SecretBytes> {
@@ -324,11 +348,11 @@ pub fn load_vault_keys(
             continue;
         }
 
-        let base = item.policy.clone().unwrap_or_else(KeyPolicy::vault_default);
-        let policy = match entry.map(|entry| &entry.source) {
-            Some(ConfiguredSource::Vault { tighten, .. }) => base.tightened_by(tighten),
-            _ => base,
+        let tighten = match entry.map(|entry| &entry.source) {
+            Some(ConfiguredSource::Vault { tighten, .. }) => tighten.clone(),
+            _ => PolicyOverride::default(),
         };
+        let policy = effective_policy(item.policy.clone(), &tighten);
         let taken = |candidate: &str| {
             served.iter().chain(&loaded.entries).any(|other| other.name == candidate)
                 || config.keys.iter().any(|key| key.name == candidate && entry.is_none())
@@ -342,6 +366,7 @@ pub fn load_vault_keys(
                 service: Arc::clone(service),
                 item_id: item.id.clone(),
                 public_blob: public.blob.clone(),
+                tighten,
             }),
             public,
         });
@@ -740,6 +765,29 @@ pub(crate) mod tests {
 
         service.lock();
         assert!(source.ready().is_none(), "(locked again): expected no key at hand");
+    }
+
+    #[test]
+    fn a_key_listed_from_a_locked_vault_reveals_its_policy_once_unlocked() {
+        let (service, _changes) =
+            service(FakeVaultAccount::locked().with_key("item-1", "deploy", strict_policy()));
+        let config = config(&format!(
+            "{SERVER}[keys.infra]\nsource = \"vault\"\nitem = \"deploy\"\norigins = [\"local\"]\n"
+        ));
+        let loaded = load_vault_keys(&service, &config, &[]);
+        let entry = &loaded.entries[0];
+
+        assert_eq!(entry.source.policy_now(), None, "(locked vault): expected no policy revealed");
+        service.prove_password(MASTER_PASSWORD).unwrap();
+
+        // The item's own policy, still tightened by the local entry: `wsl` is cut.
+        let revealed = entry.source.policy_now().unwrap();
+        assert_eq!(revealed.gate, Gate::Master);
+        assert_eq!(revealed.origins, vec![OriginRule::Local]);
+        assert_ne!(revealed, entry.policy, "the key was listed with the default policy");
+
+        service.lock();
+        assert_eq!(entry.source.policy_now(), None);
     }
 
     #[test]

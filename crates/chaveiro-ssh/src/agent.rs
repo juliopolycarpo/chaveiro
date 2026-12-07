@@ -260,6 +260,12 @@ impl Agent {
         *self.settings.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    /// Who can ask the user right now.
+    #[must_use]
+    pub fn prompter(&self) -> Prompter {
+        self.approver.available()
+    }
+
     /// Replaces the settings, after a configuration load. A dialog that is already open
     /// keeps the timeout and the burst duration it was opened with.
     pub fn set_settings(&self, settings: AgentSettings) {

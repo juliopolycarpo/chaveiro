@@ -57,6 +57,23 @@ impl PublicKeyInfo {
             comment: public_key.comment().as_str_lossy().to_owned(),
         })
     }
+
+    /// The key as a line for `authorized_keys`: algorithm, base64 key and `comment`.
+    ///
+    /// A line break or another control character in `comment` becomes a space, since the
+    /// comment may be a name the user did not choose with this file format in mind.
+    pub fn authorized_keys_line(&self, comment: &str) -> Result<String, KeyError> {
+        let malformed = |error: ssh_key::Error| {
+            KeyError::Malformed(format!("public key does not encode: {error}"))
+        };
+        let mut public_key = PublicKey::from_bytes(&self.blob).map_err(malformed)?;
+        let comment: String = comment
+            .chars()
+            .map(|character| if character.is_control() { ' ' } else { character })
+            .collect();
+        public_key.set_comment(comment.trim());
+        public_key.to_openssh().map_err(malformed)
+    }
 }
 
 /// Why a key could not be loaded.
@@ -315,6 +332,34 @@ pub(crate) mod tests {
             .join("tests/fixtures")
             .join(format!("{name}.pub"));
         PublicKey::from_openssh(&fs::read_to_string(path).unwrap()).unwrap().to_bytes().unwrap()
+    }
+
+    #[test]
+    fn authorized_keys_line_matches_what_ssh_keygen_wrote_for_every_algorithm() {
+        for name in ["id_ed25519", "id_ecdsa_p256", "id_ecdsa_p384", "id_ecdsa_p521", "id_rsa"] {
+            let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("tests/fixtures")
+                .join(format!("{name}.pub"));
+            let written = fs::read_to_string(path).unwrap();
+            let mut fields = written.split_whitespace();
+            let expected = format!("{} {} work", fields.next().unwrap(), fields.next().unwrap());
+
+            let public_key = PublicKey::from_bytes(&fixture_public_blob(name)).unwrap();
+            let public = PublicKeyInfo::new(&public_key).unwrap();
+            assert_eq!(public.authorized_keys_line("work").unwrap(), expected, "key {name}");
+        }
+    }
+
+    #[test]
+    fn authorized_keys_line_stays_one_line_whatever_the_comment() {
+        let public_key = PublicKey::from_bytes(&fixture_public_blob("id_ed25519")).unwrap();
+        let public = PublicKeyInfo::new(&public_key).unwrap();
+        let line = public.authorized_keys_line("deploy\nssh-rsa AAAA injected\r\n").unwrap();
+        assert_eq!(line.lines().count(), 1, "received: {line:?}");
+        assert!(line.ends_with(" deploy ssh-rsa AAAA injected"), "received: {line:?}");
+
+        let bare = public.authorized_keys_line("").unwrap();
+        assert_eq!(bare.split(' ').count(), 2, "received: {bare:?}");
     }
 
     #[test]

@@ -28,6 +28,9 @@ chaveiro ssh setup           How to point ssh at the agent
 chaveiro vault               How the vault is doing: account, state, keys
 chaveiro vault unlock        Unlock the vault; the agent asks for the master password
 chaveiro vault lock          Lock the vault and every key it holds
+chaveiro vault login [<email>]
+                             Log in on this device; the agent asks for the master password
+chaveiro vault logout        Remove the account from this device
 chaveiro log                 The latest entries of the audit log
 chaveiro reload              Read the configuration and the keys again
 chaveiro stop                Lock every key and stop the agent
@@ -70,12 +73,18 @@ unlocked stays unlocked, unless its new policy forbids that.
 
 ### The vault
 
-`chaveiro vault unlock` never sees the master password. It asks the agent, the agent opens
-its dialog, and the command waits for the outcome; Ctrl+C closes the dialog. A signature
-with a vault key asks for the master password the same way, so unlocking ahead is a
-convenience, not a requirement.
+These commands need a [`[vault]` section](configuration.md#vault) that names the server.
+None of them sees the master password: the command asks the agent, the agent opens its
+dialog, and the command waits for the outcome. Ctrl+C closes the dialog.
 
 ```console
+$ chaveiro vault login ana@example.com
+Type the master password in the chaveiro dialog. It asks for a code next if the account needs one.
+Logged in as ana@example.com: the vault is unlocked, 2 SSH keys at hand.
+
+$ chaveiro vault lock
+The vault is locked.
+
 $ chaveiro vault
 vault https://vault.example.com
   state     locked
@@ -87,8 +96,22 @@ Type the master password in the chaveiro dialog.
 Vault unlocked: ana@example.com, 2 SSH keys at hand.
 ```
 
-A vault key is at hand exactly while the vault is unlocked: `chaveiro vault lock` locks
-all of them, and so does `chaveiro ssh lock` when it names one.
+`vault login` downloads the vault and keeps an encrypted copy on this device, so later
+unlocks work offline. The email can come from `email` in `[vault]` instead. A second step
+is asked for in a dialog of its own: the code of an authenticator app, a code the server
+emails, or the code it emails to confirm a device it has not seen. Other second factors
+(Duo, YubiKey, passkeys) are not supported yet.
+
+A login is refused before anything is sent when the server offers weaker key derivation
+settings than this device knows for the account: a server that lies about them would get
+a password hash that is cheap to guess. `--accept-kdf-change` goes on, for the case where
+you changed them in the web vault yourself.
+
+A signature with a key of a locked vault asks for the master password the same way, so
+unlocking ahead is a convenience, not a requirement. A vault key is at hand exactly while
+the vault is unlocked: `chaveiro vault lock` locks all of them, and so does
+`chaveiro ssh lock` when it names one. `chaveiro vault logout` removes the offline copy
+and the session; the keys of the vault are no longer served.
 
 ### Starting at login
 
@@ -126,7 +149,7 @@ start when it cannot write the log.
 
 | Field | Values |
 | --- | --- |
-| `action` | `sign`, `unlock`, `lock`, `reveal`, `mutate` (an `ssh-add` that tried to change the agent; always refused) |
+| `action` | `sign`, `unlock`, `lock`, `login`, `logout`, `reveal`, `mutate` (an `ssh-add` that tried to change the agent; always refused) |
 | `outcome` | `allowed`, `denied` (you said no or did not answer), `refused` (a rule said no before you were asked), `failed` |
 | `reason` | Why, for anything but a plain success: `origin-not-allowed`, `user-denied`, `timeout`, `wrong-secret`, `sha1-refused`, `agent-is-read-only`, ... |
-| `approval` | `none`, `confirm`, `passphrase`, `master-password`, `burst` |
+| `approval` | `none`, `confirm`, `passphrase`, `master-password`, `master-password+code` (a login with a second step), `burst` |

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-//! What the control channel asks of the vault: its status, an unlock, a lock.
+//! What the control channel asks of the vault: its status, an unlock, a lock, a logout.
+//! A login is in [`super::login`].
 //!
 //! The master password is asked for in the daemon's own dialog and never travels over the
 //! control channel: a client can start an unlock, only the user can finish it.
@@ -15,7 +16,7 @@ use crate::control::Caller;
 use crate::daemon::{DaemonState, OpenVault};
 
 /// The vault of a daemon that has one.
-fn open_vault(state: &DaemonState) -> Result<&OpenVault, ControlError> {
+pub(super) fn open_vault(state: &DaemonState) -> Result<&OpenVault, ControlError> {
     state.vault.as_ref().ok_or_else(|| {
         ControlError::new(
             ErrorCode::NoVault,
@@ -56,7 +57,7 @@ pub(crate) fn status(state: &DaemonState) -> Result<VaultStatus, ControlError> {
 }
 
 /// A record about the vault as a whole, on behalf of `caller`.
-fn vault_event(
+pub(super) fn vault_event(
     action: AuditAction,
     outcome: AuditOutcome,
     account: &str,
@@ -75,15 +76,33 @@ fn vault_event(
     }
 }
 
-/// Why an unlock dialog that was not accepted leaves the vault locked.
-fn not_unlocked(outcome: QuestionOutcome) -> ControlError {
+/// How the audit log classes a question that was not accepted.
+pub(super) const fn audit_outcome_of(outcome: &QuestionOutcome) -> AuditOutcome {
+    match outcome {
+        QuestionOutcome::Accepted => AuditOutcome::Allowed,
+        QuestionOutcome::NoPrompter => AuditOutcome::Refused,
+        QuestionOutcome::Stopped(_) | QuestionOutcome::Failed(_) => AuditOutcome::Failed,
+        QuestionOutcome::Denied
+        | QuestionOutcome::TooManyAttempts
+        | QuestionOutcome::TimedOut
+        | QuestionOutcome::Cancelled => AuditOutcome::Denied,
+    }
+}
+
+/// Why `operation` did not happen, when the dialog that asked for `wanted` ended with
+/// anything but an accepted answer.
+pub(super) fn not_answered(
+    operation: &str,
+    wanted: &str,
+    outcome: QuestionOutcome,
+) -> ControlError {
     let (code, received) = match outcome {
         QuestionOutcome::Accepted | QuestionOutcome::Cancelled => {
             (ErrorCode::NotApproved, "the request was withdrawn".to_owned())
         }
         QuestionOutcome::Denied => (ErrorCode::NotApproved, "the dialog was denied".to_owned()),
         QuestionOutcome::TooManyAttempts => {
-            (ErrorCode::NotApproved, "a wrong password too many times".to_owned())
+            (ErrorCode::NotApproved, "a wrong one too many times".to_owned())
         }
         QuestionOutcome::TimedOut => (ErrorCode::NotApproved, "no answer in time".to_owned()),
         QuestionOutcome::NoPrompter => (
@@ -97,9 +116,7 @@ fn not_unlocked(outcome: QuestionOutcome) -> ControlError {
     };
     ControlError::new(
         code,
-        format!(
-            "(vault unlock): expected the master password in the dialog | received: {received}"
-        ),
+        format!("({operation}): expected {wanted} in the dialog | received: {received}"),
     )
 }
 
@@ -153,16 +170,11 @@ pub(crate) fn unlock(
     } else if vault.service.state().is_unlocked() {
         // Unlocked by the dialog in front of this one, which has its own record.
     } else {
-        let audit_outcome = match outcome {
-            QuestionOutcome::NoPrompter => AuditOutcome::Refused,
-            QuestionOutcome::Stopped(_) | QuestionOutcome::Failed(_) => AuditOutcome::Failed,
-            _ => AuditOutcome::Denied,
-        };
         state.audit.record(AuditEvent {
             reason: outcome.audit_reason().map(str::to_owned),
-            ..vault_event(AuditAction::Unlock, audit_outcome, &account, caller)
+            ..vault_event(AuditAction::Unlock, audit_outcome_of(&outcome), &account, caller)
         });
-        return Err(not_unlocked(outcome));
+        return Err(not_answered("vault unlock", "the master password", outcome));
     }
     // The answer shows the keys under the policies the unlock revealed.
     state.rebuild_keys();
@@ -173,6 +185,35 @@ pub(crate) fn unlock(
 pub(crate) fn lock(state: &DaemonState, caller: &Caller<'_>) -> Result<VaultStatus, ControlError> {
     let vault = open_vault(state)?;
     lock_on_request(state, vault, caller);
+    Ok(status_of(state, vault))
+}
+
+/// Answers `vault-logout`: the account leaves this device.
+pub(crate) fn logout(
+    state: &DaemonState,
+    caller: &Caller<'_>,
+) -> Result<VaultStatus, ControlError> {
+    let vault = open_vault(state)?;
+    let account = match vault.service.state() {
+        VaultState::LoggedOut { .. } => return Ok(status_of(state, vault)),
+        VaultState::Locked { email, .. } | VaultState::Unlocked { email, .. } => email,
+    };
+    let removed = vault.service.logout();
+    let outcome = if removed.is_ok() { AuditOutcome::Allowed } else { AuditOutcome::Failed };
+    state.audit.record(AuditEvent {
+        reason: Some(if removed.is_ok() { "user" } else { "unavailable" }.to_owned()),
+        ..vault_event(AuditAction::Logout, outcome, &account, caller)
+    });
+    // The vault's keys are gone from the list, whatever could not be removed from disk.
+    state.rebuild_keys();
+    removed.map_err(|error| {
+        ControlError::new(
+            ErrorCode::Failed,
+            format!(
+                "(vault logout): expected the offline copy and the session removed | received: {error}"
+            ),
+        )
+    })?;
     Ok(status_of(state, vault))
 }
 

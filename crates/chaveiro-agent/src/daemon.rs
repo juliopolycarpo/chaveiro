@@ -182,6 +182,12 @@ impl DaemonState {
         self.problems.lock().unwrap_or_else(PoisonError::into_inner).clone()
     }
 
+    /// The account the configuration in effect names for the vault.
+    pub(crate) fn vault_email(&self) -> Option<String> {
+        let config = self.config.lock().unwrap_or_else(PoisonError::into_inner);
+        config.vault.as_ref().and_then(|vault| vault.email.clone())
+    }
+
     /// How long the daemon has been running.
     pub(crate) fn uptime(&self) -> Duration {
         self.started_at.elapsed()

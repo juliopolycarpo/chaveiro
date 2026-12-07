@@ -26,7 +26,7 @@ use crate::hardening;
 use crate::keys::KeyProblem;
 use crate::requester::requester_of;
 use crate::timestamp::rfc3339_utc;
-use crate::vault::commands;
+use crate::vault::{commands, login};
 
 /// Control connections served at once: a GUI, a few CLI calls, and room to spare.
 const MAX_CONNECTIONS: usize = 16;
@@ -97,6 +97,10 @@ pub(crate) fn respond(state: &DaemonState, request: &Request, caller: &Caller<'_
         Request::VaultStatus => vault(commands::status(state)),
         Request::VaultUnlock => vault(commands::unlock(state, caller)),
         Request::VaultLock => vault(commands::lock(state, caller)),
+        Request::VaultLogin { email, accept_kdf_change } => {
+            vault(login::login(state, caller, email.as_deref(), *accept_kdf_change))
+        }
+        Request::VaultLogout => vault(commands::logout(state, caller)),
         Request::Reload => match state.reload() {
             Ok(keys) => Response::Reloaded {
                 keys: count(keys),
@@ -227,6 +231,7 @@ fn ssh_key(status: &KeyStatus) -> SshKey {
 #[cfg(test)]
 mod tests {
     use std::io::{BufRead, Write};
+    use std::sync::atomic::Ordering;
 
     use chaveiro_proto::CallError;
 
@@ -238,7 +243,8 @@ mod tests {
     use crate::daemon::tests::{
         PASSPHRASE_SCRIPT, Sandbox, VAULT_SECTION, config_with_key, scripted, start_with_vault,
     };
-    use crate::vault::tests::{FakeVaultAccount, MASTER_PASSWORD};
+    use crate::vault::CodeRequest;
+    use crate::vault::tests::{FakeVaultAccount, LOGIN_CODE, MASTER_PASSWORD};
 
     fn refusal(result: Result<Response, CallError>) -> ControlError {
         match result {
@@ -500,7 +506,7 @@ mod tests {
             ("deny", "the dialog was denied", "denied", "user-denied"),
             (
                 "secret:a,secret:b,secret:c",
-                "a wrong password too many times",
+                "a wrong one too many times",
                 "denied",
                 "too-many-attempts",
             ),
@@ -582,6 +588,220 @@ mod tests {
             error.message,
             "(vault https://vault.example.com): expected a logged-in account to unlock | received: logged out"
         );
+    }
+
+    fn login_as(email: &str) -> Request {
+        Request::VaultLogin { email: Some(email.into()), accept_kdf_change: false }
+    }
+
+    #[test]
+    fn a_login_downloads_the_vault_and_leaves_it_unlocked() {
+        let sandbox = Sandbox::new("control-login", &vault_config());
+        let script = format!("secret:wrong,secret:{MASTER_PASSWORD}");
+        let free = KeyPolicy { gate: Gate::None, ..KeyPolicy::vault_default() };
+        let account = FakeVaultAccount::logged_out().with_key("item-1", "deploy", free);
+        let _daemon = start_with_vault(&sandbox, &script, account);
+        let mut control = sandbox.control();
+        assert_eq!(vault_of(control.call(&Request::VaultStatus)).ssh_keys, 0);
+
+        let vault = vault_of(control.call(&login_as(" ana@example.com ")));
+
+        assert_eq!(
+            (vault.state, vault.account.as_deref(), vault.ssh_keys),
+            (VaultState::Unlocked, Some("ana@example.com"), 1)
+        );
+        let audit = audit_lines(&sandbox);
+        assert_eq!(audit.len(), 1, "received: {audit:?}");
+        assert!(
+            audit[0].contains(r#""action":"login","outcome":"allowed""#)
+                && audit[0].contains(r#""subject":"ana@example.com""#)
+                && audit[0].contains(r#""approval":"master-password""#),
+            "received: {}",
+            audit[0]
+        );
+
+        // The session is good: a second login asks nothing, and the script has no
+        // answer left that would be accepted.
+        assert_eq!(vault_of(control.call(&login_as("ana@example.com"))), vault);
+        assert_eq!(audit_lines(&sandbox).len(), 1);
+    }
+
+    #[test]
+    fn a_login_asks_for_the_code_the_server_wants() {
+        let cases = [
+            (CodeRequest::Authenticator, 0),
+            (CodeRequest::Email { address: Some("a***@example.com".into()) }, 1),
+            (CodeRequest::NewDevice, 0),
+        ];
+        for (index, (request, emails)) in cases.into_iter().enumerate() {
+            let sandbox = Sandbox::new(&format!("control-login-code-{index}"), &vault_config());
+            // A refused code first, then the right one as people type it: in two groups.
+            let script = format!(
+                "secret:{MASTER_PASSWORD};code=secret:000000,secret:{} {}",
+                &LOGIN_CODE[..3],
+                &LOGIN_CODE[3..]
+            );
+            let account = FakeVaultAccount::logged_out().asking_for(request.clone());
+            let emails_sent = account.emails_sent();
+            let _daemon = start_with_vault(&sandbox, &script, account);
+
+            let vault = vault_of(sandbox.control().call(&login_as("ana@example.com")));
+
+            assert_eq!(vault.state, VaultState::Unlocked, "received for {request:?}");
+            assert_eq!(emails_sent.load(Ordering::Relaxed), emails, "received for {request:?}");
+            let audit = audit_lines(&sandbox);
+            assert!(
+                audit[0].contains(r#""approval":"master-password+code""#),
+                "received: {}",
+                audit[0]
+            );
+        }
+    }
+
+    #[test]
+    fn a_login_that_does_not_go_through_says_which_step_stopped_it() {
+        let wrong_code = "secret:open sesame;code=secret:1,secret:2,secret:3";
+        let cases = [
+            (
+                "secret:a,secret:b,secret:c",
+                None,
+                "(vault login): expected the master password in the dialog | received: a wrong one too many times",
+                r#""action":"login","outcome":"denied","reason":"too-many-attempts""#,
+            ),
+            (
+                "deny",
+                None,
+                "(vault login): expected the master password in the dialog | received: the dialog was denied",
+                r#""outcome":"denied","reason":"user-denied""#,
+            ),
+            (
+                wrong_code,
+                Some(CodeRequest::Authenticator),
+                "(vault login): expected the code in the dialog | received: a wrong one too many times",
+                r#""outcome":"denied","reason":"too-many-attempts""#,
+            ),
+            (
+                "secret:open sesame;code=deny",
+                Some(CodeRequest::NewDevice),
+                "(vault login): expected the code in the dialog | received: the dialog was denied",
+                r#""outcome":"denied","reason":"user-denied""#,
+            ),
+        ];
+        for (index, (script, second_step, message, record)) in cases.into_iter().enumerate() {
+            let sandbox = Sandbox::new(&format!("control-login-no-{index}"), &vault_config());
+            let mut account = FakeVaultAccount::logged_out();
+            if let Some(request) = second_step {
+                account = account.asking_for(request);
+            }
+            let _daemon = start_with_vault(&sandbox, script, account);
+            let mut control = sandbox.control();
+
+            let error = refusal(control.call(&login_as("ana@example.com")));
+
+            assert_eq!(error.code, ErrorCode::NotApproved, "received: {error}");
+            assert_eq!(error.message, message);
+            assert_eq!(vault_of(control.call(&Request::VaultStatus)).state, VaultState::LoggedOut);
+            let audit = audit_lines(&sandbox);
+            assert_eq!(audit.len(), 1, "received: {audit:?}");
+            assert!(audit[0].contains(record), "received: {}", audit[0]);
+        }
+    }
+
+    #[test]
+    fn a_login_refuses_changed_key_derivation_until_told_to_accept_it() {
+        let sandbox = Sandbox::new("control-login-kdf", &vault_config());
+        let script = format!("secret:{MASTER_PASSWORD}");
+        let account = FakeVaultAccount::logged_out().with_changed_kdf();
+        let _daemon = start_with_vault(&sandbox, &script, account);
+        let mut control = sandbox.control();
+
+        let error = refusal(control.call(&login_as("ana@example.com")));
+        assert_eq!(error.code, ErrorCode::KdfChanged);
+        assert_eq!(
+            error.message,
+            "(vault login): expected the master password in the dialog | received: (server KDF): expected the cached settings or stronger | received: weaker ones"
+        );
+        let audit = audit_lines(&sandbox);
+        assert!(
+            audit[0].contains(r#""outcome":"failed","reason":"unavailable""#),
+            "received: {}",
+            audit[0]
+        );
+
+        let accepting =
+            Request::VaultLogin { email: Some("ana@example.com".into()), accept_kdf_change: true };
+        assert_eq!(vault_of(control.call(&accepting)).state, VaultState::Unlocked);
+    }
+
+    #[test]
+    fn a_login_takes_the_account_from_the_request_the_configuration_or_the_device() {
+        // Nobody names one.
+        let sandbox = Sandbox::new("control-login-nobody", &vault_config());
+        let _daemon = start_with_vault(&sandbox, "deny", FakeVaultAccount::logged_out());
+        let anonymous = Request::VaultLogin { email: None, accept_kdf_change: false };
+        let error = refusal(sandbox.control().call(&anonymous));
+        assert_eq!(error.code, ErrorCode::Malformed);
+        assert_eq!(
+            error.message,
+            "(vault login): expected the account's email, in the request or as `email` in [vault] | received: neither"
+        );
+        assert!(audit_lines(&sandbox).is_empty(), "nothing was attempted");
+
+        // The configuration does.
+        let config = format!("{}email = \"ana@example.com\"\n", vault_config());
+        let sandbox = Sandbox::new("control-login-config", &config);
+        let script = format!("secret:{MASTER_PASSWORD}");
+        let _daemon = start_with_vault(&sandbox, &script, FakeVaultAccount::logged_out());
+        assert_eq!(vault_of(sandbox.control().call(&anonymous)).state, VaultState::Unlocked);
+
+        // The device holds another account: a login would replace it.
+        let sandbox = Sandbox::new("control-login-other", &vault_config());
+        let _daemon = start_with_vault(&sandbox, &script, FakeVaultAccount::locked());
+        let error = refusal(sandbox.control().call(&login_as("bob@example.com")));
+        assert_eq!(error.code, ErrorCode::Failed);
+        assert_eq!(
+            error.message,
+            "(vault login): expected ana@example.com, the account on this device | received: bob@example.com; log out first to change accounts"
+        );
+    }
+
+    #[test]
+    fn the_scripted_prompter_denies_a_kind_of_question_its_script_does_not_cover() {
+        // Lists for a passphrase and a code only: the master password dialog of the
+        // unlock has none, and no general list to fall back on.
+        let sandbox = Sandbox::new("control-script-kinds", &vault_config());
+        let script = "passphrase=secret:x;code=secret:y";
+        let _daemon = start_with_vault(&sandbox, script, account_with_a_key());
+        let error = refusal(sandbox.control().call(&Request::VaultUnlock));
+        assert!(error.message.ends_with("the dialog was denied"), "received: {error}");
+    }
+
+    #[test]
+    fn a_logout_takes_the_account_and_its_keys_off_the_device() {
+        let sandbox = Sandbox::new("control-logout", &vault_config());
+        let _daemon = start_with_vault(&sandbox, "deny", account_with_a_key());
+        let mut control = sandbox.control();
+        assert_eq!(vault_of(control.call(&Request::VaultStatus)).ssh_keys, 1);
+
+        let vault = vault_of(control.call(&Request::VaultLogout));
+
+        assert_eq!((vault.state, vault.account, vault.ssh_keys), (VaultState::LoggedOut, None, 0));
+        let Response::SshKeys { keys } = control.call(&Request::SshKeys).unwrap() else {
+            panic!("expected the keys");
+        };
+        let names: Vec<&str> = keys.iter().map(|key| key.name.as_str()).collect();
+        assert_eq!(names, ["work"]);
+        let audit = audit_lines(&sandbox);
+        assert_eq!(audit.len(), 1, "received: {audit:?}");
+        assert!(
+            audit[0].contains(r#""action":"logout","outcome":"allowed","reason":"user""#)
+                && audit[0].contains(r#""subject":"ana@example.com""#),
+            "received: {}",
+            audit[0]
+        );
+        // Nothing is left to log out of.
+        assert_eq!(vault_of(control.call(&Request::VaultLogout)).state, VaultState::LoggedOut);
+        assert_eq!(audit_lines(&sandbox).len(), 1);
     }
 
     #[test]

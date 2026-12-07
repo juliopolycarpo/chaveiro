@@ -19,6 +19,11 @@
 //! Each step may end in `+burst` to tick "allow this process", and `+retain=<value>` to
 //! pick a retention.
 //!
+//! A script may hold one list per kind of question, separated by `;` and introduced by
+//! `code=`, `master-password=`, `passphrase=` or `confirm=`. A list with no introduction
+//! answers every kind that has none of its own: `secret:hunter2;code=secret:123456` types
+//! the password into a login and the code into its second step.
+//!
 //! The script is the first command-line argument, else the `CHAVEIRO_SCRIPTED_PROMPTER`
 //! environment variable, else the name of the key in the request.
 
@@ -27,7 +32,8 @@ use std::process::ExitCode;
 use std::time::Duration;
 
 use chaveiro_prompt_proto::{
-    Decision, PromptRequest, PromptResponse, Secret, Subject, Verdict, read_message, write_message,
+    Ask, Decision, PromptRequest, PromptResponse, Secret, Subject, Verdict, read_message,
+    write_message,
 };
 
 fn main() -> ExitCode {
@@ -46,7 +52,7 @@ fn main() -> ExitCode {
             _ => "deny".to_owned(),
         });
 
-    for step in script.split(',') {
+    for step in steps_for(&script, request.ask).split(',') {
         let mut parts = step.split('+');
         let answer = parts.next().unwrap_or_default();
         let mut response = PromptResponse {
@@ -100,4 +106,26 @@ fn main() -> ExitCode {
     }
     // The script ran out while the daemon kept rejecting.
     ExitCode::from(1)
+}
+
+/// The list of `script` that answers a question of kind `ask`: the one introduced by its
+/// name, else the one with no introduction, else a denial.
+fn steps_for(script: &str, ask: Ask) -> &str {
+    const KINDS: [(&str, Ask); 4] = [
+        ("code=", Ask::Code),
+        ("master-password=", Ask::MasterPassword),
+        ("passphrase=", Ask::Passphrase),
+        ("confirm=", Ask::Confirm),
+    ];
+    /// A list split into the kind it is introduced for and its steps.
+    fn kind_of(list: &str) -> Option<(Ask, &str)> {
+        KINDS.iter().find_map(|(introduction, kind)| {
+            list.strip_prefix(introduction).map(|steps| (*kind, steps))
+        })
+    }
+    let lists = || script.split(';');
+    lists()
+        .find_map(|list| kind_of(list).filter(|(kind, _)| *kind == ask).map(|(_, steps)| steps))
+        .or_else(|| lists().find(|list| kind_of(list).is_none()))
+        .unwrap_or("deny")
 }

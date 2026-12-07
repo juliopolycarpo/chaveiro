@@ -26,6 +26,10 @@ use crate::key::{KeySource, PublicKeyInfo, UnlockError};
 use crate::origin::{Classified, HostKey, Purpose, Route, SessionBinds, Transport};
 use crate::sign::{SignError, is_rsa_key_blob, sign};
 
+mod question;
+
+pub use question::{Judgement, Question, QuestionOutcome};
+
 /// Wrong secrets tolerated in one dialog before the request is denied.
 const MAX_SECRET_ATTEMPTS: u32 = 3;
 

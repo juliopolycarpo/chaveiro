@@ -21,8 +21,8 @@ use crate::origin::HostKey;
 
 /// Resolves host keys to names.
 pub trait HostResolver: Send + Sync {
-    /// The names `host` is known by, lowercase and without port. Empty when the key is
-    /// unknown or revoked.
+    /// The names `host` is known by, lowercase, as `name` or, on a port other than 22, as
+    /// `[name]:port`. Empty when the key is unknown or revoked.
     fn names(&self, host: &HostKey) -> Vec<String>;
 }
 
@@ -136,16 +136,19 @@ impl KnownHosts {
 }
 
 /// The host name of a `known_hosts` pattern, or `None` for a wildcard or negated pattern.
-/// `[host]:port` loses its brackets and port.
+///
+/// `[host]:port` is kept as written, because another port is another server with another
+/// host key: a rule about `bastion` must not cover whatever listens on `[bastion]:2222`.
+/// Only the default port is dropped, so `[host]:22` and `host` are one name.
 fn plain_name(pattern: &str) -> Option<String> {
     if pattern.is_empty() || pattern.starts_with('!') || pattern.contains(['*', '?']) {
         return None;
     }
-    let name = match pattern.strip_prefix('[') {
-        Some(rest) => {
-            rest.split_once("]:").map_or(rest.trim_end_matches(']'), |(name, _port)| name)
-        }
-        None => pattern,
+    let name = match pattern.strip_prefix('[').and_then(|rest| rest.split_once(']')) {
+        // `[]:2222` names nothing.
+        Some(("", _port)) => "",
+        Some((name, "" | ":22")) => name,
+        _ => pattern,
     };
     (!name.is_empty()).then(|| name.to_ascii_lowercase())
 }
@@ -347,8 +350,23 @@ mod tests {
             fixture_line("host_ed25519"),
             fixture_line("host_rsa"),
         ));
-        assert_eq!(known.names(&host("host_ed25519"), &[]), ["web1.example.com", "10.0.0.5"]);
+        assert_eq!(
+            known.names(&host("host_ed25519"), &[]),
+            ["web1.example.com", "10.0.0.5", "[web1.example.com]:2222"]
+        );
         assert_eq!(known.names(&host("host_rsa"), &[]), ["other.example.com"]);
+    }
+
+    #[test]
+    fn only_the_default_port_is_dropped_from_a_name() {
+        assert_eq!(plain_name("[Hop.Example.com]:2223").as_deref(), Some("[hop.example.com]:2223"));
+        assert_eq!(plain_name("[hop.example.com]:22").as_deref(), Some("hop.example.com"));
+        assert_eq!(plain_name("[hop.example.com]").as_deref(), Some("hop.example.com"));
+        assert_eq!(plain_name("[::1]:2222").as_deref(), Some("[::1]:2222"));
+        assert_eq!(plain_name("::1").as_deref(), Some("::1"));
+        for nameless in ["", "[]:2222", "!hop.example.com", "*.example.com", "hop?"] {
+            assert_eq!(plain_name(nameless), None, "pattern {nameless:?}");
+        }
     }
 
     #[test]
@@ -386,8 +404,8 @@ mod tests {
         ];
         assert!(known.names(&host("host_ed25519"), &[]).is_empty());
         assert_eq!(known.names(&host("host_ed25519"), &candidates), ["hop.example.com"]);
-        // The bracketed candidate matches the non-default port entry and loses its port.
-        assert_eq!(known.names(&host("host_rsa"), &candidates), ["hop.example.com"]);
+        // The bracketed candidate matches the non-default port entry and keeps its port.
+        assert_eq!(known.names(&host("host_rsa"), &candidates), ["[hop.example.com]:2223"]);
     }
 
     #[test]

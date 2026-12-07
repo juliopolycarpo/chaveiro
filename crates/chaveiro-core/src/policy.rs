@@ -218,7 +218,8 @@ pub enum OriginRule {
     Wsl,
     /// `unknown`: clients that send no session bind.
     Unknown,
-    /// `forwarded:<host pattern>`, with `*` and `?` wildcards.
+    /// `forwarded:<host pattern>`, with `*` and `?` wildcards. A host on a port other
+    /// than 22 is written as `known_hosts` writes it: `forwarded:[host]:2222`.
     ForwardedHost(String),
     /// `forwarded:SHA256:<fingerprint>`.
     ForwardedFingerprint(String),
@@ -540,6 +541,25 @@ mod tests {
         assert!(rule.allows(&forwarded(&["10.0.0.5", "Web1.Example.com"])));
         assert!(!rule.allows(&forwarded(&["example.com"])));
         assert!(!rule.allows(&Origin::Local));
+    }
+
+    #[test]
+    fn host_on_another_port_is_matched_only_by_a_rule_that_names_the_port() {
+        // A host on a port other than 22 is known as `[name]:port`: another server with
+        // another host key, which a rule about the name alone does not cover.
+        let other_port = forwarded(&["[bastion.example.com]:2222"]);
+        for covering in ["forwarded:[bastion.example.com]:2222", "forwarded:[*.example.com]:2222"] {
+            assert!(covering.parse::<OriginRule>().unwrap().allows(&other_port), "rule {covering}");
+        }
+        for not_covering in ["forwarded:bastion.example.com", "forwarded:*.example.com"] {
+            let rule: OriginRule = not_covering.parse().unwrap();
+            assert!(!rule.allows(&other_port), "rule {not_covering}");
+        }
+        assert_eq!(other_port.label(), "forwarded:[bastion.example.com]:2222");
+        assert_eq!(
+            "forwarded:[bastion.example.com]:2222".parse::<OriginRule>().unwrap().exact_host(),
+            Some("[bastion.example.com]:2222")
+        );
     }
 
     #[test]

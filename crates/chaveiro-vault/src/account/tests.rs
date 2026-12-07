@@ -465,6 +465,7 @@ fn a_weaker_prelogin_kdf_than_the_cached_one_is_refused_before_the_hash_is_sent(
             known: Kdf::Pbkdf2 { iterations: 600_000 },
             offered: Kdf::Pbkdf2 { iterations: 5000 },
             salt_changed: false,
+            in_sync: false,
         }
     );
     assert_eq!(
@@ -496,6 +497,7 @@ fn another_salt_is_refused_unless_the_change_is_accepted() {
             known: Kdf::Pbkdf2 { iterations: 5000 },
             offered: Kdf::Pbkdf2 { iterations: 5000 },
             salt_changed: true,
+            in_sync: false,
         }
     );
     harness.server.assert_done();
@@ -553,9 +555,37 @@ fn a_sync_with_a_weaker_kdf_is_refused_and_leaves_the_cache() {
     let mut account = harness.logged_in();
     harness.remote.borrow_mut().set_iterations(5000);
     harness.server.expect(Method::Get, SYNC, 200, &harness.remote().sync());
-    assert!(matches!(account.sync(), Err(AccountError::KdfDowngrade { .. })));
+    let error = account.sync().unwrap_err();
+    assert_eq!(
+        error,
+        AccountError::KdfDowngrade {
+            known: Kdf::Pbkdf2 { iterations: 600_000 },
+            offered: Kdf::Pbkdf2 { iterations: 5000 },
+            salt_changed: false,
+            in_sync: true,
+        }
+    );
     let index = CacheDir::open(&harness.dir.0).unwrap().load().unwrap().0;
     assert_eq!(index.kdf.iterations, 600_000);
+}
+
+/// Regression: a sync refused a weaker KDF with a message that said to accept the change,
+/// which a sync cannot do, and left the account looking as if no login were needed.
+#[test]
+fn a_sync_kdf_downgrade_asks_for_a_new_login() {
+    let harness = Harness::new("kdf-sync-login");
+    harness.remote.borrow_mut().set_iterations(600_000);
+    let mut account = harness.logged_in();
+    harness.remote.borrow_mut().set_iterations(5000);
+    harness.server.expect(Method::Get, SYNC, 200, &harness.remote().sync());
+    let error = account.sync().unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "(server KDF): expected PBKDF2-SHA256 with 600000 iterations or stronger, with the \
+         cached salt | received: PBKDF2-SHA256 with 5000 iterations; refused, log in again to \
+         accept it only if the account's KDF was changed on purpose"
+    );
+    assert_eq!(account.status(), unlocked(true));
 }
 
 #[test]
@@ -695,6 +725,7 @@ fn an_api_key_login_refuses_a_weaker_sync_kdf_than_the_cached_one() {
             known: Kdf::Pbkdf2 { iterations: 600_000 },
             offered: Kdf::Pbkdf2 { iterations: 5000 },
             salt_changed: false,
+            in_sync: false,
         }
     );
     let index = CacheDir::open(&harness.dir.0).unwrap().load().unwrap().0;

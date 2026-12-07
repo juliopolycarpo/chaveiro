@@ -179,8 +179,9 @@ pub enum AccountError {
     /// sent.
     KdfBelowMinimum(KdfShortfall),
     /// The server's KDF settings or salt are weaker than, or differ from, the cached ones
-    /// for this account. Nothing was sent. Retry with [`KdfChange::AcceptAny`] only if the
-    /// account's KDF was changed on purpose.
+    /// for this account. Nothing was sent. At login, retry with [`KdfChange::AcceptAny`]
+    /// only if the account's KDF was changed on purpose; a sync that meets it also marks
+    /// the account as needing a login, the only place the change can be accepted.
     KdfDowngrade {
         /// The settings in the cache.
         known: Kdf,
@@ -188,6 +189,8 @@ pub enum AccountError {
         offered: Kdf,
         /// The salt differs from the cached one.
         salt_changed: bool,
+        /// The change came from a sync rather than a login.
+        in_sync: bool,
     },
     /// The server names another KDF algorithm than the cached one, which is neither
     /// stronger nor weaker. Nothing was sent. At login, retry with [`KdfChange::AcceptAny`]
@@ -232,13 +235,16 @@ impl fmt::Display for AccountError {
                 f,
                 "{shortfall} in the prelogin KDF; refused before deriving or sending the password hash"
             ),
-            Self::KdfDowngrade { known, offered, salt_changed } => {
+            Self::KdfDowngrade { known, offered, salt_changed, in_sync } => {
                 let salt = if *salt_changed { " with another salt" } else { "" };
+                // A sync cannot accept the change; only a new login can.
+                let remedy =
+                    if *in_sync { "log in again to accept it" } else { "accept the change" };
                 write!(
                     f,
                     "(server KDF): expected {known} or stronger, with the cached salt | received: \
-                     {offered}{salt}; refused, accept the change only if the account's KDF was \
-                     changed on purpose"
+                     {offered}{salt}; refused, {remedy} only if the account's KDF was changed \
+                     on purpose"
                 )
             }
             Self::KdfAlgorithmChanged { known, offered, in_sync } => {
@@ -675,8 +681,8 @@ where
     /// ended it; [`AccountError::WrongState`] unless unlocked; [`AccountError::Inconsistent`]
     /// when the sync names another user id, or another email under the same security
     /// stamp; [`AccountError::KdfDowngrade`] for a weaker KDF or another salt, and
-    /// [`AccountError::KdfAlgorithmChanged`] for another algorithm, which also marks the
-    /// account as needing a login; server, cache and token store failures. All of these
+    /// [`AccountError::KdfAlgorithmChanged`] for another algorithm, both of which also
+    /// mark the account as needing a login; server, cache and token store failures. All of these
     /// leave the cache as it was.
     pub fn sync(&mut self) -> Result<Report, AccountError> {
         if !matches!(self.state, State::Unlocked { .. }) {
@@ -750,6 +756,15 @@ where
             Err(AccountError::KdfAlgorithmChanged { known, offered, .. }) => {
                 self.mark_login_required();
                 return Err(AccountError::KdfAlgorithmChanged { known, offered, in_sync: true });
+            }
+            Err(AccountError::KdfDowngrade { known, offered, salt_changed, .. }) => {
+                self.mark_login_required();
+                return Err(AccountError::KdfDowngrade {
+                    known,
+                    offered,
+                    salt_changed,
+                    in_sync: true,
+                });
             }
             Err(error) => return Err(error),
         };
@@ -956,7 +971,7 @@ fn check_kdf_change(
         (KdfComparison::DifferentAlgorithm, _, KdfChange::RefuseWeaker) => {
             Err(AccountError::KdfAlgorithmChanged { known, offered, in_sync: false })
         }
-        _ => Err(AccountError::KdfDowngrade { known, offered, salt_changed }),
+        _ => Err(AccountError::KdfDowngrade { known, offered, salt_changed, in_sync: false }),
     }
 }
 

@@ -64,6 +64,21 @@ pub fn load_file_keys(config: &Config, home: &Path) -> LoadedKeys {
     loaded
 }
 
+/// Puts `entries` in the order `ssh` should be offered them: the keys the configuration
+/// names, in the order of the file, then the others in the order they came.
+///
+/// Servers count every key offered against their attempt limit, so the order is the
+/// user's to choose, whether a key lives in a file or in the vault.
+#[must_use]
+pub fn in_configured_order(config: &Config, mut entries: Vec<KeyEntry>) -> Vec<KeyEntry> {
+    let position = |entry: &KeyEntry| {
+        config.keys.iter().position(|key| key.name == entry.name).unwrap_or(usize::MAX)
+    };
+    // The sort is stable: keys without an entry keep their order among themselves.
+    entries.sort_by_key(position);
+    entries
+}
+
 /// The `known_hosts` files `ssh` reads by default: the user's two and the system's.
 #[must_use]
 pub fn known_hosts_paths(home: &Path) -> Vec<PathBuf> {
@@ -178,6 +193,23 @@ mod tests {
             "received: {}",
             loaded.problems[1].message
         );
+    }
+
+    #[test]
+    fn keys_are_offered_in_the_order_of_the_configuration_then_as_they_came() {
+        let keys = KeyDirectory::new("offer-order", &["id_rsa", "id_ed25519"]);
+        let files = config("[keys.b]\npath = \"~/id_rsa\"\n\n[keys.a]\npath = \"~/id_ed25519\"\n");
+        let renamed = |name: &str, entry: KeyEntry| KeyEntry { name: name.to_owned(), ..entry };
+        let mut loaded = load_file_keys(&files, &keys.0).entries;
+        let (second, first) = (loaded.pop().unwrap(), loaded.pop().unwrap());
+        // As they came: one the configuration does not name, then its last, then its first.
+        let came = vec![renamed("unnamed", first), renamed("z", second)];
+        let order = config("[keys.z]\npath = \"~/z\"\n\n[keys.y]\npath = \"~/y\"\n");
+
+        let ordered = in_configured_order(&order, came);
+
+        let names: Vec<&str> = ordered.iter().map(|entry| entry.name.as_str()).collect();
+        assert_eq!(names, ["z", "unnamed"]);
     }
 
     #[test]

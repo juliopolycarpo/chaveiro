@@ -14,6 +14,7 @@ use chaveiro_core::config::{Config, ConfigErrors, expand_home};
 use chaveiro_core::policy::RelockEvent;
 use chaveiro_platform::ipc::Listener;
 use chaveiro_platform::paths::{Endpoint, Paths};
+use chaveiro_platform::termination::Termination;
 use chaveiro_session::{SessionEvent, SessionMonitor};
 use chaveiro_ssh::agent::{Agent, AgentSettings, Approver, SystemClock};
 use chaveiro_ssh::hosts::KnownHostsFiles;
@@ -116,6 +117,8 @@ impl std::error::Error for StartError {}
 pub enum StopReason {
     /// A client asked for it over the control channel.
     Requested,
+    /// The system asked the process to end: a signal, Ctrl+C, a closing console.
+    Terminated(Termination),
     /// A listener can no longer accept connections.
     ListenerFailed {
         /// Which listener.
@@ -129,6 +132,7 @@ impl fmt::Display for StopReason {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Requested => f.write_str("stop requested over the control channel"),
+            Self::Terminated(termination) => write!(f, "{termination}"),
             Self::ListenerFailed { listener, error } => {
                 write!(
                     f,
@@ -212,6 +216,26 @@ impl DaemonState {
         self.agent.replace_keys(loaded.entries);
         *self.problems.lock().unwrap_or_else(PoisonError::into_inner) = loaded.problems;
         served
+    }
+}
+
+/// Stops a running daemon from another thread. See [`Daemon::stopper`].
+#[derive(Clone)]
+pub struct Stopper {
+    state: Arc<DaemonState>,
+}
+
+impl Stopper {
+    /// Asks [`Daemon::wait`] to clean up and return `reason`. Later calls change nothing:
+    /// the first reason is the one reported.
+    pub fn stop(&self, reason: StopReason) {
+        self.state.request_stop(reason);
+    }
+}
+
+impl fmt::Debug for Stopper {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Stopper").finish_non_exhaustive()
     }
 }
 
@@ -385,6 +409,13 @@ impl Daemon {
     #[must_use]
     pub fn agent(&self) -> &Arc<Agent> {
         &self.state.agent
+    }
+
+    /// A handle that makes [`Daemon::wait`] return, for whoever hears that the process
+    /// has to end.
+    #[must_use]
+    pub fn stopper(&self) -> Stopper {
+        Stopper { state: Arc::clone(&self.state) }
     }
 
     /// Blocks while the daemon serves. When it is asked to stop or can no longer serve,
@@ -653,8 +684,42 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_termination_request_stops_the_daemon_like_a_stop_command() {
+        let sandbox = Sandbox::new("terminated", &config_with_key("work"));
+        let daemon = Daemon::start_with(&sandbox.options, scripted(PASSPHRASE_SCRIPT)).unwrap();
+        assert_eq!(sandbox.sign_a_file()[0], 14);
+        let agent = Arc::clone(daemon.agent());
+        let stopper = daemon.stopper();
+
+        // As the termination listener does, from a thread of its own. A second request
+        // while the first is being served changes nothing.
+        thread::spawn(move || {
+            stopper.stop(StopReason::Terminated(Termination::Terminate));
+            stopper.stop(StopReason::Terminated(Termination::Interrupt));
+        })
+        .join()
+        .unwrap();
+        let reason = daemon.wait();
+
+        assert!(
+            matches!(reason, StopReason::Terminated(Termination::Terminate)),
+            "expected the first request | received: {reason}"
+        );
+        assert_eq!(agent.statuses()[0].state, KeyState::Locked);
+        for endpoint in [&sandbox.options.paths.agent, &sandbox.options.paths.control] {
+            if let Endpoint::UnixSocket(path) = endpoint {
+                assert!(!path.exists(), "(socket {}): expected it removed", path.display());
+            }
+        }
+    }
+
+    #[test]
     fn stop_reasons_say_what_happened() {
         assert_eq!(StopReason::Requested.to_string(), "stop requested over the control channel");
+        assert_eq!(
+            StopReason::Terminated(Termination::Terminate).to_string(),
+            "asked to terminate"
+        );
         let failed = StopReason::ListenerFailed {
             listener: "agent-listener",
             error: io::Error::other("pipe closed"),

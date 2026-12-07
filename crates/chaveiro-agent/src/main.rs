@@ -12,6 +12,7 @@ use chaveiro_agent::arguments::{self, Invocation};
 use chaveiro_agent::daemon::{Daemon, Options, StartError, StopReason};
 use chaveiro_agent::{diagnostics, hardening};
 use chaveiro_platform::paths::Paths;
+use chaveiro_platform::termination;
 
 /// Exit status for a command line that was not understood.
 const EXIT_USAGE: u8 = 2;
@@ -57,16 +58,29 @@ fn main() -> ExitCode {
     let options =
         Options { config_file: config_file.unwrap_or_else(|| paths.config_file()), paths, home };
     match Daemon::start(&options) {
-        Ok(daemon) => match daemon.wait() {
-            reason @ StopReason::Requested => {
-                diagnostics::info(format_args!("stopping: {reason}"));
-                ExitCode::SUCCESS
+        Ok(daemon) => {
+            // SIGTERM, Ctrl+C or a closing console end the daemon the way `chaveiro stop`
+            // does: keys wiped, sockets removed.
+            let stopper = daemon.stopper();
+            let listening = termination::on_termination(move |termination| {
+                stopper.stop(StopReason::Terminated(termination));
+            });
+            if let Err(error) = listening {
+                diagnostics::warning(format_args!(
+                    "a request to terminate will end the daemon without clean-up: {error}"
+                ));
             }
-            reason @ StopReason::ListenerFailed { .. } => {
-                diagnostics::error(format_args!("stopping: {reason}"));
-                ExitCode::FAILURE
+            match daemon.wait() {
+                reason @ (StopReason::Requested | StopReason::Terminated(_)) => {
+                    diagnostics::info(format_args!("stopping: {reason}"));
+                    ExitCode::SUCCESS
+                }
+                reason @ StopReason::ListenerFailed { .. } => {
+                    diagnostics::error(format_args!("stopping: {reason}"));
+                    ExitCode::FAILURE
+                }
             }
-        },
+        }
         Err(error @ StartError::AlreadyRunning(_)) => {
             diagnostics::info(format_args!("{error}"));
             ExitCode::from(EXIT_ALREADY_RUNNING)

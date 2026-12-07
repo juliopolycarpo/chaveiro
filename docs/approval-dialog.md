@@ -1,0 +1,58 @@
+# The approval dialog
+
+`chaveiro-prompt` is the window that opens when a key needs you. The agent starts it for one
+question and it exits with the answer, so the passphrase you type lives in a process that is
+gone a moment later.
+
+## What it shows
+
+- **The question**, in one sentence: "Log in to web1.example.com as deploy?", "Sign a Git
+  commit or tag?".
+- **The key**: its name, type and where it lives.
+- **From**: this computer, or the host the request was forwarded through.
+- **Asked by**: the program that connected and up to three of the programs that started it
+  (`ssh ← git ← code`). For a forwarded request the line reads **Carried by** and names the
+  local `ssh`; the remote program is not visible to the agent.
+- **A warning band** when the request is forwarded, when its origin cannot be told, or when
+  the data to sign is not something an SSH client produces.
+
+For a login, the host is the name its key has in your `known_hosts`. The agent protocol
+carries the host key and no host name, so a server you never connected to shows as its
+fingerprint.
+
+## How it behaves
+
+- `Enter` approves and `Esc` denies. On a request with a warning, `Enter` denies: approving
+  takes a deliberate Tab or click.
+- A yes/no dialog ignores approval for its first 400 ms, so a key you were already pressing
+  when it opened does not answer it.
+- A wrong passphrase is asked again in the same window.
+- **Keep unlocked** offers the times your policy allows, up to `max_retain`. Arrow keys move
+  between them.
+- **Allow this process for 30 s** lets the rest of a run through without a dialog each: the
+  same process, its process group, and the helpers its parent starts in a row (`git rebase`
+  signing every commit). The grant is tied to the key and the origin.
+- No answer within `prompt_timeout` is a denial. The deny button counts down the last 15 s.
+- The window opens on the monitor you are working on and stays above other windows. On
+  Windows it takes the keyboard only when the program in front is the one that asked, or one
+  that started it: a request out of the background waits for a click and cannot catch what
+  you are typing elsewhere.
+
+## Trying it without an agent
+
+`chaveiro-prompt --request <file>` shows the dialog for a request read from a file and
+prints the answer. The examples in
+[`crates/chaveiro-prompt/requests`](../crates/chaveiro-prompt/requests) cover each kind:
+
+```console
+$ chaveiro-prompt --request crates/chaveiro-prompt/requests/git-signature-confirm.json
+{"id":"2","decision":"approve"}
+```
+
+## Replacing it
+
+The agent runs any program named by `agent.prompter` in the configuration. The exchange is
+JSON Lines over the program's standard input and output: one request, one response, one
+verdict. A program that crashes, prints something else or misses the deadline has denied, so
+a replacement can fail but cannot approve by accident. The contract and its types are the
+[`chaveiro-prompt-proto`](../crates/chaveiro-prompt-proto/README.md) crate.

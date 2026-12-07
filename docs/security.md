@@ -1,0 +1,76 @@
+# Security
+
+chaveiro keeps the other programs running as you from using your keys without you noticing.
+It does not defend a machine that is already compromised at a higher privilege.
+
+## What it protects against
+
+- A script, a dependency or a coding agent that finds `SSH_AUTH_SOCK` and signs with it.
+  Every signature passes the key's gate, and the dialog names the program that asked.
+- Root on a remote host using your forwarded agent while you are connected. A key signs for
+  a forwarded request only when its `origins` name that host, and then through the same gate.
+- A key left open for days: retention has a ceiling, and screen lock, suspend and logout can
+  lock it again.
+- A private key readable on disk without a passphrase. Such a file is refused unless its
+  entry says `allow_unencrypted = true`.
+- A leaked vault reaching a device-only key: a file key has its own passphrase and never
+  leaves the device.
+
+## What it does not protect against
+
+- Root, or a compromised kernel, on your machine.
+- A keylogger in your session. On X11 any program of yours can read the keyboard and click;
+  Wayland and Windows make that harder, not impossible.
+- Someone who is allowed to read the agent's memory.
+- A click given without reading. A confirmation is worth less than a passphrase: use
+  `gate = "passphrase"` for the keys that matter most.
+
+## How requests are judged
+
+1. `ssh` asks for the identities and gets every public key, locked or not.
+2. `ssh` asks for a signature. The agent works out where the request came from and refuses
+   it when the key's `origins` do not allow that.
+3. An unlocked key with `gate = "none"` signs. Anything else opens the dialog.
+4. The decision goes to the audit log, whatever it was.
+
+The agent parses what it is asked to sign. A login is shown with its user and host; a
+signature made by `ssh-keygen -Y sign` with its namespace. Data it does not recognize is
+shown as such, with a warning.
+
+Refused always:
+
+- RSA signatures with SHA-1 (`ssh-rsa`).
+- SSH certificates.
+- Changing the agent through the protocol: `ssh-add`, `ssh-add -d`, `ssh-add -x`. Keys come
+  from the configuration only.
+- A fourth passphrase attempt in one dialog.
+
+## The agent process
+
+- The sockets live in a directory only you can enter and are created for you alone. On
+  Windows the pipes admit your account only and reject remote clients.
+- The agent identifies the program on the other end from the kernel (`SO_PEERCRED` and a
+  pidfd on Linux, the pipe's client process on Windows) and guards against a recycled
+  process id.
+- Decrypted keys and passphrases sit in memory that is pinned out of swap and wiped when
+  released.
+- On Linux the agent cannot be dumped or traced by your other programs
+  (`PR_SET_DUMPABLE`), and its core size is zero. On Windows its process and threads carry
+  an access list that keeps your other programs from reading its memory, and it is left out
+  of crash reports. These slow a same-user attacker down; they do not stop one with
+  administrator rights.
+- The dialog is a separate program that lives for one question. A UI toolkit cannot promise
+  to wipe the text you typed, so the process ending is what clears it.
+- At most 128 connections are served at once, and a request whose client hangs up closes its
+  dialog.
+
+## Dependencies
+
+No OpenSSL and no async runtime. Cryptography comes from the RustCrypto crates, TLS from
+rustls. `cargo deny` checks every dependency for advisories and licences on each change, and
+`unsafe` is confined to the modules that call the operating system.
+
+## Reporting a vulnerability
+
+Please use GitHub's private vulnerability reporting on this repository instead of a public
+issue.

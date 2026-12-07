@@ -10,7 +10,7 @@ use std::process::ExitCode;
 
 use chaveiro_agent::arguments::{self, Invocation};
 use chaveiro_agent::daemon::{Daemon, Options, StartError, StopReason};
-use chaveiro_agent::diagnostics;
+use chaveiro_agent::{diagnostics, hardening};
 use chaveiro_platform::paths::Paths;
 
 /// Exit status for a command line that was not understood.
@@ -45,6 +45,8 @@ fn main() -> ExitCode {
     if let Err(error) = diagnostics::log_to_file(&paths.state_dir.join("agent.log")) {
         diagnostics::warning(format_args!("no log file: {error}"));
     }
+    // Before any key is read: the measures protect only what comes after them.
+    hardening::harden_process();
     let Some(home) = std::env::home_dir() else {
         diagnostics::error(format_args!(
             "(home directory): expected one for this user | received: none"

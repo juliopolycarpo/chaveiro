@@ -9,6 +9,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod agent;
 pub mod hosts;
 pub mod key;
 pub mod origin;

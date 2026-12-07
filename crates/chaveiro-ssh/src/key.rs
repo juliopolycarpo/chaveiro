@@ -150,6 +150,12 @@ pub trait KeySource: Send + Sync {
         None
     }
 
+    /// Whether [`KeySource::ready`] would return a key, without materializing it. Used for
+    /// status displays.
+    fn is_ready(&self) -> bool {
+        false
+    }
+
     /// Produces the private key in OpenSSH binary encoding, given the secret that
     /// [`KeySource::protection`] names.
     fn unlock(&self, secret: Option<&str>) -> Result<SecretBytes, UnlockError>;

@@ -1,0 +1,1162 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+use std::collections::{BTreeSet, VecDeque};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use chaveiro_core::audit::{AuditAction, AuditEvent, AuditOutcome, AuditSink};
+use chaveiro_core::burst::{Lineage, ProcessIdentity};
+use chaveiro_core::engine::Prompter;
+use chaveiro_core::policy::{Gate, KeyPolicy, OriginRule, PromptMode, RelockEvent, Retention};
+use chaveiro_prompt_proto as proto;
+use chaveiro_ssh_parse::wire::{Reader, Writer};
+use signature::Verifier;
+use ssh_key::{PublicKey, Signature};
+
+use super::*;
+use crate::hosts::HostResolver;
+use crate::key::FileKeySource;
+use crate::key::tests::{FixtureKey, PASSPHRASE, fixture_public_blob};
+use crate::origin::tests::{bind_contents, host_private_key, login_data, sshsig_data};
+
+const EIGHT_HOURS: Duration = Duration::from_secs(8 * 3600);
+
+/// One scripted answer of the fake prompter.
+#[derive(Debug, Clone, Default)]
+struct Answer {
+    deny: bool,
+    secret: Option<&'static str>,
+    retention: Option<&'static str>,
+    burst: bool,
+    /// Answers with an id other than the request's, as a confused prompter would.
+    wrong_id: bool,
+}
+
+impl Answer {
+    fn approve() -> Self {
+        Self::default()
+    }
+
+    fn deny() -> Self {
+        Self { deny: true, ..Self::default() }
+    }
+
+    fn secret(secret: &'static str) -> Self {
+        Self { secret: Some(secret), ..Self::default() }
+    }
+}
+
+/// What the fake prompter does with one dialog.
+#[derive(Debug, Clone)]
+enum Dialog {
+    /// Gives these answers in turn while the agent rejects them.
+    Answers(Vec<Answer>),
+    TimedOut,
+    Failed,
+}
+
+#[derive(Debug)]
+struct ScriptedApproverState {
+    available: Prompter,
+    dialogs: VecDeque<Dialog>,
+    requests: Vec<proto::PromptRequest>,
+    verdicts: Vec<proto::Verdict>,
+}
+
+/// A prompter that follows a script and records what it was asked.
+#[derive(Debug, Clone)]
+struct ScriptedApprover(Arc<Mutex<ScriptedApproverState>>);
+
+impl ScriptedApprover {
+    fn new() -> Self {
+        Self(Arc::new(Mutex::new(ScriptedApproverState {
+            available: Prompter::Graphical,
+            dialogs: VecDeque::new(),
+            requests: Vec::new(),
+            verdicts: Vec::new(),
+        })))
+    }
+
+    fn script(&self, dialog: Dialog) {
+        self.0.lock().unwrap().dialogs.push_back(dialog);
+    }
+
+    fn answer(&self, answer: Answer) {
+        self.script(Dialog::Answers(vec![answer]));
+    }
+
+    fn set_available(&self, available: Prompter) {
+        self.0.lock().unwrap().available = available;
+    }
+
+    fn requests(&self) -> Vec<proto::PromptRequest> {
+        self.0.lock().unwrap().requests.clone()
+    }
+
+    fn verdicts(&self) -> Vec<proto::Verdict> {
+        self.0.lock().unwrap().verdicts.clone()
+    }
+}
+
+impl Approver for ScriptedApprover {
+    fn available(&self) -> Prompter {
+        self.0.lock().unwrap().available
+    }
+
+    fn ask(
+        &self,
+        request: &proto::PromptRequest,
+        cancelled: &dyn Fn() -> bool,
+        respond: &mut dyn FnMut(proto::PromptResponse) -> proto::Verdict,
+    ) -> AskOutcome {
+        let dialog = {
+            let mut state = self.0.lock().unwrap();
+            state.requests.push(request.clone());
+            state.dialogs.pop_front()
+        };
+        if cancelled() {
+            return AskOutcome::Cancelled;
+        }
+        let answers = match dialog {
+            Some(Dialog::Answers(answers)) => answers,
+            Some(Dialog::TimedOut) => return AskOutcome::TimedOut,
+            Some(Dialog::Failed) => {
+                return AskOutcome::Failed("the scripted prompter failed".into());
+            }
+            None => {
+                return AskOutcome::Failed("the test scripted no dialog for this request".into());
+            }
+        };
+        for answer in answers {
+            let verdict = respond(proto::PromptResponse {
+                id: if answer.wrong_id { "not-the-request-id".into() } else { request.id.clone() },
+                decision: if answer.deny {
+                    proto::Decision::Deny
+                } else {
+                    proto::Decision::Approve
+                },
+                secret: answer.secret.map(|secret| proto::Secret::new(secret.to_owned())),
+                retention: answer.retention.map(str::to_owned),
+                burst: answer.burst,
+            });
+            self.0.lock().unwrap().verdicts.push(verdict.clone());
+            match verdict {
+                proto::Verdict::Accepted => return AskOutcome::Answered,
+                proto::Verdict::Cancelled => return AskOutcome::Cancelled,
+                proto::Verdict::Rejected { .. } => {}
+            }
+        }
+        // The script ran out while the agent kept rejecting: the user walked away.
+        AskOutcome::TimedOut
+    }
+}
+
+/// An audit sink that keeps the records in memory.
+#[derive(Debug, Clone, Default)]
+struct RecordingAudit(Arc<Mutex<Vec<AuditEvent>>>);
+
+impl RecordingAudit {
+    fn events(&self) -> Vec<AuditEvent> {
+        self.0.lock().unwrap().clone()
+    }
+
+    fn last(&self) -> AuditEvent {
+        self.events().pop().expect("expected at least one audit record | received: none")
+    }
+}
+
+impl AuditSink for RecordingAudit {
+    fn record(&self, event: AuditEvent) {
+        self.0.lock().unwrap().push(event);
+    }
+}
+
+/// A clock the test moves by hand.
+#[derive(Debug, Clone)]
+struct ManualClock(Arc<Mutex<Instant>>);
+
+impl ManualClock {
+    fn new() -> Self {
+        Self(Arc::new(Mutex::new(Instant::now())))
+    }
+
+    fn advance(&self, duration: Duration) {
+        *self.0.lock().unwrap() += duration;
+    }
+}
+
+impl Clock for ManualClock {
+    fn now(&self) -> Instant {
+        *self.0.lock().unwrap()
+    }
+}
+
+/// A resolver with a fixed table from host key fixture to names.
+#[derive(Debug, Clone, Default)]
+struct StaticHosts(Vec<(Vec<u8>, Vec<String>)>);
+
+impl StaticHosts {
+    fn with(mut self, host_fixture: &str, names: &[&str]) -> Self {
+        let blob = host_private_key(host_fixture).public_key().to_bytes().unwrap();
+        self.0.push((blob, names.iter().map(|&name| name.to_owned()).collect()));
+        self
+    }
+}
+
+impl HostResolver for StaticHosts {
+    fn names(&self, host: &HostKey) -> Vec<String> {
+        self.0
+            .iter()
+            .find(|(blob, _)| *blob == host.blob)
+            .map(|(_, names)| names.clone())
+            .unwrap_or_default()
+    }
+}
+
+struct Harness {
+    agent: Agent,
+    approver: ScriptedApprover,
+    audit: RecordingAudit,
+    clock: ManualClock,
+    // Keeps the temporary key files alive for the test.
+    fixtures: Vec<FixtureKey>,
+}
+
+impl Harness {
+    fn new() -> Self {
+        Self::with_hosts(StaticHosts::default())
+    }
+
+    fn with_hosts(hosts: StaticHosts) -> Self {
+        let approver = ScriptedApprover::new();
+        let audit = RecordingAudit::default();
+        let clock = ManualClock::new();
+        let agent = Agent::new(
+            AgentSettings {
+                prompt_timeout: Duration::from_secs(90),
+                burst: Duration::from_secs(30),
+            },
+            Box::new(approver.clone()),
+            Box::new(audit.clone()),
+            Box::new(hosts),
+            Box::new(clock.clone()),
+        );
+        Self { agent, approver, audit, clock, fixtures: Vec::new() }
+    }
+
+    fn entry(&mut self, name: &str, fixture_name: &str, policy: KeyPolicy) -> KeyEntry {
+        let fixture = FixtureKey::new(fixture_name);
+        let (source, public) = FileKeySource::open(&fixture.path, true).unwrap();
+        self.fixtures.push(fixture);
+        KeyEntry {
+            name: name.to_owned(),
+            public,
+            policy,
+            kind: proto::KeySource::File,
+            source: Box::new(source),
+        }
+    }
+
+    /// Serves one fixture key under the name `work`.
+    fn with_key(fixture_name: &str, policy: KeyPolicy) -> Self {
+        let mut harness = Self::new();
+        let entry = harness.entry("work", fixture_name, policy);
+        harness.agent.replace_keys(vec![entry]);
+        harness
+    }
+
+    fn local(&self) -> Connection<'_> {
+        self.agent.connect(Transport::Local, requester(100, "ssh-keygen", false))
+    }
+}
+
+fn requester(pid: u32, name: &str, is_ssh_client: bool) -> Requester {
+    Requester {
+        process: Some(proto::Process {
+            pid,
+            name: name.to_owned(),
+            executable: Some(format!("/usr/bin/{name}")),
+            ancestors: vec!["git".to_owned(), "bash".to_owned()],
+        }),
+        lineage: Some(Lineage {
+            process: ProcessIdentity { pid, start_time: Some(u64::from(pid)) },
+            process_group: None,
+            ancestors: Vec::new(),
+        }),
+        is_ssh_client,
+    }
+}
+
+fn policy(gate: Gate, retain: Retention) -> KeyPolicy {
+    KeyPolicy {
+        gate,
+        retain,
+        max_retain: if retain == Retention::Never { Retention::Never } else { Retention::Session },
+        relock_on: BTreeSet::new(),
+        origins: vec![OriginRule::Local],
+        prompt: PromptMode::Any,
+        burst: true,
+    }
+}
+
+fn sign_request(key_blob: &[u8], data: &[u8], flags: u32) -> Vec<u8> {
+    let mut body = Vec::new();
+    Writer::new(&mut body).u8(13).string(key_blob).string(data).u32(flags);
+    body
+}
+
+fn extension_request(name: &str, contents: &[u8]) -> Vec<u8> {
+    let mut body = Vec::new();
+    Writer::new(&mut body).u8(27).string(name.as_bytes()).raw(contents);
+    body
+}
+
+const FAILURE: u8 = 5;
+const SUCCESS: u8 = 6;
+const IDENTITIES_ANSWER: u8 = 12;
+const SIGN_RESPONSE: u8 = 14;
+const EXTENSION_FAILURE: u8 = 28;
+
+/// Sends one request and returns the reply body, checking the frame length on the way.
+fn call(connection: &mut Connection<'_>, mut body: Vec<u8>) -> Vec<u8> {
+    call_with(connection, &mut body, &|| false)
+}
+
+fn call_with(
+    connection: &mut Connection<'_>,
+    body: &mut Vec<u8>,
+    cancelled: &dyn Fn() -> bool,
+) -> Vec<u8> {
+    let mut reply = Vec::new();
+    connection.handle(body, &mut reply, cancelled);
+    let length = u32::from_be_bytes(reply[..4].try_into().unwrap()) as usize;
+    assert_eq!(reply.len() - 4, length, "(reply frame): expected length prefix to match the body");
+    reply[4..].to_vec()
+}
+
+/// Asserts `reply` is a signature by `key_blob` over `data`.
+fn assert_signed(reply: &[u8], key_blob: &[u8], data: &[u8]) {
+    assert_eq!(
+        reply[0], SIGN_RESPONSE,
+        "(reply): expected SIGN_RESPONSE 14 | received: {}",
+        reply[0]
+    );
+    let mut reader = Reader::new(&reply[1..]);
+    let signature = Signature::try_from(reader.string("signature").unwrap()).unwrap();
+    PublicKey::from_bytes(key_blob).unwrap().key_data().verify(data, &signature).unwrap();
+}
+
+fn assert_failure(reply: &[u8]) {
+    assert_eq!(reply, [FAILURE], "(reply): expected FAILURE 5 | received: {reply:?}");
+}
+
+fn ed25519() -> Vec<u8> {
+    fixture_public_blob("id_ed25519")
+}
+
+fn host_blob(name: &str) -> Vec<u8> {
+    host_private_key(name).public_key().to_bytes().unwrap()
+}
+
+#[test]
+fn lists_identities_under_their_configured_names_in_order() {
+    let mut harness = Harness::new();
+    let entries = vec![
+        harness.entry("work", "id_ed25519", policy(Gate::Confirm, Retention::Session)),
+        harness.entry("legacy", "id_rsa", policy(Gate::Confirm, Retention::Session)),
+    ];
+    harness.agent.replace_keys(entries);
+
+    let reply = call(&mut harness.local(), vec![11]);
+    let mut reader = Reader::new(&reply);
+    assert_eq!(reader.u8("type").unwrap(), IDENTITIES_ANSWER);
+    assert_eq!(reader.u32("count").unwrap(), 2);
+    assert_eq!(reader.string("blob").unwrap(), ed25519());
+    assert_eq!(reader.utf8("comment").unwrap(), "work");
+    assert_eq!(reader.string("blob").unwrap(), fixture_public_blob("id_rsa"));
+    assert_eq!(reader.utf8("comment").unwrap(), "legacy");
+    reader.finish("identities").unwrap();
+    // Listing keys never asks anything.
+    assert!(harness.approver.requests().is_empty());
+}
+
+#[test]
+fn locked_key_asks_for_the_passphrase_once_then_for_a_click() {
+    let harness =
+        Harness::with_key("id_ed25519", policy(Gate::Confirm, Retention::For(EIGHT_HOURS)));
+    let data = sshsig_data("git");
+    let mut connection = harness.local();
+
+    harness.approver.answer(Answer::secret(PASSPHRASE));
+    assert_signed(&call(&mut connection, sign_request(&ed25519(), &data, 0)), &ed25519(), &data);
+
+    harness.approver.answer(Answer::approve());
+    assert_signed(&call(&mut connection, sign_request(&ed25519(), &data, 0)), &ed25519(), &data);
+
+    let requests = harness.approver.requests();
+    assert_eq!(requests.len(), 2);
+    let first = &requests[0];
+    assert_eq!(first.ask, proto::Ask::Passphrase);
+    assert_eq!(
+        first.subject,
+        proto::Subject::SshKey {
+            name: "work".into(),
+            fingerprint: harness.agent.statuses()[0].public.fingerprint.clone(),
+            algorithm: "ED25519".into(),
+            source: proto::KeySource::File,
+        }
+    );
+    assert_eq!(first.action, proto::Action::SshSignature { namespace: "git".into() });
+    assert_eq!(first.origin, proto::Origin::Local);
+    assert_eq!(first.process.as_ref().unwrap().ancestors, ["git", "bash"]);
+    assert_eq!(first.timeout_ms, 90_000);
+    assert_eq!(first.burst_seconds, Some(30));
+    let retention = first.retention.as_ref().unwrap();
+    assert_eq!(retention.default, "8h");
+    assert!(retention.choices.contains(&"never".to_owned()), "received: {:?}", retention.choices);
+
+    // The key is retained, so the second dialog is a click that unlocks nothing.
+    assert_eq!(requests[1].ask, proto::Ask::Confirm);
+    assert_eq!(requests[1].retention, None);
+    assert_ne!(requests[0].id, requests[1].id);
+
+    let events = harness.audit.events();
+    assert_eq!(events.len(), 2);
+    assert_eq!(events[0].action, AuditAction::Sign);
+    assert_eq!(events[0].outcome, AuditOutcome::Allowed);
+    assert_eq!(events[0].approval.as_deref(), Some("passphrase"));
+    assert_eq!(events[0].subject.as_deref(), Some("work"));
+    assert_eq!(events[0].purpose.as_deref(), Some("signature git"));
+    assert_eq!(events[0].origin.as_deref(), Some("local"));
+    assert_eq!(events[0].process.as_ref().unwrap().name, "ssh-keygen");
+    assert_eq!(events[1].approval.as_deref(), Some("confirm"));
+}
+
+#[test]
+fn every_supported_algorithm_signs_through_the_agent() {
+    for (name, flags) in [
+        ("id_ed25519_gcm", 0),
+        ("id_ecdsa_p256", 0),
+        ("id_ecdsa_p384", 0),
+        ("id_ecdsa_p521", 0),
+        ("id_rsa", 2),
+        ("id_rsa", 4),
+    ] {
+        let harness = Harness::with_key(name, policy(Gate::None, Retention::Never));
+        let key_blob = fixture_public_blob(name);
+        let data = sshsig_data("file");
+        harness.approver.answer(Answer::secret(PASSPHRASE));
+        let reply = call(&mut harness.local(), sign_request(&key_blob, &data, flags));
+        assert_signed(&reply, &key_blob, &data);
+    }
+}
+
+#[test]
+fn retention_never_asks_for_the_passphrase_every_time() {
+    let harness = Harness::with_key("id_ed25519", policy(Gate::None, Retention::Never));
+    let data = sshsig_data("git");
+    let mut connection = harness.local();
+    for _ in 0..2 {
+        harness.approver.answer(Answer::secret(PASSPHRASE));
+        assert_signed(
+            &call(&mut connection, sign_request(&ed25519(), &data, 0)),
+            &ed25519(),
+            &data,
+        );
+    }
+    let requests = harness.approver.requests();
+    assert_eq!(requests.len(), 2);
+    assert!(
+        requests
+            .iter()
+            .all(|request| request.ask == proto::Ask::Passphrase && request.retention.is_none())
+    );
+    assert_eq!(harness.agent.statuses()[0].state, KeyState::Locked);
+}
+
+#[test]
+fn retained_key_signs_silently_until_its_time_runs_out() {
+    let harness = Harness::with_key("id_ed25519", policy(Gate::None, Retention::For(EIGHT_HOURS)));
+    let data = sshsig_data("git");
+    let mut connection = harness.local();
+
+    harness.approver.answer(Answer::secret(PASSPHRASE));
+    assert_signed(&call(&mut connection, sign_request(&ed25519(), &data, 0)), &ed25519(), &data);
+    assert_eq!(
+        harness.agent.statuses()[0].state,
+        KeyState::Unlocked { remaining: Some(EIGHT_HOURS) }
+    );
+
+    harness.clock.advance(EIGHT_HOURS - Duration::from_secs(1));
+    assert_signed(&call(&mut connection, sign_request(&ed25519(), &data, 0)), &ed25519(), &data);
+    assert_eq!(harness.approver.requests().len(), 1);
+    assert_eq!(harness.audit.last().approval.as_deref(), Some("none"));
+
+    harness.clock.advance(Duration::from_secs(1));
+    assert_eq!(harness.agent.statuses()[0].state, KeyState::Locked);
+    harness.approver.answer(Answer::secret(PASSPHRASE));
+    assert_signed(&call(&mut connection, sign_request(&ed25519(), &data, 0)), &ed25519(), &data);
+    assert_eq!(harness.approver.requests().len(), 2);
+}
+
+#[test]
+fn user_picks_a_shorter_retention_but_never_one_that_was_not_offered() {
+    let mut key_policy = policy(Gate::None, Retention::For(EIGHT_HOURS));
+    key_policy.max_retain = Retention::For(EIGHT_HOURS);
+
+    let harness = Harness::with_key("id_ed25519", key_policy.clone());
+    harness.approver.answer(Answer { retention: Some("never"), ..Answer::secret(PASSPHRASE) });
+    call(&mut harness.local(), sign_request(&ed25519(), &sshsig_data("git"), 0));
+    assert_eq!(harness.agent.statuses()[0].state, KeyState::Locked);
+
+    // "session" is above the ceiling: the default applies instead.
+    let harness = Harness::with_key("id_ed25519", key_policy);
+    harness.approver.answer(Answer { retention: Some("session"), ..Answer::secret(PASSPHRASE) });
+    call(&mut harness.local(), sign_request(&ed25519(), &sshsig_data("git"), 0));
+    assert_eq!(
+        harness.agent.statuses()[0].state,
+        KeyState::Unlocked { remaining: Some(EIGHT_HOURS) }
+    );
+}
+
+#[test]
+fn session_retention_has_no_expiry() {
+    let harness = Harness::with_key("id_ed25519", policy(Gate::None, Retention::Session));
+    harness.approver.answer(Answer::secret(PASSPHRASE));
+    call(&mut harness.local(), sign_request(&ed25519(), &sshsig_data("git"), 0));
+    harness.clock.advance(Duration::from_secs(30 * 24 * 3600));
+    assert_eq!(harness.agent.statuses()[0].state, KeyState::Unlocked { remaining: None });
+    assert_eq!(harness.agent.sweep(), None);
+}
+
+#[test]
+fn sweep_wipes_expired_keys_and_reports_the_next_expiry() {
+    let mut harness = Harness::new();
+    let entries = vec![
+        harness.entry(
+            "short",
+            "id_ed25519",
+            policy(Gate::None, Retention::For(Duration::from_secs(60))),
+        ),
+        harness.entry("long", "id_ecdsa_p256", policy(Gate::None, Retention::For(EIGHT_HOURS))),
+    ];
+    harness.agent.replace_keys(entries);
+    assert_eq!(harness.agent.sweep(), None);
+
+    let start = harness.clock.now();
+    let data = sshsig_data("git");
+    for name in ["id_ed25519", "id_ecdsa_p256"] {
+        harness.approver.answer(Answer::secret(PASSPHRASE));
+        let key_blob = fixture_public_blob(name);
+        assert_signed(
+            &call(&mut harness.local(), sign_request(&key_blob, &data, 0)),
+            &key_blob,
+            &data,
+        );
+    }
+    assert_eq!(harness.agent.sweep(), Some(start + Duration::from_secs(60)));
+
+    harness.clock.advance(Duration::from_secs(60));
+    assert_eq!(harness.agent.sweep(), Some(start + EIGHT_HOURS));
+    let states: Vec<KeyState> =
+        harness.agent.statuses().into_iter().map(|status| status.state).collect();
+    assert_eq!(
+        states,
+        [
+            KeyState::Locked,
+            KeyState::Unlocked { remaining: Some(EIGHT_HOURS - Duration::from_secs(60)) }
+        ]
+    );
+}
+
+#[test]
+fn burst_grant_covers_the_same_process_and_nobody_else() {
+    let harness = Harness::with_key("id_ed25519", policy(Gate::Confirm, Retention::Session));
+    let data = sshsig_data("git");
+    let mut connection = harness.local();
+
+    harness.approver.answer(Answer { burst: true, ..Answer::secret(PASSPHRASE) });
+    assert_signed(&call(&mut connection, sign_request(&ed25519(), &data, 0)), &ed25519(), &data);
+
+    // The same process, on a new connection, inside the burst window.
+    harness.clock.advance(Duration::from_secs(29));
+    assert_signed(
+        &call(&mut harness.local(), sign_request(&ed25519(), &data, 0)),
+        &ed25519(),
+        &data,
+    );
+    assert_eq!(harness.approver.requests().len(), 1);
+    assert_eq!(harness.audit.last().approval.as_deref(), Some("burst"));
+
+    // Another process is asked.
+    let mut other = harness.agent.connect(Transport::Local, requester(200, "ssh-keygen", false));
+    harness.approver.answer(Answer::approve());
+    assert_signed(&call(&mut other, sign_request(&ed25519(), &data, 0)), &ed25519(), &data);
+    assert_eq!(harness.approver.requests().len(), 2);
+
+    // After the window the first process is asked again.
+    harness.clock.advance(Duration::from_secs(2));
+    harness.approver.answer(Answer::approve());
+    assert_signed(&call(&mut connection, sign_request(&ed25519(), &data, 0)), &ed25519(), &data);
+    assert_eq!(harness.approver.requests().len(), 3);
+}
+
+#[test]
+fn burst_is_not_offered_when_the_policy_or_the_transport_cannot_support_it() {
+    let mut key_policy = policy(Gate::Confirm, Retention::Session);
+    key_policy.burst = false;
+    let harness = Harness::with_key("id_ed25519", key_policy);
+    harness.approver.answer(Answer { burst: true, ..Answer::secret(PASSPHRASE) });
+    let mut connection = harness.local();
+    call(&mut connection, sign_request(&ed25519(), &sshsig_data("git"), 0));
+    assert_eq!(harness.approver.requests()[0].burst_seconds, None);
+    // The prompter asked for a burst that was not offered; it is ignored.
+    harness.approver.answer(Answer::approve());
+    call(&mut connection, sign_request(&ed25519(), &sshsig_data("git"), 0));
+    assert_eq!(harness.approver.requests().len(), 2);
+
+    // A requester the transport could not identify cannot be recognised again.
+    let harness = Harness::with_key("id_ed25519", policy(Gate::Confirm, Retention::Session));
+    let anonymous = Requester { process: None, lineage: None, is_ssh_client: false };
+    harness.approver.answer(Answer::secret(PASSPHRASE));
+    call(
+        &mut harness.agent.connect(Transport::Local, anonymous),
+        sign_request(&ed25519(), &sshsig_data("git"), 0),
+    );
+    assert_eq!(harness.approver.requests()[0].burst_seconds, None);
+    assert_eq!(harness.approver.requests()[0].process, None);
+}
+
+#[test]
+fn passphrase_gate_retypes_the_passphrase_and_retains_nothing() {
+    let harness = Harness::with_key("id_ed25519", policy(Gate::Passphrase, Retention::Never));
+    let data = sshsig_data("git");
+    for _ in 0..2 {
+        harness.approver.answer(Answer::secret(PASSPHRASE));
+        assert_signed(
+            &call(&mut harness.local(), sign_request(&ed25519(), &data, 0)),
+            &ed25519(),
+            &data,
+        );
+    }
+    let requests = harness.approver.requests();
+    assert!(
+        requests
+            .iter()
+            .all(|request| request.ask == proto::Ask::Passphrase && request.retention.is_none())
+    );
+    assert_eq!(harness.agent.statuses()[0].state, KeyState::Locked);
+}
+
+#[test]
+fn wrong_passphrase_is_rejected_then_the_right_one_signs() {
+    let harness = Harness::with_key("id_ed25519", policy(Gate::None, Retention::Never));
+    let data = sshsig_data("git");
+    harness.approver.script(Dialog::Answers(vec![
+        Answer::secret("not the passphrase"),
+        // An empty field is not an attempt.
+        Answer::approve(),
+        Answer::secret(PASSPHRASE),
+    ]));
+    assert_signed(
+        &call(&mut harness.local(), sign_request(&ed25519(), &data, 0)),
+        &ed25519(),
+        &data,
+    );
+    assert_eq!(
+        harness.approver.verdicts(),
+        [
+            proto::Verdict::Rejected { message: "Wrong passphrase. Try again.".into() },
+            proto::Verdict::Rejected { message: "Type the passphrase.".into() },
+            proto::Verdict::Accepted,
+        ]
+    );
+    assert_eq!(harness.approver.requests().len(), 1);
+}
+
+#[test]
+fn third_wrong_passphrase_closes_the_dialog_and_denies() {
+    let harness = Harness::with_key("id_ed25519", policy(Gate::None, Retention::Session));
+    harness.approver.script(Dialog::Answers(vec![
+        Answer::secret("one"),
+        Answer::secret("two"),
+        Answer::secret("three"),
+        Answer::secret(PASSPHRASE),
+    ]));
+    assert_failure(&call(&mut harness.local(), sign_request(&ed25519(), &sshsig_data("git"), 0)));
+    let verdicts = harness.approver.verdicts();
+    assert_eq!(verdicts.len(), 3);
+    assert_eq!(verdicts[2], proto::Verdict::Cancelled);
+    let event = harness.audit.last();
+    assert_eq!(
+        (event.outcome, event.reason.as_deref()),
+        (AuditOutcome::Denied, Some("too-many-attempts"))
+    );
+    assert_eq!(harness.agent.statuses()[0].state, KeyState::Locked);
+}
+
+#[test]
+fn denial_timeout_and_prompter_failure_each_fail_with_their_own_reason() {
+    let cases = [
+        (Dialog::Answers(vec![Answer::deny()]), AuditOutcome::Denied, "user-denied"),
+        (Dialog::TimedOut, AuditOutcome::Denied, "timeout"),
+        (Dialog::Failed, AuditOutcome::Failed, "prompter-failed"),
+        (
+            Dialog::Answers(vec![Answer { wrong_id: true, ..Answer::secret(PASSPHRASE) }]),
+            AuditOutcome::Failed,
+            "prompter-protocol",
+        ),
+    ];
+    for (dialog, outcome, reason) in cases {
+        let harness = Harness::with_key("id_ed25519", policy(Gate::Confirm, Retention::Session));
+        harness.approver.script(dialog);
+        assert_failure(&call(
+            &mut harness.local(),
+            sign_request(&ed25519(), &sshsig_data("git"), 0),
+        ));
+        let event = harness.audit.last();
+        assert_eq!((event.outcome, event.reason.as_deref()), (outcome, Some(reason)));
+        assert_eq!(event.approval, None);
+        assert_eq!(harness.agent.statuses()[0].state, KeyState::Locked, "reason {reason}");
+    }
+}
+
+#[test]
+fn client_that_left_gets_no_dialog() {
+    let harness = Harness::with_key("id_ed25519", policy(Gate::Confirm, Retention::Session));
+    let mut body = sign_request(&ed25519(), &sshsig_data("git"), 0);
+    let reply = call_with(&mut harness.local(), &mut body, &|| true);
+    assert_failure(&reply);
+    assert!(harness.approver.requests().is_empty());
+    let event = harness.audit.last();
+    assert_eq!((event.outcome, event.reason.as_deref()), (AuditOutcome::Denied, Some("cancelled")));
+}
+
+#[test]
+fn no_prompter_denies_a_key_that_needs_one() {
+    let harness = Harness::with_key("id_ed25519", policy(Gate::Confirm, Retention::Session));
+    harness.approver.set_available(Prompter::Unavailable);
+    assert_failure(&call(&mut harness.local(), sign_request(&ed25519(), &sshsig_data("git"), 0)));
+    assert!(harness.approver.requests().is_empty());
+    assert_eq!(harness.audit.last().reason.as_deref(), Some("no-prompter"));
+}
+
+#[test]
+fn unencrypted_key_signs_without_asking_under_gate_none_and_after_a_click_under_confirm() {
+    let key_blob = fixture_public_blob("id_ed25519_plain");
+    let data = sshsig_data("git");
+
+    let harness = Harness::with_key("id_ed25519_plain", policy(Gate::None, Retention::Never));
+    assert_signed(&call(&mut harness.local(), sign_request(&key_blob, &data, 0)), &key_blob, &data);
+    assert!(harness.approver.requests().is_empty());
+
+    let harness = Harness::with_key("id_ed25519_plain", policy(Gate::Confirm, Retention::Never));
+    harness.approver.answer(Answer::approve());
+    assert_signed(&call(&mut harness.local(), sign_request(&key_blob, &data, 0)), &key_blob, &data);
+    assert_eq!(harness.approver.requests()[0].ask, proto::Ask::Confirm);
+    assert_eq!(harness.audit.last().approval.as_deref(), Some("confirm"));
+}
+
+#[test]
+fn requests_that_can_never_be_signed_fail_without_a_dialog() {
+    let harness = Harness::with_key("id_rsa", policy(Gate::None, Retention::Session));
+    let data = sshsig_data("git");
+    let mut connection = harness.local();
+
+    // A key the agent does not serve.
+    assert_failure(&call(&mut connection, sign_request(&ed25519(), &data, 0)));
+    assert_eq!(harness.audit.last().reason.as_deref(), Some("unknown-key"));
+
+    // RSA with neither SHA-2 flag asks for SHA-1.
+    assert_failure(&call(&mut connection, sign_request(&fixture_public_blob("id_rsa"), &data, 0)));
+    let event = harness.audit.last();
+    assert_eq!(event.reason.as_deref(), Some("sha1-refused"));
+    assert_eq!(event.subject.as_deref(), Some("work"));
+
+    // Certificates and FIDO keys.
+    for algorithm in ["ssh-ed25519-cert-v01@openssh.com", "sk-ssh-ed25519@openssh.com"] {
+        let mut key_blob = Vec::new();
+        Writer::new(&mut key_blob).string(algorithm.as_bytes()).string(&[0; 32]);
+        assert_failure(&call(&mut connection, sign_request(&key_blob, &data, 0)));
+        assert_eq!(harness.audit.last().reason.as_deref(), Some("unsupported-key-type"));
+    }
+
+    // Bytes that are no request at all.
+    assert_failure(&call(&mut connection, vec![13, 0, 0]));
+    assert_failure(&call(&mut connection, vec![200]));
+    assert!(harness.approver.requests().is_empty());
+}
+
+#[test]
+fn local_login_shows_the_user_and_the_resolved_host() {
+    let hosts = StaticHosts::default().with("host_ed25519", &["web1.example.com"]);
+    let mut harness = Harness::with_hosts(hosts);
+    let entry = harness.entry("work", "id_ed25519", policy(Gate::Confirm, Retention::Session));
+    harness.agent.replace_keys(vec![entry]);
+
+    let mut connection = harness.agent.connect(Transport::Local, requester(7, "ssh", true));
+    let bind = extension_request(
+        "session-bind@openssh.com",
+        &bind_contents("host_ed25519", b"session-1", false),
+    );
+    assert_eq!(call(&mut connection, bind), [SUCCESS]);
+
+    let data = login_data(b"session-1", "deploy", &ed25519(), Some(&host_blob("host_ed25519")));
+    harness.approver.answer(Answer::secret(PASSPHRASE));
+    assert_signed(&call(&mut connection, sign_request(&ed25519(), &data, 0)), &ed25519(), &data);
+
+    let request = &harness.approver.requests()[0];
+    assert_eq!(request.origin, proto::Origin::Local);
+    let proto::Action::SshLogin { user, host, host_key_fingerprint } = &request.action else {
+        panic!("expected Action::SshLogin | received: {:?}", request.action);
+    };
+    assert_eq!((user.as_str(), host.as_deref()), ("deploy", Some("web1.example.com")));
+    assert!(host_key_fingerprint.as_deref().unwrap().starts_with("SHA256:"));
+
+    let event = harness.audit.last();
+    assert_eq!(event.purpose.as_deref(), Some("login deploy"));
+    assert_eq!(event.host.as_deref(), Some("web1.example.com"));
+    assert_eq!(event.origin.as_deref(), Some("local"));
+}
+
+#[test]
+fn login_without_a_bind_is_refused_by_a_local_only_key() {
+    // What an ssh older than 8.9 sends: no session bind at all.
+    let harness = Harness::with_key("id_ed25519", policy(Gate::Confirm, Retention::Session));
+    let mut connection = harness.agent.connect(Transport::Local, requester(7, "ssh", true));
+    let data = login_data(b"session-1", "deploy", &ed25519(), None);
+    assert_failure(&call(&mut connection, sign_request(&ed25519(), &data, 0)));
+    assert!(harness.approver.requests().is_empty());
+    let event = harness.audit.last();
+    assert_eq!(
+        (event.outcome, event.reason.as_deref()),
+        (AuditOutcome::Refused, Some("origin-not-allowed"))
+    );
+    assert_eq!(event.origin.as_deref(), Some("unknown"));
+}
+
+#[test]
+fn login_without_a_bind_is_asked_when_the_key_allows_unknown_origins() {
+    let mut key_policy = policy(Gate::Confirm, Retention::Session);
+    key_policy.origins.push(OriginRule::Unknown);
+    let harness = Harness::with_key("id_ed25519", key_policy);
+    let mut connection = harness.agent.connect(Transport::Local, requester(7, "ssh", true));
+    let data = login_data(b"session-1", "deploy", &ed25519(), None);
+    harness.approver.answer(Answer::secret(PASSPHRASE));
+    assert_signed(&call(&mut connection, sign_request(&ed25519(), &data, 0)), &ed25519(), &data);
+    assert_eq!(harness.approver.requests()[0].origin, proto::Origin::Unknown);
+}
+
+#[test]
+fn forwarded_request_is_refused_by_a_local_only_key_without_a_dialog() {
+    let harness = Harness::with_key("id_ed25519", policy(Gate::Confirm, Retention::Session));
+    let mut connection = harness.agent.connect(Transport::Local, requester(7, "ssh", true));
+    let bind = extension_request(
+        "session-bind@openssh.com",
+        &bind_contents("host_ed25519", b"to-hop", true),
+    );
+    assert_eq!(call(&mut connection, bind), [SUCCESS]);
+
+    assert_failure(&call(&mut connection, sign_request(&ed25519(), &sshsig_data("git"), 0)));
+    assert!(harness.approver.requests().is_empty());
+    let event = harness.audit.last();
+    assert_eq!(event.reason.as_deref(), Some("origin-not-allowed"));
+    assert!(
+        event.origin.as_deref().unwrap().starts_with("forwarded:SHA256:"),
+        "received: {:?}",
+        event.origin
+    );
+}
+
+#[test]
+fn forwarded_request_is_asked_when_the_hop_is_allowed_by_name() {
+    let hosts = StaticHosts::default()
+        .with("host_ed25519", &["hop.example.com"])
+        .with("host_rsa", &["target.example.com"]);
+    let mut harness = Harness::with_hosts(hosts);
+    let mut key_policy = policy(Gate::Confirm, Retention::Session);
+    key_policy.origins.push(OriginRule::ForwardedHost("hop.example.com".into()));
+    let entry = harness.entry("work", "id_ed25519", key_policy);
+    harness.agent.replace_keys(vec![entry]);
+
+    // ssh -A hop, then ssh target on hop.
+    let mut connection = harness.agent.connect(Transport::Local, requester(7, "ssh", true));
+    for (host, session, forwarding) in
+        [("host_ed25519", b"to-hop".as_slice(), true), ("host_rsa", b"to-target", false)]
+    {
+        let bind = extension_request(
+            "session-bind@openssh.com",
+            &bind_contents(host, session, forwarding),
+        );
+        assert_eq!(call(&mut connection, bind), [SUCCESS]);
+    }
+    let data = login_data(b"to-target", "root", &ed25519(), Some(&host_blob("host_rsa")));
+    harness.approver.answer(Answer::secret(PASSPHRASE));
+    assert_signed(&call(&mut connection, sign_request(&ed25519(), &data, 0)), &ed25519(), &data);
+
+    let request = &harness.approver.requests()[0];
+    let proto::Origin::Forwarded { host, host_key_fingerprint, through } = &request.origin else {
+        panic!("expected Origin::Forwarded | received: {:?}", request.origin);
+    };
+    assert_eq!(host.as_deref(), Some("hop.example.com"));
+    assert!(host_key_fingerprint.starts_with("SHA256:"));
+    assert!(through.is_empty());
+    assert!(matches!(
+        &request.action,
+        proto::Action::SshLogin { user, host: Some(host), .. } if user == "root" && host == "target.example.com"
+    ));
+    let event = harness.audit.last();
+    assert_eq!(event.origin.as_deref(), Some("forwarded:hop.example.com"));
+    assert_eq!(event.host.as_deref(), Some("target.example.com"));
+}
+
+#[test]
+fn every_hop_of_a_forwarded_path_has_to_be_allowed() {
+    let hosts = StaticHosts::default()
+        .with("host_ed25519", &["hop.example.com"])
+        .with("host_rsa", &["inner.example.com"]);
+    let chain = |harness: &Harness| {
+        // ssh -A hop, ssh -A inner on hop, then a signature requested on inner.
+        let mut connection = harness.agent.connect(Transport::Local, requester(7, "ssh", true));
+        for (host, session) in [("host_ed25519", b"to-hop".as_slice()), ("host_rsa", b"to-inner")] {
+            let bind =
+                extension_request("session-bind@openssh.com", &bind_contents(host, session, true));
+            assert_eq!(call(&mut connection, bind), [SUCCESS]);
+        }
+        call(&mut connection, sign_request(&ed25519(), &sshsig_data("git"), 0))
+    };
+
+    // Trusting the inner host alone is not enough: the request also passed through hop.
+    let mut harness = Harness::with_hosts(hosts.clone());
+    let mut key_policy = policy(Gate::Confirm, Retention::Session);
+    key_policy.origins.push(OriginRule::ForwardedHost("inner.example.com".into()));
+    let entry = harness.entry("work", "id_ed25519", key_policy.clone());
+    harness.agent.replace_keys(vec![entry]);
+    assert_failure(&chain(&harness));
+    assert!(harness.approver.requests().is_empty());
+    assert_eq!(harness.audit.last().reason.as_deref(), Some("origin-not-allowed"));
+
+    let mut harness = Harness::with_hosts(hosts);
+    key_policy.origins.push(OriginRule::ForwardedHost("hop.*".into()));
+    let entry = harness.entry("work", "id_ed25519", key_policy);
+    harness.agent.replace_keys(vec![entry]);
+    harness.approver.answer(Answer::secret(PASSPHRASE));
+    assert_eq!(chain(&harness)[0], SIGN_RESPONSE);
+    assert_eq!(
+        harness.approver.requests()[0].origin,
+        proto::Origin::Forwarded {
+            host: Some("inner.example.com".into()),
+            host_key_fingerprint: HostKey::parse(&host_blob("host_rsa")).unwrap().fingerprint,
+            through: vec!["hop.example.com".into()],
+        }
+    );
+}
+
+#[test]
+fn forwarding_from_wsl_needs_the_wsl_origin_too() {
+    let hosts = StaticHosts::default().with("host_ed25519", &["hop.example.com"]);
+    let mut harness = Harness::with_hosts(hosts);
+    let mut key_policy = policy(Gate::Confirm, Retention::Session);
+    key_policy.origins.push(OriginRule::ForwardedHost("hop.example.com".into()));
+    let entry = harness.entry("work", "id_ed25519", key_policy);
+    harness.agent.replace_keys(vec![entry]);
+
+    let mut connection = harness.agent.connect(Transport::Wsl, requester(7, "ssh", true));
+    let bind = extension_request(
+        "session-bind@openssh.com",
+        &bind_contents("host_ed25519", b"to-hop", true),
+    );
+    assert_eq!(call(&mut connection, bind), [SUCCESS]);
+    assert_failure(&call(&mut connection, sign_request(&ed25519(), &sshsig_data("git"), 0)));
+    assert_eq!(harness.audit.last().reason.as_deref(), Some("origin-not-allowed"));
+}
+
+#[test]
+fn wsl_requests_are_their_own_origin() {
+    let mut key_policy = policy(Gate::Confirm, Retention::Session);
+    let harness = Harness::with_key("id_ed25519", key_policy.clone());
+    let mut connection = harness.agent.connect(Transport::Wsl, requester(100, "ssh-keygen", false));
+    assert_failure(&call(&mut connection, sign_request(&ed25519(), &sshsig_data("git"), 0)));
+    assert_eq!(harness.audit.last().origin.as_deref(), Some("wsl"));
+
+    key_policy.origins = vec![OriginRule::Wsl];
+    let harness = Harness::with_key("id_ed25519", key_policy);
+    let mut connection = harness.agent.connect(Transport::Wsl, requester(100, "ssh-keygen", false));
+    harness.approver.answer(Answer::secret(PASSPHRASE));
+    let data = sshsig_data("git");
+    assert_signed(&call(&mut connection, sign_request(&ed25519(), &data, 0)), &ed25519(), &data);
+    assert_eq!(harness.approver.requests()[0].origin, proto::Origin::Wsl { distribution: None });
+}
+
+#[test]
+fn login_that_contradicts_its_bind_is_refused_as_a_violation() {
+    let harness = Harness::with_key("id_ed25519", policy(Gate::None, Retention::Session));
+    let mut connection = harness.agent.connect(Transport::Local, requester(7, "ssh", true));
+    let bind = extension_request(
+        "session-bind@openssh.com",
+        &bind_contents("host_ed25519", b"session-1", false),
+    );
+    assert_eq!(call(&mut connection, bind), [SUCCESS]);
+
+    let data = login_data(b"another-session", "deploy", &ed25519(), None);
+    assert_failure(&call(&mut connection, sign_request(&ed25519(), &data, 0)));
+    assert_eq!(harness.audit.last().reason.as_deref(), Some("session-mismatch"));
+    assert!(harness.approver.requests().is_empty());
+}
+
+#[test]
+fn extensions_answer_success_extension_failure_or_failure() {
+    let harness = Harness::with_key("id_ed25519", policy(Gate::Confirm, Retention::Session));
+    let mut connection = harness.local();
+    let good = bind_contents("host_ed25519", b"session-1", true);
+    assert_eq!(
+        call(&mut connection, extension_request("session-bind@openssh.com", &good)),
+        [SUCCESS]
+    );
+    // The same session twice.
+    assert_eq!(
+        call(&mut connection, extension_request("session-bind@openssh.com", &good)),
+        [EXTENSION_FAILURE]
+    );
+    assert_eq!(
+        call(&mut connection, extension_request("session-bind@openssh.com", b"junk")),
+        [EXTENSION_FAILURE]
+    );
+    assert_failure(&call(&mut connection, extension_request("query", b"")));
+}
+
+#[test]
+fn ssh_add_cannot_change_the_agent_and_its_request_is_wiped() {
+    let harness = Harness::with_key("id_ed25519", policy(Gate::Confirm, Retention::Session));
+    let mut connection = harness.local();
+    for message_type in [17_u8, 18, 19, 22, 23, 25] {
+        let mut body = vec![message_type];
+        body.extend_from_slice(b"private key bytes");
+        let reply = call_with(&mut connection, &mut body, &|| false);
+        assert_failure(&reply);
+        assert!(
+            body.iter().all(|&byte| byte == 0),
+            "(request body): expected all zero | received: {body:?}"
+        );
+        let event = harness.audit.last();
+        assert_eq!(event.action, AuditAction::Mutate);
+        assert_eq!(
+            (event.outcome, event.reason.as_deref()),
+            (AuditOutcome::Refused, Some("agent-is-read-only"))
+        );
+    }
+    assert_eq!(harness.agent.identities().len(), 1);
+}
+
+#[test]
+fn lock_wipes_the_key_and_its_burst_grants() {
+    let harness = Harness::with_key("id_ed25519", policy(Gate::Confirm, Retention::Session));
+    let data = sshsig_data("git");
+    let mut connection = harness.local();
+    harness.approver.answer(Answer { burst: true, ..Answer::secret(PASSPHRASE) });
+    assert_signed(&call(&mut connection, sign_request(&ed25519(), &data, 0)), &ed25519(), &data);
+
+    assert_eq!(harness.agent.lock(Some("no-such-key")), 0);
+    assert_eq!(harness.agent.lock(Some("work")), 1);
+    assert_eq!(harness.agent.statuses()[0].state, KeyState::Locked);
+    let event = harness.audit.last();
+    assert_eq!(
+        (event.action, event.reason.as_deref(), event.subject.as_deref()),
+        (AuditAction::Lock, Some("user"), Some("work"))
+    );
+    // Locking twice changes nothing and records nothing.
+    assert_eq!(harness.agent.lock(None), 0);
+    assert_eq!(harness.audit.events().len(), 2);
+
+    // The burst went with the key: the next use asks for the passphrase again.
+    harness.approver.answer(Answer::secret(PASSPHRASE));
+    assert_signed(&call(&mut connection, sign_request(&ed25519(), &data, 0)), &ed25519(), &data);
+    assert_eq!(harness.approver.requests()[1].ask, proto::Ask::Passphrase);
+}
+
+#[test]
+fn session_events_lock_only_the_keys_that_list_them() {
+    let mut harness = Harness::new();
+    let mut strict = policy(Gate::None, Retention::Session);
+    strict.relock_on = BTreeSet::from([RelockEvent::ScreenLock]);
+    let entries = vec![
+        harness.entry("strict", "id_ed25519", strict),
+        harness.entry("relaxed", "id_ecdsa_p256", policy(Gate::None, Retention::Session)),
+    ];
+    harness.agent.replace_keys(entries);
+    for name in ["id_ed25519", "id_ecdsa_p256"] {
+        harness.approver.answer(Answer::secret(PASSPHRASE));
+        call(
+            &mut harness.local(),
+            sign_request(&fixture_public_blob(name), &sshsig_data("git"), 0),
+        );
+    }
+
+    assert_eq!(harness.agent.relock(RelockEvent::Suspend), 0);
+    assert_eq!(harness.agent.relock(RelockEvent::ScreenLock), 1);
+    let states: Vec<KeyState> =
+        harness.agent.statuses().into_iter().map(|status| status.state).collect();
+    assert_eq!(states, [KeyState::Locked, KeyState::Unlocked { remaining: None }]);
+    assert_eq!(harness.audit.last().reason.as_deref(), Some("screen-lock"));
+}
+
+#[test]
+fn replacing_the_key_set_keeps_unlocked_keys_unless_the_policy_got_stricter() {
+    let mut harness = Harness::new();
+    let entry = harness.entry("work", "id_ed25519", policy(Gate::None, Retention::Session));
+    harness.agent.replace_keys(vec![entry]);
+    harness.approver.answer(Answer::secret(PASSPHRASE));
+    call(&mut harness.local(), sign_request(&ed25519(), &sshsig_data("git"), 0));
+
+    // Renamed and joined by another key: still unlocked.
+    let entries = vec![
+        harness.entry("other", "id_ecdsa_p256", policy(Gate::None, Retention::Session)),
+        harness.entry("renamed", "id_ed25519", policy(Gate::Confirm, Retention::Session)),
+    ];
+    harness.agent.replace_keys(entries);
+    let statuses = harness.agent.statuses();
+    assert_eq!(statuses[1].name, "renamed");
+    assert_eq!(statuses[1].state, KeyState::Unlocked { remaining: None });
+    assert_eq!(statuses[0].state, KeyState::Locked);
+
+    // A policy that forbids retention drops what was retained.
+    let entry = harness.entry("work", "id_ed25519", policy(Gate::None, Retention::Never));
+    harness.agent.replace_keys(vec![entry]);
+    assert_eq!(harness.agent.statuses()[0].state, KeyState::Locked);
+
+    // A removed key is no longer served.
+    harness.agent.replace_keys(Vec::new());
+    assert_failure(&call(&mut harness.local(), sign_request(&ed25519(), &sshsig_data("git"), 0)));
+}
+
+#[test]
+fn requests_waiting_for_the_same_key_share_one_dialog() {
+    let harness = Harness::with_key("id_ed25519", policy(Gate::None, Retention::Session));
+    let data = sshsig_data("git");
+    harness.approver.answer(Answer::secret(PASSPHRASE));
+
+    // Whichever request gets the dialog unlocks the key; the others find it unlocked when
+    // their turn comes and never open a second dialog.
+    std::thread::scope(|scope| {
+        for pid in 1..=4 {
+            let (harness, data) = (&harness, &data);
+            scope.spawn(move || {
+                let mut connection =
+                    harness.agent.connect(Transport::Local, requester(pid, "ssh-keygen", false));
+                assert_signed(
+                    &call(&mut connection, sign_request(&ed25519(), data, 0)),
+                    &ed25519(),
+                    data,
+                );
+            });
+        }
+    });
+    assert_eq!(harness.approver.requests().len(), 1);
+    assert_eq!(harness.audit.events().len(), 4);
+}
+
+#[test]
+fn system_clock_moves_forward() {
+    let first = SystemClock.now();
+    assert!(SystemClock.now() >= first);
+}

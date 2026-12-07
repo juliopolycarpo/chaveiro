@@ -1,0 +1,934 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+//! The agent: every sign request on a [`Connection`] is classified, put to the policy
+//! engine, prompted for if needed, signed and written to the audit trail, in one place.
+
+use std::fmt;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
+
+use chaveiro_core::audit::{AuditAction, AuditEvent, AuditOutcome, AuditProcess, AuditSink};
+use chaveiro_core::burst::{BurstGrants, Lineage};
+use chaveiro_core::engine::{Ask, AskPlan, Decision, Material, Prompter, UseRequest, decide};
+use chaveiro_core::policy::{Gate, KeyPolicy, Origin, RelockEvent, Retention};
+use chaveiro_core::secret::SecretBytes;
+use chaveiro_prompt_proto as proto;
+use chaveiro_ssh_parse::{
+    Identity, Request, Response, SESSION_BIND_EXTENSION, SignData, SignFlags,
+    is_certificate_algorithm, is_security_key_algorithm, key_blob_algorithm,
+};
+use zeroize::Zeroize;
+
+use crate::hosts::HostResolver;
+use crate::key::{KeySource, PublicKeyInfo, UnlockError};
+use crate::origin::{Classified, HostKey, Purpose, Route, SessionBinds, Transport};
+use crate::sign::{SignError, is_rsa_key_blob, sign};
+
+/// Wrong secrets tolerated in one dialog before the request is denied.
+const MAX_SECRET_ATTEMPTS: u32 = 3;
+
+/// A source of monotonic time, so tests can move it.
+pub trait Clock: Send + Sync {
+    /// The current instant.
+    fn now(&self) -> Instant;
+}
+
+/// The real clock.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct SystemClock;
+
+impl Clock for SystemClock {
+    fn now(&self) -> Instant {
+        Instant::now()
+    }
+}
+
+/// How a prompt ended.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AskOutcome {
+    /// The user answered and the last verdict was [`proto::Verdict::Accepted`].
+    Answered,
+    /// Nobody answered before the timeout.
+    TimedOut,
+    /// The prompt was withdrawn: the requester went away, or the agent returned
+    /// [`proto::Verdict::Cancelled`].
+    Cancelled,
+    /// The prompter could not run or broke the contract.
+    Failed(String),
+}
+
+/// Asks the user. The daemon implements this by running the prompter process; tests
+/// script it.
+pub trait Approver: Send + Sync {
+    /// Which kind of prompter can reach the user right now.
+    fn available(&self) -> Prompter;
+
+    /// Shows `request` and passes each answer to `respond`, repeating while it returns
+    /// [`proto::Verdict::Rejected`]. `cancelled` is polled while waiting; when it returns
+    /// true the prompt is withdrawn.
+    fn ask(
+        &self,
+        request: &proto::PromptRequest,
+        cancelled: &dyn Fn() -> bool,
+        respond: &mut dyn FnMut(proto::PromptResponse) -> proto::Verdict,
+    ) -> AskOutcome;
+}
+
+/// Settings of the agent as a whole.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AgentSettings {
+    /// How long a prompt waits for an answer.
+    pub prompt_timeout: Duration,
+    /// How long "allow this process" lasts.
+    pub burst: Duration,
+}
+
+/// One key the agent serves.
+pub struct KeyEntry {
+    /// The name from the configuration, shown to `ssh-add -l`, the prompt and the audit.
+    pub name: String,
+    /// The public half.
+    pub public: PublicKeyInfo,
+    /// The effective policy.
+    pub policy: KeyPolicy,
+    /// Whether the key is a file or a vault item.
+    pub kind: proto::KeySource,
+    /// Where the private half comes from.
+    pub source: Box<dyn KeySource>,
+}
+
+impl fmt::Debug for KeyEntry {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("KeyEntry")
+            .field("name", &self.name)
+            .field("fingerprint", &self.public.fingerprint)
+            .field("kind", &self.kind)
+            .finish_non_exhaustive()
+    }
+}
+
+/// The process on the other end of a connection, as far as the transport could tell.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Requester {
+    /// The process, for the prompt and the audit.
+    pub process: Option<proto::Process>,
+    /// Its place in the process tree, for burst grants.
+    pub lineage: Option<Lineage>,
+    /// True when the process is an `ssh` client, which may be relaying for a remote host.
+    pub is_ssh_client: bool,
+}
+
+/// Whether a key is usable without typing its secret.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeyState {
+    /// The secret has to be typed before the next use.
+    Locked,
+    /// Decrypted in memory. `remaining` is `None` when nothing but a lock, a session event
+    /// or the end of the session ends it.
+    Unlocked {
+        /// Time until the key locks itself.
+        remaining: Option<Duration>,
+    },
+}
+
+/// A key and its current state, for the CLI and the GUI.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KeyStatus {
+    /// The configured name.
+    pub name: String,
+    /// The public half.
+    pub public: PublicKeyInfo,
+    /// File or vault.
+    pub kind: proto::KeySource,
+    /// Locked or unlocked.
+    pub state: KeyState,
+    /// The effective policy.
+    pub policy: KeyPolicy,
+}
+
+/// A sign request that got no signature. The client only ever sees a failure; the reason
+/// goes to the audit log.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Refusal {
+    /// Stable identifier of the reason, as written to the audit log.
+    pub reason: String,
+}
+
+struct Retained {
+    material: SecretBytes,
+    expires_at: Option<Instant>,
+}
+
+struct Slot {
+    entry: Arc<KeyEntry>,
+    retained: Option<Retained>,
+}
+
+#[derive(Default)]
+struct State {
+    slots: Vec<Slot>,
+    // Grants are keyed by fingerprint, so they survive a configuration reload that keeps
+    // the key.
+    grants: BurstGrants<String>,
+}
+
+impl State {
+    fn slot_mut(&mut self, entry: &Arc<KeyEntry>) -> Option<&mut Slot> {
+        self.slots.iter_mut().find(|slot| Arc::ptr_eq(&slot.entry, entry))
+    }
+}
+
+/// The SSH agent.
+pub struct Agent {
+    state: Mutex<State>,
+    // Held while a dialog is open, so there is one dialog at a time and a request that
+    // waited decides again with what the previous dialog changed.
+    prompt_turn: Mutex<()>,
+    approver: Box<dyn Approver>,
+    audit: Box<dyn AuditSink>,
+    resolver: Box<dyn HostResolver>,
+    clock: Box<dyn Clock>,
+    settings: AgentSettings,
+    next_request_id: AtomicU64,
+}
+
+impl fmt::Debug for Agent {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Agent").field("settings", &self.settings).finish_non_exhaustive()
+    }
+}
+
+/// What a connection contributes to a sign request.
+struct Context<'a> {
+    transport: Transport,
+    requester: &'a Requester,
+    binds: &'a SessionBinds,
+}
+
+/// A request after classification, with everything the prompt and the audit show.
+struct Described {
+    /// The origin the engine checks and burst grants are scoped to.
+    origin: Origin,
+    /// Every origin that has to be allowed: each forwarding hop, and `wsl` when the path
+    /// starts there.
+    required_origins: Vec<Origin>,
+    prompt_origin: proto::Origin,
+    action: proto::Action,
+    purpose_label: String,
+    host_label: Option<String>,
+}
+
+struct Approved {
+    material: SecretBytes,
+    /// The retention to apply, when the approval unlocked the key.
+    retain: Option<Retention>,
+    burst: bool,
+}
+
+impl Agent {
+    /// Creates an agent with no keys.
+    #[must_use]
+    pub fn new(
+        settings: AgentSettings,
+        approver: Box<dyn Approver>,
+        audit: Box<dyn AuditSink>,
+        resolver: Box<dyn HostResolver>,
+        clock: Box<dyn Clock>,
+    ) -> Self {
+        Self {
+            state: Mutex::new(State::default()),
+            prompt_turn: Mutex::new(()),
+            approver,
+            audit,
+            resolver,
+            clock,
+            settings,
+            next_request_id: AtomicU64::new(1),
+        }
+    }
+
+    fn state(&self) -> MutexGuard<'_, State> {
+        // A panic while the lock was held leaves plain data behind, nothing half-updated
+        // that would be unsafe to keep using.
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Replaces the key set, after a configuration load or a vault sync. A key that is in
+    /// both sets, by fingerprint and kind, stays unlocked.
+    pub fn replace_keys(&self, entries: Vec<KeyEntry>) {
+        let mut state = self.state();
+        let mut previous = std::mem::take(&mut state.slots);
+        state.slots = entries
+            .into_iter()
+            .map(|entry| {
+                let retained = previous
+                    .iter_mut()
+                    .find(|slot| {
+                        slot.entry.public.blob == entry.public.blob && slot.entry.kind == entry.kind
+                    })
+                    // A tighter policy may forbid what was retained under the old one.
+                    .filter(|_| {
+                        entry.policy.max_retain > Retention::Never
+                            && !entry.policy.gate.retypes_secret()
+                    })
+                    .and_then(|slot| slot.retained.take());
+                Slot { entry: Arc::new(entry), retained }
+            })
+            .collect();
+        let fingerprints: Vec<&str> =
+            state.slots.iter().map(|slot| slot.entry.public.fingerprint.as_str()).collect();
+        let gone: Vec<String> = previous
+            .iter()
+            .map(|slot| slot.entry.public.fingerprint.clone())
+            .filter(|fingerprint| !fingerprints.contains(&fingerprint.as_str()))
+            .collect();
+        for fingerprint in gone {
+            state.grants.revoke(&fingerprint);
+        }
+    }
+
+    /// The keys and their states.
+    #[must_use]
+    pub fn statuses(&self) -> Vec<KeyStatus> {
+        let now = self.clock.now();
+        self.state()
+            .slots
+            .iter()
+            .map(|slot| {
+                let state = match &slot.retained {
+                    Some(retained)
+                        if retained.expires_at.is_none_or(|expires_at| expires_at > now) =>
+                    {
+                        KeyState::Unlocked {
+                            remaining: retained
+                                .expires_at
+                                .map(|expires_at| expires_at.saturating_duration_since(now)),
+                        }
+                    }
+                    _ if slot.entry.source.is_ready() => KeyState::Unlocked { remaining: None },
+                    _ => KeyState::Locked,
+                };
+                KeyStatus {
+                    name: slot.entry.name.clone(),
+                    public: slot.entry.public.clone(),
+                    kind: slot.entry.kind,
+                    state,
+                    policy: slot.entry.policy.clone(),
+                }
+            })
+            .collect()
+    }
+
+    /// Locks one key by name, or every key. Returns how many were unlocked.
+    pub fn lock(&self, name: Option<&str>) -> usize {
+        let locked = self.lock_where(|entry| name.is_none_or(|name| entry.name == name));
+        if locked > 0 {
+            self.audit.record(AuditEvent {
+                subject: name.map(str::to_owned),
+                reason: Some("user".to_owned()),
+                ..AuditEvent::new(AuditAction::Lock, AuditOutcome::Allowed)
+            });
+        }
+        locked
+    }
+
+    /// Locks every key whose policy lists `event`. Returns how many were unlocked.
+    pub fn relock(&self, event: RelockEvent) -> usize {
+        let locked = self.lock_where(|entry| entry.policy.relock_on.contains(&event));
+        if locked > 0 {
+            self.audit.record(AuditEvent {
+                reason: Some(event.to_string()),
+                ..AuditEvent::new(AuditAction::Lock, AuditOutcome::Allowed)
+            });
+        }
+        locked
+    }
+
+    fn lock_where(&self, matches: impl Fn(&KeyEntry) -> bool) -> usize {
+        let mut state = self.state();
+        let mut locked = 0;
+        let mut revoked = Vec::new();
+        for slot in state.slots.iter_mut().filter(|slot| matches(&slot.entry)) {
+            if slot.retained.take().is_some() {
+                locked += 1;
+            }
+            revoked.push(slot.entry.public.fingerprint.clone());
+        }
+        for fingerprint in revoked {
+            state.grants.revoke(&fingerprint);
+        }
+        locked
+    }
+
+    /// Wipes keys whose retention ran out and returns when the next one will, so the
+    /// caller's timer can sleep exactly that long. Retention is also checked at every use;
+    /// the sweep exists so an expired key does not sit in memory until then.
+    pub fn sweep(&self) -> Option<Instant> {
+        let now = self.clock.now();
+        let mut state = self.state();
+        let mut next: Option<Instant> = None;
+        for slot in &mut state.slots {
+            match slot.retained.as_ref().and_then(|retained| retained.expires_at) {
+                Some(expires_at) if expires_at <= now => slot.retained = None,
+                Some(expires_at) => {
+                    next = Some(next.map_or(expires_at, |next| next.min(expires_at)))
+                }
+                None => {}
+            }
+        }
+        next
+    }
+
+    /// The identities to list, in configuration order.
+    #[must_use]
+    pub fn identities(&self) -> Vec<(Vec<u8>, String)> {
+        self.state()
+            .slots
+            .iter()
+            .map(|slot| (slot.entry.public.blob.clone(), slot.entry.name.clone()))
+            .collect()
+    }
+
+    /// Opens the per-connection state for a client that just connected.
+    #[must_use]
+    pub fn connect(&self, transport: Transport, requester: Requester) -> Connection<'_> {
+        Connection { agent: self, transport, requester, binds: SessionBinds::default() }
+    }
+
+    fn sign(
+        &self,
+        context: &Context<'_>,
+        key_blob: &[u8],
+        data: &[u8],
+        flags: SignFlags,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<Vec<u8>, Refusal> {
+        let process = context.requester.process.as_ref().map(audit_process);
+        let mut event =
+            AuditEvent { process, ..AuditEvent::new(AuditAction::Sign, AuditOutcome::Refused) };
+
+        // A certificate or FIDO key is named by a blob no listed key has; say why rather
+        // than "unknown key".
+        if let Ok(algorithm) = key_blob_algorithm(key_blob)
+            && (is_certificate_algorithm(algorithm) || is_security_key_algorithm(algorithm))
+        {
+            return Err(self.refuse(event, AuditOutcome::Refused, "unsupported-key-type"));
+        }
+        let entry = self
+            .state()
+            .slots
+            .iter()
+            .find(|slot| slot.entry.public.blob == key_blob)
+            .map(|slot| Arc::clone(&slot.entry));
+        let Some(entry) = entry else {
+            return Err(self.refuse(event, AuditOutcome::Refused, "unknown-key"));
+        };
+        event.subject = Some(entry.name.clone());
+        event.subject_id = Some(entry.public.fingerprint.clone());
+
+        if is_rsa_key_blob(key_blob) && !flags.rsa_sha2_256() && !flags.rsa_sha2_512() {
+            return Err(self.refuse(event, AuditOutcome::Refused, "sha1-refused"));
+        }
+
+        let sign_data = SignData::classify(data);
+        let classified = match context.binds.classify(
+            context.transport,
+            key_blob,
+            &sign_data,
+            context.requester.is_ssh_client,
+        ) {
+            Ok(classified) => classified,
+            Err(violation) => {
+                return Err(self.refuse(event, AuditOutcome::Refused, violation.as_str()));
+            }
+        };
+        let described = self.describe(&classified);
+        event.purpose = Some(described.purpose_label.clone());
+        event.host.clone_from(&described.host_label);
+        event.origin = Some(described.origin.label());
+
+        // Every hop of a forwarded path has to be allowed, not only the last one: a key
+        // that trusts one bastion does not thereby trust whatever that bastion forwards.
+        if described.required_origins.iter().any(|origin| !entry.policy.allows_origin(origin)) {
+            return Err(self.refuse(event, AuditOutcome::Refused, "origin-not-allowed"));
+        }
+
+        let lineage = context.requester.lineage.as_ref();
+        let mut turn: Option<MutexGuard<'_, ()>> = None;
+        loop {
+            let now = self.clock.now();
+            let ready = self.ready_material(&entry, now);
+            let burst_granted = lineage.is_some_and(|lineage| {
+                self.state().grants.covers(
+                    &entry.public.fingerprint,
+                    &described.origin,
+                    lineage,
+                    now,
+                )
+            });
+            let decision = decide(&UseRequest {
+                policy: &entry.policy,
+                origin: &described.origin,
+                protection: entry.source.protection(),
+                material: if ready.is_some() { Material::Ready } else { Material::Locked },
+                burst_granted,
+                prompter: self.approver.available(),
+            });
+            match decision {
+                Decision::Deny(reason) => {
+                    return Err(self.refuse(event, AuditOutcome::Refused, reason.as_str()));
+                }
+                Decision::Proceed => {
+                    let material = match ready {
+                        Some(material) => material,
+                        None => match entry.source.unlock(None) {
+                            Ok(material) => material,
+                            Err(error) => {
+                                return Err(self.refuse(
+                                    event,
+                                    AuditOutcome::Failed,
+                                    unlock_reason(&error),
+                                ));
+                            }
+                        },
+                    };
+                    let approval = if burst_granted && entry.policy.gate != Gate::None {
+                        "burst"
+                    } else {
+                        "none"
+                    };
+                    return self.finish(event, &material, data, flags, approval);
+                }
+                Decision::Ask(_) if turn.is_none() => {
+                    // Wait for the dialog in front of this one, then decide again: its
+                    // answer may have unlocked the key or granted a burst.
+                    turn = Some(self.prompt_turn.lock().unwrap_or_else(PoisonError::into_inner));
+                    // The client may have given up while it waited in line. Its dialog
+                    // would ask about a request nobody is waiting for.
+                    if cancelled() {
+                        return Err(self.refuse(event, AuditOutcome::Denied, "cancelled"));
+                    }
+                }
+                Decision::Ask(plan) => {
+                    let approved = match self.prompt(
+                        &entry,
+                        &described,
+                        context.requester,
+                        &plan,
+                        ready,
+                        cancelled,
+                    ) {
+                        Ok(approved) => approved,
+                        Err((outcome, reason)) => return Err(self.refuse(event, outcome, reason)),
+                    };
+                    // Retention and burst count from the answer, not from when the dialog
+                    // opened: time spent typing is not time the key was usable.
+                    self.apply(&entry, &described.origin, lineage, &approved, self.clock.now());
+                    drop(turn);
+                    let approval = match plan.ask {
+                        Ask::Confirm => "confirm",
+                        Ask::Passphrase => "passphrase",
+                        Ask::MasterPassword => "master-password",
+                    };
+                    return self.finish(event, &approved.material, data, flags, approval);
+                }
+            }
+        }
+    }
+
+    fn refuse(&self, mut event: AuditEvent, outcome: AuditOutcome, reason: &str) -> Refusal {
+        event.outcome = outcome;
+        event.reason = Some(reason.to_owned());
+        self.audit.record(event);
+        Refusal { reason: reason.to_owned() }
+    }
+
+    fn finish(
+        &self,
+        mut event: AuditEvent,
+        material: &SecretBytes,
+        data: &[u8],
+        flags: SignFlags,
+        approval: &str,
+    ) -> Result<Vec<u8>, Refusal> {
+        event.approval = Some(approval.to_owned());
+        match sign(material, data, flags) {
+            Ok(signature) => {
+                event.outcome = AuditOutcome::Allowed;
+                self.audit.record(event);
+                Ok(signature)
+            }
+            Err(error) => {
+                let reason = match error {
+                    SignError::Sha1Refused => "sha1-refused",
+                    SignError::CorruptKey(_) => "corrupt-key",
+                    SignError::Failed(_) => "sign-failed",
+                };
+                Err(self.refuse(event, AuditOutcome::Failed, reason))
+            }
+        }
+    }
+
+    /// The decrypted key, if it is at hand without asking: retained and not expired, or
+    /// offered by the source.
+    fn ready_material(&self, entry: &Arc<KeyEntry>, now: Instant) -> Option<SecretBytes> {
+        {
+            let mut state = self.state();
+            if let Some(slot) = state.slot_mut(entry) {
+                match &slot.retained {
+                    Some(retained)
+                        if retained.expires_at.is_none_or(|expires_at| expires_at > now) =>
+                    {
+                        return Some(retained.material.duplicate());
+                    }
+                    Some(_) => slot.retained = None,
+                    None => {}
+                }
+            }
+        }
+        entry.source.ready()
+    }
+
+    fn describe(&self, classified: &Classified) -> Described {
+        let label = |host: &HostKey, names: &[String]| {
+            names.first().cloned().unwrap_or_else(|| host.fingerprint.clone())
+        };
+        let forwarded_origin = |host: &HostKey| {
+            let names = self.resolver.names(host);
+            (
+                Origin::Forwarded {
+                    host_key_fingerprint: host.fingerprint.clone(),
+                    host_names: names.clone(),
+                },
+                names,
+            )
+        };
+
+        let (origin, required_origins, prompt_origin) = match &classified.route {
+            Route::Direct(Transport::Local) => {
+                (Origin::Local, vec![Origin::Local], proto::Origin::Local)
+            }
+            Route::Direct(Transport::Wsl) => {
+                (Origin::Wsl, vec![Origin::Wsl], proto::Origin::Wsl { distribution: None })
+            }
+            Route::Unknown => (Origin::Unknown, vec![Origin::Unknown], proto::Origin::Unknown),
+            Route::Forwarded { transport, hops } => {
+                let mut required: Vec<Origin> = Vec::new();
+                if *transport == Transport::Wsl {
+                    required.push(Origin::Wsl);
+                }
+                let mut labels: Vec<String> = Vec::new();
+                let mut last: Option<(Origin, proto::Origin)> = None;
+                for (index, hop) in hops.iter().enumerate() {
+                    let (hop_origin, names) = forwarded_origin(hop);
+                    required.push(hop_origin.clone());
+                    if index + 1 == hops.len() {
+                        last = Some((
+                            hop_origin,
+                            proto::Origin::Forwarded {
+                                host: names.first().cloned(),
+                                host_key_fingerprint: hop.fingerprint.clone(),
+                                through: std::mem::take(&mut labels),
+                            },
+                        ));
+                    } else {
+                        labels.push(label(hop, &names));
+                    }
+                }
+                // A forwarded route always has a hop; an empty one is treated as unknown.
+                let (origin, prompt_origin) =
+                    last.unwrap_or((Origin::Unknown, proto::Origin::Unknown));
+                (origin, required, prompt_origin)
+            }
+        };
+
+        let (action, purpose_label, host_label) = match &classified.purpose {
+            Purpose::Login { user, host, .. } => {
+                let names = host.as_ref().map(|host| self.resolver.names(host)).unwrap_or_default();
+                (
+                    proto::Action::SshLogin {
+                        user: user.clone(),
+                        host: names.first().cloned(),
+                        host_key_fingerprint: host.as_ref().map(|host| host.fingerprint.clone()),
+                    },
+                    format!("login {user}"),
+                    host.as_ref().map(|host| label(host, &names)),
+                )
+            }
+            Purpose::Signature { namespace } => (
+                proto::Action::SshSignature { namespace: namespace.clone() },
+                format!("signature {namespace}"),
+                None,
+            ),
+            Purpose::Unrecognized => {
+                (proto::Action::SshUnrecognized, "unrecognized".to_owned(), None)
+            }
+        };
+        Described { origin, required_origins, prompt_origin, action, purpose_label, host_label }
+    }
+
+    /// Runs one dialog. On approval returns the key material and what the user chose.
+    fn prompt(
+        &self,
+        entry: &Arc<KeyEntry>,
+        described: &Described,
+        requester: &Requester,
+        plan: &AskPlan,
+        ready: Option<SecretBytes>,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<Approved, (AuditOutcome, &'static str)> {
+        let id = self.next_request_id.fetch_add(1, Ordering::Relaxed).to_string();
+        let offer_burst = plan.offer_burst && requester.lineage.is_some();
+        let request = proto::PromptRequest {
+            version: proto::PROTOCOL_VERSION,
+            id: id.clone(),
+            ask: match plan.ask {
+                Ask::Confirm => proto::Ask::Confirm,
+                Ask::Passphrase => proto::Ask::Passphrase,
+                Ask::MasterPassword => proto::Ask::MasterPassword,
+            },
+            subject: proto::Subject::SshKey {
+                name: entry.name.clone(),
+                fingerprint: entry.public.fingerprint.clone(),
+                algorithm: entry.public.algorithm.clone(),
+                source: entry.kind,
+            },
+            action: described.action.clone(),
+            origin: described.prompt_origin.clone(),
+            process: requester.process.clone(),
+            retention: plan.retention.as_ref().map(|offer| proto::RetentionChoices {
+                choices: offer.choices.iter().map(ToString::to_string).collect(),
+                default: offer.default.to_string(),
+            }),
+            burst_seconds: offer_burst
+                .then(|| u32::try_from(self.settings.burst.as_secs()).unwrap_or(u32::MAX)),
+            timeout_ms: u64::try_from(self.settings.prompt_timeout.as_millis()).unwrap_or(u64::MAX),
+        };
+
+        let mut ready = ready;
+        let mut approved: Option<Approved> = None;
+        let mut stopped: Option<(AuditOutcome, &'static str)> = None;
+        let mut wrong_attempts = 0;
+        let outcome = self.approver.ask(&request, cancelled, &mut |response| {
+            if response.id != id {
+                stopped = Some((AuditOutcome::Failed, "prompter-protocol"));
+                return proto::Verdict::Cancelled;
+            }
+            if response.decision == proto::Decision::Deny {
+                stopped = Some((AuditOutcome::Denied, "user-denied"));
+                return proto::Verdict::Accepted;
+            }
+            let unlocked = match plan.ask {
+                // A click approves the use of a key that is already at hand. An
+                // unprotected key is read from its file now.
+                Ask::Confirm => match ready.take() {
+                    Some(material) => Ok((material, None)),
+                    None => entry.source.unlock(None).map(|material| (material, None)),
+                },
+                Ask::Passphrase | Ask::MasterPassword => {
+                    let Some(secret) =
+                        response.secret.as_ref().filter(|secret| !secret.expose().is_empty())
+                    else {
+                        return proto::Verdict::Rejected {
+                            message: secret_required_message(plan.ask).to_owned(),
+                        };
+                    };
+                    entry.source.unlock(Some(secret.expose())).map(|material| {
+                        let retain = plan
+                            .retention
+                            .is_some()
+                            .then(|| plan.resolve_retention(response.retention.as_deref()));
+                        (material, retain)
+                    })
+                }
+            };
+            match unlocked {
+                Ok((material, retain)) => {
+                    approved =
+                        Some(Approved { material, retain, burst: response.burst && offer_burst });
+                    proto::Verdict::Accepted
+                }
+                Err(UnlockError::WrongSecret) => {
+                    wrong_attempts += 1;
+                    if wrong_attempts >= MAX_SECRET_ATTEMPTS {
+                        stopped = Some((AuditOutcome::Denied, "too-many-attempts"));
+                        proto::Verdict::Cancelled
+                    } else {
+                        proto::Verdict::Rejected {
+                            message: wrong_secret_message(plan.ask).to_owned(),
+                        }
+                    }
+                }
+                Err(error) => {
+                    stopped = Some((AuditOutcome::Failed, unlock_reason(&error)));
+                    proto::Verdict::Cancelled
+                }
+            }
+        });
+
+        match (outcome, approved, stopped) {
+            (AskOutcome::Answered, Some(approved), _) => Ok(approved),
+            (_, _, Some(stopped)) => Err(stopped),
+            (AskOutcome::Answered, None, None) => Err((AuditOutcome::Failed, "prompter-protocol")),
+            (AskOutcome::TimedOut, ..) => Err((AuditOutcome::Denied, "timeout")),
+            (AskOutcome::Cancelled, ..) => Err((AuditOutcome::Denied, "cancelled")),
+            (AskOutcome::Failed(_), ..) => Err((AuditOutcome::Failed, "prompter-failed")),
+        }
+    }
+
+    /// Stores what an approval allows beyond this one signature.
+    fn apply(
+        &self,
+        entry: &Arc<KeyEntry>,
+        origin: &Origin,
+        lineage: Option<&Lineage>,
+        approved: &Approved,
+        now: Instant,
+    ) {
+        let mut state = self.state();
+        if let Some(retain) = approved.retain
+            && retain > Retention::Never
+            // The key set may have been replaced while the dialog was open.
+            && let Some(slot) = state.slot_mut(entry)
+        {
+            let expires_at = match retain {
+                Retention::For(duration) => Some(now + duration),
+                Retention::Never | Retention::Session => None,
+            };
+            slot.retained = Some(Retained { material: approved.material.duplicate(), expires_at });
+        }
+        if approved.burst
+            && let Some(lineage) = lineage
+        {
+            state.grants.grant(
+                entry.public.fingerprint.clone(),
+                origin.clone(),
+                lineage.clone(),
+                now,
+                self.settings.burst,
+            );
+        }
+    }
+}
+
+const fn wrong_secret_message(ask: Ask) -> &'static str {
+    match ask {
+        Ask::MasterPassword => "Wrong master password. Try again.",
+        Ask::Passphrase | Ask::Confirm => "Wrong passphrase. Try again.",
+    }
+}
+
+const fn secret_required_message(ask: Ask) -> &'static str {
+    match ask {
+        Ask::MasterPassword => "Type the master password.",
+        Ask::Passphrase | Ask::Confirm => "Type the passphrase.",
+    }
+}
+
+const fn unlock_reason(error: &UnlockError) -> &'static str {
+    match error {
+        UnlockError::WrongSecret => "wrong-secret",
+        UnlockError::SecretRequired => "secret-required",
+        UnlockError::KeyChanged => "key-changed",
+        UnlockError::Unavailable(_) => "key-unavailable",
+    }
+}
+
+fn audit_process(process: &proto::Process) -> AuditProcess {
+    AuditProcess {
+        pid: process.pid,
+        name: process.name.clone(),
+        executable: process.executable.clone(),
+        ancestors: process.ancestors.clone(),
+    }
+}
+
+/// One client connection: the binds it has sent, and the requests it makes.
+#[derive(Debug)]
+pub struct Connection<'a> {
+    agent: &'a Agent,
+    transport: Transport,
+    requester: Requester,
+    binds: SessionBinds,
+}
+
+impl Connection<'_> {
+    /// Handles one request frame body and appends one reply frame to `reply`.
+    ///
+    /// `body` is wiped when the request carried secrets (an `ssh-add` of a private key, a
+    /// lock passphrase). `cancelled` is polled while a dialog is open; return true once the
+    /// client has gone away so the dialog closes with it.
+    pub fn handle(
+        &mut self,
+        body: &mut Vec<u8>,
+        reply: &mut Vec<u8>,
+        cancelled: &dyn Fn() -> bool,
+    ) {
+        let (response, wipe) = self.respond(body, cancelled);
+        match response {
+            Reply::Failure => Response::Failure.encode(reply),
+            Reply::Success => Response::Success.encode(reply),
+            Reply::ExtensionFailure => Response::ExtensionFailure.encode(reply),
+            Reply::Signature(signature) => Response::Signature(&signature).encode(reply),
+            Reply::Identities(identities) => {
+                let borrowed: Vec<Identity<'_>> = identities
+                    .iter()
+                    .map(|(key_blob, comment)| Identity { key_blob, comment })
+                    .collect();
+                Response::Identities(&borrowed).encode(reply);
+            }
+        }
+        if wipe {
+            body.zeroize();
+        }
+    }
+
+    fn respond(&mut self, body: &[u8], cancelled: &dyn Fn() -> bool) -> (Reply, bool) {
+        let Ok(request) = Request::parse(body) else {
+            return (Reply::Failure, false);
+        };
+        match request {
+            Request::RequestIdentities => (Reply::Identities(self.agent.identities()), false),
+            Request::Sign { key_blob, data, flags } => {
+                let context = Context {
+                    transport: self.transport,
+                    requester: &self.requester,
+                    binds: &self.binds,
+                };
+                match self.agent.sign(&context, key_blob, data, flags, cancelled) {
+                    Ok(signature) => (Reply::Signature(signature), false),
+                    Err(_) => (Reply::Failure, false),
+                }
+            }
+            Request::Extension { name: SESSION_BIND_EXTENSION, contents } => {
+                match self.binds.record(contents) {
+                    Ok(()) => (Reply::Success, false),
+                    Err(_) => (Reply::ExtensionFailure, false),
+                }
+            }
+            Request::Mutation(_) => {
+                // Keys and locking are managed through the configuration, the vault and
+                // the chaveiro CLI, never through ssh-add.
+                self.agent.audit.record(AuditEvent {
+                    reason: Some("agent-is-read-only".to_owned()),
+                    process: self.requester.process.as_ref().map(audit_process),
+                    ..AuditEvent::new(AuditAction::Mutate, AuditOutcome::Refused)
+                });
+                (Reply::Failure, true)
+            }
+            Request::Extension { .. } | Request::Unknown { .. } => (Reply::Failure, false),
+        }
+    }
+}
+
+enum Reply {
+    Failure,
+    Success,
+    ExtensionFailure,
+    Signature(Vec<u8>),
+    Identities(Vec<(Vec<u8>, String)>),
+}
+
+#[cfg(test)]
+mod tests;

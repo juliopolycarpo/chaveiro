@@ -147,7 +147,12 @@ pub struct SshKeySummary {
     pub fingerprint: Option<String>,
     /// The policy: [`KeyPolicy::vault_default`] with the item's `chaveiro.*` fields
     /// applied. Synced fields may loosen the default; local configuration can only
-    /// tighten it later.
+    /// tighten it later. An invalid, contradictory or undecryptable field makes the
+    /// setting it may concern stricter than the default, with a warning.
+    ///
+    /// This policy is only as trustworthy as the server: in a field-level item the server
+    /// can delete a field without detection, which returns that setting to the default.
+    /// The local configuration is the authority.
     pub policy: KeyPolicy,
     /// The `chaveiro.*` fields as stored (name, value), to rebuild the policy from a
     /// cache.

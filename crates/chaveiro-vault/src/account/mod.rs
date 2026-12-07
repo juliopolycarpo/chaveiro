@@ -432,7 +432,7 @@ where
             .ssh_keys
             .iter()
             .map(|key| {
-                let (policy, warnings) = policy_from_fields(&key.policy_fields);
+                let (policy, warnings) = policy_from_fields(&key.policy_fields, false);
                 SshKeyEntry {
                     id: key.id.clone(),
                     name: key.name.clone(),

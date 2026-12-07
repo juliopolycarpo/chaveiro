@@ -1,0 +1,28 @@
+[package]
+name = "chaveiro-vault"
+description = "Client for servers that speak the Bitwarden client API: key derivation, vault cryptography and item decoding"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+aes = { workspace = true, features = ["zeroize"] }
+aes-gcm = { workspace = true, features = ["aes", "alloc", "zeroize"] }
+argon2 = { workspace = true, features = ["alloc", "zeroize"] }
+base64 = { workspace = true, features = ["alloc"] }
+cbc = { workspace = true, features = ["block-padding", "zeroize"] }
+chaveiro-core = { workspace = true }
+hkdf = { workspace = true }
+hmac = { workspace = true, features = ["zeroize"] }
+pbkdf2 = { workspace = true, features = ["hmac"] }
+rand_core = { workspace = true }
+rsa = { workspace = true, features = ["std", "encoding"] }
+sha1 = { workspace = true }
+sha2 = { workspace = true }
+zeroize = { workspace = true, features = ["alloc"] }
+
+[lints]
+workspace = true

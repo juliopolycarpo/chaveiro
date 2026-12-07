@@ -1,0 +1,31 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+//! Vault cryptography: pure functions, no I/O.
+//!
+//! - [`kdf`]: KDF settings, the master key, the server password hash, the stretched key.
+//! - [`EncString`]: the encrypted-value text format, types 0 and 2 to 7.
+//! - [`keys`]: symmetric keys with their ids and serialized forms, the RSA private key.
+//! - [`unlock`]: from the server's fields and the master password to the user key and the
+//!   private key, for V1 and V2 accounts, and organization keys.
+//!
+//! Functions that need randomness take it as a [`rand_core::CryptoRng`] argument. Every
+//! error is a [`CryptoError`], which never carries key bytes or plaintext.
+
+mod cbor;
+mod cose;
+mod enc_string;
+mod encoding;
+mod error;
+pub mod kdf;
+pub mod keys;
+mod primitives;
+pub mod unlock;
+
+#[cfg(test)]
+mod test_rng;
+#[cfg(test)]
+mod test_vectors;
+
+pub use cose::ContentFormat;
+pub use enc_string::{Decrypted, EncString};
+pub use error::CryptoError;

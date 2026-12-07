@@ -39,13 +39,24 @@ chaveiro-platform = { path = "crates/chaveiro-platform", version = "0.1.0" }
 chaveiro-prompt-proto = { path = "crates/chaveiro-prompt-proto", version = "0.1.0" }
 chaveiro-session = { path = "crates/chaveiro-session", version = "0.1.0" }
 chaveiro-ssh-parse = { path = "crates/chaveiro-ssh-parse", version = "0.1.0" }
+chaveiro-vault = { path = "crates/chaveiro-vault", version = "0.1.0" }
 
 # External crates. Features stay minimal; each crate turns on what it needs.
-hmac = "0.13"
+aes = { version = "0.9.4", default-features = false }
+aes-gcm = { version = "0.11.1", default-features = false }
+argon2 = { version = "0.6.0", default-features = false }
+base64 = { version = "0.23.1", default-features = false }
+cbc = { version = "0.2.1", default-features = false }
+hkdf = { version = "0.13.0", default-features = false }
+hmac = { version = "0.13.0", default-features = false }
 libc = "0.2.191"
+pbkdf2 = { version = "0.13.0", default-features = false }
+rand_core = { version = "0.10.1", default-features = false }
+rsa = { version = "0.10.0", default-features = false }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
-sha1 = "0.11"
+sha1 = { version = "0.11.0", default-features = false }
+sha2 = { version = "0.11.3", default-features = false }
 signature = { version = "3", default-features = false }
 # No `dsa` and no `sk-` signing: both are outside the supported algorithms.
 ssh-key = { version = "0.7", default-features = false, features = [
@@ -57,7 +68,7 @@ ssh-key = { version = "0.7", default-features = false, features = [
     "p521",
     "rsa",
 ] }
-toml ={ version = "1.2", default-features = false, features = ["std", "parse", "serde"] }
+toml = { version = "1.2", default-features = false, features = ["std", "parse", "serde"] }
 windows-sys = "0.101.0"
 zeroize = "1.9"
 

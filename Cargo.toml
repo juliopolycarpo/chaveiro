@@ -61,16 +61,6 @@ serde_json = "1.0"
 sha1 = { version = "0.11.0", default-features = false }
 sha2 = { version = "0.11.3", default-features = false }
 signature = { version = "3", default-features = false }
-# The software renderer draws a small dialog without a GPU context, which is what makes it
-# open fast. Slint and its build crate move together, so both are pinned exactly.
-slint = { version = "=1.19.1", default-features = false, features = [
-    "std",
-    "backend-winit",
-    "renderer-software",
-    "accessibility",
-    "compat-1-2",
-] }
-slint-build = "=1.19.1"
 # No `dsa` and no `sk-` signing: both are outside the supported algorithms.
 ssh-key = { version = "0.7", default-features = false, features = [
     "std",

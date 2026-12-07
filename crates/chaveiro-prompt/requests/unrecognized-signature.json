@@ -1,1 +1,0 @@
-{"version":1,"id":"5","ask":"confirm","subject":{"type":"ssh-key","name":"work","fingerprint":"SHA256:ZanicJayWZmrKTySGA+rZVt8YOuq4TJc4IYi2SW99sc","algorithm":"ED25519","source":"file"},"action":{"type":"ssh-unrecognized"},"origin":{"type":"unknown"},"timeout-ms":20000}

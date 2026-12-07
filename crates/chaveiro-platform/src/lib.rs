@@ -11,13 +11,11 @@
 //! - [`process`]: starting children with the user's normal access from a hardened daemon.
 //! - [`credentials`]: the few named secrets kept across restarts, in Credential Manager on
 //!   Windows and in private files elsewhere.
-//! - [`screen`]: where a dialog belongs on the monitor the user is working on.
 
 pub mod credentials;
 pub mod ipc;
 pub mod memory;
 pub mod paths;
 pub mod process;
-pub mod screen;
 #[cfg(windows)]
 mod win32;

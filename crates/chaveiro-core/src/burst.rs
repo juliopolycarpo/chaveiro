@@ -79,7 +79,9 @@ struct Grant<K> {
     key: K,
     origin: Origin,
     lineage: Lineage,
-    expires_at: Instant,
+    /// `None` when `now + duration` does not fit in an `Instant`: the grant lasts until it
+    /// is revoked.
+    expires_at: Option<Instant>,
 }
 
 /// The live burst grants, keyed by a caller-chosen key identifier.
@@ -95,7 +97,8 @@ impl<K> Default for BurstGrants<K> {
 }
 
 impl<K: PartialEq> BurstGrants<K> {
-    /// Records a grant that lasts `duration` from `now`.
+    /// Records a grant that lasts `duration` from `now`. A duration too large to add to
+    /// `now` lasts until the grant is revoked, instead of panicking.
     pub fn grant(
         &mut self,
         key: K,
@@ -105,7 +108,7 @@ impl<K: PartialEq> BurstGrants<K> {
         duration: Duration,
     ) {
         self.prune(now);
-        self.grants.push(Grant { key, origin, lineage, expires_at: now + duration });
+        self.grants.push(Grant { key, origin, lineage, expires_at: now.checked_add(duration) });
     }
 
     /// True when a live grant covers a request for `key` from `origin` by `lineage`.
@@ -127,7 +130,7 @@ impl<K: PartialEq> BurstGrants<K> {
     }
 
     fn prune(&mut self, now: Instant) {
-        self.grants.retain(|grant| grant.expires_at > now);
+        self.grants.retain(|grant| grant.expires_at.is_none_or(|expires_at| expires_at > now));
     }
 }
 
@@ -217,6 +220,19 @@ mod tests {
         assert!(!grants.covers(&"infra", &Origin::Wsl, &sibling, now));
         assert!(!grants.covers(&"infra", &Origin::Local, &lineage(40, None, &[4]), now));
         assert!(!grants.covers(&"infra", &Origin::Local, &sibling, now + Duration::from_secs(30)));
+    }
+
+    /// Regression: `now + duration` panicked for a duration too large for an `Instant`.
+    #[test]
+    fn an_unrepresentable_expiry_lasts_until_revoked() {
+        let now = Instant::now();
+        let mut grants = BurstGrants::default();
+        let approved = lineage(10, None, &[2]);
+        grants.grant("a", Origin::Local, approved.clone(), now, Duration::MAX);
+        let much_later = now + Duration::from_secs(10 * 365 * 24 * 3600);
+        assert!(grants.covers(&"a", &Origin::Local, &approved, much_later));
+        grants.revoke(&"a");
+        assert!(!grants.covers(&"a", &Origin::Local, &approved, much_later));
     }
 
     #[test]

@@ -19,8 +19,9 @@
 //! The policy of an SSH key item comes from its `chaveiro.gate`, `chaveiro.retain`,
 //! `chaveiro.max_retain`, `chaveiro.origins`, `chaveiro.relock_on`, `chaveiro.prompt` and
 //! `chaveiro.burst` custom fields, applied over
-//! [`chaveiro_core::policy::KeyPolicy::vault_default`]; a value that does not parse keeps
-//! the default and becomes a warning on the summary.
+//! [`chaveiro_core::policy::KeyPolicy::vault_default`]. A value that does not parse, a
+//! field that does not decrypt, or contradictory duplicates make the settings concerned
+//! stricter than the default, and become warnings on the summary.
 
 use std::fmt;
 

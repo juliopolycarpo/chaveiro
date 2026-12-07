@@ -206,6 +206,7 @@ dependencies = [
 name = "chaveiro-platform"
 version = "0.1.0"
 dependencies = [
+ "chaveiro-core",
  "chaveiro-peercred",
  "libc",
  "windows-sys",

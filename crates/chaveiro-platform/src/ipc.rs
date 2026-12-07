@@ -108,7 +108,7 @@ fn unsupported_endpoint(endpoint: &Endpoint, expected: &str) -> io::Error {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::sync::atomic::{AtomicU32, Ordering};
     use std::thread;
     use std::time::{Duration, Instant};
@@ -116,7 +116,7 @@ mod tests {
     use super::*;
 
     /// An endpoint no other test or process uses.
-    pub(super) fn unique_endpoint(label: &str) -> Endpoint {
+    pub(crate) fn unique_endpoint(label: &str) -> Endpoint {
         static COUNTER: AtomicU32 = AtomicU32::new(0);
         let name = format!(
             "chaveiro-test-{label}-{}-{}",

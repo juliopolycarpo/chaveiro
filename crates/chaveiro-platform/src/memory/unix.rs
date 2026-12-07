@@ -1,0 +1,165 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+//! Unix: `mlock` for pages, `prctl` and `setrlimit` for the process.
+
+#![allow(unsafe_code)]
+
+use std::io;
+use std::process::{Child, Command};
+use std::ptr;
+
+use super::{Hardening, HardeningScope, MeasureOutcome};
+
+/// Used if `sysconf` cannot tell, which no supported system does.
+const FALLBACK_PAGE_SIZE: usize = 4096;
+
+fn os_error(call: &str) -> io::Error {
+    let error = io::Error::last_os_error();
+    io::Error::new(error.kind(), format!("({call}): expected success | received: {error}"))
+}
+
+fn outcome(succeeded: bool, call: &str) -> MeasureOutcome {
+    if succeeded { MeasureOutcome::Applied } else { MeasureOutcome::Failed(os_error(call)) }
+}
+
+pub(super) fn page_size() -> usize {
+    // SAFETY: `sysconf` only reads a system constant.
+    let size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+    usize::try_from(size).ok().filter(|size| *size > 0).unwrap_or(FALLBACK_PAGE_SIZE)
+}
+
+// `mlock`, `munlock` and `madvise` act on the mapping, never on the bytes: an address that
+// is not mapped fails with ENOMEM instead of faulting. That is why these take a plain
+// address and are safe to call with any value.
+
+pub(super) fn pin_pages(start: usize, length: usize) -> io::Result<()> {
+    let address = ptr::with_exposed_provenance_mut::<libc::c_void>(start);
+    // SAFETY: see above; `mlock` reads and writes no memory.
+    if unsafe { libc::mlock(address, length) } != 0 {
+        return Err(os_error("mlock"));
+    }
+    // `harden_process` turns core dumps off already. This keeps the pages out of a dump
+    // that is taken anyway. A failure leaves the pin, which is what matters, in place.
+    #[cfg(target_os = "linux")]
+    {
+        // SAFETY: see above; MADV_DONTDUMP only flags the pages for the core dump writer.
+        unsafe { libc::madvise(address, length, libc::MADV_DONTDUMP) };
+    }
+    Ok(())
+}
+
+pub(super) fn unpin_pages(start: usize, length: usize) -> io::Result<()> {
+    let address = ptr::with_exposed_provenance_mut::<libc::c_void>(start);
+    // The allocator will reuse the page for ordinary data.
+    #[cfg(target_os = "linux")]
+    {
+        // SAFETY: see above; MADV_DODUMP only clears the flag `pin_pages` set.
+        unsafe { libc::madvise(address, length, libc::MADV_DODUMP) };
+    }
+    // SAFETY: see above; `munlock` reads and writes no memory.
+    if unsafe { libc::munlock(address, length) } != 0 {
+        return Err(os_error("munlock"));
+    }
+    Ok(())
+}
+
+/// Both scopes get the same measures: nothing here changes what new objects are born with.
+pub(super) fn harden_process(_scope: HardeningScope) -> Hardening {
+    Hardening {
+        not_dumpable: clear_dumpable(),
+        core_size_zeroed: zero_core_size(),
+        ..Hardening::unsupported()
+    }
+}
+
+pub(super) fn spawn_in_open_window(
+    command: &mut Command,
+    during_window: impl FnOnce(),
+) -> io::Result<Child> {
+    during_window();
+    command.spawn()
+}
+
+#[cfg(target_os = "linux")]
+fn clear_dumpable() -> MeasureOutcome {
+    // The kernel reads the argument as an unsigned long; pass one through the varargs.
+    let not_dumpable: libc::c_ulong = 0;
+    // SAFETY: PR_SET_DUMPABLE takes one integer and touches no memory of the caller.
+    let result = unsafe { libc::prctl(libc::PR_SET_DUMPABLE, not_dumpable) };
+    outcome(result == 0, "prctl(PR_SET_DUMPABLE, 0)")
+}
+
+#[cfg(not(target_os = "linux"))]
+fn clear_dumpable() -> MeasureOutcome {
+    MeasureOutcome::Unsupported
+}
+
+fn zero_core_size() -> MeasureOutcome {
+    // The hard limit too, so nothing in the process can raise it again.
+    let limit = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+    // SAFETY: `limit` is a valid rlimit that outlives the call.
+    let result = unsafe { libc::setrlimit(libc::RLIMIT_CORE, &raw const limit) };
+    outcome(result == 0, "setrlimit(RLIMIT_CORE, 0)")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::memory::tests::{
+        assert_child_test_passed, hardened_child_command, is_hardened_child,
+    };
+
+    fn core_limit() -> (libc::rlim_t, libc::rlim_t) {
+        let mut limit = libc::rlimit { rlim_cur: 1, rlim_max: 1 };
+        // SAFETY: `limit` is a writable rlimit that outlives the call.
+        assert_eq!(unsafe { libc::getrlimit(libc::RLIMIT_CORE, &raw mut limit) }, 0);
+        (limit.rlim_cur, limit.rlim_max)
+    }
+
+    #[test]
+    fn hardened_child_is_not_dumpable_and_has_no_core_size() {
+        if !is_hardened_child() {
+            let output = hardened_child_command(
+                module_path!(),
+                "hardened_child_is_not_dumpable_and_has_no_core_size",
+            )
+            .output()
+            .unwrap();
+            assert_child_test_passed(&output);
+            return;
+        }
+
+        let hardening = crate::memory::harden_process(HardeningScope::Daemon);
+        assert!(
+            hardening.core_size_zeroed.is_applied(),
+            "(core_size_zeroed): expected applied | received: {}",
+            hardening.core_size_zeroed
+        );
+        assert_eq!(core_limit(), (0, 0), "(RLIMIT_CORE): expected (0, 0)");
+        #[cfg(target_os = "linux")]
+        {
+            assert!(
+                hardening.not_dumpable.is_applied(),
+                "(not_dumpable): expected applied | received: {}",
+                hardening.not_dumpable
+            );
+            // SAFETY: PR_GET_DUMPABLE takes no argument and returns the flag.
+            let dumpable = unsafe { libc::prctl(libc::PR_GET_DUMPABLE) };
+            assert_eq!(dumpable, 0, "(PR_GET_DUMPABLE): expected 0 | received: {dumpable}");
+        }
+        assert!(!hardening.working_set_raised.is_applied());
+    }
+
+    #[test]
+    fn page_size_is_a_power_of_two() {
+        let size = page_size();
+        assert!(size.is_power_of_two(), "(page size): expected a power of two | received: {size}");
+    }
+
+    #[test]
+    fn pinning_an_unmapped_address_fails_instead_of_faulting() {
+        // Page zero is never mapped in a user process.
+        let error = pin_pages(0, page_size()).unwrap_err();
+        assert!(error.to_string().starts_with("(mlock)"), "received: {error}");
+    }
+}

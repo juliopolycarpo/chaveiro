@@ -1,0 +1,45 @@
+# chaveiro-session
+
+Tells a program when the user's screen locks, the machine is about to sleep, or the session
+is ending, so it can forget or re-lock secrets. One callback and the same five events on
+every supported OS:
+
+```rust
+use chaveiro_session::{SessionEvent, SessionMonitor};
+
+let monitor = SessionMonitor::start(|event| match event {
+    SessionEvent::Locked | SessionEvent::Suspending | SessionEvent::Ending => lock_all_keys(),
+    SessionEvent::Unlocked | SessionEvent::Resumed => {}
+})?;
+// Events arrive on a background thread until `monitor` is dropped.
+```
+
+The callback runs one event at a time, in order. When two sources report the same
+transition (logind's `Lock` signal and its `LockedHint`, or the two Windows resume
+notifications), it runs once.
+
+- **Windows**: a hidden top-level window (never shown, kept off the taskbar) registered with
+  `WTSRegisterSessionNotification` and `RegisterSuspendResumeNotification`. It receives
+  `WM_WTSSESSION_CHANGE`, `WM_POWERBROADCAST` and `WM_ENDSESSION`. A message-only window
+  would miss the last two.
+- **Linux**: logind on the system bus (`PrepareForSleep`, `PrepareForShutdown`,
+  `SessionRemoved`, and the caller's session `Lock`, `Unlock` and `LockedHint`), plus
+  `ActiveChanged` from the freedesktop and GNOME screen savers on the session bus. One
+  missing bus is fine; `start` fails only when neither is reachable.
+
+The crate has its own small D-Bus client: it connects, authenticates, subscribes, and
+decodes signals in either byte order, with every length bounds-checked. That keeps the
+dependencies to `libc` on Linux and `windows-sys` on Windows. It does not reconnect if the
+bus restarts.
+
+Events are hints. Another process of the same user can forge them, so use them only to
+tighten security: lock on `Locked`, `Suspending` and `Ending`, and never unlock on
+`Unlocked` or `Resumed` alone. On Linux, signals that claim to come from logind are
+accepted only from the connection that owns `org.freedesktop.login1`.
+
+macOS and other platforms compile, and `start` returns `io::ErrorKind::Unsupported` there.
+
+## License
+
+Licensed under either of [Apache License, Version 2.0](LICENSE-APACHE) or
+[MIT license](LICENSE-MIT) at your option.

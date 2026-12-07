@@ -149,6 +149,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "chaveiro-session"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "windows-sys",
+]
+
+[[package]]
 name = "chaveiro-ssh"
 version = "0.1.0"
 dependencies = [

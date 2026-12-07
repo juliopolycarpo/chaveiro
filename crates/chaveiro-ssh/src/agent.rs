@@ -191,13 +191,13 @@ pub struct Agent {
     audit: Box<dyn AuditSink>,
     resolver: Box<dyn HostResolver>,
     clock: Box<dyn Clock>,
-    settings: AgentSettings,
+    settings: Mutex<AgentSettings>,
     next_request_id: AtomicU64,
 }
 
 impl fmt::Debug for Agent {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Agent").field("settings", &self.settings).finish_non_exhaustive()
+        f.debug_struct("Agent").field("settings", &self.settings()).finish_non_exhaustive()
     }
 }
 
@@ -225,7 +225,10 @@ struct Approved {
     material: SecretBytes,
     /// The retention to apply, when the approval unlocked the key.
     retain: Option<Retention>,
-    burst: bool,
+    /// How long the requesting process is allowed without another dialog, when the user
+    /// chose that. It is the duration the dialog showed, even if the settings changed
+    /// while it was open.
+    burst: Option<Duration>,
 }
 
 impl Agent {
@@ -246,9 +249,21 @@ impl Agent {
             audit,
             resolver,
             clock,
-            settings,
+            settings: Mutex::new(settings),
             next_request_id: AtomicU64::new(1),
         }
+    }
+
+    /// The settings in effect.
+    #[must_use]
+    pub fn settings(&self) -> AgentSettings {
+        *self.settings.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Replaces the settings, after a configuration load. A dialog that is already open
+    /// keeps the timeout and the burst duration it was opened with.
+    pub fn set_settings(&self, settings: AgentSettings) {
+        *self.settings.lock().unwrap_or_else(PoisonError::into_inner) = settings;
     }
 
     fn state(&self) -> MutexGuard<'_, State> {
@@ -703,7 +718,9 @@ impl Agent {
         cancelled: &dyn Fn() -> bool,
     ) -> Result<Approved, (AuditOutcome, &'static str)> {
         let id = self.next_request_id.fetch_add(1, Ordering::Relaxed).to_string();
-        let offer_burst = plan.offer_burst && requester.lineage.is_some();
+        let settings = self.settings();
+        let offered_burst =
+            (plan.offer_burst && requester.lineage.is_some()).then_some(settings.burst);
         let request = proto::PromptRequest {
             version: proto::PROTOCOL_VERSION,
             id: id.clone(),
@@ -725,9 +742,9 @@ impl Agent {
                 choices: offer.choices.iter().map(ToString::to_string).collect(),
                 default: offer.default.to_string(),
             }),
-            burst_seconds: offer_burst
-                .then(|| u32::try_from(self.settings.burst.as_secs()).unwrap_or(u32::MAX)),
-            timeout_ms: u64::try_from(self.settings.prompt_timeout.as_millis()).unwrap_or(u64::MAX),
+            burst_seconds: offered_burst
+                .map(|burst| u32::try_from(burst.as_secs()).unwrap_or(u32::MAX)),
+            timeout_ms: u64::try_from(settings.prompt_timeout.as_millis()).unwrap_or(u64::MAX),
         };
 
         let mut ready = ready;
@@ -769,8 +786,11 @@ impl Agent {
             };
             match unlocked {
                 Ok((material, retain)) => {
-                    approved =
-                        Some(Approved { material, retain, burst: response.burst && offer_burst });
+                    approved = Some(Approved {
+                        material,
+                        retain,
+                        burst: offered_burst.filter(|_| response.burst),
+                    });
                     proto::Verdict::Accepted
                 }
                 Err(UnlockError::WrongSecret) => {
@@ -823,7 +843,7 @@ impl Agent {
             slot.retained = Some(Retained { material: approved.material.duplicate(), expires_at });
             self.retention_changed.notify_all();
         }
-        if approved.burst
+        if let Some(burst) = approved.burst
             && let Some(lineage) = lineage
         {
             state.grants.grant(
@@ -831,7 +851,7 @@ impl Agent {
                 origin.clone(),
                 lineage.clone(),
                 now,
-                self.settings.burst,
+                burst,
             );
         }
     }

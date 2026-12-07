@@ -55,12 +55,22 @@ enum Dialog {
     Failed,
 }
 
+/// Something that happens elsewhere while a dialog is on screen.
+struct WhileOpen(Box<dyn FnOnce() + Send>);
+
+impl fmt::Debug for WhileOpen {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("WhileOpen")
+    }
+}
+
 #[derive(Debug)]
 struct ScriptedApproverState {
     available: Prompter,
     dialogs: VecDeque<Dialog>,
     requests: Vec<proto::PromptRequest>,
     verdicts: Vec<proto::Verdict>,
+    while_next_is_open: Option<WhileOpen>,
 }
 
 /// A prompter that follows a script and records what it was asked.
@@ -74,7 +84,13 @@ impl ScriptedApprover {
             dialogs: VecDeque::new(),
             requests: Vec::new(),
             verdicts: Vec::new(),
+            while_next_is_open: None,
         })))
+    }
+
+    /// Runs `event` after the next dialog opened and before the user answers it.
+    fn while_next_dialog_is_open(&self, event: impl FnOnce() + Send + 'static) {
+        self.0.lock().unwrap().while_next_is_open = Some(WhileOpen(Box::new(event)));
     }
 
     fn script(&self, dialog: Dialog) {
@@ -109,11 +125,14 @@ impl Approver for ScriptedApprover {
         cancelled: &dyn Fn() -> bool,
         respond: &mut dyn FnMut(proto::PromptResponse) -> proto::Verdict,
     ) -> AskOutcome {
-        let dialog = {
+        let (dialog, while_open) = {
             let mut state = self.0.lock().unwrap();
             state.requests.push(request.clone());
-            state.dialogs.pop_front()
+            (state.dialogs.pop_front(), state.while_next_is_open.take())
         };
+        if let Some(WhileOpen(event)) = while_open {
+            event();
+        }
         if cancelled() {
             return AskOutcome::Cancelled;
         }
@@ -214,7 +233,8 @@ impl HostResolver for StaticHosts {
 }
 
 struct Harness {
-    agent: Agent,
+    // Shared so that a test can reach the agent from inside a scripted dialog.
+    agent: Arc<Agent>,
     approver: ScriptedApprover,
     audit: RecordingAudit,
     clock: ManualClock,
@@ -231,7 +251,7 @@ impl Harness {
         let approver = ScriptedApprover::new();
         let audit = RecordingAudit::default();
         let clock = ManualClock::new();
-        let agent = Agent::new(
+        let agent = Arc::new(Agent::new(
             AgentSettings {
                 prompt_timeout: Duration::from_secs(90),
                 burst: Duration::from_secs(30),
@@ -240,7 +260,7 @@ impl Harness {
             Box::new(audit.clone()),
             Box::new(hosts),
             Box::new(clock.clone()),
-        );
+        ));
         Self { agent, approver, audit, clock, fixtures: Vec::new() }
     }
 
@@ -604,6 +624,32 @@ fn sweeper_wakes_when_a_key_is_retained() {
             );
         }
     });
+}
+
+#[test]
+fn new_settings_apply_to_the_next_dialog_and_not_to_the_open_one() {
+    let harness = Harness::with_key("id_ed25519", policy(Gate::Confirm, Retention::Session));
+    let data = sshsig_data("git");
+    let mut connection = harness.local();
+    let reloaded =
+        AgentSettings { prompt_timeout: Duration::from_secs(20), burst: Duration::from_secs(600) };
+
+    // The settings change while the first dialog, which offered 30 seconds, is open.
+    let agent = Arc::clone(&harness.agent);
+    harness.approver.while_next_dialog_is_open(move || agent.set_settings(reloaded));
+    harness.approver.answer(Answer { burst: true, ..Answer::secret(PASSPHRASE) });
+    assert_signed(&call(&mut connection, sign_request(&ed25519(), &data, 0)), &ed25519(), &data);
+    assert_eq!(harness.agent.settings(), reloaded);
+
+    // The user was shown 30 seconds, so that is what was granted, not ten minutes.
+    harness.clock.advance(Duration::from_secs(31));
+    harness.approver.answer(Answer::approve());
+    assert_signed(&call(&mut connection, sign_request(&ed25519(), &data, 0)), &ed25519(), &data);
+
+    let requests = harness.approver.requests();
+    assert_eq!(requests.len(), 2);
+    assert_eq!((requests[0].burst_seconds, requests[0].timeout_ms), (Some(30), 90_000));
+    assert_eq!((requests[1].burst_seconds, requests[1].timeout_ms), (Some(600), 20_000));
 }
 
 #[test]

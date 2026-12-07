@@ -9,7 +9,7 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::SystemTime;
 
 use chaveiro_core::policy::host_pattern_matches;
@@ -29,6 +29,14 @@ pub trait HostResolver: Send + Sync {
 /// A resolver that knows no hosts. Requests then show fingerprints only.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct NoHosts;
+
+/// A shared resolver resolves like the resolver itself, so whoever configured it can
+/// keep a handle to reconfigure it.
+impl<T: HostResolver + ?Sized> HostResolver for Arc<T> {
+    fn names(&self, host: &HostKey) -> Vec<String> {
+        (**self).names(host)
+    }
+}
 
 impl HostResolver for NoHosts {
     fn names(&self, _host: &HostKey) -> Vec<String> {
@@ -226,7 +234,7 @@ pub fn config_candidates(config_text: &str) -> Vec<String> {
 pub struct KnownHostsFiles {
     known_hosts_paths: Vec<PathBuf>,
     config_path: Option<PathBuf>,
-    extra_candidates: Vec<String>,
+    extra_candidates: Mutex<Vec<String>>,
     cache: Mutex<Option<Loaded>>,
 }
 
@@ -249,7 +257,19 @@ impl KnownHostsFiles {
         config_path: Option<PathBuf>,
         extra_candidates: Vec<String>,
     ) -> Self {
-        Self { known_hosts_paths, config_path, extra_candidates, cache: Mutex::new(None) }
+        Self {
+            known_hosts_paths,
+            config_path,
+            extra_candidates: Mutex::new(extra_candidates),
+            cache: Mutex::new(None),
+        }
+    }
+
+    /// Replaces the extra candidates, after the configuration that named them changed.
+    pub fn set_extra_candidates(&self, extra_candidates: Vec<String>) {
+        *self.extra_candidates.lock().unwrap_or_else(PoisonError::into_inner) = extra_candidates;
+        // What is cached was resolved with the old candidates.
+        *self.cache.lock().unwrap_or_else(PoisonError::into_inner) = None;
     }
 
     fn stamps(&self) -> Vec<Option<(SystemTime, u64)>> {
@@ -272,7 +292,8 @@ impl KnownHostsFiles {
         for text in self.known_hosts_paths.iter().filter_map(|path| read(path)) {
             known_hosts.extend(&text);
         }
-        let mut candidates = self.extra_candidates.clone();
+        let mut candidates =
+            self.extra_candidates.lock().unwrap_or_else(PoisonError::into_inner).clone();
         if let Some(text) = self.config_path.as_deref().and_then(read) {
             candidates.extend(config_candidates(&text));
         }
@@ -285,7 +306,7 @@ impl HostResolver for KnownHostsFiles {
         let stamps = self.stamps();
         // A poisoned lock means a panic elsewhere; the cache is only an optimization, so
         // carry on with whatever it holds.
-        let mut cache = self.cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut cache = self.cache.lock().unwrap_or_else(PoisonError::into_inner);
         let loaded = match cache.take() {
             Some(loaded) if loaded.stamps == stamps => loaded,
             _ => self.load(stamps),
@@ -513,6 +534,34 @@ mod tests {
         .unwrap();
         assert_eq!(resolver.names(&host("host_rsa")), ["extra.example.com", "second.example.com"]);
         assert!(resolver.names(&host("host_ed25519")).is_empty());
+
+        fs::remove_dir_all(&directory).unwrap();
+    }
+
+    #[test]
+    fn new_extra_candidates_resolve_hashed_entries_through_a_shared_resolver() {
+        let directory =
+            std::env::temp_dir().join(format!("chaveiro-hosts-candidates-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&directory);
+        fs::create_dir_all(&directory).unwrap();
+        let known_hosts_path = directory.join("known_hosts");
+        fs::write(
+            &known_hosts_path,
+            format!(
+                "{} {}\n",
+                hashed("[bastion.example.com]:2222", b"salt-one-salt-one-ab"),
+                fixture_line("host_ed25519")
+            ),
+        )
+        .unwrap();
+
+        let files = Arc::new(KnownHostsFiles::new(vec![known_hosts_path], None, Vec::new()));
+        let shared: Box<dyn HostResolver> = Box::new(Arc::clone(&files));
+        assert!(shared.names(&host("host_ed25519")).is_empty());
+
+        // The files did not change; only the candidates did.
+        files.set_extra_candidates(vec!["[bastion.example.com]:2222".into()]);
+        assert_eq!(shared.names(&host("host_ed25519")), ["[bastion.example.com]:2222"]);
 
         fs::remove_dir_all(&directory).unwrap();
     }

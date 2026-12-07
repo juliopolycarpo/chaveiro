@@ -22,7 +22,7 @@
 use std::fmt;
 use std::io::{self, BufRead, BufReader, Read, Write};
 
-pub use chaveiro_core::audit::AuditRecord;
+pub use chaveiro_core::audit::{AuditAction, AuditEvent, AuditOutcome, AuditProcess, AuditRecord};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
@@ -446,6 +446,11 @@ impl<S: Read + Write> Client<S> {
         Self { stream: BufReader::new(stream) }
     }
 
+    /// Ends the conversation and gives the stream back.
+    pub fn into_inner(self) -> S {
+        self.stream.into_inner()
+    }
+
     /// Sends `request` and waits for its answer.
     ///
     /// # Errors
@@ -700,7 +705,7 @@ mod tests {
         let first = client.call(&Request::SshLock { key: Some("work".into()) }).unwrap();
         assert_eq!(first, Response::SshLocked { locked: 1 });
         assert_eq!(client.call(&Request::Stop).unwrap(), Response::Stopping);
-        let sent = String::from_utf8(client.stream.get_ref().received.clone()).unwrap();
+        let sent = String::from_utf8(client.into_inner().received).unwrap();
         assert_eq!(
             sent,
             "{\"version\":1,\"request\":\"ssh-lock\",\"key\":\"work\"}\n{\"version\":1,\"request\":\"stop\"}\n"

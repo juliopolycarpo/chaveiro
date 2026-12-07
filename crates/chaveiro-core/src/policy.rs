@@ -175,6 +175,27 @@ pub enum PromptMode {
     GuiOnly,
 }
 
+impl FromStr for PromptMode {
+    type Err = String;
+
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        match text {
+            "any" => Ok(Self::Any),
+            "gui-only" => Ok(Self::GuiOnly),
+            _ => Err(format!("expected any | gui-only | received: {text:?}")),
+        }
+    }
+}
+
+impl fmt::Display for PromptMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Any => "any",
+            Self::GuiOnly => "gui-only",
+        })
+    }
+}
+
 /// Where a request came from, as classified by the transport and the session binds.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum Origin {
@@ -504,6 +525,17 @@ mod tests {
         assert_eq!(
             "lock".parse::<RelockEvent>().unwrap_err(),
             "expected screen-lock | suspend | logout | received: \"lock\""
+        );
+    }
+
+    #[test]
+    fn prompt_mode_round_trips() {
+        for mode in [PromptMode::Any, PromptMode::GuiOnly] {
+            assert_eq!(mode.to_string().parse::<PromptMode>().unwrap(), mode);
+        }
+        assert_eq!(
+            "tty".parse::<PromptMode>().unwrap_err(),
+            "expected any | gui-only | received: \"tty\""
         );
     }
 

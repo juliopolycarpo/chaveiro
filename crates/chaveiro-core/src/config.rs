@@ -458,11 +458,7 @@ fn validate_key(location: &str, raw: RawKey, problems: &mut Problems) -> Option<
     if origins.as_ref().is_some_and(Vec::is_empty) {
         problems.add(at("origins"), "expected at least one origin | received: []");
     }
-    let prompt = problems.parse(&at("prompt"), raw.prompt.as_deref(), |text| match text {
-        "any" => Ok(PromptMode::Any),
-        "gui-only" => Ok(PromptMode::GuiOnly),
-        _ => Err(format!("expected any | gui-only | received: {text:?}")),
-    });
+    let prompt = problems.parse(&at("prompt"), raw.prompt.as_deref(), PromptMode::from_str);
 
     match raw.source.as_deref().unwrap_or("file") {
         "file" => {

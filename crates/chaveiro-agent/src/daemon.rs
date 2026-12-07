@@ -12,6 +12,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use chaveiro_core::config::{Config, ConfigErrors, expand_home};
 use chaveiro_core::policy::RelockEvent;
+use chaveiro_platform::credentials;
 use chaveiro_platform::ipc::Listener;
 use chaveiro_platform::paths::{Endpoint, Paths};
 use chaveiro_platform::termination::Termination;
@@ -23,9 +24,13 @@ use chaveiro_ssh::origin::Transport;
 use crate::audit_log::{AuditLimits, AuditLog};
 use crate::control::serve_control;
 use crate::diagnostics;
-use crate::keys::{KeyProblem, forwarded_host_candidates, known_hosts_paths, load_file_keys};
+use crate::keys::{
+    KeyProblem, forwarded_host_candidates, in_configured_order, known_hosts_paths, load_file_keys,
+};
 use crate::prompter::ProcessApprover;
 use crate::server::serve;
+use crate::vault::client::ClientAccount;
+use crate::vault::{VaultAccount, VaultService, load_vault_keys};
 
 /// What the daemon needs to know to start.
 #[derive(Debug, Clone)]
@@ -143,6 +148,13 @@ impl fmt::Display for StopReason {
     }
 }
 
+/// The vault the daemon opened at start.
+pub(crate) struct OpenVault {
+    /// The server it belongs to, as the configuration named it then.
+    pub(crate) server: String,
+    pub(crate) service: Arc<VaultService>,
+}
+
 /// What a running daemon is made of. The control channel works on this.
 pub(crate) struct DaemonState {
     pub(crate) options: Options,
@@ -151,6 +163,13 @@ pub(crate) struct DaemonState {
     hosts: Arc<KnownHostsFiles>,
     /// The prompter program in use. It is fixed at start.
     pub(crate) prompter: PathBuf,
+    /// The vault, when the configuration named one at start and it could be opened.
+    pub(crate) vault: Option<OpenVault>,
+    /// Why a configured vault is not there. It is fixed at start, like the vault.
+    vault_failure: Option<VaultFailure>,
+    /// The configuration in effect. Held while the key list is rebuilt, so a reload and a
+    /// change of the vault cannot interleave.
+    config: Mutex<Config>,
     problems: Mutex<Vec<KeyProblem>>,
     pub(crate) started: SystemTime,
     started_at: Instant,
@@ -180,42 +199,155 @@ impl DaemonState {
     /// one it has.
     pub(crate) fn reload(&self) -> Result<usize, StartError> {
         let config = read_configuration(&self.options.config_file)?;
-        let served = self.apply(&config);
-        let configured = prompter_program(&config, &self.options.home);
-        if configured != self.prompter {
-            self.problems.lock().unwrap_or_else(PoisonError::into_inner).push(KeyProblem {
-                name: "agent.prompter".to_owned(),
-                message: format!(
-                    "changed to {}; the daemon keeps using {} until it is restarted",
-                    configured.display(),
-                    self.prompter.display()
-                ),
-            });
-        }
-        Ok(served)
+        Ok(self.apply(config))
     }
 
     /// Makes `config` the configuration in effect. Returns how many keys are served.
-    fn apply(&self, config: &Config) -> usize {
+    fn apply(&self, config: Config) -> usize {
         self.agent.set_settings(AgentSettings {
             prompt_timeout: config.agent.prompt_timeout,
             burst: config.agent.burst,
         });
-        self.hosts.set_extra_candidates(forwarded_host_candidates(config));
+        self.hosts.set_extra_candidates(forwarded_host_candidates(&config));
+        let mut in_effect = self.config.lock().unwrap_or_else(PoisonError::into_inner);
+        *in_effect = config;
+        self.serve_keys_of(&in_effect)
+    }
 
-        let loaded = load_file_keys(config, &self.options.home);
+    /// Builds the key list again from the configuration in effect, after the vault was
+    /// unlocked, locked or synced: its keys and their policies depend on that.
+    pub(crate) fn rebuild_keys(&self) -> usize {
+        let in_effect = self.config.lock().unwrap_or_else(PoisonError::into_inner);
+        self.serve_keys_of(&in_effect)
+    }
+
+    /// Serves the keys `config` names and the ones the vault holds. The caller holds the
+    /// configuration lock.
+    fn serve_keys_of(&self, config: &Config) -> usize {
+        let mut loaded = load_file_keys(config, &self.options.home);
+        if let Some(vault) = &self.vault {
+            let from_vault = load_vault_keys(&vault.service, config, &loaded.entries);
+            loaded.entries.extend(from_vault.entries);
+            loaded.problems.extend(from_vault.problems);
+        }
+        loaded.problems.extend(self.fixed_at_start_problems(config));
         for problem in &loaded.problems {
-            diagnostics::warning(format_args!(
-                "key \"{}\" is not served: {}",
-                problem.name, problem.message
-            ));
+            diagnostics::warning(format_args!("\"{}\": {}", problem.name, problem.message));
         }
         let served = loaded.entries.len();
         diagnostics::info(format_args!("serving {served} key(s) on {}", self.options.paths.agent));
         // A key that is in both sets stays unlocked, unless its new policy forbids it.
-        self.agent.replace_keys(loaded.entries);
+        self.agent.replace_keys(in_configured_order(config, loaded.entries));
         *self.problems.lock().unwrap_or_else(PoisonError::into_inner) = loaded.problems;
         served
+    }
+
+    /// What `config` asks for that a running daemon cannot change: the prompter program
+    /// and the vault are chosen at start.
+    fn fixed_at_start_problems(&self, config: &Config) -> Vec<KeyProblem> {
+        let mut problems = Vec::new();
+        let prompter = prompter_program(config, &self.options.home);
+        if prompter != self.prompter {
+            problems.push(KeyProblem {
+                name: "agent.prompter".to_owned(),
+                message: format!(
+                    "changed to {}; the daemon keeps using {} until it is restarted",
+                    prompter.display(),
+                    self.prompter.display()
+                ),
+            });
+        }
+        if let Some(failure) = &self.vault_failure {
+            problems.push(failure.problem.clone());
+        }
+        let configured = config.vault.as_ref().map(|vault| vault.server.as_str());
+        let at_start = self
+            .vault
+            .as_ref()
+            .map(|vault| vault.server.as_str())
+            .or_else(|| self.vault_failure.as_ref().map(|failure| failure.server.as_str()));
+        if configured != at_start {
+            problems.push(KeyProblem {
+                name: "vault.server".to_owned(),
+                message: format!(
+                    "changed to {}; the daemon keeps {} until it is restarted",
+                    configured.unwrap_or("no vault"),
+                    at_start.unwrap_or("no vault")
+                ),
+            });
+        }
+        problems
+    }
+}
+
+/// A configured vault that could not be opened at start.
+struct VaultFailure {
+    server: String,
+    problem: KeyProblem,
+}
+
+/// The vault as the daemon found it at start.
+#[derive(Default)]
+struct VaultAtStart {
+    vault: Option<OpenVault>,
+    /// Told when the vault's state changes. The other end is in the vault's service.
+    changes: Option<mpsc::Receiver<()>>,
+    failure: Option<VaultFailure>,
+}
+
+/// Parts of the daemon's surroundings that a caller replaces: tests do, to run without a
+/// display and without a server.
+#[derive(Default)]
+pub struct Replacements {
+    /// Asks the user, instead of the prompter program the configuration names.
+    pub approver: Option<Box<dyn Approver>>,
+    /// The account of the vault the configuration names, instead of the vault client.
+    pub vault_account: Option<Box<dyn VaultAccount>>,
+}
+
+impl fmt::Debug for Replacements {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Replacements")
+            .field("approver", &self.approver.is_some())
+            .field("vault_account", &self.vault_account.is_some())
+            .finish()
+    }
+}
+
+/// Opens the vault `config` names, if it names one. A vault that cannot be opened is a
+/// problem to report, never a reason not to serve the key files.
+fn open_vault(
+    config: &Config,
+    options: &Options,
+    replacement: Option<Box<dyn VaultAccount>>,
+) -> VaultAtStart {
+    let Some(configured) = &config.vault else { return VaultAtStart::default() };
+    let server = configured.server.clone();
+    let account: Result<Box<dyn VaultAccount>, _> = match replacement {
+        Some(account) => Ok(account),
+        None => ClientAccount::open(
+            &configured.server,
+            &options.paths.cache_dir.join("vault"),
+            credentials::default_store(&options.paths.state_dir),
+        )
+        .map(|account| Box::new(account) as Box<dyn VaultAccount>),
+    };
+    match account {
+        Ok(account) => {
+            let (changed, changes) = mpsc::channel();
+            let service = VaultService::new(account, changed);
+            diagnostics::info(format_args!("vault {server}: {}", service.state()));
+            VaultAtStart {
+                vault: Some(OpenVault { server, service }),
+                changes: Some(changes),
+                failure: None,
+            }
+        }
+        Err(error) => {
+            let message = format!("(vault {server}): expected to open it | received: {error}");
+            let problem = KeyProblem { name: "vault".to_owned(), message };
+            VaultAtStart { failure: Some(VaultFailure { server, problem }), ..Default::default() }
+        }
     }
 }
 
@@ -323,6 +455,15 @@ impl Daemon {
         options: &Options,
         approver: Option<Box<dyn Approver>>,
     ) -> Result<Self, StartError> {
+        Self::start_replacing(options, Replacements { approver, vault_account: None })
+    }
+
+    /// Like [`Daemon::start`], with some of the daemon's surroundings replaced.
+    pub fn start_replacing(
+        options: &Options,
+        replacements: Replacements,
+    ) -> Result<Self, StartError> {
+        let Replacements { approver, vault_account } = replacements;
         let config = read_configuration(&options.config_file)?;
 
         // Bind first: it is what tells a second daemon from the first, before either
@@ -363,6 +504,9 @@ impl Daemon {
             Box::new(SystemClock),
         ));
 
+        let VaultAtStart { vault, changes: vault_changes, failure: vault_failure } =
+            open_vault(&config, options, vault_account);
+
         let (stop, stopped) = mpsc::channel();
         let state = Arc::new(DaemonState {
             options: options.clone(),
@@ -370,12 +514,29 @@ impl Daemon {
             audit,
             hosts,
             prompter,
+            vault,
+            vault_failure,
+            config: Mutex::new(Config::default()),
             problems: Mutex::new(Vec::new()),
             started: SystemTime::now(),
             started_at: Instant::now(),
             stop: Mutex::new(stop),
         });
-        state.apply(&config);
+        state.apply(config);
+
+        if let Some(changes) = vault_changes {
+            let state = Arc::clone(&state);
+            thread::Builder::new()
+                .name("vault-changes".to_owned())
+                .spawn(move || {
+                    // The sender lives in the vault's service, which the state keeps: the
+                    // loop ends with the process.
+                    for () in changes {
+                        state.rebuild_keys();
+                    }
+                })
+                .map_err(StartError::Thread)?;
+        }
 
         spawn_listener("agent-listener", &state, move |state| {
             serve(&agent_listener, Transport::Local, &state.agent)
@@ -471,6 +632,7 @@ fn start_session_monitor(agent: &Arc<Agent>) -> Option<SessionMonitor> {
 pub(crate) mod tests {
     use std::io::{Read, Write};
 
+    use chaveiro_core::policy::{Gate, KeyPolicy};
     use chaveiro_platform::display::DisplayEnvironment;
     use chaveiro_platform::ipc::Stream;
     use chaveiro_platform::paths::System;
@@ -479,6 +641,7 @@ pub(crate) mod tests {
 
     use super::*;
     use crate::test_support::scripted_prompter;
+    use crate::vault::tests::{FakeVaultAccount, MASTER_PASSWORD};
 
     /// A daemon environment in a temporary directory: its own endpoints, a copy of one
     /// encrypted key fixture and a configuration that names the scripted prompter.
@@ -638,6 +801,130 @@ pub(crate) mod tests {
         assert!(lines[0].contains(r#""purpose":"signature file""#), "received: {}", lines[0]);
         assert!(lines[0].contains(r#""origin":"local""#), "received: {}", lines[0]);
         assert!(lines[1].contains(r#""approval":"none""#), "received: {}", lines[1]);
+    }
+
+    const VAULT_SECTION: &str = "\n[vault]\nserver = \"https://vault.example.com\"\n";
+
+    /// Starts a daemon whose vault is `account` and whose prompter follows `script`.
+    fn start_with_vault(sandbox: &Sandbox, script: &str, account: FakeVaultAccount) -> Daemon {
+        let replacements =
+            Replacements { approver: scripted(script), vault_account: Some(Box::new(account)) };
+        Daemon::start_replacing(&sandbox.options, replacements).unwrap()
+    }
+
+    /// Waits for `holds`: the key list follows the vault on a thread of its own.
+    fn eventually(what: &str, holds: impl Fn() -> bool) {
+        for _ in 0..300 {
+            if holds() {
+                return;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        panic!("({what}): expected it within 3 s | received: not yet");
+    }
+
+    fn sign_a_file_with(sandbox: &Sandbox, key_blob: &[u8]) -> Vec<u8> {
+        let mut data = b"SSHSIG".to_vec();
+        Writer::new(&mut data).string(b"file").string(b"").string(b"sha512").string(&[7; 64]);
+        let mut sign = Vec::new();
+        Writer::new(&mut sign).u8(13).string(key_blob).string(&data).u32(0);
+        sandbox.request(&sign)
+    }
+
+    #[test]
+    fn a_vault_key_signs_after_the_master_password_and_then_follows_its_own_policy() {
+        let config = format!("{}{VAULT_SECTION}", config_with_key("work"));
+        let sandbox = Sandbox::new("vault-sign", &config);
+        // The item asks for nothing more once the vault is unlocked.
+        let carried = KeyPolicy { gate: Gate::None, ..KeyPolicy::vault_default() };
+        let account = FakeVaultAccount::locked().with_key("item-1", "deploy", carried);
+        let daemon = start_with_vault(&sandbox, &format!("secret:{MASTER_PASSWORD}"), account);
+        let vault_key = || daemon.agent().statuses().into_iter().find(|key| key.name == "deploy");
+
+        let keys = listed_keys(&sandbox.request(&[11]));
+        let names: Vec<&str> = keys.iter().map(|(_, name)| name.as_str()).collect();
+        assert_eq!(names, ["work", "deploy"]);
+        // Listed from a locked vault: the cautious default, whatever the item says.
+        let listed = vault_key().unwrap();
+        assert_eq!(listed.kind, chaveiro_prompt_proto::KeySource::Vault);
+        assert_eq!(listed.state, KeyState::Locked);
+        assert_eq!(listed.policy, KeyPolicy::vault_default());
+
+        let reply = sign_a_file_with(&sandbox, &keys[1].0);
+        assert_eq!(reply[0], 14, "(reply): expected SIGN_RESPONSE 14 | received: {reply:?}");
+        let audit = fs::read_to_string(sandbox.options.paths.audit_log()).unwrap();
+        assert!(audit.contains(r#""approval":"master-password""#), "received: {audit}");
+        assert!(audit.contains(r#""subject":"deploy""#), "received: {audit}");
+
+        // The whole vault is unlocked now, and the list is rebuilt with the item's policy.
+        eventually("the key list rebuilt after the unlock", || {
+            vault_key().is_some_and(|key| key.policy.gate == Gate::None)
+        });
+        assert_eq!(vault_key().unwrap().state, KeyState::Unlocked { remaining: None });
+        assert_eq!(sign_a_file_with(&sandbox, &keys[1].0)[0], 14);
+        let audit = fs::read_to_string(sandbox.options.paths.audit_log()).unwrap();
+        assert!(
+            audit.lines().last().unwrap().contains(r#""approval":"none""#),
+            "received: {audit}"
+        );
+
+        // Locking the vault takes the key and its policy back.
+        assert!(daemon.state.vault.as_ref().unwrap().service.lock());
+        eventually("the key list rebuilt after the lock", || {
+            vault_key().is_some_and(|key| key.policy == KeyPolicy::vault_default())
+        });
+        assert_eq!(vault_key().unwrap().state, KeyState::Locked);
+    }
+
+    #[test]
+    fn vault_keys_take_their_place_in_the_configured_order() {
+        let config = format!(
+            "[agent]\nprompter = \"{{prompter}}\"\n{VAULT_SECTION}\n\
+             [keys.infra]\nsource = \"vault\"\nitem = \"deploy\"\n\n\
+             [keys.work]\npath = \"~/id_ed25519\"\ngate = \"none\"\n"
+        );
+        let sandbox = Sandbox::new("vault-order", &config);
+        let account =
+            FakeVaultAccount::locked().with_key("item-1", "deploy", KeyPolicy::vault_default());
+        let daemon = start_with_vault(&sandbox, "deny", account);
+
+        let names: Vec<String> =
+            daemon.agent().statuses().into_iter().map(|key| key.name).collect();
+        assert_eq!(names, ["infra", "work"]);
+        assert!(daemon.state.problems().is_empty(), "received: {:?}", daemon.state.problems());
+    }
+
+    #[test]
+    fn a_vault_that_does_not_open_is_reported_and_the_key_files_are_served() {
+        let config = format!("{}{VAULT_SECTION}", config_with_key("work"));
+        let sandbox = Sandbox::new("vault-broken", &config);
+        // A file where the vault's cache directory belongs.
+        fs::create_dir_all(&sandbox.options.paths.cache_dir).unwrap();
+        fs::write(sandbox.options.paths.cache_dir.join("vault"), b"in the way").unwrap();
+
+        let daemon = Daemon::start_with(&sandbox.options, scripted("deny")).unwrap();
+
+        assert_eq!(daemon.agent().statuses().len(), 1);
+        let problems = daemon.state.problems();
+        assert_eq!(problems.len(), 1, "received: {problems:?}");
+        assert_eq!(problems[0].name, "vault");
+        assert!(
+            problems[0]
+                .message
+                .starts_with("(vault https://vault.example.com): expected to open it | received: "),
+            "received: {}",
+            problems[0].message
+        );
+
+        // The vault is chosen at start: a reload reports a change and keeps what it has.
+        sandbox.write_config(&config_with_key("work"));
+        daemon.state.reload().unwrap();
+        let problems = daemon.state.problems();
+        let changed = problems.iter().find(|problem| problem.name == "vault.server").unwrap();
+        assert_eq!(
+            changed.message,
+            "changed to no vault; the daemon keeps https://vault.example.com until it is restarted"
+        );
     }
 
     #[test]

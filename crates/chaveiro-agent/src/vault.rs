@@ -56,6 +56,24 @@ impl VaultState {
     }
 }
 
+impl fmt::Display for VaultState {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let (state, account, login_required) = match self {
+            Self::LoggedOut { reason: None } => return f.write_str("logged out"),
+            Self::LoggedOut { reason: Some(reason) } => {
+                return write!(f, "logged out ({reason})");
+            }
+            Self::Locked { email, login_required } => ("locked", email, *login_required),
+            Self::Unlocked { email, login_required } => ("unlocked", email, *login_required),
+        };
+        write!(f, "{state}, {account}")?;
+        if login_required {
+            f.write_str(", needs a new login to sync")?;
+        }
+        Ok(())
+    }
+}
+
 /// One SSH key item of the vault.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VaultSshKey {
@@ -580,6 +598,28 @@ pub(crate) mod tests {
         service.prove_password(MASTER_PASSWORD).unwrap();
         assert!(service.state().is_unlocked());
         assert!(changes.try_recv().is_err(), "(check only): expected no change announced");
+    }
+
+    #[test]
+    fn states_read_as_a_line_for_the_log() {
+        let cases = [
+            (VaultState::LoggedOut { reason: None }, "logged out"),
+            (
+                VaultState::LoggedOut { reason: Some("the cache is gone".into()) },
+                "logged out (the cache is gone)",
+            ),
+            (
+                VaultState::Locked { email: "ana@example.com".into(), login_required: false },
+                "locked, ana@example.com",
+            ),
+            (
+                VaultState::Unlocked { email: "ana@example.com".into(), login_required: true },
+                "unlocked, ana@example.com, needs a new login to sync",
+            ),
+        ];
+        for (state, line) in cases {
+            assert_eq!(state.to_string(), line);
+        }
     }
 
     #[test]

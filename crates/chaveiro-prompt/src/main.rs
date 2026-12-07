@@ -105,6 +105,7 @@ fn ask(request_file: Option<&Path>) -> Result<(), String> {
         window: window.as_weak(),
         session: Mutex::new(Session::new(&request, io::stdout(), from_daemon)),
         shown: Instant::now(),
+        decline_label: prompt_view.decline_label,
         failure: Mutex::new(None),
     });
 
@@ -210,6 +211,8 @@ fn show_view(window: &PromptWindow, prompt_view: &PromptView) {
     window.set_warning(prompt_view.warning.as_str().into());
     window.set_ask_secret(prompt_view.secret_label.is_some());
     window.set_secret_label(prompt_view.secret_label.as_deref().unwrap_or_default().into());
+    window.set_secret_shown(prompt_view.secret_shown);
+    window.set_deny_label(prompt_view.decline_label.into());
     let choices: Vec<SharedString> =
         prompt_view.retention.iter().map(|option| option.label.as_str().into()).collect();
     window.set_retention_choices(ModelRc::new(VecModel::from(choices)));
@@ -249,6 +252,8 @@ struct Dialog {
     session: Mutex<Session<Stdout>>,
     /// When the window was put on screen.
     shown: Instant,
+    /// The word on the button that refuses, before the countdown is added to it.
+    decline_label: &'static str,
     /// Why the prompter failed, when it did.
     failure: Mutex<Option<String>>,
 }
@@ -291,9 +296,8 @@ impl Dialog {
         if let Some(window) = self.window.upgrade() {
             // Rounded up, so the count reaches zero when the time does.
             let seconds = left.as_millis().div_ceil(1000);
-            window.set_deny_label(
-                view::deny_label(u64::try_from(seconds).unwrap_or(u64::MAX)).into(),
-            );
+            let seconds = u64::try_from(seconds).unwrap_or(u64::MAX);
+            window.set_deny_label(view::deny_label(self.decline_label, seconds).into());
         }
     }
 

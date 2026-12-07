@@ -69,6 +69,9 @@ pub struct PromptRequest {
     /// When present, the prompter offers "allow this process for N seconds".
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub burst_seconds: Option<u32>,
+    /// Where the code of an [`Ask::Code`] request comes from. Absent for other requests.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code_source: Option<CodeSource>,
     /// Milliseconds the user has, counted from when the prompter receives the request. A
     /// relative value keeps the two processes independent of wall-clock adjustments.
     pub timeout_ms: u64,
@@ -84,6 +87,10 @@ pub enum Ask {
     Passphrase,
     /// The master password of the vault. Typing it is the approval.
     MasterPassword,
+    /// A one-time code for the second step of a login. [`PromptRequest::code_source`] says
+    /// where the user finds it. The code is short-lived, so the prompter may show it as it
+    /// is typed.
+    Code,
 }
 
 impl Ask {
@@ -172,6 +179,29 @@ pub enum Action {
     Reveal,
     /// Unlock for later use, with no single operation behind it.
     Unlock,
+    /// Log in to the account on this device: the vault is downloaded and unlocked.
+    Login,
+}
+
+/// Where the user finds the code an [`Ask::Code`] request asks for.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(
+    tag = "type",
+    rename_all = "kebab-case",
+    rename_all_fields = "kebab-case",
+    deny_unknown_fields
+)]
+pub enum CodeSource {
+    /// An authenticator app.
+    Authenticator,
+    /// An email the server sent as the second step.
+    Email {
+        /// The address it went to, as far as the server reveals it: `j***@example.com`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        address: Option<String>,
+    },
+    /// An email the server sent because it has not seen this device before.
+    NewDevice,
 }
 
 /// Where a request came from.
@@ -417,6 +447,7 @@ mod tests {
                 default: "8h".into(),
             }),
             burst_seconds: Some(30),
+            code_source: None,
             timeout_ms: 90_000,
         }
     }
@@ -565,5 +596,45 @@ mod tests {
         assert!(!Ask::Confirm.needs_secret());
         assert!(Ask::Passphrase.needs_secret());
         assert!(Ask::MasterPassword.needs_secret());
+        assert!(Ask::Code.needs_secret());
+    }
+
+    #[test]
+    fn a_login_code_request_says_where_the_code_comes_from() {
+        let request = PromptRequest {
+            ask: Ask::Code,
+            subject: Subject::Vault {
+                account: "ana@example.com".into(),
+                server: "vault.example.com".into(),
+            },
+            action: Action::Login,
+            code_source: Some(CodeSource::Email { address: Some("a***@example.com".into()) }),
+            retention: None,
+            burst_seconds: None,
+            ..login_request()
+        };
+
+        let json = serde_json::to_string(&request).unwrap();
+
+        assert!(json.contains(r#""ask":"code""#), "received: {json}");
+        assert!(json.contains(r#""action":{"type":"login"}"#), "received: {json}");
+        assert!(
+            json.contains(r#""code-source":{"type":"email","address":"a***@example.com"}"#),
+            "received: {json}"
+        );
+        assert_eq!(serde_json::from_str::<PromptRequest>(&json).unwrap(), request);
+    }
+
+    #[test]
+    fn code_sources_have_stable_names() {
+        let cases = [
+            (CodeSource::Authenticator, r#"{"type":"authenticator"}"#),
+            (CodeSource::Email { address: None }, r#"{"type":"email"}"#),
+            (CodeSource::NewDevice, r#"{"type":"new-device"}"#),
+        ];
+        for (source, json) in cases {
+            assert_eq!(serde_json::to_string(&source).unwrap(), json);
+            assert_eq!(serde_json::from_str::<CodeSource>(json).unwrap(), source);
+        }
     }
 }

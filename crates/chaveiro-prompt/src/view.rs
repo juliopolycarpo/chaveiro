@@ -5,7 +5,9 @@
 //! [`describe`] turns a request into everything the window shows. It is the only place
 //! that decides wording, so the text can be read and tested without opening a window.
 
-use chaveiro_prompt_proto::{Action, Ask, KeySource, Origin, Process, PromptRequest, Subject};
+use chaveiro_prompt_proto::{
+    Action, Ask, CodeSource, KeySource, Origin, Process, PromptRequest, Subject,
+};
 
 /// The picture next to the headline.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -53,12 +55,18 @@ pub struct PromptView {
     pub warning: String,
     /// Label of the password field, when the request asks for a secret.
     pub secret_label: Option<String>,
+    /// True when what is typed in that field is shown instead of dots: a one-time code is
+    /// read off another screen and is worthless a minute later.
+    pub secret_shown: bool,
     /// The retentions on offer, shortest first; empty when the user has no choice.
     pub retention: Vec<RetentionOption>,
     /// Index of the retention selected when the window opens.
     pub retention_default: usize,
     /// Text of the button that approves.
     pub approve_label: &'static str,
+    /// Text of the button that refuses: `Deny` for a request somebody else made, `Cancel`
+    /// for something the user set out to do.
+    pub decline_label: &'static str,
     /// Text of the "allow this process for a while" button, when the request offers it.
     pub burst_label: Option<String>,
 }
@@ -111,10 +119,16 @@ pub fn describe(request: &PromptRequest) -> PromptView {
         emblem,
         facts,
         warning: warning(&request.origin, unrecognized),
-        secret_label: secret_label(request.ask, &request.subject),
+        secret_label: secret_label(request),
+        secret_shown: request.ask == Ask::Code,
         retention,
         retention_default,
-        approve_label: if matches!(request.action, Action::Unlock) { "Unlock" } else { "Allow" },
+        approve_label: match request.action {
+            Action::Unlock => "Unlock",
+            Action::Login => "Log in",
+            _ => "Allow",
+        },
+        decline_label: decline_label(&request.action),
         burst_label: request.burst_seconds.map(|seconds| {
             let span = human_span(u64::from(seconds), "s");
             match &request.process {
@@ -147,6 +161,19 @@ fn headline(action: &Action, subject: &Subject) -> String {
             Subject::VaultField { item, .. } => format!("Unlock {item}?"),
             Subject::Vault { .. } => "Unlock the vault?".into(),
         },
+        Action::Login => match subject {
+            Subject::Vault { server, .. } => format!("Log in to {server}?"),
+            Subject::SshKey { .. } | Subject::VaultField { .. } => "Log in?".into(),
+        },
+    }
+}
+
+/// The word on the button that refuses. Unlocking and logging in are things the user set
+/// out to do, so there is nobody to deny.
+fn decline_label(action: &Action) -> &'static str {
+    match action {
+        Action::Unlock | Action::Login => "Cancel",
+        _ => "Deny",
     }
 }
 
@@ -234,16 +261,25 @@ fn warning(origin: &Origin, unrecognized: bool) -> String {
     about_action.into_iter().chain(about_origin).collect::<Vec<_>>().join(" ")
 }
 
-fn secret_label(ask: Ask, subject: &Subject) -> Option<String> {
-    match ask {
+fn secret_label(request: &PromptRequest) -> Option<String> {
+    match request.ask {
         Ask::Confirm => None,
-        Ask::Passphrase => Some(match subject {
+        Ask::Passphrase => Some(match &request.subject {
             Subject::SshKey { name, .. } => format!("Passphrase for {name}"),
             Subject::VaultField { .. } | Subject::Vault { .. } => "Passphrase".to_owned(),
         }),
-        Ask::MasterPassword => Some(match subject {
+        Ask::MasterPassword => Some(match &request.subject {
             Subject::Vault { account, .. } => format!("Master password for {account}"),
             Subject::SshKey { .. } | Subject::VaultField { .. } => "Master password".to_owned(),
+        }),
+        Ask::Code => Some(match &request.code_source {
+            Some(CodeSource::Authenticator) => "Code from your authenticator app".to_owned(),
+            Some(CodeSource::Email { address: Some(address) }) => {
+                format!("Code sent to {address}")
+            }
+            Some(CodeSource::Email { address: None }) => "Code sent to your email".to_owned(),
+            Some(CodeSource::NewDevice) => "Code from the email about a new device".to_owned(),
+            None => "Code".to_owned(),
         }),
     }
 }
@@ -289,14 +325,15 @@ fn human_span(amount: u64, unit: &str) -> String {
     }
 }
 
-/// Text of the deny button `remaining_seconds` before the dialog closes by itself. The
-/// countdown shows only near the end, so the dialog stays still for as long as it can.
+/// Text of the button that refuses, `remaining_seconds` before the dialog closes by
+/// itself: `word` (see [`PromptView::decline_label`]) and, near the end, the countdown. It
+/// shows only then, so the dialog stays still for as long as it can.
 #[must_use]
-pub fn deny_label(remaining_seconds: u64) -> String {
+pub fn deny_label(word: &str, remaining_seconds: u64) -> String {
     if remaining_seconds <= COUNTDOWN_SECONDS {
-        format!("Deny \u{b7} {remaining_seconds} s")
+        format!("{word} \u{b7} {remaining_seconds} s")
     } else {
-        "Deny".to_owned()
+        word.to_owned()
     }
 }
 
@@ -337,6 +374,7 @@ mod tests {
                 default: "8h".into(),
             }),
             burst_seconds: None,
+            code_source: None,
             timeout_ms: 100_000,
         }
     }
@@ -557,7 +595,62 @@ mod tests {
         assert_eq!(view.subject, "ana@example.com · vault.example.com");
         assert_eq!(view.emblem, Emblem::Vault);
         assert_eq!(view.secret_label.as_deref(), Some("Master password for ana@example.com"));
+        assert!(!view.secret_shown, "(master password): expected it hidden as it is typed");
         assert_eq!(view.approve_label, "Unlock");
+        assert_eq!(view.decline_label, "Cancel");
+    }
+
+    fn vault_login_request(ask: Ask, code_source: Option<CodeSource>) -> PromptRequest {
+        PromptRequest {
+            ask,
+            action: Action::Login,
+            subject: Subject::Vault {
+                account: "ana@example.com".into(),
+                server: "vault.example.com".into(),
+            },
+            code_source,
+            ..login_request()
+        }
+    }
+
+    #[test]
+    fn vault_login_asks_for_the_master_password_and_can_be_cancelled() {
+        let view = describe(&vault_login_request(Ask::MasterPassword, None));
+
+        assert_eq!(view.headline, "Log in to vault.example.com?");
+        assert_eq!(view.subject, "ana@example.com · vault.example.com");
+        assert_eq!(view.emblem, Emblem::Vault);
+        assert_eq!(view.secret_label.as_deref(), Some("Master password for ana@example.com"));
+        assert_eq!(view.approve_label, "Log in");
+        assert_eq!(view.decline_label, "Cancel");
+    }
+
+    #[test]
+    fn a_code_is_asked_for_by_where_it_comes_from_and_shown_as_typed() {
+        let cases = [
+            (Some(CodeSource::Authenticator), "Code from your authenticator app"),
+            (
+                Some(CodeSource::Email { address: Some("a***@example.com".into()) }),
+                "Code sent to a***@example.com",
+            ),
+            (Some(CodeSource::Email { address: None }), "Code sent to your email"),
+            (Some(CodeSource::NewDevice), "Code from the email about a new device"),
+            (None, "Code"),
+        ];
+        for (source, label) in cases {
+            let view = describe(&vault_login_request(Ask::Code, source.clone()));
+            assert_eq!(view.secret_label.as_deref(), Some(label), "(code source {source:?})");
+            assert!(view.secret_shown, "(code): expected it shown as it is typed");
+            assert_eq!(view.headline, "Log in to vault.example.com?");
+        }
+    }
+
+    #[test]
+    fn a_request_somebody_else_made_is_denied_not_cancelled() {
+        assert_eq!(describe(&login_request()).decline_label, "Deny");
+        let mut reveal = login_request();
+        reveal.action = Action::Reveal;
+        assert_eq!(describe(&reveal).decline_label, "Deny");
     }
 
     #[test]
@@ -670,9 +763,11 @@ mod tests {
 
     #[test]
     fn deny_button_counts_down_only_near_the_end() {
-        assert_eq!(deny_label(100), "Deny");
-        assert_eq!(deny_label(16), "Deny");
-        assert_eq!(deny_label(15), "Deny · 15 s");
-        assert_eq!(deny_label(0), "Deny · 0 s");
+        assert_eq!(deny_label("Deny", 100), "Deny");
+        assert_eq!(deny_label("Deny", 16), "Deny");
+        assert_eq!(deny_label("Deny", 15), "Deny · 15 s");
+        assert_eq!(deny_label("Deny", 0), "Deny · 0 s");
+        assert_eq!(deny_label("Cancel", 100), "Cancel");
+        assert_eq!(deny_label("Cancel", 3), "Cancel · 3 s");
     }
 }

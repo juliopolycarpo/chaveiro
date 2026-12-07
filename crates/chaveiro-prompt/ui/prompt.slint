@@ -124,6 +124,8 @@ component SecretEntry inherits VerticalLayout {
     in property <string> label;
     in property <string> error;
     in property <bool> busy;
+    // Show what is typed, for a one-time code read off another screen.
+    in property <bool> shown;
     // The host bumps this to ask for a fresh attempt.
     in property <int> attempt;
     in-out property <string> text <=> input.text;
@@ -147,7 +149,7 @@ component SecretEntry inherits VerticalLayout {
     }
 
     input := LineEdit {
-        input-type: password;
+        input-type: root.shown ? InputType.text : InputType.password;
         enabled: !root.busy;
         accessible-label: root.label;
         accepted => {
@@ -177,6 +179,8 @@ export component PromptWindow inherits Window {
 
     in property <bool> ask-secret;
     in property <string> secret-label;
+    // True when the secret is a one-time code, shown as it is typed.
+    in property <bool> secret-shown;
     in property <string> error;
     in property <int> attempt;
     // True while the host waits for the daemon to check an answer.
@@ -302,6 +306,7 @@ export component PromptWindow inherits Window {
 
             if root.ask-secret: SecretEntry {
                 label: root.secret-label;
+                shown: root.secret-shown;
                 error: root.error;
                 busy: root.busy;
                 attempt: root.attempt;

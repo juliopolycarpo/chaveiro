@@ -14,6 +14,7 @@
 //! - [`keys`]: loading the configured keys.
 //! - [`audit_log`]: the audit log on disk.
 //! - [`diagnostics`]: the daemon's own log.
+//! - [`vault`]: the vault account and the SSH keys it holds.
 //! - [`hardening`]: keeping the daemon's memory to itself.
 //! - [`arguments`]: the command line.
 
@@ -33,3 +34,4 @@ pub mod server;
 #[cfg(test)]
 mod test_support;
 pub mod timestamp;
+pub mod vault;

@@ -154,8 +154,7 @@ pub struct SshKeySummary {
     /// can delete a field without detection, which returns that setting to the default.
     /// The local configuration is the authority.
     pub policy: KeyPolicy,
-    /// The `chaveiro.*` fields as stored (name, value), to rebuild the policy from a
-    /// cache.
+    /// The `chaveiro.*` fields as stored (name, value), for display.
     pub policy_fields: Vec<(String, String)>,
 }
 

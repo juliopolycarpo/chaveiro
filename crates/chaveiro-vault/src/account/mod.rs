@@ -8,9 +8,10 @@
 //! - logged out: no usable cache. A cache that is corrupt, of another format or of
 //!   another server also reads as logged out, with the reason;
 //! - locked: a cache, no keys in memory. The SSH key list ([`Account::ssh_keys`]) comes
-//!   from the cache's cleartext index; [`Account::unlock`] needs only the master password
-//!   and no network;
-//! - unlocked: the keys and a [`Vault`] in memory.
+//!   from the cache's cleartext index, which is unauthenticated and carries no policy;
+//!   [`Account::unlock`] needs only the master password and no network;
+//! - unlocked: the keys and a [`Vault`] in memory. The SSH key list and every key's
+//!   policy come from the decrypted vault.
 //!
 //! Tokens go to a [`TokenStore`]. The master password and the keys derived from it are
 //! never stored; the cache holds only what the server sent, plus the index described in
@@ -24,7 +25,6 @@ use std::fmt;
 use std::io::Write;
 use std::path::Path;
 
-use chaveiro_core::policy::KeyPolicy;
 use rand_core::CryptoRng;
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
@@ -44,7 +44,7 @@ use crate::crypto::CryptoError;
 use crate::crypto::kdf::{Kdf, KdfComparison, KdfShortfall, MasterKey};
 use crate::crypto::unlock::{decrypt_user_key, unlock_with_user_key};
 use crate::model::wire::{KdfRecord, SyncResponse};
-use crate::model::{Vault, VaultError, parse_sync, policy_from_fields};
+use crate::model::{Vault, VaultError, parse_sync};
 
 /// Token store entry of the login session.
 const SESSION: &str = "session";
@@ -127,7 +127,10 @@ pub struct Report {
     pub warnings: Vec<AccountWarning>,
 }
 
-/// An SSH key item as the cache lists it, available while locked.
+/// An SSH key item to list, available while locked.
+///
+/// It has no policy on purpose: while locked it comes from an index anyone with access to
+/// the cache directory can edit. The policy is in the decrypted vault only.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SshKeyEntry {
     /// Item id.
@@ -138,10 +141,6 @@ pub struct SshKeyEntry {
     pub public_key: Option<String>,
     /// `SHA256:…`, when the item has a well-formed one.
     pub fingerprint: Option<String>,
-    /// The policy from the item's `chaveiro.*` fields.
-    pub policy: KeyPolicy,
-    /// Policy fields that did not parse.
-    pub warnings: Vec<String>,
 }
 
 /// Why an account operation failed. Never carries a password, token or key.
@@ -420,8 +419,13 @@ where
         }
     }
 
-    /// The SSH key items of the last sync, from the cache index; available locked or
-    /// unlocked, empty when logged out.
+    /// The SSH key items to list, empty when logged out.
+    ///
+    /// While locked they come from the cache's cleartext index, which any process that can
+    /// write the cache directory can edit: good for listing public keys, never for
+    /// deciding anything. Once unlocked they come from the decrypted vault. The entries
+    /// carry no policy either way; the policy of a key is in its
+    /// [`crate::model::SshKeySummary`], from [`Account::vault`].
     #[must_use]
     pub fn ssh_keys(&self) -> Vec<SshKeyEntry> {
         let index = match &self.state {
@@ -431,16 +435,11 @@ where
         index
             .ssh_keys
             .iter()
-            .map(|key| {
-                let (policy, warnings) = policy_from_fields(&key.policy_fields, false);
-                SshKeyEntry {
-                    id: key.id.clone(),
-                    name: key.name.clone(),
-                    public_key: key.public_key.clone(),
-                    fingerprint: key.fingerprint.clone(),
-                    policy,
-                    warnings,
-                }
+            .map(|key| SshKeyEntry {
+                id: key.id.clone(),
+                name: key.name.clone(),
+                public_key: key.public_key.clone(),
+                fingerprint: key.fingerprint.clone(),
             })
             .collect()
     }
@@ -578,7 +577,7 @@ where
         let State::Locked { login_required, .. } = self.state else {
             return Err(self.wrong_state("unlock", "locked"));
         };
-        let (index, sync) = match self.cache.load() {
+        let (mut index, sync) = match self.cache.load() {
             Ok(loaded) => loaded,
             Err(CacheProblem::Empty) => {
                 self.state = State::LoggedOut { reason: None };
@@ -594,6 +593,9 @@ where
         let user_key = decrypt_user_key(&master_key, &index.wrapped_user_key)?;
         let account = unlock_with_user_key(user_key, &index.account_keys.as_wrapped())?;
         let vault = Vault::from_sync_json(&sync, account, &mut self.rng)?;
+        // The index is cleartext anyone with access to the directory can edit; once the
+        // vault is decrypted and authenticated, the key list comes from it instead.
+        index.ssh_keys = ssh_index(&vault);
         self.state = State::Unlocked { index, vault: Box::new(vault), login_required };
         Ok(Report { warnings: kdf_warnings(kdf, false) })
     }
@@ -927,7 +929,6 @@ fn ssh_index(vault: &Vault) -> Vec<CachedSshKey> {
                 name: item.name.clone(),
                 public_key: ssh.public_key.clone(),
                 fingerprint: ssh.fingerprint.clone(),
-                policy_fields: ssh.policy_fields.clone(),
             })
         })
         .collect()

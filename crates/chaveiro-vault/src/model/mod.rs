@@ -31,7 +31,6 @@ mod summary;
 mod vault;
 pub(crate) mod wire;
 
-pub(crate) use policy::policy_from_fields;
 pub(crate) use vault::parse_sync;
 
 pub use summary::{

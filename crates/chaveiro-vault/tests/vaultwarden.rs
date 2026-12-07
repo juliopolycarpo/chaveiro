@@ -20,7 +20,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
-use chaveiro_core::policy::{Gate, OriginRule};
+use chaveiro_core::policy::{Gate, OriginRule, PromptMode};
 use chaveiro_vault::account::{
     Account, AccountError, AccountStatus, AccountWarning, KdfChange, MemoryTokenStore, SystemClock,
     SystemRng, system_rng,
@@ -369,10 +369,18 @@ fn password_login_reads_every_item_type_and_unlocks_offline() {
     assert_eq!(keys.len(), 1);
     assert_eq!(keys[0].public_key.as_deref(), Some(SSH_PUBLIC_KEY));
     assert_eq!(keys[0].fingerprint.as_deref(), Some(SSH_FINGERPRINT));
-    assert_eq!(keys[0].policy.gate, Gate::None);
-    assert_eq!(keys[0].policy.origins, [OriginRule::Local, OriginRule::Wsl]);
-    assert!(!keys[0].policy.burst);
-    assert_eq!(keys[0].warnings.len(), 1, "the invalid prompt value: {:?}", keys[0].warnings);
+    let ssh_summary = vault.item(&ssh).unwrap();
+    let policy = &ssh_summary.ssh_key.as_ref().unwrap().policy;
+    assert_eq!(policy.gate, Gate::None);
+    assert_eq!(policy.origins, [OriginRule::Local, OriginRule::Wsl]);
+    assert!(!policy.burst);
+    assert_eq!(policy.prompt, PromptMode::GuiOnly, "the invalid prompt value is strict");
+    assert_eq!(
+        ssh_summary.warnings.len(),
+        1,
+        "the invalid prompt value: {:?}",
+        ssh_summary.warnings
+    );
 
     account.sync().unwrap();
     account.lock();

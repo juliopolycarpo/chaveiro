@@ -549,6 +549,20 @@ fn session_retention_has_no_expiry() {
     assert_eq!(harness.agent.sweep(), None);
 }
 
+/// Regression: a retention too large to add to the clock, such as a synced
+/// `18446744073709551615s`, panicked inside the agent's state lock.
+#[test]
+fn a_retention_past_the_end_of_the_clock_lasts_the_session() {
+    let huge = Retention::For(Duration::from_secs(u64::MAX));
+    let harness = Harness::with_key("id_ed25519", policy(Gate::None, huge));
+    harness.approver.answer(Answer::secret(PASSPHRASE));
+    let data = sshsig_data("git");
+    let mut connection = harness.local();
+    assert_signed(&call(&mut connection, sign_request(&ed25519(), &data, 0)), &ed25519(), &data);
+    assert_eq!(harness.agent.statuses()[0].state, KeyState::Unlocked { remaining: None });
+    assert_eq!(harness.agent.sweep(), None);
+}
+
 #[test]
 fn sweep_wipes_expired_keys_and_reports_the_next_expiry() {
     let mut harness = Harness::new();

@@ -28,7 +28,12 @@ pub const USER_AGENT: &str = concat!("chaveiro/", env!("CARGO_PKG_VERSION"));
 pub const RESPONSE_LIMIT: usize = 1 << 20;
 
 /// Largest sync response accepted. A sync carries every item, so it can be large.
-pub const SYNC_RESPONSE_LIMIT: usize = 64 << 20;
+///
+/// The whole body is parsed into a `serde_json::Value` before items are read, and a body of
+/// tiny values (`[0,0,…]`, `{}` lists) grows about 16 times in that form, more while its
+/// vectors double. 32 MiB keeps that worst case near half a GiB; a real item takes 1 to 2
+/// KiB on the wire, so the limit still fits about 16 000 items.
+pub const SYNC_RESPONSE_LIMIT: usize = 32 << 20;
 
 /// `client_id` of the password and refresh grants.
 const CLIENT_ID: &str = "desktop";

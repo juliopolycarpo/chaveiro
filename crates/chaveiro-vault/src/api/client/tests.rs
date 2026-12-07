@@ -399,7 +399,8 @@ fn sync_sends_the_bearer_token_and_allows_large_bodies() {
     assert_eq!(api.sync("access-1").unwrap().as_slice(), br#"{"object":"sync"}"#);
     let request = server.last_request();
     assert_eq!(request.header("Authorization"), Some("Bearer access-1"));
-    assert_eq!(request.response_limit, SYNC_RESPONSE_LIMIT);
+    // Regression: 64 MiB of tiny JSON values expanded past 1 GiB while parsed.
+    assert_eq!(request.response_limit, 32 << 20, "expected a 32 MiB sync limit");
     let error = api.sync("access-2").unwrap_err();
     assert_eq!(error, ApiError::Unauthorized);
     assert_no_secret(&error, &["access-2"]);

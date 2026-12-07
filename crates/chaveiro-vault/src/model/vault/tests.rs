@@ -534,6 +534,46 @@ fn an_undecryptable_field_on_an_ssh_item_makes_its_policy_strict() {
     }
 }
 
+/// Regression: an SSH item of an organization could loosen its policy like a personal one,
+/// and a hostile server can add the user to an organization whose key it knows.
+#[test]
+fn organization_ssh_items_cannot_loosen_the_default_policy() {
+    let mut fixture = Fixture::new(false);
+    let item = fixture.field_item(
+        "org-ssh",
+        5,
+        json!({
+            "organizationId": ORGANIZATION,
+            "name": "Shared deploy key",
+            "sshKey": {"privateKey": PRIVATE_KEY, "publicKey": PUBLIC_KEY, "keyFingerprint": FINGERPRINT},
+            "fields": [
+                {"name": "chaveiro.gate", "value": "none", "type": 0},
+                {"name": "chaveiro.origins", "value": "local,forwarded:*", "type": 0},
+                {"name": "chaveiro.prompt", "value": "gui-only", "type": 0},
+            ],
+        }),
+        true,
+    );
+    let personal = ssh_item_with_fields(&mut fixture, &[("chaveiro.gate", "none")]);
+    let vault = fixture.vault(vec![item, personal]);
+
+    let summary = vault.item("org-ssh").unwrap();
+    let ssh = summary.ssh_key.as_ref().unwrap();
+    assert!(ssh.organization_owned);
+    assert_eq!(ssh.policy.gate, Gate::Confirm, "a looser gate is ignored");
+    assert_eq!(ssh.policy.origins, [OriginRule::Local], "a looser origin list is ignored");
+    assert_eq!(ssh.policy.prompt, chaveiro_core::policy::PromptMode::GuiOnly, "stricter applies");
+    assert!(
+        summary.warnings.iter().any(|warning| warning.contains("organization org-1")),
+        "{:?}",
+        summary.warnings
+    );
+
+    let personal = vault.item("ssh").unwrap().ssh_key.as_ref().unwrap();
+    assert!(!personal.organization_owned);
+    assert_eq!(personal.policy.gate, Gate::None, "a personal item may loosen the default");
+}
+
 #[test]
 fn a_partial_ssh_item_warns_about_its_policy() {
     let mut fixture = Fixture::new(false);

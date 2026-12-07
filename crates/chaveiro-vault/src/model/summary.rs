@@ -156,6 +156,10 @@ pub struct SshKeySummary {
     pub policy: KeyPolicy,
     /// The `chaveiro.*` fields as stored (name, value), for display.
     pub policy_fields: Vec<(String, String)>,
+    /// The item belongs to an organization. Anyone with the organization key can write its
+    /// fields, so they can only make [`Self::policy`] stricter than the default, never
+    /// looser. A UI should show where the key comes from.
+    pub organization_owned: bool,
 }
 
 /// An item with its non-secret text decrypted.

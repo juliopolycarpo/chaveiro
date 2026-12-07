@@ -200,7 +200,11 @@ pub fn decide(request: &UseRequest<'_>) -> Decision {
         }
     }
 
+    // A key behind the master password is at hand exactly while the vault is unlocked.
+    // The vault's own lock decides how long that is; a copy kept beside it would outlive
+    // a locked vault.
     let retention = (unlocks
+        && protection != Protection::MasterPassword
         && !policy.gate.retypes_secret()
         && policy.max_retain > Retention::Never)
         .then(|| RetentionOffer {
@@ -312,6 +316,24 @@ mod tests {
 
         let strict = policy(Gate::Master, "never");
         assert_eq!(asked(decide(&vault(&strict, Material::Ready))).ask, Ask::MasterPassword);
+    }
+
+    /// Regression: the dialog that unlocked the vault offered to keep the key, and the
+    /// copy the agent kept stayed usable after the vault was locked.
+    #[test]
+    fn a_key_behind_the_master_password_is_never_offered_retention() {
+        for retain in ["session", "8h"] {
+            let keeps = policy(Gate::Confirm, retain);
+            let from_the_vault = UseRequest {
+                protection: Protection::MasterPassword,
+                ..request(&keeps, Material::Locked)
+            };
+            let plan = asked(decide(&from_the_vault));
+            assert_eq!(plan.ask, Ask::MasterPassword);
+            assert_eq!(plan.retention, None, "(retain = {retain}): expected nothing to keep");
+            // The same policy on a key file does offer it.
+            assert!(asked(decide(&request(&keeps, Material::Locked))).retention.is_some());
+        }
     }
 
     #[test]

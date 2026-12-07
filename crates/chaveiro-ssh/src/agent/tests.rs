@@ -1422,8 +1422,11 @@ fn what_a_vault_dialog_granted_is_cut_down_to_the_policy_it_reveals() {
         ..Answer::secret(MASTER_PASSWORD)
     });
     assert_signed(&call(&mut connection, sign_request(&blob, &data, 0)), &blob, &data);
+    // The burst was offered under the default policy. Keeping the key never is: a vault
+    // key is at hand while the vault is unlocked and not a moment longer.
     let offered = &harness.approver.requests()[0];
-    assert!(offered.retention.is_some() && offered.burst_seconds.is_some());
+    assert!(offered.burst_seconds.is_some());
+    assert_eq!(offered.retention, None);
 
     // No burst: the same process is asked again, now for the click the item's gate wants.
     harness.approver.answer(Answer::approve());

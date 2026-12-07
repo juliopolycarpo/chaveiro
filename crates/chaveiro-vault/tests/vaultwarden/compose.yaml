@@ -1,0 +1,25 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+#
+# A throwaway Vaultwarden for the chaveiro-vault integration tests. No volume: every
+# start is an empty server, and the tests register their own random accounts.
+services:
+  vaultwarden:
+    # vaultwarden/server:1.37.5
+    image: vaultwarden/server@sha256:4fe17f415f90087377d37c755e0ea3cf189dcc6794e49cdd2a9adbb4937d9e1f
+    ports:
+      - "127.0.0.1:8224:80"
+    environment:
+      DOMAIN: "http://localhost:8224"
+      # No volume on purpose; without this the server refuses to start.
+      I_REALLY_WANT_VOLATILE_STORAGE: "true"
+      SIGNUPS_ALLOWED: "true"
+      SIGNUPS_VERIFY: "false"
+      DISABLE_ICON_DOWNLOAD: "true"
+      LOGIN_RATELIMIT_MAX_BURST: "1000"
+      LOGIN_RATELIMIT_SECONDS: "1"
+      ADMIN_RATELIMIT_MAX_BURST: "1000"
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "-o", "/dev/null", "http://localhost:80/alive"]
+      interval: 2s
+      timeout: 3s
+      retries: 30

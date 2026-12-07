@@ -324,7 +324,9 @@ impl FieldText for String {
     }
 }
 
-/// Decrypted text from a sealed blob, wiped on drop.
+/// Decrypted text from a sealed blob. The string kept here is wiped on drop; `serde_json`
+/// reads text with escape sequences through a scratch buffer of its own, which is not
+/// wiped, so such a field can leave a copy in freed memory.
 #[derive(Deserialize)]
 #[serde(transparent)]
 pub(crate) struct SecretText(Zeroizing<String>);

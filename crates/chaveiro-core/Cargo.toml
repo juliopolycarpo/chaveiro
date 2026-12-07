@@ -1,0 +1,17 @@
+[package]
+name = "chaveiro-core"
+description = "Policy engine, configuration and secret state for chaveiro, with no operating system code"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+serde = { workspace = true }
+toml = { workspace = true }
+zeroize = { workspace = true }
+
+[lints]
+workspace = true

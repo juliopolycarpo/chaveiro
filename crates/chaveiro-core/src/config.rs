@@ -1,0 +1,1027 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+//! The per-user configuration file: the server, the keys and their policies.
+//!
+//! Loading has two steps. serde reads the TOML into raw structs that mirror the file and
+//! reject unknown fields, so a typo is an error and not a silently ignored rule. Validation
+//! then turns the raw values into the typed [`Config`], collecting every problem instead of
+//! stopping at the first.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
+use std::path::{Path, PathBuf};
+use std::str::FromStr;
+use std::time::Duration;
+
+use serde::Deserialize;
+use toml::Spanned;
+
+use crate::duration::parse_duration;
+use crate::policy::{
+    Gate, KeyPolicy, OriginRule, PolicyOverride, PromptMode, RelockEvent, Retention,
+};
+
+/// A validated configuration.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Config {
+    /// Agent-wide settings.
+    pub agent: AgentConfig,
+    /// The vault server. `None` runs the agent with local key files only.
+    pub vault: Option<VaultConfig>,
+    /// Configured keys, in the order they appear in the file. The agent lists them to
+    /// `ssh` in this order, and servers count every key offered against their attempt
+    /// limit.
+    pub keys: Vec<KeyConfig>,
+}
+
+/// Settings of the agent as a whole.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AgentConfig {
+    /// How long an approval dialog waits. Kept under the 120 s `sshd` allows for a login.
+    pub prompt_timeout: Duration,
+    /// How long "allow this process" lasts.
+    pub burst: Duration,
+    /// A prompter to run instead of the bundled one.
+    pub prompter: Option<String>,
+}
+
+impl AgentConfig {
+    const DEFAULT_PROMPT_TIMEOUT: Duration = Duration::from_secs(90);
+    const MAX_PROMPT_TIMEOUT: Duration = Duration::from_secs(110);
+    const MIN_PROMPT_TIMEOUT: Duration = Duration::from_secs(5);
+    const DEFAULT_BURST: Duration = Duration::from_secs(30);
+    const MAX_BURST: Duration = Duration::from_secs(300);
+}
+
+impl Default for AgentConfig {
+    fn default() -> Self {
+        Self {
+            prompt_timeout: Self::DEFAULT_PROMPT_TIMEOUT,
+            burst: Self::DEFAULT_BURST,
+            prompter: None,
+        }
+    }
+}
+
+/// Settings of the vault client.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VaultConfig {
+    /// Base URL of the server, without a trailing slash.
+    pub server: String,
+    /// Account email, to prefill the login.
+    pub email: Option<String>,
+    /// Idle time after which the vault locks. `None` keeps it unlocked until an event or
+    /// the user locks it.
+    pub lock_after: Option<Duration>,
+    /// Session events that lock the vault.
+    pub relock_on: BTreeSet<RelockEvent>,
+    /// What a secret field read by the CLI or another IPC client requires.
+    pub cli_gate: Gate,
+    /// How long a copied secret stays on the clipboard.
+    pub clipboard_clear: Duration,
+    /// How often the vault syncs while unlocked.
+    pub sync_interval: Duration,
+}
+
+impl VaultConfig {
+    const DEFAULT_LOCK_AFTER: Duration = Duration::from_secs(15 * 60);
+    const DEFAULT_CLIPBOARD_CLEAR: Duration = Duration::from_secs(30);
+    const DEFAULT_SYNC_INTERVAL: Duration = Duration::from_secs(30 * 60);
+    const MIN_SYNC_INTERVAL: Duration = Duration::from_secs(60);
+}
+
+/// One `[keys.<name>]` entry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KeyConfig {
+    /// The table name, used on the command line and in the audit log.
+    pub name: String,
+    /// Where the key lives and the policy that applies to it.
+    pub source: KeySource,
+}
+
+/// Where a configured key lives.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum KeySource {
+    /// An OpenSSH private key file on this device.
+    File {
+        /// Path as written, possibly starting with `~/`. See [`expand_home`].
+        path: String,
+        /// The key's policy.
+        policy: KeyPolicy,
+        /// Accept the file even when it is not passphrase-encrypted.
+        allow_unencrypted: bool,
+    },
+    /// An SSH key item in the vault. The synced policy comes from the item; this entry can
+    /// only tighten it.
+    Vault {
+        /// Which item.
+        selector: VaultKeySelector,
+        /// The local restrictions.
+        tighten: PolicyOverride,
+    },
+}
+
+/// How a `[keys.<name>]` entry names a vault item.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum VaultKeySelector {
+    /// The item's UUID.
+    ItemId(String),
+    /// The `SHA256:...` fingerprint of the public key.
+    Fingerprint(String),
+    /// The item's display name. Signing is refused when two items share it.
+    ItemName(String),
+}
+
+/// One problem in the configuration.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConfigError {
+    /// Dotted path of the offending value, such as `keys.infra.gate`.
+    pub location: String,
+    /// What was expected and what was found.
+    pub message: String,
+}
+
+impl fmt::Display for ConfigError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "({}): {}", self.location, self.message)
+    }
+}
+
+/// Every problem found in a configuration, in file order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConfigErrors(pub Vec<ConfigError>);
+
+impl fmt::Display for ConfigErrors {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        for (index, error) in self.0.iter().enumerate() {
+            if index > 0 {
+                f.write_str("\n")?;
+            }
+            write!(f, "{error}")?;
+        }
+        Ok(())
+    }
+}
+
+impl std::error::Error for ConfigErrors {}
+
+impl FromStr for Config {
+    type Err = ConfigErrors;
+
+    /// Parses and validates a configuration file.
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        let raw: RawConfig = toml::from_str(text).map_err(|error| {
+            // The TOML error renders the offending line with a caret, which is more
+            // useful than anything rebuilt from it.
+            ConfigErrors(vec![ConfigError {
+                location: "config".to_owned(),
+                message: error.to_string().trim_end().to_owned(),
+            }])
+        })?;
+        let mut problems = Problems::default();
+        let config = Self {
+            agent: validate_agent(raw.agent.unwrap_or_default(), &mut problems),
+            vault: raw.vault.map(|vault| validate_vault(vault, &mut problems)),
+            keys: validate_keys(raw.keys, &mut problems),
+        };
+        if problems.0.is_empty() { Ok(config) } else { Err(ConfigErrors(problems.0)) }
+    }
+}
+
+/// Replaces a leading `~` or `~/` with `home`. Other paths are returned unchanged.
+#[must_use]
+pub fn expand_home(path: &str, home: &Path) -> PathBuf {
+    match path.strip_prefix('~') {
+        Some("") => home.to_path_buf(),
+        Some(rest) if rest.starts_with(['/', '\\']) => {
+            home.join(rest.trim_start_matches(['/', '\\']))
+        }
+        _ => PathBuf::from(path),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawConfig {
+    agent: Option<RawAgent>,
+    vault: Option<RawVault>,
+    #[serde(default)]
+    keys: BTreeMap<String, Spanned<RawKey>>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+struct RawAgent {
+    prompt_timeout: Option<String>,
+    burst: Option<String>,
+    prompter: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawVault {
+    server: Option<String>,
+    email: Option<String>,
+    lock_after: Option<String>,
+    relock_on: Option<Vec<String>>,
+    cli_gate: Option<String>,
+    clipboard_clear: Option<String>,
+    sync_interval: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawKey {
+    source: Option<String>,
+    path: Option<String>,
+    item_id: Option<String>,
+    fingerprint: Option<String>,
+    item: Option<String>,
+    retain: Option<String>,
+    max_retain: Option<String>,
+    gate: Option<String>,
+    relock_on: Option<Vec<String>>,
+    origins: Option<Vec<String>>,
+    prompt: Option<String>,
+    allow_unencrypted: Option<bool>,
+    burst: Option<bool>,
+}
+
+#[derive(Default)]
+struct Problems(Vec<ConfigError>);
+
+impl Problems {
+    fn add(&mut self, location: impl Into<String>, message: impl Into<String>) {
+        self.0.push(ConfigError { location: location.into(), message: message.into() });
+    }
+
+    /// Parses an optional field, recording a failure under `location`.
+    fn parse<T>(
+        &mut self,
+        location: &str,
+        value: Option<&str>,
+        parse: impl FnOnce(&str) -> Result<T, String>,
+    ) -> Option<T> {
+        match parse(value?) {
+            Ok(parsed) => Some(parsed),
+            Err(message) => {
+                self.add(location, message);
+                None
+            }
+        }
+    }
+
+    /// Parses an optional list field, recording each failure under `location[index]`.
+    fn parse_list<T: FromStr<Err = String>>(
+        &mut self,
+        location: &str,
+        values: Option<&[String]>,
+    ) -> Option<Vec<T>> {
+        let values = values?;
+        let mut parsed = Vec::with_capacity(values.len());
+        for (index, value) in values.iter().enumerate() {
+            match value.parse() {
+                Ok(item) => parsed.push(item),
+                Err(message) => self.add(format!("{location}[{index}]"), message),
+            }
+        }
+        Some(parsed)
+    }
+}
+
+fn validate_agent(raw: RawAgent, problems: &mut Problems) -> AgentConfig {
+    let mut agent = AgentConfig::default();
+    if let Some(timeout) =
+        problems.parse("agent.prompt_timeout", raw.prompt_timeout.as_deref(), parse_duration)
+    {
+        if (AgentConfig::MIN_PROMPT_TIMEOUT..=AgentConfig::MAX_PROMPT_TIMEOUT).contains(&timeout) {
+            agent.prompt_timeout = timeout;
+        } else {
+            // sshd gives a login 120 s; the dialog has to give up first.
+            problems.add(
+                "agent.prompt_timeout",
+                format!(
+                    "expected 5s to 110s | received: {:?}",
+                    raw.prompt_timeout.as_deref().unwrap_or_default()
+                ),
+            );
+        }
+    }
+    if let Some(burst) = problems.parse("agent.burst", raw.burst.as_deref(), parse_duration) {
+        if burst.is_zero() || burst > AgentConfig::MAX_BURST {
+            problems.add(
+                "agent.burst",
+                format!(
+                    "expected 1s to 5m | received: {:?}",
+                    raw.burst.as_deref().unwrap_or_default()
+                ),
+            );
+        } else {
+            agent.burst = burst;
+        }
+    }
+    agent.prompter = raw.prompter.filter(|prompter| !prompter.is_empty());
+    agent
+}
+
+fn validate_vault(raw: RawVault, problems: &mut Problems) -> VaultConfig {
+    let server = match raw.server.as_deref().map(validate_server) {
+        Some(Ok(server)) => server,
+        Some(Err(message)) => {
+            problems.add("vault.server", message);
+            String::new()
+        }
+        None => {
+            problems.add("vault.server", "expected a server URL | received: nothing");
+            String::new()
+        }
+    };
+    let cli_gate = match problems.parse("vault.cli_gate", raw.cli_gate.as_deref(), Gate::from_str) {
+        Some(Gate::Passphrase) => {
+            problems.add(
+                "vault.cli_gate",
+                "expected none | confirm | master | received: \"passphrase\"",
+            );
+            Gate::Confirm
+        }
+        Some(gate) => gate,
+        None => Gate::Confirm,
+    };
+    let lock_after = match raw.lock_after.as_deref() {
+        Some("never") => None,
+        other => problems
+            .parse("vault.lock_after", other, |text| {
+                parse_duration(text).map_err(|_| {
+                    format!("expected never | a duration such as 15m | received: {text:?}")
+                })
+            })
+            .or(other.is_none().then_some(VaultConfig::DEFAULT_LOCK_AFTER)),
+    };
+    let sync_interval = problems
+        .parse("vault.sync_interval", raw.sync_interval.as_deref(), parse_duration)
+        .map_or(VaultConfig::DEFAULT_SYNC_INTERVAL, |interval| {
+            if interval < VaultConfig::MIN_SYNC_INTERVAL {
+                problems.add(
+                    "vault.sync_interval",
+                    format!(
+                        "expected at least 1m | received: {:?}",
+                        raw.sync_interval.as_deref().unwrap_or_default()
+                    ),
+                );
+            }
+            interval
+        });
+    VaultConfig {
+        server,
+        email: raw.email.filter(|email| !email.is_empty()),
+        lock_after,
+        relock_on: problems
+            .parse_list("vault.relock_on", raw.relock_on.as_deref())
+            .map(BTreeSet::from_iter)
+            .unwrap_or_default(),
+        cli_gate,
+        clipboard_clear: problems
+            .parse("vault.clipboard_clear", raw.clipboard_clear.as_deref(), parse_duration)
+            .unwrap_or(VaultConfig::DEFAULT_CLIPBOARD_CLEAR),
+        sync_interval,
+    }
+}
+
+/// Checks the server URL. Plain `http` is accepted only for a loopback host: anywhere else
+/// it would send the master password hash in the clear.
+fn validate_server(server: &str) -> Result<String, String> {
+    let invalid =
+        || format!("expected https://<host> (http only for localhost) | received: {server:?}");
+    let trimmed = server.trim_end_matches('/');
+    let (scheme, rest) = trimmed.split_once("://").ok_or_else(invalid)?;
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    // Credentials in the URL are refused outright: parsers disagree on which `@` ends
+    // them, and that disagreement is how `http://localhost@evil.example` passes a
+    // loopback check.
+    if authority.contains('@') {
+        return Err(invalid());
+    }
+    // Strip the port. An IPv6 literal keeps its brackets.
+    let host = if authority.starts_with('[') {
+        authority.split_inclusive(']').next().unwrap_or_default()
+    } else {
+        authority.split(':').next().unwrap_or_default()
+    };
+    let is_loopback = matches!(host, "localhost" | "127.0.0.1" | "[::1]");
+    match scheme {
+        "https" if !host.is_empty() => Ok(trimmed.to_owned()),
+        "http" if is_loopback => Ok(trimmed.to_owned()),
+        _ => Err(invalid()),
+    }
+}
+
+fn validate_keys(
+    raw: BTreeMap<String, Spanned<RawKey>>,
+    problems: &mut Problems,
+) -> Vec<KeyConfig> {
+    // The map sorts by name; the span of each table restores the order of the file.
+    let mut entries: Vec<(String, Spanned<RawKey>)> = raw.into_iter().collect();
+    entries.sort_by_key(|(_, key)| key.span().start);
+
+    let mut keys = Vec::with_capacity(entries.len());
+    for (name, raw_key) in entries {
+        let location = format!("keys.{name}");
+        if name.is_empty()
+            || !name.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+        {
+            problems.add(
+                &location,
+                format!(
+                    "expected a name made of letters, digits, '_', '-' or '.' | received: {name:?}"
+                ),
+            );
+        }
+        let problems_before = problems.0.len();
+        let source = validate_key(&location, raw_key.into_inner(), problems);
+        if problems.0.len() == problems_before {
+            keys.extend(source.map(|source| KeyConfig { name, source }));
+        }
+    }
+    keys
+}
+
+fn validate_key(location: &str, raw: RawKey, problems: &mut Problems) -> Option<KeySource> {
+    let at = |field: &str| format!("{location}.{field}");
+    let gate = problems.parse(&at("gate"), raw.gate.as_deref(), Gate::from_str);
+    let retain = problems.parse(&at("retain"), raw.retain.as_deref(), Retention::from_str);
+    let max_retain =
+        problems.parse(&at("max_retain"), raw.max_retain.as_deref(), Retention::from_str);
+    let relock_on: Option<BTreeSet<RelockEvent>> =
+        problems.parse_list(&at("relock_on"), raw.relock_on.as_deref()).map(BTreeSet::from_iter);
+    let origins: Option<Vec<OriginRule>> =
+        problems.parse_list(&at("origins"), raw.origins.as_deref());
+    if origins.as_ref().is_some_and(Vec::is_empty) {
+        problems.add(at("origins"), "expected at least one origin | received: []");
+    }
+    let prompt = problems.parse(&at("prompt"), raw.prompt.as_deref(), |text| match text {
+        "any" => Ok(PromptMode::Any),
+        "gui-only" => Ok(PromptMode::GuiOnly),
+        _ => Err(format!("expected any | gui-only | received: {text:?}")),
+    });
+
+    match raw.source.as_deref().unwrap_or("file") {
+        "file" => {
+            for (field, present) in [
+                ("item_id", raw.item_id.is_some()),
+                ("fingerprint", raw.fingerprint.is_some()),
+                ("item", raw.item.is_some()),
+            ] {
+                if present {
+                    problems.add(
+                        at(field),
+                        "expected no vault selector on a file key | received: a value",
+                    );
+                }
+            }
+            let Some(path) = raw.path.filter(|path| !path.is_empty()) else {
+                problems
+                    .add(at("path"), "expected the path of a private key file | received: nothing");
+                return None;
+            };
+            let allow_unencrypted = raw.allow_unencrypted.unwrap_or(false);
+            let policy = file_key_policy(
+                location,
+                FilePolicyInput {
+                    gate,
+                    retain,
+                    max_retain,
+                    relock_on,
+                    origins,
+                    prompt,
+                    burst: raw.burst,
+                },
+                allow_unencrypted,
+                problems,
+            );
+            Some(KeySource::File { path, policy, allow_unencrypted })
+        }
+        "vault" => {
+            if raw.path.is_some() {
+                problems.add(at("path"), "expected no path on a vault key | received: a value");
+            }
+            if raw.allow_unencrypted.is_some() {
+                problems.add(
+                    at("allow_unencrypted"),
+                    "expected this field only on a file key | received: a value",
+                );
+            }
+            if gate == Some(Gate::Passphrase) {
+                problems.add(
+                    at("gate"),
+                    "expected none | confirm | master for a vault key | received: \"passphrase\"",
+                );
+            }
+            let selectors: Vec<VaultKeySelector> = [
+                raw.item_id.map(VaultKeySelector::ItemId),
+                raw.fingerprint.map(VaultKeySelector::Fingerprint),
+                raw.item.map(VaultKeySelector::ItemName),
+            ]
+            .into_iter()
+            .flatten()
+            .collect();
+            let [selector] = <[VaultKeySelector; 1]>::try_from(selectors)
+                .map_err(|selectors| {
+                    problems.add(
+                        location,
+                        format!(
+                            "expected exactly one of item_id | fingerprint | item | received: {}",
+                            selectors.len()
+                        ),
+                    );
+                })
+                .ok()?;
+            if let VaultKeySelector::Fingerprint(fingerprint) = &selector
+                && !fingerprint.starts_with("SHA256:")
+            {
+                problems.add(
+                    at("fingerprint"),
+                    format!("expected SHA256:<base64> | received: {fingerprint:?}"),
+                );
+            }
+            Some(KeySource::Vault {
+                selector,
+                tighten: PolicyOverride {
+                    gate,
+                    retain,
+                    max_retain,
+                    relock_on,
+                    origins,
+                    prompt,
+                    burst: raw.burst,
+                },
+            })
+        }
+        other => {
+            problems.add(at("source"), format!("expected file | vault | received: {other:?}"));
+            None
+        }
+    }
+}
+
+struct FilePolicyInput {
+    gate: Option<Gate>,
+    retain: Option<Retention>,
+    max_retain: Option<Retention>,
+    relock_on: Option<BTreeSet<RelockEvent>>,
+    origins: Option<Vec<OriginRule>>,
+    prompt: Option<PromptMode>,
+    burst: Option<bool>,
+}
+
+/// Builds the policy of a file key, filling the defaults of its profile.
+fn file_key_policy(
+    location: &str,
+    input: FilePolicyInput,
+    allow_unencrypted: bool,
+    problems: &mut Problems,
+) -> KeyPolicy {
+    let at = |field: &str| format!("{location}.{field}");
+    let gate = input.gate.unwrap_or(Gate::Confirm);
+    if gate == Gate::Master {
+        problems.add(
+            at("gate"),
+            "expected none | confirm | passphrase for a file key | received: \"master\"",
+        );
+    }
+    if gate == Gate::Passphrase && allow_unencrypted {
+        problems.add(
+            at("gate"),
+            "expected none | confirm with allow_unencrypted = true | received: \"passphrase\" (an unencrypted key has no passphrase to ask for)",
+        );
+    }
+
+    // The default retention is what gives each gate its profile: Session keeps the key
+    // until logout, Confirm for a working day, Strict not at all.
+    let profile_retain = match gate {
+        Gate::None => Retention::Session,
+        Gate::Confirm => Retention::For(Duration::from_secs(8 * 3600)),
+        Gate::Passphrase | Gate::Master => Retention::Never,
+    };
+    let (retain, max_retain) = match (input.retain, input.max_retain) {
+        (Some(retain), Some(max_retain)) => {
+            if retain > max_retain {
+                problems.add(
+                    at("retain"),
+                    format!("expected at most max_retain ({max_retain}) | received: \"{retain}\""),
+                );
+            }
+            (retain, max_retain)
+        }
+        (Some(retain), None) => (retain, retain),
+        (None, Some(max_retain)) => (profile_retain.min(max_retain), max_retain),
+        (None, None) => (profile_retain, profile_retain),
+    };
+    if gate.retypes_secret() && max_retain != Retention::Never {
+        let (field, value) = if input.retain.is_some_and(|retain| retain != Retention::Never) {
+            ("retain", retain)
+        } else {
+            ("max_retain", max_retain)
+        };
+        problems.add(
+            at(field),
+            format!("expected never with gate = \"{gate}\" (the key is asked for on every use) | received: \"{value}\""),
+        );
+    }
+
+    KeyPolicy {
+        gate,
+        retain,
+        max_retain,
+        relock_on: input.relock_on.unwrap_or_default(),
+        origins: input.origins.unwrap_or_else(|| vec![OriginRule::Local]),
+        prompt: input.prompt.unwrap_or_default(),
+        burst: input.burst.unwrap_or(gate == Gate::Confirm),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const REFERENCE: &str = r#"
+[vault]
+server = "https://vault.example.com/"
+lock_after = "15m"
+relock_on = ["screen-lock", "suspend"]
+cli_gate = "confirm"
+clipboard_clear = "30s"
+
+[keys.key1]                       # infra: Confirm profile
+path = "~/.ssh/id_ed25519_infra"
+retain = "8h"
+max_retain = "8h"
+gate = "confirm"
+relock_on = ["screen-lock", "suspend"]
+origins = ["local", "forwarded:*.jcpt.uk"]
+
+[keys.key2]                       # git: Session profile
+path = "~/.ssh/id_ed25519_git"
+retain = "session"
+gate = "none"
+origins = ["local", "wsl"]
+
+[keys.key3]                       # legacy RSA: Strict profile
+path = "~/.ssh/id_rsa_legacy"
+retain = "never"
+gate = "passphrase"
+prompt = "gui-only"
+origins = ["local"]
+
+[keys.key4]                       # vault item: tightens the synced default
+source = "vault"
+fingerprint = "SHA256:abcdef"
+gate = "master"
+origins = ["local"]
+"#;
+
+    fn errors(text: &str) -> Vec<String> {
+        match text.parse::<Config>() {
+            Ok(config) => panic!("expected ConfigErrors | received: {config:?}"),
+            Err(errors) => errors.0.iter().map(ToString::to_string).collect(),
+        }
+    }
+
+    fn file_policy(config: &Config, name: &str) -> KeyPolicy {
+        match &config.keys.iter().find(|key| key.name == name).unwrap().source {
+            KeySource::File { policy, .. } => policy.clone(),
+            other => panic!("expected a file key | received: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn empty_file_is_a_valid_local_only_configuration() {
+        let config: Config = "".parse().unwrap();
+        assert_eq!(config, Config::default());
+        assert_eq!(config.vault, None);
+        assert_eq!(config.agent.prompt_timeout, Duration::from_secs(90));
+        assert_eq!(config.agent.burst, Duration::from_secs(30));
+    }
+
+    #[test]
+    fn reference_configuration_loads_with_every_profile() {
+        let config: Config = REFERENCE.parse().unwrap();
+
+        let vault = config.vault.as_ref().unwrap();
+        assert_eq!(vault.server, "https://vault.example.com");
+        assert_eq!(vault.lock_after, Some(Duration::from_secs(900)));
+        assert_eq!(
+            vault.relock_on,
+            BTreeSet::from([RelockEvent::ScreenLock, RelockEvent::Suspend])
+        );
+        assert_eq!(vault.cli_gate, Gate::Confirm);
+        assert_eq!(vault.clipboard_clear, Duration::from_secs(30));
+        assert_eq!(vault.sync_interval, Duration::from_secs(1800));
+
+        let names: Vec<&str> = config.keys.iter().map(|key| key.name.as_str()).collect();
+        assert_eq!(names, ["key1", "key2", "key3", "key4"]);
+
+        let confirm = file_policy(&config, "key1");
+        assert_eq!(confirm.gate, Gate::Confirm);
+        assert_eq!(confirm.retain.to_string(), "8h");
+        assert!(confirm.burst);
+        assert_eq!(
+            confirm.origins,
+            [OriginRule::Local, OriginRule::ForwardedHost("*.jcpt.uk".into())]
+        );
+
+        let session = file_policy(&config, "key2");
+        assert_eq!((session.gate, session.retain), (Gate::None, Retention::Session));
+        assert_eq!(session.origins, [OriginRule::Local, OriginRule::Wsl]);
+
+        let strict = file_policy(&config, "key3");
+        assert_eq!((strict.gate, strict.retain), (Gate::Passphrase, Retention::Never));
+        assert_eq!(strict.prompt, PromptMode::GuiOnly);
+        assert!(!strict.burst);
+
+        assert_eq!(
+            config.keys[3].source,
+            KeySource::Vault {
+                selector: VaultKeySelector::Fingerprint("SHA256:abcdef".into()),
+                tighten: PolicyOverride {
+                    gate: Some(Gate::Master),
+                    origins: Some(vec![OriginRule::Local]),
+                    ..PolicyOverride::default()
+                },
+            }
+        );
+    }
+
+    #[test]
+    fn keys_keep_the_order_of_the_file_not_of_their_names() {
+        let config: Config =
+            "[keys.zeta]\npath = \"z\"\n[keys.alpha]\npath = \"a\"\n[keys.mid]\npath = \"m\"\n"
+                .parse()
+                .unwrap();
+        let names: Vec<&str> = config.keys.iter().map(|key| key.name.as_str()).collect();
+        assert_eq!(names, ["zeta", "alpha", "mid"]);
+    }
+
+    #[test]
+    fn a_bare_file_key_gets_the_confirm_profile_and_local_origin() {
+        let config: Config = "[keys.work]\npath = \"~/.ssh/id_ed25519\"\n".parse().unwrap();
+        let policy = file_policy(&config, "work");
+        assert_eq!(policy.gate, Gate::Confirm);
+        assert_eq!(policy.retain.to_string(), "8h");
+        assert_eq!(policy.max_retain.to_string(), "8h");
+        assert_eq!(policy.origins, [OriginRule::Local]);
+        assert_eq!(policy.prompt, PromptMode::Any);
+        assert!(policy.burst);
+        assert!(policy.relock_on.is_empty());
+    }
+
+    #[test]
+    fn gate_alone_selects_the_profile_retention() {
+        let config: Config = "[keys.a]\npath = \"a\"\ngate = \"none\"\n[keys.b]\npath = \"b\"\ngate = \"passphrase\"\n"
+            .parse()
+            .unwrap();
+        assert_eq!(file_policy(&config, "a").retain, Retention::Session);
+        assert_eq!(file_policy(&config, "b").retain, Retention::Never);
+        assert_eq!(file_policy(&config, "b").max_retain, Retention::Never);
+    }
+
+    #[test]
+    fn max_retain_alone_caps_the_profile_default() {
+        let config: Config = "[keys.a]\npath = \"a\"\nmax_retain = \"1h\"\n".parse().unwrap();
+        let policy = file_policy(&config, "a");
+        assert_eq!(policy.retain.to_string(), "1h");
+        assert_eq!(policy.max_retain.to_string(), "1h");
+    }
+
+    #[test]
+    fn every_problem_is_reported_with_its_location() {
+        let reported = errors(
+            r#"
+[agent]
+prompt_timeout = "5m"
+burst = "0s"
+
+[vault]
+server = "http://vault.example.com"
+cli_gate = "passphrase"
+relock_on = ["screen-lock", "lid-close"]
+sync_interval = "10s"
+
+[keys.bad]
+path = "x"
+gate = "strict"
+retain = "soon"
+origins = ["local", "remote"]
+prompt = "tty"
+"#,
+        );
+        assert_eq!(
+            reported,
+            [
+                "(agent.prompt_timeout): expected 5s to 110s | received: \"5m\"",
+                "(agent.burst): expected 1s to 5m | received: \"0s\"",
+                "(vault.server): expected https://<host> (http only for localhost) | received: \"http://vault.example.com\"",
+                "(vault.cli_gate): expected none | confirm | master | received: \"passphrase\"",
+                "(vault.sync_interval): expected at least 1m | received: \"10s\"",
+                "(vault.relock_on[1]): expected screen-lock | suspend | logout | received: \"lid-close\"",
+                "(keys.bad.gate): expected none | confirm | passphrase | master | received: \"strict\"",
+                "(keys.bad.retain): expected never | session | a duration such as 15m or 8h | received: \"soon\"",
+                "(keys.bad.origins[1]): expected local | wsl | unknown | forwarded:<host pattern> | forwarded:SHA256:<fingerprint> | received: \"remote\"",
+                "(keys.bad.prompt): expected any | gui-only | received: \"tty\"",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_key_with_a_problem_is_left_out_and_the_load_fails() {
+        let reported = errors("[keys.good]\npath = \"a\"\n[keys.bad]\ngate = \"confirm\"\n");
+        assert_eq!(
+            reported,
+            ["(keys.bad.path): expected the path of a private key file | received: nothing"]
+        );
+    }
+
+    #[test]
+    fn unknown_fields_are_errors_that_show_the_line() {
+        let reported = errors("[keys.a]\npath = \"a\"\ngatee = \"confirm\"\n");
+        assert_eq!(reported.len(), 1);
+        assert!(reported[0].starts_with("(config): "), "received: {}", reported[0]);
+        assert!(reported[0].contains("unknown field `gatee`"), "received: {}", reported[0]);
+        assert!(reported[0].contains("line 3"), "received: {}", reported[0]);
+    }
+
+    #[test]
+    fn server_url_must_be_https_unless_loopback() {
+        for server in [
+            "https://vault.example.com",
+            "https://vault.example.com:8443/base",
+            "http://localhost:8222",
+            "http://127.0.0.1:8222/",
+            "http://[::1]:8222",
+        ] {
+            let config: Config = format!("[vault]\nserver = \"{server}\"\n").parse().unwrap();
+            assert_eq!(config.vault.unwrap().server, server.trim_end_matches('/'));
+        }
+        for server in [
+            "http://vault.example.com",
+            "http://localhost.example.com",
+            "http://user@evil.example.com:80@localhost",
+            "http://localhost@evil.example.com",
+            "vault.example.com",
+            "ftp://localhost",
+            "https://",
+        ] {
+            let reported = errors(&format!("[vault]\nserver = \"{server}\"\n"));
+            assert_eq!(
+                reported,
+                [format!(
+                    "(vault.server): expected https://<host> (http only for localhost) | received: {server:?}"
+                )]
+            );
+        }
+    }
+
+    #[test]
+    fn vault_section_needs_a_server() {
+        assert_eq!(
+            errors("[vault]\nlock_after = \"never\"\n"),
+            ["(vault.server): expected a server URL | received: nothing"]
+        );
+    }
+
+    #[test]
+    fn vault_lock_after_accepts_never_and_defaults_to_fifteen_minutes() {
+        let never: Config =
+            "[vault]\nserver = \"https://v\"\nlock_after = \"never\"\n".parse().unwrap();
+        assert_eq!(never.vault.unwrap().lock_after, None);
+        let default: Config = "[vault]\nserver = \"https://v\"\n".parse().unwrap();
+        assert_eq!(default.vault.unwrap().lock_after, Some(Duration::from_secs(900)));
+        assert_eq!(
+            errors("[vault]\nserver = \"https://v\"\nlock_after = \"soon\"\n"),
+            ["(vault.lock_after): expected never | a duration such as 15m | received: \"soon\""]
+        );
+    }
+
+    #[test]
+    fn strict_gate_refuses_retention() {
+        assert_eq!(
+            errors("[keys.a]\npath = \"a\"\ngate = \"passphrase\"\nretain = \"8h\"\n"),
+            [
+                "(keys.a.retain): expected never with gate = \"passphrase\" (the key is asked for on every use) | received: \"8h\""
+            ]
+        );
+        assert_eq!(
+            errors("[keys.a]\npath = \"a\"\ngate = \"passphrase\"\nmax_retain = \"1h\"\n"),
+            [
+                "(keys.a.max_retain): expected never with gate = \"passphrase\" (the key is asked for on every use) | received: \"1h\""
+            ]
+        );
+    }
+
+    #[test]
+    fn retain_above_the_ceiling_is_an_error() {
+        assert_eq!(
+            errors("[keys.a]\npath = \"a\"\nretain = \"8h\"\nmax_retain = \"1h\"\n"),
+            ["(keys.a.retain): expected at most max_retain (1h) | received: \"8h\""]
+        );
+    }
+
+    #[test]
+    fn unencrypted_key_needs_the_opt_in_and_cannot_use_the_passphrase_gate() {
+        let config: Config =
+            "[keys.ci]\npath = \"a\"\nallow_unencrypted = true\ngate = \"none\"\n".parse().unwrap();
+        assert!(matches!(config.keys[0].source, KeySource::File { allow_unencrypted: true, .. }));
+        let reported =
+            errors("[keys.ci]\npath = \"a\"\nallow_unencrypted = true\ngate = \"passphrase\"\n");
+        assert_eq!(reported.len(), 1);
+        assert!(
+            reported[0].starts_with(
+                "(keys.ci.gate): expected none | confirm with allow_unencrypted = true"
+            ),
+            "received: {}",
+            reported[0]
+        );
+    }
+
+    #[test]
+    fn file_and_vault_fields_do_not_mix() {
+        assert_eq!(
+            errors("[keys.a]\npath = \"a\"\nitem = \"GitHub\"\ngate = \"master\"\n"),
+            [
+                "(keys.a.item): expected no vault selector on a file key | received: a value",
+                "(keys.a.gate): expected none | confirm | passphrase for a file key | received: \"master\"",
+            ]
+        );
+        assert_eq!(
+            errors(
+                "[keys.a]\nsource = \"vault\"\nitem = \"GitHub\"\npath = \"a\"\nallow_unencrypted = true\ngate = \"passphrase\"\n"
+            ),
+            [
+                "(keys.a.path): expected no path on a vault key | received: a value",
+                "(keys.a.allow_unencrypted): expected this field only on a file key | received: a value",
+                "(keys.a.gate): expected none | confirm | master for a vault key | received: \"passphrase\"",
+            ]
+        );
+    }
+
+    #[test]
+    fn vault_key_needs_exactly_one_selector() {
+        assert_eq!(
+            errors("[keys.a]\nsource = \"vault\"\n"),
+            ["(keys.a): expected exactly one of item_id | fingerprint | item | received: 0"]
+        );
+        assert_eq!(
+            errors("[keys.a]\nsource = \"vault\"\nitem = \"x\"\nitem_id = \"y\"\n"),
+            ["(keys.a): expected exactly one of item_id | fingerprint | item | received: 2"]
+        );
+        assert_eq!(
+            errors("[keys.a]\nsource = \"vault\"\nfingerprint = \"MD5:aa\"\n"),
+            ["(keys.a.fingerprint): expected SHA256:<base64> | received: \"MD5:aa\""]
+        );
+        let by_id: Config = "[keys.a]\nsource = \"vault\"\nitem_id = \"uuid\"\n".parse().unwrap();
+        assert!(matches!(
+            &by_id.keys[0].source,
+            KeySource::Vault { selector: VaultKeySelector::ItemId(id), .. } if id == "uuid"
+        ));
+    }
+
+    #[test]
+    fn key_names_are_restricted_to_safe_characters() {
+        let reported = errors("[keys.\"my key\"]\npath = \"a\"\n");
+        assert_eq!(
+            reported,
+            [
+                "(keys.my key): expected a name made of letters, digits, '_', '-' or '.' | received: \"my key\""
+            ]
+        );
+    }
+
+    #[test]
+    fn unknown_source_and_empty_origins_are_errors() {
+        assert_eq!(
+            errors("[keys.a]\nsource = \"tpm\"\npath = \"a\"\n"),
+            ["(keys.a.source): expected file | vault | received: \"tpm\""]
+        );
+        assert_eq!(
+            errors("[keys.a]\npath = \"a\"\norigins = []\n"),
+            ["(keys.a.origins): expected at least one origin | received: []"]
+        );
+    }
+
+    #[test]
+    fn expand_home_replaces_only_a_leading_tilde() {
+        let home = Path::new("/home/ana");
+        assert_eq!(expand_home("~/.ssh/id", home), Path::new("/home/ana/.ssh/id"));
+        assert_eq!(expand_home("~", home), home);
+        assert_eq!(expand_home("~\\.ssh\\id", home), home.join(".ssh\\id"));
+        assert_eq!(expand_home("/etc/ssh/key", home), Path::new("/etc/ssh/key"));
+        assert_eq!(expand_home("~other/key", home), Path::new("~other/key"));
+        assert_eq!(expand_home("relative/~/key", home), Path::new("relative/~/key"));
+    }
+
+    #[test]
+    fn errors_display_one_per_line() {
+        let error =
+            "[agent]\nburst = \"x\"\nprompt_timeout = \"y\"\n".parse::<Config>().unwrap_err();
+        assert_eq!(error.to_string().lines().count(), 2);
+    }
+}

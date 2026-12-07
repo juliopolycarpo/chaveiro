@@ -1,0 +1,23 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+//! The portable core of chaveiro: configuration, the per-key policy and the decision for
+//! each use of a secret.
+//!
+//! Nothing here touches the operating system, the network or a cryptographic primitive.
+//! The daemon feeds the engine what it observed (where a request came from, whether the key
+//! is unlocked, who can be asked) and acts on the answer.
+//!
+//! - [`config`]: the TOML file and its validation.
+//! - [`policy`]: gate, retention, origins and how a local entry tightens a synced policy.
+//! - [`engine`]: [`engine::decide`], the single place where "sign, ask or deny" is decided.
+//! - [`burst`]: grants behind "allow this process for 30 s".
+//! - [`secret`]: buffers for key material.
+
+#![forbid(unsafe_code)]
+
+pub mod burst;
+pub mod config;
+pub mod duration;
+pub mod engine;
+pub mod policy;
+pub mod secret;

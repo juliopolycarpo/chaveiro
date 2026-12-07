@@ -58,6 +58,14 @@ impl PublicKeyInfo {
         })
     }
 
+    /// Describes the key in `line`, a public key as `ssh-keygen` writes it and as a vault
+    /// item stores it: algorithm, base64 key and an optional comment.
+    pub fn from_openssh_line(line: &str) -> Result<Self, KeyError> {
+        let public_key = PublicKey::from_openssh(line.trim())
+            .map_err(|error| KeyError::Malformed(format!("public key line: {error}")))?;
+        Self::new(&public_key)
+    }
+
     /// The key as a line for `authorized_keys`: algorithm, base64 key and `comment`.
     ///
     /// A line break or another control character in `comment` becomes a space, since the
@@ -227,6 +235,33 @@ impl KeySource for FileKeySource {
         };
         encode_private_key(&private_key)
     }
+}
+
+/// Turns a private key held as OpenSSH text, the way a vault item stores it, into the
+/// buffer the agent signs with.
+///
+/// `listed_public_blob` is the public key the agent listed for this item. A private key
+/// that belongs to another public key is [`UnlockError::KeyChanged`]: the item was edited
+/// since it was listed, and nothing is signed with a key the user did not see. The text
+/// has to hold the key unencrypted; the vault is what protects it.
+pub fn private_key_from_openssh_text(
+    text: &str,
+    listed_public_blob: &[u8],
+) -> Result<SecretBytes, UnlockError> {
+    let unavailable = |reason: String| UnlockError::Unavailable(reason);
+    let private_key = PrivateKey::from_openssh(text.trim().as_bytes())
+        .map_err(|error| unavailable(format!("the stored private key does not parse: {error}")))?;
+    if private_key.is_encrypted() {
+        return Err(unavailable(
+            "(stored private key): expected an unencrypted key | received: one with a passphrase of its own".to_owned(),
+        ));
+    }
+    ensure_supported(&private_key).map_err(|error| unavailable(error.to_string()))?;
+    let same_key = private_key.public_key().to_bytes().is_ok_and(|blob| blob == listed_public_blob);
+    if !same_key {
+        return Err(UnlockError::KeyChanged);
+    }
+    encode_private_key(&private_key)
 }
 
 /// Serializes a decrypted key into the buffer the agent retains.
@@ -462,6 +497,69 @@ pub(crate) mod tests {
             error.to_string(),
             "(key file): expected an OpenSSH private key | received: a file of 70000 bytes, more than the 65536 byte limit"
         );
+    }
+
+    fn fixture_text(name: &str) -> String {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures").join(name);
+        fs::read_to_string(path).unwrap()
+    }
+
+    #[test]
+    fn public_key_line_is_described_like_the_key_it_came_from() {
+        let line = fixture_text("id_ed25519.pub");
+        let public = PublicKeyInfo::from_openssh_line(&format!("  {line}\n")).unwrap();
+        assert_eq!(public.blob, fixture_public_blob("id_ed25519"));
+        assert_eq!(public.algorithm, "ED25519");
+        assert!(public.fingerprint.starts_with("SHA256:"), "received: {}", public.fingerprint);
+
+        let error = PublicKeyInfo::from_openssh_line("ssh-ed25519 not-base64").unwrap_err();
+        assert!(
+            error.to_string().contains("public key line"),
+            "expected the line named | received: {error}"
+        );
+    }
+
+    #[test]
+    fn stored_private_key_text_becomes_material_that_signs() {
+        let text = fixture_text("id_ed25519_plain");
+        let listed = fixture_public_blob("id_ed25519_plain");
+
+        let material = private_key_from_openssh_text(&format!("{text}\n\n"), &listed).unwrap();
+
+        let from_file = {
+            let fixture = FixtureKey::new("id_ed25519_plain");
+            let (source, _) = FileKeySource::open(&fixture.path, true).unwrap();
+            source.unlock(None).unwrap()
+        };
+        assert_eq!(material.expose(), from_file.expose());
+    }
+
+    #[test]
+    fn stored_private_key_of_another_public_key_is_refused_as_changed() {
+        let text = fixture_text("id_ed25519_plain");
+        let another = fixture_public_blob("id_rsa");
+        let error = private_key_from_openssh_text(&text, &another).unwrap_err();
+        assert!(matches!(error, UnlockError::KeyChanged), "received: {error}");
+    }
+
+    #[test]
+    fn stored_private_key_with_its_own_passphrase_or_garbage_is_unavailable() {
+        let listed = fixture_public_blob("id_ed25519");
+        let encrypted = private_key_from_openssh_text(&fixture_text("id_ed25519"), &listed);
+        match encrypted {
+            Err(UnlockError::Unavailable(reason)) => {
+                assert!(reason.contains("expected an unencrypted key"), "received: {reason}")
+            }
+            other => panic!("expected the key unavailable | received: {:?}", other.map(|_| ())),
+        }
+
+        let garbage = private_key_from_openssh_text("not a key", &listed);
+        match garbage {
+            Err(UnlockError::Unavailable(reason)) => {
+                assert!(reason.contains("does not parse"), "received: {reason}");
+            }
+            other => panic!("expected the key unavailable | received: {:?}", other.map(|_| ())),
+        }
     }
 
     #[cfg(unix)]

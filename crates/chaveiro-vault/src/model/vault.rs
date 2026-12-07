@@ -517,7 +517,12 @@ fn fill<S: FieldText>(summary: &mut ItemSummary, view: &View<'_, S>, key: &Symme
     }
 
     let mut policy_fields = Vec::new();
+    // A field whose name or policy value does not decrypt may be a `chaveiro.*` field the
+    // server damaged to drop a setting; the policy then takes its strict values.
+    let mut damaged_policy = false;
+    let failures = || problems.borrow().len();
     for (index, field) in view.fields.iter().enumerate() {
+        let before = failures();
         let name = read(&format!("field {index} name"), field.name.as_ref()).unwrap_or_default();
         let kind = FieldKind::from_wire(field.kind.unwrap_or(0));
         if summary.item_type == ItemType::SshKey
@@ -528,13 +533,21 @@ fn fill<S: FieldText>(summary: &mut ItemSummary, view: &View<'_, S>, key: &Symme
             let value = read(&format!("field {index} ({name}) value"), field.value.as_ref());
             policy_fields.push((name.clone(), value.unwrap_or_default()));
         }
+        damaged_policy |= failures() > before;
         summary.fields.push(FieldSummary { name, kind });
     }
     if let Some(ssh) = &mut summary.ssh_key {
-        let (policy, warnings) = policy_from_fields(&policy_fields);
+        let (policy, warnings) = policy_from_fields(&policy_fields, damaged_policy);
         ssh.policy = policy;
         ssh.policy_fields = policy_fields;
         summary.warnings.extend(warnings);
+        if failures() > 0 && !damaged_policy {
+            summary.warnings.push(
+                "(policy): expected an item that decrypts completely | received: a partial item; \
+                 its policy comes from the fields that decrypted"
+                    .to_owned(),
+            );
+        }
     }
 
     let problems = problems.into_inner();

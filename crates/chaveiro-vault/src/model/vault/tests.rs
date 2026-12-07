@@ -474,7 +474,7 @@ fn ssh_policy_comes_from_custom_fields_with_warnings_for_bad_values() {
     assert_eq!(ssh.policy.gate, Gate::None);
     assert_eq!(ssh.policy.retain, Retention::For(Duration::from_secs(8 * 3600)));
     assert_eq!(ssh.policy.origins, [OriginRule::Local, OriginRule::Wsl]);
-    assert!(ssh.policy.burst, "an invalid burst value keeps the default");
+    assert!(!ssh.policy.burst, "an invalid burst value takes the strict value");
     assert_eq!(ssh.policy.prompt, KeyPolicy::vault_default().prompt, "linked fields are ignored");
     assert_eq!(ssh.policy_fields.len(), 5);
     assert!(!ssh.policy_fields.iter().any(|(name, _)| name == "unrelated"));
@@ -484,6 +484,74 @@ fn ssh_policy_comes_from_custom_fields_with_warnings_for_bad_values() {
         assert!(warnings.contains(expected), "expected {expected} | received: {warnings}");
     }
     assert_eq!(vault.reveal("ssh", SecretField::SshPrivateKey).unwrap().as_str(), PRIVATE_KEY);
+}
+
+/// An SSH item with `fields` (plaintext name and value pairs), field-level.
+fn ssh_item_with_fields(fixture: &mut Fixture, fields: &[(&str, &str)]) -> Value {
+    let fields: Vec<Value> = fields
+        .iter()
+        .map(|(name, value)| json!({"name": name, "value": value, "type": 0}))
+        .collect();
+    fixture.field_item(
+        "ssh",
+        5,
+        json!({
+            "name": "Deploy key",
+            "sshKey": {"privateKey": PRIVATE_KEY, "publicKey": PUBLIC_KEY, "keyFingerprint": FINGERPRINT},
+            "fields": fields,
+        }),
+        false,
+    )
+}
+
+/// Regression: a custom field whose name or value did not decrypt was skipped, so a server
+/// could corrupt `chaveiro.gate=master` and get the one-click default.
+#[test]
+fn an_undecryptable_field_on_an_ssh_item_makes_its_policy_strict() {
+    for (index, part) in [(0, "name"), (0, "value"), (1, "name")] {
+        let mut fixture = Fixture::new(false);
+        let mut item = ssh_item_with_fields(
+            &mut fixture,
+            &[("chaveiro.gate", "master"), ("note", "x"), ("chaveiro.burst", "true")],
+        );
+        item["fields"][index][part] = json!("2.not|an|encstring");
+        let vault = fixture.vault(vec![item]);
+        let summary = vault.item("ssh").unwrap();
+        let policy = &summary.ssh_key.as_ref().unwrap().policy;
+        assert_eq!(
+            (policy.gate, policy.retain, policy.burst),
+            (Gate::Master, Retention::Never, false),
+            "field {index} {part}: expected the strict policy | received: {policy:?}"
+        );
+        assert!(
+            summary
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("every setting takes its strict value")),
+            "field {index} {part}: {:?}",
+            summary.warnings
+        );
+    }
+}
+
+#[test]
+fn a_partial_ssh_item_warns_about_its_policy() {
+    let mut fixture = Fixture::new(false);
+    let mut item = ssh_item_with_fields(&mut fixture, &[("chaveiro.gate", "none")]);
+    item["sshKey"]["publicKey"] = json!("2.not|an|encstring");
+    let vault = fixture.vault(vec![item]);
+    let summary = vault.item("ssh").unwrap();
+    assert!(matches!(summary.readability, Readability::Partial { .. }));
+    assert_eq!(summary.ssh_key.as_ref().unwrap().policy.gate, Gate::None);
+    assert!(
+        summary
+            .warnings
+            .iter()
+            .any(|warning| warning
+                .starts_with("(policy): expected an item that decrypts completely")),
+        "{:?}",
+        summary.warnings
+    );
 }
 
 #[test]

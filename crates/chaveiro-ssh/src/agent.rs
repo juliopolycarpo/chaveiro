@@ -161,6 +161,23 @@ struct Retained {
     expires_at: Option<Instant>,
 }
 
+impl Retained {
+    /// The same key, kept no longer than `ceiling` counted from `now`.
+    ///
+    /// The key was unlocked under an older policy, and when that happened is not
+    /// recorded. Counting the new ceiling from now may keep it a little longer than a
+    /// fresh unlock would have, and never past what the new policy allows from here on.
+    fn ending_within(mut self, ceiling: Retention, now: Instant) -> Self {
+        if let Retention::For(duration) = ceiling
+            // A ceiling too large to add to the clock is as good as none.
+            && let Some(latest) = now.checked_add(duration)
+        {
+            self.expires_at = Some(self.expires_at.map_or(latest, |current| current.min(latest)));
+        }
+        self
+    }
+}
+
 struct Slot {
     entry: Arc<KeyEntry>,
     retained: Option<Retained>,
@@ -300,8 +317,10 @@ impl Agent {
     }
 
     /// Replaces the key set, after a configuration load or a vault sync. A key that is in
-    /// both sets, by fingerprint and kind, stays unlocked.
+    /// both sets, by fingerprint and kind, stays unlocked, for no longer than its new
+    /// policy allows counted from now.
     pub fn replace_keys(&self, entries: Vec<KeyEntry>) {
+        let now = self.clock.now();
         let mut state = self.state();
         let mut previous = std::mem::take(&mut state.slots);
         state.slots = entries
@@ -317,10 +336,13 @@ impl Agent {
                         entry.policy.max_retain > Retention::Never
                             && !entry.policy.gate.retypes_secret()
                     })
-                    .and_then(|slot| slot.retained.take());
+                    .and_then(|slot| slot.retained.take())
+                    .map(|retained| retained.ending_within(entry.policy.max_retain, now));
                 Slot { entry: Arc::new(entry), retained }
             })
             .collect();
+        // A deadline may have moved closer; whoever sleeps until the next one looks again.
+        self.retention_changed.notify_all();
         let fingerprints: Vec<&str> =
             state.slots.iter().map(|slot| slot.entry.public.fingerprint.as_str()).collect();
         let gone: Vec<String> = previous

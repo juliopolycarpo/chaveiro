@@ -549,6 +549,64 @@ fn session_retention_has_no_expiry() {
     assert_eq!(harness.agent.sweep(), None);
 }
 
+/// Regression: a key unlocked for the session stayed for the session after a reload
+/// lowered `max_retain`, and one unlocked for eight hours kept its old deadline.
+#[test]
+fn a_replaced_policy_bounds_the_keys_that_are_already_unlocked() {
+    let hour = Duration::from_secs(3600);
+    let within_an_hour = |retain: Retention| KeyPolicy {
+        max_retain: Retention::For(hour),
+        retain,
+        ..policy(Gate::None, Retention::Session)
+    };
+    for (unlocked_under, remaining_before) in [
+        (Retention::Session, None),
+        (Retention::For(EIGHT_HOURS), Some(EIGHT_HOURS)),
+        // Already closer than the new ceiling: the deadline stays.
+        (Retention::For(Duration::from_secs(600)), Some(Duration::from_secs(600))),
+    ] {
+        let mut harness = Harness::with_key("id_ed25519", policy(Gate::None, unlocked_under));
+        harness.approver.answer(Answer::secret(PASSPHRASE));
+        call(&mut harness.local(), sign_request(&ed25519(), &sshsig_data("git"), 0));
+        assert_eq!(
+            harness.agent.statuses()[0].state,
+            KeyState::Unlocked { remaining: remaining_before }
+        );
+
+        let entry = harness.entry("work", "id_ed25519", within_an_hour(Retention::For(hour)));
+        harness.agent.replace_keys(vec![entry]);
+
+        let expected = remaining_before.map_or(hour, |before| before.min(hour));
+        assert_eq!(
+            harness.agent.statuses()[0].state,
+            KeyState::Unlocked { remaining: Some(expected) },
+            "(key unlocked under {unlocked_under}): expected {expected:?} left after the reload"
+        );
+        harness.clock.advance(expected + Duration::from_secs(1));
+        harness.agent.sweep();
+        assert_eq!(harness.agent.statuses()[0].state, KeyState::Locked);
+    }
+}
+
+#[test]
+fn a_retained_key_ends_within_a_new_ceiling_counted_from_now() {
+    let now = Instant::now();
+    let hour = Duration::from_secs(3600);
+    let retained = |expires_at| Retained { material: SecretBytes::new(vec![0; 4]), expires_at };
+
+    let for_the_session = retained(None).ending_within(Retention::For(hour), now);
+    assert_eq!(for_the_session.expires_at, Some(now + hour));
+    let sooner = retained(Some(now + hour / 2)).ending_within(Retention::For(hour), now);
+    assert_eq!(sooner.expires_at, Some(now + hour / 2));
+    let later = retained(Some(now + hour * 8)).ending_within(Retention::For(hour), now);
+    assert_eq!(later.expires_at, Some(now + hour));
+
+    // A session ceiling, or one past the end of the clock, changes nothing.
+    assert_eq!(retained(None).ending_within(Retention::Session, now).expires_at, None);
+    let endless = Retention::For(Duration::from_secs(u64::MAX));
+    assert_eq!(retained(None).ending_within(endless, now).expires_at, None);
+}
+
 /// Regression: a retention too large to add to the clock, such as a synced
 /// `18446744073709551615s`, panicked inside the agent's state lock.
 #[test]

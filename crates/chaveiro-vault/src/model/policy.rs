@@ -9,11 +9,17 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Display;
 use std::str::FromStr;
+use std::time::Duration;
 
 use chaveiro_core::policy::{Gate, KeyPolicy, OriginRule, PromptMode, RelockEvent, Retention};
 
 /// Custom field names that carry policy start with this.
 pub(crate) const POLICY_FIELD_PREFIX: &str = "chaveiro.";
+
+/// Longest fixed retention a synced field may set. Longer durations parse (up to
+/// `u64::MAX` seconds) but mean nothing a user wants, and one large enough cannot be added
+/// to a clock reading; they become this cap. `session` is not a duration and stays allowed.
+const MAX_SYNCED_RETENTION: Retention = Retention::For(Duration::from_secs(30 * 24 * 3600));
 
 /// The settings, in the order they are read and reported.
 const SETTINGS: [&str; 7] =
@@ -130,6 +136,16 @@ pub(crate) fn policy_from_fields(
         }
     }
 
+    for (setting, retention) in
+        [("retain", &mut policy.retain), ("max_retain", &mut policy.max_retain)]
+    {
+        if *retention > MAX_SYNCED_RETENTION && *retention != Retention::Session {
+            warnings.push(format!(
+                "({POLICY_FIELD_PREFIX}{setting}): expected at most {MAX_SYNCED_RETENTION} or session | received: {retention}; using {MAX_SYNCED_RETENTION}"
+            ));
+            *retention = MAX_SYNCED_RETENTION;
+        }
+    }
     if policy.retain > policy.max_retain {
         warnings.push(format!(
             "(chaveiro.retain): expected at most chaveiro.max_retain ({}) | received: {}; using {}",
@@ -447,6 +463,39 @@ mod tests {
         );
         assert_eq!(policy.gate, Gate::Master);
         assert_eq!((policy.retain, policy.max_retain), (Retention::Never, Retention::Never));
+    }
+
+    /// Regression: `retain=18446744073709551615s` parsed, and an agent that added it to a
+    /// clock reading panicked.
+    #[test]
+    fn synced_retention_is_capped_at_thirty_days() {
+        let (policy, warnings) = policy_from_fields(
+            &fields(&[
+                ("chaveiro.retain", "18446744073709551615s"),
+                ("chaveiro.max_retain", "31d"),
+            ]),
+            false,
+        );
+        let cap = Retention::For(Duration::from_secs(30 * 24 * 3600));
+        assert_eq!((policy.retain, policy.max_retain), (cap, cap));
+        assert_eq!(
+            warnings,
+            [
+                format!(
+                    "(chaveiro.retain): expected at most 30d or session | received: {}; using 30d",
+                    Retention::For(Duration::from_secs(u64::MAX))
+                ),
+                "(chaveiro.max_retain): expected at most 30d or session | received: 31d; using 30d"
+                    .to_owned(),
+            ]
+        );
+        let (policy, warnings) = policy_from_fields(&fields(&[("chaveiro.retain", "30d")]), false);
+        assert_eq!((policy.retain, warnings.len()), (cap, 0));
+        assert_eq!(
+            KeyPolicy::vault_default().max_retain,
+            Retention::Session,
+            "session stays allowed"
+        );
     }
 
     #[test]

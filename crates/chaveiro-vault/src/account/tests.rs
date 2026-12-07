@@ -1,0 +1,456 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+use std::cell::RefCell;
+use std::fs;
+use std::sync::Arc;
+
+use chaveiro_core::policy::Gate;
+use serde_json::{Value, json};
+
+use super::cache::tests::TestDir;
+use super::*;
+use crate::api::scripted_server::{BASE, ScriptedServer};
+use crate::api::{Method, TwoFactorProvider};
+use crate::crypto::cipher::encrypt_field;
+use crate::crypto::keys::SymmetricKey;
+use crate::crypto::test_rng::HashRng;
+use crate::crypto::test_support::{TestAccountKeys, test_account_keys};
+use crate::model::SecretField;
+
+const EMAIL: &str = "alice@example.com";
+const PASSWORD: &str = "correct horse battery";
+const PRELOGIN: &str = "/identity/accounts/prelogin";
+const TOKEN: &str = "/identity/connect/token";
+const SYNC: &str = "/api/sync?excludeDomains=true";
+const NOW: u64 = 1_800_000_000;
+
+type TestAccount<'a> = Account<Arc<ScriptedServer>, &'a MemoryTokenStore, &'a ManualClock, HashRng>;
+
+/// The account as the server holds it.
+struct ServerAccount {
+    rng: HashRng,
+    iterations: u32,
+    user_key: SymmetricKey,
+    wrapped_user_key: String,
+    keys: TestAccountKeys,
+    security_stamp: String,
+    ssh_item: Value,
+}
+
+impl ServerAccount {
+    fn new() -> Self {
+        let mut rng = HashRng::new(42);
+        let user_key = SymmetricKey::generate_aes256_cbc_hmac(&mut rng);
+        let keys = test_account_keys(&user_key, &mut rng);
+        let mut account = Self {
+            rng,
+            iterations: 5000,
+            user_key,
+            wrapped_user_key: String::new(),
+            keys,
+            security_stamp: "stamp-1".into(),
+            ssh_item: Value::Null,
+        };
+        account.set_iterations(5000);
+        let mut encrypt =
+            |text: &str| encrypt_field(&account.user_key, text, &mut account.rng).unwrap();
+        account.ssh_item = json!({
+            "id": "ssh-1", "type": 5, "name": encrypt("Deploy key"),
+            "sshKey": {"privateKey": encrypt("PRIVATE"), "publicKey": null, "keyFingerprint": null},
+            "fields": [{"name": encrypt("chaveiro.gate"), "value": encrypt("none"), "type": 0}],
+        });
+        account
+    }
+
+    /// Re-wraps the user key under a master key with `iterations`, as a KDF change does.
+    fn set_iterations(&mut self, iterations: u32) {
+        self.iterations = iterations;
+        let master_key = MasterKey::derive(PASSWORD, EMAIL, &Kdf::Pbkdf2 { iterations }).unwrap();
+        self.wrapped_user_key =
+            self.user_key.wrap_with(&master_key.stretch(), &mut self.rng).unwrap().to_string();
+    }
+
+    fn prelogin(&self) -> String {
+        json!({"kdf": 0, "kdfIterations": self.iterations, "kdfMemory": null, "kdfParallelism": null, "salt": null}).to_string()
+    }
+
+    fn sync(&self) -> String {
+        json!({
+            "object": "sync",
+            "profile": {
+                "id": "user-1", "email": EMAIL, "securityStamp": self.security_stamp,
+                "key": self.wrapped_user_key, "privateKey": self.keys.wrapped_private_key,
+                "organizations": [],
+            },
+            "userDecryption": {"masterPasswordUnlock": {
+                "kdf": {"kdfType": 0, "iterations": self.iterations, "memory": null, "parallelism": null},
+                "salt": EMAIL, "masterKeyEncryptedUserKey": self.wrapped_user_key,
+            }},
+            "folders": [], "collections": [], "ciphers": [self.ssh_item],
+        })
+        .to_string()
+    }
+}
+
+fn tokens(access: &str, refresh: Option<&str>) -> String {
+    json!({"access_token": access, "expires_in": 3600, "token_type": "Bearer", "refresh_token": refresh, "scope": "api offline_access"}).to_string()
+}
+
+struct Harness {
+    server: Arc<ScriptedServer>,
+    store: MemoryTokenStore,
+    clock: ManualClock,
+    dir: TestDir,
+    /// Changed by tests while an account borrows the harness.
+    remote: RefCell<ServerAccount>,
+}
+
+impl Harness {
+    fn new(label: &str) -> Self {
+        Self {
+            server: Arc::new(ScriptedServer::new()),
+            store: MemoryTokenStore::new(),
+            clock: ManualClock::new(NOW),
+            dir: TestDir::new(label),
+            remote: RefCell::new(ServerAccount::new()),
+        }
+    }
+
+    fn remote(&self) -> std::cell::Ref<'_, ServerAccount> {
+        self.remote.borrow()
+    }
+
+    fn open(&self) -> TestAccount<'_> {
+        self.open_for(BASE)
+    }
+
+    fn open_for(&self, server: &str) -> TestAccount<'_> {
+        Account::open(
+            Arc::clone(&self.server),
+            ServerUrl::parse(server).unwrap(),
+            &self.dir.0,
+            &self.store,
+            &self.clock,
+            HashRng::new(7),
+        )
+        .unwrap()
+    }
+
+    fn script_password_login(&self, access: &str) {
+        self.server
+            .expect(Method::Post, PRELOGIN, 200, &self.remote().prelogin())
+            .expect(Method::Post, TOKEN, 200, &tokens(access, Some("refresh-1")))
+            .expect(Method::Get, SYNC, 200, &self.remote().sync());
+    }
+
+    fn logged_in(&self) -> TestAccount<'_> {
+        self.script_password_login("access-1");
+        let mut account = self.open();
+        account.login_with_password(EMAIL, PASSWORD, None).unwrap();
+        account
+    }
+}
+
+fn locked(login_required: bool) -> AccountStatus {
+    AccountStatus::Locked { email: EMAIL.into(), login_required }
+}
+
+fn unlocked(login_required: bool) -> AccountStatus {
+    AccountStatus::Unlocked { email: EMAIL.into(), login_required }
+}
+
+#[test]
+fn accounts_are_send_and_sync() {
+    fn assert_send_sync<T: Send + Sync>() {}
+    assert_send_sync::<TestAccount<'static>>();
+    assert_send_sync::<Account<crate::api::UreqTransport, MemoryTokenStore, SystemClock, SystemRng>>(
+    );
+}
+
+#[test]
+fn login_caches_the_account_and_a_reopened_cache_unlocks_offline() {
+    let harness = Harness::new("login");
+    harness.script_password_login("access-1");
+    let mut account = harness.open();
+    assert_eq!(account.status(), AccountStatus::LoggedOut { reason: None });
+    let report = account.login_with_password(EMAIL, PASSWORD, None).unwrap();
+    assert_eq!(report.warnings, [AccountWarning::KdfBelowRecommended { iterations: 5000 }]);
+    assert_eq!(account.status(), unlocked(false));
+    let form = harness.server.requests()[1].clone();
+    assert_eq!(form.form_field("grant_type").as_deref(), Some("password"));
+    assert_eq!(
+        form.form_field("deviceIdentifier").as_deref(),
+        Some(account.device().identifier.as_str())
+    );
+    assert_eq!(
+        account.vault().unwrap().reveal("ssh-1", SecretField::SshPrivateKey).unwrap().as_str(),
+        "PRIVATE"
+    );
+    harness.server.assert_done();
+
+    account.lock();
+    assert_eq!(account.status(), locked(false));
+    assert!(account.vault().is_none());
+    let keys = account.ssh_keys();
+    assert_eq!(keys.len(), 1);
+    assert_eq!((keys[0].id.as_str(), keys[0].name.as_str()), ("ssh-1", "Deploy key"));
+    assert_eq!(keys[0].policy.gate, Gate::None);
+    let device = account.device().identifier.clone();
+    drop(account);
+
+    // Nothing derived from the password reaches the disk.
+    let master_key = MasterKey::derive(PASSWORD, EMAIL, &Kdf::Pbkdf2 { iterations: 5000 }).unwrap();
+    let hash = master_key.server_password_hash(PASSWORD);
+    for entry in fs::read_dir(&harness.dir.0).unwrap() {
+        let text = fs::read_to_string(entry.unwrap().path()).unwrap();
+        assert!(!text.contains(PASSWORD) && !text.contains(hash.as_str()));
+        assert!(
+            !text.contains("access-1") && !text.contains("refresh-1"),
+            "tokens stay in the store"
+        );
+    }
+
+    let mut reopened = harness.open();
+    assert_eq!(reopened.status(), locked(false));
+    assert_eq!(reopened.device().identifier, device, "the device id is kept");
+    assert_eq!(reopened.ssh_keys(), keys);
+    assert_eq!(
+        reopened.unlock("wrong password").unwrap_err(),
+        AccountError::Crypto(CryptoError::WrongPassword)
+    );
+    assert_eq!(reopened.status(), locked(false));
+    let report = reopened.unlock(PASSWORD).unwrap();
+    assert_eq!(report.warnings, [AccountWarning::KdfBelowRecommended { iterations: 5000 }]);
+    assert_eq!(reopened.vault().unwrap().item("ssh-1").unwrap().name, "Deploy key");
+    assert!(harness.server.requests().len() == 3, "offline unlock makes no request");
+}
+
+#[test]
+fn a_wrong_password_and_a_second_factor_request_pass_through() {
+    let harness = Harness::new("wrong");
+    harness
+        .server
+        .expect(Method::Post, PRELOGIN, 200, &harness.remote().prelogin())
+        .expect(Method::Post, TOKEN, 400, r#"{"error":"invalid_grant","error_description":"invalid_username_or_password"}"#)
+        .expect(Method::Post, PRELOGIN, 200, &harness.remote().prelogin())
+        .expect(Method::Post, TOKEN, 400, r#"{"error":"invalid_grant","error_description":"Two factor required.","TwoFactorProviders":["0"],"TwoFactorProviders2":{"0":null}}"#);
+    let mut account = harness.open();
+    assert_eq!(
+        account.login_with_password(EMAIL, "nope", None).unwrap_err(),
+        AccountError::Api(ApiError::WrongCredentials)
+    );
+    assert!(matches!(
+        account.login_with_password(EMAIL, PASSWORD, None).unwrap_err(),
+        AccountError::Api(ApiError::TwoFactorRequired { .. })
+    ));
+    assert_eq!(account.status(), AccountStatus::LoggedOut { reason: None });
+    assert!(harness.store.names().is_empty());
+}
+
+#[test]
+fn remember_tokens_are_kept_reused_and_dropped_when_refused() {
+    let harness = Harness::new("remember");
+    let with_remember = json!({"access_token": "a", "expires_in": 3600, "refresh_token": "r", "TwoFactorToken": "remember-me"}).to_string();
+    harness
+        .server
+        .expect(Method::Post, PRELOGIN, 200, &harness.remote().prelogin())
+        .expect(Method::Post, TOKEN, 200, &with_remember)
+        .expect(Method::Get, SYNC, 200, &harness.remote().sync())
+        .expect(Method::Post, PRELOGIN, 200, &harness.remote().prelogin())
+        .expect(Method::Post, TOKEN, 400, r#"{"error":"invalid_grant","error_description":"Two factor required.","TwoFactorProviders":["0"]}"#);
+    let mut account = harness.open();
+    let code = SecondFactor::Code {
+        provider: TwoFactorProvider::Authenticator,
+        code: Zeroizing::new("123456".into()),
+        remember: true,
+    };
+    account.login_with_password(EMAIL, PASSWORD, Some(code)).unwrap();
+    assert_eq!(harness.store.get(REMEMBER).unwrap().unwrap().as_slice(), b"remember-me");
+
+    let error = account.login_with_password(EMAIL, PASSWORD, None).unwrap_err();
+    assert!(matches!(error, AccountError::Api(ApiError::TwoFactorRequired { .. })), "{error}");
+    let sent = harness.server.last_request();
+    assert_eq!(sent.form_field("twoFactorToken").as_deref(), Some("remember-me"));
+    assert_eq!(sent.form_field("twoFactorProvider").as_deref(), Some("5"));
+    assert_eq!(harness.store.get(REMEMBER).unwrap(), None, "a refused token is dropped");
+}
+
+#[test]
+fn sync_renews_an_expiring_token_first() {
+    let harness = Harness::new("refresh");
+    let mut account = harness.logged_in();
+    harness.clock.advance(3600 - 30);
+    harness.server.expect(Method::Post, TOKEN, 200, &tokens("access-2", None)).expect(
+        Method::Get,
+        SYNC,
+        200,
+        &harness.remote().sync(),
+    );
+    account.sync().unwrap();
+    let requests = harness.server.requests();
+    let refresh = &requests[3];
+    assert_eq!(refresh.form_field("grant_type").as_deref(), Some("refresh_token"));
+    assert_eq!(refresh.form_field("refresh_token").as_deref(), Some("refresh-1"));
+    assert_eq!(requests[4].header("Authorization"), Some("Bearer access-2"));
+    let session: Value =
+        serde_json::from_slice(&harness.store.get(SESSION).unwrap().unwrap()).unwrap();
+    assert_eq!(
+        session["refreshToken"], "refresh-1",
+        "the old refresh token is kept when none comes back"
+    );
+    assert_eq!(session["expiresAt"], NOW + 3600 - 30 + 3600);
+    harness.server.assert_done();
+}
+
+#[test]
+fn a_401_renews_once_and_a_refused_renewal_requires_login() {
+    let harness = Harness::new("unauthorized");
+    let mut account = harness.logged_in();
+    harness
+        .server
+        .expect(Method::Get, SYNC, 401, "")
+        .expect(Method::Post, TOKEN, 200, &tokens("access-2", Some("refresh-2")))
+        .expect(Method::Get, SYNC, 200, &harness.remote().sync())
+        .expect(Method::Get, SYNC, 401, "")
+        .expect(Method::Post, TOKEN, 400, r#"{"error":"invalid_grant"}"#);
+    account.sync().unwrap();
+    assert_eq!(account.status(), unlocked(false));
+
+    let error = account.sync().unwrap_err();
+    assert_eq!(
+        error,
+        AccountError::LoginRequired { reason: "the server refused to renew the session".into() }
+    );
+    assert_eq!(account.status(), unlocked(true), "the vault stays open");
+    assert_eq!(harness.store.get(SESSION).unwrap(), None);
+    assert!(matches!(account.sync(), Err(AccountError::LoginRequired { .. })));
+    harness.server.assert_done();
+}
+
+#[test]
+fn a_security_stamp_change_ends_the_session_and_locks() {
+    let harness = Harness::new("stamp");
+    let mut account = harness.logged_in();
+    harness.remote.borrow_mut().security_stamp = "stamp-2".into();
+    harness.server.expect(Method::Get, SYNC, 200, &harness.remote().sync());
+    let error = account.sync().unwrap_err();
+    assert_eq!(error, AccountError::LoginRequired { reason: "the security stamp changed".into() });
+    assert_eq!(account.status(), locked(true));
+    assert_eq!(harness.store.get(SESSION).unwrap(), None);
+    // The cache was not replaced: its stamp is still the old one.
+    let index = CacheDir::open(&harness.dir.0).unwrap().load().unwrap().0;
+    assert_eq!(index.security_stamp.as_deref(), Some("stamp-1"));
+}
+
+#[test]
+fn a_kdf_change_is_reported_and_the_next_offline_unlock_uses_it() {
+    let harness = Harness::new("kdf");
+    let mut account = harness.logged_in();
+    harness.remote.borrow_mut().set_iterations(600_000);
+    harness.server.expect(Method::Get, SYNC, 200, &harness.remote().sync());
+    let report = account.sync().unwrap();
+    assert_eq!(report.warnings, [AccountWarning::KdfChanged]);
+    account.lock();
+    let report = account.unlock(PASSWORD).unwrap();
+    assert!(report.warnings.is_empty(), "{:?}", report.warnings);
+    assert_eq!(account.status(), unlocked(false));
+}
+
+#[test]
+fn api_key_logins_renew_with_the_key() {
+    let harness = Harness::new("apikey");
+    harness.server.expect(Method::Post, TOKEN, 200, &tokens("access-1", None)).expect(
+        Method::Get,
+        SYNC,
+        200,
+        &harness.remote().sync(),
+    );
+    let mut account = harness.open();
+    account.login_with_api_key("user.1", "secret-1", PASSWORD).unwrap();
+    assert_eq!(
+        harness.server.requests()[0].form_field("grant_type").as_deref(),
+        Some("client_credentials")
+    );
+    assert_eq!(account.status(), unlocked(false));
+
+    harness.clock.advance(4000);
+    harness.server.expect(Method::Post, TOKEN, 200, &tokens("access-2", None)).expect(
+        Method::Get,
+        SYNC,
+        200,
+        &harness.remote().sync(),
+    );
+    account.sync().unwrap();
+    let renewal = &harness.server.requests()[2];
+    assert_eq!(renewal.form_field("grant_type").as_deref(), Some("client_credentials"));
+    assert_eq!(renewal.form_field("client_secret").as_deref(), Some("secret-1"));
+
+    let mut wrong = harness.open();
+    harness.server.expect(Method::Post, TOKEN, 200, &tokens("access-3", None)).expect(
+        Method::Get,
+        SYNC,
+        200,
+        &harness.remote().sync(),
+    );
+    assert_eq!(
+        wrong.login_with_api_key("user.1", "secret-1", "wrong").unwrap_err(),
+        AccountError::Crypto(CryptoError::WrongPassword)
+    );
+}
+
+#[test]
+fn corrupt_or_foreign_caches_read_as_logged_out() {
+    let harness = Harness::new("corrupt");
+    drop(harness.logged_in());
+    let foreign = harness.open_for("https://other.test");
+    assert_eq!(
+        foreign.status(),
+        AccountStatus::LoggedOut {
+            reason: Some(
+                "(cache server): expected https://other.test | received: https://vault.test".into()
+            )
+        }
+    );
+    assert!(foreign.ssh_keys().is_empty());
+
+    fs::write(harness.dir.0.join("index.json"), b"{ not json").unwrap();
+    let account = harness.open();
+    let AccountStatus::LoggedOut { reason: Some(reason) } = account.status() else {
+        panic!("expected LoggedOut with a reason | received: {:?}", account.status());
+    };
+    assert!(reason.starts_with("(cache index): expected the index JSON"), "{reason}");
+}
+
+#[test]
+fn logout_deletes_cache_and_tokens_but_keeps_the_device() {
+    let harness = Harness::new("logout");
+    let mut account = harness.logged_in();
+    let device = account.device().identifier.clone();
+    harness.store.set(REMEMBER, b"r").unwrap();
+    account.logout().unwrap();
+    assert_eq!(account.status(), AccountStatus::LoggedOut { reason: None });
+    assert!(harness.store.names().is_empty());
+    let names: Vec<String> = fs::read_dir(&harness.dir.0)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .collect();
+    assert_eq!(names, ["device-id"]);
+    assert_eq!(harness.open().device().identifier, device);
+}
+
+#[test]
+fn operations_name_the_state_they_need() {
+    let harness = Harness::new("states");
+    let mut account = harness.open();
+    assert_eq!(
+        account.unlock(PASSWORD).unwrap_err().to_string(),
+        "(unlock): expected the account locked | received: logged out"
+    );
+    assert_eq!(
+        account.sync().unwrap_err().to_string(),
+        "(sync): expected the account unlocked | received: logged out"
+    );
+    account.lock();
+    assert_eq!(account.status(), AccountStatus::LoggedOut { reason: None });
+    assert!(format!("{account:?}").starts_with("Account { client: ApiClient"));
+}

@@ -4,13 +4,15 @@
 //! [`crate::api::camel_case_keys`] so PascalCase and camelCase servers read alike.
 //! Unknown fields are ignored; `null` reads as absent or empty everywhere.
 
-use serde::{Deserialize, Deserializer};
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 use zeroize::Zeroizing;
 
 use crate::crypto::CryptoError;
 use crate::crypto::cipher::decrypt_field;
+use crate::crypto::kdf::Kdf;
 use crate::crypto::keys::SymmetricKey;
+use crate::crypto::unlock::WrappedAccountKeys;
 
 /// Reads `null` as the type's default (an empty list, `false`).
 fn null_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
@@ -43,13 +45,174 @@ pub(crate) struct SyncResponse {
     /// read does not fail the sync.
     #[serde(default, deserialize_with = "null_default")]
     pub(crate) ciphers: Vec<Value>,
+    #[serde(default)]
+    pub(crate) user_decryption: Option<UserDecryption>,
 }
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Profile {
     #[serde(default, deserialize_with = "null_default")]
+    pub(crate) id: String,
+    #[serde(default, deserialize_with = "null_default")]
+    pub(crate) email: String,
+    #[serde(default)]
+    pub(crate) security_stamp: Option<String>,
+    /// Legacy place of the master-key-wrapped user key.
+    #[serde(default)]
+    pub(crate) key: Option<String>,
+    /// Legacy place of the wrapped private key.
+    #[serde(default)]
+    pub(crate) private_key: Option<String>,
+    #[serde(default)]
+    pub(crate) account_keys: Option<AccountKeys>,
+    #[serde(default, deserialize_with = "null_default")]
     pub(crate) organizations: Vec<OrganizationWire>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct AccountKeys {
+    #[serde(default)]
+    pub(crate) public_key_encryption_key_pair: Option<PublicKeyPair>,
+    #[serde(default)]
+    pub(crate) signature_key_pair: Option<SignatureKeyPair>,
+    #[serde(default)]
+    pub(crate) security_state: Option<SecurityState>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct PublicKeyPair {
+    #[serde(default)]
+    pub(crate) wrapped_private_key: Option<String>,
+    #[serde(default)]
+    pub(crate) signed_public_key: Option<String>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct SignatureKeyPair {
+    #[serde(default)]
+    pub(crate) wrapped_signing_key: Option<String>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct SecurityState {
+    #[serde(default)]
+    pub(crate) security_state: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct UserDecryption {
+    #[serde(default)]
+    pub(crate) master_password_unlock: Option<MasterPasswordUnlockWire>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct MasterPasswordUnlockWire {
+    pub(crate) kdf: KdfRecord,
+    #[serde(default)]
+    pub(crate) salt: Option<String>,
+    // Servers send the same value under either name.
+    #[serde(default)]
+    pub(crate) master_key_encrypted_user_key: Option<String>,
+    #[serde(default)]
+    pub(crate) master_key_wrapped_user_key: Option<String>,
+}
+
+/// KDF settings as on the wire, and as kept in the cache.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct KdfRecord {
+    pub(crate) kdf_type: i64,
+    pub(crate) iterations: u32,
+    #[serde(default)]
+    pub(crate) memory: Option<u32>,
+    #[serde(default)]
+    pub(crate) parallelism: Option<u32>,
+}
+
+impl KdfRecord {
+    /// The validated settings.
+    pub(crate) fn to_kdf(self) -> Result<Kdf, CryptoError> {
+        Kdf::from_wire(self.kdf_type, self.iterations, self.memory, self.parallelism)
+    }
+
+    /// The record of `kdf`.
+    pub(crate) fn from_kdf(kdf: Kdf) -> Self {
+        match kdf {
+            Kdf::Pbkdf2 { iterations } => {
+                Self { kdf_type: 0, iterations, memory: None, parallelism: None }
+            }
+            Kdf::Argon2id { iterations, memory_mib, parallelism } => Self {
+                kdf_type: 1,
+                iterations,
+                memory: Some(memory_mib),
+                parallelism: Some(parallelism),
+            },
+        }
+    }
+}
+
+/// The wrapped account keys, owned, as kept in the cache.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct AccountKeyRecord {
+    pub(crate) wrapped_private_key: Option<String>,
+    pub(crate) wrapped_signing_key: Option<String>,
+    pub(crate) signed_public_key: Option<String>,
+    pub(crate) security_state: Option<String>,
+}
+
+impl AccountKeyRecord {
+    /// The record as the unlock functions take it.
+    pub(crate) fn as_wrapped(&self) -> WrappedAccountKeys<'_> {
+        WrappedAccountKeys {
+            wrapped_private_key: self.wrapped_private_key.as_deref(),
+            wrapped_signing_key: self.wrapped_signing_key.as_deref(),
+            signed_public_key: self.signed_public_key.as_deref(),
+            security_state: self.security_state.as_deref(),
+        }
+    }
+}
+
+impl Profile {
+    /// The wrapped account keys, from `accountKeys` or the legacy `privateKey`.
+    pub(crate) fn account_key_record(&self) -> AccountKeyRecord {
+        let keys = self.account_keys.as_ref();
+        let pair = keys.and_then(|keys| keys.public_key_encryption_key_pair.as_ref());
+        AccountKeyRecord {
+            wrapped_private_key: pair
+                .and_then(|pair| pair.wrapped_private_key.clone())
+                .or_else(|| self.private_key.clone()),
+            wrapped_signing_key: keys
+                .and_then(|keys| keys.signature_key_pair.as_ref())
+                .and_then(|pair| pair.wrapped_signing_key.clone()),
+            signed_public_key: pair.and_then(|pair| pair.signed_public_key.clone()),
+            security_state: keys
+                .and_then(|keys| keys.security_state.as_ref())
+                .and_then(|state| state.security_state.clone()),
+        }
+    }
+}
+
+impl SyncResponse {
+    /// KDF, salt and master-key-wrapped user key from `userDecryption`, when the server
+    /// sends them. The salt falls back to the email.
+    pub(crate) fn master_password_unlock(&self) -> Option<(KdfRecord, String, String)> {
+        let unlock = self.user_decryption.as_ref()?.master_password_unlock.as_ref()?;
+        let wrapped = unlock
+            .master_key_encrypted_user_key
+            .clone()
+            .or_else(|| unlock.master_key_wrapped_user_key.clone())
+            .or_else(|| self.profile.key.clone())?;
+        let salt = unlock.salt.clone().unwrap_or_else(|| self.profile.email.clone());
+        Some((unlock.kdf, salt, wrapped))
+    }
 }
 
 #[derive(Deserialize)]
@@ -298,5 +461,41 @@ mod tests {
         .unwrap();
         assert!(sync.profile.organizations.is_empty() && sync.ciphers.is_empty());
         assert!(sync.folders.is_empty() && sync.collections.is_empty());
+    }
+
+    #[test]
+    fn unlock_fields_prefer_user_decryption_and_fall_back_to_the_email() {
+        let sync: SyncResponse = serde_json::from_str(
+            r#"{"profile":{"id":"u","email":"a@b.c","key":"2.legacy"},"userDecryption":{"masterPasswordUnlock":{"kdf":{"kdfType":0,"iterations":5000,"memory":null,"parallelism":null},"salt":null,"masterKeyWrappedUserKey":"2.wrapped"}}}"#,
+        )
+        .unwrap();
+        let (kdf, salt, wrapped) = sync.master_password_unlock().unwrap();
+        assert_eq!(kdf.to_kdf().unwrap(), Kdf::Pbkdf2 { iterations: 5000 });
+        assert_eq!(KdfRecord::from_kdf(Kdf::Pbkdf2 { iterations: 5000 }), kdf);
+        assert_eq!((salt.as_str(), wrapped.as_str()), ("a@b.c", "2.wrapped"));
+
+        let legacy: SyncResponse =
+            serde_json::from_str(r#"{"profile":{"id":"u","privateKey":"2.p"}}"#).unwrap();
+        assert!(legacy.master_password_unlock().is_none());
+        assert_eq!(legacy.profile.account_key_record().wrapped_private_key.as_deref(), Some("2.p"));
+    }
+
+    #[test]
+    fn account_keys_read_from_the_nested_objects() {
+        let profile: Profile = serde_json::from_str(
+            r#"{"id":"u","privateKey":"2.old","accountKeys":{"publicKeyEncryptionKeyPair":{"wrappedPrivateKey":"7.p","signedPublicKey":"s"},"signatureKeyPair":{"wrappedSigningKey":"7.k"},"securityState":{"securityState":"st"}}}"#,
+        )
+        .unwrap();
+        let record = profile.account_key_record();
+        assert_eq!(
+            record,
+            AccountKeyRecord {
+                wrapped_private_key: Some("7.p".into()),
+                wrapped_signing_key: Some("7.k".into()),
+                signed_public_key: Some("s".into()),
+                security_state: Some("st".into()),
+            }
+        );
+        assert_eq!(record.as_wrapped().wrapped_signing_key, Some("7.k"));
     }
 }

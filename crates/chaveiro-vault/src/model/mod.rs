@@ -28,7 +28,10 @@ mod policy;
 mod ssh;
 mod summary;
 mod vault;
-mod wire;
+pub(crate) mod wire;
+
+pub(crate) use policy::policy_from_fields;
+pub(crate) use vault::parse_sync;
 
 pub use summary::{
     CardSummary, Collection, FieldKind, FieldSummary, Folder, ItemFormat, ItemSummary, ItemType,

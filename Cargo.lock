@@ -933,6 +933,7 @@ dependencies = [
  "base64",
  "cbc",
  "chaveiro-core",
+ "getrandom 0.4.4",
  "hkdf",
  "hmac",
  "pbkdf2",
@@ -1903,6 +1904,7 @@ dependencies = [
  "js-sys",
  "libc",
  "r-efi",
+ "rand_core",
  "wasm-bindgen",
 ]
 

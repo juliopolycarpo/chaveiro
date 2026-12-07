@@ -1,0 +1,19 @@
+[package]
+name = "chaveiro-prompt-proto"
+description = "JSON Lines contract between a secrets daemon and the approval prompter it spawns"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+license = "MIT OR Apache-2.0"
+readme = "README.md"
+keywords = ["prompt", "pinentry", "ssh-agent", "approval", "ipc"]
+categories = ["authentication", "encoding"]
+
+[dependencies]
+serde = { workspace = true }
+serde_json = { workspace = true }
+zeroize = { workspace = true }
+
+[lints]
+workspace = true

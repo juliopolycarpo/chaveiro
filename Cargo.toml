@@ -33,7 +33,14 @@ multiple_unsafe_ops_per_block = "warn"
 
 [workspace.dependencies]
 # Workspace crates.
+chaveiro-prompt-proto = { path = "crates/chaveiro-prompt-proto", version = "0.1.0" }
 chaveiro-ssh-parse = { path = "crates/chaveiro-ssh-parse", version = "0.1.0" }
+
+# External crates. Features stay minimal; each crate turns on what it needs.
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+toml = { version = "1.2", default-features = false, features = ["std", "parse", "serde"] }
+zeroize = "1.9"
 
 [profile.release]
 opt-level = 3

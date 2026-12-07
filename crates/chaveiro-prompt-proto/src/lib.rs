@@ -1,0 +1,561 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+//! Contract between a secrets daemon and the approval prompter it spawns.
+//!
+//! The daemon starts the prompter as a child process and talks to it over the child's
+//! standard input and output in [JSON Lines](https://jsonlines.org): one JSON object per
+//! line, UTF-8, `\n` terminated.
+//!
+//! ```text
+//! daemon  -> prompter   PromptRequest             what to show and what to ask for
+//! prompter -> daemon    PromptResponse            the user's decision, and the secret if asked
+//! daemon  -> prompter   Verdict::Rejected         the secret was wrong: show the message, ask again
+//! prompter -> daemon    PromptResponse            ...
+//! daemon  -> prompter   Verdict::Accepted         done: close and exit 0
+//! ```
+//!
+//! Rules a prompter must follow:
+//!
+//! - Show nothing the request does not contain, and send nothing but responses on stdout.
+//! - Treat end of input, [`Verdict::Cancelled`] or the timeout as the end: close and exit.
+//! - Exit non-zero on any internal failure. The daemon counts a non-zero exit, malformed
+//!   output or a missed deadline as a denial; a prompter can fail, but it cannot approve
+//!   by accident.
+//!
+//! A prompter that exits after its first response, without waiting for a verdict, still
+//! works: a wrong secret then denies the request instead of asking again.
+//!
+//! The types carry no behavior beyond (de)serialization, so a prompter can be written in
+//! any language. [`write_message`] and [`read_message`] implement the framing for Rust.
+
+#![forbid(unsafe_code)]
+
+use std::fmt;
+use std::io::{self, BufRead, Write};
+
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
+use zeroize::{Zeroize, Zeroizing};
+
+/// Version of the contract. A prompter refuses a request with a higher major version.
+pub const PROTOCOL_VERSION: u32 = 1;
+
+/// Longest line either side accepts. A secret, a path and a few labels fit many times over.
+pub const MAX_LINE_LENGTH: usize = 64 * 1024;
+
+/// What the daemon asks the user to decide.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+pub struct PromptRequest {
+    /// Contract version, [`PROTOCOL_VERSION`].
+    pub version: u32,
+    /// Opaque id, echoed in the response.
+    pub id: String,
+    /// What the user has to provide.
+    pub ask: Ask,
+    /// The secret being protected.
+    pub subject: Subject,
+    /// What the requester wants to do with it.
+    pub action: Action,
+    /// Where the request came from.
+    pub origin: Origin,
+    /// The process that made the request, when the transport can tell.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub process: Option<Process>,
+    /// How long the secret may stay unlocked after approval. Absent when the user has no
+    /// choice to make.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retention: Option<RetentionChoices>,
+    /// When present, the prompter offers "allow this process for N seconds".
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub burst_seconds: Option<u32>,
+    /// Milliseconds the user has, counted from when the prompter receives the request. A
+    /// relative value keeps the two processes independent of wall-clock adjustments.
+    pub timeout_ms: u64,
+}
+
+/// What the user has to provide to approve.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Ask {
+    /// A yes or no.
+    Confirm,
+    /// The passphrase of a key file. Typing it is the approval.
+    Passphrase,
+    /// The master password of the vault. Typing it is the approval.
+    MasterPassword,
+}
+
+impl Ask {
+    /// True when the response must carry a secret.
+    #[must_use]
+    pub const fn needs_secret(self) -> bool {
+        !matches!(self, Self::Confirm)
+    }
+}
+
+/// The secret a request is about.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(
+    tag = "type",
+    rename_all = "kebab-case",
+    rename_all_fields = "kebab-case",
+    deny_unknown_fields
+)]
+pub enum Subject {
+    /// An SSH private key.
+    SshKey {
+        /// Name the user gave the key.
+        name: String,
+        /// `SHA256:...` fingerprint of the public key.
+        fingerprint: String,
+        /// Human-readable algorithm, such as `ED25519` or `RSA 3072`.
+        algorithm: String,
+        /// Where the key lives.
+        source: KeySource,
+    },
+    /// One secret field of a vault item.
+    VaultField {
+        /// Item name.
+        item: String,
+        /// Field name, such as `password` or `totp`.
+        field: String,
+    },
+    /// The vault as a whole, for an unlock.
+    Vault {
+        /// Account the vault belongs to, usually an email address.
+        account: String,
+        /// Server the account lives on.
+        server: String,
+    },
+}
+
+/// Where an SSH key is stored.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum KeySource {
+    /// An encrypted file on this device.
+    File,
+    /// An item in the synced vault.
+    Vault,
+}
+
+/// What the requester wants to do.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(
+    tag = "type",
+    rename_all = "kebab-case",
+    rename_all_fields = "kebab-case",
+    deny_unknown_fields
+)]
+pub enum Action {
+    /// Log in to an SSH server.
+    SshLogin {
+        /// Login name on the server.
+        user: String,
+        /// Name of the server, when its host key resolves to one.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        host: Option<String>,
+        /// `SHA256:...` fingerprint of the server's host key, when the client sent it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        host_key_fingerprint: Option<String>,
+    },
+    /// Sign a file or message, as `ssh-keygen -Y sign` and git do.
+    SshSignature {
+        /// Purpose of the signature: `git`, `file` and so on.
+        namespace: String,
+    },
+    /// Sign bytes that are neither a login nor an `SSHSIG` signature. The prompter should
+    /// present this as unusual.
+    SshUnrecognized,
+    /// Read the secret itself, for example to print or copy a password.
+    Reveal,
+    /// Unlock for later use, with no single operation behind it.
+    Unlock,
+}
+
+/// Where a request came from.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(
+    tag = "type",
+    rename_all = "kebab-case",
+    rename_all_fields = "kebab-case",
+    deny_unknown_fields
+)]
+pub enum Origin {
+    /// A process on this machine.
+    Local,
+    /// A process inside WSL on this machine.
+    Wsl {
+        /// Distribution name, when known.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        distribution: Option<String>,
+    },
+    /// A remote host, through agent forwarding.
+    Forwarded {
+        /// Name of the host the connection is forwarded through, when its key resolves.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        host: Option<String>,
+        /// `SHA256:...` fingerprint of that host's key.
+        host_key_fingerprint: String,
+    },
+    /// The client gave no way to tell local from forwarded.
+    Unknown,
+}
+
+/// The requesting process and the chain that started it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+pub struct Process {
+    /// Process id.
+    pub pid: u32,
+    /// Executable name, such as `ssh` or `git.exe`.
+    pub name: String,
+    /// Full path of the executable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub executable: Option<String>,
+    /// Names of the parent, grandparent and so on, nearest first. This is what tells a
+    /// login you typed from one started by an editor, a build or an automation tool.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ancestors: Vec<String>,
+}
+
+/// The retention options the user may pick from.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+pub struct RetentionChoices {
+    /// Allowed values, shortest first: `never`, a duration such as `15m` or `8h`, or
+    /// `session`.
+    pub choices: Vec<String>,
+    /// The value selected when the dialog opens. One of `choices`.
+    pub default: String,
+}
+
+/// The user's answer.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+pub struct PromptResponse {
+    /// The id of the request being answered.
+    pub id: String,
+    /// Approve or deny.
+    pub decision: Decision,
+    /// The passphrase or master password, when the request asked for one and the user
+    /// approved.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secret: Option<Secret>,
+    /// The retention the user picked, one of the offered choices. Absent means the default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retention: Option<String>,
+    /// True when the user chose "allow this process for N seconds".
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub burst: bool,
+}
+
+#[expect(clippy::trivially_copy_pass_by_ref, reason = "serde passes the field by reference")]
+const fn is_false(value: &bool) -> bool {
+    !*value
+}
+
+/// The user's decision.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Decision {
+    /// Go ahead.
+    Approve,
+    /// Refuse.
+    Deny,
+}
+
+/// The daemon's reply to a response.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "verdict", rename_all = "kebab-case", deny_unknown_fields)]
+pub enum Verdict {
+    /// The response was applied. The prompter exits.
+    Accepted,
+    /// The secret was wrong. The prompter shows `message` and asks again.
+    Rejected {
+        /// Text for the user, such as "Wrong passphrase".
+        message: String,
+    },
+    /// The request no longer needs an answer: the requester went away or the deadline
+    /// passed. The prompter exits.
+    Cancelled,
+}
+
+/// A passphrase or password in transit.
+///
+/// The buffer is wiped when the value is dropped, and `Debug` never prints it. JSON parsers
+/// and UI toolkits keep their own copies that this type cannot reach; a prompter limits
+/// their lifetime by exiting as soon as the daemon accepts the response.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct Secret(String);
+
+impl Secret {
+    /// Wraps `value`.
+    #[must_use]
+    pub const fn new(value: String) -> Self {
+        Self(value)
+    }
+
+    /// The secret text.
+    #[must_use]
+    pub fn expose(&self) -> &str {
+        &self.0
+    }
+}
+
+impl Drop for Secret {
+    fn drop(&mut self) {
+        self.0.zeroize();
+    }
+}
+
+impl fmt::Debug for Secret {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Secret(<redacted>)")
+    }
+}
+
+/// Writes `message` as one JSON line and flushes.
+///
+/// The serialized line is wiped after the write, since it may hold a [`Secret`].
+pub fn write_message<T: Serialize>(sink: &mut impl Write, message: &T) -> io::Result<()> {
+    let mut line = Zeroizing::new(serde_json::to_vec(message).map_err(io::Error::other)?);
+    line.push(b'\n');
+    sink.write_all(&line)?;
+    sink.flush()
+}
+
+/// Reads one JSON line and decodes it.
+///
+/// Returns `Ok(None)` when the other side closed the stream before a new line started. A
+/// line longer than [`MAX_LINE_LENGTH`], a line cut short by the end of the stream, or JSON
+/// of the wrong shape is an [`io::ErrorKind::InvalidData`] error that names what was
+/// expected. The raw line is wiped after decoding.
+pub fn read_message<T: DeserializeOwned>(source: &mut impl BufRead) -> io::Result<Option<T>> {
+    let mut line = Zeroizing::new(Vec::new());
+    loop {
+        let available = source.fill_buf()?;
+        if available.is_empty() {
+            return if line.is_empty() {
+                Ok(None)
+            } else {
+                Err(invalid(format!(
+                    "(prompt message): expected a line ending in \\n | received: end of stream after {} bytes",
+                    line.len()
+                )))
+            };
+        }
+        let newline = available.iter().position(|byte| *byte == b'\n');
+        let take = newline.map_or(available.len(), |index| index + 1);
+        if line.len() + take > MAX_LINE_LENGTH {
+            return Err(invalid(format!(
+                "(prompt message): expected a line of at most {MAX_LINE_LENGTH} bytes | received: more than {} bytes",
+                line.len() + take - 1
+            )));
+        }
+        line.extend_from_slice(available.get(..take).unwrap_or_default());
+        source.consume(take);
+        if newline.is_some() {
+            break;
+        }
+    }
+    serde_json::from_slice(&line).map(Some).map_err(|error| {
+        // serde_json errors name a line and column but never echo the input, so a secret
+        // in a malformed message does not leak into logs through this path.
+        invalid(format!(
+            "(prompt message): expected {} | received: {error}",
+            std::any::type_name::<T>().rsplit("::").next().unwrap_or("message")
+        ))
+    })
+}
+
+fn invalid(message: String) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, message)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Cursor;
+
+    use super::*;
+
+    fn login_request() -> PromptRequest {
+        PromptRequest {
+            version: PROTOCOL_VERSION,
+            id: "42".into(),
+            ask: Ask::Passphrase,
+            subject: Subject::SshKey {
+                name: "infra".into(),
+                fingerprint: "SHA256:abc".into(),
+                algorithm: "ED25519".into(),
+                source: KeySource::File,
+            },
+            action: Action::SshLogin {
+                user: "root".into(),
+                host: Some("web1.example.com".into()),
+                host_key_fingerprint: Some("SHA256:host".into()),
+            },
+            origin: Origin::Forwarded { host: None, host_key_fingerprint: "SHA256:hop".into() },
+            process: Some(Process {
+                pid: 7,
+                name: "ssh".into(),
+                executable: Some("/usr/bin/ssh".into()),
+                ancestors: vec!["git".into(), "bash".into()],
+            }),
+            retention: Some(RetentionChoices {
+                choices: vec!["never".into(), "8h".into()],
+                default: "8h".into(),
+            }),
+            burst_seconds: Some(30),
+            timeout_ms: 90_000,
+        }
+    }
+
+    #[test]
+    fn request_wire_format_is_stable() {
+        let json = serde_json::to_value(login_request()).unwrap();
+        let expected = serde_json::json!({
+            "version": 1,
+            "id": "42",
+            "ask": "passphrase",
+            "subject": {
+                "type": "ssh-key", "name": "infra", "fingerprint": "SHA256:abc",
+                "algorithm": "ED25519", "source": "file"
+            },
+            "action": {
+                "type": "ssh-login", "user": "root", "host": "web1.example.com",
+                "host-key-fingerprint": "SHA256:host"
+            },
+            "origin": { "type": "forwarded", "host-key-fingerprint": "SHA256:hop" },
+            "process": {
+                "pid": 7, "name": "ssh", "executable": "/usr/bin/ssh",
+                "ancestors": ["git", "bash"]
+            },
+            "retention": { "choices": ["never", "8h"], "default": "8h" },
+            "burst-seconds": 30,
+            "timeout-ms": 90000
+        });
+        assert_eq!(json, expected);
+    }
+
+    #[test]
+    fn minimal_request_omits_optional_fields() {
+        let request = PromptRequest {
+            ask: Ask::Confirm,
+            action: Action::SshUnrecognized,
+            origin: Origin::Local,
+            process: None,
+            retention: None,
+            burst_seconds: None,
+            ..login_request()
+        };
+        let json = serde_json::to_string(&request).unwrap();
+        assert!(!json.contains("process"), "received: {json}");
+        assert!(!json.contains("retention"), "received: {json}");
+        assert!(!json.contains("burst"), "received: {json}");
+        assert_eq!(serde_json::from_str::<PromptRequest>(&json).unwrap(), request);
+    }
+
+    #[test]
+    fn messages_round_trip_through_the_line_framing() {
+        let response = PromptResponse {
+            id: "42".into(),
+            decision: Decision::Approve,
+            secret: Some(Secret::new("correct horse\n\"battery\"".into())),
+            retention: Some("8h".into()),
+            burst: true,
+        };
+        let mut stream = Vec::new();
+        write_message(&mut stream, &login_request()).unwrap();
+        write_message(&mut stream, &response).unwrap();
+        write_message(&mut stream, &Verdict::Rejected { message: "Wrong passphrase".into() })
+            .unwrap();
+        // A newline inside a secret is escaped, so each message is still exactly one line.
+        assert_eq!(stream.iter().filter(|byte| **byte == b'\n').count(), 3);
+
+        let mut source = Cursor::new(stream);
+        assert_eq!(read_message::<PromptRequest>(&mut source).unwrap(), Some(login_request()));
+        assert_eq!(read_message::<PromptResponse>(&mut source).unwrap(), Some(response));
+        assert_eq!(
+            read_message::<Verdict>(&mut source).unwrap(),
+            Some(Verdict::Rejected { message: "Wrong passphrase".into() })
+        );
+        assert_eq!(read_message::<Verdict>(&mut source).unwrap(), None);
+    }
+
+    #[test]
+    fn deny_response_is_two_fields() {
+        let response = PromptResponse {
+            id: "1".into(),
+            decision: Decision::Deny,
+            secret: None,
+            retention: None,
+            burst: false,
+        };
+        assert_eq!(serde_json::to_string(&response).unwrap(), r#"{"id":"1","decision":"deny"}"#);
+    }
+
+    #[test]
+    fn unknown_fields_and_variants_are_rejected() {
+        let error = read_message::<PromptResponse>(&mut Cursor::new(
+            b"{\"id\":\"1\",\"decision\":\"approve\",\"extra\":true}\n".to_vec(),
+        ))
+        .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert!(
+            error.to_string().starts_with(
+                "(prompt message): expected PromptResponse | received: unknown field `extra`"
+            ),
+            "received: {error}"
+        );
+
+        let error = read_message::<PromptResponse>(&mut Cursor::new(
+            b"{\"id\":\"1\",\"decision\":\"maybe\"}\n".to_vec(),
+        ))
+        .unwrap_err();
+        assert!(error.to_string().contains("unknown variant `maybe`"), "received: {error}");
+    }
+
+    #[test]
+    fn a_line_cut_by_end_of_stream_is_an_error_not_a_message() {
+        let error =
+            read_message::<Verdict>(&mut Cursor::new(b"{\"verdict\":\"accepted\"}".to_vec()))
+                .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "(prompt message): expected a line ending in \\n | received: end of stream after 22 bytes"
+        );
+    }
+
+    #[test]
+    fn an_oversized_line_is_refused_before_it_is_buffered_whole() {
+        let mut source = Cursor::new(vec![b'x'; MAX_LINE_LENGTH + 10]);
+        let error = read_message::<Verdict>(&mut source).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert!(error.to_string().contains("at most 65536 bytes"), "received: {error}");
+    }
+
+    #[test]
+    fn a_malformed_message_error_does_not_echo_the_secret() {
+        let line =
+            b"{\"id\":\"1\",\"decision\":\"approve\",\"secret\":\"hunter2\",\"retention\":5}\n";
+        let error = read_message::<PromptResponse>(&mut Cursor::new(line.to_vec())).unwrap_err();
+        assert!(!error.to_string().contains("hunter2"), "received: {error}");
+    }
+
+    #[test]
+    fn secret_debug_is_redacted() {
+        let secret = Secret::new("hunter2".into());
+        assert_eq!(format!("{secret:?}"), "Secret(<redacted>)");
+        assert_eq!(secret.expose(), "hunter2");
+    }
+
+    #[test]
+    fn only_confirm_needs_no_secret() {
+        assert!(!Ask::Confirm.needs_secret());
+        assert!(Ask::Passphrase.needs_secret());
+        assert!(Ask::MasterPassword.needs_secret());
+    }
+}

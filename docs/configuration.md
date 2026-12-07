@@ -96,21 +96,51 @@ name matches no host pattern, only a fingerprint rule.
 
 ## `[vault]`
 
-The table is read and validated. The agent does not serve vault keys yet.
+With this section the agent serves the SSH keys of one account on a server that speaks
+the Bitwarden client API, beside the key files. [`chaveiro vault login`](command-line.md#the-vault)
+puts the account on the device.
 
 | Field | Default | Meaning |
 | --- | --- | --- |
-| `server` | required | Base URL of the server. `http` is accepted for a loopback address only. |
-| `email` | none | Fills in the login. |
-| `lock_after` | `15m` | Idle time after which the vault locks. |
-| `relock_on` | none | Events that lock the vault: `screen-lock`, `suspend`, `logout`. |
-| `cli_gate` | `confirm` | What reading a secret from the command line requires: `none`, `confirm` or `master`. |
-| `clipboard_clear` | `30s` | How long a copied secret stays on the clipboard. |
-| `sync_interval` | `30m` | How often an unlocked vault syncs. At least `1m`. |
+| `server` | required | Base URL of the server. `http` is accepted for a loopback address only. The agent opens the vault when it starts: after changing the server, restart it. |
+| `email` | none | The account `chaveiro vault login` logs in to when it names none. |
 
-A key entry with `source = "vault"` names an SSH key item by `item_id`, `fingerprint` or
-`item` (its name) and can only tighten the policy the item carries: a stricter gate, a
-shorter retention, fewer origins.
+These are read and validated, and nothing acts on them yet: `lock_after` (`15m`),
+`relock_on`, `cli_gate` (`confirm`), `clipboard_clear` (`30s`) and `sync_interval` (`30m`).
+Until then the vault locks with `chaveiro vault lock` and when the agent stops, and the
+offline copy is as fresh as the last login.
+
+### Vault keys
+
+Every SSH key item of the vault is served, under the item's name. `ssh` is offered the keys
+in the order of `[keys.*]` in this file, then the vault's other keys.
+
+The policy of a vault key travels with the item, as custom fields named after the fields
+above: `chaveiro.gate`, `chaveiro.retain`, `chaveiro.max_retain`, `chaveiro.relock_on`,
+`chaveiro.origins`, `chaveiro.prompt`, `chaveiro.burst`. An item with none of them asks
+for one click per use and signs for local requests only. Its strictest gate is `master`:
+the master password on every use.
+
+A vault key has no passphrase of its own. It is at hand exactly while the vault is
+unlocked, so `retain` does not keep it past a lock.
+
+While the vault is locked the agent knows the keys from a copy on disk that nothing
+vouches for. It lists them, and asks for the master password before the first signature;
+it does not believe that copy about what a key may do. Until the unlock every vault key
+has the cautious default, and what a dialog granted is cut back to the item's real policy
+once the vault opens.
+
+An entry with `source = "vault"` gives a vault key a name and a place in the order, and
+can only tighten the policy the item carries: a stricter gate, a shorter retention, fewer
+origins. It names the item by `item_id`, `fingerprint` or `item` (its name):
+
+```toml
+[keys.deploy]
+source = "vault"
+fingerprint = "SHA256:ZanicJayWZmrKTySGA+rZVt8YOuq4TJc4IYi2SW99sc"
+gate = "master"
+origins = ["local"]
+```
 
 ## Locations
 

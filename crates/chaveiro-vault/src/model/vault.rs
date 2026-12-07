@@ -11,7 +11,7 @@ use serde_json::Value;
 use zeroize::Zeroizing;
 
 use super::VaultError;
-use super::policy::{POLICY_FIELD_PREFIX, policy_from_fields};
+use super::policy::{POLICY_FIELD_PREFIX, no_looser_than_default, policy_from_fields};
 use super::ssh::{check_fingerprint, check_public_key_line};
 use super::summary::{
     CardSummary, Collection, FieldKind, FieldSummary, Folder, ItemFormat, ItemSummary, ItemType,
@@ -511,6 +511,7 @@ fn fill<S: FieldText>(summary: &mut ItemSummary, view: &View<'_, S>, key: &Symme
                 fingerprint,
                 policy: chaveiro_core::policy::KeyPolicy::vault_default(),
                 policy_fields: Vec::new(),
+                organization_owned: false,
             });
         }
         ItemType::SecureNote | ItemType::Unknown(_) => {}
@@ -537,10 +538,24 @@ fn fill<S: FieldText>(summary: &mut ItemSummary, view: &View<'_, S>, key: &Symme
         summary.fields.push(FieldSummary { name, kind });
     }
     if let Some(ssh) = &mut summary.ssh_key {
-        let (policy, warnings) = policy_from_fields(&policy_fields, damaged_policy);
+        let (mut policy, warnings) = policy_from_fields(&policy_fields, damaged_policy);
+        summary.warnings.extend(warnings);
+        if let Some(organization) = &summary.organization_id {
+            // Whoever holds the organization key writes these fields, and a hostile server
+            // can add the user to an organization whose key it knows.
+            let limited = no_looser_than_default(&policy);
+            if limited != policy {
+                summary.warnings.push(format!(
+                    "(policy): expected chaveiro.* fields no looser than the default on an item of \
+                     organization {organization} | received: looser ones; the stricter of default \
+                     and fields applies"
+                ));
+            }
+            policy = limited;
+            ssh.organization_owned = true;
+        }
         ssh.policy = policy;
         ssh.policy_fields = policy_fields;
-        summary.warnings.extend(warnings);
         if failures() > 0 && !damaged_policy {
             summary.warnings.push(
                 "(policy): expected an item that decrypts completely | received: a partial item; \

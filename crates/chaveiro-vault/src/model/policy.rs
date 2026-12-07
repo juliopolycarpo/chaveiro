@@ -11,7 +11,9 @@ use std::fmt::Display;
 use std::str::FromStr;
 use std::time::Duration;
 
-use chaveiro_core::policy::{Gate, KeyPolicy, OriginRule, PromptMode, RelockEvent, Retention};
+use chaveiro_core::policy::{
+    Gate, KeyPolicy, OriginRule, PolicyOverride, PromptMode, RelockEvent, Retention,
+};
 
 /// Custom field names that carry policy start with this.
 pub(crate) const POLICY_FIELD_PREFIX: &str = "chaveiro.";
@@ -160,6 +162,22 @@ pub(crate) fn policy_from_fields(
         policy.max_retain = Retention::Never;
     }
     (policy, warnings)
+}
+
+/// `synced` limited to what [`KeyPolicy::vault_default`] allows: per setting, the stricter
+/// of the two. For items owned by an organization, whose fields anyone who holds the
+/// organization key can write, including a server that added the user to an organization
+/// it controls.
+pub(crate) fn no_looser_than_default(synced: &KeyPolicy) -> KeyPolicy {
+    KeyPolicy::vault_default().tightened_by(&PolicyOverride {
+        gate: Some(synced.gate),
+        retain: Some(synced.retain),
+        max_retain: Some(synced.max_retain),
+        relock_on: Some(synced.relock_on.clone()),
+        origins: Some(synced.origins.clone()),
+        prompt: Some(synced.prompt),
+        burst: Some(synced.burst),
+    })
 }
 
 /// Resolves the values of one setting to the value that applies, and warns about invalid
@@ -496,6 +514,29 @@ mod tests {
             Retention::Session,
             "session stays allowed"
         );
+    }
+
+    #[test]
+    fn organization_policy_keeps_the_stricter_of_default_and_synced() {
+        let (loose, _) = policy_from_fields(
+            &fields(&[
+                ("chaveiro.gate", "none"),
+                ("chaveiro.origins", "local,wsl,forwarded:*"),
+                ("chaveiro.prompt", "gui-only"),
+                ("chaveiro.retain", "1h"),
+                ("chaveiro.relock_on", "suspend"),
+            ]),
+            false,
+        );
+        let limited = no_looser_than_default(&loose);
+        let default = KeyPolicy::vault_default();
+        assert_eq!(limited.gate, default.gate, "a looser gate is ignored");
+        assert_eq!(limited.origins, default.origins, "extra origins are ignored");
+        assert!(limited.burst);
+        assert_eq!(limited.prompt, PromptMode::GuiOnly, "a stricter prompt applies");
+        assert_eq!(limited.retain, Retention::For(Duration::from_secs(3600)));
+        assert_eq!(limited.relock_on, BTreeSet::from([RelockEvent::Suspend]));
+        assert_eq!(no_looser_than_default(&default), default);
     }
 
     #[test]

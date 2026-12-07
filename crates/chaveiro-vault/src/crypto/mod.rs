@@ -17,7 +17,7 @@ mod cbor;
 pub mod cipher;
 mod cose;
 mod enc_string;
-mod encoding;
+pub(crate) mod encoding;
 mod error;
 pub mod kdf;
 pub mod keys;
@@ -26,9 +26,11 @@ pub mod totp;
 pub mod unlock;
 
 #[cfg(test)]
-mod test_rng;
+pub(crate) mod test_rng;
 #[cfg(test)]
-mod test_vectors;
+pub(crate) mod test_support;
+#[cfg(test)]
+pub(crate) mod test_vectors;
 
 pub use cose::ContentFormat;
 pub use enc_string::{Decrypted, EncString};

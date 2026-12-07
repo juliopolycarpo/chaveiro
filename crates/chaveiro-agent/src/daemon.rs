@@ -607,17 +607,28 @@ pub(crate) mod tests {
 
     #[test]
     fn denied_request_fails_and_is_recorded() {
-        let sandbox = Sandbox::new("deny", &config_with_key("deny"));
-        let _daemon = Daemon::start(&sandbox.options).unwrap();
-        let keys = listed_keys(&sandbox.request(&[11]));
-        let mut data = b"SSHSIG".to_vec();
-        Writer::new(&mut data).string(b"file").string(b"").string(b"sha512").string(&[7; 64]);
-        let mut sign = Vec::new();
-        Writer::new(&mut sign).u8(13).string(&keys[0].0).string(&data).u32(0);
-        assert_eq!(sandbox.request(&sign), [5]);
+        // The approver is given, not taken from the configuration: whether this machine
+        // has a graphical session must not decide the outcome.
+        let sandbox = Sandbox::new("deny", &config_with_key("work"));
+        let _daemon = Daemon::start_with(&sandbox.options, scripted("deny")).unwrap();
+        assert_eq!(sandbox.sign_a_file(), [5]);
         let audit = fs::read_to_string(sandbox.options.paths.audit_log()).unwrap();
         assert!(
             audit.contains(r#""outcome":"denied","reason":"user-denied""#),
+            "received: {audit}"
+        );
+    }
+
+    #[test]
+    fn request_is_refused_without_a_dialog_when_there_is_no_session_to_show_one_in() {
+        let sandbox = Sandbox::new("headless", &config_with_key("work"));
+        let headless = ProcessApprover::with_session_check(scripted_prompter(), Box::new(|| false))
+            .with_arguments(vec![PASSPHRASE_SCRIPT.to_owned()]);
+        let _daemon = Daemon::start_with(&sandbox.options, Some(Box::new(headless))).unwrap();
+        assert_eq!(sandbox.sign_a_file(), [5]);
+        let audit = fs::read_to_string(sandbox.options.paths.audit_log()).unwrap();
+        assert!(
+            audit.contains(r#""outcome":"refused","reason":"no-prompter""#),
             "received: {audit}"
         );
     }

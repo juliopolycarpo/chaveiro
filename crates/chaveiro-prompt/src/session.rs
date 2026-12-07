@@ -185,6 +185,7 @@ mod tests {
                 default: "8h".into(),
             }),
             burst_seconds: Some(30),
+            code_source: None,
             timeout_ms: 60_000,
         }
     }

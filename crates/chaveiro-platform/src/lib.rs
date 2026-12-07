@@ -12,6 +12,7 @@
 //! - [`credentials`]: the few named secrets kept across restarts, in Credential Manager on
 //!   Windows and in private files elsewhere.
 //! - [`screen`]: where a dialog belongs on the monitor the user is working on.
+//! - [`termination`]: hearing `SIGTERM`, Ctrl+C and a closing console in time to clean up.
 
 pub mod credentials;
 pub mod ipc;
@@ -19,5 +20,6 @@ pub mod memory;
 pub mod paths;
 pub mod process;
 pub mod screen;
+pub mod termination;
 #[cfg(windows)]
 mod win32;

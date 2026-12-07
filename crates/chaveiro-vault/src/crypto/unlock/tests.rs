@@ -74,7 +74,7 @@ fn v1_account_unlocks_and_opens_its_organization_key() {
     }
 
     let master_key = MasterKey::derive(PASSWORD, v1::EMAIL, &unlock.kdf).unwrap();
-    assert_eq!(master_key.server_password_hash(PASSWORD), v1::SERVER_PASSWORD_HASH);
+    assert_eq!(master_key.server_password_hash(PASSWORD).as_str(), v1::SERVER_PASSWORD_HASH);
 }
 
 #[test]

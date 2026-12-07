@@ -6,6 +6,7 @@ use base64::Engine;
 use base64::alphabet;
 use base64::engine::DecodePaddingMode;
 use base64::engine::general_purpose::{GeneralPurpose, GeneralPurposeConfig, PAD};
+use zeroize::Zeroizing;
 
 use super::CryptoError;
 
@@ -34,6 +35,14 @@ pub(crate) fn b64_decode(what: &'static str, text: &str) -> Result<Vec<u8>, Cryp
 /// Encodes standard base64 with padding.
 pub(crate) fn b64_encode(bytes: &[u8]) -> String {
     STRICT_OUT.encode(bytes)
+}
+
+/// Encodes secret bytes as padded standard base64 into a zeroizing string sized exactly
+/// up front, so no reallocation leaves an unwiped copy behind.
+pub(crate) fn b64_encode_secret(bytes: &[u8]) -> Zeroizing<String> {
+    let mut text = Zeroizing::new(String::with_capacity(bytes.len().div_ceil(3) * 4));
+    STRICT_OUT.encode_string(bytes, &mut text);
+    text
 }
 
 /// Lowercase hex.
@@ -69,6 +78,16 @@ mod tests {
                 .starts_with("(EncString iv): expected standard base64 | received: 4 characters"),
             "{error}"
         );
+    }
+
+    #[test]
+    fn secret_encoding_matches_the_plain_one_in_an_exact_buffer() {
+        for length in 0..8 {
+            let bytes = vec![0xa5; length];
+            let secret = b64_encode_secret(&bytes);
+            assert_eq!(secret.as_str(), b64_encode(&bytes));
+            assert_eq!(secret.capacity(), secret.len(), "length {length}");
+        }
     }
 
     #[test]

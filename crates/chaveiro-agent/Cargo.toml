@@ -1,0 +1,22 @@
+[package]
+name = "chaveiro-agent"
+description = "The chaveiro daemon: holds the keys, serves the ssh-agent protocol and asks before signing"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+chaveiro-core = { workspace = true }
+chaveiro-peercred = { workspace = true }
+chaveiro-platform = { workspace = true }
+chaveiro-prompt-proto = { workspace = true }
+chaveiro-session = { workspace = true }
+chaveiro-ssh = { workspace = true }
+chaveiro-ssh-parse = { workspace = true }
+serde_json = { workspace = true }
+
+[lints]
+workspace = true

@@ -1,0 +1,220 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+//! Turning the configuration's key entries into the keys the agent serves.
+
+use std::path::{Path, PathBuf};
+
+use chaveiro_core::config::{Config, KeySource, expand_home};
+use chaveiro_prompt_proto as proto;
+use chaveiro_ssh::agent::KeyEntry;
+use chaveiro_ssh::key::FileKeySource;
+
+/// A configured key the agent cannot serve, and why.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KeyProblem {
+    /// The key's name in the configuration.
+    pub name: String,
+    /// What was expected and what was found.
+    pub message: String,
+}
+
+/// The outcome of loading the configured keys.
+#[derive(Debug, Default)]
+pub struct LoadedKeys {
+    /// The keys that loaded, in configuration order.
+    pub entries: Vec<KeyEntry>,
+    /// The keys that did not. One bad entry never keeps the others from being served.
+    pub problems: Vec<KeyProblem>,
+}
+
+/// Opens every key file the configuration names. `home` replaces a leading `~`.
+///
+/// Vault keys are not loaded here: they appear when the vault is synced.
+#[must_use]
+pub fn load_file_keys(config: &Config, home: &Path) -> LoadedKeys {
+    let mut loaded = LoadedKeys::default();
+    for key in &config.keys {
+        let KeySource::File { path, policy, allow_unencrypted } = &key.source else { continue };
+        let path = expand_home(path, home);
+        let problem = |message: String| KeyProblem { name: key.name.clone(), message };
+        match FileKeySource::open(&path, *allow_unencrypted) {
+            Ok((source, public)) => {
+                let earlier = loaded.entries.iter().find(|entry| entry.public.blob == public.blob);
+                if let Some(earlier) = earlier {
+                    // `ssh` names a key by its public half, so two entries for one key
+                    // would make the second unreachable and its policy a surprise.
+                    loaded.problems.push(problem(format!(
+                        "(key file {}): expected a key no other entry uses | received: the key of \"{}\"",
+                        path.display(),
+                        earlier.name
+                    )));
+                    continue;
+                }
+                loaded.entries.push(KeyEntry {
+                    name: key.name.clone(),
+                    public,
+                    policy: policy.clone(),
+                    kind: proto::KeySource::File,
+                    source: Box::new(source),
+                });
+            }
+            Err(error) => loaded.problems.push(problem(error.to_string())),
+        }
+    }
+    loaded
+}
+
+/// The `known_hosts` files `ssh` reads by default: the user's two and the system's.
+#[must_use]
+pub fn known_hosts_paths(home: &Path) -> Vec<PathBuf> {
+    let ssh_directory = home.join(".ssh");
+    let mut paths = vec![ssh_directory.join("known_hosts"), ssh_directory.join("known_hosts2")];
+    if cfg!(windows) {
+        if let Some(program_data) = std::env::var_os("ProgramData") {
+            paths.push(PathBuf::from(program_data).join("ssh").join("ssh_known_hosts"));
+        }
+    } else {
+        paths.push(PathBuf::from("/etc/ssh/ssh_known_hosts"));
+    }
+    paths
+}
+
+/// Host names the policies name exactly in `forwarded:<host>` rules. They are tried
+/// against hashed `known_hosts` entries, which cannot be read back into names.
+#[must_use]
+pub fn forwarded_host_candidates(config: &Config) -> Vec<String> {
+    let mut hosts: Vec<String> = config
+        .keys
+        .iter()
+        .flat_map(|key| match &key.source {
+            KeySource::File { policy, .. } => policy.origins.as_slice(),
+            KeySource::Vault { tighten, .. } => tighten.origins.as_deref().unwrap_or_default(),
+        })
+        .filter_map(|rule| rule.exact_host().map(str::to_owned))
+        .collect();
+    hosts.sort();
+    hosts.dedup();
+    hosts
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+
+    use super::*;
+
+    /// A directory with copies of the key fixtures of `chaveiro-ssh`, private to the user
+    /// as the loader requires.
+    struct KeyDirectory(PathBuf);
+
+    impl KeyDirectory {
+        fn new(label: &str, fixtures: &[&str]) -> Self {
+            let directory = std::env::temp_dir()
+                .join(format!("chaveiro-agent-keys-{label}-{}", std::process::id()));
+            let _ = fs::remove_dir_all(&directory);
+            fs::create_dir_all(&directory).unwrap();
+            let source =
+                Path::new(env!("CARGO_MANIFEST_DIR")).join("../chaveiro-ssh/tests/fixtures");
+            for name in fixtures {
+                let target = directory.join(name);
+                fs::copy(source.join(name), &target).unwrap();
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    fs::set_permissions(&target, fs::Permissions::from_mode(0o600)).unwrap();
+                }
+            }
+            Self(directory)
+        }
+    }
+
+    impl Drop for KeyDirectory {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn config(text: &str) -> Config {
+        text.parse().unwrap_or_else(|errors| {
+            panic!("expected a valid test configuration | received: {errors}")
+        })
+    }
+
+    #[test]
+    fn keys_load_in_configuration_order_with_their_policies() {
+        let keys = KeyDirectory::new("order", &["id_rsa", "id_ed25519"]);
+        let config = config(
+            "[keys.legacy]\npath = \"~/id_rsa\"\n\n[keys.work]\npath = \"~/id_ed25519\"\ngate = \"none\"\n",
+        );
+        let loaded = load_file_keys(&config, &keys.0);
+        assert!(loaded.problems.is_empty(), "received: {:?}", loaded.problems);
+        let names: Vec<&str> = loaded.entries.iter().map(|entry| entry.name.as_str()).collect();
+        assert_eq!(names, ["legacy", "work"]);
+        assert_eq!(loaded.entries[0].public.algorithm, "RSA 2048");
+        assert_eq!(loaded.entries[1].policy.gate, chaveiro_core::policy::Gate::None);
+        assert_eq!(loaded.entries[1].kind, proto::KeySource::File);
+    }
+
+    #[test]
+    fn a_key_that_does_not_load_is_reported_and_the_others_are_served() {
+        let keys = KeyDirectory::new("problems", &["id_ed25519", "id_ed25519_plain"]);
+        let config = config(
+            "[keys.missing]\npath = \"~/no-such-key\"\n\n[keys.plain]\npath = \"~/id_ed25519_plain\"\n\n\
+             [keys.work]\npath = \"~/id_ed25519\"\n",
+        );
+        let loaded = load_file_keys(&config, &keys.0);
+        assert_eq!(loaded.entries.len(), 1);
+        assert_eq!(loaded.entries[0].name, "work");
+        let problems: Vec<&str> =
+            loaded.problems.iter().map(|problem| problem.name.as_str()).collect();
+        assert_eq!(problems, ["missing", "plain"]);
+        assert!(
+            loaded.problems[0].message.contains("expected a readable file"),
+            "received: {}",
+            loaded.problems[0].message
+        );
+        assert!(
+            loaded.problems[1].message.contains("allow_unencrypted"),
+            "received: {}",
+            loaded.problems[1].message
+        );
+    }
+
+    #[test]
+    fn two_entries_for_the_same_key_keep_the_first() {
+        let keys = KeyDirectory::new("duplicate", &["id_ed25519"]);
+        let config = config(
+            "[keys.first]\npath = \"~/id_ed25519\"\n\n[keys.second]\npath = \"~/id_ed25519\"\n",
+        );
+        let loaded = load_file_keys(&config, &keys.0);
+        assert_eq!(loaded.entries.len(), 1);
+        assert_eq!(loaded.entries[0].name, "first");
+        assert_eq!(loaded.problems.len(), 1);
+        assert_eq!(loaded.problems[0].name, "second");
+        assert!(
+            loaded.problems[0].message.contains("the key of \"first\""),
+            "received: {}",
+            loaded.problems[0].message
+        );
+    }
+
+    #[test]
+    fn known_hosts_paths_cover_the_user_and_the_system() {
+        let paths = known_hosts_paths(Path::new("/home/ana"));
+        assert_eq!(paths[0], Path::new("/home/ana").join(".ssh").join("known_hosts"));
+        assert_eq!(paths[1], Path::new("/home/ana").join(".ssh").join("known_hosts2"));
+        assert!(paths.len() >= 2);
+        if !cfg!(windows) {
+            assert_eq!(paths[2], Path::new("/etc/ssh/ssh_known_hosts"));
+        }
+    }
+
+    #[test]
+    fn exact_forwarded_hosts_become_candidates_and_patterns_do_not() {
+        let config = config(
+            "[keys.a]\npath = \"~/a\"\norigins = [\"local\", \"forwarded:hop.example.com\", \"forwarded:*.internal\"]\n\n\
+             [keys.b]\npath = \"~/b\"\norigins = [\"forwarded:hop.example.com\", \"forwarded:bastion\", \"forwarded:SHA256:abc\"]\n",
+        );
+        assert_eq!(forwarded_host_candidates(&config), ["bastion", "hop.example.com"]);
+    }
+}

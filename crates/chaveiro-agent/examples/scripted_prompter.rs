@@ -1,0 +1,103 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+//! A prompter with no window: it answers from a script instead of asking anyone.
+//!
+//! It shows the whole prompter contract in a page of code, and it stands in for the real
+//! prompter in the daemon's tests and on machines where an end-to-end test has to run
+//! unattended. Do not point a real configuration at it: it approves whatever it is told to.
+//!
+//! The script is a comma-separated list of steps, one per answer:
+//!
+//! - `approve`: approve, without a secret
+//! - `secret:<text>`: approve with this passphrase or master password
+//! - `deny`: deny
+//! - `silent`: never answer; wait until the daemon closes the conversation
+//! - `timeout`: wait out the request's timeout, then exit without answering
+//! - `exit:<code>`: exit with this status without answering
+//! - `garbage`: write a line that is not a response
+//!
+//! Each step may end in `+burst` to tick "allow this process", and `+retain=<value>` to
+//! pick a retention.
+//!
+//! The script is the first command-line argument, else the `CHAVEIRO_SCRIPTED_PROMPTER`
+//! environment variable, else the name of the key in the request.
+
+use std::io::{self, BufReader, Read};
+use std::process::ExitCode;
+use std::time::Duration;
+
+use chaveiro_prompt_proto::{
+    Decision, PromptRequest, PromptResponse, Secret, Subject, Verdict, read_message, write_message,
+};
+
+fn main() -> ExitCode {
+    let mut input = BufReader::new(io::stdin().lock());
+    let mut output = io::stdout().lock();
+
+    let request: PromptRequest = match read_message(&mut input) {
+        Ok(Some(request)) => request,
+        _ => return ExitCode::from(2),
+    };
+    let script = std::env::args()
+        .nth(1)
+        .or_else(|| std::env::var("CHAVEIRO_SCRIPTED_PROMPTER").ok())
+        .unwrap_or_else(|| match &request.subject {
+            Subject::SshKey { name, .. } => name.clone(),
+            _ => "deny".to_owned(),
+        });
+
+    for step in script.split(',') {
+        let mut parts = step.split('+');
+        let answer = parts.next().unwrap_or_default();
+        let mut response = PromptResponse {
+            id: request.id.clone(),
+            decision: Decision::Approve,
+            secret: None,
+            retention: None,
+            burst: false,
+        };
+        for option in parts {
+            match option.split_once('=') {
+                Some(("retain", value)) => response.retention = Some(value.to_owned()),
+                None if option == "burst" => response.burst = true,
+                _ => return ExitCode::from(2),
+            }
+        }
+        match answer.split_once(':') {
+            None if answer == "approve" => {}
+            None if answer == "deny" => response.decision = Decision::Deny,
+            None if answer == "silent" => {
+                // End of input is the daemon closing the conversation.
+                let _ = io::copy(&mut input, &mut io::sink());
+                return ExitCode::SUCCESS;
+            }
+            None if answer == "timeout" => {
+                std::thread::sleep(Duration::from_millis(request.timeout_ms));
+                return ExitCode::from(1);
+            }
+            None if answer == "garbage" => {
+                use std::io::Write;
+                let _ = output.write_all(b"this is not a response\n");
+                let _ = output.flush();
+                // Stay until the daemon reacts, as a prompter that lost its way would.
+                let _ = input.by_ref().bytes().next();
+                return ExitCode::from(2);
+            }
+            Some(("secret", text)) => response.secret = Some(Secret::new(text.to_owned())),
+            Some(("exit", code)) => return ExitCode::from(code.parse::<u8>().unwrap_or(2)),
+            _ => return ExitCode::from(2),
+        }
+
+        if write_message(&mut output, &response).is_err() {
+            return ExitCode::from(2);
+        }
+        match read_message::<Verdict>(&mut input) {
+            Ok(Some(Verdict::Rejected { .. })) => {}
+            Ok(Some(Verdict::Accepted)) => return ExitCode::SUCCESS,
+            // Cancelled, end of input or anything unreadable: the conversation is over.
+            _ => return ExitCode::from(1),
+        }
+    }
+    // The script ran out while the daemon kept rejecting.
+    ExitCode::from(1)
+}

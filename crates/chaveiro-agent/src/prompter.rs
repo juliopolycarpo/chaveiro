@@ -1,0 +1,431 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+//! Asking the user, by running the prompter as a child process.
+//!
+//! The prompter is a separate, short-lived program on purpose: the toolkit and the typed
+//! passphrase live in a process that exits as soon as the answer is in, and nothing but
+//! the program the daemon itself started can approve a request.
+
+use std::io::{self, BufReader};
+use std::path::{Path, PathBuf};
+use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use chaveiro_core::engine::Prompter;
+use chaveiro_prompt_proto::{self as proto, PromptRequest, PromptResponse, Verdict};
+use chaveiro_ssh::agent::{Approver, AskOutcome};
+
+use crate::diagnostics;
+
+/// How often a waiting dialog checks whether its client is still there.
+const POLL_INTERVAL: Duration = Duration::from_millis(50);
+
+/// Time a prompter gets, beyond the user's timeout, to start and to exit by itself before
+/// it is killed.
+const PROCESS_GRACE: Duration = Duration::from_secs(5);
+
+/// Runs a prompter program for each question.
+pub struct ProcessApprover {
+    program: PathBuf,
+    arguments: Vec<String>,
+    has_graphical_session: Box<dyn Fn() -> bool + Send + Sync>,
+}
+
+impl std::fmt::Debug for ProcessApprover {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ProcessApprover").field("program", &self.program).finish_non_exhaustive()
+    }
+}
+
+impl ProcessApprover {
+    /// Uses `program` as the prompter, wherever this system can show a window.
+    #[must_use]
+    pub fn new(program: PathBuf) -> Self {
+        Self::with_session_check(program, Box::new(graphical_session_is_present))
+    }
+
+    /// Like [`ProcessApprover::new`], with the check for a graphical session replaced.
+    #[must_use]
+    pub fn with_session_check(
+        program: PathBuf,
+        has_graphical_session: Box<dyn Fn() -> bool + Send + Sync>,
+    ) -> Self {
+        Self { program, arguments: Vec::new(), has_graphical_session }
+    }
+
+    /// Passes `arguments` to the prompter on every run.
+    #[must_use]
+    pub fn with_arguments(mut self, arguments: Vec<String>) -> Self {
+        self.arguments = arguments;
+        self
+    }
+
+    /// The prompter program.
+    #[must_use]
+    pub fn program(&self) -> &Path {
+        &self.program
+    }
+
+    fn spawn(&self) -> io::Result<Child> {
+        let mut command = Command::new(&self.program);
+        command.args(&self.arguments);
+        command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::inherit());
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            // CREATE_NO_WINDOW: a prompter built as a console program must not flash a
+            // console window before its dialog.
+            command.creation_flags(0x0800_0000);
+        }
+        command.spawn()
+    }
+}
+
+/// Whether a dialog can be shown: always on Windows and macOS, and on other systems when
+/// the daemon's environment names a display.
+fn graphical_session_is_present() -> bool {
+    if cfg!(any(windows, target_os = "macos")) {
+        return true;
+    }
+    ["WAYLAND_DISPLAY", "DISPLAY"]
+        .iter()
+        .any(|name| std::env::var_os(name).is_some_and(|value| !value.is_empty()))
+}
+
+impl Approver for ProcessApprover {
+    fn available(&self) -> Prompter {
+        if (self.has_graphical_session)() && self.program.is_file() {
+            Prompter::Graphical
+        } else {
+            Prompter::Unavailable
+        }
+    }
+
+    fn ask(
+        &self,
+        request: &PromptRequest,
+        cancelled: &dyn Fn() -> bool,
+        respond: &mut dyn FnMut(PromptResponse) -> Verdict,
+    ) -> AskOutcome {
+        let started = Instant::now();
+        let timeout = Duration::from_millis(request.timeout_ms);
+        let mut child = match self.spawn() {
+            Ok(child) => child,
+            Err(error) => {
+                let reason = format!(
+                    "(prompter {}): expected it to start | received: {error}",
+                    self.program.display()
+                );
+                diagnostics::error(format_args!("{reason}"));
+                return AskOutcome::Failed(reason);
+            }
+        };
+        let (Some(mut stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
+            stop(child);
+            return AskOutcome::Failed("the prompter started without its pipes".to_owned());
+        };
+        if let Err(error) = proto::write_message(&mut stdin, request) {
+            stop(child);
+            return AskOutcome::Failed(format!(
+                "(prompter stdin): expected the request to be read | received: {error}"
+            ));
+        }
+
+        let responses = read_responses(stdout);
+        let outcome = converse(&responses, &mut stdin, started, timeout, cancelled, respond);
+        // Closing stdin tells a prompter that is still open to exit.
+        drop(stdin);
+        match &outcome {
+            AskOutcome::Answered => reap_later(child),
+            AskOutcome::TimedOut | AskOutcome::Cancelled => stop(child),
+            AskOutcome::Failed(reason) => {
+                diagnostics::warning(format_args!("prompter {}: {reason}", self.program.display()));
+                stop(child);
+            }
+        }
+        outcome
+    }
+}
+
+/// Reads the prompter's responses on a thread, so the conversation can also watch the
+/// clock and the client.
+fn read_responses(stdout: std::process::ChildStdout) -> Receiver<io::Result<PromptResponse>> {
+    let (sender, receiver) = mpsc::channel();
+    let reader = thread::Builder::new().name("prompter-reader".to_owned()).spawn(move || {
+        let mut stdout = BufReader::new(stdout);
+        loop {
+            match proto::read_message::<PromptResponse>(&mut stdout) {
+                Ok(Some(response)) => {
+                    if sender.send(Ok(response)).is_err() {
+                        return;
+                    }
+                }
+                Ok(None) => return,
+                Err(error) => {
+                    let _ = sender.send(Err(error));
+                    return;
+                }
+            }
+        }
+    });
+    if let Err(error) = reader {
+        // The receiver sees a closed channel and reports the prompter as failed.
+        diagnostics::error(format_args!("prompter reader thread did not start: {error}"));
+    }
+    receiver
+}
+
+fn converse(
+    responses: &Receiver<io::Result<PromptResponse>>,
+    stdin: &mut ChildStdin,
+    started: Instant,
+    timeout: Duration,
+    cancelled: &dyn Fn() -> bool,
+    respond: &mut dyn FnMut(PromptResponse) -> Verdict,
+) -> AskOutcome {
+    loop {
+        match responses.recv_timeout(POLL_INTERVAL) {
+            Ok(Ok(response)) => {
+                let verdict = respond(response);
+                // A prompter may exit right after its answer; its verdict then has no
+                // reader, and that is allowed.
+                let _ = proto::write_message(stdin, &verdict);
+                match verdict {
+                    Verdict::Accepted => return AskOutcome::Answered,
+                    Verdict::Cancelled => return AskOutcome::Cancelled,
+                    Verdict::Rejected { .. } => {}
+                }
+            }
+            Ok(Err(error)) => return AskOutcome::Failed(error.to_string()),
+            Err(RecvTimeoutError::Timeout) => {
+                if cancelled() {
+                    return AskOutcome::Cancelled;
+                }
+                if started.elapsed() > timeout + PROCESS_GRACE {
+                    return AskOutcome::TimedOut;
+                }
+            }
+            // The prompter closed its output without an accepted answer. After the user's
+            // time ran out that is how a prompter reports a timeout; before, it broke.
+            Err(RecvTimeoutError::Disconnected) => {
+                return if started.elapsed() >= timeout {
+                    AskOutcome::TimedOut
+                } else {
+                    AskOutcome::Failed(
+                        "(prompter): expected an answer | received: it exited without one"
+                            .to_owned(),
+                    )
+                };
+            }
+        }
+    }
+}
+
+/// Kills the prompter and collects it.
+fn stop(mut child: Child) {
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+/// Lets a prompter that answered exit by itself, off the signing path, and kills it if it
+/// lingers.
+fn reap_later(mut child: Child) {
+    let reaper = thread::Builder::new().name("prompter-reaper".to_owned()).spawn(move || {
+        let deadline = Instant::now() + PROCESS_GRACE;
+        while Instant::now() < deadline {
+            if !matches!(child.try_wait(), Ok(None)) {
+                return;
+            }
+            thread::sleep(POLL_INTERVAL);
+        }
+        stop(child);
+    });
+    if let Err(error) = reaper {
+        diagnostics::warning(format_args!("prompter reaper thread did not start: {error}"));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::Cell;
+
+    use chaveiro_prompt_proto::{Action, Ask, Decision, Origin, Subject};
+
+    use super::*;
+    use crate::test_support::scripted_prompter;
+
+    /// Runs the scripted prompter with `script` and returns the outcome and the responses
+    /// the agent side saw. The script travels in the request's subject name, which the
+    /// scripted prompter reads.
+    fn ask_with(
+        script: &str,
+        timeout_ms: u64,
+        cancelled: &dyn Fn() -> bool,
+        mut verdict_for: impl FnMut(&PromptResponse) -> Verdict,
+    ) -> (AskOutcome, Vec<(Decision, Option<String>)>) {
+        let approver = ProcessApprover::with_session_check(scripted_prompter(), Box::new(|| true));
+        let request = PromptRequest {
+            version: proto::PROTOCOL_VERSION,
+            id: "42".into(),
+            ask: Ask::Passphrase,
+            subject: Subject::SshKey {
+                name: script.to_owned(),
+                fingerprint: "SHA256:test".into(),
+                algorithm: "ED25519".into(),
+                source: proto::KeySource::File,
+            },
+            action: Action::SshUnrecognized,
+            origin: Origin::Local,
+            process: None,
+            retention: None,
+            burst_seconds: None,
+            timeout_ms,
+        };
+        let mut seen = Vec::new();
+        let outcome = approver.ask(&request, cancelled, &mut |response| {
+            assert_eq!(response.id, "42");
+            seen.push((
+                response.decision,
+                response.secret.as_ref().map(|secret| secret.expose().to_owned()),
+            ));
+            verdict_for(&response)
+        });
+        (outcome, seen)
+    }
+
+    #[test]
+    fn answer_is_passed_to_the_agent_and_accepted() {
+        let (outcome, seen) = ask_with("secret:hunter2", 10_000, &|| false, |_| Verdict::Accepted);
+        assert_eq!(outcome, AskOutcome::Answered);
+        assert_eq!(seen, [(Decision::Approve, Some("hunter2".to_owned()))]);
+    }
+
+    #[test]
+    fn rejected_answer_is_asked_again_in_the_same_run() {
+        let attempts = Cell::new(0);
+        let (outcome, seen) = ask_with("secret:first,secret:second", 10_000, &|| false, |_| {
+            attempts.set(attempts.get() + 1);
+            if attempts.get() == 1 {
+                Verdict::Rejected { message: "Wrong passphrase.".into() }
+            } else {
+                Verdict::Accepted
+            }
+        });
+        assert_eq!(outcome, AskOutcome::Answered);
+        assert_eq!(
+            seen,
+            [
+                (Decision::Approve, Some("first".to_owned())),
+                (Decision::Approve, Some("second".to_owned()))
+            ]
+        );
+    }
+
+    #[test]
+    fn arguments_reach_the_prompter() {
+        // The scripted prompter takes its script from its first argument when it has one,
+        // so the key name below is not what it follows.
+        let approver = ProcessApprover::with_session_check(scripted_prompter(), Box::new(|| true))
+            .with_arguments(vec!["secret:from the argument".to_owned()]);
+        let request = PromptRequest {
+            version: proto::PROTOCOL_VERSION,
+            id: "7".into(),
+            ask: Ask::Passphrase,
+            subject: Subject::SshKey {
+                name: "deny".into(),
+                fingerprint: "SHA256:test".into(),
+                algorithm: "ED25519".into(),
+                source: proto::KeySource::File,
+            },
+            action: Action::SshUnrecognized,
+            origin: Origin::Local,
+            process: None,
+            retention: None,
+            burst_seconds: None,
+            timeout_ms: 10_000,
+        };
+        let mut secrets = Vec::new();
+        let outcome = approver.ask(&request, &|| false, &mut |response| {
+            secrets.push(response.secret.as_ref().map(|secret| secret.expose().to_owned()));
+            Verdict::Accepted
+        });
+        assert_eq!(outcome, AskOutcome::Answered);
+        assert_eq!(secrets, [Some("from the argument".to_owned())]);
+    }
+
+    #[test]
+    fn denial_reaches_the_agent() {
+        let (outcome, seen) = ask_with("deny", 10_000, &|| false, |_| Verdict::Accepted);
+        assert_eq!(outcome, AskOutcome::Answered);
+        assert_eq!(seen, [(Decision::Deny, None)]);
+    }
+
+    #[test]
+    fn cancelled_verdict_ends_the_conversation() {
+        let (outcome, seen) =
+            ask_with("secret:a,secret:b", 10_000, &|| false, |_| Verdict::Cancelled);
+        assert_eq!(outcome, AskOutcome::Cancelled);
+        assert_eq!(seen.len(), 1);
+    }
+
+    #[test]
+    fn prompter_that_stays_silent_is_stopped_when_the_client_leaves() {
+        let started = Instant::now();
+        let (outcome, seen) =
+            ask_with("silent", 60_000, &|| started.elapsed() > Duration::from_millis(200), |_| {
+                Verdict::Accepted
+            });
+        assert_eq!(outcome, AskOutcome::Cancelled);
+        assert!(seen.is_empty());
+        assert!(started.elapsed() < Duration::from_secs(10), "received: {:?}", started.elapsed());
+    }
+
+    #[test]
+    fn prompter_that_exits_at_the_timeout_is_a_timeout() {
+        // The scripted prompter waits out the request's timeout, then exits unanswered.
+        let (outcome, seen) = ask_with("timeout", 300, &|| false, |_| Verdict::Accepted);
+        assert_eq!(outcome, AskOutcome::TimedOut);
+        assert!(seen.is_empty());
+    }
+
+    #[test]
+    fn prompter_that_exits_early_or_talks_nonsense_is_a_failure() {
+        for script in ["exit:3", "garbage"] {
+            let (outcome, seen) = ask_with(script, 10_000, &|| false, |_| Verdict::Accepted);
+            assert!(
+                matches!(outcome, AskOutcome::Failed(_)),
+                "script {script}: received {outcome:?}"
+            );
+            assert!(seen.is_empty());
+        }
+    }
+
+    #[test]
+    fn missing_program_is_unavailable_and_fails_to_ask() {
+        let missing = std::env::temp_dir().join("chaveiro-no-such-prompter");
+        let approver = ProcessApprover::with_session_check(missing.clone(), Box::new(|| true));
+        assert_eq!(approver.available(), Prompter::Unavailable);
+        assert_eq!(approver.program(), missing);
+    }
+
+    #[test]
+    fn availability_needs_both_a_session_and_the_program() {
+        let with_session =
+            ProcessApprover::with_session_check(scripted_prompter(), Box::new(|| true));
+        assert_eq!(with_session.available(), Prompter::Graphical);
+        let without_session =
+            ProcessApprover::with_session_check(scripted_prompter(), Box::new(|| false));
+        assert_eq!(without_session.available(), Prompter::Unavailable);
+    }
+
+    #[test]
+    fn default_session_check_is_true_where_a_window_can_always_open() {
+        if cfg!(any(windows, target_os = "macos")) {
+            assert!(graphical_session_is_present());
+        }
+        // Elsewhere it depends on the environment the tests run in; it must not panic.
+        let _ = ProcessApprover::new(scripted_prompter()).available();
+    }
+}

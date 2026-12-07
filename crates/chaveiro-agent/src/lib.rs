@@ -1,0 +1,30 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+//! The chaveiro daemon.
+//!
+//! It is the one process that holds decrypted keys. It has no window: it listens for
+//! `ssh` on a socket or pipe of the user's own, decides each request with the policy in
+//! `chaveiro-core`, and starts a short-lived prompter when the user has to be asked.
+//!
+//! - [`daemon`]: start-up and wiring.
+//! - [`server`]: the ssh-agent listener.
+//! - [`prompter`]: running the prompter program.
+//! - [`requester`]: describing the process behind a connection.
+//! - [`keys`]: loading the configured keys.
+//! - [`audit_log`]: the audit log on disk.
+//! - [`diagnostics`]: the daemon's own log.
+//! - [`arguments`]: the command line.
+
+#![forbid(unsafe_code)]
+
+pub mod arguments;
+pub mod audit_log;
+pub mod daemon;
+pub mod diagnostics;
+pub mod keys;
+pub mod prompter;
+pub mod requester;
+pub mod server;
+#[cfg(test)]
+mod test_support;
+pub mod timestamp;

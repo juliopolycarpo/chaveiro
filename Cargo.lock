@@ -159,6 +159,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "chaveiro-agent"
+version = "0.1.0"
+dependencies = [
+ "chaveiro-core",
+ "chaveiro-peercred",
+ "chaveiro-platform",
+ "chaveiro-prompt-proto",
+ "chaveiro-session",
+ "chaveiro-ssh",
+ "chaveiro-ssh-parse",
+ "serde_json",
+]
+
+[[package]]
 name = "chaveiro-core"
 version = "0.1.0"
 dependencies = [

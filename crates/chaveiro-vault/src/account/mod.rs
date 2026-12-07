@@ -658,6 +658,28 @@ where
         Ok(Report { warnings: kdf_warnings(kdf, false) })
     }
 
+    /// Checks `password` against the account and changes nothing: the proof that the user
+    /// is present when a key asks for the master password while the vault is unlocked.
+    ///
+    /// It derives the master key and opens the wrapped user key as an unlock does, so it
+    /// costs one KDF run.
+    ///
+    /// # Errors
+    /// [`CryptoError::WrongPassword`] for a wrong password; [`AccountError::WrongState`]
+    /// when logged out.
+    pub fn check_password(&self, password: &str) -> Result<(), AccountError> {
+        let index = match &self.state {
+            State::LoggedOut { .. } => {
+                return Err(self.wrong_state("check password", "locked or unlocked"));
+            }
+            State::Locked { index, .. } | State::Unlocked { index, .. } => index,
+        };
+        let kdf = index.kdf.to_kdf()?;
+        let master_key = MasterKey::derive(password, &index.salt, &kdf)?;
+        decrypt_user_key(&master_key, &index.wrapped_user_key)?;
+        Ok(())
+    }
+
     /// Drops the keys and the vault. Locking a locked or logged-out account does nothing.
     pub fn lock(&mut self) {
         let state = std::mem::replace(&mut self.state, State::LoggedOut { reason: None });

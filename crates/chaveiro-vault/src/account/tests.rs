@@ -289,6 +289,29 @@ fn unlock_lists_ssh_keys_from_the_decrypted_vault_not_the_index() {
 }
 
 #[test]
+fn check_password_proves_the_password_and_changes_nothing() {
+    let harness = Harness::new("check-password");
+    let mut account = harness.logged_in();
+
+    account.check_password(PASSWORD).unwrap();
+    assert_eq!(
+        account.check_password("nope").unwrap_err(),
+        AccountError::Crypto(CryptoError::WrongPassword)
+    );
+    assert_eq!(account.status(), unlocked(false), "a wrong password must not lock the vault");
+
+    account.lock();
+    account.check_password(PASSWORD).unwrap();
+    assert_eq!(account.status(), locked(false), "a right password must not unlock it");
+
+    let never_logged_in = Harness::new("check-password-logged-out");
+    assert_eq!(
+        never_logged_in.open().check_password(PASSWORD).unwrap_err().to_string(),
+        "(check password): expected the account locked or unlocked | received: logged out"
+    );
+}
+
+#[test]
 fn a_wrong_password_and_a_second_factor_request_pass_through() {
     let harness = Harness::new("wrong");
     harness

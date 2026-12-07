@@ -22,8 +22,8 @@ use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use chaveiro_core::policy::{Gate, OriginRule};
 use chaveiro_vault::account::{
-    Account, AccountError, AccountStatus, AccountWarning, MemoryTokenStore, SystemClock, SystemRng,
-    system_rng,
+    Account, AccountError, AccountStatus, AccountWarning, KdfChange, MemoryTokenStore, SystemClock,
+    SystemRng, system_rng,
 };
 use chaveiro_vault::api::{
     ApiClient, ApiError, Device, DeviceType, HttpRequest, HttpTransport, Method, SecondFactor,
@@ -325,7 +325,9 @@ fn password_login_reads_every_item_type_and_unlocks_offline() {
 
     let dir = TempDir::new();
     let mut account = seeded.open(&dir);
-    let report = account.login_with_password(&seeded.email, &seeded.password, None).unwrap();
+    let report = account
+        .login_with_password(&seeded.email, &seeded.password, None, KdfChange::RefuseWeaker)
+        .unwrap();
     assert_eq!(report.warnings, [AccountWarning::KdfBelowRecommended { iterations: ITERATIONS }]);
     assert_eq!(
         account.status(),
@@ -400,7 +402,9 @@ fn a_wrong_password_is_refused_by_the_server() {
     let dir = TempDir::new();
     let mut account = seeded.open(&dir);
     assert_eq!(
-        account.login_with_password(&seeded.email, "not the password", None).unwrap_err(),
+        account
+            .login_with_password(&seeded.email, "not the password", None, KdfChange::RefuseWeaker)
+            .unwrap_err(),
         AccountError::Api(ApiError::WrongCredentials)
     );
     assert_eq!(account.status(), AccountStatus::LoggedOut { reason: None });
@@ -424,10 +428,14 @@ fn api_key_login_unlocks_and_syncs() {
     let dir = TempDir::new();
     let mut account = seeded.open(&dir);
     assert_eq!(
-        account.login_with_api_key(&client_id, &secret, "wrong").unwrap_err(),
+        account
+            .login_with_api_key(&client_id, &secret, "wrong", KdfChange::RefuseWeaker)
+            .unwrap_err(),
         AccountError::Crypto(CryptoError::WrongPassword)
     );
-    account.login_with_api_key(&client_id, &secret, &seeded.password).unwrap();
+    account
+        .login_with_api_key(&client_id, &secret, &seeded.password, KdfChange::RefuseWeaker)
+        .unwrap();
     assert_eq!(account.vault().unwrap().items().count(), 1);
     account.sync().unwrap();
 }
@@ -452,7 +460,12 @@ fn totp_two_factor_login_and_remember_token() {
 
     let dir = TempDir::new();
     let mut account = seeded.open(&dir);
-    match account.login_with_password(&seeded.email, &seeded.password, None) {
+    match account.login_with_password(
+        &seeded.email,
+        &seeded.password,
+        None,
+        KdfChange::RefuseWeaker,
+    ) {
         Err(AccountError::Api(ApiError::TwoFactorRequired { providers, .. })) => {
             assert!(providers.contains(&TwoFactorProvider::Authenticator), "{providers:?}");
         }
@@ -465,9 +478,13 @@ fn totp_two_factor_login_and_remember_token() {
         code: totp.generate(now()),
         remember: true,
     };
-    account.login_with_password(&seeded.email, &seeded.password, Some(code)).unwrap();
+    account
+        .login_with_password(&seeded.email, &seeded.password, Some(code), KdfChange::RefuseWeaker)
+        .unwrap();
     account.lock();
     // The remember token stands in for the code now.
-    account.login_with_password(&seeded.email, &seeded.password, None).unwrap();
+    account
+        .login_with_password(&seeded.email, &seeded.password, None, KdfChange::RefuseWeaker)
+        .unwrap();
     assert!(matches!(account.status(), AccountStatus::Unlocked { .. }));
 }

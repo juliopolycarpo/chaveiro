@@ -2,6 +2,8 @@
 
 //! Master key derivation, the server authentication hash and the stretched master key.
 
+use std::fmt;
+
 use argon2::{Algorithm, Argon2, Params, Version};
 use hkdf::Hkdf;
 use sha2::{Digest, Sha256};
@@ -14,17 +16,56 @@ use super::keys::SymmetricKey;
 /// PBKDF2 iteration count below which [`Kdf::is_below_recommended`] warns.
 pub const PBKDF2_RECOMMENDED_ITERATIONS: u32 = 600_000;
 
-// Lower bounds are the reference client's: below them derivation fails. Upper bounds are
-// ours, not the reference's: they stop a hostile server from making the client spend
-// minutes or gigabytes, and leave wide room above the defaults (600000; t=6, 32 MiB, p=4).
-const PBKDF2_MIN_ITERATIONS: u32 = 5_000;
+// Lower bounds are the reference client's: below them derivation fails, and a prelogin
+// that offers less is refused before anything is derived or sent. Upper bounds are ours,
+// not the reference's: they stop a hostile server from making the client spend minutes or
+// gigabytes, and leave wide room above the defaults (600000; t=6, 32 MiB, p=4).
+
+/// Fewest PBKDF2-SHA256 iterations accepted.
+pub const PBKDF2_MIN_ITERATIONS: u32 = 5_000;
 const PBKDF2_MAX_ITERATIONS: u32 = 2_000_000;
-const ARGON2_MIN_ITERATIONS: u32 = 2;
+/// Fewest Argon2id passes accepted.
+pub const ARGON2_MIN_ITERATIONS: u32 = 2;
 const ARGON2_MAX_ITERATIONS: u32 = 10;
-const ARGON2_MIN_MEMORY_MIB: u32 = 16;
+/// Least Argon2id memory accepted, in MiB.
+pub const ARGON2_MIN_MEMORY_MIB: u32 = 16;
 const ARGON2_MAX_MEMORY_MIB: u32 = 1024;
-const ARGON2_MIN_PARALLELISM: u32 = 1;
+/// Fewest Argon2id lanes accepted.
+pub const ARGON2_MIN_PARALLELISM: u32 = 1;
 const ARGON2_MAX_PARALLELISM: u32 = 16;
+
+/// A KDF parameter below the accepted minimum.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KdfShortfall {
+    /// The parameter, such as `PBKDF2 iterations`.
+    pub what: &'static str,
+    /// The value offered.
+    pub offered: u32,
+    /// The least value accepted.
+    pub minimum: u32,
+}
+
+impl fmt::Display for KdfShortfall {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "({}): expected at least {} | received: {}",
+            self.what, self.minimum, self.offered
+        )
+    }
+}
+
+/// How a KDF offer compares with the settings a client already knows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KdfComparison {
+    /// The same settings.
+    Same,
+    /// At least as costly in every parameter, and more costly in one; or Argon2id where
+    /// PBKDF2 was.
+    Stronger,
+    /// Cheaper in some parameter, or PBKDF2 where Argon2id was.
+    Weaker,
+}
 
 /// Validated KDF settings of an account.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -58,7 +99,20 @@ impl Kdf {
         memory: Option<u32>,
         parallelism: Option<u32>,
     ) -> Result<Self, CryptoError> {
-        let kdf = match kdf_type {
+        let kdf = Self::parse_wire(kdf_type, iterations, memory, parallelism)?;
+        kdf.validate()?;
+        Ok(kdf)
+    }
+
+    /// Reads the wire fields like [`Kdf::from_wire`] without checking any range, so the
+    /// caller can tell a value below the minimum from one above the maximum.
+    pub(crate) fn parse_wire(
+        kdf_type: i64,
+        iterations: u32,
+        memory: Option<u32>,
+        parallelism: Option<u32>,
+    ) -> Result<Self, CryptoError> {
+        Ok(match kdf_type {
             0 => Kdf::Pbkdf2 { iterations },
             1 => Kdf::Argon2id {
                 iterations,
@@ -72,9 +126,59 @@ impl Kdf {
                     other.to_string(),
                 ));
             }
+        })
+    }
+
+    /// The first parameter below the accepted minimum, if any.
+    #[must_use]
+    pub fn shortfall(&self) -> Option<KdfShortfall> {
+        let short = |what, offered, minimum| {
+            (offered < minimum).then_some(KdfShortfall { what, offered, minimum })
         };
-        kdf.validate()?;
-        Ok(kdf)
+        match *self {
+            Kdf::Pbkdf2 { iterations } => {
+                short("PBKDF2 iterations", iterations, PBKDF2_MIN_ITERATIONS)
+            }
+            Kdf::Argon2id { iterations, memory_mib, parallelism } => {
+                short("Argon2id iterations", iterations, ARGON2_MIN_ITERATIONS)
+                    .or_else(|| short("Argon2id memory MiB", memory_mib, ARGON2_MIN_MEMORY_MIB))
+                    .or_else(|| short("Argon2id parallelism", parallelism, ARGON2_MIN_PARALLELISM))
+            }
+        }
+    }
+
+    /// Compares `self`, as offered now, with `known`, the settings seen before.
+    #[must_use]
+    pub fn compare_with(&self, known: &Kdf) -> KdfComparison {
+        use std::cmp::Ordering::{Equal, Greater, Less};
+        // Every parameter compared one to one; Argon2id against PBKDF2 is a change of
+        // algorithm, which only counts as stronger in that direction.
+        let orders: Vec<std::cmp::Ordering> = match (*self, *known) {
+            (Kdf::Pbkdf2 { iterations: now }, Kdf::Pbkdf2 { iterations: before }) => {
+                vec![now.cmp(&before)]
+            }
+            (
+                Kdf::Argon2id { iterations, memory_mib, parallelism },
+                Kdf::Argon2id {
+                    iterations: iterations_before,
+                    memory_mib: memory_before,
+                    parallelism: parallelism_before,
+                },
+            ) => vec![
+                iterations.cmp(&iterations_before),
+                memory_mib.cmp(&memory_before),
+                parallelism.cmp(&parallelism_before),
+            ],
+            (Kdf::Argon2id { .. }, Kdf::Pbkdf2 { .. }) => vec![Greater],
+            (Kdf::Pbkdf2 { .. }, Kdf::Argon2id { .. }) => vec![Less],
+        };
+        if orders.contains(&Less) {
+            KdfComparison::Weaker
+        } else if orders.iter().all(|order| *order == Equal) {
+            KdfComparison::Same
+        } else {
+            KdfComparison::Stronger
+        }
     }
 
     /// Checks every parameter against the accepted range.
@@ -124,6 +228,18 @@ impl Kdf {
     }
 }
 
+impl fmt::Display for Kdf {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match *self {
+            Kdf::Pbkdf2 { iterations } => write!(f, "PBKDF2-SHA256 with {iterations} iterations"),
+            Kdf::Argon2id { iterations, memory_mib, parallelism } => write!(
+                f,
+                "Argon2id with {iterations} iterations, {memory_mib} MiB and parallelism {parallelism}"
+            ),
+        }
+    }
+}
+
 fn missing(what: &'static str) -> CryptoError {
     CryptoError::InvalidKdf { what, expected: "a number for Argon2id", received: "null".to_owned() }
 }
@@ -147,8 +263,8 @@ pub struct MasterKey {
     bytes: Zeroizing<[u8; 32]>,
 }
 
-impl std::fmt::Debug for MasterKey {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl fmt::Debug for MasterKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("MasterKey(<redacted>)")
     }
 }
@@ -386,6 +502,66 @@ mod tests {
             let error = Kdf::from_wire(*kind, *iterations, *memory, *parallelism).unwrap_err();
             assert_eq!(error.to_string(), *expected);
         }
+    }
+
+    #[test]
+    fn shortfall_names_the_first_parameter_below_the_minimum() {
+        let argon = |iterations, memory_mib, parallelism| Kdf::Argon2id {
+            iterations,
+            memory_mib,
+            parallelism,
+        };
+        assert_eq!(Kdf::Pbkdf2 { iterations: 5000 }.shortfall(), None);
+        assert_eq!(argon(2, 16, 1).shortfall(), None);
+        let cases = [
+            (
+                Kdf::Pbkdf2 { iterations: 1000 },
+                "(PBKDF2 iterations): expected at least 5000 | received: 1000",
+            ),
+            (argon(1, 64, 4), "(Argon2id iterations): expected at least 2 | received: 1"),
+            (argon(3, 8, 4), "(Argon2id memory MiB): expected at least 16 | received: 8"),
+            (argon(3, 64, 0), "(Argon2id parallelism): expected at least 1 | received: 0"),
+        ];
+        for (kdf, expected) in cases {
+            let shortfall = kdf.shortfall().map(|shortfall| shortfall.to_string());
+            assert_eq!(shortfall.as_deref(), Some(expected), "{kdf}");
+        }
+    }
+
+    #[test]
+    fn comparison_orders_every_parameter_and_only_upgrades_to_argon2id() {
+        let pbkdf2 = |iterations| Kdf::Pbkdf2 { iterations };
+        let argon = |iterations, memory_mib, parallelism| Kdf::Argon2id {
+            iterations,
+            memory_mib,
+            parallelism,
+        };
+        let cases = [
+            (pbkdf2(600_000), pbkdf2(600_000), KdfComparison::Same),
+            (pbkdf2(700_000), pbkdf2(600_000), KdfComparison::Stronger),
+            (pbkdf2(5_000), pbkdf2(600_000), KdfComparison::Weaker),
+            (argon(3, 64, 4), argon(3, 64, 4), KdfComparison::Same),
+            (argon(4, 64, 4), argon(3, 64, 4), KdfComparison::Stronger),
+            (argon(4, 32, 4), argon(3, 64, 4), KdfComparison::Weaker),
+            (argon(3, 64, 1), argon(3, 64, 4), KdfComparison::Weaker),
+            (argon(3, 64, 4), pbkdf2(600_000), KdfComparison::Stronger),
+            (pbkdf2(2_000_000), argon(2, 16, 1), KdfComparison::Weaker),
+        ];
+        for (offered, known, expected) in cases {
+            assert_eq!(offered.compare_with(&known), expected, "offered {offered} | known {known}");
+        }
+    }
+
+    #[test]
+    fn display_names_the_algorithm_and_its_parameters() {
+        assert_eq!(
+            Kdf::Pbkdf2 { iterations: 5000 }.to_string(),
+            "PBKDF2-SHA256 with 5000 iterations"
+        );
+        assert_eq!(
+            Kdf::Argon2id { iterations: 3, memory_mib: 64, parallelism: 4 }.to_string(),
+            "Argon2id with 3 iterations, 64 MiB and parallelism 4"
+        );
     }
 
     #[test]

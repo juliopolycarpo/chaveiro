@@ -71,7 +71,7 @@ impl ServerAccount {
     }
 
     fn prelogin(&self) -> String {
-        json!({"kdf": 0, "kdfIterations": self.iterations, "kdfMemory": null, "kdfParallelism": null, "salt": null}).to_string()
+        prelogin_answer(self.iterations, None)
     }
 
     fn sync(&self) -> String {
@@ -90,6 +90,11 @@ impl ServerAccount {
         })
         .to_string()
     }
+}
+
+/// A prelogin answer with PBKDF2 `iterations` and `salt` (the email when `None`).
+fn prelogin_answer(iterations: u32, salt: Option<&str>) -> String {
+    json!({"kdf": 0, "kdfIterations": iterations, "kdfMemory": null, "kdfParallelism": null, "salt": salt}).to_string()
 }
 
 fn tokens(access: &str, refresh: Option<&str>) -> String {
@@ -146,7 +151,7 @@ impl Harness {
     fn logged_in(&self) -> TestAccount<'_> {
         self.script_password_login("access-1");
         let mut account = self.open();
-        account.login_with_password(EMAIL, PASSWORD, None).unwrap();
+        account.login_with_password(EMAIL, PASSWORD, None, KdfChange::RefuseWeaker).unwrap();
         account
     }
 }
@@ -173,7 +178,8 @@ fn login_caches_the_account_and_a_reopened_cache_unlocks_offline() {
     harness.script_password_login("access-1");
     let mut account = harness.open();
     assert_eq!(account.status(), AccountStatus::LoggedOut { reason: None });
-    let report = account.login_with_password(EMAIL, PASSWORD, None).unwrap();
+    let report =
+        account.login_with_password(EMAIL, PASSWORD, None, KdfChange::RefuseWeaker).unwrap();
     assert_eq!(report.warnings, [AccountWarning::KdfBelowRecommended { iterations: 5000 }]);
     assert_eq!(account.status(), unlocked(false));
     let form = harness.server.requests()[1].clone();
@@ -236,11 +242,11 @@ fn a_wrong_password_and_a_second_factor_request_pass_through() {
         .expect(Method::Post, TOKEN, 400, r#"{"error":"invalid_grant","error_description":"Two factor required.","TwoFactorProviders":["0"],"TwoFactorProviders2":{"0":null}}"#);
     let mut account = harness.open();
     assert_eq!(
-        account.login_with_password(EMAIL, "nope", None).unwrap_err(),
+        account.login_with_password(EMAIL, "nope", None, KdfChange::RefuseWeaker).unwrap_err(),
         AccountError::Api(ApiError::WrongCredentials)
     );
     assert!(matches!(
-        account.login_with_password(EMAIL, PASSWORD, None).unwrap_err(),
+        account.login_with_password(EMAIL, PASSWORD, None, KdfChange::RefuseWeaker).unwrap_err(),
         AccountError::Api(ApiError::TwoFactorRequired { .. })
     ));
     assert_eq!(account.status(), AccountStatus::LoggedOut { reason: None });
@@ -264,10 +270,11 @@ fn remember_tokens_are_kept_reused_and_dropped_when_refused() {
         code: Zeroizing::new("123456".into()),
         remember: true,
     };
-    account.login_with_password(EMAIL, PASSWORD, Some(code)).unwrap();
+    account.login_with_password(EMAIL, PASSWORD, Some(code), KdfChange::RefuseWeaker).unwrap();
     assert_eq!(harness.store.get(REMEMBER).unwrap().unwrap().as_slice(), b"remember-me");
 
-    let error = account.login_with_password(EMAIL, PASSWORD, None).unwrap_err();
+    let error =
+        account.login_with_password(EMAIL, PASSWORD, None, KdfChange::RefuseWeaker).unwrap_err();
     assert!(matches!(error, AccountError::Api(ApiError::TwoFactorRequired { .. })), "{error}");
     let sent = harness.server.last_request();
     assert_eq!(sent.form_field("twoFactorToken").as_deref(), Some("remember-me"));
@@ -356,6 +363,144 @@ fn a_kdf_change_is_reported_and_the_next_offline_unlock_uses_it() {
     assert_eq!(account.status(), unlocked(false));
 }
 
+/// Regression: a prelogin below the minimum was refused only as a generic incompatible
+/// answer; it now has its own error, and nothing follows the prelogin.
+#[test]
+fn a_prelogin_below_the_minimum_is_refused_before_anything_is_sent() {
+    let harness = Harness::new("kdf-floor");
+    harness.server.expect(Method::Post, PRELOGIN, 200, &prelogin_answer(1000, None));
+    let mut account = harness.open();
+    let error =
+        account.login_with_password(EMAIL, PASSWORD, None, KdfChange::AcceptAny).unwrap_err();
+    assert_eq!(
+        error,
+        AccountError::KdfBelowMinimum(KdfShortfall {
+            what: "PBKDF2 iterations",
+            offered: 1000,
+            minimum: 5000
+        })
+    );
+    assert_eq!(
+        error.to_string(),
+        "(PBKDF2 iterations): expected at least 5000 | received: 1000 in the prelogin KDF; \
+         refused before deriving or sending the password hash"
+    );
+    harness.server.assert_done();
+}
+
+/// Regression: a server could answer prelogin with a cheaper KDF than the cached one and
+/// receive a hash derived with it, without a warning.
+#[test]
+fn a_weaker_prelogin_kdf_than_the_cached_one_is_refused_before_the_hash_is_sent() {
+    let harness = Harness::new("kdf-downgrade");
+    let mut account = harness.logged_in();
+    harness.remote.borrow_mut().set_iterations(600_000);
+    harness.server.expect(Method::Get, SYNC, 200, &harness.remote().sync());
+    account.sync().unwrap();
+    let sent_before = harness.server.requests().len();
+
+    harness.server.expect(Method::Post, PRELOGIN, 200, &prelogin_answer(5000, None));
+    let error =
+        account.login_with_password(EMAIL, PASSWORD, None, KdfChange::RefuseWeaker).unwrap_err();
+    assert_eq!(
+        error,
+        AccountError::KdfDowngrade {
+            known: Kdf::Pbkdf2 { iterations: 600_000 },
+            offered: Kdf::Pbkdf2 { iterations: 5000 },
+            salt_changed: false,
+        }
+    );
+    assert_eq!(
+        error.to_string(),
+        "(server KDF): expected PBKDF2-SHA256 with 600000 iterations or stronger, with the \
+         cached salt | received: PBKDF2-SHA256 with 5000 iterations; refused, accept the \
+         change only if the account's KDF was changed on purpose"
+    );
+    harness.server.assert_done();
+    assert_eq!(harness.server.requests().len(), sent_before + 1, "only the prelogin went out");
+
+    // The two-factor email request carries the hash too.
+    harness.server.expect(Method::Post, PRELOGIN, 200, &prelogin_answer(5000, None));
+    assert!(matches!(
+        account.send_two_factor_email(EMAIL, PASSWORD, KdfChange::RefuseWeaker),
+        Err(AccountError::KdfDowngrade { .. })
+    ));
+    harness.server.assert_done();
+}
+
+#[test]
+fn another_salt_is_refused_unless_the_change_is_accepted() {
+    let harness = Harness::new("kdf-salt");
+    let mut account = harness.logged_in();
+    harness.server.expect(Method::Post, PRELOGIN, 200, &prelogin_answer(5000, Some("other")));
+    assert_eq!(
+        account.login_with_password(EMAIL, PASSWORD, None, KdfChange::RefuseWeaker).unwrap_err(),
+        AccountError::KdfDowngrade {
+            known: Kdf::Pbkdf2 { iterations: 5000 },
+            offered: Kdf::Pbkdf2 { iterations: 5000 },
+            salt_changed: true,
+        }
+    );
+    harness.server.assert_done();
+
+    // Accepted, the hash goes out; this server's sync still names the old salt, which is
+    // the two-answers case.
+    harness
+        .server
+        .expect(Method::Post, PRELOGIN, 200, &prelogin_answer(5000, Some("other")))
+        .expect(Method::Post, TOKEN, 200, &tokens("access-2", Some("refresh-2")))
+        .expect(Method::Get, SYNC, 200, &harness.remote().sync());
+    let error =
+        account.login_with_password(EMAIL, PASSWORD, None, KdfChange::AcceptAny).unwrap_err();
+    assert!(matches!(error, AccountError::Inconsistent { what: "sync KDF", .. }), "{error}");
+}
+
+#[test]
+fn a_stronger_kdf_at_login_is_accepted_and_reported() {
+    let harness = Harness::new("kdf-upgrade");
+    let mut account = harness.logged_in();
+    harness.remote.borrow_mut().set_iterations(600_000);
+    harness.script_password_login("access-2");
+    let report =
+        account.login_with_password(EMAIL, PASSWORD, None, KdfChange::RefuseWeaker).unwrap();
+    assert_eq!(report.warnings, [AccountWarning::KdfChanged]);
+}
+
+/// Regression: when prelogin and sync named different KDFs, the client re-derived with the
+/// sync one, and the warnings looked at it instead of the KDF that protected the hash.
+#[test]
+fn a_sync_kdf_other_than_the_prelogin_one_fails_the_login() {
+    let harness = Harness::new("kdf-two-answers");
+    harness.remote.borrow_mut().set_iterations(600_000);
+    harness
+        .server
+        .expect(Method::Post, PRELOGIN, 200, &prelogin_answer(5000, None))
+        .expect(Method::Post, TOKEN, 200, &tokens("access-1", Some("refresh-1")))
+        .expect(Method::Get, SYNC, 200, &harness.remote().sync());
+    let mut account = harness.open();
+    let error =
+        account.login_with_password(EMAIL, PASSWORD, None, KdfChange::RefuseWeaker).unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "(sync KDF): expected the KDF and salt prelogin offered (PBKDF2-SHA256 with 5000 \
+         iterations) | received: PBKDF2-SHA256 with 600000 iterations; the server gave two \
+         different answers"
+    );
+    assert_eq!(account.status(), AccountStatus::LoggedOut { reason: None });
+}
+
+#[test]
+fn a_sync_with_a_weaker_kdf_is_refused_and_leaves_the_cache() {
+    let harness = Harness::new("kdf-sync-downgrade");
+    harness.remote.borrow_mut().set_iterations(600_000);
+    let mut account = harness.logged_in();
+    harness.remote.borrow_mut().set_iterations(5000);
+    harness.server.expect(Method::Get, SYNC, 200, &harness.remote().sync());
+    assert!(matches!(account.sync(), Err(AccountError::KdfDowngrade { .. })));
+    let index = CacheDir::open(&harness.dir.0).unwrap().load().unwrap().0;
+    assert_eq!(index.kdf.iterations, 600_000);
+}
+
 #[test]
 fn api_key_logins_renew_with_the_key() {
     let harness = Harness::new("apikey");
@@ -366,7 +511,7 @@ fn api_key_logins_renew_with_the_key() {
         &harness.remote().sync(),
     );
     let mut account = harness.open();
-    account.login_with_api_key("user.1", "secret-1", PASSWORD).unwrap();
+    account.login_with_api_key("user.1", "secret-1", PASSWORD, KdfChange::RefuseWeaker).unwrap();
     assert_eq!(
         harness.server.requests()[0].form_field("grant_type").as_deref(),
         Some("client_credentials")
@@ -393,7 +538,9 @@ fn api_key_logins_renew_with_the_key() {
         &harness.remote().sync(),
     );
     assert_eq!(
-        wrong.login_with_api_key("user.1", "secret-1", "wrong").unwrap_err(),
+        wrong
+            .login_with_api_key("user.1", "secret-1", "wrong", KdfChange::RefuseWeaker)
+            .unwrap_err(),
         AccountError::Crypto(CryptoError::WrongPassword)
     );
 }

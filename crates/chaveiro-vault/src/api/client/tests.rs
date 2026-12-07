@@ -96,15 +96,26 @@ fn prelogin_reads_the_settings_object_and_the_flat_fields() {
 #[test]
 fn prelogin_refuses_settings_out_of_range() {
     let server = ScriptedServer::new();
-    server.expect(
-        Method::Post,
-        "/identity/accounts/prelogin",
-        200,
-        r#"{"kdf":0,"kdfIterations":10}"#,
+    server
+        .expect(Method::Post, "/identity/accounts/prelogin", 200, r#"{"kdf":0,"kdfIterations":10}"#)
+        .expect(
+            Method::Post,
+            "/identity/accounts/prelogin",
+            200,
+            r#"{"kdf":0,"kdfIterations":2000001}"#,
+        );
+    let api = client(&server);
+    assert_eq!(
+        api.prelogin("u@example.com").unwrap_err(),
+        ApiError::KdfBelowMinimum(crate::crypto::kdf::KdfShortfall {
+            what: "PBKDF2 iterations",
+            offered: 10,
+            minimum: 5000
+        })
     );
     assert_eq!(
-        client(&server).prelogin("u@example.com").unwrap_err().to_string(),
-        "(prelogin response): expected valid KDF settings | received: (PBKDF2 iterations): expected 5000 to 2000000 | received: 10"
+        api.prelogin("u@example.com").unwrap_err().to_string(),
+        "(prelogin response): expected valid KDF settings | received: (PBKDF2 iterations): expected 5000 to 2000000 | received: 2000001"
     );
 }
 

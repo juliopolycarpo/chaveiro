@@ -1480,6 +1480,164 @@ fn an_approval_is_limited_to_what_a_policy_allows() {
     assert_eq!(unchanged.retain, Some(Retention::Session));
 }
 
+fn vault_unlock_question() -> Question {
+    Question {
+        ask: proto::Ask::MasterPassword,
+        subject: proto::Subject::Vault {
+            account: "ana@example.com".to_owned(),
+            server: "https://vault.example.com".to_owned(),
+        },
+        action: proto::Action::Unlock,
+        origin: proto::Origin::Local,
+        process: requester(7, "chaveiro", false).process,
+        code_source: None,
+    }
+}
+
+/// Accepts `open sesame` and calls anything else wrong.
+fn judge_the_password(response: &proto::PromptResponse) -> Judgement {
+    match response.secret.as_ref().map(proto::Secret::expose) {
+        Some("open sesame") => Judgement::Accept,
+        _ => Judgement::Wrong("Wrong master password. Try again.".to_owned()),
+    }
+}
+
+#[test]
+fn a_question_is_shown_as_described_and_ends_when_an_answer_is_accepted() {
+    let harness = Harness::new();
+    harness.approver.script(Dialog::Answers(vec![
+        Answer::approve(),
+        Answer::secret("guess"),
+        Answer::secret("open sesame"),
+    ]));
+
+    let outcome =
+        harness.agent.ask_question(vault_unlock_question(), &|| false, &mut judge_the_password);
+
+    assert_eq!(outcome, QuestionOutcome::Accepted);
+    let shown = &harness.approver.requests()[0];
+    assert_eq!(shown.ask, proto::Ask::MasterPassword);
+    assert_eq!(shown.action, proto::Action::Unlock);
+    assert_eq!(shown.timeout_ms, 90_000);
+    assert_eq!(shown.process.as_ref().map(|process| process.pid), Some(7));
+    assert_eq!((&shown.retention, shown.burst_seconds), (&None, None));
+    assert_eq!(
+        harness.approver.verdicts(),
+        [
+            // An approval without the secret never reaches the judge.
+            proto::Verdict::Rejected { message: "Type the master password.".to_owned() },
+            proto::Verdict::Rejected { message: "Wrong master password. Try again.".to_owned() },
+            proto::Verdict::Accepted,
+        ]
+    );
+}
+
+#[test]
+fn a_question_ends_as_the_user_the_judge_or_the_prompter_ends_it() {
+    let ask = |dialog: Option<Dialog>,
+               judge: &mut dyn FnMut(&proto::PromptResponse) -> Judgement| {
+        let harness = Harness::new();
+        if let Some(dialog) = dialog {
+            harness.approver.script(dialog);
+        }
+        harness.agent.ask_question(vault_unlock_question(), &|| false, judge)
+    };
+    let wrong = || Answer::secret("guess");
+
+    assert_eq!(
+        ask(Some(Dialog::Answers(vec![Answer::deny()])), &mut judge_the_password),
+        QuestionOutcome::Denied
+    );
+    assert_eq!(
+        ask(Some(Dialog::Answers(vec![wrong(), wrong(), wrong()])), &mut judge_the_password),
+        QuestionOutcome::TooManyAttempts
+    );
+    assert_eq!(ask(Some(Dialog::TimedOut), &mut judge_the_password), QuestionOutcome::TimedOut);
+    assert_eq!(
+        ask(Some(Dialog::Answers(vec![wrong()])), &mut |_| Judgement::Stop("no network".into())),
+        QuestionOutcome::Stopped("no network".to_owned())
+    );
+    assert_eq!(
+        ask(Some(Dialog::Failed), &mut judge_the_password),
+        QuestionOutcome::Failed("the scripted prompter failed".to_owned())
+    );
+    let confused = Answer { wrong_id: true, ..Answer::secret("open sesame") };
+    assert_eq!(
+        ask(Some(Dialog::Answers(vec![confused])), &mut judge_the_password),
+        QuestionOutcome::Failed(
+            "(prompt response): expected id 1 | received: not-the-request-id".to_owned()
+        )
+    );
+}
+
+#[test]
+fn a_question_is_not_asked_when_nobody_can_be_asked_or_nobody_waits() {
+    let harness = Harness::new();
+    let outcome =
+        harness.agent.ask_question(vault_unlock_question(), &|| true, &mut judge_the_password);
+    assert_eq!(outcome, QuestionOutcome::Cancelled);
+
+    harness.approver.set_available(Prompter::Unavailable);
+    let outcome =
+        harness.agent.ask_question(vault_unlock_question(), &|| false, &mut judge_the_password);
+    assert_eq!(outcome, QuestionOutcome::NoPrompter);
+
+    assert!(harness.approver.requests().is_empty());
+}
+
+#[test]
+fn a_question_waits_for_the_dialog_of_a_signature() {
+    let harness = Harness::with_key("id_ed25519_plain", policy(Gate::Confirm, Retention::Never));
+    let blob = fixture_public_blob("id_ed25519_plain");
+    let data = sshsig_data("git");
+    let asked_meanwhile = Arc::new(Mutex::new(None));
+
+    let agent = Arc::clone(&harness.agent);
+    let outcome = Arc::clone(&asked_meanwhile);
+    let (started, start) = std::sync::mpsc::channel();
+    let question = std::thread::spawn(move || {
+        start.recv().unwrap();
+        let ended =
+            agent.ask_question(vault_unlock_question(), &|| false, &mut |_| Judgement::Accept);
+        *outcome.lock().unwrap() = Some(ended);
+    });
+    // While the signature's dialog is open the question is started and has to wait: the
+    // dialog sees no outcome however long it gives it.
+    let seen_while_open = Arc::clone(&asked_meanwhile);
+    harness.approver.while_next_dialog_is_open(move || {
+        started.send(()).unwrap();
+        std::thread::sleep(Duration::from_millis(50));
+        assert_eq!(*seen_while_open.lock().unwrap(), None);
+    });
+    harness.approver.answer(Answer::approve());
+    harness.approver.answer(Answer::secret("open sesame"));
+
+    assert_signed(&call(&mut harness.local(), sign_request(&blob, &data, 0)), &blob, &data);
+    question.join().unwrap();
+
+    assert_eq!(*asked_meanwhile.lock().unwrap(), Some(QuestionOutcome::Accepted));
+    let asks: Vec<proto::Ask> =
+        harness.approver.requests().iter().map(|request| request.ask).collect();
+    assert_eq!(asks, [proto::Ask::Confirm, proto::Ask::MasterPassword]);
+}
+
+#[test]
+fn question_outcomes_have_audit_reasons() {
+    let reasons = [
+        (QuestionOutcome::Accepted, None),
+        (QuestionOutcome::Denied, Some("user-denied")),
+        (QuestionOutcome::TooManyAttempts, Some("too-many-attempts")),
+        (QuestionOutcome::TimedOut, Some("timeout")),
+        (QuestionOutcome::Cancelled, Some("cancelled")),
+        (QuestionOutcome::NoPrompter, Some("no-prompter")),
+        (QuestionOutcome::Stopped("no network".into()), Some("unavailable")),
+        (QuestionOutcome::Failed("broken".into()), Some("prompter-failed")),
+    ];
+    for (outcome, reason) in reasons {
+        assert_eq!(outcome.audit_reason(), reason, "received for: {outcome:?}");
+    }
+}
+
 #[test]
 fn system_clock_moves_forward() {
     let first = SystemClock.now();

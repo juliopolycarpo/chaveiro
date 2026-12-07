@@ -34,6 +34,8 @@ struct ServerAccount {
     wrapped_user_key: String,
     keys: TestAccountKeys,
     security_stamp: String,
+    /// The email the sync profile names.
+    profile_email: String,
     ssh_item: Value,
 }
 
@@ -49,6 +51,7 @@ impl ServerAccount {
             wrapped_user_key: String::new(),
             keys,
             security_stamp: "stamp-1".into(),
+            profile_email: EMAIL.into(),
             ssh_item: Value::Null,
         };
         account.set_iterations(5000);
@@ -78,7 +81,7 @@ impl ServerAccount {
         json!({
             "object": "sync",
             "profile": {
-                "id": "user-1", "email": EMAIL, "securityStamp": self.security_stamp,
+                "id": "user-1", "email": self.profile_email, "securityStamp": self.security_stamp,
                 "key": self.wrapped_user_key, "privateKey": self.keys.wrapped_private_key,
                 "organizations": [],
             },
@@ -528,6 +531,75 @@ fn a_sync_with_a_weaker_kdf_is_refused_and_leaves_the_cache() {
     assert!(matches!(account.sync(), Err(AccountError::KdfDowngrade { .. })));
     let index = CacheDir::open(&harness.dir.0).unwrap().load().unwrap().0;
     assert_eq!(index.kdf.iterations, 600_000);
+}
+
+/// Regression: a sync could rename the cached email under the same security stamp; the
+/// next login, looking the cached KDF up by the typed email, then found none and accepted
+/// a weaker prelogin.
+#[test]
+fn a_sync_with_another_email_is_refused_and_the_downgrade_check_still_applies() {
+    let harness = Harness::new("sync-email");
+    harness.remote.borrow_mut().set_iterations(600_000);
+    let mut account = harness.logged_in();
+    harness.remote.borrow_mut().profile_email = "mallory@example.com".into();
+    harness.server.expect(Method::Get, SYNC, 200, &harness.remote().sync());
+    let error = account.sync().unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "(sync profile email): expected alice@example.com under an unchanged security stamp \
+         | received: mallory@example.com"
+    );
+    let index = CacheDir::open(&harness.dir.0).unwrap().load().unwrap().0;
+    assert_eq!(index.email, EMAIL, "the cache keeps the original email");
+    assert_eq!(account.status(), unlocked(false));
+
+    let sent_before = harness.server.requests().len();
+    harness.server.expect(Method::Post, PRELOGIN, 200, &prelogin_answer(5000, None));
+    let error =
+        account.login_with_password(EMAIL, PASSWORD, None, KdfChange::RefuseWeaker).unwrap_err();
+    assert!(matches!(error, AccountError::KdfDowngrade { .. }), "{error}");
+    let sent: Vec<String> = harness.server.requests()[sent_before..]
+        .iter()
+        .map(|request| request.path.clone())
+        .collect();
+    assert_eq!(sent, [PRELOGIN], "expected only the prelogin, no token request");
+    harness.server.assert_done();
+}
+
+#[test]
+fn a_sync_email_differing_only_in_case_and_blanks_is_the_same_email() {
+    let harness = Harness::new("sync-email-case");
+    let mut account = harness.logged_in();
+    harness.remote.borrow_mut().profile_email = " Alice@Example.com ".into();
+    harness.server.expect(Method::Get, SYNC, 200, &harness.remote().sync());
+    account.sync().unwrap();
+}
+
+#[test]
+fn an_api_key_login_refuses_a_weaker_sync_kdf_than_the_cached_one() {
+    let harness = Harness::new("apikey-kdf-downgrade");
+    harness.remote.borrow_mut().set_iterations(600_000);
+    let mut account = harness.logged_in();
+    harness.remote.borrow_mut().set_iterations(5000);
+    harness.server.expect(Method::Post, TOKEN, 200, &tokens("access-2", None)).expect(
+        Method::Get,
+        SYNC,
+        200,
+        &harness.remote().sync(),
+    );
+    let error = account
+        .login_with_api_key("user.1", "secret-1", PASSWORD, KdfChange::RefuseWeaker)
+        .unwrap_err();
+    assert_eq!(
+        error,
+        AccountError::KdfDowngrade {
+            known: Kdf::Pbkdf2 { iterations: 600_000 },
+            offered: Kdf::Pbkdf2 { iterations: 5000 },
+            salt_changed: false,
+        }
+    );
+    let index = CacheDir::open(&harness.dir.0).unwrap().load().unwrap().0;
+    assert_eq!(index.kdf.iterations, 600_000, "the cache keeps the stronger KDF");
 }
 
 /// Regression: the session was written into a fixed 4096-byte buffer; a larger session

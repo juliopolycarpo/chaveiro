@@ -193,11 +193,15 @@ pub enum Origin {
     },
     /// A remote host, through agent forwarding.
     Forwarded {
-        /// Name of the host the connection is forwarded through, when its key resolves.
+        /// Name of the host the requesting process runs on, when its key resolves.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         host: Option<String>,
         /// `SHA256:...` fingerprint of that host's key.
         host_key_fingerprint: String,
+        /// The hosts the connection passed through before reaching `host`, nearest to this
+        /// machine first, each as a name or a fingerprint. Empty for a single hop.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        through: Vec<String>,
     },
     /// The client gave no way to tell local from forwarded.
     Unknown,
@@ -397,7 +401,11 @@ mod tests {
                 host: Some("web1.example.com".into()),
                 host_key_fingerprint: Some("SHA256:host".into()),
             },
-            origin: Origin::Forwarded { host: None, host_key_fingerprint: "SHA256:hop".into() },
+            origin: Origin::Forwarded {
+                host: None,
+                host_key_fingerprint: "SHA256:hop".into(),
+                through: Vec::new(),
+            },
             process: Some(Process {
                 pid: 7,
                 name: "ssh".into(),

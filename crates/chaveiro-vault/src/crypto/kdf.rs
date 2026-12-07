@@ -8,7 +8,7 @@ use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
 
 use super::CryptoError;
-use super::encoding::b64_encode;
+use super::encoding::b64_encode_secret;
 use super::keys::SymmetricKey;
 
 /// PBKDF2 iteration count below which [`Kdf::is_below_recommended`] warns.
@@ -209,19 +209,20 @@ impl MasterKey {
     }
 
     /// The hash the server checks at login: `b64(PBKDF2-SHA256(masterKey, password, 1))`.
-    /// It is the same whatever the account KDF.
+    /// It is the same whatever the account KDF. The hash is a login credential, so it comes
+    /// back in a buffer that is wiped on drop.
     #[must_use]
-    pub fn server_password_hash(&self, password: &str) -> String {
+    pub fn server_password_hash(&self, password: &str) -> Zeroizing<String> {
         self.password_hash(password, 1)
     }
 
     /// The hash a client keeps to check the password offline (2 iterations).
     #[must_use]
-    pub fn local_password_hash(&self, password: &str) -> String {
+    pub fn local_password_hash(&self, password: &str) -> Zeroizing<String> {
         self.password_hash(password, 2)
     }
 
-    fn password_hash(&self, password: &str, iterations: u32) -> String {
+    fn password_hash(&self, password: &str, iterations: u32) -> Zeroizing<String> {
         let mut hash = Zeroizing::new([0u8; 32]);
         pbkdf2::pbkdf2_hmac::<Sha256>(
             self.bytes.as_slice(),
@@ -229,7 +230,7 @@ impl MasterKey {
             iterations,
             hash.as_mut_slice(),
         );
-        b64_encode(hash.as_slice())
+        b64_encode_secret(hash.as_slice())
     }
 
     /// The 64-byte stretched master key: HKDF-Expand-SHA256 with the master key as PRK and
@@ -286,7 +287,7 @@ mod tests {
         for salt in ["test@bitwarden.com", "TEST@bitwarden.com", " test@bitwarden.com"] {
             let key = MasterKey::derive("asdfasdf", salt, &kdf).unwrap();
             assert_eq!(
-                key.server_password_hash("asdfasdf"),
+                key.server_password_hash("asdfasdf").as_str(),
                 "wmyadRMyBZOH7P/a/ucTCbSghKgdzDpPqUnu/DAVtSw=",
                 "salt {salt:?}"
             );
@@ -298,10 +299,27 @@ mod tests {
         let kdf = Kdf::Argon2id { iterations: 4, memory_mib: 32, parallelism: 2 };
         let key = MasterKey::derive("asdfasdf", "test_salt", &kdf).unwrap();
         assert_eq!(
-            key.server_password_hash("asdfasdf"),
+            key.server_password_hash("asdfasdf").as_str(),
             "PR6UjYmjmppTYcdyTiNbAhPJuQQOmynKbdEl1oyi/iQ="
         );
         assert_ne!(key.local_password_hash("asdfasdf"), key.server_password_hash("asdfasdf"));
+    }
+
+    /// Regression: the hashes were plain `String`s, left in freed memory after use. They
+    /// must arrive in zeroizing buffers sized exactly, so building them never reallocated.
+    #[test]
+    fn password_hashes_are_wiped_and_never_reallocated() {
+        let key = MasterKey::from_bytes([7; 32]);
+        for hash in [key.server_password_hash("pw"), key.local_password_hash("pw")] {
+            let hash: Zeroizing<String> = hash;
+            assert_eq!(hash.len(), 44, "expected 44 base64 characters | received: {}", hash.len());
+            assert_eq!(
+                hash.capacity(),
+                hash.len(),
+                "expected an exactly sized buffer | received: capacity {}",
+                hash.capacity()
+            );
+        }
     }
 
     #[test]

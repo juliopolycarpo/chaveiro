@@ -588,6 +588,10 @@ impl Daemon {
     pub fn wait(self) -> StopReason {
         let reason = self.stopped.recv().unwrap_or(StopReason::Requested);
         self.state.agent.lock(None);
+        if let Some(vault) = &self.state.vault {
+            // Wipes the vault's keys, as the line above wiped the ones from files.
+            vault.service.lock();
+        }
         let paths = &self.state.options.paths;
         for endpoint in [Some(&paths.agent), Some(&paths.control), paths.wsl.as_ref()] {
             // The listeners are alive, so these are this daemon's own sockets. A named
@@ -803,10 +807,14 @@ pub(crate) mod tests {
         assert!(lines[1].contains(r#""approval":"none""#), "received: {}", lines[1]);
     }
 
-    const VAULT_SECTION: &str = "\n[vault]\nserver = \"https://vault.example.com\"\n";
+    pub(crate) const VAULT_SECTION: &str = "\n[vault]\nserver = \"https://vault.example.com\"\n";
 
     /// Starts a daemon whose vault is `account` and whose prompter follows `script`.
-    fn start_with_vault(sandbox: &Sandbox, script: &str, account: FakeVaultAccount) -> Daemon {
+    pub(crate) fn start_with_vault(
+        sandbox: &Sandbox,
+        script: &str,
+        account: FakeVaultAccount,
+    ) -> Daemon {
         let replacements =
             Replacements { approver: scripted(script), vault_account: Some(Box::new(account)) };
         Daemon::start_replacing(&sandbox.options, replacements).unwrap()

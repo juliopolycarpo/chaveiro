@@ -57,6 +57,14 @@ pub enum Request {
         /// How many records at most.
         limit: u32,
     },
+    /// How the vault is doing.
+    VaultStatus,
+    /// Unlocks the vault. The daemon asks the user for the master password in a dialog of
+    /// its own: the password never travels over this channel. The answer comes when the
+    /// dialog ends.
+    VaultUnlock,
+    /// Locks the vault, and with it every SSH key it holds.
+    VaultLock,
     /// Locks every key and ends the daemon.
     Stop,
 }
@@ -71,6 +79,9 @@ impl Request {
             Self::SshLock { .. } => "ssh-lock",
             Self::Reload => "reload",
             Self::AuditTail { .. } => "audit-tail",
+            Self::VaultStatus => "vault-status",
+            Self::VaultUnlock => "vault-unlock",
+            Self::VaultLock => "vault-lock",
             Self::Stop => "stop",
         }
     }
@@ -104,6 +115,9 @@ pub enum Response {
         /// The records, oldest first.
         records: Vec<AuditRecord>,
     },
+    /// Answer to [`Request::VaultStatus`], [`Request::VaultUnlock`] and
+    /// [`Request::VaultLock`]: the vault as the request left it.
+    Vault(VaultStatus),
     /// Answer to [`Request::Stop`]. The daemon ends after sending it.
     Stopping,
     /// The request was not carried out.
@@ -149,6 +163,13 @@ pub enum ErrorCode {
     UnknownKey,
     /// The configuration has problems; the daemon keeps the one it had.
     InvalidConfiguration,
+    /// The daemon has no vault: the configuration names none, or it could not be opened.
+    NoVault,
+    /// The vault's account is not logged in on this device.
+    VaultLoggedOut,
+    /// The user did not approve: the dialog was denied, timed out or could not be shown,
+    /// or the secret was wrong too often.
+    NotApproved,
     /// The daemon tried and failed.
     Failed,
     /// A code from a newer daemon.
@@ -188,9 +209,45 @@ pub struct DaemonStatus {
     /// `process_access_restricted` and so on. Empty when none is in effect.
     #[serde(default)]
     pub hardening: Vec<String>,
+    /// The vault, when the daemon has one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vault: Option<VaultStatus>,
     /// What does not work: keys of the configuration that are not served, hardening
     /// measures that did not apply, secrets that could not be kept out of swap.
     pub problems: Vec<Problem>,
+}
+
+/// The vault as the daemon holds it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VaultStatus {
+    /// The server the vault lives on.
+    pub server: String,
+    /// Logged out, locked or unlocked.
+    pub state: VaultState,
+    /// The account, usually an email address. Absent while logged out.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account: Option<String>,
+    /// True when the server wants a new login before it syncs again. What is on this
+    /// device stays usable.
+    #[serde(default)]
+    pub login_required: bool,
+    /// Why the account is logged out, when the daemon knows more than "nobody logged in".
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    /// How many SSH keys of the vault the daemon serves.
+    pub ssh_keys: u32,
+}
+
+/// What it takes to read the vault's secrets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum VaultState {
+    /// No account on this device: a login comes first.
+    LoggedOut,
+    /// The master password.
+    Locked,
+    /// Nothing more.
+    Unlocked,
 }
 
 /// Something that does not work.
@@ -389,8 +446,17 @@ fn decode_request(line: &[u8]) -> Result<Request, ControlError> {
 }
 
 /// Every request name, for the error that answers an unknown one.
-const KNOWN_REQUESTS: [&str; 6] =
-    ["status", "ssh-keys", "ssh-lock", "reload", "audit-tail", "stop"];
+const KNOWN_REQUESTS: [&str; 9] = [
+    "status",
+    "ssh-keys",
+    "ssh-lock",
+    "reload",
+    "audit-tail",
+    "vault-status",
+    "vault-unlock",
+    "vault-lock",
+    "stop",
+];
 
 /// Writes `response` as one line.
 pub fn write_response(sink: &mut impl Write, response: &Response) -> io::Result<()> {
@@ -488,8 +554,22 @@ mod tests {
             Request::SshLock { key: Some("work".into()) },
             Request::Reload,
             Request::AuditTail { limit: 20 },
+            Request::VaultStatus,
+            Request::VaultUnlock,
+            Request::VaultLock,
             Request::Stop,
         ]
+    }
+
+    fn sample_vault() -> VaultStatus {
+        VaultStatus {
+            server: "https://vault.example.com".into(),
+            state: VaultState::Locked,
+            account: Some("ana@example.com".into()),
+            login_required: false,
+            reason: None,
+            ssh_keys: 2,
+        }
     }
 
     fn sample_key() -> SshKey {
@@ -527,6 +607,7 @@ mod tests {
             keys: 2,
             unlocked_keys: 1,
             hardening: vec!["not_dumpable".into()],
+            vault: Some(sample_vault()),
             problems: vec![Problem { subject: "old".into(), message: "no such file".into() }],
         }
     }
@@ -543,9 +624,36 @@ mod tests {
                     event: AuditEvent::new(AuditAction::Sign, AuditOutcome::Allowed),
                 }],
             },
+            Response::Vault(sample_vault()),
+            Response::Vault(VaultStatus {
+                state: VaultState::LoggedOut,
+                account: None,
+                reason: Some("the server ended the session".into()),
+                ssh_keys: 0,
+                ..sample_vault()
+            }),
             Response::Stopping,
             Response::Error(ControlError::new(ErrorCode::UnknownKey, "no key named x")),
         ]
+    }
+
+    #[test]
+    fn a_vault_status_has_a_stable_wire_form() {
+        let mut line = Vec::new();
+        write_response(&mut line, &Response::Vault(sample_vault())).unwrap();
+        assert_eq!(
+            String::from_utf8(line).unwrap(),
+            "{\"response\":\"vault\",\"server\":\"https://vault.example.com\",\"state\":\"locked\",\
+             \"account\":\"ana@example.com\",\"login_required\":false,\"ssh_keys\":2}\n"
+        );
+    }
+
+    #[test]
+    fn a_status_from_a_daemon_without_a_vault_reads_as_none() {
+        let mut status = serde_json::to_value(sample_status()).unwrap();
+        status.as_object_mut().unwrap().remove("vault");
+        let read: DaemonStatus = serde_json::from_value(status).unwrap();
+        assert_eq!(read.vault, None);
     }
 
     fn request_line(request: &Request) -> String {

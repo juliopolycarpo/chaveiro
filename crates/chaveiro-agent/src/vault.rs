@@ -23,6 +23,7 @@ use chaveiro_ssh::key::{KeySource, PublicKeyInfo, UnlockError, private_key_from_
 use crate::keys::{KeyProblem, LoadedKeys};
 
 pub mod client;
+pub(crate) mod commands;
 
 /// What state the account is in.
 #[derive(Debug, Clone, PartialEq, Eq)]

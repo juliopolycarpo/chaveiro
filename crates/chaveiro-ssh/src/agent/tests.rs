@@ -1445,7 +1445,8 @@ fn an_unlocked_vault_key_is_decided_by_the_policy_it_carries_not_the_listed_one(
     let blob = fixture_public_blob("id_ed25519_plain");
     let data = sshsig_data("git");
 
-    // Listed with a click per use; the item itself asks for nothing.
+    // Listed with a click per use; the item itself asks for nothing, and the status says so.
+    assert_eq!(harness.agent.statuses()[0].policy.gate, Gate::None);
     assert_signed(&call(&mut harness.local(), sign_request(&blob, &data, 0)), &blob, &data);
 
     assert!(harness.approver.requests().is_empty());

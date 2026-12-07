@@ -381,7 +381,7 @@ impl Agent {
                     public: slot.entry.public.clone(),
                     kind: slot.entry.kind,
                     state,
-                    policy: slot.entry.policy.clone(),
+                    policy: policy_in_effect(&slot.entry).into_owned(),
                 }
             })
             .collect()

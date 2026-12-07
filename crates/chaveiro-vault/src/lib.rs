@@ -6,7 +6,10 @@
 //!
 //! - [`crypto`]: key derivation, encrypted strings, keys, the unlock chain, item field
 //!   helpers and TOTP. Pure functions with no I/O.
+//! - [`api`]: the HTTP calls of a read-only client, over a transport trait with a blocking
+//!   rustls implementation.
 
 #![forbid(unsafe_code)]
 
+pub mod api;
 pub mod crypto;

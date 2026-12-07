@@ -3,6 +3,7 @@
 //! The agent: every sign request on a [`Connection`] is classified, put to the policy
 //! engine, prompted for if needed, signed and written to the audit trail, in one place.
 
+use std::borrow::Cow;
 use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
@@ -229,6 +230,26 @@ struct Approved {
     /// chose that. It is the duration the dialog showed, even if the settings changed
     /// while it was open.
     burst: Option<Duration>,
+}
+
+impl Approved {
+    /// Cuts what the approval allows beyond this signature down to what `policy` allows:
+    /// no retention past its ceiling, and no burst when it forbids one.
+    fn limit_to(&mut self, policy: &KeyPolicy) {
+        // A gate that asks for the secret every time keeps nothing, whatever the ceiling.
+        let ceiling =
+            if policy.gate.retypes_secret() { Retention::Never } else { policy.max_retain };
+        self.retain = self.retain.map(|retain| retain.min(ceiling));
+        if !policy.burst {
+            self.burst = None;
+        }
+    }
+}
+
+/// The policy to decide with: the one the key's source vouches for now, or else the one
+/// the key was listed with. See [`KeySource::policy_now`].
+fn policy_in_effect(entry: &KeyEntry) -> Cow<'_, KeyPolicy> {
+    entry.source.policy_now().map_or(Cow::Borrowed(&entry.policy), Cow::Owned)
 }
 
 impl Agent {
@@ -495,13 +516,19 @@ impl Agent {
 
         // Every hop of a forwarded path has to be allowed, not only the last one: a key
         // that trusts one bastion does not thereby trust whatever that bastion forwards.
-        if described.required_origins.iter().any(|origin| !entry.policy.allows_origin(origin)) {
-            return Err(self.refuse(event, AuditOutcome::Refused, "origin-not-allowed"));
-        }
+        let allows_every_hop = |policy: &KeyPolicy| {
+            described.required_origins.iter().all(|origin| policy.allows_origin(origin))
+        };
 
         let lineage = context.requester.lineage.as_ref();
         let mut turn: Option<MutexGuard<'_, ()>> = None;
         loop {
+            // Asked again on every round: a dialog in front of this one may have unlocked
+            // the vault, and with it the policy this key really carries.
+            let policy = policy_in_effect(&entry);
+            if !allows_every_hop(&policy) {
+                return Err(self.refuse(event, AuditOutcome::Refused, "origin-not-allowed"));
+            }
             let now = self.clock.now();
             let ready = self.ready_material(&entry, now);
             let burst_granted = lineage.is_some_and(|lineage| {
@@ -513,7 +540,7 @@ impl Agent {
                 )
             });
             let decision = decide(&UseRequest {
-                policy: &entry.policy,
+                policy: &policy,
                 origin: &described.origin,
                 protection: entry.source.protection(),
                 material: if ready.is_some() { Material::Ready } else { Material::Locked },
@@ -538,11 +565,8 @@ impl Agent {
                             }
                         },
                     };
-                    let approval = if burst_granted && entry.policy.gate != Gate::None {
-                        "burst"
-                    } else {
-                        "none"
-                    };
+                    let approval =
+                        if burst_granted && policy.gate != Gate::None { "burst" } else { "none" };
                     return self.finish(event, &material, data, flags, approval);
                 }
                 Decision::Ask(_) if turn.is_none() => {
@@ -556,7 +580,7 @@ impl Agent {
                     }
                 }
                 Decision::Ask(plan) => {
-                    let approved = match self.prompt(
+                    let mut approved = match self.prompt(
                         &entry,
                         &described,
                         context.requester,
@@ -567,6 +591,33 @@ impl Agent {
                         Ok(approved) => approved,
                         Err((outcome, reason)) => return Err(self.refuse(event, outcome, reason)),
                     };
+                    // The secret typed into this dialog may have unlocked more than the
+                    // key: the policy it was asked under was the cautious one of a locked
+                    // vault. What the user approved still has to pass the real one. The
+                    // gate is settled, since the strongest secret was just typed for this
+                    // very request; origins, the prompt mode and the limits are not.
+                    let revealed = policy_in_effect(&entry);
+                    if *revealed != *policy {
+                        if !allows_every_hop(&revealed) {
+                            return Err(self.refuse(
+                                event,
+                                AuditOutcome::Refused,
+                                "origin-not-allowed",
+                            ));
+                        }
+                        let again = decide(&UseRequest {
+                            policy: &revealed,
+                            origin: &described.origin,
+                            protection: entry.source.protection(),
+                            material: Material::Ready,
+                            burst_granted: false,
+                            prompter: self.approver.available(),
+                        });
+                        if let Decision::Deny(reason) = again {
+                            return Err(self.refuse(event, AuditOutcome::Refused, reason.as_str()));
+                        }
+                        approved.limit_to(&revealed);
+                    }
                     // Retention and burst count from the answer, not from when the dialog
                     // opened: time spent typing is not time the key was usable.
                     self.apply(&entry, &described.origin, lineage, &approved, self.clock.now());

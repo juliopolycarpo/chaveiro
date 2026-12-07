@@ -1238,6 +1238,172 @@ fn requests_waiting_for_the_same_key_share_one_dialog() {
     assert_eq!(harness.audit.events().len(), 4);
 }
 
+/// The master password of [`SealedVaultKey`].
+const MASTER_PASSWORD: &str = "open sesame";
+
+/// A key in a vault of its own: the master password unlocks it, and only an unlocked
+/// vault says which policy the key really carries.
+struct SealedVaultKey {
+    private_key: Vec<u8>,
+    carried_policy: KeyPolicy,
+    unlocked: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl SealedVaultKey {
+    fn is_unlocked(&self) -> bool {
+        self.unlocked.load(Ordering::SeqCst)
+    }
+}
+
+impl KeySource for SealedVaultKey {
+    fn protection(&self) -> chaveiro_core::engine::Protection {
+        chaveiro_core::engine::Protection::MasterPassword
+    }
+
+    fn ready(&self) -> Option<SecretBytes> {
+        self.is_unlocked().then(|| SecretBytes::new(self.private_key.clone()))
+    }
+
+    fn is_ready(&self) -> bool {
+        self.is_unlocked()
+    }
+
+    fn unlock(&self, secret: Option<&str>) -> Result<SecretBytes, UnlockError> {
+        match secret {
+            None => Err(UnlockError::SecretRequired),
+            Some(MASTER_PASSWORD) => {
+                self.unlocked.store(true, Ordering::SeqCst);
+                Ok(SecretBytes::new(self.private_key.clone()))
+            }
+            Some(_) => Err(UnlockError::WrongSecret),
+        }
+    }
+
+    fn policy_now(&self) -> Option<KeyPolicy> {
+        self.is_unlocked().then(|| self.carried_policy.clone())
+    }
+}
+
+/// Serves the unencrypted fixture key as a vault key listed with the default policy of a
+/// locked vault, which carries `carried_policy`. The flag is the vault's lock.
+fn harness_with_sealed_vault_key(
+    carried_policy: KeyPolicy,
+) -> (Harness, Arc<std::sync::atomic::AtomicBool>) {
+    let harness = Harness::new();
+    let fixture = FixtureKey::new("id_ed25519_plain");
+    let (file, public) = FileKeySource::open(&fixture.path, true).unwrap();
+    let unlocked = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    harness.agent.replace_keys(vec![KeyEntry {
+        name: "deploy".to_owned(),
+        public,
+        policy: KeyPolicy::vault_default(),
+        kind: proto::KeySource::Vault,
+        source: Box::new(SealedVaultKey {
+            private_key: file.unlock(None).unwrap().expose().to_vec(),
+            carried_policy,
+            unlocked: Arc::clone(&unlocked),
+        }),
+    }]);
+    (harness, unlocked)
+}
+
+#[test]
+fn a_dialog_that_unlocks_the_vault_still_has_to_pass_the_policy_it_reveals() {
+    // The item allows requests from WSL only; the locked vault could not know.
+    let mut carried = KeyPolicy::vault_default();
+    carried.origins = vec![OriginRule::Wsl];
+    let (harness, unlocked) = harness_with_sealed_vault_key(carried);
+    let blob = fixture_public_blob("id_ed25519_plain");
+
+    harness.approver.answer(Answer::secret(MASTER_PASSWORD));
+    let reply = call(&mut harness.local(), sign_request(&blob, &sshsig_data("git"), 0));
+
+    assert_eq!(reply, [FAILURE], "(local request): expected a refusal | received: {reply:?}");
+    assert_eq!(harness.approver.requests()[0].ask, proto::Ask::MasterPassword);
+    let record = harness.audit.last();
+    assert_eq!(record.outcome, AuditOutcome::Refused);
+    assert_eq!(record.reason.as_deref(), Some("origin-not-allowed"));
+    // The password was right, so the vault stays unlocked; only this use is refused.
+    assert!(unlocked.load(Ordering::SeqCst));
+    // The next local request is refused without a dialog.
+    let reply = call(&mut harness.local(), sign_request(&blob, &sshsig_data("git"), 0));
+    assert_eq!(reply, [FAILURE]);
+    assert_eq!(harness.approver.requests().len(), 1);
+}
+
+#[test]
+fn what_a_vault_dialog_granted_is_cut_down_to_the_policy_it_reveals() {
+    // The item keeps nothing and allows no burst; the dialog of the locked vault offered
+    // both, under the default policy.
+    let mut carried = KeyPolicy::vault_default();
+    carried.retain = Retention::Never;
+    carried.max_retain = Retention::Never;
+    carried.burst = false;
+    let (harness, unlocked) = harness_with_sealed_vault_key(carried);
+    let blob = fixture_public_blob("id_ed25519_plain");
+    let data = sshsig_data("git");
+    let mut connection = harness.local();
+
+    harness.approver.answer(Answer {
+        burst: true,
+        retention: Some("session"),
+        ..Answer::secret(MASTER_PASSWORD)
+    });
+    assert_signed(&call(&mut connection, sign_request(&blob, &data, 0)), &blob, &data);
+    let offered = &harness.approver.requests()[0];
+    assert!(offered.retention.is_some() && offered.burst_seconds.is_some());
+
+    // No burst: the same process is asked again, now for the click the item's gate wants.
+    harness.approver.answer(Answer::approve());
+    assert_signed(&call(&mut connection, sign_request(&blob, &data, 0)), &blob, &data);
+    assert_eq!(harness.approver.requests()[1].ask, proto::Ask::Confirm);
+    assert_eq!(harness.approver.requests()[1].burst_seconds, None);
+
+    // No retention: with the vault locked again the agent holds nothing of the key.
+    unlocked.store(false, Ordering::SeqCst);
+    assert_eq!(harness.agent.statuses()[0].state, KeyState::Locked);
+}
+
+#[test]
+fn an_unlocked_vault_key_is_decided_by_the_policy_it_carries_not_the_listed_one() {
+    let mut carried = KeyPolicy::vault_default();
+    carried.gate = Gate::None;
+    let (harness, unlocked) = harness_with_sealed_vault_key(carried);
+    unlocked.store(true, Ordering::SeqCst);
+    let blob = fixture_public_blob("id_ed25519_plain");
+    let data = sshsig_data("git");
+
+    // Listed with a click per use; the item itself asks for nothing.
+    assert_signed(&call(&mut harness.local(), sign_request(&blob, &data, 0)), &blob, &data);
+
+    assert!(harness.approver.requests().is_empty());
+    assert_eq!(harness.audit.last().approval.as_deref(), Some("none"));
+}
+
+#[test]
+fn an_approval_is_limited_to_what_a_policy_allows() {
+    let granted = || Approved {
+        material: SecretBytes::new(vec![0; 4]),
+        retain: Some(Retention::Session),
+        burst: Some(Duration::from_secs(30)),
+    };
+    let hour = Retention::For(Duration::from_secs(3600));
+
+    let mut within_an_hour = granted();
+    within_an_hour.limit_to(&KeyPolicy { max_retain: hour, ..KeyPolicy::vault_default() });
+    assert_eq!(within_an_hour.retain, Some(hour));
+    assert_eq!(within_an_hour.burst, Some(Duration::from_secs(30)));
+
+    let mut retyped = granted();
+    retyped.limit_to(&KeyPolicy { gate: Gate::Master, burst: false, ..KeyPolicy::vault_default() });
+    assert_eq!(retyped.retain, Some(Retention::Never));
+    assert_eq!(retyped.burst, None);
+
+    let mut unchanged = granted();
+    unchanged.limit_to(&KeyPolicy::vault_default());
+    assert_eq!(unchanged.retain, Some(Retention::Session));
+}
+
 #[test]
 fn system_clock_moves_forward() {
     let first = SystemClock.now();

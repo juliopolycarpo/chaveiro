@@ -1,0 +1,364 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+// The approval dialog. It renders what the host puts in its properties and reports the
+// user's choice through three callbacks; every word and every decision comes from the host.
+
+import { Button, LineEdit } from "std-widgets.slint";
+import { Theme } from "theme.slint";
+
+// One labelled line under the headline, such as "From: this computer".
+export struct Fact {
+    label: string,
+    value: string,
+    // True when the value is something the user should stop and read.
+    caution: bool,
+}
+
+export enum Emblem { key, vault, caution }
+
+component EmblemBadge inherits Rectangle {
+    in property <Emblem> emblem;
+    property <bool> caution: root.emblem == Emblem.caution;
+
+    width: 44px;
+    height: 44px;
+    border-radius: 12px;
+    background: root.caution ? Theme.caution-wash : Theme.brass-wash;
+
+    Image {
+        width: 24px;
+        height: 24px;
+        source: root.emblem == Emblem.vault ? @image-url("icons/vault.svg") : root.caution ? @image-url("icons/caution.svg") : @image-url("icons/key.svg");
+        colorize: root.caution ? Theme.caution : Theme.brass;
+    }
+}
+
+component FactRow inherits HorizontalLayout {
+    in property <Fact> fact;
+
+    spacing: Theme.gap-wide;
+
+    Text {
+        width: 76px;
+        text: root.fact.label;
+        color: Theme.muted;
+        font-size: Theme.secondary;
+    }
+
+    Text {
+        horizontal-stretch: 1;
+        text: root.fact.value;
+        color: root.fact.caution ? Theme.caution : Theme.text;
+        font-size: Theme.secondary;
+        font-weight: root.fact.caution ? 600 : 400;
+        wrap: word-wrap;
+    }
+}
+
+// A row of mutually exclusive choices, all visible, one click or one arrow key away.
+component SegmentedChoice inherits Rectangle {
+    in property <[string]> choices;
+    in property <string> accessible-name;
+    in-out property <int> selected;
+
+    height: 34px;
+    border-radius: Theme.radius;
+    background: Theme.track;
+    border-width: scope.has-focus ? 2px : 0px;
+    border-color: Theme.focus-ring;
+    accessible-role: combobox;
+    accessible-label: root.accessible-name;
+    accessible-value: root.choices[root.selected];
+
+    scope := FocusScope {
+        key-pressed(event) => {
+            if (event.text == Key.LeftArrow && root.selected > 0) {
+                root.selected -= 1;
+                return accept;
+            }
+            if (event.text == Key.RightArrow && root.selected < root.choices.length - 1) {
+                root.selected += 1;
+                return accept;
+            }
+            reject
+        }
+
+        HorizontalLayout {
+            padding: 3px;
+            spacing: 2px;
+
+            for label[index] in root.choices: Rectangle {
+                property <bool> chosen: index == root.selected;
+
+                horizontal-stretch: 1;
+                border-radius: Theme.radius - 2px;
+                background: self.chosen ? Theme.raised : touch.has-hover ? Theme.hover : transparent;
+                border-width: self.chosen ? 1px : 0px;
+                border-color: Theme.hairline;
+                animate background { duration: 120ms; }
+
+                Text {
+                    text: label;
+                    color: parent.chosen ? Theme.text : Theme.muted;
+                    font-size: Theme.secondary;
+                    font-weight: parent.chosen ? 600 : 400;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
+
+                touch := TouchArea {
+                    mouse-cursor: pointer;
+                    clicked => {
+                        root.selected = index;
+                        scope.focus();
+                    }
+                }
+            }
+        }
+    }
+}
+
+// The password field with its label and the line a refusal is shown on. It takes the
+// keyboard when it appears and again after every refused attempt.
+component SecretEntry inherits VerticalLayout {
+    in property <string> label;
+    in property <string> error;
+    in property <bool> busy;
+    // The host bumps this to ask for a fresh attempt.
+    in property <int> attempt;
+    in-out property <string> text <=> input.text;
+    callback submitted();
+
+    spacing: Theme.gap-tight + 2px;
+
+    init => {
+        input.focus();
+    }
+    changed attempt => {
+        input.text = "";
+        input.focus();
+    }
+
+    Text {
+        text: root.label;
+        color: Theme.text;
+        font-size: Theme.secondary;
+        font-weight: 600;
+    }
+
+    input := LineEdit {
+        input-type: password;
+        enabled: !root.busy;
+        accessible-label: root.label;
+        accepted => {
+            root.submitted();
+        }
+    }
+
+    // Always laid out, so a refusal does not make the window jump.
+    Text {
+        height: 18px;
+        text: root.error;
+        color: Theme.danger;
+        font-size: Theme.secondary;
+        overflow: elide;
+    }
+}
+
+export component PromptWindow inherits Window {
+    // What is being asked, as one sentence.
+    in property <string> headline;
+    // The secret the request is about, such as "work · ED25519 · file".
+    in property <string> subject;
+    in property <Emblem> emblem;
+    in property <[Fact]> facts;
+    // A sentence shown in a highlighted band; empty for a routine request.
+    in property <string> warning;
+
+    in property <bool> ask-secret;
+    in property <string> secret-label;
+    in property <string> error;
+    in property <int> attempt;
+    // True while the host waits for the daemon to check an answer.
+    in property <bool> busy;
+
+    in property <[string]> retention-choices;
+    in-out property <int> retention-index;
+
+    in property <string> approve-label: "Allow";
+    in property <string> deny-label: "Deny";
+    // Empty when the request offers no burst allowance.
+    in property <string> burst-label;
+
+    // Approve, with the typed secret (empty when none was asked) and whether the user
+    // chose the burst allowance.
+    callback approve(secret: string, burst: bool);
+    callback deny();
+
+    // The size the window takes, for the host to place it before it is shown.
+    out property <length> natural-width: self.width;
+    out property <length> natural-height: content.preferred-height;
+
+    // Moves the keyboard from the approve button, where it starts, to the deny button.
+    public function focus-deny() {
+        deny-button.focus();
+    }
+
+    // What the user typed in the password field. The field is cleared as soon as the text
+    // is handed to the host, so it lives here only while it is being typed.
+    private property <string> typed;
+
+    function submit(burst: bool) {
+        root.approve(root.typed, burst);
+        root.typed = "";
+    }
+
+    title: "Chaveiro";
+    icon: @image-url("icons/key.svg");
+    background: Theme.surface;
+    always-on-top: true;
+    // A fixed size, as tall as the content: the system then offers no resize or maximize.
+    width: 460px;
+    height: content.preferred-height;
+    default-font-size: 14px;
+    forward-focus: approve-button;
+
+    scope := FocusScope {
+        // Escape denies from anywhere. The focused control sees the key first, and none
+        // of them uses it.
+        key-pressed(event) => {
+            if (event.text == Key.Escape) {
+                root.deny();
+                return accept;
+            }
+            reject
+        }
+
+        content := VerticalLayout {
+            padding: Theme.inset;
+            spacing: Theme.gap-wide;
+            alignment: start;
+
+            HorizontalLayout {
+                spacing: Theme.gap-wide - 2px;
+
+                VerticalLayout {
+                    alignment: start;
+                    EmblemBadge {
+                        emblem: root.emblem;
+                    }
+                }
+
+                VerticalLayout {
+                    spacing: Theme.gap-tight;
+                    alignment: center;
+
+                    Text {
+                        text: root.headline;
+                        color: Theme.text;
+                        font-size: Theme.heading;
+                        font-weight: 600;
+                        wrap: word-wrap;
+                    }
+
+                    Text {
+                        text: root.subject;
+                        color: Theme.muted;
+                        font-size: Theme.secondary;
+                        overflow: elide;
+                    }
+                }
+            }
+
+            if root.warning != "": Rectangle {
+                border-radius: Theme.radius;
+                background: Theme.caution-wash;
+
+                HorizontalLayout {
+                    padding: 12px;
+                    Text {
+                        text: root.warning;
+                        color: Theme.caution;
+                        font-size: Theme.secondary;
+                        wrap: word-wrap;
+                    }
+                }
+            }
+
+            if root.facts.length > 0: Rectangle {
+                border-radius: Theme.radius;
+                background: Theme.raised;
+                border-width: 1px;
+                border-color: Theme.hairline;
+
+                VerticalLayout {
+                    padding: 12px;
+                    spacing: Theme.gap;
+                    for fact in root.facts: FactRow {
+                        fact: fact;
+                    }
+                }
+            }
+
+            if root.ask-secret: SecretEntry {
+                label: root.secret-label;
+                error: root.error;
+                busy: root.busy;
+                attempt: root.attempt;
+                text <=> root.typed;
+                submitted => {
+                    root.submit(false);
+                }
+            }
+
+            if root.retention-choices.length > 1: VerticalLayout {
+                spacing: Theme.gap-tight + 2px;
+
+                Text {
+                    text: "Keep unlocked";
+                    color: Theme.text;
+                    font-size: Theme.secondary;
+                    font-weight: 600;
+                }
+
+                SegmentedChoice {
+                    choices: root.retention-choices;
+                    selected <=> root.retention-index;
+                    accessible-name: "Keep unlocked";
+                }
+            }
+
+            HorizontalLayout {
+                spacing: Theme.gap;
+
+                deny-button := Button {
+                    text: root.deny-label;
+                    clicked => {
+                        root.deny();
+                    }
+                }
+
+                Rectangle {
+                    horizontal-stretch: 1;
+                }
+
+                if root.burst-label != "": Button {
+                    text: root.burst-label;
+                    enabled: !root.busy;
+                    clicked => {
+                        root.submit(true);
+                    }
+                }
+
+                approve-button := Button {
+                    text: root.approve-label;
+                    primary: true;
+                    enabled: !root.busy;
+                    clicked => {
+                        root.submit(false);
+                    }
+                }
+            }
+        }
+    }
+}

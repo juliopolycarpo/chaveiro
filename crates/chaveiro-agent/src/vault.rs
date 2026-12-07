@@ -1,0 +1,771 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+//! The vault, as the daemon uses it: one account behind a lock, and its SSH keys served
+//! beside the key files.
+//!
+//! [`VaultAccount`] is the boundary to the vault client, so everything here can be tested
+//! without a server. [`VaultService`] owns the account, and [`VaultKeySource`] is how the
+//! agent reaches the private key of one item: the key is at hand while the vault is
+//! unlocked, and the master password unlocks the whole vault otherwise.
+
+use std::collections::BTreeMap;
+use std::fmt;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, mpsc};
+
+use chaveiro_core::config::{Config, KeySource as ConfiguredSource, VaultKeySelector};
+use chaveiro_core::engine::Protection;
+use chaveiro_core::policy::KeyPolicy;
+use chaveiro_core::secret::SecretBytes;
+use chaveiro_prompt_proto as proto;
+use chaveiro_ssh::agent::KeyEntry;
+use chaveiro_ssh::key::{KeySource, PublicKeyInfo, UnlockError, private_key_from_openssh_text};
+
+use crate::keys::{KeyProblem, LoadedKeys};
+
+/// What state the account is in.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum VaultState {
+    /// No copy of the vault on this device.
+    LoggedOut {
+        /// Why, when a copy was there and could not be used.
+        reason: Option<String>,
+    },
+    /// A copy on this device, its keys not in memory.
+    Locked {
+        /// The account.
+        email: String,
+        /// The session with the server ended: syncing needs a new login.
+        login_required: bool,
+    },
+    /// The keys are in memory.
+    Unlocked {
+        /// The account.
+        email: String,
+        /// The session with the server ended: syncing needs a new login.
+        login_required: bool,
+    },
+}
+
+impl VaultState {
+    /// True when the vault's secrets can be read without the master password.
+    #[must_use]
+    pub const fn is_unlocked(&self) -> bool {
+        matches!(self, Self::Unlocked { .. })
+    }
+}
+
+/// One SSH key item of the vault.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VaultSshKey {
+    /// The item's id.
+    pub id: String,
+    /// The item's name.
+    pub name: String,
+    /// The public key line, when the item has a well-formed one.
+    pub public_key: Option<String>,
+    /// The policy the item carries. `None` while the vault is locked: the list then comes
+    /// from a copy nothing authenticates, which may say who the keys are and never what
+    /// they may do.
+    pub policy: Option<KeyPolicy>,
+}
+
+/// Why a vault operation failed. Never carries a secret.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum VaultError {
+    /// The master password is wrong.
+    WrongPassword,
+    /// Anything else, in words that name what was expected and what was found.
+    Unavailable(String),
+}
+
+impl fmt::Display for VaultError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::WrongPassword => f.write_str("wrong master password"),
+            Self::Unavailable(reason) => f.write_str(reason),
+        }
+    }
+}
+
+impl std::error::Error for VaultError {}
+
+/// One account on one server, as much of it as the daemon needs.
+pub trait VaultAccount: Send {
+    /// The state the account is in.
+    fn state(&self) -> VaultState;
+
+    /// The SSH key items, empty when logged out.
+    fn ssh_keys(&self) -> Vec<VaultSshKey>;
+
+    /// Unlocks a locked vault with the master password, without the network.
+    fn unlock(&mut self, password: &str) -> Result<(), VaultError>;
+
+    /// Checks the master password against an unlocked vault and changes nothing.
+    fn verify_password(&self, password: &str) -> Result<(), VaultError>;
+
+    /// Drops the keys. Locking a vault that is not unlocked does nothing.
+    fn lock(&mut self);
+
+    /// The private key of the SSH key item `item_id`, as the OpenSSH text the item stores.
+    /// Needs an unlocked vault.
+    fn ssh_private_key(&self, item_id: &str) -> Result<SecretBytes, VaultError>;
+}
+
+/// The account, shared by the control channel and the keys the agent serves.
+pub struct VaultService {
+    account: Mutex<Box<dyn VaultAccount>>,
+    /// Told after every change of state. Whoever listens rebuilds the key list, which
+    /// carries the policy: it differs between a locked and an unlocked vault.
+    changed: mpsc::Sender<()>,
+}
+
+impl fmt::Debug for VaultService {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("VaultService").finish_non_exhaustive()
+    }
+}
+
+impl VaultService {
+    /// Wraps `account`. A unit is sent on `changed` after each change of state.
+    #[must_use]
+    pub fn new(account: Box<dyn VaultAccount>, changed: mpsc::Sender<()>) -> Arc<Self> {
+        Arc::new(Self { account: Mutex::new(account), changed })
+    }
+
+    fn account(&self) -> MutexGuard<'_, Box<dyn VaultAccount>> {
+        self.account.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn announce_change(&self) {
+        // Nobody listening means the daemon is going down.
+        let _ = self.changed.send(());
+    }
+
+    /// The state the account is in.
+    #[must_use]
+    pub fn state(&self) -> VaultState {
+        self.account().state()
+    }
+
+    /// The SSH key items.
+    #[must_use]
+    pub fn ssh_keys(&self) -> Vec<VaultSshKey> {
+        self.account().ssh_keys()
+    }
+
+    /// Proves the master password: unlocks a locked vault, and checks the password against
+    /// an unlocked one without changing it.
+    pub fn prove_password(&self, password: &str) -> Result<(), VaultError> {
+        let unlocked_now = {
+            let mut account = self.account();
+            if account.state().is_unlocked() {
+                account.verify_password(password)?;
+                false
+            } else {
+                account.unlock(password)?;
+                true
+            }
+        };
+        if unlocked_now {
+            self.announce_change();
+        }
+        Ok(())
+    }
+
+    /// Locks the vault. Returns whether it was unlocked.
+    pub fn lock(&self) -> bool {
+        let was_unlocked = {
+            let mut account = self.account();
+            let was_unlocked = account.state().is_unlocked();
+            account.lock();
+            was_unlocked
+        };
+        if was_unlocked {
+            self.announce_change();
+        }
+        was_unlocked
+    }
+
+    /// The private key of `item_id`, ready to sign with, after checking it belongs to the
+    /// public key that was listed.
+    fn private_key(
+        &self,
+        item_id: &str,
+        listed_public_blob: &[u8],
+    ) -> Result<SecretBytes, UnlockError> {
+        let text = self.account().ssh_private_key(item_id).map_err(|error| match error {
+            VaultError::WrongPassword => UnlockError::WrongSecret,
+            VaultError::Unavailable(reason) => UnlockError::Unavailable(reason),
+        })?;
+        let text = std::str::from_utf8(text.expose()).map_err(|_| {
+            UnlockError::Unavailable(
+                "(stored private key): expected text | received: bytes that are not UTF-8"
+                    .to_owned(),
+            )
+        })?;
+        private_key_from_openssh_text(text, listed_public_blob)
+    }
+}
+
+/// The private key of one vault item.
+#[derive(Debug)]
+pub struct VaultKeySource {
+    service: Arc<VaultService>,
+    item_id: String,
+    public_blob: Vec<u8>,
+}
+
+impl KeySource for VaultKeySource {
+    fn protection(&self) -> Protection {
+        Protection::MasterPassword
+    }
+
+    fn ready(&self) -> Option<SecretBytes> {
+        if !self.is_ready() {
+            return None;
+        }
+        // An item that changed since it was listed is not ready: the agent then asks for
+        // the master password and reports the change instead of signing.
+        self.service.private_key(&self.item_id, &self.public_blob).ok()
+    }
+
+    fn is_ready(&self) -> bool {
+        self.service.state().is_unlocked()
+    }
+
+    fn unlock(&self, secret: Option<&str>) -> Result<SecretBytes, UnlockError> {
+        let password = secret.ok_or(UnlockError::SecretRequired)?;
+        self.service.prove_password(password).map_err(|error| match error {
+            VaultError::WrongPassword => UnlockError::WrongSecret,
+            VaultError::Unavailable(reason) => UnlockError::Unavailable(reason),
+        })?;
+        self.service.private_key(&self.item_id, &self.public_blob)
+    }
+}
+
+/// Turns the vault's SSH key items into keys the agent serves.
+///
+/// An item the configuration names (`source = "vault"`) is served under the entry's name,
+/// with the item's policy tightened by the entry. Any other item is served under its own
+/// name with its own policy. While the vault is locked nothing vouches for the items'
+/// policies, so each key gets the default one (one click, local requests only), tightened
+/// by its entry; the real policy applies from the unlock on.
+///
+/// `served` are the keys already taken from files: a vault key equal to one of them, or
+/// to another item, is reported and left out, because `ssh` names a key by its public
+/// half and could never reach the second one.
+#[must_use]
+pub fn load_vault_keys(
+    service: &Arc<VaultService>,
+    config: &Config,
+    served: &[KeyEntry],
+) -> LoadedKeys {
+    let items = service.ssh_keys();
+    let mut loaded = LoadedKeys::default();
+    // Which entry of the configuration claims each item, by item id.
+    let mut claimed: BTreeMap<String, &chaveiro_core::config::KeyConfig> = BTreeMap::new();
+
+    for key in &config.keys {
+        let ConfiguredSource::Vault { selector, .. } = &key.source else { continue };
+        let problem = |message: String| KeyProblem { name: key.name.clone(), message };
+        let matches: Vec<&VaultSshKey> =
+            items.iter().filter(|item| selects(selector, item)).collect();
+        match matches.as_slice() {
+            [] => loaded.problems.push(problem(format!(
+                "(vault item): expected {} | received: {}",
+                describe_selector(selector),
+                if items.is_empty() { "no SSH key in the vault, or no vault on this device" } else { "no such SSH key in the vault" },
+            ))),
+            [item] => {
+                if let Some(earlier) = claimed.insert(item.id.clone(), key) {
+                    loaded.problems.push(problem(format!(
+                        "(vault item \"{}\"): expected one entry per item | received: also named by \"{}\"",
+                        item.name, earlier.name
+                    )));
+                    claimed.insert(item.id.clone(), earlier);
+                }
+            }
+            several => loaded.problems.push(problem(format!(
+                "(vault item): expected {} to name one SSH key | received: {} of them; use item_id or fingerprint",
+                describe_selector(selector),
+                several.len()
+            ))),
+        }
+    }
+
+    for item in &items {
+        let entry = claimed.get(&item.id).copied();
+        let name = entry.map_or_else(|| item.name.clone(), |entry| entry.name.clone());
+        let problem = |message: String| KeyProblem { name: name.clone(), message };
+        let public = match item.public_key.as_deref().map(PublicKeyInfo::from_openssh_line) {
+            Some(Ok(public)) => public,
+            Some(Err(error)) => {
+                loaded.problems.push(problem(format!("(vault item \"{}\"): {error}", item.name)));
+                continue;
+            }
+            None => {
+                loaded.problems.push(problem(format!(
+                    "(vault item \"{}\"): expected a public key | received: none",
+                    item.name
+                )));
+                continue;
+            }
+        };
+        let earlier = served
+            .iter()
+            .chain(&loaded.entries)
+            .find(|other| other.public.blob == public.blob)
+            .map(|other| other.name.clone());
+        if let Some(earlier) = earlier {
+            loaded.problems.push(problem(format!(
+                "(vault item \"{}\"): expected a key no other entry uses | received: the key of \"{earlier}\"",
+                item.name
+            )));
+            continue;
+        }
+
+        let base = item.policy.clone().unwrap_or_else(KeyPolicy::vault_default);
+        let policy = match entry.map(|entry| &entry.source) {
+            Some(ConfiguredSource::Vault { tighten, .. }) => base.tightened_by(tighten),
+            _ => base,
+        };
+        let taken = |candidate: &str| {
+            served.iter().chain(&loaded.entries).any(|other| other.name == candidate)
+                || config.keys.iter().any(|key| key.name == candidate && entry.is_none())
+        };
+        let name = unique_name(&name, &item.id, taken);
+        loaded.entries.push(KeyEntry {
+            name,
+            policy,
+            kind: proto::KeySource::Vault,
+            source: Box::new(VaultKeySource {
+                service: Arc::clone(service),
+                item_id: item.id.clone(),
+                public_blob: public.blob.clone(),
+            }),
+            public,
+        });
+    }
+    loaded
+}
+
+/// Whether `selector` names `item`.
+fn selects(selector: &VaultKeySelector, item: &VaultSshKey) -> bool {
+    match selector {
+        VaultKeySelector::ItemId(id) => item.id.eq_ignore_ascii_case(id),
+        VaultKeySelector::Fingerprint(fingerprint) => item
+            .public_key
+            .as_deref()
+            .and_then(|line| PublicKeyInfo::from_openssh_line(line).ok())
+            .is_some_and(|public| public.fingerprint == *fingerprint),
+        VaultKeySelector::ItemName(name) => item.name == *name,
+    }
+}
+
+fn describe_selector(selector: &VaultKeySelector) -> String {
+    match selector {
+        VaultKeySelector::ItemId(id) => format!("an SSH key item with id {id}"),
+        VaultKeySelector::Fingerprint(fingerprint) => {
+            format!("an SSH key item with fingerprint {fingerprint}")
+        }
+        VaultKeySelector::ItemName(name) => format!("an SSH key item named \"{name}\""),
+    }
+}
+
+/// `name`, or `name` with something added when `taken` says another key has it: the
+/// command line and the audit log tell keys apart by name.
+fn unique_name(name: &str, item_id: &str, taken: impl Fn(&str) -> bool) -> String {
+    if !taken(name) {
+        return name.to_owned();
+    }
+    let marked = format!("{name} (vault)");
+    if !taken(&marked) {
+        return marked;
+    }
+    let short_id: String = item_id.chars().take(8).collect();
+    format!("{name} (vault {short_id})")
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use std::path::Path;
+
+    use chaveiro_core::policy::{Gate, OriginRule, Retention};
+
+    use super::*;
+
+    /// The master password of [`FakeVaultAccount`].
+    pub(crate) const MASTER_PASSWORD: &str = "open sesame";
+
+    /// A vault account in memory: a fixed set of SSH key items behind one password.
+    pub(crate) struct FakeVaultAccount {
+        email: String,
+        unlocked: bool,
+        logged_in: bool,
+        items: Vec<FakeItem>,
+    }
+
+    struct FakeItem {
+        key: VaultSshKey,
+        private_key: String,
+    }
+
+    fn fixture(name: &str) -> String {
+        let path =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../chaveiro-ssh/tests/fixtures").join(name);
+        std::fs::read_to_string(path).unwrap()
+    }
+
+    impl FakeVaultAccount {
+        /// A locked account with no items.
+        pub(crate) fn locked() -> Self {
+            Self {
+                email: "ana@example.com".into(),
+                unlocked: false,
+                logged_in: true,
+                items: Vec::new(),
+            }
+        }
+
+        /// An account that was never logged in.
+        pub(crate) fn logged_out() -> Self {
+            Self { logged_in: false, ..Self::locked() }
+        }
+
+        /// Adds an SSH key item holding the unencrypted fixture key, with `policy`.
+        pub(crate) fn with_key(mut self, id: &str, name: &str, policy: KeyPolicy) -> Self {
+            self.items.push(FakeItem {
+                key: VaultSshKey {
+                    id: id.into(),
+                    name: name.into(),
+                    public_key: Some(fixture("id_ed25519_plain.pub")),
+                    policy: Some(policy),
+                },
+                private_key: fixture("id_ed25519_plain"),
+            });
+            self
+        }
+
+        /// Adds an item as it is, with `private_key` as its stored text.
+        pub(crate) fn with_item(mut self, key: VaultSshKey, private_key: &str) -> Self {
+            self.items.push(FakeItem { key, private_key: private_key.into() });
+            self
+        }
+    }
+
+    impl VaultAccount for FakeVaultAccount {
+        fn state(&self) -> VaultState {
+            match (self.logged_in, self.unlocked) {
+                (false, _) => VaultState::LoggedOut { reason: None },
+                (true, false) => {
+                    VaultState::Locked { email: self.email.clone(), login_required: false }
+                }
+                (true, true) => {
+                    VaultState::Unlocked { email: self.email.clone(), login_required: false }
+                }
+            }
+        }
+
+        fn ssh_keys(&self) -> Vec<VaultSshKey> {
+            if !self.logged_in {
+                return Vec::new();
+            }
+            self.items
+                .iter()
+                .map(|item| VaultSshKey {
+                    // As the real account does: no policy from a locked vault.
+                    policy: item.key.policy.clone().filter(|_| self.unlocked),
+                    ..item.key.clone()
+                })
+                .collect()
+        }
+
+        fn unlock(&mut self, password: &str) -> Result<(), VaultError> {
+            if !self.logged_in {
+                return Err(VaultError::Unavailable(
+                    "(unlock): expected a locked vault | received: logged out".into(),
+                ));
+            }
+            self.verify_password(password)?;
+            self.unlocked = true;
+            Ok(())
+        }
+
+        fn verify_password(&self, password: &str) -> Result<(), VaultError> {
+            if password == MASTER_PASSWORD { Ok(()) } else { Err(VaultError::WrongPassword) }
+        }
+
+        fn lock(&mut self) {
+            self.unlocked = false;
+        }
+
+        fn ssh_private_key(&self, item_id: &str) -> Result<SecretBytes, VaultError> {
+            if !self.unlocked {
+                return Err(VaultError::Unavailable(
+                    "(private key): expected an unlocked vault | received: locked".into(),
+                ));
+            }
+            self.items
+                .iter()
+                .find(|item| item.key.id == item_id)
+                .map(|item| SecretBytes::new(item.private_key.clone().into_bytes()))
+                .ok_or_else(|| {
+                    VaultError::Unavailable(format!(
+                        "(vault item): expected {item_id} | received: no such item"
+                    ))
+                })
+        }
+    }
+
+    pub(crate) fn service(account: FakeVaultAccount) -> (Arc<VaultService>, mpsc::Receiver<()>) {
+        let (changed, changes) = mpsc::channel();
+        (VaultService::new(Box::new(account), changed), changes)
+    }
+
+    fn strict_policy() -> KeyPolicy {
+        KeyPolicy {
+            gate: Gate::Master,
+            retain: Retention::Never,
+            max_retain: Retention::Never,
+            origins: vec![OriginRule::Local, OriginRule::Wsl],
+            burst: false,
+            ..KeyPolicy::vault_default()
+        }
+    }
+
+    fn config(text: &str) -> Config {
+        text.parse().unwrap()
+    }
+
+    const SERVER: &str = "[vault]\nserver = \"https://vault.example.com\"\n";
+
+    #[test]
+    fn password_unlocks_a_locked_vault_and_is_only_checked_against_an_unlocked_one() {
+        let (service, changes) = service(FakeVaultAccount::locked());
+        assert_eq!(service.prove_password("wrong"), Err(VaultError::WrongPassword));
+        assert!(!service.state().is_unlocked());
+        assert!(changes.try_recv().is_err(), "(wrong password): expected no change announced");
+
+        service.prove_password(MASTER_PASSWORD).unwrap();
+        assert!(service.state().is_unlocked());
+        assert_eq!(changes.try_recv(), Ok(()));
+
+        // Unlocked already: the password is checked, nothing changes.
+        assert_eq!(service.prove_password("wrong"), Err(VaultError::WrongPassword));
+        service.prove_password(MASTER_PASSWORD).unwrap();
+        assert!(service.state().is_unlocked());
+        assert!(changes.try_recv().is_err(), "(check only): expected no change announced");
+    }
+
+    #[test]
+    fn lock_announces_a_change_only_when_the_vault_was_unlocked() {
+        let (service, changes) = service(FakeVaultAccount::locked());
+        assert!(!service.lock());
+        assert!(changes.try_recv().is_err());
+
+        service.prove_password(MASTER_PASSWORD).unwrap();
+        let _ = changes.try_recv();
+        assert!(service.lock());
+        assert_eq!(changes.try_recv(), Ok(()));
+        assert!(!service.state().is_unlocked());
+    }
+
+    #[test]
+    fn a_locked_vault_key_gets_the_default_policy_and_its_own_after_the_unlock() {
+        let (service, _changes) =
+            service(FakeVaultAccount::locked().with_key("item-1", "deploy", strict_policy()));
+        let config = config(SERVER);
+
+        let locked = load_vault_keys(&service, &config, &[]);
+        assert!(locked.problems.is_empty(), "received: {:?}", locked.problems);
+        assert_eq!(locked.entries.len(), 1);
+        assert_eq!(locked.entries[0].name, "deploy");
+        assert_eq!(locked.entries[0].kind, proto::KeySource::Vault);
+        assert_eq!(locked.entries[0].policy, KeyPolicy::vault_default());
+        assert!(!locked.entries[0].source.is_ready());
+
+        service.prove_password(MASTER_PASSWORD).unwrap();
+        let unlocked = load_vault_keys(&service, &config, &[]);
+        assert_eq!(unlocked.entries[0].policy, strict_policy());
+        assert!(unlocked.entries[0].source.is_ready());
+    }
+
+    #[test]
+    fn a_configured_entry_renames_the_key_and_only_tightens_its_policy() {
+        let (service, _changes) = service(FakeVaultAccount::locked().with_key(
+            "item-1",
+            "deploy",
+            KeyPolicy::vault_default(),
+        ));
+        let config = config(&format!(
+            "{SERVER}[keys.infra]\nsource = \"vault\"\nitem = \"deploy\"\ngate = \"master\"\norigins = [\"local\", \"wsl\"]\n"
+        ));
+        service.prove_password(MASTER_PASSWORD).unwrap();
+
+        let loaded = load_vault_keys(&service, &config, &[]);
+
+        assert!(loaded.problems.is_empty(), "received: {:?}", loaded.problems);
+        assert_eq!(loaded.entries[0].name, "infra");
+        assert_eq!(loaded.entries[0].policy.gate, Gate::Master, "the stricter gate wins");
+        // `wsl` is not in the item's origins, so the entry cannot add it.
+        assert_eq!(loaded.entries[0].policy.origins, vec![OriginRule::Local]);
+    }
+
+    #[test]
+    fn an_entry_that_names_no_item_or_several_is_a_problem() {
+        let (service, _changes) = service(
+            FakeVaultAccount::locked()
+                .with_key("item-1", "deploy", KeyPolicy::vault_default())
+                .with_item(
+                    VaultSshKey {
+                        id: "item-2".into(),
+                        name: "deploy".into(),
+                        public_key: Some(fixture("id_rsa.pub")),
+                        policy: None,
+                    },
+                    "",
+                ),
+        );
+        let config = config(&format!(
+            "{SERVER}[keys.gone]\nsource = \"vault\"\nitem = \"no such\"\n[keys.twice]\nsource = \"vault\"\nitem = \"deploy\"\n"
+        ));
+
+        let loaded = load_vault_keys(&service, &config, &[]);
+
+        let problems: Vec<(&str, &str)> = loaded
+            .problems
+            .iter()
+            .map(|problem| (problem.name.as_str(), problem.message.as_str()))
+            .collect();
+        assert_eq!(
+            problems,
+            [
+                (
+                    "gone",
+                    "(vault item): expected an SSH key item named \"no such\" | received: no such SSH key in the vault"
+                ),
+                (
+                    "twice",
+                    "(vault item): expected an SSH key item named \"deploy\" to name one SSH key | received: 2 of them; use item_id or fingerprint"
+                ),
+            ]
+        );
+        // Both items are still served, under their own names made distinct.
+        let names: Vec<&str> = loaded.entries.iter().map(|entry| entry.name.as_str()).collect();
+        assert_eq!(names, ["deploy", "deploy (vault)"]);
+    }
+
+    #[test]
+    fn an_item_without_a_usable_public_key_or_with_a_served_key_is_left_out() {
+        let (service, _changes) = service(
+            FakeVaultAccount::locked()
+                .with_key("item-1", "first", KeyPolicy::vault_default())
+                .with_key("item-2", "same key again", KeyPolicy::vault_default())
+                .with_item(
+                    VaultSshKey {
+                        id: "item-3".into(),
+                        name: "no public".into(),
+                        public_key: None,
+                        policy: None,
+                    },
+                    "",
+                )
+                .with_item(
+                    VaultSshKey {
+                        id: "item-4".into(),
+                        name: "garbage".into(),
+                        public_key: Some("ssh-ed25519 not-base64".into()),
+                        policy: None,
+                    },
+                    "",
+                ),
+        );
+
+        let loaded = load_vault_keys(&service, &config(SERVER), &[]);
+
+        let names: Vec<&str> = loaded.entries.iter().map(|entry| entry.name.as_str()).collect();
+        assert_eq!(names, ["first"]);
+        let problems: Vec<&str> =
+            loaded.problems.iter().map(|problem| problem.name.as_str()).collect();
+        assert_eq!(problems, ["same key again", "no public", "garbage"]);
+        assert_eq!(
+            loaded.problems[0].message,
+            "(vault item \"same key again\"): expected a key no other entry uses | received: the key of \"first\""
+        );
+        assert_eq!(
+            loaded.problems[1].message,
+            "(vault item \"no public\"): expected a public key | received: none"
+        );
+    }
+
+    #[test]
+    fn a_logged_out_vault_serves_nothing_and_says_so_for_a_configured_key() {
+        let (service, _changes) = service(FakeVaultAccount::logged_out().with_key(
+            "item-1",
+            "deploy",
+            KeyPolicy::vault_default(),
+        ));
+        let config =
+            config(&format!("{SERVER}[keys.infra]\nsource = \"vault\"\nitem = \"deploy\"\n"));
+
+        let loaded = load_vault_keys(&service, &config, &[]);
+
+        assert!(loaded.entries.is_empty());
+        assert_eq!(
+            loaded.problems[0].message,
+            "(vault item): expected an SSH key item named \"deploy\" | received: no SSH key in the vault, or no vault on this device"
+        );
+    }
+
+    #[test]
+    fn the_key_source_signs_only_through_an_unlocked_vault() {
+        let (service, _changes) =
+            service(FakeVaultAccount::locked().with_key("item-1", "deploy", strict_policy()));
+        let loaded = load_vault_keys(&service, &config(SERVER), &[]);
+        let source = &loaded.entries[0].source;
+
+        assert_eq!(source.protection(), Protection::MasterPassword);
+        assert!(source.ready().is_none(), "(locked vault): expected no key at hand");
+        assert!(matches!(source.unlock(None), Err(UnlockError::SecretRequired)));
+        assert!(matches!(source.unlock(Some("wrong")), Err(UnlockError::WrongSecret)));
+        assert!(!service.state().is_unlocked());
+
+        // The master password unlocks the whole vault, not this key alone.
+        let material = source.unlock(Some(MASTER_PASSWORD)).unwrap();
+        assert!(service.state().is_unlocked());
+        assert_eq!(
+            source.ready().map(|ready| ready.expose().to_vec()),
+            Some(material.expose().to_vec())
+        );
+
+        service.lock();
+        assert!(source.ready().is_none(), "(locked again): expected no key at hand");
+    }
+
+    #[test]
+    fn an_item_whose_private_key_is_not_the_listed_one_is_refused_as_changed() {
+        let item = VaultSshKey {
+            id: "item-1".into(),
+            name: "swapped".into(),
+            public_key: Some(fixture("id_rsa.pub")),
+            policy: None,
+        };
+        let (service, _changes) =
+            service(FakeVaultAccount::locked().with_item(item, &fixture("id_ed25519_plain")));
+        let loaded = load_vault_keys(&service, &config(SERVER), &[]);
+        let source = &loaded.entries[0].source;
+
+        let error = source.unlock(Some(MASTER_PASSWORD)).unwrap_err();
+
+        assert!(matches!(error, UnlockError::KeyChanged), "received: {error}");
+        assert!(source.ready().is_none(), "(changed item): expected it never at hand");
+    }
+
+    #[test]
+    fn names_are_made_unique_against_the_keys_already_served() {
+        let taken = |name: &str| matches!(name, "work" | "work (vault)");
+        assert_eq!(unique_name("git", "0123456789", taken), "git");
+        assert_eq!(unique_name("work", "0123456789", |name| name == "work"), "work (vault)");
+        assert_eq!(unique_name("work", "0123456789", taken), "work (vault 01234567)");
+    }
+}

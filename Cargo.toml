@@ -37,6 +37,7 @@ chaveiro-core = { path = "crates/chaveiro-core", version = "0.1.0" }
 chaveiro-peercred = { path = "crates/chaveiro-peercred", version = "0.1.0" }
 chaveiro-platform = { path = "crates/chaveiro-platform", version = "0.1.0" }
 chaveiro-prompt-proto = { path = "crates/chaveiro-prompt-proto", version = "0.1.0" }
+chaveiro-proto = { path = "crates/chaveiro-proto", version = "0.1.0" }
 chaveiro-session = { path = "crates/chaveiro-session", version = "0.1.0" }
 chaveiro-ssh = { path = "crates/chaveiro-ssh", version = "0.1.0" }
 chaveiro-ssh-parse = { path = "crates/chaveiro-ssh-parse", version = "0.1.0" }

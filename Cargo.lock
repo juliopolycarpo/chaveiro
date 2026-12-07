@@ -209,6 +209,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "chaveiro-proto"
+version = "0.1.0"
+dependencies = [
+ "chaveiro-core",
+ "serde",
+ "serde_json",
+ "zeroize",
+]
+
+[[package]]
 name = "chaveiro-session"
 version = "0.1.0"
 dependencies = [

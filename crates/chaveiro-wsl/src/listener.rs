@@ -350,11 +350,32 @@ pub fn hello_of(peer: io::Result<Peer>, distribution: Option<String>) -> Hello {
     let (process, ancestors) = match process {
         Ok(process) => {
             let ancestors = process.ancestors(MAX_HELLO_ANCESTORS);
-            (Some(claim(&process)), ancestors.iter().map(claim).collect())
+            let programs = programs_of_the_user(&ancestors);
+            (Some(claim(&process)), programs.iter().map(claim).collect())
         }
         Err(_) => (None, Vec::new()),
     };
     Hello { version: HELLO_VERSION, distribution, process, ancestors }.sanitized()
+}
+
+/// Whether a process name is one of WSL's own: the processes that start a session
+/// (`init`, `init-systemd(Ubuntu)`, `SessionLeader`, `Relay(123)`), not a program.
+fn is_wsl_plumbing(name: &str) -> bool {
+    name == "init"
+        || name == "SessionLeader"
+        || name.starts_with("init-systemd(")
+        || name.starts_with("Relay(")
+}
+
+/// The ancestors, nearest first, up to where WSL's own processes begin. Those say
+/// nothing in a dialog, and every shell of a session shares them, so a burst grant must
+/// not reach a requester through one.
+fn programs_of_the_user(ancestors: &[ProcessInfo]) -> &[ProcessInfo] {
+    let end = ancestors
+        .iter()
+        .position(|ancestor| is_wsl_plumbing(&ancestor.name))
+        .unwrap_or(ancestors.len());
+    ancestors.get(..end).unwrap_or(ancestors)
 }
 
 fn claim(process: &ProcessInfo) -> HelloProcess {
@@ -681,6 +702,45 @@ mod tests {
         let unreadable = hello_of(Err(io::Error::other("gone")), None);
         assert_eq!(unreadable, Hello { version: HELLO_VERSION, ..Hello::default() });
         remove_endpoint(&endpoint);
+    }
+
+    fn process_named(process_id: u32, name: &str) -> ProcessInfo {
+        ProcessInfo {
+            process_id,
+            parent_process_id: None,
+            name: name.to_owned(),
+            executable: None,
+            command_line: None,
+            start_time: None,
+            process_group_id: None,
+            session_id: None,
+        }
+    }
+
+    /// Regression: a request from a shell was shown as asked by `Relay(8)` and
+    /// `SessionLeader`, and every shell of the session shared those as ancestors.
+    #[test]
+    fn ancestors_end_where_the_processes_of_wsl_itself_begin() {
+        let ancestors = [
+            process_named(40, "git"),
+            process_named(30, "bash"),
+            process_named(9, "Relay(8)"),
+            process_named(8, "SessionLeader"),
+            process_named(2, "init-systemd(Ub"),
+        ];
+        let names: Vec<&str> =
+            programs_of_the_user(&ancestors).iter().map(|process| process.name.as_str()).collect();
+        assert_eq!(names, ["git", "bash"]);
+
+        let from_systemd = [process_named(30, "tmux"), process_named(1, "systemd")];
+        assert_eq!(programs_of_the_user(&from_systemd).len(), 2);
+        assert!(programs_of_the_user(&[process_named(1, "init")]).is_empty());
+        for name in ["init", "SessionLeader", "init-systemd(Ubuntu)", "Relay(123)"] {
+            assert!(is_wsl_plumbing(name), "({name}): expected a process of WSL itself");
+        }
+        for name in ["initramfs-tool", "relay", "bash"] {
+            assert!(!is_wsl_plumbing(name), "({name}): expected a program of the user");
+        }
     }
 
     #[test]

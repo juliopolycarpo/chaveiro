@@ -1043,6 +1043,122 @@ fn the_daemons_window_closes_when_its_daemon_is_gone_or_forgets_it() {
 }
 
 #[test]
+fn hiding_in_the_tray_wipes_revealed_values_as_a_lock_does_and_keeps_the_clipboard_timer() {
+    let (mut model, clipboard, now) = unlocked_model();
+    model.apply(Event::Watching { window: true }, now);
+    select_named(&mut model, "fastmail");
+    fetch_field(
+        &mut model,
+        "password",
+        FieldPurpose::Reveal,
+        "fastmail-quiet-lake",
+        None,
+        Duration::ZERO,
+        now,
+    );
+    // Shown already: copied without a second request.
+    model.copy_field_named("password", now);
+    assert!(field(&model, "password", now).shown, "(before hiding): expected the password shown");
+    assert!(model.clipboard_pending(), "(copied password): expected a clipboard deadline");
+
+    // A reveal asked for just before the window goes, answered after.
+    let totp = field_index(&model, "totp");
+    let late = the_job(&model.field_action(totp, FieldPurpose::Reveal, now));
+    model.hide_to_tray();
+    assert!(model.hidden());
+
+    let wiped = field(&model, "password", now);
+    assert_eq!(
+        (wiped.shown, wiped.value.as_str()),
+        (false, "••••••••••"),
+        "(hidden in the tray): expected the password masked"
+    );
+    let Job::GetField { item_id, .. } = &late else { panic!("expected a field request") };
+    let outcome = answered(item_id, "totp", "123456", Some(20));
+    model.apply(Event::Finished { job: late.clone(), outcome }, now);
+    assert!(
+        !field(&model, "totp", now).shown,
+        "(reveal answered while hidden): expected the code not shown"
+    );
+
+    assert_eq!(model.poll_cadence(), None, "(hidden): expected no timed poll");
+    let pending = model.next_deadline(now);
+    assert!(
+        pending.is_some_and(|deadline| deadline > now + Duration::from_secs(1)),
+        "(hidden with a copied secret): expected only the clipboard's deadline | received: {pending:?}"
+    );
+    model.tick(now + Duration::from_secs(60));
+    assert_eq!(clipboard.text(), None, "(hidden, time up): expected the clipboard cleared");
+    assert_eq!(model.next_deadline(now + Duration::from_secs(60)), None, "(hidden, nothing left)");
+
+    model.show_from_tray();
+    assert!(!model.hidden());
+    assert_eq!(model.focus_changed(true), [Effect::PollNow]);
+    assert_eq!(model.poll_cadence(), Some(POLL_WATCHING_FOCUSED));
+}
+
+#[test]
+fn lock_everything_locks_the_vault_and_the_keys_that_are_unlocked() {
+    let (mut model, _, _) = unlocked_model();
+    assert_eq!(
+        model.lock_everything(),
+        [Effect::Run(Job::Lock), Effect::Run(Job::LockKeys { key: None })],
+        "(vault and a key unlocked): expected both locked"
+    );
+
+    let (mut model, _, now) = new_model();
+    model.apply(poll_once(&fixture("no-vault")), now);
+    assert!(model.lock_everything().is_empty(), "(nothing unlocked): expected nothing to run");
+}
+
+#[test]
+fn the_tray_says_how_the_vault_and_the_keys_are_in_one_line() {
+    let (model, _, now) = new_model();
+    assert_eq!(
+        model.tray_view(),
+        TrayView { status: "Connecting to the agent".into(), anything_unlocked: false }
+    );
+
+    let (unlocked, _, _) = unlocked_model();
+    let keys_unlocked = unlocked.view(now).keys.rows.iter().filter(|key| key.unlocked).count();
+    let expected = match keys_unlocked {
+        1 => "Vault unlocked · 1 key unlocked".to_owned(),
+        count => format!("Vault unlocked · {count} keys unlocked"),
+    };
+    assert!(keys_unlocked > 0, "(fixture vault): expected an unlocked key to count");
+    assert_eq!(unlocked.tray_view(), TrayView { status: expected, anything_unlocked: true });
+
+    let mut locked = AppModel::new(Box::new(SharedFakeClipboard::default()));
+    locked.apply(poll_once(&fixture("locked")), now);
+    let tray = locked.tray_view();
+    assert!(
+        tray.status.starts_with("Vault locked"),
+        "(tray status): expected \"Vault locked…\" | received: {:?}",
+        tray.status
+    );
+
+    let mut bare = AppModel::new(Box::new(SharedFakeClipboard::default()));
+    bare.apply(poll_once(&fixture("no-vault")), now);
+    assert_eq!(
+        bare.tray_view(),
+        TrayView { status: "No vault or keys".into(), anything_unlocked: false }
+    );
+
+    let mut absent = AppModel::new(Box::new(SharedFakeClipboard::default()));
+    absent.apply(poll_once(&fixture("absent")), now);
+    assert_eq!(
+        absent.tray_view(),
+        TrayView { status: "Agent not running".into(), anything_unlocked: false }
+    );
+}
+
+#[test]
+fn a_tray_line_starts_with_a_capital() {
+    assert_eq!(capitalized("no key unlocked").as_deref(), Some("No key unlocked"));
+    assert_eq!(capitalized("").as_deref(), None);
+}
+
+#[test]
 fn only_printable_keys_start_a_search() {
     for typed in ["g", "Á", "7", "@", "ç"] {
         assert!(starts_search(typed), "(typed {typed:?}): expected it to start a search");

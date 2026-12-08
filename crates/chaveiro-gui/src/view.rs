@@ -346,6 +346,15 @@ pub struct View {
     pub toast: (Tone, String),
 }
 
+/// What the tray icon shows. It holds no secret: the window's state in a line.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TrayView {
+    /// The vault and the keys, such as "Vault unlocked · 2 keys unlocked".
+    pub status: String,
+    /// The vault or a key is unlocked: "Lock all" has something to do, and the icon says so.
+    pub anything_unlocked: bool,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

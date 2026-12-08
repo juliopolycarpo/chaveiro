@@ -1,0 +1,58 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+// The tray icon of the agent's window. It has no window of its own and no globals in
+// common with the window: the host sets its two properties and answers its callbacks.
+// It shows the state of the vault and the keys, never a secret.
+
+export component TrayIcon inherits SystemTrayIcon {
+    // "Vault unlocked · 2 keys unlocked", or why there is nothing to say.
+    in property <string> status: "Connecting to the agent";
+    // The vault or a key is unlocked: the icon opens its lock, and "Lock all" can act.
+    in property <bool> anything-unlocked;
+
+    callback open-window();
+    callback lock-everything();
+    callback quit-window();
+
+    // Each icon carries its own tile, so it reads on light and dark taskbars alike.
+    icon: root.anything-unlocked ? @image-url("@chaveiro/icons/tray-unlocked.svg") : @image-url("@chaveiro/icons/tray-locked.svg");
+    tooltip: "chaveiro · " + root.status;
+    title: "chaveiro";
+
+    clicked => {
+        root.open-window();
+    }
+
+    Menu {
+        MenuItem {
+            title: "Open chaveiro";
+            activated => {
+                root.open-window();
+            }
+        }
+
+        MenuItem {
+            title: root.status;
+            enabled: false;
+        }
+
+        MenuSeparator { }
+
+        MenuItem {
+            title: "Lock all";
+            enabled: root.anything-unlocked;
+            activated => {
+                root.lock-everything();
+            }
+        }
+
+        MenuSeparator { }
+
+        MenuItem {
+            title: "Quit window (the agent keeps running)";
+            activated => {
+                root.quit-window();
+            }
+        }
+    }
+}

@@ -26,7 +26,7 @@ use crate::daemon::DaemonError;
 use crate::fields::{FieldLook, FieldSource, FieldSpec, fields_of, item_type_words};
 use crate::view::{
     ActivityRowView, ConnectionView, DetailView, FieldView, FooterLine, FooterView, KeyView,
-    KeysView, Tone, VaultScreen, VaultView, View,
+    KeysView, Tone, TrayView, VaultScreen, VaultView, View,
 };
 use crate::words;
 use crate::worker::{Event, FieldPurpose, Job};
@@ -187,6 +187,8 @@ pub struct AppModel {
     keys: Vec<SshKey>,
     section: Section,
     focused: bool,
+    /// The window is hidden in the tray: nothing revealed, no polling, no countdowns.
+    hidden: bool,
 
     catalog: Catalog,
     /// Bumped each time the catalog is replaced, so the window rebuilds its rows.
@@ -233,6 +235,7 @@ impl AppModel {
             keys: Vec::new(),
             section: Section::Vault,
             focused: true,
+            hidden: false,
             catalog: Catalog::default(),
             catalog_generation: 0,
             items_loading: false,
@@ -303,6 +306,10 @@ impl AppModel {
     /// asks for it.
     #[must_use]
     pub const fn poll_cadence(&self) -> Option<Duration> {
+        // Hidden, the window reads only what the agent's events say changed, for the tray.
+        if self.hidden {
+            return None;
+        }
         match (self.watch, self.focused) {
             (Watch::Open { .. }, true) => Some(POLL_WATCHING_FOCUSED),
             (Watch::Open { .. }, false) => None,
@@ -761,6 +768,13 @@ impl AppModel {
                     self.copy_text(value.value.expose(), &label.to_lowercase(), sensitive, now);
                 }
                 let Some(index) = selected_index else { return Vec::new() };
+                // A value asked for before the window went to the tray does not show there.
+                if self.hidden {
+                    if let Some(state) = self.fields.get_mut(index) {
+                        *state = FieldState::Idle;
+                    }
+                    return Vec::new();
+                }
                 if purpose == FieldPurpose::Reveal
                     || matches!(self.fields.get(index), Some(FieldState::Shown { .. }))
                 {
@@ -906,6 +920,41 @@ impl AppModel {
                 *state = FieldState::Idle;
             }
         }
+    }
+
+    /// The window went to the tray. Every revealed value goes, as when the vault locks,
+    /// a value on its way will not show, and codes stop refreshing. A copied secret keeps
+    /// its time: it is taken off the clipboard as if the window were open.
+    pub fn hide_to_tray(&mut self) {
+        self.hidden = true;
+        self.focused = false;
+        self.hide_all();
+        self.totp_refreshing_since = None;
+        for state in &mut self.fields {
+            if matches!(state, FieldState::Waiting { purpose: FieldPurpose::Reveal, .. }) {
+                *state = FieldState::Idle;
+            }
+        }
+    }
+
+    /// The window came back out of the tray. The keyboard focus follows from the system.
+    pub const fn show_from_tray(&mut self) {
+        self.hidden = false;
+    }
+
+    /// Whether the window is hidden in the tray.
+    #[must_use]
+    pub const fn hidden(&self) -> bool {
+        self.hidden
+    }
+
+    /// Locks the vault and every key: the tray's "Lock all". Only what is unlocked.
+    pub fn lock_everything(&mut self) -> Vec<Effect> {
+        let mut effects = self.lock();
+        if self.keys.iter().any(key_unlocked) {
+            effects.extend(self.lock_keys(None));
+        }
+        effects
     }
 
     /// The search text changed.
@@ -1191,6 +1240,11 @@ impl AppModel {
     /// window runs no timer at all. A countdown on screen ticks every second.
     #[must_use]
     pub fn next_deadline(&self, now: Instant) -> Option<Instant> {
+        // Hidden, only the clipboard has a time to keep; nothing on screen counts down, and
+        // notices that ran out meanwhile go at the first tick after the window shows.
+        if self.hidden {
+            return self.clipboard_watch.deadline();
+        }
         let mut deadlines: Vec<Instant> = Vec::new();
         let mut counting = false;
         for state in &self.fields {
@@ -1484,11 +1538,40 @@ impl AppModel {
             },
             any_unlocking: self.key_unlocking.is_some(),
             any_can_unlock: self.keys.iter().any(can_unlock),
-            any_unlocked: self
-                .keys
-                .iter()
-                .any(|key| matches!(key.state, SshKeyState::Unlocked { .. })),
+            any_unlocked: self.keys.iter().any(key_unlocked),
         }
+    }
+
+    /// What the tray shows: one line on the vault and the keys, and whether "Lock all" has
+    /// anything to lock.
+    #[must_use]
+    pub fn tray_view(&self) -> TrayView {
+        let status = match &self.connection {
+            Connection::Connecting => "Connecting to the agent".to_owned(),
+            Connection::Down(_) => "Agent not running".to_owned(),
+            Connection::Up => {
+                let vault = self.vault_state().map(|state| match state {
+                    VaultState::Unlocked => "Vault unlocked".to_owned(),
+                    VaultState::Locked => "Vault locked".to_owned(),
+                    VaultState::LoggedOut => "Vault logged out".to_owned(),
+                });
+                let keys = match (
+                    self.keys.len(),
+                    self.keys.iter().filter(|key| key_unlocked(key)).count(),
+                ) {
+                    (0, _) => None,
+                    (_, 0) => Some("no key unlocked".to_owned()),
+                    (_, 1) => Some("1 key unlocked".to_owned()),
+                    (_, unlocked) => Some(format!("{unlocked} keys unlocked")),
+                };
+                let line = vault.into_iter().chain(keys).collect::<Vec<_>>().join(" · ");
+                capitalized(&line).unwrap_or_else(|| "No vault or keys".to_owned())
+            }
+        };
+        let anything_unlocked = self.connection == Connection::Up
+            && (self.vault_state() == Some(VaultState::Unlocked)
+                || self.keys.iter().any(key_unlocked));
+        TrayView { status, anything_unlocked }
     }
 
     fn toast_view(&self, now: Instant) -> (Tone, String) {
@@ -1500,6 +1583,16 @@ impl AppModel {
             .filter(|toast| toast.live(now))
             .map_or((Tone::Neutral, String::new()), |toast| (toast.tone, toast.text.clone()))
     }
+}
+
+const fn key_unlocked(key: &SshKey) -> bool {
+    matches!(key.state, SshKeyState::Unlocked { .. })
+}
+
+/// `line` with its first letter in capitals; `None` for an empty line.
+fn capitalized(line: &str) -> Option<String> {
+    let mut letters = line.chars();
+    letters.next().map(|first| first.to_uppercase().chain(letters).collect())
 }
 
 /// `time` as seconds since 1970; the epoch for a clock set before it.

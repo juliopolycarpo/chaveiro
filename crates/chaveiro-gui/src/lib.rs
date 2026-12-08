@@ -31,6 +31,7 @@ pub mod fields;
 pub mod fixture;
 pub mod model;
 pub mod rows;
+pub mod tray;
 pub mod view;
 pub mod words;
 pub mod worker;

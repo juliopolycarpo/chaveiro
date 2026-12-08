@@ -18,13 +18,14 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use chaveiro_gui::activity::ActivityFilter;
-use chaveiro_gui::arguments::{self, Invocation, Scheme};
+use chaveiro_gui::arguments::{self, Invocation, Scheme, TrayRequest};
 use chaveiro_gui::clipboard::SystemClipboard;
 use chaveiro_gui::daemon::{ControlDaemon, Daemon};
 use chaveiro_gui::fields::FieldLook;
 use chaveiro_gui::fixture::FixtureDaemon;
 use chaveiro_gui::model::{self, AppModel, Effect, Section};
 use chaveiro_gui::rows::FilteredRows;
+use chaveiro_gui::tray::{self, TrayPresence};
 use chaveiro_gui::view::{
     self, ActivityKind, ActivityRowView, ActivityScreen, ConnectionView, Tone, VaultScreen, View,
 };
@@ -68,13 +69,15 @@ fn main() -> ExitCode {
             println!("chaveiro-gui {}", env!("CARGO_PKG_VERSION"));
             ExitCode::SUCCESS
         }
-        Ok(Invocation::Open { fixture, scheme }) => match open(fixture.as_deref(), scheme) {
-            Ok(()) => ExitCode::SUCCESS,
-            Err(message) => {
-                eprintln!("chaveiro-gui: {message}");
-                ExitCode::FAILURE
+        Ok(Invocation::Open { fixture, scheme, tray }) => {
+            match open(fixture.as_deref(), scheme, tray) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(message) => {
+                    eprintln!("chaveiro-gui: {message}");
+                    ExitCode::FAILURE
+                }
             }
-        },
+        }
         Err(message) => {
             eprintln!("chaveiro-gui: {message}\n\n{}", arguments::USAGE);
             ExitCode::from(EXIT_USAGE)
@@ -82,8 +85,9 @@ fn main() -> ExitCode {
     }
 }
 
-/// Opens the window on the agent, or on a fixture, and runs it until it closes.
-fn open(fixture: Option<&Path>, scheme: Option<Scheme>) -> Result<(), String> {
+/// Opens the window on the agent, or on a fixture, with a tray icon if asked, and runs it
+/// until it closes.
+fn open(fixture: Option<&Path>, scheme: Option<Scheme>, tray: TrayRequest) -> Result<(), String> {
     // Revealed and copied secrets pass through this process: keep them out of dumps and
     // out of the reach of the user's other programs. The daemon starts the window with the
     // process and first thread already restricted; this covers the threads it starts later.
@@ -110,13 +114,22 @@ fn open(fixture: Option<&Path>, scheme: Option<Scheme>) -> Result<(), String> {
     let sink: EventSink = Arc::new(|event: Event| {
         let _ = slint::invoke_from_event_loop(move || with_shell(|shell| shell.apply(event)));
     });
-    let model = AppModel::new(Box::new(SystemClipboard::new()));
+    let mut model = AppModel::new(Box::new(SystemClipboard::new()));
+    let start_hidden = tray == TrayRequest::Hidden;
+    if start_hidden {
+        model.hide_to_tray();
+    }
     let poller = Poller::start(Arc::clone(&daemon), Arc::clone(&sink), model.poll_cadence())?;
     let watcher = Watcher::start(Arc::clone(&daemon), Arc::clone(&sink))?;
     let shell = Rc::new(Shell::new(window.as_weak(), model, daemon, sink, (poller, watcher)));
+    shell.presence.set(TrayPresence::at_start(tray != TrayRequest::None));
+    shell.never_shown.set(start_hidden);
     shell.install_models(&window);
     SHELL.with(|cell| cell.replace(Some(Rc::clone(&shell))));
     connect_actions(&window);
+    if tray != TrayRequest::None {
+        probe_tray_host()?;
+    }
 
     window.window().on_winit_window_event(|_, event| {
         if let WindowEvent::Focused(focused) = event {
@@ -126,18 +139,47 @@ fn open(fixture: Option<&Path>, scheme: Option<Scheme>) -> Result<(), String> {
         EventResult::Propagate
     });
     window.window().on_close_requested(|| {
-        with_shell(Shell::close);
+        with_shell(Shell::close_requested);
         CloseRequestResponse::HideWindow
     });
 
     shell.refresh();
-    window.show().map_err(|error| format!("(window): expected it to show | received: {error}"))?;
+    if !start_hidden {
+        window
+            .show()
+            .map_err(|error| format!("(window): expected it to show | received: {error}"))?;
+    }
     // Not `window.run()`: a window closed while a copied secret waits to be cleared hides,
-    // and the process stays until the clipboard is clean.
+    // and the process stays until the clipboard is clean; one in the tray stays until it
+    // is quit from there or the agent goes.
     slint::run_event_loop_until_quit()
         .map_err(|error| format!("(window): expected it to run | received: {error}"))?;
+    // The tray icon goes with the shell, before the process ends.
     SHELL.with(|cell| cell.replace(None));
     Ok(())
+}
+
+/// Asks, off the window's thread, whether the desktop can show a tray icon; the answer
+/// comes back to [`Shell::tray_host_answered`].
+fn probe_tray_host() -> Result<(), String> {
+    std::thread::Builder::new()
+        .name("tray-probe".to_owned())
+        .spawn(|| {
+            let available = tray::tray_host_available();
+            let _ = slint::invoke_from_event_loop(move || {
+                with_shell(|shell| shell.tray_host_answered(available));
+            });
+        })
+        .map(|_| ())
+        .map_err(|error| format!("(tray probe): expected a thread | received: {error}"))
+}
+
+fn connect_tray(icon: &ui::TrayIcon) {
+    icon.on_open_window(|| with_shell(|shell| shell.update(|_, _| vec![Effect::Raise])));
+    icon.on_lock_everything(|| {
+        with_shell(|shell| shell.update(|model, _| model.lock_everything()))
+    });
+    icon.on_quit_window(|| with_shell(Shell::quit_window));
 }
 
 thread_local! {
@@ -316,6 +358,12 @@ struct Shell {
     activity_facts: Rc<VecModel<ui::ActivityFact>>,
     /// The window was closed; the process waits for the clipboard to be cleared.
     closing: Cell<bool>,
+    /// Whether the window has a tray icon, and so whether closing hides it there.
+    presence: Cell<TrayPresence>,
+    /// The tray icon, once the desktop said it can show one.
+    tray: RefCell<Option<ui::TrayIcon>>,
+    /// Started hidden in the tray and not shown since.
+    never_shown: Cell<bool>,
 }
 
 impl Shell {
@@ -344,7 +392,63 @@ impl Shell {
             activity_built: Cell::new((u64::MAX, 0)),
             activity_facts: Rc::new(VecModel::default()),
             closing: Cell::new(false),
+            presence: Cell::new(TrayPresence::Off),
+            tray: RefCell::new(None),
+            never_shown: Cell::new(false),
         }
+    }
+
+    /// The user closed the window: it hides in the tray when there is one, and closes
+    /// otherwise.
+    fn close_requested(&self) {
+        if self.presence.get().closing_hides() {
+            self.hide_to_tray();
+        } else {
+            self.close();
+        }
+    }
+
+    /// Hides the window in the tray. The model forgets every revealed value first, and the
+    /// window's properties are rewritten from it before the window goes, so a hidden
+    /// window holds no revealed secret. It then stops redrawing and polling.
+    fn hide_to_tray(&self) {
+        self.model.borrow_mut().hide_to_tray();
+        if let Some(window) = self.window.upgrade() {
+            self.show(&window, &self.model.borrow().view(Instant::now()));
+            let _ = window.hide();
+        }
+        self.refresh();
+    }
+
+    /// The tray's "Quit window": the window's process ends, with any copied secret taken
+    /// off the clipboard. The agent keeps running.
+    fn quit_window(&self) {
+        self.model.borrow_mut().clear_clipboard_now();
+        let _ = slint::quit_event_loop();
+    }
+
+    /// Whether the desktop can show a tray icon, from [`probe_tray_host`].
+    fn tray_host_answered(&self, available: bool) {
+        let mut presence = self.presence.get().answered(available);
+        if presence == TrayPresence::Shown && self.tray.borrow().is_none() {
+            match ui::TrayIcon::new().and_then(|icon| icon.show().map(|()| icon)) {
+                Ok(icon) => {
+                    connect_tray(&icon);
+                    self.tray.replace(Some(icon));
+                }
+                Err(error) => {
+                    eprintln!("chaveiro-gui: (tray): expected an icon | received: {error}");
+                    presence = TrayPresence::Unavailable;
+                }
+            }
+        }
+        self.presence.set(presence);
+        // Started for a tray that is not there: nothing would ever show this window.
+        if presence.hidden_start_ends(self.never_shown.get()) {
+            self.close();
+            return;
+        }
+        self.refresh();
     }
 
     fn install_models(&self, window: &AppWindow) {
@@ -412,6 +516,9 @@ impl Shell {
     /// The system may only flash it, when another program has the keyboard.
     fn raise(&self) {
         let Some(window) = self.window.upgrade() else { return };
+        // Out of the tray: polling and countdowns resume with the refresh that follows.
+        self.model.borrow_mut().show_from_tray();
+        self.never_shown.set(false);
         // Closed, but kept for a secret on the clipboard: the daemon still counts it as its
         // window, so `chaveiro gui` opens it again rather than a second one.
         if self.closing.replace(false) {
@@ -456,7 +563,10 @@ impl Shell {
         {
             poller.set_cadence(cadence);
         }
-        if let Some(window) = self.window.upgrade() {
+        self.sync_tray(&model);
+        // Hidden, the window is not written to: nothing redraws, and it shows the model
+        // again from the refresh after it comes back.
+        if let Some(window) = self.window.upgrade().filter(|_| !model.hidden()) {
             if model.catalog_generation()
                 != self.items_generation.replace(model.catalog_generation())
             {
@@ -476,6 +586,20 @@ impl Shell {
                 || with_shell(Shell::tick),
             ),
             None => self.timer.stop(),
+        }
+    }
+
+    /// Brings the tray icon to the model's state, touching only what changed: a changed
+    /// property rebuilds the platform's menu.
+    fn sync_tray(&self, model: &AppModel) {
+        let tray = self.tray.borrow();
+        let Some(icon) = tray.as_ref() else { return };
+        let view = model.tray_view();
+        if icon.get_status() != view.status.as_str() {
+            icon.set_status(view.status.into());
+        }
+        if icon.get_anything_unlocked() != view.anything_unlocked {
+            icon.set_anything_unlocked(view.anything_unlocked);
         }
     }
 

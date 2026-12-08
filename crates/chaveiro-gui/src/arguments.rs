@@ -13,12 +13,15 @@ chaveiro-gui: the password manager window of chaveiro
 Shows the vault's items and the SSH keys of the running chaveiro-agent. Passwords are
 typed in the agent's own dialog, never in this window.
 
-Usage: chaveiro-gui [--fixture <dir>] [--scheme light|dark]
+Usage: chaveiro-gui [--fixture <dir>] [--scheme light|dark] [--tray [--hidden]]
 
 Options:
   --fixture <dir>        Show canned data from a fixture directory instead of the agent;
                          see crates/chaveiro-gui/fixtures
   --scheme light|dark    Use this color scheme instead of the system's
+  --tray                 Put an icon in the tray; closing the window hides it there.
+                         The agent passes it to the window it starts
+  --hidden               Start hidden in the tray (with --tray)
   -V, --version          Print the version
   -h, --help             Print this help
 ";
@@ -32,6 +35,18 @@ pub enum Scheme {
     Dark,
 }
 
+/// Whether the command line asks for a tray icon.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TrayRequest {
+    /// No icon: closing the window closes it.
+    #[default]
+    None,
+    /// An icon, with the window shown.
+    Shown,
+    /// An icon, with the window hidden until asked for.
+    Hidden,
+}
+
 /// What the command line asks for.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Invocation {
@@ -41,6 +56,8 @@ pub enum Invocation {
         fixture: Option<PathBuf>,
         /// The color scheme; the system's when absent.
         scheme: Option<Scheme>,
+        /// Whether the window gets a tray icon, and starts hidden in it.
+        tray: TrayRequest,
     },
     /// Print the version and exit.
     Version,
@@ -69,6 +86,7 @@ fn value_of(
 pub fn parse(arguments: impl IntoIterator<Item = OsString>) -> Result<Invocation, String> {
     let mut fixture = None;
     let mut scheme = None;
+    let (mut tray, mut hidden) = (false, false);
     let mut arguments = arguments.into_iter();
     while let Some(argument) = arguments.next() {
         let text = argument.to_string_lossy().into_owned();
@@ -95,14 +113,25 @@ pub fn parse(arguments: impl IntoIterator<Item = OsString>) -> Result<Invocation
                     }
                 });
             }
+            "--tray" if inline.is_none() => tray = true,
+            "--hidden" if inline.is_none() => hidden = true,
             _ => {
                 return Err(format!(
-                    "(argument): expected --fixture <dir> | --scheme light|dark | --version | --help | received: {text}"
+                    "(argument): expected --fixture <dir> | --scheme light|dark | --tray | --hidden | --version | --help | received: {text}"
                 ));
             }
         }
     }
-    Ok(Invocation::Open { fixture, scheme })
+    let tray = match (tray, hidden) {
+        (false, false) => TrayRequest::None,
+        (true, false) => TrayRequest::Shown,
+        (true, true) => TrayRequest::Hidden,
+        // Hidden with no icon to come back through.
+        (false, true) => {
+            return Err("(--hidden): expected --tray with it | received: --hidden alone".to_owned());
+        }
+    };
+    Ok(Invocation::Open { fixture, scheme, tray })
 }
 
 #[cfg(test)]
@@ -115,7 +144,10 @@ mod tests {
 
     #[test]
     fn no_arguments_open_the_window_on_the_agent() {
-        assert_eq!(parse_all(&[]), Ok(Invocation::Open { fixture: None, scheme: None }));
+        assert_eq!(
+            parse_all(&[]),
+            Ok(Invocation::Open { fixture: None, scheme: None, tray: TrayRequest::None })
+        );
     }
 
     #[test]
@@ -123,12 +155,36 @@ mod tests {
         let expected = Ok(Invocation::Open {
             fixture: Some(PathBuf::from("fixtures/vault")),
             scheme: Some(Scheme::Dark),
+            tray: TrayRequest::None,
         });
         assert_eq!(parse_all(&["--fixture", "fixtures/vault", "--scheme", "dark"]), expected);
         assert_eq!(parse_all(&["--fixture=fixtures/vault", "--scheme=dark"]), expected);
         assert_eq!(
             parse_all(&["--scheme", "light"]),
-            Ok(Invocation::Open { fixture: None, scheme: Some(Scheme::Light) })
+            Ok(Invocation::Open {
+                fixture: None,
+                scheme: Some(Scheme::Light),
+                tray: TrayRequest::None
+            })
+        );
+    }
+
+    #[test]
+    fn the_tray_is_asked_for_shown_or_hidden_and_hidden_needs_it() {
+        let tray_of = |arguments: &[&str]| match parse_all(arguments) {
+            Ok(Invocation::Open { tray, .. }) => Ok(tray),
+            other => Err(format!("{other:?}")),
+        };
+        assert_eq!(tray_of(&["--tray"]), Ok(TrayRequest::Shown));
+        assert_eq!(tray_of(&["--hidden", "--tray"]), Ok(TrayRequest::Hidden));
+        assert_eq!(tray_of(&["--fixture", "f", "--tray"]), Ok(TrayRequest::Shown));
+        assert_eq!(
+            parse_all(&["--hidden"]).unwrap_err(),
+            "(--hidden): expected --tray with it | received: --hidden alone"
+        );
+        assert!(
+            parse_all(&["--tray=yes"]).is_err(),
+            "(--tray=yes): expected a flag without a value to refuse one"
         );
     }
 
@@ -144,7 +200,7 @@ mod tests {
     fn unknown_arguments_bad_schemes_and_missing_values_are_named() {
         assert_eq!(
             parse_all(&["--unlock"]).unwrap_err(),
-            "(argument): expected --fixture <dir> | --scheme light|dark | --version | --help | received: --unlock"
+            "(argument): expected --fixture <dir> | --scheme light|dark | --tray | --hidden | --version | --help | received: --unlock"
         );
         assert_eq!(
             parse_all(&["--scheme", "blue"]).unwrap_err(),
@@ -158,7 +214,7 @@ mod tests {
 
     #[test]
     fn usage_mentions_every_option() {
-        for option in ["--fixture", "--scheme", "--version", "--help"] {
+        for option in ["--fixture", "--scheme", "--tray", "--hidden", "--version", "--help"] {
             assert!(USAGE.contains(option), "option {option}");
         }
     }

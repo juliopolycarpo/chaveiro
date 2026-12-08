@@ -107,7 +107,17 @@ is marked in amber; the agent applies the same rules, so a key that goes from no
 click, with a burst, is listed but not marked. Save stays off until something changed and every setting reads the way
 the configuration file would accept it; a problem is named in place, such as
 `(keys.infra.retain): expected never | session | a duration such as 15m or 8h | received: "8 hours"`.
-`Enter` saves, `Escape` cancels, and `Tab` moves between the controls.
+The box, with **Cancel** and **Save**, stays under the list while the editor is open, so Save
+is in sight however tall the settings are; the list scrolls to the settings when the editor
+opens, and back to where it was when it closes. With the keyboard:
+
+- `Tab` goes down through the controls and ends on Cancel and Save, scrolling the list to
+  each one; `Space` picks a choice, toggles a box or presses a button.
+- `Enter` saves, wherever the keyboard is in the editor. Two controls keep their own
+  `Enter`: the field that adds an origin adds it, and a button the keyboard is on presses.
+- `Escape` cancels, except while the agent's dialog is open.
+- `Page Up`, `Page Down`, `Home` and `End` scroll the list. In a text field they stay
+  with the text.
 
 The window does not write the configuration. Save sends the policy to the agent, which:
 
@@ -232,6 +242,7 @@ fingerprints are not secrets and stay.
 | `Ctrl+L` | Lock the vault |
 | `Ctrl+1`, `Ctrl+2`, `Ctrl+3` | Vault, SSH keys, Activity |
 | `↑` `↓` in SSH keys | Move between keys |
+| `Page Up` `Page Down` `Home` `End` in SSH keys | Scroll the list, with an editor open too |
 | `Enter` / `Shift+Enter` on a key | Copy its public key / fingerprint |
 | `Space` on a key | Unlock it |
 | `Delete` on a key | Lock it |

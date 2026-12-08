@@ -6,7 +6,7 @@ import { ScrollView, Spinner } from "std-widgets.slint";
 import { Theme } from "@chaveiro/theme.slint";
 import { Actions, App, KeyRow, Tone } from "globals.slint";
 import { Badge, FlatButton, Icons, Pill, Tones } from "widgets.slint";
-import { PolicyEditor } from "policy.slint";
+import { EditorKeys, PolicyEditor, PolicyEditorFooter } from "policy.slint";
 
 component KeyCard inherits Rectangle {
     in property <KeyRow> key;
@@ -18,6 +18,13 @@ component KeyCard inherits Rectangle {
     background: Theme.raised;
     border-width: root.active ? 2px : 1px;
     border-color: root.active ? Theme.focus-ring : Theme.hairline;
+
+    // The arrows can move the keyboard to a card below the fold: the list follows it.
+    changed active => {
+        if (root.active) {
+            root.ensure-visible(ScrollBehavior.instant);
+        }
+    }
 
     VerticalLayout {
         padding: Theme.gap-wide;
@@ -161,16 +168,32 @@ component KeyCard inherits Rectangle {
 }
 
 // With the keyboard: arrows move between keys, Enter copies the public key, Shift+Enter
-// the fingerprint, Space unlocks the key, Delete locks it.
+// the fingerprint, Space unlocks the key, Delete locks it. Page Up, Page Down, Home and
+// End scroll the list.
+//
+// While a policy editor is open the pane reads the editor's keys instead, wherever its
+// focus is, in the settings or in the footer: Enter saves and Escape cancels (a button
+// that has the keyboard takes its own Enter, and the field that adds an origin takes it
+// to add one), and the keys that move between keys or act on one do nothing.
 export component KeysPane inherits Rectangle {
     in-out property <int> active-key;
 
+    // One page: the view's height, less a few lines of the page before it.
+    function scroll-by-page(direction: int) {
+        list.content-y = clamp(list.content-y - direction * (list.visible-height - 48px), min(0px, list.visible-height - list.content-height), 0px);
+    }
+
     // An editor that closes takes the keyboard with it, after a save as after a cancel:
     // the key list gets it back.
+    // The list goes back to where it was before the editor scrolled it to the settings.
+    // Where it was is kept while no editor is open: by the time a handler of the editor's
+    // opening runs, the editor has already scrolled the list.
     property <int> open-editor: App.editor-key;
+    property <length> scroll-without-editor;
     changed open-editor => {
         if (root.open-editor == -1) {
             scope.focus();
+            list.content-y = clamp(root.scroll-without-editor, min(0px, list.visible-height - list.content-height), 0px);
         }
     }
 
@@ -180,6 +203,42 @@ export component KeysPane inherits Rectangle {
 
     scope := FocusScope {
         key-pressed(event) => {
+            // A text field keeps Page Up, Page Down, Home and End for its own text.
+            if (!EditorKeys.typing) {
+                if (event.text == Key.PageDown) {
+                    root.scroll-by-page(1);
+                    return accept;
+                }
+                if (event.text == Key.PageUp) {
+                    root.scroll-by-page(-1);
+                    return accept;
+                }
+                if (event.text == Key.Home) {
+                    list.content-y = 0px;
+                    return accept;
+                }
+                if (event.text == Key.End) {
+                    list.content-y = min(0px, list.visible-height - list.content-height);
+                    return accept;
+                }
+            }
+            if (App.editor-key >= 0) {
+                if (event.text == Key.Return) {
+                    Actions.editor-save();
+                    return accept;
+                }
+                if (event.text == Key.Escape) {
+                    if (!App.editor-waiting) {
+                        Actions.editor-cancel();
+                    }
+                    return accept;
+                }
+                // The key list's own keys stay out of the editor.
+                if (event.text == Key.UpArrow || event.text == Key.DownArrow || event.text == Key.Delete || event.text == " " || event.text == "e" || event.text == "E") {
+                    return accept;
+                }
+                return reject;
+            }
             if (event.text == Key.UpArrow) {
                 root.active-key = max(0, root.active-key - 1);
                 return accept;
@@ -249,39 +308,52 @@ export component KeysPane inherits Rectangle {
                 }
             }
 
-            if App.keys.length == 0: VerticalLayout {
+            // The list is always there, so the paging keys can name it; with no key, its
+            // words sit over it.
+            Rectangle {
                 vertical-stretch: 1;
-                alignment: center;
-                padding: Theme.gap-large;
 
-                Text {
-                    text: "The agent serves no SSH keys. Add [[keys]] entries to its configuration, or keep keys in the vault.";
-                    color: Theme.muted;
-                    font-size: Theme.secondary;
-                    horizontal-alignment: center;
-                    wrap: word-wrap;
+                list := ScrollView {
+                    content-height: cards.preferred-height;
+                    changed content-y => {
+                        if (App.editor-key == -1) {
+                            root.scroll-without-editor = self.content-y;
+                        }
+                    }
+
+                    cards := VerticalLayout {
+                        width: parent.width;
+                        padding-left: Theme.gap-large;
+                        padding-right: Theme.gap-large;
+                        padding-bottom: Theme.gap-large;
+                        spacing: Theme.gap-medium;
+                        alignment: start;
+
+                        for key[index] in App.keys: KeyCard {
+                            key: key;
+                            index: index;
+                            active: scope.has-focus && index == root.active-key;
+                        }
+                    }
                 }
-            }
 
-            if App.keys.length > 0: ScrollView {
-                vertical-stretch: 1;
-                content-height: cards.preferred-height;
+                if App.keys.length == 0: VerticalLayout {
+                    alignment: center;
+                    padding: Theme.gap-large;
 
-                cards := VerticalLayout {
-                    width: parent.width;
-                    padding-left: Theme.gap-large;
-                    padding-right: Theme.gap-large;
-                    padding-bottom: Theme.gap-large;
-                    spacing: Theme.gap-medium;
-                    alignment: start;
-
-                    for key[index] in App.keys: KeyCard {
-                        key: key;
-                        index: index;
-                        active: scope.has-focus && index == root.active-key;
+                    Text {
+                        text: "The agent serves no SSH keys. Add [[keys]] entries to its configuration, or keep keys in the vault.";
+                        color: Theme.muted;
+                        font-size: Theme.secondary;
+                        horizontal-alignment: center;
+                        wrap: word-wrap;
                     }
                 }
             }
+
+            // Under the list, not in it: Cancel and Save stay in sight however far the
+            // settings above are scrolled.
+            if App.editor-key >= 0: PolicyEditorFooter { }
 
             HorizontalLayout {
                 padding-left: Theme.gap-large;

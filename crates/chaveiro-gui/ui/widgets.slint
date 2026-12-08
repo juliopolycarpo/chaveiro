@@ -72,10 +72,15 @@ export component FlatButton inherits Rectangle {
     in property <bool> enabled: true;
     // Draws the label in the brand color, for the one action that matters most.
     in property <bool> emphasized;
+    // Tab reaches the button, and Enter or Space press it. Off by default: most buttons
+    // are for the pointer, and a section's own keys act on them.
+    in property <bool> tab-stop: false;
     callback clicked();
 
     height: 30px;
     border-radius: 6px;
+    border-width: key-focus.has-focus ? 2px : 0px;
+    border-color: Theme.focus-ring;
     background: !root.enabled ? transparent : touch.pressed ? Theme.pressed : touch.has-hover ? Theme.hover : transparent;
     animate background { duration: 120ms; }
     accessible-role: button;
@@ -115,6 +120,23 @@ export component FlatButton inherits Rectangle {
             color: Theme.faint;
             font-size: Theme.caption;
             vertical-alignment: center;
+        }
+    }
+
+    key-focus := FocusScope {
+        enabled: root.tab-stop && root.enabled;
+        changed has-focus => {
+            // In a scrolled view, the keyboard's arrival brings the button into sight.
+            if (self.has-focus) {
+                root.ensure-visible(ScrollBehavior.instant);
+            }
+        }
+        key-pressed(event) => {
+            if (event.text == Key.Return || event.text == " ") {
+                root.clicked();
+                return accept;
+            }
+            reject
         }
     }
 

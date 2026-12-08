@@ -9,10 +9,9 @@
 use std::sync::PoisonError;
 use std::sync::atomic::Ordering;
 
-use chaveiro_core::engine::Prompter;
 use chaveiro_prompt_proto as proto;
 
-use super::{Agent, AskOutcome, MAX_SECRET_ATTEMPTS};
+use super::{Agent, Approver, AskOutcome, MAX_SECRET_ATTEMPTS};
 
 /// What to ask the user.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -92,9 +91,13 @@ const fn answer_required_message(ask: proto::Ask) -> &'static str {
 impl Agent {
     /// Asks the user `question`, after any dialog that is already open. `judge` sees each
     /// approving answer; `cancelled` is polled while waiting, in line and in the dialog.
+    ///
+    /// `terminal` is the terminal of the client that asked, when it offered one. It is
+    /// asked only for a typed secret, and only when no dialog can open.
     pub fn ask_question(
         &self,
         question: Question,
+        terminal: Option<&dyn Approver>,
         cancelled: &dyn Fn() -> bool,
         judge: &mut dyn FnMut(&proto::PromptResponse) -> Judgement,
     ) -> QuestionOutcome {
@@ -103,9 +106,9 @@ impl Agent {
         if cancelled() {
             return QuestionOutcome::Cancelled;
         }
-        if self.approver.available() == Prompter::Unavailable {
+        let Some((approver, _)) = self.approver_for(question.ask.needs_secret(), terminal) else {
             return QuestionOutcome::NoPrompter;
-        }
+        };
 
         let id = self.next_request_id.fetch_add(1, Ordering::Relaxed).to_string();
         let ask = question.ask;
@@ -126,7 +129,7 @@ impl Agent {
 
         let mut ended: Option<QuestionOutcome> = None;
         let mut wrong_attempts = 0;
-        let outcome = self.approver.ask(&request, cancelled, &mut |response| {
+        let outcome = approver.ask(&request, cancelled, &mut |response| {
             if response.id != id {
                 ended = Some(QuestionOutcome::Failed(format!(
                     "(prompt response): expected id {id} | received: {}",

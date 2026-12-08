@@ -27,8 +27,10 @@ use crate::origin::{Classified, HostKey, Purpose, Route, SessionBinds, Transport
 use crate::sign::{SignError, is_rsa_key_blob, sign};
 
 mod question;
+mod unlock;
 
 pub use question::{Judgement, Question, QuestionOutcome};
+pub use unlock::{KeyUnlockRefusal, KeyUnlocked};
 
 /// Wrong secrets tolerated in one dialog before the request is denied.
 const MAX_SECRET_ATTEMPTS: u32 = 3;
@@ -312,6 +314,29 @@ impl Agent {
     #[must_use]
     pub fn prompter(&self) -> Prompter {
         self.approver.available()
+    }
+
+    /// Who would ask a request's question that wants a typed secret: the dialog when it
+    /// can open, else `terminal`, the terminal the requesting client offered.
+    #[must_use]
+    pub fn prompter_with(&self, terminal: Option<&dyn Approver>) -> Prompter {
+        self.approver_for(true, terminal).map_or(Prompter::Unavailable, |(_, prompter)| prompter)
+    }
+
+    /// The approver for a question, and which kind it is. The dialog wins whenever it can
+    /// open. The terminal is a fallback for a typed secret only: its client is a program
+    /// like any other, and only a secret proves the user is there.
+    fn approver_for<'a>(
+        &'a self,
+        needs_secret: bool,
+        terminal: Option<&'a dyn Approver>,
+    ) -> Option<(&'a dyn Approver, Prompter)> {
+        match self.approver.available() {
+            Prompter::Unavailable => terminal
+                .filter(|terminal| needs_secret && terminal.available() == Prompter::Terminal)
+                .map(|terminal| (terminal, Prompter::Terminal)),
+            available => Some((&*self.approver, available)),
+        }
     }
 
     /// Replaces the settings, after a configuration load. A dialog that is already open
@@ -613,6 +638,7 @@ impl Agent {
                 }
                 Decision::Ask(plan) => {
                     let mut approved = match self.prompt(
+                        &*self.approver,
                         &entry,
                         &described,
                         context.requester,
@@ -811,9 +837,12 @@ impl Agent {
         }
     }
 
-    /// Runs one dialog. On approval returns the key material and what the user chose.
+    /// Runs one dialog through `approver`. On approval returns the key material and what
+    /// the user chose.
+    #[expect(clippy::too_many_arguments, reason = "one dialog needs all of it")]
     fn prompt(
         &self,
+        approver: &dyn Approver,
         entry: &Arc<KeyEntry>,
         described: &Described,
         requester: &Requester,
@@ -856,7 +885,7 @@ impl Agent {
         let mut approved: Option<Approved> = None;
         let mut stopped: Option<(AuditOutcome, &'static str)> = None;
         let mut wrong_attempts = 0;
-        let outcome = self.approver.ask(&request, cancelled, &mut |response| {
+        let outcome = approver.ask(&request, cancelled, &mut |response| {
             if response.id != id {
                 stopped = Some((AuditOutcome::Failed, "prompter-protocol"));
                 return proto::Verdict::Cancelled;

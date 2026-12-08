@@ -105,6 +105,13 @@ impl ScriptedApprover {
         self.0.lock().unwrap().available = available;
     }
 
+    /// A client's terminal, as the daemon offers it to a question.
+    fn terminal() -> Self {
+        let terminal = Self::new();
+        terminal.set_available(Prompter::Terminal);
+        terminal
+    }
+
     fn requests(&self) -> Vec<proto::PromptRequest> {
         self.0.lock().unwrap().requests.clone()
     }
@@ -1530,8 +1537,12 @@ fn a_question_is_shown_as_described_and_ends_when_an_answer_is_accepted() {
         Answer::secret("open sesame"),
     ]));
 
-    let outcome =
-        harness.agent.ask_question(vault_unlock_question(), &|| false, &mut judge_the_password);
+    let outcome = harness.agent.ask_question(
+        vault_unlock_question(),
+        None,
+        &|| false,
+        &mut judge_the_password,
+    );
 
     assert_eq!(outcome, QuestionOutcome::Accepted);
     let shown = &harness.approver.requests()[0];
@@ -1559,7 +1570,7 @@ fn a_question_ends_as_the_user_the_judge_or_the_prompter_ends_it() {
         if let Some(dialog) = dialog {
             harness.approver.script(dialog);
         }
-        harness.agent.ask_question(vault_unlock_question(), &|| false, judge)
+        harness.agent.ask_question(vault_unlock_question(), None, &|| false, judge)
     };
     let wrong = || Answer::secret("guess");
 
@@ -1592,13 +1603,21 @@ fn a_question_ends_as_the_user_the_judge_or_the_prompter_ends_it() {
 #[test]
 fn a_question_is_not_asked_when_nobody_can_be_asked_or_nobody_waits() {
     let harness = Harness::new();
-    let outcome =
-        harness.agent.ask_question(vault_unlock_question(), &|| true, &mut judge_the_password);
+    let outcome = harness.agent.ask_question(
+        vault_unlock_question(),
+        None,
+        &|| true,
+        &mut judge_the_password,
+    );
     assert_eq!(outcome, QuestionOutcome::Cancelled);
 
     harness.approver.set_available(Prompter::Unavailable);
-    let outcome =
-        harness.agent.ask_question(vault_unlock_question(), &|| false, &mut judge_the_password);
+    let outcome = harness.agent.ask_question(
+        vault_unlock_question(),
+        None,
+        &|| false,
+        &mut judge_the_password,
+    );
     assert_eq!(outcome, QuestionOutcome::NoPrompter);
 
     assert!(harness.approver.requests().is_empty());
@@ -1616,8 +1635,8 @@ fn a_question_waits_for_the_dialog_of_a_signature() {
     let (started, start) = std::sync::mpsc::channel();
     let question = std::thread::spawn(move || {
         start.recv().unwrap();
-        let ended =
-            agent.ask_question(vault_unlock_question(), &|| false, &mut |_| Judgement::Accept);
+        let ended = agent
+            .ask_question(vault_unlock_question(), None, &|| false, &mut |_| Judgement::Accept);
         *outcome.lock().unwrap() = Some(ended);
     });
     // While the signature's dialog is open the question is started and has to wait: the
@@ -1661,4 +1680,259 @@ fn question_outcomes_have_audit_reasons() {
 fn system_clock_moves_forward() {
     let first = SystemClock.now();
     assert!(SystemClock.now() >= first);
+}
+
+#[test]
+fn a_secret_question_goes_to_the_terminal_only_when_no_dialog_can_open() {
+    let harness = Harness::new();
+    let terminal = ScriptedApprover::terminal();
+    harness.approver.answer(Answer::secret("open sesame"));
+    let outcome = harness.agent.ask_question(
+        vault_unlock_question(),
+        Some(&terminal),
+        &|| false,
+        &mut judge_the_password,
+    );
+    assert_eq!(outcome, QuestionOutcome::Accepted);
+    assert_eq!(harness.approver.requests().len(), 1, "(dialog available): expected the dialog");
+    assert!(terminal.requests().is_empty(), "(dialog available): expected no terminal ask");
+
+    harness.approver.set_available(Prompter::Unavailable);
+    terminal.script(Dialog::Answers(vec![Answer::secret("guess"), Answer::secret("open sesame")]));
+    let outcome = harness.agent.ask_question(
+        vault_unlock_question(),
+        Some(&terminal),
+        &|| false,
+        &mut judge_the_password,
+    );
+    assert_eq!(outcome, QuestionOutcome::Accepted);
+    let asked = terminal.requests();
+    assert_eq!(asked.len(), 1);
+    assert_eq!(
+        (asked[0].ask, &asked[0].action),
+        (proto::Ask::MasterPassword, &proto::Action::Unlock)
+    );
+    assert_eq!(
+        terminal.verdicts(),
+        [
+            proto::Verdict::Rejected { message: "Wrong master password. Try again.".to_owned() },
+            proto::Verdict::Accepted,
+        ]
+    );
+}
+
+#[test]
+fn the_terminal_never_answers_a_yes_and_counts_wrong_secrets_like_the_dialog() {
+    let harness = Harness::new();
+    harness.approver.set_available(Prompter::Unavailable);
+    let terminal = ScriptedApprover::terminal();
+    let confirm = Question { ask: proto::Ask::Confirm, ..vault_unlock_question() };
+
+    let outcome =
+        harness.agent.ask_question(confirm, Some(&terminal), &|| false, &mut |_| Judgement::Accept);
+
+    assert_eq!(outcome, QuestionOutcome::NoPrompter);
+    assert!(terminal.requests().is_empty(), "(confirm): expected the terminal never asked");
+
+    let wrong = || Answer::secret("guess");
+    terminal.script(Dialog::Answers(vec![wrong(), wrong(), wrong()]));
+    let outcome = harness.agent.ask_question(
+        vault_unlock_question(),
+        Some(&terminal),
+        &|| false,
+        &mut judge_the_password,
+    );
+    assert_eq!(outcome, QuestionOutcome::TooManyAttempts);
+}
+
+#[test]
+fn the_prompter_for_a_secret_is_the_dialog_then_the_terminal_then_nobody() {
+    let harness = Harness::new();
+    let terminal = ScriptedApprover::terminal();
+    assert_eq!(harness.agent.prompter_with(Some(&terminal)), Prompter::Graphical);
+    harness.approver.set_available(Prompter::Unavailable);
+    assert_eq!(harness.agent.prompter_with(Some(&terminal)), Prompter::Terminal);
+    assert_eq!(harness.agent.prompter_with(None), Prompter::Unavailable);
+    // A terminal that cannot be asked after all is no fallback.
+    terminal.set_available(Prompter::Unavailable);
+    assert_eq!(harness.agent.prompter_with(Some(&terminal)), Prompter::Unavailable);
+}
+
+/// A key `work` from the encrypted fixture, gate `none`, kept 8 hours by default and for
+/// the session at most, with no dialog able to open.
+fn headless_with_a_key() -> Harness {
+    let harness = Harness::with_key("id_ed25519", policy(Gate::None, Retention::For(EIGHT_HOURS)));
+    harness.approver.set_available(Prompter::Unavailable);
+    harness
+}
+
+fn unlock_work(
+    harness: &Harness,
+    wanted: Option<Retention>,
+    terminal: Option<&ScriptedApprover>,
+) -> Result<KeyUnlocked, KeyUnlockRefusal> {
+    let terminal = terminal.map(|terminal| terminal as &dyn Approver);
+    harness.agent.unlock_key("work", wanted, &requester(7, "chaveiro", false), terminal, &|| false)
+}
+
+#[test]
+fn ssh_unlock_in_a_terminal_keeps_the_key_as_a_signature_would() {
+    let harness = headless_with_a_key();
+    let terminal = ScriptedApprover::terminal();
+    terminal.script(Dialog::Answers(vec![Answer::secret("guess"), Answer::secret(PASSPHRASE)]));
+
+    let unlocked = unlock_work(&harness, None, Some(&terminal));
+
+    assert_eq!(unlocked, Ok(KeyUnlocked::Now(Retention::For(EIGHT_HOURS))));
+    let asked = &terminal.requests()[0];
+    assert_eq!((asked.ask, &asked.action), (proto::Ask::Passphrase, &proto::Action::Unlock));
+    assert_eq!(asked.retention.as_ref().map(|offer| offer.default.as_str()), Some("8h"));
+    assert_eq!(asked.burst_seconds, None);
+    assert_eq!(
+        harness.agent.statuses()[0].state,
+        KeyState::Unlocked { remaining: Some(EIGHT_HOURS) }
+    );
+    let record = harness.audit.last();
+    assert_eq!((record.action, record.outcome), (AuditAction::Unlock, AuditOutcome::Allowed));
+    assert_eq!(
+        (record.subject.as_deref(), record.approval.as_deref(), record.origin.as_deref()),
+        (Some("work"), Some("passphrase"), Some("local"))
+    );
+    assert_eq!(record.process.map(|process| process.pid), Some(7));
+
+    // With gate `none` the key now signs with nobody to ask.
+    let blob = ed25519();
+    let data = sshsig_data("git");
+    assert_signed(&call(&mut harness.local(), sign_request(&blob, &data, 0)), &blob, &data);
+    assert_eq!(harness.audit.last().approval.as_deref(), Some("none"));
+
+    // A second unlock asks nothing.
+    assert_eq!(
+        unlock_work(&harness, None, Some(&terminal)),
+        Ok(KeyUnlocked::Already { remaining: Some(EIGHT_HOURS) })
+    );
+    assert_eq!(terminal.requests().len(), 1);
+
+    // The retention runs out as any other: the sweep wipes the key.
+    harness.clock.advance(EIGHT_HOURS);
+    harness.agent.sweep();
+    assert_eq!(harness.agent.statuses()[0].state, KeyState::Locked);
+}
+
+#[test]
+fn ssh_unlock_for_a_shorter_time_offers_no_more_than_that() {
+    let eight_hours = Retention::For(EIGHT_HOURS);
+    let capped = KeyPolicy { max_retain: eight_hours, ..policy(Gate::Confirm, eight_hours) };
+    let harness = Harness::with_key("id_ed25519", capped);
+    let hour = Retention::For(Duration::from_secs(3600));
+    harness.approver.answer(Answer { retention: Some("8h"), ..Answer::secret(PASSPHRASE) });
+
+    // A dialog's pick above the ceiling falls back to the default, as for a signature.
+    assert_eq!(unlock_work(&harness, Some(hour), None), Ok(KeyUnlocked::Now(hour)));
+    let offer = harness.approver.requests()[0].retention.clone().unwrap();
+    assert_eq!(offer.default, "1h");
+    assert_eq!(offer.choices, ["never", "15m", "1h"]);
+
+    // More than the policy allows is cut to its ceiling.
+    harness.agent.lock(None);
+    harness.approver.answer(Answer::secret(PASSPHRASE));
+    let week = Retention::For(Duration::from_secs(7 * 24 * 3600));
+    assert_eq!(unlock_work(&harness, Some(week), None), Ok(KeyUnlocked::Now(eight_hours)));
+}
+
+#[test]
+fn ssh_unlock_refuses_what_it_cannot_or_must_not_unlock_and_records_why() {
+    let terminal = ScriptedApprover::terminal();
+    let cases: [(KeyPolicy, Option<&ScriptedApprover>, KeyUnlockRefusal); 4] = [
+        (
+            KeyPolicy { prompt: PromptMode::GuiOnly, ..policy(Gate::None, Retention::Session) },
+            Some(&terminal),
+            KeyUnlockRefusal::GuiOnly,
+        ),
+        (
+            policy(Gate::Passphrase, Retention::Never),
+            Some(&terminal),
+            KeyUnlockRefusal::RetainsNothing,
+        ),
+        (
+            policy(Gate::Confirm, Retention::Never),
+            Some(&terminal),
+            KeyUnlockRefusal::RetainsNothing,
+        ),
+        (policy(Gate::None, Retention::Session), None, KeyUnlockRefusal::NoPrompter),
+    ];
+    for (key_policy, offered, expected) in cases {
+        let harness = Harness::with_key("id_ed25519", key_policy);
+        harness.approver.set_available(Prompter::Unavailable);
+
+        assert_eq!(unlock_work(&harness, None, offered), Err(expected));
+
+        let record = harness.audit.last();
+        assert_eq!(
+            (record.action, record.outcome, record.reason.as_deref()),
+            (AuditAction::Unlock, AuditOutcome::Refused, Some(expected.audit_reason())),
+            "(ssh unlock): expected the refusal recorded | received for {expected:?}: {record:?}"
+        );
+        assert_eq!(harness.agent.statuses()[0].state, KeyState::Locked);
+    }
+    assert!(terminal.requests().is_empty(), "(refusals): expected nothing asked");
+
+    // A gui-only key is unlocked in the dialog when one can open.
+    let harness = Harness::with_key(
+        "id_ed25519",
+        KeyPolicy { prompt: PromptMode::GuiOnly, ..policy(Gate::None, Retention::Session) },
+    );
+    harness.approver.answer(Answer::secret(PASSPHRASE));
+    assert_eq!(
+        unlock_work(&harness, None, Some(&terminal)),
+        Ok(KeyUnlocked::Now(Retention::Session))
+    );
+}
+
+#[test]
+fn ssh_unlock_names_a_key_it_does_not_serve_or_cannot_unlock() {
+    let mut harness = Harness::new();
+    let plain = harness.entry("plain", "id_ed25519_plain", policy(Gate::None, Retention::Session));
+    harness.agent.replace_keys(vec![plain]);
+    let ask =
+        |name: &str| harness.agent.unlock_key(name, None, &Requester::default(), None, &|| false);
+    assert_eq!(ask("work"), Err(KeyUnlockRefusal::UnknownKey));
+    assert_eq!(harness.audit.last().reason.as_deref(), Some("unknown-key"));
+    assert_eq!(ask("plain"), Err(KeyUnlockRefusal::Unprotected));
+    assert_eq!(
+        harness.audit.last().subject_id.as_deref().map(|id| id.starts_with("SHA256:")),
+        Some(true)
+    );
+
+    let (vault, _) = harness_with_sealed_vault_key(KeyPolicy::vault_default());
+    let refused = vault.agent.unlock_key("deploy", None, &Requester::default(), None, &|| false);
+    assert_eq!(refused, Err(KeyUnlockRefusal::VaultKey));
+    assert_eq!(vault.audit.last().reason.as_deref(), Some("vault-key"));
+}
+
+#[test]
+fn ssh_unlock_that_the_user_does_not_finish_leaves_the_key_locked() {
+    let harness = headless_with_a_key();
+    let terminal = ScriptedApprover::terminal();
+    let wrong = || Answer::secret("guess");
+    terminal.script(Dialog::Answers(vec![wrong(), wrong(), wrong()]));
+
+    let refused = unlock_work(&harness, None, Some(&terminal));
+
+    assert_eq!(refused, Err(KeyUnlockRefusal::NotApproved("too-many-attempts")));
+    let record = harness.audit.last();
+    assert_eq!(
+        (record.outcome, record.reason.as_deref()),
+        (AuditOutcome::Denied, Some("too-many-attempts"))
+    );
+    assert_eq!(harness.agent.statuses()[0].state, KeyState::Locked);
+
+    terminal.script(Dialog::TimedOut);
+    assert_eq!(
+        unlock_work(&harness, None, Some(&terminal)),
+        Err(KeyUnlockRefusal::NotApproved("timeout"))
+    );
+    let gone =
+        harness.agent.unlock_key("work", None, &Requester::default(), Some(&terminal), &|| true);
+    assert_eq!(gone, Err(KeyUnlockRefusal::NotApproved("cancelled")));
 }

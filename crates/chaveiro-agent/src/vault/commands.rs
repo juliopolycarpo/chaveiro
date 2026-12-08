@@ -229,7 +229,7 @@ pub(crate) fn unlock(
     // The dialog of a signature may unlock the vault while this request waits behind it:
     // then there is nothing left to ask.
     let no_longer_needed = || (caller.hung_up)() || vault.service.state().is_unlocked();
-    let outcome = state.agent.ask_question(question, &no_longer_needed, &mut |response| {
+    let outcome = state.agent.ask_question(question, None, &no_longer_needed, &mut |response| {
         judge_master_password(vault, response)
     });
 

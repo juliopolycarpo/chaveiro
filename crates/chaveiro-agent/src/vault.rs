@@ -233,8 +233,9 @@ pub enum SyncError {
     /// The server ended the session: a login comes first. What is on the device stays
     /// usable.
     LoginRequired(String),
-    /// The account was locked, logged out or synced by someone else while the server
-    /// answered. Nothing was applied, and nothing is wrong.
+    /// The account was locked or logged out before the sync started, or locked, logged
+    /// out or synced by someone else while the server answered. Nothing was applied, and
+    /// nothing is wrong.
     Superseded(String),
     /// Anything else, in words that name what was expected and what was found.
     Unavailable(String),
@@ -521,8 +522,18 @@ impl VaultService {
     }
 
     fn sync_once(&self) -> Result<(), SyncError> {
-        // Each guard is dropped at the end of its statement, so the fetch runs unlocked.
-        let fetch = self.account().start_sync()?;
+        // Each guard is dropped at the end of its statement or block, so the fetch runs
+        // unlocked.
+        let fetch = {
+            let mut account = self.account();
+            // Whoever asked saw the vault unlocked; a lock or logout may have come since.
+            // There is then no vault to sync, which is not a sync that failed.
+            let state = account.state();
+            if !state.is_unlocked() {
+                return Err(SyncError::Superseded(not_unlocked_for_sync(&state)));
+            }
+            account.start_sync()?
+        };
         let fetched = fetch();
         self.account().finish_sync(fetched)
     }
@@ -697,6 +708,17 @@ impl VaultService {
 
 /// The policy of a vault key: what the item carries, or the default of a vault key while
 /// nothing vouches for the item (`None`), made stricter by the local entry.
+/// What a sync says of an account that is not unlocked when it starts. The email stays
+/// out: the text goes to the log.
+fn not_unlocked_for_sync(state: &VaultState) -> String {
+    let received = match state {
+        VaultState::LoggedOut { .. } => "logged out",
+        VaultState::Locked { .. } => "locked",
+        VaultState::Unlocked { .. } => "unlocked",
+    };
+    format!("(sync): expected the account unlocked | received: {received}")
+}
+
 fn effective_policy(carried: Option<KeyPolicy>, tighten: &PolicyOverride) -> KeyPolicy {
     carried.unwrap_or_else(KeyPolicy::vault_default).tightened_by(tighten)
 }
@@ -1552,12 +1574,6 @@ pub(crate) mod tests {
         let account = FakeVaultAccount::locked().with_key("item-1", "deploy", strict_policy());
         let server = account.server();
         let (service, changes) = service(account);
-        assert_eq!(
-            service.sync(),
-            Err(SyncError::Unavailable(
-                "(sync): expected the account unlocked | received: locked".into()
-            ))
-        );
         service.prove_password(MASTER_PASSWORD).unwrap();
         let before = service.last_sync();
         server.hold_only_the_rsa_key("item-2", "backup", KeyPolicy::vault_default());
@@ -1600,6 +1616,42 @@ pub(crate) mod tests {
         assert_eq!(service.sync_problem(), None);
         assert_eq!(changes.try_recv(), Ok(VaultChange::Locked));
         assert!(changes.try_recv().is_err(), "(late sync): expected no change announced");
+    }
+
+    /// The sync after an unlock runs on its own thread: a lock can land between its look
+    /// at the state and its start.
+    #[test]
+    fn a_sync_of_a_vault_locked_before_it_starts_is_not_a_failure() {
+        let account = FakeVaultAccount::locked();
+        let server = account.server();
+        let (service, changes) = service(account);
+        service.prove_password(MASTER_PASSWORD).unwrap();
+        assert!(service.lock());
+        while changes.try_recv().is_ok() {}
+
+        assert_eq!(
+            service.sync(),
+            Err(SyncError::Superseded(
+                "(sync): expected the account unlocked | received: locked".into()
+            ))
+        );
+
+        assert_eq!(service.sync_problem(), None);
+        assert!(changes.try_recv().is_err(), "(refused sync): expected no change announced");
+        assert_eq!(server.syncs_started(), 0, "(refused sync): expected the server not asked");
+    }
+
+    #[test]
+    fn not_unlocked_for_sync_names_the_state_and_no_account() {
+        let locked = VaultState::Locked { email: "ana@example.com".into(), login_required: false };
+        assert_eq!(
+            not_unlocked_for_sync(&locked),
+            "(sync): expected the account unlocked | received: locked"
+        );
+        assert_eq!(
+            not_unlocked_for_sync(&VaultState::LoggedOut { reason: Some("a reason".into()) }),
+            "(sync): expected the account unlocked | received: logged out"
+        );
     }
 
     #[test]

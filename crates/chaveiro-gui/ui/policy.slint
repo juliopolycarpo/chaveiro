@@ -431,6 +431,16 @@ export component PolicyEditorFooter inherits Rectangle {
                 spacing: 2px;
                 alignment: start;
 
+                // The list scrolls the card's own header out of sight when the settings
+                // are taller than the view: this says whose policy Save would change.
+                Text {
+                    text: "Policy of " + App.keys[App.editor-key].name;
+                    color: Theme.muted;
+                    font-size: Theme.caption;
+                    font-weight: 600;
+                    overflow: elide;
+                }
+
                 if App.editor-problems != "": Text {
                     text: App.editor-problems;
                     color: Theme.danger;

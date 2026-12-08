@@ -55,6 +55,24 @@ export struct KeyRow {
     state: string,
     policy: string,
     origins: string,
+    // The agent can edit its policy: the card offers "Edit policy".
+    editable: bool,
+    // Why the policy cannot be edited now; empty when it can.
+    edit-blocked: string,
+}
+
+// One choice of the policy editor: a segment or a toggle.
+export struct Choice {
+    label: string,
+    explanation: string,
+    selected: bool,
+    enabled: bool,
+}
+
+// One line of what a policy edit changes.
+export struct ChangeLine {
+    text: string,
+    loosens: bool,
 }
 
 export struct ActivityRow {
@@ -133,6 +151,30 @@ export global App {
     // Some key offers an unlock: the keyboard hint names Space.
     in property <bool> any-key-can-unlock;
 
+    // The policy editor: the index of the key it is open on, or -1.
+    in property <int> editor-key: -1;
+    in property <[Choice]> editor-gates;
+    // What the chosen gate means.
+    in property <string> editor-gate-note;
+    in property <[Choice]> editor-retain;
+    // Typed text is two-way: the field writes what the user types, the host what it keeps.
+    in-out property <string> editor-retain-text;
+    in property <[Choice]> editor-max-retain;
+    in-out property <string> editor-max-retain-text;
+    in property <[Choice]> editor-relock;
+    in property <[string]> editor-origins;
+    in-out property <string> editor-origin-text;
+    in property <string> editor-origin-problem;
+    in property <Choice> editor-gui-only;
+    in property <Choice> editor-burst;
+    in property <[ChangeLine]> editor-summary;
+    in property <bool> editor-loosens;
+    in property <string> editor-problems;
+    in property <string> editor-ceiling;
+    in property <bool> editor-can-save;
+    in property <bool> editor-waiting;
+    in property <string> editor-failure;
+
     in property <ActivityScreen> activity-screen;
     in property <string> activity-problem;
     in property <[ActivityRow]> activity-rows;
@@ -175,6 +217,18 @@ export global Actions {
     callback lock-all-keys();
     // Copy the fingerprint (true) or the public key (false) of a key.
     callback copy-key(int, bool);
+    // Opens the policy editor on a key.
+    callback edit-policy(int);
+    // A segment of the editor: "gate", "retain" or "max-retain", and its index.
+    callback editor-choose(string, int);
+    // Typed text: "retain", "max-retain" or "origin".
+    callback editor-text(string, string);
+    // A toggle: "relock" (with its index), "gui-only" or "burst".
+    callback editor-toggle(string, int, bool);
+    callback editor-remove-origin(int);
+    callback editor-add-origin();
+    callback editor-save();
+    callback editor-cancel();
 
     callback activity-search(string);
     // Show only the refused records (true) or all of them (false).

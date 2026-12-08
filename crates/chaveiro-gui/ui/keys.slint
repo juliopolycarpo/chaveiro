@@ -6,12 +6,15 @@ import { ScrollView, Spinner } from "std-widgets.slint";
 import { Theme } from "@chaveiro/theme.slint";
 import { Actions, App, KeyRow, Tone } from "globals.slint";
 import { Badge, FlatButton, Icons, Pill, Tones } from "widgets.slint";
+import { PolicyEditor } from "policy.slint";
 
 component KeyCard inherits Rectangle {
     in property <KeyRow> key;
     in property <int> index;
     // The keyboard is on this card.
     in property <bool> active;
+    // The policy editor under this card closed.
+    callback editor-done();
 
     border-radius: Theme.radius;
     background: Theme.raised;
@@ -135,6 +138,30 @@ component KeyCard inherits Rectangle {
                     indeterminate: true;
                 }
             }
+
+            // An agent older than policy editing offers none.
+            if root.key.editable && App.editor-key != root.index: FlatButton {
+                icon: Icons.caution;
+                label: "Edit policy";
+                hint: "E";
+                enabled: root.key.edit-blocked == "" && !App.editor-waiting;
+                clicked => {
+                    Actions.edit-policy(root.index);
+                }
+            }
+        }
+
+        if root.key.editable && root.key.edit-blocked != "": Text {
+            text: "Policy: " + root.key.edit-blocked + ".";
+            color: Theme.faint;
+            font-size: Theme.caption;
+            wrap: word-wrap;
+        }
+
+        if App.editor-key == root.index: PolicyEditor {
+            done => {
+                root.editor-done();
+            }
         }
     }
 }
@@ -168,6 +195,10 @@ export component KeysPane inherits Rectangle {
             }
             if (event.text == " ") {
                 Actions.unlock-key(root.active-key);
+                return accept;
+            }
+            if (event.text == "e" || event.text == "E") {
+                Actions.edit-policy(root.active-key);
                 return accept;
             }
             reject
@@ -245,6 +276,9 @@ export component KeysPane inherits Rectangle {
                         key: key;
                         index: index;
                         active: scope.has-focus && index == root.active-key;
+                        editor-done => {
+                            scope.focus();
+                        }
                     }
                 }
             }
@@ -256,7 +290,7 @@ export component KeysPane inherits Rectangle {
 
                 Text {
                     text: "↑ ↓ choose a key · Enter copies its public key · Shift+Enter its fingerprint"
-                        + (App.any-key-can-unlock ? " · Space unlocks it" : "") + " · Delete locks it";
+                        + (App.any-key-can-unlock ? " · Space unlocks it" : "") + " · Delete locks it · E edits its policy";
                     color: Theme.faint;
                     font-size: Theme.caption;
                     vertical-alignment: center;

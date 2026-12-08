@@ -1416,3 +1416,101 @@ fn the_view_reads_ages_against_the_clock_it_is_given() {
         "(nothing opened): expected no detail"
     );
 }
+
+/// The standard fixture with `adjust` applied, its dialogs answered at once.
+fn fixture_with(adjust: impl FnOnce(&mut Scenario)) -> FixtureDaemon {
+    let directory = Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures/vault");
+    FixtureDaemon::with_scenario(&directory, |scenario| {
+        scenario.dialog_ms = 0;
+        adjust(scenario);
+    })
+    .unwrap_or_else(|message| panic!("{message}"))
+}
+
+fn key_index(model: &AppModel, name: &str) -> usize {
+    model
+        .keys()
+        .iter()
+        .position(|key| key.name == name)
+        .unwrap_or_else(|| panic!("(standard fixture): expected the key {name}"))
+}
+
+/// Carries out the editor's save against `daemon`, as the worker would.
+fn finish_policy_save(
+    model: &mut AppModel,
+    daemon: &FixtureDaemon,
+    effects: &[Effect],
+    now: Instant,
+) -> Vec<Effect> {
+    let job = the_job(effects);
+    let outcome = daemon.call(&job.request());
+    model.apply(Event::Finished { job, outcome }, now)
+}
+
+#[test]
+fn a_policy_edit_waits_for_the_dialog_and_saves() {
+    let (mut model, _, now) = new_model();
+    let daemon = fixture_with(|_| {});
+    model.apply(poll_once(&daemon), now);
+    let infra = key_index(&model, "infra");
+    assert!(model.view(now).keys.rows[infra].editable);
+    model.open_policy_editor(infra);
+    model.edit_policy(PolicyEdit::Retain(2));
+    let effects = model.save_policy();
+    assert!(matches!(the_job(&effects), Job::SetPolicy { ref key, .. } if key == "infra"));
+
+    let keys = model.view(now).keys;
+    let (index, editor) = keys.editor.clone().expect("(waiting): expected the editor open");
+    assert_eq!(index, infra);
+    assert!(editor.waiting && !editor.can_save);
+    assert_eq!(
+        keys.notice,
+        Some((Tone::Neutral, "Answer the chaveiro dialog to save the policy of infra.".into()))
+    );
+    assert!(!model.close_policy_editor(), "(waiting): expected Esc to keep the editor");
+
+    assert_eq!(finish_policy_save(&mut model, &daemon, &effects, now), [Effect::PollNow]);
+    let keys = model.view(now).keys;
+    assert_eq!(keys.editor, None);
+    assert_eq!(keys.notice, Some((Tone::Good, "Saved the policy of infra.".into())));
+    assert_eq!(model.keys()[infra].policy.retain, "1h");
+}
+
+#[test]
+fn a_denied_policy_edit_keeps_the_draft_and_says_why_in_place() {
+    let (mut model, _, now) = new_model();
+    let daemon = fixture_with(|scenario| scenario.policy_answers = vec!["deny".into()]);
+    model.apply(poll_once(&daemon), now);
+    model.open_policy_editor(key_index(&model, "infra"));
+    model.edit_policy(PolicyEdit::Gate(0));
+    let effects = model.save_policy();
+    finish_policy_save(&mut model, &daemon, &effects, now);
+
+    let (_, editor) = model.view(now).keys.editor.expect("(denied): expected the editor kept");
+    assert!(editor.failure.contains("not approved"), "received: {}", editor.failure);
+    assert!(editor.can_save && editor.loosens);
+    assert_eq!(model.keys()[key_index(&model, "infra")].policy.gate, "confirm");
+    assert!(model.close_policy_editor());
+}
+
+#[test]
+fn an_older_agent_offers_no_policy_editor() {
+    let (mut model, now) = unlocked_model_with(|scenario| scenario.without_events = true);
+    assert!(model.view(now).keys.rows.iter().all(|row| !row.editable));
+    model.open_policy_editor(0);
+    assert_eq!(model.view(now).keys.editor, None);
+}
+
+#[test]
+fn a_vault_key_editor_closes_when_the_vault_locks() {
+    let (mut model, _, now) = new_model();
+    let daemon = fixture_with(|_| {});
+    model.apply(poll_once(&daemon), now);
+    model.open_policy_editor(key_index(&model, "deploy"));
+    assert!(model.view(now).keys.editor.is_some());
+    daemon.call(&Request::VaultLock).unwrap();
+    model.apply(poll_once(&daemon), now);
+    assert_eq!(model.view(now).keys.editor, None);
+    let deploy = &model.view(now).keys.rows[key_index(&model, "deploy")];
+    assert!(!deploy.edit_blocked.is_empty());
+}

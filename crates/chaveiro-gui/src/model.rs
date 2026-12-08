@@ -24,6 +24,7 @@ use crate::catalog::{Catalog, FolderFilter};
 use crate::clipboard::{CLEAR_AFTER, ClearOutcome, ClipboardWatch, SecretClipboard};
 use crate::daemon::DaemonError;
 use crate::fields::{FieldLook, FieldSource, FieldSpec, fields_of, item_type_words};
+use crate::policy_editor::{EditorPhase, PolicyEdit, PolicyEditor};
 use crate::view::{
     ActivityRowView, ConnectionView, DetailView, FieldView, FooterLine, FooterView, KeyView,
     KeysView, Tone, TrayView, VaultScreen, VaultView, View,
@@ -215,6 +216,8 @@ pub struct AppModel {
     keys_notice: Option<Notice>,
     /// The key whose unlock waits for the daemon's dialog. One at a time.
     key_unlocking: Option<String>,
+    /// The policy editor, open on one key.
+    policy_editor: Option<PolicyEditor>,
 
     activity: ActivityLog,
 
@@ -253,6 +256,7 @@ impl AppModel {
             ask_email: false,
             keys_notice: None,
             key_unlocking: None,
+            policy_editor: None,
             activity: ActivityLog::default(),
             clipboard,
             clipboard_watch: ClipboardWatch::new(),
@@ -343,6 +347,7 @@ impl AppModel {
                     self.connection = Connection::Down(error);
                     self.forget_vault();
                     self.keys.clear();
+                    self.close_editor_of_a_key_gone();
                     self.activity.forget();
                 }
                 Vec::new()
@@ -413,6 +418,7 @@ impl AppModel {
         self.connection = Connection::Up;
         if let Some(keys) = keys {
             self.keys = keys;
+            self.close_editor_of_a_key_gone();
         }
         let vault = status.vault.clone();
         self.status = Some(status);
@@ -510,6 +516,7 @@ impl AppModel {
                 vec![Effect::PollNow]
             }
             Job::UnlockKey { key } => self.key_unlock_finished(&key, outcome, now),
+            Job::SetPolicy { key, .. } => self.policy_save_finished(&key, outcome, now),
             Job::FetchActivity => {
                 self.activity.finished(outcome);
                 // The log may have grown while the answer was on its way.
@@ -636,6 +643,102 @@ impl AppModel {
             }
         });
         vec![Effect::PollNow]
+    }
+
+    /// Opens the policy editor on the key at `index`, closing any other one that is not
+    /// waiting for the dialog. Nothing opens for a key whose agent cannot edit policies.
+    pub fn open_policy_editor(&mut self, index: usize) {
+        if self.policy_saving() {
+            return;
+        }
+        self.policy_editor = self.keys.get(index).and_then(PolicyEditor::open);
+    }
+
+    /// The editor's save waits for the daemon's dialog.
+    fn policy_saving(&self) -> bool {
+        self.policy_editor.as_ref().is_some_and(|editor| editor.phase() == &EditorPhase::Waiting)
+    }
+
+    /// Takes in a change the user made in the policy editor.
+    pub fn edit_policy(&mut self, edit: PolicyEdit) {
+        if let Some(editor) = &mut self.policy_editor {
+            editor.apply(edit);
+        }
+    }
+
+    /// Closes the policy editor, unless its save waits for the dialog. True when it closed.
+    pub fn close_policy_editor(&mut self) -> bool {
+        if self.policy_saving() {
+            return false;
+        }
+        self.policy_editor.take().is_some()
+    }
+
+    /// Sends the editor's draft to the daemon, which asks in its own dialog and writes the
+    /// configuration. The window waits as long as the dialog is up, with no timer of its own.
+    pub fn save_policy(&mut self) -> Vec<Effect> {
+        let Some(editor) = &mut self.policy_editor else { return Vec::new() };
+        let Some(policy) = editor.save() else { return Vec::new() };
+        self.keys_notice = None;
+        vec![Effect::Run(Job::SetPolicy { key: editor.key().to_owned(), policy: Box::new(policy) })]
+    }
+
+    fn policy_save_finished(
+        &mut self,
+        name: &str,
+        outcome: Result<Response, DaemonError>,
+        now: Instant,
+    ) -> Vec<Effect> {
+        let Some(editor) = self.policy_editor.as_mut().filter(|editor| editor.key() == name) else {
+            return vec![Effect::PollNow];
+        };
+        match outcome {
+            Ok(Response::SshPolicySet { key, changes }) => {
+                let served = key.name.clone();
+                if let Some(held) = self.keys.iter_mut().find(|held| held.name == name) {
+                    *held = *key;
+                }
+                self.policy_editor = None;
+                let text = if changes.is_empty() {
+                    format!("The policy of {served} already said that.")
+                } else {
+                    format!("Saved the policy of {served}.")
+                };
+                self.keys_notice = Some(Notice::passing(Tone::Good, text, now));
+            }
+            Ok(_) => editor.failed("The agent answered with something else.".to_owned()),
+            Err(error) => {
+                let text = match &error {
+                    DaemonError::Refused(refusal) if refusal.code == ErrorCode::NotApproved => {
+                        "Not saved: the dialog was not approved. The configuration is unchanged."
+                            .to_owned()
+                    }
+                    DaemonError::Refused(refusal) if refusal.code == ErrorCode::UnknownRequest => {
+                        "This agent is too old to edit policies; update it.".to_owned()
+                    }
+                    _ => words::refusal_words(&format!("save the policy of {name}"), &error),
+                };
+                editor.failed(text);
+            }
+        }
+        vec![Effect::PollNow]
+    }
+
+    /// A poll may drop the edited key, or its editing: the editor closes, unless its save
+    /// waits for the dialog, whose answer decides.
+    fn close_editor_of_a_key_gone(&mut self) {
+        if self.policy_saving() {
+            return;
+        }
+        let still_editable = self.policy_editor.as_ref().is_some_and(|editor| {
+            self.keys.iter().any(|key| {
+                key.name == editor.key()
+                    && key.policy_edit.as_ref().is_some_and(|edit| edit.blocked.is_none())
+            })
+        });
+        if !still_editable {
+            self.policy_editor = None;
+        }
     }
 
     /// Unlocks the key at `index` of the key list. The daemon asks for its secret in its
@@ -1523,14 +1626,29 @@ impl AppModel {
                     state: words::key_state_words(key),
                     policy: words::policy_words(key),
                     origins: words::origins_words(key),
+                    // An agent older than policy editing says nothing of it.
+                    editable: key.policy_edit.is_some(),
+                    edit_blocked: key
+                        .policy_edit
+                        .as_ref()
+                        .and_then(|edit| edit.blocked.clone())
+                        .unwrap_or_default(),
                 })
                 .collect(),
+            editor: self.policy_editor.as_ref().and_then(|editor| {
+                let index = self.keys.iter().position(|key| key.name == editor.key())?;
+                Some((index, editor.view()))
+            }),
             // While a dialog is up, the line says where the user is expected.
-            notice: match &self.key_unlocking {
-                Some(name) => {
+            notice: match (&self.key_unlocking, &self.policy_editor) {
+                (Some(name), _) => {
                     Some((Tone::Neutral, format!("Answer the chaveiro dialog to unlock {name}.")))
                 }
-                None => self
+                (None, Some(editor)) if editor.phase() == &EditorPhase::Waiting => Some((
+                    Tone::Neutral,
+                    format!("Answer the chaveiro dialog to save the policy of {}.", editor.key()),
+                )),
+                (None, _) => self
                     .keys_notice
                     .as_ref()
                     .filter(|notice| notice.live(now))

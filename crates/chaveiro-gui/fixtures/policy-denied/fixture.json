@@ -1,0 +1,7 @@
+{
+  "base": "../vault",
+  "dialog_ms": 1500,
+  "sync_ms": 1200,
+  "gate": "confirm",
+  "policy_answers": ["deny"]
+}

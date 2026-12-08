@@ -212,6 +212,10 @@ pub struct KeyView {
     pub policy: String,
     /// Where requests may come from.
     pub origins: String,
+    /// The agent can edit its policy: the card offers "Edit policy".
+    pub editable: bool,
+    /// Why its policy cannot be edited now; empty when it can.
+    pub edit_blocked: String,
 }
 
 /// The SSH keys section.
@@ -219,6 +223,8 @@ pub struct KeyView {
 pub struct KeysView {
     /// The keys.
     pub rows: Vec<KeyView>,
+    /// The policy editor, and the index of the key it is open on.
+    pub editor: Option<(usize, crate::policy_editor::PolicyEditorView)>,
     /// The outcome of the last lock, while it matters.
     pub notice: Option<(Tone, String)>,
     /// Whether any key is unlocked: "Lock all" has something to do.

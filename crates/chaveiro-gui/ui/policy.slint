@@ -1,0 +1,376 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+// The policy editor of one key, opened under its card. Every word, every choice and every
+// check comes from the host; Save sends the draft to the agent, which asks in its own
+// dialog and writes the configuration.
+//
+// With the keyboard: Tab moves between the controls, Space picks a segment or a toggle,
+// Enter saves, Escape cancels.
+
+import { CheckBox, LineEdit, Spinner } from "std-widgets.slint";
+import { Theme } from "@chaveiro/theme.slint";
+import { Actions, App, Choice } from "globals.slint";
+import { FlatButton, Icons } from "widgets.slint";
+
+// One segment of a segmented choice. It takes the keyboard: Space picks it.
+component Segment inherits Rectangle {
+    in property <Choice> choice;
+    callback picked();
+
+    height: 28px;
+    min-width: 56px;
+    horizontal-stretch: 1;
+    border-radius: 6px;
+    background: root.choice.selected ? Theme.brass-wash : touch.has-hover && root.choice.enabled ? Theme.hover : transparent;
+    border-width: focus.has-focus ? 2px : 1px;
+    border-color: focus.has-focus ? Theme.focus-ring : root.choice.selected ? Theme.brass : Theme.hairline;
+    accessible-role: button;
+    accessible-label: root.choice.label;
+    accessible-enabled: root.choice.enabled;
+    accessible-action-default => {
+        if (root.choice.enabled) {
+            root.picked();
+        }
+    }
+
+    focus := FocusScope {
+        enabled: root.choice.enabled;
+        key-pressed(event) => {
+            if (event.text == " ") {
+                root.picked();
+                return accept;
+            }
+            reject
+        }
+    }
+
+    Text {
+        text: root.choice.label;
+        color: !root.choice.enabled ? Theme.faint : root.choice.selected ? Theme.brass : Theme.text;
+        font-size: Theme.secondary;
+        font-weight: root.choice.selected ? 600 : 400;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+        overflow: elide;
+    }
+
+    touch := TouchArea {
+        enabled: root.choice.enabled;
+        mouse-cursor: root.choice.enabled ? pointer : default;
+        clicked => {
+            focus.focus();
+            root.picked();
+        }
+    }
+}
+
+// A setting's name over its control, with an optional note under it.
+component Setting inherits VerticalLayout {
+    in property <string> title;
+    in property <string> note;
+    spacing: 4px;
+
+    Text {
+        text: root.title;
+        color: Theme.muted;
+        font-size: Theme.caption;
+        font-weight: 600;
+    }
+
+    @children
+
+    if root.note != "": Text {
+        text: root.note;
+        color: Theme.faint;
+        font-size: Theme.caption;
+        wrap: word-wrap;
+    }
+}
+
+// A retention: the presets and a typed duration, which counts only when "Custom" is on.
+component RetentionChoice inherits VerticalLayout {
+    in property <[Choice]> choices;
+    in-out property <string> typed;
+    in property <string> setting;
+    spacing: 4px;
+
+    HorizontalLayout {
+        spacing: Theme.gap-tight;
+        for choice[index] in root.choices: Segment {
+            choice: choice;
+            picked => {
+                Actions.editor-choose(root.setting, index);
+            }
+        }
+    }
+
+    LineEdit {
+        // Always there, so that choosing "Custom" moves nothing.
+        enabled: root.choices.length > 0 && root.choices[root.choices.length - 1].selected;
+        text <=> root.typed;
+        placeholder-text: "A duration such as 30m, 2h or 1h30m";
+        edited(text) => {
+            Actions.editor-text(root.setting, text);
+        }
+        accepted => {
+            Actions.editor-save();
+        }
+    }
+}
+
+export component PolicyEditor inherits Rectangle {
+    // The editor closed, by Save or Cancel: the key list takes the keyboard back.
+    callback done();
+
+    border-radius: Theme.radius;
+    background: Theme.surface;
+    border-width: 1px;
+    border-color: App.editor-loosens ? Theme.caution : Theme.hairline;
+
+    init => {
+        scope.focus();
+    }
+
+    scope := FocusScope {
+        key-pressed(event) => {
+            if (event.text == Key.Return) {
+                Actions.editor-save();
+                return accept;
+            }
+            if (event.text == Key.Escape) {
+                if (!App.editor-waiting) {
+                    Actions.editor-cancel();
+                    root.done();
+                }
+                return accept;
+            }
+            // The key list's own keys stay out of the editor.
+            if (event.text == Key.UpArrow || event.text == Key.DownArrow || event.text == Key.Delete || event.text == " " || event.text == "e" || event.text == "E") {
+                return accept;
+            }
+            reject
+        }
+
+        VerticalLayout {
+            padding: Theme.gap-medium;
+            spacing: Theme.gap-medium;
+
+            if App.editor-ceiling != "": Text {
+                text: App.editor-ceiling;
+                color: Theme.muted;
+                font-size: Theme.caption;
+                wrap: word-wrap;
+            }
+
+            Setting {
+                title: "APPROVAL";
+                note: App.editor-gate-note;
+
+                HorizontalLayout {
+                    spacing: Theme.gap-tight;
+                    for choice[index] in App.editor-gates: Segment {
+                        choice: choice;
+                        picked => {
+                            Actions.editor-choose("gate", index);
+                        }
+                    }
+                }
+            }
+
+            Setting {
+                title: "KEPT UNLOCKED FOR";
+                RetentionChoice {
+                    choices: App.editor-retain;
+                    typed <=> App.editor-retain-text;
+                    setting: "retain";
+                }
+            }
+
+            Setting {
+                title: "AT MOST, WHEN ASKED FOR LONGER";
+                RetentionChoice {
+                    choices: App.editor-max-retain;
+                    typed <=> App.editor-max-retain-text;
+                    setting: "max-retain";
+                }
+            }
+
+            Setting {
+                title: "LOCKS AGAIN ON";
+                HorizontalLayout {
+                    spacing: Theme.gap-wide;
+                    alignment: start;
+                    for choice[index] in App.editor-relock: CheckBox {
+                        text: choice.label;
+                        checked: choice.selected;
+                        enabled: choice.enabled;
+                        toggled => {
+                            Actions.editor-toggle("relock", index, self.checked);
+                        }
+                    }
+                }
+            }
+
+            Setting {
+                title: "ANSWERS REQUESTS FROM";
+                note: App.editor-origin-problem;
+
+                for origin[index] in App.editor-origins: HorizontalLayout {
+                    spacing: Theme.gap;
+                    Text {
+                        text: origin;
+                        color: Theme.text;
+                        font-family: Theme.mono;
+                        font-size: Theme.secondary;
+                        vertical-alignment: center;
+                        horizontal-stretch: 1;
+                        overflow: elide;
+                    }
+                    FlatButton {
+                        icon: Icons.close;
+                        label: "Remove \{origin}";
+                        show-label: false;
+                        clicked => {
+                            Actions.editor-remove-origin(index);
+                        }
+                    }
+                }
+
+                HorizontalLayout {
+                    spacing: Theme.gap;
+                    LineEdit {
+                        horizontal-stretch: 1;
+                        text <=> App.editor-origin-text;
+                        placeholder-text: "local, wsl, unknown or forwarded:<host>";
+                        edited(text) => {
+                            Actions.editor-text("origin", text);
+                        }
+                        // Enter adds the origin here, rather than saving.
+                        accepted => {
+                            Actions.editor-add-origin();
+                        }
+                    }
+                    FlatButton {
+                        icon: Icons.plug;
+                        label: "Add";
+                        enabled: App.editor-origin-text != "" && App.editor-origin-problem == "";
+                        clicked => {
+                            Actions.editor-add-origin();
+                        }
+                    }
+                }
+            }
+
+            VerticalLayout {
+                spacing: 2px;
+                CheckBox {
+                    text: App.editor-gui-only.label;
+                    checked: App.editor-gui-only.selected;
+                    enabled: App.editor-gui-only.enabled;
+                    toggled => {
+                        Actions.editor-toggle("gui-only", 0, self.checked);
+                    }
+                }
+                CheckBox {
+                    text: App.editor-burst.label;
+                    checked: App.editor-burst.selected;
+                    enabled: App.editor-burst.enabled;
+                    toggled => {
+                        Actions.editor-toggle("burst", 0, self.checked);
+                    }
+                }
+            }
+
+            // What Save would do. It keeps its room, so the buttons stay where they are.
+            Rectangle {
+                min-height: 64px;
+                border-radius: 6px;
+                background: App.editor-problems != "" || App.editor-failure != "" ? Theme.danger-wash : App.editor-loosens ? Theme.caution-wash : Theme.track;
+
+                VerticalLayout {
+                    padding: Theme.gap;
+                    spacing: 2px;
+                    alignment: start;
+
+                    if App.editor-problems != "": Text {
+                        text: App.editor-problems;
+                        color: Theme.danger;
+                        font-size: Theme.caption;
+                        wrap: word-wrap;
+                    }
+
+                    if App.editor-problems == "" && App.editor-summary.length == 0: Text {
+                        text: "Nothing changed yet.";
+                        color: Theme.faint;
+                        font-size: Theme.secondary;
+                    }
+
+                    if App.editor-problems == "": VerticalLayout {
+                        spacing: 2px;
+                        for line in App.editor-summary: Text {
+                            text: line.loosens ? "▲ " + line.text + " (looser)" : "▼ " + line.text;
+                            color: line.loosens ? Theme.caution : Theme.text;
+                            font-size: Theme.secondary;
+                            font-weight: line.loosens ? 600 : 400;
+                            wrap: word-wrap;
+                        }
+                    }
+
+                    if App.editor-loosens && App.editor-problems == "": Text {
+                        text: "This loosens the key: the agent will ask for its passphrase or the master password.";
+                        color: Theme.caution;
+                        font-size: Theme.caption;
+                        wrap: word-wrap;
+                    }
+
+                    if App.editor-failure != "": Text {
+                        text: App.editor-failure;
+                        color: Theme.danger;
+                        font-size: Theme.caption;
+                        wrap: word-wrap;
+                    }
+                }
+            }
+
+            HorizontalLayout {
+                spacing: Theme.gap;
+                height: 30px;
+
+                if App.editor-waiting: Spinner {
+                    width: 14px;
+                    height: 14px;
+                    indeterminate: true;
+                }
+
+                Text {
+                    horizontal-stretch: 1;
+                    text: App.editor-waiting ? "Answer the chaveiro dialog…" : "Enter saves · Escape cancels";
+                    color: App.editor-waiting ? Theme.text : Theme.faint;
+                    font-size: Theme.caption;
+                    vertical-alignment: center;
+                    overflow: elide;
+                }
+
+                FlatButton {
+                    icon: Icons.close;
+                    label: "Cancel";
+                    enabled: !App.editor-waiting;
+                    clicked => {
+                        Actions.editor-cancel();
+                        root.done();
+                    }
+                }
+
+                FlatButton {
+                    icon: Icons.key;
+                    label: "Save";
+                    emphasized: true;
+                    enabled: App.editor-can-save;
+                    clicked => {
+                        Actions.editor-save();
+                    }
+                }
+            }
+        }
+    }
+}

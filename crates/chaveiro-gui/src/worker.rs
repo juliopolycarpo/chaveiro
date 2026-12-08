@@ -15,7 +15,9 @@ use std::sync::mpsc::{self, RecvTimeoutError, Sender};
 use std::thread;
 use std::time::Duration;
 
-use chaveiro_proto::{DaemonStatus, ErrorCode, Event as DaemonEvent, Request, Response, SshKey};
+use chaveiro_proto::{
+    DaemonStatus, ErrorCode, Event as DaemonEvent, Request, Response, SshKey, SshKeyPolicy,
+};
 
 use crate::activity::REQUESTED_RECORDS;
 use crate::daemon::{Daemon, DaemonError};
@@ -72,6 +74,14 @@ pub enum Job {
         /// The key's name.
         key: String,
     },
+    /// Gives a key a new policy; the daemon asks in its dialog and writes its
+    /// configuration.
+    SetPolicy {
+        /// The key's name.
+        key: String,
+        /// The whole policy, boxed to keep every job small.
+        policy: Box<SshKeyPolicy>,
+    },
     /// The newest records of the audit log.
     FetchActivity,
 }
@@ -95,6 +105,9 @@ impl Job {
             }
             Self::LockKeys { key } => Request::SshLock { key: key.clone() },
             Self::UnlockKey { key } => Request::SshUnlock { key: key.clone(), keep_for: None },
+            Self::SetPolicy { key, policy } => {
+                Request::SshSetPolicy { key: key.clone(), policy: (**policy).clone() }
+            }
             // One more than the window keeps, to know whether the log holds older ones.
             Self::FetchActivity => Request::AuditTail { limit: REQUESTED_RECORDS },
         }
@@ -500,6 +513,21 @@ mod tests {
             ),
             (Job::LockKeys { key: None }, "ssh-lock"),
             (Job::UnlockKey { key: "deploy".into() }, "ssh-unlock"),
+            (
+                Job::SetPolicy {
+                    key: "deploy".into(),
+                    policy: Box::new(SshKeyPolicy {
+                        gate: "confirm".into(),
+                        retain: "8h".into(),
+                        max_retain: "8h".into(),
+                        relock_on: Vec::new(),
+                        origins: vec!["local".into()],
+                        gui_only: false,
+                        burst: true,
+                    }),
+                },
+                "ssh-set-policy",
+            ),
             (Job::FetchActivity, "audit-tail"),
         ];
         for (job, name) in cases {

@@ -37,9 +37,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use chaveiro_proto::{
     AuditAction, AuditEvent, AuditOutcome, AuditProcess, AuditRecord, ControlError, DaemonStatus,
-    ErrorCode, Event, Request, Response, SecretText, SshKey, SshKeyState, VaultChange,
-    VaultFieldValue, VaultItem, VaultItemType, VaultLoginMethod, VaultState, VaultStatus,
-    parse_rfc3339_utc, rfc3339_utc,
+    ErrorCode, Event, Request, Response, SecretText, SshKey, SshKeyPolicy, SshKeyPolicyEdit,
+    SshKeySource, SshKeyState, VaultChange, VaultFieldValue, VaultItem, VaultItemType,
+    VaultLoginMethod, VaultState, VaultStatus, parse_rfc3339_utc, rfc3339_utc,
 };
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
@@ -84,6 +84,9 @@ pub struct Scenario {
     pub clipboard_clear_seconds: Option<u64>,
     /// Subscriptions say this process is the window the daemon started.
     pub as_window: bool,
+    /// The answers to the dialogs of policy edits, in turn: `approve` or `deny`. Once
+    /// they run out, every edit is approved.
+    pub policy_answers: Vec<String>,
 }
 
 /// The canned data and what the session changed in it.
@@ -91,6 +94,10 @@ pub struct Scenario {
 struct FixtureState {
     status: DaemonStatus,
     keys: Vec<SshKey>,
+    /// What each vault key's item allows, by key name: its policy when the scenario opened.
+    carried: HashMap<String, SshKeyPolicy>,
+    /// How many policy dialogs were answered.
+    policy_dialogs: usize,
     items: Vec<VaultItem>,
     secrets: HashMap<String, HashMap<String, String>>,
     /// The audit log, oldest first.
@@ -382,6 +389,12 @@ impl FixtureDaemon {
             scenario,
             state: Mutex::new(FixtureState {
                 status,
+                carried: keys
+                    .iter()
+                    .filter(|key| key.source == SshKeySource::Vault)
+                    .map(|key| (key.name.clone(), key.policy.clone()))
+                    .collect(),
+                policy_dialogs: 0,
                 keys,
                 items,
                 secrets,
@@ -646,6 +659,132 @@ impl FixtureDaemon {
         Ok(Response::SshUnlocked { key: name.to_owned(), already: false, remaining_seconds })
     }
 
+    /// What an edit of `key`'s policy may do, as the agent reports it: anything for a key
+    /// file; at most the item's policy for a vault key, and nothing while the vault is locked.
+    fn policy_edit_of(&self, key: &SshKey) -> SshKeyPolicyEdit {
+        if key.source == SshKeySource::File {
+            return SshKeyPolicyEdit::default();
+        }
+        let state = self.state();
+        let unlocked =
+            state.status.vault.as_ref().is_some_and(|vault| vault.state == VaultState::Unlocked);
+        if unlocked {
+            SshKeyPolicyEdit { ceiling: state.carried.get(&key.name).cloned(), blocked: None }
+        } else {
+            SshKeyPolicyEdit {
+                ceiling: None,
+                blocked: Some("unlock the vault to change the policy of its keys".to_owned()),
+            }
+        }
+    }
+
+    /// Gives key `name` the policy `wanted`, checked as the agent checks it, after a
+    /// dialog the scenario answers. Nothing is written anywhere.
+    fn set_policy(&self, name: &str, wanted: &SshKeyPolicy) -> Result<Response, DaemonError> {
+        use chaveiro_core::policy_change::{PolicyText, changes_line, policy_changes};
+
+        let parse = |policy: &SshKeyPolicy| {
+            PolicyText {
+                gate: &policy.gate,
+                retain: &policy.retain,
+                max_retain: &policy.max_retain,
+                relock_on: &policy.relock_on,
+                origins: &policy.origins,
+                gui_only: policy.gui_only,
+                burst: policy.burst,
+            }
+            .parse(name)
+            .map_err(|errors| {
+                let lines: Vec<String> = errors.iter().map(ToString::to_string).collect();
+                refusal_for(ErrorCode::InvalidConfiguration, "invalid-policy", lines.join("\n"))
+            })
+        };
+        let key = self.state().keys.iter().find(|key| key.name == name).cloned();
+        let Some(key) = key else {
+            let known: Vec<String> = self.state().keys.iter().map(|key| key.name.clone()).collect();
+            return Err(refusal(
+                ErrorCode::UnknownKey,
+                format!("(key): expected one of: {} | received: {name:?}", known.join(", ")),
+            ));
+        };
+        let requested = parse(wanted)?;
+        let changes = policy_changes(&parse(&key.policy)?, &requested);
+        let lines: Vec<String> = changes.iter().map(ToString::to_string).collect();
+        if changes.is_empty() {
+            return Ok(Response::SshPolicySet { key: Box::new(key), changes: lines });
+        }
+        let edit = self.policy_edit_of(&key);
+        if let Some(blocked) = edit.blocked {
+            return Err(refusal_for(
+                ErrorCode::VaultLocked,
+                "vault-locked",
+                format!("(vault): expected an unlocked vault | received: locked; {blocked}"),
+            ));
+        }
+        if let Some(ceiling) = &edit.ceiling {
+            let beyond: Vec<String> = policy_changes(&parse(ceiling)?, &requested)
+                .into_iter()
+                .filter(|change| change.loosens)
+                .map(|change| {
+                    format!(
+                        "(keys.{name}.{}): expected at most what the vault item allows, {} | \
+                         received: {}",
+                        change.setting, change.from, change.to
+                    )
+                })
+                .collect();
+            if !beyond.is_empty() {
+                return Err(refusal_for(ErrorCode::NotAllowed, "beyond-item", beyond.join("\n")));
+            }
+        }
+        let loosens = changes.iter().any(|change| change.loosens);
+        let approval = match (loosens, key.source) {
+            (false, _) => "confirm",
+            (true, SshKeySource::Vault) => "master-password",
+            (true, SshKeySource::File) if key.passphrase == Some(true) => "passphrase",
+            (true, SshKeySource::File) => "confirm",
+        };
+        self.answer_dialog();
+        let answer = {
+            let mut state = self.state();
+            let answer = self.scenario.policy_answers.get(state.policy_dialogs).cloned();
+            state.policy_dialogs += 1;
+            answer
+        };
+        let purpose = Some(changes_line(&changes));
+        if answer.as_deref() == Some("deny") {
+            self.record_audit(AuditEvent {
+                subject: Some(name.to_owned()),
+                subject_id: Some(key.fingerprint.clone()),
+                purpose,
+                reason: Some("user-denied".to_owned()),
+                ..AuditEvent::new(AuditAction::Policy, AuditOutcome::Denied)
+            });
+            return Err(refusal_for(
+                ErrorCode::NotApproved,
+                "user-denied",
+                format!(
+                    "(ssh policy {name:?}): expected an approval in the dialog | received: the \
+                     dialog was denied"
+                ),
+            ));
+        }
+        let saved = SshKey { policy: wanted.clone(), ..key };
+        if let Some(held) = self.state().keys.iter_mut().find(|held| held.name == name) {
+            *held = saved.clone();
+        }
+        self.publish(&Event::SshKeys);
+        self.record_audit(AuditEvent {
+            subject: Some(name.to_owned()),
+            subject_id: Some(saved.fingerprint.clone()),
+            purpose,
+            approval: Some(approval.to_owned()),
+            ..AuditEvent::new(AuditAction::Policy, AuditOutcome::Allowed)
+        });
+        let saved = SshKey { policy_edit: Some(self.policy_edit_of(&saved)), ..saved };
+        Ok(Response::SshPolicySet { key: Box::new(saved), changes: lines })
+    }
+
     fn items(&self, search: Option<&str>) -> Result<Response, DaemonError> {
         self.require_state(VaultState::Unlocked, "list its items")?;
         let state = self.state();
@@ -858,9 +997,14 @@ impl Daemon for FixtureDaemon {
             Request::SshKeys => {
                 let mut keys = self.state().keys.clone();
                 if self.scenario.without_events {
-                    // Older than the field: it says nothing of a passphrase.
+                    // Older than the fields: it says nothing of a passphrase or of editing.
                     for key in &mut keys {
                         key.passphrase = None;
+                        key.policy_edit = None;
+                    }
+                } else {
+                    for key in &mut keys {
+                        key.policy_edit = Some(self.policy_edit_of(key));
                     }
                 }
                 Ok(Response::SshKeys { keys })
@@ -929,11 +1073,11 @@ impl Daemon for FixtureDaemon {
                 ErrorCode::Failed,
                 "(watch): expected it on a connection of its own | received: it as a call",
             )),
-            // As a daemon older than policy editing answers.
-            Request::SshSetPolicy { .. } => Err(refusal(
+            Request::SshSetPolicy { .. } if self.scenario.without_events => Err(refusal(
                 ErrorCode::UnknownRequest,
                 "(request): expected a request this daemon knows | received: \"ssh-set-policy\"",
             )),
+            Request::SshSetPolicy { key, policy } => self.set_policy(key, policy),
         }
     }
 }
@@ -1595,5 +1739,114 @@ mod tests {
         assert_eq!(made_up_totp("seed", 89).0, first);
         assert_eq!(made_up_totp("seed", 89).1, 1);
         assert_ne!(made_up_totp("seed", 90).0, first);
+    }
+
+    fn policy_of(daemon: &FixtureDaemon, name: &str) -> SshKeyPolicy {
+        let Ok(Response::SshKeys { keys }) = daemon.call(&Request::SshKeys) else {
+            panic!("(ssh-keys): expected the key list");
+        };
+        keys.into_iter().find(|key| key.name == name).expect("(key): expected it listed").policy
+    }
+
+    fn set_policy(
+        daemon: &FixtureDaemon,
+        name: &str,
+        policy: SshKeyPolicy,
+    ) -> Result<Response, DaemonError> {
+        daemon.call(&Request::SshSetPolicy { key: name.into(), policy })
+    }
+
+    fn refused_reason(outcome: Result<Response, DaemonError>) -> Option<String> {
+        match outcome {
+            Err(DaemonError::Refused(refusal)) => refusal.reason,
+            other => panic!("(set policy): expected a refusal | received: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn an_approved_policy_edit_changes_the_key_and_is_logged() {
+        let daemon = quick(Scenario::default());
+        let wanted = SshKeyPolicy { retain: "1h".into(), ..policy_of(&daemon, "infra") };
+
+        let Ok(Response::SshPolicySet { key, changes }) =
+            set_policy(&daemon, "infra", wanted.clone())
+        else {
+            panic!("(set policy): expected it saved");
+        };
+        assert_eq!(key.policy, wanted);
+        assert_eq!(changes, ["retain 8h → 1h"]);
+        assert_eq!(policy_of(&daemon, "infra"), wanted);
+        let Response::AuditTail { records } = daemon.audit_tail(1) else { unreachable!() };
+        let event = &records[0].event;
+        assert_eq!((event.action, event.outcome), (AuditAction::Policy, AuditOutcome::Allowed));
+        assert_eq!(event.approval.as_deref(), Some("confirm"));
+        assert_eq!(event.purpose.as_deref(), Some("retain 8h → 1h"));
+    }
+
+    #[test]
+    fn a_denied_policy_edit_changes_nothing() {
+        let daemon = quick(Scenario { policy_answers: vec!["deny".into()], ..Scenario::default() });
+        let before = policy_of(&daemon, "infra");
+        let looser = SshKeyPolicy { gate: "none".into(), ..before.clone() };
+
+        assert_eq!(
+            refused_reason(set_policy(&daemon, "infra", looser)).as_deref(),
+            Some("user-denied")
+        );
+        assert_eq!(policy_of(&daemon, "infra"), before);
+    }
+
+    #[test]
+    fn an_invalid_policy_is_refused_with_the_value_named() {
+        let daemon = quick(Scenario::default());
+        let wrong = SshKeyPolicy { retain: "8 hours".into(), ..policy_of(&daemon, "infra") };
+        let outcome = set_policy(&daemon, "infra", wrong);
+        let Err(DaemonError::Refused(refusal)) = &outcome else {
+            panic!("(set policy): expected a refusal | received: {outcome:?}");
+        };
+        assert!(refusal.message.contains("\"8 hours\""), "received: {}", refusal.message);
+    }
+
+    #[test]
+    fn a_vault_key_is_edited_only_within_its_item_and_only_while_unlocked() {
+        let daemon = quick(Scenario::default());
+        let carried = policy_of(&daemon, "deploy");
+        let looser = SshKeyPolicy { gate: "confirm".into(), ..carried.clone() };
+        assert_eq!(
+            refused_reason(set_policy(&daemon, "deploy", looser)).as_deref(),
+            Some("beyond-item")
+        );
+        let tighter = SshKeyPolicy { gui_only: true, ..carried };
+        assert!(matches!(
+            set_policy(&daemon, "deploy", tighter),
+            Ok(Response::SshPolicySet { .. })
+        ));
+
+        let locked = open("locked");
+        let Ok(Response::SshKeys { keys }) = locked.call(&Request::SshKeys) else { unreachable!() };
+        let deploy = keys.iter().find(|key| key.name == "deploy").unwrap();
+        assert!(
+            deploy.policy_edit.as_ref().is_some_and(|edit| edit.blocked.is_some()),
+            "(locked vault): expected editing blocked | received: {:?}",
+            deploy.policy_edit
+        );
+        let tighter = SshKeyPolicy { gui_only: true, ..deploy.policy.clone() };
+        assert_eq!(
+            refused_reason(set_policy(&locked, "deploy", tighter)).as_deref(),
+            Some("vault-locked")
+        );
+    }
+
+    #[test]
+    fn an_older_agent_offers_no_policy_editing() {
+        let daemon = quick(Scenario { without_events: true, ..Scenario::default() });
+        let Ok(Response::SshKeys { keys }) = daemon.call(&Request::SshKeys) else { unreachable!() };
+        assert!(keys.iter().all(|key| key.policy_edit.is_none()));
+        let policy = keys[0].policy.clone();
+        let outcome = set_policy(&daemon, &keys[0].name, policy);
+        let Err(DaemonError::Refused(refusal)) = outcome else {
+            panic!("(older agent): expected a refusal | received: {outcome:?}");
+        };
+        assert_eq!(refusal.code, ErrorCode::UnknownRequest);
     }
 }

@@ -1,0 +1,602 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+//! The editor of one key's policy: a draft, checked as the user types, and what it would
+//! change in words.
+//!
+//! The window never writes the configuration. Save sends the whole draft to the agent,
+//! which checks it again, asks the user in its own dialog and writes the file. The draft
+//! is checked here with the agent's own parsers and loosening rules, so the editor can
+//! say before Save what the agent will say after it. For a vault key the choices that
+//! would go past what the item allows are disabled: an entry may only tighten the item.
+
+use std::str::FromStr;
+
+use chaveiro_core::policy::{Gate, KeyPolicy, OriginRule, Retention};
+use chaveiro_core::policy_change::{PolicyChange, PolicySetting, PolicyText, policy_changes};
+use chaveiro_proto::{SshKey, SshKeyPolicy, SshKeySource};
+
+/// The retention presets, in the order the editor offers them; one more choice is a
+/// duration the user types.
+pub const RETENTION_PRESETS: [&str; 5] = ["never", "15m", "1h", "8h", "session"];
+
+/// The session events a key can lock on.
+pub const RELOCK_EVENTS: [&str; 3] = ["screen-lock", "suspend", "logout"];
+
+/// What the user changes in the editor.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PolicyEdit {
+    /// The gate at this index of the offered gates.
+    Gate(usize),
+    /// `retain`: a preset index, or `RETENTION_PRESETS.len()` for the typed duration.
+    Retain(usize),
+    /// The typed duration for `retain`.
+    RetainText(String),
+    /// `max_retain`, as [`PolicyEdit::Retain`].
+    MaxRetain(usize),
+    /// The typed duration for `max_retain`.
+    MaxRetainText(String),
+    /// Locks on the event at this index of [`RELOCK_EVENTS`], or not.
+    Relock(usize, bool),
+    /// Removes the origin at this index.
+    RemoveOrigin(usize),
+    /// The origin being typed.
+    OriginText(String),
+    /// Adds the origin being typed.
+    AddOrigin,
+    /// Only the graphical dialog may approve.
+    GuiOnly(bool),
+    /// The dialog offers "allow this process".
+    Burst(bool),
+}
+
+/// A retention choice.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Duration {
+    Preset(usize),
+    Typed(String),
+}
+
+impl Duration {
+    fn of(text: &str) -> Self {
+        RETENTION_PRESETS
+            .iter()
+            .position(|preset| *preset == text)
+            .map_or_else(|| Self::Typed(text.to_owned()), Self::Preset)
+    }
+
+    fn text(&self) -> &str {
+        match self {
+            Self::Preset(index) => RETENTION_PRESETS.get(*index).copied().unwrap_or_default(),
+            Self::Typed(text) => text.trim(),
+        }
+    }
+
+    /// The text as the field shows it: a typed one untrimmed, so typing a space keeps it.
+    fn shown(&self) -> &str {
+        match self {
+            Self::Preset(_) => self.text(),
+            Self::Typed(text) => text,
+        }
+    }
+
+    fn choice(&self) -> usize {
+        match self {
+            Self::Preset(index) => *index,
+            Self::Typed(_) => RETENTION_PRESETS.len(),
+        }
+    }
+}
+
+/// Where the edit stands.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EditorPhase {
+    /// The user is editing.
+    Editing,
+    /// Saved; the agent's dialog is up, and the editor waits as long as it does.
+    Waiting,
+    /// The agent did not save it, for this reason; the draft is kept.
+    Failed(String),
+}
+
+/// One choice of a segmented control.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChoiceView {
+    /// Its words.
+    pub label: String,
+    /// What it means, for a gate.
+    pub explanation: String,
+    /// It is the chosen one.
+    pub selected: bool,
+    /// It may be chosen: a vault item's ceiling or the gate may rule it out.
+    pub enabled: bool,
+}
+
+/// One line of the summary.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SummaryLine {
+    /// The change in words: `Approval: ask every time → never ask`.
+    pub text: String,
+    /// It asks for less or reaches further.
+    pub loosens: bool,
+}
+
+/// The editor as the window shows it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PolicyEditorView {
+    /// The key's name.
+    pub key: String,
+    /// The gates offered.
+    pub gates: Vec<ChoiceView>,
+    /// `retain`: the presets, then "Custom".
+    pub retain: Vec<ChoiceView>,
+    /// The typed duration for `retain`.
+    pub retain_text: String,
+    /// `max_retain`, as `retain`.
+    pub max_retain: Vec<ChoiceView>,
+    /// The typed duration for `max_retain`.
+    pub max_retain_text: String,
+    /// One toggle per [`RELOCK_EVENTS`].
+    pub relock: Vec<ChoiceView>,
+    /// The origins in the draft.
+    pub origins: Vec<String>,
+    /// The origin being typed.
+    pub origin_text: String,
+    /// Why the typed origin cannot be added; empty when it can.
+    pub origin_problem: String,
+    /// "Dialog only" is on, and whether it may be turned off.
+    pub gui_only: ChoiceView,
+    /// "Allow this process" is offered, and whether it may be turned on.
+    pub burst: ChoiceView,
+    /// What Save would change.
+    pub summary: Vec<SummaryLine>,
+    /// Some change loosens the key: the agent will ask for its secret.
+    pub loosens: bool,
+    /// What is wrong with the draft, one problem per line; empty when nothing is.
+    pub problems: String,
+    /// What the vault item allows, in words; empty for a key file.
+    pub ceiling: String,
+    /// Save does something and is allowed.
+    pub can_save: bool,
+    /// The agent's dialog is up.
+    pub waiting: bool,
+    /// Why the last Save did not save; empty otherwise.
+    pub failure: String,
+}
+
+/// The editor of one key's policy. See the [module documentation](self).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PolicyEditor {
+    key: String,
+    vault: bool,
+    original: KeyPolicy,
+    ceiling: Option<KeyPolicy>,
+    gate: String,
+    retain: Duration,
+    max_retain: Duration,
+    relock: Vec<String>,
+    origins: Vec<String>,
+    origin_text: String,
+    gui_only: bool,
+    burst: bool,
+    phase: EditorPhase,
+}
+
+impl PolicyEditor {
+    /// An editor for `key`, or `None` when its agent cannot edit policies or the key's
+    /// policy is blocked, such as a vault key while the vault is locked.
+    #[must_use]
+    pub fn open(key: &SshKey) -> Option<Self> {
+        let edit = key.policy_edit.as_ref().filter(|edit| edit.blocked.is_none())?;
+        let original = parse(&key.name, &key.policy).ok()?;
+        let ceiling = match &edit.ceiling {
+            Some(ceiling) => Some(parse(&key.name, ceiling).ok()?),
+            None => None,
+        };
+        let policy = &key.policy;
+        Some(Self {
+            key: key.name.clone(),
+            vault: key.source == SshKeySource::Vault,
+            original,
+            ceiling,
+            gate: policy.gate.clone(),
+            retain: Duration::of(&policy.retain),
+            max_retain: Duration::of(&policy.max_retain),
+            relock: policy.relock_on.clone(),
+            origins: policy.origins.clone(),
+            origin_text: String::new(),
+            gui_only: policy.gui_only,
+            burst: policy.burst,
+            phase: EditorPhase::Editing,
+        })
+    }
+
+    /// The key edited.
+    #[must_use]
+    pub fn key(&self) -> &str {
+        &self.key
+    }
+
+    /// Where the edit stands.
+    #[must_use]
+    pub const fn phase(&self) -> &EditorPhase {
+        &self.phase
+    }
+
+    /// The gates the editor offers: a key file's own passphrase, or the vault's master
+    /// password.
+    fn gates(&self) -> [&'static str; 3] {
+        if self.vault { ["none", "confirm", "master"] } else { ["none", "confirm", "passphrase"] }
+    }
+
+    /// Takes in what the user changed. Nothing changes while the dialog is up.
+    pub fn apply(&mut self, edit: PolicyEdit) {
+        if self.phase == EditorPhase::Waiting {
+            return;
+        }
+        if matches!(self.phase, EditorPhase::Failed(_)) {
+            self.phase = EditorPhase::Editing;
+        }
+        match edit {
+            PolicyEdit::Gate(index) => {
+                let Some(gate) = self.gates().get(index).copied() else { return };
+                if !self.gate_allowed(gate) {
+                    return;
+                }
+                self.gate = gate.to_owned();
+                // A gate that asks on every use keeps nothing: the configuration says so.
+                if retypes(gate) {
+                    self.retain = Duration::of("never");
+                    self.max_retain = Duration::of("never");
+                    self.burst = false;
+                }
+            }
+            PolicyEdit::Retain(index) => {
+                if let Some(choice) = self.duration_choice(index, &self.retain) {
+                    self.retain = choice;
+                }
+            }
+            PolicyEdit::RetainText(text) => self.retain = Duration::Typed(text),
+            PolicyEdit::MaxRetain(index) => {
+                if let Some(choice) = self.duration_choice(index, &self.max_retain) {
+                    self.max_retain = choice;
+                }
+            }
+            PolicyEdit::MaxRetainText(text) => self.max_retain = Duration::Typed(text),
+            PolicyEdit::Relock(index, on) => {
+                let Some(event) = RELOCK_EVENTS.get(index) else { return };
+                if !on && self.ceiling_relocks(event) {
+                    return;
+                }
+                self.relock.retain(|held| held != event);
+                if on {
+                    self.relock.push((*event).to_owned());
+                    self.relock.sort_by_key(|held| RELOCK_EVENTS.iter().position(|e| e == held));
+                }
+            }
+            PolicyEdit::RemoveOrigin(index) => {
+                if index < self.origins.len() {
+                    self.origins.remove(index);
+                }
+            }
+            PolicyEdit::OriginText(text) => self.origin_text = text,
+            PolicyEdit::AddOrigin => {
+                if self.origin_problem().is_none() && !self.origin_text.trim().is_empty() {
+                    self.origins.push(self.origin_text.trim().to_owned());
+                    self.origin_text.clear();
+                }
+            }
+            PolicyEdit::GuiOnly(on) => {
+                if on || !self.ceiling.as_ref().is_some_and(gui_only) {
+                    self.gui_only = on;
+                }
+            }
+            PolicyEdit::Burst(on) => {
+                if !on || self.burst_allowed() {
+                    self.burst = on;
+                }
+            }
+        }
+    }
+
+    /// The choice at `index` for a retention now `current`, if it may be chosen. The
+    /// typed choice starts from the value in effect.
+    fn duration_choice(&self, index: usize, current: &Duration) -> Option<Duration> {
+        if retypes(&self.gate) {
+            return None;
+        }
+        match RETENTION_PRESETS.get(index) {
+            Some(preset) => self.retention_allowed(preset).then_some(Duration::Preset(index)),
+            None if index == RETENTION_PRESETS.len() => {
+                Some(Duration::Typed(current.text().to_owned()))
+            }
+            None => None,
+        }
+    }
+
+    fn gate_allowed(&self, gate: &str) -> bool {
+        let Ok(gate) = Gate::from_str(gate) else { return false };
+        self.ceiling.as_ref().is_none_or(|ceiling| {
+            gate == ceiling.gate || gate.strictness() > ceiling.gate.strictness()
+        })
+    }
+
+    fn retention_allowed(&self, text: &str) -> bool {
+        let Ok(retention) = Retention::from_str(text) else { return false };
+        self.ceiling.as_ref().is_none_or(|ceiling| retention <= ceiling.max_retain)
+    }
+
+    fn ceiling_relocks(&self, event: &str) -> bool {
+        self.ceiling
+            .as_ref()
+            .is_some_and(|ceiling| ceiling.relock_on.iter().any(|held| held.to_string() == event))
+    }
+
+    fn burst_allowed(&self) -> bool {
+        !retypes(&self.gate) && self.ceiling.as_ref().is_none_or(|ceiling| ceiling.burst)
+    }
+
+    /// Why the typed origin cannot be added, or `None` when it can (or nothing is typed).
+    fn origin_problem(&self) -> Option<String> {
+        let text = self.origin_text.trim();
+        if text.is_empty() {
+            return None;
+        }
+        let rule = match OriginRule::from_str(text) {
+            Ok(rule) => rule,
+            Err(message) => return Some(message),
+        };
+        if self.origins.iter().any(|held| OriginRule::from_str(held).ok().as_ref() == Some(&rule)) {
+            return Some(format!("expected a new origin | received: {text:?}, already listed"));
+        }
+        if let Some(ceiling) = &self.ceiling
+            && !ceiling.origins.contains(&rule)
+        {
+            return Some(format!("expected an origin the vault item allows | received: {text:?}"));
+        }
+        None
+    }
+
+    /// The draft as the agent takes it.
+    #[must_use]
+    pub fn draft(&self) -> SshKeyPolicy {
+        SshKeyPolicy {
+            gate: self.gate.clone(),
+            retain: self.retain.text().to_owned(),
+            max_retain: self.max_retain.text().to_owned(),
+            relock_on: self.relock.clone(),
+            origins: self.origins.clone(),
+            gui_only: self.gui_only,
+            burst: self.burst,
+        }
+    }
+
+    /// The draft's changes, or what is wrong with it.
+    fn checked(&self) -> Result<Vec<PolicyChange>, Vec<String>> {
+        let draft = self.draft();
+        let policy = parse(&self.key, &draft)?;
+        if let Some(ceiling) = &self.ceiling {
+            let beyond: Vec<String> = policy_changes(ceiling, &policy)
+                .into_iter()
+                .filter(|change| change.loosens)
+                .map(|change| {
+                    format!(
+                        "({}): expected at most what the vault item allows, {} | received: {}",
+                        change.setting, change.from, change.to
+                    )
+                })
+                .collect();
+            if !beyond.is_empty() {
+                return Err(beyond);
+            }
+        }
+        Ok(policy_changes(&self.original, &policy))
+    }
+
+    /// Starts a save: the draft to send, or `None` when Save has nothing to do.
+    pub fn save(&mut self) -> Option<SshKeyPolicy> {
+        if self.phase == EditorPhase::Waiting || !self.checked().is_ok_and(|c| !c.is_empty()) {
+            return None;
+        }
+        self.phase = EditorPhase::Waiting;
+        Some(self.draft())
+    }
+
+    /// The agent did not save the draft, for `reason`.
+    pub fn failed(&mut self, reason: String) {
+        self.phase = EditorPhase::Failed(reason);
+    }
+
+    /// The editor as the window shows it.
+    #[must_use]
+    pub fn view(&self) -> PolicyEditorView {
+        let strict = retypes(&self.gate);
+        let gates = self
+            .gates()
+            .iter()
+            .map(|gate| ChoiceView {
+                label: gate_label(gate).to_owned(),
+                explanation: gate_explanation(gate).to_owned(),
+                selected: self.gate == *gate,
+                enabled: self.gate_allowed(gate),
+            })
+            .collect();
+        let durations = |chosen: &Duration| -> Vec<ChoiceView> {
+            RETENTION_PRESETS
+                .iter()
+                .map(|preset| (retention_label(preset), self.retention_allowed(preset)))
+                .chain([("Custom".to_owned(), true)])
+                .enumerate()
+                .map(|(index, (label, allowed))| ChoiceView {
+                    label,
+                    explanation: String::new(),
+                    selected: chosen.choice() == index,
+                    enabled: allowed && !strict,
+                })
+                .collect()
+        };
+        let relock = RELOCK_EVENTS
+            .iter()
+            .map(|event| ChoiceView {
+                label: relock_label(event).to_owned(),
+                explanation: String::new(),
+                selected: self.relock.iter().any(|held| held == event),
+                enabled: !self.ceiling_relocks(event),
+            })
+            .collect();
+        let (summary, problems, can_save) = match self.checked() {
+            Ok(changes) => {
+                let lines: Vec<SummaryLine> = changes.iter().map(summary_line).collect();
+                let can_save = !lines.is_empty();
+                (lines, String::new(), can_save)
+            }
+            Err(problems) => (Vec::new(), problems.join("\n"), false),
+        };
+        let waiting = self.phase == EditorPhase::Waiting;
+        PolicyEditorView {
+            key: self.key.clone(),
+            gates,
+            retain: durations(&self.retain),
+            retain_text: self.retain.shown().to_owned(),
+            max_retain: durations(&self.max_retain),
+            max_retain_text: self.max_retain.shown().to_owned(),
+            relock,
+            origins: self.origins.clone(),
+            origin_text: self.origin_text.clone(),
+            origin_problem: self.origin_problem().unwrap_or_default(),
+            gui_only: ChoiceView {
+                label: "Only in the dialog, never a terminal".to_owned(),
+                explanation: String::new(),
+                selected: self.gui_only,
+                enabled: !self.ceiling.as_ref().is_some_and(gui_only),
+            },
+            burst: ChoiceView {
+                label: "Offer \u{201c}allow this process\u{201d} for a burst of uses".to_owned(),
+                explanation: String::new(),
+                selected: self.burst,
+                enabled: self.burst_allowed() || self.burst,
+            },
+            loosens: summary.iter().any(|line| line.loosens),
+            summary,
+            problems,
+            ceiling: self.ceiling.as_ref().map(ceiling_words).unwrap_or_default(),
+            can_save: can_save && !waiting,
+            waiting,
+            failure: match &self.phase {
+                EditorPhase::Failed(reason) => reason.clone(),
+                _ => String::new(),
+            },
+        }
+    }
+}
+
+fn parse(key: &str, policy: &SshKeyPolicy) -> Result<KeyPolicy, Vec<String>> {
+    PolicyText {
+        gate: &policy.gate,
+        retain: &policy.retain,
+        max_retain: &policy.max_retain,
+        relock_on: &policy.relock_on,
+        origins: &policy.origins,
+        gui_only: policy.gui_only,
+        burst: policy.burst,
+    }
+    .parse(key)
+    .map_err(|errors| errors.iter().map(ToString::to_string).collect())
+}
+
+fn retypes(gate: &str) -> bool {
+    Gate::from_str(gate).is_ok_and(Gate::retypes_secret)
+}
+
+fn gui_only(policy: &KeyPolicy) -> bool {
+    policy.prompt == chaveiro_core::policy::PromptMode::GuiOnly
+}
+
+/// A gate's name in the editor.
+#[must_use]
+pub fn gate_label(gate: &str) -> &str {
+    match gate {
+        "none" => "Never ask",
+        "confirm" => "Confirm",
+        "passphrase" => "Passphrase",
+        "master" => "Master password",
+        other => other,
+    }
+}
+
+fn gate_explanation(gate: &str) -> &'static str {
+    match gate {
+        "none" => "Any allowed program signs without a dialog.",
+        "confirm" => "A click in the dialog, then kept for a while.",
+        "passphrase" => "The key's passphrase on every use; nothing is kept.",
+        "master" => "The vault's master password on every use; nothing is kept.",
+        _ => "",
+    }
+}
+
+/// What a gate asks, as the summary says it.
+fn gate_words(gate: &str) -> &str {
+    match gate {
+        "none" => "never ask",
+        "confirm" => "ask every time",
+        "passphrase" => "passphrase every time",
+        "master" => "master password every time",
+        other => other,
+    }
+}
+
+/// A retention in words: `8 hours`, `the session`.
+#[must_use]
+pub fn retention_label(text: &str) -> String {
+    match text {
+        "never" => "Never".to_owned(),
+        "session" => "Session".to_owned(),
+        "15m" => "15 min".to_owned(),
+        "1h" => "1 hour".to_owned(),
+        "8h" => "8 hours".to_owned(),
+        other => other.to_owned(),
+    }
+}
+
+fn relock_label(event: &str) -> &str {
+    match event {
+        "screen-lock" => "Screen lock",
+        "suspend" => "Suspend",
+        "logout" => "Log out",
+        other => other,
+    }
+}
+
+fn summary_line(change: &PolicyChange) -> SummaryLine {
+    let (label, from, to) = match change.setting {
+        PolicySetting::Gate => {
+            ("Approval", gate_words(&change.from).to_owned(), gate_words(&change.to).to_owned())
+        }
+        PolicySetting::Retain => {
+            ("Kept for", retention_label(&change.from), retention_label(&change.to))
+        }
+        PolicySetting::MaxRetain => {
+            ("At most", retention_label(&change.from), retention_label(&change.to))
+        }
+        PolicySetting::RelockOn => ("Locks on", change.from.clone(), change.to.clone()),
+        PolicySetting::Origins => ("Answers", change.from.clone(), change.to.clone()),
+        PolicySetting::Prompt => ("Dialog", change.from.clone(), change.to.clone()),
+        PolicySetting::Burst => ("Burst", change.from.clone(), change.to.clone()),
+    };
+    SummaryLine { text: format!("{label}: {from} → {to}"), loosens: change.loosens }
+}
+
+fn ceiling_words(ceiling: &KeyPolicy) -> String {
+    let kept = match ceiling.max_retain.to_string().as_str() {
+        "never" => "nothing kept unlocked".to_owned(),
+        "session" => "kept for the session".to_owned(),
+        other => format!("kept {}", retention_label(other)),
+    };
+    format!(
+        "The vault item allows at most: {}, {kept}, from {}. Looser choices are off.",
+        gate_words(&ceiling.gate.to_string()),
+        ceiling.origins.iter().map(ToString::to_string).collect::<Vec<_>>().join(", ")
+    )
+}
+
+#[cfg(test)]
+mod tests;

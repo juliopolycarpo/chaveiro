@@ -21,6 +21,7 @@
 //! - [`fields`]: the fields of each kind of item.
 //! - [`clipboard`]: copying, and taking secrets back off the clipboard.
 //! - [`words`]: how times, keys, policies and refusals read.
+//! - [`policy_editor`]: the editor of a key's policy.
 
 pub mod activity;
 pub mod arguments;
@@ -30,6 +31,7 @@ pub mod daemon;
 pub mod fields;
 pub mod fixture;
 pub mod model;
+pub mod policy_editor;
 pub mod rows;
 pub mod tray;
 pub mod view;

@@ -11,6 +11,8 @@ build = "build.rs"
 
 [dependencies]
 arboard = { workspace = true }
+# The policy editor checks a draft with the agent's own parsers and loosening rules.
+chaveiro-core = { workspace = true }
 chaveiro-platform = { workspace = true }
 chaveiro-proto = { workspace = true }
 serde = { workspace = true }

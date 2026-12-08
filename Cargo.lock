@@ -871,6 +871,7 @@ name = "chaveiro-gui"
 version = "0.1.0"
 dependencies = [
  "arboard",
+ "chaveiro-core",
  "chaveiro-platform",
  "chaveiro-proto",
  "serde",

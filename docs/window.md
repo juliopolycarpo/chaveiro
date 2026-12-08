@@ -88,6 +88,48 @@ key stays unlocked. A key whose gate asks for its secret at every use, one whose
 is `never`, a file without a passphrase (`allow_unencrypted`, nothing to unlock), and a
 vault key (which unlocks with the vault) have none.
 
+## Editing a key's policy
+
+**Edit policy** on a key card (or `E` on the selected key) opens the key's policy under it:
+
+- **Approval**: never ask, a click in the dialog, or the key's passphrase (the master password
+  for a vault key) at every use, each with a line on what it means.
+- **Kept unlocked for** and **At most, when asked for longer**: never, 15 minutes, an hour,
+  8 hours, the session, or a duration you type, such as `30m` or `1h30m`.
+- **Locks again on**: screen lock, suspend, log out.
+- **Answers requests from**: the origins, one per row, and a field to add one (`local`,
+  `wsl`, `unknown`, `forwarded:<host>`); a malformed one is named under the field.
+- Whether the dialog alone may approve (never a terminal), and whether it offers a burst of
+  uses for one process.
+
+A box at the bottom says what Save would change. A change that makes the key easier to use
+is marked in amber. Save stays off until something changed and every setting reads the way
+the configuration file would accept it; a problem is named in place, such as
+`(keys.infra.retain): expected never | session | a duration such as 15m or 8h | received: "8 hours"`.
+`Enter` saves, `Escape` cancels, and `Tab` moves between the controls.
+
+The window does not write the configuration. Save sends the policy to the agent, which:
+
+1. checks it as it checks the file;
+2. asks in its own dialog. That dialog never counts as approved by the window, a `prompt =
+   false` key, an earlier burst or a terminal. Making a key stricter takes a click. Loosening
+   it takes the key's passphrase, or the master password for a vault key; a key file without
+   a passphrase takes a click;
+3. writes the key's table in the file, keeping the comments and layout of the rest, then
+   reloads it.
+
+While the dialog is open the editor says "Answer the chaveiro dialog…" and waits without a
+timeout of its own. A denied or timed-out dialog leaves the file as it was and the editor
+open, with what you chose, so you can try again. The agent refuses an edit when the file
+changed on disk since it was loaded, rather than overwrite that change: reload the agent
+first. Every attempt is in [Activity](#what-it-shows) as a `policy` record.
+
+A vault key can only be made stricter than its vault item: the agent reads its policy from
+the item, and the configuration may narrow it. Choices beyond the item are off, and the
+editor says what the item allows. Keys the agent serves with the vault locked cannot be
+edited until it is unlocked; the card says why. An agent older than policy editing does not
+offer it, and the window shows no **Edit policy**.
+
 **Activity.** The agent's [audit log](command-line.md), newest first: every signature, every
 secret field released, every unlock, lock, login and logout, and every refused attempt. Each
 row says when (as "5m ago"), what was done and to what ("Sign with infra", "One-time code of
@@ -189,6 +231,7 @@ fingerprints are not secrets and stay.
 | `Enter` / `Shift+Enter` on a key | Copy its public key / fingerprint |
 | `Space` on a key | Unlock it |
 | `Delete` on a key | Lock it |
+| `E` on a key | Edit its policy; in the editor, `Enter` saves and `Esc` cancels |
 | `Ctrl+Shift+L` | Lock every key |
 | `↑` `↓`, `Page Up` `Page Down` in Activity | Move between records |
 | `Enter` in Activity | Open the selected record |
@@ -224,10 +267,11 @@ state:
 | `old-agent` | An agent older than events, which the window polls |
 | `no-vault` | An agent without a vault or keys, and without a way to show its dialog; its audit log is empty |
 | `large` | 5,000 items and 5,000 audit records |
+| `policy-denied` | The `vault` fixture whose policy dialog is denied |
 
 The fixture plays the agent's part, dialogs included: an unlock or a field behind a
 confirmation takes a moment, as a click in the dialog would. Its audit log is moved in time
 when it opens, so that the newest record is a minute and a half old; what you do in the
-session (unlocking a key or the vault, releasing a field, a denied dialog) is added to it,
+session (unlocking a key or the vault, releasing a field, editing a policy, a denied dialog) is added to it,
 as the agent would write it. `--scheme light|dark` overrides the system's color scheme, and
 `--tray` adds the tray icon (`--tray --hidden` starts in it).

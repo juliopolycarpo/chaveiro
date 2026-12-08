@@ -1,0 +1,202 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+use chaveiro_proto::{SshKeyPolicyEdit, SshKeyState};
+
+use super::*;
+
+fn file_key() -> SshKey {
+    SshKey {
+        name: "work".into(),
+        fingerprint: "SHA256:abc".into(),
+        algorithm: "ED25519".into(),
+        public_key: "ssh-ed25519 AAAA work".into(),
+        source: SshKeySource::File,
+        state: SshKeyState::Locked,
+        passphrase: Some(true),
+        policy: SshKeyPolicy {
+            gate: "confirm".into(),
+            retain: "8h".into(),
+            max_retain: "8h".into(),
+            relock_on: vec!["screen-lock".into()],
+            origins: vec!["local".into()],
+            gui_only: false,
+            burst: true,
+        },
+        policy_edit: Some(SshKeyPolicyEdit::default()),
+    }
+}
+
+fn vault_key() -> SshKey {
+    let carried = SshKeyPolicy { max_retain: "8h".into(), ..file_key().policy };
+    SshKey {
+        name: "deploy".into(),
+        source: SshKeySource::Vault,
+        policy_edit: Some(SshKeyPolicyEdit { ceiling: Some(carried), blocked: None }),
+        ..file_key()
+    }
+}
+
+fn editor(key: &SshKey) -> PolicyEditor {
+    PolicyEditor::open(key).expect("(editor): expected one for an editable key")
+}
+
+#[test]
+fn an_older_agent_or_a_blocked_key_opens_no_editor() {
+    let older = SshKey { policy_edit: None, ..file_key() };
+    assert_eq!(PolicyEditor::open(&older), None);
+    let blocked = SshKey {
+        policy_edit: Some(SshKeyPolicyEdit { ceiling: None, blocked: Some("locked".into()) }),
+        ..vault_key()
+    };
+    assert_eq!(PolicyEditor::open(&blocked), None);
+}
+
+#[test]
+fn an_untouched_editor_cannot_save() {
+    let mut editor = editor(&file_key());
+    let view = editor.view();
+    assert!(!view.can_save);
+    assert_eq!(view.summary, []);
+    assert_eq!(editor.save(), None);
+}
+
+#[test]
+fn a_tightening_edit_is_summarized_without_a_loosening_mark() {
+    let mut editor = editor(&file_key());
+    editor.apply(PolicyEdit::Retain(2));
+    let view = editor.view();
+    assert_eq!(
+        view.summary,
+        [SummaryLine { text: "Kept for: 8 hours → 1 hour".into(), loosens: false }]
+    );
+    assert!(view.can_save && !view.loosens);
+}
+
+#[test]
+fn a_loosening_edit_is_marked() {
+    let mut editor = editor(&file_key());
+    editor.apply(PolicyEdit::Gate(0));
+    let view = editor.view();
+    assert_eq!(
+        view.summary,
+        [SummaryLine { text: "Approval: ask every time → never ask".into(), loosens: true }]
+    );
+    assert!(view.loosens);
+}
+
+#[test]
+fn an_invalid_duration_names_the_value_and_blocks_save() {
+    let mut editor = editor(&file_key());
+    editor.apply(PolicyEdit::Retain(RETENTION_PRESETS.len()));
+    editor.apply(PolicyEdit::RetainText("8 hours".into()));
+    let view = editor.view();
+    assert!(!view.can_save);
+    assert!(
+        view.problems.contains("(keys.work.retain)") && view.problems.contains("\"8 hours\""),
+        "(problems): expected the setting and the value | received: {}",
+        view.problems
+    );
+    assert_eq!(editor.save(), None);
+}
+
+#[test]
+fn a_strict_gate_keeps_nothing_and_disables_the_retentions() {
+    let mut editor = editor(&file_key());
+    editor.apply(PolicyEdit::Gate(2));
+    let draft = editor.draft();
+    assert_eq!((draft.retain.as_str(), draft.max_retain.as_str()), ("never", "never"));
+    assert!(!draft.burst);
+    let view = editor.view();
+    assert!(view.retain.iter().all(|choice| !choice.enabled));
+    assert!(view.can_save, "(problems): {}", view.problems);
+}
+
+#[test]
+fn a_vault_key_offers_only_what_the_item_allows() {
+    let mut editor = editor(&vault_key());
+    let view = editor.view();
+    let enabled: Vec<(&str, bool)> =
+        view.gates.iter().map(|gate| (gate.label.as_str(), gate.enabled)).collect();
+    assert_eq!(enabled, [("Never ask", false), ("Confirm", true), ("Master password", true)]);
+    let session = view.max_retain.iter().find(|choice| choice.label == "Session").unwrap();
+    assert!(!session.enabled, "(session): expected disabled past the item's 8h");
+    assert!(!view.relock[0].enabled, "(screen lock): expected locked on by the item");
+    assert!(!view.ceiling.is_empty());
+
+    // Disabled choices do nothing; a typed duration past the item is a problem.
+    editor.apply(PolicyEdit::Gate(0));
+    assert_eq!(editor.draft().gate, "confirm");
+    editor.apply(PolicyEdit::Relock(0, false));
+    assert_eq!(editor.draft().relock_on, ["screen-lock"]);
+    editor.apply(PolicyEdit::MaxRetain(RETENTION_PRESETS.len()));
+    editor.apply(PolicyEdit::MaxRetainText("12h".into()));
+    let view = editor.view();
+    assert!(
+        view.problems.contains("expected at most what the vault item allows"),
+        "{}",
+        view.problems
+    );
+    assert!(!view.can_save);
+}
+
+#[test]
+fn origins_are_checked_before_they_are_added() {
+    let mut editor = editor(&file_key());
+    editor.apply(PolicyEdit::OriginText("remote".into()));
+    assert!(editor.view().origin_problem.contains("\"remote\""));
+    editor.apply(PolicyEdit::AddOrigin);
+    assert_eq!(editor.draft().origins, ["local"]);
+
+    editor.apply(PolicyEdit::OriginText("local".into()));
+    assert!(editor.view().origin_problem.contains("already listed"));
+
+    editor.apply(PolicyEdit::OriginText("wsl".into()));
+    editor.apply(PolicyEdit::AddOrigin);
+    assert_eq!(editor.draft().origins, ["local", "wsl"]);
+    assert!(editor.view().loosens);
+
+    editor.apply(PolicyEdit::RemoveOrigin(0));
+    editor.apply(PolicyEdit::RemoveOrigin(0));
+    assert!(editor.view().problems.contains("expected at least one origin"));
+}
+
+#[test]
+fn a_vault_key_cannot_add_an_origin_the_item_lacks() {
+    let mut editor = editor(&vault_key());
+    editor.apply(PolicyEdit::OriginText("wsl".into()));
+    assert!(editor.view().origin_problem.contains("vault item allows"));
+}
+
+#[test]
+fn saving_waits_freezes_the_draft_and_a_failure_keeps_it() {
+    let mut editor = editor(&file_key());
+    editor.apply(PolicyEdit::Burst(false));
+    let sent = editor.save().expect("(save): expected a draft to send");
+    assert!(!sent.burst);
+    assert!(editor.view().waiting && !editor.view().can_save);
+    editor.apply(PolicyEdit::Burst(true));
+    assert!(!editor.draft().burst, "(waiting): expected the draft frozen");
+    assert_eq!(editor.save(), None, "(waiting): expected no second save");
+
+    editor.failed("Denied in the dialog.".into());
+    assert_eq!(editor.view().failure, "Denied in the dialog.");
+    assert!(editor.view().can_save);
+    editor.apply(PolicyEdit::GuiOnly(true));
+    assert_eq!(editor.phase(), &EditorPhase::Editing);
+}
+
+#[test]
+fn a_typed_duration_is_shown_as_typed_and_sent_trimmed() {
+    let mut editor = editor(&file_key());
+    editor.apply(PolicyEdit::Retain(RETENTION_PRESETS.len()));
+    editor.apply(PolicyEdit::RetainText("2h ".into()));
+    assert_eq!(editor.view().retain_text, "2h ", "(field): expected the space kept while typing");
+    assert_eq!(editor.draft().retain, "2h");
+}
+
+#[test]
+fn every_label_has_words() {
+    assert_eq!(gate_label("master"), "Master password");
+    assert_eq!(retention_label("15m"), "15 min");
+    assert_eq!(retention_label("90m"), "90m");
+}

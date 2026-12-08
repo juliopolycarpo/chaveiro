@@ -24,6 +24,7 @@ use chaveiro_gui::daemon::{ControlDaemon, Daemon};
 use chaveiro_gui::fields::FieldLook;
 use chaveiro_gui::fixture::FixtureDaemon;
 use chaveiro_gui::model::{self, AppModel, Effect, Section};
+use chaveiro_gui::policy_editor::{ChoiceView, PolicyEdit, PolicyEditorView};
 use chaveiro_gui::rows::FilteredRows;
 use chaveiro_gui::tray::{self, TrayPresence};
 use chaveiro_gui::view::{
@@ -266,6 +267,62 @@ fn connect_actions(window: &AppWindow) {
         })
     });
     actions.on_lock_all_keys(|| with_shell(|shell| shell.update(|model, _| model.lock_keys(None))));
+    actions.on_edit_policy(|index| {
+        with_shell(|shell| {
+            shell.update(|model, _| {
+                if let Ok(index) = usize::try_from(index) {
+                    model.open_policy_editor(index);
+                }
+                Vec::new()
+            })
+        })
+    });
+    let edit = |edit: PolicyEdit| {
+        with_shell(|shell| {
+            shell.update(|model, _| {
+                model.edit_policy(edit);
+                Vec::new()
+            })
+        });
+    };
+    actions.on_editor_choose(move |setting, index| {
+        let Ok(index) = usize::try_from(index) else { return };
+        edit(match setting.as_str() {
+            "gate" => PolicyEdit::Gate(index),
+            "retain" => PolicyEdit::Retain(index),
+            _ => PolicyEdit::MaxRetain(index),
+        });
+    });
+    actions.on_editor_text(move |setting, text| {
+        let text = text.to_string();
+        edit(match setting.as_str() {
+            "retain" => PolicyEdit::RetainText(text),
+            "max-retain" => PolicyEdit::MaxRetainText(text),
+            _ => PolicyEdit::OriginText(text),
+        });
+    });
+    actions.on_editor_toggle(move |setting, index, on| {
+        edit(match setting.as_str() {
+            "gui-only" => PolicyEdit::GuiOnly(on),
+            "burst" => PolicyEdit::Burst(on),
+            _ => PolicyEdit::Relock(usize::try_from(index).unwrap_or(usize::MAX), on),
+        });
+    });
+    actions.on_editor_remove_origin(move |index| {
+        if let Ok(index) = usize::try_from(index) {
+            edit(PolicyEdit::RemoveOrigin(index));
+        }
+    });
+    actions.on_editor_add_origin(move || edit(PolicyEdit::AddOrigin));
+    actions.on_editor_save(|| with_shell(|shell| shell.update(|model, _| model.save_policy())));
+    actions.on_editor_cancel(|| {
+        with_shell(|shell| {
+            shell.update(|model, _| {
+                model.close_policy_editor();
+                Vec::new()
+            })
+        })
+    });
     actions.on_activity_search(|text| {
         with_shell(|shell| {
             shell.update(|model, _| {
@@ -356,6 +413,9 @@ struct Shell {
     /// `activity` was built from.
     activity_built: Cell<(u64, u64)>,
     activity_facts: Rc<VecModel<ui::ActivityFact>>,
+    /// The lists of the policy editor, kept from one frame to the next so that the
+    /// control with the keyboard keeps it.
+    editor: EditorRows,
     /// The window was closed; the process waits for the clipboard to be cleared.
     closing: Cell<bool>,
     /// Whether the window has a tray icon, and so whether closing hides it there.
@@ -391,6 +451,7 @@ impl Shell {
             activity: Rc::new(FilteredRows::default()),
             activity_built: Cell::new((u64::MAX, 0)),
             activity_facts: Rc::new(VecModel::default()),
+            editor: EditorRows::default(),
             closing: Cell::new(false),
             presence: Cell::new(TrayPresence::Off),
             tray: RefCell::new(None),
@@ -467,6 +528,7 @@ impl Shell {
         app.set_activity_facts(ModelRc::from(
             Rc::clone(&self.activity_facts) as Rc<dyn Model<Data = ui::ActivityFact>>
         ));
+        self.editor.attach(&app);
     }
 
     /// Runs `change` on the model, carries out what it asks for, and shows the result.
@@ -708,6 +770,7 @@ impl Shell {
         app.set_any_key_unlocked(keys.any_unlocked);
         app.set_any_key_unlocking(keys.any_unlocking);
         app.set_any_key_can_unlock(keys.any_can_unlock);
+        self.editor.show(&app, keys.editor.as_ref());
 
         let activity = &view.activity;
         app.set_activity_screen(match activity.screen {
@@ -858,5 +921,103 @@ fn key_row(key: &view::KeyView) -> ui::KeyRow {
         state: key.state.as_str().into(),
         policy: key.policy.as_str().into(),
         origins: key.origins.as_str().into(),
+        editable: key.editable,
+        edit_blocked: key.edit_blocked.as_str().into(),
+    }
+}
+
+fn choice(choice: &ChoiceView) -> ui::Choice {
+    ui::Choice {
+        label: choice.label.as_str().into(),
+        explanation: choice.explanation.as_str().into(),
+        selected: choice.selected,
+        enabled: choice.enabled,
+    }
+}
+
+/// The lists the policy editor shows.
+#[derive(Default)]
+struct EditorRows {
+    gates: Rc<VecModel<ui::Choice>>,
+    retain: Rc<VecModel<ui::Choice>>,
+    max_retain: Rc<VecModel<ui::Choice>>,
+    relock: Rc<VecModel<ui::Choice>>,
+    origins: Rc<VecModel<SharedString>>,
+    summary: Rc<VecModel<ui::ChangeLine>>,
+}
+
+impl EditorRows {
+    fn attach(&self, app: &App<'_>) {
+        let rows = |model: &Rc<VecModel<ui::Choice>>| {
+            ModelRc::from(Rc::clone(model) as Rc<dyn Model<Data = ui::Choice>>)
+        };
+        app.set_editor_gates(rows(&self.gates));
+        app.set_editor_retain(rows(&self.retain));
+        app.set_editor_max_retain(rows(&self.max_retain));
+        app.set_editor_relock(rows(&self.relock));
+        app.set_editor_origins(ModelRc::from(
+            Rc::clone(&self.origins) as Rc<dyn Model<Data = SharedString>>
+        ));
+        app.set_editor_summary(ModelRc::from(
+            Rc::clone(&self.summary) as Rc<dyn Model<Data = ui::ChangeLine>>
+        ));
+    }
+
+    /// Shows `editor`, open on the key at its index, or no editor.
+    fn show(&self, app: &App<'_>, editor: Option<&(usize, PolicyEditorView)>) {
+        let Some((index, view)) = editor else {
+            app.set_editor_key(-1);
+            // The cards read these: a closed editor waits for nothing.
+            app.set_editor_waiting(false);
+            app.set_editor_can_save(false);
+            return;
+        };
+        app.set_editor_key(count(*index));
+        let choices = |choices: &[ChoiceView]| choices.iter().map(choice).collect();
+        sync_rows(&self.gates, choices(&view.gates));
+        app.set_editor_gate_note(
+            view.gates
+                .iter()
+                .find(|gate| gate.selected)
+                .map(|gate| gate.explanation.as_str())
+                .unwrap_or_default()
+                .into(),
+        );
+        sync_rows(&self.retain, choices(&view.retain));
+        sync_rows(&self.max_retain, choices(&view.max_retain));
+        sync_rows(&self.relock, choices(&view.relock));
+        sync_rows(
+            &self.origins,
+            view.origins.iter().map(|origin| origin.as_str().into()).collect(),
+        );
+        sync_rows(
+            &self.summary,
+            view.summary
+                .iter()
+                .map(|line| ui::ChangeLine {
+                    text: line.text.as_str().into(),
+                    loosens: line.loosens,
+                })
+                .collect(),
+        );
+        // Typed text is written back only when it differs, so the caret stays put.
+        if app.get_editor_retain_text() != view.retain_text.as_str() {
+            app.set_editor_retain_text(view.retain_text.as_str().into());
+        }
+        if app.get_editor_max_retain_text() != view.max_retain_text.as_str() {
+            app.set_editor_max_retain_text(view.max_retain_text.as_str().into());
+        }
+        if app.get_editor_origin_text() != view.origin_text.as_str() {
+            app.set_editor_origin_text(view.origin_text.as_str().into());
+        }
+        app.set_editor_origin_problem(view.origin_problem.as_str().into());
+        app.set_editor_gui_only(choice(&view.gui_only));
+        app.set_editor_burst(choice(&view.burst));
+        app.set_editor_loosens(view.loosens);
+        app.set_editor_problems(view.problems.as_str().into());
+        app.set_editor_ceiling(view.ceiling.as_str().into());
+        app.set_editor_can_save(view.can_save);
+        app.set_editor_waiting(view.waiting);
+        app.set_editor_failure(view.failure.as_str().into());
     }
 }

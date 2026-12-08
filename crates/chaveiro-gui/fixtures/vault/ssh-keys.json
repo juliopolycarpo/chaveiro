@@ -1,0 +1,71 @@
+[
+  {
+    "name": "infra",
+    "fingerprint": "SHA256:ZanicJayWZmrKTySGA+rZVt8YOuq4TJc4IYi2SW99sc",
+    "algorithm": "ED25519",
+    "public_key": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAID98VNmPC5XoYnzOEwStCNn9c1JI4zioRBmkfGZ+VFqA ana@infra",
+    "source": "file",
+    "state": "unlocked",
+    "remaining_seconds": 28740,
+    "policy": {
+      "gate": "confirm",
+      "retain": "8h",
+      "max_retain": "8h",
+      "relock_on": ["screen-lock", "suspend"],
+      "origins": ["local", "forwarded:*.example.com"],
+      "gui_only": false,
+      "burst": true
+    }
+  },
+  {
+    "name": "git-signing",
+    "fingerprint": "SHA256:k3pF0x2qv8rJt4mWb9yLcE7uN1sA6dGhZiQoRlVnTwU",
+    "algorithm": "ECDSA P-256",
+    "public_key": "ecdsa-sha2-nistp256 AAAAE2VjZHNhLXNoYTItbmlzdHAyNTYAAAAIbmlzdHAyNTYAAABBBEy/KmjbSehG6SSy1L71TB4Ue7I4HVDHDhQtImrueyzpWkVDwrvsiodUjywPpULLXN8YzwhB/q1hzgn7upL93KM= ana@git",
+    "source": "file",
+    "state": "unlocked",
+    "policy": {
+      "gate": "none",
+      "retain": "session",
+      "max_retain": "session",
+      "relock_on": ["logout"],
+      "origins": ["local", "wsl"],
+      "gui_only": false,
+      "burst": false
+    }
+  },
+  {
+    "name": "legacy",
+    "fingerprint": "SHA256:Yp4vS9cQe2hT7kLmN0bR3wX6zA8dF1gJ5uI9oPqVsCe",
+    "algorithm": "RSA 3072",
+    "public_key": "ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAABAQDA8W2kJUiCQvEyYDSxauiNAAoilcyvILeFNoJLnwM1Gwe3raassEs91ggpm9PYXglVGldagdJeaKEV9ugcsfveRfluo1I/wZt9Y0KSXbmUM3lENXb6FyYxOP+uV4cvMqCFIpOvpV1KFebzWoCl4HIBQBF71vKGb62tLF/0snvW80UG1qj+1DHRSMLElosTmiw7ZApaNBQxmQ82yFd4kha7QHUA2D9jvZu9Z8xQwwj+fjrvFny2H4UeZyQGteFmD/NB6etFYRPHoSTl+Ivp5JYtYmwoVIP3xeo++/4Q3ywyysOW5u/my8LAOTJ8z2UNgM1RntNXdhfwTnAye19rwJlr ana@legacy",
+    "source": "file",
+    "state": "locked",
+    "policy": {
+      "gate": "passphrase",
+      "retain": "never",
+      "max_retain": "never",
+      "relock_on": [],
+      "origins": ["local"],
+      "gui_only": true,
+      "burst": false
+    }
+  },
+  {
+    "name": "deploy",
+    "fingerprint": "SHA256:Qm7wE2rT9yU4iO1pA6sD3fG8hJ5kL0zX2cV7bN4mQwE",
+    "algorithm": "ED25519",
+    "public_key": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIJAk8rMdppHW/0a8n6LYvbL3J6VTPMaHqLDu+zVs8MAP deploy@vault",
+    "source": "vault",
+    "state": "locked",
+    "policy": {
+      "gate": "master",
+      "retain": "never",
+      "max_retain": "never",
+      "relock_on": [],
+      "origins": ["local", "forwarded:[bastion.example.com]:2222"],
+      "gui_only": false,
+      "burst": false
+    }
+  }
+]

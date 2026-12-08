@@ -1,0 +1,6 @@
+{
+  "base": "../vault",
+  "sync_problem": "(server connection): expected an answer in time | received: a timeout",
+  "dialog_ms": 1500,
+  "sync_ms": 2000
+}

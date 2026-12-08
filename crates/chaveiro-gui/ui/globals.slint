@@ -1,0 +1,116 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+// What the host shows (`App`) and what the window asks of it (`Actions`). Every word and
+// every decision comes from the host; the components only lay them out.
+
+export enum Tone { neutral, good, caution, danger }
+
+export enum Section { vault, keys }
+
+export enum Screen { connecting, agent-down, no-vault, logged-out, locked, loading, unlocked }
+
+export enum Kind { login, note, card, identity, ssh-key, bank, licence, passport, other }
+
+export enum Look { text, code, totp, notes }
+
+export struct ItemRow {
+    name: string,
+    subtitle: string,
+    kind: Kind,
+}
+
+export struct FieldRow {
+    name: string,
+    label: string,
+    value: string,
+    look: Look,
+    secret: bool,
+    // `value` is the value, not a mask.
+    shown: bool,
+    can-reveal: bool,
+    waiting: bool,
+    note: string,
+    note-tone: Tone,
+    // Seconds a shown code stays valid; -1 for anything else.
+    countdown: int,
+    shortcut: string,
+}
+
+export struct KeyRow {
+    name: string,
+    origin: string,
+    fingerprint: string,
+    unlocked: bool,
+    state: string,
+    policy: string,
+    origins: string,
+}
+
+export struct Problem {
+    subject: string,
+    message: string,
+}
+
+export global App {
+    in-out property <Section> section;
+    in property <bool> agent-down;
+    in property <string> down-title;
+    in property <string> down-detail;
+
+    in property <string> agent-line;
+    in property <Tone> agent-tone;
+    in property <string> vault-line;
+    in property <Tone> vault-tone;
+    in property <[Problem]> problems;
+
+    in property <Screen> screen;
+    in property <string> heading;
+    in property <string> explanation;
+    in property <string> account;
+    in property <string> server;
+    in property <bool> ask-email;
+    in property <bool> busy;
+    in property <bool> syncing;
+    in property <string> busy-text;
+    in property <string> notice;
+    in property <Tone> notice-tone;
+    in property <string> sync-words;
+    in property <int> item-count;
+    in property <int> visible-count;
+    in property <int> selected-row: -1;
+    in property <string> empty-text;
+    in property <[ItemRow]> rows;
+
+    in property <bool> has-detail;
+    in property <string> detail-name;
+    in property <Kind> detail-kind;
+    in property <string> detail-kind-words;
+    in property <string> detail-subtitle;
+    in property <[FieldRow]> fields;
+
+    in property <[KeyRow]> keys;
+    in property <string> keys-notice;
+    in property <Tone> keys-notice-tone;
+    in property <bool> any-key-unlocked;
+
+    in property <string> toast;
+    in property <Tone> toast-tone;
+}
+
+export global Actions {
+    callback search(string);
+    callback select-row(int);
+    callback move-selection(int);
+    callback show-section(Section);
+    callback login(string);
+    callback unlock();
+    callback lock();
+    callback sync();
+    // The field at an index of the selected item: reveal (true) or copy (false).
+    callback field(int, bool);
+    callback copy-named(string);
+    callback lock-key(int);
+    callback lock-all-keys();
+    // Copy the fingerprint (true) or the public key (false) of a key.
+    callback copy-key(int, bool);
+}

@@ -46,6 +46,9 @@ chaveiro-vault = { path = "crates/chaveiro-vault", version = "0.1.0" }
 # External crates. Features stay minimal; each crate turns on what it needs.
 aes = { version = "0.9.4", default-features = false }
 aes-gcm = { version = "0.11.1", default-features = false }
+# The clipboard of the password manager window. Slint's winit backend already links it on
+# every desktop system; its own clipboard API is not public.
+arboard = { version = "3.7.0", default-features = false }
 argon2 = { version = "0.6.0", default-features = false }
 base64 = { version = "0.23.1", default-features = false }
 cbc = { version = "0.2.1", default-features = false }

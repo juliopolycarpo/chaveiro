@@ -1,0 +1,150 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+//! The daemon as the window sees it: something that answers control requests.
+//!
+//! [`ControlDaemon`] is the real one, over the control endpoint. The fixture mode puts
+//! [`crate::fixture::FixtureDaemon`] in its place, so every screen can be shown without an
+//! agent or a server.
+
+use std::fmt;
+use std::io;
+
+use chaveiro_platform::ipc::Stream;
+use chaveiro_platform::paths::Endpoint;
+use chaveiro_proto::{CallError, Client, ControlError, Request, Response};
+
+/// Why a request got no answer to use.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DaemonError {
+    /// Nothing listens on the control endpoint: the agent is not running.
+    NotRunning {
+        /// Where the window looked for it.
+        endpoint: String,
+    },
+    /// The agent answered that it did not carry the request out.
+    Refused(ControlError),
+    /// The connection failed, or the answer could not be read.
+    Failed(String),
+}
+
+impl fmt::Display for DaemonError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NotRunning { endpoint } => {
+                write!(
+                    f,
+                    "(control endpoint {endpoint}): expected the agent | received: nothing listens"
+                )
+            }
+            Self::Refused(error) => write!(f, "{error}"),
+            Self::Failed(message) => f.write_str(message),
+        }
+    }
+}
+
+impl std::error::Error for DaemonError {}
+
+/// Something that answers control requests. Calls block until the answer comes, which for a
+/// request that opens one of the daemon's dialogs is when the user has answered it; the
+/// window makes them on threads of their own.
+pub trait Daemon: Send + Sync {
+    /// Sends `request` and waits for its answer. A returned [`Response`] is never
+    /// [`Response::Error`]: that is [`DaemonError::Refused`].
+    ///
+    /// # Errors
+    ///
+    /// See [`DaemonError`].
+    fn call(&self, request: &Request) -> Result<Response, DaemonError>;
+}
+
+/// The running agent, reached over its control endpoint.
+///
+/// Each call opens a connection of its own. The daemon serves connections on separate
+/// threads, so a request that waits for a dialog does not hold up the status the window
+/// polls meanwhile; and a daemon that restarted is simply found again on the next call.
+#[derive(Debug, Clone)]
+pub struct ControlDaemon {
+    endpoint: Endpoint,
+}
+
+impl ControlDaemon {
+    /// The agent listening on `endpoint`.
+    #[must_use]
+    pub const fn new(endpoint: Endpoint) -> Self {
+        Self { endpoint }
+    }
+}
+
+impl Daemon for ControlDaemon {
+    fn call(&self, request: &Request) -> Result<Response, DaemonError> {
+        let stream = Stream::connect(&self.endpoint)
+            .map_err(|error| connect_error(&self.endpoint, &error))?;
+        Client::new(stream).call(request).map_err(|error| match error {
+            CallError::Refused(refusal) => DaemonError::Refused(refusal),
+            other => DaemonError::Failed(other.to_string()),
+        })
+    }
+}
+
+/// What a failed connection means: no agent, or something else that is wrong.
+fn connect_error(endpoint: &Endpoint, error: &io::Error) -> DaemonError {
+    match error.kind() {
+        io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused => {
+            DaemonError::NotRunning { endpoint: endpoint.to_string() }
+        }
+        _ => DaemonError::Failed(format!(
+            "(control endpoint {endpoint}): expected to connect | received: {error}"
+        )),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use chaveiro_proto::ErrorCode;
+
+    use super::*;
+
+    fn missing_endpoint() -> Endpoint {
+        if cfg!(windows) {
+            Endpoint::NamedPipe("chaveiro-gui-test-nobody-listens-here".into())
+        } else {
+            Endpoint::UnixSocket(std::env::temp_dir().join("chaveiro-gui-test-nobody-listens.sock"))
+        }
+    }
+
+    #[test]
+    fn an_endpoint_nobody_listens_on_means_the_agent_is_not_running() {
+        let daemon = ControlDaemon::new(missing_endpoint());
+        match daemon.call(&Request::Status) {
+            Err(DaemonError::NotRunning { endpoint }) => {
+                assert_eq!(endpoint, missing_endpoint().to_string());
+            }
+            other => panic!("expected NotRunning | received: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn connection_errors_other_than_absence_are_failures_naming_the_endpoint() {
+        let endpoint = missing_endpoint();
+        let denied = io::Error::new(io::ErrorKind::PermissionDenied, "access denied");
+        let error = connect_error(&endpoint, &denied);
+        assert_eq!(
+            error.to_string(),
+            format!("(control endpoint {endpoint}): expected to connect | received: access denied")
+        );
+        let refused = io::Error::new(io::ErrorKind::ConnectionRefused, "refused");
+        assert!(matches!(connect_error(&endpoint, &refused), DaemonError::NotRunning { .. }));
+    }
+
+    #[test]
+    fn errors_read_as_the_daemon_wrote_them() {
+        let refusal = DaemonError::Refused(ControlError::new(ErrorCode::NotApproved, "denied"));
+        assert_eq!(refusal.to_string(), "denied");
+        assert_eq!(DaemonError::Failed("broken".into()).to_string(), "broken");
+        let absent = DaemonError::NotRunning { endpoint: "/run/x.sock".into() };
+        assert_eq!(
+            absent.to_string(),
+            "(control endpoint /run/x.sock): expected the agent | received: nothing listens"
+        );
+    }
+}

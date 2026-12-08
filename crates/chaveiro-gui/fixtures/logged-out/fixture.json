@@ -1,0 +1,6 @@
+{
+  "base": "../vault",
+  "vault_state": "logged-out",
+  "dialog_ms": 2500,
+  "sync_ms": 1200
+}

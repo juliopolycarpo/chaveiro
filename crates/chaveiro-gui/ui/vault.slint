@@ -1,0 +1,660 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+// The vault section: a screen for each state of the vault, and for an unlocked one the
+// searchable list of items beside the selected item's fields.
+
+import { Button, LineEdit, ListView, ScrollView, Spinner } from "std-widgets.slint";
+import { Theme } from "@chaveiro/theme.slint";
+import { Actions, App, FieldRow, ItemRow, Look, Screen, Tone } from "globals.slint";
+import { Badge, FlatButton, Icons, StatePanel, Tones } from "widgets.slint";
+
+// State the window's parts share without the host: requests to put the keyboard in the
+// search field, with text typed elsewhere to add to it.
+export global UiState {
+    in-out property <int> search-requests;
+    in-out property <string> pending-text;
+}
+
+component ItemListRow inherits Rectangle {
+    in property <ItemRow> item;
+    in property <bool> selected;
+    callback clicked();
+
+    height: 52px;
+    accessible-role: list-item;
+    accessible-label: root.item.name;
+    accessible-description: root.item.subtitle;
+    accessible-item-selected: root.selected;
+
+    Rectangle {
+        x: 6px;
+        y: 2px;
+        width: parent.width - 12px;
+        height: parent.height - 4px;
+        border-radius: 6px;
+        background: root.selected ? Theme.brass-wash : touch.has-hover ? Theme.hover : transparent;
+        animate background { duration: 100ms; }
+
+        HorizontalLayout {
+            padding-left: 10px;
+            padding-right: 10px;
+            spacing: Theme.gap-medium;
+
+            VerticalLayout {
+                alignment: center;
+                Rectangle {
+                    width: 30px;
+                    height: 30px;
+                    border-radius: 7px;
+                    background: root.selected ? Theme.raised : Theme.track;
+                    Image {
+                        width: 16px;
+                        height: 16px;
+                        source: Icons.of-kind(root.item.kind);
+                        colorize: root.selected ? Theme.brass : Theme.muted;
+                    }
+                }
+            }
+
+            VerticalLayout {
+                alignment: center;
+                spacing: 2px;
+
+                Text {
+                    text: root.item.name;
+                    color: Theme.text;
+                    font-size: Theme.body;
+                    font-weight: root.selected ? 600 : 400;
+                    overflow: elide;
+                }
+
+                if root.item.subtitle != "": Text {
+                    text: root.item.subtitle;
+                    color: Theme.muted;
+                    font-size: Theme.secondary;
+                    overflow: elide;
+                }
+            }
+        }
+    }
+
+    touch := TouchArea {
+        clicked => {
+            root.clicked();
+        }
+    }
+}
+
+// A one-time code's seconds, as a number over a bar that empties.
+component Countdown inherits VerticalLayout {
+    in property <int> seconds;
+    property <bool> ending: root.seconds <= 5;
+
+    alignment: center;
+    spacing: 3px;
+
+    Text {
+        text: "\{root.seconds} s";
+        color: root.ending ? Theme.caution : Theme.muted;
+        font-size: Theme.caption;
+        horizontal-alignment: center;
+    }
+
+    Rectangle {
+        width: 30px;
+        height: 3px;
+        border-radius: 1.5px;
+        background: Theme.track;
+
+        Rectangle {
+            x: 0;
+            width: parent.width * clamp(root.seconds / 30, 0, 1);
+            height: parent.height;
+            border-radius: 1.5px;
+            background: root.ending ? Theme.caution : Theme.brass;
+            animate width { duration: 900ms; }
+        }
+    }
+}
+
+component FieldLine inherits Rectangle {
+    in property <FieldRow> field;
+    in property <bool> first;
+    // The keyboard is on this row.
+    in property <bool> active;
+    callback reveal();
+    callback copy();
+
+    property <bool> code-like: root.field.look == Look.code || root.field.look == Look.totp;
+
+    background: root.active ? Theme.hover : transparent;
+
+    if !root.first: Rectangle {
+        x: 16px;
+        y: 0;
+        width: parent.width - 32px;
+        height: 1px;
+        background: Theme.hairline;
+    }
+
+    if root.active: Rectangle {
+        x: 2px;
+        y: 2px;
+        width: parent.width - 4px;
+        height: parent.height - 4px;
+        border-radius: 6px;
+        border-width: 2px;
+        border-color: Theme.focus-ring;
+    }
+
+    VerticalLayout {
+        padding-left: 16px;
+        padding-right: 10px;
+        padding-top: 10px;
+        padding-bottom: 10px;
+        spacing: Theme.gap-tight;
+
+        HorizontalLayout {
+            spacing: Theme.gap;
+
+            VerticalLayout {
+                horizontal-stretch: 1;
+                alignment: center;
+                spacing: 3px;
+
+                // While waiting, the note shares the label's line, so the row keeps its
+                // height for a note that comes and goes. An outcome goes under the value,
+                // where it has room.
+                HorizontalLayout {
+                    spacing: Theme.gap;
+
+                    Text {
+                        text: root.field.label;
+                        color: Theme.muted;
+                        font-size: Theme.caption;
+                    }
+
+                    Text {
+                        horizontal-stretch: 1;
+                        text: root.field.waiting ? root.field.note : "";
+                        color: Theme.muted;
+                        font-size: Theme.caption;
+                        overflow: elide;
+                    }
+                }
+
+                Text {
+                    // Masks, codes and text are each a line of the same height.
+                    min-height: 20px;
+                    text: root.field.value;
+                    color: root.field.shown ? Theme.text : Theme.faint;
+                    font-family: root.field.shown && root.code-like ? Theme.mono : "";
+                    font-size: Theme.body;
+                    font-weight: root.field.shown && root.field.look == Look.totp ? 600 : 400;
+                    letter-spacing: root.field.shown && root.field.look != Look.totp ? 0 : 1px;
+                    wrap: root.field.look == Look.notes && root.field.shown ? word-wrap : no-wrap;
+                    overflow: elide;
+                    accessible-label: root.field.shown ? root.field.label : "\{root.field.label}, hidden";
+                }
+
+                if !root.field.waiting && root.field.note != "": Text {
+                    text: root.field.note;
+                    color: Tones.color(root.field.note-tone);
+                    font-size: Theme.caption;
+                    wrap: word-wrap;
+                }
+            }
+
+            if root.field.countdown >= 0: Countdown {
+                seconds: root.field.countdown;
+            }
+
+            if root.field.waiting: VerticalLayout {
+                alignment: center;
+                Spinner {
+                    width: 18px;
+                    height: 18px;
+                    indeterminate: true;
+                }
+            }
+
+            if root.field.can-reveal: VerticalLayout {
+                alignment: center;
+                FlatButton {
+                    icon: root.field.shown ? Icons.eye-off : Icons.eye;
+                    label: root.field.shown ? "Hide \{root.field.label}" : "Show \{root.field.label}";
+                    show-label: false;
+                    enabled: !root.field.waiting;
+                    clicked => {
+                        root.reveal();
+                    }
+                }
+            }
+
+            VerticalLayout {
+                alignment: center;
+                FlatButton {
+                    icon: Icons.copy;
+                    label: "Copy \{root.field.label}";
+                    show-label: false;
+                    enabled: !root.field.waiting;
+                    clicked => {
+                        root.copy();
+                    }
+                }
+            }
+
+            // Always laid out, so rows with and without a shortcut keep their buttons in
+            // one column.
+            Text {
+                width: 44px;
+                text: root.field.shortcut;
+                color: Theme.faint;
+                font-size: Theme.caption;
+                vertical-alignment: center;
+            }
+        }
+    }
+}
+
+// The selected item: its kind, name and fields. With the keyboard, arrows move between
+// fields, Enter copies, Space shows or hides, and Escape goes back to the search.
+component DetailPane inherits Rectangle {
+    callback back();
+    in-out property <int> active-field;
+
+    public function enter() {
+        root.active-field = 0;
+        scope.focus();
+    }
+
+    scope := FocusScope {
+        key-pressed(event) => {
+            if (event.text == Key.UpArrow) {
+                root.active-field = max(0, root.active-field - 1);
+                return accept;
+            }
+            if (event.text == Key.DownArrow) {
+                root.active-field = min(App.fields.length - 1, root.active-field + 1);
+                return accept;
+            }
+            if (event.text == Key.Return) {
+                Actions.field(root.active-field, false);
+                return accept;
+            }
+            if (event.text == " ") {
+                Actions.field(root.active-field, true);
+                return accept;
+            }
+            if (event.text == Key.Escape) {
+                root.back();
+                return accept;
+            }
+            reject
+        }
+
+        ScrollView {
+            content-height: content.preferred-height;
+
+            content := VerticalLayout {
+                width: parent.width;
+                padding: Theme.gap-large;
+                spacing: Theme.gap-wide + Theme.gap-tight;
+                alignment: start;
+
+                HorizontalLayout {
+                    spacing: 14px;
+
+                    Badge {
+                        size: 44px;
+                        icon: Icons.of-kind(App.detail-kind);
+                    }
+
+                    VerticalLayout {
+                        alignment: center;
+                        spacing: 2px;
+
+                        Text {
+                            text: App.detail-name;
+                            color: Theme.text;
+                            font-size: Theme.heading;
+                            font-weight: 600;
+                            overflow: elide;
+                        }
+
+                        Text {
+                            text: App.detail-subtitle == "" ? App.detail-kind-words : "\{App.detail-kind-words} · \{App.detail-subtitle}";
+                            color: Theme.muted;
+                            font-size: Theme.secondary;
+                            overflow: elide;
+                        }
+                    }
+                }
+
+                Rectangle {
+                    border-radius: Theme.radius;
+                    background: Theme.raised;
+                    border-width: 1px;
+                    border-color: Theme.hairline;
+                    clip: true;
+
+                    VerticalLayout {
+                        for field[index] in App.fields: FieldLine {
+                            field: field;
+                            first: index == 0;
+                            active: scope.has-focus && index == root.active-field;
+                            reveal => {
+                                Actions.field(index, true);
+                            }
+                            copy => {
+                                Actions.field(index, false);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+component UnlockedVault inherits VerticalLayout {
+    in property <length> list-width;
+    property <int> search-requests: UiState.search-requests;
+    property <int> selected-row: App.selected-row;
+
+    changed search-requests => {
+        if (UiState.pending-text != "") {
+            search.text = search.text + UiState.pending-text;
+            UiState.pending-text = "";
+            Actions.search(search.text);
+            search.focus();
+            // Past the end: Slint clamps the offsets, so the cursor lands after the text.
+            search.set-selection-offsets(1000000, 1000000);
+        } else {
+            search.focus();
+            search.select-all();
+        }
+    }
+    changed selected-row => {
+        if (root.selected-row >= 0) {
+            list.ensure-row-visible(root.selected-row, ScrollBehavior.instant);
+        }
+    }
+    init => {
+        search.focus();
+    }
+
+    // The toolbar: search, sync and lock.
+    HorizontalLayout {
+        padding-left: Theme.gap-wide;
+        padding-right: Theme.gap-wide;
+        padding-top: Theme.gap-medium;
+        padding-bottom: Theme.gap;
+        spacing: Theme.gap;
+
+        search := LineEdit {
+            horizontal-stretch: 1;
+            placeholder-text: App.item-count == 1 ? "Search 1 item   Ctrl+F" : "Search \{App.item-count} items   Ctrl+F";
+            accessible-label: "Search the vault";
+            edited(text) => {
+                Actions.search(text);
+            }
+            key-pressed(event) => {
+                if (event.text == Key.UpArrow) {
+                    Actions.move-selection(-1);
+                    return accept;
+                }
+                if (event.text == Key.DownArrow) {
+                    Actions.move-selection(1);
+                    return accept;
+                }
+                if (event.text == Key.PageUp) {
+                    Actions.move-selection(-10);
+                    return accept;
+                }
+                if (event.text == Key.PageDown) {
+                    Actions.move-selection(10);
+                    return accept;
+                }
+                if (event.text == Key.Return && App.has-detail) {
+                    detail.enter();
+                    return accept;
+                }
+                if (event.text == Key.Escape && self.text != "") {
+                    self.text = "";
+                    Actions.search("");
+                    return accept;
+                }
+                reject
+            }
+        }
+
+        VerticalLayout {
+            alignment: center;
+            FlatButton {
+                icon: Icons.sync;
+                label: App.syncing ? "Syncing" : "Sync";
+                hint: "Ctrl+R";
+                enabled: !App.busy;
+                clicked => {
+                    Actions.sync();
+                }
+            }
+        }
+
+        VerticalLayout {
+            alignment: center;
+            FlatButton {
+                icon: Icons.vault;
+                label: "Lock";
+                hint: "Ctrl+L";
+                enabled: !App.busy;
+                clicked => {
+                    Actions.lock();
+                }
+            }
+        }
+    }
+
+    // One quiet line: how many items, how fresh, and what the last action did.
+    HorizontalLayout {
+        padding-left: Theme.gap-wide + 4px;
+        padding-right: Theme.gap-wide + 4px;
+        padding-bottom: Theme.gap;
+        spacing: Theme.gap;
+        height: 26px;
+
+        Text {
+            text: (App.visible-count == App.item-count ? "\{App.item-count} items" : "\{App.visible-count} of \{App.item-count} items") + (App.sync-words == "" ? "" : " · \{App.sync-words}");
+            color: Theme.faint;
+            font-size: Theme.caption;
+            vertical-alignment: center;
+        }
+
+        Rectangle {
+            horizontal-stretch: 1;
+        }
+
+        if App.busy: Spinner {
+            width: 14px;
+            height: 14px;
+            indeterminate: true;
+        }
+
+        Text {
+            text: App.busy ? App.busy-text : App.notice;
+            color: App.busy ? Theme.muted : Tones.color(App.notice-tone);
+            font-size: Theme.caption;
+            vertical-alignment: center;
+            horizontal-alignment: right;
+            overflow: elide;
+        }
+    }
+
+    Rectangle {
+        height: 1px;
+        background: Theme.hairline;
+    }
+
+    HorizontalLayout {
+        vertical-stretch: 1;
+
+        Rectangle {
+            width: root.list-width;
+
+            list := ListView {
+                for row[index] in App.rows: ItemListRow {
+                    item: row;
+                    selected: index == App.selected-row;
+                    clicked => {
+                        Actions.select-row(index);
+                    }
+                }
+            }
+
+            if App.visible-count == 0: VerticalLayout {
+                alignment: center;
+                padding: Theme.gap-large;
+                Text {
+                    text: App.empty-text;
+                    color: Theme.muted;
+                    font-size: Theme.secondary;
+                    horizontal-alignment: center;
+                    wrap: word-wrap;
+                }
+            }
+        }
+
+        Rectangle {
+            width: 1px;
+            background: Theme.hairline;
+        }
+
+        detail := DetailPane {
+            horizontal-stretch: 1;
+            visible: App.has-detail;
+            back => {
+                search.focus();
+            }
+        }
+    }
+}
+
+// The vault section, whatever state the vault is in.
+export component VaultPane inherits Rectangle {
+    // The width of the item list. Set from the window's width, not the pane's, which the
+    // list's width would feed back into.
+    in property <length> list-width: 320px;
+    // What the email field holds, for the Log in button: the field may not exist.
+    property <string> typed-email;
+
+    if App.screen == Screen.unlocked: UnlockedVault {
+        list-width: root.list-width;
+    }
+
+    if App.screen == Screen.loading || App.screen == Screen.connecting: VerticalLayout {
+        alignment: center;
+        HorizontalLayout {
+            alignment: center;
+            spacing: Theme.gap;
+            Spinner {
+                width: 20px;
+                height: 20px;
+                indeterminate: true;
+            }
+            Text {
+                text: App.screen == Screen.loading ? "Reading the vault…" : "Looking for the agent…";
+                color: Theme.muted;
+                font-size: Theme.secondary;
+                vertical-alignment: center;
+            }
+        }
+    }
+
+    if App.screen == Screen.no-vault: StatePanel {
+        icon: Icons.vault;
+        heading: App.heading;
+        explanation: App.explanation;
+    }
+
+    if App.screen == Screen.locked: StatePanel {
+        icon: Icons.vault;
+        heading: App.heading;
+        explanation: App.explanation;
+        detail: "\{App.account} · \{App.server}";
+
+        HorizontalLayout {
+            alignment: center;
+            unlock-button := Button {
+                text: App.busy ? "Waiting for the dialog…" : "Unlock";
+                primary: true;
+                enabled: !App.busy;
+                clicked => {
+                    Actions.unlock();
+                }
+                init => {
+                    self.focus();
+                }
+            }
+        }
+
+        // Always laid out, so a message does not make the panel jump.
+        Text {
+            height: 36px;
+            text: App.busy ? App.busy-text : App.notice;
+            color: App.busy ? Theme.muted : Tones.color(App.notice-tone);
+            font-size: Theme.secondary;
+            horizontal-alignment: center;
+            wrap: word-wrap;
+        }
+    }
+
+    if App.screen == Screen.logged-out: StatePanel {
+        icon: Icons.vault;
+        heading: App.heading;
+        explanation: App.explanation;
+        detail: App.server;
+
+        if App.ask-email: LineEdit {
+            placeholder-text: "Account email";
+            input-type: text;
+            accessible-label: "Account email";
+            enabled: !App.busy;
+            init => {
+                self.focus();
+            }
+            edited(text) => {
+                root.typed-email = text;
+            }
+            accepted(text) => {
+                Actions.login(text);
+            }
+        }
+
+        HorizontalLayout {
+            alignment: center;
+            Button {
+                text: App.busy ? "Waiting for the dialog…" : "Log in";
+                primary: true;
+                enabled: !App.busy;
+                clicked => {
+                    Actions.login(App.ask-email ? root.typed-email : "");
+                }
+                init => {
+                    if (!App.ask-email) {
+                        self.focus();
+                    }
+                }
+            }
+        }
+
+        Text {
+            height: 54px;
+            text: App.busy ? App.busy-text : App.notice;
+            color: App.busy ? Theme.muted : Tones.color(App.notice-tone);
+            font-size: Theme.secondary;
+            horizontal-alignment: center;
+            wrap: word-wrap;
+        }
+    }
+}

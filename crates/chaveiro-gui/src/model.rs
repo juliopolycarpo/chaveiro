@@ -1,0 +1,1220 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+//! What the window knows and what each event, click and key does to it.
+//!
+//! [`AppModel`] holds the state: the daemon's latest status, the vault's items, the search,
+//! the selected item and the state of each of its fields, the clipboard bookkeeping. Every
+//! input is a method that takes the current time; what has to happen next on the daemon
+//! comes back as [`Effect`]s, and [`AppModel::view`] turns the state into the words and
+//! flags the window shows. No Slint type appears here, so all of it runs in plain tests.
+//!
+//! Secrets: a field's value is fetched when the user asks for it and held only while it
+//! is shown. It hides again after [`REVEAL_FOR`], when the window loses the keyboard, when
+//! another item is selected and when the vault locks; the buffer is wiped when it goes.
+
+use std::time::{Duration, Instant};
+
+use chaveiro_proto::{
+    DaemonStatus, ErrorCode, Response, SecretText, SshKey, SshKeyState, VaultFieldValue, VaultItem,
+    VaultState, VaultStatus,
+};
+
+use crate::catalog::Catalog;
+use crate::clipboard::{CLEAR_AFTER, ClearOutcome, ClipboardWatch, SecretClipboard};
+use crate::daemon::DaemonError;
+use crate::fields::{FieldLook, FieldSource, FieldSpec, fields_of, item_type_words};
+use crate::view::{
+    ConnectionView, DetailView, FieldView, FooterLine, FooterView, KeyView, KeysView, Tone,
+    VaultScreen, VaultView, View,
+};
+use crate::words;
+use crate::worker::{Event, FieldPurpose, Job};
+
+/// How long a revealed secret stays visible.
+pub const REVEAL_FOR: Duration = Duration::from_secs(20);
+
+/// The daemon's dialog ignores approval for its first 400 ms, so a field answered sooner
+/// was released without one: the gate is `none`, and refreshing a code costs no click.
+pub const NO_DIALOG_BELOW: Duration = Duration::from_millis(400);
+
+/// How long one-time codes keep refreshing by themselves after the user asked for one.
+pub const TOTP_REFRESH_FOR: Duration = Duration::from_secs(300);
+
+/// How long a field waits before it says it waits for the daemon's dialog: an answer that
+/// comes sooner would only make the row flicker.
+pub const WAITING_NOTE_AFTER: Duration = Duration::from_millis(300);
+
+/// How long a passing message stays: "Copied user name", "Synced".
+pub const PASSING_FOR: Duration = Duration::from_secs(3);
+
+/// How often the daemon is asked how it is doing while the window has the keyboard.
+pub const POLL_FOCUSED: Duration = Duration::from_secs(3);
+
+/// How often while it does not.
+pub const POLL_UNFOCUSED: Duration = Duration::from_secs(15);
+
+/// The two sections of the window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Section {
+    /// The vault's items.
+    #[default]
+    Vault,
+    /// The SSH keys the agent serves.
+    SshKeys,
+}
+
+/// Whether the daemon answers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Connection {
+    /// No poll has come back yet.
+    Connecting,
+    /// The last poll was answered.
+    Up,
+    /// The last poll was not.
+    Down(DaemonError),
+}
+
+/// A vault action in flight. One at a time: each may open a dialog of the daemon.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VaultAction {
+    /// Logging in.
+    Login,
+    /// Unlocking.
+    Unlock,
+    /// Locking.
+    Lock,
+    /// Syncing.
+    Sync,
+}
+
+/// What has to happen outside the model.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Effect {
+    /// Run this job on the daemon.
+    Run(Job),
+    /// Ask the daemon how it is doing now rather than at the next poll.
+    PollNow,
+}
+
+/// One line the window shows for a while, or until the next action.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Notice {
+    tone: Tone,
+    text: String,
+    /// When it goes by itself; `None` stays until replaced.
+    until: Option<Instant>,
+}
+
+impl Notice {
+    fn passing(tone: Tone, text: impl Into<String>, now: Instant) -> Self {
+        Self { tone, text: text.into(), until: Some(now + PASSING_FOR) }
+    }
+
+    fn lasting(tone: Tone, text: impl Into<String>) -> Self {
+        Self { tone, text: text.into(), until: None }
+    }
+
+    fn live(&self, now: Instant) -> bool {
+        self.until.is_none_or(|until| now < until)
+    }
+}
+
+/// One field of the selected item.
+#[derive(Debug)]
+enum FieldState {
+    /// Nothing fetched.
+    Idle,
+    /// Asked of the daemon; the answer has not come.
+    Waiting { purpose: FieldPurpose, since: Instant },
+    /// On screen.
+    Shown {
+        value: SecretText,
+        /// When it hides by itself, for a secret.
+        hide_at: Option<Instant>,
+        /// When a one-time code stops being valid.
+        expires_at: Option<Instant>,
+    },
+    /// The last request for it did not give a value.
+    Failed { tone: Tone, text: String },
+}
+
+/// The field fetch in flight, if any. One at a time, so a click cannot stack dialogs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct FieldRequest {
+    item_id: String,
+    field: &'static str,
+    purpose: FieldPurpose,
+}
+
+/// The window's state. See the [module documentation](self).
+pub struct AppModel {
+    connection: Connection,
+    status: Option<Box<DaemonStatus>>,
+    keys: Vec<SshKey>,
+    section: Section,
+    focused: bool,
+
+    catalog: Catalog,
+    /// Bumped each time the catalog is replaced, so the window rebuilds its rows.
+    catalog_generation: u64,
+    items_loading: bool,
+    items_problem: Option<String>,
+    /// `synced_seconds_ago` of the status the items were fetched under, to notice a sync
+    /// the daemon did by itself.
+    items_synced_seconds_ago: Option<u64>,
+    query: String,
+    /// Listing indices of the items that match the query, in display order.
+    visible: Vec<usize>,
+    selected: Option<String>,
+    fields: Vec<FieldState>,
+    field_request: Option<FieldRequest>,
+    /// Since when one-time codes refresh by themselves; `None` when they do not.
+    totp_refreshing_since: Option<Instant>,
+
+    vault_action: Option<VaultAction>,
+    vault_notice: Option<Notice>,
+    /// The daemon knows no email for a login: the window asks for one.
+    ask_email: bool,
+    keys_notice: Option<Notice>,
+
+    clipboard: Box<dyn SecretClipboard>,
+    clipboard_watch: ClipboardWatch,
+    toast: Option<Notice>,
+}
+
+impl AppModel {
+    /// A window that has heard nothing from the daemon yet.
+    #[must_use]
+    pub fn new(clipboard: Box<dyn SecretClipboard>) -> Self {
+        Self {
+            connection: Connection::Connecting,
+            status: None,
+            keys: Vec::new(),
+            section: Section::Vault,
+            focused: true,
+            catalog: Catalog::default(),
+            catalog_generation: 0,
+            items_loading: false,
+            items_problem: None,
+            items_synced_seconds_ago: None,
+            query: String::new(),
+            visible: Vec::new(),
+            selected: None,
+            fields: Vec::new(),
+            field_request: None,
+            totp_refreshing_since: None,
+            vault_action: None,
+            vault_notice: None,
+            ask_email: false,
+            keys_notice: None,
+            clipboard,
+            clipboard_watch: ClipboardWatch::new(),
+            toast: None,
+        }
+    }
+
+    fn vault(&self) -> Option<&VaultStatus> {
+        self.status.as_ref().and_then(|status| status.vault.as_ref())
+    }
+
+    fn vault_state(&self) -> Option<VaultState> {
+        self.vault().map(|vault| vault.state)
+    }
+
+    fn unlocked(&self) -> bool {
+        self.connection == Connection::Up && self.vault_state() == Some(VaultState::Unlocked)
+    }
+
+    /// The catalog the window lists.
+    #[must_use]
+    pub const fn catalog(&self) -> &Catalog {
+        &self.catalog
+    }
+
+    /// Bumped each time [`Self::catalog`] is replaced.
+    #[must_use]
+    pub const fn catalog_generation(&self) -> u64 {
+        self.catalog_generation
+    }
+
+    /// The listing indices of the items that match the search, in display order.
+    #[must_use]
+    pub fn visible(&self) -> &[usize] {
+        &self.visible
+    }
+
+    /// The SSH keys as last polled.
+    #[must_use]
+    pub fn keys(&self) -> &[SshKey] {
+        &self.keys
+    }
+
+    /// The section on screen.
+    #[must_use]
+    pub const fn section(&self) -> Section {
+        self.section
+    }
+
+    /// How often to poll the daemon now.
+    #[must_use]
+    pub const fn poll_cadence(&self) -> Duration {
+        if self.focused { POLL_FOCUSED } else { POLL_UNFOCUSED }
+    }
+
+    fn selected_item(&self) -> Option<&VaultItem> {
+        let id = self.selected.as_deref()?;
+        self.catalog.position_of(id).and_then(|index| self.catalog.get(index))
+    }
+
+    fn selected_fields(&self) -> &'static [FieldSpec] {
+        self.selected_item().map_or(&[], |item| fields_of(item.item_type))
+    }
+
+    // Events from the workers.
+
+    /// Takes in what a worker reported.
+    pub fn apply(&mut self, event: Event, now: Instant) -> Vec<Effect> {
+        match event {
+            Event::Polled { status, keys } => self.polled(status, keys),
+            Event::Unreachable { error } => {
+                if self.connection != Connection::Down(error.clone()) {
+                    self.connection = Connection::Down(error);
+                    self.forget_vault();
+                    self.keys.clear();
+                }
+                Vec::new()
+            }
+            Event::Finished { job, outcome, took } => self.finished(job, outcome, took, now),
+        }
+    }
+
+    fn polled(&mut self, status: Box<DaemonStatus>, keys: Option<Vec<SshKey>>) -> Vec<Effect> {
+        self.connection = Connection::Up;
+        if let Some(keys) = keys {
+            self.keys = keys;
+        }
+        let vault = status.vault.clone();
+        self.status = Some(status);
+        let Some(vault) = vault.filter(|vault| vault.state == VaultState::Unlocked) else {
+            self.forget_vault();
+            return Vec::new();
+        };
+        self.ask_email = false;
+        // Fetch the items once per unlock, and again after a sync the daemon did by itself:
+        // the copy on the device is younger than the one the items came from.
+        let resynced = match (vault.synced_seconds_ago, self.items_synced_seconds_ago) {
+            (Some(now), Some(then)) => now < then,
+            _ => false,
+        };
+        // A fetch that failed is tried again at the next poll.
+        let never_fetched = self.catalog_generation == 0;
+        if !self.items_loading && (never_fetched || resynced) {
+            self.items_loading = true;
+            self.items_synced_seconds_ago = vault.synced_seconds_ago;
+            return vec![Effect::Run(Job::FetchItems)];
+        }
+        if let Some(seconds) = vault.synced_seconds_ago {
+            self.items_synced_seconds_ago = Some(seconds);
+        }
+        Vec::new()
+    }
+
+    /// The vault is out of reach: every item and every shown secret goes.
+    fn forget_vault(&mut self) {
+        self.catalog = Catalog::default();
+        self.catalog_generation = 0;
+        self.items_loading = false;
+        self.items_problem = None;
+        self.items_synced_seconds_ago = None;
+        self.visible.clear();
+        self.selected = None;
+        self.fields.clear();
+        self.totp_refreshing_since = None;
+    }
+
+    fn finished(
+        &mut self,
+        job: Job,
+        outcome: Result<Response, DaemonError>,
+        took: Duration,
+        now: Instant,
+    ) -> Vec<Effect> {
+        match job {
+            Job::FetchItems => {
+                self.items_loading = false;
+                match outcome {
+                    Ok(Response::VaultItems { items }) if self.unlocked() => {
+                        self.items_arrived(items)
+                    }
+                    Ok(_) => {}
+                    Err(error) => {
+                        self.items_problem = Some(words::refusal_words("list the items", &error))
+                    }
+                }
+                Vec::new()
+            }
+            Job::Login { .. } | Job::Unlock | Job::Lock | Job::Sync => {
+                self.vault_finished(&job, outcome, now)
+            }
+            Job::GetField { item_id, field, purpose } => {
+                self.field_finished(&item_id, &field, purpose, outcome, took, now)
+            }
+            Job::LockKeys { key } => {
+                self.keys_notice = Some(match outcome {
+                    Ok(Response::SshLocked { locked }) => Notice::passing(
+                        Tone::Good,
+                        match (key.as_deref(), locked) {
+                            (Some(name), 0) => format!("{name} was already locked."),
+                            (Some(name), _) => format!("Locked {name}."),
+                            (None, 0) => "Every key was already locked.".to_owned(),
+                            (None, 1) => "Locked 1 key.".to_owned(),
+                            (None, count) => format!("Locked {count} keys."),
+                        },
+                        now,
+                    ),
+                    Ok(_) => {
+                        Notice::lasting(Tone::Danger, "The agent answered with something else.")
+                    }
+                    Err(error) => {
+                        Notice::lasting(Tone::Danger, words::refusal_words("lock", &error))
+                    }
+                });
+                vec![Effect::PollNow]
+            }
+        }
+    }
+
+    fn items_arrived(&mut self, items: Vec<VaultItem>) {
+        self.catalog = Catalog::new(items);
+        self.catalog_generation += 1;
+        self.items_problem = None;
+        self.refilter();
+    }
+
+    fn vault_finished(
+        &mut self,
+        job: &Job,
+        outcome: Result<Response, DaemonError>,
+        now: Instant,
+    ) -> Vec<Effect> {
+        self.vault_action = None;
+        let doing = match job {
+            Job::Login { .. } => "log in",
+            Job::Unlock => "unlock",
+            Job::Lock => "lock",
+            _ => "sync",
+        };
+        match outcome {
+            Ok(Response::Vault(vault)) => {
+                self.vault_notice = match job {
+                    Job::Sync => Some(Notice::passing(Tone::Good, "Synced.", now)),
+                    _ => None,
+                };
+                if *job == Job::Sync && self.unlocked() {
+                    // Fresh items, whatever the poll noticed.
+                    self.items_loading = true;
+                    self.items_synced_seconds_ago = vault.synced_seconds_ago;
+                    return vec![Effect::Run(Job::FetchItems), Effect::PollNow];
+                }
+            }
+            Ok(_) => {
+                self.vault_notice =
+                    Some(Notice::lasting(Tone::Danger, "The agent answered with something else."));
+            }
+            // A login that names no account, to a daemon that knows none: ask for it.
+            Err(DaemonError::Refused(refusal))
+                if matches!(job, Job::Login { email: None })
+                    && refusal.code == ErrorCode::Malformed =>
+            {
+                self.ask_email = true;
+                self.vault_notice = Some(Notice::lasting(
+                    Tone::Caution,
+                    "The agent knows no email for this vault. Type the account's email.",
+                ));
+            }
+            Err(error) => {
+                let tone = match &error {
+                    DaemonError::Refused(refusal) if refusal.code == ErrorCode::NotApproved => {
+                        Tone::Neutral
+                    }
+                    _ => Tone::Danger,
+                };
+                self.vault_notice =
+                    Some(Notice::lasting(tone, words::refusal_words(doing, &error)));
+            }
+        }
+        vec![Effect::PollNow]
+    }
+
+    fn field_finished(
+        &mut self,
+        item_id: &str,
+        field: &str,
+        purpose: FieldPurpose,
+        outcome: Result<Response, DaemonError>,
+        took: Duration,
+        now: Instant,
+    ) -> Vec<Effect> {
+        self.field_request = None;
+        let spec = self
+            .catalog
+            .position_of(item_id)
+            .and_then(|index| self.catalog.get(index))
+            .and_then(|item| fields_of(item.item_type).iter().find(|spec| spec.name == field))
+            .copied();
+        let selected_index = (self.selected.as_deref() == Some(item_id))
+            .then(|| self.selected_fields().iter().position(|spec| spec.name == field))
+            .flatten();
+        match outcome {
+            Ok(Response::VaultField(value)) => {
+                let label = spec.map_or("value", |spec| spec.label);
+                let sensitive = spec.is_none_or(|spec| spec.secret);
+                if purpose == FieldPurpose::Copy {
+                    self.copy_text(value.value.expose(), &label.to_lowercase(), sensitive, now);
+                }
+                let Some(index) = selected_index else { return Vec::new() };
+                if purpose == FieldPurpose::Reveal
+                    || matches!(self.fields.get(index), Some(FieldState::Shown { .. }))
+                {
+                    self.show_field(index, value, sensitive, now);
+                } else if let Some(state) = self.fields.get_mut(index) {
+                    *state = FieldState::Idle;
+                }
+                let is_code = spec.is_some_and(|spec| spec.look == FieldLook::Totp);
+                if is_code && purpose == FieldPurpose::Reveal {
+                    // Refreshing by itself is fine only when nobody had to click: a code
+                    // that needs an approval asks each time it is wanted.
+                    if took < NO_DIALOG_BELOW {
+                        self.totp_refreshing_since.get_or_insert(now);
+                    } else {
+                        self.totp_refreshing_since = None;
+                    }
+                }
+            }
+            Ok(_) => self.fail_field(
+                selected_index,
+                Tone::Danger,
+                "The agent answered with something else.",
+            ),
+            Err(error) => {
+                let (tone, text) = match &error {
+                    DaemonError::Refused(refusal) if refusal.message.ends_with("none stored") => {
+                        (Tone::Neutral, "Not set on this item.".to_owned())
+                    }
+                    DaemonError::Refused(refusal) if refusal.code == ErrorCode::NotApproved => {
+                        (Tone::Neutral, words::refusal_words("show it", &error))
+                    }
+                    _ => (Tone::Danger, words::refusal_words("read it", &error)),
+                };
+                self.fail_field(selected_index, tone, &text);
+                if purpose == FieldPurpose::Copy && selected_index.is_none() {
+                    self.toast = Some(Notice::passing(tone, text, now));
+                }
+            }
+        }
+        Vec::new()
+    }
+
+    fn fail_field(&mut self, index: Option<usize>, tone: Tone, text: &str) {
+        if let Some(state) = index.and_then(|index| self.fields.get_mut(index)) {
+            *state = FieldState::Failed { tone, text: text.to_owned() };
+        }
+    }
+
+    fn show_field(&mut self, index: usize, value: VaultFieldValue, sensitive: bool, now: Instant) {
+        let expires_at =
+            value.seconds_remaining.map(|seconds| now + Duration::from_secs(u64::from(seconds)));
+        let hide_at = (sensitive && expires_at.is_none()).then(|| now + REVEAL_FOR);
+        if let Some(state) = self.fields.get_mut(index) {
+            *state = FieldState::Shown { value: value.value, hide_at, expires_at };
+        }
+    }
+
+    fn copy_text(&mut self, text: &str, label: &str, sensitive: bool, now: Instant) {
+        match self.clipboard.put(text, sensitive) {
+            Ok(mark) if sensitive => {
+                self.clipboard_watch.copied(mark, label, now, CLEAR_AFTER);
+                self.toast = None;
+            }
+            Ok(_) => {
+                self.clipboard_watch.forget();
+                self.toast = Some(Notice::passing(Tone::Neutral, format!("Copied {label}"), now));
+            }
+            Err(message) => {
+                self.toast =
+                    Some(Notice::passing(Tone::Danger, format!("Could not copy: {message}"), now));
+            }
+        }
+    }
+
+    // The user's actions.
+
+    /// Shows `section`.
+    pub fn select_section(&mut self, section: Section) -> Vec<Effect> {
+        self.section = section;
+        vec![Effect::PollNow]
+    }
+
+    /// The window gained or lost the keyboard. Losing it hides every revealed value.
+    pub fn focus_changed(&mut self, focused: bool) -> Vec<Effect> {
+        self.focused = focused;
+        if focused {
+            return vec![Effect::PollNow];
+        }
+        self.hide_all();
+        self.totp_refreshing_since = None;
+        Vec::new()
+    }
+
+    fn hide_all(&mut self) {
+        for state in &mut self.fields {
+            if matches!(state, FieldState::Shown { .. }) {
+                *state = FieldState::Idle;
+            }
+        }
+    }
+
+    /// The search text changed.
+    pub fn set_query(&mut self, query: &str) {
+        if self.query != query {
+            query.clone_into(&mut self.query);
+            self.refilter();
+        }
+    }
+
+    /// Recomputes the visible items and keeps the selection on one of them.
+    fn refilter(&mut self) {
+        self.visible = self.catalog.search(&self.query);
+        let still_visible = self
+            .selected
+            .as_deref()
+            .and_then(|id| self.catalog.position_of(id))
+            .is_some_and(|index| self.visible.contains(&index));
+        if !still_visible {
+            let first = self
+                .visible
+                .first()
+                .and_then(|index| self.catalog.get(*index))
+                .map(|item| item.id.clone());
+            self.select_id(first);
+        }
+    }
+
+    fn select_id(&mut self, id: Option<String>) {
+        if self.selected == id {
+            return;
+        }
+        self.selected = id;
+        self.totp_refreshing_since = None;
+        self.fields = self.selected_fields().iter().map(|_| FieldState::Idle).collect();
+    }
+
+    /// Selects the item at `position` of the visible list.
+    pub fn select_visible(&mut self, position: usize) {
+        let id = self
+            .visible
+            .get(position)
+            .and_then(|index| self.catalog.get(*index))
+            .map(|item| item.id.clone());
+        if id.is_some() {
+            self.select_id(id);
+        }
+    }
+
+    /// Moves the selection `delta` rows up (negative) or down, stopping at the ends.
+    pub fn move_selection(&mut self, delta: i32) {
+        let Some(last) = self.visible.len().checked_sub(1) else { return };
+        let current = self.selected_position().unwrap_or(0);
+        let target = if delta < 0 {
+            current.saturating_sub(delta.unsigned_abs() as usize)
+        } else {
+            current.saturating_add(delta.unsigned_abs() as usize).min(last)
+        };
+        self.select_visible(target);
+    }
+
+    /// The position of the selected item in the visible list.
+    #[must_use]
+    pub fn selected_position(&self) -> Option<usize> {
+        let index = self.catalog.position_of(self.selected.as_deref()?)?;
+        self.visible.iter().position(|visible| *visible == index)
+    }
+
+    /// Logs in. `email` is what the user typed, empty for the configured account.
+    pub fn login(&mut self, email: &str) -> Vec<Effect> {
+        let email = Some(email.trim().to_owned()).filter(|email| !email.is_empty());
+        if self.ask_email && email.is_none() {
+            self.vault_notice =
+                Some(Notice::lasting(Tone::Caution, "Type the account's email first."));
+            return Vec::new();
+        }
+        self.start_vault_action(VaultAction::Login, Job::Login { email })
+    }
+
+    /// Unlocks the vault.
+    pub fn unlock(&mut self) -> Vec<Effect> {
+        if self.vault_state() != Some(VaultState::Locked) {
+            return Vec::new();
+        }
+        self.start_vault_action(VaultAction::Unlock, Job::Unlock)
+    }
+
+    /// Locks the vault.
+    pub fn lock(&mut self) -> Vec<Effect> {
+        if self.vault_state() != Some(VaultState::Unlocked) {
+            return Vec::new();
+        }
+        // Nothing of the vault stays on screen while the lock is on its way.
+        self.hide_all();
+        self.start_vault_action(VaultAction::Lock, Job::Lock)
+    }
+
+    /// Brings the vault from the server.
+    pub fn sync(&mut self) -> Vec<Effect> {
+        if !self.unlocked() {
+            return Vec::new();
+        }
+        self.start_vault_action(VaultAction::Sync, Job::Sync)
+    }
+
+    fn start_vault_action(&mut self, action: VaultAction, job: Job) -> Vec<Effect> {
+        if self.vault_action.is_some() || self.connection != Connection::Up {
+            return Vec::new();
+        }
+        self.vault_action = Some(action);
+        self.vault_notice = None;
+        vec![Effect::Run(job)]
+    }
+
+    /// Copies or reveals the field at `index` of the selected item. Revealing a shown
+    /// field hides it instead.
+    pub fn field_action(
+        &mut self,
+        index: usize,
+        purpose: FieldPurpose,
+        now: Instant,
+    ) -> Vec<Effect> {
+        let Some(spec) = self.selected_fields().get(index).copied() else { return Vec::new() };
+        let Some(item) = self.selected_item().cloned() else { return Vec::new() };
+        match (purpose, self.fields.get(index)) {
+            (FieldPurpose::Reveal, Some(FieldState::Shown { .. })) => {
+                if let Some(state) = self.fields.get_mut(index) {
+                    *state = FieldState::Idle;
+                }
+                return Vec::new();
+            }
+            (FieldPurpose::Copy, Some(FieldState::Shown { value, expires_at, .. }))
+                if expires_at.is_none_or(|expires| now < expires) =>
+            {
+                // On screen already: no second request and no second dialog.
+                let text = value.clone();
+                self.copy_text(text.expose(), &spec.label.to_lowercase(), spec.secret, now);
+                return Vec::new();
+            }
+            _ => {}
+        }
+        match spec.source {
+            FieldSource::Subtitle | FieldSource::Uris => {
+                let text = match spec.source {
+                    FieldSource::Subtitle => item.subtitle.unwrap_or_default(),
+                    _ => item.uris.join("\n"),
+                };
+                if text.is_empty() {
+                    self.fail_field(Some(index), Tone::Neutral, "Not set on this item.");
+                } else if purpose == FieldPurpose::Copy {
+                    self.copy_text(&text, &spec.label.to_lowercase(), false, now);
+                }
+                Vec::new()
+            }
+            FieldSource::Daemon => {
+                if self.field_request.is_some() {
+                    return Vec::new();
+                }
+                if let Some(state) = self.fields.get_mut(index) {
+                    *state = FieldState::Waiting { purpose, since: now };
+                }
+                if purpose == FieldPurpose::Reveal && spec.look == FieldLook::Totp {
+                    self.totp_refreshing_since = None;
+                }
+                self.field_request =
+                    Some(FieldRequest { item_id: item.id.clone(), field: spec.name, purpose });
+                vec![Effect::Run(Job::GetField {
+                    item_id: item.id,
+                    field: spec.name.to_owned(),
+                    purpose,
+                })]
+            }
+        }
+    }
+
+    /// Copies the field named `name` of the selected item, if it has one: the keyboard
+    /// shortcuts for user name, password and code.
+    pub fn copy_field_named(&mut self, name: &str, now: Instant) -> Vec<Effect> {
+        match self.selected_fields().iter().position(|spec| spec.name == name) {
+            Some(index) => self.field_action(index, FieldPurpose::Copy, now),
+            None => Vec::new(),
+        }
+    }
+
+    /// Locks the key at `index` of the key list, or every key.
+    pub fn lock_keys(&mut self, index: Option<usize>) -> Vec<Effect> {
+        let key = match index {
+            Some(index) => match self.keys.get(index) {
+                Some(key) => Some(key.name.clone()),
+                None => return Vec::new(),
+            },
+            None => None,
+        };
+        self.keys_notice = None;
+        vec![Effect::Run(Job::LockKeys { key })]
+    }
+
+    /// Copies the public key (`fingerprint` false) or the fingerprint of the key at `index`.
+    pub fn copy_key(&mut self, index: usize, fingerprint: bool, now: Instant) {
+        let Some(key) = self.keys.get(index) else { return };
+        let (text, label) = if fingerprint {
+            (key.fingerprint.clone(), "fingerprint")
+        } else {
+            (key.public_key.clone(), "public key")
+        };
+        self.copy_text(&text, label, false, now);
+    }
+
+    // Time.
+
+    /// Does what is due at `now`: hides values whose time is up, refreshes a code that
+    /// expired, takes a secret off the clipboard.
+    pub fn tick(&mut self, now: Instant) -> Vec<Effect> {
+        let mut effects = Vec::new();
+        let mut expired_code = None;
+        for (index, state) in self.fields.iter_mut().enumerate() {
+            if let FieldState::Shown { hide_at, expires_at, .. } = state {
+                if expires_at.is_some_and(|at| at <= now) {
+                    expired_code = Some(index);
+                    *state = FieldState::Idle;
+                } else if hide_at.is_some_and(|at| at <= now) {
+                    *state = FieldState::Idle;
+                }
+            }
+        }
+        if let (Some(index), Some(since)) = (expired_code, self.totp_refreshing_since) {
+            if self.focused && now.duration_since(since) < TOTP_REFRESH_FOR {
+                let keep_since = since;
+                effects = self.field_action(index, FieldPurpose::Reveal, now);
+                self.totp_refreshing_since = Some(keep_since);
+            } else {
+                self.totp_refreshing_since = None;
+            }
+        }
+        match self.clipboard_watch.tick(self.clipboard.as_mut(), now) {
+            ClearOutcome::Cleared => {
+                self.toast = Some(Notice::passing(Tone::Neutral, "Clipboard cleared", now))
+            }
+            ClearOutcome::Failed(message) => {
+                self.toast = Some(Notice::passing(
+                    Tone::Danger,
+                    format!("Could not clear the clipboard: {message}"),
+                    now,
+                ));
+            }
+            ClearOutcome::NotYet | ClearOutcome::Replaced => {}
+        }
+        for notice in [&mut self.toast, &mut self.vault_notice, &mut self.keys_notice] {
+            if notice.as_ref().is_some_and(|notice| !notice.live(now)) {
+                *notice = None;
+            }
+        }
+        effects
+    }
+
+    /// When [`Self::tick`] has something to do next; `None` when nothing waits, so the
+    /// window runs no timer at all. A countdown on screen ticks every second.
+    #[must_use]
+    pub fn next_deadline(&self, now: Instant) -> Option<Instant> {
+        let mut deadlines: Vec<Instant> = Vec::new();
+        let mut counting = false;
+        for state in &self.fields {
+            match state {
+                FieldState::Shown { hide_at, expires_at, .. } => {
+                    deadlines.extend(*hide_at);
+                    deadlines.extend(*expires_at);
+                    counting |= expires_at.is_some();
+                }
+                FieldState::Waiting { since, .. } if now < *since + WAITING_NOTE_AFTER => {
+                    deadlines.push(*since + WAITING_NOTE_AFTER);
+                }
+                _ => {}
+            }
+        }
+        if let Some(deadline) = self.clipboard_watch.deadline() {
+            deadlines.push(deadline);
+            counting = true;
+        }
+        for notice in [&self.toast, &self.vault_notice, &self.keys_notice].into_iter().flatten() {
+            deadlines.extend(notice.until);
+        }
+        if counting {
+            deadlines.push(now + Duration::from_secs(1));
+        }
+        deadlines.into_iter().min()
+    }
+
+    /// Takes a secret this window copied off the clipboard, whatever its time: the
+    /// window is closing. True when there was one and it is gone.
+    pub fn clear_clipboard_now(&mut self) -> bool {
+        self.clipboard_watch.clear_now(self.clipboard.as_mut()) == ClearOutcome::Cleared
+    }
+
+    /// Whether a copied secret still waits to be taken off the clipboard.
+    #[must_use]
+    pub fn clipboard_pending(&self) -> bool {
+        self.clipboard_watch.deadline().is_some()
+    }
+
+    // The view.
+
+    /// What the window shows at `now`.
+    #[must_use]
+    pub fn view(&self, now: Instant) -> View {
+        View {
+            section: self.section,
+            connection: self.connection_view(),
+            footer: self.footer_view(),
+            vault: self.vault_view(now),
+            keys: self.keys_view(now),
+            toast: self.toast_view(now),
+        }
+    }
+
+    fn connection_view(&self) -> ConnectionView {
+        match &self.connection {
+            Connection::Connecting => ConnectionView::Connecting,
+            Connection::Up => ConnectionView::Up,
+            Connection::Down(DaemonError::NotRunning { endpoint }) => ConnectionView::Down {
+                title: "The agent is not running".to_owned(),
+                detail: format!(
+                    "Start chaveiro-agent, or run “chaveiro autostart enable” to start it at every login. This window finds it by itself.\nLooked for it at {endpoint}."
+                ),
+            },
+            Connection::Down(error) => ConnectionView::Down {
+                title: "The agent does not answer".to_owned(),
+                detail: format!("{error}\nThis window keeps trying."),
+            },
+        }
+    }
+
+    fn footer_view(&self) -> FooterView {
+        let agent = match (&self.connection, &self.status) {
+            (Connection::Up, Some(status)) => {
+                FooterLine { tone: Tone::Good, text: format!("Agent {} running", status.version) }
+            }
+            (Connection::Down(_), _) => {
+                FooterLine { tone: Tone::Caution, text: "Agent not running".to_owned() }
+            }
+            _ => FooterLine { tone: Tone::Neutral, text: "Looking for the agent".to_owned() },
+        };
+        let vault = match (&self.connection, self.vault()) {
+            (Connection::Up, Some(vault)) => vault_footer(vault),
+            (Connection::Up, None) => {
+                FooterLine { tone: Tone::Neutral, text: "No vault configured".to_owned() }
+            }
+            _ => FooterLine { tone: Tone::Neutral, text: String::new() },
+        };
+        let mut problems: Vec<(String, String)> = Vec::new();
+        if let (Connection::Up, Some(status)) = (&self.connection, &self.status) {
+            if !status.prompter_available {
+                problems.push((
+                    "dialog".to_owned(),
+                    "The agent cannot show its dialog, so requests that need an approval are refused.".to_owned(),
+                ));
+            }
+            if let Some(vault) = &status.vault {
+                if vault.login_required {
+                    problems.push((
+                        "vault".to_owned(),
+                        "The server wants a new login before it syncs again.".to_owned(),
+                    ));
+                } else if let Some(problem) = &vault.sync_problem {
+                    problems.push(("sync".to_owned(), problem.clone()));
+                }
+            }
+            problems.extend(
+                status
+                    .problems
+                    .iter()
+                    .map(|problem| (problem.subject.clone(), problem.message.clone())),
+            );
+        }
+        FooterView { agent, vault, problems }
+    }
+
+    fn vault_view(&self, now: Instant) -> VaultView {
+        let vault = self.vault();
+        let screen = match (&self.connection, vault) {
+            (Connection::Connecting, _) => VaultScreen::Connecting,
+            (Connection::Down(_), _) => VaultScreen::AgentDown,
+            (Connection::Up, None) => VaultScreen::NoVault,
+            (Connection::Up, Some(vault)) => match vault.state {
+                VaultState::LoggedOut => VaultScreen::LoggedOut,
+                VaultState::Locked => VaultScreen::Locked,
+                VaultState::Unlocked
+                    if self.catalog_generation == 0 && self.items_problem.is_none() =>
+                {
+                    VaultScreen::Loading
+                }
+                VaultState::Unlocked => VaultScreen::Unlocked,
+            },
+        };
+        let config_file =
+            self.status.as_ref().map(|status| status.config_file.clone()).unwrap_or_default();
+        let (heading, explanation) = match screen {
+            VaultScreen::NoVault => (
+                "No vault configured".to_owned(),
+                format!("Add a [vault] section with the server's address to {config_file}, then restart the agent."),
+            ),
+            VaultScreen::LoggedOut => (
+                "Log in to your vault".to_owned(),
+                vault.and_then(|vault| vault.reason.clone()).map_or_else(
+                    || "The agent asks for the master password in its own dialog; this window never sees it.".to_owned(),
+                    |reason| format!("{reason}. The agent asks for the master password in its own dialog."),
+                ),
+            ),
+            VaultScreen::Locked => (
+                "The vault is locked".to_owned(),
+                "The agent asks for the master password in its own dialog; this window never sees it.".to_owned(),
+            ),
+            _ => (String::new(), String::new()),
+        };
+        let busy_text = match self.vault_action {
+            Some(VaultAction::Login | VaultAction::Unlock) => {
+                "Type the master password in the chaveiro dialog."
+            }
+            Some(VaultAction::Sync) => "Syncing with the server…",
+            Some(VaultAction::Lock) => "Locking…",
+            None => "",
+        };
+        let empty_text = if self.items_problem.is_some() {
+            self.items_problem.clone().unwrap_or_default()
+        } else if self.catalog.is_empty() {
+            "The vault has no items. Add some in the web vault; they show up after the next sync."
+                .to_owned()
+        } else if self.visible.is_empty() {
+            format!(
+                "No item matches “{}”. Search looks at names, user names and websites.",
+                self.query.trim()
+            )
+        } else {
+            String::new()
+        };
+        VaultView {
+            screen,
+            heading,
+            explanation,
+            account: vault.and_then(|vault| vault.account.clone()).unwrap_or_default(),
+            server: vault.map(|vault| vault.server.clone()).unwrap_or_default(),
+            ask_email: self.ask_email,
+            busy: self.vault_action,
+            busy_text: busy_text.to_owned(),
+            notice: self
+                .vault_notice
+                .as_ref()
+                .filter(|notice| notice.live(now))
+                .map(|notice| (notice.tone, notice.text.clone())),
+            sync_words: vault
+                .and_then(|vault| vault.synced_seconds_ago)
+                .map(words::synced_words)
+                .unwrap_or_default(),
+            item_count: self.catalog.len(),
+            visible_count: self.visible.len(),
+            selected_position: self.selected_position(),
+            empty_text,
+            detail: self.detail_view(now),
+        }
+    }
+
+    fn detail_view(&self, now: Instant) -> Option<DetailView> {
+        let item = self.selected_item()?;
+        let fields = fields_of(item.item_type)
+            .iter()
+            .zip(&self.fields)
+            .map(|(spec, state)| field_view(spec, state, item, now))
+            .collect();
+        Some(DetailView {
+            name: display_name(item),
+            kind: item.item_type,
+            kind_words: item_type_words(item.item_type).to_owned(),
+            subtitle: item.subtitle.clone().unwrap_or_default(),
+            fields,
+        })
+    }
+
+    fn keys_view(&self, now: Instant) -> KeysView {
+        KeysView {
+            rows: self
+                .keys
+                .iter()
+                .map(|key| KeyView {
+                    name: key.name.clone(),
+                    origin: words::key_origin_words(key),
+                    fingerprint: key.fingerprint.clone(),
+                    unlocked: matches!(key.state, SshKeyState::Unlocked { .. }),
+                    state: words::key_state_words(key.state),
+                    policy: words::policy_words(key),
+                    origins: words::origins_words(key),
+                })
+                .collect(),
+            notice: self
+                .keys_notice
+                .as_ref()
+                .filter(|notice| notice.live(now))
+                .map(|notice| (notice.tone, notice.text.clone())),
+            any_unlocked: self
+                .keys
+                .iter()
+                .any(|key| matches!(key.state, SshKeyState::Unlocked { .. })),
+        }
+    }
+
+    fn toast_view(&self, now: Instant) -> (Tone, String) {
+        if let Some((label, seconds)) = self.clipboard_watch.countdown(now) {
+            return (Tone::Neutral, format!("Copied {label} · clears in {seconds} s"));
+        }
+        self.toast
+            .as_ref()
+            .filter(|toast| toast.live(now))
+            .map_or((Tone::Neutral, String::new()), |toast| (toast.tone, toast.text.clone()))
+    }
+}
+
+fn vault_footer(vault: &VaultStatus) -> FooterLine {
+    match vault.state {
+        VaultState::LoggedOut => {
+            FooterLine { tone: Tone::Caution, text: "Vault logged out".to_owned() }
+        }
+        VaultState::Locked => FooterLine { tone: Tone::Neutral, text: "Vault locked".to_owned() },
+        VaultState::Unlocked => {
+            let troubled = vault.sync_problem.is_some() || vault.login_required;
+            let freshness = if troubled {
+                "sync failed".to_owned()
+            } else {
+                vault.synced_seconds_ago.map(words::synced_words).unwrap_or_default()
+            };
+            FooterLine {
+                tone: if troubled { Tone::Caution } else { Tone::Good },
+                text: if freshness.is_empty() {
+                    "Vault unlocked".to_owned()
+                } else {
+                    format!("Vault unlocked · {freshness}")
+                },
+            }
+        }
+    }
+}
+
+/// An item's name, or what to call one whose name did not decrypt.
+#[must_use]
+pub fn display_name(item: &VaultItem) -> String {
+    if item.name.is_empty() { "(name could not be read)".to_owned() } else { item.name.clone() }
+}
+
+/// The keyboard shortcut that copies a field, if it has one.
+#[must_use]
+pub fn copy_shortcut(field: &str) -> &'static str {
+    match field {
+        "username" => "Ctrl+U",
+        "password" => "Ctrl+P",
+        "totp" => "Ctrl+T",
+        _ => "",
+    }
+}
+
+/// Whether a key the search field did not receive should start a search: printable text,
+/// not a space, an arrow, a function key or another named key. Slint hands named keys over
+/// as control characters or as characters of the Private Use Area.
+#[must_use]
+pub fn starts_search(typed: &str) -> bool {
+    const NAMED_KEYS: std::ops::RangeInclusive<char> = '\u{e000}'..='\u{f8ff}';
+    !typed.is_empty()
+        && typed.chars().all(|character| {
+            !character.is_control()
+                && !character.is_whitespace()
+                && !NAMED_KEYS.contains(&character)
+        })
+}
+
+/// Groups a six- or eight-digit code in halves, as authenticator apps show it.
+fn grouped_code(code: &str) -> String {
+    let length = code.chars().count();
+    if !(length == 6 || length == 8) || !code.chars().all(|character| character.is_ascii_digit()) {
+        return code.to_owned();
+    }
+    let (first, second) = code.split_at(length / 2);
+    format!("{first} {second}")
+}
+
+fn field_view(spec: &FieldSpec, state: &FieldState, item: &VaultItem, now: Instant) -> FieldView {
+    let listed = match spec.source {
+        FieldSource::Subtitle => Some(item.subtitle.clone().unwrap_or_default()),
+        FieldSource::Uris => Some(item.uris.join("\n")),
+        FieldSource::Daemon => None,
+    };
+    let mut view = FieldView {
+        name: spec.name.to_owned(),
+        label: spec.label.to_owned(),
+        value: String::new(),
+        look: spec.look,
+        secret: spec.secret,
+        shown: false,
+        can_reveal: spec.source == FieldSource::Daemon,
+        waiting: false,
+        note: String::new(),
+        note_tone: Tone::Neutral,
+        countdown: None,
+        shortcut: copy_shortcut(spec.name).to_owned(),
+    };
+    if let Some(text) = listed {
+        view.shown = true;
+        if text.is_empty() {
+            view.note = "Not set".to_owned();
+        }
+        view.value = text;
+        return view;
+    }
+    view.value = if spec.secret {
+        "••••••••••".to_owned()
+    } else {
+        "Not loaded".to_owned()
+    };
+    match state {
+        FieldState::Idle => {}
+        FieldState::Waiting { since, purpose } => {
+            view.waiting = true;
+            if now.duration_since(*since) >= WAITING_NOTE_AFTER {
+                view.note = match (spec.secret, purpose) {
+                    (true, _) => "Waiting for approval in the chaveiro dialog…".to_owned(),
+                    (false, _) => "Loading…".to_owned(),
+                };
+            }
+        }
+        FieldState::Shown { value, expires_at, .. } => {
+            view.shown = true;
+            view.value = if spec.look == FieldLook::Totp {
+                grouped_code(value.expose())
+            } else {
+                value.expose().to_owned()
+            };
+            view.countdown = expires_at.map(|at| {
+                let left = at.saturating_duration_since(now).as_millis().div_ceil(1000);
+                u32::try_from(left).unwrap_or(u32::MAX)
+            });
+        }
+        FieldState::Failed { tone, text } => {
+            view.note.clone_from(text);
+            view.note_tone = *tone;
+        }
+    }
+    view
+}
+
+#[cfg(test)]
+mod tests;

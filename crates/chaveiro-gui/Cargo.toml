@@ -1,0 +1,30 @@
+[package]
+name = "chaveiro-gui"
+description = "Password manager window for the chaveiro daemon"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+license.workspace = true
+publish = false
+build = "build.rs"
+
+[dependencies]
+arboard = { workspace = true }
+chaveiro-platform = { workspace = true }
+chaveiro-proto = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+# The winit hook tells the window when it loses the keyboard to another program, which
+# hides revealed secrets. Slint is pinned exactly, so the unstable interface cannot move.
+slint = { workspace = true, features = ["unstable-winit-030"] }
+zeroize = { workspace = true }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true, features = ["Win32_System_DataExchange"] }
+
+[build-dependencies]
+slint-build = { workspace = true }
+
+[lints]
+workspace = true

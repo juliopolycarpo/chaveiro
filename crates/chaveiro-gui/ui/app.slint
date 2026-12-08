@@ -1,0 +1,445 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+// The password manager window: a sidebar with the two sections and the agent's status,
+// and the section on the right. Shortcuts live here, on the scope every key reaches when
+// the focused element does not take it.
+
+import { Palette } from "std-widgets.slint";
+import { Theme } from "@chaveiro/theme.slint";
+import { Actions, App, Section, Screen, Tone } from "globals.slint";
+import { Badge, Dot, FlatButton, Icons, StatePanel, Tones } from "widgets.slint";
+import { UiState, VaultPane } from "vault.slint";
+import { KeysPane } from "keys.slint";
+
+export { Actions, App, UiState }
+
+component NavItem inherits Rectangle {
+    in property <image> icon;
+    in property <string> label;
+    in property <string> count;
+    in property <string> hint;
+    in property <bool> selected;
+    callback clicked();
+
+    height: 36px;
+    border-radius: 6px;
+    background: root.selected ? Theme.brass-wash : touch.pressed ? Theme.pressed : touch.has-hover ? Theme.hover : transparent;
+    animate background { duration: 100ms; }
+    accessible-role: tab;
+    accessible-label: root.label;
+    accessible-item-selected: root.selected;
+
+    HorizontalLayout {
+        padding-left: 10px;
+        padding-right: 10px;
+        spacing: 10px;
+
+        VerticalLayout {
+            alignment: center;
+            Image {
+                width: 18px;
+                height: 18px;
+                source: root.icon;
+                colorize: root.selected ? Theme.brass : Theme.muted;
+            }
+        }
+
+        Text {
+            horizontal-stretch: 1;
+            text: root.label;
+            color: Theme.text;
+            font-size: Theme.body;
+            font-weight: root.selected ? 600 : 400;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+
+        Text {
+            text: touch.has-hover ? root.hint : root.count;
+            color: Theme.faint;
+            font-size: Theme.caption;
+            vertical-alignment: center;
+        }
+    }
+
+    touch := TouchArea {
+        clicked => {
+            root.clicked();
+        }
+    }
+}
+
+component StatusLine inherits HorizontalLayout {
+    in property <Tone> tone;
+    in property <string> text;
+
+    spacing: Theme.gap;
+
+    VerticalLayout {
+        alignment: center;
+        Dot {
+            tone: root.tone;
+        }
+    }
+
+    Text {
+        text: root.text;
+        color: Theme.muted;
+        font-size: Theme.caption;
+        vertical-alignment: center;
+        overflow: elide;
+    }
+}
+
+component Sidebar inherits Rectangle {
+    background: Theme.sidebar;
+
+    VerticalLayout {
+        padding: Theme.gap-medium;
+        padding-top: Theme.gap-wide;
+        spacing: Theme.gap-tight;
+
+        HorizontalLayout {
+            padding-left: 6px;
+            padding-bottom: Theme.gap-wide;
+            spacing: 10px;
+
+            Badge {
+                size: 28px;
+                icon: Icons.key;
+            }
+
+            Text {
+                text: "chaveiro";
+                color: Theme.text;
+                font-size: 1.1rem;
+                font-weight: 600;
+                vertical-alignment: center;
+            }
+        }
+
+        NavItem {
+            icon: Icons.vault;
+            label: "Vault";
+            count: App.screen == Screen.unlocked ? "\{App.item-count}" : "";
+            hint: "Ctrl+1";
+            selected: App.section == Section.vault;
+            clicked => {
+                Actions.show-section(Section.vault);
+            }
+        }
+
+        NavItem {
+            icon: Icons.key;
+            label: "SSH keys";
+            count: App.agent-down ? "" : "\{App.keys.length}";
+            hint: "Ctrl+2";
+            selected: App.section == Section.keys;
+            clicked => {
+                Actions.show-section(Section.keys);
+            }
+        }
+
+        Rectangle {
+            vertical-stretch: 1;
+        }
+
+        if App.problems.length > 0: problems-button := Rectangle {
+            height: 30px;
+            border-radius: 6px;
+            background: problems-touch.has-hover ? Theme.caution-wash : transparent;
+            accessible-role: button;
+            accessible-label: "Show what the agent reports as not working";
+
+            HorizontalLayout {
+                padding-left: 6px;
+                padding-right: 6px;
+                spacing: Theme.gap;
+
+                VerticalLayout {
+                    alignment: center;
+                    Image {
+                        width: 14px;
+                        height: 14px;
+                        source: Icons.caution;
+                        colorize: Theme.caution;
+                    }
+                }
+
+                Text {
+                    text: App.problems.length == 1 ? "1 problem" : "\{App.problems.length} problems";
+                    color: Theme.caution;
+                    font-size: Theme.caption;
+                    font-weight: 600;
+                    vertical-alignment: center;
+                }
+            }
+
+            problems-touch := TouchArea {
+                clicked => {
+                    problems-popup.show();
+                }
+            }
+
+            problems-popup := PopupWindow {
+                x: 0;
+                y: -self.preferred-height - Theme.gap;
+                width: 320px;
+
+                Rectangle {
+                    border-radius: Theme.radius;
+                    background: Theme.raised;
+                    border-width: 1px;
+                    border-color: Theme.hairline;
+                    drop-shadow-blur: 16px;
+                    drop-shadow-color: #00000040;
+                }
+
+                VerticalLayout {
+                    padding: Theme.gap-wide;
+                    spacing: Theme.gap-medium;
+
+                    for problem in App.problems: VerticalLayout {
+                        spacing: 2px;
+
+                        Text {
+                            text: problem.subject;
+                            color: Theme.caution;
+                            font-size: Theme.caption;
+                            font-weight: 600;
+                        }
+
+                        Text {
+                            text: problem.message;
+                            color: Theme.text;
+                            font-size: Theme.secondary;
+                            wrap: word-wrap;
+                        }
+                    }
+                }
+            }
+        }
+
+        VerticalLayout {
+            padding-left: 6px;
+            padding-right: 6px;
+            padding-top: Theme.gap-tight;
+            spacing: 6px;
+
+            StatusLine {
+                tone: App.agent-tone;
+                text: App.agent-line;
+            }
+
+            if App.vault-line != "": StatusLine {
+                tone: App.vault-tone;
+                text: App.vault-line;
+            }
+        }
+    }
+}
+
+// The screen for an agent that does not answer.
+component AgentDown inherits StatePanel {
+    icon: Icons.plug;
+    caution: true;
+    heading: App.down-title;
+    explanation: App.down-detail;
+
+    // No spinner: this screen can stay up for hours, and an animation would keep the
+    // window drawing all that time.
+    Text {
+        text: "Checking again every few seconds";
+        color: Theme.faint;
+        font-size: Theme.caption;
+        horizontal-alignment: center;
+    }
+}
+
+// A passing line at the bottom of the window: what was copied and when it goes.
+component Toast inherits Rectangle {
+    in property <string> text;
+    in property <Tone> tone;
+
+    height: 34px;
+    width: label.preferred-width + 32px;
+    border-radius: 17px;
+    background: Theme.raised;
+    border-width: 1px;
+    border-color: Theme.hairline;
+    drop-shadow-blur: 12px;
+    drop-shadow-offset-y: 2px;
+    drop-shadow-color: Theme.dark ? #00000080 : #00000026;
+    accessible-role: AccessibleRole.text;
+    accessible-label: root.text;
+
+    label := Text {
+        text: root.text;
+        color: root.tone == Tone.neutral ? Theme.text : Tones.color(root.tone);
+        font-size: Theme.secondary;
+        vertical-alignment: center;
+    }
+}
+
+export component AppWindow inherits Window {
+    property <length> sidebar-width: root.width < 900px ? 184px : 208px;
+
+    // The host answers whether a key typed outside the search should start one.
+    pure callback starts-search(string) -> bool;
+
+    // For `--scheme`; otherwise the system decides.
+    public function use-scheme(dark: bool) {
+        Palette.color-scheme = dark ? ColorScheme.dark : ColorScheme.light;
+    }
+
+    title: "chaveiro";
+    icon: @image-url("@chaveiro/icons/key.svg");
+    min-width: 800px;
+    min-height: 480px;
+    preferred-width: 1040px;
+    preferred-height: 680px;
+    background: Theme.surface;
+    default-font-size: 14px;
+    forward-focus: scope;
+
+    // The keys section takes the keyboard when it comes up; the vault's screens take it
+    // themselves as they are created.
+    property <Section> shown-section: App.section;
+    changed shown-section => {
+        if (root.shown-section == Section.keys) {
+            keys-pane.enter();
+        }
+    }
+
+    function start-search(text: string) {
+        App.section = Section.vault;
+        Actions.show-section(Section.vault);
+        UiState.pending-text = text;
+        UiState.search-requests += 1;
+    }
+
+    scope := FocusScope {
+        KeyBinding {
+            keys: @keys(Control + F);
+            activated => {
+                root.start-search("");
+            }
+        }
+
+        KeyBinding {
+            keys: @keys(Control + "1");
+            activated => {
+                Actions.show-section(Section.vault);
+            }
+        }
+
+        KeyBinding {
+            keys: @keys(Control + "2");
+            activated => {
+                Actions.show-section(Section.keys);
+            }
+        }
+
+        KeyBinding {
+            keys: @keys(Control + L);
+            activated => {
+                Actions.lock();
+            }
+        }
+
+        KeyBinding {
+            keys: @keys(Control + Shift + L);
+            activated => {
+                Actions.lock-all-keys();
+            }
+        }
+
+        KeyBinding {
+            keys: @keys(Control + R);
+            activated => {
+                Actions.sync();
+            }
+        }
+
+        // The copy shortcuts act on the item on screen, so only in the vault section.
+        KeyBinding {
+            keys: @keys(Control + U);
+            activated => {
+                if (App.section == Section.vault) {
+                    Actions.copy-named("username");
+                }
+            }
+        }
+
+        KeyBinding {
+            keys: @keys(Control + P);
+            activated => {
+                if (App.section == Section.vault) {
+                    Actions.copy-named("password");
+                }
+            }
+        }
+
+        KeyBinding {
+            keys: @keys(Control + T);
+            activated => {
+                if (App.section == Section.vault) {
+                    Actions.copy-named("totp");
+                }
+            }
+        }
+
+        key-pressed(event) => {
+            // Typing anywhere in the vault goes to the search.
+            if (App.section == Section.vault && App.screen == Screen.unlocked && !event.modifiers.control && !event.modifiers.alt && !event.modifiers.meta && root.starts-search(event.text)) {
+                root.start-search(event.text);
+                return accept;
+            }
+            if (App.section == Section.keys && (event.text == Key.UpArrow || event.text == Key.DownArrow)) {
+                keys-pane.enter();
+                return accept;
+            }
+            reject
+        }
+
+        // Placed, not sized from: the window's sizes are set above, and the columns follow
+        // the window's width.
+        HorizontalLayout {
+            x: 0;
+            y: 0;
+            width: root.width;
+            height: root.height;
+
+            Sidebar {
+                width: root.sidebar-width;
+            }
+
+            Rectangle {
+                width: 1px;
+                background: Theme.hairline;
+            }
+
+            Rectangle {
+                horizontal-stretch: 1;
+
+                if App.agent-down: AgentDown { }
+
+                if !App.agent-down && App.section == Section.vault: VaultPane {
+                    // A share of what is left beside the sidebar; the detail takes the rest.
+                    list-width: clamp((root.width - root.sidebar-width) * 0.4, 240px, 360px);
+                }
+
+                keys-pane := KeysPane {
+                    visible: !App.agent-down && App.section == Section.keys;
+                }
+
+                if App.toast != "": Toast {
+                    x: (parent.width - self.width) / 2;
+                    y: parent.height - self.height - Theme.gap-wide;
+                    text: App.toast;
+                    tone: App.toast-tone;
+                }
+            }
+        }
+    }
+}

@@ -1,0 +1,4 @@
+{
+  "base": "../vault",
+  "absent": true
+}

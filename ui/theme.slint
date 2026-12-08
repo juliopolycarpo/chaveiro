@@ -13,15 +13,22 @@ export global Theme {
     out property <brush> raised: dark ? #2c2d31 : #ffffff;
     out property <brush> track: dark ? #17181a : #e6e7ea;
     out property <brush> hover: dark ? #ffffff14 : #00000010;
+    out property <brush> pressed: dark ? #ffffff24 : #0000001c;
     out property <brush> hairline: dark ? #ffffff1f : #0000001f;
+    // The window's sidebar: a step below the surface, so the content reads as the page.
+    out property <brush> sidebar: dark ? #18191b : #ececee;
 
     out property <brush> text: dark ? #f3f3f4 : #1a1b1e;
     out property <brush> muted: dark ? #a8abb2 : #5a5e66;
+    // Text that is there to be noticed only when looked for: counts, key hints.
+    out property <brush> faint: dark ? #7c7f87 : #80848c;
 
-    // The one brand color: the brass of a key.
+    // The one brand color: the brass of a key. The wash also marks the selected row.
     out property <brush> brass: dark ? #e6b866 : #8f6210;
     out property <brush> brass-wash: dark ? #e6b86626 : #8f621020;
 
+    out property <brush> good: dark ? #7fd18b : #1e7a34;
+    out property <brush> good-wash: dark ? #7fd18b1f : #1e7a341a;
     out property <brush> caution: dark ? #ffb35c : #9c4a00;
     out property <brush> caution-wash: dark ? #ffb35c21 : #9c4a001a;
     out property <brush> danger: dark ? #ff938a : #b3261e;
@@ -29,12 +36,18 @@ export global Theme {
 
     out property <length> gap-tight: 4px;
     out property <length> gap: 8px;
+    out property <length> gap-medium: 12px;
     out property <length> gap-wide: 16px;
+    out property <length> gap-large: 24px;
     out property <length> inset: 20px;
     out property <length> radius: 8px;
 
     // Relative to the window's default font size, which follows the system setting.
     out property <relative-font-size> body: 1rem;
     out property <relative-font-size> secondary: 0.9rem;
+    out property <relative-font-size> caption: 0.8rem;
     out property <relative-font-size> heading: 1.3rem;
+
+    // Secrets, codes, keys and fingerprints line up in a fixed-width face.
+    out property <string> mono: Platform.os == OperatingSystemType.windows ? "Consolas" : "monospace";
 }

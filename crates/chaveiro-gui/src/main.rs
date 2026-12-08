@@ -1,0 +1,513 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+//! The `chaveiro-gui` executable: the window over [`chaveiro_gui::model::AppModel`].
+//!
+//! Everything here runs on the window's thread. Workers report through
+//! [`slint::invoke_from_event_loop`]; the model turns each event, click and key into
+//! effects, and [`Shell::refresh`] copies the model's view into the window and sets the
+//! one timer to the model's next deadline, or stops it when nothing waits.
+
+// A window has no use for a console window.
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
+use std::cell::{Cell, RefCell};
+use std::path::Path;
+use std::process::ExitCode;
+use std::rc::Rc;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use chaveiro_gui::arguments::{self, Invocation, Scheme};
+use chaveiro_gui::clipboard::SystemClipboard;
+use chaveiro_gui::daemon::{ControlDaemon, Daemon};
+use chaveiro_gui::fields::FieldLook;
+use chaveiro_gui::fixture::FixtureDaemon;
+use chaveiro_gui::model::{self, AppModel, Effect, Section};
+use chaveiro_gui::rows::FilteredRows;
+use chaveiro_gui::view::{self, ConnectionView, Tone, VaultScreen, View};
+use chaveiro_gui::worker::{self, Event, EventSink, FieldPurpose, Poller};
+use chaveiro_platform::memory::{HardeningScope, harden_process};
+use chaveiro_platform::paths::Paths;
+use chaveiro_proto::VaultItemType;
+use slint::winit_030::{EventResult, WinitWindowAccessor, winit::event::WindowEvent};
+use slint::{
+    CloseRequestResponse, ComponentHandle, Model, ModelRc, SharedString, Timer, TimerMode, VecModel,
+};
+
+/// The window, generated from `ui/app.slint`.
+///
+/// The generated code builds its item tables with `unsafe`, so this executable cannot
+/// forbid it the way the library does; the workspace still denies it everywhere else.
+#[allow(
+    unsafe_code,
+    missing_docs,
+    unreachable_pub,
+    unused_qualifications,
+    clippy::all,
+    clippy::restriction,
+    reason = "generated code"
+)]
+mod ui {
+    slint::include_modules!();
+}
+
+use ui::{Actions, App, AppWindow};
+
+const EXIT_USAGE: u8 = 2;
+
+fn main() -> ExitCode {
+    match arguments::parse(std::env::args_os().skip(1)) {
+        Ok(Invocation::Help) => {
+            print!("{}", arguments::USAGE);
+            ExitCode::SUCCESS
+        }
+        Ok(Invocation::Version) => {
+            println!("chaveiro-gui {}", env!("CARGO_PKG_VERSION"));
+            ExitCode::SUCCESS
+        }
+        Ok(Invocation::Open { fixture, scheme }) => match open(fixture.as_deref(), scheme) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(message) => {
+                eprintln!("chaveiro-gui: {message}");
+                ExitCode::FAILURE
+            }
+        },
+        Err(message) => {
+            eprintln!("chaveiro-gui: {message}\n\n{}", arguments::USAGE);
+            ExitCode::from(EXIT_USAGE)
+        }
+    }
+}
+
+/// Opens the window on the agent, or on a fixture, and runs it until it closes.
+fn open(fixture: Option<&Path>, scheme: Option<Scheme>) -> Result<(), String> {
+    // Revealed and copied secrets pass through this process: keep them out of dumps and
+    // out of the reach of the user's other programs.
+    let _hardening = harden_process(HardeningScope::Interactive);
+
+    let daemon: Arc<dyn Daemon> = match fixture {
+        Some(directory) => Arc::new(FixtureDaemon::open(directory)?),
+        None => {
+            let paths = Paths::from_process_environment().map_err(|error| {
+                format!("(paths): expected the agent's paths | received: {error}")
+            })?;
+            Arc::new(ControlDaemon::new(paths.control))
+        }
+    };
+
+    let window = AppWindow::new()
+        .map_err(|error| format!("(window): expected it to open | received: {error}"))?;
+    if let Some(scheme) = scheme {
+        window.invoke_use_scheme(scheme == Scheme::Dark);
+    }
+    window.on_starts_search(|typed| model::starts_search(&typed));
+
+    // Results of the workers come back on the window's thread.
+    let sink: EventSink = Arc::new(|event: Event| {
+        let _ = slint::invoke_from_event_loop(move || with_shell(|shell| shell.apply(event)));
+    });
+    let model = AppModel::new(Box::new(SystemClipboard::new()));
+    let poller = Poller::start(Arc::clone(&daemon), Arc::clone(&sink), model.poll_cadence())?;
+    let shell = Rc::new(Shell::new(window.as_weak(), model, daemon, sink, poller));
+    shell.install_models(&window);
+    SHELL.with(|cell| cell.replace(Some(Rc::clone(&shell))));
+    connect_actions(&window);
+
+    window.window().on_winit_window_event(|_, event| {
+        if let WindowEvent::Focused(focused) = event {
+            let focused = *focused;
+            with_shell(|shell| shell.focus_changed(focused));
+        }
+        EventResult::Propagate
+    });
+    window.window().on_close_requested(|| {
+        with_shell(Shell::close);
+        CloseRequestResponse::HideWindow
+    });
+
+    shell.refresh();
+    window.show().map_err(|error| format!("(window): expected it to show | received: {error}"))?;
+    // Not `window.run()`: a window closed while a copied secret waits to be cleared hides,
+    // and the process stays until the clipboard is clean.
+    slint::run_event_loop_until_quit()
+        .map_err(|error| format!("(window): expected it to run | received: {error}"))?;
+    SHELL.with(|cell| cell.replace(None));
+    Ok(())
+}
+
+thread_local! {
+    /// The shell, for callbacks that run on the window's thread.
+    static SHELL: RefCell<Option<Rc<Shell>>> = const { RefCell::new(None) };
+}
+
+fn with_shell(action: impl FnOnce(&Shell)) {
+    let shell = SHELL.with(|cell| cell.borrow().clone());
+    if let Some(shell) = shell {
+        action(&shell);
+    }
+}
+
+fn connect_actions(window: &AppWindow) {
+    let actions = window.global::<Actions>();
+    actions.on_search(|text| with_shell(|shell| shell.search(&text)));
+    actions.on_select_row(|row| {
+        with_shell(|shell| {
+            shell.update(|model, _| {
+                model.select_visible(usize::try_from(row).unwrap_or(usize::MAX));
+                Vec::new()
+            })
+        })
+    });
+    actions.on_move_selection(|delta| {
+        with_shell(|shell| {
+            shell.update(|model, _| {
+                model.move_selection(delta);
+                Vec::new()
+            })
+        })
+    });
+    actions.on_show_section(|section| {
+        with_shell(|shell| {
+            shell.update(|model, _| {
+                model.select_section(match section {
+                    ui::Section::Vault => Section::Vault,
+                    ui::Section::Keys => Section::SshKeys,
+                })
+            })
+        })
+    });
+    actions.on_login(|email| with_shell(|shell| shell.update(|model, _| model.login(&email))));
+    actions.on_unlock(|| with_shell(|shell| shell.update(|model, _| model.unlock())));
+    actions.on_lock(|| with_shell(|shell| shell.update(|model, _| model.lock())));
+    actions.on_sync(|| with_shell(|shell| shell.update(|model, _| model.sync())));
+    actions.on_field(|index, reveal| {
+        with_shell(|shell| {
+            shell.update(|model, now| {
+                let purpose = if reveal { FieldPurpose::Reveal } else { FieldPurpose::Copy };
+                usize::try_from(index)
+                    .map_or_else(|_| Vec::new(), |index| model.field_action(index, purpose, now))
+            })
+        })
+    });
+    actions.on_copy_named(|name| {
+        with_shell(|shell| shell.update(|model, now| model.copy_field_named(&name, now)))
+    });
+    actions.on_lock_key(|index| {
+        with_shell(|shell| {
+            shell.update(|model, _| {
+                usize::try_from(index)
+                    .map_or_else(|_| Vec::new(), |index| model.lock_keys(Some(index)))
+            })
+        })
+    });
+    actions.on_lock_all_keys(|| with_shell(|shell| shell.update(|model, _| model.lock_keys(None))));
+    actions.on_copy_key(|index, fingerprint| {
+        with_shell(|shell| {
+            shell.update(|model, now| {
+                if let Ok(index) = usize::try_from(index) {
+                    model.copy_key(index, fingerprint, now);
+                }
+                Vec::new()
+            })
+        })
+    });
+}
+
+/// The model, the workers and the window, tied together on the window's thread.
+struct Shell {
+    window: slint::Weak<AppWindow>,
+    model: RefCell<AppModel>,
+    daemon: Arc<dyn Daemon>,
+    sink: EventSink,
+    /// Dropped when the window closes, which ends the polling thread.
+    poller: RefCell<Option<Poller>>,
+    cadence: Cell<Duration>,
+    timer: Timer,
+    items: Rc<FilteredRows<ui::ItemRow>>,
+    /// The catalog generation `items` was built from.
+    items_generation: Cell<u64>,
+    fields: Rc<VecModel<ui::FieldRow>>,
+    keys: Rc<VecModel<ui::KeyRow>>,
+    problems: Rc<VecModel<ui::Problem>>,
+    /// The window was closed; the process waits for the clipboard to be cleared.
+    closing: Cell<bool>,
+}
+
+impl Shell {
+    fn new(
+        window: slint::Weak<AppWindow>,
+        model: AppModel,
+        daemon: Arc<dyn Daemon>,
+        sink: EventSink,
+        poller: Poller,
+    ) -> Self {
+        Self {
+            window,
+            cadence: Cell::new(model.poll_cadence()),
+            model: RefCell::new(model),
+            daemon,
+            sink,
+            poller: RefCell::new(Some(poller)),
+            timer: Timer::default(),
+            items: Rc::new(FilteredRows::default()),
+            items_generation: Cell::new(u64::MAX),
+            fields: Rc::new(VecModel::default()),
+            keys: Rc::new(VecModel::default()),
+            problems: Rc::new(VecModel::default()),
+            closing: Cell::new(false),
+        }
+    }
+
+    fn install_models(&self, window: &AppWindow) {
+        let app = window.global::<App>();
+        app.set_rows(ModelRc::from(Rc::clone(&self.items) as Rc<dyn Model<Data = ui::ItemRow>>));
+        app.set_fields(
+            ModelRc::from(Rc::clone(&self.fields) as Rc<dyn Model<Data = ui::FieldRow>>),
+        );
+        app.set_keys(ModelRc::from(Rc::clone(&self.keys) as Rc<dyn Model<Data = ui::KeyRow>>));
+        app.set_problems(ModelRc::from(
+            Rc::clone(&self.problems) as Rc<dyn Model<Data = ui::Problem>>
+        ));
+    }
+
+    /// Runs `change` on the model, carries out what it asks for, and shows the result.
+    fn update(&self, change: impl FnOnce(&mut AppModel, Instant) -> Vec<Effect>) {
+        let effects = change(&mut self.model.borrow_mut(), Instant::now());
+        self.perform(effects);
+        self.refresh();
+    }
+
+    fn apply(&self, event: Event) {
+        self.update(|model, now| model.apply(event, now));
+    }
+
+    fn search(&self, text: &str) {
+        self.model.borrow_mut().set_query(text);
+        self.refresh();
+    }
+
+    fn focus_changed(&self, focused: bool) {
+        self.update(|model, _| model.focus_changed(focused));
+    }
+
+    fn perform(&self, effects: Vec<Effect>) {
+        for effect in effects {
+            match effect {
+                Effect::Run(job) => worker::start_job(&self.daemon, job, &self.sink),
+                Effect::PollNow => {
+                    if let Some(poller) = self.poller.borrow().as_ref() {
+                        poller.poll_now();
+                    }
+                }
+            }
+        }
+    }
+
+    /// The window was closed. A copied secret still on the clipboard keeps the process,
+    /// with no window, until its time is up.
+    fn close(&self) {
+        self.closing.set(true);
+        self.poller.replace(None);
+        self.refresh();
+    }
+
+    fn tick(&self) {
+        self.update(AppModel::tick);
+    }
+
+    /// Copies the model's view into the window and sets the timer for what is due next.
+    fn refresh(&self) {
+        let now = Instant::now();
+        let model = self.model.borrow();
+        if self.closing.get() && !model.clipboard_pending() {
+            let _ = slint::quit_event_loop();
+            return;
+        }
+        let cadence = model.poll_cadence();
+        if cadence != self.cadence.replace(cadence)
+            && let Some(poller) = self.poller.borrow().as_ref()
+        {
+            poller.set_cadence(cadence);
+        }
+        if let Some(window) = self.window.upgrade() {
+            if model.catalog_generation()
+                != self.items_generation.replace(model.catalog_generation())
+            {
+                let rows = model.catalog().items().map(item_row).collect();
+                self.items.replace(rows, model.visible().to_vec());
+            } else {
+                self.items.show(model.visible());
+            }
+            self.show(&window, &model.view(now));
+        }
+        match model.next_deadline(now) {
+            Some(deadline) => self.timer.start(
+                TimerMode::SingleShot,
+                deadline.saturating_duration_since(now),
+                || with_shell(Shell::tick),
+            ),
+            None => self.timer.stop(),
+        }
+    }
+
+    fn show(&self, window: &AppWindow, view: &View) {
+        let app = window.global::<App>();
+        app.set_section(match view.section {
+            Section::Vault => ui::Section::Vault,
+            Section::SshKeys => ui::Section::Keys,
+        });
+        let (down, down_title, down_detail) = match &view.connection {
+            ConnectionView::Down { title, detail } => (true, title.as_str(), detail.as_str()),
+            ConnectionView::Connecting | ConnectionView::Up => (false, "", ""),
+        };
+        app.set_agent_down(down);
+        app.set_down_title(down_title.into());
+        app.set_down_detail(down_detail.into());
+
+        app.set_agent_line(view.footer.agent.text.as_str().into());
+        app.set_agent_tone(tone(view.footer.agent.tone));
+        app.set_vault_line(view.footer.vault.text.as_str().into());
+        app.set_vault_tone(tone(view.footer.vault.tone));
+        let problems: Vec<ui::Problem> = view
+            .footer
+            .problems
+            .iter()
+            .map(|(subject, message)| ui::Problem {
+                subject: subject.as_str().into(),
+                message: message.as_str().into(),
+            })
+            .collect();
+        sync_rows(&self.problems, problems);
+
+        let vault = &view.vault;
+        app.set_screen(match vault.screen {
+            VaultScreen::Connecting => ui::Screen::Connecting,
+            VaultScreen::AgentDown => ui::Screen::AgentDown,
+            VaultScreen::NoVault => ui::Screen::NoVault,
+            VaultScreen::LoggedOut => ui::Screen::LoggedOut,
+            VaultScreen::Locked => ui::Screen::Locked,
+            VaultScreen::Loading => ui::Screen::Loading,
+            VaultScreen::Unlocked => ui::Screen::Unlocked,
+        });
+        app.set_heading(vault.heading.as_str().into());
+        app.set_explanation(vault.explanation.as_str().into());
+        app.set_account(vault.account.as_str().into());
+        app.set_server(vault.server.as_str().into());
+        app.set_ask_email(vault.ask_email);
+        app.set_busy(vault.busy.is_some());
+        app.set_syncing(vault.busy == Some(model::VaultAction::Sync));
+        app.set_busy_text(vault.busy_text.as_str().into());
+        let (notice_tone, notice) = vault.notice.clone().unwrap_or_default();
+        app.set_notice(notice.into());
+        app.set_notice_tone(tone(notice_tone));
+        app.set_sync_words(vault.sync_words.as_str().into());
+        app.set_item_count(count(vault.item_count));
+        app.set_visible_count(count(vault.visible_count));
+        app.set_selected_row(vault.selected_position.map_or(-1, count));
+        app.set_empty_text(vault.empty_text.as_str().into());
+
+        app.set_has_detail(vault.detail.is_some());
+        if let Some(detail) = &vault.detail {
+            app.set_detail_name(detail.name.as_str().into());
+            app.set_detail_kind(kind(detail.kind));
+            app.set_detail_kind_words(detail.kind_words.as_str().into());
+            app.set_detail_subtitle(detail.subtitle.as_str().into());
+            sync_rows(&self.fields, detail.fields.iter().map(field_row).collect());
+        } else {
+            sync_rows(&self.fields, Vec::new());
+        }
+
+        let keys = &view.keys;
+        sync_rows(&self.keys, keys.rows.iter().map(key_row).collect());
+        let (keys_tone, keys_notice) = keys.notice.clone().unwrap_or_default();
+        app.set_keys_notice(keys_notice.into());
+        app.set_keys_notice_tone(tone(keys_tone));
+        app.set_any_key_unlocked(keys.any_unlocked);
+
+        app.set_toast(view.toast.1.as_str().into());
+        app.set_toast_tone(tone(view.toast.0));
+    }
+}
+
+/// Brings `model` to `rows`, touching only the rows that changed, so the window redraws
+/// only those and a list that did not change costs nothing.
+fn sync_rows<T: Clone + PartialEq + 'static>(model: &VecModel<T>, rows: Vec<T>) {
+    if model.row_count() != rows.len() {
+        model.set_vec(rows);
+        return;
+    }
+    for (index, row) in rows.into_iter().enumerate() {
+        if model.row_data(index).as_ref() != Some(&row) {
+            model.set_row_data(index, row);
+        }
+    }
+}
+
+fn count(value: usize) -> i32 {
+    i32::try_from(value).unwrap_or(i32::MAX)
+}
+
+const fn tone(tone: Tone) -> ui::Tone {
+    match tone {
+        Tone::Neutral => ui::Tone::Neutral,
+        Tone::Good => ui::Tone::Good,
+        Tone::Caution => ui::Tone::Caution,
+        Tone::Danger => ui::Tone::Danger,
+    }
+}
+
+const fn kind(kind: VaultItemType) -> ui::Kind {
+    match kind {
+        VaultItemType::Login => ui::Kind::Login,
+        VaultItemType::SecureNote => ui::Kind::Note,
+        VaultItemType::Card => ui::Kind::Card,
+        VaultItemType::Identity => ui::Kind::Identity,
+        VaultItemType::SshKey => ui::Kind::SshKey,
+        VaultItemType::BankAccount => ui::Kind::Bank,
+        VaultItemType::DriversLicense => ui::Kind::Licence,
+        VaultItemType::Passport => ui::Kind::Passport,
+        VaultItemType::Other => ui::Kind::Other,
+    }
+}
+
+fn item_row(item: &chaveiro_proto::VaultItem) -> ui::ItemRow {
+    ui::ItemRow {
+        name: model::display_name(item).into(),
+        subtitle: item.subtitle.as_deref().unwrap_or_default().into(),
+        kind: kind(item.item_type),
+    }
+}
+
+fn field_row(field: &view::FieldView) -> ui::FieldRow {
+    ui::FieldRow {
+        name: field.name.as_str().into(),
+        label: field.label.as_str().into(),
+        value: SharedString::from(field.value.as_str()),
+        look: match field.look {
+            FieldLook::Text => ui::Look::Text,
+            FieldLook::Code => ui::Look::Code,
+            FieldLook::Totp => ui::Look::Totp,
+            FieldLook::Notes => ui::Look::Notes,
+        },
+        secret: field.secret,
+        shown: field.shown,
+        can_reveal: field.can_reveal,
+        waiting: field.waiting,
+        note: field.note.as_str().into(),
+        note_tone: tone(field.note_tone),
+        countdown: field.countdown.map_or(-1, |seconds| i32::try_from(seconds).unwrap_or(i32::MAX)),
+        shortcut: field.shortcut.as_str().into(),
+    }
+}
+
+fn key_row(key: &view::KeyView) -> ui::KeyRow {
+    ui::KeyRow {
+        name: key.name.as_str().into(),
+        origin: key.origin.as_str().into(),
+        fingerprint: key.fingerprint.as_str().into(),
+        unlocked: key.unlocked,
+        state: key.state.as_str().into(),
+        policy: key.policy.as_str().into(),
+        origins: key.origins.as_str().into(),
+    }
+}

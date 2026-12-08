@@ -1,0 +1,221 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+// Small pieces the panes share: buttons, badges, icons by item kind, status dots.
+
+import { Theme } from "@chaveiro/theme.slint";
+import { Kind, Tone } from "globals.slint";
+
+export global Tones {
+    // The color a line of a given tone is written in.
+    public pure function color(tone: Tone) -> brush {
+        return tone == Tone.good ? Theme.good : tone == Tone.caution ? Theme.caution : tone == Tone.danger ? Theme.danger : Theme.muted;
+    }
+}
+
+export global Icons {
+    out property <image> vault: @image-url("@chaveiro/icons/vault.svg");
+    out property <image> key: @image-url("@chaveiro/icons/key.svg");
+    out property <image> caution: @image-url("@chaveiro/icons/caution.svg");
+    out property <image> copy: @image-url("@chaveiro/icons/copy.svg");
+    out property <image> eye: @image-url("@chaveiro/icons/eye.svg");
+    out property <image> eye-off: @image-url("@chaveiro/icons/eye-off.svg");
+    out property <image> sync: @image-url("@chaveiro/icons/sync.svg");
+    out property <image> plug: @image-url("@chaveiro/icons/plug.svg");
+
+    // The icon of an item kind.
+    public pure function of-kind(kind: Kind) -> image {
+        return kind == Kind.login ? @image-url("@chaveiro/icons/login.svg")
+            : kind == Kind.note ? @image-url("@chaveiro/icons/note.svg")
+            : kind == Kind.card ? @image-url("@chaveiro/icons/card.svg")
+            : kind == Kind.identity ? @image-url("@chaveiro/icons/identity.svg")
+            : kind == Kind.ssh-key ? @image-url("@chaveiro/icons/key.svg")
+            : kind == Kind.bank ? @image-url("@chaveiro/icons/bank.svg")
+            : kind == Kind.licence ? @image-url("@chaveiro/icons/licence.svg")
+            : kind == Kind.passport ? @image-url("@chaveiro/icons/passport.svg")
+            : @image-url("@chaveiro/icons/item.svg");
+    }
+}
+
+// A square with a tinted wash and an icon in the middle, as the dialog's emblem.
+export component Badge inherits Rectangle {
+    in property <image> icon;
+    in property <length> size: 40px;
+    in property <brush> tint: Theme.brass;
+    in property <brush> wash: Theme.brass-wash;
+
+    width: root.size;
+    height: root.size;
+    border-radius: root.size * 0.27;
+    background: root.wash;
+
+    Image {
+        width: root.size * 0.55;
+        height: root.size * 0.55;
+        source: root.icon;
+        colorize: root.tint;
+    }
+}
+
+// A flat button: an icon, an optional label and an optional key hint. Hover, press and a
+// disabled state; the keyboard reaches these actions through shortcuts and the panes' own
+// keys, so they take no focus of their own.
+export component FlatButton inherits Rectangle {
+    in property <image> icon;
+    in property <string> label;
+    in property <bool> show-label: true;
+    in property <string> hint;
+    in property <bool> enabled: true;
+    // Draws the label in the brand color, for the one action that matters most.
+    in property <bool> emphasized;
+    callback clicked();
+
+    height: 30px;
+    border-radius: 6px;
+    background: !root.enabled ? transparent : touch.pressed ? Theme.pressed : touch.has-hover ? Theme.hover : transparent;
+    animate background { duration: 120ms; }
+    accessible-role: button;
+    accessible-label: root.label;
+    accessible-enabled: root.enabled;
+    accessible-action-default => {
+        if (root.enabled) {
+            root.clicked();
+        }
+    }
+
+    HorizontalLayout {
+        padding-left: root.show-label ? 8px : 7px;
+        padding-right: root.show-label ? 10px : 7px;
+        spacing: 6px;
+        alignment: center;
+
+        VerticalLayout {
+            alignment: center;
+            Image {
+                width: 16px;
+                height: 16px;
+                source: root.icon;
+                colorize: !root.enabled ? Theme.faint : root.emphasized ? Theme.brass : Theme.muted;
+            }
+        }
+
+        if root.show-label: Text {
+            text: root.label;
+            color: !root.enabled ? Theme.faint : root.emphasized ? Theme.brass : Theme.text;
+            font-size: Theme.secondary;
+            vertical-alignment: center;
+        }
+
+        if root.show-label && root.hint != "": Text {
+            text: root.hint;
+            color: Theme.faint;
+            font-size: Theme.caption;
+            vertical-alignment: center;
+        }
+    }
+
+    touch := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: root.enabled ? pointer : default;
+        clicked => {
+            root.clicked();
+        }
+    }
+}
+
+// A small round mark in a tone's color.
+export component Dot inherits Rectangle {
+    in property <Tone> tone;
+    width: 8px;
+    height: 8px;
+    border-radius: 4px;
+    background: Tones.color(root.tone);
+}
+
+// A short word on a tinted pill, such as a key's state.
+export component Pill inherits Rectangle {
+    in property <string> text;
+    in property <Tone> tone;
+
+    height: 22px;
+    border-radius: 11px;
+    background: root.tone == Tone.good ? Theme.good-wash : root.tone == Tone.caution ? Theme.caution-wash : Theme.track;
+
+    HorizontalLayout {
+        padding-left: 9px;
+        padding-right: 9px;
+        Text {
+            text: root.text;
+            color: root.tone == Tone.good ? Theme.good : root.tone == Tone.caution ? Theme.caution : Theme.muted;
+            font-size: Theme.caption;
+            font-weight: 600;
+            vertical-alignment: center;
+        }
+    }
+}
+
+// A screen with nothing to list: an emblem, a headline, one line of help, and whatever
+// the pane puts under them (a button, a field).
+export component StatePanel inherits Rectangle {
+    in property <image> icon;
+    in property <bool> caution;
+    in property <string> heading;
+    in property <string> explanation;
+    // A quiet line under the explanation, such as the account and server.
+    in property <string> detail;
+
+    VerticalLayout {
+        alignment: center;
+        padding: Theme.gap-large;
+
+        HorizontalLayout {
+            alignment: center;
+
+            VerticalLayout {
+                max-width: 480px;
+                min-width: 280px;
+                spacing: Theme.gap-wide;
+
+                HorizontalLayout {
+                    alignment: center;
+                    Badge {
+                        size: 52px;
+                        icon: root.icon;
+                        tint: root.caution ? Theme.caution : Theme.brass;
+                        wash: root.caution ? Theme.caution-wash : Theme.brass-wash;
+                    }
+                }
+
+                VerticalLayout {
+                    spacing: Theme.gap;
+
+                    Text {
+                        text: root.heading;
+                        color: Theme.text;
+                        font-size: Theme.heading;
+                        font-weight: 600;
+                        horizontal-alignment: center;
+                        wrap: word-wrap;
+                    }
+
+                    Text {
+                        text: root.explanation;
+                        color: Theme.muted;
+                        font-size: Theme.secondary;
+                        horizontal-alignment: center;
+                        wrap: word-wrap;
+                    }
+
+                    if root.detail != "": Text {
+                        text: root.detail;
+                        color: Theme.faint;
+                        font-size: Theme.caption;
+                        horizontal-alignment: center;
+                        overflow: elide;
+                    }
+                }
+
+                @children
+            }
+        }
+    }
+}

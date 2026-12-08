@@ -1,0 +1,6 @@
+{
+  "base": "../vault",
+  "vault_state": "locked",
+  "dialog_ms": 2500,
+  "sync_ms": 1200
+}

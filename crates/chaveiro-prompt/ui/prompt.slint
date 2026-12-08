@@ -198,6 +198,10 @@ export component PromptWindow inherits Window {
     // chose the burst allowance.
     callback approve(secret: string, burst: bool);
     callback deny();
+    // A key reached a dialog that asks for no secret. The host moves the hold on keys when
+    // it is text, or an answer that the hold dropped: someone typing must stop before Enter
+    // or Space answers.
+    callback key-seen(text: string);
 
     // The tallest the window may be; past it the list of facts scrolls.
     in property <length> height-limit: 640px;
@@ -289,6 +293,11 @@ export component PromptWindow inherits Window {
         // Page Up and Down scroll the list from anywhere. They are caught before the
         // focused control sees them, because the password field would take them.
         capture-key-pressed(event) => {
+            // Told before the check below, so that a letter disarms the Enter that follows
+            // it. A password field is left out: there typing is the answer being given.
+            if (!root.ask-secret) {
+                root.key-seen(event.text);
+            }
             // Enter and Space answer through the focused button, and Enter submits the
             // password field. They do nothing during the hold, and a key held down since
             // before the dialog appeared does not keep repeating into an answer after it.

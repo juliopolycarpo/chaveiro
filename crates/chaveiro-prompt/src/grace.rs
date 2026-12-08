@@ -27,6 +27,22 @@ use std::time::{Duration, Instant};
 /// this one many times a day.
 pub const HOLD: Duration = Duration::from_millis(400);
 
+/// The keys that answer through the focused button, as the toolkit reports them.
+const ANSWER_ENTER: &str = "\n";
+const ANSWER_SPACE: &str = " ";
+
+/// True when `key`, the text the toolkit reports for a key press, is something typed: a
+/// letter, a digit, punctuation, a space. Keys without text of their own are reported as
+/// control characters (Tab, Enter, Escape, Backspace, the modifiers) or as private-use code
+/// points (arrows, Page Up, the function keys), and are not.
+#[must_use]
+pub fn is_typed_text(key: &str) -> bool {
+    !key.is_empty()
+        && key.chars().all(|character| {
+            !character.is_control() && !('\u{e000}'..='\u{f8ff}').contains(&character)
+        })
+}
+
 /// What the user did, as far as the hold is concerned.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Input {
@@ -88,6 +104,24 @@ impl Grace {
             Input::ApproveByKey => self.keys_are_armed(now),
             Input::Refuse | Input::Typing => true,
         }
+    }
+
+    /// A key reached a dialog that asks for no secret, at `now`. Returns whether the hold on
+    /// keys moved, so the caller knows to show it.
+    ///
+    /// The fixed hold covers a key already on its way. It does not cover someone who is in
+    /// the middle of a sentence when the dialog takes the keyboard: their next space, half a
+    /// second later, would land on the approving button. So text keeps the keys held, and an
+    /// Enter or Space the hold dropped holds them again: the dialog answers to the keyboard
+    /// only once it has been quiet for [`HOLD`]. Keys that move the focus or scroll, and
+    /// modifiers, change nothing.
+    pub fn key_seen(&mut self, key: &str, now: Instant) -> bool {
+        let answers = key == ANSWER_ENTER || key == ANSWER_SPACE;
+        let holds = if answers { !self.keys_are_armed(now) } else { is_typed_text(key) };
+        if holds {
+            self.keys_from = now + HOLD;
+        }
+        holds
     }
 
     /// The window became the active one at `now`, whether it was raised, reached with Alt+Tab
@@ -194,6 +228,53 @@ mod tests {
         );
         assert!(grace.admits(Input::Refuse, raised), "refusing is never held");
         assert!(grace.admits(Input::ApproveByKey, later(raised, HOLD)));
+    }
+
+    #[test]
+    fn typed_text_is_told_from_keys_that_type_nothing() {
+        for typed in ["a", "Z", "7", "é", " ", ";", "日"] {
+            assert!(is_typed_text(typed), "({typed:?}): expected typed text | received: not");
+        }
+        // Tab, Enter, Escape, Backspace, Shift, the up arrow and Page Down as Slint names them.
+        for other in ["", "\t", "\n", "\u{1b}", "\u{8}", "\u{10}", "\u{f700}", "\u{f72d}"] {
+            assert!(!is_typed_text(other), "({other:?}): expected no typed text | received: text");
+        }
+    }
+
+    #[test]
+    fn someone_typing_never_answers_until_the_keyboard_has_been_quiet() {
+        // "ok go" typed at 150 ms a key into a dialog that took the keyboard long ago: the
+        // space in it, and an Enter right after, land on the approving button.
+        let shown = Instant::now();
+        let mut grace = Grace::new(shown);
+        let mut now = later(shown, HOLD * 5);
+        assert!(grace.keys_are_armed(now), "setup: the first hold had ended");
+        for key in ["o", "k", " ", "g", "o", "\n"] {
+            let moved = grace.key_seen(key, now);
+            let answers = key == " " || key == "\n";
+            assert!(
+                !answers || !grace.keys_are_armed(now),
+                "({key:?} in the middle of typing): expected it to be dropped | received: an answer"
+            );
+            assert!(moved, "({key:?}): expected the hold on keys to move");
+            now = later(now, Duration::from_millis(150));
+        }
+        // Clicks were never part of it, and a pause arms the keys again.
+        assert!(grace.clicks_are_armed(now));
+        let quiet = later(now, HOLD);
+        assert!(!grace.key_seen("\n", quiet), "(Enter after a pause): expected the hold unmoved");
+        assert!(grace.keys_are_armed(quiet), "(Enter after a pause): expected it to answer");
+    }
+
+    #[test]
+    fn keys_that_type_nothing_leave_an_armed_dialog_armed() {
+        let shown = Instant::now();
+        let mut grace = Grace::new(shown);
+        let armed = later(shown, HOLD);
+        for key in ["\t", "\u{10}", "\u{f701}", " ", "\n"] {
+            assert!(!grace.key_seen(key, armed), "({key:?}): expected the hold unmoved");
+            assert!(grace.keys_are_armed(armed), "({key:?}): expected the keys still armed");
+        }
     }
 
     #[test]

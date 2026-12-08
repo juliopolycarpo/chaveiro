@@ -187,6 +187,16 @@ fn ask(request_file: Option<&Path>) -> Result<(), String> {
             EventResult::Propagate
         }
     });
+    window.on_key_seen({
+        let dialog = Arc::clone(&dialog);
+        let hold_timer = Rc::clone(&hold_timer);
+        move |key| {
+            // Shown before the window goes on to judge this very key.
+            if dialog.grace().key_seen(key.as_str(), Instant::now()) {
+                dialog.show_hold(&hold_timer);
+            }
+        }
+    });
 
     // Runs on the first turn of the event loop, when the window exists and its first frame
     // is about to be drawn: the hold counts from here, not from setting the window up.

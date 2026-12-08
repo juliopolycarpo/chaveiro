@@ -42,6 +42,10 @@ fingerprint.
   Alt+Tab, `Enter` and `Space` are held for another 400 ms. Clicks are not: a click on a
   window you can see is your answer, and a dialog opened in the background would
   otherwise need two.
+- A dialog with no password field answers to `Enter` and `Space` only once the keyboard has
+  been quiet for 400 ms: every letter typed into it, and every `Enter` or `Space` it
+  dropped, starts that time again. If the dialog opens while you are in the middle of a
+  sentence, the rest of the sentence does not answer it.
 - The window grows with its list up to the height of the screen it opens on, less a margin
   (640 px where the system does not report the screen, as on Linux). Past that the list
   scrolls inside its box, with a bar at its edge, while the question, the warning, the

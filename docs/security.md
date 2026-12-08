@@ -66,7 +66,10 @@ you can see is your answer. Deny, Cancel and `Esc` work at once, and typing is n
 swallowed. An `Enter` that comes during the hold is dropped, not kept for when it ends: a
 kept one would answer the question the moment the hold ran out, with nothing to show the
 user had seen it. A key held down since before the dialog opened does not repeat into an
-answer. To take the keyboard it presses no key: it sends one empty mouse event, which moves nothing and
+answer. In a dialog without a password field, text typed into it holds `Enter` and `Space`
+for another 400 ms, and so does each one the hold dropped: someone caught in the middle
+of a sentence has to stop typing before a key answers. A pause of that length followed by
+`Enter` still answers, so this narrows the mistake and does not rule it out. To take the keyboard it presses no key: it sends one empty mouse event, which moves nothing and
 clicks nothing, and asks for the foreground. It never changes the system's foreground
 lock time-out.
 

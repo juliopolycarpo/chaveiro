@@ -613,6 +613,7 @@ mod tests {
             configured_email: None,
             cli_gate: None,
             clipboard_clear_seconds: None,
+            login_method: None,
         }
     }
 

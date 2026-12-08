@@ -157,6 +157,15 @@ pub(crate) fn respond(state: &DaemonState, request: &Request, caller: &Caller<'_
         Request::VaultLogin { email, accept_kdf_change } => {
             vault(login::login(state, caller, email.as_deref(), *accept_kdf_change))
         }
+        Request::VaultLoginApiKey { client_id, client_secret, accept_kdf_change } => {
+            vault(login::login_with_api_key(
+                state,
+                caller,
+                client_id.expose(),
+                client_secret.expose(),
+                *accept_kdf_change,
+            ))
+        }
         Request::VaultLogout => vault(commands::logout(state, caller)),
         Request::VaultSync => vault(commands::sync(state)),
         Request::VaultItems { search, prompt } => {
@@ -449,7 +458,7 @@ mod tests {
     };
 
     use chaveiro_core::policy::{Gate, KeyPolicy};
-    use chaveiro_proto::{VaultFieldValue, VaultItemType, VaultState};
+    use chaveiro_proto::{VaultFieldValue, VaultItemType, VaultLoginMethod, VaultState};
     use chaveiro_vault::model::{FieldKind, FieldSummary, SecretField};
 
     use super::*;
@@ -461,7 +470,8 @@ mod tests {
         start_headless_with_vault, start_with_vault, start_with_vault_and_window,
     };
     use crate::vault::tests::{
-        FAKE_TOTP_CODE, FakeVaultAccount, LOGIN_CODE, MASTER_PASSWORD, login_item,
+        FAKE_API_CLIENT_ID, FAKE_API_CLIENT_SECRET, FAKE_TOTP_CODE, FakeVaultAccount, LOGIN_CODE,
+        MASTER_PASSWORD, login_item,
     };
     use crate::vault::{CodeRequest, SyncError};
     use crate::window::WindowStart;
@@ -745,6 +755,35 @@ mod tests {
                 ),
             ]
         );
+
+        // With an API key, the terminal is asked for the master password only, for the
+        // account the key belongs to.
+        let sandbox = Sandbox::new("control-login-api-key-terminal", &vault_config());
+        let account = FakeVaultAccount::logged_out().asking_for(CodeRequest::Authenticator);
+        let _daemon = start_headless_with_vault(&sandbox, account);
+        let mut user = TypingUser::typing(&["wrong", MASTER_PASSWORD]);
+        let vault = vault_of(user.call(&mut sandbox.control(), &the_fake_key()));
+        assert_eq!(vault.login_method, Some(VaultLoginMethod::ApiKey));
+        let asked: Vec<_> = user
+            .asked
+            .iter()
+            .map(|ask| (ask.ask, ask.subject.clone(), ask.rejected.clone()))
+            .collect();
+        let subject = TerminalSubject::Vault {
+            account: "ana@example.com".into(),
+            server: "https://vault.example.com".into(),
+        };
+        assert_eq!(
+            asked,
+            [
+                (TerminalSecret::MasterPassword, subject.clone(), None),
+                (
+                    TerminalSecret::MasterPassword,
+                    subject,
+                    Some("Wrong master password. Try again.".into())
+                ),
+            ]
+        );
     }
 
     #[test]
@@ -899,6 +938,7 @@ mod tests {
                 configured_email: None,
                 cli_gate: Some("confirm".into()),
                 clipboard_clear_seconds: Some(30),
+                login_method: Some(VaultLoginMethod::Password),
             }
         );
         assert_eq!(vault_key_gate(&mut control), (SshKeyState::Locked, "confirm".to_owned()));
@@ -1263,6 +1303,120 @@ mod tests {
         let accepting =
             Request::VaultLogin { email: Some("ana@example.com".into()), accept_kdf_change: true };
         assert_eq!(vault_of(control.call(&accepting)).state, VaultState::Unlocked);
+    }
+
+    fn login_with_key(client_id: &str, client_secret: &str) -> Request {
+        Request::VaultLoginApiKey {
+            client_id: SecretText::new(client_id.into()),
+            client_secret: SecretText::new(client_secret.into()),
+            accept_kdf_change: false,
+        }
+    }
+
+    fn the_fake_key() -> Request {
+        login_with_key(FAKE_API_CLIENT_ID, FAKE_API_CLIENT_SECRET)
+    }
+
+    #[test]
+    fn an_api_key_login_asks_only_the_master_password_and_says_how_it_logged_in() {
+        let sandbox = Sandbox::new("control-login-api-key", &vault_config());
+        let script = format!("secret:wrong,secret:{MASTER_PASSWORD}");
+        let free = KeyPolicy { gate: Gate::None, ..KeyPolicy::vault_default() };
+        // An account whose second step could not be answered: the key skips it.
+        let account = FakeVaultAccount::logged_out()
+            .asking_for(CodeRequest::Authenticator)
+            .with_key("item-1", "deploy", free);
+        let _daemon = start_with_vault(&sandbox, &script, account);
+        let mut control = sandbox.control();
+
+        let vault = vault_of(control.call(&the_fake_key()));
+
+        assert_eq!(
+            (vault.state, vault.account.as_deref(), vault.ssh_keys, vault.login_method),
+            (VaultState::Unlocked, Some("ana@example.com"), 1, Some(VaultLoginMethod::ApiKey))
+        );
+        let audit = audit_lines(&sandbox);
+        assert_eq!(audit.len(), 1, "received: {audit:?}");
+        assert!(
+            audit[0].contains(r#""action":"login","outcome":"allowed""#)
+                && audit[0].contains(r#""subject":"ana@example.com""#)
+                && audit[0].contains(r#""approval":"api-key+master-password""#),
+            "received: {}",
+            audit[0]
+        );
+        for secret in [FAKE_API_CLIENT_ID, FAKE_API_CLIENT_SECRET] {
+            assert!(
+                !audit[0].contains(secret),
+                "(audit): expected no key | received: {}",
+                audit[0]
+            );
+        }
+
+        // The session is good: a second login asks nothing, and the key is not checked.
+        assert_eq!(vault_of(control.call(&login_with_key(FAKE_API_CLIENT_ID, "other"))), vault);
+    }
+
+    #[test]
+    fn an_api_key_the_server_refuses_fails_before_the_master_password_is_asked() {
+        let sandbox = Sandbox::new("control-login-api-key-refused", &vault_config());
+        // A script that would log in if it were asked: it must not be.
+        let script = format!("secret:{MASTER_PASSWORD}");
+        let _daemon = start_with_vault(&sandbox, &script, FakeVaultAccount::logged_out());
+        let mut control = sandbox.control();
+
+        let error = refusal(control.call(&login_with_key(FAKE_API_CLIENT_ID, "notTheSecret")));
+
+        assert_eq!(
+            (error.code, error.reason.as_deref()),
+            (ErrorCode::Failed, Some("api-key-refused"))
+        );
+        assert_eq!(
+            error.message,
+            "(vault login): expected an API key the server accepts | received: a refusal; check \
+             client_id and client_secret, or get the key again from the web vault"
+        );
+        assert_eq!(vault_of(control.call(&Request::VaultStatus)).state, VaultState::LoggedOut);
+        let audit = audit_lines(&sandbox);
+        assert_eq!(audit.len(), 1, "received: {audit:?}");
+        assert!(
+            audit[0].contains(r#""action":"login","outcome":"failed","reason":"api-key-refused""#)
+                && !audit[0].contains("subject")
+                && !audit[0].contains("notTheSecret"),
+            "received: {}",
+            audit[0]
+        );
+    }
+
+    #[test]
+    fn an_api_key_of_the_wrong_shape_or_another_account_is_refused_without_asking() {
+        let sandbox = Sandbox::new("control-login-api-key-shape", &vault_config());
+        let script = format!("secret:{MASTER_PASSWORD}");
+        let _daemon = start_with_vault(&sandbox, &script, FakeVaultAccount::logged_out());
+        let error = refusal(sandbox.control().call(&login_with_key("organization.1", "s")));
+        assert_eq!(error.code, ErrorCode::Malformed);
+        assert!(
+            error.message.starts_with(
+                "(client_id): expected user.<uuid>, the personal API key of the account | \
+                 received: \"organization.…\""
+            ),
+            "received: {error}"
+        );
+        assert!(audit_lines(&sandbox).is_empty(), "nothing was attempted");
+
+        let sandbox = Sandbox::new("control-login-api-key-other", &vault_config());
+        // The device holds ana, whose session ended: a login is due, for ana only.
+        let held =
+            FakeVaultAccount::locked().with_login_required().with_api_key_of("bob@example.com");
+        let _daemon = start_with_vault(&sandbox, &script, held);
+        let error = refusal(sandbox.control().call(&the_fake_key()));
+        assert_eq!(
+            (error.code, error.message.as_str()),
+            (
+                ErrorCode::Failed,
+                "(vault login): expected ana@example.com, the account on this device | received: \
+                 bob@example.com; log out first to change accounts"
+            )
+        );
     }
 
     #[test]

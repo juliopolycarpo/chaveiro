@@ -21,6 +21,8 @@ use chaveiro_core::secret::SecretBytes;
 use chaveiro_prompt_proto as proto;
 use chaveiro_ssh::agent::KeyEntry;
 use chaveiro_ssh::key::{KeySource, PublicKeyInfo, UnlockError, private_key_from_openssh_text};
+pub use chaveiro_vault::account::LoginMethod;
+pub use chaveiro_vault::api::ApiKey;
 use chaveiro_vault::model::{FieldSummary, ItemType, SecretField};
 use zeroize::Zeroizing;
 
@@ -274,6 +276,40 @@ impl fmt::Debug for FetchedVault {
     }
 }
 
+/// An API key login halfway, from [`VaultAccount::start_api_key_login`]: the server took
+/// the key; the master password has yet to open the vault. Only the account that started
+/// it knows what is inside, which holds the key and is wiped when dropped.
+pub struct PendingApiKeyLogin {
+    email: String,
+    inner: Box<dyn Any + Send>,
+}
+
+impl PendingApiKeyLogin {
+    /// Wraps what an account's own start returned, for the account of `email`.
+    #[must_use]
+    pub fn new<T: Any + Send>(email: String, inner: T) -> Self {
+        Self { email, inner: Box::new(inner) }
+    }
+
+    /// The account the key belongs to, as the server names it.
+    #[must_use]
+    pub fn email(&self) -> &str {
+        &self.email
+    }
+
+    /// What is inside, when it is a `T`.
+    #[must_use]
+    pub fn inner<T: Any>(&self) -> Option<&T> {
+        self.inner.downcast_ref()
+    }
+}
+
+impl fmt::Debug for PendingApiKeyLogin {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PendingApiKeyLogin").field("email", &self.email).finish_non_exhaustive()
+    }
+}
+
 /// The network half of a sync, from [`VaultAccount::start_sync`]. It runs without the
 /// account, so the account is free while the server answers.
 pub type VaultFetch = Box<dyn FnOnce() -> FetchedVault + Send>;
@@ -357,6 +393,24 @@ pub trait VaultAccount: Send {
         password: &str,
         accept_kdf_change: bool,
     ) -> Result<(), LoginError>;
+
+    /// Sends a personal API key and downloads the encrypted vault. Nothing on the device
+    /// changes. [`LoginError::WrongCredentials`] means the server refused the key.
+    fn start_api_key_login(&self, key: ApiKey) -> Result<PendingApiKeyLogin, LoginError>;
+
+    /// Unlocks what `pending` downloaded with the master password, replacing what this
+    /// device held, and keeps the key to renew the session with.
+    /// [`LoginError::WrongCredentials`] means a wrong master password; `pending` can be
+    /// finished again.
+    fn finish_api_key_login(
+        &mut self,
+        pending: &PendingApiKeyLogin,
+        password: &str,
+        accept_kdf_change: bool,
+    ) -> Result<(), LoginError>;
+
+    /// How the account on this device logged in, when it is known.
+    fn login_method(&self) -> Option<LoginMethod>;
 
     /// Removes the account from this device: its offline copy and its session. The
     /// account is logged out afterwards even when something could not be removed.
@@ -546,6 +600,35 @@ impl VaultService {
         accept_kdf_change: bool,
     ) -> Result<(), LoginError> {
         self.account().send_login_email(email, password, accept_kdf_change)
+    }
+
+    /// Sends an API key, as [`VaultAccount::start_api_key_login`]. The account stays
+    /// locked for everyone else while the server answers.
+    pub fn start_api_key_login(&self, key: ApiKey) -> Result<PendingApiKeyLogin, LoginError> {
+        self.account().start_api_key_login(key)
+    }
+
+    /// Finishes an API key login, as [`VaultAccount::finish_api_key_login`].
+    pub fn finish_api_key_login(
+        &self,
+        pending: &PendingApiKeyLogin,
+        password: &str,
+        accept_kdf_change: bool,
+    ) -> Result<(), LoginError> {
+        let result = self.account().finish_api_key_login(pending, password, accept_kdf_change);
+        if result.is_ok() {
+            self.set_sync_problem(None);
+            self.mark_used();
+        }
+        // As for a password login: one that fails late may have changed the device.
+        self.announce(VaultChange::Replaced);
+        result
+    }
+
+    /// How the account logged in, as [`VaultAccount::login_method`].
+    #[must_use]
+    pub fn login_method(&self) -> Option<LoginMethod> {
+        self.account().login_method()
     }
 
     /// Removes the account from this device, as [`VaultAccount::logout`].
@@ -832,6 +915,13 @@ pub(crate) mod tests {
     /// The TOTP code [`FakeVaultAccount`] gives for any item with a TOTP seed, at any time.
     pub(crate) const FAKE_TOTP_CODE: &str = "135790";
 
+    /// The personal API key [`FakeVaultAccount`]'s server accepts.
+    pub(crate) const FAKE_API_CLIENT_ID: &str = "user.6f2b1c0e-3d4a-4b5c-8d9e-0a1b2c3d4e5f";
+    pub(crate) const FAKE_API_CLIENT_SECRET: &str = "fakeApiKeySecret0123456789abcd";
+
+    /// What [`FakeVaultAccount::start_api_key_login`] hands over: nothing but its type.
+    struct FakePendingLogin;
+
     /// A vault account in memory: a fixed set of items behind one password, on a server
     /// that knows one email.
     pub(crate) struct FakeVaultAccount {
@@ -849,6 +939,10 @@ pub(crate) mod tests {
         emails_sent: Arc<AtomicU32>,
         /// The session with the server ended.
         login_required: bool,
+        /// How the account logged in, as the token store would say.
+        login_method: Option<LoginMethod>,
+        /// The account the server's API key belongs to; `None` is this account.
+        api_key_account: Option<String>,
         /// Counts what happened to the vault on the device: a sync started before the
         /// latest of them comes too late.
         generation: u32,
@@ -963,6 +1057,8 @@ pub(crate) mod tests {
                 kdf_changed: false,
                 emails_sent: Arc::new(AtomicU32::new(0)),
                 login_required: false,
+                login_method: Some(LoginMethod::Password),
+                api_key_account: None,
                 generation: 0,
                 server: Arc::new(FakeVaultServer::default()),
             }
@@ -975,7 +1071,19 @@ pub(crate) mod tests {
 
         /// An account that was never logged in.
         pub(crate) fn logged_out() -> Self {
-            Self { logged_in: false, ..Self::locked() }
+            Self { logged_in: false, login_method: None, ..Self::locked() }
+        }
+
+        /// The same account, whose session the server ended.
+        pub(crate) fn with_login_required(mut self) -> Self {
+            self.login_required = true;
+            self
+        }
+
+        /// Makes the server's API key log in as `email`, another account than this one.
+        pub(crate) fn with_api_key_of(mut self, email: &str) -> Self {
+            self.api_key_account = Some(email.to_owned());
+            self
         }
 
         /// The same account, unlocked from the start.
@@ -1213,8 +1321,39 @@ pub(crate) mod tests {
             self.logged_in = true;
             self.unlocked = true;
             self.login_required = false;
+            self.login_method = Some(LoginMethod::Password);
             self.generation += 1;
             Ok(())
+        }
+
+        fn start_api_key_login(&self, key: ApiKey) -> Result<PendingApiKeyLogin, LoginError> {
+            if key.client_id() != FAKE_API_CLIENT_ID
+                || key.client_secret() != FAKE_API_CLIENT_SECRET
+            {
+                return Err(LoginError::WrongCredentials);
+            }
+            let email = self.api_key_account.clone().unwrap_or_else(|| self.email.clone());
+            Ok(PendingApiKeyLogin::new(email, FakePendingLogin))
+        }
+
+        fn finish_api_key_login(
+            &mut self,
+            pending: &PendingApiKeyLogin,
+            password: &str,
+            accept_kdf_change: bool,
+        ) -> Result<(), LoginError> {
+            assert!(pending.inner::<FakePendingLogin>().is_some(), "the fake's own start");
+            self.check_credentials(pending.email(), password, accept_kdf_change)?;
+            self.logged_in = true;
+            self.unlocked = true;
+            self.login_required = false;
+            self.login_method = Some(LoginMethod::ApiKey);
+            self.generation += 1;
+            Ok(())
+        }
+
+        fn login_method(&self) -> Option<LoginMethod> {
+            self.login_method.filter(|_| self.logged_in)
         }
 
         fn send_login_email(

@@ -38,8 +38,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use chaveiro_proto::{
     AuditAction, AuditEvent, AuditOutcome, AuditProcess, AuditRecord, ControlError, DaemonStatus,
     ErrorCode, Event, Request, Response, SecretText, SshKey, SshKeyState, VaultChange,
-    VaultFieldValue, VaultItem, VaultItemType, VaultState, VaultStatus, parse_rfc3339_utc,
-    rfc3339_utc,
+    VaultFieldValue, VaultItem, VaultItemType, VaultLoginMethod, VaultState, VaultStatus,
+    parse_rfc3339_utc, rfc3339_utc,
 };
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
@@ -877,11 +877,20 @@ impl Daemon for FixtureDaemon {
                 }
                 self.vault_status().map(Response::Vault)
             }
-            Request::VaultLogin { email, .. } => self.login(email.as_deref()),
+            Request::VaultLogin { email, .. } => {
+                self.set_vault(|vault, _| vault.login_method = Some(VaultLoginMethod::Password));
+                self.login(email.as_deref())
+            }
+            // The key names the account: the fixture's own.
+            Request::VaultLoginApiKey { .. } => {
+                self.set_vault(|vault, _| vault.login_method = Some(VaultLoginMethod::ApiKey));
+                self.login(None)
+            }
             Request::VaultLogout => {
                 self.set_vault(|vault, synced_at| {
                     vault.state = VaultState::LoggedOut;
                     vault.account = None;
+                    vault.login_method = None;
                     *synced_at = None;
                 });
                 self.publish_vault(VaultChange::Replaced);

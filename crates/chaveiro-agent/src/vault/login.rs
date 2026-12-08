@@ -5,17 +5,21 @@
 //!
 //! Neither travels over the control channel. The client names the account; everything
 //! that proves who the user is goes from the dialog to the server.
+//!
+//! A login with a personal API key is the exception: the client sends the key, which
+//! stands in for the email and the second step, and the dialog asks only for the master
+//! password that decrypts the vault.
 
 use std::cell::Cell;
 
-use chaveiro_core::audit::{AuditAction, AuditEvent, AuditSink};
+use chaveiro_core::audit::{AuditAction, AuditEvent, AuditOutcome, AuditSink};
 use chaveiro_prompt_proto as prompt;
 use chaveiro_proto::{ControlError, ErrorCode, VaultStatus};
 use chaveiro_ssh::agent::{Judgement, Question, QuestionOutcome};
 use zeroize::Zeroizing;
 
 use super::commands::{audit_outcome_of, not_answered, open_vault, status_of, vault_event};
-use super::{CodeRequest, LoginCode, LoginError, VaultState};
+use super::{ApiKey, CodeRequest, LoginCode, LoginError, VaultState};
 use crate::control::Caller;
 use crate::daemon::{DaemonState, OpenVault};
 
@@ -211,6 +215,111 @@ pub(crate) fn login(
         error.code = ErrorCode::KdfChanged;
     }
     Err(error)
+}
+
+/// What the audit log names as the approval of an API key login: the key proved who the
+/// user is to the server, the master password to the vault.
+const API_KEY_APPROVAL: &str = "api-key+master-password";
+
+/// Answers `vault-login-api-key`: sends the key, then asks the user for the master
+/// password, which unlocks what the key downloaded.
+///
+/// The key is checked for shape and taken by the server before anything is asked, so a
+/// wrong key never costs the user their password. Neither half of the key reaches an
+/// error, a log line or the audit log; the record names the account the server says the
+/// key belongs to.
+pub(crate) fn login_with_api_key(
+    state: &DaemonState,
+    caller: &Caller<'_>,
+    client_id: &str,
+    client_secret: &str,
+    accept_kdf_change: bool,
+) -> Result<VaultStatus, ControlError> {
+    let vault = open_vault(state)?;
+    let key = ApiKey::new(client_id, client_secret)
+        .map_err(|error| ControlError::new(ErrorCode::Malformed, error.to_string()))?;
+    if matches!(
+        vault.service.state(),
+        VaultState::Locked { login_required: false, .. }
+            | VaultState::Unlocked { login_required: false, .. }
+    ) {
+        return Ok(status_of(state, vault));
+    }
+
+    let pending = match vault.service.start_api_key_login(key) {
+        Ok(pending) => pending,
+        Err(error) => {
+            let (message, reason) = match error {
+                LoginError::WrongCredentials => (
+                    "(vault login): expected an API key the server accepts | received: a \
+                     refusal; check client_id and client_secret, or get the key again from \
+                     the web vault"
+                        .to_owned(),
+                    "api-key-refused",
+                ),
+                other => (format!("(vault login): {other}"), "unavailable"),
+            };
+            // Before the server names the account, the record names the one the device
+            // knows of, if any: never the key.
+            let account = held_account(vault).or_else(|| state.vault_email()).unwrap_or_default();
+            state.audit.record(AuditEvent {
+                reason: Some(reason.to_owned()),
+                subject: Some(account).filter(|account| !account.is_empty()),
+                ..vault_event(AuditAction::Login, AuditOutcome::Failed, "", caller)
+            });
+            return Err(ControlError::new(ErrorCode::Failed, message).with_reason(reason));
+        }
+    };
+    // A device that holds another account keeps it until a logout.
+    let email = account_to_log_in(state, vault, Some(pending.email()))?;
+
+    let kdf_changed = Cell::new(false);
+    let question = Question {
+        ask: prompt::Ask::MasterPassword,
+        subject: prompt::Subject::Vault { account: email.clone(), server: vault.server.clone() },
+        action: prompt::Action::Login,
+        origin: prompt::Origin::Local,
+        process: caller.requester.process.clone(),
+        code_source: None,
+    };
+    let outcome =
+        state.agent.ask_question(question, caller.terminal, caller.hung_up, &mut |response| {
+            let attempt = typed(response, false);
+            match vault.service.finish_api_key_login(&pending, &attempt, accept_kdf_change) {
+                Ok(()) => Judgement::Accept,
+                Err(LoginError::WrongCredentials) => {
+                    Judgement::Wrong("Wrong master password. Try again.".to_owned())
+                }
+                Err(error) => {
+                    kdf_changed.set(matches!(error, LoginError::KdfChanged(_)));
+                    Judgement::Stop(error.to_string())
+                }
+            }
+        });
+    let accepted = outcome == QuestionOutcome::Accepted;
+    state.audit.record(AuditEvent {
+        reason: outcome.audit_reason().map(str::to_owned),
+        approval: accepted.then(|| API_KEY_APPROVAL.to_owned()),
+        ..vault_event(AuditAction::Login, audit_outcome_of(&outcome), &email, caller)
+    });
+    state.rebuild_keys();
+    if accepted {
+        return Ok(status_of(state, vault));
+    }
+    let asker = state.agent.prompter_with(caller.terminal);
+    let mut error = not_answered("vault login", "the master password", outcome, asker);
+    if kdf_changed.get() {
+        error.code = ErrorCode::KdfChanged;
+    }
+    Err(error)
+}
+
+/// The account the device holds, if any.
+fn held_account(vault: &OpenVault) -> Option<String> {
+    match vault.service.state() {
+        VaultState::LoggedOut { .. } => None,
+        VaultState::Locked { email, .. } | VaultState::Unlocked { email, .. } => Some(email),
+    }
 }
 
 #[cfg(test)]

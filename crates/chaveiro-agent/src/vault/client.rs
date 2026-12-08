@@ -8,17 +8,19 @@ use std::path::Path;
 use chaveiro_core::secret::SecretBytes;
 use chaveiro_platform::credentials::{CredentialStore, MAX_SECRET_LENGTH};
 use chaveiro_vault::account::{
-    Account, AccountError, AccountStatus, FetchedSync, KdfChange, SystemClock, SystemRng,
-    TokenStore, TokenStoreError, system_rng,
+    Account, AccountError, AccountStatus, ApiKeyLogin, FetchedSync, KdfChange, LoginMethod,
+    SystemClock, SystemRng, TokenStore, TokenStoreError, system_rng,
 };
-use chaveiro_vault::api::{ApiError, SecondFactor, ServerUrl, TwoFactorProvider, UreqTransport};
+use chaveiro_vault::api::{
+    ApiError, ApiKey, SecondFactor, ServerUrl, TwoFactorProvider, UreqTransport,
+};
 use chaveiro_vault::crypto::CryptoError;
 use chaveiro_vault::model::{Folder, ItemSummary, ItemType, SecretField, VaultError as ModelError};
 use zeroize::Zeroizing;
 
 use super::{
-    CodeRequest, FetchedVault, LoginCode, LoginError, RevealedSecret, SyncError, VaultAccount,
-    VaultError, VaultFetch, VaultItem, VaultSshKey, VaultState,
+    CodeRequest, FetchedVault, LoginCode, LoginError, PendingApiKeyLogin, RevealedSecret,
+    SyncError, VaultAccount, VaultError, VaultFetch, VaultItem, VaultSshKey, VaultState,
 };
 
 /// Most parts one token is stored in: 40 KiB, several times the largest session a server
@@ -351,6 +353,37 @@ impl VaultAccount for ClientAccount {
         self.account
             .send_two_factor_email(email, password, kdf_change(accept_kdf_change))
             .map_err(|error| login_error(&error))
+    }
+
+    fn start_api_key_login(&self, key: ApiKey) -> Result<PendingApiKeyLogin, LoginError> {
+        let login = self.account.start_api_key_login(key).map_err(|error| login_error(&error))?;
+        Ok(PendingApiKeyLogin::new(login.email().to_owned(), login))
+    }
+
+    fn finish_api_key_login(
+        &mut self,
+        pending: &PendingApiKeyLogin,
+        password: &str,
+        accept_kdf_change: bool,
+    ) -> Result<(), LoginError> {
+        let login = pending.inner::<ApiKeyLogin>().ok_or_else(|| {
+            LoginError::Unavailable(
+                "(API key login): expected one this account started | received: something else"
+                    .to_owned(),
+            )
+        })?;
+        self.account
+            .finish_api_key_login(login, password, kdf_change(accept_kdf_change))
+            .map(drop)
+            .map_err(|error| match error {
+                // The key was taken already: what is wrong now is the master password.
+                AccountError::Crypto(CryptoError::WrongPassword) => LoginError::WrongCredentials,
+                other => login_error(&other),
+            })
+    }
+
+    fn login_method(&self) -> Option<LoginMethod> {
+        self.account.login_method()
     }
 
     fn logout(&mut self) -> Result<(), VaultError> {
@@ -813,6 +846,15 @@ mod tests {
         account.lock();
         assert_eq!(account.state(), VaultState::LoggedOut { reason: None });
         assert!(format!("{account:?}").starts_with("ClientAccount { state: LoggedOut"));
+        assert_eq!(account.login_method(), None);
+        let foreign = PendingApiKeyLogin::new("ana@example.com".into(), "not a login");
+        assert_eq!(
+            account.finish_api_key_login(&foreign, "anything", false),
+            Err(LoginError::Unavailable(
+                "(API key login): expected one this account started | received: something else"
+                    .into()
+            ))
+        );
     }
 
     #[test]

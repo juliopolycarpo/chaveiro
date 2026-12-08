@@ -19,18 +19,19 @@ use std::fs;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
-use chaveiro_agent::daemon::{Daemon, Options, Replacements};
+use chaveiro_agent::daemon::{Daemon, Options, Replacements, StopReason};
 use chaveiro_core::engine::Prompter;
 use chaveiro_platform::ipc::Stream;
 use chaveiro_platform::paths::{Paths, System};
 use chaveiro_prompt_proto as prompt;
 use chaveiro_proto::{
-    CallError, Client, ErrorCode, Request, Response, VaultItem, VaultItemType, VaultState,
-    VaultStatus,
+    CallError, Client, ErrorCode, Request, Response, SecretText, VaultItem, VaultItemType,
+    VaultLoginMethod, VaultState, VaultStatus,
 };
 use chaveiro_ssh::agent::{Approver, AskOutcome};
 use chaveiro_ssh::key::PublicKeyInfo;
 use chaveiro_ssh_parse::wire::{Reader, Writer};
+use chaveiro_vault::api::Method;
 use serde_json::{Value, json};
 
 // The same seeding the vault client's tests use.
@@ -336,6 +337,109 @@ fn the_items_of_the_vault_are_listed_and_read_one_field_at_a_time() {
     assert!(get("deploy", "public-key").value.expose().starts_with("ssh-ed25519 "));
     let audit = sandbox.audit();
     assert!(!audit.contains("correct horse"), "(audit): expected no secret | received: {audit}");
+}
+
+/// The credentials the daemon of `sandbox` stored for its vault, by name. On Linux and
+/// macOS they are files under the state directory; on Windows, Credential Manager entries
+/// this test cannot list, so it says nothing there.
+fn stored_vault_credentials(sandbox: &Sandbox) -> Vec<String> {
+    let directory = sandbox.options.paths.state_dir.join("credentials");
+    let Ok(entries) = fs::read_dir(directory) else { return Vec::new() };
+    let mut names: Vec<String> = entries
+        .filter_map(|entry| entry.ok()?.file_name().into_string().ok())
+        .filter(|name| name.starts_with("vault."))
+        .collect();
+    names.sort();
+    names
+}
+
+#[test]
+fn an_api_key_login_survives_a_restart_and_a_logout_wipes_the_key() {
+    let Some(url) = seed::server_url() else { return };
+    let seeded = seed::register(&url);
+    seeded.create_item(
+        1,
+        &json!({"name": "GitHub", "login": {"username": "ana", "password": "correct horse"}}),
+    );
+    let free = [seed::text("chaveiro.gate", "none")];
+    seeded.create_item(5, &ssh_key_item("deploy", "id_ed25519_plain", &free));
+    let answer = seed::call_ok(
+        &url,
+        Method::Post,
+        "/api/accounts/api-key",
+        Some(&seeded.access_token),
+        &json!({"masterPasswordHash": seeded.password_hash.as_str()}),
+    );
+    let client_id = format!("user.{}", seeded.user_id);
+    let client_secret = seed::field(&answer, "apiKey").as_str().unwrap().to_owned();
+    let login = Request::VaultLoginApiKey {
+        client_id: SecretText::new(client_id.clone()),
+        client_secret: SecretText::new(client_secret.clone()),
+        accept_kdf_change: false,
+    };
+
+    // No email in the configuration: the key names the account.
+    let config = format!("[vault]\nserver = \"{url}\"\n");
+    let sandbox = Sandbox::new(&config);
+    let start = || {
+        let user = TypesTheMasterPassword(seeded.password.clone());
+        let replacements =
+            Replacements { approver: Some(Box::new(user)), ..Replacements::default() };
+        Daemon::start_replacing(&sandbox.options, replacements).unwrap()
+    };
+    let daemon = start();
+    let mut control = sandbox.control();
+    let logged_in = vault_of(control.call(&login));
+    assert_eq!(
+        (logged_in.state, logged_in.account.as_deref(), logged_in.login_method),
+        (VaultState::Unlocked, Some(seeded.email.as_str()), Some(VaultLoginMethod::ApiKey))
+    );
+    let Response::VaultItems { items } =
+        control.call(&Request::VaultItems { search: Some("git".into()), prompt: true }).unwrap()
+    else {
+        panic!("expected the items");
+    };
+    assert_eq!(items.iter().map(|item| item.name.as_str()).collect::<Vec<_>>(), ["GitHub"]);
+    let identities = sandbox.identities();
+    assert_eq!(sandbox.sign_a_file_with(&identities[0].0), 14, "(vault key): expected a signature");
+    let audit = sandbox.audit();
+    assert!(audit.contains(r#""approval":"api-key+master-password""#), "received: {audit}");
+    for secret in [client_id.as_str(), client_secret.as_str(), seeded.password.as_str()] {
+        assert!(!audit.contains(secret), "(audit): expected no secret | received: {audit}");
+    }
+    if cfg!(unix) {
+        let stored = stored_vault_credentials(&sandbox);
+        assert!(
+            stored.iter().any(|name| name.contains(".api-key.")),
+            "(credential store): expected the key stored | received: {stored:?}"
+        );
+    }
+    drop(control);
+    // As at the end of a process: the keys are wiped and the sockets removed.
+    daemon.stopper().stop(StopReason::Requested);
+    let stopped = daemon.wait();
+    assert!(matches!(stopped, StopReason::Requested), "received: {stopped:?}");
+
+    // A new daemon: logged in by the key, locked; the master password unlocks it and a
+    // sync goes through without the key being typed again.
+    let _daemon = start();
+    let mut control = sandbox.control();
+    let restarted = vault_of(control.call(&Request::VaultStatus));
+    assert_eq!(
+        (restarted.state, restarted.login_required, restarted.login_method),
+        (VaultState::Locked, false, Some(VaultLoginMethod::ApiKey))
+    );
+    assert_eq!(vault_of(control.call(&Request::VaultUnlock)).state, VaultState::Unlocked);
+    let synced = vault_of(control.call(&Request::VaultSync));
+    assert_eq!((synced.sync_problem, synced.login_required), (None, false));
+
+    let logged_out = vault_of(control.call(&Request::VaultLogout));
+    assert_eq!((logged_out.state, logged_out.login_method), (VaultState::LoggedOut, None));
+    assert_eq!(
+        stored_vault_credentials(&sandbox),
+        Vec::<String>::new(),
+        "(logout): expected no vault credential left"
+    );
 }
 
 #[test]

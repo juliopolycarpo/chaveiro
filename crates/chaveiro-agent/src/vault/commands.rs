@@ -11,10 +11,10 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use chaveiro_core::audit::{AuditAction, AuditEvent, AuditOutcome, AuditProcess, AuditSink};
 use chaveiro_core::engine::Prompter;
 use chaveiro_prompt_proto as prompt;
-use chaveiro_proto::{ControlError, ErrorCode, VaultStatus};
+use chaveiro_proto::{ControlError, ErrorCode, VaultLoginMethod, VaultStatus};
 use chaveiro_ssh::agent::{Judgement, Question, QuestionOutcome};
 
-use super::{SyncError, VaultError, VaultState};
+use super::{LoginMethod, SyncError, VaultError, VaultState};
 use crate::control::Caller;
 use crate::daemon::{DaemonState, OpenVault};
 use crate::diagnostics;
@@ -58,6 +58,10 @@ pub(crate) fn status_of(daemon: &DaemonState, vault: &OpenVault) -> VaultStatus 
         configured_email: daemon.vault_email(),
         cli_gate: Some(daemon.vault_cli_gate().to_string()),
         clipboard_clear_seconds: Some(daemon.vault_clipboard_clear().as_secs()),
+        login_method: vault.service.login_method().map(|method| match method {
+            LoginMethod::Password => VaultLoginMethod::Password,
+            LoginMethod::ApiKey => VaultLoginMethod::ApiKey,
+        }),
     }
 }
 

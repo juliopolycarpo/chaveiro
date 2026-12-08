@@ -146,7 +146,25 @@ pub enum Request {
         #[serde(default, skip_serializing_if = "is_false")]
         accept_kdf_change: bool,
     },
-    /// Removes the account from this device: its offline copy and its session.
+    /// Logs in with a personal API key, for a machine where the second step cannot be
+    /// answered: the key replaces the email, the master password hash and the second step.
+    /// The daemon then asks for the master password as for [`Request::VaultUnlock`], since
+    /// the key does not decrypt the vault. It keeps the key in the system's credential
+    /// store to renew the session, until [`Request::VaultLogout`].
+    ///
+    /// Both halves travel on this one line, which this crate wipes; see [`SecretText`]. A
+    /// daemon older than this request answers [`ErrorCode::UnknownRequest`].
+    VaultLoginApiKey {
+        /// `user.<uuid>`.
+        client_id: SecretText,
+        /// The key's secret.
+        client_secret: SecretText,
+        /// As for [`Request::VaultLogin`].
+        #[serde(default, skip_serializing_if = "is_false")]
+        accept_kdf_change: bool,
+    },
+    /// Removes the account from this device: its offline copy, its session and the API
+    /// key it logged in with.
     VaultLogout,
     /// Brings the vault from the server now. The daemon also does it by itself, after
     /// each unlock and at an interval. The vault has to be unlocked.
@@ -210,6 +228,7 @@ impl Request {
             Self::VaultUnlock => "vault-unlock",
             Self::VaultLock => "vault-lock",
             Self::VaultLogin { .. } => "vault-login",
+            Self::VaultLoginApiKey { .. } => "vault-login-api-key",
             Self::VaultLogout => "vault-logout",
             Self::VaultSync => "vault-sync",
             Self::VaultItems { .. } => "vault-items",
@@ -496,6 +515,23 @@ pub struct VaultStatus {
     /// on the clipboard. Absent from a daemon older than the field.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub clipboard_clear_seconds: Option<u64>,
+    /// How the account on this device logged in. Absent while logged out, when the
+    /// daemon no longer knows, and from a daemon older than the field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub login_method: Option<VaultLoginMethod>,
+}
+
+/// How the vault's account logged in on this device.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum VaultLoginMethod {
+    /// Email and master password, with a second step when the account has one.
+    Password,
+    /// A personal API key, kept in the credential store to renew the session.
+    ApiKey,
+    /// A method from a newer daemon.
+    #[serde(other)]
+    Other,
 }
 
 /// What it takes to read the vault's secrets.
@@ -976,7 +1012,7 @@ fn decode_request(line: &[u8]) -> Result<IncomingRequest, ControlError> {
 }
 
 /// Every request name, for the error that answers an unknown one.
-const KNOWN_REQUESTS: [&str; 17] = [
+const KNOWN_REQUESTS: [&str; 18] = [
     "status",
     "ssh-keys",
     "ssh-lock",
@@ -987,6 +1023,7 @@ const KNOWN_REQUESTS: [&str; 17] = [
     "vault-unlock",
     "vault-lock",
     "vault-login",
+    "vault-login-api-key",
     "vault-logout",
     "vault-sync",
     "vault-items",
@@ -1230,6 +1267,8 @@ mod tests {
             Request::VaultLock,
             Request::VaultLogin { email: None, accept_kdf_change: false },
             Request::VaultLogin { email: Some("ana@example.com".into()), accept_kdf_change: true },
+            api_key_login(false),
+            api_key_login(true),
             Request::VaultLogout,
             Request::VaultSync,
             Request::VaultItems { search: None, prompt: true },
@@ -1454,6 +1493,51 @@ mod tests {
         assert!(printed.contains("value: SecretText(<redacted>)"), "received: {printed}");
     }
 
+    fn api_key_login(accept_kdf_change: bool) -> Request {
+        Request::VaultLoginApiKey {
+            client_id: SecretText::new("user.6f2b1c0e-3d4a-4b5c-8d9e-0a1b2c3d4e5f".into()),
+            client_secret: SecretText::new("s3cretKey".into()),
+            accept_kdf_change,
+        }
+    }
+
+    #[test]
+    fn an_api_key_login_has_a_stable_wire_form_and_hides_the_key_from_debug() {
+        assert_eq!(
+            request_line(&api_key_login(false)),
+            "{\"version\":1,\"request\":\"vault-login-api-key\",\
+             \"client_id\":\"user.6f2b1c0e-3d4a-4b5c-8d9e-0a1b2c3d4e5f\",\
+             \"client_secret\":\"s3cretKey\"}\n"
+        );
+        assert!(request_line(&api_key_login(true)).ends_with(",\"accept_kdf_change\":true}\n"));
+        let printed = format!("{:?}", api_key_login(false));
+        assert!(
+            !printed.contains("s3cretKey") && !printed.contains("6f2b1c0e"),
+            "(Debug): expected neither half of the key | received: {printed}"
+        );
+        // A line without the secret is malformed, not taken for another request.
+        let error = decode_request(
+            b"{\"version\":1,\"request\":\"vault-login-api-key\",\"client_id\":\"user.1\"}",
+        )
+        .unwrap_err();
+        assert_eq!(error.code, ErrorCode::Malformed, "{error}");
+    }
+
+    #[test]
+    fn the_login_method_is_optional_and_a_newer_one_reads_as_other() {
+        let mut status = serde_json::json!({
+            "server": "https://vault.example.com", "state": "locked", "ssh_keys": 0,
+        });
+        let older: VaultStatus = serde_json::from_value(status.clone()).unwrap();
+        assert_eq!(older.login_method, None, "(older daemon): expected no method");
+        status["login_method"] = "api-key".into();
+        let by_key: VaultStatus = serde_json::from_value(status.clone()).unwrap();
+        assert_eq!(by_key.login_method, Some(VaultLoginMethod::ApiKey));
+        status["login_method"] = "passkey".into();
+        let newer: VaultStatus = serde_json::from_value(status).unwrap();
+        assert_eq!(newer.login_method, Some(VaultLoginMethod::Other));
+    }
+
     #[test]
     fn a_login_request_leaves_out_what_it_does_not_set() {
         assert_eq!(
@@ -1482,6 +1566,7 @@ mod tests {
             configured_email: None,
             cli_gate: None,
             clipboard_clear_seconds: None,
+            login_method: None,
         }
     }
 

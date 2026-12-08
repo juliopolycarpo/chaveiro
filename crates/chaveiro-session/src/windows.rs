@@ -9,7 +9,9 @@
 //! The window never gets `WS_VISIBLE`, and `WS_EX_TOOLWINDOW` keeps it out of the taskbar
 //! and Alt+Tab.
 //!
-//! - `WTSRegisterSessionNotification` sends `WM_WTSSESSION_CHANGE` (lock, unlock, logoff).
+//! - `WTSRegisterSessionNotification` sends `WM_WTSSESSION_CHANGE` (lock, unlock, logoff,
+//!   and the console or Remote Desktop disconnects and connects, which count as lock and
+//!   unlock).
 //! - `RegisterSuspendResumeNotification` sends `WM_POWERBROADCAST` for suspend and resume,
 //!   modern standby included.
 //! - `WM_ENDSESSION` arrives on its own; the callback runs before the window procedure
@@ -38,7 +40,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     GetMessageW, MSG, PBT_APMRESUMEAUTOMATIC, PBT_APMRESUMESUSPEND, PBT_APMSUSPEND,
     PostThreadMessageW, RegisterClassExW, UnregisterClassW, WM_APP, WM_CLOSE, WM_ENDSESSION,
     WM_POWERBROADCAST, WM_WTSSESSION_CHANGE, WNDCLASSEXW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
-    WS_POPUP, WTS_SESSION_LOCK, WTS_SESSION_LOGOFF, WTS_SESSION_UNLOCK,
+    WS_POPUP, WTS_CONSOLE_CONNECT, WTS_CONSOLE_DISCONNECT, WTS_REMOTE_CONNECT,
+    WTS_REMOTE_DISCONNECT, WTS_SESSION_LOCK, WTS_SESSION_LOGOFF, WTS_SESSION_UNLOCK,
 };
 
 use crate::SessionEvent;
@@ -206,12 +209,7 @@ extern "system" fn window_procedure(
 /// The event a window message reports, if any.
 fn translate(message: u32, wparam: WPARAM) -> Option<SessionEvent> {
     match message {
-        WM_WTSSESSION_CHANGE => match u32::try_from(wparam).ok()? {
-            WTS_SESSION_LOCK => Some(SessionEvent::Locked),
-            WTS_SESSION_UNLOCK => Some(SessionEvent::Unlocked),
-            WTS_SESSION_LOGOFF => Some(SessionEvent::Ending),
-            _ => None,
-        },
+        WM_WTSSESSION_CHANGE => translate_session_change(u32::try_from(wparam).ok()?),
         WM_POWERBROADCAST => match u32::try_from(wparam).ok()? {
             PBT_APMSUSPEND => Some(SessionEvent::Suspending),
             // Every resume sends PBT_APMRESUMEAUTOMATIC; one caused by user input follows it
@@ -221,6 +219,30 @@ fn translate(message: u32, wparam: WPARAM) -> Option<SessionEvent> {
         },
         // wParam FALSE means the shutdown or logoff was cancelled.
         WM_ENDSESSION if wparam != 0 => Some(SessionEvent::Ending),
+        _ => None,
+    }
+}
+
+/// The event a `WM_WTSSESSION_CHANGE` status code reports, if any.
+///
+/// A session that loses its terminal, by a Remote Desktop disconnect or by fast user
+/// switching (which disconnects the console session), no longer has the user in front of
+/// it, so it counts as locked. Windows may also send `WTS_SESSION_LOCK` around a disconnect;
+/// the delivery filter drops that repeat.
+///
+/// A reconnect counts as unlocked even if the session comes back at the lock screen. It has
+/// to: otherwise the filter would still hold "locked" after a reconnect that sends no
+/// `WTS_SESSION_UNLOCK`, and would drop the next real lock as a repeat. Consumers never
+/// unlock on [`SessionEvent::Unlocked`] alone, so the early report costs nothing.
+fn translate_session_change(status: u32) -> Option<SessionEvent> {
+    match status {
+        WTS_SESSION_LOCK | WTS_CONSOLE_DISCONNECT | WTS_REMOTE_DISCONNECT => {
+            Some(SessionEvent::Locked)
+        }
+        WTS_SESSION_UNLOCK | WTS_CONSOLE_CONNECT | WTS_REMOTE_CONNECT => {
+            Some(SessionEvent::Unlocked)
+        }
+        WTS_SESSION_LOGOFF => Some(SessionEvent::Ending),
         _ => None,
     }
 }
@@ -383,8 +405,27 @@ mod tests {
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         ENDSESSION_LOGOFF, GA_PARENT, GWL_EXSTYLE, GetAncestor, GetDesktopWindow, GetWindowLongW,
         IsWindowVisible, PBT_APMPOWERSTATUSCHANGE, PostMessageW, SendMessageW, WM_QUERYENDSESSION,
-        WM_QUIT, WTS_CONSOLE_CONNECT,
+        WM_QUIT, WTS_SESSION_LOGON, WTS_SESSION_REMOTE_CONTROL,
     };
+
+    /// Documented for `WM_WTSSESSION_CHANGE` but missing from windows-sys.
+    const WTS_SESSION_DESKTOP_READY: u32 = 0xF;
+
+    /// Stands in for the session manager: posts `WM_WTSSESSION_CHANGE` the way Windows does
+    /// to a window registered with `WTSRegisterSessionNotification`.
+    struct FakeSessionManager {
+        window: HWND,
+    }
+
+    impl FakeSessionManager {
+        fn for_monitor(monitor: &Monitor) -> FakeSessionManager {
+            FakeSessionManager { window: monitor.window() }
+        }
+
+        fn notify(&self, status: u32) {
+            post(self.window, WM_WTSSESSION_CHANGE, status);
+        }
+    }
 
     fn start_recording() -> (Monitor, mpsc::Receiver<SessionEvent>) {
         let (delivery, events) = record_events();
@@ -403,7 +444,8 @@ mod tests {
             (WM_WTSSESSION_CHANGE, WTS_SESSION_LOCK as WPARAM, Some(Locked)),
             (WM_WTSSESSION_CHANGE, WTS_SESSION_UNLOCK as WPARAM, Some(Unlocked)),
             (WM_WTSSESSION_CHANGE, WTS_SESSION_LOGOFF as WPARAM, Some(Ending)),
-            (WM_WTSSESSION_CHANGE, WTS_CONSOLE_CONNECT as WPARAM, None),
+            (WM_WTSSESSION_CHANGE, WTS_REMOTE_DISCONNECT as WPARAM, Some(Locked)),
+            (WM_WTSSESSION_CHANGE, WTS_SESSION_LOGON as WPARAM, None),
             (WM_POWERBROADCAST, PBT_APMSUSPEND as WPARAM, Some(Suspending)),
             (WM_POWERBROADCAST, PBT_APMRESUMEAUTOMATIC as WPARAM, Some(Resumed)),
             (WM_POWERBROADCAST, PBT_APMRESUMESUSPEND as WPARAM, Some(Resumed)),
@@ -422,6 +464,58 @@ mod tests {
                 "(translate): message {message:#x}, wParam {wparam:#x}"
             );
         }
+    }
+
+    #[test]
+    fn session_change_codes_translate_to_events() {
+        let cases = [
+            (WTS_CONSOLE_CONNECT, Some(Unlocked)),
+            (WTS_CONSOLE_DISCONNECT, Some(Locked)),
+            (WTS_REMOTE_CONNECT, Some(Unlocked)),
+            (WTS_REMOTE_DISCONNECT, Some(Locked)),
+            (WTS_SESSION_LOGON, None),
+            (WTS_SESSION_LOGOFF, Some(Ending)),
+            (WTS_SESSION_LOCK, Some(Locked)),
+            (WTS_SESSION_UNLOCK, Some(Unlocked)),
+            (WTS_SESSION_REMOTE_CONTROL, None),
+            (WTS_SESSION_DESKTOP_READY, None),
+        ];
+        for (status, expected) in cases {
+            assert_eq!(
+                translate_session_change(status),
+                expected,
+                "(session event): expected {expected:?} | received status {status:#x}"
+            );
+        }
+    }
+
+    #[test]
+    fn remote_disconnect_then_lock_reports_one_lock_and_reconnect_rearms_it() {
+        let (monitor, events) = start_recording();
+        let session_manager = FakeSessionManager::for_monitor(&monitor);
+        session_manager.notify(WTS_REMOTE_DISCONNECT);
+        session_manager.notify(WTS_SESSION_LOCK);
+        // A reconnect that sends no WTS_SESSION_UNLOCK must still let the next lock through.
+        session_manager.notify(WTS_REMOTE_CONNECT);
+        session_manager.notify(WTS_SESSION_LOCK);
+        expect_events(&events, &[Locked, Unlocked, Locked]);
+        expect_no_more_events(&events);
+        drop_promptly(monitor);
+    }
+
+    #[test]
+    fn fast_user_switching_reports_lock_and_switch_back_unlock() {
+        let (monitor, events) = start_recording();
+        let session_manager = FakeSessionManager::for_monitor(&monitor);
+        // Switching away locks and disconnects the console session; switching back
+        // reconnects and unlocks it.
+        session_manager.notify(WTS_SESSION_LOCK);
+        session_manager.notify(WTS_CONSOLE_DISCONNECT);
+        session_manager.notify(WTS_CONSOLE_CONNECT);
+        session_manager.notify(WTS_SESSION_UNLOCK);
+        expect_events(&events, &[Locked, Unlocked]);
+        expect_no_more_events(&events);
+        drop_promptly(monitor);
     }
 
     #[test]

@@ -7,7 +7,8 @@
 //! [`SessionEvent`]s, on a background thread, until it is dropped:
 //!
 //! - Windows: a hidden top-level window that receives `WM_WTSSESSION_CHANGE` (lock, unlock,
-//!   logoff), `WM_POWERBROADCAST` (suspend, resume) and `WM_ENDSESSION`.
+//!   logoff, and the disconnects and reconnects of Remote Desktop and fast user switching),
+//!   `WM_POWERBROADCAST` (suspend, resume) and `WM_ENDSESSION`.
 //! - Linux: logind on the system bus (`PrepareForSleep`, `PrepareForShutdown`,
 //!   `SessionRemoved`, and the caller's session `Lock`, `Unlock` and `LockedHint`), and the
 //!   freedesktop and GNOME screen savers on the session bus. The crate speaks just enough
@@ -67,9 +68,12 @@ use windows as sys;
 /// A change in the state of the user's session.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum SessionEvent {
-    /// The screen locked, or the desktop asked for it to be locked.
+    /// The screen locked, or the desktop asked for it to be locked. On Windows a session
+    /// that loses its display, by a Remote Desktop disconnect or by fast user switching to
+    /// another user, is reported as locked too.
     Locked,
-    /// The screen unlocked.
+    /// The screen unlocked. On Windows a session that reconnects to a display is reported
+    /// as unlocked, even if it shows the lock screen first.
     Unlocked,
     /// The machine is about to sleep or hibernate.
     Suspending,

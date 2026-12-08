@@ -21,7 +21,9 @@ notifications), it runs once.
 - **Windows**: a hidden top-level window (never shown, kept off the taskbar) registered with
   `WTSRegisterSessionNotification` and `RegisterSuspendResumeNotification`. It receives
   `WM_WTSSESSION_CHANGE`, `WM_POWERBROADCAST` and `WM_ENDSESSION`. A message-only window
-  would miss the last two.
+  would miss the last two. A Remote Desktop disconnect and fast user switching to another
+  user disconnect the session from its display, and are reported as `Locked`; the
+  reconnect is reported as `Unlocked`.
 - **Linux**: logind on the system bus (`PrepareForSleep`, `PrepareForShutdown`,
   `SessionRemoved`, and the caller's session `Lock`, `Unlock` and `LockedHint`), plus
   `ActiveChanged` from the freedesktop and GNOME screen savers on the session bus. One

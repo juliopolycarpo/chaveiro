@@ -489,23 +489,27 @@ impl Agent {
             .collect()
     }
 
-    /// Checks `secret` against what protects key `name` at rest, without keeping anything:
-    /// the key decrypted to prove it is wiped at once, and the key's state is unchanged.
+    /// Checks `secret` against what protects the key with `fingerprint` at rest, without
+    /// keeping anything: the key decrypted to prove it is wiped at once, and the key's
+    /// state is unchanged.
+    ///
+    /// The key is found by fingerprint, not by name: a reload while a dialog is open can
+    /// give the name to another key, and the proof has to be for the key that was shown.
     ///
     /// # Errors
     ///
     /// [`UnlockError::WrongSecret`] for a wrong secret; [`UnlockError::Unavailable`] when no
-    /// key has that name or its source cannot be read.
-    pub fn check_key_secret(&self, name: &str, secret: &str) -> Result<(), UnlockError> {
+    /// key has that fingerprint or its source cannot be read.
+    pub fn check_key_secret(&self, fingerprint: &str, secret: &str) -> Result<(), UnlockError> {
         let entry = self
             .state()
             .slots
             .iter()
-            .find(|slot| slot.entry.name == name)
+            .find(|slot| slot.entry.public.fingerprint == fingerprint)
             .map(|slot| Arc::clone(&slot.entry))
             .ok_or_else(|| {
                 UnlockError::Unavailable(format!(
-                    "(key): expected a served key | received: {name:?}"
+                    "(key): expected the fingerprint of a served key | received: {fingerprint:?}"
                 ))
             })?;
         entry.source.unlock(Some(secret)).map(drop)

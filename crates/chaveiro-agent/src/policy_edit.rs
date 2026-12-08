@@ -407,19 +407,19 @@ fn ask_about_edit(
     // No terminal: a policy edit is approved in the daemon's own dialog or not at all.
     state.agent.ask_question(question, None, caller.hung_up, &mut |response| match (ask, item) {
         (prompt::Ask::MasterPassword, Some(item)) => judge_master_password(item.vault, response),
-        (prompt::Ask::Passphrase, _) => judge_passphrase(state, &key.name, response),
+        (prompt::Ask::Passphrase, _) => judge_passphrase(state, &key.public.fingerprint, response),
         _ => Judgement::Accept,
     })
 }
 
-/// What the passphrase typed for key `name` comes to.
+/// What the passphrase typed for the key with `fingerprint` comes to.
 fn judge_passphrase(
     state: &DaemonState,
-    name: &str,
+    fingerprint: &str,
     response: &prompt::PromptResponse,
 ) -> Judgement {
     let passphrase = response.secret.as_ref().map_or("", prompt::Secret::expose);
-    match state.agent.check_key_secret(name, passphrase) {
+    match state.agent.check_key_secret(fingerprint, passphrase) {
         Ok(()) => Judgement::Accept,
         Err(UnlockError::WrongSecret | UnlockError::SecretRequired) => {
             Judgement::Wrong("Wrong passphrase. Try again.".to_owned())

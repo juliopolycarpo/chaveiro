@@ -390,20 +390,23 @@ fn host_blob(name: &str) -> Vec<u8> {
 fn a_key_secret_is_checked_without_unlocking_the_key_or_asking() {
     let harness = Harness::with_key("id_ed25519", policy(Gate::Confirm, Retention::Session));
 
-    let right = harness.agent.check_key_secret("work", PASSPHRASE);
+    let fingerprint = harness.agent.statuses()[0].public.fingerprint.clone();
+
+    let right = harness.agent.check_key_secret(&fingerprint, PASSPHRASE);
     assert!(right.is_ok(), "(right passphrase): expected Ok | received: {right:?}");
-    let wrong = harness.agent.check_key_secret("work", "wrong");
+    let wrong = harness.agent.check_key_secret(&fingerprint, "wrong");
     assert!(
         matches!(wrong, Err(UnlockError::WrongSecret)),
         "(wrong passphrase): expected WrongSecret | received: {wrong:?}"
     );
-    assert!(
-        matches!(
-            harness.agent.check_key_secret("other", PASSPHRASE),
-            Err(UnlockError::Unavailable(_))
-        ),
-        "(unknown key): expected Unavailable"
-    );
+    // The key's name is not a way to it: a reload can hand a name to another key.
+    for stranger in ["work", "SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"] {
+        let unknown = harness.agent.check_key_secret(stranger, PASSPHRASE);
+        assert!(
+            matches!(unknown, Err(UnlockError::Unavailable(_))),
+            "(check of {stranger}): expected Unavailable | received: {unknown:?}"
+        );
+    }
     assert_eq!(harness.agent.statuses()[0].state, KeyState::Locked);
     assert_eq!(harness.approver.requests(), [], "(check): expected no dialog");
     assert_eq!(harness.audit.events(), [], "(check): expected no audit record");

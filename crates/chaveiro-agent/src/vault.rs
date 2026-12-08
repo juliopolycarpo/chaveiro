@@ -287,6 +287,22 @@ pub enum VaultChange {
     Locked,
     /// What the device holds was replaced or removed: a login, a logout, a sync.
     Replaced,
+    /// A sync brought nothing; [`VaultService::sync_problem`] says why. What the device
+    /// holds did not change.
+    SyncFailed,
+}
+
+impl VaultChange {
+    /// The change as an event of the control channel names it.
+    #[must_use]
+    pub const fn on_the_wire(self) -> chaveiro_proto::VaultChange {
+        match self {
+            Self::Unlocked => chaveiro_proto::VaultChange::Unlocked,
+            Self::Locked => chaveiro_proto::VaultChange::Locked,
+            Self::Replaced => chaveiro_proto::VaultChange::Replaced,
+            Self::SyncFailed => chaveiro_proto::VaultChange::SyncFailed,
+        }
+    }
 }
 
 /// One account on one server, as much of it as the daemon needs.
@@ -442,7 +458,10 @@ impl VaultService {
             }
             // Nothing failed: the vault this sync was for is no longer there.
             Err(SyncError::Superseded(_)) => {}
-            Err(error) => self.set_sync_problem(Some(error.to_string())),
+            Err(error) => {
+                self.set_sync_problem(Some(error.to_string()));
+                self.announce(VaultChange::SyncFailed);
+            }
         }
         result
     }
@@ -1454,7 +1473,11 @@ pub(crate) mod tests {
             service.sync_problem().as_deref(),
             Some("(server): expected an answer | received: none")
         );
-        assert!(changes.try_recv().is_err(), "(failed sync): expected no change announced");
+        assert_eq!(
+            changes.try_iter().collect::<Vec<_>>(),
+            [VaultChange::SyncFailed],
+            "(failed sync): expected the failure announced, and nothing replaced"
+        );
 
         let ended = SyncError::LoginRequired("the server refused to renew the session".into());
         server.fail_syncs_with(Some(ended.clone()));

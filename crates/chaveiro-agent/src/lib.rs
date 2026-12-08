@@ -26,6 +26,7 @@ pub mod audit_log;
 mod control;
 pub mod daemon;
 pub mod diagnostics;
+mod events;
 pub mod hardening;
 pub mod keys;
 pub mod prompter;

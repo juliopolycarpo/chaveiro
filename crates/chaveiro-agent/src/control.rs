@@ -26,6 +26,7 @@ use chaveiro_ssh::agent::{
 use crate::acceptor::accept_each;
 use crate::daemon::{DaemonState, StopReason};
 use crate::diagnostics;
+use crate::events::forward_events;
 use crate::hardening;
 use crate::keys::KeyProblem;
 use crate::requester::requester_of;
@@ -73,6 +74,26 @@ fn serve_connection(stream: Stream, state: &DaemonState) {
                 return;
             }
         };
+        if let Ok(incoming) = &request
+            && incoming.request == Request::Watch
+        {
+            let mut stream = locked();
+            match state.events.subscribe() {
+                Ok(subscription) => {
+                    // The connection is the subscription from here on: nothing more is read.
+                    if write_response(stream.get_mut(), &Response::Watching).is_ok() {
+                        forward_events(&subscription, stream.get_mut());
+                    }
+                    return;
+                }
+                Err(refusal) => {
+                    if write_response(stream.get_mut(), &Response::Error(refusal)).is_err() {
+                        return;
+                    }
+                    continue;
+                }
+            }
+        }
         let terminal = ConnectionTerminal::new(&connection);
         let response = match &request {
             Ok(incoming) => {
@@ -155,6 +176,12 @@ pub(crate) fn respond(state: &DaemonState, request: &Request, caller: &Caller<'_
             }
         }
         Request::Stop => Response::Stopping,
+        // The connection serves it before it gets here: it takes the connection over.
+        Request::Watch => Response::Error(ControlError::new(
+            ErrorCode::Failed,
+            "(watch): expected it on a control connection of its own | received: it as one \
+             request among others",
+        )),
     }
 }
 
@@ -395,8 +422,8 @@ mod tests {
     use std::sync::atomic::Ordering;
 
     use chaveiro_proto::{
-        CallError, SecretText, TerminalAction, TerminalAnswer, TerminalAsk, TerminalCodeSource,
-        TerminalSecret, TerminalSubject,
+        CallError, Event, SecretText, TerminalAction, TerminalAnswer, TerminalAsk,
+        TerminalCodeSource, TerminalSecret, TerminalSubject,
     };
 
     use chaveiro_core::policy::{Gate, KeyPolicy};
@@ -1755,5 +1782,92 @@ mod tests {
         assert!(unknown.contains(r#""code":"unknown-request""#), "received: {unknown}");
         let served = exchange(r#"{"version":1,"request":"ssh-lock"}"#);
         assert_eq!(served, "{\"response\":\"ssh-locked\",\"locked\":0}\n");
+    }
+
+    /// The events of a watching connection, read on a thread of their own so that a test
+    /// waits for them with a deadline.
+    struct EventListener {
+        events: std::sync::mpsc::Receiver<Event>,
+    }
+
+    impl EventListener {
+        const PATIENCE: std::time::Duration = std::time::Duration::from_secs(5);
+
+        fn start(mut watch: chaveiro_proto::Watch<Stream>) -> Self {
+            let (heard, events) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                while let Ok(Some(event)) = watch.next_event() {
+                    if heard.send(event).is_err() {
+                        return;
+                    }
+                }
+            });
+            Self { events }
+        }
+
+        /// The events up to `wanted`, which is last.
+        fn until(&self, wanted: &Event) -> Vec<Event> {
+            let mut heard = Vec::new();
+            while heard.last() != Some(wanted) {
+                match self.events.recv_timeout(Self::PATIENCE) {
+                    Ok(event) => heard.push(event),
+                    Err(error) => panic!(
+                        "(watch): expected {wanted:?} within {:?} | received: {heard:?}, then {error}",
+                        Self::PATIENCE
+                    ),
+                }
+            }
+            heard
+        }
+    }
+
+    #[test]
+    fn a_watcher_hears_the_vault_the_keys_and_a_reload_change() {
+        let sandbox = Sandbox::new("control-watch", &vault_config());
+        let account = account_with_a_key();
+        let server = account.server();
+        let _daemon = start_with_vault(&sandbox, &format!("secret:{MASTER_PASSWORD}"), account);
+        let listener = EventListener::start(sandbox.control().watch().unwrap());
+        let mut control = sandbox.control();
+
+        vault_of(control.call(&Request::VaultUnlock));
+        let unlocked = Event::Vault { change: chaveiro_proto::VaultChange::Unlocked };
+        let heard = listener.until(&unlocked);
+        // The keys follow the vault, and are told first.
+        assert!(heard.contains(&Event::SshKeys), "(unlock): received: {heard:?}");
+
+        server.fail_syncs_with(Some(SyncError::Unavailable("offline".into())));
+        refusal(control.call(&Request::VaultSync));
+        listener.until(&Event::Vault { change: chaveiro_proto::VaultChange::SyncFailed });
+
+        vault_of(control.call(&Request::VaultLock));
+        listener.until(&Event::Vault { change: chaveiro_proto::VaultChange::Locked });
+
+        control.call(&Request::Reload).unwrap();
+        let heard = listener.until(&Event::Reloaded);
+        assert!(heard.contains(&Event::SshKeys), "(reload): received: {heard:?}");
+    }
+
+    #[test]
+    fn watchers_are_capped_and_a_refused_one_keeps_its_connection() {
+        let sandbox = Sandbox::new("control-watch-cap", &config_with_key("work"));
+        let _daemon = Daemon::start_with(&sandbox.options, scripted(PASSPHRASE_SCRIPT)).unwrap();
+        let _watching: Vec<_> = (0..crate::events::MAX_SUBSCRIBERS)
+            .map(|_| sandbox.control().watch().unwrap())
+            .collect();
+        let mut control = sandbox.control();
+        let refused = refusal(control.call(&Request::Watch));
+        assert_eq!(refused.reason.as_deref(), Some("too-many-watchers"), "received: {refused}");
+        assert!(matches!(control.call(&Request::SshKeys), Ok(Response::SshKeys { .. })));
+    }
+
+    #[test]
+    fn a_watcher_hears_the_daemon_stop() {
+        let sandbox = Sandbox::new("control-watch-stop", &config_with_key("work"));
+        let daemon = Daemon::start_with(&sandbox.options, scripted(PASSPHRASE_SCRIPT)).unwrap();
+        let listener = EventListener::start(sandbox.control().watch().unwrap());
+        daemon.stopper().stop(StopReason::Requested);
+        let _ = daemon.wait();
+        listener.until(&Event::Stopping);
     }
 }

@@ -16,6 +16,7 @@ use chaveiro_platform::credentials;
 use chaveiro_platform::ipc::Listener;
 use chaveiro_platform::paths::{Endpoint, Paths};
 use chaveiro_platform::termination::Termination;
+use chaveiro_proto::Event;
 use chaveiro_session::{SessionEvent, SessionMonitor};
 use chaveiro_ssh::agent::{Agent, AgentSettings, Approver, SystemClock};
 use chaveiro_ssh::hosts::KnownHostsFiles;
@@ -24,6 +25,7 @@ use chaveiro_ssh::origin::Transport;
 use crate::audit_log::{AuditLimits, AuditLog};
 use crate::control::serve_control;
 use crate::diagnostics;
+use crate::events::EventHub;
 use crate::keys::{
     KeyProblem, forwarded_host_candidates, in_configured_order, known_hosts_paths, load_file_keys,
 };
@@ -174,6 +176,8 @@ pub(crate) struct DaemonState {
     pub(crate) started: SystemTime,
     started_at: Instant,
     stop: Mutex<mpsc::Sender<StopReason>>,
+    /// The subscriptions of `watch`, told about every change a client shows.
+    pub(crate) events: Arc<EventHub>,
 }
 
 impl DaemonState {
@@ -258,7 +262,9 @@ impl DaemonState {
     /// one it has.
     pub(crate) fn reload(&self) -> Result<usize, StartError> {
         let config = read_configuration(&self.options.config_file)?;
-        Ok(self.apply(config))
+        let served = self.apply(config);
+        self.events.publish(&Event::Reloaded);
+        Ok(served)
     }
 
     /// Makes `config` the configuration in effect. Returns how many keys are served.
@@ -634,6 +640,10 @@ impl Daemon {
         let VaultAtStart { vault, changes: vault_changes, failure: vault_failure } =
             open_vault(&config, options, vault_account);
 
+        let events = Arc::new(EventHub::default());
+        let keys_events = Arc::clone(&events);
+        agent.watch_keys(Arc::new(move || keys_events.publish(&Event::SshKeys)));
+
         let (stop, stopped) = mpsc::channel();
         let state = Arc::new(DaemonState {
             options: options.clone(),
@@ -648,6 +658,7 @@ impl Daemon {
             started: SystemTime::now(),
             started_at: Instant::now(),
             stop: Mutex::new(stop),
+            events,
         });
         state.apply(config);
 
@@ -661,12 +672,17 @@ impl Daemon {
                     // The sender lives in the vault's service, which the state keeps: the
                     // loop ends with the process.
                     for change in changes {
-                        follower.rebuild_keys();
-                        // What was just unlocked is as old as the last time it was open.
-                        if change == VaultChange::Unlocked {
-                            let _ = sync_wanted.send(());
+                        // A failed sync changed nothing the keys or the idle timer read.
+                        if change != VaultChange::SyncFailed {
+                            follower.rebuild_keys();
+                            // What was just unlocked is as old as the last time it was open.
+                            if change == VaultChange::Unlocked {
+                                let _ = sync_wanted.send(());
+                            }
+                            let _ = idle_changed.send(());
                         }
-                        let _ = idle_changed.send(());
+                        // After the keys, so a client that reads them again finds them new.
+                        follower.events.publish(&Event::Vault { change: change.on_the_wire() });
                     }
                 })
                 .map_err(StartError::Thread)?;
@@ -740,6 +756,8 @@ impl Daemon {
     #[must_use]
     pub fn wait(self) -> StopReason {
         let reason = self.stopped.recv().unwrap_or(StopReason::Requested);
+        // Best effort: the process may end before a subscription writes it out.
+        self.state.events.publish(&Event::Stopping);
         self.state.agent.lock(None);
         if let Some(vault) = &self.state.vault {
             // Wipes the vault's keys, as the line above wiped the ones from files.

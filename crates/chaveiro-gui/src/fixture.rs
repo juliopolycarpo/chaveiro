@@ -547,6 +547,11 @@ impl Daemon for FixtureDaemon {
             Request::VaultItems { search, .. } => self.items(search.as_deref()),
             Request::VaultGet { item, field, .. } => self.field(item, field),
             Request::Stop => Ok(Response::Stopping),
+            // A subscription takes a connection of its own, which a call does not have.
+            Request::Watch => Err(refusal(
+                ErrorCode::Failed,
+                "(watch): expected it on a connection of its own | received: it as a call",
+            )),
         }
     }
 }
@@ -795,6 +800,14 @@ mod tests {
             panic!("expected a refusal");
         };
         assert!(unknown.message.ends_with("received: \"nope\""), "{unknown}");
+    }
+
+    #[test]
+    fn a_watch_sent_as_a_call_is_refused() {
+        let Err(DaemonError::Refused(refused)) = open("vault").call(&Request::Watch) else {
+            panic!("(watch as a call): expected a refusal");
+        };
+        assert!(refused.message.contains("on a connection of its own"), "{refused}");
     }
 
     #[test]

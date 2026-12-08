@@ -40,6 +40,27 @@
 //! offers its terminal reads either an ask or the response. An ask whose kind, action or
 //! subject the client does not know reads as `other`; the client should refuse it.
 //!
+//! # Events
+//!
+//! A client that shows the daemon's state, such as the window, opens a second connection
+//! and sends [`Request::Watch`] on it. The daemon answers [`Response::Watching`] and from
+//! then on sends an [`Event`] line whenever the vault or the keys change, and reads no
+//! more requests:
+//!
+//! ```text
+//! -> {"version":1,"request":"watch"}
+//! <- {"response":"watching"}
+//! <- {"event":"vault","change":"locked"}
+//! <- {"event":"ssh-keys"}
+//! ```
+//!
+//! An event says what to read again; the client reads it on its other connection. The
+//! daemon keeps a few events per subscriber and closes the connection of one that falls
+//! behind, and it serves a few subscriptions at once and refuses more. A client whose
+//! subscription ends reads everything again before it subscribes again. A daemon older
+//! than [`Request::Watch`] answers [`ErrorCode::UnknownRequest`]: such a client has to
+//! poll.
+//!
 //! The transport (a Unix socket or a named pipe that only the user can open) is not part
 //! of this crate: [`Client`] and the server functions work on any byte stream.
 
@@ -158,6 +179,10 @@ pub enum Request {
     },
     /// Locks every key and ends the daemon.
     Stop,
+    /// Turns the connection into a subscription: after [`Response::Watching`] the daemon
+    /// sends an [`Event`] line whenever something a client shows changed, and reads no
+    /// more requests. See [Events](self#events).
+    Watch,
 }
 
 impl Request {
@@ -180,6 +205,7 @@ impl Request {
             Self::VaultItems { .. } => "vault-items",
             Self::VaultGet { .. } => "vault-get",
             Self::Stop => "stop",
+            Self::Watch => "watch",
         }
     }
 }
@@ -236,8 +262,53 @@ pub enum Response {
     VaultField(VaultFieldValue),
     /// Answer to [`Request::Stop`]. The daemon ends after sending it.
     Stopping,
+    /// Answer to [`Request::Watch`]: [`Event`] lines follow.
+    Watching,
     /// The request was not carried out.
     Error(ControlError),
+}
+
+/// Something a client shows changed. Sent on a connection that asked for
+/// [`Request::Watch`]. An event says what to read again, not what it now holds: the
+/// client asks for that.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "event", rename_all = "kebab-case")]
+pub enum Event {
+    /// The vault changed: read [`Request::VaultStatus`] again, and the items after an
+    /// unlock or a replacement.
+    Vault {
+        /// What happened to it.
+        change: VaultChange,
+    },
+    /// An SSH key was unlocked, locked or ran out, or the key set changed: read
+    /// [`Request::SshKeys`] again.
+    SshKeys,
+    /// The daemon read its configuration again: read [`Request::Status`] and
+    /// [`Request::VaultStatus`] again, which carry settings.
+    Reloaded,
+    /// The daemon is ending. It may end before this line is out: the end of the
+    /// connection says the same.
+    Stopping,
+    /// An event from a newer daemon. Reading everything again is always correct.
+    #[serde(other)]
+    Other,
+}
+
+/// What happened to the vault, in an [`Event::Vault`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum VaultChange {
+    /// The master password unlocked it.
+    Unlocked,
+    /// It was locked.
+    Locked,
+    /// What the device holds was replaced or removed: a login, a logout, a sync.
+    Replaced,
+    /// A sync brought nothing; [`VaultStatus::sync_problem`] says why.
+    SyncFailed,
+    /// A change from a newer daemon.
+    #[serde(other)]
+    Other,
 }
 
 /// Why a request was not carried out.
@@ -871,7 +942,7 @@ fn decode_request(line: &[u8]) -> Result<IncomingRequest, ControlError> {
 }
 
 /// Every request name, for the error that answers an unknown one.
-const KNOWN_REQUESTS: [&str; 15] = [
+const KNOWN_REQUESTS: [&str; 16] = [
     "status",
     "ssh-keys",
     "ssh-lock",
@@ -887,6 +958,7 @@ const KNOWN_REQUESTS: [&str; 15] = [
     "vault-items",
     "vault-get",
     "stop",
+    "watch",
 ];
 
 #[expect(clippy::trivially_copy_pass_by_ref, reason = "serde passes the field by reference")]
@@ -908,6 +980,11 @@ const fn is_asked_by_default() -> bool {
 /// Writes `response` as one line.
 pub fn write_response(sink: &mut impl Write, response: &Response) -> io::Result<()> {
     write_line(sink, response)
+}
+
+/// Writes `event` as one line, on a connection that is watching.
+pub fn write_event(sink: &mut impl Write, event: &Event) -> io::Result<()> {
+    write_line(sink, event)
 }
 
 fn read_response<T: DeserializeOwned>(source: &mut impl BufRead) -> io::Result<Option<T>> {
@@ -1012,6 +1089,45 @@ impl<S: Read + Write> Client<S> {
             }
         }
     }
+
+    /// Turns the connection into a subscription to the daemon's events.
+    ///
+    /// # Errors
+    ///
+    /// As [`Client::call`]: [`ErrorCode::UnknownRequest`] from a daemon older than events,
+    /// and an [`io::ErrorKind::InvalidData`] error when the answer is not
+    /// [`Response::Watching`].
+    pub fn watch(mut self) -> Result<Watch<S>, CallError> {
+        match self.call(&Request::Watch)? {
+            Response::Watching => Ok(Watch { stream: self.stream }),
+            other => Err(CallError::Io(invalid(format!(
+                "(watch): expected the answer \"watching\" | received: {other:?}"
+            )))),
+        }
+    }
+}
+
+/// A connection that receives the daemon's events. See [Events](self#events).
+#[derive(Debug)]
+pub struct Watch<S: Read + Write> {
+    stream: BufReader<S>,
+}
+
+impl<S: Read + Write> Watch<S> {
+    /// Waits for the next event. `Ok(None)` when the daemon closed the connection: it is
+    /// ending, or it dropped a subscriber that fell behind.
+    ///
+    /// # Errors
+    ///
+    /// The connection failed, or a line is not an event of any version.
+    pub fn next_event(&mut self) -> io::Result<Option<Event>> {
+        let Some(line) = read_line(&mut self.stream, MAX_RESPONSE_LENGTH, "control event")? else {
+            return Ok(None);
+        };
+        serde_json::from_slice(&line).map(Some).map_err(|error| {
+            invalid(format!("(control event): expected {{\"event\":...}} | received: {error}"))
+        })
+    }
 }
 
 fn refused_as_error(response: Option<Response>) -> Result<Response, CallError> {
@@ -1079,7 +1195,62 @@ mod tests {
             Request::VaultGet { item: "GitHub".into(), field: "totp".into(), prompt: true },
             Request::VaultGet { item: "GitHub".into(), field: "totp".into(), prompt: false },
             Request::Stop,
+            Request::Watch,
         ]
+    }
+
+    #[test]
+    fn events_have_a_stable_wire_form_and_unknown_ones_read_as_other() {
+        let line = |event: &Event| {
+            let mut line = Vec::new();
+            write_event(&mut line, event).unwrap();
+            String::from_utf8(line).unwrap()
+        };
+        assert_eq!(
+            line(&Event::Vault { change: VaultChange::SyncFailed }),
+            "{\"event\":\"vault\",\"change\":\"sync-failed\"}\n"
+        );
+        assert_eq!(line(&Event::SshKeys), "{\"event\":\"ssh-keys\"}\n");
+        assert_eq!(line(&Event::Reloaded), "{\"event\":\"reloaded\"}\n");
+        assert_eq!(line(&Event::Stopping), "{\"event\":\"stopping\"}\n");
+        let newer: Event = serde_json::from_str("{\"event\":\"window-moved\",\"x\":3}").unwrap();
+        assert_eq!(newer, Event::Other);
+        let newer_change: Event =
+            serde_json::from_str("{\"event\":\"vault\",\"change\":\"renamed\"}").unwrap();
+        assert_eq!(newer_change, Event::Vault { change: VaultChange::Other });
+    }
+
+    #[test]
+    fn a_watch_reads_events_until_the_daemon_hangs_up() {
+        let mut daemon_side = Vec::new();
+        write_response(&mut daemon_side, &Response::Watching).unwrap();
+        write_event(&mut daemon_side, &Event::Vault { change: VaultChange::Locked }).unwrap();
+        write_event(&mut daemon_side, &Event::SshKeys).unwrap();
+        let mut watch = Client::new(ScriptedDaemon::sending(daemon_side)).watch().unwrap();
+        assert_eq!(watch.next_event().unwrap(), Some(Event::Vault { change: VaultChange::Locked }));
+        assert_eq!(watch.next_event().unwrap(), Some(Event::SshKeys));
+        assert_eq!(watch.next_event().unwrap(), None, "(end of the connection)");
+        assert_eq!(watch.stream.into_inner().received, request_line(&Request::Watch).into_bytes());
+    }
+
+    #[test]
+    fn a_watch_refused_by_an_older_daemon_is_its_error() {
+        let mut daemon_side = Vec::new();
+        let unknown = ControlError::new(ErrorCode::UnknownRequest, "no watch here");
+        write_response(&mut daemon_side, &Response::Error(unknown.clone())).unwrap();
+        let refused = Client::new(ScriptedDaemon::sending(daemon_side)).watch().map(|_| ());
+        assert!(
+            matches!(&refused, Err(CallError::Refused(error)) if *error == unknown),
+            "received: {refused:?}"
+        );
+
+        let mut daemon_side = Vec::new();
+        write_response(&mut daemon_side, &Response::Stopping).unwrap();
+        let Err(CallError::Io(odd)) = Client::new(ScriptedDaemon::sending(daemon_side)).watch()
+        else {
+            panic!("(watch answered stopping): expected an io error");
+        };
+        assert!(odd.to_string().contains("expected the answer \"watching\""), "received: {odd}");
     }
 
     #[test]
@@ -1350,6 +1521,7 @@ mod tests {
             Response::VaultItems { items: Vec::new() },
             Response::VaultField(sample_field()),
             Response::Stopping,
+            Response::Watching,
             Response::Error(ControlError::new(ErrorCode::UnknownKey, "no key named x")),
             Response::Error(
                 ControlError::new(ErrorCode::NotApproved, "denied").with_reason("user-denied"),
@@ -1550,7 +1722,12 @@ mod tests {
             for response in responses {
                 write_response(&mut answers, response).unwrap();
             }
-            Self { answers: Cursor::new(answers), received: Vec::new() }
+            Self::sending(answers)
+        }
+
+        /// Sends `lines` as they are, whatever is asked.
+        fn sending(lines: Vec<u8>) -> Self {
+            Self { answers: Cursor::new(lines), received: Vec::new() }
         }
     }
 

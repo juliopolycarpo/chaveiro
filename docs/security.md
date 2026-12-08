@@ -211,7 +211,8 @@ does not count for it. The agent:
   secret to ask for, and takes a click either way;
 - writes the file only if it still holds what the agent loaded, both before the dialog and
   after it, so it never overwrites a change made by hand meanwhile. It writes through a
-  temporary file in the same directory and a rename. It changes only the key's table, by
+  temporary file in the same directory and a rename, and the file keeps its permissions
+  (on Windows, its own access list). It changes only the key's table, by
   `item_id` for a vault key, and keeps every comment and the layout of the rest;
 - records every attempt in the audit log as `policy`, with the changes it asked for, how it
   was approved, and, for a refusal, why. An edit that asks for the policy the key already

@@ -8,7 +8,12 @@
 //! one, never a truncated mix. A configuration that is a symbolic link, as dotfile managers
 //! make it, is followed, and the file it points to is the one replaced; the link stays.
 //! Either way the file has to be a regular file, and on Unix one this user owns: the
-//! agent does not write through a link into a file someone else controls.
+//! agent does not write through a link into a file someone else controls. On Windows the
+//! new contents take over the old file's access list, so a list set on the file itself
+//! outlives the edit.
+
+#[cfg(windows)]
+mod windows;
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
@@ -172,9 +177,13 @@ fn write_new_file(
     file.sync_all()
 }
 
+#[cfg(not(windows))]
 fn rename_into_place(from: &Path, to: &Path) -> io::Result<()> {
     fs::rename(from, to)
 }
+
+#[cfg(windows)]
+use windows::rename_into_place;
 
 /// Makes a rename inside `directory` durable. Windows has no directory handle to flush.
 fn sync_directory(directory: &Path) -> io::Result<()> {

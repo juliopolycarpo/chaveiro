@@ -18,8 +18,14 @@
 //! | `ssh-keys.json` | the answer to `ssh-keys` |
 //! | `items.json` | the answer to `vault-items` |
 //! | `secrets.json` | made-up field values by item id: `{"<id>": {"password": "..."}}` |
+//! | `audit.json` | the answer to `audit-tail`: records, oldest first; none when absent |
 //!
-//! The secrets are invented for the fixtures and protect nothing.
+//! The secrets are invented for the fixtures and protect nothing. The records of
+//! `audit.json` are moved in time when the scenario opens, keeping the gaps between them,
+//! so that the newest is a minute and a half old: a fixture written once always reads as
+//! a log of the last few days. What the session does that the real daemon would log (a key
+//! unlocked or locked, a field released or denied) is added to the log, and announced with
+//! the `audit` event.
 
 use std::collections::HashMap;
 use std::fs;
@@ -30,8 +36,10 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use chaveiro_proto::{
-    ControlError, DaemonStatus, ErrorCode, Event, Request, Response, SecretText, SshKey,
-    SshKeyState, VaultChange, VaultFieldValue, VaultItem, VaultItemType, VaultState, VaultStatus,
+    AuditAction, AuditEvent, AuditOutcome, AuditProcess, AuditRecord, ControlError, DaemonStatus,
+    ErrorCode, Event, Request, Response, SecretText, SshKey, SshKeyState, VaultChange,
+    VaultFieldValue, VaultItem, VaultItemType, VaultState, VaultStatus, parse_rfc3339_utc,
+    rfc3339_utc,
 };
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
@@ -56,6 +64,8 @@ pub struct Scenario {
     pub configured_email: Option<String>,
     /// Make up this many items in place of `items.json`.
     pub generated_items: Option<usize>,
+    /// Make up this many audit records in place of `audit.json`.
+    pub generated_audit: Option<usize>,
     /// How long a dialog of the daemon takes to be answered, in milliseconds: unlock,
     /// login, and every secret field while `gate` is `confirm`.
     pub dialog_ms: u64,
@@ -83,6 +93,8 @@ struct FixtureState {
     keys: Vec<SshKey>,
     items: Vec<VaultItem>,
     secrets: HashMap<String, HashMap<String, String>>,
+    /// The audit log, oldest first.
+    audit: Vec<AuditRecord>,
     /// When the copy of the vault was last brought from the server, for `synced_seconds_ago`.
     synced_at: Option<Instant>,
     started: Instant,
@@ -188,6 +200,79 @@ fn generated_items(count: usize) -> Vec<VaultItem> {
         .collect()
 }
 
+/// How old the newest record of a scenario's log is when the scenario opens.
+const NEWEST_RECORD_AGE_SECONDS: u64 = 90;
+
+/// Moves `records` in time, keeping the gaps between them, so that the newest is
+/// `NEWEST_RECORD_AGE_SECONDS` before `now_unix`. A record whose time does not read as
+/// one keeps it.
+fn rebased(records: Vec<AuditRecord>, now_unix: u64) -> Vec<AuditRecord> {
+    let unix_of = |record: &AuditRecord| {
+        parse_rfc3339_utc(&record.time)
+            .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
+            .map(|elapsed| elapsed.as_secs())
+    };
+    let Some(newest) = records.iter().filter_map(unix_of).max() else { return records };
+    let target = now_unix.saturating_sub(NEWEST_RECORD_AGE_SECONDS);
+    records
+        .into_iter()
+        .map(|mut record| {
+            if let Some(unix) = unix_of(&record) {
+                // Newest minus this one is the gap; the minus is never negative.
+                let moved = target.saturating_sub(newest.saturating_sub(unix));
+                record.time = rfc3339_utc(UNIX_EPOCH + Duration::from_secs(moved));
+            }
+            record
+        })
+        .collect()
+}
+
+/// `count` records made up from fixed lists, a refusal among every eight, spread over the
+/// `count` minutes before `now_unix` in steps of a minute; the same every time.
+fn generated_audit(count: usize, now_unix: u64) -> Vec<AuditRecord> {
+    const KEYS: [&str; 4] = ["infra", "git-signing", "backup", "deploy"];
+    const HOSTS: [&str; 4] =
+        ["web1.example.com", "db2.example.com", "git.example.com", "bastion.example.com"];
+    const PROGRAMS: [(&str, &str); 3] = [("ssh", "zsh"), ("git", "code"), ("rsync", "bash")];
+    // The `index`th of a list that repeats.
+    fn nth<T: Copy + Default>(list: &[T], index: usize) -> T {
+        list.get(index % list.len().max(1)).copied().unwrap_or_default()
+    }
+    (0..count)
+        .map(|index| {
+            let age_minutes = u64::try_from(count - index).unwrap_or(u64::MAX);
+            let time = rfc3339_utc(
+                UNIX_EPOCH + Duration::from_secs(now_unix.saturating_sub(age_minutes * 60)),
+            );
+            let (program, parent) = nth(&PROGRAMS, index);
+            let refused = index % 8 == 7;
+            let event = AuditEvent {
+                reason: refused.then(|| "origin-not-allowed".to_owned()),
+                subject: Some(nth(&KEYS, index).to_owned()),
+                subject_id: Some(format!("SHA256:made-up-{:04}", index % KEYS.len())),
+                purpose: Some(format!("login ana{}", index % 3)),
+                host: Some(nth(&HOSTS, index).to_owned()),
+                origin: Some(
+                    if refused { "forwarded:bastion.example.com" } else { "local" }.to_owned(),
+                ),
+                approval: (!refused)
+                    .then(|| if index.is_multiple_of(5) { "confirm" } else { "none" }.to_owned()),
+                process: Some(AuditProcess {
+                    pid: u32::try_from(4000 + index % 900).unwrap_or(4000),
+                    name: program.to_owned(),
+                    executable: Some(format!("/usr/bin/{program}")),
+                    ancestors: vec![parent.to_owned()],
+                }),
+                ..AuditEvent::new(
+                    AuditAction::Sign,
+                    if refused { AuditOutcome::Refused } else { AuditOutcome::Allowed },
+                )
+            };
+            AuditRecord { time, event }
+        })
+        .collect()
+}
+
 fn refusal(code: ErrorCode, message: impl Into<String>) -> DaemonError {
     DaemonError::Refused(ControlError::new(code, message))
 }
@@ -257,6 +342,14 @@ impl FixtureDaemon {
                 Some(path) => read_json(&path, "field values by item id")?,
                 None => HashMap::new(),
             };
+        let audit = match (scenario.generated_audit, find_file(&directories, "audit.json")) {
+            (Some(count), _) => generated_audit(count, unix_seconds()),
+            (None, Some(path)) => {
+                let records: Vec<AuditRecord> = read_json(&path, "a list of audit records")?;
+                rebased(records, unix_seconds())
+            }
+            (None, None) => Vec::new(),
+        };
         let mut items = items;
         // Made-up items say nothing of their fields, as a daemon older than the list.
         if scenario.generated_items.is_none() && !scenario.without_events {
@@ -292,6 +385,7 @@ impl FixtureDaemon {
                 keys,
                 items,
                 secrets,
+                audit,
                 synced_at,
                 started,
                 subscribers: Vec::new(),
@@ -389,8 +483,39 @@ impl FixtureDaemon {
                 *synced_at = Some(Instant::now());
             });
             self.publish_vault(VaultChange::Unlocked);
+            self.record_audit(AuditEvent {
+                subject: vault.account,
+                approval: Some("master-password".to_owned()),
+                ..AuditEvent::new(AuditAction::Unlock, AuditOutcome::Allowed)
+            });
         }
         self.vault_status().map(Response::Vault)
+    }
+
+    /// The newest `limit` records of the log, oldest first, as the agent answers.
+    fn audit_tail(&self, limit: u32) -> Response {
+        // The agent's own ceiling.
+        let wanted = usize::try_from(limit.min(10_000)).unwrap_or(usize::MAX);
+        let state = self.state();
+        let skipped = state.audit.len().saturating_sub(wanted);
+        Response::AuditTail { records: state.audit.iter().skip(skipped).cloned().collect() }
+    }
+
+    /// Adds what the window just did to the log, as the daemon would write it, and tells
+    /// the subscriptions that the log grew.
+    fn record_audit(&self, event: AuditEvent) {
+        let event = AuditEvent {
+            origin: Some("local".to_owned()),
+            process: Some(AuditProcess {
+                pid: std::process::id(),
+                name: "chaveiro-gui".to_owned(),
+                executable: None,
+                ancestors: Vec::new(),
+            }),
+            ..event
+        };
+        self.state().audit.push(AuditRecord { time: rfc3339_utc(SystemTime::now()), event });
+        self.publish(&Event::Audit);
     }
 
     fn login(&self, email: Option<&str>) -> Result<Response, DaemonError> {
@@ -501,6 +626,11 @@ impl FixtureDaemon {
         }
         drop(state);
         self.publish(&Event::SshKeys);
+        self.record_audit(AuditEvent {
+            subject: Some(name.to_owned()),
+            approval: Some("passphrase".to_owned()),
+            ..AuditEvent::new(AuditAction::Unlock, AuditOutcome::Allowed)
+        });
         Ok(Response::SshUnlocked { key: name.to_owned(), already: false, remaining_seconds })
     }
 
@@ -605,9 +735,19 @@ impl FixtureDaemon {
                 "(vault get): expected a field released without a dialog | received: one that needs the dialog, and the request asked for none",
             ));
         }
+        // What the log says of this release: names and ids, never the value.
+        let reveal = |outcome, reason: Option<&str>, approval: Option<&str>| AuditEvent {
+            reason: reason.map(str::to_owned),
+            subject: Some(item.name.clone()),
+            subject_id: Some(item.id.clone()),
+            purpose: Some(asked_field.to_owned()),
+            approval: approval.map(str::to_owned),
+            ..AuditEvent::new(AuditAction::Reveal, outcome)
+        };
         if dialog {
             self.answer_dialog();
             if self.scenario.deny_fields.iter().any(|denied| denied == asked_field) {
+                self.record_audit(reveal(AuditOutcome::Denied, Some("user-denied"), None));
                 return Err(refusal_for(
                     ErrorCode::NotApproved,
                     "user-denied",
@@ -615,8 +755,18 @@ impl FixtureDaemon {
                 ));
             }
         }
+        if spec.secret {
+            let approval = if dialog {
+                "confirm"
+            } else if gate == "confirm" {
+                "window"
+            } else {
+                "none"
+            };
+            self.record_audit(reveal(AuditOutcome::Allowed, None, Some(approval)));
+        }
         Ok(Response::VaultField(VaultFieldValue {
-            item: item.name,
+            item: item.name.clone(),
             item_id: item.id,
             field: asked_field.to_owned(),
             value: SecretText::new(value),
@@ -710,13 +860,21 @@ impl Daemon for FixtureDaemon {
                 self.publish(&Event::Reloaded);
                 Ok(Response::Reloaded { keys, problems: Vec::new() })
             }
-            Request::AuditTail { .. } => Ok(Response::AuditTail { records: Vec::new() }),
+            Request::AuditTail { limit } => Ok(self.audit_tail(*limit)),
             Request::VaultStatus => self.vault_status().map(Response::Vault),
             Request::VaultUnlock => self.unlock(),
             Request::VaultLock => {
-                self.require_state(VaultState::Locked, "lock")?;
+                let vault = self.require_state(VaultState::Locked, "lock")?;
+                let was_unlocked = vault.state == VaultState::Unlocked;
                 self.set_vault(|vault, _| vault.state = VaultState::Locked);
                 self.publish_vault(VaultChange::Locked);
+                if was_unlocked {
+                    self.record_audit(AuditEvent {
+                        reason: Some("user".to_owned()),
+                        subject: vault.account,
+                        ..AuditEvent::new(AuditAction::Lock, AuditOutcome::Allowed)
+                    });
+                }
                 self.vault_status().map(Response::Vault)
             }
             Request::VaultLogin { email, .. } => self.login(email.as_deref()),
@@ -826,6 +984,220 @@ mod tests {
         };
         assert!(keys.iter().any(|key| key.state == SshKeyState::Locked));
         assert!(keys.iter().any(|key| matches!(key.state, SshKeyState::Unlocked { .. })));
+    }
+
+    fn tail(daemon: &FixtureDaemon, limit: u32) -> Vec<AuditRecord> {
+        match daemon.call(&Request::AuditTail { limit }) {
+            Ok(Response::AuditTail { records }) => records,
+            other => panic!("(audit-tail {limit}): expected records | received: {other:?}"),
+        }
+    }
+
+    fn unix_of(record: &AuditRecord) -> u64 {
+        parse_rfc3339_utc(&record.time)
+            .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
+            .map_or_else(
+                || panic!("(record time): expected an RFC 3339 time | received: {:?}", record.time),
+                |elapsed| elapsed.as_secs(),
+            )
+    }
+
+    #[test]
+    fn the_standard_log_is_varied_recent_and_holds_no_secret() {
+        let records = tail(&open("vault"), 500);
+        assert!((35..=50).contains(&records.len()), "received: {} records", records.len());
+        let times: Vec<u64> = records.iter().map(unix_of).collect();
+        assert!(times.is_sorted(), "(audit.json): expected records oldest first");
+        let age = unix_seconds().saturating_sub(times.last().copied().unwrap_or_default());
+        assert!(
+            (NEWEST_RECORD_AGE_SECONDS..NEWEST_RECORD_AGE_SECONDS + 30).contains(&age),
+            "(newest record): expected it about {NEWEST_RECORD_AGE_SECONDS} s old | received: {age} s"
+        );
+        for action in [
+            AuditAction::Sign,
+            AuditAction::Reveal,
+            AuditAction::Unlock,
+            AuditAction::Lock,
+            AuditAction::Login,
+            AuditAction::Mutate,
+        ] {
+            assert!(
+                records.iter().any(|record| record.event.action == action),
+                "(audit.json): expected a {action:?} record | received: none"
+            );
+        }
+        for outcome in [
+            AuditOutcome::Allowed,
+            AuditOutcome::Refused,
+            AuditOutcome::Denied,
+            AuditOutcome::Failed,
+        ] {
+            assert!(
+                records.iter().any(|record| record.event.outcome == outcome),
+                "(audit.json): expected a {outcome:?} record | received: none"
+            );
+        }
+        // The log names fields and items, never what is in them: no reveal of a secret
+        // field carries a value, and the made-up secrets appear nowhere.
+        let text = serde_json::to_string(&records).unwrap();
+        let secrets = fs::read_to_string(scenario_directory("vault").join("secrets.json")).unwrap();
+        let values: HashMap<String, HashMap<String, String>> =
+            serde_json::from_str(&secrets).unwrap();
+        for (item, fields) in values {
+            // Seeds of one word could appear in a name by chance; the longer values are
+            // what could leak.
+            for (field, value) in fields.into_iter().filter(|(_, value)| value.len() >= 8) {
+                assert!(
+                    !text.contains(&value),
+                    "(audit.json): expected no secret value | received: the {field} of {item}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn rebasing_keeps_the_gaps_and_leaves_unreadable_times_alone() {
+        let record = |time: &str| AuditRecord {
+            time: time.to_owned(),
+            event: AuditEvent::new(AuditAction::Sign, AuditOutcome::Allowed),
+        };
+        let now = 1_800_000_000;
+        let moved = rebased(
+            vec![
+                record("2026-01-01T00:00:00.000Z"),
+                record("not a time"),
+                record("2026-01-01T00:10:00.000Z"),
+            ],
+            now,
+        );
+        let unix: Vec<Option<u64>> = moved
+            .iter()
+            .map(|record| {
+                parse_rfc3339_utc(&record.time)
+                    .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
+                    .map(|elapsed| elapsed.as_secs())
+            })
+            .collect();
+        assert_eq!(
+            unix,
+            [
+                Some(now - NEWEST_RECORD_AGE_SECONDS - 600),
+                None,
+                Some(now - NEWEST_RECORD_AGE_SECONDS)
+            ],
+            "(rebased): expected the gap of ten minutes kept and the odd time untouched"
+        );
+        assert_eq!(moved[1].time, "not a time");
+        assert_eq!(rebased(Vec::new(), now), Vec::new());
+    }
+
+    #[test]
+    fn made_up_records_are_a_minute_apart_and_one_in_eight_is_refused() {
+        let records = generated_audit(80, 1_800_000_000);
+        assert_eq!(records.len(), 80);
+        let times: Vec<u64> = records.iter().map(unix_of).collect();
+        assert!(times.windows(2).all(|pair| pair[1] - pair[0] == 60), "(spacing): {times:?}");
+        assert_eq!(times.last(), Some(&(1_800_000_000 - 60)));
+        let refused = records.iter().filter(|record| record.event.outcome != AuditOutcome::Allowed);
+        assert_eq!(refused.count(), 10, "(refused of 80): expected one in eight");
+        assert!(
+            records
+                .iter()
+                .filter(|record| record.event.outcome == AuditOutcome::Refused)
+                .all(|record| record.event.reason.is_some() && record.event.approval.is_none()),
+            "(refused records): expected a reason and no approval"
+        );
+    }
+
+    #[test]
+    fn audit_tail_answers_the_newest_records_oldest_first_up_to_the_agents_ceiling() {
+        let daemon = open("vault");
+        let all = tail(&daemon, 500);
+        let last_three = tail(&daemon, 3);
+        assert_eq!(last_three, all[all.len() - 3..], "(limit 3): expected the newest three");
+        assert!(tail(&daemon, 0).is_empty(), "(limit 0): expected none");
+        assert_eq!(tail(&daemon, u32::MAX), all, "(limit past the log): expected all of it");
+
+        let large = open("large");
+        assert_eq!(tail(&large, 501).len(), 501, "(large, limit 501)");
+        assert_eq!(tail(&large, 50_000).len(), 5000, "(large, limit past the ceiling)");
+    }
+
+    #[test]
+    fn a_scenario_without_an_audit_file_has_an_empty_log() {
+        assert!(tail(&open("no-vault"), 500).is_empty());
+        let none = Scenario::default();
+        assert!(tail(&quick(none), 500).len() > 30, "(vault scenario): expected its log");
+    }
+
+    #[test]
+    fn what_the_session_does_is_logged_announced_and_never_holds_a_value() {
+        let daemon = quick(Scenario { as_window: false, ..Scenario::default() });
+        let Ok(mut feed) = daemon.watch() else { panic!("(watch): expected a subscription") };
+        let before = tail(&daemon, 10_000).len();
+        daemon.call(&Request::SshUnlock { key: "backup".into(), keep_for: None }).unwrap();
+        let Ok(Response::VaultField(field)) = daemon.call(&Request::VaultGet {
+            item: "0b9c1a6e-5f43-4d0a-9c1e-2a7f3b8d4e10".into(),
+            field: "password".into(),
+            prompt: true,
+        }) else {
+            panic!("(vault get): expected the field");
+        };
+        let after = tail(&daemon, 10_000);
+        assert_eq!(after.len(), before + 2, "(records added): expected an unlock and a reveal");
+        let (unlock, reveal) = (&after[before].event, &after[before + 1].event);
+        assert_eq!(
+            (unlock.action, unlock.outcome, unlock.subject.as_deref(), unlock.approval.as_deref()),
+            (AuditAction::Unlock, AuditOutcome::Allowed, Some("backup"), Some("passphrase"))
+        );
+        assert_eq!(
+            (reveal.action, reveal.subject.as_deref(), reveal.purpose.as_deref()),
+            (AuditAction::Reveal, Some("GitHub"), Some("password"))
+        );
+        assert_eq!(reveal.approval.as_deref(), Some("confirm"));
+        let written = serde_json::to_string(&after[before..]).unwrap();
+        assert!(
+            !written.contains(field.value.expose()),
+            "(reveal record): expected no value | received: {written}"
+        );
+        let heard: Vec<Option<Event>> = (0..3).map(|_| next_of(feed.as_mut())).collect();
+        assert_eq!(
+            heard,
+            [Some(Event::SshKeys), Some(Event::Audit), Some(Event::Audit)],
+            "(events): expected the key change and one `audit` per record"
+        );
+    }
+
+    #[test]
+    fn a_denied_field_is_logged_as_denied_with_its_reason() {
+        let daemon = quick(Scenario { deny_fields: vec!["ssn".into()], ..Scenario::default() });
+        let before = tail(&daemon, 10_000).len();
+        // The identity item of the standard vault, which holds a social security number.
+        let result = daemon.call(&Request::VaultGet {
+            item: "4c9e5d01-6f70-4182-ac93-bd04e5f60701".into(),
+            field: "ssn".into(),
+            prompt: true,
+        });
+        let after = tail(&daemon, 10_000);
+        let last = &after.last().unwrap().event;
+        assert!(
+            matches!(result, Err(DaemonError::Refused(_))) && after.len() == before + 1,
+            "(denied field): expected a refusal and one record | received: {result:?}, {} records",
+            after.len() - before
+        );
+        assert_eq!(
+            (last.action, last.outcome, last.reason.as_deref(), last.approval.as_deref()),
+            (AuditAction::Reveal, AuditOutcome::Denied, Some("user-denied"), None)
+        );
+    }
+
+    #[test]
+    fn a_daemon_older_than_events_logs_without_announcing() {
+        let daemon = quick(Scenario { without_events: true, ..Scenario::default() });
+        assert!(daemon.watch().is_err(), "(watch): expected it refused");
+        let before = tail(&daemon, 10_000).len();
+        daemon.call(&Request::VaultLock).unwrap();
+        assert_eq!(tail(&daemon, 10_000).len(), before + 1, "(lock): expected a record");
     }
 
     #[test]
@@ -1124,12 +1496,15 @@ mod tests {
         // A raise is for the daemon's window only.
         daemon.call(&Request::OpenWindow).unwrap();
         daemon.call(&Request::Stop).unwrap();
-        let heard: Vec<Option<Event>> = (0..7).map(|_| next_of(feed.as_mut())).collect();
+        let heard: Vec<Option<Event>> = (0..9).map(|_| next_of(feed.as_mut())).collect();
         assert_eq!(
             heard,
             [
                 Some(Event::Vault { change: VaultChange::Locked }),
+                // The lock and the unlock are in the audit log.
+                Some(Event::Audit),
                 Some(Event::Vault { change: VaultChange::Unlocked }),
+                Some(Event::Audit),
                 Some(Event::Vault { change: VaultChange::Replaced }),
                 Some(Event::SshKeys),
                 Some(Event::Reloaded),

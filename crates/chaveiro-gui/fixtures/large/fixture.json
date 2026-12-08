@@ -1,5 +1,6 @@
 {
   "base": "../vault",
   "generated_items": 5000,
+  "generated_audit": 5000,
   "gate": "none"
 }

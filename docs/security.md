@@ -260,10 +260,12 @@ anything:
 - When something does, one dialog lists every loosened key with its changes and every
   loosened setting, and starts on Cancel. It asks for one proof, whatever the number of
   keys: the master password when this device holds a vault account and the reload loosens
-  a vault key, a `[vault]` setting or a key file with a passphrase; otherwise the
-  passphrase of the first loosened key file that has one, named in the dialog; a click
-  only when nothing loosened is protected by a secret. It is the edit's rule, with one
-  secret standing for all keys.
+  a vault key, a `[vault]` setting or a served key file with a passphrase; otherwise the
+  passphrase of the first loosened key the agent already serves with one, named in the
+  dialog; a click only when no such key loosens. A key the new file adds never supplies
+  the proof, and the passphrase is checked against the key as the agent serves it: whoever
+  wrote the file could have added a key, or pointed an entry at a copy, under a passphrase
+  of their own. It is the edit's rule, with one secret standing for all keys.
 - As for an edit, only the dialog approves: never a terminal, the window's trust or a
   burst, and a Deny holds back the same request from the same process for a few seconds.
 - On approval the agent loads the text it read and showed, even if the file changed while

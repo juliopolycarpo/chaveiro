@@ -41,6 +41,11 @@ struct LoosenedKey {
     entry: KeyEntry,
     /// True when it is not served now: its changes count from the defaults.
     added: bool,
+    /// True when the key is served now and a passphrase protects it there. Only such a
+    /// key's passphrase proves anything: the new configuration is the very thing in
+    /// doubt, and whoever wrote it may have added a key file with a passphrase of their
+    /// own choosing.
+    proves_by_passphrase: bool,
     /// All its changes, the loosening ones marked.
     changes: Vec<PolicyChange>,
 }
@@ -74,6 +79,8 @@ impl Loosening {
                 changes.iter().any(|change| change.loosens).then_some(LoosenedKey {
                     entry,
                     added,
+                    proves_by_passphrase: now
+                        .is_some_and(|now| now.protection == Protection::Passphrase),
                     changes,
                 })
             })
@@ -120,22 +127,22 @@ impl Loosening {
 /// - the master password, when this device holds a vault account and the reload loosens a
 ///   vault key, a `[vault]` setting, or a key file with a passphrase. It is the one secret
 ///   that stands for the user rather than for one key;
-/// - otherwise the passphrase of the first loosened key file that has one, named in the
-///   dialog;
-/// - otherwise one click: nothing loosened is protected by a secret.
+/// - otherwise the passphrase of the first loosened key file that is served now with
+///   one, named in the dialog. It is checked against the key as served, by fingerprint,
+///   never against a file the new configuration points to;
+/// - otherwise one click: nothing loosened is protected by a secret the agent already
+///   knows to be the user's. A key the new configuration adds does not count, whatever
+///   protects its file.
 enum Proof<'a> {
     MasterPassword(&'a OpenVault),
-    /// The passphrase of this loosened key.
-    Passphrase(&'a LoosenedKey),
+    /// The passphrase of this loosened key, as the agent serves it now.
+    Passphrase(&'a DaemonState, &'a LoosenedKey),
     Click,
 }
 
 impl<'a> Proof<'a> {
     fn for_reload(state: &'a DaemonState, loosening: &'a Loosening) -> Self {
-        let passphrase_key = loosening
-            .keys
-            .iter()
-            .find(|key| key.entry.source.protection() == Protection::Passphrase);
+        let passphrase_key = loosening.keys.iter().find(|key| key.proves_by_passphrase);
         let vault = state
             .vault
             .as_ref()
@@ -144,7 +151,7 @@ impl<'a> Proof<'a> {
             (Some(vault), _) if loosening.touches_the_vault() || passphrase_key.is_some() => {
                 Self::MasterPassword(vault)
             }
-            (_, Some(key)) => Self::Passphrase(key),
+            (_, Some(key)) => Self::Passphrase(state, key),
             _ => Self::Click,
         }
     }
@@ -152,7 +159,7 @@ impl<'a> Proof<'a> {
     const fn ask(&self) -> prompt::Ask {
         match self {
             Self::MasterPassword(_) => prompt::Ask::MasterPassword,
-            Self::Passphrase(_) => prompt::Ask::Passphrase,
+            Self::Passphrase(..) => prompt::Ask::Passphrase,
             Self::Click => prompt::Ask::Confirm,
         }
     }
@@ -161,7 +168,7 @@ impl<'a> Proof<'a> {
     const fn approval(&self) -> &'static str {
         match self {
             Self::MasterPassword(_) => "master-password",
-            Self::Passphrase(_) => "passphrase",
+            Self::Passphrase(..) => "passphrase",
             Self::Click => "confirm",
         }
     }
@@ -169,12 +176,12 @@ impl<'a> Proof<'a> {
     fn judge(&self, response: &prompt::PromptResponse) -> Judgement {
         match self {
             Self::MasterPassword(vault) => judge_master_password(vault, response),
-            Self::Passphrase(key) => {
+            Self::Passphrase(state, key) => {
                 let passphrase = response.secret.as_ref().map_or("", prompt::Secret::expose);
-                // Checked against the file the new configuration names, so a key that is
-                // not served yet can be proved too.
-                match key.entry.source.unlock(Some(passphrase)) {
-                    Ok(_) => Judgement::Accept,
+                // Checked against the key the agent serves, not the file the new
+                // configuration names: that file may be a copy under another passphrase.
+                match state.agent.check_key_secret(&key.entry.public.fingerprint, passphrase) {
+                    Ok(()) => Judgement::Accept,
                     Err(UnlockError::WrongSecret | UnlockError::SecretRequired) => {
                         Judgement::Wrong("Wrong passphrase. Try again.".to_owned())
                     }
@@ -283,7 +290,7 @@ fn ask_about_reload(
                 })
                 .collect(),
             passphrase_of: match proof {
-                Proof::Passphrase(key) => Some(key.entry.name.clone()),
+                Proof::Passphrase(_, key) => Some(key.entry.name.clone()),
                 Proof::MasterPassword(_) | Proof::Click => None,
             },
         },

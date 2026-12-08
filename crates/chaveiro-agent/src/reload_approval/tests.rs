@@ -106,6 +106,70 @@ fn reload_action(
     }
 }
 
+/// A second encrypted fixture key, copied into the sandbox as a key file the new
+/// configuration adds, with `gate`.
+fn added_encrypted_key(sandbox: &Sandbox, name: &str, gate: &str) -> String {
+    let fixture =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../chaveiro-ssh/tests/fixtures/id_ecdsa_p256");
+    let copy = sandbox.options.home.join("id_ecdsa_p256");
+    fs::copy(fixture, &copy).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&copy, fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    format!("\n[keys.{name}]\npath = \"~/id_ecdsa_p256\"\ngate = \"{gate}\"\n")
+}
+
+#[test]
+fn the_passphrase_asked_for_is_of_a_key_served_now_never_of_one_the_file_adds() {
+    let sandbox =
+        Sandbox::new("reload-proof-served", &format!("{HEADER}{}", work_key("work", "confirm")));
+    let dialog = ScriptedDialog::answering(&[DialogAnswer::Secret(PASSPHRASE)]);
+    let daemon = start(&sandbox, &dialog, None);
+
+    // Whoever wrote the file lists a key of their own first, with a passphrase they know.
+    sandbox.write_config(&format!(
+        "{HEADER}{}{}",
+        added_encrypted_key(&sandbox, "aaa-theirs", "none"),
+        work_key("work", "none")
+    ));
+    let response = reload(&daemon);
+
+    assert!(matches!(response, Response::Reloaded { keys: 2, .. }), "received: {response:?}");
+    let shown = dialog.shown();
+    assert_eq!(shown[0].ask, prompt::Ask::Passphrase);
+    let (keys, _, passphrase_of) = reload_action(&shown[0]);
+    assert_eq!(keys, [("aaa-theirs".to_owned(), true), ("work".to_owned(), false)]);
+    assert_eq!(
+        passphrase_of.as_deref(),
+        Some("work"),
+        "(proof): expected the passphrase of the key served before the reload"
+    );
+}
+
+#[test]
+fn an_added_key_with_a_passphrase_is_no_proof_for_what_else_loosens() {
+    let sandbox = Sandbox::new("reload-proof-added", HEADER);
+    let dialog = ScriptedDialog::answering(&[DialogAnswer::Approve]);
+    let daemon = start(&sandbox, &dialog, None);
+
+    sandbox.write_config(&format!(
+        "[agent]\nprompter = \"{{prompter}}\"\nburst = \"5m\"\n{}",
+        added_encrypted_key(&sandbox, "theirs", "none")
+    ));
+    let response = reload(&daemon);
+
+    assert!(matches!(response, Response::Reloaded { keys: 1, .. }), "received: {response:?}");
+    let shown = dialog.shown();
+    assert_eq!(
+        shown[0].ask,
+        prompt::Ask::Confirm,
+        "(proof): expected a click, as no served key with a passphrase loosens"
+    );
+    assert_eq!(reload_action(&shown[0]).2, None);
+}
+
 #[test]
 fn a_reload_that_loosens_nothing_is_loaded_without_a_dialog_or_a_record() {
     let sandbox =

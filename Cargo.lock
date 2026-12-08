@@ -828,6 +828,7 @@ dependencies = [
 name = "chaveiro-agent"
 version = "0.1.0"
 dependencies = [
+ "base64",
  "chaveiro-core",
  "chaveiro-peercred",
  "chaveiro-platform",
@@ -837,6 +838,8 @@ dependencies = [
  "chaveiro-ssh",
  "chaveiro-ssh-parse",
  "chaveiro-vault",
+ "getrandom 0.4.4",
+ "rsa",
  "serde_json",
  "zeroize",
 ]

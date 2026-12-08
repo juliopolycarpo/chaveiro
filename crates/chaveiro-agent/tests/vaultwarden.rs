@@ -1,0 +1,286 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+//! The daemon against a real Vaultwarden, through the vault client it ships with: a
+//! login, a signature with a vault key, a sync, a lock and a logout. It runs only when
+//! `CHAVEIRO_TEST_VAULTWARDEN_URL` is set (see
+//! `crates/chaveiro-vault/tests/vaultwarden/README.md`) and prints a note otherwise.
+
+// The helpers are test code outside `#[test]` functions, where the workspace's in-test
+// allowances do not reach.
+#![allow(
+    clippy::unwrap_used,
+    clippy::panic,
+    clippy::indexing_slicing,
+    reason = "test setup: a failure should stop the test with its message"
+)]
+
+use std::fs;
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+
+use chaveiro_agent::daemon::{Daemon, Options, Replacements};
+use chaveiro_core::engine::Prompter;
+use chaveiro_platform::ipc::Stream;
+use chaveiro_platform::paths::{Paths, System};
+use chaveiro_prompt_proto as prompt;
+use chaveiro_proto::{CallError, Client, ErrorCode, Request, Response, VaultState, VaultStatus};
+use chaveiro_ssh::agent::{Approver, AskOutcome};
+use chaveiro_ssh::key::PublicKeyInfo;
+use chaveiro_ssh_parse::wire::{Reader, Writer};
+use serde_json::{Value, json};
+
+// The same seeding the vault client's tests use.
+#[path = "../../chaveiro-vault/tests/vaultwarden/seed.rs"]
+mod seed;
+
+/// A user who approves every dialog and types `0` when it asks for a secret.
+struct TypesTheMasterPassword(String);
+
+impl Approver for TypesTheMasterPassword {
+    fn available(&self) -> Prompter {
+        Prompter::Graphical
+    }
+
+    fn ask(
+        &self,
+        request: &prompt::PromptRequest,
+        _cancelled: &dyn Fn() -> bool,
+        respond: &mut dyn FnMut(prompt::PromptResponse) -> prompt::Verdict,
+    ) -> AskOutcome {
+        let response = prompt::PromptResponse {
+            id: request.id.clone(),
+            decision: prompt::Decision::Approve,
+            secret: request.ask.needs_secret().then(|| prompt::Secret::new(self.0.clone())),
+            retention: None,
+            burst: false,
+        };
+        // Told the secret was wrong, this user types the same one again, until the agent
+        // has had enough.
+        loop {
+            match respond(response.clone()) {
+                prompt::Verdict::Accepted => return AskOutcome::Answered,
+                prompt::Verdict::Cancelled => return AskOutcome::Cancelled,
+                prompt::Verdict::Rejected { .. } => {}
+            }
+        }
+    }
+}
+
+/// A daemon's directories and endpoints under the system temp dir, removed on drop.
+struct Sandbox {
+    directory: PathBuf,
+    options: Options,
+}
+
+impl Sandbox {
+    fn new(config: &str) -> Self {
+        let unique = format!("chaveiro-daemon-vaultwarden-{}", seed::random_hex(6));
+        let directory = std::env::temp_dir().join(&unique);
+        let home = directory.join("home");
+        fs::create_dir_all(&home).unwrap();
+        let text = |path: &Path| path.display().to_string().replace('\\', "/");
+        let environment = [
+            ("CHAVEIRO_CONFIG_DIR", text(&directory.join("config"))),
+            ("CHAVEIRO_CACHE_DIR", text(&directory.join("cache"))),
+            ("CHAVEIRO_STATE_DIR", text(&directory.join("state"))),
+            ("CHAVEIRO_RUNTIME_DIR", text(&directory.join("run"))),
+            ("CHAVEIRO_PIPE_PREFIX", unique),
+        ];
+        let paths = Paths::resolve(
+            System::current(),
+            &|name| environment.iter().find(|(key, _)| *key == name).map(|(_, value)| value.into()),
+            "test",
+        )
+        .unwrap();
+        let config_file = paths.config_file();
+        fs::create_dir_all(config_file.parent().unwrap()).unwrap();
+        fs::write(&config_file, config).unwrap();
+        Self { directory, options: Options { paths, config_file, home } }
+    }
+
+    fn control(&self) -> Client<Stream> {
+        Client::new(Stream::connect(&self.options.paths.control).unwrap())
+    }
+
+    /// Sends one ssh-agent request and returns the reply without its length.
+    fn agent_request(&self, body: &[u8]) -> Vec<u8> {
+        let mut stream = Stream::connect(&self.options.paths.agent).unwrap();
+        let mut frame = Vec::new();
+        Writer::new(&mut frame).string(body);
+        stream.write_all(&frame).unwrap();
+        let mut length = [0_u8; 4];
+        stream.read_exact(&mut length).unwrap();
+        let mut reply = vec![0_u8; u32::from_be_bytes(length) as usize];
+        stream.read_exact(&mut reply).unwrap();
+        reply
+    }
+
+    /// The identities the agent lists: (public key blob, name).
+    fn identities(&self) -> Vec<(Vec<u8>, String)> {
+        let reply = self.agent_request(&[11]);
+        let mut reader = Reader::new(&reply);
+        assert_eq!(
+            reader.u8("type").unwrap(),
+            12,
+            "(reply): expected IDENTITIES_ANSWER 12 | received: {reply:?}"
+        );
+        (0..reader.u32("count").unwrap())
+            .map(|_| {
+                (
+                    reader.string("blob").unwrap().to_vec(),
+                    reader.utf8("comment").unwrap().to_owned(),
+                )
+            })
+            .collect()
+    }
+
+    /// Asks for a signature over a file digest, as `ssh-keygen -Y sign` does. Returns the
+    /// type of the reply: 14 is a signature, 5 a refusal.
+    fn sign_a_file_with(&self, key_blob: &[u8]) -> u8 {
+        let mut data = b"SSHSIG".to_vec();
+        Writer::new(&mut data).string(b"file").string(b"").string(b"sha512").string(&[7; 64]);
+        let mut sign = Vec::new();
+        Writer::new(&mut sign).u8(13).string(key_blob).string(&data).u32(0);
+        self.agent_request(&sign)[0]
+    }
+
+    fn audit(&self) -> String {
+        fs::read_to_string(self.options.paths.audit_log()).unwrap_or_default()
+    }
+}
+
+impl Drop for Sandbox {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.directory);
+    }
+}
+
+fn fixture(name: &str) -> String {
+    let path =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../chaveiro-ssh/tests/fixtures").join(name);
+    fs::read_to_string(path).unwrap()
+}
+
+/// An SSH key item holding the unencrypted fixture key `fixture_name`, with `fields`.
+fn ssh_key_item(name: &str, fixture_name: &str, fields: &[Value]) -> Value {
+    let public_key = fixture(&format!("{fixture_name}.pub")).trim().to_owned();
+    let fingerprint = PublicKeyInfo::from_openssh_line(&public_key).unwrap().fingerprint;
+    json!({
+        "name": name,
+        "sshKey": {
+            "privateKey": fixture(fixture_name),
+            "publicKey": public_key,
+            "keyFingerprint": fingerprint,
+        },
+        "fields": fields,
+    })
+}
+
+fn vault_of(response: Result<Response, CallError>) -> VaultStatus {
+    match response {
+        Ok(Response::Vault(vault)) => vault,
+        other => panic!("expected the vault | received: {other:?}"),
+    }
+}
+
+fn names(identities: &[(Vec<u8>, String)]) -> Vec<&str> {
+    identities.iter().map(|(_, name)| name.as_str()).collect()
+}
+
+#[test]
+fn a_login_serves_the_vault_keys_and_a_sync_brings_the_ones_added_since() {
+    let Some(url) = seed::server_url() else { return };
+    let seeded = seed::register(&url);
+    // Signs for anyone on this machine once the vault is unlocked.
+    let free = [seed::text("chaveiro.gate", "none")];
+    seeded.create_item(5, &ssh_key_item("deploy", "id_ed25519_plain", &free));
+
+    let config = format!("[vault]\nserver = \"{url}\"\nemail = \"{}\"\n", seeded.email);
+    let sandbox = Sandbox::new(&config);
+    let user = TypesTheMasterPassword(seeded.password.clone());
+    let replacements = Replacements { approver: Some(Box::new(user)), vault_account: None };
+    let _daemon = Daemon::start_replacing(&sandbox.options, replacements).unwrap();
+    let mut control = sandbox.control();
+
+    // A device that never saw the account serves nothing and cannot unlock.
+    let before = vault_of(control.call(&Request::VaultStatus));
+    assert_eq!(
+        (before.state, before.ssh_keys, before.synced_seconds_ago),
+        (VaultState::LoggedOut, 0, None)
+    );
+    assert!(sandbox.identities().is_empty());
+    match control.call(&Request::VaultUnlock) {
+        Err(CallError::Refused(refusal)) => assert_eq!(refusal.code, ErrorCode::VaultLoggedOut),
+        other => panic!("(unlock while logged out): expected a refusal | received: {other:?}"),
+    }
+
+    // The login takes the email from the configuration and the password from the dialog.
+    let logged_in =
+        vault_of(control.call(&Request::VaultLogin { email: None, accept_kdf_change: false }));
+    assert_eq!(
+        (logged_in.state, logged_in.account.as_deref(), logged_in.ssh_keys),
+        (VaultState::Unlocked, Some(seeded.email.as_str()), 1)
+    );
+    assert!(!logged_in.login_required);
+    let identities = sandbox.identities();
+    assert_eq!(names(&identities), ["deploy"]);
+    assert_eq!(sandbox.sign_a_file_with(&identities[0].0), 14, "(gate none): expected a signature");
+
+    // A key added in the web vault arrives with the next sync, under the default policy:
+    // one click per use, which this user gives.
+    seeded.create_item(5, &ssh_key_item("backup", "id_ed25519_plain_second", &[]));
+    let synced = vault_of(control.call(&Request::VaultSync));
+    assert_eq!((synced.ssh_keys, synced.sync_problem), (2, None));
+    // By name, whatever order the server has the items in.
+    let identities = sandbox.identities();
+    assert_eq!(names(&identities), ["backup", "deploy"]);
+    assert_eq!(sandbox.sign_a_file_with(&identities[0].0), 14, "(new key): expected a signature");
+
+    // Locked, the keys are still listed, and a signature asks for the master password,
+    // which unlocks the vault from the copy on the device.
+    let locked = vault_of(control.call(&Request::VaultLock));
+    assert_eq!((locked.state, locked.ssh_keys), (VaultState::Locked, 2));
+    assert_eq!(names(&sandbox.identities()), ["backup", "deploy"]);
+    assert_eq!(
+        sandbox.sign_a_file_with(&identities[1].0),
+        14,
+        "(locked vault): expected a signature"
+    );
+    assert_eq!(vault_of(control.call(&Request::VaultStatus)).state, VaultState::Unlocked);
+    let audit = sandbox.audit();
+    assert!(audit.contains(r#""action":"login""#), "received: {audit}");
+    assert!(audit.contains(r#""approval":"master-password""#), "received: {audit}");
+
+    // The account leaves the device, and its keys leave the agent.
+    let logged_out = vault_of(control.call(&Request::VaultLogout));
+    assert_eq!((logged_out.state, logged_out.ssh_keys), (VaultState::LoggedOut, 0));
+    assert!(sandbox.identities().is_empty());
+    assert!(
+        !sandbox.options.paths.cache_dir.join("vault").join("index.json").exists(),
+        "(logout): expected the offline copy removed"
+    );
+}
+
+#[test]
+fn a_wrong_master_password_logs_nobody_in() {
+    let Some(url) = seed::server_url() else { return };
+    let seeded = seed::register(&url);
+    let config = format!("[vault]\nserver = \"{url}\"\n");
+    let sandbox = Sandbox::new(&config);
+    let user = TypesTheMasterPassword("not the password".to_owned());
+    let replacements = Replacements { approver: Some(Box::new(user)), vault_account: None };
+    let _daemon = Daemon::start_replacing(&sandbox.options, replacements).unwrap();
+    let mut control = sandbox.control();
+
+    let login = Request::VaultLogin { email: Some(seeded.email.clone()), accept_kdf_change: false };
+    match control.call(&login) {
+        Err(CallError::Refused(refusal)) => {
+            assert_eq!(refusal.code, ErrorCode::NotApproved, "received: {refusal}");
+        }
+        other => panic!("(wrong password): expected a refusal | received: {other:?}"),
+    }
+    assert_eq!(vault_of(control.call(&Request::VaultStatus)).state, VaultState::LoggedOut);
+    let audit = sandbox.audit();
+    assert!(audit.contains(r#""action":"login""#), "received: {audit}");
+    assert!(!audit.contains(r#""outcome":"allowed""#), "received: {audit}");
+}

@@ -11,6 +11,7 @@
 use std::io;
 use std::sync::{Arc, Mutex, PoisonError};
 
+use chaveiro_core::burst::ProcessIdentity;
 use chaveiro_core::engine::{Prompter, Protection};
 use chaveiro_core::policy::{KeyPolicy, PromptMode, Retention};
 use chaveiro_core::timestamp::rfc3339_utc;
@@ -61,6 +62,19 @@ pub(crate) struct Caller<'a> {
     /// It is the daemon's own window: the process the daemon started, by id and start
     /// time. See [`crate::window`].
     pub(crate) window: bool,
+}
+
+impl Caller<'_> {
+    /// The process a refused question is not asked again of for a moment: see
+    /// [`chaveiro_ssh::agent::Question::asker`]. Never the daemon's own window: each of
+    /// its requests is a click of the user, who may well try again at once after a
+    /// mistaken Deny.
+    pub(crate) fn asker(&self) -> Option<ProcessIdentity> {
+        if self.window {
+            return None;
+        }
+        self.requester.lineage.as_ref().map(|lineage| lineage.process)
+    }
 }
 
 /// Answers the requests of one client until it disconnects.
@@ -323,7 +337,13 @@ fn unlock(
         }
         Some(Ok(wanted)) => Some(wanted),
     };
-    match state.agent.unlock_key(name, wanted, caller.requester, caller.terminal, caller.hung_up) {
+    // An unlock uses the lineage only for the pause after a refusal, which spares the
+    // window: see `Caller::asker`.
+    let requester = Requester {
+        lineage: caller.asker().and(caller.requester.lineage.clone()),
+        ..caller.requester.clone()
+    };
+    match state.agent.unlock_key(name, wanted, &requester, caller.terminal, caller.hung_up) {
         Ok(KeyUnlocked::Now(kept)) => Response::SshUnlocked {
             key: name.to_owned(),
             already: false,
@@ -401,6 +421,13 @@ fn unlock_refused(
                 "{operation}: expected the passphrase in the dialog or the terminal | \
                  received: no way to ask: no dialog can open, and the client offered no \
                  terminal"
+            ),
+        ),
+        KeyUnlockRefusal::RecentlyDenied => (
+            ErrorCode::NotApproved,
+            format!(
+                "{operation}: expected the passphrase {place} | received: no dialog, as the \
+                 same unlock was refused a moment ago; wait a few seconds before asking again"
             ),
         ),
         KeyUnlockRefusal::NotApproved(reason) => {
@@ -2125,6 +2152,23 @@ mod tests {
     }
 
     #[test]
+    fn a_refusal_pauses_a_client_and_never_the_window() {
+        let process = ProcessIdentity { pid: 42, start_time: Some(7) };
+        let requester = Requester {
+            lineage: Some(chaveiro_core::burst::Lineage {
+                process,
+                process_group: None,
+                ancestors: Vec::new(),
+            }),
+            ..Requester::default()
+        };
+        let caller =
+            |window| Caller { requester: &requester, hung_up: &|| false, terminal: None, window };
+        assert_eq!(caller(false).asker(), Some(process), "(client): expected its process");
+        assert_eq!(caller(true).asker(), None, "(window): expected no process to pause");
+    }
+
+    #[test]
     fn the_daemons_window_reads_a_confirmed_field_without_a_dialog() {
         // Every dialog is denied: a field that comes back came without one.
         let sandbox = Sandbox::new("control-window-reveal", &vault_config());
@@ -2151,10 +2195,11 @@ mod tests {
             Request::VaultGet { item: "item-2".into(), field: "totp".into(), prompt: false };
         assert_eq!(field_of(control.call(&quiet)).value.expose(), FAKE_TOTP_CODE);
 
-        // Once the window ended, its process is a client like any other again.
+        // Once the window ended, its process is a client like any other again: one that
+        // was refused this very read a moment ago, so it is refused without a dialog.
         launcher.end_window();
         let after = refusal(control.call(&get("item-2", "password")));
-        assert_eq!(after.reason.as_deref(), Some("user-denied"), "received: {after}");
+        assert_eq!(after.reason.as_deref(), Some("recently-denied"), "received: {after}");
     }
 
     #[test]

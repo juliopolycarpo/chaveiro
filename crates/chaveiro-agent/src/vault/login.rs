@@ -106,6 +106,7 @@ fn converse(
             action: prompt::Action::Login,
             origin: prompt::Origin::Local,
             process: caller.requester.process.clone(),
+            asker: caller.asker(),
             code_source,
         };
         state.agent.ask_question(question, caller.terminal, caller.hung_up, judge)
@@ -199,11 +200,13 @@ pub(crate) fn login(
 
     let ended = converse(state, vault, caller, &email, accept_kdf_change);
     let accepted = ended.outcome == QuestionOutcome::Accepted;
-    state.audit.record(AuditEvent {
-        reason: ended.outcome.audit_reason().map(str::to_owned),
-        approval: accepted.then(|| ended.approval.to_owned()),
-        ..vault_event(AuditAction::Login, audit_outcome_of(&ended.outcome), &email, caller)
-    });
+    if ended.outcome.is_worth_recording() {
+        state.audit.record(AuditEvent {
+            reason: ended.outcome.audit_reason().map(str::to_owned),
+            approval: accepted.then(|| ended.approval.to_owned()),
+            ..vault_event(AuditAction::Login, audit_outcome_of(&ended.outcome), &email, caller)
+        });
+    }
     // A login that failed late may have replaced what the device holds all the same.
     state.rebuild_keys();
     if accepted {
@@ -280,6 +283,7 @@ pub(crate) fn login_with_api_key(
         action: prompt::Action::Login,
         origin: prompt::Origin::Local,
         process: caller.requester.process.clone(),
+        asker: caller.asker(),
         code_source: None,
     };
     let outcome =
@@ -297,11 +301,13 @@ pub(crate) fn login_with_api_key(
             }
         });
     let accepted = outcome == QuestionOutcome::Accepted;
-    state.audit.record(AuditEvent {
-        reason: outcome.audit_reason().map(str::to_owned),
-        approval: accepted.then(|| API_KEY_APPROVAL.to_owned()),
-        ..vault_event(AuditAction::Login, audit_outcome_of(&outcome), &email, caller)
-    });
+    if outcome.is_worth_recording() {
+        state.audit.record(AuditEvent {
+            reason: outcome.audit_reason().map(str::to_owned),
+            approval: accepted.then(|| API_KEY_APPROVAL.to_owned()),
+            ..vault_event(AuditAction::Login, audit_outcome_of(&outcome), &email, caller)
+        });
+    }
     state.rebuild_keys();
     if accepted {
         return Ok(status_of(state, vault));

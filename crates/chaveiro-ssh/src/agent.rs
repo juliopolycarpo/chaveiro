@@ -10,11 +10,12 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use chaveiro_core::audit::{AuditAction, AuditEvent, AuditOutcome, AuditProcess, AuditSink};
-use chaveiro_core::burst::{BurstGrants, Lineage};
+use chaveiro_core::burst::{BurstGrants, Lineage, ProcessIdentity};
 use chaveiro_core::engine::{
     Ask, AskPlan, Decision, Material, Prompter, Protection, UseRequest, decide,
 };
 use chaveiro_core::policy::{Gate, KeyPolicy, Origin, RelockEvent, Retention};
+use chaveiro_core::refusal_pause::{PausedRetry, RefusalPauses};
 use chaveiro_core::secret::SecretBytes;
 use chaveiro_prompt_proto as proto;
 use chaveiro_ssh_parse::{
@@ -202,7 +203,33 @@ struct State {
     // Grants are keyed by fingerprint, so they survive a configuration reload that keeps
     // the key.
     grants: BurstGrants<String>,
+    // Requests the user refused a moment ago, held back without a dialog for a while.
+    refusals: RefusalPauses<DialogAbout>,
 }
+
+/// What a dialog asked about, as far as a pause after a refusal tells requests apart.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum DialogAbout {
+    /// A signature with the key of this fingerprint. Another key is another request, so
+    /// `ssh` trying its next key after a refusal still gets its dialog.
+    Signature { fingerprint: String },
+    /// A question about `subject`. Only the kind of action counts: a policy edit that
+    /// asks for other changes is still the same request to the user.
+    Question { subject: proto::Subject, action: std::mem::Discriminant<proto::Action> },
+}
+
+impl DialogAbout {
+    fn question(subject: &proto::Subject, action: &proto::Action) -> Self {
+        Self::Question { subject: subject.clone(), action: std::mem::discriminant(action) }
+    }
+}
+
+/// The audit reason of a request refused without a dialog because the user refused the
+/// same one from the same process a moment before.
+pub const RECENTLY_DENIED: &str = "recently-denied";
+
+/// The audit reason of a dialog the user refused.
+const USER_DENIED: &str = "user-denied";
 
 impl State {
     fn slot_mut(&mut self, entry: &Arc<KeyEntry>) -> Option<&mut Slot> {
@@ -712,6 +739,8 @@ impl Agent {
         };
 
         let lineage = context.requester.lineage.as_ref();
+        let process = lineage.map(|lineage| &lineage.process);
+        let about = DialogAbout::Signature { fingerprint: entry.public.fingerprint.clone() };
         let mut turn: Option<MutexGuard<'_, ()>> = None;
         loop {
             // Asked again on every round: a dialog in front of this one may have unlocked
@@ -761,6 +790,10 @@ impl Agent {
                     return self.finish(event, &material, data, flags, approval);
                 }
                 Decision::Ask(_) if turn.is_none() => {
+                    // Refused a moment ago: no dialog, and no wait in line for one.
+                    if let Some(retry) = self.paused_retry(&about, process) {
+                        return Err(self.refuse_paused(event, retry));
+                    }
                     // Wait for the dialog in front of this one, then decide again: its
                     // answer may have unlocked the key or granted a burst.
                     turn = Some(self.prompt_turn.lock().unwrap_or_else(PoisonError::into_inner));
@@ -768,6 +801,10 @@ impl Agent {
                     // would ask about a request nobody is waiting for.
                     if cancelled() {
                         return Err(self.refuse(event, AuditOutcome::Denied, "cancelled"));
+                    }
+                    // The dialog in front may have been this process's, refused.
+                    if let Some(retry) = self.paused_retry(&about, process) {
+                        return Err(self.refuse_paused(event, retry));
                     }
                 }
                 Decision::Ask(plan) => {
@@ -781,7 +818,12 @@ impl Agent {
                         cancelled,
                     ) {
                         Ok(approved) => approved,
-                        Err((outcome, reason)) => return Err(self.refuse(event, outcome, reason)),
+                        Err((outcome, reason)) => {
+                            if reason == USER_DENIED {
+                                self.pause_after_denial(about, process);
+                            }
+                            return Err(self.refuse(event, outcome, reason));
+                        }
                     };
                     // The secret typed into this dialog may have unlocked more than the
                     // key: the policy it was asked under was the cautious one of a locked
@@ -830,6 +872,37 @@ impl Agent {
         event.reason = Some(reason.to_owned());
         self.audit.record(event);
         Refusal { reason: reason.to_owned() }
+    }
+
+    /// Refuses a request held back by a pause: recorded for the first retry of the pause,
+    /// returned silently for the rest, so a loop does not flood the audit log.
+    fn refuse_paused(&self, event: AuditEvent, retry: PausedRetry) -> Refusal {
+        match retry {
+            PausedRetry::First => self.refuse(event, AuditOutcome::Refused, RECENTLY_DENIED),
+            PausedRetry::Later => Refusal { reason: RECENTLY_DENIED.to_owned() },
+        }
+    }
+
+    /// Which retry this is, when `process` was refused a dialog about `about` a moment
+    /// ago. `None` when it may be asked.
+    fn paused_retry(
+        &self,
+        about: &DialogAbout,
+        process: Option<&ProcessIdentity>,
+    ) -> Option<PausedRetry> {
+        let process = process?;
+        let now = self.clock.now();
+        self.state().refusals.check(about, process, now)
+    }
+
+    /// Holds back dialogs about `about` for `process` after the user refused one. Only a
+    /// refusal counts: a timeout means nobody was there, and a withdrawn request or a
+    /// wrong secret is not the user saying no.
+    fn pause_after_denial(&self, about: DialogAbout, process: Option<&ProcessIdentity>) {
+        if let Some(process) = process {
+            let now = self.clock.now();
+            self.state().refusals.pause(about, *process, now);
+        }
     }
 
     fn finish(
@@ -1003,12 +1076,7 @@ impl Agent {
                 Ask::Passphrase => proto::Ask::Passphrase,
                 Ask::MasterPassword => proto::Ask::MasterPassword,
             },
-            subject: proto::Subject::SshKey {
-                name: entry.name.clone(),
-                fingerprint: entry.public.fingerprint.clone(),
-                algorithm: entry.public.algorithm.clone(),
-                source: entry.kind,
-            },
+            subject: subject_of(entry),
             action: described.action.clone(),
             origin: described.prompt_origin.clone(),
             process: requester.process.clone(),
@@ -1032,7 +1100,7 @@ impl Agent {
                 return proto::Verdict::Cancelled;
             }
             if response.decision == proto::Decision::Deny {
-                stopped = Some((AuditOutcome::Denied, "user-denied"));
+                stopped = Some((AuditOutcome::Denied, USER_DENIED));
                 return proto::Verdict::Accepted;
             }
             let unlocked = match plan.ask {
@@ -1138,6 +1206,16 @@ impl Agent {
         if retained {
             self.keys_changed();
         }
+    }
+}
+
+/// The key as a dialog names it.
+fn subject_of(entry: &KeyEntry) -> proto::Subject {
+    proto::Subject::SshKey {
+        name: entry.name.clone(),
+        fingerprint: entry.public.fingerprint.clone(),
+        algorithm: entry.public.algorithm.clone(),
+        source: entry.kind,
     }
 }
 

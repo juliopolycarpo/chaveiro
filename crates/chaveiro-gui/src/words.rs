@@ -131,6 +131,7 @@ fn not_approved_words(reason: Option<&str>, message: &str) -> &'static str {
         Some("no-prompter") => "the agent could not show its dialog",
         Some("cancelled") => "the request was cancelled",
         Some("not-asked") => "it needs an approval in the agent's dialog",
+        Some("recently-denied") => "the same request was refused a moment ago; try again shortly",
         Some(_) => "the dialog was closed without approving",
         None if message.contains("timed out") || message.contains("no answer in time") => {
             "the dialog timed out"
@@ -232,6 +233,7 @@ pub fn reason_words(reason: &str) -> String {
     match reason {
         "origin-not-allowed" => "The key does not allow requests from there",
         "user-denied" => "You said no in the dialog",
+        "recently-denied" => "You said no to the same request a moment before",
         "timeout" => "No answer in time",
         "cancelled" => "Cancelled",
         "too-many-attempts" => "Wrong secret too many times",
@@ -456,6 +458,10 @@ mod tests {
             ("no-prompter", "Did not show it: the agent could not show its dialog."),
             ("cancelled", "Did not show it: the request was cancelled."),
             ("not-asked", "Did not show it: it needs an approval in the agent's dialog."),
+            (
+                "recently-denied",
+                "Did not show it: the same request was refused a moment ago; try again shortly.",
+            ),
             ("from-the-future", "Did not show it: the dialog was closed without approving."),
         ] {
             assert_eq!(refusal_words("show it", &with_reason(reason)), words, "reason {reason}");
@@ -546,6 +552,7 @@ mod tests {
         for reason in [
             "origin-not-allowed",
             "user-denied",
+            "recently-denied",
             "timeout",
             "cancelled",
             "too-many-attempts",

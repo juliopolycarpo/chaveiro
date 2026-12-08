@@ -9,9 +9,11 @@
 use std::sync::PoisonError;
 use std::sync::atomic::Ordering;
 
+use chaveiro_core::burst::ProcessIdentity;
+use chaveiro_core::refusal_pause::PausedRetry;
 use chaveiro_prompt_proto as proto;
 
-use super::{Agent, Approver, AskOutcome, MAX_SECRET_ATTEMPTS};
+use super::{Agent, Approver, AskOutcome, DialogAbout, MAX_SECRET_ATTEMPTS, RECENTLY_DENIED};
 
 /// What to ask the user.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -26,6 +28,9 @@ pub struct Question {
     pub origin: proto::Origin,
     /// The process that asked, when the transport could tell.
     pub process: Option<proto::Process>,
+    /// The same process, told apart from one that later gets its id. A refused question
+    /// is not asked again of it for a moment. `None` when the transport could not tell.
+    pub asker: Option<ProcessIdentity>,
     /// Where the user finds the code, for [`proto::Ask::Code`].
     pub code_source: Option<proto::CodeSource>,
 }
@@ -56,6 +61,10 @@ pub enum QuestionOutcome {
     Cancelled,
     /// Nobody can be asked: there is no prompter, or no session to show it in.
     NoPrompter,
+    /// The user refused the same question to the same process a moment ago, so it was
+    /// refused without a dialog. Which retry of the pause it is decides whether it is
+    /// worth a record: see [`QuestionOutcome::is_worth_recording`].
+    RecentlyDenied(PausedRetry),
     /// The caller stopped the dialog, with its reason.
     Stopped(String),
     /// The prompter could not run or broke the contract.
@@ -73,9 +82,17 @@ impl QuestionOutcome {
             Self::TimedOut => Some("timeout"),
             Self::Cancelled => Some("cancelled"),
             Self::NoPrompter => Some("no-prompter"),
+            Self::RecentlyDenied(_) => Some(RECENTLY_DENIED),
             Self::Stopped(_) => Some("unavailable"),
             Self::Failed(_) => Some("prompter-failed"),
         }
+    }
+
+    /// False for a question refused during a pause after its first retry: a client in a
+    /// loop sends many, and the refusal and the first retry already tell the story.
+    #[must_use]
+    pub const fn is_worth_recording(&self) -> bool {
+        !matches!(self, Self::RecentlyDenied(PausedRetry::Later))
     }
 }
 
@@ -101,10 +118,20 @@ impl Agent {
         cancelled: &dyn Fn() -> bool,
         judge: &mut dyn FnMut(&proto::PromptResponse) -> Judgement,
     ) -> QuestionOutcome {
+        let about = DialogAbout::question(&question.subject, &question.action);
+        let asker = question.asker;
+        // Refused a moment ago: no dialog, and no wait in line for one.
+        if let Some(retry) = self.paused_retry(&about, asker.as_ref()) {
+            return QuestionOutcome::RecentlyDenied(retry);
+        }
         let _turn = self.prompt_turn.lock().unwrap_or_else(PoisonError::into_inner);
         // The asker may have given up while it waited in line.
         if cancelled() {
             return QuestionOutcome::Cancelled;
+        }
+        // The dialog in front may have been this asker's, refused.
+        if let Some(retry) = self.paused_retry(&about, asker.as_ref()) {
+            return QuestionOutcome::RecentlyDenied(retry);
         }
         let Some((approver, _)) = self.approver_for(question.ask.needs_secret(), terminal) else {
             return QuestionOutcome::NoPrompter;
@@ -170,6 +197,10 @@ impl Agent {
         });
 
         match (outcome, ended) {
+            (_, Some(QuestionOutcome::Denied)) => {
+                self.pause_after_denial(about, asker.as_ref());
+                QuestionOutcome::Denied
+            }
             (_, Some(ended)) => ended,
             (AskOutcome::Answered, None) => QuestionOutcome::Failed(
                 "(prompter): expected an answer before it finished | received: none".to_owned(),

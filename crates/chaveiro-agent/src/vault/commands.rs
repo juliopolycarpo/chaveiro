@@ -102,7 +102,7 @@ pub(crate) fn caller_event(record: AuditEvent, caller: &Caller<'_>) -> AuditEven
 pub(crate) const fn audit_outcome_of(outcome: &QuestionOutcome) -> AuditOutcome {
     match outcome {
         QuestionOutcome::Accepted => AuditOutcome::Allowed,
-        QuestionOutcome::NoPrompter => AuditOutcome::Refused,
+        QuestionOutcome::NoPrompter | QuestionOutcome::RecentlyDenied(_) => AuditOutcome::Refused,
         QuestionOutcome::Stopped(_) | QuestionOutcome::Failed(_) => AuditOutcome::Failed,
         QuestionOutcome::Denied
         | QuestionOutcome::TooManyAttempts
@@ -129,6 +129,12 @@ pub(crate) fn not_answered(
             (ErrorCode::NotApproved, "the request was withdrawn".to_owned())
         }
         QuestionOutcome::Denied => (ErrorCode::NotApproved, refused.to_owned()),
+        QuestionOutcome::RecentlyDenied(_) => (
+            ErrorCode::NotApproved,
+            "no dialog: the same request was refused a moment ago; wait a few seconds before \
+             asking again"
+                .to_owned(),
+        ),
         QuestionOutcome::TooManyAttempts => {
             (ErrorCode::NotApproved, "a wrong one too many times".to_owned())
         }
@@ -251,6 +257,7 @@ pub(crate) fn unlock(
         action: prompt::Action::Unlock,
         origin: prompt::Origin::Local,
         process: caller.requester.process.clone(),
+        asker: caller.asker(),
         code_source: None,
     };
     // The dialog of a signature may unlock the vault while this request waits behind it:
@@ -269,10 +276,12 @@ pub(crate) fn unlock(
     } else if vault.service.state().is_unlocked() {
         // Unlocked by the dialog in front of this one, which has its own record.
     } else {
-        state.audit.record(AuditEvent {
-            reason: outcome.audit_reason().map(str::to_owned),
-            ..vault_event(AuditAction::Unlock, audit_outcome_of(&outcome), &account, caller)
-        });
+        if outcome.is_worth_recording() {
+            state.audit.record(AuditEvent {
+                reason: outcome.audit_reason().map(str::to_owned),
+                ..vault_event(AuditAction::Unlock, audit_outcome_of(&outcome), &account, caller)
+            });
+        }
         let asker = state.agent.prompter_with(caller.terminal);
         return Err(not_answered("vault unlock", "the master password", outcome, asker));
     }

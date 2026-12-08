@@ -296,6 +296,7 @@ fn ask_about_reveal(
         action: prompt::Action::Reveal,
         origin: prompt::Origin::Local,
         process: caller.requester.process.clone(),
+        asker: caller.asker(),
         code_source: None,
     };
     state.agent.ask_question(question, caller.terminal, caller.hung_up, &mut |response| match ask {
@@ -400,16 +401,18 @@ pub(crate) fn get(
                 prompt::Ask::MasterPassword,
             );
             if outcome != QuestionOutcome::Accepted {
-                state.audit.record(AuditEvent {
-                    reason: outcome.audit_reason().map(str::to_owned),
-                    ..reveal_event(
-                        caller,
-                        audit_outcome_of(&outcome),
-                        asked_item,
-                        None,
-                        asked_field,
-                    )
-                });
+                if outcome.is_worth_recording() {
+                    state.audit.record(AuditEvent {
+                        reason: outcome.audit_reason().map(str::to_owned),
+                        ..reveal_event(
+                            caller,
+                            audit_outcome_of(&outcome),
+                            asked_item,
+                            None,
+                            asked_field,
+                        )
+                    });
+                }
                 let asker = state.agent.prompter_with(caller.terminal);
                 return Err(not_answered("vault get", "the master password", outcome, asker));
             }
@@ -470,10 +473,12 @@ pub(crate) fn get(
             if let Some(ask) = ask {
                 let outcome = ask_about_reveal(state, vault, caller, name, &field.label, ask);
                 if outcome != QuestionOutcome::Accepted {
-                    state.audit.record(AuditEvent {
-                        reason: outcome.audit_reason().map(str::to_owned),
-                        ..event(audit_outcome_of(&outcome))
-                    });
+                    if outcome.is_worth_recording() {
+                        state.audit.record(AuditEvent {
+                            reason: outcome.audit_reason().map(str::to_owned),
+                            ..event(audit_outcome_of(&outcome))
+                        });
+                    }
                     let wanted = if ask == prompt::Ask::Confirm {
                         "an approval"
                     } else {

@@ -16,7 +16,12 @@ use chaveiro_core::engine::{Ask, AskPlan, Prompter, Protection, RetentionOffer};
 use chaveiro_core::policy::{Origin, PromptMode, Retention};
 use chaveiro_prompt_proto as proto;
 
-use super::{Agent, Approver, Described, KeyEntry, Requester, audit_process, policy_in_effect};
+use chaveiro_core::refusal_pause::PausedRetry;
+
+use super::{
+    Agent, Approver, Described, DialogAbout, KeyEntry, RECENTLY_DENIED, Requester, USER_DENIED,
+    audit_process, policy_in_effect, subject_of,
+};
 
 /// How `chaveiro ssh unlock` ended when it did not fail.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -45,6 +50,9 @@ pub enum KeyUnlockRefusal {
     GuiOnly,
     /// Nobody can be asked: no dialog, and no terminal offered.
     NoPrompter,
+    /// The user refused this unlock to the same process a moment ago, so it was refused
+    /// without asking again.
+    RecentlyDenied,
     /// The user did not give the passphrase: the reason as the audit log names it.
     NotApproved(&'static str),
     /// The key could not be read or decrypted: the reason as the audit log names it.
@@ -62,6 +70,7 @@ impl KeyUnlockRefusal {
             Self::RetainsNothing => "retains-nothing",
             Self::GuiOnly => "gui-only",
             Self::NoPrompter => "no-prompter",
+            Self::RecentlyDenied => RECENTLY_DENIED,
             Self::NotApproved(reason) | Self::Failed(reason) => reason,
         }
     }
@@ -143,6 +152,9 @@ impl Agent {
             return Err(self.refuse_unlock(event, KeyUnlockRefusal::Unprotected));
         }
 
+        let process = requester.lineage.as_ref().map(|lineage| &lineage.process);
+        let described = local_unlock();
+        let about = DialogAbout::question(&subject_of(&entry), &described.action);
         let mut turn: Option<MutexGuard<'_, ()>> = None;
         loop {
             let policy = policy_in_effect(&entry);
@@ -151,6 +163,10 @@ impl Agent {
             }
             if let Some(remaining) = self.retained_remaining(&entry) {
                 return Ok(KeyUnlocked::Already { remaining });
+            }
+            // Checked before the wait in line and after it, as for a signature.
+            if let Some(retry) = self.paused_retry(&about, process) {
+                return Err(self.refuse_unlock_paused(event, retry));
             }
             if turn.is_none() {
                 // Wait for the dialog in front of this one, then look again: it may have
@@ -177,13 +193,16 @@ impl Agent {
                 offer_burst: false,
             };
             let approved =
-                self.prompt(approver, &entry, &local_unlock(), requester, &plan, None, cancelled);
+                self.prompt(approver, &entry, &described, requester, &plan, None, cancelled);
             let approved = match approved {
                 Ok(approved) => approved,
                 Err((AuditOutcome::Failed, reason)) => {
                     return Err(self.refuse_unlock(event, KeyUnlockRefusal::Failed(reason)));
                 }
                 Err((_, reason)) => {
+                    if reason == USER_DENIED {
+                        self.pause_after_denial(about, process);
+                    }
                     return Err(self.refuse_unlock(event, KeyUnlockRefusal::NotApproved(reason)));
                 }
             };
@@ -205,6 +224,14 @@ impl Agent {
         event.reason = Some(refusal.audit_reason().to_owned());
         self.audit.record(event);
         refusal
+    }
+
+    /// As [`Agent::refuse_paused`], for an unlock.
+    fn refuse_unlock_paused(&self, event: AuditEvent, retry: PausedRetry) -> KeyUnlockRefusal {
+        match retry {
+            PausedRetry::First => self.refuse_unlock(event, KeyUnlockRefusal::RecentlyDenied),
+            PausedRetry::Later => KeyUnlockRefusal::RecentlyDenied,
+        }
     }
 
     /// How long `entry` stays unlocked when it is retained and not expired: `Some(None)`

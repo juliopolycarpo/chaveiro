@@ -50,6 +50,25 @@ Refused always:
   from the configuration only.
 - A fourth passphrase attempt in one dialog, or in one question in a terminal.
 
+### After you say no
+
+One dialog is open at a time, and every other request waits behind it. A program that asks
+again after each Deny could keep you facing dialogs and hold up the signatures you want.
+So after you deny a dialog, the same process is refused the same request for 5 seconds
+without a dialog: a signature with the same key, or the same question (a vault unlock, a
+field, a login, a policy edit) about the same key, item or account. The audit log records
+the first of those refusals as `recently-denied`, and stays quiet about the rest, so a loop
+leaves one record per Deny rather than thousands.
+
+- The process is told apart by its id and its start time. One whose start time cannot be
+  read is not paused, since nothing would tell it from the next process to get its id.
+- Running the command again starts a new process, which is asked as usual. So does `ssh`
+  trying its next key: another key is another request. If you denied by mistake, run the
+  command again.
+- Only a Deny counts. A dialog that timed out, a client that hung up, or a wrong passphrase
+  three times does not pause anything.
+- The agent's own window is never paused: each of its requests is a click of yours.
+
 ## Asking in a terminal
 
 With no graphical session the agent asks in the terminal of the `chaveiro` command that

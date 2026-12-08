@@ -118,6 +118,9 @@ struct Attempt {
     approval: Option<&'static str>,
     /// The key's fingerprint, once the key is known.
     fingerprint: Option<String>,
+    /// True for a retry refused during a pause after its first: it leaves no record. See
+    /// [`QuestionOutcome::is_worth_recording`].
+    unrecorded: bool,
 }
 
 /// Answers `ssh-set-policy` for key `name`. One edit runs at a time; each one that would
@@ -136,7 +139,7 @@ pub(crate) fn set_policy(
         Err(refused) => (refused.outcome, refused.error.reason.clone()),
     };
     // An edit that asks for the policy the key has already writes and asks nothing.
-    if result.is_err() || !attempt.changes.is_empty() {
+    if (result.is_err() || !attempt.changes.is_empty()) && !attempt.unrecorded {
         state.audit.record(chaveiro_core::audit::AuditEvent {
             subject_id: attempt.fingerprint.clone(),
             purpose: Some(changes_line(&attempt.changes)).filter(|line| !line.is_empty()),
@@ -210,6 +213,7 @@ fn edit(
     };
     let outcome = ask_about_edit(state, caller, status, &attempt.changes, ask, vault.as_ref());
     if !matches!(outcome, QuestionOutcome::Accepted) {
+        attempt.unrecorded = !outcome.is_worth_recording();
         return Err(Refused {
             outcome: audit_outcome_of(&outcome),
             error: not_answered(
@@ -402,6 +406,7 @@ fn ask_about_edit(
         },
         origin: prompt::Origin::Local,
         process: caller.requester.process.clone(),
+        asker: caller.asker(),
         code_source: None,
     };
     // No terminal: a policy edit is approved in the daemon's own dialog or not at all.

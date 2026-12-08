@@ -13,6 +13,7 @@
 //! - [`config_edit`]: a policy edit written into the configuration text, layout kept.
 //! - [`engine`]: [`engine::decide`], the single place where "sign, ask or deny" is decided.
 //! - [`burst`]: grants behind "allow this process for 30 s".
+//! - [`refusal_pause`]: the short pause after the user refuses a dialog.
 //! - [`audit`]: the record written for every use and refusal.
 //! - [`secret`]: buffers for key material.
 //! - [`timestamp`]: the RFC 3339 times of the audit log, written and read back.
@@ -28,6 +29,7 @@ pub mod duration;
 pub mod engine;
 pub mod policy;
 pub mod policy_change;
+pub mod refusal_pause;
 pub mod secret;
 pub mod timestamp;
 pub mod wsl_hello;

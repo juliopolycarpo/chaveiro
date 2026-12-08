@@ -1638,6 +1638,7 @@ fn vault_unlock_question() -> Question {
         action: proto::Action::Unlock,
         origin: proto::Origin::Local,
         process: requester(7, "chaveiro", false).process,
+        asker: requester(7, "chaveiro", false).lineage.map(|lineage| lineage.process),
         code_source: None,
     }
 }
@@ -1790,6 +1791,7 @@ fn question_outcomes_have_audit_reasons() {
         (QuestionOutcome::TimedOut, Some("timeout")),
         (QuestionOutcome::Cancelled, Some("cancelled")),
         (QuestionOutcome::NoPrompter, Some("no-prompter")),
+        (QuestionOutcome::RecentlyDenied(PausedRetry::First), Some("recently-denied")),
         (QuestionOutcome::Stopped("no network".into()), Some("unavailable")),
         (QuestionOutcome::Failed("broken".into()), Some("prompter-failed")),
     ];
@@ -2150,4 +2152,177 @@ fn the_keys_watcher_hears_each_change_after_it_is_made() {
     assert_eq!(watcher.take(), [vec![KeyState::Locked]], "(locked)");
     assert_eq!(harness.agent.lock(None), 0);
     assert!(watcher.take().is_empty(), "(lock with nothing unlocked)");
+}
+
+/// The audit records of `harness` whose reason is `reason`.
+fn records_with_reason(harness: &Harness, reason: &str) -> Vec<AuditEvent> {
+    harness
+        .audit
+        .events()
+        .into_iter()
+        .filter(|event| event.reason.as_deref() == Some(reason))
+        .collect()
+}
+
+/// Regression for #15: a client that signs again after each Deny kept the user facing
+/// dialogs.
+#[test]
+fn a_denied_signature_is_refused_without_a_dialog_to_the_same_process_for_a_moment() {
+    let mut harness = Harness::new();
+    let work = harness.entry("work", "id_ed25519", policy(Gate::Confirm, Retention::Session));
+    let other =
+        harness.entry("other", "id_ed25519_plain", policy(Gate::Confirm, Retention::Session));
+    harness.agent.replace_keys(vec![work, other]);
+    let data = sshsig_data("git");
+    let mut connection = harness.local();
+
+    harness.approver.answer(Answer::deny());
+    assert_failure(&call(&mut connection, sign_request(&ed25519(), &data, 0)));
+    // A loop that tries again at once, three times, sees no dialog and leaves one record.
+    for _ in 0..3 {
+        assert_failure(&call(&mut harness.local(), sign_request(&ed25519(), &data, 0)));
+    }
+    assert_eq!(harness.approver.requests().len(), 1, "(retries): expected no dialog");
+    let paused = records_with_reason(&harness, "recently-denied");
+    assert_eq!(paused.len(), 1, "(retries): expected one record | received: {paused:?}");
+    assert_eq!(
+        (paused[0].action, paused[0].outcome, paused[0].subject.as_deref()),
+        (AuditAction::Sign, AuditOutcome::Refused, Some("work"))
+    );
+
+    // ssh trying its next key is asked about that key.
+    let plain = fixture_public_blob("id_ed25519_plain");
+    harness.approver.answer(Answer::approve());
+    assert_signed(&call(&mut connection, sign_request(&plain, &data, 0)), &plain, &data);
+    // Another process, such as the same command run again, is asked as usual.
+    let mut again = harness.agent.connect(Transport::Local, requester(200, "ssh-keygen", false));
+    harness.approver.answer(Answer::secret(PASSPHRASE));
+    assert_signed(&call(&mut again, sign_request(&ed25519(), &data, 0)), &ed25519(), &data);
+    assert_eq!(harness.approver.requests().len(), 3);
+}
+
+#[test]
+fn a_signature_pause_ends_after_a_few_seconds() {
+    let harness = Harness::with_key("id_ed25519", policy(Gate::Confirm, Retention::Session));
+    let data = sshsig_data("git");
+    harness.approver.answer(Answer::deny());
+    assert_failure(&call(&mut harness.local(), sign_request(&ed25519(), &data, 0)));
+
+    harness.clock.advance(chaveiro_core::refusal_pause::REFUSAL_PAUSE);
+    harness.approver.answer(Answer::secret(PASSPHRASE));
+    assert_signed(
+        &call(&mut harness.local(), sign_request(&ed25519(), &data, 0)),
+        &ed25519(),
+        &data,
+    );
+    assert_eq!(harness.approver.requests().len(), 2, "(after the pause): expected a dialog");
+}
+
+#[test]
+fn only_a_refusal_by_the_user_pauses_a_signature() {
+    let harness = Harness::with_key("id_ed25519", policy(Gate::Confirm, Retention::Session));
+    let data = sshsig_data("git");
+    // Nobody answered: the user was not there to say no.
+    harness.approver.script(Dialog::TimedOut);
+    assert_failure(&call(&mut harness.local(), sign_request(&ed25519(), &data, 0)));
+    // A wrong passphrase three times is not a no either.
+    let wrong = || Answer::secret("guess");
+    harness.approver.script(Dialog::Answers(vec![wrong(), wrong(), wrong()]));
+    assert_failure(&call(&mut harness.local(), sign_request(&ed25519(), &data, 0)));
+
+    harness.approver.answer(Answer::secret(PASSPHRASE));
+    assert_signed(
+        &call(&mut harness.local(), sign_request(&ed25519(), &data, 0)),
+        &ed25519(),
+        &data,
+    );
+    assert_eq!(harness.approver.requests().len(), 3);
+    assert!(records_with_reason(&harness, "recently-denied").is_empty());
+}
+
+#[test]
+fn a_process_whose_start_time_is_unknown_is_asked_again_after_a_refusal() {
+    let harness = Harness::with_key("id_ed25519", policy(Gate::Confirm, Retention::Session));
+    let data = sshsig_data("git");
+    let mut unknown = requester(100, "ssh-keygen", false);
+    unknown.lineage.as_mut().unwrap().process.start_time = None;
+    let mut connection = harness.agent.connect(Transport::Local, unknown);
+
+    harness.approver.answer(Answer::deny());
+    assert_failure(&call(&mut connection, sign_request(&ed25519(), &data, 0)));
+    harness.approver.answer(Answer::secret(PASSPHRASE));
+    assert_signed(&call(&mut connection, sign_request(&ed25519(), &data, 0)), &ed25519(), &data);
+}
+
+#[test]
+fn a_denied_question_is_refused_to_the_same_asker_for_a_moment() {
+    let harness = Harness::new();
+    let ask = |question: Question| {
+        harness.agent.ask_question(question, None, &|| false, &mut judge_the_password)
+    };
+    harness.approver.answer(Answer::deny());
+    assert_eq!(ask(vault_unlock_question()), QuestionOutcome::Denied);
+
+    assert_eq!(ask(vault_unlock_question()), QuestionOutcome::RecentlyDenied(PausedRetry::First));
+    assert_eq!(ask(vault_unlock_question()), QuestionOutcome::RecentlyDenied(PausedRetry::Later));
+    assert_eq!(harness.approver.requests().len(), 1, "(retries): expected no dialog");
+
+    // Another kind of question, or another asker, is asked.
+    harness.approver.answer(Answer::secret("open sesame"));
+    let login = Question { action: proto::Action::Login, ..vault_unlock_question() };
+    assert_eq!(ask(login), QuestionOutcome::Accepted);
+    harness.approver.answer(Answer::secret("open sesame"));
+    let anonymous = Question { asker: None, ..vault_unlock_question() };
+    assert_eq!(ask(anonymous), QuestionOutcome::Accepted);
+
+    harness.clock.advance(chaveiro_core::refusal_pause::REFUSAL_PAUSE);
+    harness.approver.answer(Answer::secret("open sesame"));
+    assert_eq!(ask(vault_unlock_question()), QuestionOutcome::Accepted);
+}
+
+#[test]
+fn a_question_that_timed_out_is_asked_again() {
+    let harness = Harness::new();
+    harness.approver.script(Dialog::TimedOut);
+    let ask = || {
+        harness.agent.ask_question(
+            vault_unlock_question(),
+            None,
+            &|| false,
+            &mut judge_the_password,
+        )
+    };
+    assert_eq!(ask(), QuestionOutcome::TimedOut);
+    harness.approver.answer(Answer::secret("open sesame"));
+    assert_eq!(ask(), QuestionOutcome::Accepted);
+}
+
+#[test]
+fn only_the_first_paused_retry_is_worth_a_record() {
+    let worth: Vec<bool> = [
+        QuestionOutcome::Denied,
+        QuestionOutcome::RecentlyDenied(PausedRetry::First),
+        QuestionOutcome::RecentlyDenied(PausedRetry::Later),
+    ]
+    .iter()
+    .map(QuestionOutcome::is_worth_recording)
+    .collect();
+    assert_eq!(worth, [true, true, false]);
+}
+
+#[test]
+fn a_denied_ssh_unlock_is_refused_to_the_same_process_for_a_moment() {
+    let harness = Harness::with_key("id_ed25519", policy(Gate::None, Retention::Session));
+    harness.approver.answer(Answer::deny());
+    assert_eq!(
+        unlock_work(&harness, None, None),
+        Err(KeyUnlockRefusal::NotApproved("user-denied"))
+    );
+
+    assert_eq!(unlock_work(&harness, None, None), Err(KeyUnlockRefusal::RecentlyDenied));
+    assert_eq!(unlock_work(&harness, None, None), Err(KeyUnlockRefusal::RecentlyDenied));
+    assert_eq!(harness.approver.requests().len(), 1, "(retries): expected no dialog");
+    let paused = records_with_reason(&harness, "recently-denied");
+    assert_eq!(paused.len(), 1, "(retries): expected one record | received: {paused:?}");
+    assert_eq!((paused[0].action, paused[0].outcome), (AuditAction::Unlock, AuditOutcome::Refused));
 }

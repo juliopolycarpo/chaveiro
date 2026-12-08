@@ -103,7 +103,8 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    // What to read while the agent works goes to stderr: stdout is the command's answer.
+    // What to read on the side goes to stderr: stdout is the command's answer, which for
+    // `vault get` is a value meant for a pipe.
     let mut notice = |text: &str| eprintln!("{text}");
     match run::execute(&command, &mut Client::new(stream), style, &mut notice) {
         Ok(text) => print(&text),

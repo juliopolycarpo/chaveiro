@@ -822,6 +822,7 @@ dependencies = [
  "lexopt",
  "serde",
  "serde_json",
+ "zeroize",
 ]
 
 [[package]]

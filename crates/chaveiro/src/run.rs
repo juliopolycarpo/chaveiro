@@ -5,7 +5,10 @@
 use std::fmt;
 use std::io::{Read, Write};
 
-use chaveiro_proto::{CallError, Client, ControlError, ErrorCode, Request, Response, VaultState};
+use chaveiro_proto::{
+    CallError, Client, ControlError, ErrorCode, Request, Response, VaultFieldValue, VaultState,
+};
+use zeroize::Zeroizing;
 
 use crate::cli::{Command, KeysFormat};
 use crate::render::{self, Style};
@@ -17,6 +20,8 @@ pub enum Failure {
     Call(CallError),
     /// A login met key derivation settings the daemon refuses unless told otherwise.
     KdfChanged(ControlError),
+    /// The daemon does not know the request: it is older than this program.
+    OlderAgent(ControlError),
     /// The daemon answered with a response of another kind than the request's.
     UnexpectedAnswer {
         /// The request that was sent.
@@ -35,6 +40,11 @@ impl fmt::Display for Failure {
                 "{refusal}\nNothing was sent to the server. If you changed these settings in the \
                  web vault yourself, run `chaveiro vault login --accept-kdf-change`; if you did \
                  not, the server may not be the one you think it is."
+            ),
+            Self::OlderAgent(refusal) => write!(
+                f,
+                "{refusal}\nThe agent is older than this chaveiro. Restart it to use this \
+                 command: `chaveiro stop`, then start `chaveiro-agent` again."
             ),
             Self::UnexpectedAnswer { request } => write!(
                 f,
@@ -65,8 +75,36 @@ pub const UNLOCK_NOTICE: &str = "Type the master password in the chaveiro dialog
 pub const LOGIN_NOTICE: &str = "Type the master password in the chaveiro dialog. \
                                 It asks for a code next if the account needs one.";
 
-/// Sends what `command` needs to the daemon and returns the text to print. `notice` is
-/// given what the user should read while a request is still being carried out.
+/// Asks the daemon how the vault is, and when it is locked tells the user that the
+/// request about to be sent opens the dialog for the master password.
+fn announce_a_locked_vault<S: Read + Write>(
+    client: &mut Client<S>,
+    notice: &mut dyn FnMut(&str),
+) -> Result<(), Failure> {
+    match client.call(&Request::VaultStatus)? {
+        Response::Vault(vault) => {
+            if vault.state == VaultState::Locked {
+                notice(UNLOCK_NOTICE);
+            }
+            Ok(())
+        }
+        _ => Err(Failure::UnexpectedAnswer { request: "vault-status" }),
+    }
+}
+
+/// The value of a field and a newline, in a buffer that is wiped and never grows: a copy
+/// a reallocation left behind would not be wiped.
+fn value_line(field: &VaultFieldValue) -> Zeroizing<String> {
+    let value = field.value.expose();
+    let mut line = Zeroizing::new(String::with_capacity(value.len() + 1));
+    line.push_str(value);
+    line.push('\n');
+    line
+}
+
+/// Sends what `command` needs to the daemon and returns the text to print, in a buffer
+/// that is wiped: for `vault get` it is a secret. `notice` is given what the user should
+/// read on the side: that a dialog is about to open, how long a code lasts.
 ///
 /// # Errors
 ///
@@ -77,7 +115,7 @@ pub fn execute<S: Read + Write>(
     client: &mut Client<S>,
     style: Style,
     notice: &mut dyn FnMut(&str),
-) -> Result<String, Failure> {
+) -> Result<Zeroizing<String>, Failure> {
     let request = match command {
         Command::Status { .. } => Request::Status,
         Command::SshKeys { .. } => Request::SshKeys,
@@ -88,7 +126,7 @@ pub fn execute<S: Read + Write>(
             // somewhere the user may not be looking.
             match client.call(&Request::VaultStatus)? {
                 Response::Vault(vault) if vault.state == VaultState::Unlocked => {
-                    return Ok(render::vault_unlocked(&vault, false));
+                    return Ok(Zeroizing::new(render::vault_unlocked(&vault, false)));
                 }
                 Response::Vault(vault) if vault.state == VaultState::Locked => {
                     notice(UNLOCK_NOTICE);
@@ -110,7 +148,7 @@ pub fn execute<S: Read + Write>(
                 _ => true,
             };
             if session_is_good && same_account {
-                return Ok(render::vault_logged_in(&vault, false));
+                return Ok(Zeroizing::new(render::vault_logged_in(&vault, false)));
             }
             // Another account than the one on the device opens no dialog: the agent
             // answers that a logout comes first.
@@ -121,6 +159,14 @@ pub fn execute<S: Read + Write>(
         }
         Command::VaultLogout => Request::VaultLogout,
         Command::VaultSync => Request::VaultSync,
+        Command::VaultList { search, .. } => {
+            announce_a_locked_vault(client, notice)?;
+            Request::VaultItems { search: search.clone() }
+        }
+        Command::VaultGet { item, field, .. } => {
+            announce_a_locked_vault(client, notice)?;
+            Request::VaultGet { item: item.clone(), field: field.clone() }
+        }
         Command::Log { lines, .. } => Request::AuditTail { limit: *lines },
         Command::Reload => Request::Reload,
         Command::Stop => Request::Stop,
@@ -131,6 +177,9 @@ pub fn execute<S: Read + Write>(
     let response = client.call(&request).map_err(|error| match error {
         CallError::Refused(refusal) if refusal.code == ErrorCode::KdfChanged => {
             Failure::KdfChanged(refusal)
+        }
+        CallError::Refused(refusal) if refusal.code == ErrorCode::UnknownRequest => {
+            Failure::OlderAgent(refusal)
         }
         other => Failure::Call(other),
     })?;
@@ -158,6 +207,22 @@ pub fn execute<S: Read + Write>(
         }
         (Command::VaultLogout, Response::Vault(_)) => render::vault_logged_out(),
         (Command::VaultSync, Response::Vault(vault)) => render::vault_synced(&vault),
+        (Command::VaultList { json: true, .. }, Response::VaultItems { items }) => {
+            pretty_json(&items)
+        }
+        (Command::VaultList { search, json: false }, Response::VaultItems { items }) => {
+            render::vault_items(style, &items, search.as_deref())
+        }
+        (Command::VaultGet { json: true, .. }, Response::VaultField(field)) => {
+            return Ok(Zeroizing::new(pretty_json(&field)));
+        }
+        (Command::VaultGet { json: false, .. }, Response::VaultField(field)) => {
+            // Standard output carries the value alone, so that it can be piped.
+            if let Some(seconds) = field.seconds_remaining {
+                notice(&format!("The code is good for {seconds} more seconds."));
+            }
+            return Ok(value_line(&field));
+        }
         (Command::Log { json: true, .. }, Response::AuditTail { records }) => {
             render::audit_json_lines(&records)
         }
@@ -172,7 +237,7 @@ pub fn execute<S: Read + Write>(
         }
         _ => return Err(Failure::UnexpectedAnswer { request: request.name() }),
     };
-    Ok(text)
+    Ok(Zeroizing::new(text))
 }
 
 #[cfg(test)]
@@ -180,8 +245,8 @@ mod tests {
     use std::io::{self, Cursor};
 
     use chaveiro_proto::{
-        ControlError, DaemonStatus, ErrorCode, Problem, SshKey, SshKeyPolicy, SshKeySource,
-        SshKeyState, VaultStatus, write_response,
+        ControlError, DaemonStatus, ErrorCode, Problem, SecretText, SshKey, SshKeyPolicy,
+        SshKeySource, SshKeyState, VaultItem, VaultItemType, VaultStatus, write_response,
     };
 
     use super::*;
@@ -217,8 +282,127 @@ mod tests {
         let mut client = ScriptedDaemon::answering_each(responses);
         let mut notices = Vec::new();
         let result =
-            execute(command, &mut client, Style::PLAIN, &mut |text| notices.push(text.to_owned()));
+            execute(command, &mut client, Style::PLAIN, &mut |text| notices.push(text.to_owned()))
+                .map(|text| String::clone(&text));
         (result, String::from_utf8(client.into_inner().received).unwrap(), notices)
+    }
+
+    fn sample_items() -> Vec<VaultItem> {
+        vec![VaultItem {
+            id: "0b9c1a6e-5f43-4d0a-9c1e-2a7f3b8d4e10".into(),
+            name: "GitHub".into(),
+            item_type: VaultItemType::Login,
+            subtitle: Some("ana".into()),
+            uris: Vec::new(),
+        }]
+    }
+
+    fn sample_field(field: &str, value: &str, seconds_remaining: Option<u32>) -> Response {
+        Response::VaultField(VaultFieldValue {
+            item: "GitHub".into(),
+            item_id: "0b9c1a6e-5f43-4d0a-9c1e-2a7f3b8d4e10".into(),
+            field: field.into(),
+            value: SecretText::new(value.into()),
+            seconds_remaining,
+        })
+    }
+
+    #[test]
+    fn vault_list_says_a_dialog_opens_only_for_a_locked_vault_and_prints_the_items() {
+        let list = Command::VaultList { search: Some("git".into()), json: false };
+        let locked = Response::Vault(sample_vault(VaultState::Locked));
+        let items = Response::VaultItems { items: sample_items() };
+
+        let (result, sent, notices) = converse(&list, &[locked, items.clone()]);
+        assert_eq!(
+            result.unwrap(),
+            "NAME    TYPE   SUBTITLE  ID\nGitHub  login  ana       0b9c1a6e\n"
+        );
+        assert_eq!(
+            sent,
+            "{\"version\":1,\"request\":\"vault-status\"}\n{\"version\":1,\"request\":\"vault-items\",\"search\":\"git\"}\n"
+        );
+        assert_eq!(notices, [UNLOCK_NOTICE]);
+
+        let unlocked = Response::Vault(sample_vault(VaultState::Unlocked));
+        let json = Command::VaultList { search: None, json: true };
+        let (result, _, notices) = converse(&json, &[unlocked, items]);
+        assert_eq!(
+            serde_json::from_str::<Vec<VaultItem>>(&result.unwrap()).unwrap(),
+            sample_items()
+        );
+        assert!(notices.is_empty(), "received: {notices:?}");
+    }
+
+    #[test]
+    fn vault_get_prints_the_value_alone_and_the_rest_on_the_side() {
+        let get = |field: &str, json| Command::VaultGet {
+            item: "GitHub".into(),
+            field: field.into(),
+            json,
+        };
+        let unlocked = Response::Vault(sample_vault(VaultState::Unlocked));
+
+        let (result, sent, notices) = converse(
+            &get("password", false),
+            &[unlocked.clone(), sample_field("password", "hunter2", None)],
+        );
+        assert_eq!(result.unwrap(), "hunter2\n");
+        assert!(
+            sent.ends_with(
+                "{\"version\":1,\"request\":\"vault-get\",\"item\":\"GitHub\",\"field\":\"password\"}\n"
+            ),
+            "received: {sent}"
+        );
+        assert!(notices.is_empty(), "received: {notices:?}");
+
+        let code = sample_field("totp", "492039", Some(17));
+        let (result, _, notices) = converse(&get("totp", false), &[unlocked.clone(), code.clone()]);
+        assert_eq!(result.unwrap(), "492039\n");
+        assert_eq!(notices, ["The code is good for 17 more seconds."]);
+
+        let (result, _, notices) = converse(&get("totp", true), &[unlocked, code]);
+        let printed: serde_json::Value = serde_json::from_str(&result.unwrap()).unwrap();
+        assert_eq!(printed["value"], "492039");
+        assert_eq!(printed["seconds_remaining"], 17);
+        assert!(
+            notices.is_empty(),
+            "(--json): expected everything on stdout | received: {notices:?}"
+        );
+
+        let locked = Response::Vault(sample_vault(VaultState::Locked));
+        let (_, _, notices) =
+            converse(&get("password", false), &[locked, sample_field("password", "x", None)]);
+        assert_eq!(notices, [UNLOCK_NOTICE]);
+    }
+
+    #[test]
+    fn a_value_line_is_the_value_and_one_newline() {
+        let Response::VaultField(field) = sample_field("notes", "two\nlines", None) else {
+            panic!("expected a field");
+        };
+        let line = value_line(&field);
+        assert_eq!(line.as_str(), "two\nlines\n");
+        assert_eq!(line.capacity(), line.len(), "(value line): expected no room to grow into");
+    }
+
+    #[test]
+    fn a_request_an_older_agent_does_not_know_says_to_restart_it() {
+        let unlocked = Response::Vault(sample_vault(VaultState::Unlocked));
+        let unknown = Response::Error(ControlError::new(
+            ErrorCode::UnknownRequest,
+            "(control request): expected one of status | stop | received: \"vault-items\"",
+        ));
+        let list = Command::VaultList { search: None, json: false };
+
+        let (result, _, _) = converse(&list, &[unlocked, unknown]);
+
+        assert_eq!(
+            result.unwrap_err().to_string(),
+            "(control request): expected one of status | stop | received: \"vault-items\"\n\
+             The agent is older than this chaveiro. Restart it to use this command: \
+             `chaveiro stop`, then start `chaveiro-agent` again."
+        );
     }
 
     fn sample_vault(state: VaultState) -> VaultStatus {

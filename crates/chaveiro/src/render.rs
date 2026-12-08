@@ -11,8 +11,8 @@ use std::path::Path;
 use chaveiro_platform::autostart::AutostartState;
 use chaveiro_platform::paths::Endpoint;
 use chaveiro_proto::{
-    AuditAction, AuditOutcome, AuditRecord, DaemonStatus, Problem, SshKey, SshKeyState, VaultState,
-    VaultStatus,
+    AuditAction, AuditOutcome, AuditRecord, DaemonStatus, Problem, SHORT_ITEM_ID_LENGTH, SshKey,
+    SshKeyState, VaultItem, VaultItemType, VaultState, VaultStatus,
 };
 
 /// How to decorate the text.
@@ -248,6 +248,45 @@ pub fn vault_locked(vault: &VaultStatus) -> String {
         VaultState::LoggedOut => "No account is logged in: there is nothing to lock.\n".to_owned(),
         VaultState::Locked | VaultState::Unlocked => "The vault is locked.\n".to_owned(),
     }
+}
+
+/// A vault item's kind, in a word or two.
+const fn item_type_words(item_type: VaultItemType) -> &'static str {
+    match item_type {
+        VaultItemType::Login => "login",
+        VaultItemType::SecureNote => "note",
+        VaultItemType::Card => "card",
+        VaultItemType::Identity => "identity",
+        VaultItemType::SshKey => "ssh key",
+        VaultItemType::BankAccount => "bank account",
+        VaultItemType::DriversLicense => "licence",
+        VaultItemType::Passport => "passport",
+        VaultItemType::Other => "other",
+    }
+}
+
+/// `chaveiro vault list [<search>]`. The id is cut to the length `vault get` still takes.
+#[must_use]
+pub fn vault_items(style: Style, items: &[VaultItem], search: Option<&str>) -> String {
+    if items.is_empty() {
+        return match search {
+            Some(search) => format!("No item of the vault matches \"{search}\".\n"),
+            None => "The vault has no items.\n".to_owned(),
+        };
+    }
+    let header = ["NAME", "TYPE", "SUBTITLE", "ID"];
+    let mut rows =
+        vec![header.iter().map(|title| ((*title).to_owned(), Some(Tone::Dim))).collect()];
+    for item in items {
+        let short_id: String = item.id.chars().take(SHORT_ITEM_ID_LENGTH).collect();
+        rows.push(vec![
+            (item.name.clone(), Some(Tone::Strong)),
+            (item_type_words(item.item_type).to_owned(), None),
+            (item.subtitle.clone().unwrap_or_default(), None),
+            (short_id, Some(Tone::Dim)),
+        ]);
+    }
+    table(style, &rows)
 }
 
 /// How much of the daemon's self-protection is in effect. The names are in `--json`.
@@ -631,6 +670,55 @@ mod tests {
             "Logged out: the account's offline copy and session are off this device.\n"
         );
         assert_eq!(vault_synced(&unlocked), "Vault synced: 2 SSH keys at hand.\n");
+    }
+
+    #[test]
+    fn vault_items_are_listed_in_columns_with_a_short_id() {
+        let items = [
+            VaultItem {
+                id: "0b9c1a6e-5f43-4d0a-9c1e-2a7f3b8d4e10".into(),
+                name: "GitHub".into(),
+                item_type: VaultItemType::Login,
+                subtitle: Some("ana".into()),
+                uris: vec!["https://github.com".into()],
+            },
+            VaultItem {
+                id: "7f1e2d3c-0000-4000-8000-000000000001".into(),
+                name: "deploy".into(),
+                item_type: VaultItemType::SshKey,
+                subtitle: None,
+                uris: Vec::new(),
+            },
+        ];
+        assert_eq!(
+            vault_items(Style::PLAIN, &items, None),
+            "NAME    TYPE     SUBTITLE  ID\n\
+             GitHub  login    ana       0b9c1a6e\n\
+             deploy  ssh key            7f1e2d3c\n"
+        );
+        assert_eq!(vault_items(Style::PLAIN, &[], None), "The vault has no items.\n");
+        assert_eq!(
+            vault_items(Style::PLAIN, &[], Some("gitlab")),
+            "No item of the vault matches \"gitlab\".\n"
+        );
+    }
+
+    #[test]
+    fn every_item_type_has_words() {
+        let cases = [
+            (VaultItemType::Login, "login"),
+            (VaultItemType::SecureNote, "note"),
+            (VaultItemType::Card, "card"),
+            (VaultItemType::Identity, "identity"),
+            (VaultItemType::SshKey, "ssh key"),
+            (VaultItemType::BankAccount, "bank account"),
+            (VaultItemType::DriversLicense, "licence"),
+            (VaultItemType::Passport, "passport"),
+            (VaultItemType::Other, "other"),
+        ];
+        for (item_type, words) in cases {
+            assert_eq!(item_type_words(item_type), words);
+        }
     }
 
     #[test]

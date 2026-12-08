@@ -21,6 +21,10 @@ Commands:
   vault unlock        Unlock the vault; the agent asks for the master password
   vault lock          Lock the vault and every key it holds
   vault sync          Bring the vault from the server now
+  vault list [<search>]
+                      The items of the vault, without their secrets
+  vault get <item> [<field>]
+                      Print one field of an item: password unless named
   vault login [<email>]
                       Log in on this device; the agent asks for the master password
   vault logout        Remove the account from this device
@@ -32,7 +36,8 @@ Commands:
   autostart disable   Stop starting it at login (a running agent keeps running)
 
 Options:
-      --json          Print machine-readable JSON (status, ssh keys, vault, log)
+      --json          Print machine-readable JSON (status, ssh keys, vault, vault list,
+                      vault get, log)
       --public        Print the public keys as authorized_keys lines (ssh keys)
   -n, --lines <n>     How many log entries to show (log; default 20)
       --accept-kdf-change
@@ -44,6 +49,9 @@ Options:
 
 /// How many log entries `chaveiro log` shows unless told otherwise.
 pub const DEFAULT_LOG_LINES: u32 = 20;
+
+/// The field `chaveiro vault get` prints unless told otherwise.
+pub const DEFAULT_VAULT_FIELD: &str = "password";
 
 /// What the user asked for.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -89,6 +97,22 @@ pub enum Command {
     VaultLogout,
     /// `chaveiro vault sync`.
     VaultSync,
+    /// `chaveiro vault list [<search>]`.
+    VaultList {
+        /// Text the name, the subtitle or a URI has to contain.
+        search: Option<String>,
+        /// Print JSON.
+        json: bool,
+    },
+    /// `chaveiro vault get <item> [<field>]`.
+    VaultGet {
+        /// The item's id or name.
+        item: String,
+        /// The field to print.
+        field: String,
+        /// Print JSON: the value with the item and, for a TOTP code, how long it lasts.
+        json: bool,
+    },
     /// `chaveiro log`.
     Log {
         /// How many entries.
@@ -128,8 +152,8 @@ pub enum KeysFormat {
 
 /// Every command, for the error that answers an unknown one.
 const COMMANDS: &str = "status | ssh keys | ssh lock [<key>] | ssh setup | \
-                        vault [unlock | lock | sync | login [<email>] | logout] | log | reload | \
-                        stop | \
+                        vault [unlock | lock | sync | list [<search>] | get <item> [<field>] | \
+                        login [<email>] | logout] | log | reload | stop | \
                         autostart [enable | disable]";
 
 fn option_misplaced(option: &str, belongs_to: &str, words: &[String]) -> String {
@@ -201,6 +225,18 @@ pub fn parse(arguments: impl IntoIterator<Item = OsString>) -> Result<Command, S
         }
         ["vault", "logout"] => Command::VaultLogout,
         ["vault", "sync"] => Command::VaultSync,
+        ["vault", "list"] => Command::VaultList { search: None, json },
+        ["vault", "list", search] => {
+            Command::VaultList { search: Some((*search).to_owned()), json }
+        }
+        ["vault", "get", item] => Command::VaultGet {
+            item: (*item).to_owned(),
+            field: DEFAULT_VAULT_FIELD.to_owned(),
+            json,
+        },
+        ["vault", "get", item, field] => {
+            Command::VaultGet { item: (*item).to_owned(), field: (*field).to_owned(), json }
+        }
         ["log"] => Command::Log { lines: lines.unwrap_or(DEFAULT_LOG_LINES), json },
         ["reload"] => Command::Reload,
         ["stop"] => Command::Stop,
@@ -221,10 +257,16 @@ pub fn parse(arguments: impl IntoIterator<Item = OsString>) -> Result<Command, S
         Command::Status { .. }
             | Command::SshKeys { .. }
             | Command::VaultStatus { .. }
+            | Command::VaultList { .. }
+            | Command::VaultGet { .. }
             | Command::Log { .. }
     );
     if json && !takes_json {
-        return Err(option_misplaced("--json", "status, ssh keys, vault or log", &words));
+        return Err(option_misplaced(
+            "--json",
+            "status, ssh keys, vault, vault list, vault get or log",
+            &words,
+        ));
     }
     if public && !matches!(command, Command::SshKeys { .. }) {
         return Err(option_misplaced("--public", "ssh keys", &words));
@@ -248,7 +290,21 @@ mod tests {
 
     #[test]
     fn every_command_is_recognized() {
-        let cases: [(&[&str], Command); 24] = [
+        let get = |item: &str, field: &str, json| Command::VaultGet {
+            item: item.into(),
+            field: field.into(),
+            json,
+        };
+        let cases: [(&[&str], Command); 30] = [
+            (&["vault", "list"], Command::VaultList { search: None, json: false }),
+            (
+                &["vault", "list", "git hub", "--json"],
+                Command::VaultList { search: Some("git hub".into()), json: true },
+            ),
+            (&["vault", "get", "GitHub"], get("GitHub", DEFAULT_VAULT_FIELD, false)),
+            (&["vault", "get", "GitHub", "totp"], get("GitHub", "totp", false)),
+            (&["--json", "vault", "get", "GitHub", "totp"], get("GitHub", "totp", true)),
+            (&["vault", "get", "Bank", "PIN code"], get("Bank", "PIN code", false)),
             (&["vault", "login"], Command::VaultLogin { email: None, accept_kdf_change: false }),
             (
                 &["vault", "login", "ana@example.com", "--accept-kdf-change"],
@@ -315,9 +371,16 @@ mod tests {
     fn unknown_command_names_the_known_ones() {
         assert_eq!(
             parse_all(&["ssh", "unlock"]).unwrap_err(),
-            "(command): expected status | ssh keys | ssh lock [<key>] | ssh setup | vault [unlock | lock | sync | login [<email>] | logout] | log | reload | stop | autostart [enable | disable] | received: \"ssh unlock\""
+            "(command): expected status | ssh keys | ssh lock [<key>] | ssh setup | vault [unlock | lock | sync | list [<search>] | get <item> [<field>] | login [<email>] | logout] | log | reload | stop | autostart [enable | disable] | received: \"ssh unlock\""
         );
         assert!(parse_all(&["vault", "open"]).unwrap_err().contains("received: \"vault open\""));
+        // An item is required, and one field at a time.
+        assert!(parse_all(&["vault", "get"]).unwrap_err().contains("received: \"vault get\""));
+        assert!(
+            parse_all(&["vault", "get", "a", "b", "c"])
+                .unwrap_err()
+                .contains("received: \"vault get a b c\"")
+        );
         assert!(
             parse_all(&["autostart", "now"]).unwrap_err().contains("received: \"autostart now\"")
         );
@@ -351,11 +414,11 @@ mod tests {
     fn option_on_a_command_that_ignores_it_is_refused() {
         assert_eq!(
             parse_all(&["stop", "--json"]).unwrap_err(),
-            "(--json): expected it with status, ssh keys, vault or log | received: it with \"stop\""
+            "(--json): expected it with status, ssh keys, vault, vault list, vault get or log | received: it with \"stop\""
         );
         assert_eq!(
             parse_all(&["vault", "unlock", "--json"]).unwrap_err(),
-            "(--json): expected it with status, ssh keys, vault or log | received: it with \"vault unlock\""
+            "(--json): expected it with status, ssh keys, vault, vault list, vault get or log | received: it with \"vault unlock\""
         );
         assert_eq!(
             parse_all(&["status", "--public"]).unwrap_err(),
@@ -386,6 +449,8 @@ mod tests {
             "vault unlock",
             "vault lock",
             "vault sync",
+            "vault list [<search>]",
+            "vault get <item> [<field>]",
             "vault login [<email>]",
             "vault logout",
             "--accept-kdf-change",

@@ -29,11 +29,31 @@ const MAX_TOKEN_PARTS: usize = 16;
 ///
 /// A credential holds at most [`MAX_SECRET_LENGTH`] bytes, the limit of Windows Credential
 /// Manager, and a session with a long access token is larger. So a token is stored in
-/// numbered parts, `vault.<name>.0`, `vault.<name>.1` and so on, behind a first line that
-/// says how long the whole is. A token whose parts do not add up to that length was
-/// written halfway; it reads as absent, which costs the user a login and nothing else.
+/// numbered parts, `vault.<copy>.<name>.0`, `vault.<copy>.<name>.1` and so on, behind a
+/// first line that says how long the whole is. A token whose parts do not add up to that
+/// length was written halfway; it reads as absent, which costs the user a login and
+/// nothing else.
+///
+/// `<copy>` names the offline copy the tokens were issued for, after the directory that
+/// holds it. Credential Manager is one store per user, so without it two daemons that
+/// run with directories of their own would share a session and log each other out.
 pub struct CredentialTokenStore {
     credentials: Box<dyn CredentialStore>,
+    copy: String,
+}
+
+/// A name for `directory` that is the same on every run and fits a credential name:
+/// 64-bit FNV-1a over the path as it was given, in hexadecimal. It tells directories
+/// apart; it protects nothing.
+fn copy_name(directory: &Path) -> String {
+    const OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
+    const PRIME: u64 = 0x0000_0100_0000_01b3;
+    let hash = directory
+        .as_os_str()
+        .as_encoded_bytes()
+        .iter()
+        .fold(OFFSET_BASIS, |hash, byte| (hash ^ u64::from(*byte)).wrapping_mul(PRIME));
+    format!("{hash:016x}")
 }
 
 impl std::fmt::Debug for CredentialTokenStore {
@@ -43,14 +63,14 @@ impl std::fmt::Debug for CredentialTokenStore {
 }
 
 impl CredentialTokenStore {
-    /// Keeps tokens in `credentials`.
+    /// Keeps in `credentials` the tokens of the offline copy in `cache_directory`.
     #[must_use]
-    pub fn new(credentials: Box<dyn CredentialStore>) -> Self {
-        Self { credentials }
+    pub fn new(credentials: Box<dyn CredentialStore>, cache_directory: &Path) -> Self {
+        Self { credentials, copy: copy_name(cache_directory) }
     }
 
-    fn part_name(name: &str, part: usize) -> String {
-        format!("vault.{name}.{part}")
+    fn part_name(&self, name: &str, part: usize) -> String {
+        format!("vault.{}.{name}.{part}", self.copy)
     }
 }
 
@@ -64,7 +84,7 @@ impl TokenStore for CredentialTokenStore {
         for part in 0..MAX_TOKEN_PARTS {
             let found = self
                 .credentials
-                .get(&Self::part_name(name, part))
+                .get(&self.part_name(name, part))
                 .map_err(|error| store_error(&error))?;
             let Some(bytes) = found else { break };
             stored.extend_from_slice(bytes.expose());
@@ -97,14 +117,14 @@ impl TokenStore for CredentialTokenStore {
         }
         for (part, bytes) in parts.iter().enumerate() {
             self.credentials
-                .set(&Self::part_name(name, part), bytes)
+                .set(&self.part_name(name, part), bytes)
                 .map_err(|error| store_error(&error))?;
         }
         // A shorter token than the one before leaves parts behind.
         for part in parts.len()..MAX_TOKEN_PARTS {
             let removed = self
                 .credentials
-                .delete(&Self::part_name(name, part))
+                .delete(&self.part_name(name, part))
                 .map_err(|error| store_error(&error))?;
             if !removed {
                 break;
@@ -118,7 +138,7 @@ impl TokenStore for CredentialTokenStore {
         // may have left one.
         for part in 0..MAX_TOKEN_PARTS {
             self.credentials
-                .delete(&Self::part_name(name, part))
+                .delete(&self.part_name(name, part))
                 .map_err(|error| store_error(&error))?;
         }
         Ok(())
@@ -178,7 +198,7 @@ impl ClientAccount {
             UreqTransport::new(),
             server,
             cache_directory,
-            CredentialTokenStore::new(credentials),
+            CredentialTokenStore::new(credentials, cache_directory),
             SystemClock,
             system_rng(),
         )
@@ -382,7 +402,17 @@ mod tests {
         }
 
         fn tokens(&self) -> CredentialTokenStore {
-            CredentialTokenStore::new(self.credentials())
+            CredentialTokenStore::new(self.credentials(), &self.cache_directory())
+        }
+
+        /// Where the offline copy of this scratch would live.
+        fn cache_directory(&self) -> PathBuf {
+            self.0.join("vault")
+        }
+
+        /// The credential that holds part `part` of the session of this scratch's copy.
+        fn session_part(&self, part: usize) -> String {
+            format!("vault.{}.session.{part}", copy_name(&self.cache_directory()))
         }
     }
 
@@ -422,9 +452,9 @@ mod tests {
 
         assert_eq!(stored(&tokens, "session").as_deref(), Some(b"short".as_slice()));
         let credentials = scratch.credentials();
-        assert!(credentials.get("vault.session.0").unwrap().is_some());
+        assert!(credentials.get(&scratch.session_part(0)).unwrap().is_some());
         for part in 1..4 {
-            let name = format!("vault.session.{part}");
+            let name = scratch.session_part(part);
             assert!(
                 credentials.get(&name).unwrap().is_none(),
                 "({name}): expected it removed | received: still stored"
@@ -440,14 +470,49 @@ mod tests {
         let credentials = scratch.credentials();
 
         // The last part never made it.
-        assert!(credentials.delete("vault.session.2").unwrap());
+        assert!(credentials.delete(&scratch.session_part(2)).unwrap());
         assert_eq!(stored(&tokens, "session"), None);
 
         // Something that is not a token at all.
-        credentials.set("vault.session.0", b"no length line").unwrap();
+        credentials.set(&scratch.session_part(0), b"no length line").unwrap();
         assert_eq!(stored(&tokens, "session"), None);
-        credentials.set("vault.session.0", b"many\nbytes").unwrap();
+        credentials.set(&scratch.session_part(0), b"many\nbytes").unwrap();
         assert_eq!(stored(&tokens, "session"), None);
+    }
+
+    /// Regression: on Windows every daemon of a user kept its session under one name, so
+    /// a second daemon with directories of its own took over the session of the first.
+    #[test]
+    fn the_tokens_of_two_offline_copies_do_not_meet_in_one_credential_store() {
+        let scratch = Scratch::new("token-copies");
+        let first = CredentialTokenStore::new(scratch.credentials(), &scratch.0.join("first"));
+        let second = CredentialTokenStore::new(scratch.credentials(), &scratch.0.join("second"));
+
+        first.set("session", b"session of the first").unwrap();
+        assert_eq!(stored(&second, "session"), None);
+        second.set("session", b"session of the second").unwrap();
+        second.delete("session").unwrap();
+
+        assert_eq!(stored(&first, "session").as_deref(), Some(b"session of the first".as_slice()));
+        // The same directory finds its tokens again on the next start.
+        let again = CredentialTokenStore::new(scratch.credentials(), &scratch.0.join("first"));
+        assert_eq!(stored(&again, "session").as_deref(), Some(b"session of the first".as_slice()));
+    }
+
+    #[test]
+    fn a_copy_is_named_the_same_on_every_run_and_fits_a_credential_name() {
+        // The published FNV-1a test vectors.
+        assert_eq!(copy_name(Path::new("")), "cbf29ce484222325");
+        assert_eq!(copy_name(Path::new("a")), "af63dc4c8601ec8c");
+        assert_eq!(copy_name(Path::new("foobar")), "85944171f73967e8");
+        assert_ne!(copy_name(Path::new("/cache/one")), copy_name(Path::new("/cache/two")));
+
+        let longest = format!("vault.{}.remember-device.{}", copy_name(Path::new("x")), 15);
+        assert!(
+            longest.len() <= chaveiro_platform::credentials::MAX_NAME_LENGTH,
+            "(credential name): expected at most 64 bytes | received: {} in {longest}",
+            longest.len()
+        );
     }
 
     #[test]
@@ -462,7 +527,7 @@ mod tests {
 
         assert_eq!(stored(&tokens, "session"), None);
         assert_eq!(stored(&tokens, "remember-device").as_deref(), Some(b"device-token".as_slice()));
-        assert!(scratch.credentials().get("vault.session.1").unwrap().is_none());
+        assert!(scratch.credentials().get(&scratch.session_part(1)).unwrap().is_none());
     }
 
     #[test]

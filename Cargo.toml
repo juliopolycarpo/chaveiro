@@ -72,6 +72,9 @@ signature = { version = "3", default-features = false }
 slint = { version = "=1.19.1", default-features = false, features = [
     "std",
     "backend-winit",
+    # The dialog needs to know when its window becomes the active one, which Slint does not
+    # expose to the UI; the winit events say so.
+    "unstable-winit-030",
     "renderer-software",
     "accessibility",
     "compat-1-2",

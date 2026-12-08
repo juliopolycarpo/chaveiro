@@ -236,8 +236,18 @@ export component PromptWindow inherits Window {
     // is handed to the host, so it lives here only while it is being typed.
     private property <string> typed;
 
-    // Whether the approving buttons answer: not while a list that must be read is unread.
-    private property <bool> approvable: !root.must-read-to-end || !root.list-overflows || root.read-to-end;
+    // False for a moment after the window appears, while the approving buttons do nothing:
+    // a click aimed at the window below must not answer a question nobody has read.
+    // True when the host says nothing, so a window shown without it is not left disabled.
+    in property <bool> armed: true;
+    // False for a moment after the window appears and after each time it is raised, while
+    // Enter does nothing: a key already on its way lands on whatever has the focus. Typing,
+    // and refusing by button or Escape, are never held.
+    in property <bool> keys-armed: true;
+
+    // Whether the approving buttons answer: not while a list that must be read is unread,
+    // and not during the hold above. The two compose, and either one alone keeps them off.
+    private property <bool> approvable: (!root.must-read-to-end || !root.list-overflows || root.read-to-end) && root.armed;
     private property <length> line-step: 40px;
     private property <length> page-step: max(root.line-step, facts-view.height - root.line-step);
 
@@ -279,6 +289,15 @@ export component PromptWindow inherits Window {
         // Page Up and Down scroll the list from anywhere. They are caught before the
         // focused control sees them, because the password field would take them.
         capture-key-pressed(event) => {
+            // Enter and Space answer through the focused button, and Enter submits the
+            // password field. They do nothing during the hold, and a key held down since
+            // before the dialog appeared does not keep repeating into an answer after it.
+            // Space is left alone when there is a password field, where it types a space,
+            // and Enter on the deny button refuses, which is never held.
+            if ((event.text == Key.Return || (event.text == " " && !root.ask-secret))
+                && (event.repeat || (!root.keys-armed && !deny-button.has-focus))) {
+                return accept;
+            }
             if (event.text == Key.PageDown && root.list-overflows) {
                 root.scroll-list-by(root.page-step);
                 return accept;

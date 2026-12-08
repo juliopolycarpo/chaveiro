@@ -9,6 +9,7 @@ use std::fs::File;
 use std::io::{self, BufReader, Stdout};
 use std::path::Path;
 use std::process::ExitCode;
+use std::rc::Rc;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -18,9 +19,11 @@ use chaveiro_platform::memory::{HardeningScope, harden_process};
 use chaveiro_platform::screen;
 use chaveiro_prompt::arguments::{self, Invocation};
 use chaveiro_prompt::attention;
+use chaveiro_prompt::grace::{self, Grace, Input};
 use chaveiro_prompt::session::{Session, Step};
 use chaveiro_prompt::view::{self, PromptView};
 use chaveiro_prompt_proto::{PROTOCOL_VERSION, PromptRequest, Verdict, read_message};
+use slint::winit_030::{EventResult, WinitWindowAccessor, winit::event::WindowEvent};
 use slint::{
     CloseRequestResponse, ComponentHandle, ModelRc, SharedString, Timer, TimerMode, VecModel,
 };
@@ -92,6 +95,9 @@ fn ask(request_file: Option<&Path>) -> Result<(), String> {
         .map_err(|error| format!("(window): expected it to open | received: {error}"))?;
     let prompt_view = view::describe(&request);
     show_view(&window, &prompt_view);
+    // Held from the first frame; the first turn of the event loop starts the clock.
+    window.set_armed(false);
+    window.set_keys_armed(false);
     let work_area = screen::active_work_area();
     window.set_height_limit(view::dialog_height_limit(
         work_area.as_ref().map(screen::WorkArea::logical_height),
@@ -131,7 +137,7 @@ fn ask(request_file: Option<&Path>) -> Result<(), String> {
     let dialog = Arc::new(Dialog {
         window: window.as_weak(),
         session: Mutex::new(Session::new(&request, io::stdout(), from_daemon)),
-        shown: Instant::now(),
+        grace: Mutex::new(Grace::new(Instant::now())),
         decline_label: prompt_view.decline_label,
         failure: Mutex::new(None),
     });
@@ -166,12 +172,35 @@ fn ask(request_file: Option<&Path>) -> Result<(), String> {
     });
     dialog.show_time_left(timeout.saturating_sub(received.elapsed()));
 
-    // Runs on the first turn of the event loop, when the window exists.
+    // Approving input is held back for a moment after the window appears, and keys again
+    // each time it becomes the active window. One timer shows when the hold ends; starting
+    // it again moves that moment.
+    let hold_timer = Rc::new(Timer::default());
+    window.window().on_winit_window_event({
+        let dialog = Arc::clone(&dialog);
+        let hold_timer = Rc::clone(&hold_timer);
+        move |_, event| {
+            if let WindowEvent::Focused(true) = event {
+                dialog.grace().window_activated(Instant::now());
+                dialog.show_hold(&hold_timer);
+            }
+            EventResult::Propagate
+        }
+    });
+
+    // Runs on the first turn of the event loop, when the window exists and its first frame
+    // is about to be drawn: the hold counts from here, not from setting the window up.
     let requester = attention::requester_to_follow(&request);
-    Timer::single_shot(Duration::ZERO, move || {
-        if requester.is_some_and(user_is_waiting_for) {
-            // The window stays on top either way; without the keyboard it waits for a click.
-            let _ = screen::take_keyboard();
+    Timer::single_shot(Duration::ZERO, {
+        let dialog = Arc::clone(&dialog);
+        let hold_timer = Rc::clone(&hold_timer);
+        move || {
+            dialog.grace().restart(Instant::now());
+            dialog.show_hold(&hold_timer);
+            if requester.is_some_and(user_is_waiting_for) {
+                // The window stays on top either way; without the keyboard it waits for a click.
+                let _ = screen::take_keyboard();
+            }
         }
     });
 
@@ -280,8 +309,8 @@ fn listen_for_verdicts(dialog: &Arc<Dialog>) -> Result<(), String> {
 struct Dialog {
     window: slint::Weak<PromptWindow>,
     session: Mutex<Session<Stdout>>,
-    /// When the window was put on screen.
-    shown: Instant,
+    /// When approving input starts to count; see [`grace`].
+    grace: Mutex<Grace>,
     /// The word on the button that refuses, before the countdown is added to it.
     decline_label: &'static str,
     /// Why the prompter failed, when it did.
@@ -291,14 +320,37 @@ struct Dialog {
 impl Dialog {
     fn approve(&self, secret: &SharedString, burst: bool) {
         let Some(window) = self.window.upgrade() else { return };
+        // The window disables its approving buttons and swallows Enter during the hold, so
+        // this only catches what gets past them. It cannot tell a click from a key, so it
+        // enforces the part of the hold that covers both. The answer is dropped, not kept:
+        // the user presses Enter again, and what they typed stays.
+        if !self.grace().admits(Input::ApproveByClick, Instant::now()) {
+            return;
+        }
         let retention_index = usize::try_from(window.get_retention_index()).unwrap_or(0);
-        let step = self.session().approve(
-            secret.as_str().to_owned(),
-            retention_index,
-            burst,
-            self.shown.elapsed(),
-        );
+        let step = self.session().approve(secret.as_str().to_owned(), retention_index, burst);
         self.act(step);
+    }
+
+    fn grace(&self) -> std::sync::MutexGuard<'_, Grace> {
+        self.grace.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Gives the window the state of the hold now, and again when it ends.
+    ///
+    /// Call it after starting or moving the hold: `timer` fires when it is over, and is
+    /// started again if the hold is.
+    fn show_hold(self: &Arc<Self>, timer: &Timer) {
+        self.show_armed();
+        let dialog = Arc::clone(self);
+        timer.start(TimerMode::SingleShot, grace::HOLD, move || dialog.show_armed());
+    }
+
+    fn show_armed(&self) {
+        let Some(window) = self.window.upgrade() else { return };
+        let (now, grace) = (Instant::now(), self.grace());
+        window.set_armed(grace.clicks_are_armed(now));
+        window.set_keys_armed(grace.keys_are_armed(now));
     }
 
     fn deny(&self) {

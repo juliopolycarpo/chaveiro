@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+﻿// SPDX-License-Identifier: GPL-3.0-or-later
 
 //! One conversation with the daemon: what each thing the user does, and each verdict the
 //! daemon sends, leads to.
@@ -8,17 +8,10 @@
 //! window.
 
 use std::io::{self, Write};
-use std::time::Duration;
 
 use chaveiro_prompt_proto::{
     Ask, Decision, PromptRequest, PromptResponse, Secret, Verdict, write_message,
 };
-
-/// How long a yes/no dialog ignores approval after it appears.
-///
-/// The dialog opens over whatever the user was doing. A key already on its way down, or a
-/// click aimed at the window underneath, must not approve a request nobody has read yet.
-pub const ARMING_DELAY: Duration = Duration::from_millis(400);
 
 /// What the window does next.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -73,17 +66,17 @@ impl<W: Write> Session<W> {
         }
     }
 
-    /// The user approved, `shown_for` after the window appeared.
+    /// The user approved.
     ///
     /// `secret` is what the password field held and `retention_index` the selected
-    /// retention. An approval that comes too soon, without a secret the request asked for,
-    /// or while an earlier answer is being checked does not count.
+    /// retention. An approval without a secret the request asked for, or while an earlier
+    /// answer is being checked, does not count. The moment after the window appears, when
+    /// approving is held back, is the window's to enforce (see [`crate::grace`]).
     pub fn approve(
         &mut self,
         secret: String,
         retention_index: usize,
         burst: bool,
-        shown_for: Duration,
     ) -> io::Result<Step> {
         let secret = Secret::new(secret);
         if self.phase != Phase::Asking {
@@ -95,9 +88,6 @@ impl<W: Write> Session<W> {
             }
             Some(secret)
         } else {
-            if shown_for < ARMING_DELAY {
-                return Ok(Step::Stay);
-            }
             None
         };
         let response = PromptResponse {
@@ -164,8 +154,6 @@ mod tests {
 
     use super::*;
 
-    const READ: Duration = Duration::from_secs(2);
-
     fn request(ask: Ask) -> PromptRequest {
         PromptRequest {
             version: PROTOCOL_VERSION,
@@ -204,7 +192,7 @@ mod tests {
     fn approving_a_yes_or_no_request_answers_and_finishes() {
         let mut session = Session::new(&request(Ask::Confirm), Vec::new(), true);
 
-        let step = session.approve(String::new(), 1, false, READ);
+        let step = session.approve(String::new(), 1, false);
 
         assert_eq!(step.ok(), Some(Step::Finish));
         assert_eq!(
@@ -220,28 +208,10 @@ mod tests {
     }
 
     #[test]
-    fn approval_before_the_dialog_could_be_read_does_not_count() {
-        let mut session = Session::new(&request(Ask::Confirm), Vec::new(), true);
-
-        let early =
-            session.approve(String::new(), 0, false, ARMING_DELAY - Duration::from_millis(1));
-        assert_eq!(early.ok(), Some(Step::Stay));
-        assert_eq!(written(&session), []);
-
-        let burst = session.approve(String::new(), 0, true, Duration::ZERO);
-        assert_eq!(burst.ok(), Some(Step::Stay));
-        assert_eq!(written(&session), []);
-
-        let on_time = session.approve(String::new(), 0, false, ARMING_DELAY);
-        assert_eq!(on_time.ok(), Some(Step::Finish));
-        assert_eq!(written(&session).len(), 1);
-    }
-
-    #[test]
     fn burst_approval_is_marked_in_the_answer() {
         let mut session = Session::new(&request(Ask::Confirm), Vec::new(), true);
 
-        let step = session.approve(String::new(), 2, true, READ);
+        let step = session.approve(String::new(), 2, true);
 
         assert_eq!(step.ok(), Some(Step::Finish));
         assert_eq!(written(&session).first().map(|response| response.burst), Some(true));
@@ -251,8 +221,7 @@ mod tests {
     fn typed_secret_is_sent_at_once_and_waits_for_the_verdict() {
         let mut session = Session::new(&request(Ask::Passphrase), Vec::new(), true);
 
-        // Typing is slower than any stray key, so a secret needs no arming delay.
-        let step = session.approve("hunter2".into(), 2, false, Duration::ZERO);
+        let step = session.approve("hunter2".into(), 2, false);
 
         assert_eq!(step.ok(), Some(Step::AwaitVerdict));
         let responses = written(&session);
@@ -265,7 +234,7 @@ mod tests {
     fn empty_secret_is_not_an_answer() {
         let mut session = Session::new(&request(Ask::MasterPassword), Vec::new(), true);
 
-        let step = session.approve(String::new(), 0, false, READ);
+        let step = session.approve(String::new(), 0, false);
 
         assert_eq!(step.ok(), Some(Step::Stay));
         assert_eq!(written(&session), []);
@@ -274,12 +243,12 @@ mod tests {
     #[test]
     fn refused_secret_is_asked_again_and_the_second_answer_is_sent() {
         let mut session = Session::new(&request(Ask::Passphrase), Vec::new(), true);
-        assert_eq!(session.approve("wrong".into(), 0, false, READ).ok(), Some(Step::AwaitVerdict));
+        assert_eq!(session.approve("wrong".into(), 0, false).ok(), Some(Step::AwaitVerdict));
 
         let refused = session.verdict(Verdict::Rejected { message: "Wrong passphrase.".into() });
         assert_eq!(refused, Step::AskAgain { message: "Wrong passphrase.".into() });
 
-        assert_eq!(session.approve("right".into(), 0, false, READ).ok(), Some(Step::AwaitVerdict));
+        assert_eq!(session.approve("right".into(), 0, false).ok(), Some(Step::AwaitVerdict));
         assert_eq!(session.verdict(Verdict::Accepted), Step::Finish);
         let secrets: Vec<Option<String>> = written(&session)
             .iter()
@@ -291,9 +260,9 @@ mod tests {
     #[test]
     fn second_approval_while_the_first_is_checked_does_not_count() {
         let mut session = Session::new(&request(Ask::Passphrase), Vec::new(), true);
-        assert_eq!(session.approve("one".into(), 0, false, READ).ok(), Some(Step::AwaitVerdict));
+        assert_eq!(session.approve("one".into(), 0, false).ok(), Some(Step::AwaitVerdict));
 
-        let again = session.approve("two".into(), 0, false, READ);
+        let again = session.approve("two".into(), 0, false);
 
         assert_eq!(again.ok(), Some(Step::Stay));
         assert_eq!(written(&session).len(), 1);
@@ -303,7 +272,7 @@ mod tests {
     fn secret_from_a_request_file_finishes_without_a_verdict() {
         let mut session = Session::new(&request(Ask::Passphrase), Vec::new(), false);
 
-        let step = session.approve("hunter2".into(), 0, false, READ);
+        let step = session.approve("hunter2".into(), 0, false);
 
         assert_eq!(step.ok(), Some(Step::Finish));
     }
@@ -330,7 +299,7 @@ mod tests {
     #[test]
     fn closing_while_an_answer_is_checked_sends_no_second_answer() {
         let mut session = Session::new(&request(Ask::Passphrase), Vec::new(), true);
-        assert_eq!(session.approve("one".into(), 0, false, READ).ok(), Some(Step::AwaitVerdict));
+        assert_eq!(session.approve("one".into(), 0, false).ok(), Some(Step::AwaitVerdict));
 
         let step = session.deny();
 
@@ -344,7 +313,7 @@ mod tests {
             let mut session = Session::new(&request(Ask::Passphrase), Vec::new(), true);
             assert_eq!(session.verdict(verdict), Step::Finish);
             // Nothing is answered once the session is over.
-            assert_eq!(session.approve("late".into(), 0, false, READ).ok(), Some(Step::Stay));
+            assert_eq!(session.approve("late".into(), 0, false).ok(), Some(Step::Stay));
             assert_eq!(written(&session), []);
         }
     }
@@ -356,7 +325,7 @@ mod tests {
         let step = session.verdict(Verdict::Rejected { message: "Wrong passphrase.".into() });
 
         assert_eq!(step, Step::Stay);
-        assert_eq!(session.approve("first".into(), 0, false, READ).ok(), Some(Step::AwaitVerdict));
+        assert_eq!(session.approve("first".into(), 0, false).ok(), Some(Step::AwaitVerdict));
     }
 
     /// A pipe whose reader went away.
@@ -376,7 +345,7 @@ mod tests {
     fn answer_that_cannot_be_written_is_an_error_not_an_approval() {
         let mut session = Session::new(&request(Ask::Confirm), ClosedPipe, true);
 
-        let step = session.approve(String::new(), 0, false, READ);
+        let step = session.approve(String::new(), 0, false);
 
         assert_eq!(step.map_err(|error| error.kind()), Err(io::ErrorKind::BrokenPipe));
     }

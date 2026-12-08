@@ -5,7 +5,12 @@
 
 export enum Tone { neutral, good, caution, danger }
 
-export enum Section { vault, keys }
+export enum Section { vault, keys, activity }
+
+export enum ActivityScreen { loading, failed, empty, list }
+
+// What a record did, for its icon.
+export enum ActivityKind { sign, reveal, lock, account, caution }
 
 export enum Screen { connecting, agent-down, no-vault, logged-out, locked, loading, unlocked }
 
@@ -50,6 +55,28 @@ export struct KeyRow {
     state: string,
     policy: string,
     origins: string,
+}
+
+export struct ActivityRow {
+    title: string,
+    // The outcome in a word when it was not a plain success; empty otherwise.
+    outcome: string,
+    // How it was approved, or why it was not.
+    how: string,
+    // What for, who asked and from where, joined by dots.
+    context: string,
+    when: string,
+    tone: Tone,
+    kind: ActivityKind,
+}
+
+export struct ActivityFact {
+    label: string,
+    value: string,
+    // The raw value the log holds, when it differs from the words.
+    note: string,
+    // Reads best in a fixed-width face.
+    mono: bool,
 }
 
 export struct Problem {
@@ -106,6 +133,25 @@ export global App {
     // Some key offers an unlock: the keyboard hint names Space.
     in property <bool> any-key-can-unlock;
 
+    in property <ActivityScreen> activity-screen;
+    in property <string> activity-problem;
+    in property <[ActivityRow]> activity-rows;
+    // Records loaded, how many of them were not allowed, how many pass the filter and the
+    // search.
+    in property <int> activity-total;
+    in property <int> activity-refused;
+    in property <int> activity-visible;
+    // The agent holds records older than the ones loaded.
+    in property <bool> activity-older;
+    in property <int> activity-selected: -1;
+    in property <bool> activity-refused-only;
+    in property <string> activity-empty-text;
+    in property <bool> activity-detail-open;
+    in property <string> activity-detail-title;
+    in property <Tone> activity-detail-tone;
+    in property <ActivityKind> activity-detail-kind;
+    in property <[ActivityFact]> activity-facts;
+
     in property <string> toast;
     in property <Tone> toast-tone;
 }
@@ -129,4 +175,15 @@ export global Actions {
     callback lock-all-keys();
     // Copy the fingerprint (true) or the public key (false) of a key.
     callback copy-key(int, bool);
+
+    callback activity-search(string);
+    // Show only the refused records (true) or all of them (false).
+    callback activity-filter(bool);
+    callback activity-move(int);
+    // Open the detail of the selected record, or of the first.
+    callback activity-open();
+    // Select the row at an index of `App.activity-rows` and open its detail.
+    callback activity-click(int);
+    callback activity-close();
+    callback refresh-activity();
 }

@@ -22,6 +22,9 @@ export global Icons {
     out property <image> sync: @image-url("@chaveiro/icons/sync.svg");
     out property <image> plug: @image-url("@chaveiro/icons/plug.svg");
     out property <image> star: @image-url("@chaveiro/icons/star.svg");
+    out property <image> activity: @image-url("@chaveiro/icons/activity.svg");
+    out property <image> close: @image-url("@chaveiro/icons/close.svg");
+    out property <image> login: @image-url("@chaveiro/icons/login.svg");
 
     // The icon of an item kind.
     public pure function of-kind(kind: Kind) -> image {
@@ -139,14 +142,14 @@ export component Pill inherits Rectangle {
 
     height: 22px;
     border-radius: 11px;
-    background: root.tone == Tone.good ? Theme.good-wash : root.tone == Tone.caution ? Theme.caution-wash : Theme.track;
+    background: root.tone == Tone.good ? Theme.good-wash : root.tone == Tone.caution ? Theme.caution-wash : root.tone == Tone.danger ? Theme.danger-wash : Theme.track;
 
     HorizontalLayout {
         padding-left: 9px;
         padding-right: 9px;
         Text {
             text: root.text;
-            color: root.tone == Tone.good ? Theme.good : root.tone == Tone.caution ? Theme.caution : Theme.muted;
+            color: Tones.color(root.tone);
             font-size: Theme.caption;
             font-weight: 600;
             vertical-alignment: center;

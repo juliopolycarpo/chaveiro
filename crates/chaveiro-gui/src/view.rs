@@ -8,6 +8,7 @@ use std::fmt;
 use chaveiro_proto::VaultItemType;
 use zeroize::Zeroize;
 
+use crate::activity::ActivityFilter;
 use crate::fields::FieldLook;
 use crate::model::{Section, VaultAction};
 
@@ -228,6 +229,104 @@ pub struct KeysView {
     pub any_can_unlock: bool,
 }
 
+/// Which screen of the Activity section is up.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ActivityScreen {
+    /// The records are on their way.
+    Loading,
+    /// The agent did not give them.
+    Failed,
+    /// The log has no records.
+    Empty,
+    /// The records, listed.
+    List,
+}
+
+/// What a record did, for its icon.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ActivityKind {
+    /// A signature.
+    Sign,
+    /// A secret field released.
+    Reveal,
+    /// An unlock or a lock.
+    Lock,
+    /// A login or a logout.
+    Account,
+    /// An attempt to change the agent's keys.
+    Caution,
+}
+
+/// One record in the list.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ActivityRowView {
+    /// How the outcome should read.
+    pub tone: Tone,
+    /// What it did.
+    pub kind: ActivityKind,
+    /// What was done and to what: "Sign with infra".
+    pub title: String,
+    /// The outcome in a word when it was not a plain success; empty otherwise.
+    pub outcome: String,
+    /// How it was approved, or why it was not.
+    pub how: String,
+    /// For what, who asked and from where, joined by dots.
+    pub context: String,
+    /// How long ago: "5m ago".
+    pub when: String,
+}
+
+/// One line of the detail of a record.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ActivityFact {
+    /// What it is.
+    pub label: String,
+    /// The value in plain words.
+    pub value: String,
+    /// The raw value the log holds, under the words, when it differs from them.
+    pub note: String,
+    /// Whether the value reads best in a fixed-width face: a fingerprint or a path.
+    pub mono: bool,
+}
+
+/// The opened record.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ActivityDetailView {
+    /// The title of its row.
+    pub title: String,
+    /// How its outcome should read.
+    pub tone: Tone,
+    /// What it did.
+    pub kind: ActivityKind,
+    /// Everything the log holds of it, in plain words.
+    pub facts: Vec<ActivityFact>,
+}
+
+/// The Activity section.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ActivityView {
+    /// Which screen.
+    pub screen: ActivityScreen,
+    /// Why the records could not be read.
+    pub problem: String,
+    /// Which records the list shows.
+    pub filter: ActivityFilter,
+    /// How many records are loaded.
+    pub total: usize,
+    /// How many of them were not allowed.
+    pub refused: usize,
+    /// How many pass the filter and the search.
+    pub visible: usize,
+    /// The agent holds records older than the ones loaded.
+    pub older_exist: bool,
+    /// The selected row.
+    pub selected_position: Option<usize>,
+    /// The opened record.
+    pub detail: Option<ActivityDetailView>,
+    /// The line shown where the list is empty.
+    pub empty_text: String,
+}
+
 /// Everything the window shows.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct View {
@@ -241,6 +340,8 @@ pub struct View {
     pub vault: VaultView,
     /// The SSH keys section.
     pub keys: KeysView,
+    /// The Activity section.
+    pub activity: ActivityView,
     /// The quiet line at the bottom: the clipboard countdown or a passing message.
     pub toast: (Tone, String),
 }

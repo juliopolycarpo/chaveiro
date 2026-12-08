@@ -35,6 +35,35 @@ impl<T: Clone + 'static> FilteredRows<T> {
         self.notify.reset();
     }
 
+    /// Rewrites the rows in place, one for one with the ones held, telling the view only
+    /// of the shown rows that changed: a list keeps its scroll position and what the user
+    /// is pointing at. A different number of rows is a different list, and is replaced.
+    pub fn rewrite(&self, rows: Vec<T>)
+    where
+        T: PartialEq,
+    {
+        let changed: Vec<usize> = {
+            let held = self.rows.borrow();
+            if held.len() != rows.len() {
+                drop(held);
+                let visible = self.visible.borrow().clone();
+                self.replace(rows, visible);
+                return;
+            }
+            self.visible
+                .borrow()
+                .iter()
+                .enumerate()
+                .filter(|(_, index)| held.get(**index) != rows.get(**index))
+                .map(|(position, _)| position)
+                .collect()
+        };
+        *self.rows.borrow_mut() = rows;
+        for position in changed {
+            self.notify.row_changed(position);
+        }
+    }
+
     /// Shows the rows at `visible`. Nothing happens when they are the ones shown.
     pub fn show(&self, visible: &[usize]) {
         if self.visible.borrow().as_slice() == visible {
@@ -79,5 +108,26 @@ mod tests {
         assert_eq!(rows.row_data(2), None, "(row past the end): expected none");
         rows.replace(vec!["delta"], vec![0, 5]);
         assert_eq!(rows.row_data(1), None, "(index past the rows): expected none");
+    }
+
+    #[test]
+    fn rewriting_keeps_what_is_shown_and_takes_the_new_text() {
+        let rows = FilteredRows::default();
+        rows.replace(vec!["a 1m", "b 1m", "c 1m"], vec![2, 0]);
+        rows.rewrite(vec!["a 2m", "b 2m", "c 1m"]);
+        assert_eq!(
+            (rows.row_count(), rows.row_data(0), rows.row_data(1)),
+            (2, Some("c 1m"), Some("a 2m")),
+            "(rewrite): expected the same two rows, in the same order, with the new text"
+        );
+
+        // A different number of rows is a different list: the rows are replaced and what
+        // is shown stays as it was.
+        rows.rewrite(vec!["a", "b"]);
+        assert_eq!(
+            (rows.row_count(), rows.row_data(0), rows.row_data(1)),
+            (2, None, Some("a")),
+            "(row count changed): expected index 2 to point past the rows"
+        );
     }
 }

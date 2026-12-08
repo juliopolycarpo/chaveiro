@@ -15,8 +15,9 @@ use std::path::Path;
 use std::process::ExitCode;
 use std::rc::Rc;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use chaveiro_gui::activity::ActivityFilter;
 use chaveiro_gui::arguments::{self, Invocation, Scheme};
 use chaveiro_gui::clipboard::SystemClipboard;
 use chaveiro_gui::daemon::{ControlDaemon, Daemon};
@@ -24,7 +25,9 @@ use chaveiro_gui::fields::FieldLook;
 use chaveiro_gui::fixture::FixtureDaemon;
 use chaveiro_gui::model::{self, AppModel, Effect, Section};
 use chaveiro_gui::rows::FilteredRows;
-use chaveiro_gui::view::{self, ConnectionView, Tone, VaultScreen, View};
+use chaveiro_gui::view::{
+    self, ActivityKind, ActivityRowView, ActivityScreen, ConnectionView, Tone, VaultScreen, View,
+};
 use chaveiro_gui::worker::{self, Event, EventSink, FieldPurpose, Poller, Watcher};
 use chaveiro_platform::memory::{HardeningScope, harden_process};
 use chaveiro_platform::paths::Paths;
@@ -183,6 +186,7 @@ fn connect_actions(window: &AppWindow) {
                 model.select_section(match section {
                     ui::Section::Vault => Section::Vault,
                     ui::Section::Keys => Section::SshKeys,
+                    ui::Section::Activity => Section::Activity,
                 })
             })
         })
@@ -219,6 +223,61 @@ fn connect_actions(window: &AppWindow) {
         })
     });
     actions.on_lock_all_keys(|| with_shell(|shell| shell.update(|model, _| model.lock_keys(None))));
+    actions.on_activity_search(|text| {
+        with_shell(|shell| {
+            shell.update(|model, _| {
+                model.set_activity_query(&text);
+                Vec::new()
+            })
+        })
+    });
+    actions.on_activity_filter(|refused_only| {
+        with_shell(|shell| {
+            shell.update(|model, _| {
+                model.set_activity_filter(if refused_only {
+                    ActivityFilter::Refused
+                } else {
+                    ActivityFilter::All
+                });
+                Vec::new()
+            })
+        })
+    });
+    actions.on_activity_move(|delta| {
+        with_shell(|shell| {
+            shell.update(|model, _| {
+                model.move_activity_selection(delta);
+                Vec::new()
+            })
+        })
+    });
+    actions.on_activity_open(|| {
+        with_shell(|shell| {
+            shell.update(|model, _| {
+                model.open_activity_detail();
+                Vec::new()
+            })
+        })
+    });
+    actions.on_activity_click(|row| {
+        with_shell(|shell| {
+            shell.update(|model, _| {
+                model.open_activity_at(usize::try_from(row).unwrap_or(usize::MAX));
+                Vec::new()
+            })
+        })
+    });
+    actions.on_activity_close(|| {
+        with_shell(|shell| {
+            shell.update(|model, _| {
+                model.close_activity_detail();
+                Vec::new()
+            })
+        })
+    });
+    actions.on_refresh_activity(|| {
+        with_shell(|shell| shell.update(|model, _| model.refresh_activity()))
+    });
     actions.on_copy_key(|index, fingerprint| {
         with_shell(|shell| {
             shell.update(|model, now| {
@@ -249,6 +308,11 @@ struct Shell {
     fields: Rc<VecModel<ui::FieldRow>>,
     keys: Rc<VecModel<ui::KeyRow>>,
     problems: Rc<VecModel<ui::Problem>>,
+    activity: Rc<FilteredRows<ui::ActivityRow>>,
+    /// The Activity records generation, and the half minute of the ages in the rows, that
+    /// `activity` was built from.
+    activity_built: Cell<(u64, u64)>,
+    activity_facts: Rc<VecModel<ui::ActivityFact>>,
     /// The window was closed; the process waits for the clipboard to be cleared.
     closing: Cell<bool>,
 }
@@ -275,6 +339,9 @@ impl Shell {
             fields: Rc::new(VecModel::default()),
             keys: Rc::new(VecModel::default()),
             problems: Rc::new(VecModel::default()),
+            activity: Rc::new(FilteredRows::default()),
+            activity_built: Cell::new((u64::MAX, 0)),
+            activity_facts: Rc::new(VecModel::default()),
             closing: Cell::new(false),
         }
     }
@@ -288,6 +355,12 @@ impl Shell {
         app.set_keys(ModelRc::from(Rc::clone(&self.keys) as Rc<dyn Model<Data = ui::KeyRow>>));
         app.set_problems(ModelRc::from(
             Rc::clone(&self.problems) as Rc<dyn Model<Data = ui::Problem>>
+        ));
+        app.set_activity_rows(ModelRc::from(
+            Rc::clone(&self.activity) as Rc<dyn Model<Data = ui::ActivityRow>>
+        ));
+        app.set_activity_facts(ModelRc::from(
+            Rc::clone(&self.activity_facts) as Rc<dyn Model<Data = ui::ActivityFact>>
         ));
     }
 
@@ -391,7 +464,9 @@ impl Shell {
             } else {
                 self.items.show(model.visible());
             }
-            self.show(&window, &model.view(now));
+            let wall = SystemTime::now();
+            self.sync_activity(&model, wall);
+            self.show(&window, &model.view_at(now, wall));
         }
         match model.next_deadline(now) {
             Some(deadline) => self.timer.start(
@@ -403,11 +478,35 @@ impl Shell {
         }
     }
 
+    /// Brings the Activity rows to the model's records. The rows are built again when the
+    /// records changed, which resets the list, and rewritten in place when only the ages in
+    /// them moved on, so the list keeps its place. Nothing is built while another section
+    /// is up and the records did not change.
+    fn sync_activity(&self, model: &AppModel, wall: SystemTime) {
+        let generation = model.activity_generation();
+        let half_minute =
+            wall.duration_since(UNIX_EPOCH).map_or(0, |elapsed| elapsed.as_secs() / 30);
+        let (built_generation, built_half_minute) = self.activity_built.get();
+        if generation != built_generation {
+            let rows = model.activity_rows(wall).iter().map(activity_row).collect();
+            self.activity.replace(rows, model.activity_visible().to_vec());
+        } else {
+            self.activity.show(model.activity_visible());
+            if half_minute != built_half_minute && model.section() == Section::Activity {
+                self.activity.rewrite(model.activity_rows(wall).iter().map(activity_row).collect());
+            } else {
+                return;
+            }
+        }
+        self.activity_built.set((generation, half_minute));
+    }
+
     fn show(&self, window: &AppWindow, view: &View) {
         let app = window.global::<App>();
         app.set_section(match view.section {
             Section::Vault => ui::Section::Vault,
             Section::SshKeys => ui::Section::Keys,
+            Section::Activity => ui::Section::Activity,
         });
         let (down, down_title, down_detail) = match &view.connection {
             ConnectionView::Down { title, detail } => (true, title.as_str(), detail.as_str()),
@@ -485,6 +584,43 @@ impl Shell {
         app.set_any_key_unlocking(keys.any_unlocking);
         app.set_any_key_can_unlock(keys.any_can_unlock);
 
+        let activity = &view.activity;
+        app.set_activity_screen(match activity.screen {
+            ActivityScreen::Loading => ui::ActivityScreen::Loading,
+            ActivityScreen::Failed => ui::ActivityScreen::Failed,
+            ActivityScreen::Empty => ui::ActivityScreen::Empty,
+            ActivityScreen::List => ui::ActivityScreen::List,
+        });
+        app.set_activity_problem(activity.problem.as_str().into());
+        app.set_activity_total(count(activity.total));
+        app.set_activity_refused(count(activity.refused));
+        app.set_activity_visible(count(activity.visible));
+        app.set_activity_older(activity.older_exist);
+        app.set_activity_selected(activity.selected_position.map_or(-1, count));
+        app.set_activity_refused_only(activity.filter == ActivityFilter::Refused);
+        app.set_activity_empty_text(activity.empty_text.as_str().into());
+        app.set_activity_detail_open(activity.detail.is_some());
+        if let Some(detail) = &activity.detail {
+            app.set_activity_detail_title(detail.title.as_str().into());
+            app.set_activity_detail_tone(tone(detail.tone));
+            app.set_activity_detail_kind(activity_kind(detail.kind));
+            sync_rows(
+                &self.activity_facts,
+                detail
+                    .facts
+                    .iter()
+                    .map(|fact| ui::ActivityFact {
+                        label: fact.label.as_str().into(),
+                        value: fact.value.as_str().into(),
+                        note: fact.note.as_str().into(),
+                        mono: fact.mono,
+                    })
+                    .collect(),
+            );
+        } else {
+            sync_rows(&self.activity_facts, Vec::new());
+        }
+
         app.set_toast(view.toast.1.as_str().into());
         app.set_toast_tone(tone(view.toast.0));
     }
@@ -517,6 +653,16 @@ const fn tone(tone: Tone) -> ui::Tone {
     }
 }
 
+const fn activity_kind(kind: ActivityKind) -> ui::ActivityKind {
+    match kind {
+        ActivityKind::Sign => ui::ActivityKind::Sign,
+        ActivityKind::Reveal => ui::ActivityKind::Reveal,
+        ActivityKind::Lock => ui::ActivityKind::Lock,
+        ActivityKind::Account => ui::ActivityKind::Account,
+        ActivityKind::Caution => ui::ActivityKind::Caution,
+    }
+}
+
 const fn kind(kind: VaultItemType) -> ui::Kind {
     match kind {
         VaultItemType::Login => ui::Kind::Login,
@@ -528,6 +674,19 @@ const fn kind(kind: VaultItemType) -> ui::Kind {
         VaultItemType::DriversLicense => ui::Kind::Licence,
         VaultItemType::Passport => ui::Kind::Passport,
         VaultItemType::Other => ui::Kind::Other,
+    }
+}
+
+/// The row of a record, built by [`AppModel::activity_rows`].
+fn activity_row(row: &ActivityRowView) -> ui::ActivityRow {
+    ui::ActivityRow {
+        title: row.title.as_str().into(),
+        outcome: row.outcome.as_str().into(),
+        how: row.how.as_str().into(),
+        context: row.context.as_str().into(),
+        when: row.when.as_str().into(),
+        tone: tone(row.tone),
+        kind: activity_kind(row.kind),
     }
 }
 

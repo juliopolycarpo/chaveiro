@@ -17,6 +17,7 @@ use std::time::Duration;
 
 use chaveiro_proto::{DaemonStatus, ErrorCode, Event as DaemonEvent, Request, Response, SshKey};
 
+use crate::activity::REQUESTED_RECORDS;
 use crate::daemon::{Daemon, DaemonError};
 
 /// Where results go. Called from worker threads.
@@ -71,6 +72,8 @@ pub enum Job {
         /// The key's name.
         key: String,
     },
+    /// The newest records of the audit log.
+    FetchActivity,
 }
 
 impl Job {
@@ -92,6 +95,8 @@ impl Job {
             }
             Self::LockKeys { key } => Request::SshLock { key: key.clone() },
             Self::UnlockKey { key } => Request::SshUnlock { key: key.clone(), keep_for: None },
+            // One more than the window keeps, to know whether the log holds older ones.
+            Self::FetchActivity => Request::AuditTail { limit: REQUESTED_RECORDS },
         }
     }
 }
@@ -493,6 +498,7 @@ mod tests {
             ),
             (Job::LockKeys { key: None }, "ssh-lock"),
             (Job::UnlockKey { key: "deploy".into() }, "ssh-unlock"),
+            (Job::FetchActivity, "audit-tail"),
         ];
         for (job, name) in cases {
             assert_eq!(job.request().name(), name, "job {job:?}");
@@ -508,6 +514,11 @@ mod tests {
         assert_eq!(
             refresh.request(),
             Request::VaultGet { item: "1".into(), field: "totp".into(), prompt: false }
+        );
+        assert_eq!(
+            Job::FetchActivity.request(),
+            Request::AuditTail { limit: 501 },
+            "(activity fetch): expected one record past the 500 the window keeps"
         );
         assert_eq!(
             Job::Login { email: Some("ana@example.com".into()) }.request(),

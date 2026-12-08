@@ -1,9 +1,10 @@
 # The password manager window
 
-`chaveiro-gui` shows the items of your vault and the SSH keys the agent serves. It is a
-client of the running `chaveiro-agent`, like the `chaveiro` command: it asks the agent for
-what it shows, and the agent decides what to release. The master password is never typed in
-this window; logging in and unlocking open the agent's own [dialog](approval-dialog.md).
+`chaveiro-gui` shows the items of your vault, the SSH keys the agent serves, and what used
+them. It is a client of the running `chaveiro-agent`, like the `chaveiro` command: it asks
+the agent for what it shows, and the agent decides what to release. The master password is
+never typed in this window; logging in and unlocking open the agent's own
+[dialog](approval-dialog.md).
 
 ```sh
 chaveiro gui
@@ -20,7 +21,7 @@ stays and waits for the agent.
 
 ## What it shows
 
-A sidebar holds the two sections and, at its foot, how things are: whether the agent runs,
+A sidebar holds the three sections and, at its foot, how things are: whether the agent runs,
 whether the vault is unlocked and when it last synced, and a **problems** line when the
 agent reports something not working (a sync that failed, a key file it cannot read, no way
 to show its dialog). Clicking that line lists them.
@@ -55,6 +56,31 @@ dialog, the window waits without a timeout of its own, and the card then shows h
 key stays unlocked. A key whose gate asks for its secret at every use, one whose `max_retain`
 is `never`, a file without a passphrase (`allow_unencrypted`, nothing to unlock), and a
 vault key (which unlocks with the vault) have none.
+
+**Activity.** The agent's [audit log](command-line.md), newest first: every signature, every
+secret field released, every unlock, lock, login and logout, and every refused attempt. Each
+row says when (as "5m ago"), what was done and to what ("Sign with infra", "One-time code of
+GitHub"), how it went, and who asked: the program with its process id, and where the request
+came from (this machine, `WSL Ubuntu-24.04`, or a host the request was forwarded from). A
+use that went through says how it was approved, such as "Passphrase typed in the dialog" or
+"Covered by an earlier approval". One that did not carries a **Refused**, **Denied** (you
+said no, or did not answer) or **Failed** mark in amber or red, and says why in plain words,
+such as "The key does not allow requests from there". Opening a row (`Enter`, or a click)
+shows the exact time in UTC, the key's fingerprint or the item's id, the program's path and
+the programs it was started from, and under each plain word the name the log writes, which
+is what `chaveiro log` prints. The log holds names and ids, never a secret value.
+
+The **Refused** choice beside the search lists everything that did not go through, with a
+count. The search reads keys, items, programs, hosts, origins and the words on screen, in
+any case, every word anywhere, in the window.
+
+The window loads the newest 500 records and says when the log holds older ones;
+`chaveiro log -n 5000` reads further back. It reads the log when the section opens and when
+the window gets the keyboard back. With an agent that sends events it also reads it when
+the agent says a record was written, so a record appears as it happens without
+refreshing; an agent older than events is read only at those two moments, and **Refresh**
+(`Ctrl+R`) reads again. An agent that cannot be reached shows the usual screen for it, and
+a log that cannot be read says why and offers **Try again**.
 
 ## Showing and copying a field
 
@@ -113,21 +139,24 @@ fingerprints are not secrets and stay.
 
 | Keys | What they do |
 | --- | --- |
-| Typing, `Ctrl+F` | Search the vault |
+| Typing, `Ctrl+F` | Search the vault; in Activity, `Ctrl+F` searches the log |
 | `↑` `↓`, `Page Up` `Page Down` | Move in the list |
 | `Enter` | Go to the selected item's fields |
 | `↑` `↓` in the fields | Move between fields |
 | `Enter` / `Space` on a field | Copy it / show or hide it |
 | `Esc` | Back to the search; clear it |
 | `Ctrl+U`, `Ctrl+P`, `Ctrl+T` | Copy the user name, password, one-time code |
-| `Ctrl+R` | Sync |
+| `Ctrl+R` | Sync; in Activity, read the log again |
 | `Ctrl+L` | Lock the vault |
-| `Ctrl+1`, `Ctrl+2` | Vault, SSH keys |
+| `Ctrl+1`, `Ctrl+2`, `Ctrl+3` | Vault, SSH keys, Activity |
 | `↑` `↓` in SSH keys | Move between keys |
 | `Enter` / `Shift+Enter` on a key | Copy its public key / fingerprint |
 | `Space` on a key | Unlock it |
 | `Delete` on a key | Lock it |
 | `Ctrl+Shift+L` | Lock every key |
+| `↑` `↓`, `Page Up` `Page Down` in Activity | Move between records |
+| `Enter` in Activity | Open the selected record |
+| `Esc` in Activity | Close the record; clear the search |
 
 ## When the agent is not running
 
@@ -137,8 +166,9 @@ answers. Nothing the window does waits on the agent: every request runs off the 
 thread.
 
 While the agent runs, the window does not ask on a timer. It holds a subscription to the
-agent's events, and the agent says when the vault, a key or its configuration changed; the
-window reads again only what changed. With the keyboard it also reads the status once a
+agent's events, and the agent says when the vault, a key or its configuration changed, or
+that the audit log grew; the window reads again only what changed, and the log only while
+Activity is on screen. With the keyboard it also reads the status once a
 minute, to keep "synced 5 minutes ago" and the keys' remaining time current. An agent older
 than events gets asked every 3 seconds, or every 15 without the keyboard.
 
@@ -150,14 +180,16 @@ state:
 
 | Fixture | What it shows |
 | --- | --- |
-| `vault` | An unlocked vault of 42 items of every kind, in folders, and six SSH keys |
+| `vault` | An unlocked vault of 42 items of every kind, in folders, six SSH keys, and an audit log of 43 records over four days |
 | `locked`, `logged-out` | The vault locked; no account on the device and no email configured |
 | `sync-problem` | A sync that fails, and a key file the agent cannot read |
 | `absent` | No agent |
 | `old-agent` | An agent older than events, which the window polls |
-| `no-vault` | An agent without a vault or keys, and without a way to show its dialog |
-| `large` | 5,000 items |
+| `no-vault` | An agent without a vault or keys, and without a way to show its dialog; its audit log is empty |
+| `large` | 5,000 items and 5,000 audit records |
 
 The fixture plays the agent's part, dialogs included: an unlock or a field behind a
-confirmation takes a moment, as a click in the dialog would. `--scheme light|dark` overrides
-the system's color scheme.
+confirmation takes a moment, as a click in the dialog would. Its audit log is moved in time
+when it opens, so that the newest record is a minute and a half old; what you do in the
+session (unlocking a key or the vault, releasing a field, a denied dialog) is added to it,
+as the agent would write it. `--scheme light|dark` overrides the system's color scheme.

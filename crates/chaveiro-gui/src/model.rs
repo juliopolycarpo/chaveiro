@@ -12,20 +12,21 @@
 //! is shown. It hides again after [`REVEAL_FOR`], when the window loses the keyboard, when
 //! another item is selected and when the vault locks; the buffer is wiped when it goes.
 
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use chaveiro_proto::{
     DaemonStatus, ErrorCode, Event as DaemonEvent, Response, SecretText, SshKey, SshKeySource,
     SshKeyState, VaultChange, VaultFieldValue, VaultItem, VaultState, VaultStatus,
 };
 
+use crate::activity::{ActivityFilter, ActivityLog};
 use crate::catalog::{Catalog, FolderFilter};
 use crate::clipboard::{CLEAR_AFTER, ClearOutcome, ClipboardWatch, SecretClipboard};
 use crate::daemon::DaemonError;
 use crate::fields::{FieldLook, FieldSource, FieldSpec, fields_of, item_type_words};
 use crate::view::{
-    ConnectionView, DetailView, FieldView, FooterLine, FooterView, KeyView, KeysView, Tone,
-    VaultScreen, VaultView, View,
+    ActivityRowView, ConnectionView, DetailView, FieldView, FooterLine, FooterView, KeyView,
+    KeysView, Tone, VaultScreen, VaultView, View,
 };
 use crate::words;
 use crate::worker::{Event, FieldPurpose, Job};
@@ -55,6 +56,10 @@ pub const POLL_UNFOCUSED: Duration = Duration::from_secs(15);
 /// window asks only when an event says something changed.
 pub const POLL_WATCHING_FOCUSED: Duration = Duration::from_secs(60);
 
+/// How often the ages in the Activity list are written again while it is on screen: they
+/// read in minutes, so twice a minute is never more than half a minute late.
+pub const ACTIVITY_AGES_EVERY: Duration = Duration::from_secs(30);
+
 /// Whether the window hears the daemon's events.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Watch {
@@ -72,7 +77,7 @@ enum Watch {
     Unsupported,
 }
 
-/// The two sections of the window.
+/// The sections of the window.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Section {
     /// The vault's items.
@@ -80,6 +85,8 @@ pub enum Section {
     Vault,
     /// The SSH keys the agent serves.
     SshKeys,
+    /// The agent's audit log.
+    Activity,
 }
 
 /// Whether the daemon answers.
@@ -207,6 +214,8 @@ pub struct AppModel {
     /// The key whose unlock waits for the daemon's dialog. One at a time.
     key_unlocking: Option<String>,
 
+    activity: ActivityLog,
+
     clipboard: Box<dyn SecretClipboard>,
     clipboard_watch: ClipboardWatch,
     toast: Option<Notice>,
@@ -241,6 +250,7 @@ impl AppModel {
             ask_email: false,
             keys_notice: None,
             key_unlocking: None,
+            activity: ActivityLog::default(),
             clipboard,
             clipboard_watch: ClipboardWatch::new(),
             toast: None,
@@ -315,12 +325,18 @@ impl AppModel {
     /// Takes in what a worker reported.
     pub fn apply(&mut self, event: Event, now: Instant) -> Vec<Effect> {
         match event {
-            Event::Polled { status, keys } => self.polled(status, keys),
+            Event::Polled { status, keys } => {
+                let mut effects = self.polled(status, keys);
+                // The first poll after the agent came back: the log shown is read again.
+                effects.extend(self.fetch_activity_if_due());
+                effects
+            }
             Event::Unreachable { error } => {
                 if self.connection != Connection::Down(error.clone()) {
                     self.connection = Connection::Down(error);
                     self.forget_vault();
                     self.keys.clear();
+                    self.activity.forget();
                 }
                 Vec::new()
             }
@@ -332,8 +348,11 @@ impl AppModel {
                     return vec![Effect::Close];
                 }
                 self.watch = Watch::Open { window };
-                // Whatever changed while nobody listened.
-                vec![Effect::PollNow]
+                // Whatever changed while nobody listened, the log included.
+                self.activity.mark_stale();
+                let mut effects = vec![Effect::PollNow];
+                effects.extend(self.fetch_activity_if_due());
+                effects
             }
             Event::Changed(event) => self.daemon_changed(&event),
             Event::WatchEnded => {
@@ -341,6 +360,9 @@ impl AppModel {
                     Watch::Open { window: true } => Watch::WindowLost,
                     _ => Watch::Off,
                 };
+                // Records written while nobody listened: the poll that follows reads the
+                // log again if the agent still answers.
+                self.activity.mark_stale();
                 vec![Effect::PollNow]
             }
             Event::WatchFailed { .. } => {
@@ -361,8 +383,12 @@ impl AppModel {
     fn daemon_changed(&mut self, event: &DaemonEvent) -> Vec<Effect> {
         match event {
             DaemonEvent::Raise => vec![Effect::Raise],
-            // Nothing in the window lists the audit log yet.
-            DaemonEvent::Audit => Vec::new(),
+            // Not worth a status poll: only the Activity section reads the log, and only
+            // while it is on screen with the keyboard.
+            DaemonEvent::Audit => {
+                self.activity.mark_stale();
+                self.fetch_activity_if_due()
+            }
             DaemonEvent::Vault { change: VaultChange::Locked | VaultChange::SyncFailed }
             | DaemonEvent::SshKeys
             | DaemonEvent::Reloaded
@@ -477,7 +503,96 @@ impl AppModel {
                 vec![Effect::PollNow]
             }
             Job::UnlockKey { key } => self.key_unlock_finished(&key, outcome, now),
+            Job::FetchActivity => {
+                self.activity.finished(outcome);
+                // The log may have grown while the answer was on its way.
+                self.fetch_activity_if_due()
+            }
         }
+    }
+
+    /// Reads the audit log if the Activity section is up with the keyboard, the agent
+    /// answers, and what is on screen may be out of date.
+    fn fetch_activity_if_due(&mut self) -> Vec<Effect> {
+        if self.section != Section::Activity
+            || !self.focused
+            || self.connection != Connection::Up
+            || !self.activity.wants_fetch()
+        {
+            return Vec::new();
+        }
+        self.activity.begin_fetch();
+        vec![Effect::Run(Job::FetchActivity)]
+    }
+
+    /// Reads the audit log again, as the user asked.
+    pub fn refresh_activity(&mut self) -> Vec<Effect> {
+        self.activity.mark_stale();
+        self.fetch_activity_if_due()
+    }
+
+    /// Whether the window hears the agent's events: it then learns of every record
+    /// without asking.
+    const fn hears_events(&self) -> bool {
+        matches!(self.watch, Watch::Open { .. })
+    }
+
+    /// The Activity section comes up or the window gets the keyboard back while it is up.
+    /// What the window heard says whether the log grew meanwhile, except from an agent that
+    /// sends no events, or after a failed read: those read again.
+    fn activity_comes_into_view(&mut self) {
+        if !self.hears_events() || self.activity.failed() {
+            self.activity.mark_stale();
+        }
+    }
+
+    /// Lists only the records `filter` admits.
+    pub fn set_activity_filter(&mut self, filter: ActivityFilter) {
+        self.activity.set_filter(filter);
+    }
+
+    /// The Activity search text changed.
+    pub fn set_activity_query(&mut self, query: &str) {
+        self.activity.set_query(query);
+    }
+
+    /// Moves the Activity selection `delta` rows.
+    pub fn move_activity_selection(&mut self, delta: i32) {
+        self.activity.move_selection(delta);
+    }
+
+    /// Selects the record at `position` of the list and opens its detail.
+    pub fn open_activity_at(&mut self, position: usize) {
+        self.activity.select_visible(position);
+        self.activity.open_detail();
+    }
+
+    /// Opens the detail of the selected record, or of the first.
+    pub fn open_activity_detail(&mut self) {
+        self.activity.open_detail();
+    }
+
+    /// Closes the detail of a record. True when one was open.
+    pub fn close_activity_detail(&mut self) -> bool {
+        self.activity.close_detail()
+    }
+
+    /// The Activity records, newest first, with the age of each at `wall`.
+    #[must_use]
+    pub fn activity_rows(&self, wall: SystemTime) -> Vec<ActivityRowView> {
+        self.activity.rows(unix_seconds(wall))
+    }
+
+    /// Bumped each time the Activity records are replaced.
+    #[must_use]
+    pub const fn activity_generation(&self) -> u64 {
+        self.activity.generation()
+    }
+
+    /// The indices of the Activity records the list shows.
+    #[must_use]
+    pub fn activity_visible(&self) -> &[usize] {
+        self.activity.visible()
     }
 
     fn key_unlock_finished(
@@ -757,15 +872,28 @@ impl AppModel {
 
     /// Shows `section`.
     pub fn select_section(&mut self, section: Section) -> Vec<Effect> {
-        self.section = section;
-        vec![Effect::PollNow]
+        let was = std::mem::replace(&mut self.section, section);
+        let mut effects = vec![Effect::PollNow];
+        if section == Section::Activity {
+            // Choosing the section that is up again reads nothing new.
+            if was != Section::Activity {
+                self.activity_comes_into_view();
+            }
+            effects.extend(self.fetch_activity_if_due());
+        }
+        effects
     }
 
     /// The window gained or lost the keyboard. Losing it hides every revealed value.
     pub fn focus_changed(&mut self, focused: bool) -> Vec<Effect> {
         self.focused = focused;
         if focused {
-            return vec![Effect::PollNow];
+            let mut effects = vec![Effect::PollNow];
+            if self.section == Section::Activity {
+                self.activity_comes_into_view();
+                effects.extend(self.fetch_activity_if_due());
+            }
+            return effects;
         }
         self.hide_all();
         self.totp_refreshing_since = None;
@@ -1081,6 +1209,10 @@ impl AppModel {
         if counting {
             deadlines.push(now + Duration::from_secs(1));
         }
+        // The ages in the Activity list move on by the minute.
+        if self.section == Section::Activity && !self.activity.is_empty() {
+            deadlines.push(now + ACTIVITY_AGES_EVERY);
+        }
         deadlines.into_iter().min()
     }
 
@@ -1098,15 +1230,23 @@ impl AppModel {
 
     // The view.
 
-    /// What the window shows at `now`.
+    /// What the window shows at `now`, with the records' ages read against the system
+    /// clock.
     #[must_use]
     pub fn view(&self, now: Instant) -> View {
+        self.view_at(now, SystemTime::now())
+    }
+
+    /// What the window shows at `now`, with the records' ages read against `wall`.
+    #[must_use]
+    pub fn view_at(&self, now: Instant, wall: SystemTime) -> View {
         View {
             section: self.section,
             connection: self.connection_view(),
             footer: self.footer_view(),
             vault: self.vault_view(now),
             keys: self.keys_view(now),
+            activity: self.activity.view(unix_seconds(wall)),
             toast: self.toast_view(now),
         }
     }
@@ -1353,6 +1493,11 @@ impl AppModel {
             .filter(|toast| toast.live(now))
             .map_or((Tone::Neutral, String::new()), |toast| (toast.tone, toast.text.clone()))
     }
+}
+
+/// `time` as seconds since 1970; the epoch for a clock set before it.
+fn unix_seconds(time: SystemTime) -> u64 {
+    time.duration_since(UNIX_EPOCH).map_or(0, |elapsed| elapsed.as_secs())
 }
 
 /// Whether `ssh-unlock` can unlock `key`, as the daemon decides it: a locked key file with a

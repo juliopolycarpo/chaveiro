@@ -4,12 +4,13 @@ use std::cell::RefCell;
 use std::path::Path;
 use std::rc::Rc;
 
-use chaveiro_proto::{ControlError, Request, VaultItemType};
+use chaveiro_proto::{ControlError, ErrorCode, Request, VaultItemType};
 
 use super::*;
 use crate::clipboard::{ClipboardMark, FakeClipboard};
 use crate::daemon::Daemon;
 use crate::fixture::{FixtureDaemon, Scenario};
+use crate::view::ActivityScreen;
 use crate::worker::poll_once;
 
 /// A fake clipboard the test keeps a handle on while the model owns it.
@@ -1047,4 +1048,230 @@ fn small_helpers_read_as_expected() {
         filled_fields: None,
     };
     assert_eq!(display_name(&unnamed), "(name could not be read)");
+}
+
+/// A model on the standard fixture, polled once, so the agent counts as up.
+fn polled_model() -> (AppModel, FixtureDaemon, Instant) {
+    let (mut model, _, now) = new_model();
+    let daemon = fixture("vault");
+    model.apply(poll_once(&daemon), now);
+    (model, daemon, now)
+}
+
+fn runs_activity_fetch(effects: &[Effect]) -> bool {
+    effects.contains(&Effect::Run(Job::FetchActivity))
+}
+
+/// Answers the fetch of the Activity log as the fixture would.
+fn finish_activity_fetch(
+    model: &mut AppModel,
+    daemon: &FixtureDaemon,
+    now: Instant,
+) -> Vec<Effect> {
+    let outcome = daemon.call(&Job::FetchActivity.request());
+    model.apply(Event::Finished { job: Job::FetchActivity, outcome }, now)
+}
+
+#[test]
+fn the_activity_section_reads_the_log_when_it_opens_and_not_twice() {
+    let (mut model, daemon, now) = polled_model();
+    assert_eq!(model.view(now).activity.screen, ActivityScreen::Loading);
+    let effects = model.select_section(Section::Activity);
+    assert_eq!(effects, [Effect::PollNow, Effect::Run(Job::FetchActivity)]);
+    assert!(
+        !runs_activity_fetch(&model.select_section(Section::Activity)),
+        "(opened again while the read is out): expected no second fetch"
+    );
+    assert!(finish_activity_fetch(&mut model, &daemon, now).is_empty());
+    let view = model.view(now).activity;
+    assert_eq!(view.screen, ActivityScreen::List);
+    assert!((35..=50).contains(&view.total), "(records loaded): received {}", view.total);
+    assert!(view.refused > 0, "(refused records in the standard log)");
+    assert!(!view.older_exist);
+    assert_eq!(model.activity_rows(SystemTime::now()).len(), view.total);
+}
+
+#[test]
+fn nothing_is_read_before_the_agent_answers_or_while_another_section_is_up() {
+    let (mut model, _, now) = new_model();
+    assert_eq!(
+        model.select_section(Section::Activity),
+        [Effect::PollNow],
+        "(agent not heard yet): expected only a poll"
+    );
+    let daemon = fixture("vault");
+    let effects = model.apply(poll_once(&daemon), now);
+    assert!(
+        runs_activity_fetch(&effects),
+        "(first poll, Activity up): expected the log read | received: {effects:?}"
+    );
+    let (mut vault_model, _, _) = new_model();
+    assert!(
+        !runs_activity_fetch(&vault_model.apply(poll_once(&daemon), now)),
+        "(first poll, Vault up): expected no read of the log"
+    );
+}
+
+#[test]
+fn with_events_a_record_written_meanwhile_is_read_at_once_or_when_the_section_comes_up() {
+    let (mut model, daemon, now) = polled_model();
+    model.apply(Event::Watching { window: false }, now);
+    model.select_section(Section::Activity);
+    finish_activity_fetch(&mut model, &daemon, now);
+
+    // On screen: one read per announcement.
+    let effects = model.apply(Event::Changed(DaemonEvent::Audit), now);
+    assert_eq!(effects, [Effect::Run(Job::FetchActivity)]);
+    let again = model.apply(Event::Changed(DaemonEvent::Audit), now);
+    assert!(again.is_empty(), "(announced while a read is out): expected no second read");
+    // The announcement came after the read began, so the answer leaves another read due.
+    assert_eq!(finish_activity_fetch(&mut model, &daemon, now), [Effect::Run(Job::FetchActivity)]);
+    assert!(finish_activity_fetch(&mut model, &daemon, now).is_empty());
+
+    // Away: marked, not read; read when the section comes back, once.
+    model.select_section(Section::SshKeys);
+    assert!(model.apply(Event::Changed(DaemonEvent::Audit), now).is_empty());
+    let back = model.select_section(Section::Activity);
+    assert_eq!(back, [Effect::PollNow, Effect::Run(Job::FetchActivity)]);
+    finish_activity_fetch(&mut model, &daemon, now);
+    model.select_section(Section::Vault);
+    let unchanged = model.select_section(Section::Activity);
+    assert!(
+        !runs_activity_fetch(&unchanged),
+        "(back to Activity, nothing announced, events heard): expected no read"
+    );
+}
+
+#[test]
+fn without_events_the_log_is_read_each_time_the_section_comes_up_or_the_window_gets_focus() {
+    let (mut model, daemon, now) = polled_model();
+    model.apply(Event::WatchUnsupported, now);
+    model.select_section(Section::Activity);
+    finish_activity_fetch(&mut model, &daemon, now);
+    model.select_section(Section::Vault);
+    assert!(runs_activity_fetch(&model.select_section(Section::Activity)), "(reopened)");
+    finish_activity_fetch(&mut model, &daemon, now);
+
+    model.focus_changed(false);
+    assert!(
+        !runs_activity_fetch(&model.apply(Event::Changed(DaemonEvent::Audit), now)),
+        "(window without the keyboard): expected no read, even for an announcement"
+    );
+    assert!(runs_activity_fetch(&model.focus_changed(true)), "(keyboard back): expected a read");
+    finish_activity_fetch(&mut model, &daemon, now);
+    model.select_section(Section::Vault);
+    model.focus_changed(false);
+    assert!(
+        !runs_activity_fetch(&model.focus_changed(true)),
+        "(keyboard back, another section up): expected no read"
+    );
+}
+
+#[test]
+fn a_log_that_was_announced_while_the_window_was_away_is_read_when_the_keyboard_returns() {
+    let (mut model, daemon, now) = polled_model();
+    model.apply(Event::Watching { window: false }, now);
+    model.select_section(Section::Activity);
+    finish_activity_fetch(&mut model, &daemon, now);
+    model.focus_changed(false);
+    assert!(model.apply(Event::Changed(DaemonEvent::Audit), now).is_empty());
+    assert!(runs_activity_fetch(&model.focus_changed(true)));
+}
+
+#[test]
+fn a_log_read_that_failed_says_so_and_is_tried_again_only_when_asked_or_reopened() {
+    let (mut model, _, now) = polled_model();
+    model.apply(Event::Watching { window: false }, now);
+    model.select_section(Section::Activity);
+    let failure = Err(DaemonError::Refused(ControlError::new(
+        ErrorCode::UnknownRequest,
+        "(control request): expected one this daemon knows | received: \"audit-tail\"",
+    )));
+    let effects = model.apply(Event::Finished { job: Job::FetchActivity, outcome: failure }, now);
+    assert!(effects.is_empty(), "(failed read): expected no retry by itself | {effects:?}");
+    let view = model.view(now).activity;
+    assert_eq!(view.screen, ActivityScreen::Failed);
+    assert!(view.problem.contains("older than this window"), "received: {}", view.problem);
+    assert!(runs_activity_fetch(&model.refresh_activity()), "(Try again)");
+    let failure = Err(DaemonError::Failed("(socket): expected an answer | received: none".into()));
+    model.apply(Event::Finished { job: Job::FetchActivity, outcome: failure }, now);
+    model.select_section(Section::Vault);
+    assert!(
+        runs_activity_fetch(&model.select_section(Section::Activity)),
+        "(reopened after a failed read, events heard): expected another try"
+    );
+}
+
+#[test]
+fn losing_the_agent_takes_the_records_with_it_and_the_return_reads_them_again() {
+    let (mut model, daemon, now) = polled_model();
+    model.select_section(Section::Activity);
+    finish_activity_fetch(&mut model, &daemon, now);
+    assert_eq!(model.view(now).activity.screen, ActivityScreen::List);
+    let gone = Event::Unreachable {
+        error: DaemonError::NotRunning { endpoint: "the-endpoint".to_owned() },
+    };
+    assert!(model.apply(gone, now).is_empty());
+    let view = model.view(now).activity;
+    assert_eq!((view.screen, view.total), (ActivityScreen::Loading, 0));
+    assert!(model.activity_rows(SystemTime::now()).is_empty());
+    let effects = model.apply(poll_once(&daemon), now);
+    assert!(runs_activity_fetch(&effects), "(agent back): expected the log read | {effects:?}");
+}
+
+#[test]
+fn the_filter_the_search_and_the_selection_work_through_the_model() {
+    let (mut model, daemon, now) = polled_model();
+    model.select_section(Section::Activity);
+    finish_activity_fetch(&mut model, &daemon, now);
+    let all = model.view(now).activity;
+    model.set_activity_filter(ActivityFilter::Refused);
+    let refused = model.view(now).activity;
+    assert_eq!((refused.visible, refused.total), (all.refused, all.total));
+    assert_eq!(model.activity_visible().len(), refused.visible);
+    model.set_activity_filter(ActivityFilter::All);
+    model.set_activity_query("bastion");
+    let found = model.view(now).activity.visible;
+    assert!(0 < found && found < all.total, "(search bastion): received {found} of {}", all.total);
+
+    model.move_activity_selection(1);
+    assert_eq!(model.view(now).activity.selected_position, Some(0));
+    model.open_activity_detail();
+    let detail = model.view(now).activity.detail;
+    assert!(detail.is_some_and(|detail| !detail.facts.is_empty()), "(Enter): expected a detail");
+    assert!(model.close_activity_detail());
+    assert!(!model.close_activity_detail());
+    model.open_activity_at(1);
+    assert_eq!(model.view(now).activity.selected_position, Some(1));
+    assert!(model.view(now).activity.detail.is_some(), "(click): expected the detail open");
+}
+
+#[test]
+fn the_ages_in_the_list_are_written_again_every_half_minute_only_while_it_is_up() {
+    let (mut model, daemon, now) = polled_model();
+    assert_eq!(model.next_deadline(now), None, "(Vault section, nothing waits)");
+    model.select_section(Section::Activity);
+    assert_eq!(model.next_deadline(now), None, "(Activity, no record yet)");
+    finish_activity_fetch(&mut model, &daemon, now);
+    assert_eq!(model.next_deadline(now), Some(now + ACTIVITY_AGES_EVERY));
+    model.select_section(Section::SshKeys);
+    assert_eq!(model.next_deadline(now), None, "(another section up)");
+}
+
+#[test]
+fn the_view_reads_ages_against_the_clock_it_is_given() {
+    let (mut model, daemon, now) = polled_model();
+    model.select_section(Section::Activity);
+    finish_activity_fetch(&mut model, &daemon, now);
+    let soon = SystemTime::now();
+    let later = soon + Duration::from_secs(3 * 3600);
+    let newest_soon = model.activity_rows(soon).first().map(|row| row.when.clone());
+    let newest_later = model.activity_rows(later).first().map(|row| row.when.clone());
+    assert_eq!(newest_soon.as_deref(), Some("1m ago"), "(the fixture's newest is 90 s old)");
+    assert_eq!(newest_later.as_deref(), Some("3h ago"));
+    assert_eq!(
+        model.view_at(now, later).activity.detail,
+        None,
+        "(nothing opened): expected no detail"
+    );
 }

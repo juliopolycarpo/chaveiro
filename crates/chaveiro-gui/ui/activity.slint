@@ -1,0 +1,545 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+// The Activity section: what used the agent's keys and vault, newest first. A searchable
+// list, and beside it the selected record's detail once it is opened.
+
+import { Button, LineEdit, ListView, ScrollView, Spinner } from "std-widgets.slint";
+import { Theme } from "@chaveiro/theme.slint";
+import { ActivityFact, ActivityKind, ActivityRow, ActivityScreen, Actions, App, Tone } from "globals.slint";
+import { FlatButton, Icons, Pill, StatePanel, Tones } from "widgets.slint";
+import { UiState } from "vault.slint";
+
+// How a record looks, by what it did and how it went.
+global ActivityLook {
+    public pure function icon(kind: ActivityKind) -> image {
+        return kind == ActivityKind.sign ? Icons.key
+            : kind == ActivityKind.reveal ? Icons.eye
+            : kind == ActivityKind.lock ? Icons.vault
+            : kind == ActivityKind.account ? Icons.login
+            : Icons.caution;
+    }
+
+    // Quiet for what went through, tinted for what did not.
+    public pure function tint(tone: Tone) -> brush {
+        return tone == Tone.neutral ? Theme.muted : Tones.color(tone);
+    }
+
+    public pure function wash(tone: Tone, selected: bool) -> brush {
+        return tone == Tone.danger ? Theme.danger-wash : tone == Tone.caution ? Theme.caution-wash : selected ? Theme.raised : Theme.track;
+    }
+}
+
+component ActivityListRow inherits Rectangle {
+    in property <ActivityRow> record;
+    in property <bool> selected;
+    callback clicked();
+
+    height: 58px;
+    accessible-role: list-item;
+    accessible-label: "\{root.record.title}, \{root.record.outcome == "" ? "allowed" : root.record.outcome}, \{root.record.when}";
+    accessible-description: root.record.how == "" ? root.record.context : "\{root.record.how}. \{root.record.context}";
+    accessible-item-selected: root.selected;
+
+    Rectangle {
+        x: 6px;
+        y: 2px;
+        width: parent.width - 12px;
+        height: parent.height - 4px;
+        border-radius: 6px;
+        background: root.selected ? Theme.brass-wash : touch.has-hover ? Theme.hover : transparent;
+        animate background { duration: 100ms; }
+
+        HorizontalLayout {
+            padding-left: 10px;
+            padding-right: 12px;
+            spacing: Theme.gap-medium;
+
+            VerticalLayout {
+                alignment: center;
+                Rectangle {
+                    width: 32px;
+                    height: 32px;
+                    border-radius: 8px;
+                    background: ActivityLook.wash(root.record.tone, root.selected);
+                    Image {
+                        width: 16px;
+                        height: 16px;
+                        source: ActivityLook.icon(root.record.kind);
+                        colorize: ActivityLook.tint(root.record.tone);
+                    }
+                }
+            }
+
+            VerticalLayout {
+                horizontal-stretch: 1;
+                alignment: center;
+                spacing: 3px;
+
+                HorizontalLayout {
+                    spacing: Theme.gap;
+
+                    Text {
+                        horizontal-stretch: 1;
+                        text: root.record.title;
+                        color: Theme.text;
+                        font-size: Theme.body;
+                        font-weight: root.selected || root.record.outcome != "" ? 600 : 400;
+                        overflow: elide;
+                        vertical-alignment: center;
+                    }
+
+                    if root.record.outcome != "": VerticalLayout {
+                        alignment: center;
+                        Pill {
+                            text: root.record.outcome;
+                            tone: root.record.tone;
+                        }
+                    }
+
+                    Text {
+                        text: root.record.when;
+                        color: Theme.faint;
+                        font-size: Theme.caption;
+                        vertical-alignment: center;
+                    }
+                }
+
+                HorizontalLayout {
+                    Text {
+                        text: root.record.how;
+                        color: ActivityLook.tint(root.record.tone);
+                        font-size: Theme.secondary;
+                        vertical-alignment: center;
+                        // The reason keeps its words; the context gives way first.
+                        overflow: elide;
+                    }
+
+                    Text {
+                        horizontal-stretch: 1;
+                        text: root.record.context == "" ? "" : root.record.how == "" ? root.record.context : " · \{root.record.context}";
+                        color: Theme.faint;
+                        font-size: Theme.secondary;
+                        overflow: elide;
+                        vertical-alignment: center;
+                    }
+                }
+            }
+        }
+    }
+
+    touch := TouchArea {
+        clicked => {
+            root.clicked();
+        }
+    }
+}
+
+// Two choices on one track: what the list shows.
+component FilterChoice inherits Rectangle {
+    in property <string> label;
+    in property <bool> selected;
+    callback clicked();
+
+    height: 26px;
+    width: label-text.preferred-width + 22px;
+    border-radius: 6px;
+    background: root.selected ? Theme.raised : touch.has-hover ? Theme.hover : transparent;
+    border-width: root.selected ? 1px : 0px;
+    border-color: Theme.hairline;
+    accessible-role: radio-button;
+    accessible-label: root.label;
+    accessible-checked: root.selected;
+    accessible-action-default => {
+        root.clicked();
+    }
+
+    label-text := Text {
+        text: root.label;
+        color: root.selected ? Theme.text : Theme.muted;
+        font-size: Theme.secondary;
+        font-weight: root.selected ? 600 : 400;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+
+    touch := TouchArea {
+        clicked => {
+            root.clicked();
+        }
+    }
+}
+
+component FactLine inherits Rectangle {
+    in property <ActivityFact> fact;
+    in property <bool> first;
+
+    if !root.first: Rectangle {
+        x: 16px;
+        y: 0;
+        width: parent.width - 32px;
+        height: 1px;
+        background: Theme.hairline;
+    }
+
+    VerticalLayout {
+        padding-left: 16px;
+        padding-right: 16px;
+        padding-top: 10px;
+        padding-bottom: 10px;
+        spacing: 3px;
+
+        Text {
+            text: root.fact.label;
+            color: Theme.muted;
+            font-size: Theme.caption;
+        }
+
+        Text {
+            text: root.fact.value;
+            color: Theme.text;
+            font-family: root.fact.mono ? Theme.mono : "";
+            font-size: root.fact.mono ? Theme.secondary : Theme.body;
+            wrap: root.fact.mono ? char-wrap : word-wrap;
+            accessible-label: "\{root.fact.label}: \{root.fact.value}";
+        }
+
+        if root.fact.note != "": Text {
+            text: root.fact.note;
+            color: Theme.faint;
+            font-family: Theme.mono;
+            font-size: Theme.caption;
+            wrap: char-wrap;
+        }
+    }
+}
+
+// The opened record: what it was, and every fact the log holds of it.
+component ActivityDetail inherits Rectangle {
+    callback close();
+
+    background: Theme.surface;
+
+    ScrollView {
+        content-height: content.preferred-height;
+
+        content := VerticalLayout {
+            width: parent.width;
+            padding: Theme.gap-wide + Theme.gap-tight;
+            spacing: Theme.gap-wide;
+            alignment: start;
+
+            HorizontalLayout {
+                spacing: Theme.gap-medium;
+
+                Rectangle {
+                    width: 40px;
+                    height: 40px;
+                    border-radius: 11px;
+                    background: App.activity-detail-tone == Tone.neutral ? Theme.brass-wash : ActivityLook.wash(App.activity-detail-tone, false);
+                    Image {
+                        width: 22px;
+                        height: 22px;
+                        source: ActivityLook.icon(App.activity-detail-kind);
+                        colorize: App.activity-detail-tone == Tone.neutral ? Theme.brass : ActivityLook.tint(App.activity-detail-tone);
+                    }
+                }
+
+                VerticalLayout {
+                    horizontal-stretch: 1;
+                    alignment: center;
+
+                    Text {
+                        text: App.activity-detail-title;
+                        color: Theme.text;
+                        font-size: Theme.body;
+                        font-weight: 600;
+                        wrap: word-wrap;
+                    }
+                }
+
+                VerticalLayout {
+                    alignment: start;
+                    FlatButton {
+                        icon: Icons.close;
+                        label: "Close";
+                        show-label: false;
+                        clicked => {
+                            root.close();
+                        }
+                    }
+                }
+            }
+
+            Rectangle {
+                border-radius: Theme.radius;
+                background: Theme.raised;
+                border-width: 1px;
+                border-color: Theme.hairline;
+                clip: true;
+
+                VerticalLayout {
+                    for fact[index] in App.activity-facts: FactLine {
+                        fact: fact;
+                        first: index == 0;
+                    }
+                }
+            }
+        }
+    }
+}
+
+// The list with its search, filter and detail. Created when records exist to list, and
+// takes the keyboard then: arrows move through the records, Enter opens one, Escape closes
+// it, and with nothing open clears the search.
+component ActivityList inherits VerticalLayout {
+    in property <length> detail-width;
+    property <int> search-requests: UiState.search-requests;
+    property <int> selected-row: App.activity-selected;
+
+    changed search-requests => {
+        if (UiState.pending-text != "") {
+            search.text = search.text + UiState.pending-text;
+            UiState.pending-text = "";
+            Actions.activity-search(search.text);
+        }
+        search.focus();
+        search.select-all();
+    }
+    changed selected-row => {
+        if (root.selected-row >= 0) {
+            list.ensure-row-visible(root.selected-row, ScrollBehavior.instant);
+        }
+    }
+    init => {
+        search.focus();
+    }
+
+    HorizontalLayout {
+        padding-left: Theme.gap-wide;
+        padding-right: Theme.gap-wide;
+        padding-top: Theme.gap-medium;
+        padding-bottom: Theme.gap;
+        spacing: Theme.gap;
+
+        search := LineEdit {
+            horizontal-stretch: 1;
+            placeholder-text: "Search keys, items, programs, hosts   Ctrl+F";
+            accessible-label: "Search the activity";
+            edited(text) => {
+                Actions.activity-search(text);
+            }
+            key-pressed(event) => {
+                if (event.text == Key.UpArrow) {
+                    Actions.activity-move(-1);
+                    return accept;
+                }
+                if (event.text == Key.DownArrow) {
+                    Actions.activity-move(1);
+                    return accept;
+                }
+                if (event.text == Key.PageUp) {
+                    Actions.activity-move(-10);
+                    return accept;
+                }
+                if (event.text == Key.PageDown) {
+                    Actions.activity-move(10);
+                    return accept;
+                }
+                if (event.text == Key.Return) {
+                    Actions.activity-open();
+                    return accept;
+                }
+                if (event.text == Key.Escape) {
+                    if (App.activity-detail-open) {
+                        Actions.activity-close();
+                        return accept;
+                    }
+                    if (self.text != "") {
+                        self.text = "";
+                        Actions.activity-search("");
+                        return accept;
+                    }
+                }
+                reject
+            }
+        }
+
+        VerticalLayout {
+            alignment: center;
+            Rectangle {
+                height: 30px;
+                width: choices.preferred-width;
+                border-radius: 8px;
+                background: Theme.track;
+
+                choices := HorizontalLayout {
+                    padding: 2px;
+                    spacing: 2px;
+
+                    FilterChoice {
+                        label: "All";
+                        selected: !App.activity-refused-only;
+                        clicked => {
+                            Actions.activity-filter(false);
+                        }
+                    }
+
+                    FilterChoice {
+                        label: App.activity-refused == 0 ? "Refused" : "Refused · \{App.activity-refused}";
+                        selected: App.activity-refused-only;
+                        clicked => {
+                            Actions.activity-filter(true);
+                        }
+                    }
+                }
+            }
+        }
+
+        VerticalLayout {
+            alignment: center;
+            FlatButton {
+                icon: Icons.sync;
+                label: "Refresh";
+                hint: "Ctrl+R";
+                clicked => {
+                    Actions.refresh-activity();
+                }
+            }
+        }
+    }
+
+    // One quiet line: how many records, and what the list leaves out.
+    HorizontalLayout {
+        padding-left: Theme.gap-wide + 4px;
+        padding-right: Theme.gap-wide + 4px;
+        padding-bottom: Theme.gap;
+        height: 26px;
+
+        Text {
+            horizontal-stretch: 1;
+            text: (App.activity-visible == App.activity-total ? (App.activity-total == 1 ? "1 record" : "\{App.activity-total} records") : "\{App.activity-visible} of \{App.activity-total} records")
+                + (App.activity-older ? " · only the newest; older ones are in the log file, or `chaveiro log -n 5000`" : "");
+            color: Theme.faint;
+            font-size: Theme.caption;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+    }
+
+    Rectangle {
+        height: 1px;
+        background: Theme.hairline;
+    }
+
+    HorizontalLayout {
+        vertical-stretch: 1;
+
+        Rectangle {
+            horizontal-stretch: 1;
+
+            list := ListView {
+                for row[index] in App.activity-rows: ActivityListRow {
+                    record: row;
+                    selected: index == App.activity-selected;
+                    clicked => {
+                        Actions.activity-click(index);
+                    }
+                }
+            }
+
+            if App.activity-visible == 0: VerticalLayout {
+                alignment: center;
+                padding: Theme.gap-large;
+                Text {
+                    text: App.activity-empty-text;
+                    color: Theme.muted;
+                    font-size: Theme.secondary;
+                    horizontal-alignment: center;
+                    wrap: word-wrap;
+                }
+            }
+        }
+
+        if App.activity-detail-open: Rectangle {
+            width: 1px;
+            background: Theme.hairline;
+        }
+
+        if App.activity-detail-open: ActivityDetail {
+            width: root.detail-width;
+            close => {
+                Actions.activity-close();
+                search.focus();
+            }
+        }
+    }
+
+    HorizontalLayout {
+        padding-left: Theme.gap-large;
+        padding-right: Theme.gap-large;
+        height: 32px;
+
+        Text {
+            text: App.activity-detail-open ? "↑ ↓ move between records · Esc closes the detail · Ctrl+F searches" : "↑ ↓ choose a record · Enter opens it · Ctrl+F searches · Ctrl+R reads the log again";
+            color: Theme.faint;
+            font-size: Theme.caption;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+    }
+}
+
+// The section, whatever state the log is in.
+export component ActivityPane inherits Rectangle {
+    in property <length> detail-width: 340px;
+
+    if App.activity-screen == ActivityScreen.loading: VerticalLayout {
+        alignment: center;
+        HorizontalLayout {
+            alignment: center;
+            spacing: Theme.gap;
+            Spinner {
+                width: 20px;
+                height: 20px;
+                indeterminate: true;
+            }
+            Text {
+                text: "Reading the activity log…";
+                color: Theme.muted;
+                font-size: Theme.secondary;
+                vertical-alignment: center;
+            }
+        }
+    }
+
+    if App.activity-screen == ActivityScreen.failed: StatePanel {
+        icon: Icons.activity;
+        caution: true;
+        heading: "The activity log could not be read";
+        explanation: App.activity-problem;
+
+        HorizontalLayout {
+            alignment: center;
+            Button {
+                text: "Try again";
+                primary: true;
+                clicked => {
+                    Actions.refresh-activity();
+                }
+                init => {
+                    self.focus();
+                }
+            }
+        }
+    }
+
+    if App.activity-screen == ActivityScreen.empty: StatePanel {
+        icon: Icons.activity;
+        heading: "No activity yet";
+        explanation: App.activity-empty-text;
+    }
+
+    if App.activity-screen == ActivityScreen.list: ActivityList {
+        detail-width: root.detail-width;
+    }
+}

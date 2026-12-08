@@ -4,9 +4,10 @@
 //!
 //! `chaveiro-gui` is a client of the daemon's control channel, like the `chaveiro`
 //! command: it lists the vault's items and the SSH keys, copies and reveals fields one at
-//! a time, and locks, unlocks and syncs. It never sees the master password: the daemon asks
-//! for it in its own dialog. Everything that can be decided without a window lives in
-//! this library and is tested without a display; the executable only draws it.
+//! a time, and locks, unlocks and syncs. It also lists the agent's audit log, newest first.
+//! It never sees the master password: the daemon asks for it in its own dialog. Everything
+//! that can be decided without a window lives in this library and is tested without a
+//! display; the executable only draws it.
 //!
 //! - [`arguments`]: the command line.
 //! - [`daemon`]: the daemon as a trait, and the real one over the control endpoint.
@@ -15,11 +16,13 @@
 //! - [`model`]: the window's state and what each event, click and key does to it.
 //! - [`view`]: what the window shows, as plain data.
 //! - [`catalog`]: the item list and the search over it.
+//! - [`activity`]: the audit records, the filter and the search over them.
 //! - [`rows`]: the item list as a Slint model that filters without copying.
 //! - [`fields`]: the fields of each kind of item.
 //! - [`clipboard`]: copying, and taking secrets back off the clipboard.
 //! - [`words`]: how times, keys, policies and refusals read.
 
+pub mod activity;
 pub mod arguments;
 pub mod catalog;
 pub mod clipboard;

@@ -10,6 +10,7 @@ import { Actions, App, Section, Screen, Tone } from "globals.slint";
 import { Badge, Dot, FlatButton, Icons, StatePanel, Tones } from "widgets.slint";
 import { UiState, VaultPane } from "vault.slint";
 import { KeysPane } from "keys.slint";
+import { ActivityPane } from "activity.slint";
 
 export { Actions, App, UiState }
 
@@ -137,6 +138,17 @@ component Sidebar inherits Rectangle {
             selected: App.section == Section.keys;
             clicked => {
                 Actions.show-section(Section.keys);
+            }
+        }
+
+        NavItem {
+            icon: Icons.activity;
+            label: "Activity";
+            count: "";
+            hint: "Ctrl+3";
+            selected: App.section == Section.activity;
+            clicked => {
+                Actions.show-section(Section.activity);
             }
         }
 
@@ -311,9 +323,12 @@ export component AppWindow inherits Window {
         }
     }
 
+    // Ctrl+F searches what the section on screen lists; from the keys it goes to the vault.
     function start-search(text: string) {
-        App.section = Section.vault;
-        Actions.show-section(Section.vault);
+        if (App.section != Section.activity) {
+            App.section = Section.vault;
+            Actions.show-section(Section.vault);
+        }
         UiState.pending-text = text;
         UiState.search-requests += 1;
     }
@@ -341,6 +356,13 @@ export component AppWindow inherits Window {
         }
 
         KeyBinding {
+            keys: @keys(Control + "3");
+            activated => {
+                Actions.show-section(Section.activity);
+            }
+        }
+
+        KeyBinding {
             keys: @keys(Control + L);
             activated => {
                 Actions.lock();
@@ -357,7 +379,11 @@ export component AppWindow inherits Window {
         KeyBinding {
             keys: @keys(Control + R);
             activated => {
-                Actions.sync();
+                if (App.section == Section.activity) {
+                    Actions.refresh-activity();
+                } else {
+                    Actions.sync();
+                }
             }
         }
 
@@ -431,6 +457,10 @@ export component AppWindow inherits Window {
 
                 keys-pane := KeysPane {
                     visible: !App.agent-down && App.section == Section.keys;
+                }
+
+                if !App.agent-down && App.section == Section.activity: ActivityPane {
+                    detail-width: clamp((root.width - root.sidebar-width) * 0.42, 300px, 400px);
                 }
 
                 if App.toast != "": Toast {

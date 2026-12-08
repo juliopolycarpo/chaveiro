@@ -3,9 +3,15 @@
 //! The window's wording for what the daemon reports: times, key states, policies, and
 //! the refusals a person can act on.
 
-use chaveiro_proto::{ControlError, ErrorCode, SshKey, SshKeySource, SshKeyState};
+use std::time::{Duration, UNIX_EPOCH};
+
+use chaveiro_proto::{
+    AuditAction, AuditEvent, AuditOutcome, ControlError, ErrorCode, SshKey, SshKeySource,
+    SshKeyState, VaultItemType, rfc3339_utc,
+};
 
 use crate::daemon::DaemonError;
+use crate::fields::fields_of;
 
 /// A span of time in at most two units: `45s`, `12m`, `3h 12m`, `2d 4h`, as the command
 /// line writes it.
@@ -134,6 +140,173 @@ fn not_approved_words(reason: Option<&str>, message: &str) -> &'static str {
         None if message.contains("too many") => "the password was wrong too many times",
         None if message.contains("no way to ask") => "the agent could not show its dialog",
         None => "the dialog was closed without approving",
+    }
+}
+
+/// How long ago a record happened, for a list: `just now`, `5m ago`, `3h ago`, `2d ago`;
+/// the date once it is more than two weeks old. `then_unix` is the record's time in
+/// seconds since 1970, for the date.
+#[must_use]
+pub fn ago_words(seconds_ago: u64, then_unix: u64) -> String {
+    const TWO_WEEKS: u64 = 14 * 86_400;
+    match seconds_ago {
+        0..60 => "just now".to_owned(),
+        60..3600 => format!("{}m ago", seconds_ago / 60),
+        3600..86_400 => format!("{}h ago", seconds_ago / 3600),
+        86_400..TWO_WEEKS => format!("{}d ago", seconds_ago / 86_400),
+        _ => absolute_words(then_unix).chars().take(10).collect(),
+    }
+}
+
+/// An exact time for a detail: `2026-12-07 21:02:17 UTC`. The window has no way to ask
+/// the system for the time zone without code the workspace forbids, so it says UTC, as
+/// `chaveiro log` does.
+#[must_use]
+pub fn absolute_words(unix_seconds: u64) -> String {
+    let text = rfc3339_utc(UNIX_EPOCH + Duration::from_secs(unix_seconds));
+    format!("{} UTC", text.get(..19).unwrap_or(&text).replace('T', " "))
+}
+
+/// A field of a vault item as the detail pane labels it: `One-time code` for `totp`. A
+/// name the window does not know is shown as written.
+#[must_use]
+pub fn field_words(name: &str) -> String {
+    const TYPES: [VaultItemType; 8] = [
+        VaultItemType::Login,
+        VaultItemType::Card,
+        VaultItemType::Identity,
+        VaultItemType::BankAccount,
+        VaultItemType::DriversLicense,
+        VaultItemType::Passport,
+        VaultItemType::SshKey,
+        VaultItemType::SecureNote,
+    ];
+    TYPES
+        .into_iter()
+        .flat_map(|item_type| fields_of(item_type).iter())
+        .find(|spec| spec.name == name)
+        .map_or_else(|| name.to_owned(), |spec| spec.label.to_owned())
+}
+
+/// Where a request came from, in words: `Local`, `WSL Ubuntu-24.04`, `Forwarded from
+/// bastion.example.com`. An origin the window does not know is shown as written.
+#[must_use]
+pub fn origin_words(origin: &str) -> String {
+    match origin {
+        "local" => "Local".to_owned(),
+        "wsl" => "WSL".to_owned(),
+        "unknown" => "Unknown origin".to_owned(),
+        other => match (other.strip_prefix("wsl:"), other.strip_prefix("forwarded:")) {
+            (Some(distribution), _) if !distribution.is_empty() => format!("WSL {distribution}"),
+            (_, Some(host)) if !host.is_empty() => format!("Forwarded from {host}"),
+            _ => other.to_owned(),
+        },
+    }
+}
+
+/// How a use was approved, in words. An approval the window does not know is shown as
+/// written.
+#[must_use]
+pub fn approval_words(approval: &str) -> String {
+    match approval {
+        "none" => "No approval needed".to_owned(),
+        "confirm" => "Approved in the dialog".to_owned(),
+        "passphrase" => "Passphrase typed in the dialog".to_owned(),
+        "master-password" => "Master password typed in the dialog".to_owned(),
+        "master-password+code" => "Master password and login code typed".to_owned(),
+        "burst" => "Covered by an earlier approval".to_owned(),
+        "window" => "Approved by a click in this window".to_owned(),
+        other => other.to_owned(),
+    }
+}
+
+/// Why a request was refused or did not go through, in words. A reason the window does not
+/// know is shown as written. Several are the ones `chaveiro log` prints raw.
+#[must_use]
+pub fn reason_words(reason: &str) -> String {
+    match reason {
+        "origin-not-allowed" => "The key does not allow requests from there",
+        "user-denied" => "You said no in the dialog",
+        "timeout" => "No answer in time",
+        "cancelled" => "Cancelled",
+        "too-many-attempts" => "Wrong secret too many times",
+        "wrong-secret" => "Wrong secret",
+        "secret-required" => "A secret was needed",
+        "no-prompter" => "No dialog could open",
+        "prompter-protocol" | "prompter-failed" => "The dialog failed",
+        "unavailable" => "The dialog was not available",
+        "sha1-refused" => "SHA-1 signatures are refused",
+        "unknown-key" => "No such key",
+        "unsupported-key-type" => "The key type is not supported",
+        "corrupt-key" => "The key file is damaged",
+        "key-changed" => "The key changed on disk",
+        "key-unavailable" => "The key was not available",
+        "sign-failed" => "Signing failed",
+        "agent-is-read-only" => "The agent does not add or remove keys",
+        "ssh-private-key" => "A private key is not released this way",
+        "unknown-item" => "No such item",
+        "ambiguous-item" => "More than one item has that name",
+        "unknown-field" => "No such field",
+        "field-absent" => "The item has no value there",
+        "not-asked" => "Needs an approval in the agent's dialog",
+        "vault-key" => "The key lives in the vault",
+        "unprotected" => "The key has no passphrase",
+        "retains-nothing" => "The key's policy keeps nothing unlocked",
+        "gui-only" => "The key's policy allows only the dialog",
+        "screen-lock" => "Screen locked",
+        "suspend" => "Computer suspended",
+        "idle" => "Unused for a while",
+        "logout" => "Logged out of the session",
+        "user" => "Locked by you",
+        other => return other.to_owned(),
+    }
+    .to_owned()
+}
+
+/// How a record was approved, or why it was not: the sentence under its title.
+#[must_use]
+pub fn how_words(event: &AuditEvent) -> String {
+    let approval = event.approval.as_deref().map(approval_words);
+    let reason = event.reason.as_deref().map(reason_words);
+    match event.outcome {
+        AuditOutcome::Allowed => approval.or(reason),
+        _ => reason,
+    }
+    .unwrap_or_default()
+}
+
+/// What a record did, to what: `Sign with infra`, `One-time code of GitHub`.
+#[must_use]
+pub fn activity_title(event: &AuditEvent) -> String {
+    let subject = event.subject.as_deref().filter(|subject| !subject.is_empty());
+    match (event.action, subject) {
+        (AuditAction::Sign, Some(key)) => format!("Sign with {key}"),
+        (AuditAction::Sign, None) => "Sign".to_owned(),
+        (AuditAction::Reveal, Some(item)) => match event.purpose.as_deref() {
+            Some(field) => format!("{} of {item}", field_words(field)),
+            None => format!("Reveal {item}"),
+        },
+        (AuditAction::Reveal, None) => "Reveal a field".to_owned(),
+        (AuditAction::Unlock, Some(name)) => format!("Unlock {name}"),
+        (AuditAction::Unlock, None) => "Unlock".to_owned(),
+        (AuditAction::Lock, Some(name)) => format!("Lock {name}"),
+        (AuditAction::Lock, None) => "Lock the keys".to_owned(),
+        (AuditAction::Login, Some(account)) => format!("Log in as {account}"),
+        (AuditAction::Login, None) => "Log in".to_owned(),
+        (AuditAction::Logout, Some(account)) => format!("Log out {account}"),
+        (AuditAction::Logout, None) => "Log out".to_owned(),
+        (AuditAction::Mutate, _) => "Change the agent's keys".to_owned(),
+    }
+}
+
+/// The purpose of a signature with its host, as `chaveiro log` shows them: `login ana at
+/// web1.example.com`. `None` when the record names neither.
+#[must_use]
+pub fn purpose_words(purpose: Option<&str>, host: Option<&str>) -> Option<String> {
+    match (purpose, host) {
+        (Some(purpose), Some(host)) => Some(format!("{purpose} at {host}")),
+        (Some(text), None) | (None, Some(text)) => Some(text.to_owned()),
+        (None, None) => None,
     }
 }
 
@@ -290,5 +463,136 @@ mod tests {
             refusal_words("lock", &DaemonError::NotRunning { endpoint: "e".into() }),
             "Could not lock: the agent is not running."
         );
+    }
+
+    #[test]
+    fn ages_read_in_one_unit_and_old_ones_as_a_date() {
+        let then = 1_796_663_354; // 2026-12-07 17:09:14 UTC
+        for (seconds, words) in [
+            (0, "just now"),
+            (59, "just now"),
+            (60, "1m ago"),
+            (119, "1m ago"),
+            (3599, "59m ago"),
+            (3600, "1h ago"),
+            (86_399, "23h ago"),
+            (86_400, "1d ago"),
+            (13 * 86_400 + 5, "13d ago"),
+            (14 * 86_400, "2026-12-07"),
+        ] {
+            assert_eq!(ago_words(seconds, then), words, "(age {seconds}s): expected {words}");
+        }
+        assert_eq!(absolute_words(then), "2026-12-07 17:09:14 UTC");
+    }
+
+    #[test]
+    fn fields_origins_and_approvals_read_in_words_and_unknown_ones_pass_through() {
+        assert_eq!(field_words("totp"), "One-time code");
+        assert_eq!(field_words("username"), "User name");
+        assert_eq!(field_words("card-number"), "Card number");
+        assert_eq!(field_words("from-the-future"), "from-the-future");
+        for (origin, words) in [
+            ("local", "Local"),
+            ("wsl", "WSL"),
+            ("wsl:Ubuntu-24.04", "WSL Ubuntu-24.04"),
+            ("forwarded:bastion.example.com", "Forwarded from bastion.example.com"),
+            ("unknown", "Unknown origin"),
+            ("wsl:", "wsl:"),
+            ("somewhere-new", "somewhere-new"),
+        ] {
+            assert_eq!(origin_words(origin), words, "(origin {origin})");
+        }
+        assert_eq!(approval_words("confirm"), "Approved in the dialog");
+        assert_eq!(approval_words("window"), "Approved by a click in this window");
+        assert_eq!(approval_words("telepathy"), "telepathy");
+        assert_eq!(reason_words("no-prompter"), "No dialog could open");
+        assert_eq!(reason_words("from-the-future"), "from-the-future");
+    }
+
+    #[test]
+    fn every_reason_the_agent_writes_has_words_of_its_own() {
+        // The identifiers of `docs/command-line.md` and of the agent's refusals: a new
+        // one that falls through shows raw, which this list is here to catch.
+        for reason in [
+            "origin-not-allowed",
+            "user-denied",
+            "timeout",
+            "cancelled",
+            "too-many-attempts",
+            "wrong-secret",
+            "no-prompter",
+            "sha1-refused",
+            "unknown-key",
+            "key-unavailable",
+            "agent-is-read-only",
+            "ssh-private-key",
+            "unknown-item",
+            "ambiguous-item",
+            "unknown-field",
+            "field-absent",
+            "not-asked",
+            "screen-lock",
+            "suspend",
+            "idle",
+        ] {
+            assert_ne!(
+                reason_words(reason),
+                reason,
+                "(reason {reason}): expected words of its own | received: the raw identifier"
+            );
+        }
+    }
+
+    fn event_of(action: AuditAction, outcome: AuditOutcome) -> AuditEvent {
+        AuditEvent::new(action, outcome)
+    }
+
+    #[test]
+    fn a_record_reads_as_a_title_and_how_it_went() {
+        let signed = AuditEvent {
+            subject: Some("infra".into()),
+            approval: Some("confirm".into()),
+            ..event_of(AuditAction::Sign, AuditOutcome::Allowed)
+        };
+        assert_eq!(activity_title(&signed), "Sign with infra");
+        assert_eq!(how_words(&signed), "Approved in the dialog");
+
+        let refused = AuditEvent {
+            subject: Some("infra".into()),
+            reason: Some("origin-not-allowed".into()),
+            approval: None,
+            ..event_of(AuditAction::Sign, AuditOutcome::Refused)
+        };
+        assert_eq!(how_words(&refused), "The key does not allow requests from there");
+
+        let revealed = AuditEvent {
+            subject: Some("GitHub".into()),
+            purpose: Some("totp".into()),
+            approval: Some("window".into()),
+            ..event_of(AuditAction::Reveal, AuditOutcome::Allowed)
+        };
+        assert_eq!(activity_title(&revealed), "One-time code of GitHub");
+
+        let locked = AuditEvent {
+            reason: Some("screen-lock".into()),
+            ..event_of(AuditAction::Lock, AuditOutcome::Allowed)
+        };
+        assert_eq!(activity_title(&locked), "Lock the keys");
+        assert_eq!(how_words(&locked), "Screen locked", "(a lock says why in the sentence)");
+
+        assert_eq!(
+            activity_title(&event_of(AuditAction::Mutate, AuditOutcome::Refused)),
+            "Change the agent's keys"
+        );
+        assert_eq!(how_words(&event_of(AuditAction::Sign, AuditOutcome::Allowed)), "");
+        assert_eq!(
+            purpose_words(Some("login ana"), Some("web1.example.com")).as_deref(),
+            Some("login ana at web1.example.com")
+        );
+        assert_eq!(
+            purpose_words(None, Some("web1.example.com")).as_deref(),
+            Some("web1.example.com")
+        );
+        assert_eq!(purpose_words(None, None), None);
     }
 }

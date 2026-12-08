@@ -12,7 +12,7 @@ use zeroize::Zeroizing;
 use super::error::sanitize_message;
 use super::transport::{HttpRequest, HttpResponse, HttpTransport, Method};
 use super::wire::{form_body, json_body, parse_json, text_at};
-use super::{ApiError, ServerUrl, TwoFactorProvider};
+use super::{ApiError, ApiKey, ServerUrl, TwoFactorProvider};
 use crate::crypto::CryptoError;
 use crate::crypto::kdf::Kdf;
 
@@ -299,22 +299,20 @@ impl<T: HttpTransport> ApiClient<T> {
         self.token(&fields, Grant::Password { with_second_factor: second_factor.is_some() })
     }
 
-    /// The `client_credentials` grant with a personal API key (`user.<uuid>` and its
-    /// secret). It skips the second factor and returns no refresh token.
+    /// The `client_credentials` grant with a personal API key, as the official clients
+    /// send it: scope `api` and the device fields. It skips the second factor; some
+    /// servers return a refresh token with it, others do not.
     ///
     /// # Errors
-    /// As [`ApiClient::login_with_password`].
-    pub fn login_with_api_key(
-        &self,
-        client_id: &str,
-        client_secret: &str,
-    ) -> Result<Tokens, ApiError> {
+    /// [`ApiError::WrongCredentials`] for a key the server does not know; otherwise as
+    /// [`ApiClient::login_with_password`].
+    pub fn login_with_api_key(&self, key: &ApiKey) -> Result<Tokens, ApiError> {
         let device_type = self.device.device_type.id().to_string();
         self.token(
             &[
                 ("grant_type", "client_credentials"),
-                ("client_id", client_id),
-                ("client_secret", client_secret),
+                ("client_id", key.client_id()),
+                ("client_secret", key.client_secret()),
                 ("scope", "api"),
                 ("deviceType", &device_type),
                 ("deviceIdentifier", &self.device.identifier),

@@ -742,9 +742,8 @@ fn an_api_key_login_refuses_a_weaker_sync_kdf_than_the_cached_one() {
         200,
         &harness.remote().sync(),
     );
-    let error = account
-        .login_with_api_key("user.1", "secret-1", PASSWORD, KdfChange::RefuseWeaker)
-        .unwrap_err();
+    let error =
+        account.login_with_api_key(api_key(), PASSWORD, KdfChange::RefuseWeaker).unwrap_err();
     assert_eq!(
         error,
         AccountError::KdfDowngrade {
@@ -767,9 +766,7 @@ fn a_large_session_is_written_without_growing_its_buffer() {
     let session = Session {
         access_token: Zeroizing::new(token.clone()),
         expires_at: u64::MAX,
-        refresh_token: None,
-        client_id: Some("user.1".into()),
-        client_secret: Some(Zeroizing::new(token)),
+        refresh_token: Some(Zeroizing::new(token)),
     };
     let bytes = session.to_json().unwrap();
     assert_eq!(
@@ -784,47 +781,223 @@ fn a_large_session_is_written_without_growing_its_buffer() {
 }
 
 #[test]
+fn a_stored_api_key_is_written_without_growing_its_buffer_and_read_back() {
+    let key = ApiKey::new(API_CLIENT_ID, &"s".repeat(1024)).unwrap();
+    let bytes = StoredApiKey::to_json(&key).unwrap();
+    let capacity = json_capacity(&[key.client_id().len(), key.client_secret().len()]);
+    assert_eq!(bytes.capacity(), capacity, "expected a buffer that never grew");
+    let read = StoredApiKey::from_json(&bytes).unwrap();
+    assert_eq!((read.client_id(), read.client_secret()), (key.client_id(), key.client_secret()));
+    assert!(
+        StoredApiKey::from_json(b"{\"clientId\":\"organization.1\",\"clientSecret\":\"s\"}")
+            .is_none()
+    );
+    assert!(StoredApiKey::from_json(b"not json").is_none());
+}
+
+/// Regression guard: a session stored before the key had an entry of its own carried
+/// `clientId` and `clientSecret`; it must still read.
+#[test]
+fn a_session_stored_with_the_key_inside_still_reads() {
+    let old = br#"{"accessToken":"a","expiresAt":5,"refreshToken":null,"clientId":"user.1","clientSecret":"s"}"#;
+    let session: Session = serde_json::from_slice(old).unwrap();
+    assert_eq!((session.access_token.as_str(), session.expires_at), ("a", 5));
+}
+
+const API_CLIENT_ID: &str = "user.6f2b1c0e-3d4a-4b5c-8d9e-0a1b2c3d4e5f";
+const API_CLIENT_SECRET: &str = "secret1secret1secret1secret1se";
+
+fn api_key() -> ApiKey {
+    ApiKey::new(API_CLIENT_ID, API_CLIENT_SECRET).unwrap()
+}
+
+impl Harness {
+    /// Scripts the token grant (`refresh` as its refresh token) and the sync of an API
+    /// key login.
+    fn script_api_key_login(&self, access: &str, refresh: Option<&str>) {
+        self.server.expect(Method::Post, TOKEN, 200, &tokens(access, refresh)).expect(
+            Method::Get,
+            SYNC,
+            200,
+            &self.remote().sync(),
+        );
+    }
+
+    /// An account logged in with [`api_key`], on a server that gives no refresh token.
+    fn logged_in_with_api_key(&self) -> TestAccount<'_> {
+        self.script_api_key_login("access-1", None);
+        let mut account = self.open();
+        account.login_with_api_key(api_key(), PASSWORD, KdfChange::RefuseWeaker).unwrap();
+        account
+    }
+
+    fn stored_api_key(&self) -> Option<ApiKey> {
+        self.store.get(API_KEY).unwrap().and_then(|bytes| StoredApiKey::from_json(&bytes))
+    }
+}
+
+#[test]
 fn api_key_logins_renew_with_the_key() {
     let harness = Harness::new("apikey");
-    harness.server.expect(Method::Post, TOKEN, 200, &tokens("access-1", None)).expect(
-        Method::Get,
-        SYNC,
-        200,
-        &harness.remote().sync(),
-    );
-    let mut account = harness.open();
-    account.login_with_api_key("user.1", "secret-1", PASSWORD, KdfChange::RefuseWeaker).unwrap();
-    assert_eq!(
-        harness.server.requests()[0].form_field("grant_type").as_deref(),
-        Some("client_credentials")
-    );
+    let mut account = harness.logged_in_with_api_key();
+    let grant = &harness.server.requests()[0];
+    assert_eq!(grant.form_field("grant_type").as_deref(), Some("client_credentials"));
+    assert_eq!(grant.form_field("scope").as_deref(), Some("api"));
     assert_eq!(account.status(), unlocked(false));
+    assert_eq!(account.login_method(), Some(LoginMethod::ApiKey));
+    assert_eq!(harness.stored_api_key().unwrap().client_id(), API_CLIENT_ID);
 
     harness.clock.advance(4000);
-    harness.server.expect(Method::Post, TOKEN, 200, &tokens("access-2", None)).expect(
-        Method::Get,
-        SYNC,
-        200,
-        &harness.remote().sync(),
-    );
+    harness.script_api_key_login("access-2", None);
     account.sync().unwrap();
     let renewal = &harness.server.requests()[2];
     assert_eq!(renewal.form_field("grant_type").as_deref(), Some("client_credentials"));
-    assert_eq!(renewal.form_field("client_secret").as_deref(), Some("secret-1"));
+    assert_eq!(renewal.form_field("client_secret").as_deref(), Some(API_CLIENT_SECRET));
+    harness.server.assert_done();
+}
 
-    let mut wrong = harness.open();
-    harness.server.expect(Method::Post, TOKEN, 200, &tokens("access-3", None)).expect(
-        Method::Get,
-        SYNC,
-        200,
-        &harness.remote().sync(),
-    );
+#[test]
+fn a_wrong_master_password_leaves_the_key_login_open_for_another_try() {
+    let harness = Harness::new("apikey-retry");
+    harness.script_api_key_login("access-1", None);
+    let mut account = harness.open();
+    let login = account.start_api_key_login(api_key()).unwrap();
+    assert_eq!(login.email(), EMAIL);
+    assert!(!format!("{login:?}").contains(API_CLIENT_SECRET), "(Debug): expected no secret");
+    assert_eq!(account.status(), AccountStatus::LoggedOut { reason: None });
+
     assert_eq!(
-        wrong
-            .login_with_api_key("user.1", "secret-1", "wrong", KdfChange::RefuseWeaker)
-            .unwrap_err(),
+        account.finish_api_key_login(&login, "wrong", KdfChange::RefuseWeaker).unwrap_err(),
         AccountError::Crypto(CryptoError::WrongPassword)
     );
+    assert_eq!(account.status(), AccountStatus::LoggedOut { reason: None });
+    assert!(harness.stored_api_key().is_none(), "(wrong password): expected no key stored");
+
+    // The second try needs nothing more from the server.
+    account.finish_api_key_login(&login, PASSWORD, KdfChange::RefuseWeaker).unwrap();
+    assert_eq!(account.status(), unlocked(false));
+    harness.server.assert_done();
+    assert_eq!(harness.server.requests().len(), 2);
+}
+
+#[test]
+fn a_key_the_server_refuses_fails_before_the_password_is_needed() {
+    let harness = Harness::new("apikey-refused");
+    harness.server.expect(Method::Post, TOKEN, 400, r#"{"error":"invalid_client"}"#);
+    let account = harness.open();
+    let error = account.start_api_key_login(api_key()).unwrap_err();
+    assert_eq!(error, AccountError::Api(ApiError::WrongCredentials));
+    assert!(!error.to_string().contains(API_CLIENT_SECRET));
+}
+
+#[test]
+fn a_key_of_another_account_does_not_replace_the_one_on_the_device() {
+    let harness = Harness::new("apikey-other-account");
+    let mut account = harness.logged_in();
+    harness.remote.borrow_mut().user_id = "user-2".into();
+    harness.remote.borrow_mut().profile_email = "bob@example.com".into();
+    harness.script_api_key_login("access-2", None);
+
+    let login = account.start_api_key_login(api_key()).unwrap();
+    let error =
+        account.finish_api_key_login(&login, PASSWORD, KdfChange::RefuseWeaker).unwrap_err();
+
+    assert_eq!(
+        error.to_string(),
+        "(API key account): expected alice@example.com, the account on this device; log out \
+         first | received: bob@example.com"
+    );
+    let index = CacheDir::open(&harness.dir.0).unwrap().load().unwrap().0;
+    assert_eq!(index.user_id, "user-1", "the cache keeps the account it had");
+    assert_eq!(account.login_method(), Some(LoginMethod::Password));
+}
+
+#[test]
+fn a_refused_refresh_token_falls_back_to_the_key() {
+    let harness = Harness::new("apikey-refresh-dies");
+    harness.script_api_key_login("access-1", Some("refresh-1"));
+    let mut account = harness.open();
+    account.login_with_api_key(api_key(), PASSWORD, KdfChange::RefuseWeaker).unwrap();
+
+    harness.clock.advance(4000);
+    harness
+        .server
+        .expect(Method::Post, TOKEN, 400, r#"{"error":"invalid_grant"}"#)
+        .expect(Method::Post, TOKEN, 200, &tokens("access-2", None))
+        .expect(Method::Get, SYNC, 200, &harness.remote().sync());
+    account.sync().unwrap();
+
+    let grants: Vec<Option<String>> = harness.server.requests()[2..4]
+        .iter()
+        .map(|request| request.form_field("grant_type"))
+        .collect();
+    assert_eq!(grants, [Some("refresh_token".into()), Some("client_credentials".into())]);
+    let stored: Session =
+        serde_json::from_slice(&harness.store.get(SESSION).unwrap().unwrap()).unwrap();
+    assert_eq!(stored.access_token.as_str(), "access-2");
+    assert!(stored.refresh_token.is_none(), "(dead refresh token): expected it dropped");
+    assert_eq!(account.status(), unlocked(false));
+    harness.server.assert_done();
+}
+
+#[test]
+fn a_password_login_whose_refresh_token_dies_still_needs_a_login() {
+    let harness = Harness::new("password-refresh-dies");
+    let mut account = harness.logged_in();
+    harness.clock.advance(8000);
+    harness.server.expect(Method::Post, TOKEN, 400, r#"{"error":"invalid_grant"}"#);
+    let error = account.sync().unwrap_err();
+    assert!(matches!(error, AccountError::LoginRequired { .. }), "received: {error}");
+    assert_eq!(account.status(), unlocked(true));
+}
+
+#[test]
+fn the_key_gets_a_new_session_when_the_old_one_is_gone_and_after_a_restart() {
+    let harness = Harness::new("apikey-session-gone");
+    drop(harness.logged_in_with_api_key());
+    harness.store.delete(SESSION).unwrap();
+
+    let mut account = harness.open();
+    assert_eq!(account.status(), locked(false), "(key, no session): expected no login due");
+    assert_eq!(account.login_method(), Some(LoginMethod::ApiKey));
+    account.unlock(PASSWORD).unwrap();
+    harness.script_api_key_login("access-2", None);
+    account.sync().unwrap();
+    assert!(harness.store.get(SESSION).unwrap().is_some(), "expected a new session stored");
+    harness.server.assert_done();
+}
+
+#[test]
+fn a_key_the_server_no_longer_takes_ends_the_session_and_says_so() {
+    let harness = Harness::new("apikey-revoked");
+    let mut account = harness.logged_in_with_api_key();
+    harness.clock.advance(4000);
+    harness.server.expect(Method::Post, TOKEN, 400, r#"{"error":"invalid_client"}"#);
+    let error = account.sync().unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "(session): expected a valid login | received: the server refused the API key; log in \
+         again"
+    );
+    assert_eq!(account.status(), unlocked(true));
+}
+
+#[test]
+fn logout_wipes_the_key_and_a_password_login_replaces_it() {
+    let harness = Harness::new("apikey-logout");
+    let mut account = harness.logged_in_with_api_key();
+    account.logout().unwrap();
+    assert!(harness.stored_api_key().is_none(), "(logout): expected the key wiped");
+    assert_eq!(account.login_method(), None);
+
+    let mut account = harness.logged_in_with_api_key();
+    harness.script_password_login("access-3");
+    account.lock();
+    account.login_with_password(EMAIL, PASSWORD, None, KdfChange::RefuseWeaker).unwrap();
+    assert!(harness.stored_api_key().is_none(), "(password login): expected the key removed");
+    assert_eq!(account.login_method(), Some(LoginMethod::Password));
+    drop(account);
+    assert_eq!(harness.open().login_method(), Some(LoginMethod::Password));
 }
 
 #[test]

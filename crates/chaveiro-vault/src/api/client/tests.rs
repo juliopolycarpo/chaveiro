@@ -6,6 +6,7 @@ use crate::api::scripted_server::{BASE, ScriptedServer};
 
 const TOKEN: &str = "/identity/connect/token";
 const PASSWORD_HASH: &str = "8HT+qrqqhBaGEIHp9mwuv1ivoW9r6yaauAkOCYbe+SM=";
+const API_CLIENT_ID: &str = "user.6f2b1c0e-3d4a-4b5c-8d9e-0a1b2c3d4e5f";
 
 fn client(server: &ScriptedServer) -> ApiClient<&ScriptedServer> {
     ApiClient::new(
@@ -200,15 +201,19 @@ fn api_key_and_refresh_grants_send_their_forms() {
     );
     let api = client(&server);
 
-    let tokens = api.login_with_api_key("user.1234", "client-secret").unwrap();
+    let key = ApiKey::new(API_CLIENT_ID, "client-secret").unwrap();
+    let tokens = api.login_with_api_key(&key).unwrap();
     assert!(tokens.refresh_token.is_none());
     let request = server.last_request();
+    // The fields the official clients send with this grant.
     for (name, value) in [
         ("grant_type", "client_credentials"),
-        ("client_id", "user.1234"),
+        ("client_id", API_CLIENT_ID),
         ("client_secret", "client-secret"),
         ("scope", "api"),
         ("deviceType", "8"),
+        ("deviceIdentifier", "0b9e5f6a-1c2d-4e3f-8a9b-0c1d2e3f4a5b"),
+        ("deviceName", "chaveiro test"),
     ] {
         assert_eq!(request.form_field(name).as_deref(), Some(value), "field {name}");
     }
@@ -233,7 +238,7 @@ fn token_error(status: u16, headers: &[(&str, &str)], body: &str, grant: &str) -
     let error = match grant {
         "password" => api.login_with_password("u@example.com", PASSWORD_HASH, None),
         "password+code" => api.login_with_password("u@example.com", PASSWORD_HASH, Some(&code)),
-        "api key" => api.login_with_api_key("user.1", "client-secret"),
+        "api key" => api.login_with_api_key(&ApiKey::new(API_CLIENT_ID, "client-secret").unwrap()),
         _ => api.refresh("refresh-secret"),
     }
     .unwrap_err();

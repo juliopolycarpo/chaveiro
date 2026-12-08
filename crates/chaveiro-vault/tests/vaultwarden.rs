@@ -19,11 +19,11 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use chaveiro_core::policy::{Gate, OriginRule, PromptMode};
 use chaveiro_vault::account::{
-    Account, AccountError, AccountStatus, AccountWarning, KdfChange, MemoryTokenStore, SystemClock,
-    SystemRng, system_rng,
+    Account, AccountError, AccountStatus, AccountWarning, KdfChange, LoginMethod, MemoryTokenStore,
+    SystemClock, SystemRng, system_rng,
 };
 use chaveiro_vault::api::{
-    ApiError, Method, SecondFactor, ServerUrl, TwoFactorProvider, UreqTransport,
+    ApiError, ApiKey, Method, SecondFactor, ServerUrl, TwoFactorProvider, UreqTransport,
 };
 use chaveiro_vault::crypto::CryptoError;
 use chaveiro_vault::crypto::totp::Totp;
@@ -201,43 +201,25 @@ fn a_wrong_password_is_refused_by_the_server() {
     assert_eq!(account.status(), AccountStatus::LoggedOut { reason: None });
 }
 
-#[test]
-fn api_key_login_unlocks_and_syncs() {
-    let Some(url) = server_url() else { return };
-    let seeded = register(&url);
-    seeded.create_item(2, &json!({"name": "Note", "notes": "n", "secureNote": {"type": 0}}));
+/// The personal API key of `seeded`, as the web vault's "View API key" shows it.
+fn api_key_of(seeded: &Seeded) -> ApiKey {
     let answer = call_ok(
-        &url,
+        &seeded.url,
         Method::Post,
         "/api/accounts/api-key",
         Some(&seeded.access_token),
         &json!({"masterPasswordHash": seeded.password_hash.as_str()}),
     );
     let secret = field(&answer, "apiKey").as_str().unwrap().to_owned();
-    let client_id = format!("user.{}", seeded.user_id);
-
-    let dir = TempDir::new();
-    let mut account = seeded.open(&dir);
-    assert_eq!(
-        account
-            .login_with_api_key(&client_id, &secret, "wrong", KdfChange::RefuseWeaker)
-            .unwrap_err(),
-        AccountError::Crypto(CryptoError::WrongPassword)
-    );
-    account
-        .login_with_api_key(&client_id, &secret, &seeded.password, KdfChange::RefuseWeaker)
-        .unwrap();
-    assert_eq!(account.vault().unwrap().items().count(), 1);
-    account.sync().unwrap();
+    ApiKey::new(&format!("user.{}", seeded.user_id), &secret).unwrap()
 }
 
-#[test]
-fn totp_two_factor_login_and_remember_token() {
-    let Some(url) = server_url() else { return };
-    let seeded = register(&url);
+/// Turns on authenticator two-factor for `seeded` and returns its generator.
+fn enable_totp(seeded: &Seeded) -> Totp {
     let token = Some(seeded.access_token.as_str());
     let hash = json!({"masterPasswordHash": seeded.password_hash.as_str()});
-    let started = call_ok(&url, Method::Post, "/api/two-factor/get-authenticator", token, &hash);
+    let url = &seeded.url;
+    let started = call_ok(url, Method::Post, "/api/two-factor/get-authenticator", token, &hash);
     let key = field(field(&started, "authenticator"), "key")
         .as_str()
         .unwrap_or_else(|| panic!("(get-authenticator): expected a key | received: {started}"))
@@ -247,7 +229,65 @@ fn totp_two_factor_login_and_remember_token() {
     enable["key"] = json!(key);
     enable["token"] = json!(totp.generate(now()).as_str());
     enable["userVerificationToken"] = field(&started, "userVerificationToken").clone();
-    call_ok(&url, Method::Post, "/api/two-factor/authenticator", token, &enable);
+    call_ok(url, Method::Post, "/api/two-factor/authenticator", token, &enable);
+    totp
+}
+
+#[test]
+fn api_key_login_unlocks_and_syncs() {
+    let Some(url) = server_url() else { return };
+    let seeded = register(&url);
+    seeded.create_item(2, &json!({"name": "Note", "notes": "n", "secureNote": {"type": 0}}));
+    let key = api_key_of(&seeded);
+
+    let dir = TempDir::new();
+    let mut account = seeded.open(&dir);
+    let login = account.start_api_key_login(key).unwrap();
+    assert_eq!(login.email(), seeded.email, "(key login): expected the account's email");
+    assert_eq!(
+        account.finish_api_key_login(&login, "wrong", KdfChange::RefuseWeaker).unwrap_err(),
+        AccountError::Crypto(CryptoError::WrongPassword)
+    );
+    account.finish_api_key_login(&login, &seeded.password, KdfChange::RefuseWeaker).unwrap();
+    assert_eq!(account.login_method(), Some(LoginMethod::ApiKey));
+    assert_eq!(account.vault().unwrap().items().count(), 1);
+    account.sync().unwrap();
+
+    let refused = ApiKey::new(&format!("user.{}", seeded.user_id), "notthesecret").unwrap();
+    assert_eq!(
+        seeded.open(&TempDir::new()).start_api_key_login(refused).unwrap_err(),
+        AccountError::Api(ApiError::WrongCredentials)
+    );
+}
+
+#[test]
+fn api_key_login_skips_the_second_step_of_a_totp_account() {
+    let Some(url) = server_url() else { return };
+    let seeded = register(&url);
+    enable_totp(&seeded);
+    let key = api_key_of(&seeded);
+
+    let dir = TempDir::new();
+    let mut account = seeded.open(&dir);
+    let refused =
+        account.login_with_password(&seeded.email, &seeded.password, None, KdfChange::RefuseWeaker);
+    assert!(
+        matches!(refused, Err(AccountError::Api(ApiError::TwoFactorRequired { .. }))),
+        "(password login): expected the second step asked | received: {refused:?}"
+    );
+    account.login_with_api_key(key, &seeded.password, KdfChange::RefuseWeaker).unwrap();
+    assert_eq!(
+        account.status(),
+        AccountStatus::Unlocked { email: seeded.email.clone(), login_required: false }
+    );
+    account.sync().unwrap();
+}
+
+#[test]
+fn totp_two_factor_login_and_remember_token() {
+    let Some(url) = server_url() else { return };
+    let seeded = register(&url);
+    let totp = enable_totp(&seeded);
 
     let dir = TempDir::new();
     let mut account = seeded.open(&dir);

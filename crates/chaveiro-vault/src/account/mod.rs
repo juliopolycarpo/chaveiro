@@ -41,7 +41,7 @@ pub use token_store::{
 };
 
 use crate::api::{
-    ApiClient, ApiError, Device, DeviceType, HttpTransport, SecondFactor, ServerUrl, Tokens,
+    ApiClient, ApiError, ApiKey, Device, DeviceType, HttpTransport, SecondFactor, ServerUrl, Tokens,
 };
 use crate::crypto::CryptoError;
 use crate::crypto::kdf::{Kdf, KdfComparison, KdfShortfall, MasterKey};
@@ -53,6 +53,9 @@ use crate::model::{Vault, VaultError, parse_sync};
 const SESSION: &str = "session";
 /// Token store entry of the two-factor remember token.
 const REMEMBER: &str = "remember-device";
+/// Token store entry of the personal API key an API key login used. It outlives the
+/// session: when the refresh token dies, or the session is gone, it gets a new one.
+const API_KEY: &str = "api-key";
 /// An access token this close to expiry is renewed before use.
 const RENEW_MARGIN_SECONDS: u64 = 60;
 /// The device name the server lists.
@@ -89,6 +92,15 @@ pub enum AccountStatus {
         /// Sync needs a new login first.
         login_required: bool,
     },
+}
+
+/// How the account on this device logged in, which is how its session is renewed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LoginMethod {
+    /// Email and master password, with a second step when the account has one.
+    Password,
+    /// A personal API key, kept in the token store to renew the session with.
+    ApiKey,
 }
 
 /// Something worth telling the user that did not stop the operation.
@@ -319,49 +331,85 @@ impl From<std::io::Error> for AccountError {
     }
 }
 
-/// The login session as kept in the token store.
+/// The login session as kept in the token store. A session stored by an older version
+/// may also hold `clientId` and `clientSecret`; they are ignored.
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Session {
     access_token: Zeroizing<String>,
     expires_at: u64,
     refresh_token: Option<Zeroizing<String>>,
-    /// Set for API key logins, which get no refresh token and log in again instead.
-    client_id: Option<String>,
-    client_secret: Option<Zeroizing<String>>,
 }
 
 impl Session {
-    fn new(tokens: Tokens, now: u64, api_key: Option<(&str, &str)>) -> Self {
+    fn new(tokens: Tokens, now: u64) -> Self {
         Self {
             access_token: tokens.access_token,
             expires_at: now.saturating_add(tokens.expires_in),
             refresh_token: tokens.refresh_token,
-            client_id: api_key.map(|(id, _)| id.to_owned()),
-            client_secret: api_key.map(|(_, secret)| Zeroizing::new(secret.to_owned())),
         }
     }
 
-    /// An upper bound on the length of the session's JSON: JSON writes a byte as at most
-    /// six (`\u00XX`), and the names, punctuation and expiry take less than 256.
-    fn json_capacity(&self) -> usize {
-        let text_lengths = [
-            Some(self.access_token.len()),
-            self.refresh_token.as_ref().map(|token| token.len()),
-            self.client_id.as_ref().map(String::len),
-            self.client_secret.as_ref().map(|secret| secret.len()),
-        ];
-        let total: usize = text_lengths.into_iter().flatten().sum();
-        total.saturating_mul(6).saturating_add(256)
+    /// A session with nothing in it, already expired: what a sync starts from when only
+    /// the API key is left, so that its first step is to get a new one.
+    fn expired() -> Self {
+        Self { access_token: Zeroizing::new(String::new()), expires_at: 0, refresh_token: None }
     }
 
-    /// The session as JSON in a zeroizing buffer sized up front: a buffer that grew would
-    /// leave an unwiped copy of the tokens behind.
+    /// An upper bound on the length of the session's JSON.
+    fn json_capacity(&self) -> usize {
+        json_capacity(&[
+            self.access_token.len(),
+            self.refresh_token.as_ref().map_or(0, |token| token.len()),
+        ])
+    }
+
     fn to_json(&self) -> Result<Zeroizing<Vec<u8>>, AccountError> {
-        let mut bytes = Zeroizing::new(Vec::with_capacity(self.json_capacity()));
-        serde_json::to_writer(&mut *bytes, self)
-            .map_err(|error| AccountError::Cache { detail: error.to_string() })?;
-        Ok(bytes)
+        zeroizing_json(self, self.json_capacity())
+    }
+}
+
+/// An upper bound on the length of a stored value's JSON whose texts are `text_lengths`
+/// long: JSON writes a byte as at most six (`\u00XX`), and the names, punctuation and
+/// numbers take less than 256.
+fn json_capacity(text_lengths: &[usize]) -> usize {
+    text_lengths.iter().sum::<usize>().saturating_mul(6).saturating_add(256)
+}
+
+/// `value` as JSON in a zeroizing buffer of `capacity`, which must be enough: a buffer
+/// that grew would leave an unwiped copy of the secrets behind.
+fn zeroizing_json<T: Serialize>(
+    value: &T,
+    capacity: usize,
+) -> Result<Zeroizing<Vec<u8>>, AccountError> {
+    let mut bytes = Zeroizing::new(Vec::with_capacity(capacity));
+    serde_json::to_writer(&mut *bytes, value)
+        .map_err(|error| AccountError::Cache { detail: error.to_string() })?;
+    Ok(bytes)
+}
+
+/// An API key as kept in the token store.
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct StoredApiKey {
+    client_id: String,
+    client_secret: Zeroizing<String>,
+}
+
+impl StoredApiKey {
+    fn to_json(key: &ApiKey) -> Result<Zeroizing<Vec<u8>>, AccountError> {
+        let stored = Self {
+            client_id: key.client_id().to_owned(),
+            client_secret: Zeroizing::new(key.client_secret().to_owned()),
+        };
+        zeroizing_json(&stored, json_capacity(&[key.client_id().len(), key.client_secret().len()]))
+    }
+
+    /// The key in `bytes`; `None` for anything that is not a well-formed key, which then
+    /// counts as no key.
+    fn from_json(bytes: &[u8]) -> Option<ApiKey> {
+        let stored: Self = serde_json::from_slice(bytes).ok()?;
+        ApiKey::new(&stored.client_id, &stored.client_secret).ok()
     }
 }
 
@@ -394,6 +442,9 @@ pub struct Account<T, S, C, R> {
     rng: R,
     cache: CacheDir,
     state: State,
+    /// How the account logged in, when the token store still says: an API key is there,
+    /// or only a session.
+    login_method: Option<LoginMethod>,
     /// Changes, to a value unique in the process, whenever the state or the stored session
     /// does. A sync result fetched under another generation is stale.
     generation: u64,
@@ -447,6 +498,7 @@ where
             rng.fill_bytes(&mut bytes);
             uuid_v4(bytes)
         })?;
+        let mut login_method = None;
         let state = match cache.load() {
             Err(CacheProblem::Empty) => State::LoggedOut { reason: None },
             Err(CacheProblem::Unusable(reason)) => State::LoggedOut { reason: Some(reason) },
@@ -458,7 +510,19 @@ where
                 )),
             },
             Ok((index, _)) => {
-                let login_required = !matches!(tokens.get(SESSION), Ok(Some(_)));
+                // A store that cannot be read counts as empty: the next sync says why.
+                let has_session = matches!(tokens.get(SESSION), Ok(Some(_)));
+                let api_key = tokens.get(API_KEY).ok().flatten();
+                login_method =
+                    if api_key.and_then(|bytes| StoredApiKey::from_json(&bytes)).is_some() {
+                        Some(LoginMethod::ApiKey)
+                    } else if has_session {
+                        Some(LoginMethod::Password)
+                    } else {
+                        None
+                    };
+                // The API key gets a new session by itself.
+                let login_required = login_method.is_none();
                 State::Locked { index, login_required }
             }
         };
@@ -471,6 +535,7 @@ where
             rng,
             cache,
             state,
+            login_method,
             generation: next_generation(),
             session_generation: next_generation(),
         })
@@ -489,6 +554,16 @@ where
                 email: index.email.clone(),
                 login_required: *login_required,
             },
+        }
+    }
+
+    /// How the account logged in. `None` when logged out, and when a password login's
+    /// session is gone.
+    #[must_use]
+    pub fn login_method(&self) -> Option<LoginMethod> {
+        match self.state {
+            State::LoggedOut { .. } => None,
+            State::Locked { .. } | State::Unlocked { .. } => self.login_method,
         }
     }
 
@@ -641,30 +716,83 @@ where
         if let Some(token) = &tokens.remember_token {
             self.tokens.set(REMEMBER, token.as_bytes())?;
         }
-        let session = Session::new(tokens, self.clock.now_unix(), None);
-        self.finish_login(&session, Login::Password { master_key, kdf, salt, warnings }, password)
+        let session = Session::new(tokens, self.clock.now_unix());
+        let bytes = self.client.sync(&session.access_token)?;
+        let sync = parse_sync(&bytes)?;
+        let login = Login::Password { master_key, kdf, salt, warnings };
+        self.complete_login(&session, &bytes, sync, login, password, None)
     }
 
-    /// Logs in with a personal API key, then unlocks with the master password, syncs and
-    /// replaces the cache. The key is kept in the token store: API key sessions have no
-    /// refresh token, so an expired one logs in again with it.
+    /// The first half of a login with a personal API key: the token grant and the
+    /// download of the encrypted vault. Nothing on the device changes. The result names
+    /// the account the key belongs to; [`Account::finish_api_key_login`] unlocks it with
+    /// the master password, as many times as it takes.
+    ///
+    /// # Errors
+    /// [`ApiError::WrongCredentials`] for a key the server refuses; the other server
+    /// errors; [`AccountError::Vault`] for a sync that cannot be read.
+    pub fn start_api_key_login(&self, key: ApiKey) -> Result<ApiKeyLogin, AccountError> {
+        let tokens = self.client.login_with_api_key(&key)?;
+        let session = Session::new(tokens, self.clock.now_unix());
+        let sync_bytes = self.client.sync(&session.access_token)?;
+        let profile = parse_sync(&sync_bytes)?.profile;
+        Ok(ApiKeyLogin { key, session, sync_bytes, email: profile.email, user_id: profile.id })
+    }
+
+    /// The second half of a login with a personal API key: unlocks the vault `login`
+    /// downloaded with the master password and replaces the cache. The key goes to the
+    /// token store beside the session, and renews it from then on, also once the refresh
+    /// token, if the server gave one, is refused. A wrong password changes nothing, and
+    /// `login` can be finished again with another.
     ///
     /// No password hash is sent, but the KDF of the sync is checked against the cache as
     /// in [`Account::login_with_password`]: a weaker one cached now would make the next
     /// password login accept it.
     ///
     /// # Errors
-    /// As [`Account::login_with_password`].
-    pub fn login_with_api_key(
+    /// [`AccountError::Inconsistent`] when the device holds another account: a logout
+    /// comes first. [`CryptoError::WrongPassword`] for a wrong master password; the KDF
+    /// errors of [`Account::login_with_password`]; cache and token store failures.
+    pub fn finish_api_key_login(
         &mut self,
-        client_id: &str,
-        client_secret: &str,
+        login: &ApiKeyLogin,
         password: &str,
         kdf_change: KdfChange,
     ) -> Result<Report, AccountError> {
-        let tokens = self.client.login_with_api_key(client_id, client_secret)?;
-        let session = Session::new(tokens, self.clock.now_unix(), Some((client_id, client_secret)));
-        self.finish_login(&session, Login::ApiKey { kdf_change }, password)
+        if let State::Locked { index, .. } | State::Unlocked { index, .. } = &self.state
+            && index.user_id != login.user_id
+        {
+            return Err(AccountError::Inconsistent {
+                what: "API key account",
+                expected: format!("{}, the account on this device; log out first", index.email),
+                received: login.email.clone(),
+            });
+        }
+        let sync = parse_sync(&login.sync_bytes)?;
+        let method = Login::ApiKey { kdf_change };
+        self.complete_login(
+            &login.session,
+            &login.sync_bytes,
+            sync,
+            method,
+            password,
+            Some(&login.key),
+        )
+    }
+
+    /// Logs in with a personal API key and unlocks with the master password:
+    /// [`Account::start_api_key_login`] and [`Account::finish_api_key_login`] in a row.
+    ///
+    /// # Errors
+    /// As those two.
+    pub fn login_with_api_key(
+        &mut self,
+        key: ApiKey,
+        password: &str,
+        kdf_change: KdfChange,
+    ) -> Result<Report, AccountError> {
+        let login = self.start_api_key_login(key)?;
+        self.finish_api_key_login(&login, password, kdf_change)
     }
 
     /// Unlocks from the cache, without the network.
@@ -764,8 +892,8 @@ where
     ///
     /// # Errors
     /// [`AccountError::WrongState`] unless unlocked; [`AccountError::LoginRequired`] when
-    /// there is no stored session, which also marks the account as needing a login; token
-    /// store failures.
+    /// there is neither a stored session nor an API key to get one, which also marks the
+    /// account as needing a login; token store failures.
     pub fn start_sync(&mut self) -> Result<SyncTicket<T>, AccountError> {
         let State::Unlocked { index, .. } = &self.state else {
             return Err(self.wrong_state("sync", "unlocked"));
@@ -774,11 +902,17 @@ where
         let session = match self.tokens.get(SESSION)? {
             Some(bytes) => serde_json::from_slice::<Session>(&bytes).ok(),
             None => None,
-        }
-        .ok_or_else(|| self.require_login("no stored session"))?;
+        };
+        let api_key = self.tokens.get(API_KEY)?.and_then(|bytes| StoredApiKey::from_json(&bytes));
+        let session = match (session, &api_key) {
+            (Some(session), _) => session,
+            (None, Some(_)) => Session::expired(),
+            (None, None) => return Err(self.require_login("no stored session")),
+        };
         Ok(SyncTicket {
             client: Arc::clone(&self.client),
             session,
+            api_key,
             now: self.clock.now_unix(),
             origin: SyncOrigin {
                 generation: self.generation,
@@ -938,7 +1072,7 @@ where
         Ok(Report { warnings: kdf_warnings(kdf, kdf_changed) })
     }
 
-    /// Deletes the cache (except the device id) and the stored tokens.
+    /// Deletes the cache (except the device id) and the stored tokens and API key.
     ///
     /// # Errors
     /// The first cache or token store failure; the rest is still attempted and the
@@ -946,22 +1080,28 @@ where
     pub fn logout(&mut self) -> Result<(), AccountError> {
         self.set_state(State::LoggedOut { reason: None });
         self.session_generation = next_generation();
+        self.login_method = None;
         let results = [
             self.tokens.delete(SESSION).map_err(AccountError::from),
+            self.tokens.delete(API_KEY).map_err(AccountError::from),
             self.tokens.delete(REMEMBER).map_err(AccountError::from),
             self.cache.clear().map_err(AccountError::from),
         ];
         results.into_iter().collect()
     }
 
-    fn finish_login(
+    /// Unlocks the `sync` a login downloaded (`bytes` as received), replaces the cache and
+    /// stores the session. `api_key` is the key an API key login used, kept to renew the
+    /// session; a password login removes any key an earlier login left.
+    fn complete_login(
         &mut self,
         session: &Session,
+        bytes: &[u8],
+        sync: SyncResponse,
         login: Login,
         password: &str,
+        api_key: Option<&ApiKey>,
     ) -> Result<Report, AccountError> {
-        let bytes = self.client.sync(&session.access_token)?;
-        let sync = parse_sync(&bytes)?;
         let (kdf_record, salt, wrapped_user_key) = match sync.master_password_unlock() {
             Some(unlock) => unlock,
             None => {
@@ -1019,8 +1159,14 @@ where
         );
         let vault = Vault::from_sync(sync, account, &mut self.rng);
         index.ssh_keys = ssh_index(&vault);
-        self.cache.store(&mut index, &bytes)?;
+        self.cache.store(&mut index, bytes)?;
         self.save_session(session)?;
+        match api_key {
+            Some(key) => self.tokens.set(API_KEY, &StoredApiKey::to_json(key)?)?,
+            None => self.tokens.delete(API_KEY)?,
+        }
+        self.login_method =
+            Some(if api_key.is_some() { LoginMethod::ApiKey } else { LoginMethod::Password });
         self.set_state(State::Unlocked { index, vault: Box::new(vault), login_required: false });
         Ok(Report { warnings })
     }
@@ -1078,10 +1224,13 @@ struct SyncOrigin {
 /// What a sync needs for its network calls, taken from the account by
 /// [`Account::start_sync`]. [`SyncTicket::fetch`] runs them without the account.
 ///
-/// It holds the session's tokens, wiped when it is dropped.
+/// It holds the session's tokens and the API key, if any, wiped when it is dropped.
 pub struct SyncTicket<T> {
     client: Arc<ApiClient<T>>,
     session: Session,
+    /// The key of an API key login, to renew with when there is no refresh token or the
+    /// server refuses it.
+    api_key: Option<ApiKey>,
     /// The clock when the ticket was taken; the session expiry is checked and renewed
     /// against it.
     now: u64,
@@ -1104,9 +1253,9 @@ impl<T: HttpTransport> SyncTicket<T> {
     /// happened, a renewed session included, goes to [`Account::finish_sync`].
     #[must_use]
     pub fn fetch(self) -> FetchedSync {
-        let Self { client, mut session, now, origin } = self;
+        let Self { client, mut session, api_key, now, origin } = self;
         let mut renewed = false;
-        let outcome = fetch_sync(&client, &mut session, now, &mut renewed);
+        let outcome = fetch_sync(&client, &mut session, api_key.as_ref(), now, &mut renewed);
         FetchedSync { origin, renewed: renewed.then_some(session), outcome }
     }
 }
@@ -1153,19 +1302,20 @@ enum SyncFetchOutcome {
 fn fetch_sync<T: HttpTransport>(
     client: &ApiClient<T>,
     session: &mut Session,
+    api_key: Option<&ApiKey>,
     now: u64,
     renewed: &mut bool,
 ) -> SyncFetchOutcome {
     let failed = |error: AccountError| SyncFetchOutcome::Failed(Box::new(error));
     if session.expires_at <= now.saturating_add(RENEW_MARGIN_SECONDS) {
-        if let Err(outcome) = renew_session(client, session, now) {
+        if let Err(outcome) = renew_session(client, session, api_key, now) {
             return outcome;
         }
         *renewed = true;
     }
     let bytes = match client.sync(&session.access_token) {
         Err(ApiError::Unauthorized) => {
-            if let Err(outcome) = renew_session(client, session, now) {
+            if let Err(outcome) = renew_session(client, session, api_key, now) {
                 return outcome;
             }
             *renewed = true;
@@ -1188,39 +1338,83 @@ fn fetch_sync<T: HttpTransport>(
     }
 }
 
-/// Gets `session` a new access token with its refresh token, or its API key.
+/// Whether the token endpoint refused the credentials themselves, as opposed to failing.
+const fn is_refusal(error: &ApiError) -> bool {
+    matches!(error, ApiError::LoginRequired | ApiError::Unauthorized | ApiError::WrongCredentials)
+}
+
+/// Gets `session` a new access token with its refresh token, and with `api_key` when there
+/// is no refresh token or the server refuses it.
 ///
 /// # Errors
 /// The outcome to report instead: the session ended, or another failure.
 fn renew_session<T: HttpTransport>(
     client: &ApiClient<T>,
     session: &mut Session,
+    api_key: Option<&ApiKey>,
     now: u64,
 ) -> Result<(), SyncFetchOutcome> {
-    let result = match (&session.refresh_token, &session.client_id, &session.client_secret) {
-        (Some(refresh), _, _) => client.refresh(refresh),
-        (None, Some(id), Some(secret)) => client.login_with_api_key(id, secret),
-        _ => {
-            return Err(SyncFetchOutcome::SessionEnded {
-                reason: "the session has no way to renew",
-            });
-        }
+    let ended = |reason| Err(SyncFetchOutcome::SessionEnded { reason });
+    let refreshed = match &session.refresh_token {
+        // A dead refresh token is no reason to give up while the key can log in again.
+        Some(refresh) => match client.refresh(refresh) {
+            Err(error) if is_refusal(&error) && api_key.is_some() => None,
+            result => Some(result),
+        },
+        None => None,
+    };
+    let (result, by_key) = match (refreshed, api_key) {
+        (Some(result), _) => (result, false),
+        (None, Some(key)) => (client.login_with_api_key(key), true),
+        (None, None) => return ended("the session has no way to renew"),
     };
     let tokens = match result {
         Ok(tokens) => tokens,
-        Err(ApiError::LoginRequired | ApiError::Unauthorized | ApiError::WrongCredentials) => {
-            return Err(SyncFetchOutcome::SessionEnded {
-                reason: "the server refused to renew the session",
+        Err(error) if is_refusal(&error) => {
+            return ended(if by_key {
+                "the server refused the API key"
+            } else {
+                "the server refused to renew the session"
             });
         }
         Err(other) => return Err(SyncFetchOutcome::Failed(Box::new(other.into()))),
     };
     session.expires_at = now.saturating_add(tokens.expires_in);
     session.access_token = tokens.access_token;
-    if let Some(refresh) = tokens.refresh_token {
-        session.refresh_token = Some(refresh);
+    // A key login replaces the session whole, so a refresh token the server no longer
+    // takes is not tried again; a refresh keeps the old one unless it got a new one.
+    if by_key || tokens.refresh_token.is_some() {
+        session.refresh_token = tokens.refresh_token;
     }
     Ok(())
+}
+
+/// An API key login halfway: the server took the key and the encrypted vault is
+/// downloaded; the master password has yet to open it. From
+/// [`Account::start_api_key_login`], for [`Account::finish_api_key_login`].
+///
+/// It holds the key, the session's tokens and the encrypted vault, all wiped when it is
+/// dropped. `Debug` shows only the account.
+pub struct ApiKeyLogin {
+    key: ApiKey,
+    session: Session,
+    sync_bytes: Zeroizing<Vec<u8>>,
+    email: String,
+    user_id: String,
+}
+
+impl ApiKeyLogin {
+    /// The email of the account the key belongs to, as the server's sync names it.
+    #[must_use]
+    pub fn email(&self) -> &str {
+        &self.email
+    }
+}
+
+impl fmt::Debug for ApiKeyLogin {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ApiKeyLogin").field("email", &self.email).finish_non_exhaustive()
+    }
 }
 
 /// How a login got its session, and what it already derived.

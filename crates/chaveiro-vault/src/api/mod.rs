@@ -15,6 +15,7 @@
 //! Every request carries `Bitwarden-Client-Version` ([`CLIENT_VERSION`]), `Device-Type`
 //! and `User-Agent: chaveiro/<version>`.
 
+mod api_key;
 mod client;
 mod error;
 mod server_url;
@@ -25,6 +26,7 @@ mod wire;
 #[cfg(test)]
 pub(crate) mod scripted_server;
 
+pub use api_key::{ApiKey, ApiKeyError};
 pub use client::{
     ApiClient, CLIENT_VERSION, Device, DeviceType, Prelogin, RESPONSE_LIMIT, SYNC_RESPONSE_LIMIT,
     SecondFactor, ServerConfig, Tokens, USER_AGENT,

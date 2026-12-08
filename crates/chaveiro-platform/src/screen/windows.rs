@@ -14,10 +14,7 @@ use windows_sys::Win32::Graphics::Gdi::{
 use windows_sys::Win32::System::Console::{AttachConsole, FreeConsole, GetConsoleWindow};
 use windows_sys::Win32::System::Threading::GetCurrentProcessId;
 use windows_sys::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBD_EVENT_FLAGS, KEYBDINPUT, KEYEVENTF_KEYUP,
-    SendInput, VK_MENU,
-};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{INPUT, INPUT_MOUSE, SendInput};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GA_ROOTOWNER, GetAncestor, GetClassNameW, GetCursorPos, GetForegroundWindow,
     GetWindowThreadProcessId, IsWindowVisible, SetForegroundWindow,
@@ -97,18 +94,13 @@ pub(super) fn take_keyboard() -> bool {
     }
     // The system lets a process set the foreground window when it received the last input
     // event. An input event that moves nothing and presses nothing satisfies that without
-    // the user or any program noticing it.
+    // the user or any program noticing it. No key is pressed, not even Alt: a security tool
+    // must not type into the program in front, and the empty event was enough in every
+    // terminal and console tried.
     // SAFETY: an all-zero INPUT is a valid value of this plain C struct.
     let mut nothing: INPUT = unsafe { mem::zeroed() };
     nothing.r#type = INPUT_MOUSE;
     send(&[nothing]);
-    if set_in_front(window) {
-        return true;
-    }
-    // When that is not enough, a tap of the Alt key is what the system documents as lifting
-    // its lock on the foreground window. The program in front sees the tap, which at worst
-    // highlights its menu bar for the moment before the dialog covers it.
-    send(&[alt_key(0), alt_key(KEYEVENTF_KEYUP)]);
     set_in_front(window)
 }
 
@@ -133,16 +125,6 @@ fn send(inputs: &[INPUT]) {
     };
     // SAFETY: `inputs` is `count` readable INPUT values of the size given.
     unsafe { SendInput(count, inputs.as_ptr(), size) };
-}
-
-/// The Alt key going down, or up with `KEYEVENTF_KEYUP`.
-fn alt_key(flags: KEYBD_EVENT_FLAGS) -> INPUT {
-    INPUT {
-        r#type: INPUT_KEYBOARD,
-        Anonymous: INPUT_0 {
-            ki: KEYBDINPUT { wVk: VK_MENU, wScan: 0, dwFlags: flags, time: 0, dwExtraInfo: 0 },
-        },
-    }
 }
 
 fn process_of(window: HWND) -> Option<u32> {

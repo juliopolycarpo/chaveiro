@@ -110,8 +110,13 @@ pub fn console_is_in_front(process: u32) -> bool {
 /// Windows hands the keyboard to a new window only when the process in front started the
 /// program that opens it. A dialog opened by a daemon never qualifies, so it would show on
 /// top and leave the keys going to the window underneath. This asks for the keyboard the
-/// way the system accepts from any process; call it only for a request the user is waiting
-/// for, because it takes the keyboard from whatever they are typing in.
+/// way the system accepts from any process: one empty mouse event, which moves nothing and
+/// presses nothing, makes this process the one that received the last input, and
+/// `SetForegroundWindow` then succeeds ([Microsoft lists that condition][rules]). No key is
+/// pressed. Call it only for a request the user is waiting for, because it takes the
+/// keyboard from whatever they are typing in.
+///
+/// [rules]: https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-setforegroundwindow#remarks
 ///
 /// Elsewhere it does nothing and returns `false`: the window system decides.
 #[must_use]

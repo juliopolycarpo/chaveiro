@@ -58,7 +58,10 @@ On Windows the dialog takes the keyboard only for a request you are waiting for:
 window in front belongs to the program that asked, to one that started it, or shows its
 console. Otherwise it opens on top and waits for a click, so a request from the background
 cannot catch what you are typing elsewhere. There is no pause for input after the dialog
-takes the keyboard: a key pressed in the instant it appears reaches it.
+takes the keyboard: a key pressed in the instant it appears reaches it. To take the
+keyboard it presses no key: it sends one empty mouse event, which moves nothing and
+clicks nothing, and asks for the foreground. It never changes the system's foreground
+lock time-out.
 
 ### After you say no
 

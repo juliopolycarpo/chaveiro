@@ -202,7 +202,7 @@ fn a_login_serves_the_vault_keys_and_a_sync_brings_the_ones_added_since() {
     let config = format!("[vault]\nserver = \"{url}\"\nemail = \"{}\"\n", seeded.email);
     let sandbox = Sandbox::new(&config);
     let user = TypesTheMasterPassword(seeded.password.clone());
-    let replacements = Replacements { approver: Some(Box::new(user)), vault_account: None };
+    let replacements = Replacements { approver: Some(Box::new(user)), ..Replacements::default() };
     let _daemon = Daemon::start_replacing(&sandbox.options, replacements).unwrap();
     let mut control = sandbox.control();
 
@@ -286,7 +286,7 @@ fn the_items_of_the_vault_are_listed_and_read_one_field_at_a_time() {
     let config = format!("[vault]\nserver = \"{url}\"\nemail = \"{}\"\n", seeded.email);
     let sandbox = Sandbox::new(&config);
     let user = TypesTheMasterPassword(seeded.password.clone());
-    let replacements = Replacements { approver: Some(Box::new(user)), vault_account: None };
+    let replacements = Replacements { approver: Some(Box::new(user)), ..Replacements::default() };
     let _daemon = Daemon::start_replacing(&sandbox.options, replacements).unwrap();
     let mut control = sandbox.control();
     vault_of(control.call(&Request::VaultLogin { email: None, accept_kdf_change: false }));
@@ -345,7 +345,7 @@ fn a_wrong_master_password_logs_nobody_in() {
     let config = format!("[vault]\nserver = \"{url}\"\n");
     let sandbox = Sandbox::new(&config);
     let user = TypesTheMasterPassword("not the password".to_owned());
-    let replacements = Replacements { approver: Some(Box::new(user)), vault_account: None };
+    let replacements = Replacements { approver: Some(Box::new(user)), ..Replacements::default() };
     let _daemon = Daemon::start_replacing(&sandbox.options, replacements).unwrap();
     let mut control = sandbox.control();
 

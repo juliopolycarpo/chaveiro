@@ -37,3 +37,4 @@ mod terminal;
 mod test_support;
 pub mod timestamp;
 pub mod vault;
+pub mod window;

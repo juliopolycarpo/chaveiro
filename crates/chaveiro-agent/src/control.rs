@@ -56,6 +56,9 @@ pub(crate) struct Caller<'a> {
     pub(crate) hung_up: &'a dyn Fn() -> bool,
     /// Its terminal, when it offered one for typed secrets.
     pub(crate) terminal: Option<&'a dyn Approver>,
+    /// It is the daemon's own window: the process the daemon started, by id and start
+    /// time. See [`crate::window`].
+    pub(crate) window: bool,
 }
 
 /// Answers the requests of one client until it disconnects.
@@ -78,10 +81,11 @@ fn serve_connection(stream: Stream, state: &DaemonState) {
             && incoming.request == Request::Watch
         {
             let mut stream = locked();
-            match state.events.subscribe() {
+            let window = state.window.is_window(&requester);
+            match state.events.subscribe(window) {
                 Ok(subscription) => {
                     // The connection is the subscription from here on: nothing more is read.
-                    if write_response(stream.get_mut(), &Response::Watching).is_ok() {
+                    if write_response(stream.get_mut(), &Response::Watching { window }).is_ok() {
                         forward_events(&subscription, stream.get_mut());
                     }
                     return;
@@ -106,6 +110,8 @@ fn serve_connection(stream: Stream, state: &DaemonState) {
                     requester: &requester,
                     hung_up: &hung_up,
                     terminal: incoming.terminal.then_some(&terminal as &dyn Approver),
+                    // Asked at each request: the window may have ended since the last.
+                    window: state.window.is_window(&requester),
                 };
                 respond(state, &incoming.request, &caller)
             }
@@ -182,6 +188,10 @@ pub(crate) fn respond(state: &DaemonState, request: &Request, caller: &Caller<'_
             "(watch): expected it on a control connection of its own | received: it as one \
              request among others",
         )),
+        Request::OpenWindow => match state.window.open(&state.events) {
+            Ok(already) => Response::WindowOpened { already },
+            Err(error) => Response::Error(error),
+        },
     }
 }
 
@@ -432,14 +442,17 @@ mod tests {
 
     use super::*;
     use crate::daemon::Daemon;
+    use chaveiro_core::burst::ProcessIdentity;
+
     use crate::daemon::tests::{
         PASSPHRASE_SCRIPT, Sandbox, VAULT_SECTION, config_with_key, headless, scripted,
-        start_headless_with_vault, start_with_vault,
+        start_headless_with_vault, start_with_vault, start_with_vault_and_window,
     };
     use crate::vault::tests::{
         FAKE_TOTP_CODE, FakeVaultAccount, LOGIN_CODE, MASTER_PASSWORD, login_item,
     };
     use crate::vault::{CodeRequest, SyncError};
+    use crate::window::tests::FakeWindowLauncher;
 
     fn refusal(result: Result<Response, CallError>) -> ControlError {
         match result {
@@ -1859,6 +1872,93 @@ mod tests {
         let refused = refusal(control.call(&Request::Watch));
         assert_eq!(refused.reason.as_deref(), Some("too-many-watchers"), "received: {refused}");
         assert!(matches!(control.call(&Request::SshKeys), Ok(Response::SshKeys { .. })));
+    }
+
+    /// A daemon whose window, once opened, is `launcher`'s; its dialogs follow `script`.
+    fn start_with_window(sandbox: &Sandbox, script: &str, launcher: &FakeWindowLauncher) -> Daemon {
+        let account = account_with_items().already_unlocked();
+        start_with_vault_and_window(sandbox, script, account, Some(Box::new(launcher.clone())))
+    }
+
+    fn last_audit_line(sandbox: &Sandbox) -> String {
+        audit_lines(sandbox).pop().unwrap_or_default()
+    }
+
+    #[test]
+    fn the_daemons_window_reads_a_confirmed_field_without_a_dialog() {
+        // Every dialog is denied: a field that comes back came without one.
+        let sandbox = Sandbox::new("control-window-reveal", &vault_config());
+        let launcher = FakeWindowLauncher::this_process();
+        let _daemon = start_with_window(&sandbox, "deny", &launcher);
+        let mut control = sandbox.control();
+
+        // Before the daemon started a window, this process is a client like any other.
+        let before = refusal(control.call(&get("item-2", "password")));
+        assert_eq!(before.reason.as_deref(), Some("user-denied"), "received: {before}");
+
+        assert_eq!(
+            control.call(&Request::OpenWindow).unwrap(),
+            Response::WindowOpened { already: false }
+        );
+        assert_eq!(field_of(control.call(&get("item-2", "password"))).value.expose(), "hunter2");
+        let line = last_audit_line(&sandbox);
+        assert!(
+            line.contains(r#""outcome":"allowed""#) && line.contains(r#""approval":"window""#),
+            "received: {line}"
+        );
+        // A read nobody clicked for, such as the next TOTP code, needs no dialog either.
+        let quiet =
+            Request::VaultGet { item: "item-2".into(), field: "totp".into(), prompt: false };
+        assert_eq!(field_of(control.call(&quiet)).value.expose(), FAKE_TOTP_CODE);
+
+        // Once the window ended, its process is a client like any other again.
+        launcher.end_window();
+        let after = refusal(control.call(&get("item-2", "password")));
+        assert_eq!(after.reason.as_deref(), Some("user-denied"), "received: {after}");
+    }
+
+    #[test]
+    fn the_daemons_window_still_types_the_master_password_when_the_gate_wants_it() {
+        let config = format!("{}cli_gate = \"master\"\n", vault_config());
+        let sandbox = Sandbox::new("control-window-master", &config);
+        let launcher = FakeWindowLauncher::this_process();
+        let _daemon = start_with_window(&sandbox, "deny", &launcher);
+        let mut control = sandbox.control();
+        control.call(&Request::OpenWindow).unwrap();
+        let refused = refusal(control.call(&get("item-2", "password")));
+        assert_eq!(refused.reason.as_deref(), Some("user-denied"), "received: {refused}");
+    }
+
+    #[test]
+    fn a_client_that_is_not_the_started_window_gets_the_dialog() {
+        let sandbox = Sandbox::new("control-window-other", &vault_config());
+        // The window is some other process, by id and start time.
+        let elsewhere = ProcessIdentity { pid: u32::MAX, start_time: Some(1) };
+        let launcher = FakeWindowLauncher::as_process(elsewhere);
+        let _daemon = start_with_window(&sandbox, "deny", &launcher);
+        let mut control = sandbox.control();
+        control.call(&Request::OpenWindow).unwrap();
+        let refused = refusal(control.call(&get("item-2", "password")));
+        assert_eq!(refused.reason.as_deref(), Some("user-denied"), "received: {refused}");
+        assert!(!sandbox.control().watch().unwrap().is_window());
+    }
+
+    #[test]
+    fn a_second_open_raises_the_window_instead_of_starting_another() {
+        let sandbox = Sandbox::new("control-window-raise", &vault_config());
+        let launcher = FakeWindowLauncher::this_process();
+        let _daemon = start_with_window(&sandbox, "deny", &launcher);
+        let mut control = sandbox.control();
+        control.call(&Request::OpenWindow).unwrap();
+        let watch = sandbox.control().watch().unwrap();
+        assert!(watch.is_window(), "(the window's subscription)");
+        let listener = EventListener::start(watch);
+        assert_eq!(
+            control.call(&Request::OpenWindow).unwrap(),
+            Response::WindowOpened { already: true }
+        );
+        listener.until(&Event::Raise);
+        assert_eq!(launcher.launches(), 1);
     }
 
     #[test]

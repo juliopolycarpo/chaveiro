@@ -106,8 +106,60 @@ could also stop the agent outright.
   administrator rights.
 - The dialog is a separate program that lives for one question. A UI toolkit cannot promise
   to wipe the text you typed, so the process ending is what clears it.
-- At most 128 connections are served at once, and a request whose client hangs up closes its
-  dialog.
+- At most 128 connections are served at once on the agent's socket, and 16 on the control
+  channel, 4 of which may be event subscriptions. A request whose client hangs up closes
+  its dialog.
+
+## The agent's window
+
+`chaveiro gui` asks the agent to open its window: the agent starts `chaveiro-gui` from
+beside its own executable, the way it starts the dialog, and keeps one at a time. It notes
+the process it started by what the kernel says, its process id and start time, and keeps
+the process unreaped until it ends, so the id cannot pass to another process meanwhile. A
+control connection whose peer is that process is the window. Nothing the client says about
+itself counts, nor its path: a `chaveiro-gui` you start yourself is a client like any other,
+and its Show and Copy open the dialog as `chaveiro vault get` does.
+
+What the window may do that other clients may not is one thing. With `cli_gate =
+"confirm"`, a field it reads needs no dialog: the click on Show or Copy is the confirmation,
+and a dialog would ask the same person the same question a second time. The audit log
+records such a read with the approval `window`. Everything else is as for any client: a
+locked vault asks for the master password, `cli_gate = "master"` asks for it at every
+read, and the private key of an SSH key item is never read.
+
+The window hardens itself on start, as the dialog does: no core dumps, and no ptrace or
+`/proc/<pid>/mem` by your other programs on Linux; on Windows an access list on its process
+and threads that lets your other programs only query, wait for and end it.
+
+A program running as you can still:
+
+- **Drive it.** On X11 any program can send the window keystrokes and clicks. On Windows
+  and on Linux desktops, the accessibility interfaces (UI Automation, AT-SPI) can press
+  its buttons. The same is true of the dialog's Approve button, which any program can make
+  appear with `chaveiro vault get`, so the window does not lower that bar. Wayland refuses
+  synthetic input to other programs; the accessibility bus remains.
+- **Ask for the window.** Any client may send `open-window`. What starts is the program
+  beside the agent. If that directory is writable by you, as `~/.cargo/bin` is, a program
+  running as you can put another `chaveiro-gui` there, and the agent will trust it as the
+  window. It could put another `chaveiro-prompt` there as well, which approves everything,
+  or another `chaveiro-agent`: the trust in the window adds nothing to what a writable
+  install directory already gives away. Install to a directory only an administrator can
+  write when this matters.
+- **Get in before the hardening.** Between the start of `chaveiro-gui` and its first
+  lines, its process has the access any of your processes has. A program that wins that
+  race can read its memory or, on Windows, run code in it, and then read fields as the
+  window. The dialog has the same gap. On Linux with Yama's `ptrace_scope` at 1, the
+  default on Ubuntu and Fedora, only the agent could attach in that moment.
+- **Run code in a thread started later**, on Windows. The access list covers the window's
+  threads that exist when it hardens itself; threads it starts afterwards, such as the
+  one that talks to the agent, get your default access. This gap is wider than the
+  dialog's, which lives for one question: here it lasts as long as the window. A fix is
+  to start the window with a restricted access list on its process and first thread, and
+  to give it the daemon's default access list as well, which it can take since it starts
+  no programs of its own. Until then, a program running as you that can open those
+  threads can read fields as the window would.
+
+The agent never opens the window by itself, autostart included.
 
 ## WSL
 

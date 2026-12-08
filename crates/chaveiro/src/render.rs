@@ -246,6 +246,16 @@ pub fn vault_logged_out() -> String {
     "Logged out: the account's offline copy and session are off this device.\n".to_owned()
 }
 
+/// `chaveiro gui`. `already` when the window was open and was asked to come forward.
+#[must_use]
+pub fn window_opened(already: bool) -> String {
+    if already {
+        "The window is open already; the agent brought it forward.\n".to_owned()
+    } else {
+        "The agent opened its window.\n".to_owned()
+    }
+}
+
 /// `chaveiro vault lock`.
 #[must_use]
 pub fn vault_locked(vault: &VaultStatus) -> String {

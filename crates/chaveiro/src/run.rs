@@ -235,6 +235,7 @@ pub fn execute<S: Read + Write>(
         Command::Log { lines, .. } => Request::AuditTail { limit: *lines },
         Command::Reload => Request::Reload,
         Command::Stop => Request::Stop,
+        Command::Gui => Request::OpenWindow,
         Command::Help | Command::Version | Command::SshSetup | Command::Autostart(_) => {
             return Err(Failure::NotForTheDaemon);
         }
@@ -307,6 +308,7 @@ pub fn execute<S: Read + Write>(
         (Command::Stop, Response::Stopping) => {
             "The agent locked its keys and is stopping.\n".to_owned()
         }
+        (Command::Gui, Response::WindowOpened { already }) => render::window_opened(already),
         _ => return Err(Failure::UnexpectedAnswer { request: request.name() }),
     };
     Ok(Zeroizing::new(text))
@@ -903,6 +905,11 @@ mod tests {
                 "{\"version\":1,\"request\":\"reload\"}\n",
             ),
             (Command::Stop, Response::Stopping, "{\"version\":1,\"request\":\"stop\"}\n"),
+            (
+                Command::Gui,
+                Response::WindowOpened { already: false },
+                "{\"version\":1,\"request\":\"open-window\"}\n",
+            ),
         ];
         for (command, response, expected) in cases {
             let mut client = ScriptedDaemon::answering(&response);
@@ -942,6 +949,14 @@ mod tests {
         assert_eq!(
             run(&Command::Stop, &Response::Stopping).unwrap(),
             "The agent locked its keys and is stopping.\n"
+        );
+        assert_eq!(
+            run(&Command::Gui, &Response::WindowOpened { already: false }).unwrap(),
+            "The agent opened its window.\n"
+        );
+        assert_eq!(
+            run(&Command::Gui, &Response::WindowOpened { already: true }).unwrap(),
+            "The window is open already; the agent brought it forward.\n"
         );
         assert_eq!(
             run(

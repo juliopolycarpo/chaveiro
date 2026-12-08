@@ -31,7 +31,8 @@ Commands:
   vault login [<email>]
                       Log in on this device; the agent asks for the master password
   vault logout        Remove the account from this device
-  log                The latest entries of the audit log
+  gui                 Open the agent's password manager window, or bring it forward
+  log              The latest entries of the audit log
   reload              Read the configuration and the keys again
   stop                Lock every key and stop the agent
   autostart           Whether the agent starts at login
@@ -129,6 +130,8 @@ pub enum Command {
         /// Print JSON: the value with the item and, for a TOTP code, how long it lasts.
         json: bool,
     },
+    /// `chaveiro gui`.
+    Gui,
     /// `chaveiro log`.
     Log {
         /// How many entries.
@@ -169,7 +172,7 @@ pub enum KeysFormat {
 /// Every command, for the error that answers an unknown one.
 const COMMANDS: &str = "status | ssh keys | ssh lock [<key>] | ssh unlock <key> | ssh setup | \
                         vault [unlock | lock | sync | list [<search>] | get <item> [<field>] | \
-                        login [<email>] | logout] | log | reload | stop | \
+                        login [<email>] | logout] | gui | log | reload | stop | \
                         autostart [enable | disable]";
 
 fn option_misplaced(option: &str, belongs_to: &str, words: &[String]) -> String {
@@ -263,6 +266,7 @@ pub fn parse(arguments: impl IntoIterator<Item = OsString>) -> Result<Command, S
         ["vault", "get", item, field] => {
             Command::VaultGet { item: (*item).to_owned(), field: (*field).to_owned(), json }
         }
+        ["gui"] => Command::Gui,
         ["log"] => Command::Log { lines: lines.unwrap_or(DEFAULT_LOG_LINES), json },
         ["reload"] => Command::Reload,
         ["stop"] => Command::Stop,
@@ -339,7 +343,7 @@ mod tests {
             key: "work".into(),
             keep_for: keep_for.map(str::to_owned),
         };
-        let cases: [(&[&str], Command); 34] = [
+        let cases: [(&[&str], Command); 35] = [
             (&["ssh", "unlock", "work"], unlock(None)),
             (&["ssh", "unlock", "work", "--for", "1h"], unlock(Some("1h"))),
             (&["--for=90m", "ssh", "unlock", "work"], unlock(Some("1h30m"))),
@@ -382,6 +386,7 @@ mod tests {
             (&["log"], Command::Log { lines: DEFAULT_LOG_LINES, json: false }),
             (&["reload"], Command::Reload),
             (&["stop"], Command::Stop),
+            (&["gui"], Command::Gui),
             (&["--version"], Command::Version),
         ];
         for (arguments, expected) in cases {
@@ -419,7 +424,7 @@ mod tests {
     fn unknown_command_names_the_known_ones() {
         assert_eq!(
             parse_all(&["ssh", "unlock"]).unwrap_err(),
-            "(command): expected status | ssh keys | ssh lock [<key>] | ssh unlock <key> | ssh setup | vault [unlock | lock | sync | list [<search>] | get <item> [<field>] | login [<email>] | logout] | log | reload | stop | autostart [enable | disable] | received: \"ssh unlock\""
+            "(command): expected status | ssh keys | ssh lock [<key>] | ssh unlock <key> | ssh setup | vault [unlock | lock | sync | list [<search>] | get <item> [<field>] | login [<email>] | logout] | gui | log | reload | stop | autostart [enable | disable] | received: \"ssh unlock\""
         );
         assert!(parse_all(&["vault", "open"]).unwrap_err().contains("received: \"vault open\""));
         // An item is required, and one field at a time.
@@ -520,6 +525,7 @@ mod tests {
             "vault login [<email>]",
             "vault logout",
             "--accept-kdf-change",
+            "gui",
             "log",
             "reload",
             "stop",

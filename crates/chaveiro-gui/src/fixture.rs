@@ -547,6 +547,8 @@ impl Daemon for FixtureDaemon {
             Request::VaultItems { search, .. } => self.items(search.as_deref()),
             Request::VaultGet { item, field, .. } => self.field(item, field),
             Request::Stop => Ok(Response::Stopping),
+            // The window asking is the only window a fixture has.
+            Request::OpenWindow => Ok(Response::WindowOpened { already: true }),
             // A subscription takes a connection of its own, which a call does not have.
             Request::Watch => Err(refusal(
                 ErrorCode::Failed,
@@ -808,6 +810,10 @@ mod tests {
             panic!("(watch as a call): expected a refusal");
         };
         assert!(refused.message.contains("on a connection of its own"), "{refused}");
+        assert_eq!(
+            open("vault").call(&Request::OpenWindow),
+            Ok(Response::WindowOpened { already: true })
+        );
     }
 
     #[test]

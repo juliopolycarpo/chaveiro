@@ -1,0 +1,336 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+//! The daemon's own window: `chaveiro-gui`, started by the daemon for `open-window`.
+//!
+//! The daemon remembers the process it started by what the kernel says about it, its id
+//! and its start time, and never by its path or by anything a client says. A control
+//! connection whose peer is that process is the window; see `docs/security.md` for what
+//! that lets it do and why.
+//!
+//! The child is kept and not reaped until it ends: until then its process id cannot go to
+//! another process, on Linux because it stays a zombie at worst, on Windows because the
+//! handle stays open.
+
+use std::path::PathBuf;
+use std::process::{Child, Command, Stdio};
+use std::sync::{Mutex, MutexGuard, PoisonError};
+
+use chaveiro_core::burst::ProcessIdentity;
+use chaveiro_peercred::ProcessInfo;
+use chaveiro_platform::display;
+use chaveiro_proto::{ControlError, ErrorCode, Event};
+use chaveiro_ssh::agent::Requester;
+
+use crate::diagnostics;
+use crate::events::EventHub;
+
+/// Starts the window program.
+pub trait WindowLauncher: Send + Sync {
+    /// Starts a window.
+    ///
+    /// # Errors
+    ///
+    /// A [`ControlError`] that says why no window could start, for the client.
+    fn launch(&self) -> Result<Box<dyn LaunchedWindow>, ControlError>;
+}
+
+/// A window the daemon started.
+pub trait LaunchedWindow: Send {
+    /// The process, as the kernel names it.
+    fn identity(&self) -> ProcessIdentity;
+
+    /// Whether it ended. A window that ended is reaped here.
+    fn has_ended(&mut self) -> bool;
+}
+
+/// Starts `chaveiro-gui` from beside the daemon's executable, on the user's display.
+pub struct ProgramWindowLauncher {
+    program: PathBuf,
+}
+
+impl ProgramWindowLauncher {
+    /// Starts `program`.
+    #[must_use]
+    pub const fn new(program: PathBuf) -> Self {
+        Self { program }
+    }
+
+    /// `chaveiro-gui` beside the running executable.
+    #[must_use]
+    pub fn beside_this_executable() -> Self {
+        let name = if cfg!(windows) { "chaveiro-gui.exe" } else { "chaveiro-gui" };
+        let program = std::env::current_exe()
+            .ok()
+            .and_then(|executable| executable.parent().map(|directory| directory.join(name)))
+            .unwrap_or_else(|| PathBuf::from(name));
+        Self::new(program)
+    }
+
+    fn failed(&self, received: impl std::fmt::Display) -> ControlError {
+        ControlError::new(
+            ErrorCode::Failed,
+            format!(
+                "(window {}): expected the window program to start | received: {received}",
+                self.program.display()
+            ),
+        )
+    }
+}
+
+impl WindowLauncher for ProgramWindowLauncher {
+    fn launch(&self) -> Result<Box<dyn LaunchedWindow>, ControlError> {
+        if !self.program.is_file() {
+            return Err(self.failed("no such file"));
+        }
+        let environment = display::display_environment();
+        if !environment.is_present() {
+            return Err(ControlError::new(
+                ErrorCode::Failed,
+                "(window): expected a graphical session to open in | received: none",
+            ));
+        }
+        let mut command = Command::new(&self.program);
+        command.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+        // A daemon that started before the graphical session tells the window where it is.
+        command.envs(environment.variables().iter().map(|(name, value)| (name, value)));
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            // CREATE_NO_WINDOW: no console flashes up beside the window.
+            command.creation_flags(0x0800_0000);
+        }
+        // As for the prompter: the hardened daemon's restricted access list is not the
+        // window's, which hardens itself once it runs.
+        let mut child = chaveiro_platform::process::spawn_with_default_access(&mut command)
+            .map_err(|error| self.failed(error))?;
+        let pid = child.id();
+        // The same reading the peer of a connection gets, so the two compare.
+        match ProcessInfo::of(pid).map(|process| process.start_time) {
+            Ok(Some(start_time)) => Ok(Box::new(ChildWindow {
+                child,
+                identity: ProcessIdentity { pid, start_time: Some(start_time) },
+            })),
+            // Without a start time the process id alone would name the window, and a
+            // process id can change hands: no window rather than a guess.
+            other => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let received = match other {
+                    Ok(_) => "a process without a start time".to_owned(),
+                    Err(error) => error.to_string(),
+                };
+                Err(self.failed(received))
+            }
+        }
+    }
+}
+
+/// A window started as a child process.
+struct ChildWindow {
+    child: Child,
+    identity: ProcessIdentity,
+}
+
+impl LaunchedWindow for ChildWindow {
+    fn identity(&self) -> ProcessIdentity {
+        self.identity
+    }
+
+    fn has_ended(&mut self) -> bool {
+        // A child that cannot be waited for is no window to trust.
+        !matches!(self.child.try_wait(), Ok(None))
+    }
+}
+
+/// The one window the daemon may have open.
+pub(crate) struct WindowSlot {
+    launcher: Box<dyn WindowLauncher>,
+    current: Mutex<Option<Box<dyn LaunchedWindow>>>,
+}
+
+impl WindowSlot {
+    pub(crate) fn new(launcher: Box<dyn WindowLauncher>) -> Self {
+        Self { launcher, current: Mutex::new(None) }
+    }
+
+    /// The window, if one is open. One that ended is forgotten here.
+    fn open_window(&self) -> MutexGuard<'_, Option<Box<dyn LaunchedWindow>>> {
+        let mut current = self.current.lock().unwrap_or_else(PoisonError::into_inner);
+        if current.as_mut().is_some_and(|window| window.has_ended()) {
+            *current = None;
+        }
+        current
+    }
+
+    /// Opens the window, or asks the open one to come to the front through `events`.
+    /// Returns whether it was open already.
+    pub(crate) fn open(&self, events: &EventHub) -> Result<bool, ControlError> {
+        let mut current = self.open_window();
+        if current.is_some() {
+            events.publish_to_window(&Event::Raise);
+            return Ok(true);
+        }
+        let window = self.launcher.launch()?;
+        diagnostics::info(format_args!("window started as process {}", window.identity().pid));
+        *current = Some(window);
+        Ok(false)
+    }
+
+    /// Whether `requester` is the window: the very process the daemon started, by id and
+    /// start time, and still running.
+    pub(crate) fn is_window(&self, requester: &Requester) -> bool {
+        let Some(peer) = requester.lineage.as_ref().map(|lineage| lineage.process) else {
+            return false;
+        };
+        self.open_window().as_ref().is_some_and(|window| {
+            let identity = window.identity();
+            identity.start_time.is_some() && identity == peer
+        })
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    use chaveiro_core::burst::Lineage;
+
+    use super::*;
+
+    /// A window launcher that starts nothing. Its windows are processes that already run,
+    /// this test process by default, and end when the test says so.
+    #[derive(Clone)]
+    pub(crate) struct FakeWindowLauncher {
+        identity: ProcessIdentity,
+        ended: Arc<AtomicBool>,
+        launches: Arc<AtomicUsize>,
+    }
+
+    impl FakeWindowLauncher {
+        /// Its windows are this test process: a connection from the test is the window.
+        pub(crate) fn this_process() -> Self {
+            let pid = std::process::id();
+            let start_time = ProcessInfo::of(pid).ok().and_then(|process| process.start_time);
+            assert!(start_time.is_some(), "(test process {pid}): expected a start time");
+            Self::as_process(ProcessIdentity { pid, start_time })
+        }
+
+        /// Its windows are the process `identity`.
+        pub(crate) fn as_process(identity: ProcessIdentity) -> Self {
+            Self {
+                identity,
+                ended: Arc::new(AtomicBool::new(false)),
+                launches: Arc::new(AtomicUsize::new(0)),
+            }
+        }
+
+        /// Ends the window it started.
+        pub(crate) fn end_window(&self) {
+            self.ended.store(true, Ordering::SeqCst);
+        }
+
+        pub(crate) fn launches(&self) -> usize {
+            self.launches.load(Ordering::SeqCst)
+        }
+    }
+
+    struct FakeWindow {
+        identity: ProcessIdentity,
+        ended: Arc<AtomicBool>,
+    }
+
+    impl LaunchedWindow for FakeWindow {
+        fn identity(&self) -> ProcessIdentity {
+            self.identity
+        }
+
+        fn has_ended(&mut self) -> bool {
+            self.ended.load(Ordering::SeqCst)
+        }
+    }
+
+    impl WindowLauncher for FakeWindowLauncher {
+        fn launch(&self) -> Result<Box<dyn LaunchedWindow>, ControlError> {
+            self.launches.fetch_add(1, Ordering::SeqCst);
+            self.ended.store(false, Ordering::SeqCst);
+            Ok(Box::new(FakeWindow { identity: self.identity, ended: Arc::clone(&self.ended) }))
+        }
+    }
+
+    fn requester_as(process: ProcessIdentity) -> Requester {
+        Requester {
+            lineage: Some(Lineage { process, process_group: None, ancestors: Vec::new() }),
+            ..Requester::default()
+        }
+    }
+
+    const WINDOW: ProcessIdentity = ProcessIdentity { pid: 4242, start_time: Some(77) };
+
+    #[test]
+    fn one_window_opens_and_a_second_request_raises_it() {
+        let launcher = FakeWindowLauncher::as_process(WINDOW);
+        let slot = WindowSlot::new(Box::new(launcher.clone()));
+        let events = EventHub::default();
+        let window_events = events.subscribe(true).unwrap();
+
+        assert_eq!(slot.open(&events), Ok(false));
+        assert_eq!(slot.open(&events), Ok(true));
+        assert_eq!(launcher.launches(), 1, "(second request): expected no second window");
+        assert_eq!(window_events.queued(), [Event::Raise]);
+
+        launcher.end_window();
+        assert_eq!(slot.open(&EventHub::default()), Ok(false), "(after it ended)");
+        assert_eq!(launcher.launches(), 2);
+    }
+
+    #[test]
+    fn the_window_is_the_process_started_by_id_and_start_time_while_it_runs() {
+        let launcher = FakeWindowLauncher::as_process(WINDOW);
+        let slot = WindowSlot::new(Box::new(launcher.clone()));
+        assert!(!slot.is_window(&requester_as(WINDOW)), "(before any window)");
+
+        slot.open(&EventHub::default()).unwrap();
+        assert!(slot.is_window(&requester_as(WINDOW)));
+        let reused = ProcessIdentity { start_time: Some(78), ..WINDOW };
+        assert!(!slot.is_window(&requester_as(reused)), "(same id, other start time)");
+        let unknown_start = ProcessIdentity { start_time: None, ..WINDOW };
+        assert!(!slot.is_window(&requester_as(unknown_start)), "(start time unread)");
+        assert!(!slot.is_window(&Requester::default()), "(anonymous peer)");
+
+        launcher.end_window();
+        assert!(!slot.is_window(&requester_as(WINDOW)), "(after it ended)");
+    }
+
+    #[test]
+    fn a_window_launched_without_a_start_time_is_never_the_window() {
+        let launcher =
+            FakeWindowLauncher::as_process(ProcessIdentity { pid: 4242, start_time: None });
+        let slot = WindowSlot::new(Box::new(launcher));
+        slot.open(&EventHub::default()).unwrap();
+        let anyone = ProcessIdentity { pid: 4242, start_time: None };
+        assert!(!slot.is_window(&requester_as(anyone)));
+    }
+
+    #[test]
+    fn a_missing_window_program_is_named() {
+        let program = std::env::temp_dir().join("chaveiro-no-such-window-program");
+        let refused = ProgramWindowLauncher::new(program.clone()).launch().map(|_| ()).unwrap_err();
+        assert_eq!(
+            refused.message,
+            format!(
+                "(window {}): expected the window program to start | received: no such file",
+                program.display()
+            )
+        );
+    }
+
+    #[test]
+    fn the_window_program_is_beside_this_executable() {
+        let launcher = ProgramWindowLauncher::beside_this_executable();
+        let directory = std::env::current_exe().unwrap().parent().unwrap().to_path_buf();
+        assert_eq!(launcher.program.parent(), Some(directory.as_path()));
+        let name = launcher.program.file_name().unwrap().to_string_lossy().into_owned();
+        assert!(name.starts_with("chaveiro-gui"), "received: {name}");
+    }
+}

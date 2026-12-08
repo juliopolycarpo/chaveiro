@@ -439,6 +439,12 @@ pub(crate) fn get(
         None if !field.field.is_secret() => "none",
         None => {
             let (mut ask, mut approval) = gate_question(state.vault_cli_gate());
+            // In the daemon's own window the click on Show or Copy is the confirmation:
+            // a dialog would ask the same person the same question again. A gate that
+            // wants the master password still asks for it. See docs/security.md.
+            if caller.window && ask == Some(prompt::Ask::Confirm) {
+                (ask, approval) = (None, "window");
+            }
             // A terminal never answers yes or no: there, the master password stands in
             // for the approval, as a passphrase does for a key's.
             if ask == Some(prompt::Ask::Confirm)

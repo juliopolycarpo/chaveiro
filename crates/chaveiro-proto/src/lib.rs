@@ -183,6 +183,9 @@ pub enum Request {
     /// sends an [`Event`] line whenever something a client shows changed, and reads no
     /// more requests. See [Events](self#events).
     Watch,
+    /// Opens the daemon's own window: the daemon starts `chaveiro-gui` from beside its own
+    /// executable, or raises the one it started. One window at a time.
+    OpenWindow,
 }
 
 impl Request {
@@ -206,6 +209,7 @@ impl Request {
             Self::VaultGet { .. } => "vault-get",
             Self::Stop => "stop",
             Self::Watch => "watch",
+            Self::OpenWindow => "open-window",
         }
     }
 }
@@ -263,7 +267,18 @@ pub enum Response {
     /// Answer to [`Request::Stop`]. The daemon ends after sending it.
     Stopping,
     /// Answer to [`Request::Watch`]: [`Event`] lines follow.
-    Watching,
+    Watching {
+        /// The client is the daemon's own window: the process the daemon started for
+        /// [`Request::OpenWindow`], as the kernel names it. It gets [`Event::Raise`].
+        #[serde(default, skip_serializing_if = "is_false")]
+        window: bool,
+    },
+    /// Answer to [`Request::OpenWindow`].
+    WindowOpened {
+        /// The window was open already, and was asked to come to the front.
+        #[serde(default, skip_serializing_if = "is_false")]
+        already: bool,
+    },
     /// The request was not carried out.
     Error(ControlError),
 }
@@ -289,6 +304,9 @@ pub enum Event {
     /// The daemon is ending. It may end before this line is out: the end of the
     /// connection says the same.
     Stopping,
+    /// [`Request::OpenWindow`] found the window open: come to the front. Sent to the
+    /// daemon's own window only.
+    Raise,
     /// An event from a newer daemon. Reading everything again is always correct.
     #[serde(other)]
     Other,
@@ -942,7 +960,7 @@ fn decode_request(line: &[u8]) -> Result<IncomingRequest, ControlError> {
 }
 
 /// Every request name, for the error that answers an unknown one.
-const KNOWN_REQUESTS: [&str; 16] = [
+const KNOWN_REQUESTS: [&str; 17] = [
     "status",
     "ssh-keys",
     "ssh-lock",
@@ -959,6 +977,7 @@ const KNOWN_REQUESTS: [&str; 16] = [
     "vault-get",
     "stop",
     "watch",
+    "open-window",
 ];
 
 #[expect(clippy::trivially_copy_pass_by_ref, reason = "serde passes the field by reference")]
@@ -1099,7 +1118,7 @@ impl<S: Read + Write> Client<S> {
     /// [`Response::Watching`].
     pub fn watch(mut self) -> Result<Watch<S>, CallError> {
         match self.call(&Request::Watch)? {
-            Response::Watching => Ok(Watch { stream: self.stream }),
+            Response::Watching { window } => Ok(Watch { stream: self.stream, window }),
             other => Err(CallError::Io(invalid(format!(
                 "(watch): expected the answer \"watching\" | received: {other:?}"
             )))),
@@ -1111,9 +1130,17 @@ impl<S: Read + Write> Client<S> {
 #[derive(Debug)]
 pub struct Watch<S: Read + Write> {
     stream: BufReader<S>,
+    window: bool,
 }
 
 impl<S: Read + Write> Watch<S> {
+    /// Whether the daemon took this client for its own window. See
+    /// [`Response::Watching`].
+    #[must_use]
+    pub const fn is_window(&self) -> bool {
+        self.window
+    }
+
     /// Waits for the next event. `Ok(None)` when the daemon closed the connection: it is
     /// ending, or it dropped a subscriber that fell behind.
     ///
@@ -1196,7 +1223,34 @@ mod tests {
             Request::VaultGet { item: "GitHub".into(), field: "totp".into(), prompt: false },
             Request::Stop,
             Request::Watch,
+            Request::OpenWindow,
         ]
+    }
+
+    #[test]
+    fn window_answers_have_a_stable_wire_form() {
+        let line = |response: &Response| {
+            let mut line = Vec::new();
+            write_response(&mut line, response).unwrap();
+            String::from_utf8(line).unwrap()
+        };
+        assert_eq!(
+            request_line(&Request::OpenWindow),
+            "{\"version\":1,\"request\":\"open-window\"}\n"
+        );
+        assert_eq!(
+            line(&Response::WindowOpened { already: false }),
+            "{\"response\":\"window-opened\"}\n"
+        );
+        assert_eq!(
+            line(&Response::WindowOpened { already: true }),
+            "{\"response\":\"window-opened\",\"already\":true}\n"
+        );
+        assert_eq!(line(&Response::Watching { window: false }), "{\"response\":\"watching\"}\n");
+        assert_eq!(
+            line(&Response::Watching { window: true }),
+            "{\"response\":\"watching\",\"window\":true}\n"
+        );
     }
 
     #[test]
@@ -1213,6 +1267,7 @@ mod tests {
         assert_eq!(line(&Event::SshKeys), "{\"event\":\"ssh-keys\"}\n");
         assert_eq!(line(&Event::Reloaded), "{\"event\":\"reloaded\"}\n");
         assert_eq!(line(&Event::Stopping), "{\"event\":\"stopping\"}\n");
+        assert_eq!(line(&Event::Raise), "{\"event\":\"raise\"}\n");
         let newer: Event = serde_json::from_str("{\"event\":\"window-moved\",\"x\":3}").unwrap();
         assert_eq!(newer, Event::Other);
         let newer_change: Event =
@@ -1223,10 +1278,11 @@ mod tests {
     #[test]
     fn a_watch_reads_events_until_the_daemon_hangs_up() {
         let mut daemon_side = Vec::new();
-        write_response(&mut daemon_side, &Response::Watching).unwrap();
+        write_response(&mut daemon_side, &Response::Watching { window: false }).unwrap();
         write_event(&mut daemon_side, &Event::Vault { change: VaultChange::Locked }).unwrap();
         write_event(&mut daemon_side, &Event::SshKeys).unwrap();
         let mut watch = Client::new(ScriptedDaemon::sending(daemon_side)).watch().unwrap();
+        assert!(!watch.is_window());
         assert_eq!(watch.next_event().unwrap(), Some(Event::Vault { change: VaultChange::Locked }));
         assert_eq!(watch.next_event().unwrap(), Some(Event::SshKeys));
         assert_eq!(watch.next_event().unwrap(), None, "(end of the connection)");
@@ -1521,7 +1577,10 @@ mod tests {
             Response::VaultItems { items: Vec::new() },
             Response::VaultField(sample_field()),
             Response::Stopping,
-            Response::Watching,
+            Response::Watching { window: false },
+            Response::Watching { window: true },
+            Response::WindowOpened { already: false },
+            Response::WindowOpened { already: true },
             Response::Error(ControlError::new(ErrorCode::UnknownKey, "no key named x")),
             Response::Error(
                 ControlError::new(ErrorCode::NotApproved, "denied").with_reason("user-denied"),

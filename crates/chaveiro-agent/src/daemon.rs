@@ -33,6 +33,7 @@ use crate::prompter::ProcessApprover;
 use crate::server::serve;
 use crate::vault::client::ClientAccount;
 use crate::vault::{VaultAccount, VaultChange, VaultService, commands, load_vault_keys};
+use crate::window::{ProgramWindowLauncher, WindowLauncher, WindowSlot};
 
 /// What the daemon needs to know to start.
 #[derive(Debug, Clone)]
@@ -178,6 +179,8 @@ pub(crate) struct DaemonState {
     stop: Mutex<mpsc::Sender<StopReason>>,
     /// The subscriptions of `watch`, told about every change a client shows.
     pub(crate) events: Arc<EventHub>,
+    /// The daemon's own window, when it started one.
+    pub(crate) window: WindowSlot,
 }
 
 impl DaemonState {
@@ -368,6 +371,8 @@ pub struct Replacements {
     pub approver: Option<Box<dyn Approver>>,
     /// The account of the vault the configuration names, instead of the vault client.
     pub vault_account: Option<Box<dyn VaultAccount>>,
+    /// Starts the window, instead of `chaveiro-gui` beside this executable.
+    pub window_launcher: Option<Box<dyn WindowLauncher>>,
 }
 
 impl fmt::Debug for Replacements {
@@ -375,6 +380,7 @@ impl fmt::Debug for Replacements {
         f.debug_struct("Replacements")
             .field("approver", &self.approver.is_some())
             .field("vault_account", &self.vault_account.is_some())
+            .field("window_launcher", &self.window_launcher.is_some())
             .finish()
     }
 }
@@ -588,7 +594,7 @@ impl Daemon {
         options: &Options,
         approver: Option<Box<dyn Approver>>,
     ) -> Result<Self, StartError> {
-        Self::start_replacing(options, Replacements { approver, vault_account: None })
+        Self::start_replacing(options, Replacements { approver, ..Replacements::default() })
     }
 
     /// Like [`Daemon::start`], with some of the daemon's surroundings replaced.
@@ -596,7 +602,7 @@ impl Daemon {
         options: &Options,
         replacements: Replacements,
     ) -> Result<Self, StartError> {
-        let Replacements { approver, vault_account } = replacements;
+        let Replacements { approver, vault_account, window_launcher } = replacements;
         let config = read_configuration(&options.config_file)?;
 
         // Bind first: it is what tells a second daemon from the first, before either
@@ -659,6 +665,10 @@ impl Daemon {
             started_at: Instant::now(),
             stop: Mutex::new(stop),
             events,
+            window: WindowSlot::new(
+                window_launcher
+                    .unwrap_or_else(|| Box::new(ProgramWindowLauncher::beside_this_executable())),
+            ),
         });
         state.apply(config);
 
@@ -945,8 +955,11 @@ pub(crate) mod tests {
         sandbox: &Sandbox,
         account: FakeVaultAccount,
     ) -> Daemon {
-        let replacements =
-            Replacements { approver: headless(), vault_account: Some(Box::new(account)) };
+        let replacements = Replacements {
+            approver: headless(),
+            vault_account: Some(Box::new(account)),
+            window_launcher: None,
+        };
         Daemon::start_replacing(&sandbox.options, replacements).unwrap()
     }
 
@@ -1016,8 +1029,21 @@ pub(crate) mod tests {
         script: &str,
         account: FakeVaultAccount,
     ) -> Daemon {
-        let replacements =
-            Replacements { approver: scripted(script), vault_account: Some(Box::new(account)) };
+        start_with_vault_and_window(sandbox, script, account, None)
+    }
+
+    /// Like [`start_with_vault`], with the window started by `window_launcher`.
+    pub(crate) fn start_with_vault_and_window(
+        sandbox: &Sandbox,
+        script: &str,
+        account: FakeVaultAccount,
+        window_launcher: Option<Box<dyn WindowLauncher>>,
+    ) -> Daemon {
+        let replacements = Replacements {
+            approver: scripted(script),
+            vault_account: Some(Box::new(account)),
+            window_launcher,
+        };
         Daemon::start_replacing(&sandbox.options, replacements).unwrap()
     }
 

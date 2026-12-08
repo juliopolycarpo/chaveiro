@@ -32,6 +32,8 @@ struct Subscriber {
     events: SyncSender<Event>,
     /// Dead once the [`Subscription`] is dropped, before any event shows it.
     alive: Weak<()>,
+    /// The daemon's own window: it alone hears [`Event::Raise`].
+    window: bool,
 }
 
 /// The receiving end of a subscription. Dropping it ends the subscription.
@@ -41,6 +43,14 @@ pub(crate) struct Subscription {
     _alive: Arc<()>,
 }
 
+#[cfg(test)]
+impl Subscription {
+    /// The events waiting, without waiting for more.
+    pub(crate) fn queued(&self) -> Vec<Event> {
+        self.events.try_iter().collect()
+    }
+}
+
 /// Hands every event to every subscriber.
 #[derive(Debug, Default)]
 pub(crate) struct EventHub {
@@ -48,8 +58,9 @@ pub(crate) struct EventHub {
 }
 
 impl EventHub {
-    /// A new subscription, or a refusal when [`MAX_SUBSCRIBERS`] are served already.
-    pub(crate) fn subscribe(&self) -> Result<Subscription, ControlError> {
+    /// A new subscription, for the daemon's own window when `window` is true, or a
+    /// refusal when [`MAX_SUBSCRIBERS`] are served already.
+    pub(crate) fn subscribe(&self, window: bool) -> Result<Subscription, ControlError> {
         let mut subscribers = self.subscribers.lock().unwrap_or_else(PoisonError::into_inner);
         subscribers.retain(|subscriber| subscriber.alive.strong_count() > 0);
         if subscribers.len() >= MAX_SUBSCRIBERS {
@@ -65,14 +76,25 @@ impl EventHub {
         }
         let (events, receiver) = mpsc::sync_channel(QUEUE_LENGTH);
         let alive = Arc::new(());
-        subscribers.push(Subscriber { events, alive: Arc::downgrade(&alive) });
+        subscribers.push(Subscriber { events, alive: Arc::downgrade(&alive), window });
         Ok(Subscription { events: receiver, _alive: alive })
     }
 
     /// Hands `event` to every subscriber, and drops the ones that are gone or behind.
     pub(crate) fn publish(&self, event: &Event) {
+        self.publish_to(event, |_| true);
+    }
+
+    /// Hands `event` to the subscriptions of the daemon's own window.
+    pub(crate) fn publish_to_window(&self, event: &Event) {
+        self.publish_to(event, |subscriber| subscriber.window);
+    }
+
+    fn publish_to(&self, event: &Event, wanted: impl Fn(&Subscriber) -> bool) {
         let mut subscribers = self.subscribers.lock().unwrap_or_else(PoisonError::into_inner);
-        subscribers.retain(|subscriber| subscriber.events.try_send(event.clone()).is_ok());
+        subscribers.retain(|subscriber| {
+            !wanted(subscriber) || subscriber.events.try_send(event.clone()).is_ok()
+        });
     }
 }
 
@@ -156,8 +178,8 @@ mod tests {
     #[test]
     fn every_subscriber_hears_every_event_in_order() {
         let hub = EventHub::default();
-        let first = hub.subscribe().unwrap();
-        let second = hub.subscribe().unwrap();
+        let first = hub.subscribe(false).unwrap();
+        let second = hub.subscribe(false).unwrap();
         hub.publish(&LOCKED);
         hub.publish(&Event::SshKeys);
         for subscription in [first, second] {
@@ -167,10 +189,21 @@ mod tests {
     }
 
     #[test]
+    fn only_the_window_hears_what_is_meant_for_it() {
+        let hub = EventHub::default();
+        let window = hub.subscribe(true).unwrap();
+        let other = hub.subscribe(false).unwrap();
+        hub.publish_to_window(&Event::Raise);
+        hub.publish(&Event::SshKeys);
+        assert_eq!(window.events.try_iter().collect::<Vec<_>>(), [Event::Raise, Event::SshKeys]);
+        assert_eq!(other.events.try_iter().collect::<Vec<_>>(), [Event::SshKeys]);
+    }
+
+    #[test]
     fn a_subscriber_that_falls_behind_is_dropped_and_the_others_kept() {
         let hub = EventHub::default();
-        let behind = hub.subscribe().unwrap();
-        let reading = hub.subscribe().unwrap();
+        let behind = hub.subscribe(false).unwrap();
+        let reading = hub.subscribe(false).unwrap();
         for _ in 0..=QUEUE_LENGTH {
             hub.publish(&Event::SshKeys);
             assert_eq!(reading.events.try_recv(), Ok(Event::SshKeys), "(subscriber that reads)");
@@ -188,34 +221,34 @@ mod tests {
     fn subscriptions_are_capped_and_a_closed_one_frees_its_place() {
         let hub = EventHub::default();
         let mut held: Vec<Subscription> =
-            (0..MAX_SUBSCRIBERS).map(|_| hub.subscribe().unwrap()).collect();
-        let refused = hub.subscribe().unwrap_err();
+            (0..MAX_SUBSCRIBERS).map(|_| hub.subscribe(false).unwrap()).collect();
+        let refused = hub.subscribe(false).unwrap_err();
         assert_eq!(refused.reason.as_deref(), Some("too-many-watchers"));
         assert!(
             refused.message.ends_with(&format!("received: {}", MAX_SUBSCRIBERS + 1)),
             "received: {refused}"
         );
         drop(held.pop());
-        assert!(hub.subscribe().is_ok(), "(after one closed): expected a place");
+        assert!(hub.subscribe(false).is_ok(), "(after one closed): expected a place");
     }
 
     #[test]
     fn forwarding_ends_when_the_client_hangs_up_a_write_fails_or_the_hub_drops_it() {
         let hub = EventHub::default();
-        let subscription = hub.subscribe().unwrap();
+        let subscription = hub.subscribe(false).unwrap();
         hub.publish(&LOCKED);
         let mut sink = RecordingEventSink { hung_up: true, ..RecordingEventSink::default() };
         forward_events_checking_every(&subscription, &mut sink, Duration::from_millis(1));
         assert_eq!(sink.sent, [LOCKED], "(hung up): expected what was queued, then the end");
 
-        let subscription = hub.subscribe().unwrap();
+        let subscription = hub.subscribe(false).unwrap();
         hub.publish(&Event::SshKeys);
         hub.publish(&Event::Reloaded);
         let mut sink = RecordingEventSink { fails_after: Some(1), ..RecordingEventSink::default() };
         forward_events_checking_every(&subscription, &mut sink, Duration::from_secs(60));
         assert_eq!(sink.sent, [Event::SshKeys], "(write failed): expected the end");
 
-        let subscription = hub.subscribe().unwrap();
+        let subscription = hub.subscribe(false).unwrap();
         drop(hub);
         let mut sink = RecordingEventSink::default();
         forward_events_checking_every(&subscription, &mut sink, Duration::from_secs(60));

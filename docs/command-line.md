@@ -1,12 +1,13 @@
 # Command line
 
-Three programs:
+Four programs:
 
 | Program | What it is |
 | --- | --- |
 | `chaveiro-agent` | The daemon. It holds the keys, serves the ssh-agent protocol and asks before it signs. One per user. |
 | `chaveiro` | Talks to the daemon. |
 | `chaveiro-prompt` | The approval dialog. The daemon starts it for each question; you never run it yourself. |
+| `chaveiro-gui` | The password manager [window](window.md). `chaveiro gui` has the daemon start it. |
 
 ## `chaveiro-agent`
 
@@ -38,6 +39,7 @@ chaveiro vault get <item> [<field>]
 chaveiro vault login [<email>]
                              Log in on this device; the agent asks for the master password
 chaveiro vault logout        Remove the account from this device
+chaveiro gui                 Open the agent's password manager window, or bring it forward
 chaveiro log                 The latest entries of the audit log
 chaveiro reload              Read the configuration and the keys again
 chaveiro stop                Lock every key and stop the agent
@@ -75,6 +77,11 @@ TIME (UTC)      RESULT   WHAT  KEY    FOR                               FROM   H
 ```
 
 `chaveiro ssh keys --public` prints the public keys as `authorized_keys` lines.
+
+`chaveiro gui` asks the agent to open its [window](window.md). The agent starts
+`chaveiro-gui` from beside its own executable, one at a time; a second `chaveiro gui`
+brings the open one forward. In that window a field behind `cli_gate = "confirm"` needs no
+dialog: the click is the confirmation ([why that is safe enough](security.md#the-agents-window)).
 
 `chaveiro reload` applies a changed configuration without stopping: settings, keys and
 policies. A file with a problem changes nothing and the problems are printed. A key that is
@@ -296,7 +303,7 @@ start when it cannot write the log.
 | `action` | `sign`, `unlock`, `lock`, `login`, `logout`, `reveal` (a `vault get`), `mutate` (an `ssh-add` that tried to change the agent; always refused) |
 | `outcome` | `allowed`, `denied` (you said no or did not answer), `refused` (a rule said no before you were asked), `failed` |
 | `reason` | Why, for anything but a plain success: `origin-not-allowed`, `user-denied`, `timeout`, `wrong-secret`, `sha1-refused`, `agent-is-read-only`, `ssh-private-key`, `unknown-item`, `ambiguous-item`, `unknown-field`, `field-absent`, `not-asked` (a client read a field on its own, such as the window's next TOTP code, and the gate or a locked vault would have opened a dialog), ... |
-| `approval` | `none`, `confirm`, `passphrase`, `master-password`, `master-password+code` (a login with a second step), `burst` |
+| `approval` | `none`, `confirm`, `passphrase`, `master-password`, `master-password+code` (a login with a second step), `burst`, `window` (a field read in the agent's own window, where the click was the confirmation) |
 | `origin` | `local`, `wsl:<distribution>` (`wsl` from a relay that names none), `unknown`, `forwarded:<host>` |
 
 A `reveal` entry names the item in `subject`, its id in `subject_id` and the field in

@@ -7,8 +7,8 @@ Bitwarden client API. Written in Rust for Linux and Windows.
 > by Bitwarden, Inc. "Bitwarden" is a trademark of Bitwarden, Inc.
 
 **Status:** early development. The SSH agent works end to end with key files and with the
-SSH keys of a vault; the password manager window does not exist yet. Do not trust it with
-keys you cannot replace.
+SSH keys of a vault; the password manager window is a first version that reads the vault and
+cannot edit it. Do not trust it with keys you cannot replace.
 
 ## Why
 
@@ -71,6 +71,12 @@ target/release/chaveiro vault list git
 target/release/chaveiro vault get GitHub totp
 ```
 
+or in a window, with search as you type and the SSH keys beside them:
+
+```sh
+target/release/chaveiro-gui
+```
+
 ## Documentation
 
 - [Configuration](docs/configuration.md): keys, gates, retention, origins, the vault, file
@@ -78,6 +84,8 @@ target/release/chaveiro vault get GitHub totp
 - [Command line](docs/command-line.md): `chaveiro-agent`, `chaveiro`, the audit log.
 - [The approval dialog](docs/approval-dialog.md): what it shows, how it behaves, how to
   replace it.
+- [The password manager window](docs/window.md): what it shows, its keys, what it does with
+  the clipboard.
 - [WSL](docs/wsl.md): using the Windows agent from `ssh` inside WSL 2, set up with
   `chaveiro-wsl install`.
 - [Security](docs/security.md): what chaveiro protects against, what it does not, and how
@@ -96,7 +104,7 @@ target/release/chaveiro vault get GitHub totp
 | SSH keys of a vault: login, offline unlock, sync, idle lock | yes | yes |
 | Items of a vault on the command line: list, one field at a time | yes | yes |
 | WSL relay: `ssh` inside WSL 2 through the Windows agent | n/a | yes |
-| Password manager window | planned | planned |
+| Password manager window: vault items, SSH keys, clipboard clearing | X11, XWayland | yes |
 
 The vault client is tested against Vaultwarden. Logins use the master password, with an
 authenticator or emailed code as the second step.
@@ -126,6 +134,7 @@ git cliff --unreleased            # preview the next changelog section
 | `chaveiro-agent` | The daemon: connections, prompter, audit log, control channel. |
 | `chaveiro` | The command. |
 | `chaveiro-prompt` | The approval dialog. |
+| `chaveiro-gui` | The password manager window. |
 | `chaveiro-wsl` | The WSL relay: a listener inside WSL and a relay to the Windows agent. |
 | `chaveiro-core` | Policy, configuration, audit records. No I/O. |
 | `chaveiro-ssh` | The agent logic: keys, signing, origin classification, `known_hosts`. |
@@ -141,5 +150,6 @@ Commits follow [Conventional Commits](https://www.conventionalcommits.org).
 The application is licensed under [GPL-3.0-or-later](LICENSE). The reusable library crates
 carry their own licence files and are licensed under MIT OR Apache-2.0.
 
-The dialog is built with [Slint](https://slint.dev) under its GPL-3.0-only option, so the
-`chaveiro-prompt` binary as distributed is GPL-3.0-only.
+The dialog and the window are built with [Slint](https://slint.dev) under its GPL-3.0-only
+option, so the `chaveiro-prompt` and `chaveiro-gui` binaries as distributed are
+GPL-3.0-only.

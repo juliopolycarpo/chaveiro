@@ -7,7 +7,7 @@ use std::rc::Rc;
 use chaveiro_proto::{ControlError, ErrorCode, Request, VaultItemType};
 
 use super::*;
-use crate::clipboard::{ClipboardMark, FakeClipboard};
+use crate::clipboard::{ClipboardMark, FakeClipboard, Holding};
 use crate::daemon::Daemon;
 use crate::fixture::{FixtureDaemon, Scenario};
 use crate::view::ActivityScreen;
@@ -21,8 +21,8 @@ impl SecretClipboard for SharedFakeClipboard {
     fn put(&mut self, text: &str, sensitive: bool) -> Result<ClipboardMark, String> {
         self.0.borrow_mut().put(text, sensitive)
     }
-    fn still_holds(&mut self, mark: &ClipboardMark) -> bool {
-        self.0.borrow_mut().still_holds(mark)
+    fn holding(&mut self, mark: &ClipboardMark) -> Holding {
+        self.0.borrow_mut().holding(mark)
     }
     fn clear(&mut self) -> Result<(), String> {
         self.0.borrow_mut().clear()
@@ -378,6 +378,31 @@ fn a_copied_secret_is_marked_sensitive_counted_down_and_cleared() {
         model.next_deadline(now + CLEAR_AFTER + PASSING_FOR),
         None,
         "(nothing pending): expected no timer"
+    );
+}
+
+#[test]
+fn a_clear_that_cannot_be_confirmed_is_told_to_the_user() {
+    let (mut model, clipboard, now) = unlocked_model();
+    select_named(&mut model, "fastmail");
+    fetch_field(
+        &mut model,
+        "password",
+        FieldPurpose::Copy,
+        "fastmail-quiet-lake",
+        None,
+        Duration::ZERO,
+        now,
+    );
+    clipboard.0.borrow_mut().unreadable_reads = u32::MAX;
+
+    model.tick(now + CLEAR_AFTER);
+    assert_eq!(clipboard.text(), None, "(clipboard): expected it cleared although unreadable");
+    let (tone, words) = model.view(now + CLEAR_AFTER).toast;
+    assert_eq!(tone, Tone::Danger);
+    assert!(
+        words.starts_with("Cleared the clipboard but could not confirm it"),
+        "(toast): expected the unconfirmed clear | received: {words:?}"
     );
 }
 

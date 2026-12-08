@@ -1170,6 +1170,13 @@ impl AppModel {
                     now,
                 ));
             }
+            ClearOutcome::Unconfirmed(message) => {
+                self.toast = Some(Notice::passing(
+                    Tone::Danger,
+                    format!("Cleared the clipboard but could not confirm it: {message}"),
+                    now,
+                ));
+            }
             ClearOutcome::NotYet | ClearOutcome::Replaced => {}
         }
         for notice in [&mut self.toast, &mut self.vault_notice, &mut self.keys_notice] {

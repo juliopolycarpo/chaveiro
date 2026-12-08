@@ -111,7 +111,11 @@ A copied password, code or other secret is taken off the clipboard after `clipbo
 under `[vault]` (30 seconds unless the configuration says otherwise), unless something else
 was copied since. The window shows a quiet countdown, "Copied password ·
 clears in 27 s". Closing the window does not cut that short: the window goes, and the
-process stays until the clipboard is clean. User names, websites, public keys and
+process stays until the clipboard is clean. A clipboard another program holds open at that
+moment is read again, up to three times within about 40 ms. If it still cannot be read, the
+window clears it anyway, since the secret may be on it, and says so only when it could not
+read the clipboard afterwards either: "Cleared the clipboard but could not confirm it".
+User names, websites, public keys and
 fingerprints are not secrets and stay.
 
 - **Windows.** A secret is copied with the formats that keep it out of clipboard history

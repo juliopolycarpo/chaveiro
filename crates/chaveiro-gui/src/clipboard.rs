@@ -26,6 +26,7 @@
 //! that did not happen.
 
 use std::hash::{BuildHasher, RandomState};
+use std::thread;
 use std::time::{Duration, Instant};
 
 use zeroize::Zeroize;
@@ -46,6 +47,18 @@ pub struct ClipboardMark {
     pub digest: u64,
 }
 
+/// What a look at the clipboard found.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Holding {
+    /// The copy the window made.
+    Ours,
+    /// Something else, or nothing: not the secret.
+    Other,
+    /// The clipboard could not be read: another program had it open, or the selection
+    /// owner did not answer. Not the same as holding something else.
+    Unreadable,
+}
+
 /// A clipboard the window can copy to.
 pub trait SecretClipboard {
     /// Puts `text` on the clipboard. `sensitive` asks the system to keep it out of
@@ -56,8 +69,8 @@ pub trait SecretClipboard {
     /// The clipboard could not be opened or written; the message says why.
     fn put(&mut self, text: &str, sensitive: bool) -> Result<ClipboardMark, String>;
 
-    /// Whether the clipboard still holds the copy `mark` was given for.
-    fn still_holds(&mut self, mark: &ClipboardMark) -> bool;
+    /// What the clipboard holds now, against the copy `mark` was given for.
+    fn holding(&mut self, mark: &ClipboardMark) -> Holding;
 
     /// Empties the clipboard, or puts an empty text on it where that is what reaches every
     /// copy of it.
@@ -142,18 +155,21 @@ impl SecretClipboard for SystemClipboard {
         Ok(ClipboardMark { sequence: sequence_number(), digest })
     }
 
-    fn still_holds(&mut self, mark: &ClipboardMark) -> bool {
+    fn holding(&mut self, mark: &ClipboardMark) -> Holding {
         if let (Some(copied), Some(now)) = (mark.sequence, sequence_number()) {
-            return copied == now;
+            return if copied == now { Holding::Ours } else { Holding::Other };
         }
-        let Ok(clipboard) = self.open() else { return false };
+        let Ok(clipboard) = self.open() else { return Holding::Unreadable };
         match clipboard.get_text() {
             Ok(mut text) => {
-                let holds = self.digest(&text) == mark.digest;
+                let holding =
+                    if self.digest(&text) == mark.digest { Holding::Ours } else { Holding::Other };
                 text.zeroize();
-                holds
+                holding
             }
-            Err(_) => false,
+            // No text on it: whatever it holds, it is not the secret.
+            Err(arboard::Error::ContentNotAvailable) => Holding::Other,
+            Err(_) => Holding::Unreadable,
         }
     }
 
@@ -192,6 +208,31 @@ pub enum ClearOutcome {
     Replaced,
     /// The clipboard could not be emptied, or still held the secret afterwards.
     Failed(String),
+    /// The clipboard was emptied, but could not be read afterwards to see that the secret
+    /// is gone.
+    Unconfirmed(String),
+}
+
+/// How many times a clipboard that cannot be read is read before the watch goes on
+/// without the answer.
+const READ_ATTEMPTS: u32 = 3;
+
+/// The pause between two reads. The reads run on the window's thread, so the whole wait
+/// stays under `READ_ATTEMPTS - 1` of these.
+const READ_PAUSE: Duration = Duration::from_millis(20);
+
+/// Looks at the clipboard, again after a short pause while it cannot be read: another
+/// program that has it open for a moment is the usual cause.
+fn holding_after_retries(clipboard: &mut dyn SecretClipboard, mark: &ClipboardMark) -> Holding {
+    let mut holding = clipboard.holding(mark);
+    for _ in 1..READ_ATTEMPTS {
+        if holding != Holding::Unreadable {
+            break;
+        }
+        thread::sleep(READ_PAUSE);
+        holding = clipboard.holding(mark);
+    }
+    holding
 }
 
 /// The secret copied last, until it is off the clipboard.
@@ -245,9 +286,13 @@ impl ClipboardWatch {
 
     /// Clears the clipboard now if it still holds the secret, whatever the time: the
     /// window is going away. [`ClearOutcome::NotYet`] when there is nothing to clear.
+    ///
+    /// A clipboard that cannot be read, even after a few tries, is cleared anyway: the
+    /// secret may well be on it, and leaving it there is worse than emptying a copy that
+    /// was not ours. Only then can the clear not be confirmed, and the outcome says so.
     pub fn clear_now(&mut self, clipboard: &mut dyn SecretClipboard) -> ClearOutcome {
         let Some(pending) = self.pending.take() else { return ClearOutcome::NotYet };
-        if !clipboard.still_holds(&pending.mark) {
+        if holding_after_retries(clipboard, &pending.mark) == Holding::Other {
             return ClearOutcome::Replaced;
         }
         if let Err(message) = clipboard.clear() {
@@ -255,13 +300,17 @@ impl ClipboardWatch {
         }
         // A clear the system accepted is not always a clear that happened: a bridge to
         // another clipboard can put the secret straight back.
-        if clipboard.still_holds(&pending.mark) {
-            return ClearOutcome::Failed(format!(
+        match holding_after_retries(clipboard, &pending.mark) {
+            Holding::Ours => ClearOutcome::Failed(format!(
                 "(clipboard): expected the {} gone after clearing | received: still there",
                 pending.label
-            ));
+            )),
+            Holding::Other => ClearOutcome::Cleared,
+            Holding::Unreadable => ClearOutcome::Unconfirmed(format!(
+                "(clipboard): expected to read it after clearing the {} | received: it cannot be read",
+                pending.label
+            )),
         }
-        ClearOutcome::Cleared
     }
 }
 
@@ -278,6 +327,8 @@ pub(crate) struct FakeClipboard {
     pub(crate) sequence: u32,
     /// The error the next copy fails with.
     pub(crate) fail_next: Option<String>,
+    /// How many reads from now fail as unreadable, before they work.
+    pub(crate) unreadable_reads: u32,
 }
 
 #[cfg(test)]
@@ -302,8 +353,12 @@ impl SecretClipboard for FakeClipboard {
         Ok(ClipboardMark { sequence: Some(self.sequence), digest: 0 })
     }
 
-    fn still_holds(&mut self, mark: &ClipboardMark) -> bool {
-        mark.sequence == Some(self.sequence)
+    fn holding(&mut self, mark: &ClipboardMark) -> Holding {
+        if self.unreadable_reads > 0 {
+            self.unreadable_reads -= 1;
+            return Holding::Unreadable;
+        }
+        if mark.sequence == Some(self.sequence) { Holding::Ours } else { Holding::Other }
     }
 
     fn clear(&mut self) -> Result<(), String> {
@@ -388,8 +443,8 @@ mod tests {
         fn put(&mut self, _: &str, _: bool) -> Result<ClipboardMark, String> {
             Ok(ClipboardMark { sequence: Some(1), digest: 0 })
         }
-        fn still_holds(&mut self, _: &ClipboardMark) -> bool {
-            true
+        fn holding(&mut self, _: &ClipboardMark) -> Holding {
+            Holding::Ours
         }
         fn clear(&mut self) -> Result<(), String> {
             Err("(clipboard): expected to empty it | received: busy".to_owned())
@@ -418,8 +473,8 @@ mod tests {
         fn put(&mut self, text: &str, sensitive: bool) -> Result<ClipboardMark, String> {
             self.inner.put(text, sensitive)
         }
-        fn still_holds(&mut self, mark: &ClipboardMark) -> bool {
-            self.inner.still_holds(mark)
+        fn holding(&mut self, mark: &ClipboardMark) -> Holding {
+            self.inner.holding(mark)
         }
         fn clear(&mut self) -> Result<(), String> {
             Ok(())
@@ -441,6 +496,63 @@ mod tests {
             )
         );
         assert_eq!(watch.deadline(), None, "(watch): expected it to stop retrying");
+    }
+
+    /// A secret is on the clipboard, and the first `unreadable_reads` reads of it fail.
+    fn copied_secret_behind_unreadable_reads(
+        unreadable_reads: u32,
+    ) -> (FakeClipboard, ClipboardWatch, Instant) {
+        let (mut clipboard, mut watch, start) =
+            (FakeClipboard::default(), ClipboardWatch::new(), Instant::now());
+        copied_secret(&mut clipboard, &mut watch, start);
+        clipboard.unreadable_reads = unreadable_reads;
+        (clipboard, watch, start)
+    }
+
+    #[test]
+    fn a_read_that_fails_then_shows_our_copy_clears_it() {
+        let (mut clipboard, mut watch, start) = copied_secret_behind_unreadable_reads(2);
+        assert_eq!(watch.tick(&mut clipboard, start + CLEAR_AFTER), ClearOutcome::Cleared);
+        assert_eq!(clipboard.text, None, "(clipboard): expected the secret cleared");
+    }
+
+    #[test]
+    fn a_read_that_fails_then_shows_other_content_leaves_it_alone() {
+        let (mut clipboard, mut watch, start) = copied_secret_behind_unreadable_reads(2);
+        // Whoever copied since is seen once the clipboard can be read.
+        clipboard.copied_elsewhere("a link");
+        assert_eq!(watch.tick(&mut clipboard, start + CLEAR_AFTER), ClearOutcome::Replaced);
+        assert_eq!(clipboard.text.as_deref(), Some("a link"), "(clipboard): expected it untouched");
+    }
+
+    #[test]
+    fn a_clipboard_that_is_never_readable_is_cleared_and_the_clear_reported_unconfirmed() {
+        let (mut clipboard, mut watch, start) = copied_secret_behind_unreadable_reads(u32::MAX);
+        assert_eq!(
+            watch.tick(&mut clipboard, start + CLEAR_AFTER),
+            ClearOutcome::Unconfirmed(
+                "(clipboard): expected to read it after clearing the password | received: it cannot be read"
+                    .to_owned()
+            )
+        );
+        assert_eq!(clipboard.text, None, "(clipboard): expected it cleared although unreadable");
+        assert_eq!(watch.deadline(), None, "(watch): expected it to stop retrying");
+    }
+
+    #[test]
+    fn reads_are_bounded_in_number_and_in_time() {
+        let (mut clipboard, mut watch, start) = copied_secret_behind_unreadable_reads(u32::MAX);
+        let before = Instant::now();
+        let _ = watch.tick(&mut clipboard, start + CLEAR_AFTER);
+        let took = before.elapsed();
+        // Two looks (before and after the clear), each READ_ATTEMPTS reads with a pause
+        // between them.
+        assert_eq!(
+            u32::MAX - clipboard.unreadable_reads,
+            2 * READ_ATTEMPTS,
+            "(reads): expected {READ_ATTEMPTS} per look"
+        );
+        assert!(took < Duration::from_secs(1), "(reads): expected under 1 s | received: {took:?}");
     }
 
     #[test]

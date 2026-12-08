@@ -6,9 +6,9 @@ Bitwarden client API. Written in Rust for Linux and Windows.
 > chaveiro is an independent project. It is not affiliated with, endorsed by, or sponsored
 > by Bitwarden, Inc. "Bitwarden" is a trademark of Bitwarden, Inc.
 
-**Status:** early development. The SSH agent works end to end with key files; the vault
-client exists as a library and is not wired into the agent yet. Do not trust it with keys
-you cannot replace.
+**Status:** early development. The SSH agent works end to end with key files and with the
+SSH keys of a vault; the password manager window does not exist yet. Do not trust it with
+keys you cannot replace.
 
 ## Why
 
@@ -51,9 +51,24 @@ target/release/chaveiro autostart enable   # start it at every login
 
 The next `ssh` or `git commit -S` opens the dialog.
 
+To serve the SSH keys of a vault as well, name the server and log in once:
+
+```toml
+[vault]
+server = "https://vault.example.com"
+```
+
+```sh
+target/release/chaveiro vault login you@example.com   # the password goes in the dialog
+```
+
+Each key follows the policy its vault item carries, and asks for the master password when
+the vault is locked.
+
 ## Documentation
 
-- [Configuration](docs/configuration.md): keys, gates, retention, origins, file locations.
+- [Configuration](docs/configuration.md): keys, gates, retention, origins, the vault, file
+  locations.
 - [Command line](docs/command-line.md): `chaveiro-agent`, `chaveiro`, the audit log.
 - [The approval dialog](docs/approval-dialog.md): what it shows, how it behaves, how to
   replace it.
@@ -69,7 +84,11 @@ The next `ssh` or `git commit -S` opens the dialog.
 | Approval dialog | yes | yes |
 | Lock on screen lock, suspend, logout | logind | yes |
 | Start at login | systemd | yes |
-| Vault keys, password manager window, WSL relay | planned | planned |
+| SSH keys of a vault: login, offline unlock, sync, idle lock | yes | yes |
+| Password manager window, WSL relay | planned | planned |
+
+The vault client is tested against Vaultwarden. Logins use the master password, with an
+authenticator or emailed code as the second step.
 
 On Windows, `ssh` is the one that ships with the system (OpenSSH for Windows). Git for
 Windows brings its own, which cannot reach an agent on a named pipe; `chaveiro ssh setup`

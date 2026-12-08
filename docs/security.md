@@ -15,6 +15,10 @@ It does not defend a machine that is already compromised at a higher privilege.
   entry says `allow_unencrypted = true`.
 - A leaked vault reaching a device-only key: a file key has its own passphrase and never
   leaves the device.
+- A vault left open: it locks after going unused, and on the session events you name.
+- A vault server that lies about key derivation to get a password hash that is cheap to
+  guess: a login with weaker settings than this device knows is refused before anything is
+  sent.
 
 ## What it does not protect against
 
@@ -63,6 +67,28 @@ Refused always:
   to wipe the text you typed, so the process ending is what clears it.
 - At most 128 connections are served at once, and a request whose client hangs up closes its
   dialog.
+
+## The vault
+
+- The master password is typed in the dialog and goes to the agent only. No command sees
+  it and it never crosses the control channel. The agent uses it to derive keys and wipes
+  it; the server gets a hash of it, as the Bitwarden protocol defines.
+- The copy of the vault on the device is the server's answer as received, still encrypted
+  with the account's keys. Beside it sits an index in cleartext, so a locked vault can
+  list its SSH keys: the account's email and server, and the name, public key and
+  fingerprint of each SSH key item. Anyone who can read your profile can read those names.
+- Nothing vouches for that index while the vault is locked, so it decides nothing. Until
+  the unlock a vault key is treated with the cautious default: local requests only, and
+  the master password before it signs. The unlock shows the policy the item really
+  carries.
+- A private key of the vault is decrypted in the agent's memory when it is first used and
+  dropped when the vault locks. It is never written to disk outside the encrypted copy.
+- The session tokens are kept by Credential Manager on Windows, and in files only you can
+  read on Linux. They let the agent sync; they do not open the vault, which takes the
+  master password every time.
+- A sync is checked against the account's own keys before it replaces the copy on the
+  device, and an answer for another account is refused.
+- The vault is read only: chaveiro changes nothing on the server.
 
 ## Dependencies
 

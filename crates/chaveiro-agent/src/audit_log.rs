@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, SystemTime};
 
-use chaveiro_core::audit::{AuditEvent, AuditRecord, AuditSink};
+use chaveiro_core::audit::{AuditAction, AuditEvent, AuditOutcome, AuditRecord, AuditSink};
 
 use crate::diagnostics;
 use crate::timestamp::rfc3339_utc;
@@ -158,8 +158,28 @@ impl AuditLog {
     }
 }
 
+/// What to do about a signature refused because no dialog could open, for the daemon's
+/// log: on a machine without a graphical session that is every signature with a locked
+/// key, and the audit reason alone does not say how to get one through.
+fn headless_signature_hint(event: &AuditEvent) -> Option<String> {
+    let refused_for_want_of_a_dialog = event.action == AuditAction::Sign
+        && event.outcome == AuditOutcome::Refused
+        && event.reason.as_deref() == Some("no-prompter");
+    let key = event.subject.as_deref()?;
+    refused_for_want_of_a_dialog.then(|| {
+        format!(
+            "signature with key {key:?} refused: no dialog can open. `chaveiro ssh unlock {key}` \
+             asks for its passphrase in a terminal, and with gate = \"none\" the key then signs \
+             without asking until its retention ends"
+        )
+    })
+}
+
 impl AuditSink for AuditLog {
     fn record(&self, event: AuditEvent) {
+        if let Some(hint) = headless_signature_hint(&event) {
+            diagnostics::warning(format_args!("{hint}"));
+        }
         if let Err(error) = self.append(&event, SystemTime::now()) {
             // The request was already decided; losing its record is reported, not fatal.
             diagnostics::error(format_args!(
@@ -199,9 +219,28 @@ fn create_private_directory(directory: &Path) -> io::Result<()> {
 mod tests {
     use std::time::UNIX_EPOCH;
 
-    use chaveiro_core::audit::{AuditAction, AuditOutcome};
-
     use super::*;
+
+    #[test]
+    fn a_signature_refused_for_want_of_a_dialog_says_how_to_unlock_the_key() {
+        let refused = |reason: &str| AuditEvent {
+            subject: Some("work".to_owned()),
+            reason: Some(reason.to_owned()),
+            ..AuditEvent::new(AuditAction::Sign, AuditOutcome::Refused)
+        };
+
+        let hint = headless_signature_hint(&refused("no-prompter")).unwrap();
+        assert!(hint.contains("`chaveiro ssh unlock work`"), "received: {hint}");
+        assert!(hint.contains("gate = \"none\""), "received: {hint}");
+
+        for other in [
+            refused("origin-not-allowed"),
+            AuditEvent { action: AuditAction::Unlock, ..refused("no-prompter") },
+            AuditEvent { outcome: AuditOutcome::Denied, ..refused("no-prompter") },
+        ] {
+            assert_eq!(headless_signature_hint(&other), None, "received for {other:?}");
+        }
+    }
 
     struct TemporaryLog {
         directory: PathBuf,

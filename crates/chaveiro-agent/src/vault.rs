@@ -12,6 +12,7 @@ use std::any::Any;
 use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, mpsc};
+use std::time::Instant;
 
 use chaveiro_core::config::{Config, KeySource as ConfiguredSource, VaultKeySelector};
 use chaveiro_core::engine::Protection;
@@ -302,6 +303,10 @@ pub struct VaultService {
     /// Why the latest sync brought nothing. A sync that works, a login and a logout
     /// clear it.
     sync_problem: Mutex<Option<String>>,
+    /// When the vault's secrets were last asked for with success: an unlock, a login, a
+    /// password check, a private key to sign with. An unlocked vault nobody used for
+    /// long enough is locked.
+    last_used: Mutex<Instant>,
 }
 
 impl fmt::Debug for VaultService {
@@ -319,7 +324,18 @@ impl VaultService {
             changed,
             sync_turn: Mutex::new(()),
             sync_problem: Mutex::new(None),
+            last_used: Mutex::new(Instant::now()),
         })
+    }
+
+    fn mark_used(&self) {
+        *self.last_used.lock().unwrap_or_else(PoisonError::into_inner) = Instant::now();
+    }
+
+    /// When the vault's secrets were last asked for with success.
+    #[must_use]
+    pub fn last_used(&self) -> Instant {
+        *self.last_used.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     fn account(&self) -> MutexGuard<'_, Box<dyn VaultAccount>> {
@@ -397,6 +413,7 @@ impl VaultService {
                 true
             }
         };
+        self.mark_used();
         if unlocked_now {
             self.announce(VaultChange::Unlocked);
         }
@@ -429,6 +446,7 @@ impl VaultService {
         let result = self.account().login(email, password, code, accept_kdf_change);
         if result.is_ok() {
             self.set_sync_problem(None);
+            self.mark_used();
         }
         // A login that fails late may still have changed what the device holds.
         self.announce(VaultChange::Replaced);
@@ -476,7 +494,9 @@ impl VaultService {
                     .to_owned(),
             )
         })?;
-        private_key_from_openssh_text(text, listed_public_blob)
+        let key = private_key_from_openssh_text(text, listed_public_blob)?;
+        self.mark_used();
+        Ok(key)
     }
 }
 
@@ -1104,6 +1124,42 @@ pub(crate) mod tests {
         assert!(service.lock());
         assert_eq!(changes.try_recv(), Ok(VaultChange::Locked));
         assert!(!service.state().is_unlocked());
+    }
+
+    #[test]
+    fn only_a_use_of_the_secrets_that_worked_counts_as_use() {
+        let (service, _changes) =
+            service(FakeVaultAccount::locked().with_key("item-1", "deploy", strict_policy()));
+        let loaded = load_vault_keys(&service, &config(SERVER), &[]);
+        let source = &loaded.entries[0].source;
+        // Lets the clock move, so a later use reads as later.
+        let used_after = |what: &str, since: Instant, uses: &dyn Fn()| {
+            std::thread::sleep(std::time::Duration::from_millis(2));
+            uses();
+            let used = service.last_used();
+            assert!(used > since, "({what}): expected it to count as use | received: not");
+            used
+        };
+        let started = service.last_used();
+
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        assert_eq!(service.prove_password("wrong"), Err(VaultError::WrongPassword));
+        assert!(source.ready().is_none());
+        let _ = (service.state(), service.ssh_keys(), service.last_sync());
+        assert_eq!(service.last_used(), started, "(nothing worked): expected no use counted");
+
+        let unlocked = used_after("unlock", started, &|| {
+            service.prove_password(MASTER_PASSWORD).unwrap();
+        });
+        let checked = used_after("password check", unlocked, &|| {
+            service.prove_password(MASTER_PASSWORD).unwrap();
+        });
+        let signed = used_after("a key to sign with", checked, &|| {
+            assert!(source.ready().is_some());
+        });
+        // A sync is the daemon's own doing.
+        service.sync().unwrap();
+        assert_eq!(service.last_used(), signed);
     }
 
     #[test]

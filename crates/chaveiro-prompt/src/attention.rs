@@ -18,9 +18,10 @@ pub const LINEAGE_LIMIT: usize = 32;
 /// The id of the process whose window the user may be looking at, or `None` when the id is
 /// not one of this machine's processes.
 ///
-/// A request out of WSL carries a Linux process id, and one forwarded from another host the
-/// id on that host: following either on Windows would read whichever unrelated process has
-/// the same number.
+/// A request out of WSL carries a Linux process id: following it on Windows would read
+/// whichever unrelated process has the same number. A forwarded request comes through the
+/// local `ssh`, but the host at the other end decides when: the user may be typing into that
+/// very session, a password included, so it never takes the keyboard either.
 #[must_use]
 pub fn requester_to_follow(request: &PromptRequest) -> Option<u32> {
     match request.origin {

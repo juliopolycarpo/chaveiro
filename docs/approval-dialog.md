@@ -56,7 +56,9 @@ fingerprint.
   that started it, or the window that shows the asking program's console (Windows Terminal
   as the default terminal, for a shell started from Explorer or Run): a request out of the
   background waits for a click and cannot catch what you are typing elsewhere. A request
-  from WSL waits for a click too, since Windows cannot tell which terminal it came from.
+  from WSL waits for a click too, since Windows cannot tell which terminal it came from,
+  and so does a forwarded one: the host at the other end decides when it arrives, and you
+  may be typing into that session.
 - On Linux, an agent that started before the desktop (a service at login) finds the display
   when a dialog is due: from what the session imported into the systemd user manager
   (`DISPLAY`, `WAYLAND_DISPLAY`, `XAUTHORITY`), or else from the Wayland and X11 sockets of

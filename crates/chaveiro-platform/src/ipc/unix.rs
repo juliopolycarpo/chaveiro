@@ -7,16 +7,18 @@
 use std::fs::{self, DirBuilder, Permissions};
 use std::io::{self, Read, Write};
 use std::net::Shutdown;
-use std::os::fd::AsRawFd;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 use chaveiro_peercred::Peer;
 
-use super::{interrupted_error, unsupported_endpoint};
+use super::{connect_timed_out, interrupted_error, unsupported_endpoint};
 use crate::paths::Endpoint;
 
 /// The effective user id of this process.
@@ -58,7 +60,12 @@ impl Listener {
 
         match fs::symlink_metadata(path) {
             Ok(metadata) if metadata.file_type().is_socket() => {
-                if UnixStream::connect(path).is_ok() {
+                // A full queue is a listener too, one that hangs: not a socket left behind.
+                let listening = match connect_within(path, super::CONNECT_WAIT) {
+                    Ok(_) => true,
+                    Err(error) => error.kind() == io::ErrorKind::WouldBlock,
+                };
+                if listening {
                     return Err(io::Error::new(
                         io::ErrorKind::AddrInUse,
                         format!(
@@ -171,9 +178,15 @@ impl Stream {
         })
     }
 
-    pub(super) fn connect(endpoint: &Endpoint) -> io::Result<Self> {
+    pub(super) fn connect(endpoint: &Endpoint, wait: Duration) -> io::Result<Self> {
         let path = socket_path(endpoint)?;
-        let stream = UnixStream::connect(path)?;
+        let stream = connect_within(path, wait).map_err(|error| {
+            if error.kind() == io::ErrorKind::WouldBlock {
+                connect_timed_out(endpoint, wait, "its queue of connections stayed full")
+            } else {
+                error
+            }
+        })?;
         let user_id = effective_user_id();
         // Who is listening, from the kernel where it tells, else from the owner of the
         // socket file: only that user can have bound it.
@@ -229,6 +242,96 @@ impl Stream {
     }
 }
 
+/// Connects to the socket at `path`, waiting at most `wait` while the listener's queue is
+/// full; then it fails with [`io::ErrorKind::WouldBlock`].
+///
+/// `UnixStream::connect` waits without limit for a listener that stopped accepting. The
+/// kernel bounds that wait by the socket's send timeout, which `std` can only set once
+/// connected, so the socket is made here.
+fn connect_within(path: &Path, wait: Duration) -> io::Result<UnixStream> {
+    let address = socket_address(path)?;
+    let socket = new_stream_socket()?;
+    let wait_value = libc::timeval {
+        tv_sec: libc::time_t::try_from(wait.as_secs()).unwrap_or(libc::time_t::MAX),
+        tv_usec: libc::suseconds_t::from(wait.subsec_micros()),
+    };
+    // SAFETY: the descriptor is open, and the option value is a timeval of the size given.
+    let set = unsafe {
+        libc::setsockopt(
+            socket.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_SNDTIMEO,
+            (&raw const wait_value).cast(),
+            libc::socklen_t::try_from(size_of::<libc::timeval>()).unwrap_or_default(),
+        )
+    };
+    if set != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let address_length = libc::socklen_t::try_from(size_of::<libc::sockaddr_un>())
+        .map_err(|_| io::Error::other("(sockaddr_un): expected a size socklen_t holds"))?;
+    // SAFETY: the descriptor is open and `address` is an initialized sockaddr_un of the
+    // length given.
+    let connected =
+        unsafe { libc::connect(socket.as_raw_fd(), (&raw const address).cast(), address_length) };
+    if connected != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let stream = UnixStream::from(socket);
+    // Later writes are bounded by the caller, as reads are: not by this option.
+    stream.set_write_timeout(None)?;
+    Ok(stream)
+}
+
+/// `path` as a socket address.
+fn socket_address(path: &Path) -> io::Result<libc::sockaddr_un> {
+    // SAFETY: sockaddr_un is plain data, for which all zeroes is a valid value: an empty
+    // path whose terminating NUL the zeroes also provide.
+    let mut address: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+    address.sun_family = libc::sa_family_t::try_from(libc::AF_UNIX).unwrap_or_default();
+    let bytes = path.as_os_str().as_bytes();
+    // One byte stays for the NUL.
+    if bytes.is_empty() || bytes.len() >= address.sun_path.len() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "(socket path {}): expected 1 to {} bytes | received: {}",
+                path.display(),
+                address.sun_path.len() - 1,
+                bytes.len()
+            ),
+        ));
+    }
+    for (slot, byte) in address.sun_path.iter_mut().zip(bytes) {
+        *slot = libc::c_char::from_ne_bytes([*byte]);
+    }
+    Ok(address)
+}
+
+/// A new stream socket of the Unix family, closed on `exec`.
+fn new_stream_socket() -> io::Result<OwnedFd> {
+    // Linux sets close-on-exec atomically, before another thread can start a program.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    let kind = libc::SOCK_STREAM | libc::SOCK_CLOEXEC;
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    let kind = libc::SOCK_STREAM;
+    // SAFETY: plain system call; a negative result is checked below.
+    let descriptor = unsafe { libc::socket(libc::AF_UNIX, kind, 0) };
+    if descriptor < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: the call succeeded, so the descriptor is open and nothing else owns it.
+    let socket = unsafe { OwnedFd::from_raw_fd(descriptor) };
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    {
+        // SAFETY: the descriptor is open; F_SETFD takes an int flag.
+        if unsafe { libc::fcntl(socket.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    Ok(socket)
+}
+
 #[derive(Debug)]
 pub(super) struct Interrupter {
     /// A second descriptor of the same socket: shutting it down wakes a thread blocked on
@@ -264,6 +367,7 @@ impl Write for Stream {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ipc::CONNECT_WAIT;
     use crate::ipc::tests::{remove, unique_endpoint};
 
     fn path_of(endpoint: &Endpoint) -> &Path {
@@ -337,12 +441,58 @@ mod tests {
     fn half_closed_client_is_not_a_hang_up() {
         let endpoint = unique_endpoint("halfclose");
         let listener = Listener::bind(&endpoint).unwrap();
-        let client = Stream::connect(&endpoint).unwrap();
+        let client = Stream::connect(&endpoint, CONNECT_WAIT).unwrap();
         let server = listener.accept().unwrap();
 
         client.stream.shutdown(Shutdown::Write).unwrap();
         assert!(!server.peer_has_hung_up());
         remove(&endpoint);
+    }
+
+    #[test]
+    fn a_listener_whose_queue_stays_full_times_out_after_the_wait() {
+        let endpoint = unique_endpoint("full-queue");
+        let listener = Listener::bind(&endpoint).unwrap();
+        // The smallest queue, and nobody accepts: a listener that hangs once its queue
+        // filled up looks like this.
+        // SAFETY: the descriptor is the listener's, open and listening.
+        assert_eq!(unsafe { libc::listen(listener.listener.as_raw_fd(), 0) }, 0);
+
+        let wait = Duration::from_millis(300);
+        let mut queued = Vec::new();
+        let (error, waited) = loop {
+            assert!(queued.len() < 16, "(full queue): expected a connect to time out");
+            let started = std::time::Instant::now();
+            match Stream::connect(&endpoint, wait) {
+                Ok(stream) => queued.push(stream),
+                Err(error) => break (error, started.elapsed()),
+            }
+        };
+
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut, "(full queue): received: {error:?}");
+        assert!(
+            waited >= wait && waited < Duration::from_secs(5),
+            "(full queue): expected to give up after 0.3s | received: after {waited:?}"
+        );
+        assert!(
+            error.to_string().ends_with("received: its queue of connections stayed full"),
+            "(full queue): received: {error}"
+        );
+        remove(&endpoint);
+    }
+
+    #[test]
+    fn a_socket_path_too_long_for_the_address_is_refused_by_name() {
+        let path = PathBuf::from(format!("/tmp/{}/agent.sock", "x".repeat(200)));
+        let error = socket_address(&path).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput, "received: {error:?}");
+        assert!(
+            error
+                .to_string()
+                .starts_with(&format!("(socket path {}): expected 1 to ", path.display())),
+            "(long path): received: {error}"
+        );
+        assert!(socket_address(Path::new("/tmp/agent.sock")).is_ok());
     }
 
     #[test]

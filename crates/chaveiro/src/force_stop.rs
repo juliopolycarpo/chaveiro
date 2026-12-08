@@ -357,9 +357,6 @@ pub struct ControlChannelAccess {
     pub agent_program: PathBuf,
 }
 
-/// Windows' "all pipe instances are busy", which a connection to a hung agent ends with.
-const ERROR_PIPE_BUSY: i32 = 231;
-
 /// Connects to `control`, holds the listener's process and asks it to stop, reporting
 /// each step on `progress`. A closed receiver only means nobody waits any longer.
 fn converse(control: &Endpoint, progress: &mpsc::Sender<StopProgress<EndableProcess>>) {
@@ -368,7 +365,8 @@ fn converse(control: &Endpoint, progress: &mpsc::Sender<StopProgress<EndableProc
         Err(error) => {
             let reach = match error.kind() {
                 io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused => Reach::NotRunning,
-                _ if cfg!(windows) && error.raw_os_error() == Some(ERROR_PIPE_BUSY) => Reach::Busy,
+                // Every pipe instance taken, or the socket's queue full.
+                io::ErrorKind::TimedOut => Reach::Busy,
                 _ => Reach::Failed(format!(
                     "(control endpoint {control}): expected to connect | received: {error}"
                 )),

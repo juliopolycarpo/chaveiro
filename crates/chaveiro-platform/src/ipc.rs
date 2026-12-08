@@ -8,6 +8,7 @@
 //! sends anything, because a pipe name or a `/tmp` path can be taken by someone else first.
 
 use std::io::{self, Read, Write};
+use std::time::Duration;
 
 use chaveiro_peercred::Peer;
 
@@ -49,6 +50,10 @@ impl Listener {
     }
 }
 
+/// How long [`Stream::connect`] waits for a listener that takes no connection: one that
+/// hangs with every pipe instance taken (Windows) or its queue full (Unix).
+pub const CONNECT_WAIT: Duration = Duration::from_secs(10);
+
 /// One connection.
 #[derive(Debug)]
 pub struct Stream {
@@ -56,15 +61,16 @@ pub struct Stream {
 }
 
 impl Stream {
-    /// Connects to a listener owned by the current user.
+    /// Connects to a listener owned by the current user, waiting at most [`CONNECT_WAIT`]
+    /// for it to take the connection.
     ///
     /// # Errors
     ///
     /// [`io::ErrorKind::NotFound`] or [`io::ErrorKind::ConnectionRefused`] when nothing
-    /// listens, and [`io::ErrorKind::PermissionDenied`] when the listener belongs to
-    /// another user.
+    /// listens, [`io::ErrorKind::PermissionDenied`] when the listener belongs to another
+    /// user, and [`io::ErrorKind::TimedOut`] when it took no connection in time.
     pub fn connect(endpoint: &Endpoint) -> io::Result<Self> {
-        sys::Stream::connect(endpoint).map(|inner| Self { inner })
+        sys::Stream::connect(endpoint, CONNECT_WAIT).map(|inner| Self { inner })
     }
 
     /// Identifies the process on the other end. Call it on an accepted connection, right
@@ -154,6 +160,19 @@ impl Write for Stream {
     fn flush(&mut self) -> io::Result<()> {
         self.inner.flush()
     }
+}
+
+/// The error of a connection the listener at `endpoint` did not take within `wait`;
+/// `received` says what stood in the way.
+fn connect_timed_out(endpoint: &Endpoint, wait: Duration, received: &str) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::TimedOut,
+        format!(
+            "(endpoint {endpoint}): expected the listener to take a connection within {}s | \
+             received: {received}",
+            wait.as_secs_f32()
+        ),
+    )
 }
 
 /// The error for an endpoint this system cannot serve.

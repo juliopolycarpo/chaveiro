@@ -42,7 +42,7 @@ use windows_sys::Win32::System::Pipes::{
     WaitNamedPipeW,
 };
 
-use super::{interrupted_error, unsupported_endpoint};
+use super::{connect_timed_out, interrupted_error, unsupported_endpoint};
 use crate::paths::Endpoint;
 use crate::win32::{CurrentUser, LocalAllocation, last_error, wide};
 
@@ -284,10 +284,13 @@ impl Stream {
         })
     }
 
-    pub(super) fn connect(endpoint: &Endpoint) -> io::Result<Self> {
+    /// Connects to `endpoint`, waiting up to `wait` for a free pipe instance. Every
+    /// instance stays taken while a hung listener does not disconnect its clients, even
+    /// those that gave up; nothing this side can free one.
+    pub(super) fn connect(endpoint: &Endpoint, wait: Duration) -> io::Result<Self> {
         let path = pipe_path(endpoint)?;
         let wide_path = wide(&path);
-        let mut attempts = 0;
+        let deadline = Instant::now() + wait;
         let pipe = loop {
             // SECURITY_IDENTIFICATION: the server may learn who connected, and may not act
             // as that user.
@@ -298,13 +301,16 @@ impl Stream {
                 .open(&path);
             match opened {
                 Ok(pipe) => break pipe,
-                Err(error)
-                    if error.raw_os_error() == Some(ERROR_PIPE_BUSY as i32) && attempts < 5 =>
-                {
-                    attempts += 1;
+                Err(error) if error.raw_os_error() == Some(ERROR_PIPE_BUSY as i32) => {
+                    let left = deadline.saturating_duration_since(Instant::now());
+                    if left.is_zero() {
+                        return Err(connect_timed_out(endpoint, wait, "every pipe instance busy"));
+                    }
+                    // At least 1 ms: 0 asks for the pipe's default wait instead.
+                    let left_ms = u32::try_from(left.as_millis()).unwrap_or(u32::MAX).max(1);
                     // SAFETY: the name is NUL-terminated. The result does not matter: the
                     // next attempt reports what happened.
-                    unsafe { WaitNamedPipeW(wide_path.as_ptr(), 2_000) };
+                    unsafe { WaitNamedPipeW(wide_path.as_ptr(), left_ms) };
                 }
                 Err(error) => return Err(error),
             }
@@ -453,6 +459,7 @@ impl Write for Stream {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ipc::CONNECT_WAIT;
     use crate::ipc::tests::unique_endpoint;
 
     #[test]
@@ -460,9 +467,42 @@ mod tests {
         // The listener's pipe names the user as owner; the connecting side accepts it.
         let endpoint = unique_endpoint("owner");
         let listener = Listener::bind(&endpoint).unwrap();
-        let client = Stream::connect(&endpoint).unwrap();
+        let client = Stream::connect(&endpoint, CONNECT_WAIT).unwrap();
         ensure_owned_by_current_user(&client.pipe).unwrap();
         drop(listener.accept().unwrap());
+    }
+
+    #[test]
+    fn a_pipe_whose_every_instance_is_taken_times_out_after_the_wait() {
+        // One instance and nobody to create another: a hung listener whose clients took
+        // them all looks like this.
+        let endpoint = unique_endpoint("busy");
+        let sid = CurrentUser::query().unwrap().sid_string().unwrap();
+        let hung = Shared {
+            path: wide(&pipe_path(&endpoint).unwrap()),
+            security: wide(&format!("O:{sid}D:P(A;;GA;;;{sid})")),
+            closing: AtomicBool::new(false),
+        };
+        let _instance = hung.create_instance(true).unwrap();
+        let _first_client = Stream::connect(&endpoint, CONNECT_WAIT).unwrap();
+
+        let wait = Duration::from_millis(300);
+        let started = Instant::now();
+        let error = Stream::connect(&endpoint, wait).unwrap_err();
+        let waited = started.elapsed();
+
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut, "(busy pipe): received: {error:?}");
+        assert!(
+            waited >= wait && waited < Duration::from_secs(5),
+            "(busy pipe): expected to give up after 0.3s | received: after {waited:?}"
+        );
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "(endpoint {endpoint}): expected the listener to take a connection within 0.3s | \
+                 received: every pipe instance busy"
+            )
+        );
     }
 
     #[test]

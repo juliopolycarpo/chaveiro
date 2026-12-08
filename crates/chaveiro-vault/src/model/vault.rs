@@ -356,6 +356,7 @@ fn skeleton(id: &str, wire: Option<&CipherWire>) -> ItemSummary {
         archived: wire.is_some_and(|wire| wire.archived_date.is_some()),
         has_password: false,
         has_totp: false,
+        stored_secrets: Vec::new(),
         card: None,
         ssh_key: None,
         fields: Vec::new(),
@@ -511,6 +512,11 @@ fn fill<S: FieldText>(summary: &mut ItemSummary, view: &View<'_, S>, key: &Symme
         }
         ItemType::SecureNote | ItemType::Unknown(_) => {}
     }
+    summary.stored_secrets = SecretField::ALL
+        .into_iter()
+        .chain((0..view.fields.len()).map(SecretField::CustomField))
+        .filter(|field| present(select(view, *field)))
+        .collect();
 
     let mut policy_fields = Vec::new();
     // A field whose name or policy value does not decrypt may be a `chaveiro.*` field the

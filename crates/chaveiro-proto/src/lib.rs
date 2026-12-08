@@ -418,6 +418,19 @@ pub struct VaultItem {
     /// A login's URIs.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub uris: Vec<String>,
+    /// Marked as a favorite.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub favorite: bool,
+    /// The name of the folder the item is in. Absent for an item in none, and for one in
+    /// a folder whose name did not decrypt.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub folder: Option<String>,
+    /// The fields that hold a value, by the names [`Request::VaultGet`] takes them by:
+    /// `username`, `uri`, `password`, `totp`, `notes` and so on, then the names of the
+    /// custom fields, in order. Only whether a value is there, never the value. `None`
+    /// from a daemon older than the field: it says nothing about which fields are set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub filled_fields: Option<Vec<String>>,
 }
 
 /// The kinds of vault items.
@@ -1092,7 +1105,33 @@ mod tests {
             item_type: VaultItemType::Login,
             subtitle: Some("ana".into()),
             uris: vec!["https://github.com".into()],
+            favorite: false,
+            folder: None,
+            filled_fields: None,
         }
+    }
+
+    #[test]
+    fn an_item_says_where_it_is_filed_and_which_fields_are_set_only_when_there_is_something() {
+        let filed = VaultItem {
+            favorite: true,
+            folder: Some("Work".into()),
+            filled_fields: Some(vec!["password".into(), "Recovery".into()]),
+            ..sample_item()
+        };
+        let json = serde_json::to_string(&filed).unwrap();
+        assert!(
+            json.ends_with(
+                r#""favorite":true,"folder":"Work","filled_fields":["password","Recovery"]}"#
+            ),
+            "received: {json}"
+        );
+        assert_eq!(serde_json::from_str::<VaultItem>(&json).unwrap(), filed);
+        // Nothing set is not the same as not said: an empty list stays on the wire.
+        let bare = VaultItem { filled_fields: Some(Vec::new()), ..sample_item() };
+        let json = serde_json::to_string(&bare).unwrap();
+        assert!(json.ends_with(r#""filled_fields":[]}"#), "received: {json}");
+        assert!(!json.contains("favorite") && !json.contains("folder"), "received: {json}");
     }
 
     fn sample_field() -> VaultFieldValue {

@@ -195,6 +195,10 @@ pub struct ItemSummary {
     pub has_password: bool,
     /// A login with a TOTP secret.
     pub has_totp: bool,
+    /// The secrets that hold a value, custom fields included, in [`SecretField::ALL`]
+    /// order and then by index. Read from whether a value is stored, without decrypting
+    /// it: a value that decrypts to empty text counts, though a client rarely stores one.
+    pub stored_secrets: Vec<SecretField>,
     /// Card details, for cards.
     pub card: Option<CardSummary>,
     /// Key details and policy, for SSH keys.
@@ -240,6 +244,21 @@ pub enum SecretField {
 }
 
 impl SecretField {
+    /// Every secret but the custom fields, which [`SecretField::CustomField`] numbers.
+    pub const ALL: [Self; 11] = [
+        Self::Password,
+        Self::Totp,
+        Self::Notes,
+        Self::CardNumber,
+        Self::CardCode,
+        Self::SshPrivateKey,
+        Self::Ssn,
+        Self::PassportNumber,
+        Self::LicenseNumber,
+        Self::AccountNumber,
+        Self::Pin,
+    ];
+
     /// A short name for messages.
     #[must_use]
     pub fn label(self) -> String {

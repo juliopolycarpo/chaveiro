@@ -154,6 +154,11 @@ dialog is open, the relay drops its connection to the agent and the dialog close
 - A field of an item leaves the agent through `chaveiro vault get` only, one at a time, as
   `cli_gate` allows: one click by default, the master password if you ask for it. A list
   of the items carries no secret. Each read is in the audit log, without its value.
+- A list of the items says, for each, whether it is a favorite, its folder, and which of
+  its fields hold a value: that a login has a TOTP seed, that a card has its code, the
+  names of its custom fields. That is metadata, the same any Bitwarden client lists, and
+  it takes an unlocked vault, or the master password, to get. It does say which accounts
+  have a second factor.
 - The private key of an SSH key item never leaves the agent: reading it would go around
   the gate of the key.
 - The vault is read only: chaveiro changes nothing on the server.

@@ -727,6 +727,9 @@ fn small_helpers_read_as_expected() {
         item_type: VaultItemType::Login,
         subtitle: None,
         uris: Vec::new(),
+        favorite: false,
+        folder: None,
+        filled_fields: None,
     };
     assert_eq!(display_name(&unnamed), "(name could not be read)");
 }

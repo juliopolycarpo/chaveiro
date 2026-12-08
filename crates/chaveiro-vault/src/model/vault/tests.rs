@@ -233,7 +233,15 @@ fn assert_every_type(vault: &Vault, format: ItemFormat) {
             "{id}"
         );
         assert!(summary.warnings.is_empty(), "{id}: {:?}", summary.warnings);
-        for (field, value) in expected_reveals(id) {
+        let revealed = expected_reveals(id);
+        let mut stored: Vec<SecretField> = SecretField::ALL
+            .into_iter()
+            .filter(|field| revealed.iter().any(|(expected, _)| expected == field))
+            .collect();
+        // Both custom fields hold a value, the shown one too.
+        stored.extend([SecretField::CustomField(0), SecretField::CustomField(1)]);
+        assert_eq!(summary.stored_secrets, stored, "{id}");
+        for (field, value) in revealed {
             let revealed =
                 vault.reveal(id, field).unwrap_or_else(|error| panic!("{id} {field:?}: {error}"));
             assert_eq!(revealed.as_str(), value, "{id} {field:?}");
@@ -323,6 +331,8 @@ fn pascal_case_items_read_like_camel_case() {
     let summary = vault.item("login").unwrap();
     assert_eq!((summary.name.as_str(), summary.subtitle.as_deref()), ("n", Some("u")));
     assert!(summary.favorite && summary.deleted && !summary.archived);
+    // No TOTP seed and no notes: only what is there counts as stored.
+    assert_eq!(summary.stored_secrets, [SecretField::Password, SecretField::CustomField(0)]);
     assert_eq!(vault.reveal("login", SecretField::Password).unwrap().as_str(), "p");
     assert_eq!(vault.reveal("login", SecretField::CustomField(0)).unwrap().as_str(), "v");
 }

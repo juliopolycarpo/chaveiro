@@ -567,14 +567,51 @@ fn matches_search(item: &VaultItem, lowercase_search: &str) -> bool {
         .any(|text| text.to_lowercase().contains(lowercase_search))
 }
 
+/// Whether `field` of `item` holds a value, from what the list knows: the plain fields
+/// themselves, and for a secret whether one is stored. Nothing is decrypted.
+fn is_filled(item: &VaultItem, field: ItemField) -> bool {
+    let filled = |value: Option<&String>| value.is_some_and(|value| !value.is_empty());
+    match field {
+        ItemField::Username => filled(item.username.as_ref()),
+        ItemField::Uris => item.uris.iter().any(|uri| !uri.is_empty()),
+        ItemField::PublicKey => filled(item.public_key.as_ref()),
+        ItemField::Fingerprint => filled(item.fingerprint.as_ref()),
+        ItemField::Secret(secret) => item.stored_secrets.contains(&secret),
+    }
+}
+
+/// The names `vault-get` takes for the fields of `item` that hold a value: the named
+/// fields its kind holds, then its custom fields. A linked custom field has no value of
+/// its own, and the private key is never read, so neither is listed.
+fn filled_fields(item: &VaultItem) -> Vec<String> {
+    let named = NAMED_FIELDS
+        .iter()
+        .filter(|named| holds(item.item_type, named.field) && is_filled(item, named.field))
+        .map(|named| named.name.to_owned());
+    let custom = item
+        .custom_fields
+        .iter()
+        .enumerate()
+        .filter(|(index, custom)| {
+            custom.kind != FieldKind::Linked
+                && item.stored_secrets.contains(&SecretField::CustomField(*index))
+        })
+        .map(|(_, custom)| custom.name.clone());
+    named.chain(custom).collect()
+}
+
 /// An item as the control channel lists it.
 fn listed(item: VaultItem) -> chaveiro_proto::VaultItem {
+    let filled_fields = Some(filled_fields(&item));
     chaveiro_proto::VaultItem {
         id: item.id,
         name: item.name,
         item_type: item_type_on_the_wire(item.item_type),
         subtitle: item.subtitle,
         uris: item.uris,
+        favorite: item.favorite,
+        folder: item.folder,
+        filled_fields,
     }
 }
 
@@ -803,7 +840,11 @@ mod tests {
 
     #[test]
     fn a_listed_item_keeps_what_a_list_shows_and_nothing_else() {
-        let listed = listed(login_item("item-1", "GitHub"));
+        let mut github = login_item("item-1", "GitHub");
+        github.favorite = true;
+        github.folder = Some("Work".into());
+        github.stored_secrets = vec![SecretField::Password];
+        let listed = listed(github);
         assert_eq!(
             listed,
             chaveiro_proto::VaultItem {
@@ -812,6 +853,9 @@ mod tests {
                 item_type: VaultItemType::Login,
                 subtitle: Some("ana".into()),
                 uris: vec!["https://github.example.com".into()],
+                favorite: true,
+                folder: Some("Work".into()),
+                filled_fields: Some(vec!["username".into(), "uri".into(), "password".into()]),
             }
         );
         let kinds = [
@@ -827,6 +871,36 @@ mod tests {
         for (item_type, wire) in kinds {
             assert_eq!(item_type_on_the_wire(item_type), wire);
         }
+    }
+
+    #[test]
+    fn filled_fields_are_the_named_ones_with_a_value_then_the_custom_ones() {
+        let mut note = item_of(ItemType::SecureNote, "item-1", "Server");
+        note.custom_fields = vec![
+            custom("PIN", FieldKind::Hidden),
+            custom("Unset", FieldKind::Text),
+            custom("Linked", FieldKind::Linked),
+        ];
+        // A linked field may look stored to the vault; it has no value of its own.
+        note.stored_secrets = vec![
+            SecretField::Notes,
+            SecretField::CustomField(0),
+            SecretField::CustomField(2),
+            // A secret its kind does not hold is never listed.
+            SecretField::Password,
+        ];
+        assert_eq!(filled_fields(&note), ["notes", "PIN"]);
+
+        let mut key = item_of(ItemType::SshKey, "item-2", "deploy");
+        key.public_key = Some("ssh-ed25519 AAAA".into());
+        key.fingerprint = Some(String::new());
+        key.stored_secrets = vec![SecretField::SshPrivateKey];
+        assert_eq!(filled_fields(&key), ["public-key"], "(empty fingerprint, private key)");
+
+        let mut login = login_item("item-3", "Mail");
+        login.username = Some(String::new());
+        login.uris = vec![String::new()];
+        assert!(filled_fields(&login).is_empty(), "received: {:?}", filled_fields(&login));
     }
 
     #[test]

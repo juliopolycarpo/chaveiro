@@ -1336,6 +1336,19 @@ mod tests {
                 ("item-4", "Mail", VaultItemType::Login),
             ]
         );
+        let filled: Vec<Option<Vec<String>>> =
+            items.iter().map(|item| item.filled_fields.clone()).collect();
+        let names = |names: &[&str]| Some(names.iter().map(|name| (*name).to_owned()).collect());
+        assert_eq!(
+            filled,
+            [
+                names(&["public-key", "fingerprint"]),
+                names(&["username", "uri", "password", "totp", "Recovery"]),
+                names(&["username", "uri", "password"]),
+                names(&["username", "uri"]),
+            ],
+            "(filled fields): expected what each item holds, by name"
+        );
         assert_eq!(vault_of(control.call(&Request::VaultStatus)).state, VaultState::Unlocked);
         let wire = serde_json::to_string(&items).unwrap();
         assert!(!wire.contains("hunter2"), "(list): expected no secret | received: {wire}");

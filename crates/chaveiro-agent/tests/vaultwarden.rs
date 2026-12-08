@@ -304,6 +304,13 @@ fn the_items_of_the_vault_are_listed_and_read_one_field_at_a_time() {
             item_type: VaultItemType::Login,
             subtitle: Some("ana".into()),
             uris: vec!["https://github.com".into()],
+            favorite: false,
+            folder: None,
+            filled_fields: Some(
+                ["username", "uri", "password", "totp", "notes", "Recovery"]
+                    .map(String::from)
+                    .to_vec()
+            ),
         }]
     );
 

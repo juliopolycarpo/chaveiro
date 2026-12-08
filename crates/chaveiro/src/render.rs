@@ -718,6 +718,9 @@ mod tests {
                 item_type: VaultItemType::Login,
                 subtitle: Some("ana".into()),
                 uris: vec!["https://github.com".into()],
+                favorite: true,
+                folder: Some("Work".into()),
+                filled_fields: None,
             },
             VaultItem {
                 id: "7f1e2d3c-0000-4000-8000-000000000001".into(),
@@ -725,6 +728,9 @@ mod tests {
                 item_type: VaultItemType::SshKey,
                 subtitle: None,
                 uris: Vec::new(),
+                favorite: false,
+                folder: None,
+                filled_fields: None,
             },
         ];
         assert_eq!(

@@ -122,6 +122,12 @@ pub struct VaultItem {
     pub fingerprint: Option<String>,
     /// The custom fields, in order: [`SecretField::CustomField`] takes the index.
     pub custom_fields: Vec<FieldSummary>,
+    /// Marked as a favorite.
+    pub favorite: bool,
+    /// The name of the folder it is in, when it is in one whose name decrypted.
+    pub folder: Option<String>,
+    /// The secrets that hold a value, custom fields included. Never the values.
+    pub stored_secrets: Vec<SecretField>,
 }
 
 /// One secret of an item, decrypted for [`VaultAccount::reveal`].
@@ -855,6 +861,10 @@ pub(crate) mod tests {
             public_key: None,
             fingerprint: None,
             custom_fields: Vec::new(),
+            favorite: false,
+            folder: None,
+            // The fake fills it in from the secrets the item is given.
+            stored_secrets: Vec::new(),
         }
     }
 
@@ -1117,8 +1127,16 @@ pub(crate) mod tests {
                     .and_then(|line| PublicKeyInfo::from_openssh_line(line).ok())
                     .map(|public| public.fingerprint),
                 custom_fields: Vec::new(),
+                favorite: false,
+                folder: None,
+                stored_secrets: vec![SecretField::SshPrivateKey],
             });
-            Ok(ssh_keys.chain(self.other_items.iter().map(|other| other.item.clone())).collect())
+            // As the real vault does, an item says which of its secrets hold a value.
+            let others = self.other_items.iter().map(|other| VaultItem {
+                stored_secrets: other.secrets.iter().map(|(field, _)| *field).collect(),
+                ..other.item.clone()
+            });
+            Ok(ssh_keys.chain(others).collect())
         }
 
         fn reveal(

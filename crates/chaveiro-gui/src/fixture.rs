@@ -167,6 +167,9 @@ fn generated_items(count: usize) -> Vec<VaultItem> {
                 } else {
                     Vec::new()
                 },
+                favorite: false,
+                folder: None,
+                filled_fields: None,
             }
         })
         .collect()

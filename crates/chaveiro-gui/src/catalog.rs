@@ -129,6 +129,9 @@ mod tests {
             item_type: VaultItemType::Login,
             subtitle: subtitle.map(str::to_owned),
             uris: uris.iter().map(|uri| (*uri).to_owned()).collect(),
+            favorite: false,
+            folder: None,
+            filled_fields: None,
         }
     }
 

@@ -13,7 +13,7 @@ use chaveiro_vault::account::{
 };
 use chaveiro_vault::api::{ApiError, SecondFactor, ServerUrl, TwoFactorProvider, UreqTransport};
 use chaveiro_vault::crypto::CryptoError;
-use chaveiro_vault::model::{ItemSummary, ItemType, SecretField, VaultError as ModelError};
+use chaveiro_vault::model::{Folder, ItemSummary, ItemType, SecretField, VaultError as ModelError};
 use zeroize::Zeroizing;
 
 use super::{
@@ -172,9 +172,21 @@ fn locked(what: &str) -> VaultError {
     VaultError::Unavailable(format!("({what}): expected an unlocked vault | received: locked"))
 }
 
-/// An item of the client's vault, in the daemon's terms: what a list shows.
-fn vault_item(summary: &ItemSummary) -> VaultItem {
+/// The name of folder `folder_id` among `folders`. A folder that is gone, or whose name
+/// did not decrypt, is no folder rather than an empty one.
+fn folder_name(folder_id: Option<&str>, folders: &[Folder]) -> Option<String> {
+    folders
+        .iter()
+        .find(|folder| Some(folder.id.as_str()) == folder_id)
+        .map(|folder| folder.name.clone())
+        .filter(|name| !name.is_empty())
+}
+
+/// An item of the client's vault, in the daemon's terms: what a list shows. `folders` are
+/// the vault's folders, to name the item's own.
+fn vault_item(summary: &ItemSummary, folders: &[Folder]) -> VaultItem {
     let ssh_key = summary.ssh_key.as_ref();
+    let folder = folder_name(summary.folder_id.as_deref(), folders);
     VaultItem {
         id: summary.id.clone(),
         name: summary.name.clone(),
@@ -186,6 +198,9 @@ fn vault_item(summary: &ItemSummary) -> VaultItem {
         public_key: ssh_key.and_then(|key| key.public_key.clone()),
         fingerprint: ssh_key.and_then(|key| key.fingerprint.clone()),
         custom_fields: summary.fields.clone(),
+        favorite: summary.favorite,
+        folder,
+        stored_secrets: summary.stored_secrets.clone(),
     }
 }
 
@@ -277,7 +292,12 @@ impl VaultAccount for ClientAccount {
 
     fn items(&self) -> Result<Vec<VaultItem>, VaultError> {
         let vault = self.account.vault().ok_or_else(|| locked("vault items"))?;
-        Ok(vault.items().filter(|item| !item.deleted).map(vault_item).collect())
+        let folders = vault.folders();
+        Ok(vault
+            .items()
+            .filter(|item| !item.deleted)
+            .map(|item| vault_item(item, folders))
+            .collect())
     }
 
     fn reveal(
@@ -475,6 +495,18 @@ mod tests {
 
     fn stored(tokens: &CredentialTokenStore, name: &str) -> Option<Vec<u8>> {
         tokens.get(name).unwrap().map(|value| value.to_vec())
+    }
+
+    #[test]
+    fn an_item_names_its_folder_only_when_the_folder_has_a_readable_name() {
+        let folders = [
+            Folder { id: "folder-1".into(), name: "Work".into() },
+            Folder { id: "folder-2".into(), name: String::new() },
+        ];
+        assert_eq!(folder_name(Some("folder-1"), &folders).as_deref(), Some("Work"));
+        assert_eq!(folder_name(Some("folder-2"), &folders), None, "(undecrypted name)");
+        assert_eq!(folder_name(Some("folder-9"), &folders), None, "(folder that is gone)");
+        assert_eq!(folder_name(None, &folders), None, "(item in no folder)");
     }
 
     #[test]

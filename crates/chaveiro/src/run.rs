@@ -527,6 +527,9 @@ mod tests {
             item_type: VaultItemType::Login,
             subtitle: Some("ana".into()),
             uris: Vec::new(),
+            favorite: false,
+            folder: None,
+            filled_fields: None,
         }]
     }
 

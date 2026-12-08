@@ -7,7 +7,8 @@ version = "0.1.0"
 edition = "2024"
 rust-version = "1.100"
 repository = "https://github.com/juliopolycarpo/chaveiro"
-# The app is GPL. The five reusable crates override this with "MIT OR Apache-2.0";
+# The app is GPL. The four reusable crates (chaveiro-peercred, chaveiro-prompt-proto,
+# chaveiro-session, chaveiro-ssh-parse) override this with "MIT OR Apache-2.0";
 # deny.toml enforces the boundary.
 license = "GPL-3.0-or-later"
 

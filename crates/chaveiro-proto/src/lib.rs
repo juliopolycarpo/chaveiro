@@ -16,6 +16,30 @@
 //! A request added without a change of version is one an older daemon answers with
 //! [`ErrorCode::UnknownRequest`]: a client that sends it says the daemon is older.
 //!
+//! # Asking in the client's terminal
+//!
+//! A request may need a secret from the user: an unlock, a login, a field behind the
+//! master password. The daemon asks in its own dialog. When no dialog can open, it may
+//! ask through the client instead, if the request says `"terminal":true`: the client
+//! reads the answer from the terminal it runs in. The daemon then sends [`TerminalAsk`]
+//! lines before the response, and reads one [`TerminalAnswer`] after each:
+//!
+//! ```text
+//! -> {"version":1,"terminal":true,"request":"vault-unlock"}
+//! <- {"ask":"master-password","action":"unlock","subject":{"type":"vault",...}}
+//! -> {"answer":"secret","secret":"..."}
+//! <- {"ask":"master-password",...,"rejected":"Wrong master password. Try again."}
+//! -> {"answer":"refused"}
+//! <- {"response":"error","code":"not-approved",...}
+//! ```
+//!
+//! Only a typed secret is ever asked this way, never a yes or no: any program of the user
+//! can be a client, so only a secret proves that the user is there. A request without
+//! the flag gets exactly one line back, as before. A daemon older than the flag ignores
+//! it, like any field it does not know, and answers with one line too, so a client that
+//! offers its terminal reads either an ask or the response. An ask whose kind, action or
+//! subject the client does not know reads as `other`; the client should refuse it.
+//!
 //! The transport (a Unix socket or a named pipe that only the user can open) is not part
 //! of this crate: [`Client`] and the server functions work on any byte stream.
 
@@ -25,7 +49,7 @@ use std::fmt;
 use std::io::{self, BufRead, BufReader, Read, Write};
 
 pub use chaveiro_core::audit::{AuditAction, AuditEvent, AuditOutcome, AuditProcess, AuditRecord};
-use serde::de::DeserializeOwned;
+use serde::de::{DeserializeOwned, IgnoredAny};
 use serde::{Deserialize, Serialize};
 use zeroize::{Zeroize, Zeroizing};
 
@@ -377,7 +401,8 @@ pub struct VaultFieldValue {
     pub seconds_remaining: Option<u32>,
 }
 
-/// A secret value on its way to the client: a password, a code, a card number.
+/// A secret value on its way between the daemon and a client: a password, a code, a card
+/// number, a passphrase typed in the client's terminal.
 ///
 /// The buffer is wiped when the value is dropped, and `Debug` never prints it. The JSON
 /// line it travels in is wiped by the framing of this crate; copies the JSON parser makes
@@ -485,6 +510,128 @@ pub struct SshKeyPolicy {
     pub burst: bool,
 }
 
+/// A question the daemon asks through the client, to be answered from its terminal. See
+/// [Asking in the client's terminal](crate#asking-in-the-clients-terminal).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TerminalAsk {
+    /// The secret wanted.
+    pub ask: TerminalSecret,
+    /// What it will be used for.
+    pub action: TerminalAction,
+    /// What it is about.
+    pub subject: TerminalSubject,
+    /// Where the user finds the code, for [`TerminalSecret::Code`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code_source: Option<TerminalCodeSource>,
+    /// Why the previous answer was not accepted, when this ask repeats one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rejected: Option<String>,
+}
+
+/// The secret a [`TerminalAsk`] wants.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum TerminalSecret {
+    /// The passphrase of a key file.
+    Passphrase,
+    /// The master password of the vault.
+    MasterPassword,
+    /// A one-time code for the second step of a login. It is short-lived, so the client
+    /// may show it as it is typed.
+    Code,
+    /// A kind from a newer daemon.
+    #[serde(other)]
+    Other,
+}
+
+/// What the secret of a [`TerminalAsk`] is for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum TerminalAction {
+    /// Unlock a key or the vault for later use.
+    Unlock,
+    /// Log in to the vault's account on this device.
+    Login,
+    /// Read a field of a vault item.
+    Reveal,
+    /// An action from a newer daemon.
+    #[serde(other)]
+    Other,
+}
+
+/// What a [`TerminalAsk`] is about.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "kebab-case")]
+pub enum TerminalSubject {
+    /// An SSH key.
+    SshKey {
+        /// The configured name.
+        name: String,
+        /// `SHA256:...` fingerprint.
+        fingerprint: String,
+        /// The algorithm in words: `ED25519`, `RSA 3072`.
+        algorithm: String,
+    },
+    /// The vault as a whole.
+    Vault {
+        /// The account, usually an email address.
+        account: String,
+        /// The server it lives on.
+        server: String,
+    },
+    /// One field of a vault item.
+    VaultField {
+        /// The item, as named.
+        item: String,
+        /// The field, as named.
+        field: String,
+    },
+    /// A subject from a newer daemon.
+    #[serde(other)]
+    Other,
+}
+
+/// Where the user finds the code a [`TerminalAsk`] asks for.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "kebab-case")]
+pub enum TerminalCodeSource {
+    /// An authenticator app.
+    Authenticator,
+    /// An email the server sent as the second step.
+    Email {
+        /// The address it went to, as far as the server reveals it: `j***@example.com`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        address: Option<String>,
+    },
+    /// An email the server sent because it has not seen this device before.
+    NewDevice,
+    /// A source from a newer daemon.
+    #[serde(other)]
+    Other,
+}
+
+/// The client's reply to a [`TerminalAsk`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "answer", rename_all = "kebab-case")]
+pub enum TerminalAnswer {
+    /// What the user typed.
+    Secret {
+        /// The secret.
+        secret: SecretText,
+    },
+    /// The user declined, or the client cannot ask this question.
+    Refused,
+}
+
+/// A request as the daemon reads it, with what its client offers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IncomingRequest {
+    /// The request.
+    pub request: Request,
+    /// True when the client can ask the user in its terminal.
+    pub terminal: bool,
+}
+
 fn invalid(message: String) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
 }
@@ -533,25 +680,30 @@ fn write_line<T: Serialize>(sink: &mut impl Write, message: &T) -> io::Result<()
     sink.flush()
 }
 
-/// A request as it travels: the version beside the request's own fields.
+/// A request as it travels: the version and what the client offers, beside the request's
+/// own fields.
 #[derive(Serialize)]
 struct OutgoingRequest<'a> {
     version: u32,
+    #[serde(skip_serializing_if = "is_false")]
+    terminal: bool,
     #[serde(flatten)]
     request: &'a Request,
 }
 
-/// The two fields every request has, read before the rest so that a request from another
-/// version is answered with what is wrong instead of with a parse error.
+/// The fields every request may have besides its own, read before the rest so that a
+/// request from another version is answered with what is wrong instead of with a parse
+/// error.
 #[derive(Deserialize)]
 struct RequestHead {
     version: Option<u64>,
     request: Option<String>,
+    terminal: Option<bool>,
 }
 
 /// Writes `request` as one line.
 pub fn write_request(sink: &mut impl Write, request: &Request) -> io::Result<()> {
-    write_line(sink, &OutgoingRequest { version: PROTOCOL_VERSION, request })
+    write_line(sink, &OutgoingRequest { version: PROTOCOL_VERSION, terminal: false, request })
 }
 
 /// Reads the next request.
@@ -567,14 +719,38 @@ pub fn write_request(sink: &mut impl Write, request: &Request) -> io::Result<()>
 /// the connection is of no further use.
 pub fn read_request(
     source: &mut impl BufRead,
-) -> io::Result<Option<Result<Request, ControlError>>> {
+) -> io::Result<Option<Result<IncomingRequest, ControlError>>> {
     let Some(line) = read_line(source, MAX_REQUEST_LENGTH, "control request")? else {
         return Ok(None);
     };
     Ok(Some(decode_request(&line)))
 }
 
-fn decode_request(line: &[u8]) -> Result<Request, ControlError> {
+/// Writes `ask` as one line, before the response to the request it belongs to.
+pub fn write_terminal_ask(sink: &mut impl Write, ask: &TerminalAsk) -> io::Result<()> {
+    write_line(sink, ask)
+}
+
+/// Reads the client's answer to a [`TerminalAsk`]. `Ok(None)` when the client closed the
+/// connection instead. The line holds a secret, so it is wiped once decoded.
+///
+/// # Errors
+///
+/// The stream failed, or the line is too long, cut short or not an answer; the
+/// connection is of no further use.
+pub fn read_terminal_answer(source: &mut impl BufRead) -> io::Result<Option<TerminalAnswer>> {
+    let Some(line) = read_line(source, MAX_REQUEST_LENGTH, "terminal answer")? else {
+        return Ok(None);
+    };
+    serde_json::from_slice(&line).map(Some).map_err(|error| {
+        // serde_json names a line and a column and never echoes the input.
+        invalid(format!(
+            "(terminal answer): expected {{\"answer\":\"secret\",\"secret\":...}} | {{\"answer\":\"refused\"}} | received: {error}"
+        ))
+    })
+}
+
+fn decode_request(line: &[u8]) -> Result<IncomingRequest, ControlError> {
     let malformed = |error: serde_json::Error| {
         // serde_json names a line and a column and never echoes the input.
         ControlError::new(
@@ -595,7 +771,7 @@ fn decode_request(line: &[u8]) -> Result<Request, ControlError> {
             ),
         ));
     }
-    serde_json::from_slice(line).map_err(|error| match head.request {
+    let request = serde_json::from_slice(line).map_err(|error| match head.request {
         Some(name) if !KNOWN_REQUESTS.contains(&name.as_str()) => ControlError::new(
             ErrorCode::UnknownRequest,
             format!(
@@ -604,7 +780,8 @@ fn decode_request(line: &[u8]) -> Result<Request, ControlError> {
             ),
         ),
         _ => malformed(error),
-    })
+    })?;
+    Ok(IncomingRequest { request, terminal: head.terminal.unwrap_or(false) })
 }
 
 /// Every request name, for the error that answers an unknown one.
@@ -702,11 +879,74 @@ impl<S: Read + Write> Client<S> {
     /// [`Response`] is never [`Response::Error`].
     pub fn call(&mut self, request: &Request) -> Result<Response, CallError> {
         write_request(self.stream.get_mut(), request)?;
-        match read_response(&mut self.stream)? {
-            Some(Response::Error(error)) => Err(CallError::Refused(error)),
-            Some(response) => Ok(response),
-            None => Err(CallError::Closed),
+        refused_as_error(read_response(&mut self.stream)?)
+    }
+
+    /// Like [`Client::call`], offering the daemon to ask the user in this client's
+    /// terminal: `answer` is called with each [`TerminalAsk`] and its reply sent back.
+    ///
+    /// # Errors
+    ///
+    /// As [`Client::call`].
+    pub fn call_answering(
+        &mut self,
+        request: &Request,
+        answer: &mut dyn FnMut(&TerminalAsk) -> TerminalAnswer,
+    ) -> Result<Response, CallError> {
+        write_line(
+            self.stream.get_mut(),
+            &OutgoingRequest { version: PROTOCOL_VERSION, terminal: true, request },
+        )?;
+        loop {
+            let Some(line) = read_line(&mut self.stream, MAX_RESPONSE_LENGTH, "control response")?
+            else {
+                return Err(CallError::Closed);
+            };
+            match decode_daemon_line(&line)? {
+                DaemonLine::Ask(ask) => {
+                    let reply = answer(&ask);
+                    // A daemon that gave up waiting has sent its response and closed the
+                    // connection; the write then fails and the read below finds the
+                    // response all the same.
+                    let _ = write_line(self.stream.get_mut(), &reply);
+                }
+                DaemonLine::Response(response) => return refused_as_error(Some(response)),
+            }
         }
+    }
+}
+
+fn refused_as_error(response: Option<Response>) -> Result<Response, CallError> {
+    match response {
+        Some(Response::Error(error)) => Err(CallError::Refused(error)),
+        Some(response) => Ok(response),
+        None => Err(CallError::Closed),
+    }
+}
+
+/// A line from the daemon to a client that offered its terminal.
+enum DaemonLine {
+    Ask(TerminalAsk),
+    Response(Response),
+}
+
+/// Tells an ask from a response by its `ask` field, which no response has.
+#[derive(Deserialize)]
+struct DaemonLineHead {
+    ask: Option<IgnoredAny>,
+}
+
+fn decode_daemon_line(line: &[u8]) -> io::Result<DaemonLine> {
+    let unreadable = |error: serde_json::Error| {
+        invalid(format!(
+            "(control response): expected a response or an ask this version knows | received: {error}"
+        ))
+    };
+    let head: DaemonLineHead = serde_json::from_slice(line).map_err(unreadable)?;
+    if head.ask.is_some() {
+        serde_json::from_slice(line).map(DaemonLine::Ask).map_err(unreadable)
+    } else {
+        serde_json::from_slice(line).map(DaemonLine::Response).map_err(unreadable)
     }
 }
 
@@ -989,7 +1229,8 @@ mod tests {
         }
         let mut source = Cursor::new(wire);
         for request in requests {
-            assert_eq!(read_request(&mut source).unwrap(), Some(Ok(request)));
+            let read = read_request(&mut source).unwrap();
+            assert_eq!(read, Some(Ok(IncomingRequest { request, terminal: false })));
         }
         assert_eq!(read_request(&mut source).unwrap(), None);
     }
@@ -1048,7 +1289,10 @@ mod tests {
             assert_eq!(error.code, ErrorCode::Malformed, "{error}");
             assert!(error.message.starts_with("(control request): expected"), "{error}");
         }
-        assert_eq!(read_request(&mut source).unwrap(), Some(Ok(Request::Status)));
+        assert_eq!(
+            read_request(&mut source).unwrap(),
+            Some(Ok(IncomingRequest { request: Request::Status, terminal: false }))
+        );
     }
 
     #[test]
@@ -1161,5 +1405,177 @@ mod tests {
             }
             other => panic!("expected Io | received: {other:?}"),
         }
+    }
+
+    fn key_ask(rejected: Option<&str>) -> TerminalAsk {
+        TerminalAsk {
+            ask: TerminalSecret::Passphrase,
+            action: TerminalAction::Unlock,
+            subject: TerminalSubject::SshKey {
+                name: "work".into(),
+                fingerprint: "SHA256:abc".into(),
+                algorithm: "ED25519".into(),
+            },
+            code_source: None,
+            rejected: rejected.map(str::to_owned),
+        }
+    }
+
+    fn line_of<T: Serialize>(message: &T) -> String {
+        let mut line = Vec::new();
+        write_line(&mut line, message).unwrap();
+        String::from_utf8(line).unwrap()
+    }
+
+    #[test]
+    fn a_request_offering_the_terminal_says_so_beside_the_version() {
+        let mut client = Client::new(ScriptedDaemon::answering(&[Response::Stopping]));
+        client.call_answering(&Request::VaultUnlock, &mut |_| TerminalAnswer::Refused).unwrap();
+        assert_eq!(
+            String::from_utf8(client.into_inner().received).unwrap(),
+            "{\"version\":1,\"terminal\":true,\"request\":\"vault-unlock\"}\n"
+        );
+
+        let offered =
+            "{\"version\":1,\"terminal\":true,\"request\":\"ssh-lock\",\"key\":\"work\"}\n";
+        assert_eq!(
+            read_request(&mut Cursor::new(offered)).unwrap(),
+            Some(Ok(IncomingRequest {
+                request: Request::SshLock { key: Some("work".into()) },
+                terminal: true
+            }))
+        );
+        // A flag of the wrong shape is a malformed request, not a silent no.
+        let error = refusal(r#"{"version":1,"terminal":"yes","request":"status"}"#);
+        assert_eq!(error.code, ErrorCode::Malformed, "{error}");
+    }
+
+    #[test]
+    fn terminal_messages_have_a_stable_wire_form() {
+        assert_eq!(
+            line_of(&key_ask(Some("Wrong passphrase. Try again."))),
+            "{\"ask\":\"passphrase\",\"action\":\"unlock\",\"subject\":{\"type\":\"ssh-key\",\
+             \"name\":\"work\",\"fingerprint\":\"SHA256:abc\",\"algorithm\":\"ED25519\"},\
+             \"rejected\":\"Wrong passphrase. Try again.\"}\n"
+        );
+        let code = TerminalAsk {
+            ask: TerminalSecret::Code,
+            action: TerminalAction::Login,
+            subject: TerminalSubject::Vault {
+                account: "ana@example.com".into(),
+                server: "https://vault.example.com".into(),
+            },
+            code_source: Some(TerminalCodeSource::Email {
+                address: Some("a***@example.com".into()),
+            }),
+            rejected: None,
+        };
+        assert_eq!(
+            line_of(&code),
+            "{\"ask\":\"code\",\"action\":\"login\",\"subject\":{\"type\":\"vault\",\
+             \"account\":\"ana@example.com\",\"server\":\"https://vault.example.com\"},\
+             \"code_source\":{\"type\":\"email\",\"address\":\"a***@example.com\"}}\n"
+        );
+        let secret = TerminalAnswer::Secret { secret: SecretText::new("hunter2".into()) };
+        assert_eq!(line_of(&secret), "{\"answer\":\"secret\",\"secret\":\"hunter2\"}\n");
+        assert_eq!(line_of(&TerminalAnswer::Refused), "{\"answer\":\"refused\"}\n");
+    }
+
+    #[test]
+    fn a_typed_secret_never_shows_in_debug_output() {
+        let answer = TerminalAnswer::Secret { secret: SecretText::new("hunter2".into()) };
+        let printed = format!("{answer:?}");
+        assert!(
+            !printed.contains("hunter2"),
+            "(Debug): expected the secret redacted | received: {printed}"
+        );
+    }
+
+    #[test]
+    fn an_ask_from_a_newer_daemon_reads_as_other() {
+        let line = br#"{"ask":"fingerprint-scan","action":"teleport","subject":{"type":"hologram","x":1},"code_source":{"type":"pigeon"}}"#;
+        let DaemonLine::Ask(ask) = decode_daemon_line(line).unwrap() else {
+            panic!("expected an ask");
+        };
+        assert_eq!(
+            (ask.ask, ask.action, ask.subject, ask.code_source),
+            (
+                TerminalSecret::Other,
+                TerminalAction::Other,
+                TerminalSubject::Other,
+                Some(TerminalCodeSource::Other)
+            )
+        );
+    }
+
+    #[test]
+    fn answers_are_read_and_a_malformed_one_does_not_echo_the_secret() {
+        let lines = "{\"answer\":\"secret\",\"secret\":\"hunter2\"}\n{\"answer\":\"refused\"}\n";
+        let mut source = Cursor::new(lines);
+        let Some(TerminalAnswer::Secret { secret }) = read_terminal_answer(&mut source).unwrap()
+        else {
+            panic!("expected a secret");
+        };
+        assert_eq!(secret.expose(), "hunter2");
+        assert_eq!(read_terminal_answer(&mut source).unwrap(), Some(TerminalAnswer::Refused));
+        assert_eq!(read_terminal_answer(&mut source).unwrap(), None);
+
+        let wrong = "{\"answer\":\"secret\",\"secret\":\"hunter2\",\"extra\":[}\n";
+        let error = read_terminal_answer(&mut Cursor::new(wrong)).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert!(!error.to_string().contains("hunter2"), "received: {error}");
+    }
+
+    #[test]
+    fn a_client_answers_each_ask_until_the_response_comes() {
+        let mut answers = String::new();
+        answers.push_str(&line_of(&key_ask(None)));
+        answers.push_str(&line_of(&key_ask(Some("Wrong passphrase. Try again."))));
+        answers.push_str(&line_of(&Response::SshLocked { locked: 0 }));
+        let daemon =
+            ScriptedDaemon { answers: Cursor::new(answers.into_bytes()), received: Vec::new() };
+        let mut client = Client::new(daemon);
+        let mut seen = Vec::new();
+
+        let response = client
+            .call_answering(&Request::VaultUnlock, &mut |ask| {
+                seen.push(ask.rejected.clone());
+                let typed = if ask.rejected.is_none() { "wrong" } else { "right" };
+                TerminalAnswer::Secret { secret: SecretText::new(typed.into()) }
+            })
+            .unwrap();
+
+        assert_eq!(response, Response::SshLocked { locked: 0 });
+        assert_eq!(seen, [None, Some("Wrong passphrase. Try again.".to_owned())]);
+        let sent = String::from_utf8(client.into_inner().received).unwrap();
+        assert_eq!(
+            sent,
+            "{\"version\":1,\"terminal\":true,\"request\":\"vault-unlock\"}\n\
+             {\"answer\":\"secret\",\"secret\":\"wrong\"}\n\
+             {\"answer\":\"secret\",\"secret\":\"right\"}\n"
+        );
+    }
+
+    #[test]
+    fn a_client_offering_the_terminal_reads_a_refusal_or_a_closed_connection() {
+        let refused = ControlError::new(ErrorCode::NotApproved, "no answer in time");
+        let mut answers = line_of(&key_ask(None));
+        answers.push_str(&line_of(&Response::Error(refused.clone())));
+        let daemon =
+            ScriptedDaemon { answers: Cursor::new(answers.into_bytes()), received: Vec::new() };
+        match Client::new(daemon)
+            .call_answering(&Request::VaultUnlock, &mut |_| TerminalAnswer::Refused)
+        {
+            Err(CallError::Refused(error)) => assert_eq!(error, refused),
+            other => panic!("expected Refused | received: {other:?}"),
+        }
+
+        let daemon = ScriptedDaemon {
+            answers: Cursor::new(line_of(&key_ask(None)).into_bytes()),
+            received: Vec::new(),
+        };
+        let closed = Client::new(daemon)
+            .call_answering(&Request::VaultUnlock, &mut |_| TerminalAnswer::Refused);
+        assert!(matches!(closed, Err(CallError::Closed)), "received: {closed:?}");
     }
 }

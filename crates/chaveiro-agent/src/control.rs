@@ -65,9 +65,13 @@ fn serve_connection(stream: Stream, state: &DaemonState) {
             }
         };
         let response = match &request {
-            Ok(request) => {
+            Ok(incoming) => {
                 let hung_up = || stream.get_ref().peer_has_hung_up();
-                respond(state, request, &Caller { requester: &requester, hung_up: &hung_up })
+                respond(
+                    state,
+                    &incoming.request,
+                    &Caller { requester: &requester, hung_up: &hung_up },
+                )
             }
             Err(error) => Response::Error(error.clone()),
         };

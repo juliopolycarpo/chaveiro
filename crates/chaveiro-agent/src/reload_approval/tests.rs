@@ -26,7 +26,14 @@ fn work_key(name: &str, gate: &str) -> String {
 fn plain_key(sandbox: &Sandbox, gate: &str) -> String {
     let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../chaveiro-ssh/tests/fixtures/id_ed25519_plain");
-    fs::copy(fixture, sandbox.options.home.join("id_ed25519_plain")).unwrap();
+    let copy = sandbox.options.home.join("id_ed25519_plain");
+    fs::copy(fixture, &copy).unwrap();
+    // The agent refuses a key file others can read.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&copy, fs::Permissions::from_mode(0o600)).unwrap();
+    }
     format!(
         "\n[keys.plain]\npath = \"~/id_ed25519_plain\"\nallow_unencrypted = true\ngate = \"{gate}\"\n"
     )

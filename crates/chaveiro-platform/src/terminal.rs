@@ -11,6 +11,7 @@
 //! reallocation.
 
 use std::io;
+use std::sync::Arc;
 
 use zeroize::Zeroizing;
 
@@ -59,6 +60,69 @@ pub trait TerminalDevice {
     ///
     /// The terminal could not be read.
     fn read_input(&mut self, buffer: &mut [u8]) -> io::Result<usize>;
+
+    /// A handle that ends, from another thread, the next or current
+    /// [`TerminalDevice::read_input`] of this device: the read fails with an error that
+    /// [`is_read_cancelled`] recognizes. Each call arms a fresh handle.
+    ///
+    /// # Errors
+    ///
+    /// The device cannot be woken from another thread; [`io::ErrorKind::Unsupported`]
+    /// unless the device says otherwise.
+    fn read_canceller(&mut self) -> io::Result<ReadCanceller> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "(terminal): expected a device whose read can be cancelled | received: one without",
+        ))
+    }
+}
+
+/// Ends a terminal read from another thread. See [`TerminalDevice::read_canceller`].
+#[derive(Clone)]
+pub struct ReadCanceller {
+    cancel: Arc<dyn Fn() + Send + Sync>,
+}
+
+impl ReadCanceller {
+    /// A canceller that runs `cancel` to end the read.
+    pub fn new(cancel: impl Fn() + Send + Sync + 'static) -> Self {
+        Self { cancel: Arc::new(cancel) }
+    }
+
+    /// Ends the read. Calling it again does nothing more.
+    pub fn cancel(&self) {
+        (self.cancel)();
+    }
+}
+
+impl std::fmt::Debug for ReadCanceller {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ReadCanceller")
+    }
+}
+
+/// The error inside the one a cancelled read fails with.
+#[derive(Debug)]
+struct ReadCancelled;
+
+impl std::fmt::Display for ReadCancelled {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("(terminal read): expected a line | received: the read was cancelled")
+    }
+}
+
+impl std::error::Error for ReadCancelled {}
+
+/// The error a read ended by a [`ReadCanceller`] fails with.
+#[must_use]
+pub fn read_cancelled() -> io::Error {
+    io::Error::other(ReadCancelled)
+}
+
+/// Whether `error` is that of a read ended by a [`ReadCanceller`].
+#[must_use]
+pub fn is_read_cancelled(error: &io::Error) -> bool {
+    error.get_ref().is_some_and(|inner| inner.is::<ReadCancelled>())
 }
 
 /// Whether the user sees what they type.
@@ -306,6 +370,40 @@ mod tests {
         let mut terminal = ScriptedTerminal::typing(&[b"\xff\xfe\n"]);
         let error = read(&mut terminal, Echo::Hidden).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+    }
+
+    #[test]
+    fn a_cancelled_read_ends_the_line_with_echo_restored() {
+        let mut terminal = ScriptedTerminal::typing(&[b"half typ"]);
+        terminal.input.push_back(Err(read_cancelled()));
+        let error = read(&mut terminal, Echo::Hidden).unwrap_err();
+        assert!(
+            is_read_cancelled(&error),
+            "(error): expected a cancelled read | received: {error}"
+        );
+        assert_eq!(terminal.mode_changes, ["hide", "restore"]);
+        assert!(
+            !is_read_cancelled(&io::Error::other("(read): EIO")),
+            "plain error taken as cancel"
+        );
+    }
+
+    #[test]
+    fn the_default_read_canceller_is_unsupported() {
+        let error = ScriptedTerminal::default().read_canceller().unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::Unsupported, "received: {error}");
+    }
+
+    #[test]
+    fn a_read_canceller_runs_its_action_each_time() {
+        let count = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let seen = Arc::clone(&count);
+        let canceller = ReadCanceller::new(move || {
+            seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        });
+        canceller.clone().cancel();
+        canceller.cancel();
+        assert_eq!(count.load(std::sync::atomic::Ordering::SeqCst), 2);
     }
 
     #[test]

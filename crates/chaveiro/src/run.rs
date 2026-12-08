@@ -6,8 +6,8 @@ use std::fmt;
 use std::io::{Read, Write};
 
 use chaveiro_proto::{
-    CallError, Client, ControlError, ErrorCode, Request, Response, SshKeyState, TerminalAnswer,
-    TerminalAsk, VaultFieldValue, VaultState,
+    CallError, Client, ControlError, DaemonGaveUp, ErrorCode, InputPending, Request, Response,
+    SshKeyState, TerminalAnswer, TerminalAsk, VaultFieldValue, VaultState,
 };
 use zeroize::Zeroizing;
 
@@ -82,7 +82,13 @@ pub const LOGIN_NOTICE: &str = "Type the master password in the chaveiro dialog.
                                 It asks for a code next if the account needs one.";
 
 /// Answers the agent's questions in the terminal: see [`Client::call_answering`].
-pub type TerminalAnswerer<'a> = &'a mut dyn FnMut(&TerminalAsk) -> TerminalAnswer;
+pub struct TerminalAnswerer<'a, S> {
+    /// Whether a read of the connection would return at once, which while a question is
+    /// open means the agent stopped waiting for its answer.
+    pub input_pending: InputPending<'a, S>,
+    /// Asks the user, giving up once the check it is handed turns true.
+    pub answer: &'a mut dyn FnMut(&TerminalAsk, DaemonGaveUp<'_>) -> TerminalAnswer,
+}
 
 /// Whether `command` may make the agent ask for something typed, and so is worth
 /// offering the terminal to.
@@ -166,13 +172,13 @@ fn value_line(field: &VaultFieldValue) -> Zeroizing<String> {
 
 /// Sends `request`, answering the agent's questions in `terminal` when there is one, and
 /// reads the refusals a client has to explain differently.
-fn send<S: Read + Write>(
+fn send<S: Read + Write + Sync>(
     client: &mut Client<S>,
     request: &Request,
-    terminal: Option<TerminalAnswerer<'_>>,
+    terminal: Option<TerminalAnswerer<'_, S>>,
 ) -> Result<Response, Failure> {
     let response = match terminal {
-        Some(answer) => client.call_answering(request, answer),
+        Some(terminal) => client.call_answering(request, terminal.input_pending, terminal.answer),
         None => client.call(request),
     };
     response.map_err(|error| match error {
@@ -196,12 +202,12 @@ pub const API_KEY_LOGIN_NOTICE: &str =
 ///
 /// # Errors
 /// [`Failure::ApiKeyInput`] when `read_key` fails; otherwise as [`execute`].
-pub fn login_with_api_key<S: Read + Write>(
+pub fn login_with_api_key<S: Read + Write + Sync>(
     client: &mut Client<S>,
     accept_kdf_change: bool,
     read_key: &mut dyn FnMut() -> Result<ApiKeyInput, String>,
     notice: &mut dyn FnMut(&str),
-    terminal: Option<TerminalAnswerer<'_>>,
+    terminal: Option<TerminalAnswerer<'_, S>>,
 ) -> Result<Zeroizing<String>, Failure> {
     let Response::Vault(vault) = client.call(&Request::VaultStatus)? else {
         return Err(Failure::UnexpectedAnswer { request: "vault-status" });
@@ -230,12 +236,12 @@ pub fn login_with_api_key<S: Read + Write>(
 ///
 /// See [`Failure`]. Commands that need no daemon (`help`, `ssh setup`, `autostart`) are
 /// [`Failure::NotForTheDaemon`]; the caller handles them before connecting.
-pub fn execute<S: Read + Write>(
+pub fn execute<S: Read + Write + Sync>(
     command: &Command,
     client: &mut Client<S>,
     style: Style,
     notice: &mut dyn FnMut(&str),
-    terminal: Option<TerminalAnswerer<'_>>,
+    terminal: Option<TerminalAnswerer<'_, S>>,
 ) -> Result<Zeroizing<String>, Failure> {
     let offers_terminal = terminal.is_some() && may_ask_for_a_secret(command);
     let request = match command {
@@ -440,16 +446,18 @@ mod tests {
         let mut client =
             Client::new(ScriptedDaemon { answers: Cursor::new(answers), received: Vec::new() });
         let (mut notices, mut asked) = (Vec::new(), Vec::new());
-        let mut answer = |ask: &TerminalAsk| {
+        let mut answer = |ask: &TerminalAsk, _: DaemonGaveUp<'_>| {
             asked.push(ask.clone());
             TerminalAnswer::Secret { secret: SecretText::new(typed.to_owned()) }
         };
+        // This user answers at once, so whether the daemon gave up never matters.
+        let terminal = TerminalAnswerer { input_pending: &|_| false, answer: &mut answer };
         let result = execute(
             command,
             &mut client,
             Style::PLAIN,
             &mut |text| notices.push(text.to_owned()),
-            Some(&mut answer),
+            Some(terminal),
         )
         .map(|text| String::clone(&text));
         (result, String::from_utf8(client.into_inner().received).unwrap(), notices, asked)

@@ -8,15 +8,19 @@
 use std::fs::{File, OpenOptions};
 use std::io;
 use std::os::windows::io::AsRawHandle;
-use std::sync::{Mutex, PoisonError};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::thread;
+use std::time::Duration;
 
-use windows_sys::Win32::Foundation::HANDLE;
+use windows_sys::Win32::Foundation::{ERROR_OPERATION_ABORTED, HANDLE};
 use windows_sys::Win32::System::Console::{
     CONSOLE_MODE, ENABLE_ECHO_INPUT, GetConsoleMode, ReadConsoleW, SetConsoleMode, WriteConsoleW,
 };
+use windows_sys::Win32::System::IO::CancelIoEx;
 use zeroize::Zeroizing;
 
-use super::TerminalDevice;
+use super::{ReadCanceller, TerminalDevice, read_cancelled};
 
 /// UTF-16 units read from the console at a time.
 const READ_UNITS: usize = 256;
@@ -35,7 +39,17 @@ pub struct ControllingTerminal {
     pending: Zeroizing<Vec<u8>>,
     /// The first half of a character whose second half the next read brings.
     high_surrogate: Option<u16>,
+    /// Set by the last [`ReadCanceller`]; the next read fails instead of waiting.
+    cancelled: Arc<AtomicBool>,
+    /// True while a thread is in `ReadConsoleW` or about to enter it, so a canceller
+    /// keeps cancelling until the read has seen it.
+    reading: Arc<AtomicBool>,
 }
+
+/// How often, and how many times, a canceller asks the console to end a read that has
+/// not noticed yet: a read may enter `ReadConsoleW` just after a cancel went out.
+const CANCEL_RETRY_INTERVAL: Duration = Duration::from_millis(20);
+const CANCEL_RETRIES: u32 = 100;
 
 impl ControllingTerminal {
     /// Opens the console's input and output.
@@ -61,6 +75,8 @@ impl ControllingTerminal {
             hidden: false,
             pending: Zeroizing::new(Vec::with_capacity(READ_UNITS * 3 + 4)),
             high_surrogate: None,
+            cancelled: Arc::new(AtomicBool::new(false)),
+            reading: Arc::new(AtomicBool::new(false)),
         })
     }
 }
@@ -161,6 +177,13 @@ impl TerminalDevice for ControllingTerminal {
         if self.pending.is_empty() {
             let mut units = Zeroizing::new([0_u16; READ_UNITS]);
             let mut read = 0_u32;
+            // Announced before the flag is checked: a canceller that sets the flag after
+            // the check sees `reading` and cancels the call below.
+            self.reading.store(true, Ordering::SeqCst);
+            if self.cancelled.load(Ordering::SeqCst) {
+                self.reading.store(false, Ordering::SeqCst);
+                return Err(read_cancelled());
+            }
             // SAFETY: the handle is the open console input; `units` has room for
             // READ_UNITS units and `read` is writable. No control structure is passed.
             let ok = unsafe {
@@ -172,8 +195,19 @@ impl TerminalDevice for ControllingTerminal {
                     std::ptr::null(),
                 )
             };
+            self.reading.store(false, Ordering::SeqCst);
             if ok == 0 {
-                return Err(io::Error::last_os_error());
+                let error = io::Error::last_os_error();
+                if self.cancelled.load(Ordering::SeqCst)
+                    || error.raw_os_error() == Some(ERROR_OPERATION_ABORTED as i32)
+                {
+                    return Err(read_cancelled());
+                }
+                return Err(error);
+            }
+            if self.cancelled.load(Ordering::SeqCst) {
+                // The line the cancel cut short is not an answer.
+                return Err(read_cancelled());
             }
             let read = usize::try_from(read).unwrap_or(0).min(READ_UNITS);
             if read == 0 {
@@ -196,6 +230,27 @@ impl TerminalDevice for ControllingTerminal {
         self.pending.iter_mut().skip(kept).for_each(|byte| *byte = 0);
         self.pending.truncate(kept);
         Ok(length)
+    }
+
+    fn read_canceller(&mut self) -> io::Result<ReadCanceller> {
+        // A fresh pair, so a canceller of an earlier question cannot end this one.
+        self.cancelled = Arc::new(AtomicBool::new(false));
+        self.reading = Arc::new(AtomicBool::new(false));
+        let (cancelled, reading) = (Arc::clone(&self.cancelled), Arc::clone(&self.reading));
+        let handle = self.input.as_raw_handle() as usize;
+        Ok(ReadCanceller::new(move || {
+            cancelled.store(true, Ordering::SeqCst);
+            for _ in 0..CANCEL_RETRIES {
+                if !reading.load(Ordering::SeqCst) {
+                    return;
+                }
+                // SAFETY: the handle belongs to the terminal whose read is waiting, which
+                // keeps it open while `reading` is set. A null OVERLAPPED cancels every
+                // pending read on it, synchronous ones included.
+                unsafe { CancelIoEx(handle as HANDLE, std::ptr::null()) };
+                thread::sleep(CANCEL_RETRY_INTERVAL);
+            }
+        }))
     }
 }
 
@@ -314,6 +369,36 @@ mod tests {
         let code = read_line(&mut terminal, "Code: ", Echo::Shown).unwrap();
         assert_eq!(code.as_deref().map(String::as_str), Some("123456"));
         assert!(screen_text(&terminal.output, 400).contains("Code: 123456"));
+    }
+
+    #[test]
+    #[ignore = "opens a console window; run with `--run-ignored only` on a desktop"]
+    fn a_cancelled_console_read_ends_with_the_mode_back() {
+        // SAFETY: plain calls about this test process's console; the result that matters
+        // is checked.
+        unsafe { FreeConsole() };
+        // SAFETY: as above.
+        let allocated = unsafe { AllocConsole() };
+        assert_ne!(allocated, 0, "(AllocConsole): received: {}", io::Error::last_os_error());
+        let mut terminal = ControllingTerminal::open().unwrap();
+        let before = console_mode(&terminal.input).unwrap();
+        // Typed without Enter: ReadConsoleW is left waiting for the end of the line.
+        type_on_console(&terminal.input, "half typ");
+        let canceller = terminal.read_canceller().unwrap();
+        let reader = thread::spawn(move || {
+            let result = read_line(&mut terminal, "Passphrase: ", Echo::Hidden).map(|_| ());
+            (result, console_mode(&terminal.input).unwrap())
+        });
+        thread::sleep(Duration::from_millis(300));
+        canceller.cancel();
+
+        let (result, after) = reader.join().unwrap();
+        let error = result.unwrap_err();
+        assert!(
+            super::super::is_read_cancelled(&error),
+            "(console read): expected a cancelled read | received: {error}"
+        );
+        assert_eq!(after, before, "(after the cancel): expected the mode back");
     }
 
     #[test]

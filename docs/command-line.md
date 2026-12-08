@@ -138,7 +138,9 @@ Vault unlocked: ana@example.com, 2 SSH keys at hand.
 - The answer is read from the terminal itself (`/dev/tty`, or the Windows console), not
   from standard input, which may be a pipe. Nothing typed shows, except a login code.
 - A wrong answer is asked again, three times in all, as in the dialog, and the same
-  [`prompt_timeout`](configuration.md#agent) applies.
+  [`prompt_timeout`](configuration.md#agent) applies. When it runs out, the prompt ends by
+  itself: echo comes back, nothing typed is sent, and the command exits with status 1 and
+  the agent's reason.
 - Ctrl+D refuses the question. Ctrl+C ends the command, with status 130, and leaves the
   terminal as it was.
 - Without a terminal (a cron job, a pipeline with no terminal at all) nothing is asked,

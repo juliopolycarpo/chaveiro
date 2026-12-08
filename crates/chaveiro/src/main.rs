@@ -16,7 +16,7 @@ use chaveiro_platform::ipc::Stream;
 use chaveiro_platform::paths::Paths;
 use chaveiro_platform::terminal::{self, ControllingTerminal};
 use chaveiro_platform::termination::on_termination;
-use chaveiro_proto::{Client, TerminalAnswer, TerminalAsk};
+use chaveiro_proto::{Client, DaemonGaveUp, TerminalAnswer, TerminalAsk};
 
 /// Exit status for a command line that was not understood.
 const EXIT_USAGE: u8 = 2;
@@ -144,10 +144,14 @@ fn main() -> ExitCode {
     let mut notice = |text: &str| eprintln!("{text}");
     let mut prompter = terminal_for(&command);
     let has_terminal = prompter.is_some();
-    let mut answer = |ask: &TerminalAsk| {
-        prompter.as_mut().map_or(TerminalAnswer::Refused, |prompter| prompter.answer(ask))
+    let mut answer = |ask: &TerminalAsk, gave_up: DaemonGaveUp<'_>| {
+        prompter.as_mut().map_or(TerminalAnswer::Refused, |prompter| prompter.answer(ask, gave_up))
     };
-    let terminal: Option<run::TerminalAnswerer<'_>> = has_terminal.then_some(&mut answer);
+    // The agent sends nothing while it waits for an answer: input, or a hang-up, means it
+    // stopped waiting.
+    let input_pending = |stream: &Stream| stream.input_waiting() || stream.peer_has_hung_up();
+    let terminal = has_terminal
+        .then_some(run::TerminalAnswerer { input_pending: &input_pending, answer: &mut answer });
     let mut client = Client::new(stream);
     let outcome = match command {
         Command::VaultLoginApiKey { accept_kdf_change } => run::login_with_api_key(

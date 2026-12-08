@@ -1241,6 +1241,15 @@ impl From<io::Error> for CallError {
     }
 }
 
+/// Says, without reading or blocking, whether a read of the stream would return at once:
+/// bytes are waiting, or the peer hung up. [`Client::call_answering`] needs it to notice a
+/// daemon that stopped waiting for an answer.
+pub type InputPending<'a, S> = &'a (dyn Fn(&S) -> bool + Sync);
+
+/// Says whether the daemon stopped waiting for the answer to the open question. See
+/// [`Client::call_answering`]. Callable from any thread.
+pub type DaemonGaveUp<'a> = &'a (dyn Fn() -> bool + Sync);
+
 /// The client side of a control connection.
 #[derive(Debug)]
 pub struct Client<S: Read + Write> {
@@ -1272,14 +1281,23 @@ impl<S: Read + Write> Client<S> {
     /// Like [`Client::call`], offering the daemon to ask the user in this client's
     /// terminal: `answer` is called with each [`TerminalAsk`] and its reply sent back.
     ///
+    /// `answer` also gets a [`DaemonGaveUp`] check, built on `input_pending`, which turns
+    /// true once the daemon sent something or hung up while the question is open. The
+    /// daemon sends nothing while it waits for an answer, so that means it stopped waiting
+    /// (it timed out, or the request was cancelled) and the question should be abandoned.
+    ///
     /// # Errors
     ///
     /// As [`Client::call`].
     pub fn call_answering(
         &mut self,
         request: &Request,
-        answer: &mut dyn FnMut(&TerminalAsk) -> TerminalAnswer,
-    ) -> Result<Response, CallError> {
+        input_pending: InputPending<'_, S>,
+        answer: &mut dyn FnMut(&TerminalAsk, DaemonGaveUp<'_>) -> TerminalAnswer,
+    ) -> Result<Response, CallError>
+    where
+        S: Sync,
+    {
         write_line(
             self.stream.get_mut(),
             &OutgoingRequest { version: PROTOCOL_VERSION, terminal: true, request },
@@ -1291,7 +1309,9 @@ impl<S: Read + Write> Client<S> {
             };
             match decode_daemon_line(&line)? {
                 DaemonLine::Ask(ask) => {
-                    let reply = answer(&ask);
+                    let stream = &self.stream;
+                    let gave_up = || !stream.buffer().is_empty() || input_pending(stream.get_ref());
+                    let reply = answer(&ask, &gave_up);
                     // A daemon that gave up waiting has sent its response and closed the
                     // connection; the write then fails and the read below finds the
                     // response all the same.
@@ -2059,6 +2079,13 @@ mod tests {
         }
     }
 
+    impl ScriptedDaemon {
+        /// Input is pending while prepared bytes are left to send.
+        fn input_pending(&self) -> bool {
+            self.answers.position() < self.answers.get_ref().len() as u64
+        }
+    }
+
     impl Write for ScriptedDaemon {
         fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
             self.received.extend_from_slice(bytes);
@@ -2241,7 +2268,11 @@ mod tests {
     #[test]
     fn a_request_offering_the_terminal_says_so_beside_the_version() {
         let mut client = Client::new(ScriptedDaemon::answering(&[Response::Stopping]));
-        client.call_answering(&Request::VaultUnlock, &mut |_| TerminalAnswer::Refused).unwrap();
+        client
+            .call_answering(&Request::VaultUnlock, &ScriptedDaemon::input_pending, &mut |_, _| {
+                TerminalAnswer::Refused
+            })
+            .unwrap();
         assert_eq!(
             String::from_utf8(client.into_inner().received).unwrap(),
             "{\"version\":1,\"terminal\":true,\"request\":\"vault-unlock\"}\n"
@@ -2349,7 +2380,7 @@ mod tests {
         let mut seen = Vec::new();
 
         let response = client
-            .call_answering(&Request::VaultUnlock, &mut |ask| {
+            .call_answering(&Request::VaultUnlock, &ScriptedDaemon::input_pending, &mut |ask, _| {
                 seen.push(ask.rejected.clone());
                 let typed = if ask.rejected.is_none() { "wrong" } else { "right" };
                 TerminalAnswer::Secret { secret: SecretText::new(typed.into()) }
@@ -2368,15 +2399,58 @@ mod tests {
     }
 
     #[test]
+    fn an_answer_sees_whether_the_daemon_gave_up_on_the_question() {
+        // Waiting for the answer: only the ask has come.
+        let waiting = ScriptedDaemon::sending(line_of(&key_ask(None)).into_bytes());
+        let mut gave_up_while_waiting = None;
+        let _ = Client::new(waiting).call_answering(
+            &Request::VaultUnlock,
+            &ScriptedDaemon::input_pending,
+            &mut |_, gave_up| {
+                gave_up_while_waiting = Some(gave_up());
+                TerminalAnswer::Refused
+            },
+        );
+        assert_eq!(
+            gave_up_while_waiting,
+            Some(false),
+            "(daemon still waiting): expected gave_up false | received: {gave_up_while_waiting:?}"
+        );
+
+        // Timed out: the response follows the ask before anything was typed.
+        let mut lines = line_of(&key_ask(None));
+        lines.push_str(&line_of(&Response::Error(
+            ControlError::new(ErrorCode::NotApproved, "nobody answered").with_reason("timeout"),
+        )));
+        let mut gave_up_after_timeout = None;
+        let outcome = Client::new(ScriptedDaemon::sending(lines.into_bytes())).call_answering(
+            &Request::VaultUnlock,
+            &ScriptedDaemon::input_pending,
+            &mut |_, gave_up| {
+                gave_up_after_timeout = Some(gave_up());
+                TerminalAnswer::Refused
+            },
+        );
+        assert_eq!(
+            gave_up_after_timeout,
+            Some(true),
+            "(daemon timed out): expected gave_up true | received: {gave_up_after_timeout:?}"
+        );
+        assert!(matches!(outcome, Err(CallError::Refused(_))), "received: {outcome:?}");
+    }
+
+    #[test]
     fn a_client_offering_the_terminal_reads_a_refusal_or_a_closed_connection() {
         let refused = ControlError::new(ErrorCode::NotApproved, "no answer in time");
         let mut answers = line_of(&key_ask(None));
         answers.push_str(&line_of(&Response::Error(refused.clone())));
         let daemon =
             ScriptedDaemon { answers: Cursor::new(answers.into_bytes()), received: Vec::new() };
-        match Client::new(daemon)
-            .call_answering(&Request::VaultUnlock, &mut |_| TerminalAnswer::Refused)
-        {
+        match Client::new(daemon).call_answering(
+            &Request::VaultUnlock,
+            &ScriptedDaemon::input_pending,
+            &mut |_, _| TerminalAnswer::Refused,
+        ) {
             Err(CallError::Refused(error)) => assert_eq!(error, refused),
             other => panic!("expected Refused | received: {other:?}"),
         }
@@ -2385,8 +2459,11 @@ mod tests {
             answers: Cursor::new(line_of(&key_ask(None)).into_bytes()),
             received: Vec::new(),
         };
-        let closed = Client::new(daemon)
-            .call_answering(&Request::VaultUnlock, &mut |_| TerminalAnswer::Refused);
+        let closed = Client::new(daemon).call_answering(
+            &Request::VaultUnlock,
+            &ScriptedDaemon::input_pending,
+            &mut |_, _| TerminalAnswer::Refused,
+        );
         assert!(matches!(closed, Err(CallError::Closed)), "received: {closed:?}");
     }
 }

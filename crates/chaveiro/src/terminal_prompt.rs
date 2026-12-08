@@ -8,10 +8,17 @@
 //! secret never shows: only a login code is echoed, since it is short-lived and easy to
 //! mistype.
 
-use chaveiro_platform::terminal::{Echo, TerminalDevice, read_line};
+use std::io;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread;
+use std::time::Duration;
+
+use chaveiro_platform::terminal::{Echo, TerminalDevice, is_read_cancelled, read_line};
 use chaveiro_proto::{
-    SecretText, TerminalAnswer, TerminalAsk, TerminalCodeSource, TerminalSecret, TerminalSubject,
+    DaemonGaveUp, SecretText, TerminalAnswer, TerminalAsk, TerminalCodeSource, TerminalSecret,
+    TerminalSubject,
 };
+use zeroize::Zeroizing;
 
 /// Asks on `device` what the agent wants to know.
 pub struct TerminalPrompter<D> {
@@ -26,7 +33,12 @@ impl<D: TerminalDevice> TerminalPrompter<D> {
 
     /// Shows `ask` and reads the answer. End of input (Ctrl+D) and an ask this program
     /// does not understand are refusals.
-    pub fn answer(&mut self, ask: &TerminalAsk) -> TerminalAnswer {
+    ///
+    /// While the user types, `gave_up` is checked every [`GAVE_UP_POLL_INTERVAL`] on
+    /// another thread. Once it is true the read is cancelled, echo comes back, the user is
+    /// told, and the answer is a refusal the agent no longer reads; the agent's own
+    /// response then says why it stopped waiting.
+    pub fn answer(&mut self, ask: &TerminalAsk, gave_up: DaemonGaveUp<'_>) -> TerminalAnswer {
         if let Some(rejected) = &ask.rejected {
             // The answer was typed already; failing to say why it was refused changes
             // nothing about what to do next.
@@ -40,7 +52,13 @@ impl<D: TerminalDevice> TerminalPrompter<D> {
             return TerminalAnswer::Refused;
         };
         let echo = if ask.ask == TerminalSecret::Code { Echo::Shown } else { Echo::Hidden };
-        match read_line(&mut self.device, &prompt, echo) {
+        match self.read_unless_given_up(&prompt, echo, gave_up) {
+            Err(error) if is_read_cancelled(&error) => {
+                let _ = self.device.write_text(
+                    "\nThe agent stopped waiting for this answer. Nothing typed was sent.\n",
+                );
+                TerminalAnswer::Refused
+            }
             Ok(Some(mut line)) => {
                 // Moved, not copied: the line's buffer becomes the answer's, which is
                 // wiped when it is dropped.
@@ -58,7 +76,38 @@ impl<D: TerminalDevice> TerminalPrompter<D> {
             }
         }
     }
+
+    /// [`read_line`], cancelled once `gave_up` turns true. A device that cannot be
+    /// cancelled is read as before, until the user ends the line.
+    fn read_unless_given_up(
+        &mut self,
+        prompt: &str,
+        echo: Echo,
+        gave_up: DaemonGaveUp<'_>,
+    ) -> io::Result<Option<Zeroizing<String>>> {
+        let Ok(canceller) = self.device.read_canceller() else {
+            return read_line(&mut self.device, prompt, echo);
+        };
+        let finished = AtomicBool::new(false);
+        thread::scope(|scope| {
+            scope.spawn(|| {
+                while !finished.load(Ordering::SeqCst) {
+                    if gave_up() {
+                        canceller.cancel();
+                        return;
+                    }
+                    thread::sleep(GAVE_UP_POLL_INTERVAL);
+                }
+            });
+            let line = read_line(&mut self.device, prompt, echo);
+            finished.store(true, Ordering::SeqCst);
+            line
+        })
+    }
 }
+
+/// How often a prompt checks whether the agent stopped waiting for its answer.
+pub const GAVE_UP_POLL_INTERVAL: Duration = Duration::from_millis(100);
 
 /// The prompt for `ask`. `None` for a secret of a kind this program does not know, as a
 /// newer agent may send: it cannot tell whether the answer may show.
@@ -98,7 +147,9 @@ fn prompt_for(ask: &TerminalAsk) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use std::collections::VecDeque;
-    use std::io;
+    use std::sync::{Arc, Condvar, Mutex};
+
+    use chaveiro_platform::terminal::{ReadCanceller, read_cancelled};
 
     use super::*;
 
@@ -143,6 +194,79 @@ mod tests {
         }
     }
 
+    /// An agent that keeps waiting for the answer.
+    fn still_waiting() -> bool {
+        false
+    }
+
+    /// A terminal where the user started typing and never pressed Enter: a read waits
+    /// until its canceller is called. Records the mode as [`ScriptedTerminal`] does.
+    #[derive(Default)]
+    struct StalledTerminal {
+        cancelled: Arc<(Mutex<bool>, Condvar)>,
+        shown: String,
+        hidden: bool,
+        canceller_armed: bool,
+    }
+
+    impl TerminalDevice for StalledTerminal {
+        fn write_text(&mut self, text: &str) -> io::Result<()> {
+            self.shown.push_str(text);
+            Ok(())
+        }
+
+        fn hide_input(&mut self) -> io::Result<()> {
+            self.hidden = true;
+            Ok(())
+        }
+
+        fn restore_input(&mut self) -> io::Result<()> {
+            self.hidden = false;
+            Ok(())
+        }
+
+        fn read_input(&mut self, _buffer: &mut [u8]) -> io::Result<usize> {
+            let (flag, wake) = &*self.cancelled;
+            let mut cancelled = flag.lock().unwrap();
+            while !*cancelled {
+                cancelled = wake.wait(cancelled).unwrap();
+            }
+            Err(read_cancelled())
+        }
+
+        fn read_canceller(&mut self) -> io::Result<ReadCanceller> {
+            self.canceller_armed = true;
+            let cancelled = Arc::clone(&self.cancelled);
+            Ok(ReadCanceller::new(move || {
+                let (flag, wake) = &*cancelled;
+                *flag.lock().unwrap() = true;
+                wake.notify_all();
+            }))
+        }
+    }
+
+    #[test]
+    fn a_question_the_agent_gave_up_on_stops_waiting_at_the_prompt() {
+        let mut prompter = TerminalPrompter::new(StalledTerminal::default());
+        // The agent's response arrives a moment after the prompt shows.
+        let started = std::time::Instant::now();
+        let gave_up = move || started.elapsed() >= Duration::from_millis(150);
+
+        let answer = prompter.answer(&ask(TerminalSecret::Passphrase, work_key()), &gave_up);
+
+        assert_eq!(answer, TerminalAnswer::Refused);
+        let device = &prompter.device;
+        assert!(device.canceller_armed, "(prompt): expected a canceller armed before the read");
+        assert!(!device.hidden, "(after the cancel): expected echo back on | received: hidden");
+        assert!(
+            device.shown.ends_with(
+                "\n\nThe agent stopped waiting for this answer. Nothing typed was sent.\n"
+            ),
+            "(terminal): expected the prompt to end with why | received: {:?}",
+            device.shown
+        );
+    }
+
     fn ask(secret: TerminalSecret, subject: TerminalSubject) -> TerminalAsk {
         TerminalAsk {
             ask: secret,
@@ -176,7 +300,7 @@ mod tests {
             ..ask(TerminalSecret::Passphrase, work_key())
         };
 
-        let answer = prompter.answer(&again);
+        let answer = prompter.answer(&again, &still_waiting);
 
         assert_eq!(typed_secret(&answer), Some("s3cret"));
         let device = &prompter.device;
@@ -207,7 +331,7 @@ mod tests {
             )
         };
 
-        let answer = prompter.answer(&code);
+        let answer = prompter.answer(&code, &still_waiting);
 
         assert_eq!(typed_secret(&answer), Some("123456"));
         assert_eq!(prompter.device.shown, "Code from the email sent to a***@example.com: ");
@@ -217,12 +341,12 @@ mod tests {
     #[test]
     fn end_of_input_or_an_unknown_ask_is_a_refusal() {
         let mut prompter = TerminalPrompter::new(ScriptedTerminal::typing(""));
-        let answer = prompter.answer(&ask(TerminalSecret::Passphrase, work_key()));
+        let answer = prompter.answer(&ask(TerminalSecret::Passphrase, work_key()), &still_waiting);
         assert_eq!(answer, TerminalAnswer::Refused);
         assert!(!prompter.device.hidden);
 
         let mut prompter = TerminalPrompter::new(ScriptedTerminal::typing("typed\n"));
-        let answer = prompter.answer(&ask(TerminalSecret::Other, work_key()));
+        let answer = prompter.answer(&ask(TerminalSecret::Other, work_key()), &still_waiting);
         assert_eq!(answer, TerminalAnswer::Refused);
         assert!(prompter.device.read_while_hidden.is_empty(), "(unknown ask): expected no read");
         assert!(

@@ -5,12 +5,12 @@
 #![allow(unsafe_code)]
 
 use std::fs::{File, OpenOptions};
-use std::io::{self, Read, Write};
+use std::io::{self, PipeReader, Read, Write};
 use std::mem::MaybeUninit;
 use std::os::fd::{AsRawFd, RawFd};
 use std::sync::{Mutex, PoisonError};
 
-use super::TerminalDevice;
+use super::{ReadCanceller, TerminalDevice, read_cancelled};
 
 /// The mode a read in progress changed, with the descriptor it belongs to, for
 /// [`restore_saved_mode`] on another thread.
@@ -21,6 +21,9 @@ static SAVED_MODE: Mutex<Option<(RawFd, libc::termios)>> = Mutex::new(None);
 pub struct ControllingTerminal {
     file: File,
     hidden: bool,
+    /// The read end of the pipe the last [`ReadCanceller`] writes to. A read waits on it
+    /// and on the terminal at once.
+    cancel_signal: Option<PipeReader>,
 }
 
 impl ControllingTerminal {
@@ -42,7 +45,7 @@ impl ControllingTerminal {
 
     /// Uses `file`, a terminal device, as the controlling terminal.
     fn on(file: File) -> Self {
-        Self { file, hidden: false }
+        Self { file, hidden: false, cancel_signal: None }
     }
 }
 
@@ -97,7 +100,37 @@ impl TerminalDevice for ControllingTerminal {
     }
 
     fn read_input(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        let Some(signal) = &self.cancel_signal else {
+            return self.file.read(buffer);
+        };
+        let mut waiting = [
+            libc::pollfd { fd: self.file.as_raw_fd(), events: libc::POLLIN, revents: 0 },
+            libc::pollfd { fd: signal.as_raw_fd(), events: libc::POLLIN, revents: 0 },
+        ];
+        // SAFETY: `waiting` holds two pollfd structures for descriptors open for the
+        // call's duration; -1 waits until one of them is ready.
+        if unsafe { libc::poll(waiting.as_mut_ptr(), 2, -1) } < 0 {
+            // EINTR comes back as Interrupted, which the caller retries.
+            return Err(io::Error::last_os_error());
+        }
+        // The pipe stays readable once written, so every later read is cancelled too.
+        let [_, cancel] = &waiting;
+        if cancel.revents != 0 {
+            return Err(read_cancelled());
+        }
+        // In canonical mode the terminal is readable once a whole line is there, so this
+        // read does not block.
         self.file.read(buffer)
+    }
+
+    fn read_canceller(&mut self) -> io::Result<ReadCanceller> {
+        let (reader, writer) = io::pipe()?;
+        self.cancel_signal = Some(reader);
+        let writer = Mutex::new(writer);
+        Ok(ReadCanceller::new(move || {
+            // One byte is enough; a full pipe already wakes the read.
+            let _ = writer.lock().unwrap_or_else(PoisonError::into_inner).write(&[1]);
+        }))
     }
 }
 
@@ -213,6 +246,31 @@ mod tests {
         let screen = pty.screen();
         assert!(screen.starts_with("Passphrase: "), "received: {screen:?}");
         assert!(!screen.contains("s3cret"), "(screen): expected no echo | received: {screen:?}");
+    }
+
+    #[test]
+    fn a_cancelled_read_on_a_pty_ends_with_echo_back_on() {
+        let _alone = ONE_HIDDEN_READ_AT_A_TIME.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut pty = PseudoTerminal::open();
+        let mut terminal = ControllingTerminal::on(pty.device.try_clone().unwrap());
+        let canceller = terminal.read_canceller().unwrap();
+
+        let reader = thread::spawn(move || {
+            read_line(&mut terminal, "Passphrase: ", Echo::Hidden).map(|line| line.is_some())
+        });
+        wait_until("echo off", || !pty.echoes());
+        // Typed but never ended with Enter: the read is still waiting when it is cancelled.
+        pty.emulator.write_all(b"half typ").unwrap();
+        canceller.cancel();
+
+        let error = reader.join().unwrap().unwrap_err();
+        assert!(
+            super::super::is_read_cancelled(&error),
+            "(read): expected a cancelled read | received: {error}"
+        );
+        assert!(pty.echoes(), "(after the cancel): expected echo back on | received: off");
+        let screen = pty.screen();
+        assert!(!screen.contains("half"), "(screen): expected no echo | received: {screen:?}");
     }
 
     #[test]

@@ -595,7 +595,8 @@ mod tests {
             control: &mut chaveiro_proto::Client<Stream>,
             request: &Request,
         ) -> Result<Response, CallError> {
-            control.call_answering(request, &mut |ask| {
+            // This user answers at once, so whether the daemon gave up never matters.
+            control.call_answering(request, &|_| false, &mut |ask, _| {
                 self.asked.push(ask.clone());
                 self.typed.pop_front().map_or(TerminalAnswer::Refused, |typed| {
                     TerminalAnswer::Secret { secret: SecretText::new(typed) }

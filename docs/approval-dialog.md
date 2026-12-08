@@ -18,6 +18,10 @@ gone a moment later.
   the program inside WSL, as the [WSL listener](wsl.md) reports it.
 - **A warning band** when the request is forwarded, when its origin cannot be told, or when
   the data to sign is not something an SSH client produces.
+- For a policy edit, each setting that changes, before and after. For a reload of the
+  configuration that [loosens something](security.md#reloading-the-configuration), the file,
+  then each loosened key with its changes (a key new to the agent is compared with the
+  defaults), then the loosened settings. Both start on Cancel when anything loosens.
 
 For a login, the host is the name its key has in your `known_hosts`. The agent protocol
 carries the host key and no host name, so a server you never connected to shows as its

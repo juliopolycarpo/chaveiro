@@ -15,6 +15,13 @@ found (`keys.infra.gate: expected none | confirm | passphrase ...`). At start th
 exits; on reload it keeps running with the configuration it had. Unknown tables and fields
 are problems too, so a typo never turns into a silent default.
 
+A reload that loosens a key's policy or a setting such as `[vault].cli_gate` is asked
+first, in one dialog that lists everything it loosens, with the passphrase or master
+password a policy edit would take. Tightening, adding a key with the defaults or stricter,
+and removing one load without a dialog. A refused reload keeps the configuration in force
+and leaves the file as you wrote it. A restart loads the file without comparing it with
+anything. See [Reloading the configuration](security.md#reloading-the-configuration).
+
 ## Example
 
 ```toml
@@ -169,7 +176,8 @@ origins = ["local"]
 ## Changing a policy from the window
 
 The [window](window.md#editing-a-keys-policy) can change a key's policy. The agent asks in
-its dialog, then writes this file and reloads it, as `chaveiro reload` would. Comments,
+its dialog, then writes this file and loads what it wrote, without asking a second time.
+Comments,
 order, blank lines, quoting and line endings stay as they are. Only the values of the
 settings that change are replaced, each keeping the comment beside it, and a setting the
 entry did not have is added at the end of the entry. When a new gate would move a default the

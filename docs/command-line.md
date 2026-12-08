@@ -94,6 +94,19 @@ dialog: the click is the confirmation ([why that is safe enough](security.md#the
 policies. A file with a problem changes nothing and the problems are printed. A key that is
 unlocked stays unlocked, unless its new policy forbids that.
 
+When the file loosens a key or a setting, the agent asks first, in its dialog only, with
+one dialog for everything that loosens. The command says so before it waits, and prints the
+refusal when the answer is no or does not come; the agent then keeps the configuration in
+force, and the file keeps the edit. What counts as loosening, and what the dialog asks for,
+is in [Reloading the configuration](security.md#reloading-the-configuration).
+
+```console
+$ chaveiro reload
+If the edit loosens a key or a setting, approve it in the chaveiro dialog.
+chaveiro: (reload): expected an approval of what it loosens in the dialog | received: the dialog was denied
+The agent keeps the configuration in force. C:\Users\ana\AppData\Roaming\chaveiro\config.toml still holds the edit: run `chaveiro reload` to be asked again, or undo it.
+```
+
 ### Unlocking a key ahead
 
 `chaveiro ssh unlock <key>` asks for the passphrase of a key file now, so that later
@@ -336,7 +349,7 @@ start when it cannot write the log.
 
 | Field | Values |
 | --- | --- |
-| `action` | `sign`, `unlock`, `lock`, `login`, `logout`, `reveal` (a `vault get`), `mutate` (an `ssh-add` that tried to change the agent; always refused), `policy` (an edit of a key's policy from the window) |
+| `action` | `sign`, `unlock`, `lock`, `login`, `logout`, `reveal` (a `vault get`), `mutate` (an `ssh-add` that tried to change the agent; always refused), `policy` (an edit of a key's policy from the window, or a `reload` that loosens: its `subject` names the loosened keys, and `settings` for loosened settings, and its `purpose` starts with `reload: `) |
 | `outcome` | `allowed`, `denied` (you said no or did not answer), `refused` (a rule said no before you were asked), `failed` |
 | `reason` | Why, for anything but a plain success: `origin-not-allowed`, `user-denied`, `recently-denied` (refused without a dialog because you said no to the same request from the same process a few seconds before; a loop of retries leaves one such record per refusal), `timeout`, `wrong-secret`, `sha1-refused`, `agent-is-read-only`, `ssh-private-key`, `unknown-item`, `ambiguous-item`, `unknown-field`, `field-absent`, `not-asked` (a client read a field on its own, such as the window's next TOTP code, and the gate or a locked vault would have opened a dialog), `config-changed` (a policy edit found the configuration file edited since the agent loaded it), `beyond-item` (a policy edit would loosen what the vault item allows), `invalid-policy`, ... A `lock` always says why: `user` (`chaveiro ssh lock`, `vault lock`, the window's Lock), `expired` (the time to stay unlocked ran out), `idle` (the vault went unused), `screen-lock`, `suspend`, `logout`, `agent-stopped`. One lock is one record: it names the key when it locked one, and no key when it locked several. A lock that found nothing unlocked is not recorded. |
 | `approval` | `none`, `confirm`, `passphrase`, `master-password`, `master-password+code` (a login with a second step), `burst`, `window` (a field read in the agent's own window, where the click was the confirmation) |

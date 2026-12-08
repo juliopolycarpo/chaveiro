@@ -116,13 +116,16 @@ The window does not write the configuration. Save sends the policy to the agent,
    it takes the key's passphrase, or the master password for a vault key; a key file without
    a passphrase takes a click;
 3. writes the key's table in the file, keeping the comments and layout of the rest, then
-   reloads it.
+   loads what it wrote. The edit's dialog was the approval: the load does not ask again.
 
 While the dialog is open the editor says "Answer the chaveiro dialog…" and waits without a
 timeout of its own. A denied or timed-out dialog leaves the file as it was and the editor
 open, with what you chose, so you can try again. The agent refuses an edit when the file
 changed on disk since it was loaded, rather than overwrite that change: reload the agent
-first. Every attempt is in [Activity](#what-it-shows) as a `policy` record.
+first. That includes a file whose reload you refused because it loosened a key: the edit is
+refused until the reload is approved or the file is put back. Every attempt is in
+[Activity](#what-it-shows) as a `policy` record; a loosening reload shows there as "Load a
+configuration that loosens …", with the keys it named.
 
 A vault key can only be made stricter than its vault item: the agent reads its policy from
 the item, and the configuration may narrow it. Choices beyond the item are off, and the

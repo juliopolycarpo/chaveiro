@@ -33,7 +33,9 @@ It does not defend a machine that is already compromised at a higher privilege.
 
 1. `ssh` asks for the identities and gets every public key, locked or not.
 2. `ssh` asks for a signature. The agent works out where the request came from and refuses
-   it when the key's `origins` do not allow that.
+   it when the key's `origins` do not allow that. A key of a locked vault is the exception:
+   its entry may name an origin that gets the master password dialog first (see
+   [The vault](#the-vault)).
 3. An unlocked key with `gate = "none"` signs. Anything else opens the dialog, and is
    refused when no dialog can open.
 4. The decision goes to the audit log, whatever it was.
@@ -56,8 +58,9 @@ One dialog is open at a time, and every other request waits behind it. A program
 again after each Deny could keep you facing dialogs and hold up the signatures you want.
 So after you deny a dialog, the same process is refused the same request for 5 seconds
 without a dialog: a signature with the same key, or the same question (a vault unlock, a
-field, a login, a policy edit) about the same key, item or account. The audit log records
-the first of those refusals as `recently-denied`, and stays quiet about the rest, so a loop
+field, a login, a policy edit, a reload) about the same key, item, account or file. The
+audit log records the first of those refusals as `recently-denied`, and stays quiet about
+the rest, so a loop
 leaves one record per Deny rather than thousands.
 
 - The process is told apart by its id and its start time. One whose start time cannot be
@@ -237,9 +240,51 @@ does not count for it. The agent:
   was approved, and, for a refusal, why. An edit that asks for the policy the key already
   has changes nothing and is not recorded.
 
-What this does not stop: a program running as you can write the configuration file
-directly, as it always could, and the agent loads it on `chaveiro reload`. The edit from the
-window raises no bar the file did not have, and lowers none.
+An approved edit is loaded as the text the agent wrote, not by reading the file again, so
+it asks once and loads only what you approved.
+
+## Reloading the configuration
+
+A program running as you can write `config.toml`, as it always could, and send `reload`.
+A running agent therefore compares the file with what it has in force before it loads
+anything:
+
+- Each key the file would serve is matched by its fingerprint, so a renamed key is the same
+  key, and its policy is compared setting by setting, as an edit's is. A key file the agent
+  did not serve is compared with the policy of an entry that sets only its path: a new key
+  with the defaults or stricter loosens nothing. A removed key loosens nothing.
+- Outside the keys, a longer `[agent].burst`, a weaker `[vault].cli_gate`, a longer
+  `lock_after` (or `never`), an event taken out of `[vault].relock_on` and a longer
+  `clipboard_clear` loosen. A setting the file leaves out counts at its default.
+- When nothing loosens, the file loads as before, without a dialog and without a record.
+- When something does, one dialog lists every loosened key with its changes and every
+  loosened setting, and starts on Cancel. It asks for one proof, whatever the number of
+  keys: the master password when this device holds a vault account and the reload loosens
+  a vault key, a `[vault]` setting or a key file with a passphrase; otherwise the
+  passphrase of the first loosened key file that has one, named in the dialog; a click
+  only when nothing loosened is protected by a secret. It is the edit's rule, with one
+  secret standing for all keys.
+- As for an edit, only the dialog approves: never a terminal, the window's trust or a
+  burst, and a Deny holds back the same request from the same process for a few seconds.
+- On approval the agent loads the text it read and showed, even if the file changed while
+  the dialog was open. On anything else it keeps the configuration in force and tells the
+  client why; the file keeps the edit, so a policy edit from the window is refused until
+  the file is reloaded or put back.
+- Every reload that loosens is recorded once as `policy`, naming the keys (and `settings`),
+  with its changes, how it was approved or why not.
+
+What this still does not stop:
+
+- A restart loads the file with nothing to compare against. The agent keeps no record of
+  what it last approved anywhere a program running as you could not rewrite, so a looser
+  file written while the agent is stopped, or followed by a restart (`chaveiro stop`, a
+  logout, a crash), is loaded unasked.
+- A vault key the agent did not serve before is not compared: its policy is bounded by
+  its vault item, which the file cannot loosen.
+- `[agent].prompt_timeout` and `[window]` are not compared. A longer timeout keeps a dialog
+  open longer but approves nothing; the window's tray settings decide no request.
+- A change to a key file on disk, such as a key with a passphrase replaced by one without,
+  is not a change of policy and is not compared.
 
 ## WSL
 

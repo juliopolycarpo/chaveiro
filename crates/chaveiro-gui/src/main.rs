@@ -151,6 +151,16 @@ fn with_shell(action: impl FnOnce(&Shell)) {
 fn connect_actions(window: &AppWindow) {
     let actions = window.global::<Actions>();
     actions.on_search(|text| with_shell(|shell| shell.search(&text)));
+    actions.on_choose_folder(|index| {
+        with_shell(|shell| {
+            shell.update(|model, _| {
+                if let Ok(index) = usize::try_from(index) {
+                    model.choose_folder(index);
+                }
+                Vec::new()
+            })
+        })
+    });
     actions.on_select_row(|row| {
         with_shell(|shell| {
             shell.update(|model, _| {
@@ -441,6 +451,12 @@ impl Shell {
         app.set_visible_count(count(vault.visible_count));
         app.set_selected_row(vault.selected_position.map_or(-1, count));
         app.set_empty_text(vault.empty_text.as_str().into());
+        let choices: Vec<SharedString> =
+            vault.folder_choices.iter().map(|choice| choice.as_str().into()).collect();
+        if app.get_folder_choices().iter().ne(choices.iter().cloned()) {
+            app.set_folder_choices(ModelRc::new(VecModel::from(choices)));
+        }
+        app.set_folder_choice(count(vault.folder_choice));
 
         app.set_has_detail(vault.detail.is_some());
         if let Some(detail) = &vault.detail {
@@ -511,6 +527,7 @@ fn item_row(item: &chaveiro_proto::VaultItem) -> ui::ItemRow {
         name: model::display_name(item).into(),
         subtitle: item.subtitle.as_deref().unwrap_or_default().into(),
         kind: kind(item.item_type),
+        favorite: item.favorite,
     }
 }
 

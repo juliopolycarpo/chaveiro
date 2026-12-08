@@ -17,6 +17,7 @@ export struct ItemRow {
     name: string,
     subtitle: string,
     kind: Kind,
+    favorite: bool,
 }
 
 export struct FieldRow {
@@ -80,6 +81,10 @@ export global App {
     in property <int> selected-row: -1;
     in property <string> empty-text;
     in property <[ItemRow]> rows;
+    // "All items", then each folder; empty for a vault without folders.
+    in property <[string]> folder-choices;
+    // Two-way: the combo box writes the user's choice, the host the choice it keeps.
+    in-out property <int> folder-choice;
 
     in property <bool> has-detail;
     in property <string> detail-name;
@@ -99,6 +104,8 @@ export global App {
 
 export global Actions {
     callback search(string);
+    // The folder choice at an index of `App.folder-choices`.
+    callback choose-folder(int);
     callback select-row(int);
     callback move-selection(int);
     callback show-section(Section);

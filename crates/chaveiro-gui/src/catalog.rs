@@ -33,19 +33,43 @@ impl CatalogEntry {
     }
 }
 
-/// The items of the vault in the order the window lists them: by name in any case, then by
-/// id so that equal names keep one order. Items whose name did not decrypt come last.
+/// The items of the vault in the order the window lists them: favorites first, then by
+/// name in any case, then by id so that equal names keep one order. Items whose name did
+/// not decrypt come last in their group.
 #[derive(Debug, Clone, Default)]
 pub struct Catalog {
     entries: Vec<CatalogEntry>,
 }
 
 fn listing_order(one: &CatalogEntry, other: &CatalogEntry) -> Ordering {
-    (one.name_key.is_empty(), &one.name_key, &one.item.id).cmp(&(
+    (!one.item.favorite, one.name_key.is_empty(), &one.name_key, &one.item.id).cmp(&(
+        !other.item.favorite,
         other.name_key.is_empty(),
         &other.name_key,
         &other.item.id,
     ))
+}
+
+/// Which items a search looks at, by folder.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum FolderFilter {
+    /// Every item.
+    #[default]
+    All,
+    /// The items in the folder of this name.
+    Named(String),
+    /// The items in no folder.
+    Unfiled,
+}
+
+impl FolderFilter {
+    fn admits(&self, item: &VaultItem) -> bool {
+        match self {
+            Self::All => true,
+            Self::Named(name) => item.folder.as_deref() == Some(name.as_str()),
+            Self::Unfiled => item.folder.is_none(),
+        }
+    }
 }
 
 impl Catalog {
@@ -86,22 +110,39 @@ impl Catalog {
         self.entries.iter().position(|entry| entry.item.id == id)
     }
 
-    /// The listing indices of the items that match `query`, in the order to show them.
+    /// The names of the folders that hold an item, sorted in any case, and whether some
+    /// item is in no folder.
+    #[must_use]
+    pub fn folders(&self) -> (Vec<String>, bool) {
+        let mut names: Vec<String> =
+            self.entries.iter().filter_map(|entry| entry.item.folder.clone()).collect();
+        names.sort_by(|one, other| {
+            (one.to_lowercase(), one.as_str()).cmp(&(other.to_lowercase(), other.as_str()))
+        });
+        names.dedup();
+        let unfiled = self.entries.iter().any(|entry| entry.item.folder.is_none());
+        (names, unfiled)
+    }
+
+    /// The listing indices of the items in `folder` that match `query`, in the order to
+    /// show them.
     ///
     /// Each word of the query has to appear in the item's name, subtitle or one of its
     /// URIs, in any case. Items whose name begins with the whole query come first, since
     /// that is usually the one being typed; within each group the listing order holds.
     /// An empty query matches everything.
     #[must_use]
-    pub fn search(&self, query: &str) -> Vec<usize> {
+    pub fn search(&self, query: &str, folder: &FolderFilter) -> Vec<usize> {
         let query = query.trim().to_lowercase();
+        let in_folder =
+            self.entries.iter().enumerate().filter(|(_, entry)| folder.admits(&entry.item));
         if query.is_empty() {
-            return (0..self.entries.len()).collect();
+            return in_folder.map(|(index, _)| index).collect();
         }
         let words: Vec<&str> = query.split_whitespace().collect();
         let mut leading = Vec::new();
         let mut others = Vec::new();
-        for (index, entry) in self.entries.iter().enumerate() {
+        for (index, entry) in in_folder {
             if !words.iter().all(|word| entry.haystack.contains(word)) {
                 continue;
             }
@@ -153,39 +194,78 @@ mod tests {
             .collect()
     }
 
+    /// The names of the items anywhere that match `query`, in the order shown.
+    fn find(catalog: &Catalog, query: &str) -> Vec<String> {
+        names(catalog, &catalog.search(query, &FolderFilter::All))
+    }
+
+    fn filed(mut item: VaultItem, folder: Option<&str>, favorite: bool) -> VaultItem {
+        item.folder = folder.map(str::to_owned);
+        item.favorite = favorite;
+        item
+    }
+
     #[test]
     fn items_are_listed_by_name_in_any_case_with_unreadable_ones_last() {
         let catalog = sample();
-        let all = catalog.search("");
-        assert_eq!(names(&catalog, &all), ["Bank", "Digital Ocean", "GitHub", "gitlab", ""]);
+        assert_eq!(find(&catalog, ""), ["Bank", "Digital Ocean", "GitHub", "gitlab", ""]);
         assert_eq!(catalog.len(), 5);
         assert!(!catalog.is_empty());
         assert_eq!(catalog.items().count(), 5);
     }
 
     #[test]
+    fn favorites_come_first_and_a_search_keeps_them_first_in_each_group() {
+        let catalog = Catalog::new(vec![
+            item("1", "Bank", None, &[]),
+            filed(item("2", "Mail", None, &[]), None, true),
+            item("3", "Git", None, &[]),
+            filed(item("4", "Gitea", None, &[]), None, true),
+        ]);
+        assert_eq!(find(&catalog, ""), ["Gitea", "Mail", "Bank", "Git"]);
+        assert_eq!(find(&catalog, "git"), ["Gitea", "Git"]);
+    }
+
+    #[test]
+    fn a_folder_filter_narrows_the_list_and_the_search() {
+        let catalog = Catalog::new(vec![
+            filed(item("1", "Bank", None, &[]), Some("money"), false),
+            filed(item("2", "Broker", None, &[]), Some("money"), false),
+            filed(item("3", "GitHub", None, &[]), Some("Work"), false),
+            item("4", "Mail", None, &[]),
+        ]);
+        assert_eq!(catalog.folders(), (vec!["money".to_owned(), "Work".to_owned()], true));
+        let money = FolderFilter::Named("money".into());
+        assert_eq!(names(&catalog, &catalog.search("", &money)), ["Bank", "Broker"]);
+        assert_eq!(names(&catalog, &catalog.search("bro", &money)), ["Broker"]);
+        assert_eq!(names(&catalog, &catalog.search("", &FolderFilter::Unfiled)), ["Mail"]);
+        assert!(catalog.search("mail", &money).is_empty());
+        assert_eq!(sample().folders(), (Vec::new(), true));
+    }
+
+    #[test]
     fn search_reads_name_subtitle_and_uris_in_any_case() {
         let catalog = sample();
         // Names that start with the query first; "diGITalocean.com" matches inside its URI.
-        assert_eq!(names(&catalog, &catalog.search("GIT")), ["GitHub", "gitlab", "Digital Ocean"]);
-        assert_eq!(names(&catalog, &catalog.search("work.example")), ["gitlab"]);
-        assert_eq!(names(&catalog, &catalog.search("digitalocean.com")), ["Digital Ocean"]);
-        assert_eq!(names(&catalog, &catalog.search("souza")), ["Bank"]);
-        assert!(catalog.search("nothing like it").is_empty());
+        assert_eq!(find(&catalog, "GIT"), ["GitHub", "gitlab", "Digital Ocean"]);
+        assert_eq!(find(&catalog, "work.example"), ["gitlab"]);
+        assert_eq!(find(&catalog, "digitalocean.com"), ["Digital Ocean"]);
+        assert_eq!(find(&catalog, "souza"), ["Bank"]);
+        assert!(find(&catalog, "nothing like it").is_empty());
     }
 
     #[test]
     fn every_word_has_to_match_somewhere() {
         let catalog = sample();
-        assert_eq!(names(&catalog, &catalog.search("ana gitlab")), ["gitlab"]);
-        assert_eq!(names(&catalog, &catalog.search("  ana   hub ")), ["GitHub"]);
+        assert_eq!(find(&catalog, "ana gitlab"), ["gitlab"]);
+        assert_eq!(find(&catalog, "  ana   hub "), ["GitHub"]);
     }
 
     #[test]
     fn names_that_begin_with_the_query_come_first() {
         let catalog = sample();
         // "Digital Ocean" contains "git" but does not begin with it.
-        assert_eq!(names(&catalog, &catalog.search("gi")), ["GitHub", "gitlab", "Digital Ocean"]);
+        assert_eq!(find(&catalog, "gi"), ["GitHub", "gitlab", "Digital Ocean"]);
     }
 
     #[test]
@@ -204,7 +284,7 @@ mod tests {
     fn an_empty_catalog_finds_nothing() {
         let catalog = Catalog::default();
         assert!(catalog.is_empty());
-        assert!(catalog.search("").is_empty());
+        assert!(find(&catalog, "").is_empty());
         assert!(catalog.get(0).is_none());
     }
 }

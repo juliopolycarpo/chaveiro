@@ -3,7 +3,7 @@
 // The vault section: a screen for each state of the vault, and for an unlocked one the
 // searchable list of items beside the selected item's fields.
 
-import { Button, LineEdit, ListView, ScrollView, Spinner } from "std-widgets.slint";
+import { Button, ComboBox, LineEdit, ListView, ScrollView, Spinner } from "std-widgets.slint";
 import { Theme } from "@chaveiro/theme.slint";
 import { Actions, App, FieldRow, ItemRow, Look, Screen, Tone } from "globals.slint";
 import { Badge, FlatButton, Icons, StatePanel, Tones } from "widgets.slint";
@@ -22,7 +22,7 @@ component ItemListRow inherits Rectangle {
 
     height: 52px;
     accessible-role: list-item;
-    accessible-label: root.item.name;
+    accessible-label: root.item.favorite ? "\{root.item.name}, favorite" : root.item.name;
     accessible-description: root.item.subtitle;
     accessible-item-selected: root.selected;
 
@@ -60,12 +60,32 @@ component ItemListRow inherits Rectangle {
                 alignment: center;
                 spacing: 2px;
 
-                Text {
-                    text: root.item.name;
-                    color: Theme.text;
-                    font-size: Theme.body;
-                    font-weight: root.selected ? 600 : 400;
-                    overflow: elide;
+                HorizontalLayout {
+                    spacing: 5px;
+
+                    Text {
+                        text: root.item.name;
+                        color: Theme.text;
+                        font-size: Theme.body;
+                        font-weight: root.selected ? 600 : 400;
+                        overflow: elide;
+                    }
+
+                    if root.item.favorite: VerticalLayout {
+                        alignment: center;
+                        Image {
+                            width: 11px;
+                            height: 11px;
+                            source: Icons.star;
+                            colorize: Theme.brass;
+                            accessible-role: none;
+                        }
+                    }
+
+                    // Keeps the star beside the name rather than at the row's end.
+                    Rectangle {
+                        horizontal-stretch: 1;
+                    }
                 }
 
                 if root.item.subtitle != "": Text {
@@ -426,6 +446,16 @@ component UnlockedVault inherits VerticalLayout {
                     return accept;
                 }
                 reject
+            }
+        }
+
+        if App.folder-choices.length > 0: ComboBox {
+            width: 150px;
+            model: App.folder-choices;
+            current-index <=> App.folder-choice;
+            accessible-label: "Folder";
+            selected => {
+                Actions.choose-folder(self.current-index);
             }
         }
 

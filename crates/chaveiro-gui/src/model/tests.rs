@@ -148,13 +148,8 @@ fn an_unlocked_vault_lists_its_items_and_selects_the_first() {
     let view = model.view(now).vault;
     assert_eq!(view.screen, VaultScreen::Unlocked);
     assert_eq!((view.item_count, view.visible_count, view.selected_position), (42, 42, Some(0)));
-    assert_eq!(
-        view.detail.map(|detail| detail.name),
-        Some(
-            "A very long item name that goes on and on to see how the list and the detail elide it"
-                .to_owned()
-        )
-    );
+    // Favorites first: the first GitHub by id is one.
+    assert_eq!(view.detail.map(|detail| detail.name), Some("GitHub".to_owned()));
     assert!(
         model.apply(poll_once(&daemon), now).is_empty(),
         "(later polls): expected no new fetch"
@@ -733,6 +728,40 @@ fn an_event_that_replaces_the_vault_fetches_the_items_again() {
         model.apply(poll_once(&daemon), now).is_empty(),
         "(lock event, fetch in flight): expected no second fetch"
     );
+}
+
+#[test]
+fn favorites_lead_the_list_and_a_folder_choice_narrows_it() {
+    let (mut model, _, now) = unlocked_model();
+    let view = model.view(now).vault;
+    assert_eq!(
+        view.folder_choices,
+        ["All items", "Finance", "Home", "Personal", "Work", "No folder"],
+        "(standard fixture): expected its folders sorted, between all and none"
+    );
+    assert_eq!(view.folder_choice, 0);
+    let first = model.visible().first().and_then(|index| model.catalog().get(*index));
+    assert!(first.is_some_and(|item| item.favorite), "(listing): expected a favorite first");
+
+    model.choose_folder(4);
+    let view = model.view(now).vault;
+    assert_eq!(view.folder_choice, 4);
+    assert!(view.visible_count < view.item_count);
+    let all_work = model
+        .visible()
+        .iter()
+        .filter_map(|index| model.catalog().get(*index))
+        .all(|item| item.folder.as_deref() == Some("Work"));
+    assert!(all_work, "(folder Work): expected only its items");
+    model.set_query("zzz");
+    assert_eq!(
+        model.view(now).vault.empty_text,
+        "No item in Work matches “zzz”. Search looks at names, user names and websites."
+    );
+
+    // Out of range: nothing changes.
+    model.choose_folder(99);
+    assert_eq!(model.view(now).vault.folder_choice, 4);
 }
 
 #[test]

@@ -178,6 +178,11 @@ pub struct VaultView {
     pub selected_position: Option<usize>,
     /// The line shown where the list is empty.
     pub empty_text: String,
+    /// The choices of the folder filter, "All items" first; empty when the vault has no
+    /// folders and the filter is not shown.
+    pub folder_choices: Vec<String>,
+    /// The chosen one, as an index of `folder_choices`.
+    pub folder_choice: usize,
     /// The selected item.
     pub detail: Option<DetailView>,
 }

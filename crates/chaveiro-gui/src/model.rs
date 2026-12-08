@@ -19,7 +19,7 @@ use chaveiro_proto::{
     VaultChange, VaultFieldValue, VaultItem, VaultState, VaultStatus,
 };
 
-use crate::catalog::Catalog;
+use crate::catalog::{Catalog, FolderFilter};
 use crate::clipboard::{CLEAR_AFTER, ClearOutcome, ClipboardWatch, SecretClipboard};
 use crate::daemon::DaemonError;
 use crate::fields::{FieldLook, FieldSource, FieldSpec, fields_of, item_type_words};
@@ -194,6 +194,7 @@ pub struct AppModel {
     /// the daemon did by itself.
     items_synced_seconds_ago: Option<u64>,
     query: String,
+    folder: FolderFilter,
     /// Listing indices of the items that match the query, in display order.
     visible: Vec<usize>,
     selected: Option<String>,
@@ -231,6 +232,7 @@ impl AppModel {
             items_problem: None,
             items_synced_seconds_ago: None,
             query: String::new(),
+            folder: FolderFilter::All,
             visible: Vec::new(),
             selected: None,
             fields: Vec::new(),
@@ -475,7 +477,35 @@ impl AppModel {
         self.catalog = Catalog::new(items);
         self.catalog_generation += 1;
         self.items_problem = None;
+        // A folder emptied or renamed by the sync is not a filter to keep.
+        if !self.folder_choices().contains(&self.folder) {
+            self.folder = FolderFilter::All;
+        }
         self.refilter();
+    }
+
+    /// The filters the folder choice offers, in order: every item, each folder, and the
+    /// items in none. Empty for a vault without folders.
+    fn folder_choices(&self) -> Vec<FolderFilter> {
+        let (names, unfiled) = self.catalog.folders();
+        if names.is_empty() {
+            return Vec::new();
+        }
+        let mut choices = vec![FolderFilter::All];
+        choices.extend(names.into_iter().map(FolderFilter::Named));
+        if unfiled {
+            choices.push(FolderFilter::Unfiled);
+        }
+        choices
+    }
+
+    /// Lists only the items of the folder choice at `index`.
+    pub fn choose_folder(&mut self, index: usize) {
+        let Some(choice) = self.folder_choices().into_iter().nth(index) else { return };
+        if self.folder != choice {
+            self.folder = choice;
+            self.refilter();
+        }
     }
 
     fn vault_finished(
@@ -671,7 +701,7 @@ impl AppModel {
 
     /// Recomputes the visible items and keeps the selection on one of them.
     fn refilter(&mut self) {
-        self.visible = self.catalog.search(&self.query);
+        self.visible = self.catalog.search(&self.query, &self.folder);
         let still_visible = self
             .selected
             .as_deref()
@@ -1086,13 +1116,29 @@ impl AppModel {
             "The vault has no items. Add some in the web vault; they show up after the next sync."
                 .to_owned()
         } else if self.visible.is_empty() {
+            let place = match &self.folder {
+                FolderFilter::All => String::new(),
+                FolderFilter::Named(name) => format!(" in {name}"),
+                FolderFilter::Unfiled => " outside the folders".to_owned(),
+            };
             format!(
-                "No item matches “{}”. Search looks at names, user names and websites.",
+                "No item{place} matches “{}”. Search looks at names, user names and websites.",
                 self.query.trim()
             )
         } else {
             String::new()
         };
+        let choices = self.folder_choices();
+        let folder_choice =
+            choices.iter().position(|choice| *choice == self.folder).unwrap_or_default();
+        let folder_choices = choices
+            .into_iter()
+            .map(|choice| match choice {
+                FolderFilter::All => "All items".to_owned(),
+                FolderFilter::Named(name) => name,
+                FolderFilter::Unfiled => "No folder".to_owned(),
+            })
+            .collect();
         VaultView {
             screen,
             heading,
@@ -1115,6 +1161,8 @@ impl AppModel {
             visible_count: self.visible.len(),
             selected_position: self.selected_position(),
             empty_text,
+            folder_choices,
+            folder_choice,
             detail: self.detail_view(now),
         }
     }

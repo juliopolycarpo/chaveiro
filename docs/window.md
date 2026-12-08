@@ -32,9 +32,11 @@ to show its dialog). Clicking that line lists them.
 - an **Unlock** button, for a vault that is logged in and locked.
 - the items, beside the selected item's fields.
 
-The list searches as you type, in the window: names, user names and websites, in any case,
-every word anywhere. Names that start with what you typed come first; the rest follow by
-name. Nothing is sent to the agent per keystroke.
+Favorites come first, marked with a star, then the rest by name. The list searches as you
+type, in the window: names, user names and websites, in any case, every word anywhere.
+Names that start with what you typed come first; the rest keep the list's order. Nothing is
+sent to the agent per keystroke. A vault with folders gets a folder choice beside the
+search, which narrows the list and the search to one folder, or to the items in none.
 
 The fields of an item are those the command line names (see
 [`chaveiro vault get`](command-line.md)): user name, password, one-time code, website and

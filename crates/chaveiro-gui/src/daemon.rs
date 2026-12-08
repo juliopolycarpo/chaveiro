@@ -11,7 +11,7 @@ use std::io;
 
 use chaveiro_platform::ipc::Stream;
 use chaveiro_platform::paths::Endpoint;
-use chaveiro_proto::{CallError, Client, ControlError, Request, Response};
+use chaveiro_proto::{CallError, Client, ControlError, Event, Request, Response, Watch};
 
 /// Why a request got no answer to use.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -55,6 +55,28 @@ pub trait Daemon: Send + Sync {
     ///
     /// See [`DaemonError`].
     fn call(&self, request: &Request) -> Result<Response, DaemonError>;
+
+    /// Subscribes to the daemon's events on a connection of its own. A daemon older than
+    /// events refuses with [`chaveiro_proto::ErrorCode::UnknownRequest`].
+    ///
+    /// # Errors
+    ///
+    /// See [`DaemonError`].
+    fn watch(&self) -> Result<Box<dyn EventFeed>, DaemonError>;
+}
+
+/// The events of one subscription, in the order the daemon sent them.
+pub trait EventFeed: Send {
+    /// Whether the daemon took this process for the window it started itself.
+    fn is_window(&self) -> bool;
+
+    /// Waits for the next event. `Ok(None)` when the daemon ended the subscription: it
+    /// stopped, or it dropped a subscriber that fell behind.
+    ///
+    /// # Errors
+    ///
+    /// The connection failed, or an event could not be read.
+    fn next_event(&mut self) -> Result<Option<Event>, DaemonError>;
 }
 
 /// The running agent, reached over its control endpoint.
@@ -79,9 +101,39 @@ impl Daemon for ControlDaemon {
     fn call(&self, request: &Request) -> Result<Response, DaemonError> {
         let stream = Stream::connect(&self.endpoint)
             .map_err(|error| connect_error(&self.endpoint, &error))?;
-        Client::new(stream).call(request).map_err(|error| match error {
-            CallError::Refused(refusal) => DaemonError::Refused(refusal),
-            other => DaemonError::Failed(other.to_string()),
+        Client::new(stream).call(request).map_err(call_error)
+    }
+
+    fn watch(&self) -> Result<Box<dyn EventFeed>, DaemonError> {
+        let stream = Stream::connect(&self.endpoint)
+            .map_err(|error| connect_error(&self.endpoint, &error))?;
+        let watch = Client::new(stream).watch().map_err(call_error)?;
+        Ok(Box::new(ControlEventFeed { watch }))
+    }
+}
+
+fn call_error(error: CallError) -> DaemonError {
+    match error {
+        CallError::Refused(refusal) => DaemonError::Refused(refusal),
+        other => DaemonError::Failed(other.to_string()),
+    }
+}
+
+/// A subscription over the control endpoint.
+struct ControlEventFeed {
+    watch: Watch<Stream>,
+}
+
+impl EventFeed for ControlEventFeed {
+    fn is_window(&self) -> bool {
+        self.watch.is_window()
+    }
+
+    fn next_event(&mut self) -> Result<Option<Event>, DaemonError> {
+        self.watch.next_event().map_err(|error| {
+            DaemonError::Failed(format!(
+                "(control events): expected the next event | received: {error}"
+            ))
         })
     }
 }
@@ -120,6 +172,18 @@ mod tests {
                 assert_eq!(endpoint, missing_endpoint().to_string());
             }
             other => panic!("expected NotRunning | received: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_watch_without_an_agent_says_it_is_not_running() {
+        let daemon = ControlDaemon::new(missing_endpoint());
+        match daemon.watch() {
+            Err(DaemonError::NotRunning { endpoint }) => {
+                assert_eq!(endpoint, missing_endpoint().to_string());
+            }
+            Err(other) => panic!("(watch): expected NotRunning | received: {other:?}"),
+            Ok(_) => panic!("(watch): expected NotRunning | received: a subscription"),
         }
     }
 

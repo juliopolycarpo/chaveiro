@@ -693,12 +693,79 @@ fn a_copy_that_fails_says_why() {
 #[test]
 fn the_poll_cadence_follows_the_keyboard_focus() {
     let (mut model, _, _) = new_model();
-    assert_eq!(model.poll_cadence(), POLL_FOCUSED);
+    assert_eq!(model.poll_cadence(), Some(POLL_FOCUSED));
     assert!(model.focus_changed(false).is_empty());
-    assert_eq!(model.poll_cadence(), POLL_UNFOCUSED);
+    assert_eq!(model.poll_cadence(), Some(POLL_UNFOCUSED));
     assert_eq!(model.focus_changed(true), [Effect::PollNow]);
     assert_eq!(model.select_section(Section::SshKeys), [Effect::PollNow]);
     assert_eq!(model.section(), Section::SshKeys);
+}
+
+#[test]
+fn with_events_the_window_polls_only_when_told_and_falls_back_without_them() {
+    let (mut model, _, now) = new_model();
+    assert_eq!(model.apply(Event::Watching { window: false }, now), [Effect::PollNow]);
+    assert_eq!(model.poll_cadence(), Some(POLL_WATCHING_FOCUSED));
+    model.focus_changed(false);
+    assert_eq!(model.poll_cadence(), None, "(unfocused, watching): expected no timed poll");
+    assert_eq!(model.apply(Event::Changed(DaemonEvent::SshKeys), now), [Effect::PollNow]);
+    assert_eq!(model.apply(Event::WatchEnded, now), [Effect::PollNow]);
+    assert_eq!(model.poll_cadence(), Some(POLL_UNFOCUSED));
+    assert!(model.apply(Event::WatchUnsupported, now).is_empty());
+    assert_eq!(model.poll_cadence(), Some(POLL_UNFOCUSED));
+}
+
+#[test]
+fn an_event_that_replaces_the_vault_fetches_the_items_again() {
+    let (mut model, _, now) = unlocked_model();
+    let daemon = fixture("vault");
+    model.apply(Event::Watching { window: false }, now);
+    assert!(
+        model.apply(poll_once(&daemon), now).is_empty(),
+        "(poll without a change): expected no fetch"
+    );
+    let replaced = Event::Changed(DaemonEvent::Vault { change: VaultChange::Replaced });
+    assert_eq!(model.apply(replaced, now), [Effect::PollNow]);
+    assert_eq!(model.apply(poll_once(&daemon), now), [Effect::Run(Job::FetchItems)]);
+    let locked = Event::Changed(DaemonEvent::Vault { change: VaultChange::Locked });
+    assert_eq!(model.apply(locked, now), [Effect::PollNow]);
+    assert!(
+        model.apply(poll_once(&daemon), now).is_empty(),
+        "(lock event, fetch in flight): expected no second fetch"
+    );
+}
+
+#[test]
+fn a_raise_brings_the_window_forward() {
+    let (mut model, _, now) = new_model();
+    assert_eq!(model.apply(Event::Changed(DaemonEvent::Raise), now), [Effect::Raise]);
+}
+
+#[test]
+fn the_daemons_window_closes_when_its_daemon_is_gone_or_forgets_it() {
+    let (mut gone, _, now) = new_model();
+    gone.apply(Event::Watching { window: true }, now);
+    gone.apply(Event::Changed(DaemonEvent::Stopping), now);
+    assert_eq!(gone.apply(Event::WatchEnded, now), [Effect::PollNow]);
+    let not_running = DaemonError::NotRunning { endpoint: "e".into() };
+    assert_eq!(gone.apply(Event::WatchFailed { error: not_running.clone() }, now), [Effect::Close]);
+
+    let (mut forgotten, _, now) = new_model();
+    forgotten.apply(Event::Watching { window: true }, now);
+    forgotten.apply(Event::WatchEnded, now);
+    assert_eq!(forgotten.apply(Event::Watching { window: false }, now), [Effect::Close]);
+
+    // Dropped as a slow subscriber, and taken back as the window: it stays.
+    let (mut dropped, _, now) = new_model();
+    dropped.apply(Event::Watching { window: true }, now);
+    dropped.apply(Event::WatchEnded, now);
+    assert_eq!(dropped.apply(Event::Watching { window: true }, now), [Effect::PollNow]);
+
+    // A window the user started stays when the agent goes, and says so.
+    let (mut ordinary, _, now) = new_model();
+    ordinary.apply(Event::Watching { window: false }, now);
+    ordinary.apply(Event::WatchEnded, now);
+    assert!(ordinary.apply(Event::WatchFailed { error: not_running }, now).is_empty());
 }
 
 #[test]

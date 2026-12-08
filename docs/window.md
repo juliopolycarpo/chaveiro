@@ -6,8 +6,17 @@ what it shows, and the agent decides what to release. The master password is nev
 this window; logging in and unlocking open the agent's own [dialog](approval-dialog.md).
 
 ```sh
-target/release/chaveiro-gui
+chaveiro gui
 ```
+
+`chaveiro gui` asks the agent to open its window, or to bring it forward if it is open. The
+agent starts `chaveiro-gui` from the directory it runs from, and treats that one process as
+its own: a field behind `cli_gate = "confirm"` shows in it without the dialog, because the
+click in the window is the confirmation. [Security](security.md#the-agents-window) says why
+that holds and where it stops. Starting `chaveiro-gui` by hand gives an ordinary client,
+which gets the dialog like the `chaveiro` command. When the agent stops, the window it
+started takes any secret it copied off the clipboard and closes; a window started by hand
+stays and waits for the agent.
 
 ## What it shows
 
@@ -105,6 +114,12 @@ The window says so, how to start it, and where it looked. It keeps asking every 
 answers. Nothing the window does waits on the agent: every request runs off the window's
 thread.
 
+While the agent runs, the window does not ask on a timer. It holds a subscription to the
+agent's events, and the agent says when the vault, a key or its configuration changed; the
+window reads again only what changed. With the keyboard it also reads the status once a
+minute, to keep "synced 5 minutes ago" and the keys' remaining time current. An agent older
+than events gets asked every 3 seconds, or every 15 without the keyboard.
+
 ## Trying it without an agent
 
 `chaveiro-gui --fixture <dir>` runs the window on canned data instead of the agent. The
@@ -117,6 +132,7 @@ state:
 | `locked`, `logged-out` | The vault locked; no account on the device and no email configured |
 | `sync-problem` | A sync that fails, and a key file the agent cannot read |
 | `absent` | No agent |
+| `old-agent` | An agent older than events, which the window polls |
 | `no-vault` | An agent without a vault or keys, and without a way to show its dialog |
 | `large` | 5,000 items |
 

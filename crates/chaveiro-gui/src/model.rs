@@ -15,8 +15,8 @@
 use std::time::{Duration, Instant};
 
 use chaveiro_proto::{
-    DaemonStatus, ErrorCode, Response, SecretText, SshKey, SshKeyState, VaultFieldValue, VaultItem,
-    VaultState, VaultStatus,
+    DaemonStatus, ErrorCode, Event as DaemonEvent, Response, SecretText, SshKey, SshKeyState,
+    VaultChange, VaultFieldValue, VaultItem, VaultState, VaultStatus,
 };
 
 use crate::catalog::Catalog;
@@ -47,11 +47,34 @@ pub const WAITING_NOTE_AFTER: Duration = Duration::from_millis(300);
 /// How long a passing message stays: "Copied user name", "Synced".
 pub const PASSING_FOR: Duration = Duration::from_secs(3);
 
-/// How often the daemon is asked how it is doing while the window has the keyboard.
+/// How often the daemon is asked how it is doing while the window has the keyboard, when
+/// it sends no events.
 pub const POLL_FOCUSED: Duration = Duration::from_secs(3);
 
 /// How often while it does not.
 pub const POLL_UNFOCUSED: Duration = Duration::from_secs(15);
+
+/// How often while the daemon sends events and the window has the keyboard: only to keep
+/// "synced 5 minutes ago" and the keys' remaining time current. Without the keyboard the
+/// window asks only when an event says something changed.
+pub const POLL_WATCHING_FOCUSED: Duration = Duration::from_secs(60);
+
+/// Whether the window hears the daemon's events.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Watch {
+    /// No subscription has been tried yet, or the last try failed.
+    Off,
+    /// A subscription is open.
+    Open {
+        /// The daemon took this process for the window it started.
+        window: bool,
+    },
+    /// The subscription of the daemon's own window ended; the next try says whether the
+    /// daemon still takes this process for its window.
+    WindowLost,
+    /// The daemon is older than events.
+    Unsupported,
+}
 
 /// The two sections of the window.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -94,6 +117,11 @@ pub enum Effect {
     Run(Job),
     /// Ask the daemon how it is doing now rather than at the next poll.
     PollNow,
+    /// Bring the window to the front: `chaveiro gui` found it open.
+    Raise,
+    /// Take any copied secret off the clipboard and close: this was the daemon's window,
+    /// and the daemon is gone or no longer takes it for its window.
+    Close,
 }
 
 /// One line the window shows for a while, or until the next action.
@@ -149,6 +177,9 @@ struct FieldRequest {
 /// The window's state. See the [module documentation](self).
 pub struct AppModel {
     connection: Connection,
+    watch: Watch,
+    /// An event said the vault's items changed: fetch them at the next poll.
+    items_stale: bool,
     status: Option<Box<DaemonStatus>>,
     keys: Vec<SshKey>,
     section: Section,
@@ -188,6 +219,8 @@ impl AppModel {
     pub fn new(clipboard: Box<dyn SecretClipboard>) -> Self {
         Self {
             connection: Connection::Connecting,
+            watch: Watch::Off,
+            items_stale: false,
             status: None,
             keys: Vec::new(),
             section: Section::Vault,
@@ -255,10 +288,16 @@ impl AppModel {
         self.section
     }
 
-    /// How often to poll the daemon now.
+    /// How often to poll the daemon now; `None` to poll only when an event or an action
+    /// asks for it.
     #[must_use]
-    pub const fn poll_cadence(&self) -> Duration {
-        if self.focused { POLL_FOCUSED } else { POLL_UNFOCUSED }
+    pub const fn poll_cadence(&self) -> Option<Duration> {
+        match (self.watch, self.focused) {
+            (Watch::Open { .. }, true) => Some(POLL_WATCHING_FOCUSED),
+            (Watch::Open { .. }, false) => None,
+            (_, true) => Some(POLL_FOCUSED),
+            (_, false) => Some(POLL_UNFOCUSED),
+        }
     }
 
     fn selected_item(&self) -> Option<&VaultItem> {
@@ -285,6 +324,52 @@ impl AppModel {
                 Vec::new()
             }
             Event::Finished { job, outcome, took } => self.finished(job, outcome, took, now),
+            Event::Watching { window } => {
+                if self.watch == Watch::WindowLost && !window {
+                    // A daemon that started again knows nothing of this process: the
+                    // window it trusted is gone, and an ordinary one stays behind.
+                    return vec![Effect::Close];
+                }
+                self.watch = Watch::Open { window };
+                // Whatever changed while nobody listened.
+                vec![Effect::PollNow]
+            }
+            Event::Changed(event) => self.daemon_changed(&event),
+            Event::WatchEnded => {
+                self.watch = match self.watch {
+                    Watch::Open { window: true } => Watch::WindowLost,
+                    _ => Watch::Off,
+                };
+                vec![Effect::PollNow]
+            }
+            Event::WatchFailed { .. } => {
+                if self.watch == Watch::WindowLost {
+                    return vec![Effect::Close];
+                }
+                self.watch = Watch::Off;
+                Vec::new()
+            }
+            Event::WatchUnsupported => {
+                self.watch = Watch::Unsupported;
+                Vec::new()
+            }
+        }
+    }
+
+    /// An event of the daemon: read again what it says changed.
+    fn daemon_changed(&mut self, event: &DaemonEvent) -> Vec<Effect> {
+        match event {
+            DaemonEvent::Raise => vec![Effect::Raise],
+            DaemonEvent::Vault { change: VaultChange::Locked | VaultChange::SyncFailed }
+            | DaemonEvent::SshKeys
+            | DaemonEvent::Reloaded
+            | DaemonEvent::Stopping => vec![Effect::PollNow],
+            // Unlocked, replaced, or a change this window does not know: the items may
+            // differ from the ones on screen.
+            DaemonEvent::Vault { .. } | DaemonEvent::Other => {
+                self.items_stale = true;
+                vec![Effect::PollNow]
+            }
         }
     }
 
@@ -308,8 +393,9 @@ impl AppModel {
         };
         // A fetch that failed is tried again at the next poll.
         let never_fetched = self.catalog_generation == 0;
-        if !self.items_loading && (never_fetched || resynced) {
+        if !self.items_loading && (never_fetched || resynced || self.items_stale) {
             self.items_loading = true;
+            self.items_stale = false;
             self.items_synced_seconds_ago = vault.synced_seconds_ago;
             return vec![Effect::Run(Job::FetchItems)];
         }
@@ -324,6 +410,7 @@ impl AppModel {
         self.catalog = Catalog::default();
         self.catalog_generation = 0;
         self.items_loading = false;
+        self.items_stale = false;
         self.items_problem = None;
         self.items_synced_seconds_ago = None;
         self.visible.clear();

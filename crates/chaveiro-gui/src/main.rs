@@ -25,7 +25,7 @@ use chaveiro_gui::fixture::FixtureDaemon;
 use chaveiro_gui::model::{self, AppModel, Effect, Section};
 use chaveiro_gui::rows::FilteredRows;
 use chaveiro_gui::view::{self, ConnectionView, Tone, VaultScreen, View};
-use chaveiro_gui::worker::{self, Event, EventSink, FieldPurpose, Poller};
+use chaveiro_gui::worker::{self, Event, EventSink, FieldPurpose, Poller, Watcher};
 use chaveiro_platform::memory::{HardeningScope, harden_process};
 use chaveiro_platform::paths::Paths;
 use chaveiro_proto::VaultItemType;
@@ -108,7 +108,8 @@ fn open(fixture: Option<&Path>, scheme: Option<Scheme>) -> Result<(), String> {
     });
     let model = AppModel::new(Box::new(SystemClipboard::new()));
     let poller = Poller::start(Arc::clone(&daemon), Arc::clone(&sink), model.poll_cadence())?;
-    let shell = Rc::new(Shell::new(window.as_weak(), model, daemon, sink, poller));
+    let watcher = Watcher::start(Arc::clone(&daemon), Arc::clone(&sink))?;
+    let shell = Rc::new(Shell::new(window.as_weak(), model, daemon, sink, (poller, watcher)));
     shell.install_models(&window);
     SHELL.with(|cell| cell.replace(Some(Rc::clone(&shell))));
     connect_actions(&window);
@@ -221,7 +222,9 @@ struct Shell {
     sink: EventSink,
     /// Dropped when the window closes, which ends the polling thread.
     poller: RefCell<Option<Poller>>,
-    cadence: Cell<Duration>,
+    /// Holds the subscription to the daemon's events for as long as the process runs.
+    _watcher: Watcher,
+    cadence: Cell<Option<Duration>>,
     timer: Timer,
     items: Rc<FilteredRows<ui::ItemRow>>,
     /// The catalog generation `items` was built from.
@@ -239,7 +242,7 @@ impl Shell {
         model: AppModel,
         daemon: Arc<dyn Daemon>,
         sink: EventSink,
-        poller: Poller,
+        (poller, watcher): (Poller, Watcher),
     ) -> Self {
         Self {
             window,
@@ -248,6 +251,7 @@ impl Shell {
             daemon,
             sink,
             poller: RefCell::new(Some(poller)),
+            _watcher: watcher,
             timer: Timer::default(),
             items: Rc::new(FilteredRows::default()),
             items_generation: Cell::new(u64::MAX),
@@ -299,12 +303,44 @@ impl Shell {
                         poller.poll_now();
                     }
                 }
+                Effect::Raise => self.raise(),
+                Effect::Close => {
+                    // Nothing this window copied outlives it: the daemon that would have
+                    // started it again is gone.
+                    self.model.borrow_mut().clear_clipboard_now();
+                    if let Some(window) = self.window.upgrade() {
+                        let _ = window.hide();
+                    }
+                    self.close();
+                }
             }
         }
     }
 
+    /// Brings the window to the front, out of the taskbar or the dock if it was there.
+    /// The system may only flash it, when another program has the keyboard.
+    fn raise(&self) {
+        let Some(window) = self.window.upgrade() else { return };
+        // Closed, but kept for a secret on the clipboard: the daemon still counts it as its
+        // window, so `chaveiro gui` opens it again rather than a second one.
+        if self.closing.replace(false) {
+            let cadence = self.model.borrow().poll_cadence();
+            self.cadence.set(cadence);
+            match Poller::start(Arc::clone(&self.daemon), Arc::clone(&self.sink), cadence) {
+                Ok(poller) => drop(self.poller.replace(Some(poller))),
+                Err(message) => eprintln!("chaveiro-gui: {message}"),
+            }
+        }
+        let _ = window.show();
+        let _ = window.window().with_winit_window(|winit_window| {
+            winit_window.set_minimized(false);
+            winit_window.focus_window();
+        });
+    }
+
     /// The window was closed. A copied secret still on the clipboard keeps the process,
-    /// with no window, until its time is up.
+    /// with no window, until its time is up. The subscription stays meanwhile, so the
+    /// daemon can raise its window again.
     fn close(&self) {
         self.closing.set(true);
         self.poller.replace(None);

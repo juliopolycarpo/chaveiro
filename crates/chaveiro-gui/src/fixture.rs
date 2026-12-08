@@ -3,7 +3,8 @@
 //! [`FixtureDaemon`]: a daemon made of JSON files, for `chaveiro-gui --fixture <dir>`.
 //!
 //! It answers the control requests the window sends from canned data and keeps the state
-//! a session changes (a lock, an unlock, a sync) in memory. Nothing is written back. The
+//! a session changes (a lock, an unlock, a sync) in memory, and tells subscriptions about
+//! each change with the events the daemon sends. Nothing is written back. The
 //! directories under `fixtures/` in this crate are the scenarios: a vault of some forty
 //! items, a locked and a logged-out one, a failing sync, an absent agent, and five
 //! thousand items for performance.
@@ -23,18 +24,19 @@
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Mutex, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use chaveiro_proto::{
-    ControlError, DaemonStatus, ErrorCode, Request, Response, SecretText, SshKey, SshKeyState,
-    VaultFieldValue, VaultItem, VaultItemType, VaultState, VaultStatus,
+    ControlError, DaemonStatus, ErrorCode, Event, Request, Response, SecretText, SshKey,
+    SshKeyState, VaultChange, VaultFieldValue, VaultItem, VaultItemType, VaultState, VaultStatus,
 };
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 
-use crate::daemon::{Daemon, DaemonError};
+use crate::daemon::{Daemon, DaemonError, EventFeed};
 use crate::fields::{FieldSource, fields_of};
 
 /// How a scenario differs from the data its files hold. Every field is optional.
@@ -63,6 +65,11 @@ pub struct Scenario {
     pub gate: Option<String>,
     /// Fields whose dialog the user denies.
     pub deny_fields: Vec<String>,
+    /// Behave as a daemon older than events: `watch` is a request it does not know, so the
+    /// window falls back to polling.
+    pub without_events: bool,
+    /// Subscriptions say this process is the window the daemon started.
+    pub as_window: bool,
 }
 
 /// The canned data and what the session changed in it.
@@ -75,6 +82,8 @@ struct FixtureState {
     /// When the copy of the vault was last brought from the server, for `synced_seconds_ago`.
     synced_at: Option<Instant>,
     started: Instant,
+    /// The open subscriptions. One whose receiving end is gone is dropped at the next event.
+    subscribers: Vec<Sender<Event>>,
 }
 
 /// A daemon that answers from a scenario directory. See the [module documentation](self).
@@ -232,12 +241,29 @@ impl FixtureDaemon {
         let started = now.checked_sub(Duration::from_secs(status.uptime_seconds)).unwrap_or(now);
         Ok(Self {
             scenario,
-            state: Mutex::new(FixtureState { status, keys, items, secrets, synced_at, started }),
+            state: Mutex::new(FixtureState {
+                status,
+                keys,
+                items,
+                secrets,
+                synced_at,
+                started,
+                subscribers: Vec::new(),
+            }),
         })
     }
 
     fn state(&self) -> std::sync::MutexGuard<'_, FixtureState> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Sends `event` to every subscription, as the daemon does after a change.
+    fn publish(&self, event: &Event) {
+        self.state().subscribers.retain(|subscriber| subscriber.send(event.clone()).is_ok());
+    }
+
+    fn publish_vault(&self, change: VaultChange) {
+        self.publish(&Event::Vault { change });
     }
 
     /// Waits as long as the scenario says a dialog of the daemon takes to be answered.
@@ -294,6 +320,7 @@ impl FixtureDaemon {
                 vault.state = VaultState::Unlocked;
                 *synced_at = Some(Instant::now());
             });
+            self.publish_vault(VaultChange::Unlocked);
         }
         self.vault_status().map(Response::Vault)
     }
@@ -320,6 +347,7 @@ impl FixtureDaemon {
             vault.reason = None;
             *synced_at = Some(Instant::now());
         });
+        self.publish_vault(VaultChange::Replaced);
         self.vault_status().map(Response::Vault)
     }
 
@@ -327,6 +355,7 @@ impl FixtureDaemon {
         self.require_state(VaultState::Unlocked, "sync")?;
         thread::sleep(Duration::from_millis(self.scenario.sync_ms));
         if let Some(problem) = &self.scenario.sync_problem {
+            self.publish_vault(VaultChange::SyncFailed);
             return Err(DaemonError::Refused(ControlError::new(
                 ErrorCode::Failed,
                 problem.clone(),
@@ -336,6 +365,7 @@ impl FixtureDaemon {
             vault.sync_problem = None;
             *synced_at = Some(Instant::now());
         });
+        self.publish_vault(VaultChange::Replaced);
         self.vault_status().map(Response::Vault)
     }
 
@@ -358,6 +388,10 @@ impl FixtureDaemon {
                 key.state = SshKeyState::Locked;
                 locked += 1;
             }
+        }
+        drop(state);
+        if locked > 0 {
+            self.publish(&Event::SshKeys);
         }
         Ok(Response::SshLocked { locked })
     }
@@ -382,6 +416,8 @@ impl FixtureDaemon {
             });
         }
         key.state = SshKeyState::Unlocked { remaining_seconds: Some(KEPT_SECONDS) };
+        drop(state);
+        self.publish(&Event::SshKeys);
         Ok(Response::SshUnlocked {
             key: name.to_owned(),
             already: false,
@@ -506,17 +542,54 @@ impl FixtureDaemon {
     }
 }
 
-impl Daemon for FixtureDaemon {
-    fn call(&self, request: &Request) -> Result<Response, DaemonError> {
-        if self.scenario.absent {
-            // Where the agent of the fixtures' user, ana, would listen.
-            let endpoint = if cfg!(windows) {
-                r"\\.\pipe\chaveiro-ana-control"
-            } else {
-                "/run/user/1000/chaveiro/control.sock"
-            };
-            return Err(DaemonError::NotRunning { endpoint: endpoint.to_owned() });
+/// One subscription to a [`FixtureDaemon`]. It ends when the daemon stops.
+struct FixtureEventFeed {
+    events: Receiver<Event>,
+    window: bool,
+}
+
+impl EventFeed for FixtureEventFeed {
+    fn is_window(&self) -> bool {
+        self.window
+    }
+
+    fn next_event(&mut self) -> Result<Option<Event>, DaemonError> {
+        Ok(self.events.recv().ok())
+    }
+}
+
+impl FixtureDaemon {
+    /// Fails as a missing agent does, when the scenario has none.
+    fn require_agent(&self) -> Result<(), DaemonError> {
+        if !self.scenario.absent {
+            return Ok(());
         }
+        // Where the agent of the fixtures' user, ana, would listen.
+        let endpoint = if cfg!(windows) {
+            r"\\.\pipe\chaveiro-ana-control"
+        } else {
+            "/run/user/1000/chaveiro/control.sock"
+        };
+        Err(DaemonError::NotRunning { endpoint: endpoint.to_owned() })
+    }
+}
+
+impl Daemon for FixtureDaemon {
+    fn watch(&self) -> Result<Box<dyn EventFeed>, DaemonError> {
+        self.require_agent()?;
+        if self.scenario.without_events {
+            return Err(refusal(
+                ErrorCode::UnknownRequest,
+                "(control request): expected one this daemon knows | received: \"watch\"",
+            ));
+        }
+        let (sender, events) = mpsc::channel();
+        self.state().subscribers.push(sender);
+        Ok(Box::new(FixtureEventFeed { events, window: self.scenario.as_window }))
+    }
+
+    fn call(&self, request: &Request) -> Result<Response, DaemonError> {
+        self.require_agent()?;
         match request {
             Request::Status => Ok(self.status()),
             Request::SshKeys => Ok(Response::SshKeys { keys: self.state().keys.clone() }),
@@ -524,6 +597,7 @@ impl Daemon for FixtureDaemon {
             Request::SshUnlock { key, .. } => self.unlock_key(key),
             Request::Reload => {
                 let keys = u32::try_from(self.state().keys.len()).unwrap_or(u32::MAX);
+                self.publish(&Event::Reloaded);
                 Ok(Response::Reloaded { keys, problems: Vec::new() })
             }
             Request::AuditTail { .. } => Ok(Response::AuditTail { records: Vec::new() }),
@@ -532,6 +606,7 @@ impl Daemon for FixtureDaemon {
             Request::VaultLock => {
                 self.require_state(VaultState::Locked, "lock")?;
                 self.set_vault(|vault, _| vault.state = VaultState::Locked);
+                self.publish_vault(VaultChange::Locked);
                 self.vault_status().map(Response::Vault)
             }
             Request::VaultLogin { email, .. } => self.login(email.as_deref()),
@@ -541,14 +616,25 @@ impl Daemon for FixtureDaemon {
                     vault.account = None;
                     *synced_at = None;
                 });
+                self.publish_vault(VaultChange::Replaced);
                 self.vault_status().map(Response::Vault)
             }
             Request::VaultSync => self.sync(),
             Request::VaultItems { search, .. } => self.items(search.as_deref()),
             Request::VaultGet { item, field, .. } => self.field(item, field),
-            Request::Stop => Ok(Response::Stopping),
-            // The window asking is the only window a fixture has.
-            Request::OpenWindow => Ok(Response::WindowOpened { already: true }),
+            Request::Stop => {
+                // The daemon says it ends, then its connections close.
+                self.publish(&Event::Stopping);
+                self.state().subscribers.clear();
+                Ok(Response::Stopping)
+            }
+            // The window asking is the only window a fixture has: it comes to the front.
+            Request::OpenWindow => {
+                if self.scenario.as_window {
+                    self.publish(&Event::Raise);
+                }
+                Ok(Response::WindowOpened { already: true })
+            }
             // A subscription takes a connection of its own, which a call does not have.
             Request::Watch => Err(refusal(
                 ErrorCode::Failed,
@@ -814,6 +900,71 @@ mod tests {
             open("vault").call(&Request::OpenWindow),
             Ok(Response::WindowOpened { already: true })
         );
+    }
+
+    fn next_of(feed: &mut dyn EventFeed) -> Option<Event> {
+        match feed.next_event() {
+            Ok(event) => event,
+            Err(error) => {
+                panic!("(fixture events): expected an event or the end | received: {error}")
+            }
+        }
+    }
+
+    #[test]
+    fn a_subscription_hears_each_change_and_ends_when_the_daemon_stops() {
+        let daemon = quick(Scenario::default());
+        let Ok(mut feed) = daemon.watch() else { panic!("(watch): expected a subscription") };
+        assert!(!feed.is_window(), "(watch): expected an ordinary client by default");
+        daemon.call(&Request::VaultLock).unwrap();
+        daemon.call(&Request::VaultUnlock).unwrap();
+        daemon.call(&Request::VaultSync).unwrap();
+        daemon.call(&Request::SshLock { key: None }).unwrap();
+        daemon.call(&Request::Reload).unwrap();
+        // A raise is for the daemon's window only.
+        daemon.call(&Request::OpenWindow).unwrap();
+        daemon.call(&Request::Stop).unwrap();
+        let heard: Vec<Option<Event>> = (0..7).map(|_| next_of(feed.as_mut())).collect();
+        assert_eq!(
+            heard,
+            [
+                Some(Event::Vault { change: VaultChange::Locked }),
+                Some(Event::Vault { change: VaultChange::Unlocked }),
+                Some(Event::Vault { change: VaultChange::Replaced }),
+                Some(Event::SshKeys),
+                Some(Event::Reloaded),
+                Some(Event::Stopping),
+                None,
+            ]
+        );
+    }
+
+    #[test]
+    fn the_window_scenario_is_raised_and_a_failing_sync_says_so() {
+        let daemon = quick(Scenario {
+            as_window: true,
+            sync_problem: Some("server down".into()),
+            ..Scenario::default()
+        });
+        let Ok(mut feed) = daemon.watch() else { panic!("(watch): expected a subscription") };
+        assert!(feed.is_window());
+        daemon.call(&Request::OpenWindow).unwrap();
+        assert!(daemon.call(&Request::VaultSync).is_err());
+        assert_eq!(next_of(feed.as_mut()), Some(Event::Raise));
+        assert_eq!(next_of(feed.as_mut()), Some(Event::Vault { change: VaultChange::SyncFailed }));
+    }
+
+    #[test]
+    fn a_daemon_older_than_events_does_not_know_watch_and_an_absent_one_is_not_running() {
+        let old = quick(Scenario { without_events: true, ..Scenario::default() });
+        match old.watch() {
+            Err(DaemonError::Refused(refusal)) => {
+                assert_eq!(refusal.code, ErrorCode::UnknownRequest);
+            }
+            Err(other) => panic!("(watch): expected UnknownRequest | received: {other:?}"),
+            Ok(_) => panic!("(watch): expected UnknownRequest | received: a subscription"),
+        }
+        assert!(matches!(open("absent").watch(), Err(DaemonError::NotRunning { .. })));
     }
 
     #[test]

@@ -2,9 +2,10 @@
 
 //! Talking to the daemon off the window's thread.
 //!
-//! The window never waits on the daemon. A [`Poller`] thread asks how the daemon is doing at
-//! a cadence the window sets, and every action the user takes runs as a [`Job`] on a
-//! thread of its own: an unlock or a field behind a confirmation can take as long as the
+//! The window never waits on the daemon. A [`Watcher`] thread holds a subscription to the
+//! daemon's events, and a [`Poller`] thread asks how the daemon is doing when an event says
+//! something changed, or at a cadence the window sets when the daemon sends no events.
+//! Every action the user takes runs as a [`Job`] on a thread of its own: an unlock or a field behind a confirmation can take as long as the
 //! user takes to answer the daemon's dialog. Results come back as [`Event`]s through a
 //! sink, which the executable points at the window's event loop and tests at a channel.
 //! Plain threads and channels: there is no async runtime in the workspace.
@@ -14,7 +15,7 @@ use std::sync::mpsc::{self, RecvTimeoutError, Sender};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use chaveiro_proto::{DaemonStatus, Request, Response, SshKey};
+use chaveiro_proto::{DaemonStatus, ErrorCode, Event as DaemonEvent, Request, Response, SshKey};
 
 use crate::daemon::{Daemon, DaemonError};
 
@@ -107,6 +108,23 @@ pub enum Event {
         /// be answered was released without one.
         took: Duration,
     },
+    /// A subscription to the daemon's events is open.
+    Watching {
+        /// The daemon took this process for the window it started.
+        window: bool,
+    },
+    /// The daemon sent an event.
+    Changed(DaemonEvent),
+    /// The subscription ended: the daemon stopped, or dropped this subscriber. The
+    /// [`Watcher`] subscribes again shortly.
+    WatchEnded,
+    /// Subscribing failed; the [`Watcher`] tries again later.
+    WatchFailed {
+        /// Why.
+        error: DaemonError,
+    },
+    /// The daemon is older than events. The [`Watcher`] has ended; polling is all there is.
+    WatchUnsupported,
 }
 
 /// Asks the daemon how it is doing, and returns the event that says so.
@@ -151,17 +169,18 @@ pub fn start_job(daemon: &Arc<dyn Daemon>, job: Job, sink: &EventSink) {
 
 enum PollerControl {
     Now,
-    Cadence(Duration),
+    Cadence(Option<Duration>),
 }
 
 /// A thread that polls the daemon. It polls once at start, then every cadence, and at once
-/// when asked. It ends when the `Poller` is dropped.
+/// when asked. Without a cadence it polls only when asked, and sleeps meanwhile. It ends
+/// when the `Poller` is dropped.
 pub struct Poller {
     control: Sender<PollerControl>,
 }
 
 impl Poller {
-    /// Starts polling `daemon` every `cadence`.
+    /// Starts polling `daemon` every `cadence`, or only when asked if it is `None`.
     ///
     /// # Errors
     ///
@@ -169,7 +188,7 @@ impl Poller {
     pub fn start(
         daemon: Arc<dyn Daemon>,
         sink: EventSink,
-        cadence: Duration,
+        cadence: Option<Duration>,
     ) -> Result<Self, String> {
         let (control, requests) = mpsc::channel();
         thread::Builder::new()
@@ -178,7 +197,11 @@ impl Poller {
                 let mut cadence = cadence;
                 loop {
                     sink(poll_once(daemon.as_ref()));
-                    match requests.recv_timeout(cadence) {
+                    let request = match cadence {
+                        Some(cadence) => requests.recv_timeout(cadence),
+                        None => requests.recv().map_err(|_| RecvTimeoutError::Disconnected),
+                    };
+                    match request {
                         Ok(PollerControl::Now) | Err(RecvTimeoutError::Timeout) => {}
                         Ok(PollerControl::Cadence(new)) => cadence = new,
                         Err(RecvTimeoutError::Disconnected) => break,
@@ -194,9 +217,89 @@ impl Poller {
         let _ = self.control.send(PollerControl::Now);
     }
 
-    /// Polls every `cadence` from now on; the change itself polls once.
-    pub fn set_cadence(&self, cadence: Duration) {
+    /// Polls every `cadence` from now on, or only when asked; the change itself polls once.
+    pub fn set_cadence(&self, cadence: Option<Duration>) {
         let _ = self.control.send(PollerControl::Cadence(cadence));
+    }
+}
+
+/// How long the [`Watcher`] waits before it subscribes again after a failure; it doubles
+/// up to [`RESUBSCRIBE_AT_MOST`] while the daemon stays away.
+pub const RESUBSCRIBE_AFTER: Duration = Duration::from_secs(1);
+
+/// The longest wait between two subscriptions.
+pub const RESUBSCRIBE_AT_MOST: Duration = Duration::from_secs(30);
+
+/// A thread that holds a subscription to the daemon's events and reports each one. It
+/// subscribes again when the subscription ends or fails, and ends for good on a daemon
+/// that does not know events.
+///
+/// Dropping the `Watcher` ends the thread at its next wait. A thread waiting for the next
+/// event stays until the daemon sends one or closes the connection; it holds nothing but
+/// the connection.
+pub struct Watcher {
+    _stop: Sender<()>,
+}
+
+impl Watcher {
+    /// Starts watching `daemon`.
+    ///
+    /// # Errors
+    ///
+    /// The thread could not be started.
+    pub fn start(daemon: Arc<dyn Daemon>, sink: EventSink) -> Result<Self, String> {
+        let (stop, stopped) = mpsc::channel::<()>();
+        thread::Builder::new()
+            .name("chaveiro-gui-watch".to_owned())
+            .spawn(move || {
+                let mut wait = RESUBSCRIBE_AFTER;
+                loop {
+                    match watch_once(daemon.as_ref(), sink.as_ref()) {
+                        WatchOutcome::Ended => wait = RESUBSCRIBE_AFTER,
+                        WatchOutcome::Failed => {}
+                        WatchOutcome::Unsupported => return,
+                    }
+                    if stopped.recv_timeout(wait) != Err(RecvTimeoutError::Timeout) {
+                        return;
+                    }
+                    wait = wait.saturating_mul(2).min(RESUBSCRIBE_AT_MOST);
+                }
+            })
+            .map_err(|error| format!("(watch thread): expected it to start | received: {error}"))?;
+        Ok(Self { _stop: stop })
+    }
+}
+
+/// How one subscription went.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WatchOutcome {
+    /// It was open, and has ended.
+    Ended,
+    /// It could not be opened.
+    Failed,
+    /// The daemon does not know events.
+    Unsupported,
+}
+
+/// Subscribes once and reports every event until the subscription ends.
+fn watch_once(daemon: &dyn Daemon, sink: &(dyn Fn(Event) + Send + Sync)) -> WatchOutcome {
+    match daemon.watch() {
+        Ok(mut feed) => {
+            sink(Event::Watching { window: feed.is_window() });
+            while let Ok(Some(event)) = feed.next_event() {
+                sink(Event::Changed(event));
+            }
+            sink(Event::WatchEnded);
+            WatchOutcome::Ended
+        }
+        Err(DaemonError::Refused(refusal)) if refusal.code == ErrorCode::UnknownRequest => {
+            sink(Event::WatchUnsupported);
+            WatchOutcome::Unsupported
+        }
+        Err(error) => {
+            sink(Event::WatchFailed { error });
+            WatchOutcome::Failed
+        }
     }
 }
 
@@ -221,6 +324,67 @@ mod tests {
             self.calls.lock().unwrap().push(request.name().to_owned());
             (self.answer)(request)
         }
+
+        /// As a daemon older than events.
+        fn watch(&self) -> Result<Box<dyn crate::daemon::EventFeed>, DaemonError> {
+            self.calls.lock().unwrap().push("watch".to_owned());
+            Err(DaemonError::Refused(ControlError::new(ErrorCode::UnknownRequest, "watch")))
+        }
+    }
+
+    fn fixture(name: &str) -> Arc<FixtureDaemon> {
+        let directory =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures").join(name);
+        Arc::new(FixtureDaemon::open(&directory).unwrap())
+    }
+
+    fn next(events: &Receiver<Event>) -> Event {
+        match events.recv_timeout(Duration::from_secs(5)) {
+            Ok(event) => event,
+            Err(error) => panic!("(watcher): expected an event within 5 s | received: {error}"),
+        }
+    }
+
+    #[test]
+    fn the_watcher_reports_events_and_subscribes_again_after_the_daemon_stops() {
+        let daemon = fixture("vault");
+        let (sink, events) = channel_sink();
+        let _watcher = Watcher::start(Arc::clone(&daemon) as Arc<dyn Daemon>, sink).unwrap();
+        assert!(matches!(next(&events), Event::Watching { window: false }));
+        daemon.call(&Request::SshLock { key: None }).unwrap();
+        assert!(matches!(next(&events), Event::Changed(DaemonEvent::SshKeys)));
+        daemon.call(&Request::Stop).unwrap();
+        assert!(matches!(next(&events), Event::Changed(DaemonEvent::Stopping)));
+        assert!(matches!(next(&events), Event::WatchEnded));
+        // The fixture is still there after its stop: the next subscription opens.
+        assert!(matches!(next(&events), Event::Watching { window: false }));
+    }
+
+    #[test]
+    fn the_watcher_ends_on_an_old_daemon_and_retries_an_absent_one() {
+        let (sink, events) = channel_sink();
+        let _old = Watcher::start(fixture("old-agent"), Arc::clone(&sink)).unwrap();
+        assert!(matches!(next(&events), Event::WatchUnsupported));
+
+        let (sink, events) = channel_sink();
+        let _absent = Watcher::start(fixture("absent"), sink).unwrap();
+        assert!(matches!(
+            next(&events),
+            Event::WatchFailed { error: DaemonError::NotRunning { .. } }
+        ));
+        assert!(matches!(
+            next(&events),
+            Event::WatchFailed { error: DaemonError::NotRunning { .. } }
+        ));
+    }
+
+    #[test]
+    fn one_subscription_reports_unsupported_for_an_unknown_request_only() {
+        let old = ScriptedDaemon { calls: Mutex::default(), answer: |_| Ok(Response::Stopping) };
+        let (sink, events) = channel_sink();
+        assert_eq!(watch_once(&old, sink.as_ref()), WatchOutcome::Unsupported);
+        assert!(matches!(next(&events), Event::WatchUnsupported));
+        assert_eq!(*old.calls.lock().unwrap(), ["watch"]);
     }
 
     fn channel_sink() -> (EventSink, Receiver<Event>) {
@@ -293,11 +457,16 @@ mod tests {
     #[test]
     fn the_poller_polls_at_start_and_when_asked() {
         let (sink, events) = channel_sink();
-        let poller = Poller::start(standard_fixture(), sink, Duration::from_secs(3600)).unwrap();
+        let poller =
+            Poller::start(standard_fixture(), sink, Some(Duration::from_secs(3600))).unwrap();
         assert!(matches!(events.recv_timeout(Duration::from_secs(5)), Ok(Event::Polled { .. })));
         poller.poll_now();
         assert!(matches!(events.recv_timeout(Duration::from_secs(5)), Ok(Event::Polled { .. })));
-        poller.set_cadence(Duration::from_secs(3600));
+        poller.set_cadence(None);
+        assert!(matches!(events.recv_timeout(Duration::from_secs(5)), Ok(Event::Polled { .. })));
+        // Without a cadence it polls only when asked.
+        assert!(events.recv_timeout(Duration::from_millis(200)).is_err());
+        poller.poll_now();
         assert!(matches!(events.recv_timeout(Duration::from_secs(5)), Ok(Event::Polled { .. })));
         drop(poller);
     }

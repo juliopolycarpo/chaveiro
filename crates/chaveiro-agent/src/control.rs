@@ -1935,6 +1935,46 @@ mod tests {
         control.call(&Request::OpenWindow).unwrap();
         let refused = refusal(control.call(&get("item-2", "password")));
         assert_eq!(refused.reason.as_deref(), Some("user-denied"), "received: {refused}");
+
+        // Told not to ask, it is refused: being the window never stands in for the
+        // master password.
+        let quiet =
+            Request::VaultGet { item: "item-2".into(), field: "password".into(), prompt: false };
+        let refused = refusal(control.call(&quiet));
+        assert_eq!(refused.reason.as_deref(), Some("not-asked"), "received: {refused}");
+        let line = last_audit_line(&sandbox);
+        assert!(
+            line.contains(r#""outcome":"refused""#) && !line.contains(r#""approval":"window""#),
+            "received: {line}"
+        );
+    }
+
+    #[test]
+    fn the_daemons_window_reads_nothing_from_a_locked_vault_without_the_master_password() {
+        // The account stays locked, and every dialog is denied.
+        let sandbox = Sandbox::new("control-window-locked", &vault_config());
+        let launcher = FakeWindowLauncher::this_process();
+        let _daemon = start_with_vault_and_window(
+            &sandbox,
+            "deny",
+            account_with_items(),
+            Some(Box::new(launcher.clone())),
+        );
+        let mut control = sandbox.control();
+        control.call(&Request::OpenWindow).unwrap();
+        assert!(sandbox.control().watch().unwrap().is_window(), "(this process is the window)");
+
+        let quiet =
+            Request::VaultGet { item: "item-2".into(), field: "password".into(), prompt: false };
+        let refused = refusal(control.call(&quiet));
+        assert_eq!(refused.reason.as_deref(), Some("not-asked"), "received: {refused}");
+        let refused = refusal(control.call(&get("item-2", "password")));
+        assert_eq!(refused.reason.as_deref(), Some("user-denied"), "received: {refused}");
+        assert!(
+            audit_lines(&sandbox).iter().all(|line| !line.contains(r#""approval":"window""#)),
+            "(audit log): expected no approval by the window | received: {:?}",
+            audit_lines(&sandbox)
+        );
     }
 
     #[test]

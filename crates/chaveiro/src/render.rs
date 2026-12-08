@@ -184,11 +184,17 @@ pub fn vault_status(style: Style, vault: &VaultStatus) -> String {
         rows.push(("why", reason.clone()));
     }
     rows.push(("ssh keys", format!("{} served", ssh_keys_of_the_vault(vault.ssh_keys))));
+    if let Some(seconds) = vault.synced_seconds_ago {
+        rows.push(("synced", format!("{} ago", human_duration(seconds))));
+    }
     if vault.login_required {
         rows.push((
             "sync",
             style.paint(Tone::Warning, "the server wants a new login before it syncs again"),
         ));
+    } else if let Some(problem) = &vault.sync_problem {
+        // The copy on the device stays usable, so this is a warning and not an error.
+        rows.push(("sync", style.paint(Tone::Warning, &format!("failed: {problem}"))));
     }
     let mut out = format!("{} {}\n", style.paint(Tone::Strong, "vault"), vault.server);
     for (label, value) in rows {
@@ -221,6 +227,12 @@ pub fn vault_logged_in(vault: &VaultStatus, now: bool) -> String {
             "Already logged in as {account}. The vault is locked; `chaveiro vault unlock` opens it.\n"
         ),
     }
+}
+
+/// `chaveiro vault sync`.
+#[must_use]
+pub fn vault_synced(vault: &VaultStatus) -> String {
+    format!("Vault synced: {} at hand.\n", ssh_keys_of_the_vault(vault.ssh_keys))
 }
 
 /// `chaveiro vault logout`.
@@ -517,6 +529,8 @@ mod tests {
             login_required: false,
             reason: None,
             ssh_keys: 2,
+            synced_seconds_ago: None,
+            sync_problem: None,
         }
     }
 
@@ -556,6 +570,26 @@ mod tests {
              \x20 ssh keys  1 SSH key served\n\
              \x20 sync      the server wants a new login before it syncs again\n"
         );
+        // A sync that failed leaves the copy usable, and says how old it is.
+        let offline = VaultStatus {
+            synced_seconds_ago: Some(2 * 3600 + 5 * 60),
+            sync_problem: Some("(server): expected an answer | received: none".into()),
+            ..sample_vault(VaultState::Unlocked)
+        };
+        assert_eq!(
+            vault_status(Style::PLAIN, &offline),
+            "vault https://vault.example.com\n\
+             \x20 state     unlocked\n\
+             \x20 account   ana@example.com\n\
+             \x20 ssh keys  2 SSH keys served\n\
+             \x20 synced    2h 5m ago\n\
+             \x20 sync      failed: (server): expected an answer | received: none\n"
+        );
+        // The login that is due says more than the failure it caused.
+        let both = VaultStatus { login_required: true, ..offline };
+        assert!(vault_status(Style::PLAIN, &both).ends_with(
+            "synced    2h 5m ago\n  sync      the server wants a new login before it syncs again\n"
+        ));
         let ended = VaultStatus {
             reason: Some("the server ended the session".into()),
             ssh_keys: 0,
@@ -596,6 +630,7 @@ mod tests {
             vault_logged_out(),
             "Logged out: the account's offline copy and session are off this device.\n"
         );
+        assert_eq!(vault_synced(&unlocked), "Vault synced: 2 SSH keys at hand.\n");
     }
 
     #[test]

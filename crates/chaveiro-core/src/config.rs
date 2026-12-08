@@ -86,7 +86,8 @@ pub struct VaultConfig {
 impl VaultConfig {
     const DEFAULT_LOCK_AFTER: Duration = Duration::from_secs(15 * 60);
     const DEFAULT_CLIPBOARD_CLEAR: Duration = Duration::from_secs(30);
-    const DEFAULT_SYNC_INTERVAL: Duration = Duration::from_secs(30 * 60);
+    /// How often an unlocked vault syncs when the configuration does not say.
+    pub const DEFAULT_SYNC_INTERVAL: Duration = Duration::from_secs(30 * 60);
     const MIN_SYNC_INTERVAL: Duration = Duration::from_secs(60);
 }
 

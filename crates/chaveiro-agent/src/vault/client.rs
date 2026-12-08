@@ -8,8 +8,8 @@ use std::path::Path;
 use chaveiro_core::secret::SecretBytes;
 use chaveiro_platform::credentials::{CredentialStore, MAX_SECRET_LENGTH};
 use chaveiro_vault::account::{
-    Account, AccountError, AccountStatus, KdfChange, SystemClock, SystemRng, TokenStore,
-    TokenStoreError, system_rng,
+    Account, AccountError, AccountStatus, FetchedSync, KdfChange, SystemClock, SystemRng,
+    TokenStore, TokenStoreError, system_rng,
 };
 use chaveiro_vault::api::{ApiError, SecondFactor, ServerUrl, TwoFactorProvider, UreqTransport};
 use chaveiro_vault::crypto::CryptoError;
@@ -17,7 +17,8 @@ use chaveiro_vault::model::SecretField;
 use zeroize::Zeroizing;
 
 use super::{
-    CodeRequest, LoginCode, LoginError, VaultAccount, VaultError, VaultSshKey, VaultState,
+    CodeRequest, FetchedVault, LoginCode, LoginError, SyncError, VaultAccount, VaultError,
+    VaultFetch, VaultSshKey, VaultState,
 };
 
 /// Most parts one token is stored in: 40 KiB, several times the largest session a server
@@ -263,6 +264,38 @@ impl VaultAccount for ClientAccount {
 
     fn logout(&mut self) -> Result<(), VaultError> {
         self.account.logout().map_err(|error| vault_error(&error))
+    }
+
+    fn last_sync(&self) -> Option<u64> {
+        self.account.last_sync()
+    }
+
+    fn start_sync(&mut self) -> Result<VaultFetch, SyncError> {
+        let ticket = self.account.start_sync().map_err(|error| sync_error(&error))?;
+        Ok(Box::new(move || FetchedVault::new(ticket.fetch())))
+    }
+
+    fn finish_sync(&mut self, fetched: FetchedVault) -> Result<(), SyncError> {
+        let fetched: FetchedSync = fetched.into_inner().ok_or_else(|| {
+            SyncError::Unavailable(
+                "(sync result): expected what this account's own sync fetched | received: \
+                 something else"
+                    .to_owned(),
+            )
+        })?;
+        self.account.finish_sync(fetched).map(drop).map_err(|error| sync_error(&error))
+    }
+}
+
+/// A client error at sync, in the daemon's terms.
+fn sync_error(error: &AccountError) -> SyncError {
+    match error {
+        // The client marks the account as needing a login for each of these.
+        AccountError::LoginRequired { .. }
+        | AccountError::KdfDowngrade { .. }
+        | AccountError::KdfAlgorithmChanged { .. } => SyncError::LoginRequired(error.to_string()),
+        AccountError::StaleSync { .. } => SyncError::Superseded(error.to_string()),
+        other => SyncError::Unavailable(other.to_string()),
     }
 }
 
@@ -535,6 +568,53 @@ mod tests {
         );
         assert_eq!(kdf_change(false), KdfChange::RefuseWeaker);
         assert_eq!(kdf_change(true), KdfChange::AcceptAny);
+    }
+
+    #[test]
+    fn sync_errors_tell_a_login_that_is_due_from_a_result_that_came_too_late() {
+        let ended = sync_error(&AccountError::LoginRequired { reason: "no stored session".into() });
+        assert!(
+            matches!(&ended, SyncError::LoginRequired(reason) if reason.contains("no stored session")),
+            "received: {ended:?}"
+        );
+        let late = sync_error(&AccountError::StaleSync {
+            user_id: "user-1".into(),
+            received: "the account logged out".into(),
+        });
+        assert!(
+            matches!(&late, SyncError::Superseded(reason) if reason.contains("the account logged out")),
+            "received: {late:?}"
+        );
+        let offline = sync_error(&AccountError::Api(ApiError::Timeout));
+        assert!(matches!(offline, SyncError::Unavailable(_)), "received: {offline:?}");
+    }
+
+    #[test]
+    fn an_account_refuses_to_sync_while_logged_out_and_to_finish_a_sync_that_is_not_its_own() {
+        let scratch = Scratch::new("client-sync-refused");
+        let mut account = ClientAccount::open(
+            "https://vault.example.com",
+            &scratch.0.join("vault"),
+            scratch.credentials(),
+        )
+        .unwrap();
+
+        assert_eq!(account.last_sync(), None);
+        let refused = account.start_sync().map(drop).unwrap_err();
+        assert_eq!(
+            refused,
+            SyncError::Unavailable(
+                "(sync): expected the account unlocked | received: logged out".into()
+            )
+        );
+        assert_eq!(
+            account.finish_sync(FetchedVault::new("not a sync")),
+            Err(SyncError::Unavailable(
+                "(sync result): expected what this account's own sync fetched | received: \
+                 something else"
+                    .into()
+            ))
+        );
     }
 
     #[test]

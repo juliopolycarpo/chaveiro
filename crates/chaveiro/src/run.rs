@@ -120,6 +120,7 @@ pub fn execute<S: Read + Write>(
             Request::VaultLogin { email: email.clone(), accept_kdf_change: *accept_kdf_change }
         }
         Command::VaultLogout => Request::VaultLogout,
+        Command::VaultSync => Request::VaultSync,
         Command::Log { lines, .. } => Request::AuditTail { limit: *lines },
         Command::Reload => Request::Reload,
         Command::Stop => Request::Stop,
@@ -156,6 +157,7 @@ pub fn execute<S: Read + Write>(
             render::vault_logged_in(&vault, true)
         }
         (Command::VaultLogout, Response::Vault(_)) => render::vault_logged_out(),
+        (Command::VaultSync, Response::Vault(vault)) => render::vault_synced(&vault),
         (Command::Log { json: true, .. }, Response::AuditTail { records }) => {
             render::audit_json_lines(&records)
         }
@@ -227,6 +229,8 @@ mod tests {
             login_required: false,
             reason: None,
             ssh_keys: 2,
+            synced_seconds_ago: None,
+            sync_problem: None,
         }
     }
 
@@ -334,6 +338,26 @@ mod tests {
              Nothing was sent to the server. If you changed these settings in the web vault \
              yourself, run `chaveiro vault login --accept-kdf-change`; if you did not, the \
              server may not be the one you think it is."
+        );
+    }
+
+    #[test]
+    fn vault_sync_says_what_is_at_hand_or_why_nothing_came() {
+        let synced = [Response::Vault(sample_vault(VaultState::Unlocked))];
+        let (result, sent, notices) = converse(&Command::VaultSync, &synced);
+        assert_eq!(result.unwrap(), "Vault synced: 2 SSH keys at hand.\n");
+        assert_eq!(sent, "{\"version\":1,\"request\":\"vault-sync\"}\n");
+        assert!(notices.is_empty());
+
+        let locked = [Response::Error(ControlError::new(
+            ErrorCode::VaultLocked,
+            "(vault https://vault.example.com): expected an unlocked vault to sync | received: \
+             locked; `chaveiro vault unlock` first",
+        ))];
+        let (result, _, _) = converse(&Command::VaultSync, &locked);
+        assert!(
+            result.unwrap_err().to_string().ends_with("`chaveiro vault unlock` first"),
+            "(locked vault): expected the daemon's words passed on"
         );
     }
 

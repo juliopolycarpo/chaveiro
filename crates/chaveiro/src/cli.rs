@@ -20,6 +20,7 @@ Commands:
   vault               How the vault is doing: account, state, keys
   vault unlock        Unlock the vault; the agent asks for the master password
   vault lock          Lock the vault and every key it holds
+  vault sync          Bring the vault from the server now
   vault login [<email>]
                       Log in on this device; the agent asks for the master password
   vault logout        Remove the account from this device
@@ -86,6 +87,8 @@ pub enum Command {
     },
     /// `chaveiro vault logout`.
     VaultLogout,
+    /// `chaveiro vault sync`.
+    VaultSync,
     /// `chaveiro log`.
     Log {
         /// How many entries.
@@ -125,7 +128,8 @@ pub enum KeysFormat {
 
 /// Every command, for the error that answers an unknown one.
 const COMMANDS: &str = "status | ssh keys | ssh lock [<key>] | ssh setup | \
-                        vault [unlock | lock | login [<email>] | logout] | log | reload | stop | \
+                        vault [unlock | lock | sync | login [<email>] | logout] | log | reload | \
+                        stop | \
                         autostart [enable | disable]";
 
 fn option_misplaced(option: &str, belongs_to: &str, words: &[String]) -> String {
@@ -196,6 +200,7 @@ pub fn parse(arguments: impl IntoIterator<Item = OsString>) -> Result<Command, S
             Command::VaultLogin { email: Some((*email).to_owned()), accept_kdf_change }
         }
         ["vault", "logout"] => Command::VaultLogout,
+        ["vault", "sync"] => Command::VaultSync,
         ["log"] => Command::Log { lines: lines.unwrap_or(DEFAULT_LOG_LINES), json },
         ["reload"] => Command::Reload,
         ["stop"] => Command::Stop,
@@ -243,7 +248,7 @@ mod tests {
 
     #[test]
     fn every_command_is_recognized() {
-        let cases: [(&[&str], Command); 23] = [
+        let cases: [(&[&str], Command); 24] = [
             (&["vault", "login"], Command::VaultLogin { email: None, accept_kdf_change: false }),
             (
                 &["vault", "login", "ana@example.com", "--accept-kdf-change"],
@@ -253,6 +258,7 @@ mod tests {
                 },
             ),
             (&["vault", "logout"], Command::VaultLogout),
+            (&["vault", "sync"], Command::VaultSync),
             (&["vault"], Command::VaultStatus { json: false }),
             (&["vault", "status"], Command::VaultStatus { json: false }),
             (&["vault", "unlock"], Command::VaultUnlock),
@@ -309,7 +315,7 @@ mod tests {
     fn unknown_command_names_the_known_ones() {
         assert_eq!(
             parse_all(&["ssh", "unlock"]).unwrap_err(),
-            "(command): expected status | ssh keys | ssh lock [<key>] | ssh setup | vault [unlock | lock | login [<email>] | logout] | log | reload | stop | autostart [enable | disable] | received: \"ssh unlock\""
+            "(command): expected status | ssh keys | ssh lock [<key>] | ssh setup | vault [unlock | lock | sync | login [<email>] | logout] | log | reload | stop | autostart [enable | disable] | received: \"ssh unlock\""
         );
         assert!(parse_all(&["vault", "open"]).unwrap_err().contains("received: \"vault open\""));
         assert!(
@@ -379,6 +385,7 @@ mod tests {
             "vault  ",
             "vault unlock",
             "vault lock",
+            "vault sync",
             "vault login [<email>]",
             "vault logout",
             "--accept-kdf-change",

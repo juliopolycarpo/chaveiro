@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex, PoisonError, mpsc};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
-use chaveiro_core::config::{Config, ConfigErrors, expand_home};
+use chaveiro_core::config::{Config, ConfigErrors, VaultConfig, expand_home};
 use chaveiro_core::policy::RelockEvent;
 use chaveiro_platform::credentials;
 use chaveiro_platform::ipc::Listener;
@@ -30,7 +30,7 @@ use crate::keys::{
 use crate::prompter::ProcessApprover;
 use crate::server::serve;
 use crate::vault::client::ClientAccount;
-use crate::vault::{VaultAccount, VaultService, load_vault_keys};
+use crate::vault::{VaultAccount, VaultChange, VaultService, commands, load_vault_keys};
 
 /// What the daemon needs to know to start.
 #[derive(Debug, Clone)]
@@ -188,6 +188,16 @@ impl DaemonState {
         config.vault.as_ref().and_then(|vault| vault.email.clone())
     }
 
+    /// How often an unlocked vault syncs, by the configuration in effect.
+    fn vault_sync_interval(&self) -> Duration {
+        let config = self.config.lock().unwrap_or_else(PoisonError::into_inner);
+        // A reload that dropped the section does not close the vault opened at start.
+        config
+            .vault
+            .as_ref()
+            .map_or(VaultConfig::DEFAULT_SYNC_INTERVAL, |vault| vault.sync_interval)
+    }
+
     /// How long the daemon has been running.
     pub(crate) fn uptime(&self) -> Duration {
         self.started_at.elapsed()
@@ -297,7 +307,7 @@ struct VaultFailure {
 struct VaultAtStart {
     vault: Option<OpenVault>,
     /// Told when the vault's state changes. The other end is in the vault's service.
-    changes: Option<mpsc::Receiver<()>>,
+    changes: Option<mpsc::Receiver<VaultChange>>,
     failure: Option<VaultFailure>,
 }
 
@@ -355,6 +365,18 @@ fn open_vault(
             VaultAtStart { failure: Some(VaultFailure { server, problem }), ..Default::default() }
         }
     }
+}
+
+/// Blocks until the vault should sync: `wake` asked for it, or `interval` passed since the
+/// last time. Returns false when nobody can ask any more.
+fn sync_is_due(wake: &mpsc::Receiver<()>, interval: Duration) -> bool {
+    match wake.recv_timeout(interval) {
+        Ok(()) | Err(mpsc::RecvTimeoutError::Timeout) => {}
+        Err(mpsc::RecvTimeoutError::Disconnected) => return false,
+    }
+    // Several requests that piled up are one sync.
+    while wake.try_recv().is_ok() {}
+    true
 }
 
 /// Stops a running daemon from another thread. See [`Daemon::stopper`].
@@ -531,14 +553,29 @@ impl Daemon {
         state.apply(config);
 
         if let Some(changes) = vault_changes {
-            let state = Arc::clone(&state);
+            let (sync_wanted, sync_wake) = mpsc::channel();
+            let follower = Arc::clone(&state);
             thread::Builder::new()
                 .name("vault-changes".to_owned())
                 .spawn(move || {
                     // The sender lives in the vault's service, which the state keeps: the
                     // loop ends with the process.
-                    for () in changes {
-                        state.rebuild_keys();
+                    for change in changes {
+                        follower.rebuild_keys();
+                        // What was just unlocked is as old as the last time it was open.
+                        if change == VaultChange::Unlocked {
+                            let _ = sync_wanted.send(());
+                        }
+                    }
+                })
+                .map_err(StartError::Thread)?;
+            let syncer = Arc::clone(&state);
+            thread::Builder::new()
+                .name("vault-sync".to_owned())
+                .spawn(move || {
+                    let Some(vault) = &syncer.vault else { return };
+                    while sync_is_due(&sync_wake, syncer.vault_sync_interval()) {
+                        commands::sync_unattended(vault);
                     }
                 })
                 .map_err(StartError::Thread)?;
@@ -888,6 +925,65 @@ pub(crate) mod tests {
             vault_key().is_some_and(|key| key.policy == KeyPolicy::vault_default())
         });
         assert_eq!(vault_key().unwrap().state, KeyState::Locked);
+    }
+
+    #[test]
+    fn an_unlocked_vault_syncs_by_itself_and_serves_what_the_server_holds() {
+        let config = format!("{}{VAULT_SECTION}", config_with_key("work"));
+        let sandbox = Sandbox::new("vault-sync-on-unlock", &config);
+        let account =
+            FakeVaultAccount::locked().with_key("item-1", "deploy", KeyPolicy::vault_default());
+        let server = account.server();
+        // Since the device last saw the vault, the item was replaced by another one.
+        server.hold_only_the_rsa_key("item-2", "backup", KeyPolicy::vault_default());
+        let daemon = start_with_vault(&sandbox, "deny", account);
+        let served = || -> Vec<String> {
+            daemon.agent().statuses().into_iter().map(|key| key.name).collect()
+        };
+
+        // A locked vault is never synced: there are no keys to check the answer against.
+        assert_eq!(served(), ["work", "deploy"]);
+        assert_eq!(server.syncs_started(), 0);
+
+        let vault = daemon.state.vault.as_ref().unwrap();
+        vault.service.prove_password(MASTER_PASSWORD).unwrap();
+
+        eventually("the keys the sync after the unlock brought", || served() == ["work", "backup"]);
+        assert_eq!(server.fetches(), 1);
+    }
+
+    #[test]
+    fn a_sync_is_due_when_asked_for_or_when_the_interval_passed() {
+        let (ask, wake) = mpsc::channel();
+        let never = Duration::from_secs(3600);
+
+        // Asked three times while nobody looked: one sync, and nothing left to wake it.
+        for _ in 0..3 {
+            ask.send(()).unwrap();
+        }
+        assert!(sync_is_due(&wake, never));
+        assert!(wake.try_recv().is_err(), "(requests): expected all of them taken as one");
+
+        // Nobody asks: the interval decides.
+        let started = Instant::now();
+        assert!(sync_is_due(&wake, Duration::from_millis(30)));
+        assert!(started.elapsed() >= Duration::from_millis(30));
+
+        drop(ask);
+        assert!(!sync_is_due(&wake, never), "(no vault left to ask): expected the loop to end");
+    }
+
+    #[test]
+    fn the_sync_interval_follows_the_configuration_in_effect() {
+        let config = format!("{}{VAULT_SECTION}sync_interval = \"5m\"\n", config_with_key("work"));
+        let sandbox = Sandbox::new("vault-sync-interval", &config);
+        let daemon = start_with_vault(&sandbox, "deny", FakeVaultAccount::locked());
+        assert_eq!(daemon.state.vault_sync_interval(), Duration::from_secs(300));
+
+        // The section is gone from the file; the vault opened at start is still there.
+        sandbox.write_config(&config_with_key("work"));
+        daemon.state.reload().unwrap();
+        assert_eq!(daemon.state.vault_sync_interval(), VaultConfig::DEFAULT_SYNC_INTERVAL);
     }
 
     #[test]

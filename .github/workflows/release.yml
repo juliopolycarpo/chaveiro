@@ -11,6 +11,8 @@ on:
   pull_request:
     paths:
       - .github/workflows/release.yml
+      - about.toml
+      - about.hbs
       - cliff.toml
       - .cliffignore
       - rust-toolchain.toml
@@ -49,8 +51,39 @@ jobs:
           fi
           echo "version=$version" >> "$GITHUB_OUTPUT"
 
+  # The licence texts of the crates linked into the programs, once for every archive.
+  notices:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup show active-toolchain || rustup toolchain install
+      - uses: taiki-e/install-action@ba5e746c23a7afe3397118297613968c6e2d46e6 # v2.90.16
+        with:
+          tool: cargo-about@0.9.3
+      # --fail stops on a crate whose licence cannot be told, and a licence about.toml
+      # does not accept is an error by itself.
+      - name: Generate
+        run: |
+          cargo about generate --locked --workspace --fail --output-file THIRD-PARTY-LICENSES.txt about.hbs
+          crates=$(grep -c '^  [a-z0-9_-]* [0-9]' THIRD-PARTY-LICENSES.txt || true)
+          if [[ "$crates" -lt 50 ]]; then
+            echo "::error::(third-party notices): expected the linked crates, at least 50 | received: $crates"
+            exit 1
+          fi
+          echo "Third-party notices: $crates crate entries, $(wc -c < THIRD-PARTY-LICENSES.txt) bytes." >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: third-party-notices
+          path: THIRD-PARTY-LICENSES.txt
+          if-no-files-found: error
+          retention-days: 14
+
   build:
-    needs: version
+    needs: [version, notices]
     strategy:
       fail-fast: false
       matrix:
@@ -116,6 +149,10 @@ jobs:
               echo "| $binary | $needed |"
             done
           } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: third-party-notices
+          path: ${{ runner.temp }}/notices
       - name: Package
         run: |
           staging="$RUNNER_TEMP/package/$NAME"
@@ -123,12 +160,12 @@ jobs:
           for binary in $BINARIES; do
             cp "target/$TARGET/release/$binary$EXE" "$staging/"
           done
-          cp LICENSE README.md "$staging/"
+          cp LICENSE README.md "$RUNNER_TEMP/notices/THIRD-PARTY-LICENSES.txt" "$staging/"
           if [[ "$TARGET" == *windows* ]]; then
             (cd "$RUNNER_TEMP/package" && 7z a -tzip -bso0 "$GITHUB_WORKSPACE/dist/$NAME.zip" "$NAME")
           else
             chmod 0755 "$staging"/chaveiro*
-            chmod 0644 "$staging/LICENSE" "$staging/README.md"
+            chmod 0644 "$staging/LICENSE" "$staging/README.md" "$staging/THIRD-PARTY-LICENSES.txt"
             # Fixed order, owner and times, so the archive depends only on its files.
             tar --sort=name --owner=0 --group=0 --numeric-owner \
               --mtime="@$(git log -1 --format=%ct)" \
@@ -146,7 +183,7 @@ jobs:
           else
             tar -xzf "dist/$NAME.tar.gz" -C "$smoke"
           fi
-          expected="LICENSE README.md"
+          expected="LICENSE README.md THIRD-PARTY-LICENSES.txt"
           for binary in $BINARIES; do expected="$expected $binary$EXE"; done
           expected=$(tr ' ' '\n' <<< "$expected" | sort | paste -s -d ' ')
           received=$(ls -A "$smoke/$NAME" | sort | paste -s -d ' ')

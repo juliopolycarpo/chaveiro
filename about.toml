@@ -1,0 +1,31 @@
+# What `cargo about generate` reads to write the third-party notices that go into each
+# release archive: the licence texts of the crates linked into the programs.
+#
+# The list mirrors `[licenses]` in deny.toml, which is what CI enforces; a licence missing
+# here fails the release build, not a pull request.
+accepted = [
+    "MIT",
+    "Apache-2.0",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "BSL-1.0",
+    "ISC",
+    "Unicode-3.0",
+    "Zlib",
+    "Unlicense",
+    "GPL-3.0-only",
+    "GPL-3.0-or-later",
+]
+
+# Every target a release is built for: one notices file serves all the archives.
+targets = [
+    "x86_64-pc-windows-msvc",
+    "aarch64-pc-windows-msvc",
+    "x86_64-unknown-linux-gnu",
+    "aarch64-unknown-linux-gnu",
+]
+
+# Build scripts, procedural macros and test helpers run on the build machine; none of
+# their code is in the programs.
+ignore-build-dependencies = true
+ignore-dev-dependencies = true

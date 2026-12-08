@@ -20,7 +20,8 @@ use std::path::Path;
 
 use chaveiro_core::secret::SecretBytes;
 
-mod file;
+// Crate-visible for the scratch directory its tests share with the configuration file's.
+pub(crate) mod file;
 #[cfg(windows)]
 mod windows;
 

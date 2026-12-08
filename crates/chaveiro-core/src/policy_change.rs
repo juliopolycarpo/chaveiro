@@ -228,6 +228,33 @@ impl PolicyText<'_> {
                 message: "expected at least one origin | received: []".to_owned(),
             });
         }
+        // The rules the configuration applies between settings, with its words.
+        if let (Some(gate), Some(retain), Some(max_retain)) = (gate, retain, max_retain) {
+            let mut at = |setting: PolicySetting, message: String| {
+                problems.push(ConfigError { location: format!("keys.{key}.{setting}"), message });
+            };
+            if retain > max_retain {
+                at(
+                    Setting::Retain,
+                    format!("expected at most max_retain ({max_retain}) | received: \"{retain}\""),
+                );
+            }
+            if gate.retypes_secret() {
+                for (setting, value) in
+                    [(Setting::Retain, retain), (Setting::MaxRetain, max_retain)]
+                {
+                    if value != Retention::Never {
+                        at(
+                            setting,
+                            format!(
+                                "expected never with gate = \"{gate}\" (the key is asked for on \
+                                 every use) | received: \"{value}\""
+                            ),
+                        );
+                    }
+                }
+            }
+        }
         match (gate, retain, max_retain) {
             (Some(gate), Some(retain), Some(max_retain)) if problems.is_empty() => Ok(KeyPolicy {
                 gate,
@@ -424,6 +451,27 @@ mod tests {
             .map(ToString::to_string)
             .collect();
         assert_eq!(empty, ["(keys.git.origins): expected at least one origin | received: []"]);
+    }
+
+    #[test]
+    fn a_policy_text_follows_the_rules_between_settings() {
+        let origins = vec!["local".to_owned()];
+        let messages = |text: PolicyText<'_>| -> Vec<String> {
+            text.parse("git").unwrap_err().iter().map(ToString::to_string).collect()
+        };
+        assert_eq!(
+            messages(text("session", &[], &origins)),
+            ["(keys.git.retain): expected at most max_retain (8h) | received: \"session\""]
+        );
+        assert_eq!(
+            messages(PolicyText { gate: "master", ..text("never", &[], &origins) }),
+            [
+                "(keys.git.max_retain): expected never with gate = \"master\" (the key is asked for on every use) | received: \"8h\""
+            ]
+        );
+        let strict =
+            PolicyText { gate: "passphrase", max_retain: "never", ..text("never", &[], &origins) };
+        assert_eq!(strict.parse("git").unwrap().gate, Gate::Passphrase);
     }
 
     #[test]

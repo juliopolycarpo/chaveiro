@@ -1,0 +1,490 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+use std::collections::VecDeque;
+use std::fs;
+use std::sync::{Arc, Mutex};
+
+use chaveiro_core::policy::{Gate, KeyPolicy};
+use chaveiro_prompt_proto as prompt;
+use chaveiro_proto::{ErrorCode, Request, Response, SshKeyPolicy};
+use chaveiro_ssh::agent::{Approver, AskOutcome, Requester};
+
+use crate::control::{Caller, respond};
+use crate::daemon::tests::{Sandbox, VAULT_SECTION};
+use crate::daemon::{Daemon, Replacements};
+use crate::vault::tests::{FakeVaultAccount, MASTER_PASSWORD};
+
+use super::*;
+
+const PASSPHRASE: &str = "correct horse battery staple";
+
+/// One answer of [`ScriptedDialog`].
+#[derive(Debug, Clone)]
+enum DialogAnswer {
+    Approve,
+    Secret(&'static str),
+    Deny,
+    /// Lets the request time out.
+    Silence,
+}
+
+#[derive(Default)]
+struct ScriptedDialogState {
+    answers: VecDeque<DialogAnswer>,
+    shown: Vec<prompt::PromptRequest>,
+    /// Runs once the next dialog is on screen, before it is answered.
+    while_open: Option<Box<dyn FnOnce() + Send>>,
+}
+
+/// The daemon's dialog, answering from a script and keeping what it was shown.
+#[derive(Clone, Default)]
+struct ScriptedDialog(Arc<Mutex<ScriptedDialogState>>);
+
+impl ScriptedDialog {
+    fn answering(answers: &[DialogAnswer]) -> Self {
+        let dialog = Self::default();
+        dialog.0.lock().unwrap().answers = answers.iter().cloned().collect();
+        dialog
+    }
+
+    fn while_open(&self, event: impl FnOnce() + Send + 'static) {
+        self.0.lock().unwrap().while_open = Some(Box::new(event));
+    }
+
+    fn shown(&self) -> Vec<prompt::PromptRequest> {
+        self.0.lock().unwrap().shown.clone()
+    }
+}
+
+impl Approver for ScriptedDialog {
+    fn available(&self) -> Prompter {
+        Prompter::Graphical
+    }
+
+    fn ask(
+        &self,
+        request: &prompt::PromptRequest,
+        _cancelled: &dyn Fn() -> bool,
+        respond: &mut dyn FnMut(prompt::PromptResponse) -> prompt::Verdict,
+    ) -> AskOutcome {
+        let while_open = {
+            let mut state = self.0.lock().unwrap();
+            state.shown.push(request.clone());
+            state.while_open.take()
+        };
+        if let Some(event) = while_open {
+            event();
+        }
+        loop {
+            let Some(answer) = self.0.lock().unwrap().answers.pop_front() else {
+                return AskOutcome::TimedOut;
+            };
+            let (decision, secret) = match answer {
+                DialogAnswer::Approve => (prompt::Decision::Approve, None),
+                DialogAnswer::Secret(secret) => {
+                    (prompt::Decision::Approve, Some(prompt::Secret::new(secret.to_owned())))
+                }
+                DialogAnswer::Deny => (prompt::Decision::Deny, None),
+                DialogAnswer::Silence => return AskOutcome::TimedOut,
+            };
+            let verdict = respond(prompt::PromptResponse {
+                id: request.id.clone(),
+                decision,
+                secret,
+                retention: None,
+                burst: false,
+            });
+            match verdict {
+                prompt::Verdict::Accepted => return AskOutcome::Answered,
+                prompt::Verdict::Cancelled => return AskOutcome::Cancelled,
+                prompt::Verdict::Rejected { .. } => {}
+            }
+        }
+    }
+}
+
+/// A client's terminal that approves anything put to it, typing the fixture passphrase.
+struct ApprovingTerminal;
+
+impl Approver for ApprovingTerminal {
+    fn available(&self) -> Prompter {
+        Prompter::Terminal
+    }
+
+    fn ask(
+        &self,
+        request: &prompt::PromptRequest,
+        _cancelled: &dyn Fn() -> bool,
+        respond: &mut dyn FnMut(prompt::PromptResponse) -> prompt::Verdict,
+    ) -> AskOutcome {
+        respond(prompt::PromptResponse {
+            id: request.id.clone(),
+            decision: prompt::Decision::Approve,
+            secret: Some(prompt::Secret::new(PASSPHRASE.to_owned())),
+            retention: None,
+            burst: false,
+        });
+        AskOutcome::Answered
+    }
+}
+
+const COMMENTED_CONFIG: &str = "# my agent\n[agent]\nprompter = \"{prompter}\"\n\n\
+    # the work laptop key\n[keys.work]\npath = \"~/id_ed25519\" # encrypted\ngate = \"none\" # for now\n";
+
+fn start(sandbox: &Sandbox, dialog: &ScriptedDialog) -> Daemon {
+    start_with_account(sandbox, dialog, None)
+}
+
+fn start_with_account(
+    sandbox: &Sandbox,
+    dialog: &ScriptedDialog,
+    account: Option<FakeVaultAccount>,
+) -> Daemon {
+    let replacements = Replacements {
+        approver: Some(Box::new(dialog.clone())),
+        vault_account: account.map(|account| Box::new(account) as _),
+        window_launcher: None,
+    };
+    Daemon::start_replacing(&sandbox.options, replacements).unwrap()
+}
+
+/// Asks `daemon` to give key `name` the policy `policy`, as a client that is `window` and
+/// offers `terminal`.
+fn set(
+    daemon: &Daemon,
+    name: &str,
+    policy: SshKeyPolicy,
+    window: bool,
+    terminal: Option<&dyn Approver>,
+) -> Response {
+    let requester = Requester::default();
+    let caller = Caller { requester: &requester, hung_up: &|| false, terminal, window };
+    respond(daemon.state(), &Request::SshSetPolicy { key: name.into(), policy }, &caller)
+}
+
+fn policy_of(daemon: &Daemon, name: &str) -> SshKeyPolicy {
+    let served = daemon.state().agent.statuses();
+    let key = served.iter().find(|key| key.name == name).expect("(key): expected it served");
+    wire_policy(&key.policy)
+}
+
+/// The key's policy with another gate; a gate that asks for the secret on every use keeps
+/// nothing, as the configuration requires.
+fn with_gate(daemon: &Daemon, name: &str, gate: &str) -> SshKeyPolicy {
+    let policy = SshKeyPolicy { gate: gate.into(), ..policy_of(daemon, name) };
+    if matches!(gate, "master" | "passphrase") {
+        SshKeyPolicy { retain: "never".into(), max_retain: "never".into(), ..policy }
+    } else {
+        policy
+    }
+}
+
+fn config_text(sandbox: &Sandbox) -> String {
+    fs::read_to_string(&sandbox.options.config_file).unwrap()
+}
+
+fn audit_lines(sandbox: &Sandbox) -> Vec<String> {
+    fs::read_to_string(sandbox.options.paths.audit_log())
+        .unwrap_or_default()
+        .lines()
+        .filter(|line| line.contains(r#""action":"policy""#))
+        .map(str::to_owned)
+        .collect()
+}
+
+fn expect_error(response: &Response, code: ErrorCode, reason: &str) {
+    match response {
+        Response::Error(error) => {
+            assert_eq!(
+                (error.code, error.reason.as_deref()),
+                (code, Some(reason)),
+                "(error): expected {code:?} with reason {reason} | received: {error:?}"
+            );
+        }
+        other => panic!("(response): expected an error {code:?} | received: {other:?}"),
+    }
+}
+
+#[test]
+fn a_tightening_edit_is_one_click_and_keeps_the_comments() {
+    let sandbox = Sandbox::new("policy-tighten", COMMENTED_CONFIG);
+    let dialog = ScriptedDialog::answering(&[DialogAnswer::Approve]);
+    let daemon = start(&sandbox, &dialog);
+
+    let response = set(&daemon, "work", with_gate(&daemon, "work", "confirm"), false, None);
+
+    let Response::SshPolicySet { key, changes } = response else {
+        panic!("(response): expected SshPolicySet | received: {response:?}");
+    };
+    assert_eq!(key.policy.gate, "confirm");
+    assert_eq!(changes, ["gate none → confirm"]);
+    assert_eq!(policy_of(&daemon, "work").gate, "confirm", "(served key): expected reloaded");
+    let text = config_text(&sandbox);
+    assert!(text.starts_with("# my agent\n"), "received: {text}");
+    assert!(text.contains("# the work laptop key\n[keys.work]\n"), "received: {text}");
+    assert!(text.contains("path = \"~/id_ed25519\" # encrypted\n"), "received: {text}");
+    assert!(text.contains("gate = \"confirm\" # for now\n"), "received: {text}");
+
+    let shown = dialog.shown();
+    assert_eq!(shown.len(), 1);
+    assert_eq!(shown[0].ask, prompt::Ask::Confirm);
+    assert_eq!(
+        shown[0].action,
+        prompt::Action::ChangePolicy {
+            changes: vec![prompt::PolicyChange {
+                setting: "gate".into(),
+                from: "none".into(),
+                to: "confirm".into(),
+                loosens: false,
+            }]
+        }
+    );
+    let audit = audit_lines(&sandbox);
+    assert_eq!(audit.len(), 1, "received: {audit:?}");
+    for part in [
+        r#""outcome":"allowed""#,
+        r#""subject":"work""#,
+        r#""purpose":"gate none → confirm""#,
+        r#""approval":"confirm""#,
+    ] {
+        assert!(audit[0].contains(part), "(audit): expected {part} | received: {}", audit[0]);
+    }
+}
+
+#[test]
+fn a_loosening_edit_asks_for_the_passphrase_and_refuses_a_wrong_one() {
+    let config = COMMENTED_CONFIG.replace("gate = \"none\"", "gate = \"confirm\"");
+    let sandbox = Sandbox::new("policy-loosen", &config);
+    let dialog = ScriptedDialog::answering(&[
+        DialogAnswer::Secret("wrong"),
+        DialogAnswer::Secret(PASSPHRASE),
+    ]);
+    let daemon = start(&sandbox, &dialog);
+
+    let response = set(&daemon, "work", with_gate(&daemon, "work", "none"), false, None);
+
+    assert!(matches!(response, Response::SshPolicySet { .. }), "received: {response:?}");
+    let shown = dialog.shown();
+    assert_eq!(shown[0].ask, prompt::Ask::Passphrase);
+    let prompt::Action::ChangePolicy { changes } = &shown[0].action else {
+        panic!("(dialog): expected a change-policy action | received: {:?}", shown[0].action);
+    };
+    assert!(changes.iter().any(|change| change.setting == "gate" && change.loosens));
+    assert!(config_text(&sandbox).contains("gate = \"none\""));
+    assert!(audit_lines(&sandbox)[0].contains(r#""approval":"passphrase""#));
+}
+
+#[test]
+fn a_denied_or_unanswered_edit_leaves_the_file_byte_identical() {
+    for (label, answer, reason) in [
+        ("policy-deny", DialogAnswer::Deny, "user-denied"),
+        ("policy-timeout", DialogAnswer::Silence, "timeout"),
+    ] {
+        let sandbox = Sandbox::new(label, COMMENTED_CONFIG);
+        let dialog = ScriptedDialog::answering(&[answer]);
+        let daemon = start(&sandbox, &dialog);
+        let before = fs::read(&sandbox.options.config_file).unwrap();
+
+        let response = set(&daemon, "work", with_gate(&daemon, "work", "confirm"), false, None);
+
+        expect_error(&response, ErrorCode::NotApproved, reason);
+        assert_eq!(fs::read(&sandbox.options.config_file).unwrap(), before, "({label}) file");
+        assert_eq!(policy_of(&daemon, "work").gate, "none", "({label}) served policy");
+        let audit = audit_lines(&sandbox);
+        assert!(audit[0].contains(r#""outcome":"denied""#), "({label}) received: {audit:?}");
+        assert!(audit[0].contains(&format!(r#""reason":"{reason}""#)), "received: {audit:?}");
+    }
+}
+
+#[test]
+fn neither_the_window_nor_a_terminal_approves_an_edit() {
+    let sandbox = Sandbox::new("policy-trust", COMMENTED_CONFIG);
+    let dialog = ScriptedDialog::answering(&[DialogAnswer::Deny]);
+    let daemon = start(&sandbox, &dialog);
+    let before = config_text(&sandbox);
+
+    // The daemon's own window, offering a terminal that would approve anything.
+    let terminal = ApprovingTerminal;
+    let response =
+        set(&daemon, "work", with_gate(&daemon, "work", "confirm"), true, Some(&terminal));
+
+    expect_error(&response, ErrorCode::NotApproved, "user-denied");
+    assert_eq!(dialog.shown().len(), 1, "(dialog): expected the edit put to the dialog");
+    assert_eq!(config_text(&sandbox), before);
+}
+
+#[test]
+fn with_no_dialog_an_edit_is_refused_even_when_a_terminal_is_offered() {
+    let sandbox = Sandbox::new("policy-headless", COMMENTED_CONFIG);
+    let daemon = Daemon::start_with(&sandbox.options, crate::daemon::tests::headless()).unwrap();
+    let before = config_text(&sandbox);
+
+    let terminal = ApprovingTerminal;
+    let response =
+        set(&daemon, "work", with_gate(&daemon, "work", "confirm"), true, Some(&terminal));
+
+    expect_error(&response, ErrorCode::NotApproved, "no-prompter");
+    assert_eq!(config_text(&sandbox), before);
+}
+
+#[test]
+fn an_edit_made_elsewhere_is_never_overwritten() {
+    let sandbox = Sandbox::new("policy-conflict", COMMENTED_CONFIG);
+    let dialog = ScriptedDialog::answering(&[DialogAnswer::Approve]);
+    let daemon = start(&sandbox, &dialog);
+
+    // Edited and not reloaded: the daemon refuses before it asks.
+    let external = format!("{}# added by hand\n", config_text(&sandbox));
+    fs::write(&sandbox.options.config_file, &external).unwrap();
+    let response = set(&daemon, "work", with_gate(&daemon, "work", "confirm"), false, None);
+    expect_error(&response, ErrorCode::Failed, "config-changed");
+    assert_eq!(dialog.shown().len(), 0, "(dialog): expected none for a stale file");
+    assert_eq!(config_text(&sandbox), external);
+
+    // Edited while the dialog is open: refused after the approval, before the write.
+    daemon.state().reload().unwrap();
+    let path = sandbox.options.config_file.clone();
+    let during = format!("{external}# and again\n");
+    let written = during.clone();
+    dialog.while_open(move || fs::write(path, written).unwrap());
+    let response = set(&daemon, "work", with_gate(&daemon, "work", "confirm"), false, None);
+    expect_error(&response, ErrorCode::Failed, "config-changed");
+    assert_eq!(config_text(&sandbox), during);
+    assert_eq!(policy_of(&daemon, "work").gate, "none");
+}
+
+#[test]
+fn an_invalid_policy_is_refused_without_a_dialog_and_recorded() {
+    let sandbox = Sandbox::new("policy-invalid", COMMENTED_CONFIG);
+    let dialog = ScriptedDialog::default();
+    let daemon = start(&sandbox, &dialog);
+    let before = config_text(&sandbox);
+
+    let policy = SshKeyPolicy { retain: "for ever".into(), ..policy_of(&daemon, "work") };
+    let response = set(&daemon, "work", policy, false, None);
+
+    expect_error(&response, ErrorCode::InvalidConfiguration, "invalid-policy");
+    let Response::Error(error) = &response else { unreachable!() };
+    assert!(error.message.contains("keys.work.retain"), "received: {}", error.message);
+    assert!(error.message.contains("\"for ever\""), "received: {}", error.message);
+    assert_eq!(dialog.shown().len(), 0);
+    assert_eq!(config_text(&sandbox), before);
+    assert!(audit_lines(&sandbox)[0].contains(r#""outcome":"refused""#));
+}
+
+#[test]
+fn an_edit_that_changes_nothing_asks_and_records_nothing() {
+    let sandbox = Sandbox::new("policy-same", COMMENTED_CONFIG);
+    let dialog = ScriptedDialog::default();
+    let daemon = start(&sandbox, &dialog);
+
+    let response = set(&daemon, "work", policy_of(&daemon, "work"), false, None);
+
+    let Response::SshPolicySet { changes, .. } = response else {
+        panic!("(response): expected SshPolicySet | received: {response:?}");
+    };
+    assert_eq!(changes, Vec::<String>::new());
+    assert_eq!(dialog.shown().len(), 0);
+    assert_eq!(audit_lines(&sandbox), Vec::<String>::new());
+}
+
+#[test]
+fn an_unknown_key_is_refused_and_named() {
+    let sandbox = Sandbox::new("policy-unknown", COMMENTED_CONFIG);
+    let daemon = start(&sandbox, &ScriptedDialog::default());
+
+    let response = set(&daemon, "nope", policy_of(&daemon, "work"), false, None);
+
+    expect_error(&response, ErrorCode::UnknownKey, "unknown-key");
+}
+
+fn vault_config() -> String {
+    format!("[agent]\nprompter = \"{{prompter}}\"\n{VAULT_SECTION}")
+}
+
+fn unlocked_vault(sandbox: &Sandbox, dialog: &ScriptedDialog) -> Daemon {
+    let account = FakeVaultAccount::locked()
+        .with_key("item-1", "deploy", KeyPolicy::vault_default())
+        .already_unlocked();
+    let daemon = start_with_account(sandbox, dialog, Some(account));
+    // The item's policy is known once the key list is built from the open vault.
+    let vault = daemon.state().vault.as_ref().unwrap();
+    vault.service.prove_password(MASTER_PASSWORD).unwrap();
+    daemon.state().rebuild_keys();
+    daemon
+}
+
+#[test]
+fn a_vault_key_may_only_be_tightened_and_its_entry_names_the_item_id() {
+    let sandbox = Sandbox::new("policy-vault", &vault_config());
+    let dialog = ScriptedDialog::answering(&[DialogAnswer::Approve]);
+    let daemon = unlocked_vault(&sandbox, &dialog);
+    let carried = KeyPolicy::vault_default();
+    assert_eq!(carried.gate, Gate::Confirm);
+
+    // The window learns how far it may go.
+    let served = daemon.state().agent.statuses();
+    let limits = EditLimits::of(daemon.state()).for_key(&served[0]);
+    assert_eq!(limits.ceiling, Some(wire_policy(&carried)));
+    assert_eq!(limits.blocked, None);
+
+    let before = config_text(&sandbox);
+    let response = set(&daemon, "deploy", with_gate(&daemon, "deploy", "none"), false, None);
+    expect_error(&response, ErrorCode::NotAllowed, "beyond-item");
+    let Response::Error(error) = &response else { unreachable!() };
+    assert!(
+        error.message.contains("(keys.deploy.gate): expected at most what the vault item allows"),
+        "received: {}",
+        error.message
+    );
+    assert_eq!(config_text(&sandbox), before);
+    assert_eq!(dialog.shown().len(), 0);
+
+    let response = set(&daemon, "deploy", with_gate(&daemon, "deploy", "master"), false, None);
+    assert!(matches!(response, Response::SshPolicySet { .. }), "received: {response:?}");
+    let text = config_text(&sandbox);
+    assert!(text.contains("item_id = \"item-1\""), "received: {text}");
+    assert!(!text.contains("item = "), "(entry): expected no selector by name | received: {text}");
+    assert_eq!(policy_of(&daemon, "deploy").gate, "master");
+}
+
+#[test]
+fn loosening_a_vault_entry_back_asks_for_the_master_password() {
+    let sandbox = Sandbox::new("policy-vault-loosen", &vault_config());
+    let dialog =
+        ScriptedDialog::answering(&[DialogAnswer::Approve, DialogAnswer::Secret(MASTER_PASSWORD)]);
+    let daemon = unlocked_vault(&sandbox, &dialog);
+
+    let tightened = set(&daemon, "deploy", with_gate(&daemon, "deploy", "master"), false, None);
+    assert!(matches!(tightened, Response::SshPolicySet { .. }), "received: {tightened:?}");
+    let loosened = set(&daemon, "deploy", with_gate(&daemon, "deploy", "confirm"), false, None);
+
+    assert!(matches!(loosened, Response::SshPolicySet { .. }), "received: {loosened:?}");
+    assert_eq!(dialog.shown()[1].ask, prompt::Ask::MasterPassword);
+    assert_eq!(policy_of(&daemon, "deploy").gate, "confirm");
+}
+
+#[test]
+fn a_locked_vault_blocks_the_edit_of_its_keys() {
+    let sandbox = Sandbox::new("policy-vault-locked", &vault_config());
+    let dialog = ScriptedDialog::default();
+    let account =
+        FakeVaultAccount::locked().with_key("item-1", "deploy", KeyPolicy::vault_default());
+    let daemon = start_with_account(&sandbox, &dialog, Some(account));
+
+    let served = daemon.state().agent.statuses();
+    let limits = EditLimits::of(daemon.state()).for_key(&served[0]);
+    assert_eq!(limits.blocked.as_deref(), Some(VAULT_LOCKED));
+
+    let response = set(&daemon, "deploy", with_gate(&daemon, "deploy", "master"), false, None);
+    expect_error(&response, ErrorCode::VaultLocked, "vault-locked");
+}
+
+#[test]
+fn a_key_file_has_no_ceiling() {
+    let sandbox = Sandbox::new("policy-limits", COMMENTED_CONFIG);
+    let daemon = start(&sandbox, &ScriptedDialog::default());
+    let served = daemon.state().agent.statuses();
+
+    assert_eq!(EditLimits::of(daemon.state()).for_key(&served[0]), SshKeyPolicyEdit::default());
+}

@@ -12,13 +12,14 @@ use std::io;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use chaveiro_core::engine::{Prompter, Protection};
-use chaveiro_core::policy::{PromptMode, Retention};
+use chaveiro_core::policy::{KeyPolicy, PromptMode, Retention};
 use chaveiro_core::timestamp::rfc3339_utc;
 use chaveiro_platform::ipc::{Listener, Stream};
 use chaveiro_prompt_proto::KeySource;
 use chaveiro_proto::{
     ControlError, DaemonStatus, ErrorCode, Problem, Request, Response, SshKey, SshKeyPolicy,
-    SshKeySource, SshKeyState, VaultStatus, WipingBufReader, read_request, write_response,
+    SshKeyPolicyEdit, SshKeySource, SshKeyState, VaultStatus, WipingBufReader, read_request,
+    write_response,
 };
 use chaveiro_ssh::agent::{
     Approver, KeyState, KeyStatus, KeyUnlockRefusal, KeyUnlocked, LOCKED_BY_USER, Requester,
@@ -30,6 +31,7 @@ use crate::diagnostics;
 use crate::events::forward_events;
 use crate::hardening;
 use crate::keys::KeyProblem;
+use crate::policy_edit::{self, EditLimits};
 use crate::requester::requester_of;
 use crate::terminal::{Connection, ConnectionTerminal};
 use crate::vault::{commands, items, login};
@@ -147,10 +149,17 @@ pub(crate) fn respond(state: &DaemonState, request: &Request, caller: &Caller<'_
     match request {
         Request::Status => Response::Status(Box::new(status(state))),
         Request::SshKeys => {
-            Response::SshKeys { keys: state.agent.statuses().iter().map(ssh_key).collect() }
+            let limits = EditLimits::of(state);
+            let keys = state.agent.statuses();
+            Response::SshKeys {
+                keys: keys.iter().map(|key| ssh_key(key, limits.for_key(key))).collect(),
+            }
         }
         Request::SshLock { key } => lock(state, key.as_deref(), caller),
         Request::SshUnlock { key, keep_for } => unlock(state, key, keep_for.as_deref(), caller),
+        Request::SshSetPolicy { key, policy } => {
+            policy_edit::set_policy(state, caller, key, policy)
+        }
         Request::VaultStatus => vault(commands::status(state)),
         Request::VaultUnlock => vault(commands::unlock(state, caller)),
         Request::VaultLock => vault(commands::lock(state, caller)),
@@ -255,7 +264,7 @@ fn status(state: &DaemonState) -> DaemonStatus {
 }
 
 /// The error for a request naming `name`, which is none of the `served` keys.
-fn unknown_key(served: &[KeyStatus], name: &str) -> ControlError {
+pub(crate) fn unknown_key(served: &[KeyStatus], name: &str) -> ControlError {
     let names: Vec<&str> = served.iter().map(|served| served.name.as_str()).collect();
     let expected = if names.is_empty() { "no key is served".to_owned() } else { names.join(" | ") };
     ControlError::new(
@@ -416,9 +425,9 @@ fn unlock_refused(
     ControlError::new(code, message).with_reason(reason)
 }
 
-/// A key as the control channel shows it, policy values in configuration syntax.
-fn ssh_key(status: &KeyStatus) -> SshKey {
-    let policy = &status.policy;
+/// A key as the control channel shows it, policy values in configuration syntax, with
+/// what an edit of its policy may do.
+pub(crate) fn ssh_key(status: &KeyStatus, policy_edit: SshKeyPolicyEdit) -> SshKey {
     SshKey {
         name: status.name.clone(),
         fingerprint: status.public.fingerprint.clone(),
@@ -436,15 +445,21 @@ fn ssh_key(status: &KeyStatus) -> SshKey {
             },
         },
         passphrase: Some(status.protection == Protection::Passphrase),
-        policy: SshKeyPolicy {
-            gate: policy.gate.to_string(),
-            retain: policy.retain.to_string(),
-            max_retain: policy.max_retain.to_string(),
-            relock_on: policy.relock_on.iter().map(ToString::to_string).collect(),
-            origins: policy.origins.iter().map(ToString::to_string).collect(),
-            gui_only: policy.prompt == PromptMode::GuiOnly,
-            burst: policy.burst,
-        },
+        policy: wire_policy(&status.policy),
+        policy_edit: Some(policy_edit),
+    }
+}
+
+/// A policy as the control channel writes it: values in configuration syntax.
+pub(crate) fn wire_policy(policy: &KeyPolicy) -> SshKeyPolicy {
+    SshKeyPolicy {
+        gate: policy.gate.to_string(),
+        retain: policy.retain.to_string(),
+        max_retain: policy.max_retain.to_string(),
+        relock_on: policy.relock_on.iter().map(ToString::to_string).collect(),
+        origins: policy.origins.iter().map(ToString::to_string).collect(),
+        gui_only: policy.prompt == PromptMode::GuiOnly,
+        burst: policy.burst,
     }
 }
 

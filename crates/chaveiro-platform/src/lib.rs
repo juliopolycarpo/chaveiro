@@ -12,6 +12,7 @@
 //! - [`autostart`]: starting the agent at login, with a systemd user unit on Linux and
 //!   the per-user `Run` key on Windows; [`autostart::systemd`] installs other user
 //!   services the same way.
+//! - [`config_file`]: the configuration file, replaced in one step when the agent edits it.
 //! - [`credentials`]: the few named secrets kept across restarts, in Credential Manager on
 //!   Windows and in private files elsewhere.
 //! - [`display`]: finding the user's display from a daemon that started before the
@@ -21,6 +22,7 @@
 //! - [`terminal`]: reading a secret from the terminal a command runs in, without echo.
 
 pub mod autostart;
+pub mod config_file;
 pub mod credentials;
 pub mod display;
 pub mod ipc;

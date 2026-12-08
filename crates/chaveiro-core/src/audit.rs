@@ -23,6 +23,8 @@ pub enum AuditAction {
     /// A request to add or remove keys or to lock the agent through the ssh-agent
     /// protocol. These are always refused.
     Mutate,
+    /// An edit of a key's policy, written into the configuration file.
+    Policy,
     /// An action a newer agent wrote and this reader does not know. It is read so that
     /// the rest of the log stays readable; written back, it says `unknown`.
     #[serde(other)]
@@ -41,6 +43,7 @@ impl AuditAction {
             Self::Login => "login",
             Self::Logout => "logout",
             Self::Mutate => "mutate",
+            Self::Policy => "policy",
             Self::Unknown => "unknown",
         }
     }
@@ -113,7 +116,8 @@ pub struct AuditEvent {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub subject_id: Option<String>,
     /// What the secret was used for: `login root`, `signature git`, `unrecognized`, or
-    /// the name of a revealed field.
+    /// the name of a revealed field. For a policy edit, what it changes:
+    /// `gate confirm → none; retain 8h → session`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub purpose: Option<String>,
     /// The host being logged in to, by name or fingerprint.
@@ -210,6 +214,7 @@ mod tests {
             AuditAction::Login,
             AuditAction::Logout,
             AuditAction::Mutate,
+            AuditAction::Policy,
             AuditAction::Unknown,
         ] {
             assert_eq!(

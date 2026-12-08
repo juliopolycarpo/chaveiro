@@ -127,7 +127,7 @@ const fn kind_of(action: AuditAction) -> ActivityKind {
     match action {
         AuditAction::Sign => ActivityKind::Sign,
         AuditAction::Reveal => ActivityKind::Reveal,
-        AuditAction::Unlock | AuditAction::Lock => ActivityKind::Lock,
+        AuditAction::Unlock | AuditAction::Lock | AuditAction::Policy => ActivityKind::Lock,
         AuditAction::Login | AuditAction::Logout => ActivityKind::Account,
         AuditAction::Mutate | AuditAction::Unknown => ActivityKind::Caution,
     }
@@ -460,6 +460,8 @@ fn row_of(entry: &Entry, now_unix: u64, offsets: &dyn UtcOffsets) -> ActivityRow
     let purpose = match event.action {
         // A reveal names its field in the title, and the rest have no purpose.
         AuditAction::Sign => words::purpose_words(event.purpose.as_deref(), event.host.as_deref()),
+        // What a policy edit changed: `gate confirm → none`.
+        AuditAction::Policy => event.purpose.clone(),
         _ => None,
     };
     let origin = event.origin.as_deref().map(words::origin_words);
@@ -548,7 +550,7 @@ fn detail_of(entry: &Entry, now_unix: u64, offsets: &dyn UtcOffsets) -> Activity
         false,
     );
     let subject_label = match event.action {
-        AuditAction::Sign => "Key",
+        AuditAction::Sign | AuditAction::Policy => "Key",
         AuditAction::Reveal => "Item",
         _ => "Subject",
     };
@@ -564,7 +566,8 @@ fn detail_of(entry: &Entry, now_unix: u64, offsets: &dyn UtcOffsets) -> Activity
             false,
         );
     } else {
-        fact("For", event.purpose.clone().unwrap_or_default(), String::new(), false);
+        let label = if event.action == AuditAction::Policy { "Changes" } else { "For" };
+        fact(label, event.purpose.clone().unwrap_or_default(), String::new(), false);
     }
     fact("Host", event.host.clone().unwrap_or_default(), String::new(), false);
     let origin = event.origin.as_deref();

@@ -71,7 +71,7 @@ pub(crate) fn status(state: &DaemonState) -> Result<VaultStatus, ControlError> {
 }
 
 /// A record about the vault as a whole, on behalf of `caller`.
-pub(super) fn vault_event(
+pub(crate) fn vault_event(
     action: AuditAction,
     outcome: AuditOutcome,
     account: &str,
@@ -99,7 +99,7 @@ pub(crate) fn caller_event(record: AuditEvent, caller: &Caller<'_>) -> AuditEven
 }
 
 /// How the audit log classes a question that was not accepted.
-pub(super) const fn audit_outcome_of(outcome: &QuestionOutcome) -> AuditOutcome {
+pub(crate) const fn audit_outcome_of(outcome: &QuestionOutcome) -> AuditOutcome {
     match outcome {
         QuestionOutcome::Accepted => AuditOutcome::Allowed,
         QuestionOutcome::NoPrompter => AuditOutcome::Refused,
@@ -113,7 +113,7 @@ pub(super) const fn audit_outcome_of(outcome: &QuestionOutcome) -> AuditOutcome 
 
 /// Why `operation` did not happen, when the question for `wanted` that `asker` asked
 /// ended with anything but an accepted answer. The error carries the audit log's reason.
-pub(super) fn not_answered(
+pub(crate) fn not_answered(
     operation: &str,
     wanted: &str,
     outcome: QuestionOutcome,
@@ -155,7 +155,7 @@ pub(super) fn not_answered(
 
 /// What the master password typed in a dialog of `vault` comes to: it unlocks a locked
 /// vault and is checked against an unlocked one.
-pub(super) fn judge_master_password(
+pub(crate) fn judge_master_password(
     vault: &OpenVault,
     response: &prompt::PromptResponse,
 ) -> Judgement {

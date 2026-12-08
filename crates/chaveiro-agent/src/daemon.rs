@@ -175,6 +175,12 @@ pub(crate) struct DaemonState {
     /// The configuration in effect. Held while the key list is rebuilt, so a reload and a
     /// change of the vault cannot interleave.
     config: Mutex<Config>,
+    /// The text the configuration in effect was read from; `None` when there was no file.
+    /// A policy edit is written only into this text: a file that differs from it holds an
+    /// edit the agent has not loaded, and is not overwritten.
+    config_text: Mutex<Option<String>>,
+    /// Held for the whole of a policy edit, its dialog included: one edit at a time.
+    pub(crate) policy_edit: Mutex<()>,
     problems: Mutex<Vec<KeyProblem>>,
     pub(crate) started: SystemTime,
     started_at: Instant,
@@ -271,14 +277,21 @@ impl DaemonState {
     /// A configuration with problems changes nothing: the daemon keeps serving with the
     /// one it has.
     pub(crate) fn reload(&self) -> Result<usize, StartError> {
-        let config = read_configuration(&self.options.config_file)?;
-        let served = self.apply(config);
+        let (config, text) = read_configuration(&self.options.config_file)?;
+        let served = self.apply(config, text);
         self.events.publish(&Event::Reloaded);
         Ok(served)
     }
 
-    /// Makes `config` the configuration in effect. Returns how many keys are served.
-    fn apply(&self, config: Config) -> usize {
+    /// The text the configuration in effect was read from; `None` when there was no file.
+    pub(crate) fn config_text(&self) -> Option<String> {
+        self.config_text.lock().unwrap_or_else(PoisonError::into_inner).clone()
+    }
+
+    /// Makes `config`, read from `text`, the configuration in effect. Returns how many keys
+    /// are served.
+    fn apply(&self, config: Config, text: Option<String>) -> usize {
+        *self.config_text.lock().unwrap_or_else(PoisonError::into_inner) = text;
         self.agent.set_settings(AgentSettings {
             prompt_timeout: config.agent.prompt_timeout,
             burst: config.agent.burst,
@@ -531,19 +544,20 @@ impl fmt::Debug for Daemon {
     }
 }
 
-/// Reads the configuration. A file that does not exist is an empty configuration: the
-/// daemon then serves vault keys only, once a vault is set up.
-fn read_configuration(path: &Path) -> Result<Config, StartError> {
+/// Reads the configuration, and the text it came from. A file that does not exist is an
+/// empty configuration: the daemon then serves vault keys only, once a vault is set up.
+fn read_configuration(path: &Path) -> Result<(Config, Option<String>), StartError> {
     match fs::read_to_string(path) {
-        Ok(text) => text
-            .parse()
-            .map_err(|errors| StartError::ConfigInvalid { path: path.to_owned(), errors }),
+        Ok(text) => match text.parse() {
+            Ok(config) => Ok((config, Some(text))),
+            Err(errors) => Err(StartError::ConfigInvalid { path: path.to_owned(), errors }),
+        },
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
             diagnostics::info(format_args!(
                 "no configuration at {}; starting with defaults",
                 path.display()
             ));
-            Ok(Config::default())
+            Ok((Config::default(), None))
         }
         Err(error) => Err(StartError::ConfigUnreadable { path: path.to_owned(), error }),
     }
@@ -623,7 +637,7 @@ impl Daemon {
         replacements: Replacements,
     ) -> Result<Self, StartError> {
         let Replacements { approver, vault_account, window_launcher } = replacements;
-        let config = read_configuration(&options.config_file)?;
+        let (config, config_text) = read_configuration(&options.config_file)?;
 
         // Bind first: it is what tells a second daemon from the first, before either
         // touches the audit log.
@@ -686,6 +700,8 @@ impl Daemon {
             vault,
             vault_failure,
             config: Mutex::new(Config::default()),
+            config_text: Mutex::new(None),
+            policy_edit: Mutex::new(()),
             problems: Mutex::new(Vec::new()),
             started: SystemTime::now(),
             started_at: Instant::now(),
@@ -696,7 +712,7 @@ impl Daemon {
                     .unwrap_or_else(|| Box::new(ProgramWindowLauncher::beside_this_executable())),
             ),
         });
-        state.apply(config);
+        state.apply(config, config_text);
         start_window_in_tray(&state);
 
         if let Some(changes) = vault_changes {
@@ -776,6 +792,12 @@ impl Daemon {
     #[must_use]
     pub fn agent(&self) -> &Arc<Agent> {
         &self.state.agent
+    }
+
+    /// The daemon's state, for tests that answer a request without a connection.
+    #[cfg(test)]
+    pub(crate) fn state(&self) -> &Arc<DaemonState> {
+        &self.state
     }
 
     /// The hub the daemon's events go through, for tests that publish their own.

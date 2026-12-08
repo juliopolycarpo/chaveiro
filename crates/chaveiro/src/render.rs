@@ -607,6 +607,7 @@ mod tests {
                 gui_only: false,
                 burst: true,
             },
+            policy_edit: None,
         }
     }
 
@@ -1188,6 +1189,7 @@ mod tests {
             (AuditAction::Login, "login"),
             (AuditAction::Logout, "logout"),
             (AuditAction::Mutate, "mutate"),
+            (AuditAction::Policy, "policy"),
             (AuditAction::Unknown, "unknown"),
         ];
         for (action, word) in actions {
@@ -1203,6 +1205,35 @@ mod tests {
         let row = out.lines().nth(1).unwrap_or_default();
         for part in ["unknown", "work", "somewhere"] {
             assert!(row.contains(part), "(log line): expected {part} | received: {row}");
+        }
+    }
+
+    #[test]
+    fn a_policy_edit_shows_what_changed_and_how_it_was_approved() {
+        let record = |outcome, approval: Option<&str>, reason: Option<&str>| AuditRecord {
+            time: "2026-12-08T10:00:00.000Z".into(),
+            event: AuditEvent {
+                subject: Some("work".into()),
+                purpose: Some("gate confirm → none; retain 8h → session".into()),
+                origin: Some("local".into()),
+                approval: approval.map(str::to_owned),
+                reason: reason.map(str::to_owned),
+                ..AuditEvent::new(AuditAction::Policy, outcome)
+            },
+        };
+        let out = audit_table(
+            Style::PLAIN,
+            &[
+                record(AuditOutcome::Allowed, Some("passphrase"), None),
+                record(AuditOutcome::Denied, None, Some("user-denied")),
+            ],
+            &SummerTimeAtSix,
+        );
+        let lines: Vec<&str> = out.lines().collect();
+        for (line, how) in [(lines[1], "passphrase"), (lines[2], "user-denied")] {
+            for part in ["policy", "work", "gate confirm → none; retain 8h → session", how] {
+                assert!(line.contains(part), "(log line): expected {part} | received: {line}");
+            }
         }
     }
 

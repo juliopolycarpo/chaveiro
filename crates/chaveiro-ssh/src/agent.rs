@@ -489,6 +489,28 @@ impl Agent {
             .collect()
     }
 
+    /// Checks `secret` against what protects key `name` at rest, without keeping anything:
+    /// the key decrypted to prove it is wiped at once, and the key's state is unchanged.
+    ///
+    /// # Errors
+    ///
+    /// [`UnlockError::WrongSecret`] for a wrong secret; [`UnlockError::Unavailable`] when no
+    /// key has that name or its source cannot be read.
+    pub fn check_key_secret(&self, name: &str, secret: &str) -> Result<(), UnlockError> {
+        let entry = self
+            .state()
+            .slots
+            .iter()
+            .find(|slot| slot.entry.name == name)
+            .map(|slot| Arc::clone(&slot.entry))
+            .ok_or_else(|| {
+                UnlockError::Unavailable(format!(
+                    "(key): expected a served key | received: {name:?}"
+                ))
+            })?;
+        entry.source.unlock(Some(secret)).map(drop)
+    }
+
     /// Locks one key by name, or every key, because the user asked. Returns how many were
     /// unlocked. See [`Agent::lock_recording`].
     pub fn lock(&self, name: Option<&str>) -> usize {

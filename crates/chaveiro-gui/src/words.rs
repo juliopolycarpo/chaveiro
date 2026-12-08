@@ -265,6 +265,10 @@ pub fn reason_words(reason: &str) -> String {
         "user" => "Locked by you",
         "expired" => "Its time to stay unlocked ran out",
         "agent-stopped" => "The agent stopped",
+        "config-changed" => "The configuration changed on disk meanwhile",
+        "beyond-item" => "The vault item allows less than that",
+        "invalid-policy" => "The policy is not one the configuration accepts",
+        "config-unwritable" => "The configuration could not be written",
         other => return other.to_owned(),
     }
     .to_owned()
@@ -303,6 +307,8 @@ pub fn activity_title(event: &AuditEvent) -> String {
         (AuditAction::Logout, Some(account)) => format!("Log out {account}"),
         (AuditAction::Logout, None) => "Log out".to_owned(),
         (AuditAction::Mutate, _) => "Change the agent's keys".to_owned(),
+        (AuditAction::Policy, Some(key)) => format!("Edit the policy of {key}"),
+        (AuditAction::Policy, None) => "Edit a key's policy".to_owned(),
         // Written by a newer agent: what it did has no words here.
         (AuditAction::Unknown, Some(subject)) => format!("Something newer with {subject}"),
         (AuditAction::Unknown, None) => "Something this window does not know".to_owned(),
@@ -360,6 +366,7 @@ mod tests {
                 gui_only: false,
                 burst: true,
             },
+            policy_edit: None,
         }
     }
 
@@ -632,6 +639,19 @@ mod tests {
         };
         assert_eq!(activity_title(&newer), "Something newer with work");
         assert_eq!(how_words(&event_of(AuditAction::Sign, AuditOutcome::Allowed)), "");
+
+        let edited = AuditEvent {
+            subject: Some("work".into()),
+            approval: Some("passphrase".into()),
+            ..event_of(AuditAction::Policy, AuditOutcome::Allowed)
+        };
+        assert_eq!(activity_title(&edited), "Edit the policy of work");
+        assert_ne!(how_words(&edited), "", "(policy edit): expected the approval in words");
+        let stale = AuditEvent {
+            reason: Some("config-changed".into()),
+            ..event_of(AuditAction::Policy, AuditOutcome::Refused)
+        };
+        assert_eq!(how_words(&stale), "The configuration changed on disk meanwhile");
         assert_eq!(
             purpose_words(Some("login ana"), Some("web1.example.com")).as_deref(),
             Some("login ana at web1.example.com")

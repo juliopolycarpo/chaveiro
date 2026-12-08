@@ -1006,6 +1006,7 @@ mod tests {
                 gui_only: false,
                 burst: true,
             },
+            policy_edit: None,
         }
     }
 

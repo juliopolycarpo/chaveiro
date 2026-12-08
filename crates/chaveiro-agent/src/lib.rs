@@ -29,6 +29,7 @@ pub mod diagnostics;
 mod events;
 pub mod hardening;
 pub mod keys;
+mod policy_edit;
 pub mod prompter;
 pub mod requester;
 pub mod server;

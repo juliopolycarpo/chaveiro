@@ -929,6 +929,11 @@ impl Daemon for FixtureDaemon {
                 ErrorCode::Failed,
                 "(watch): expected it on a connection of its own | received: it as a call",
             )),
+            // As a daemon older than policy editing answers.
+            Request::SshSetPolicy { .. } => Err(refusal(
+                ErrorCode::UnknownRequest,
+                "(request): expected a request this daemon knows | received: \"ssh-set-policy\"",
+            )),
         }
     }
 }

@@ -118,6 +118,20 @@ pub enum Request {
         #[serde(default, rename = "for", skip_serializing_if = "Option::is_none")]
         keep_for: Option<String>,
     },
+    /// Changes the policy of an SSH key. The daemon validates `policy` as it validates its
+    /// configuration, asks the user in its own dialog, never in a terminal and never on a
+    /// window's say-so, then writes the change into the configuration file and reloads it.
+    /// A change that loosens the key asks for its passphrase or the master password when
+    /// the key has one. A vault key's entry may only tighten what the item carries.
+    ///
+    /// Only a daemon that fills [`SshKey::policy_edit`] knows this request; an older one
+    /// answers [`ErrorCode::UnknownRequest`].
+    SshSetPolicy {
+        /// The name the key is served under.
+        key: String,
+        /// The whole policy the key should have, as [`Request::SshKeys`] reports one.
+        policy: SshKeyPolicy,
+    },
     /// Reads the configuration and the keys again.
     Reload,
     /// The newest records of the audit log, oldest first.
@@ -224,6 +238,7 @@ impl Request {
             Self::SshKeys => "ssh-keys",
             Self::SshLock { .. } => "ssh-lock",
             Self::SshUnlock { .. } => "ssh-unlock",
+            Self::SshSetPolicy { .. } => "ssh-set-policy",
             Self::Reload => "reload",
             Self::AuditTail { .. } => "audit-tail",
             Self::VaultStatus => "vault-status",
@@ -269,6 +284,14 @@ pub enum Response {
         /// session event; zero when the dialog chose to keep it for no time.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         remaining_seconds: Option<u64>,
+    },
+    /// Answer to [`Request::SshSetPolicy`]: the file is written and the agent reloaded it.
+    SshPolicySet {
+        /// The key as the agent serves it now, under its new policy. A vault key that had
+        /// no entry may be served under the name of the entry the edit created.
+        key: Box<SshKey>,
+        /// What changed, one line per setting: `gate confirm → none`.
+        changes: Vec<String>,
     },
     /// Answer to [`Request::Reload`].
     Reloaded {
@@ -697,6 +720,22 @@ pub struct SshKey {
     pub passphrase: Option<bool>,
     /// The policy in effect.
     pub policy: SshKeyPolicy,
+    /// Whether and how far [`Request::SshSetPolicy`] may change the policy. `None` from a
+    /// daemon that cannot edit policies: a client then offers no editing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub policy_edit: Option<SshKeyPolicyEdit>,
+}
+
+/// What an edit of a key's policy may do.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct SshKeyPolicyEdit {
+    /// For a vault key, the policy the item carries: the loosest an edit can ask for,
+    /// setting by setting. `None` for a key file, which has no ceiling.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ceiling: Option<SshKeyPolicy>,
+    /// Why the policy cannot be edited now, such as a locked vault; `None` when it can.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blocked: Option<String>,
 }
 
 /// Where the private half of a key lives.
@@ -1154,11 +1193,12 @@ fn decode_request(line: &[u8]) -> Result<IncomingRequest, ControlError> {
 }
 
 /// Every request name, for the error that answers an unknown one.
-const KNOWN_REQUESTS: [&str; 18] = [
+const KNOWN_REQUESTS: [&str; 19] = [
     "status",
     "ssh-keys",
     "ssh-lock",
     "ssh-unlock",
+    "ssh-set-policy",
     "reload",
     "audit-tail",
     "vault-status",
@@ -1422,6 +1462,7 @@ mod tests {
             Request::SshLock { key: Some("work".into()) },
             Request::SshUnlock { key: "work".into(), keep_for: None },
             Request::SshUnlock { key: "work".into(), keep_for: Some("1h".into()) },
+            Request::SshSetPolicy { key: "work".into(), policy: sample_key().policy },
             Request::Reload,
             Request::AuditTail { limit: 20 },
             Request::VaultStatus,
@@ -1799,7 +1840,49 @@ mod tests {
                 gui_only: false,
                 burst: true,
             },
+            policy_edit: None,
         }
+    }
+
+    #[test]
+    fn a_key_says_whether_its_policy_can_be_edited_and_an_old_daemon_says_nothing() {
+        let editable = SshKey {
+            policy_edit: Some(SshKeyPolicyEdit {
+                ceiling: Some(sample_key().policy),
+                blocked: Some("unlock the vault first".into()),
+            }),
+            ..sample_key()
+        };
+        let line = serde_json::to_string(&editable).unwrap();
+        assert!(line.contains(r#""policy_edit":{"ceiling":{"gate":"confirm""#), "received: {line}");
+        assert_eq!(serde_json::from_str::<SshKey>(&line).unwrap(), editable);
+
+        let older = serde_json::to_string(&sample_key()).unwrap();
+        assert!(
+            !older.contains("policy_edit"),
+            "(no editing): expected no field | received: {older}"
+        );
+        assert_eq!(serde_json::from_str::<SshKey>(&older).unwrap().policy_edit, None);
+    }
+
+    #[test]
+    fn a_policy_edit_and_its_answer_have_a_stable_wire_form() {
+        let request = Request::SshSetPolicy { key: "work".into(), policy: sample_key().policy };
+        let mut line = Vec::new();
+        write_request(&mut line, &request).unwrap();
+        let line = String::from_utf8(line).unwrap();
+        assert!(
+            line.starts_with(r#"{"version":1,"request":"ssh-set-policy","key":"work","policy":{"gate":"confirm","#),
+            "received: {line}"
+        );
+        let answer = Response::SshPolicySet {
+            key: Box::new(sample_key()),
+            changes: vec!["gate confirm → none".into()],
+        };
+        let mut written = Vec::new();
+        write_response(&mut written, &answer).unwrap();
+        let read: Option<Response> = read_response(&mut written.as_slice()).unwrap();
+        assert_eq!(read, Some(answer));
     }
 
     #[test]

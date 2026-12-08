@@ -1,0 +1,432 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+//! Answers `ssh-set-policy`: changes a key's policy in the configuration file.
+//!
+//! The daemon does the whole edit. It validates the policy with the configuration's own
+//! rules, asks the user in its dialog, writes the change into the file it loaded, keeping
+//! comments and layout, and reloads. The dialog is the only approval: never a client's
+//! terminal, never the window's trust, a burst or `prompt = false`. A change that loosens
+//! the key asks for what protects it at rest: the passphrase of a key file that has one,
+//! the master password for a vault key.
+
+use std::sync::PoisonError;
+
+use chaveiro_core::audit::{AuditAction, AuditOutcome, AuditSink};
+use chaveiro_core::config_edit::{EditedKey, PolicyEditError, rewrite_policy};
+use chaveiro_core::engine::{Prompter, Protection};
+use chaveiro_core::policy::KeyPolicy;
+use chaveiro_core::policy_change::{PolicyChange, PolicyText, changes_line, policy_changes};
+use chaveiro_platform::config_file::ConfigFile;
+use chaveiro_prompt_proto as prompt;
+use chaveiro_proto::{ControlError, ErrorCode, Response, SshKey, SshKeyPolicy, SshKeyPolicyEdit};
+use chaveiro_ssh::agent::{Judgement, KeyStatus, Question, QuestionOutcome};
+use chaveiro_ssh::key::{PublicKeyInfo, UnlockError};
+
+use crate::control::{Caller, ssh_key, unknown_key, wire_policy};
+use crate::daemon::{DaemonState, OpenVault};
+use crate::vault::VaultState;
+use crate::vault::commands::{audit_outcome_of, judge_master_password, not_answered, vault_event};
+
+/// What blocks the edit of a vault key's policy while the vault is locked.
+const VAULT_LOCKED: &str = "unlock the vault to change the policy of its keys";
+
+/// How far an edit may take each served key, as `ssh-keys` reports it.
+pub(crate) struct EditLimits {
+    /// The policies the vault's items carry, by fingerprint; `None` while the vault is
+    /// locked or absent, when no item's policy can be trusted.
+    carried: Option<Vec<(String, KeyPolicy)>>,
+}
+
+impl EditLimits {
+    /// The limits as the vault stands now.
+    pub(crate) fn of(state: &DaemonState) -> Self {
+        let carried = state.vault.as_ref().filter(|vault| is_unlocked(vault)).map(|vault| {
+            vault
+                .service
+                .ssh_keys()
+                .into_iter()
+                .filter_map(|item| {
+                    let fingerprint = fingerprint_of(item.public_key.as_deref())?;
+                    Some((fingerprint, item.policy.unwrap_or_else(KeyPolicy::vault_default)))
+                })
+                .collect()
+        });
+        Self { carried }
+    }
+
+    /// What an edit of `key` may do: anything for a key file; at most what the item
+    /// carries for a vault key, and nothing while the vault is locked.
+    pub(crate) fn for_key(&self, key: &KeyStatus) -> SshKeyPolicyEdit {
+        if key.kind == prompt::KeySource::File {
+            return SshKeyPolicyEdit::default();
+        }
+        let Some(carried) = &self.carried else {
+            return SshKeyPolicyEdit { ceiling: None, blocked: Some(VAULT_LOCKED.to_owned()) };
+        };
+        match carried.iter().find(|(fingerprint, _)| *fingerprint == key.public.fingerprint) {
+            Some((_, policy)) => {
+                SshKeyPolicyEdit { ceiling: Some(wire_policy(policy)), blocked: None }
+            }
+            None => SshKeyPolicyEdit {
+                ceiling: None,
+                blocked: Some("the vault no longer holds this key; sync the vault".to_owned()),
+            },
+        }
+    }
+}
+
+fn is_unlocked(vault: &OpenVault) -> bool {
+    matches!(vault.service.state(), VaultState::Unlocked { .. })
+}
+
+fn fingerprint_of(public_key_line: Option<&str>) -> Option<String> {
+    PublicKeyInfo::from_openssh_line(public_key_line?).ok().map(|public| public.fingerprint)
+}
+
+/// An edit that did not happen: the answer for the client and the outcome for the log.
+#[derive(Debug)]
+struct Refused {
+    outcome: AuditOutcome,
+    error: ControlError,
+}
+
+impl Refused {
+    fn new(outcome: AuditOutcome, code: ErrorCode, reason: &str, message: String) -> Self {
+        Self { outcome, error: ControlError::new(code, message).with_reason(reason) }
+    }
+
+    /// The file is not the one the agent loaded: someone else edited it.
+    fn config_changed(path: &str) -> Self {
+        Self::new(
+            AuditOutcome::Refused,
+            ErrorCode::Failed,
+            "config-changed",
+            format!(
+                "({path}): expected the configuration the agent loaded | received: a file \
+                 edited since; nothing was written. Run `chaveiro reload` to load it, then edit \
+                 the policy again"
+            ),
+        )
+    }
+}
+
+/// What an edit came to so far, for its audit record.
+#[derive(Debug, Default)]
+struct Attempt {
+    changes: Vec<PolicyChange>,
+    /// How the user approved, once they did.
+    approval: Option<&'static str>,
+    /// The key's fingerprint, once the key is known.
+    fingerprint: Option<String>,
+}
+
+/// Answers `ssh-set-policy` for key `name`. One edit runs at a time; each one that would
+/// change something is recorded, whatever its outcome.
+pub(crate) fn set_policy(
+    state: &DaemonState,
+    caller: &Caller<'_>,
+    name: &str,
+    wanted: &SshKeyPolicy,
+) -> Response {
+    let _one_at_a_time = state.policy_edit.lock().unwrap_or_else(PoisonError::into_inner);
+    let mut attempt = Attempt::default();
+    let result = edit(state, caller, name, wanted, &mut attempt);
+    let (outcome, reason) = match &result {
+        Ok(_) => (AuditOutcome::Allowed, None),
+        Err(refused) => (refused.outcome, refused.error.reason.clone()),
+    };
+    // An edit that asks for the policy the key has already writes and asks nothing.
+    if result.is_err() || !attempt.changes.is_empty() {
+        state.audit.record(chaveiro_core::audit::AuditEvent {
+            subject_id: attempt.fingerprint.clone(),
+            purpose: Some(changes_line(&attempt.changes)).filter(|line| !line.is_empty()),
+            approval: attempt.approval.map(str::to_owned),
+            reason,
+            ..vault_event(AuditAction::Policy, outcome, name, caller)
+        });
+    }
+    match result {
+        Ok(key) => Response::SshPolicySet {
+            key: Box::new(key),
+            changes: attempt.changes.iter().map(ToString::to_string).collect(),
+        },
+        Err(refused) => Response::Error(refused.error),
+    }
+}
+
+fn edit(
+    state: &DaemonState,
+    caller: &Caller<'_>,
+    name: &str,
+    wanted: &SshKeyPolicy,
+    attempt: &mut Attempt,
+) -> Result<SshKey, Refused> {
+    let served = state.agent.statuses();
+    let Some(status) = served.iter().find(|served| served.name == name) else {
+        return Err(Refused {
+            outcome: AuditOutcome::Refused,
+            error: unknown_key(&served, name).with_reason("unknown-key"),
+        });
+    };
+    attempt.fingerprint = Some(status.public.fingerprint.clone());
+    let requested = requested_policy(name, wanted)?;
+    attempt.changes = policy_changes(&status.policy, &requested);
+    if attempt.changes.is_empty() {
+        return Ok(ssh_key(status, EditLimits::of(state).for_key(status)));
+    }
+
+    let vault = match status.kind {
+        prompt::KeySource::File => None,
+        prompt::KeySource::Vault => Some(vault_item_of(state, status)?),
+    };
+    let file = ConfigFile::new(&state.options.config_file);
+    let path = file.path().display().to_string();
+    let before = read(&file)?;
+    if before != state.config_text() {
+        return Err(Refused::config_changed(&path));
+    }
+    let edited = match &vault {
+        None => EditedKey::File { name },
+        Some(item) => EditedKey::Vault {
+            item_id: &item.id,
+            fingerprint: &status.public.fingerprint,
+            item_name: &item.name,
+            carried: &item.carried,
+            served_name: name,
+        },
+    };
+    let rewrite =
+        rewrite_policy(before.as_deref().unwrap_or_default(), &edited, &status.policy, &requested)
+            .map_err(rewrite_refused)?;
+
+    let loosens = attempt.changes.iter().any(|change| change.loosens);
+    let (ask, approval) = match (&vault, loosens) {
+        (_, false) => (prompt::Ask::Confirm, "confirm"),
+        (Some(_), true) => (prompt::Ask::MasterPassword, "master-password"),
+        (None, true) if status.protection == Protection::Passphrase => {
+            (prompt::Ask::Passphrase, "passphrase")
+        }
+        (None, true) => (prompt::Ask::Confirm, "confirm"),
+    };
+    let outcome = ask_about_edit(state, caller, status, &attempt.changes, ask, vault.as_ref());
+    if !matches!(outcome, QuestionOutcome::Accepted) {
+        return Err(Refused {
+            outcome: audit_outcome_of(&outcome),
+            error: not_answered(
+                &format!("ssh policy {name:?}"),
+                "an approval",
+                outcome,
+                Prompter::Graphical,
+            ),
+        });
+    }
+    attempt.approval = Some(approval);
+
+    // The dialog may have stayed open a while: the file is checked again just before it
+    // is replaced.
+    if read(&file)? != before {
+        return Err(Refused::config_changed(&path));
+    }
+    file.replace(&rewrite.text).map_err(|error| {
+        Refused::new(
+            AuditOutcome::Failed,
+            ErrorCode::Failed,
+            "config-unwritable",
+            format!("({path}): expected the configuration written | received: {error}"),
+        )
+    })?;
+    state.reload().map_err(|error| {
+        Refused::new(
+            AuditOutcome::Failed,
+            ErrorCode::InvalidConfiguration,
+            "reload-failed",
+            format!("({path}): the edit was written, and the agent could not load it: {error}"),
+        )
+    })?;
+    let fingerprint = &status.public.fingerprint;
+    state
+        .agent
+        .statuses()
+        .iter()
+        .find(|served| served.public.fingerprint == *fingerprint)
+        .map(|served| ssh_key(served, EditLimits::of(state).for_key(served)))
+        .ok_or_else(|| {
+            Refused::new(
+                AuditOutcome::Failed,
+                ErrorCode::Failed,
+                "key-gone",
+                format!(
+                    "({fingerprint}): expected the key served after the edit | received: not \
+                     served; see `chaveiro status`"
+                ),
+            )
+        })
+}
+
+/// The policy `wanted` names, checked as the configuration checks a key's settings.
+fn requested_policy(name: &str, wanted: &SshKeyPolicy) -> Result<KeyPolicy, Refused> {
+    PolicyText {
+        gate: &wanted.gate,
+        retain: &wanted.retain,
+        max_retain: &wanted.max_retain,
+        relock_on: &wanted.relock_on,
+        origins: &wanted.origins,
+        gui_only: wanted.gui_only,
+        burst: wanted.burst,
+    }
+    .parse(name)
+    .map_err(|errors| {
+        Refused::new(
+            AuditOutcome::Refused,
+            ErrorCode::InvalidConfiguration,
+            "invalid-policy",
+            errors.iter().map(ToString::to_string).collect::<Vec<_>>().join("\n"),
+        )
+    })
+}
+
+/// The vault item behind a served vault key.
+struct EditedItem<'a> {
+    vault: &'a OpenVault,
+    id: String,
+    name: String,
+    carried: KeyPolicy,
+}
+
+fn vault_item_of<'a>(
+    state: &'a DaemonState,
+    status: &KeyStatus,
+) -> Result<EditedItem<'a>, Refused> {
+    let refused =
+        |code, reason, message: String| Refused::new(AuditOutcome::Refused, code, reason, message);
+    let vault = state.vault.as_ref().ok_or_else(|| {
+        refused(
+            ErrorCode::NoVault,
+            "no-vault",
+            "(vault): expected the vault that serves the key | received: none".to_owned(),
+        )
+    })?;
+    // A locked vault's list is a copy nothing authenticates: it cannot say what the item
+    // allows, so it cannot say what the entry may do.
+    if !is_unlocked(vault) {
+        return Err(refused(
+            ErrorCode::VaultLocked,
+            "vault-locked",
+            format!(
+                "(vault {}): expected an unlocked vault | received: locked; {VAULT_LOCKED}",
+                vault.server
+            ),
+        ));
+    }
+    let item = vault
+        .service
+        .ssh_keys()
+        .into_iter()
+        .find(|item| {
+            fingerprint_of(item.public_key.as_deref()).as_deref()
+                == Some(status.public.fingerprint.as_str())
+        })
+        .ok_or_else(|| {
+            refused(
+                ErrorCode::Failed,
+                "unknown-item",
+                format!(
+                    "(vault {}): expected an item with key {} | received: none; sync the vault",
+                    vault.server, status.public.fingerprint
+                ),
+            )
+        })?;
+    Ok(EditedItem {
+        vault,
+        id: item.id,
+        name: item.name,
+        carried: item.policy.unwrap_or_else(KeyPolicy::vault_default),
+    })
+}
+
+fn read(file: &ConfigFile) -> Result<Option<String>, Refused> {
+    file.read().map_err(|error| {
+        Refused::new(
+            AuditOutcome::Refused,
+            ErrorCode::Failed,
+            "config-unreadable",
+            format!(
+                "({}): expected a configuration file the agent may rewrite | received: {error}",
+                file.path().display()
+            ),
+        )
+    })
+}
+
+fn rewrite_refused(error: PolicyEditError) -> Refused {
+    let (code, reason) = match &error {
+        PolicyEditError::BeyondItem { .. } => (ErrorCode::NotAllowed, "beyond-item"),
+        PolicyEditError::NoSuchEntry(_) => (ErrorCode::Failed, "no-entry"),
+        PolicyEditError::InvalidBefore(_)
+        | PolicyEditError::InvalidAfter(_)
+        | PolicyEditError::NotReachable { .. } => {
+            (ErrorCode::InvalidConfiguration, "invalid-policy")
+        }
+    };
+    Refused::new(AuditOutcome::Refused, code, reason, error.to_string())
+}
+
+/// Asks, in the dialog only, to make `changes` to `key`. A typed passphrase is checked
+/// against the key file, a master password against the vault.
+fn ask_about_edit(
+    state: &DaemonState,
+    caller: &Caller<'_>,
+    key: &KeyStatus,
+    changes: &[PolicyChange],
+    ask: prompt::Ask,
+    item: Option<&EditedItem<'_>>,
+) -> QuestionOutcome {
+    let question = Question {
+        ask,
+        subject: prompt::Subject::SshKey {
+            name: key.name.clone(),
+            fingerprint: key.public.fingerprint.clone(),
+            algorithm: key.public.algorithm.clone(),
+            source: key.kind,
+        },
+        action: prompt::Action::ChangePolicy {
+            changes: changes
+                .iter()
+                .map(|change| prompt::PolicyChange {
+                    setting: change.setting.as_str().to_owned(),
+                    from: change.from.clone(),
+                    to: change.to.clone(),
+                    loosens: change.loosens,
+                })
+                .collect(),
+        },
+        origin: prompt::Origin::Local,
+        process: caller.requester.process.clone(),
+        code_source: None,
+    };
+    // No terminal: a policy edit is approved in the daemon's own dialog or not at all.
+    state.agent.ask_question(question, None, caller.hung_up, &mut |response| match (ask, item) {
+        (prompt::Ask::MasterPassword, Some(item)) => judge_master_password(item.vault, response),
+        (prompt::Ask::Passphrase, _) => judge_passphrase(state, &key.name, response),
+        _ => Judgement::Accept,
+    })
+}
+
+/// What the passphrase typed for key `name` comes to.
+fn judge_passphrase(
+    state: &DaemonState,
+    name: &str,
+    response: &prompt::PromptResponse,
+) -> Judgement {
+    let passphrase = response.secret.as_ref().map_or("", prompt::Secret::expose);
+    match state.agent.check_key_secret(name, passphrase) {
+        Ok(()) => Judgement::Accept,
+        Err(UnlockError::WrongSecret | UnlockError::SecretRequired) => {
+            Judgement::Wrong("Wrong passphrase. Try again.".to_owned())
+        }
+        Err(other) => Judgement::Stop(other.to_string()),
+    }
+}
+
+#[cfg(test)]
+mod tests;

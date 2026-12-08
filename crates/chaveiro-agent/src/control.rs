@@ -33,6 +33,7 @@ use crate::events::forward_events;
 use crate::hardening;
 use crate::keys::KeyProblem;
 use crate::policy_edit::{self, EditLimits};
+use crate::reload_approval;
 use crate::requester::requester_of;
 use crate::terminal::{Connection, ConnectionTerminal};
 use crate::vault::{commands, items, login};
@@ -203,16 +204,7 @@ pub(crate) fn respond(state: &DaemonState, request: &Request, caller: &Caller<'_
                 Err(error) => Response::Error(error),
             }
         }
-        Request::Reload => match state.reload() {
-            Ok(keys) => Response::Reloaded {
-                keys: count(keys),
-                problems: problems(&state.problems(), Vec::new()),
-            },
-            Err(error) => Response::Error(ControlError::new(
-                ErrorCode::InvalidConfiguration,
-                format!("{error}\nThe daemon keeps the configuration it had."),
-            )),
-        },
+        Request::Reload => reload_approval::reload(state, caller),
         Request::AuditTail { limit } => {
             let limit = usize::try_from((*limit).min(MAX_AUDIT_RECORDS)).unwrap_or(usize::MAX);
             match state.audit.recent(limit) {
@@ -237,12 +229,12 @@ pub(crate) fn respond(state: &DaemonState, request: &Request, caller: &Caller<'_
     }
 }
 
-fn count(number: usize) -> u32 {
+pub(crate) fn count(number: usize) -> u32 {
     u32::try_from(number).unwrap_or(u32::MAX)
 }
 
 /// The key problems, then what is wrong with the daemon's own protection.
-fn problems(keys: &[KeyProblem], hardening: Vec<String>) -> Vec<Problem> {
+pub(crate) fn problems(keys: &[KeyProblem], hardening: Vec<String>) -> Vec<Problem> {
     keys.iter()
         .map(|problem| Problem { subject: problem.name.clone(), message: problem.message.clone() })
         .chain(
@@ -890,7 +882,8 @@ mod tests {
         let mut control = sandbox.control();
         assert_eq!(sandbox.sign_a_file()[0], 14);
 
-        // A second name for the same file, a key that does not load, and new settings.
+        // A second name for the same file, a key that does not load, and new settings. The
+        // longer burst loosens, so the scripted dialog approves it.
         sandbox.write_config(&format!(
             "{}\n[keys.gone]\npath = \"~/no-such-file\"\n",
             config_with_key("work").replace("[agent]", "[agent]\nburst = \"45s\"")

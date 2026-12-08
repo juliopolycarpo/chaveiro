@@ -239,14 +239,17 @@ fn edit(
             format!("({path}): expected the configuration written | received: {error}"),
         )
     })?;
-    state.reload().map_err(|error| {
+    // The text just approved and written is what is loaded, not the file read again: the
+    // edit's dialog was its approval, and a file changed in between would load unasked.
+    let config = rewrite.text.parse::<chaveiro_core::config::Config>().map_err(|errors| {
         Refused::new(
             AuditOutcome::Failed,
             ErrorCode::InvalidConfiguration,
             "reload-failed",
-            format!("({path}): the edit was written, and the agent could not load it: {error}"),
+            format!("({path}): the edit was written, and the agent could not load it: {errors}"),
         )
     })?;
+    state.load(config, Some(rewrite.text));
     let fingerprint = &status.public.fingerprint;
     state
         .agent

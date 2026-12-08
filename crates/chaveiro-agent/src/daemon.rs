@@ -29,7 +29,8 @@ use crate::control::serve_control;
 use crate::diagnostics;
 use crate::events::{EventHub, STOPPING_FLUSH};
 use crate::keys::{
-    KeyProblem, forwarded_host_candidates, in_configured_order, known_hosts_paths, load_file_keys,
+    KeyProblem, LoadedKeys, forwarded_host_candidates, in_configured_order, known_hosts_paths,
+    load_file_keys,
 };
 use crate::prompter::ProcessApprover;
 use crate::server::serve;
@@ -272,15 +273,23 @@ impl DaemonState {
         let _ = self.stop.lock().unwrap_or_else(PoisonError::into_inner).send(reason);
     }
 
-    /// Reads the configuration again and applies it. Returns how many keys are served.
-    ///
-    /// A configuration with problems changes nothing: the daemon keeps serving with the
-    /// one it has.
-    pub(crate) fn reload(&self) -> Result<usize, StartError> {
-        let (config, text) = read_configuration(&self.options.config_file)?;
+    /// Reads the configuration file again, without applying it. See
+    /// [`crate::reload_approval`] for what decides whether it is applied.
+    pub(crate) fn read_configuration_again(&self) -> Result<(Config, Option<String>), StartError> {
+        read_configuration(&self.options.config_file)
+    }
+
+    /// Makes `config`, read from `text`, the configuration in effect and tells the
+    /// clients. Returns how many keys are served.
+    pub(crate) fn load(&self, config: Config, text: Option<String>) -> usize {
         let served = self.apply(config, text);
         self.events.publish(&Event::Reloaded);
-        Ok(served)
+        served
+    }
+
+    /// The configuration in effect.
+    pub(crate) fn config_in_effect(&self) -> Config {
+        self.config.lock().unwrap_or_else(PoisonError::into_inner).clone()
     }
 
     /// The text the configuration in effect was read from; `None` when there was no file.
@@ -312,12 +321,7 @@ impl DaemonState {
     /// Serves the keys `config` names and the ones the vault holds. The caller holds the
     /// configuration lock.
     fn serve_keys_of(&self, config: &Config) -> usize {
-        let mut loaded = load_file_keys(config, &self.options.home);
-        if let Some(vault) = &self.vault {
-            let from_vault = load_vault_keys(&vault.service, config, &loaded.entries);
-            loaded.entries.extend(from_vault.entries);
-            loaded.problems.extend(from_vault.problems);
-        }
+        let mut loaded = self.keys_of(config);
         loaded.problems.extend(self.fixed_at_start_problems(config));
         for problem in &loaded.problems {
             diagnostics::warning(format_args!("\"{}\": {}", problem.name, problem.message));
@@ -328,6 +332,18 @@ impl DaemonState {
         self.agent.replace_keys(in_configured_order(config, loaded.entries));
         *self.problems.lock().unwrap_or_else(PoisonError::into_inner) = loaded.problems;
         served
+    }
+
+    /// The keys `config` names and the ones the vault holds, as they stand now, without
+    /// serving them.
+    pub(crate) fn keys_of(&self, config: &Config) -> LoadedKeys {
+        let mut loaded = load_file_keys(config, &self.options.home);
+        if let Some(vault) = &self.vault {
+            let from_vault = load_vault_keys(&vault.service, config, &loaded.entries);
+            loaded.entries.extend(from_vault.entries);
+            loaded.problems.extend(from_vault.problems);
+        }
+        loaded
     }
 
     /// What `config` asks for that a running daemon cannot change: the prompter program
@@ -1027,6 +1043,13 @@ pub(crate) mod tests {
         Daemon::start_replacing(&sandbox.options, replacements).unwrap()
     }
 
+    /// Reads the file again and applies it without the comparison a `reload` makes: for
+    /// tests of what a configuration does once in effect.
+    fn apply_the_file(state: &DaemonState) {
+        let (config, text) = state.read_configuration_again().unwrap();
+        state.load(config, text);
+    }
+
     pub(crate) fn config_with_key(name: &str) -> String {
         format!(
             "[agent]\nprompter = \"{{prompter}}\"\n\n[keys.\"{name}\"]\npath = \"~/id_ed25519\"\ngate = \"none\"\n"
@@ -1261,10 +1284,10 @@ pub(crate) mod tests {
             "{}{VAULT_SECTION}lock_after = \"never\"\n",
             config_with_key("work")
         ));
-        daemon.state.reload().unwrap();
+        apply_the_file(&daemon.state);
         assert_eq!(daemon.state.vault_lock_after(), None);
         sandbox.write_config(&config_with_key("work"));
-        daemon.state.reload().unwrap();
+        apply_the_file(&daemon.state);
         assert_eq!(daemon.state.vault_lock_after(), Some(VaultConfig::DEFAULT_LOCK_AFTER));
     }
 
@@ -1339,7 +1362,7 @@ pub(crate) mod tests {
 
         // The section is gone from the file; the vault opened at start is still there.
         sandbox.write_config(&config_with_key("work"));
-        daemon.state.reload().unwrap();
+        apply_the_file(&daemon.state);
         assert_eq!(daemon.state.vault_sync_interval(), VaultConfig::DEFAULT_SYNC_INTERVAL);
     }
 
@@ -1385,7 +1408,7 @@ pub(crate) mod tests {
 
         // The vault is chosen at start: a reload reports a change and keeps what it has.
         sandbox.write_config(&config_with_key("work"));
-        daemon.state.reload().unwrap();
+        apply_the_file(&daemon.state);
         let problems = daemon.state.problems();
         let changed = problems.iter().find(|problem| problem.name == "vault.server").unwrap();
         assert_eq!(

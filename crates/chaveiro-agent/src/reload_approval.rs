@@ -1,0 +1,298 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+//! Answers `reload`: loads the configuration file again, asking first when it loosens.
+//!
+//! The file is read and compared with what is in force before anything is applied. Each
+//! key the new file would serve is matched by fingerprint, so a renamed key is the same
+//! key, and its policy is compared with [`policy_changes`]; a key file that was not served
+//! is compared with the defaults ([`new_key_changes`]), and the settings outside the keys
+//! with [`setting_changes`]. A removed key loosens nothing. A vault key that was not served
+//! is not compared: its policy is bounded by the item, which the file cannot loosen.
+//!
+//! Nothing loosens: the file is loaded, as it always was. Something does: one dialog lists
+//! every loosened key and setting and asks for one proof (see [`Proof`]); the text read
+//! and shown is what is loaded on approval, and on anything else the configuration in force
+//! stays. Like a policy edit, the reload is asked in the daemon's own dialog only: never a
+//! client's terminal, never the window's trust or a burst.
+
+use std::sync::PoisonError;
+
+use chaveiro_core::audit::{AuditAction, AuditEvent, AuditSink};
+use chaveiro_core::config::Config;
+use chaveiro_core::config_loosening::{SettingChange, new_key_changes, setting_changes};
+use chaveiro_core::engine::{Prompter, Protection};
+use chaveiro_core::policy_change::{PolicyChange, changes_line, policy_changes};
+use chaveiro_prompt_proto as prompt;
+use chaveiro_proto::{ControlError, ErrorCode, Response};
+use chaveiro_ssh::agent::{Judgement, KeyEntry, Question, QuestionOutcome};
+use chaveiro_ssh::key::UnlockError;
+
+use crate::control::{Caller, count, problems};
+use crate::daemon::{DaemonState, OpenVault};
+use crate::keys::in_configured_order;
+use crate::vault::VaultState;
+use crate::vault::commands::{audit_outcome_of, judge_master_password, not_answered, vault_event};
+
+/// A key the new configuration serves with a looser policy than the one in force.
+struct LoosenedKey {
+    /// The entry as the new configuration would serve it.
+    entry: KeyEntry,
+    /// True when it is not served now: its changes count from the defaults.
+    added: bool,
+    /// All its changes, the loosening ones marked.
+    changes: Vec<PolicyChange>,
+}
+
+/// What a configuration loosens compared with the one in force.
+#[derive(Default)]
+struct Loosening {
+    keys: Vec<LoosenedKey>,
+    /// Only the settings that loosen.
+    settings: Vec<SettingChange>,
+}
+
+impl Loosening {
+    /// What `new` loosens against the keys served now and the configuration in effect.
+    fn of(state: &DaemonState, new: &Config) -> Self {
+        let served = state.agent.statuses();
+        let entries = in_configured_order(new, state.keys_of(new).entries);
+        let keys = entries
+            .into_iter()
+            .filter_map(|entry| {
+                let policy = entry.policy_in_effect();
+                let now =
+                    served.iter().find(|key| key.public.fingerprint == entry.public.fingerprint);
+                let (added, changes) = match now {
+                    Some(now) => (false, policy_changes(&now.policy, &policy)),
+                    // A vault key's policy is at most what its item carries, which only the
+                    // vault can change.
+                    None if entry.kind == prompt::KeySource::Vault => return None,
+                    None => (true, new_key_changes(&policy)),
+                };
+                changes.iter().any(|change| change.loosens).then_some(LoosenedKey {
+                    entry,
+                    added,
+                    changes,
+                })
+            })
+            .collect();
+        let settings = setting_changes(&state.config_in_effect(), new)
+            .into_iter()
+            .filter(|change| change.loosens)
+            .collect();
+        Self { keys, settings }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.keys.is_empty() && self.settings.is_empty()
+    }
+
+    /// True when a vault key or a vault setting loosens.
+    fn touches_the_vault(&self) -> bool {
+        self.keys.iter().any(|key| key.entry.kind == prompt::KeySource::Vault)
+            || self.settings.iter().any(|change| change.setting.starts_with("vault."))
+    }
+
+    /// The names of the loosened keys, and `settings` when settings loosen, for the log.
+    fn subject(&self) -> String {
+        let mut names: Vec<&str> = self.keys.iter().map(|key| key.entry.name.as_str()).collect();
+        if !self.settings.is_empty() {
+            names.push("settings");
+        }
+        names.join(", ")
+    }
+
+    /// Every change as one line for the log: `reload: work: gate confirm → none; …`.
+    fn purpose(&self) -> String {
+        let keys = self.keys.iter().map(|key| {
+            let added = if key.added { " (new)" } else { "" };
+            format!("{}{added}: {}", key.entry.name, changes_line(&key.changes))
+        });
+        let settings = self.settings.iter().map(ToString::to_string);
+        format!("reload: {}", keys.chain(settings).collect::<Vec<_>>().join("; "))
+    }
+}
+
+/// What the dialog of a loosening reload asks for. One secret, whatever the number of keys:
+///
+/// - the master password, when this device holds a vault account and the reload loosens a
+///   vault key, a `[vault]` setting, or a key file with a passphrase. It is the one secret
+///   that stands for the user rather than for one key;
+/// - otherwise the passphrase of the first loosened key file that has one, named in the
+///   dialog;
+/// - otherwise one click: nothing loosened is protected by a secret.
+enum Proof<'a> {
+    MasterPassword(&'a OpenVault),
+    /// The passphrase of this loosened key.
+    Passphrase(&'a LoosenedKey),
+    Click,
+}
+
+impl<'a> Proof<'a> {
+    fn for_reload(state: &'a DaemonState, loosening: &'a Loosening) -> Self {
+        let passphrase_key = loosening
+            .keys
+            .iter()
+            .find(|key| key.entry.source.protection() == Protection::Passphrase);
+        let vault = state
+            .vault
+            .as_ref()
+            .filter(|vault| !matches!(vault.service.state(), VaultState::LoggedOut { .. }));
+        match (vault, passphrase_key) {
+            (Some(vault), _) if loosening.touches_the_vault() || passphrase_key.is_some() => {
+                Self::MasterPassword(vault)
+            }
+            (_, Some(key)) => Self::Passphrase(key),
+            _ => Self::Click,
+        }
+    }
+
+    const fn ask(&self) -> prompt::Ask {
+        match self {
+            Self::MasterPassword(_) => prompt::Ask::MasterPassword,
+            Self::Passphrase(_) => prompt::Ask::Passphrase,
+            Self::Click => prompt::Ask::Confirm,
+        }
+    }
+
+    /// How the user approved, as the log names it.
+    const fn approval(&self) -> &'static str {
+        match self {
+            Self::MasterPassword(_) => "master-password",
+            Self::Passphrase(_) => "passphrase",
+            Self::Click => "confirm",
+        }
+    }
+
+    fn judge(&self, response: &prompt::PromptResponse) -> Judgement {
+        match self {
+            Self::MasterPassword(vault) => judge_master_password(vault, response),
+            Self::Passphrase(key) => {
+                let passphrase = response.secret.as_ref().map_or("", prompt::Secret::expose);
+                // Checked against the file the new configuration names, so a key that is
+                // not served yet can be proved too.
+                match key.entry.source.unlock(Some(passphrase)) {
+                    Ok(_) => Judgement::Accept,
+                    Err(UnlockError::WrongSecret | UnlockError::SecretRequired) => {
+                        Judgement::Wrong("Wrong passphrase. Try again.".to_owned())
+                    }
+                    Err(other) => Judgement::Stop(other.to_string()),
+                }
+            }
+            Self::Click => Judgement::Accept,
+        }
+    }
+}
+
+/// Answers `reload`. It waits for a policy edit in progress, and an edit waits for it.
+pub(crate) fn reload(state: &DaemonState, caller: &Caller<'_>) -> Response {
+    let _one_at_a_time = state.policy_edit.lock().unwrap_or_else(PoisonError::into_inner);
+    let (config, text) = match state.read_configuration_again() {
+        Ok(read) => read,
+        Err(error) => {
+            return Response::Error(ControlError::new(
+                ErrorCode::InvalidConfiguration,
+                format!("{error}\nThe daemon keeps the configuration it had."),
+            ));
+        }
+    };
+    let loosening = Loosening::of(state, &config);
+    if loosening.is_empty() {
+        return reloaded(state, config, text);
+    }
+
+    let proof = Proof::for_reload(state, &loosening);
+    let outcome = ask_about_reload(state, caller, &loosening, &proof);
+    let accepted = matches!(outcome, QuestionOutcome::Accepted);
+    if outcome.is_worth_recording() {
+        state.audit.record(AuditEvent {
+            purpose: Some(loosening.purpose()),
+            approval: accepted.then(|| proof.approval().to_owned()),
+            reason: outcome.audit_reason().map(str::to_owned),
+            ..vault_event(
+                AuditAction::Policy,
+                audit_outcome_of(&outcome),
+                &loosening.subject(),
+                caller,
+            )
+        });
+    }
+    if accepted {
+        // The text read and shown, not the file read again: it may have changed while the
+        // dialog was open.
+        return reloaded(state, config, text);
+    }
+    let refused =
+        not_answered("reload", "an approval of what it loosens", outcome, Prompter::Graphical);
+    Response::Error(ControlError {
+        message: format!(
+            "{}\nThe agent keeps the configuration in force. {} still holds the edit: run \
+             `chaveiro reload` to be asked again, or undo it.",
+            refused.message,
+            state.options.config_file.display()
+        ),
+        ..refused
+    })
+}
+
+fn reloaded(state: &DaemonState, config: Config, text: Option<String>) -> Response {
+    let keys = state.load(config, text);
+    Response::Reloaded { keys: count(keys), problems: problems(&state.problems(), Vec::new()) }
+}
+
+/// Asks, in the dialog only, to load a configuration that loosens what `loosening` lists.
+fn ask_about_reload(
+    state: &DaemonState,
+    caller: &Caller<'_>,
+    loosening: &Loosening,
+    proof: &Proof<'_>,
+) -> QuestionOutcome {
+    let wire = |change: &PolicyChange| prompt::PolicyChange {
+        setting: change.setting.as_str().to_owned(),
+        from: change.from.clone(),
+        to: change.to.clone(),
+        loosens: change.loosens,
+    };
+    let question = Question {
+        ask: proof.ask(),
+        subject: prompt::Subject::Configuration {
+            path: state.options.config_file.display().to_string(),
+        },
+        action: prompt::Action::ReloadConfiguration {
+            keys: loosening
+                .keys
+                .iter()
+                .map(|key| prompt::KeyPolicyChanges {
+                    name: key.entry.name.clone(),
+                    fingerprint: key.entry.public.fingerprint.clone(),
+                    source: key.entry.kind,
+                    added: key.added,
+                    changes: key.changes.iter().map(wire).collect(),
+                })
+                .collect(),
+            settings: loosening
+                .settings
+                .iter()
+                .map(|change| prompt::PolicyChange {
+                    setting: change.setting.to_owned(),
+                    from: change.from.clone(),
+                    to: change.to.clone(),
+                    loosens: change.loosens,
+                })
+                .collect(),
+            passphrase_of: match proof {
+                Proof::Passphrase(key) => Some(key.entry.name.clone()),
+                Proof::MasterPassword(_) | Proof::Click => None,
+            },
+        },
+        origin: prompt::Origin::Local,
+        process: caller.requester.process.clone(),
+        asker: caller.asker(),
+        code_source: None,
+    };
+    // No terminal: a loosening reload is approved in the daemon's own dialog or not at all.
+    state.agent.ask_question(question, None, caller.hung_up, &mut |response| proof.judge(response))
+}
+
+#[cfg(test)]
+mod tests;

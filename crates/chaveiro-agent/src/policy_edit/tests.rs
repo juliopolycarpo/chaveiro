@@ -1,132 +1,19 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-use std::collections::VecDeque;
 use std::fs;
-use std::sync::{Arc, Mutex};
 
 use chaveiro_core::policy::{Gate, KeyPolicy};
 use chaveiro_prompt_proto as prompt;
 use chaveiro_proto::{ErrorCode, Request, Response, SshKeyPolicy};
-use chaveiro_ssh::agent::{Approver, AskOutcome, Requester};
+use chaveiro_ssh::agent::{Approver, Requester};
 
 use crate::control::{Caller, respond};
 use crate::daemon::tests::{Sandbox, VAULT_SECTION};
 use crate::daemon::{Daemon, Replacements};
+use crate::test_support::{ApprovingTerminal, DialogAnswer, PASSPHRASE, ScriptedDialog};
 use crate::vault::tests::{FakeVaultAccount, MASTER_PASSWORD};
 
 use super::*;
-
-const PASSPHRASE: &str = "correct horse battery staple";
-
-/// One answer of [`ScriptedDialog`].
-#[derive(Debug, Clone)]
-enum DialogAnswer {
-    Approve,
-    Secret(&'static str),
-    Deny,
-    /// Lets the request time out.
-    Silence,
-}
-
-#[derive(Default)]
-struct ScriptedDialogState {
-    answers: VecDeque<DialogAnswer>,
-    shown: Vec<prompt::PromptRequest>,
-    /// Runs once the next dialog is on screen, before it is answered.
-    while_open: Option<Box<dyn FnOnce() + Send>>,
-}
-
-/// The daemon's dialog, answering from a script and keeping what it was shown.
-#[derive(Clone, Default)]
-struct ScriptedDialog(Arc<Mutex<ScriptedDialogState>>);
-
-impl ScriptedDialog {
-    fn answering(answers: &[DialogAnswer]) -> Self {
-        let dialog = Self::default();
-        dialog.0.lock().unwrap().answers = answers.iter().cloned().collect();
-        dialog
-    }
-
-    fn while_open(&self, event: impl FnOnce() + Send + 'static) {
-        self.0.lock().unwrap().while_open = Some(Box::new(event));
-    }
-
-    fn shown(&self) -> Vec<prompt::PromptRequest> {
-        self.0.lock().unwrap().shown.clone()
-    }
-}
-
-impl Approver for ScriptedDialog {
-    fn available(&self) -> Prompter {
-        Prompter::Graphical
-    }
-
-    fn ask(
-        &self,
-        request: &prompt::PromptRequest,
-        _cancelled: &dyn Fn() -> bool,
-        respond: &mut dyn FnMut(prompt::PromptResponse) -> prompt::Verdict,
-    ) -> AskOutcome {
-        let while_open = {
-            let mut state = self.0.lock().unwrap();
-            state.shown.push(request.clone());
-            state.while_open.take()
-        };
-        if let Some(event) = while_open {
-            event();
-        }
-        loop {
-            let Some(answer) = self.0.lock().unwrap().answers.pop_front() else {
-                return AskOutcome::TimedOut;
-            };
-            let (decision, secret) = match answer {
-                DialogAnswer::Approve => (prompt::Decision::Approve, None),
-                DialogAnswer::Secret(secret) => {
-                    (prompt::Decision::Approve, Some(prompt::Secret::new(secret.to_owned())))
-                }
-                DialogAnswer::Deny => (prompt::Decision::Deny, None),
-                DialogAnswer::Silence => return AskOutcome::TimedOut,
-            };
-            let verdict = respond(prompt::PromptResponse {
-                id: request.id.clone(),
-                decision,
-                secret,
-                retention: None,
-                burst: false,
-            });
-            match verdict {
-                prompt::Verdict::Accepted => return AskOutcome::Answered,
-                prompt::Verdict::Cancelled => return AskOutcome::Cancelled,
-                prompt::Verdict::Rejected { .. } => {}
-            }
-        }
-    }
-}
-
-/// A client's terminal that approves anything put to it, typing the fixture passphrase.
-struct ApprovingTerminal;
-
-impl Approver for ApprovingTerminal {
-    fn available(&self) -> Prompter {
-        Prompter::Terminal
-    }
-
-    fn ask(
-        &self,
-        request: &prompt::PromptRequest,
-        _cancelled: &dyn Fn() -> bool,
-        respond: &mut dyn FnMut(prompt::PromptResponse) -> prompt::Verdict,
-    ) -> AskOutcome {
-        respond(prompt::PromptResponse {
-            id: request.id.clone(),
-            decision: prompt::Decision::Approve,
-            secret: Some(prompt::Secret::new(PASSPHRASE.to_owned())),
-            retention: None,
-            burst: false,
-        });
-        AskOutcome::Answered
-    }
-}
 
 const COMMENTED_CONFIG: &str = "# my agent\n[agent]\nprompter = \"{prompter}\"\n\n\
     # the work laptop key\n[keys.work]\npath = \"~/id_ed25519\" # encrypted\ngate = \"none\" # for now\n";
@@ -160,6 +47,14 @@ fn set(
     let requester = Requester::default();
     let caller = Caller { requester: &requester, hung_up: &|| false, terminal, window };
     respond(daemon.state(), &Request::SshSetPolicy { key: name.into(), policy }, &caller)
+}
+
+/// Sends `reload` to `daemon`, as a client that is not the window.
+fn reload(daemon: &Daemon) -> Response {
+    let requester = Requester::default();
+    let caller =
+        Caller { requester: &requester, hung_up: &|| false, terminal: None, window: false };
+    respond(daemon.state(), &Request::Reload, &caller)
 }
 
 fn policy_of(daemon: &Daemon, name: &str) -> SshKeyPolicy {
@@ -342,7 +237,10 @@ fn an_edit_made_elsewhere_is_never_overwritten() {
     assert_eq!(config_text(&sandbox), external);
 
     // Edited while the dialog is open: refused after the approval, before the write.
-    daemon.state().reload().unwrap();
+    // A comment loosens nothing, so the reload loads it without a dialog.
+    let reloaded = reload(&daemon);
+    assert!(matches!(reloaded, Response::Reloaded { .. }), "received: {reloaded:?}");
+    assert_eq!(dialog.shown().len(), 0, "(reload of a comment): expected no dialog");
     let path = sandbox.options.config_file.clone();
     let during = format!("{external}# and again\n");
     let written = during.clone();

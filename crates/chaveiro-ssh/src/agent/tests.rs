@@ -1544,6 +1544,31 @@ fn sealed_vault_key_behind(
 }
 
 #[test]
+fn an_entry_reports_the_policy_its_source_vouches_for_once_it_can() {
+    let mut carried = KeyPolicy::vault_default();
+    carried.origins = vec![OriginRule::Wsl];
+    let fixture = FixtureKey::new("id_ed25519_plain");
+    let (_, public) = FileKeySource::open(&fixture.path, true).unwrap();
+    let unlocked = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let entry = KeyEntry {
+        name: "deploy".to_owned(),
+        public,
+        policy: KeyPolicy::vault_default(),
+        kind: proto::KeySource::Vault,
+        source: Box::new(SealedVaultKey {
+            private_key: Vec::new(),
+            carried_policy: carried.clone(),
+            named_locally: Vec::new(),
+            unlocked: Arc::clone(&unlocked),
+        }),
+    };
+
+    assert_eq!(entry.policy_in_effect(), KeyPolicy::vault_default(), "(locked vault)");
+    unlocked.store(true, Ordering::SeqCst);
+    assert_eq!(entry.policy_in_effect(), carried, "(unlocked vault)");
+}
+
+#[test]
 fn a_dialog_that_unlocks_the_vault_still_has_to_pass_the_policy_it_reveals() {
     // The item allows requests from WSL only; the locked vault could not know.
     let mut carried = KeyPolicy::vault_default();

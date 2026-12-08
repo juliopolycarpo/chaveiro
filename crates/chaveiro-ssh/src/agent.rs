@@ -354,6 +354,15 @@ fn policy_in_effect(entry: &KeyEntry) -> Cow<'_, KeyPolicy> {
     entry.source.policy_now().map_or(Cow::Borrowed(&entry.policy), Cow::Owned)
 }
 
+impl KeyEntry {
+    /// The policy the agent would decide with if it served this entry now: what
+    /// [`Agent::statuses`] reports for a served key.
+    #[must_use]
+    pub fn policy_in_effect(&self) -> KeyPolicy {
+        policy_in_effect(self).into_owned()
+    }
+}
+
 impl Agent {
     /// Creates an agent with no keys.
     #[must_use]

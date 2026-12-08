@@ -31,6 +31,7 @@ pub mod hardening;
 pub mod keys;
 mod policy_edit;
 pub mod prompter;
+mod reload_approval;
 pub mod requester;
 pub mod server;
 mod terminal;

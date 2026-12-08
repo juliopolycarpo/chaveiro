@@ -1,0 +1,437 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+//! What a policy edit changes, setting by setting, and whether each change loosens the key.
+//!
+//! "Looser" means the key asks for less or reaches further. Per setting:
+//!
+//! | setting      | looser when                                                        |
+//! |--------------|--------------------------------------------------------------------|
+//! | `gate`       | it asks for less: `none` < `confirm` < `passphrase` = `master`     |
+//! | `retain`     | it is longer: `never` < a duration < a longer one < `session`       |
+//! | `max_retain` | as `retain`                                                        |
+//! | `relock_on`  | an event is removed                                                |
+//! | `origins`    | a rule is added, even one another rule seems to cover              |
+//! | `prompt`     | `gui-only` becomes `any`                                           |
+//! | `burst`      | `false` becomes `true`                                             |
+//!
+//! A change that goes both ways, such as an origin swapped for another, loosens: the
+//! classification errs on the side that asks for the stronger approval. So does a gate
+//! swapped for one of the same strictness.
+
+use std::collections::BTreeSet;
+use std::fmt;
+use std::str::FromStr;
+
+use crate::config::ConfigError;
+use crate::policy::{Gate, KeyPolicy, OriginRule, PromptMode, RelockEvent, Retention};
+
+/// One setting of a key's policy, by the name the configuration gives it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum PolicySetting {
+    /// `gate`.
+    Gate,
+    /// `retain`.
+    Retain,
+    /// `max_retain`.
+    MaxRetain,
+    /// `relock_on`.
+    RelockOn,
+    /// `origins`.
+    Origins,
+    /// `prompt`.
+    Prompt,
+    /// `burst`.
+    Burst,
+}
+
+impl PolicySetting {
+    /// Every setting, in the order the configuration documents them.
+    pub const ALL: [Self; 7] = [
+        Self::Gate,
+        Self::Retain,
+        Self::MaxRetain,
+        Self::RelockOn,
+        Self::Origins,
+        Self::Prompt,
+        Self::Burst,
+    ];
+
+    /// The key the configuration file writes it under.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Gate => "gate",
+            Self::Retain => "retain",
+            Self::MaxRetain => "max_retain",
+            Self::RelockOn => "relock_on",
+            Self::Origins => "origins",
+            Self::Prompt => "prompt",
+            Self::Burst => "burst",
+        }
+    }
+
+    /// The value of this setting in `policy`, as the configuration writes it. Lists are
+    /// written `[a, b]`.
+    #[must_use]
+    pub fn value_in(self, policy: &KeyPolicy) -> String {
+        let list = |items: Vec<String>| format!("[{}]", items.join(", "));
+        match self {
+            Self::Gate => policy.gate.to_string(),
+            Self::Retain => policy.retain.to_string(),
+            Self::MaxRetain => policy.max_retain.to_string(),
+            Self::RelockOn => list(policy.relock_on.iter().map(ToString::to_string).collect()),
+            Self::Origins => list(policy.origins.iter().map(ToString::to_string).collect()),
+            Self::Prompt => policy.prompt.to_string(),
+            Self::Burst => policy.burst.to_string(),
+        }
+    }
+}
+
+impl fmt::Display for PolicySetting {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// One setting that differs between two policies.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PolicyChange {
+    /// Which setting.
+    pub setting: PolicySetting,
+    /// Its value before, as the configuration writes it.
+    pub from: String,
+    /// Its value after.
+    pub to: String,
+    /// True when the new value asks for less or reaches further. See the module docs.
+    pub loosens: bool,
+}
+
+impl fmt::Display for PolicyChange {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{} {} → {}", self.setting, self.from, self.to)
+    }
+}
+
+/// The settings that differ from `old` to `new`, in [`PolicySetting::ALL`] order. Origins
+/// that differ only in order are the same origins.
+#[must_use]
+pub fn policy_changes(old: &KeyPolicy, new: &KeyPolicy) -> Vec<PolicyChange> {
+    PolicySetting::ALL
+        .into_iter()
+        .filter_map(|setting| {
+            let loosens = match setting {
+                Setting::Gate if old.gate != new.gate => {
+                    new.gate.strictness() <= old.gate.strictness()
+                }
+                Setting::Retain if old.retain != new.retain => new.retain > old.retain,
+                Setting::MaxRetain if old.max_retain != new.max_retain => {
+                    new.max_retain > old.max_retain
+                }
+                Setting::RelockOn if old.relock_on != new.relock_on => {
+                    !old.relock_on.is_subset(&new.relock_on)
+                }
+                Setting::Origins if !same_origins(&old.origins, &new.origins) => {
+                    !new.origins.iter().all(|rule| old.origins.contains(rule))
+                }
+                Setting::Prompt if old.prompt != new.prompt => new.prompt == PromptMode::Any,
+                Setting::Burst if old.burst != new.burst => new.burst,
+                _ => return None,
+            };
+            Some(PolicyChange {
+                setting,
+                from: setting.value_in(old),
+                to: setting.value_in(new),
+                loosens,
+            })
+        })
+        .collect()
+}
+
+use PolicySetting as Setting;
+
+/// True when both lists hold the same rules, in any order.
+#[must_use]
+pub fn same_origins(one: &[OriginRule], other: &[OriginRule]) -> bool {
+    one.iter().all(|rule| other.contains(rule)) && other.iter().all(|rule| one.contains(rule))
+}
+
+/// The changes as one line for the audit log: `gate confirm → none; retain 8h → session`.
+#[must_use]
+pub fn changes_line(changes: &[PolicyChange]) -> String {
+    changes.iter().map(ToString::to_string).collect::<Vec<_>>().join("; ")
+}
+
+/// A policy as a client sends it: every setting, each value in configuration syntax.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PolicyText<'a> {
+    /// `none`, `confirm`, `passphrase` or `master`.
+    pub gate: &'a str,
+    /// `never`, a duration, or `session`.
+    pub retain: &'a str,
+    /// As `retain`.
+    pub max_retain: &'a str,
+    /// Session events.
+    pub relock_on: &'a [String],
+    /// Origin rules.
+    pub origins: &'a [String],
+    /// Only the graphical prompter may approve.
+    pub gui_only: bool,
+    /// The dialog offers "allow this process".
+    pub burst: bool,
+}
+
+impl PolicyText<'_> {
+    /// Parses every value with the parsers the configuration uses, collecting every
+    /// problem. Each is located as `keys.<key>.<setting>`, as a configuration error is.
+    ///
+    /// # Errors
+    ///
+    /// Every value that does not parse, and an empty `origins`.
+    pub fn parse(&self, key: &str) -> Result<KeyPolicy, Vec<ConfigError>> {
+        let mut problems = Vec::new();
+        let mut at = |setting: PolicySetting, message: String| {
+            problems.push(ConfigError { location: format!("keys.{key}.{setting}"), message });
+        };
+        let gate = Gate::from_str(self.gate).map_err(|message| at(Setting::Gate, message)).ok();
+        let retain =
+            Retention::from_str(self.retain).map_err(|message| at(Setting::Retain, message)).ok();
+        let max_retain = Retention::from_str(self.max_retain)
+            .map_err(|message| at(Setting::MaxRetain, message))
+            .ok();
+        let mut relock_on = BTreeSet::new();
+        for (index, event) in self.relock_on.iter().enumerate() {
+            match RelockEvent::from_str(event) {
+                Ok(event) => {
+                    relock_on.insert(event);
+                }
+                Err(message) => problems.push(ConfigError {
+                    location: format!("keys.{key}.relock_on[{index}]"),
+                    message,
+                }),
+            }
+        }
+        let mut origins = Vec::new();
+        for (index, origin) in self.origins.iter().enumerate() {
+            match OriginRule::from_str(origin) {
+                // A rule written twice is one rule.
+                Ok(rule) if origins.contains(&rule) => {}
+                Ok(rule) => origins.push(rule),
+                Err(message) => problems.push(ConfigError {
+                    location: format!("keys.{key}.origins[{index}]"),
+                    message,
+                }),
+            }
+        }
+        if self.origins.is_empty() {
+            problems.push(ConfigError {
+                location: format!("keys.{key}.origins"),
+                message: "expected at least one origin | received: []".to_owned(),
+            });
+        }
+        match (gate, retain, max_retain) {
+            (Some(gate), Some(retain), Some(max_retain)) if problems.is_empty() => Ok(KeyPolicy {
+                gate,
+                retain,
+                max_retain,
+                relock_on,
+                origins,
+                prompt: if self.gui_only { PromptMode::GuiOnly } else { PromptMode::Any },
+                burst: self.burst,
+            }),
+            _ => Err(problems),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use super::*;
+
+    fn confirm_policy() -> KeyPolicy {
+        KeyPolicy {
+            gate: Gate::Confirm,
+            retain: Retention::For(Duration::from_secs(8 * 3600)),
+            max_retain: Retention::For(Duration::from_secs(8 * 3600)),
+            relock_on: BTreeSet::from([RelockEvent::ScreenLock]),
+            origins: vec![OriginRule::Local, OriginRule::Wsl],
+            prompt: PromptMode::GuiOnly,
+            burst: false,
+        }
+    }
+
+    fn rules(texts: &[&str]) -> Vec<OriginRule> {
+        texts.iter().map(|text| text.parse().unwrap()).collect()
+    }
+
+    /// One row per edge of the ordering: what changes, and whether it loosens.
+    #[test]
+    fn each_change_is_classified_by_the_documented_ordering() {
+        type Edit = fn(&mut KeyPolicy);
+        const LOOSENS: Option<bool> = Some(true);
+        const TIGHTENS: Option<bool> = Some(false);
+        const NO_CHANGE: Option<bool> = None;
+        let hours = |hours: u64| Retention::For(Duration::from_secs(hours * 3600));
+        let rows: Vec<(&str, Edit, Option<bool>)> = vec![
+            ("gate confirm → none", |p| p.gate = Gate::None, LOOSENS),
+            ("gate confirm → passphrase", |p| p.gate = Gate::Passphrase, TIGHTENS),
+            ("gate confirm → master", |p| p.gate = Gate::Master, TIGHTENS),
+            ("retain 8h → session", |p| p.retain = Retention::Session, LOOSENS),
+            (
+                "retain 8h → 8h 1s",
+                |p| p.retain = Retention::For(Duration::from_secs(8 * 3600 + 1)),
+                LOOSENS,
+            ),
+            ("retain 8h → 1h", |p| p.retain = Retention::For(Duration::from_secs(3600)), TIGHTENS),
+            ("retain 8h → never", |p| p.retain = Retention::Never, TIGHTENS),
+            ("max_retain 8h → session", |p| p.max_retain = Retention::Session, LOOSENS),
+            ("max_retain 8h → never", |p| p.max_retain = Retention::Never, TIGHTENS),
+            (
+                "relock_on + suspend",
+                |p| {
+                    p.relock_on.insert(RelockEvent::Suspend);
+                },
+                TIGHTENS,
+            ),
+            (
+                "relock_on − screen-lock",
+                |p| {
+                    p.relock_on.remove(&RelockEvent::ScreenLock);
+                },
+                LOOSENS,
+            ),
+            (
+                "relock_on screen-lock swapped for logout",
+                |p| p.relock_on = BTreeSet::from([RelockEvent::Logout]),
+                LOOSENS,
+            ),
+            (
+                "origins + forwarded:*",
+                |p| p.origins.push(OriginRule::ForwardedHost("*".into())),
+                LOOSENS,
+            ),
+            ("origins + unknown", |p| p.origins.push(OriginRule::Unknown), LOOSENS),
+            ("origins − wsl", |p| p.origins = vec![OriginRule::Local], TIGHTENS),
+            (
+                "origins wsl swapped for unknown",
+                |p| p.origins = vec![OriginRule::Local, OriginRule::Unknown],
+                LOOSENS,
+            ),
+            (
+                "origins reordered",
+                |p| p.origins = vec![OriginRule::Wsl, OriginRule::Local],
+                NO_CHANGE,
+            ),
+            ("prompt gui-only → any", |p| p.prompt = PromptMode::Any, LOOSENS),
+            ("burst false → true", |p| p.burst = true, LOOSENS),
+            ("burst stays false", |p| p.burst = false, NO_CHANGE),
+        ];
+        for (label, edit, expected) in rows {
+            let old = confirm_policy();
+            let mut new = old.clone();
+            edit(&mut new);
+            let received: Vec<bool> =
+                policy_changes(&old, &new).iter().map(|change| change.loosens).collect();
+            assert_eq!(
+                received,
+                Vec::from_iter(expected),
+                "({label}): expected loosens = {expected:?} | received: {received:?}"
+            );
+        }
+        // Two changes at once: one tightening setting does not hide a loosening one.
+        let mixed = KeyPolicy { gate: Gate::Passphrase, max_retain: hours(24), ..confirm_policy() };
+        let loosens: Vec<(PolicySetting, bool)> = policy_changes(&confirm_policy(), &mixed)
+            .iter()
+            .map(|change| (change.setting, change.loosens))
+            .collect();
+        assert_eq!(loosens, [(Setting::Gate, false), (Setting::MaxRetain, true)]);
+    }
+
+    #[test]
+    fn a_gate_of_the_same_strictness_counts_as_loosening() {
+        let master = KeyPolicy { gate: Gate::Master, ..confirm_policy() };
+        let passphrase = KeyPolicy { gate: Gate::Passphrase, ..confirm_policy() };
+        let changes = policy_changes(&master, &passphrase);
+        assert_eq!(changes.len(), 1, "received: {changes:?}");
+        assert!(
+            changes[0].loosens,
+            "(gate master → passphrase): expected loosens | received: tightens"
+        );
+    }
+
+    #[test]
+    fn changes_are_listed_in_configuration_order_with_their_values() {
+        let old = confirm_policy();
+        let new = KeyPolicy {
+            gate: Gate::None,
+            retain: Retention::Session,
+            origins: rules(&["local", "wsl", "forwarded:*.example.com"]),
+            ..confirm_policy()
+        };
+        assert_eq!(
+            changes_line(&policy_changes(&old, &new)),
+            "gate confirm → none; retain 8h → session; origins [local, wsl] → [local, wsl, forwarded:*.example.com]"
+        );
+    }
+
+    #[test]
+    fn identical_policies_have_no_changes() {
+        assert_eq!(policy_changes(&confirm_policy(), &confirm_policy()), []);
+    }
+
+    fn text<'a>(retain: &'a str, relock: &'a [String], origins: &'a [String]) -> PolicyText<'a> {
+        PolicyText {
+            gate: "confirm",
+            retain,
+            max_retain: "8h",
+            relock_on: relock,
+            origins,
+            gui_only: true,
+            burst: false,
+        }
+    }
+
+    #[test]
+    fn a_policy_text_parses_with_the_configuration_parsers() {
+        let relock = vec!["screen-lock".to_owned()];
+        let origins = vec!["local".to_owned(), "wsl".to_owned(), "local".to_owned()];
+        assert_eq!(text("8h", &relock, &origins).parse("git").unwrap(), confirm_policy());
+    }
+
+    #[test]
+    fn a_policy_text_names_every_bad_value_where_the_configuration_would() {
+        let relock = vec!["lid-close".to_owned()];
+        let origins = vec!["remote".to_owned()];
+        let errors: Vec<String> = text("8 hours", &relock, &origins)
+            .parse("git-signing")
+            .unwrap_err()
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        assert_eq!(
+            errors,
+            [
+                "(keys.git-signing.retain): expected never | session | a duration such as 15m or 8h | received: \"8 hours\"",
+                "(keys.git-signing.relock_on[0]): expected screen-lock | suspend | logout | received: \"lid-close\"",
+                "(keys.git-signing.origins[0]): expected local | wsl | unknown | forwarded:<host pattern> | forwarded:SHA256:<fingerprint> | received: \"remote\"",
+            ]
+        );
+        let empty: Vec<String> = text("8h", &[], &[])
+            .parse("git")
+            .unwrap_err()
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        assert_eq!(empty, ["(keys.git.origins): expected at least one origin | received: []"]);
+    }
+
+    #[test]
+    fn every_setting_has_its_configuration_name() {
+        let names: Vec<&str> = PolicySetting::ALL.iter().map(|setting| setting.as_str()).collect();
+        assert_eq!(
+            names,
+            ["gate", "retain", "max_retain", "relock_on", "origins", "prompt", "burst"]
+        );
+    }
+}

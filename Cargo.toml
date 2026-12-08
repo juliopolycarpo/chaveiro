@@ -88,6 +88,9 @@ ssh-key = { version = "0.7", default-features = false, features = [
     "rsa",
 ] }
 toml = { version = "1.2", default-features = false, features = ["std", "parse", "serde"] }
+# Rewrites the configuration file in place, keeping its comments and layout. Already in
+# the build through Slint's compiler; it adds no crate.
+toml_edit = { version = "0.25.21", default-features = false, features = ["parse", "display"] }
 ureq = { version = "3.6.0", default-features = false }
 windows-sys = "0.101.0"
 # Already in the Linux build through Slint's tray (`ksni`); the window asks it whether a

@@ -9,6 +9,8 @@
 //!
 //! - [`config`]: the TOML file and its validation.
 //! - [`policy`]: gate, retention, origins and how a local entry tightens a synced policy.
+//! - [`policy_change`]: what a policy edit changes, and whether it loosens the key.
+//! - [`config_edit`]: a policy edit written into the configuration text, layout kept.
 //! - [`engine`]: [`engine::decide`], the single place where "sign, ask or deny" is decided.
 //! - [`burst`]: grants behind "allow this process for 30 s".
 //! - [`audit`]: the record written for every use and refusal.
@@ -21,9 +23,11 @@
 pub mod audit;
 pub mod burst;
 pub mod config;
+pub mod config_edit;
 pub mod duration;
 pub mod engine;
 pub mod policy;
+pub mod policy_change;
 pub mod secret;
 pub mod timestamp;
 pub mod wsl_hello;

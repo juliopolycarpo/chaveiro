@@ -147,7 +147,9 @@ git cliff --unreleased            # preview the next changelog section
 | `chaveiro-proto` | The control channel between the daemon and its clients. |
 | `chaveiro-ssh-parse`, `chaveiro-peercred`, `chaveiro-session`, `chaveiro-prompt-proto` | Reusable libraries: the ssh-agent wire format, the identity of a socket peer, session lock events, the prompter contract. |
 
-Commits follow [Conventional Commits](https://www.conventionalcommits.org).
+Commits follow [Conventional Commits](https://www.conventionalcommits.org). One that
+fixes something users of a release were exposed to ends with a `Security:` footer saying
+what; the changelog lists it under Security.
 
 ## License
 

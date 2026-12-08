@@ -46,12 +46,14 @@ tag_pattern = "v[0-9].*"
 sort_commits = "oldest"
 # The HTML comments order the groups and are stripped from the output.
 commit_parsers = [
-    { message = "^feat", group = "<!-- 0 -->Added" },
-    { message = "^fix", group = "<!-- 1 -->Fixed" },
-    { message = "^perf", group = "<!-- 2 -->Performance" },
-    { message = "^refactor", group = "<!-- 3 -->Changed" },
-    { message = "^docs", group = "<!-- 4 -->Documentation" },
-    { body = ".*security", group = "<!-- 5 -->Security" },
+    # First, whatever the type: a commit with a `Security:` footer fixes something a
+    # user of an earlier release was exposed to.
+    { footer = "^Security:", group = "<!-- 0 -->Security" },
+    { message = "^feat", group = "<!-- 1 -->Added" },
+    { message = "^fix", group = "<!-- 2 -->Fixed" },
+    { message = "^perf", group = "<!-- 3 -->Performance" },
+    { message = "^refactor", group = "<!-- 4 -->Changed" },
+    { message = "^docs", group = "<!-- 5 -->Documentation" },
     { message = "^revert", group = "<!-- 6 -->Reverted" },
     { message = "^(chore|ci|build|test|style)", skip = true },
 ]

@@ -12,12 +12,12 @@
 //! handle stays open.
 
 use std::path::PathBuf;
-use std::process::{Child, Command, Stdio};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use chaveiro_core::burst::ProcessIdentity;
 use chaveiro_peercred::ProcessInfo;
 use chaveiro_platform::display;
+use chaveiro_platform::process::{ChildProcess, ChildRequest};
 use chaveiro_proto::{ControlError, ErrorCode, Event};
 use chaveiro_ssh::agent::Requester;
 
@@ -110,21 +110,15 @@ impl WindowLauncher for ProgramWindowLauncher {
                 "(window): expected a graphical session to open in | received: none",
             ));
         }
-        let mut command = Command::new(&self.program);
-        command.args(start.arguments());
-        command.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
-        // A daemon that started before the graphical session tells the window where it is.
-        command.envs(environment.variables().iter().map(|(name, value)| (name, value)));
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            // CREATE_NO_WINDOW: no console flashes up beside the window.
-            command.creation_flags(0x0800_0000);
-        }
+        // Null streams, and no console window on Windows. A daemon that started before the
+        // graphical session tells the window where it is.
+        let request = ChildRequest::new(&self.program)
+            .args(start.arguments())
+            .envs(environment.variables().iter().map(|(name, value)| (name, value)));
         // Born with the daemon's restricted access lists on its process and first thread,
         // so no program of the user's can open the window before it hardens itself: the
         // agent answers the window's reads of vault fields without a dialog.
-        let mut child = chaveiro_platform::process::spawn_restricted(&mut command)
+        let mut child = chaveiro_platform::process::spawn_restricted(request)
             .map_err(|error| self.failed(error))?;
         let pid = child.id();
         // The same reading the peer of a connection gets, so the two compare.
@@ -150,7 +144,7 @@ impl WindowLauncher for ProgramWindowLauncher {
 
 /// A window started as a child process.
 struct ChildWindow {
-    child: Child,
+    child: ChildProcess,
     identity: ProcessIdentity,
 }
 

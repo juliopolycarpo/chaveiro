@@ -7,20 +7,15 @@
 
 use std::io;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
-use std::process::{Child, Command};
 use std::ptr;
 use std::sync::{Mutex, PoisonError};
 
 use windows_sys::Win32::Foundation::{
     ERROR_ACCESS_DENIED, ERROR_INVALID_PARAMETER, ERROR_NO_MORE_FILES, HANDLE, INVALID_HANDLE_VALUE,
 };
-use windows_sys::Win32::Security::Authorization::{
-    ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
-};
 use windows_sys::Win32::Security::{
-    ACL, DACL_SECURITY_INFORMATION, GetSecurityDescriptorDacl, GetTokenInformation,
-    PSECURITY_DESCRIPTOR, SetKernelObjectSecurity, SetTokenInformation, TOKEN_ADJUST_DEFAULT,
-    TOKEN_DEFAULT_DACL, TOKEN_QUERY, TokenDefaultDacl,
+    ACL, GetTokenInformation, SetTokenInformation, TOKEN_ADJUST_DEFAULT, TOKEN_DEFAULT_DACL,
+    TOKEN_QUERY, TokenDefaultDacl,
 };
 use windows_sys::Win32::Storage::FileSystem::WRITE_DAC;
 use windows_sys::Win32::System::Diagnostics::Debug::{
@@ -40,7 +35,9 @@ use windows_sys::Win32::System::Threading::{
 };
 
 use super::{Hardening, HardeningScope, MeasureOutcome};
-use crate::win32::{CurrentUser, LocalAllocation, last_error, wide};
+use crate::process::windows::{CreatedProcess, create_process};
+use crate::process::{ChildProcess, ChildRequest};
+use crate::win32::{CurrentUser, SecurityDescriptor, last_error};
 
 /// Used if `GetSystemInfo` reports no page size, which it never does.
 const FALLBACK_PAGE_SIZE: usize = 4096;
@@ -180,32 +177,46 @@ pub(super) fn with_open_window<T>(work: impl FnOnce() -> T) -> io::Result<T> {
     Ok(value)
 }
 
-/// Spawns `command` while the restricted default list is in place, so the kernel gives the
-/// child's process and its primary thread that list from their creation.
-///
-/// `CreateProcess` without a security descriptor takes the process and thread lists from
-/// the creator's token default list, and the child's own token starts as a copy of it. The
-/// lock keeps a [`with_open_window`] of another thread from opening in between, which
-/// would hand this child the user's normal access.
-pub(super) fn spawn_restricted(command: &mut Command) -> io::Result<Child> {
-    let _closed = DEFAULT_ACCESS.lock().unwrap_or_else(PoisonError::into_inner);
-    command.spawn()
+/// Spawns `request` as [`spawn_restricted_after`] does, with nothing to prepare.
+pub(super) fn spawn_restricted(request: ChildRequest) -> io::Result<ChildProcess> {
+    spawn_restricted_after(|| Ok((request, ()))).map(|(child, ())| child)
 }
 
-/// Runs `prepare` with the user's normal default list in place, then spawns the command it
-/// returns as [`spawn_restricted`] does, and hands back what else `prepare` made.
+/// Runs `prepare` with the user's normal default list in place, then creates the child it
+/// describes, and hands back what else `prepare` made.
 ///
-/// It is one window, not a window and then a spawn: the restricted list goes back before
-/// the child is made, and the threads created meanwhile are swept only once the child
-/// runs. The sweep looks at every thread of the system and takes tens of milliseconds,
-/// which the child spends starting instead of waiting to exist.
+/// The child is created with the restricted descriptor passed explicitly for its process
+/// object and its primary thread, so both are born restricted, while the token's default
+/// list is still the user's normal one. Leaving the default list at the restricted one
+/// would be simpler, but then everything else the kernel and the loader make for the child
+/// before its `main` takes that list too, and the child's own token starts with a copy of
+/// it. A child that is not an administrator (Administrators is deny-only in an unelevated
+/// token) is left without access to objects of its own that COM needs, and its window
+/// toolkit fails. With the normal list the child starts as any program of the user's does,
+/// and hardens itself from `main` (see [`HardeningScope::Leaf`]).
+///
+/// It is one window: the restricted list goes back as soon as the child exists, and the
+/// threads created meanwhile are swept only after that. The sweep looks at every thread of
+/// the system and takes tens of milliseconds, which the child spends starting instead of
+/// waiting to exist.
 pub(super) fn spawn_restricted_after<P>(
-    prepare: impl FnOnce() -> io::Result<(Command, P)>,
-) -> io::Result<(Child, P)> {
+    prepare: impl FnOnce() -> io::Result<(ChildRequest, P)>,
+) -> io::Result<(ChildProcess, P)> {
+    let (created, prepared) = spawn_in_window(prepare, 0)?;
+    Ok((ChildProcess::from(created), prepared))
+}
+
+/// [`spawn_restricted_after`] up to the handles `CreateProcess` returned, with
+/// `extra_flags` added to its creation flags. A test reads the lists off the handles, and
+/// starts the child suspended.
+fn spawn_in_window<P>(
+    prepare: impl FnOnce() -> io::Result<(ChildRequest, P)>,
+    extra_flags: u32,
+) -> io::Result<(CreatedProcess, P)> {
     let state = DEFAULT_ACCESS.lock().unwrap_or_else(PoisonError::into_inner);
     let Some(access) = state.as_ref() else {
-        let (mut command, prepared) = prepare()?;
-        return Ok((command.spawn()?, prepared));
+        let (request, prepared) = prepare()?;
+        return Ok((create_process(&request, None, extra_flags)?, prepared));
     };
     let restricted = SecurityDescriptor::from_sddl(&access.restricted_sddl)?;
     // SAFETY: `original` holds the TOKEN_DEFAULT_DACL the system wrote, for which it is
@@ -214,19 +225,16 @@ pub(super) fn spawn_restricted_after<P>(
     set_default_dacl(original)?;
     // From here the window closes whatever happens, on a panic too.
     let mut window = SpawnWindow { restricted: &restricted, closed: false };
-    let prepared = prepare();
-    // The restricted list is back before the child exists. A child made while it is not
-    // would be born open, so nothing is spawned then.
-    let spawned = restricted
-        .dacl()
-        .and_then(set_default_dacl)
-        .and(prepared)
-        .and_then(|(mut command, prepared)| command.spawn().map(|child| (child, prepared)));
-    // Sets the list once more, which is harmless, and sweeps the threads.
-    match (spawned, window.close()) {
-        (spawned, Ok(())) => spawned,
-        (Ok((mut child, _)), Err(error)) => {
+    // The request goes with the closure, so the child's ends of the pipes close here.
+    let created = prepare().and_then(|(request, prepared)| {
+        create_process(&request, Some(&restricted), extra_flags).map(|created| (created, prepared))
+    });
+    // Puts the restricted list back, then sweeps the threads.
+    match (created, window.close()) {
+        (created, Ok(())) => created,
+        (Ok((created, _)), Err(error)) => {
             // Threads born in the window may still be open: no child rather than that.
+            let mut child = ChildProcess::from(created);
             let _ = child.kill();
             let _ = child.wait();
             Err(error)
@@ -361,57 +369,6 @@ fn restricted_access_sddl(user_sid: &str) -> String {
     )
 }
 
-/// A security descriptor the system parsed from SDDL, freed on drop.
-struct SecurityDescriptor(LocalAllocation);
-
-impl SecurityDescriptor {
-    fn from_sddl(sddl: &str) -> io::Result<Self> {
-        let sddl = wide(sddl);
-        let mut descriptor: PSECURITY_DESCRIPTOR = ptr::null_mut();
-        // SAFETY: `sddl` is NUL-terminated and `descriptor` is a writable slot.
-        let ok = unsafe {
-            ConvertStringSecurityDescriptorToSecurityDescriptorW(
-                sddl.as_ptr(),
-                SDDL_REVISION_1,
-                &raw mut descriptor,
-                ptr::null_mut(),
-            )
-        };
-        if ok == 0 {
-            return Err(last_error("ConvertStringSecurityDescriptorToSecurityDescriptorW"));
-        }
-        Ok(Self(LocalAllocation(descriptor)))
-    }
-
-    /// The access list inside the descriptor, valid while `self` lives.
-    fn dacl(&self) -> io::Result<*mut ACL> {
-        let (mut present, mut defaulted) = (0, 0);
-        let mut dacl: *mut ACL = ptr::null_mut();
-        // SAFETY: the descriptor is valid and every output is a writable slot.
-        let ok = unsafe {
-            GetSecurityDescriptorDacl(self.0.0, &raw mut present, &raw mut dacl, &raw mut defaulted)
-        };
-        if ok == 0 {
-            return Err(last_error("GetSecurityDescriptorDacl"));
-        }
-        if present == 0 || dacl.is_null() {
-            return Err(io::Error::other(
-                "(security descriptor): expected an access list | received: none",
-            ));
-        }
-        Ok(dacl)
-    }
-
-    /// Replaces the access list of `object`, which must be open with WRITE_DAC.
-    fn apply(&self, what: &str, object: HANDLE) -> io::Result<()> {
-        // SAFETY: `object` is open with WRITE_DAC and the descriptor is valid.
-        if unsafe { SetKernelObjectSecurity(object, DACL_SECURITY_INFORMATION, self.0.0) } == 0 {
-            return Err(last_error(&format!("SetKernelObjectSecurity({what})")));
-        }
-        Ok(())
-    }
-}
-
 fn restricted_sddl() -> io::Result<String> {
     let sid = CurrentUser::query()?.sid_string()?;
     Ok(restricted_access_sddl(&sid))
@@ -513,26 +470,31 @@ fn thread_ids(process_id: u32) -> io::Result<Vec<u32>> {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
+    use std::ffi::OsString;
     use std::io::{BufRead, BufReader, Read, Write};
-    use std::os::windows::process::CommandExt;
-    use std::process::{ChildStdout, Stdio};
+    use std::process::{Child, ChildStdout, Command, Stdio};
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, mpsc};
     use std::thread::{self, JoinHandle};
 
-    use windows_sys::Win32::Foundation::ERROR_PRIVILEGE_NOT_HELD;
+    use windows_sys::Win32::Foundation::{CompareObjectHandles, ERROR_PRIVILEGE_NOT_HELD};
     use windows_sys::Win32::Security::Authorization::{
-        ConvertSecurityDescriptorToStringSecurityDescriptorW, GetSecurityInfo, SE_KERNEL_OBJECT,
+        ConvertSecurityDescriptorToStringSecurityDescriptorW, GetSecurityInfo, SDDL_REVISION_1,
+        SE_KERNEL_OBJECT,
     };
     use windows_sys::Win32::Security::{
-        CheckTokenMembership, CreateWellKnownSid, SECURITY_MAX_SID_SIZE,
+        CheckTokenMembership, CreateWellKnownSid, DACL_SECURITY_INFORMATION,
+        InitializeSecurityDescriptor, PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES,
+        SECURITY_DESCRIPTOR, SECURITY_MAX_SID_SIZE, SetSecurityDescriptorDacl,
         WinBuiltinAdministratorsSid,
     };
     use windows_sys::Win32::Storage::FileSystem::READ_CONTROL;
     use windows_sys::Win32::System::Threading::{
-        CREATE_SUSPENDED, GetCurrentThread, GetCurrentThreadId, OpenProcess, PROCESS_CREATE_THREAD,
-        PROCESS_DUP_HANDLE, PROCESS_VM_OPERATION, PROCESS_VM_READ, PROCESS_VM_WRITE,
-        THREAD_GET_CONTEXT, THREAD_SET_CONTEXT, THREAD_SUSPEND_RESUME,
+        CREATE_SUSPENDED, CreateEventW, GetCurrentThread, GetCurrentThreadId, OpenEventW,
+        OpenProcess, PROCESS_CREATE_THREAD, PROCESS_DUP_HANDLE, PROCESS_VM_OPERATION,
+        PROCESS_VM_READ, PROCESS_VM_WRITE, THREAD_GET_CONTEXT, THREAD_SET_CONTEXT,
+        THREAD_SUSPEND_RESUME,
     };
 
     use super::*;
@@ -542,7 +504,9 @@ mod tests {
         HARDENED_CHILD_VARIABLE, assert_child_test_passed, hardened_child_command,
         hardened_child_role,
     };
+    use crate::process::ChildStdio;
     use crate::win32::from_wide_nul;
+    use crate::win32::{LocalAllocation, wide};
 
     /// The rights needed to take over a thread.
     const THREAD_TAKEOVER: u32 = THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_SET_CONTEXT;
@@ -572,6 +536,30 @@ mod tests {
     const ECHO_ROLE: &str = "echo";
     /// Proves its token has the normal default list (a pipe and a piped child), then echoes.
     const PIPE_AND_SPAWN_ROLE: &str = "pipe-and-spawn";
+    /// A hardened daemon that starts a reporting child with `spawn_restricted_after`.
+    const BIRTH_SPAWNER_ROLE: &str = "birth-spawner";
+    /// Says how it was born, over its standard streams.
+    const BIRTH_REPORT_ROLE: &str = "birth-report";
+    const STRAY_NAME_VARIABLE: &str = "CHAVEIRO_TEST_STRAY_NAME";
+    const STRAY_VALUE_VARIABLE: &str = "CHAVEIRO_TEST_STRAY_VALUE";
+    const EXTRA_VARIABLE: &str = "CHAVEIRO_TEST_EXTRA_VARIABLE";
+    const EXTRA_VALUE: &str = "a value with \"quotes\", spaces and a trailing backslash\\";
+    const REPORT_PREFIX: &str = "chaveiro-report:";
+    /// How many arguments `hardened_child_command` gives the test binary before the ones a
+    /// test adds: the filter, `--exact`, `--nocapture` and `--test-threads=1`.
+    const LIBTEST_ARGUMENTS: usize = 4;
+    /// Arguments the command line must carry whole. They are filters for the test harness,
+    /// which with `--exact` match no test, so none starts with a dash.
+    const TRICKY_ARGUMENTS: [&str; 8] = [
+        "plain",
+        "",
+        "two words",
+        "quote\"inside",
+        "trailing backslash\\",
+        "backslashes\\\\\"before a quote",
+        "ends with backslashes \\\\",
+        "ünïcode ✓",
+    ];
 
     /// Whether this process's token has Administrators enabled, which is what the
     /// restricted access list grants full access to.
@@ -629,7 +617,7 @@ mod tests {
     /// The entries of the restricted list for the current user, as the system renders them.
     fn expected_entries() -> String {
         let descriptor = SecurityDescriptor::from_sddl(&restricted_sddl().unwrap()).unwrap();
-        entries(&dacl_string(descriptor.0.0)).to_owned()
+        entries(&dacl_string(descriptor.as_raw())).to_owned()
     }
 
     /// The entries of the access list of the object behind `object`.
@@ -912,13 +900,18 @@ mod tests {
 
     /// A child that is killed when its guard goes, so a failed assertion leaves no
     /// suspended process behind.
-    struct KilledOnDrop(Child);
+    struct KilledOnDrop(ChildProcess);
 
     impl Drop for KilledOnDrop {
         fn drop(&mut self) {
             let _ = self.0.kill();
             let _ = self.0.wait();
         }
+    }
+
+    /// The test binary listing its tests: ends at once, if it ever runs.
+    fn list_request() -> ChildRequest {
+        ChildRequest::new(std::env::current_exe().unwrap()).args(["--list"])
     }
 
     /// A hardened daemon starts a child that never runs, suspended before its first
@@ -938,28 +931,33 @@ mod tests {
         );
         assert_default_access_restricted(administrator, "after the window");
 
-        let mut command = Command::new(std::env::current_exe().unwrap());
-        command.arg("--list").stdin(Stdio::null()).stdout(Stdio::null());
-        command.creation_flags(CREATE_SUSPENDED);
-        let child = KilledOnDrop(spawn_restricted(&mut command).unwrap());
+        let (created, ()) = spawn_in_window(|| Ok((list_request(), ())), CREATE_SUSPENDED).unwrap();
         assert_eq!(
-            object_entries(child.0.as_raw_handle()),
+            object_entries(created.process.as_raw_handle()),
             expected_entries(),
             "(process list of a child started with spawn_restricted)"
         );
-        drop(child);
+        assert_eq!(
+            object_entries(created.thread.as_raw_handle()),
+            expected_entries(),
+            "(primary thread list of a child started with spawn_restricted)"
+        );
+        drop(KilledOnDrop(created.into()));
 
         // The one-step form: a pipe and a thread made while the list is the user's, and
         // still a child born restricted, with the thread swept afterwards.
         let stop = Arc::new(AtomicBool::new(false));
-        let (child, (pipe, (thread_during, _))) = spawn_restricted_after(|| {
-            let mut command = Command::new(std::env::current_exe().unwrap());
-            command.arg("--list").stdin(Stdio::null()).stdout(Stdio::null());
-            command.creation_flags(CREATE_SUSPENDED);
-            Ok((command, (io::pipe(), parked_thread(&stop))))
-        })
+        let (created, (pipe, (thread_during, _))) = spawn_in_window(
+            || Ok((list_request(), (io::pipe(), parked_thread(&stop)))),
+            CREATE_SUSPENDED,
+        )
         .unwrap();
-        let mut child = KilledOnDrop(child);
+        let (process_entries, first_thread, child_id) = (
+            object_entries(created.process.as_raw_handle()),
+            object_entries(created.thread.as_raw_handle()),
+            created.id,
+        );
+        let mut child = KilledOnDrop(created.into());
         assert!(pipe.is_ok(), "(pipe made in prepare): expected a pipe | received: {pipe:?}");
         assert_eq!(
             object_entries(thread_during.as_raw_handle()),
@@ -970,7 +968,7 @@ mod tests {
         thread_during.thread().unpark();
         thread_during.join().unwrap();
         let refused = spawn_restricted_after(|| {
-            Err::<(Command, ()), _>(io::Error::other("(prepare): refused"))
+            Err::<(ChildRequest, ()), _>(io::Error::other("(prepare): refused"))
         });
         assert_eq!(
             refused.err().map(|error| error.to_string()).as_deref(),
@@ -979,13 +977,16 @@ mod tests {
         assert_default_access_restricted(administrator, "after a refused prepare");
 
         let expected = expected_entries();
-        // The handle `spawn` returned has full access, whatever the list says.
+        // The handles `CreateProcess` returned have full access, whatever the list says.
         assert_eq!(
-            object_entries(child.0.as_raw_handle()),
-            expected,
+            process_entries, expected,
             "(process list of a child suspended since its creation)"
         );
-        let threads = thread_ids(child.0.id()).unwrap();
+        assert_eq!(
+            first_thread, expected,
+            "(primary thread list of a child suspended since its creation)"
+        );
+        let threads = thread_ids(child_id).unwrap();
         assert_eq!(threads.len(), 1, "(threads of a suspended child): expected only the first");
         // Reading a list takes READ_CONTROL, which the list withholds from the user: an
         // administrator can, anyone else cannot, and then the process list above is the proof.
@@ -999,7 +1000,7 @@ mod tests {
         }
         assert_default_access_restricted(administrator, "after a spawn");
 
-        report_and_wait(&format!("grandchild={} thread={}", child.0.id(), threads[0]));
+        report_and_wait(&format!("grandchild={child_id} thread={}", threads[0]));
 
         // What the daemon keeps: it can wait for the child and end it.
         assert!(
@@ -1014,11 +1015,258 @@ mod tests {
         );
     }
 
+    /// The entries of the default access list of this process's token, as SDDL.
+    fn default_dacl_entries() -> String {
+        let buffer = query_default_dacl().unwrap();
+        // SAFETY: `buffer` holds the TOKEN_DEFAULT_DACL the system wrote, for which it is
+        // aligned, and the list it points to lies inside the same buffer.
+        let dacl = unsafe { (*buffer.as_ptr().cast::<TOKEN_DEFAULT_DACL>()).DefaultDacl };
+        let mut descriptor = SECURITY_DESCRIPTOR::default();
+        let raw: PSECURITY_DESCRIPTOR = (&raw mut descriptor).cast();
+        // SAFETY: `raw` is a writable SECURITY_DESCRIPTOR; revision 1 is the only one.
+        let initialised = unsafe { InitializeSecurityDescriptor(raw, 1) };
+        assert_ne!(initialised, 0, "(InitializeSecurityDescriptor)");
+        // SAFETY: `dacl` lives in `buffer`, which outlives the descriptor.
+        let set = unsafe { SetSecurityDescriptorDacl(raw, 1, dacl, 0) };
+        assert_ne!(set, 0, "(SetSecurityDescriptorDacl)");
+        entries(&dacl_string(raw)).to_owned()
+    }
+
+    /// What the child started through the window reports about itself.
+    #[derive(Debug)]
+    struct BirthReport(BTreeMap<String, String>);
+
+    impl BirthReport {
+        /// Reads lines until the report line for `last`, collecting the report lines.
+        fn read(reader: &mut impl BufRead, last: &str) -> Self {
+            let mut lines = BTreeMap::new();
+            loop {
+                let mut line = String::new();
+                assert_ne!(
+                    reader.read_line(&mut line).unwrap(),
+                    0,
+                    "(child report): expected a line for {last} | received: {lines:?}"
+                );
+                if let Some((key, value)) = line
+                    .trim_end()
+                    .strip_prefix(REPORT_PREFIX)
+                    .and_then(|rest| rest.split_once('='))
+                {
+                    lines.insert(key.to_owned(), value.to_owned());
+                    if key == last {
+                        return Self(lines);
+                    }
+                }
+            }
+        }
+
+        fn get(&self, key: &str) -> &str {
+            self.0.get(key).unwrap_or_else(|| {
+                panic!("(child report): expected {key} | received: {:?}", self.0)
+            })
+        }
+    }
+
+    /// Reports what the child can see of how it was born, one `chaveiro-report:key=value`
+    /// line each, then echoes the line it reads from its standard input.
+    fn report_birth() {
+        let name = std::env::var(STRAY_NAME_VARIABLE).unwrap();
+        let stray: usize = std::env::var(STRAY_VALUE_VARIABLE).unwrap().parse().unwrap();
+        let mut stdout = io::stdout();
+        let mut say = |key: &str, value: &str| {
+            stdout.write_all(format!("\n{REPORT_PREFIX}{key}={value}\n").as_bytes()).unwrap();
+            stdout.flush().unwrap();
+        };
+        say("default", &default_dacl_entries());
+        say("stray", stray_handle_verdict(&name, stray));
+        let arguments: Vec<String> = std::env::args().skip(1 + LIBTEST_ARGUMENTS).collect();
+        say("arguments", &format!("{arguments:?}"));
+        say("variable", &std::env::var(EXTRA_VARIABLE).unwrap_or_default());
+        let mut line = String::new();
+        io::stdin().read_line(&mut line).unwrap();
+        say("stdin", line.trim_end());
+    }
+
+    /// Whether `stray`, a handle value of the parent's, names the parent's event in this
+    /// process: the same object as the event opened here by name.
+    ///
+    /// A value that is no handle here, or one for another object, is "not inherited". The
+    /// value could also be the one a new handle gets, so handles are opened until one
+    /// differs from it.
+    fn stray_handle_verdict(event_name: &str, stray: usize) -> &'static str {
+        let name = wide(event_name);
+        let stray: HANDLE = ptr::with_exposed_provenance_mut(stray);
+        let mut opened = Vec::new();
+        let own = loop {
+            // SAFETY: `name` is NUL-terminated; the result is checked before use.
+            let handle = unsafe { OpenEventW(PROCESS_SYNCHRONIZE, 0, name.as_ptr()) };
+            assert!(
+                !handle.is_null(),
+                "(OpenEventW({event_name})): {}",
+                io::Error::last_os_error()
+            );
+            // SAFETY: the call succeeded, so `handle` is open and this code owns it.
+            opened.push(unsafe { OwnedHandle::from_raw_handle(handle) });
+            if handle != stray {
+                break handle;
+            }
+        };
+        // SAFETY: `own` is open; `stray` may be no handle, which the call reports as false.
+        if unsafe { CompareObjectHandles(own, stray) } != 0 { "inherited" } else { "not inherited" }
+    }
+
+    /// A hardened daemon starts a child with `spawn_restricted_after` and checks, from the
+    /// full-access handles it gets and from what the child reports, how the child was born:
+    /// the lists on its process and primary thread are the restricted ones, its token has
+    /// the user's normal default list, only its three standard handles came across, and
+    /// its arguments and variables arrived whole.
+    fn run_birth_spawner(test: &str) {
+        let normal_default = default_dacl_entries();
+        let hardening = crate::memory::harden_process(HardeningScope::Daemon);
+        assert_common_measures(&hardening);
+        assert_applied("default_access_restricted", &hardening.default_access_restricted);
+        let restricted = expected_entries();
+        assert_ne!(
+            normal_default, restricted,
+            "(default list before hardening): expected the user's normal list to differ from the restricted one"
+        );
+
+        // An inheritable handle `std::process::Command` would hand to any child: the
+        // control for the handle list of the real spawn.
+        let event_name = format!("Local\\chaveiro-test-stray-{}", std::process::id());
+        let event_name_wide = wide(&event_name);
+        let inheritable = SECURITY_ATTRIBUTES {
+            nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+            lpSecurityDescriptor: ptr::null_mut(),
+            bInheritHandle: 1,
+        };
+        // In the window, so the event has the normal list and the child may open it.
+        let stray = with_open_window(|| {
+            // SAFETY: `inheritable` and the NUL-terminated name outlive the call.
+            let handle =
+                unsafe { CreateEventW(&raw const inheritable, 1, 0, event_name_wide.as_ptr()) };
+            assert!(!handle.is_null(), "(CreateEventW): {}", io::Error::last_os_error());
+            // SAFETY: the call succeeded, so `handle` is open and this code owns it.
+            unsafe { OwnedHandle::from_raw_handle(handle) }
+        })
+        .unwrap();
+
+        let environment = [
+            (HARDENED_CHILD_VARIABLE.to_owned(), BIRTH_REPORT_ROLE.to_owned()),
+            (STRAY_NAME_VARIABLE.to_owned(), event_name.clone()),
+            (
+                STRAY_VALUE_VARIABLE.to_owned(),
+                stray.as_raw_handle().expose_provenance().to_string(),
+            ),
+            (EXTRA_VARIABLE.to_owned(), EXTRA_VALUE.to_owned()),
+        ];
+        let libtest = hardened_child_command(module_path!(), test);
+        let arguments: Vec<OsString> = libtest.get_args().map(OsString::from).collect();
+        assert_eq!(
+            arguments.len(),
+            LIBTEST_ARGUMENTS,
+            "(libtest arguments): expected {LIBTEST_ARGUMENTS} | received: {arguments:?}"
+        );
+
+        let (created, (input, output)) = spawn_in_window(
+            || {
+                let ((child_input, input), (output, child_output)) = (io::pipe()?, io::pipe()?);
+                let request = ChildRequest::new(std::env::current_exe().unwrap())
+                    .args(&arguments)
+                    .args(TRICKY_ARGUMENTS)
+                    .envs(environment.clone())
+                    .stdin(child_input)
+                    .stdout(child_output)
+                    .stderr(ChildStdio::inherit());
+                Ok((request, (input, output)))
+            },
+            0,
+        )
+        .unwrap();
+
+        // (1) The lists on the process and the primary thread, from the handles that
+        // were returned with full access.
+        assert_eq!(
+            object_entries(created.process.as_raw_handle()),
+            restricted,
+            "(process list of the child)"
+        );
+        assert_eq!(
+            object_entries(created.thread.as_raw_handle()),
+            restricted,
+            "(primary thread list of the child)"
+        );
+        assert_default_access_restricted(
+            current_process_acts_as_administrator(),
+            "after the spawn",
+        );
+
+        let mut input = input;
+        input.write_all(b"ping\n").unwrap();
+        // Kept until the child ends: its test harness still prints after the report, and a
+        // closed pipe would fail it.
+        let mut output = BufReader::new(output);
+        let report = BirthReport::read(&mut output, "stdin");
+        // (2) The child's token starts with the user's normal list.
+        assert_eq!(
+            report.get("default"),
+            normal_default,
+            "(child default list): expected the user's normal list | received: {} (restricted would be {restricted})",
+            report.get("default")
+        );
+        // (3) Only the three standard handles came across.
+        assert_eq!(
+            report.get("stray"),
+            "not inherited",
+            "(inheritable handle of the daemon in the child): expected not inherited"
+        );
+        // (4) Arguments and variables arrived as given; the standard input worked.
+        let expected_arguments: Vec<&str> = TRICKY_ARGUMENTS.to_vec();
+        assert_eq!(report.get("arguments"), format!("{expected_arguments:?}"), "(child arguments)");
+        assert_eq!(report.get("variable"), EXTRA_VALUE, "(child variable {EXTRA_VARIABLE})");
+        assert_eq!(report.get("stdin"), "ping", "(child standard input)");
+        drop(input);
+        let mut child = KilledOnDrop(created.into());
+        let status = child.0.wait().unwrap();
+        assert!(status.success(), "(child): expected success | received: {status}");
+        drop(output);
+
+        // The control: a plain `Command` child inherits that same handle, so the check
+        // above is able to fail.
+        let mut control = libtest;
+        control
+            .args(TRICKY_ARGUMENTS)
+            .envs(environment)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped());
+        let mut control = with_open_window(|| control.spawn()).unwrap().unwrap();
+        let mut control_stdin = control.stdin.take().unwrap();
+        control_stdin.write_all(b"ping\n").unwrap();
+        let mut control_output = BufReader::new(control.stdout.take().unwrap());
+        let control_report = BirthReport::read(&mut control_output, "stdin");
+        assert_eq!(
+            control_report.get("stray"),
+            "inherited",
+            "(control child started with Command): expected the inheritable handle to arrive"
+        );
+        drop(control_stdin);
+        let control_status = control.wait().unwrap();
+        assert!(
+            control_status.success(),
+            "(control child): expected success | received: {control_status}"
+        );
+        drop(control_output);
+
+        report_and_wait("birth-checked");
+    }
+
     /// Runs this test binary's role, if it is a re-executed child. Returns true if it was.
     fn played_child_role(test: &str) -> bool {
         match hardened_child_role().as_deref() {
             Some(DAEMON_ROLE) => run_daemon_child(test),
             Some(LEAF_ROLE) => run_leaf_child(),
+            Some(BIRTH_SPAWNER_ROLE) => run_birth_spawner(test),
+            Some(BIRTH_REPORT_ROLE) => report_birth(),
             Some(RESTRICTED_SPAWNER_ROLE) => run_restricted_spawner(),
             Some(ECHO_ROLE) => echo_one_line(),
             Some(PIPE_AND_SPAWN_ROLE) => pipe_and_spawn_then_echo(test),
@@ -1098,6 +1346,19 @@ mod tests {
                 );
             }
         });
+    }
+
+    /// What the unelevated dialog needs (issue 18): a child of the hardened daemon has the
+    /// restricted lists on its process and primary thread from creation, while its token
+    /// starts with the user's normal default list, as any program of the user's does.
+    #[test]
+    fn child_of_the_daemon_is_born_restricted_with_the_normal_default_list_and_three_handles() {
+        const NAME: &str =
+            "child_of_the_daemon_is_born_restricted_with_the_normal_default_list_and_three_handles";
+        if played_child_role(NAME) {
+            return;
+        }
+        probe_hardened_child(NAME, BIRTH_SPAWNER_ROLE, |_spawner, _report| {});
     }
 
     #[test]

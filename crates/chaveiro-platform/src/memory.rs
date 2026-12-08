@@ -13,8 +13,8 @@
 //! and, for the daemon, its token's default list, that keep the user's other processes
 //! from reading this one's memory or taking over its threads. A daemon hardened that way
 //! starts the programs that harden themselves with [`crate::process::spawn_restricted`],
-//! which are born with the same lists, and makes the pipes they need inside
-//! [`crate::process::with_default_access`].
+//! whose process and first thread are born with the same lists, and makes the pipes they
+//! need inside [`crate::process::with_default_access`].
 //!
 //! On Windows one gap remains: whoever launched the process keeps the full-access process
 //! handle `CreateProcess` returned, and another process of the same user can duplicate it
@@ -140,9 +140,10 @@ pub enum HardeningScope {
     /// The prompter and the GUI, which the daemon starts with
     /// [`crate::process::spawn_restricted`]: the same measures, except that the user's
     /// normal default list is not kept. These programs start no programs and make no pipes
-    /// of their own, so they live with the restricted list for good. The token of a child
-    /// the daemon spawned carries that list from the start; this makes sure of it when
-    /// something else started the program, and sweeps the threads that exist.
+    /// of their own, so they live with the restricted list for good. Their process and
+    /// first thread are born restricted, but their token starts with the user's normal
+    /// default list, so this is what restricts it, from `main` on; it also sweeps the
+    /// threads that exist by then.
     Leaf,
 }
 
@@ -163,15 +164,15 @@ pub(crate) fn with_open_window<T>(work: impl FnOnce() -> T) -> io::Result<T> {
 
 /// See [`crate::process::spawn_restricted`].
 pub(crate) fn spawn_restricted(
-    command: &mut std::process::Command,
-) -> io::Result<std::process::Child> {
-    sys::spawn_restricted(command)
+    request: crate::process::ChildRequest,
+) -> io::Result<crate::process::ChildProcess> {
+    sys::spawn_restricted(request)
 }
 
 /// See [`crate::process::spawn_restricted_after`].
 pub(crate) fn spawn_restricted_after<P>(
-    prepare: impl FnOnce() -> io::Result<(std::process::Command, P)>,
-) -> io::Result<(std::process::Child, P)> {
+    prepare: impl FnOnce() -> io::Result<(crate::process::ChildRequest, P)>,
+) -> io::Result<(crate::process::ChildProcess, P)> {
     sys::spawn_restricted_after(prepare)
 }
 

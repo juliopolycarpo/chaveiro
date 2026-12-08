@@ -5,10 +5,10 @@
 #![allow(unsafe_code)]
 
 use std::io;
-use std::process::{Child, Command};
 use std::ptr;
 
 use super::{Hardening, HardeningScope, MeasureOutcome};
+use crate::process::{ChildProcess, ChildRequest};
 
 /// Used if `sysconf` cannot tell, which no supported system does.
 const FALLBACK_PAGE_SIZE: usize = 4096;
@@ -80,17 +80,17 @@ pub(super) fn with_open_window<T>(work: impl FnOnce() -> T) -> io::Result<T> {
 
 /// A child is covered from its `exec`, with no step of ours: see
 /// [`crate::process::spawn_restricted`].
-pub(super) fn spawn_restricted(command: &mut Command) -> io::Result<Child> {
-    command.spawn()
+pub(super) fn spawn_restricted(request: ChildRequest) -> io::Result<ChildProcess> {
+    request.spawn()
 }
 
 /// See [`crate::process::spawn_restricted_after`]: with no window to open, it prepares
 /// and spawns.
 pub(super) fn spawn_restricted_after<P>(
-    prepare: impl FnOnce() -> io::Result<(Command, P)>,
-) -> io::Result<(Child, P)> {
-    let (mut command, prepared) = prepare()?;
-    Ok((command.spawn()?, prepared))
+    prepare: impl FnOnce() -> io::Result<(ChildRequest, P)>,
+) -> io::Result<(ChildProcess, P)> {
+    let (request, prepared) = prepare()?;
+    Ok((request.spawn()?, prepared))
 }
 
 #[cfg(target_os = "linux")]

@@ -10,8 +10,13 @@ use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::ptr;
 
 use windows_sys::Win32::Foundation::{HANDLE, LocalFree};
-use windows_sys::Win32::Security::Authorization::ConvertSidToStringSidW;
-use windows_sys::Win32::Security::{GetTokenInformation, PSID, TOKEN_QUERY, TOKEN_USER, TokenUser};
+use windows_sys::Win32::Security::Authorization::{
+    ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
+};
+use windows_sys::Win32::Security::{
+    ACL, DACL_SECURITY_INFORMATION, GetSecurityDescriptorDacl, GetTokenInformation,
+    PSECURITY_DESCRIPTOR, PSID, SetKernelObjectSecurity, TOKEN_QUERY, TOKEN_USER, TokenUser,
+};
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 
 /// `text` as a NUL-terminated UTF-16 string.
@@ -114,6 +119,62 @@ impl CurrentUser {
         let _free = LocalAllocation(text.cast());
         // SAFETY: the call succeeded, so `text` is a NUL-terminated string it allocated.
         Ok(unsafe { from_wide_nul(text) })
+    }
+}
+
+/// A security descriptor the system parsed from SDDL, freed on drop.
+pub(crate) struct SecurityDescriptor(LocalAllocation);
+
+impl SecurityDescriptor {
+    pub(crate) fn from_sddl(sddl: &str) -> io::Result<Self> {
+        let sddl = wide(sddl);
+        let mut descriptor: PSECURITY_DESCRIPTOR = ptr::null_mut();
+        // SAFETY: `sddl` is NUL-terminated and `descriptor` is a writable slot.
+        let ok = unsafe {
+            ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                sddl.as_ptr(),
+                SDDL_REVISION_1,
+                &raw mut descriptor,
+                ptr::null_mut(),
+            )
+        };
+        if ok == 0 {
+            return Err(last_error("ConvertStringSecurityDescriptorToSecurityDescriptorW"));
+        }
+        Ok(Self(LocalAllocation(descriptor)))
+    }
+
+    /// The descriptor itself, valid while `self` lives.
+    pub(crate) fn as_raw(&self) -> PSECURITY_DESCRIPTOR {
+        self.0.0
+    }
+
+    /// The access list inside the descriptor, valid while `self` lives.
+    pub(crate) fn dacl(&self) -> io::Result<*mut ACL> {
+        let (mut present, mut defaulted) = (0, 0);
+        let mut dacl: *mut ACL = ptr::null_mut();
+        // SAFETY: the descriptor is valid and every output is a writable slot.
+        let ok = unsafe {
+            GetSecurityDescriptorDacl(self.0.0, &raw mut present, &raw mut dacl, &raw mut defaulted)
+        };
+        if ok == 0 {
+            return Err(last_error("GetSecurityDescriptorDacl"));
+        }
+        if present == 0 || dacl.is_null() {
+            return Err(io::Error::other(
+                "(security descriptor): expected an access list | received: none",
+            ));
+        }
+        Ok(dacl)
+    }
+
+    /// Replaces the access list of `object`, which must be open with WRITE_DAC.
+    pub(crate) fn apply(&self, what: &str, object: HANDLE) -> io::Result<()> {
+        // SAFETY: `object` is open with WRITE_DAC and the descriptor is valid.
+        if unsafe { SetKernelObjectSecurity(object, DACL_SECURITY_INFORMATION, self.0.0) } == 0 {
+            return Err(last_error(&format!("SetKernelObjectSecurity({what})")));
+        }
+        Ok(())
     }
 }
 

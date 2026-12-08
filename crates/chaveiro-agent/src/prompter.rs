@@ -8,7 +8,6 @@
 
 use std::io::{self, BufReader, PipeReader, PipeWriter};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::sync::{Mutex, PoisonError};
 use std::thread;
@@ -16,6 +15,7 @@ use std::time::{Duration, Instant};
 
 use chaveiro_core::engine::Prompter;
 use chaveiro_platform::display::{self, DisplayEnvironment};
+use chaveiro_platform::process::{ChildProcess, ChildRequest, ChildStdio};
 use chaveiro_prompt_proto::{self as proto, PromptRequest, PromptResponse, Verdict};
 use chaveiro_ssh::agent::{Approver, AskOutcome};
 
@@ -114,33 +114,30 @@ impl ProcessApprover {
         // access, where `Stdio::piped` at spawn time would not.
         let prepare = || {
             let ((child_input, input), (output, child_output)) = (io::pipe()?, io::pipe()?);
-            let mut command = Command::new(&self.program);
-            command.args(&self.arguments);
-            command.stdin(child_input).stdout(child_output).stderr(Stdio::inherit());
-            // A daemon that started before the graphical session tells the prompter where
-            // the session is.
-            command.envs(display.variables().iter().map(|(name, value)| (name, value)));
-            #[cfg(windows)]
-            {
-                use std::os::windows::process::CommandExt;
-                // CREATE_NO_WINDOW: a prompter built as a console program must not flash a
-                // console window before its dialog.
-                command.creation_flags(0x0800_0000);
-            }
-            Ok((command, (input, output)))
+            // No console window on Windows: a prompter built as a console program must not
+            // flash one before its dialog. A daemon that started before the graphical
+            // session tells the prompter where the session is.
+            let request = ChildRequest::new(&self.program)
+                .args(&self.arguments)
+                .envs(display.variables().iter().map(|(name, value)| (name, value)))
+                .stdin(child_input)
+                .stdout(child_output)
+                .stderr(ChildStdio::inherit());
+            Ok((request, (input, output)))
         };
-        // Either way the command, which holds the dialog's ends of the pipes, is gone when
+        // Either way the request, which holds the dialog's ends of the pipes, is gone when
         // the call returns: the dialog's input ends when ours does.
         let (child, (input, output)) = if self.bundled {
-            // The dialog is born with the daemon's restricted access lists, as the window
-            // is, so no program of the user's can open it before it hardens itself.
+            // The dialog's process and first thread are born with the daemon's restricted
+            // access lists, as the window's are, so no program of the user's can open it
+            // before it hardens itself.
             chaveiro_platform::process::spawn_restricted_after(prepare)?
         } else {
             // A program of the user's choosing neither hardens itself nor was written for
             // a restricted default list: it starts with the user's normal access.
             chaveiro_platform::process::with_default_access(|| {
-                let (mut command, ours) = prepare()?;
-                Ok::<_, io::Error>((command.spawn()?, ours))
+                let (request, ours) = prepare()?;
+                Ok::<_, io::Error>((request.spawn()?, ours))
             })??
         };
         Ok(RunningPrompter { child, input, output })
@@ -149,7 +146,7 @@ impl ProcessApprover {
 
 /// A prompter and our ends of its pipes.
 struct RunningPrompter {
-    child: Child,
+    child: ChildProcess,
     input: PipeWriter,
     output: PipeReader,
 }
@@ -283,14 +280,14 @@ fn converse(
 }
 
 /// Kills the prompter and collects it.
-fn stop(mut child: Child) {
+fn stop(mut child: ChildProcess) {
     let _ = child.kill();
     let _ = child.wait();
 }
 
 /// Lets a prompter that answered exit by itself, off the signing path, and kills it if it
 /// lingers.
-fn reap_later(mut child: Child) {
+fn reap_later(mut child: ChildProcess) {
     let reaper = thread::Builder::new().name("prompter-reaper".to_owned()).spawn(move || {
         let deadline = Instant::now() + PROCESS_GRACE;
         while Instant::now() < deadline {

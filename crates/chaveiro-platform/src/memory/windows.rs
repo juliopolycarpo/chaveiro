@@ -1092,11 +1092,13 @@ mod tests {
     ///
     /// A value that is no handle here, or one for another object, is "not inherited". The
     /// value could also be the one a new handle gets, so handles are opened until one
-    /// differs from it.
+    /// differs from it, and the ones that took the value are closed before the two are
+    /// compared: left open, such a handle is this process's own to the event under the
+    /// parent's value, and would read as inherited.
     fn stray_handle_verdict(event_name: &str, stray: usize) -> &'static str {
         let name = wide(event_name);
         let stray: HANDLE = ptr::with_exposed_provenance_mut(stray);
-        let mut opened = Vec::new();
+        let mut opened: Vec<OwnedHandle> = Vec::new();
         let own = loop {
             // SAFETY: `name` is NUL-terminated; the result is checked before use.
             let handle = unsafe { OpenEventW(PROCESS_SYNCHRONIZE, 0, name.as_ptr()) };
@@ -1111,8 +1113,52 @@ mod tests {
                 break handle;
             }
         };
+        opened.retain(|handle| handle.as_raw_handle() == own);
         // SAFETY: `own` is open; `stray` may be no handle, which the call reports as false.
         if unsafe { CompareObjectHandles(own, stray) } != 0 { "inherited" } else { "not inherited" }
+    }
+
+    /// The parent's value is free in this process and the next handle opened takes it:
+    /// what a child sees when its own first handle to the event lands on that number.
+    #[test]
+    fn a_value_this_process_gives_its_own_handle_is_not_an_inherited_one() {
+        let event_name = format!("Local\\chaveiro-test-verdict-{}", std::process::id());
+        let name = wide(&event_name);
+        // SAFETY: the NUL-terminated name outlives the call; no security attributes.
+        let created = unsafe { CreateEventW(ptr::null(), 1, 0, name.as_ptr()) };
+        assert!(!created.is_null(), "(CreateEventW): {}", io::Error::last_os_error());
+        // SAFETY: the call succeeded, so `created` is open and this code owns it.
+        let _event = unsafe { OwnedHandle::from_raw_handle(created) };
+
+        // Tried several times: another thread of the test run may take the freed value
+        // first, and then the case under test did not come up.
+        let open_and_close = || {
+            // SAFETY: the NUL-terminated name outlives the call; the result is checked.
+            let handle = unsafe { OpenEventW(PROCESS_SYNCHRONIZE, 0, name.as_ptr()) };
+            assert!(!handle.is_null(), "(OpenEventW): {}", io::Error::last_os_error());
+            let value = handle.expose_provenance();
+            // SAFETY: `handle` is open and owned here; dropping it frees its value.
+            drop(unsafe { OwnedHandle::from_raw_handle(handle) });
+            value
+        };
+        let mut reused = 0;
+        for _ in 0..50 {
+            let freed = open_and_close();
+            // The value came out twice in a row: the verdict's first handle gets it too.
+            if open_and_close() != freed {
+                continue;
+            }
+            reused += 1;
+            assert_eq!(
+                stray_handle_verdict(&event_name, freed),
+                "not inherited",
+                "(handle value {freed:#x}, closed here before the check): expected not inherited"
+            );
+        }
+        assert!(
+            reused > 0,
+            "(freed handle value): expected the system to give it out again in 50 tries"
+        );
     }
 
     /// A hardened daemon starts a child with `spawn_restricted_after` and checks, from the

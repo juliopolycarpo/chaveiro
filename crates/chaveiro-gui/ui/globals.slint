@@ -43,6 +43,10 @@ export struct KeyRow {
     origin: string,
     fingerprint: string,
     unlocked: bool,
+    // Its unlock waits for the daemon's dialog.
+    unlocking: bool,
+    // Locked, and the daemon would keep it unlocked if asked.
+    can-unlock: bool,
     state: string,
     policy: string,
     origins: string,
@@ -98,6 +102,7 @@ export global App {
     in property <string> keys-notice;
     in property <Tone> keys-notice-tone;
     in property <bool> any-key-unlocked;
+    in property <bool> any-key-unlocking;
 
     in property <string> toast;
     in property <Tone> toast-tone;
@@ -118,6 +123,7 @@ export global Actions {
     callback field(int, bool);
     callback copy-named(string);
     callback lock-key(int);
+    callback unlock-key(int);
     callback lock-all-keys();
     // Copy the fingerprint (true) or the public key (false) of a key.
     callback copy-key(int, bool);

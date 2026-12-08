@@ -2,7 +2,7 @@
 
 // The SSH keys section: every key the agent serves, its state and what its use requires.
 
-import { ScrollView } from "std-widgets.slint";
+import { ScrollView, Spinner } from "std-widgets.slint";
 import { Theme } from "@chaveiro/theme.slint";
 import { Actions, App, KeyRow, Tone } from "globals.slint";
 import { Badge, FlatButton, Icons, Pill, Tones } from "widgets.slint";
@@ -117,12 +117,30 @@ component KeyCard inherits Rectangle {
                     Actions.lock-key(root.index);
                 }
             }
+
+            if root.key.can-unlock || root.key.unlocking: FlatButton {
+                icon: Icons.key;
+                label: root.key.unlocking ? "Waiting for the dialog…" : "Unlock";
+                enabled: !App.any-key-unlocking;
+                clicked => {
+                    Actions.unlock-key(root.index);
+                }
+            }
+
+            if root.key.unlocking: VerticalLayout {
+                alignment: center;
+                Spinner {
+                    width: 14px;
+                    height: 14px;
+                    indeterminate: true;
+                }
+            }
         }
     }
 }
 
 // With the keyboard: arrows move between keys, Enter copies the public key, Shift+Enter
-// the fingerprint, Delete locks the key.
+// the fingerprint, Space unlocks the key, Delete locks it.
 export component KeysPane inherits Rectangle {
     in-out property <int> active-key;
 
@@ -146,6 +164,10 @@ export component KeysPane inherits Rectangle {
             }
             if (event.text == Key.Delete) {
                 Actions.lock-key(root.active-key);
+                return accept;
+            }
+            if (event.text == " ") {
+                Actions.unlock-key(root.active-key);
                 return accept;
             }
             reject
@@ -233,7 +255,7 @@ export component KeysPane inherits Rectangle {
                 height: 32px;
 
                 Text {
-                    text: "↑ ↓ choose a key · Enter copies its public key · Shift+Enter its fingerprint · Delete locks it";
+                    text: "↑ ↓ choose a key · Enter copies its public key · Shift+Enter its fingerprint · Space unlocks it · Delete locks it";
                     color: Theme.faint;
                     font-size: Theme.caption;
                     vertical-alignment: center;

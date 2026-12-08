@@ -15,8 +15,8 @@
 use std::time::{Duration, Instant};
 
 use chaveiro_proto::{
-    DaemonStatus, ErrorCode, Event as DaemonEvent, Response, SecretText, SshKey, SshKeyState,
-    VaultChange, VaultFieldValue, VaultItem, VaultState, VaultStatus,
+    DaemonStatus, ErrorCode, Event as DaemonEvent, Response, SecretText, SshKey, SshKeySource,
+    SshKeyState, VaultChange, VaultFieldValue, VaultItem, VaultState, VaultStatus,
 };
 
 use crate::catalog::{Catalog, FolderFilter};
@@ -204,6 +204,8 @@ pub struct AppModel {
     /// The daemon knows no email for a login: the window asks for one.
     ask_email: bool,
     keys_notice: Option<Notice>,
+    /// The key whose unlock waits for the daemon's dialog. One at a time.
+    key_unlocking: Option<String>,
 
     clipboard: Box<dyn SecretClipboard>,
     clipboard_watch: ClipboardWatch,
@@ -238,6 +240,7 @@ impl AppModel {
             vault_notice: None,
             ask_email: false,
             keys_notice: None,
+            key_unlocking: None,
             clipboard,
             clipboard_watch: ClipboardWatch::new(),
             toast: None,
@@ -471,7 +474,57 @@ impl AppModel {
                 });
                 vec![Effect::PollNow]
             }
+            Job::UnlockKey { key } => self.key_unlock_finished(&key, outcome, now),
         }
+    }
+
+    fn key_unlock_finished(
+        &mut self,
+        name: &str,
+        outcome: Result<Response, DaemonError>,
+        now: Instant,
+    ) -> Vec<Effect> {
+        self.key_unlocking = None;
+        self.keys_notice = Some(match outcome {
+            Ok(Response::SshUnlocked { already, remaining_seconds, .. }) => {
+                // The card shows it at once; the poll that follows confirms it.
+                if let Some(key) = self.keys.iter_mut().find(|key| key.name == name) {
+                    key.state = SshKeyState::Unlocked { remaining_seconds };
+                }
+                let text = match (already, remaining_seconds) {
+                    (true, _) => format!("{name} was already unlocked."),
+                    (false, Some(seconds)) => {
+                        format!("Unlocked {name} for {}.", words::human_duration(seconds))
+                    }
+                    (false, None) => format!("Unlocked {name}."),
+                };
+                Notice::passing(Tone::Good, text, now)
+            }
+            Ok(_) => Notice::lasting(Tone::Danger, "The agent answered with something else."),
+            Err(error) => {
+                let tone = match &error {
+                    DaemonError::Refused(refusal) if refusal.code == ErrorCode::NotApproved => {
+                        Tone::Neutral
+                    }
+                    _ => Tone::Danger,
+                };
+                Notice::lasting(tone, words::refusal_words(&format!("unlock {name}"), &error))
+            }
+        });
+        vec![Effect::PollNow]
+    }
+
+    /// Unlocks the key at `index` of the key list. The daemon asks for its secret in its
+    /// dialog; the window waits without a timer of its own.
+    pub fn unlock_key(&mut self, index: usize) -> Vec<Effect> {
+        let Some(key) = self.keys.get(index) else { return Vec::new() };
+        if self.key_unlocking.is_some() || !can_unlock(key) {
+            return Vec::new();
+        }
+        let name = key.name.clone();
+        self.key_unlocking = Some(name.clone());
+        self.keys_notice = None;
+        vec![Effect::Run(Job::UnlockKey { key: name })]
     }
 
     fn items_arrived(&mut self, items: Vec<VaultItem>) {
@@ -1249,16 +1302,25 @@ impl AppModel {
                     origin: words::key_origin_words(key),
                     fingerprint: key.fingerprint.clone(),
                     unlocked: matches!(key.state, SshKeyState::Unlocked { .. }),
+                    unlocking: self.key_unlocking.as_deref() == Some(key.name.as_str()),
+                    can_unlock: can_unlock(key),
                     state: words::key_state_words(key.state),
                     policy: words::policy_words(key),
                     origins: words::origins_words(key),
                 })
                 .collect(),
-            notice: self
-                .keys_notice
-                .as_ref()
-                .filter(|notice| notice.live(now))
-                .map(|notice| (notice.tone, notice.text.clone())),
+            // While a dialog is up, the line says where the user is expected.
+            notice: match &self.key_unlocking {
+                Some(name) => {
+                    Some((Tone::Neutral, format!("Answer the chaveiro dialog to unlock {name}.")))
+                }
+                None => self
+                    .keys_notice
+                    .as_ref()
+                    .filter(|notice| notice.live(now))
+                    .map(|notice| (notice.tone, notice.text.clone())),
+            },
+            any_unlocking: self.key_unlocking.is_some(),
             any_unlocked: self
                 .keys
                 .iter()
@@ -1275,6 +1337,16 @@ impl AppModel {
             .filter(|toast| toast.live(now))
             .map_or((Tone::Neutral, String::new()), |toast| (toast.tone, toast.text.clone()))
     }
+}
+
+/// Whether `ssh-unlock` can unlock `key`, as the daemon decides it: a locked key file whose
+/// policy keeps it unlocked for a while. A vault key unlocks with the vault, and a key whose
+/// gate asks for its secret at every use, or whose `max_retain` is `never`, is not kept.
+fn can_unlock(key: &SshKey) -> bool {
+    key.state == SshKeyState::Locked
+        && key.source == SshKeySource::File
+        && !matches!(key.policy.gate.as_str(), "passphrase" | "master")
+        && key.policy.max_retain != "never"
 }
 
 /// Whether the daemon reports the vault's settings: it always names the gate then, so an

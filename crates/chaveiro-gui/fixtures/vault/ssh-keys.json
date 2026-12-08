@@ -35,6 +35,23 @@
     }
   },
   {
+    "name": "backup",
+    "fingerprint": "SHA256:Hn3bV8cX1zL6kJ9gF2dS5aP0oI7uY4tR1eW8qM3nB6v",
+    "algorithm": "ED25519",
+    "public_key": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIHn3bV8cX1zL6kJ9gF2dS5aP0oI7uY4tR1eW8qM3nB6v ana@backup",
+    "source": "file",
+    "state": "locked",
+    "policy": {
+      "gate": "confirm",
+      "retain": "1h",
+      "max_retain": "8h",
+      "relock_on": ["screen-lock"],
+      "origins": ["local"],
+      "gui_only": false,
+      "burst": false
+    }
+  },
+  {
     "name": "legacy",
     "fingerprint": "SHA256:Yp4vS9cQe2hT7kLmN0bR3wX6zA8dF1gJ5uI9oPqVsCe",
     "algorithm": "RSA 3072",

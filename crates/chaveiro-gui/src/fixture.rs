@@ -191,6 +191,19 @@ fn refusal(code: ErrorCode, message: impl Into<String>) -> DaemonError {
     DaemonError::Refused(ControlError::new(code, message))
 }
 
+/// How long a key with `retain` stays unlocked, in seconds: `8h`, `15m` and `30s` are
+/// times; `session` and anything else last until logout, which has no count.
+fn retained_seconds(retain: &str) -> Option<u64> {
+    let unit = match retain.chars().last()? {
+        'h' => 3600,
+        'm' => 60,
+        's' => 1,
+        _ => return None,
+    };
+    let count: u64 = retain.get(..retain.len().saturating_sub(1))?.parse().ok()?;
+    count.checked_mul(unit)
+}
+
 /// A refusal with the reason the daemon's audit log would record.
 fn refusal_for(code: ErrorCode, reason: &str, message: impl Into<String>) -> DaemonError {
     DaemonError::Refused(ControlError::new(code, message).with_reason(reason))
@@ -451,9 +464,8 @@ impl FixtureDaemon {
     }
 
     /// Unlocks the key `name` as if the passphrase had been typed in the agent's dialog,
-    /// for eight hours.
+    /// for the time its policy's `retain` names.
     fn unlock_key(&self, name: &str) -> Result<Response, DaemonError> {
-        const KEPT_SECONDS: u64 = 8 * 60 * 60;
         let mut state = self.state();
         let known: Vec<String> = state.keys.iter().map(|key| key.name.clone()).collect();
         let Some(key) = state.keys.iter_mut().find(|key| key.name == name) else {
@@ -469,14 +481,17 @@ impl FixtureDaemon {
                 remaining_seconds,
             });
         }
-        key.state = SshKeyState::Unlocked { remaining_seconds: Some(KEPT_SECONDS) };
+        let remaining_seconds = retained_seconds(&key.policy.retain);
+        // The dialog takes its time; the state stays readable meanwhile.
+        drop(state);
+        self.answer_dialog();
+        let mut state = self.state();
+        if let Some(key) = state.keys.iter_mut().find(|key| key.name == name) {
+            key.state = SshKeyState::Unlocked { remaining_seconds };
+        }
         drop(state);
         self.publish(&Event::SshKeys);
-        Ok(Response::SshUnlocked {
-            key: name.to_owned(),
-            already: false,
-            remaining_seconds: Some(KEPT_SECONDS),
-        })
+        Ok(Response::SshUnlocked { key: name.to_owned(), already: false, remaining_seconds })
     }
 
     fn items(&self, search: Option<&str>) -> Result<Response, DaemonError> {
@@ -1120,6 +1135,16 @@ mod tests {
             Ok(_) => panic!("(watch): expected UnknownRequest | received: a subscription"),
         }
         assert!(matches!(open("absent").watch(), Err(DaemonError::NotRunning { .. })));
+    }
+
+    #[test]
+    fn a_retention_reads_as_seconds_or_none() {
+        assert_eq!(retained_seconds("8h"), Some(28_800));
+        assert_eq!(retained_seconds("15m"), Some(900));
+        assert_eq!(retained_seconds("30s"), Some(30));
+        assert_eq!(retained_seconds("session"), None);
+        assert_eq!(retained_seconds("h"), None);
+        assert_eq!(retained_seconds(""), None);
     }
 
     #[test]

@@ -720,7 +720,7 @@ fn the_footer_lists_what_the_daemon_reports_as_not_working() {
 fn keys_are_listed_with_their_policy_and_lock_one_by_one_or_all() {
     let (mut model, clipboard, now) = unlocked_model();
     let keys = model.view(now).keys;
-    assert_eq!(keys.rows.len(), 4);
+    assert_eq!(keys.rows.len(), 5);
     let infra = keys.rows.first().cloned().unwrap_or_else(|| panic!("expected a key"));
     assert_eq!(
         (infra.name.as_str(), infra.state.as_str(), infra.unlocked),
@@ -862,6 +862,94 @@ fn favorites_lead_the_list_and_a_folder_choice_narrows_it() {
     // Out of range: nothing changes.
     model.choose_folder(99);
     assert_eq!(model.view(now).vault.folder_choice, 4);
+}
+
+#[test]
+fn a_locked_key_unlocks_through_the_dialog_and_shows_its_time_left() {
+    let (mut model, _, now) = unlocked_model();
+    let locked = model
+        .keys()
+        .iter()
+        .position(|key| key.name == "backup")
+        .unwrap_or_else(|| panic!("(standard fixture): expected the key backup"));
+    let name = model.keys().get(locked).map(|key| key.name.clone()).unwrap_or_default();
+    assert_eq!(model.unlock_key(locked), [Effect::Run(Job::UnlockKey { key: name.clone() })]);
+    let keys = model.view(now).keys;
+    assert!(keys.any_unlocking);
+    assert!(keys.rows.get(locked).is_some_and(|row| row.unlocking));
+    assert_eq!(
+        keys.notice,
+        Some((Tone::Neutral, format!("Answer the chaveiro dialog to unlock {name}.")))
+    );
+    assert!(model.unlock_key(locked).is_empty(), "(second unlock while one waits): expected none");
+
+    let unlocked = Ok(Response::SshUnlocked {
+        key: name.clone(),
+        already: false,
+        remaining_seconds: Some(28_740),
+    });
+    let effects = model.apply(
+        Event::Finished { job: Job::UnlockKey { key: name.clone() }, outcome: unlocked },
+        now,
+    );
+    assert_eq!(effects, [Effect::PollNow]);
+    let keys = model.view(now).keys;
+    let row = keys.rows.get(locked).cloned().unwrap_or_else(|| panic!("key row {locked}"));
+    assert_eq!(
+        (row.unlocked, row.unlocking, row.state.as_str()),
+        (true, false, "Unlocked · 7h 59m left")
+    );
+    assert_eq!(keys.notice, Some((Tone::Good, format!("Unlocked {name} for 7h 59m."))));
+    assert!(model.unlock_key(locked).is_empty(), "(unlocked key): expected no request");
+}
+
+#[test]
+fn only_a_key_the_daemon_would_keep_unlocked_offers_an_unlock() {
+    let (mut model, _, now) = unlocked_model();
+    let offers: Vec<(String, bool)> =
+        model.view(now).keys.rows.iter().map(|row| (row.name.clone(), row.can_unlock)).collect();
+    let expected = [
+        // Unlocked already.
+        ("infra", false),
+        ("git-signing", false),
+        ("backup", true),
+        // Its passphrase every use; a vault key that unlocks with the vault.
+        ("legacy", false),
+        ("deploy", false),
+    ]
+    .map(|(name, offer)| (name.to_owned(), offer));
+    assert_eq!(offers, expected);
+    for index in [0, 1, 3, 4] {
+        assert!(model.unlock_key(index).is_empty(), "(key {index}): expected no request");
+    }
+}
+
+#[test]
+fn a_key_unlock_denied_in_the_dialog_says_so_calmly() {
+    let (mut model, _, now) = unlocked_model();
+    let locked = model
+        .keys()
+        .iter()
+        .position(|key| key.name == "backup")
+        .unwrap_or_else(|| panic!("(standard fixture): expected the key backup"));
+    let job = the_job(&model.unlock_key(locked));
+    let Job::UnlockKey { key: name } = &job else {
+        panic!("expected a key unlock | received: {job:?}")
+    };
+    let name = name.clone();
+    let denied = Err(DaemonError::Refused(
+        ControlError::new(ErrorCode::NotApproved, "denied").with_reason("user-denied"),
+    ));
+    model.apply(Event::Finished { job, outcome: denied }, now);
+    let keys = model.view(now).keys;
+    assert!(!keys.any_unlocking);
+    assert_eq!(
+        keys.notice,
+        Some((
+            Tone::Neutral,
+            format!("Did not unlock {name}: the dialog was closed without approving.")
+        ))
+    );
 }
 
 #[test]

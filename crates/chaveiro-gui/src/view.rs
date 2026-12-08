@@ -200,6 +200,11 @@ pub struct KeyView {
     pub fingerprint: String,
     /// Whether it is unlocked.
     pub unlocked: bool,
+    /// Its unlock waits for the daemon's dialog.
+    pub unlocking: bool,
+    /// It is locked, and the daemon would keep it unlocked for a while: the card offers
+    /// to unlock it.
+    pub can_unlock: bool,
     /// Its state in words.
     pub state: String,
     /// Its policy in words.
@@ -217,6 +222,8 @@ pub struct KeysView {
     pub notice: Option<(Tone, String)>,
     /// Whether any key is unlocked: "Lock all" has something to do.
     pub any_unlocked: bool,
+    /// Some key's unlock waits for the daemon's dialog: no second one starts.
+    pub any_unlocking: bool,
 }
 
 /// Everything the window shows.

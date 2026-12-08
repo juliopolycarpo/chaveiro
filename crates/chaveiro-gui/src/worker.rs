@@ -65,6 +65,12 @@ pub enum Job {
         /// The key's name; `None` for every key.
         key: Option<String>,
     },
+    /// Unlocks one SSH key for the time its policy keeps it; the daemon asks for its
+    /// secret in its dialog.
+    UnlockKey {
+        /// The key's name.
+        key: String,
+    },
 }
 
 impl Job {
@@ -85,6 +91,7 @@ impl Job {
                 Request::VaultGet { item: item_id.clone(), field: field.clone(), prompt: *prompt }
             }
             Self::LockKeys { key } => Request::SshLock { key: key.clone() },
+            Self::UnlockKey { key } => Request::SshUnlock { key: key.clone(), keep_for: None },
         }
     }
 }
@@ -485,6 +492,7 @@ mod tests {
                 "vault-get",
             ),
             (Job::LockKeys { key: None }, "ssh-lock"),
+            (Job::UnlockKey { key: "deploy".into() }, "ssh-unlock"),
         ];
         for (job, name) in cases {
             assert_eq!(job.request().name(), name, "job {job:?}");

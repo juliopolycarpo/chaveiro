@@ -211,6 +211,13 @@ fn connect_actions(window: &AppWindow) {
             })
         })
     });
+    actions.on_unlock_key(|index| {
+        with_shell(|shell| {
+            shell.update(|model, _| {
+                usize::try_from(index).map_or_else(|_| Vec::new(), |index| model.unlock_key(index))
+            })
+        })
+    });
     actions.on_lock_all_keys(|| with_shell(|shell| shell.update(|model, _| model.lock_keys(None))));
     actions.on_copy_key(|index, fingerprint| {
         with_shell(|shell| {
@@ -475,6 +482,7 @@ impl Shell {
         app.set_keys_notice(keys_notice.into());
         app.set_keys_notice_tone(tone(keys_tone));
         app.set_any_key_unlocked(keys.any_unlocked);
+        app.set_any_key_unlocking(keys.any_unlocking);
 
         app.set_toast(view.toast.1.as_str().into());
         app.set_toast_tone(tone(view.toast.0));
@@ -560,6 +568,8 @@ fn key_row(key: &view::KeyView) -> ui::KeyRow {
         origin: key.origin.as_str().into(),
         fingerprint: key.fingerprint.as_str().into(),
         unlocked: key.unlocked,
+        unlocking: key.unlocking,
+        can_unlock: key.can_unlock,
         state: key.state.as_str().into(),
         policy: key.policy.as_str().into(),
         origins: key.origins.as_str().into(),

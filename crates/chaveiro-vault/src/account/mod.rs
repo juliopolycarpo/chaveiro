@@ -492,6 +492,16 @@ where
         }
     }
 
+    /// When the offline copy last came from the server, in Unix seconds: the login or the
+    /// latest sync. `None` when logged out.
+    #[must_use]
+    pub fn last_sync(&self) -> Option<u64> {
+        match &self.state {
+            State::LoggedOut { .. } => None,
+            State::Locked { index, .. } | State::Unlocked { index, .. } => Some(index.last_sync),
+        }
+    }
+
     /// The device this installation logs in as.
     #[must_use]
     pub fn device(&self) -> &Device {

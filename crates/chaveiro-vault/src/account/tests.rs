@@ -969,6 +969,31 @@ fn a_split_sync_fetches_without_the_account_and_applies_like_sync() {
 }
 
 #[test]
+fn the_time_of_the_last_sync_follows_logins_and_syncs_and_survives_a_lock() {
+    let harness = Harness::new("last-sync");
+    let mut account = harness.logged_in();
+    let at_login = harness.clock.now_unix();
+    assert_eq!(account.last_sync(), Some(at_login));
+
+    harness.clock.advance(120);
+    harness.server.expect(Method::Get, SYNC, 200, &harness.remote().sync());
+    account.sync().unwrap();
+    assert_eq!(account.last_sync(), Some(at_login + 120));
+
+    // A sync that fails brings nothing, so the time stays.
+    harness.clock.advance(60);
+    harness.server.expect(Method::Get, SYNC, 500, "");
+    account.sync().unwrap_err();
+    assert_eq!(account.last_sync(), Some(at_login + 120));
+
+    account.lock();
+    assert_eq!(account.last_sync(), Some(at_login + 120));
+    account.logout().unwrap();
+    assert_eq!(account.last_sync(), None);
+    harness.server.assert_done();
+}
+
+#[test]
 fn a_sync_result_is_refused_after_the_account_locks_or_logs_out() {
     let harness = Harness::new("stale-lock");
     let mut account = harness.logged_in();

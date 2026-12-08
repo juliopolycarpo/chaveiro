@@ -8,6 +8,14 @@
 //! in time (on Windows, every pipe instance is taken by clients the hung agent never let
 //! go), Windows looks among the user's processes for the one running this install's
 //! `chaveiro-agent`, and ends it only when it is the only one.
+//!
+//! A held listener is ended only when its program is `chaveiro-agent`, read while it is
+//! held. The kernel recorded the listener when the pipe instance or socket was created;
+//! that process may have handed it on and exited, and its id gone to an unrelated
+//! process, with the connection still open. An elevated `stop --force` could otherwise be
+//! steered into ending a process that whoever set this up could not touch. A name that
+//! cannot be read ends nothing either. An agent that answers and exits by itself needs no
+//! check: nothing is ended then.
 
 use std::io;
 use std::path::{Path, PathBuf};
@@ -53,11 +61,34 @@ pub trait AgentProcess {
     /// # Errors
     /// The error of the system call, or a timeout naming the process.
     fn end(&self, wait: Duration) -> io::Result<Ending>;
+    /// The file name of the program the process runs, read while it is held.
+    ///
+    /// # Errors
+    /// The name cannot be read, or the process exited meanwhile.
+    fn program_name(&self) -> io::Result<String>;
+}
+
+/// The agent's program name, without `.exe`.
+const AGENT_PROGRAM_NAME: &str = "chaveiro-agent";
+
+/// Whether `name` is the agent's program: `chaveiro-agent`, and on Windows also with
+/// `.exe` and in any ASCII case, as the file system there does not tell those apart.
+fn is_agent_program_name(name: &str) -> bool {
+    if cfg!(windows) {
+        let lower = name.to_ascii_lowercase();
+        lower.strip_suffix(".exe").unwrap_or(&lower) == AGENT_PROGRAM_NAME
+    } else {
+        name == AGENT_PROGRAM_NAME
+    }
 }
 
 impl AgentProcess for EndableProcess {
     fn id(&self) -> u32 {
         Self::id(self)
+    }
+
+    fn program_name(&self) -> io::Result<String> {
+        Self::program_name(self)
     }
 
     fn wait_for_exit(&self, timeout: Duration) -> io::Result<bool> {
@@ -185,15 +216,18 @@ pub fn force_stop<A: AgentAccess>(
                         })? {
                             Ok(ForceStopOutcome::Stopped)
                         } else {
-                            end(&process, waits, WhyEnded::StillRunningAfterStopping)
+                            end_held(access, &process, waits, WhyEnded::StillRunningAfterStopping)
                         }
                     }
-                    Ok(_) => end(
+                    Ok(_) => end_held(
+                        access,
                         &process,
                         waits,
                         WhyEnded::UnexpectedAnswer("an answer of another kind".to_owned()),
                     ),
-                    Err(text) => end(&process, waits, WhyEnded::UnexpectedAnswer(text)),
+                    Err(text) => {
+                        end_held(access, &process, waits, WhyEnded::UnexpectedAnswer(text))
+                    }
                 };
             }
             // Out of time, or the conversation ended without a word.
@@ -201,9 +235,29 @@ pub fn force_stop<A: AgentAccess>(
         }
     }
     match held {
-        Some(process) => end(&process, waits, WhyEnded::NoAnswer),
+        Some(process) => end_held(access, &process, waits, WhyEnded::NoAnswer),
         None => end_the_only_agent(access, waits),
     }
+}
+
+/// Ends the held listener of the control endpoint, once its program name says it is the
+/// agent: see the module documentation for why the kernel's word is not enough.
+fn end_held<A: AgentAccess>(
+    access: &A,
+    process: &A::Process,
+    waits: &ForceStopWaits,
+    why: WhyEnded,
+) -> Result<ForceStopOutcome, String> {
+    let received = match process.program_name() {
+        Ok(name) if is_agent_program_name(&name) => return end(process, waits, why),
+        Ok(name) => format!("pid {} {name}", process.id()),
+        Err(error) => format!("pid {}, whose name cannot be read: {error}", process.id()),
+    };
+    Err(format!(
+        "(listener of {}): expected {AGENT_PROGRAM_NAME} | received: {received}\nNothing was \
+         ended.",
+        access.control()
+    ))
 }
 
 fn end(
@@ -399,12 +453,18 @@ mod tests {
         exits: bool,
         /// What `end` answers.
         ending: Result<Ending, io::ErrorKind>,
+        /// What `program_name` answers; `None` cannot be read.
+        name: Option<&'static str>,
         calls: Rc<RefCell<Vec<String>>>,
     }
 
     impl RecordingAgentProcess {
         fn new(id: u32, exits: bool, ending: Result<Ending, io::ErrorKind>) -> Self {
-            Self { id, exits, ending, calls: Rc::default() }
+            Self { id, exits, ending, name: Some(AGENT_PROGRAM_NAME), calls: Rc::default() }
+        }
+
+        fn named(self, name: Option<&'static str>) -> Self {
+            Self { name, ..self }
         }
 
         fn calls(&self) -> Vec<String> {
@@ -425,6 +485,64 @@ mod tests {
         fn end(&self, wait: Duration) -> io::Result<Ending> {
             self.calls.borrow_mut().push(format!("end {}ms", wait.as_millis()));
             self.ending.map_err(|kind| io::Error::new(kind, "refused by the fake"))
+        }
+
+        fn program_name(&self) -> io::Result<String> {
+            self.name.map(str::to_owned).ok_or_else(|| {
+                io::Error::new(io::ErrorKind::PermissionDenied, "(name): unreadable in the fake")
+            })
+        }
+    }
+
+    #[test]
+    fn a_held_listener_that_is_not_the_agent_is_never_ended() {
+        let impostor = RecordingAgentProcess::new(4242, false, Ok(Ending::Terminated))
+            .named(Some("notepad.exe"));
+        let access = ScriptedAgentAccess::new(vec![held(&impostor)]);
+        assert_eq!(
+            force_stop(&access, &TEST_WAITS).unwrap_err(),
+            "(listener of \\\\.\\pipe\\chaveiro-test-control): expected chaveiro-agent | \
+             received: pid 4242 notepad.exe\nNothing was ended."
+        );
+        assert!(impostor.calls().is_empty(), "received: {:?}", impostor.calls());
+
+        // The same after a "stopping" that is not followed by an exit.
+        let stays = RecordingAgentProcess::new(4243, false, Ok(Ending::Terminated))
+            .named(Some("notepad.exe"));
+        let access = ScriptedAgentAccess::new(vec![
+            held(&stays),
+            StopProgress::Answered(Ok(Response::Stopping)),
+        ]);
+        assert!(force_stop(&access, &TEST_WAITS).unwrap_err().ends_with("Nothing was ended."));
+        assert_eq!(stays.calls(), ["wait 300ms"]);
+    }
+
+    #[test]
+    fn a_held_listener_whose_name_cannot_be_read_is_never_ended() {
+        let unreadable =
+            RecordingAgentProcess::new(4244, false, Ok(Ending::Terminated)).named(None);
+        let access = ScriptedAgentAccess::new(vec![
+            held(&unreadable),
+            StopProgress::Answered(Err("(control response): connection closed".to_owned())),
+        ]);
+        assert_eq!(
+            force_stop(&access, &TEST_WAITS).unwrap_err(),
+            "(listener of \\\\.\\pipe\\chaveiro-test-control): expected chaveiro-agent | \
+             received: pid 4244, whose name cannot be read: (name): unreadable in the fake\n\
+             Nothing was ended."
+        );
+        assert!(unreadable.calls().is_empty());
+    }
+
+    #[test]
+    fn the_agent_program_name_is_recognized_as_the_system_spells_it() {
+        assert!(is_agent_program_name("chaveiro-agent"));
+        for other in ["notepad.exe", "chaveiro-agent2", "chaveiro", ""] {
+            assert!(!is_agent_program_name(other), "(name {other:?}): expected refused");
+        }
+        // Windows file names ignore case and carry the extension; Linux's do neither.
+        for spelling in ["chaveiro-agent.exe", "CHAVEIRO-AGENT.EXE", "Chaveiro-Agent"] {
+            assert_eq!(is_agent_program_name(spelling), cfg!(windows), "(name {spelling:?})");
         }
     }
 

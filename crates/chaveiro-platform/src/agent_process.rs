@@ -13,6 +13,12 @@
 //! handle on Windows, a pidfd on Linux), so its id cannot pass to another process before
 //! it is ended. On Windows that handle has `PROCESS_TERMINATE | SYNCHRONIZE` and nothing
 //! more, which is what the agent's access list grants the user's programs.
+//!
+//! The kernel records the listener when the pipe instance or the listening socket is
+//! created. A program can create one, hand it to another process and exit, and its id can
+//! then go to an unrelated process while the connection holds. So the listener is no
+//! proof of identity by itself: [`EndableProcess::program_name`] gives what a caller
+//! checks before it ends one.
 
 use std::io;
 use std::path::Path;
@@ -99,6 +105,37 @@ impl EndableProcess {
     #[must_use]
     pub const fn id(&self) -> u32 {
         self.process_id
+    }
+
+    /// The file name of the program the process runs, such as `chaveiro-agent.exe`. On
+    /// Linux, where the agent hides its executable, the kernel's name of the process
+    /// (`comm`, at most 15 bytes), which `chaveiro-agent` fits in.
+    ///
+    /// The name is read by process id, and counts only if the process is still running
+    /// afterwards: while it runs, its id cannot belong to another one.
+    ///
+    /// # Errors
+    ///
+    /// The error of reading it, or [`io::ErrorKind::NotFound`] once the process exited.
+    pub fn program_name(&self) -> io::Result<String> {
+        let exited = || {
+            io::Error::new(
+                io::ErrorKind::NotFound,
+                format!(
+                    "(process {}): expected it running while its name was read | received: \
+                     it exited",
+                    self.process_id
+                ),
+            )
+        };
+        if self.wait_for_exit(Duration::ZERO)? {
+            return Err(exited());
+        }
+        let name = chaveiro_peercred::ProcessInfo::of(self.process_id)?.name;
+        if self.wait_for_exit(Duration::ZERO)? {
+            return Err(exited());
+        }
+        Ok(name)
     }
 
     /// Waits up to `timeout` for the process to exit. Returns whether it did.
@@ -202,13 +239,25 @@ mod tests {
         let process = open_child(&child);
         assert!(!process.wait_for_exit(Duration::from_millis(50)).unwrap());
 
+        let name = process.program_name().unwrap();
+        let expected = std::env::current_exe().unwrap();
+        let expected = expected.file_name().unwrap().to_string_lossy();
+        // Linux names a process by at most 15 bytes of its program's name.
+        assert!(
+            expected.starts_with(&name) && !name.is_empty(),
+            "(program name of pid {}): expected {expected} | received: {name}",
+            child.id()
+        );
+
         let ending = process.end(Duration::from_secs(5)).unwrap();
 
         let expected = if cfg!(windows) { Ending::Terminated } else { Ending::ExitedOnSigterm };
         assert_eq!(ending, expected, "(ending of pid {}): expected {expected:?}", child.id());
         assert!(!child.wait().unwrap().success());
-        // Once gone, ending it again says so instead of failing.
+        // Once gone, ending it again says so instead of failing, and it has no name.
         assert_eq!(process.end(Duration::from_secs(1)).unwrap(), Ending::AlreadyExited);
+        let error = process.program_name().unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::NotFound, "received: {error}");
     }
 
     #[test]

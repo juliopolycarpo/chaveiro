@@ -123,8 +123,11 @@ The agent did not answer within 5s: ended its process, pid 25204. Its keys went 
 The process is the one the kernel names as the listener of the control connection
 (`GetNamedPipeServerProcessId` on Windows, `SO_PEERCRED` on Linux), held open from that
 moment so its id cannot pass to another process. Nothing the agent writes, such as a pid
-file, is trusted. The kernel completes a connection even for an agent that hangs, as long
-as the agent has a free pipe instance (Windows) or room in its socket's queue (Linux).
+file, is trusted. Before ending it, the command reads the process's program name and ends
+nothing unless it is `chaveiro-agent`: whatever created the pipe or socket may have exited
+and left its id to an unrelated process. The kernel completes a connection even for an
+agent that hangs, as long as the agent has a free pipe instance (Windows) or room in its
+socket's queue (Linux).
 
 - **Windows:** the process is ended with `TerminateProcess`, through a handle opened with
   `PROCESS_TERMINATE | SYNCHRONIZE` only, which is what the agent's

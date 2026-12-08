@@ -92,7 +92,7 @@ vault key (which unlocks with the vault) have none.
 
 **Edit policy** on a key card (or `E` on the selected key) opens the key's policy under it:
 
-- **Approval**: never ask, a click in the dialog, or the key's passphrase (the master password
+- **Approval**: no approval, a click in the dialog, or the key's passphrase (the master password
   for a vault key) at every use, each with a line on what it means.
 - **Kept unlocked for** and **At most, when asked for longer**: never, 15 minutes, an hour,
   8 hours, the session, or a duration you type, such as `30m` or `1h30m`.

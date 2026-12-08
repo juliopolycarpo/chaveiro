@@ -114,7 +114,7 @@ pub struct ChoiceView {
 /// One line of the summary.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SummaryLine {
-    /// The change in words: `Approval: ask every time → never ask`.
+    /// The change in words: `Approval: one click per use → no approval`.
     pub text: String,
     /// It asks for less or reaches further.
     pub loosens: bool,
@@ -515,7 +515,7 @@ fn gui_only(policy: &KeyPolicy) -> bool {
 #[must_use]
 pub fn gate_label(gate: &str) -> &str {
     match gate {
-        "none" => "Never ask",
+        "none" => "No approval",
         "confirm" => "Confirm",
         "passphrase" => "Passphrase",
         "master" => "Master password",
@@ -536,10 +536,10 @@ fn gate_explanation(gate: &str) -> &'static str {
 /// What a gate asks, as the summary says it.
 fn gate_words(gate: &str) -> &str {
     match gate {
-        "none" => "never ask",
-        "confirm" => "ask every time",
-        "passphrase" => "passphrase every time",
-        "master" => "master password every time",
+        "none" => "no approval",
+        "confirm" => "one click per use",
+        "passphrase" => "passphrase every use",
+        "master" => "master password every use",
         other => other,
     }
 }

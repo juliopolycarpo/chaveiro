@@ -229,10 +229,10 @@ fn policy_value_words(setting: &str, value: &str) -> String {
             .collect()
     };
     match (setting, value) {
-        ("gate", "none") => "never ask".into(),
-        ("gate", "confirm") => "ask every time".into(),
-        ("gate", "passphrase") => "passphrase every time".into(),
-        ("gate", "master") => "master password every time".into(),
+        ("gate", "none") => "no approval".into(),
+        ("gate", "confirm") => "one click per use".into(),
+        ("gate", "passphrase") => "passphrase every use".into(),
+        ("gate", "master") => "master password every use".into(),
         ("retain" | "max_retain", "never") => "not kept unlocked".into(),
         ("retain" | "max_retain", "session") => "until logout".into(),
         ("retain" | "max_retain", duration) => retention_label(duration),
@@ -910,7 +910,7 @@ mod tests {
             [
                 Fact {
                     label: "Approval",
-                    value: "never ask → ask every time".into(),
+                    value: "no approval → one click per use".into(),
                     caution: false
                 },
                 Fact {
@@ -952,7 +952,7 @@ mod tests {
         assert_eq!(
             lines[..6],
             [
-                ("Approval", "ask every time → never ask", true),
+                ("Approval", "one click per use → no approval", true),
                 ("Kept for", "8 hours → until logout", true),
                 ("At most", "8 hours → 1 hour", false),
                 ("Answers", "this computer → this computer, forwarded from *.example.com", true),
@@ -971,7 +971,7 @@ mod tests {
         ));
         assert_eq!(view.secret_label.as_deref(), Some("Passphrase for git-signing"));
         assert_eq!(view.emblem, Emblem::Caution);
-        assert_eq!(view.facts[0].value, "passphrase every time → ask every time");
+        assert_eq!(view.facts[0].value, "passphrase every use → one click per use");
     }
 
     #[test]

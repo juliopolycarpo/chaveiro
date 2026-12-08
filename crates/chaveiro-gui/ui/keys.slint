@@ -139,7 +139,7 @@ component KeyCard inherits Rectangle {
 
             // An agent older than policy editing offers none.
             if root.key.editable && App.editor-key != root.index: FlatButton {
-                icon: Icons.caution;
+                icon: Icons.sliders;
                 label: "Edit policy";
                 hint: "E";
                 enabled: root.key.edit-blocked == "" && !App.editor-waiting;

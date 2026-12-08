@@ -79,7 +79,7 @@ fn a_loosening_edit_is_marked() {
     let view = editor.view();
     assert_eq!(
         view.summary,
-        [SummaryLine { text: "Approval: ask every time → never ask".into(), loosens: true }]
+        [SummaryLine { text: "Approval: one click per use → no approval".into(), loosens: true }]
     );
     assert!(view.loosens);
 }
@@ -117,7 +117,7 @@ fn a_vault_key_offers_only_what_the_item_allows() {
     let view = editor.view();
     let enabled: Vec<(&str, bool)> =
         view.gates.iter().map(|gate| (gate.label.as_str(), gate.enabled)).collect();
-    assert_eq!(enabled, [("Never ask", false), ("Confirm", true), ("Master password", true)]);
+    assert_eq!(enabled, [("No approval", false), ("Confirm", true), ("Master password", true)]);
     let session = view.max_retain.iter().find(|choice| choice.label == "Session").unwrap();
     assert!(!session.enabled, "(session): expected disabled past the item's 8h");
     assert!(!view.relock[0].enabled, "(screen lock): expected locked on by the item");

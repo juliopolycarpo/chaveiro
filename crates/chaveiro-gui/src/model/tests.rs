@@ -1046,6 +1046,41 @@ fn the_daemons_window_closes_when_its_daemon_is_gone_or_forgets_it() {
 }
 
 #[test]
+fn the_daemons_window_ended_without_a_shutdown_is_no_longer_its_window_and_closes() {
+    // `chaveiro stop --force`: no Stopping event, the subscription just breaks.
+    let (mut orphan, _, now) = unlocked_model();
+    orphan.apply(Event::Watching { window: true }, now);
+    // The fixture's gate is "confirm": the agent's window reads codes without a dialog.
+    assert!(orphan.codes_refresh_quietly(), "(the agent's window): expected quiet codes");
+    orphan.hide_to_tray();
+    assert_eq!(orphan.apply(Event::WatchEnded, now), [Effect::PollNow]);
+    assert!(
+        !orphan.codes_refresh_quietly(),
+        "(subscription lost): expected the window no longer to count itself as the agent's"
+    );
+    // A new agent answers a poll before the subscription is tried again: the window reads
+    // it as any client does, and closes once the new agent says it is not its window.
+    orphan.apply(poll_once(&fixture("vault")), now);
+    assert_eq!(
+        orphan.apply(Event::Watching { window: false }, now),
+        [Effect::Close],
+        "(new agent): expected the old agent's window to close rather than stay beside a new one"
+    );
+
+    // Gone for good: the next subscription finds nothing listening.
+    let (mut gone, _, now) = unlocked_model();
+    gone.apply(Event::Watching { window: true }, now);
+    gone.apply(Event::WatchEnded, now);
+    gone.apply(poll_once(&fixture("absent")), now);
+    assert!(
+        gone.view(now).vault.detail.is_none(),
+        "(agent gone): expected no item, and so no revealed field, left on screen"
+    );
+    let not_running = DaemonError::NotRunning { endpoint: "e".into() };
+    assert_eq!(gone.apply(Event::WatchFailed { error: not_running }, now), [Effect::Close]);
+}
+
+#[test]
 fn hiding_in_the_tray_wipes_revealed_values_as_a_lock_does_and_keeps_the_clipboard_timer() {
     let (mut model, clipboard, now) = unlocked_model();
     model.apply(Event::Watching { window: true }, now);

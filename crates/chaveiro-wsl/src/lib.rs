@@ -16,6 +16,8 @@
 //! - [`arguments`]: the command line of both roles.
 //! - [`child`]: the relay as a child process of the listener.
 //! - [`diagnostics`]: what both roles say on standard error.
+//! - [`service`]: the listener as a systemd user service, for `chaveiro-wsl install`.
+//! - [`probe`]: asking the listener's socket whether the agent answers.
 
 #![forbid(unsafe_code)]
 
@@ -24,6 +26,8 @@ pub mod child;
 pub mod diagnostics;
 pub mod link;
 pub mod listener;
+pub mod probe;
 pub mod relay;
+pub mod service;
 #[cfg(test)]
 mod test_support;

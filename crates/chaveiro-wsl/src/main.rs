@@ -5,29 +5,137 @@
 
 use std::process::ExitCode;
 
-use chaveiro_wsl::arguments::{self, Invocation, Options, Role};
+use chaveiro_wsl::arguments::{self, Invocation, Options, Role, ServiceCommand};
 
 /// Exit status for a command line that was not understood.
 const EXIT_USAGE: u8 = 2;
 
 fn main() -> ExitCode {
     let role = Role::current();
-    let options = match arguments::parse(role, std::env::args_os().skip(1)) {
-        Ok(Invocation::Run(options)) => options,
+    match arguments::parse(role, std::env::args_os().skip(1)) {
+        Ok(Invocation::Run(options)) => run(options),
+        Ok(Invocation::Service(command)) => match manage_service(command) {
+            Ok(text) => {
+                print!("{text}");
+                ExitCode::SUCCESS
+            }
+            Err(message) => {
+                eprintln!("{message}");
+                ExitCode::FAILURE
+            }
+        },
         Ok(Invocation::Help) => {
             print!("{}", role.usage());
-            return ExitCode::SUCCESS;
+            ExitCode::SUCCESS
         }
         Ok(Invocation::Version) => {
             println!("chaveiro-wsl {} ({role})", env!("CARGO_PKG_VERSION"));
-            return ExitCode::SUCCESS;
+            ExitCode::SUCCESS
         }
         Err(message) => {
             eprintln!("{message}\n\n{}", role.usage());
-            return ExitCode::from(EXIT_USAGE);
+            ExitCode::from(EXIT_USAGE)
         }
-    };
-    run(options)
+    }
+}
+
+/// The relay has no service: the command line of its role has no such command.
+#[cfg(windows)]
+fn manage_service(command: ServiceCommand) -> Result<String, String> {
+    Err(format!("(command): expected one for the listener inside WSL | received: {command:?}"))
+}
+
+/// Installs, reports or removes the listener's systemd user service, and returns what to
+/// print.
+#[cfg(not(windows))]
+fn manage_service(command: ServiceCommand) -> Result<String, String> {
+    use std::path::Path;
+    use std::time::Duration;
+
+    use chaveiro_platform::autostart::systemd::{self, OnInstall, OnRemove};
+    use chaveiro_wsl::probe::{SocketAnswer, probe_socket};
+    use chaveiro_wsl::service::{self, ListenerSetup, SERVICE_NAME};
+
+    /// How long a probe waits for the agent's answer, through the relay.
+    const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
+    /// How long `install` waits for the restarted listener to open its socket.
+    const START_ATTEMPTS: u32 = 50;
+    const START_INTERVAL: Duration = Duration::from_millis(100);
+
+    let variable = |name: &str| std::env::var_os(name);
+    match command {
+        ServiceCommand::Install(options) => {
+            service::check_interop(Path::new(service::BINFMT_DIRECTORY))?;
+            service::check_systemd(Path::new(service::SYSTEMD_BOOTED_DIRECTORY))?;
+            let relay = arguments::relay_program(
+                options.relay,
+                variable("CHAVEIRO_WSL_RELAY"),
+                variable("PATH"),
+            )?;
+            let socket = match options.socket {
+                Some(socket) => std::path::absolute(&socket).map_err(|error| {
+                    format!(
+                        "(--socket {}): expected a usable path | received: {error}",
+                        socket.display()
+                    )
+                })?,
+                None => service::default_socket(&variable)?,
+            };
+            let program = std::env::current_exe().map_err(|error| {
+                format!("(current executable): expected its path | received: {error}")
+            })?;
+            let distribution =
+                std::env::var("WSL_DISTRO_NAME").ok().filter(|name| !name.is_empty());
+            if distribution.is_none() {
+                eprintln!("warning: {}", service::NO_DISTRIBUTION_WARNING);
+            }
+            let setup = ListenerSetup {
+                program,
+                relay,
+                socket,
+                pipe_prefix: options.pipe_prefix,
+                distribution,
+            };
+            let unit = service::listener_service(&setup)?;
+            // Restart, so a changed relay or socket takes effect now rather than at the
+            // next boot.
+            systemd::install(&unit, OnInstall::Restart).map_err(|error| error.to_string())?;
+            let mut answer = SocketAnswer::NotListening("not started yet".to_owned());
+            for _ in 0..START_ATTEMPTS {
+                answer = probe_socket(&setup.socket, PROBE_TIMEOUT);
+                if !matches!(answer, SocketAnswer::NotListening(_)) {
+                    break;
+                }
+                std::thread::sleep(START_INTERVAL);
+            }
+            Ok(service::installed_text(&setup, &answer))
+        }
+        ServiceCommand::Status => {
+            let state = systemd::state(SERVICE_NAME).map_err(|error| error.to_string())?;
+            let (active, installed_socket) = match &state {
+                systemd::UserServiceState::NotInstalled => (None, None),
+                systemd::UserServiceState::Installed { arguments, .. } => (
+                    Some(systemd::is_active(SERVICE_NAME).map_err(|error| error.to_string())?),
+                    service::installed_options(arguments).and_then(|options| options.socket),
+                ),
+            };
+            let socket = match installed_socket {
+                Some(socket) => socket,
+                None => service::default_socket(&variable)?,
+            };
+            let answer = probe_socket(&socket, PROBE_TIMEOUT);
+            Ok(service::status_text(&state, active, &socket, &answer))
+        }
+        ServiceCommand::Uninstall => {
+            // Stop it too, unlike `chaveiro autostart disable`, which leaves the agent
+            // running: a listener left without its unit is only a socket nobody manages.
+            if systemd::remove(SERVICE_NAME, OnRemove::Stop).map_err(|error| error.to_string())? {
+                Ok(format!("{SERVICE_NAME} stopped and removed\n"))
+            } else {
+                Ok(format!("no {SERVICE_NAME} to remove\n"))
+            }
+        }
+    }
 }
 
 /// The relay: carries the link on standard input and output to the agent's WSL pipe.
@@ -78,35 +186,33 @@ fn run(options: Options) -> ExitCode {
     use std::{fs, io, thread};
 
     use chaveiro_platform::ipc::Listener;
-    use chaveiro_platform::paths::{Endpoint, Paths};
+    use chaveiro_platform::paths::Endpoint;
     use chaveiro_platform::termination;
     use chaveiro_wsl::child::start_child_relay;
     use chaveiro_wsl::diagnostics;
     use chaveiro_wsl::listener::{Bridge, serve_clients};
+    use chaveiro_wsl::service;
 
     /// Exit status when something already listens on the socket.
     const EXIT_ALREADY_RUNNING: u8 = 3;
 
-    let relay =
-        match arguments::relay_program(options.relay, std::env::var_os("CHAVEIRO_WSL_RELAY")) {
-            Ok(relay) => relay,
-            Err(message) => {
-                eprintln!("{message}\n\n{}", Role::Listener.usage());
-                return ExitCode::from(EXIT_USAGE);
-            }
-        };
+    let relay = match arguments::relay_program(
+        options.relay,
+        std::env::var_os("CHAVEIRO_WSL_RELAY"),
+        std::env::var_os("PATH"),
+    ) {
+        Ok(relay) => relay,
+        Err(message) => {
+            eprintln!("{message}\n\n{}", Role::Listener.usage());
+            return ExitCode::from(EXIT_USAGE);
+        }
+    };
     let socket = match options.socket {
         Some(socket) => socket,
-        None => match Paths::from_process_environment().map(|paths| paths.agent) {
-            Ok(Endpoint::UnixSocket(socket)) => socket,
-            Ok(other) => {
-                diagnostics::error(format_args!(
-                    "(socket): expected a Unix socket path | received: {other}"
-                ));
-                return ExitCode::FAILURE;
-            }
-            Err(error) => {
-                diagnostics::error(format_args!("{error}"));
+        None => match service::default_socket(&|name| std::env::var_os(name)) {
+            Ok(socket) => socket,
+            Err(message) => {
+                diagnostics::error(format_args!("{message}"));
                 return ExitCode::FAILURE;
             }
         },

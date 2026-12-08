@@ -625,7 +625,9 @@ impl Daemon {
                     prompter.display()
                 ));
             }
-            Box::new(ProcessApprover::new(prompter.clone()))
+            let approver = ProcessApprover::new(prompter.clone());
+            // Only a prompter that is not the configured one is chaveiro's own.
+            Box::new(if config.agent.prompter.is_none() { approver.bundled() } else { approver })
         });
         let hosts = Arc::new(KnownHostsFiles::new(
             known_hosts_paths(&options.home),

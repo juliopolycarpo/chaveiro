@@ -129,7 +129,10 @@ read, and the private key of an SSH key item is never read.
 
 The window hardens itself on start, as the dialog does: no core dumps, and no ptrace or
 `/proc/<pid>/mem` by your other programs on Linux; on Windows an access list on its process
-and threads that lets your other programs only query, wait for and end it.
+and threads that lets your other programs only query, wait for and end it. On Windows the
+agent also starts it with that list on its process and first thread from the first instant,
+and the window gives its token the same list as default, so the threads it starts later
+carry it as well. The dialog is started and hardened the same way.
 
 A program running as you can still:
 
@@ -145,19 +148,14 @@ A program running as you can still:
   or another `chaveiro-agent`: the trust in the window adds nothing to what a writable
   install directory already gives away. Install to a directory only an administrator can
   write when this matters.
-- **Get in before the hardening.** Between the start of `chaveiro-gui` and its first
-  lines, its process has the access any of your processes has. A program that wins that
-  race can read its memory or, on Windows, run code in it, and then read fields as the
-  window. The dialog has the same gap. On Linux with Yama's `ptrace_scope` at 1, the
-  default on Ubuntu and Fedora, only the agent could attach in that moment.
-- **Run code in a thread started later**, on Windows. The access list covers the window's
-  threads that exist when it hardens itself; threads it starts afterwards, such as the
-  one that talks to the agent, get your default access. This gap is wider than the
-  dialog's, which lives for one question: here it lasts as long as the window. A fix is
-  to start the window with a restricted access list on its process and first thread, and
-  to give it the daemon's default access list as well, which it can take since it starts
-  no programs of its own. Until then, a program running as you that can open those
-  threads can read fields as the window would.
+- **Get in before the hardening**, on Linux. Between the `exec` of `chaveiro-gui` and its
+  first lines, its process can be dumped and traced like any of yours: `exec` resets the
+  flag `PR_SET_DUMPABLE` cleared in the agent, so the child does not inherit it. A program
+  that wins that race can read its memory and then read fields as the window. The dialog
+  has the same gap. With Yama's `ptrace_scope` at 1, the default on Ubuntu and Fedora,
+  only the agent could attach in that moment; with 0, any of your programs could. On
+  Windows there is no such moment: the agent creates both with the restricted access list,
+  and the handle it keeps from that creation is the only one with more access.
 
 The agent never opens the window by itself, autostart included.
 

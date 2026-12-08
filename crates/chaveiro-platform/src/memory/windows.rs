@@ -99,7 +99,8 @@ pub(super) fn harden_process(scope: HardeningScope) -> Hardening {
                 // between is born restricted rather than missed.
                 let default = match scope {
                     HardeningScope::Daemon => outcome(restrict_default_access(&descriptor, sddl)),
-                    HardeningScope::Interactive => MeasureOutcome::NotRequested,
+                    // Nothing to open a window for: a leaf never goes back.
+                    HardeningScope::Leaf => outcome(descriptor.dacl().and_then(set_default_dacl)),
                 };
                 (process, default, outcome(restrict_threads(&descriptor)))
             }
@@ -158,14 +159,15 @@ fn restrict_default_access(descriptor: &SecurityDescriptor, sddl: String) -> io:
     Ok(())
 }
 
-pub(super) fn spawn_in_open_window(
-    command: &mut Command,
-    during_window: impl FnOnce(),
-) -> io::Result<Child> {
+/// Runs `work` with the user's normal default list in place, when
+/// [`HardeningScope::Daemon`] restricted it; otherwise just runs it.
+///
+/// The error is the one that kept the restricted list from coming back, in which case
+/// `work`'s result is dropped.
+pub(super) fn with_open_window<T>(work: impl FnOnce() -> T) -> io::Result<T> {
     let state = DEFAULT_ACCESS.lock().unwrap_or_else(PoisonError::into_inner);
     let Some(access) = state.as_ref() else {
-        during_window();
-        return command.spawn();
+        return Ok(work());
     };
     let restricted = SecurityDescriptor::from_sddl(&access.restricted_sddl)?;
     // SAFETY: `original` holds the TOKEN_DEFAULT_DACL the system wrote, for which it is
@@ -173,18 +175,63 @@ pub(super) fn spawn_in_open_window(
     let original = unsafe { (*access.original.as_ptr().cast::<TOKEN_DEFAULT_DACL>()).DefaultDacl };
     set_default_dacl(original)?;
     let mut window = SpawnWindow { restricted: &restricted, closed: false };
-    during_window();
-    let spawned = command.spawn();
-    let closed = window.close();
-    match (spawned, closed) {
-        (Ok(child), Ok(())) => Ok(child),
-        // The daemon must learn that its threads may be open; the child is not worth that.
-        (Ok(mut child), Err(error)) => {
+    let value = work();
+    window.close()?;
+    Ok(value)
+}
+
+/// Spawns `command` while the restricted default list is in place, so the kernel gives the
+/// child's process and its primary thread that list from their creation.
+///
+/// `CreateProcess` without a security descriptor takes the process and thread lists from
+/// the creator's token default list, and the child's own token starts as a copy of it. The
+/// lock keeps a [`with_open_window`] of another thread from opening in between, which
+/// would hand this child the user's normal access.
+pub(super) fn spawn_restricted(command: &mut Command) -> io::Result<Child> {
+    let _closed = DEFAULT_ACCESS.lock().unwrap_or_else(PoisonError::into_inner);
+    command.spawn()
+}
+
+/// Runs `prepare` with the user's normal default list in place, then spawns the command it
+/// returns as [`spawn_restricted`] does, and hands back what else `prepare` made.
+///
+/// It is one window, not a window and then a spawn: the restricted list goes back before
+/// the child is made, and the threads created meanwhile are swept only once the child
+/// runs. The sweep looks at every thread of the system and takes tens of milliseconds,
+/// which the child spends starting instead of waiting to exist.
+pub(super) fn spawn_restricted_after<P>(
+    prepare: impl FnOnce() -> io::Result<(Command, P)>,
+) -> io::Result<(Child, P)> {
+    let state = DEFAULT_ACCESS.lock().unwrap_or_else(PoisonError::into_inner);
+    let Some(access) = state.as_ref() else {
+        let (mut command, prepared) = prepare()?;
+        return Ok((command.spawn()?, prepared));
+    };
+    let restricted = SecurityDescriptor::from_sddl(&access.restricted_sddl)?;
+    // SAFETY: `original` holds the TOKEN_DEFAULT_DACL the system wrote, for which it is
+    // aligned, and the list it points to lies inside the same buffer.
+    let original = unsafe { (*access.original.as_ptr().cast::<TOKEN_DEFAULT_DACL>()).DefaultDacl };
+    set_default_dacl(original)?;
+    // From here the window closes whatever happens, on a panic too.
+    let mut window = SpawnWindow { restricted: &restricted, closed: false };
+    let prepared = prepare();
+    // The restricted list is back before the child exists. A child made while it is not
+    // would be born open, so nothing is spawned then.
+    let spawned = restricted
+        .dacl()
+        .and_then(set_default_dacl)
+        .and(prepared)
+        .and_then(|(mut command, prepared)| command.spawn().map(|child| (child, prepared)));
+    // Sets the list once more, which is harmless, and sweeps the threads.
+    match (spawned, window.close()) {
+        (spawned, Ok(())) => spawned,
+        (Ok((mut child, _)), Err(error)) => {
+            // Threads born in the window may still be open: no child rather than that.
             let _ = child.kill();
             let _ = child.wait();
             Err(error)
         }
-        (Err(_), Err(error)) | (Err(error), Ok(())) => Err(error),
+        (Err(error), Err(_)) => Err(error),
     }
 }
 
@@ -467,6 +514,7 @@ fn thread_ids(process_id: u32) -> io::Result<Vec<u32>> {
 #[cfg(test)]
 mod tests {
     use std::io::{BufRead, BufReader, Read, Write};
+    use std::os::windows::process::CommandExt;
     use std::process::{ChildStdout, Stdio};
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, mpsc};
@@ -480,9 +528,11 @@ mod tests {
         CheckTokenMembership, CreateWellKnownSid, SECURITY_MAX_SID_SIZE,
         WinBuiltinAdministratorsSid,
     };
+    use windows_sys::Win32::Storage::FileSystem::READ_CONTROL;
     use windows_sys::Win32::System::Threading::{
-        GetCurrentThread, GetCurrentThreadId, OpenProcess, PROCESS_VM_READ, THREAD_GET_CONTEXT,
-        THREAD_SET_CONTEXT, THREAD_SUSPEND_RESUME,
+        CREATE_SUSPENDED, GetCurrentThread, GetCurrentThreadId, OpenProcess, PROCESS_CREATE_THREAD,
+        PROCESS_DUP_HANDLE, PROCESS_VM_OPERATION, PROCESS_VM_READ, PROCESS_VM_WRITE,
+        THREAD_GET_CONTEXT, THREAD_SET_CONTEXT, THREAD_SUSPEND_RESUME,
     };
 
     use super::*;
@@ -492,11 +542,21 @@ mod tests {
         HARDENED_CHILD_VARIABLE, assert_child_test_passed, hardened_child_command,
         hardened_child_role,
     };
-    use crate::process::spawn_with_default_access;
     use crate::win32::from_wide_nul;
 
     /// The rights needed to take over a thread.
     const THREAD_TAKEOVER: u32 = THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_SET_CONTEXT;
+
+    /// What another process needs to read, change or run code in a process, or to copy a
+    /// handle out of it. The daemon denies them to the user for itself, and a child it
+    /// starts must have them denied from its creation.
+    const PROCESS_TAKEOVER: [(&str, u32); 5] = [
+        ("PROCESS_VM_READ", PROCESS_VM_READ),
+        ("PROCESS_VM_WRITE", PROCESS_VM_WRITE),
+        ("PROCESS_VM_OPERATION", PROCESS_VM_OPERATION),
+        ("PROCESS_CREATE_THREAD", PROCESS_CREATE_THREAD),
+        ("PROCESS_DUP_HANDLE", PROCESS_DUP_HANDLE),
+    ];
 
     /// Printed by a hardened child once it is ready to be probed, followed by the ids to
     /// probe; it then waits for its stdin to close.
@@ -505,7 +565,9 @@ mod tests {
 
     // Roles a re-executed test binary plays, in `HARDENED_CHILD_VARIABLE`.
     const DAEMON_ROLE: &str = "daemon";
-    const INTERACTIVE_ROLE: &str = "interactive";
+    const LEAF_ROLE: &str = "leaf";
+    /// A hardened daemon that starts a restricted child and reports it.
+    const RESTRICTED_SPAWNER_ROLE: &str = "restricted-spawner";
     /// Echoes one line, then waits for its stdin to close.
     const ECHO_ROLE: &str = "echo";
     /// Proves its token has the normal default list (a pipe and a piped child), then echoes.
@@ -638,6 +700,18 @@ mod tests {
     fn current_thread_id() -> u32 {
         // SAFETY: `GetCurrentThreadId` takes no arguments and cannot fail.
         unsafe { GetCurrentThreadId() }
+    }
+
+    /// Spawns `command` inside the window that gives new objects, and so the child, the
+    /// user's normal access, running `during_window` just before.
+    fn spawn_in_open_window(
+        command: &mut Command,
+        during_window: impl FnOnce(),
+    ) -> io::Result<Child> {
+        with_open_window(|| {
+            during_window();
+            command.spawn()
+        })?
     }
 
     /// A command for this test binary in `role`, with piped stdin and stdout.
@@ -780,7 +854,7 @@ mod tests {
         let (thread_during, thread_during_id) = during.unwrap();
         assert_default_access_restricted(administrator, "after a spawn");
 
-        let missing = spawn_with_default_access(&mut Command::new("chaveiro-no-such-program"));
+        let missing = spawn_in_open_window(&mut Command::new("chaveiro-no-such-program"), || {});
         assert_eq!(missing.err().map(|error| error.kind()), Some(io::ErrorKind::NotFound));
         assert_default_access_restricted(administrator, "after a failed spawn");
 
@@ -810,27 +884,142 @@ mod tests {
         assert!(child.wait().unwrap().success(), "(child spawned in the window): expected success");
     }
 
-    fn run_interactive_child(test: &str) {
-        let hardening = crate::memory::harden_process(HardeningScope::Interactive);
+    /// A leaf keeps the restricted default list and never opens a window: with it in place a
+    /// thread it starts is born restricted, with no sweep.
+    fn run_leaf_child() {
+        let hardening = crate::memory::harden_process(HardeningScope::Leaf);
         assert_common_measures(&hardening);
-        assert!(
-            matches!(hardening.default_access_restricted, MeasureOutcome::NotRequested),
-            "(default_access_restricted): expected not requested | received: {}",
-            hardening.default_access_restricted
+        assert_applied("default_access_restricted", &hardening.default_access_restricted);
+        let administrator = current_process_acts_as_administrator();
+        assert_default_access_restricted(administrator, "after hardening");
+
+        // No state was kept, so there is no window to open: the work runs and the list stays.
+        assert_eq!(with_open_window(|| 6 * 7).unwrap(), 42, "(work in a leaf)");
+        assert_default_access_restricted(administrator, "after with_open_window");
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let (thread_after, thread_after_id) = parked_thread(&stop);
+        assert_eq!(
+            object_entries(thread_after.as_raw_handle()),
+            expected_entries(),
+            "(thread started after hardening)"
         );
-        drop(io::pipe().unwrap());
-        let mut child = piped_role_command(test, ECHO_ROLE).spawn().unwrap();
-        let _child_stdout = exchange_line(&mut child);
-        report_and_wait("interactive");
-        drop(child.stdin.take());
-        assert!(child.wait().unwrap().success(), "(echo child): expected success");
+        report_and_wait(&format!("thread-after={thread_after_id}"));
+        stop.store(true, Ordering::Release);
+        thread_after.thread().unpark();
+        thread_after.join().unwrap();
+    }
+
+    /// A child that is killed when its guard goes, so a failed assertion leaves no
+    /// suspended process behind.
+    struct KilledOnDrop(Child);
+
+    impl Drop for KilledOnDrop {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    /// A hardened daemon starts a child that never runs, suspended before its first
+    /// instruction, and reads its lists back. Since the child cannot have hardened itself,
+    /// the lists it carries were given at creation.
+    fn run_restricted_spawner() {
+        let hardening = crate::memory::harden_process(HardeningScope::Daemon);
+        assert_common_measures(&hardening);
+        assert_applied("default_access_restricted", &hardening.default_access_restricted);
+        let administrator = current_process_acts_as_administrator();
+
+        // Pipes made inside the window are the user's, and the list is back afterwards.
+        let pipe = with_open_window(io::pipe).unwrap();
+        assert!(
+            pipe.is_ok(),
+            "(pipe in with_default_access): expected a pipe | received: {pipe:?}"
+        );
+        assert_default_access_restricted(administrator, "after the window");
+
+        let mut command = Command::new(std::env::current_exe().unwrap());
+        command.arg("--list").stdin(Stdio::null()).stdout(Stdio::null());
+        command.creation_flags(CREATE_SUSPENDED);
+        let child = KilledOnDrop(spawn_restricted(&mut command).unwrap());
+        assert_eq!(
+            object_entries(child.0.as_raw_handle()),
+            expected_entries(),
+            "(process list of a child started with spawn_restricted)"
+        );
+        drop(child);
+
+        // The one-step form: a pipe and a thread made while the list is the user's, and
+        // still a child born restricted, with the thread swept afterwards.
+        let stop = Arc::new(AtomicBool::new(false));
+        let (child, (pipe, (thread_during, _))) = spawn_restricted_after(|| {
+            let mut command = Command::new(std::env::current_exe().unwrap());
+            command.arg("--list").stdin(Stdio::null()).stdout(Stdio::null());
+            command.creation_flags(CREATE_SUSPENDED);
+            Ok((command, (io::pipe(), parked_thread(&stop))))
+        })
+        .unwrap();
+        let mut child = KilledOnDrop(child);
+        assert!(pipe.is_ok(), "(pipe made in prepare): expected a pipe | received: {pipe:?}");
+        assert_eq!(
+            object_entries(thread_during.as_raw_handle()),
+            expected_entries(),
+            "(thread made in prepare): expected it swept"
+        );
+        stop.store(true, Ordering::Release);
+        thread_during.thread().unpark();
+        thread_during.join().unwrap();
+        let refused = spawn_restricted_after(|| {
+            Err::<(Command, ()), _>(io::Error::other("(prepare): refused"))
+        });
+        assert_eq!(
+            refused.err().map(|error| error.to_string()).as_deref(),
+            Some("(prepare): refused")
+        );
+        assert_default_access_restricted(administrator, "after a refused prepare");
+
+        let expected = expected_entries();
+        // The handle `spawn` returned has full access, whatever the list says.
+        assert_eq!(
+            object_entries(child.0.as_raw_handle()),
+            expected,
+            "(process list of a child suspended since its creation)"
+        );
+        let threads = thread_ids(child.0.id()).unwrap();
+        assert_eq!(threads.len(), 1, "(threads of a suspended child): expected only the first");
+        // Reading a list takes READ_CONTROL, which the list withholds from the user: an
+        // administrator can, anyone else cannot, and then the process list above is the proof.
+        if administrator {
+            let first = open_thread(threads[0], READ_CONTROL).unwrap();
+            assert_eq!(
+                object_entries(first.as_raw_handle()),
+                expected,
+                "(first thread list of a child suspended since its creation)"
+            );
+        }
+        assert_default_access_restricted(administrator, "after a spawn");
+
+        report_and_wait(&format!("grandchild={} thread={}", child.0.id(), threads[0]));
+
+        // What the daemon keeps: it can wait for the child and end it.
+        assert!(
+            child.0.try_wait().unwrap().is_none(),
+            "(suspended child): expected it to be waiting to run"
+        );
+        child.0.kill().unwrap();
+        let status = child.0.wait().unwrap();
+        assert!(
+            !status.success(),
+            "(terminated child): expected a failure status | received: {status}"
+        );
     }
 
     /// Runs this test binary's role, if it is a re-executed child. Returns true if it was.
     fn played_child_role(test: &str) -> bool {
         match hardened_child_role().as_deref() {
             Some(DAEMON_ROLE) => run_daemon_child(test),
-            Some(INTERACTIVE_ROLE) => run_interactive_child(test),
+            Some(LEAF_ROLE) => run_leaf_child(),
+            Some(RESTRICTED_SPAWNER_ROLE) => run_restricted_spawner(),
             Some(ECHO_ROLE) => echo_one_line(),
             Some(PIPE_AND_SPAWN_ROLE) => pipe_and_spawn_then_echo(test),
             Some(other) => panic!("(child role): expected a known role | received: {other}"),
@@ -912,17 +1101,71 @@ mod tests {
     }
 
     #[test]
-    fn interactive_hardened_child_keeps_normal_pipes_and_refuses_memory_reads() {
-        const NAME: &str = "interactive_hardened_child_keeps_normal_pipes_and_refuses_memory_reads";
+    fn leaf_hardened_child_keeps_the_restricted_default_and_refuses_its_user() {
+        const NAME: &str = "leaf_hardened_child_keeps_the_restricted_default_and_refuses_its_user";
         if played_child_role(NAME) {
             return;
         }
-        probe_hardened_child(NAME, INTERACTIVE_ROLE, |child, _report| {
+        probe_hardened_child(NAME, LEAF_ROLE, |child, report| {
             assert_refused_unless_administrator(
                 "OpenProcess(VM_READ)",
                 open_process(child.id(), PROCESS_VM_READ),
             );
+            let id: u32 = value_after(report, "thread-after=").parse().unwrap();
+            assert_refused_unless_administrator(
+                &format!("OpenThread(takeover) on thread-after={id}"),
+                open_thread(id, THREAD_TAKEOVER),
+            );
         });
+    }
+
+    /// The child is born with the restricted lists, which the spawner proves by reading
+    /// them off the suspended child. Here, from a process that holds no handle to it,
+    /// the user is refused what the lists withhold.
+    ///
+    /// An administrator holds every right whatever the list says, so the refusal is
+    /// asserted only for a token that does not act as one. The lists themselves are
+    /// compared in the spawner, which reads them with the handle `spawn` returned, so this
+    /// test checks the list whoever runs it. Run it from a non-elevated shell to see the
+    /// refusals themselves.
+    #[test]
+    fn child_started_restricted_is_refused_to_its_user_from_its_first_instant() {
+        const NAME: &str = "child_started_restricted_is_refused_to_its_user_from_its_first_instant";
+        if played_child_role(NAME) {
+            return;
+        }
+        probe_hardened_child(NAME, RESTRICTED_SPAWNER_ROLE, |_spawner, report| {
+            let grandchild: u32 = value_after(report, "grandchild=").parse().unwrap();
+            let thread: u32 = value_after(report, "thread=").parse().unwrap();
+            let limited = open_process(grandchild, PROCESS_QUERY_LIMITED_INFORMATION);
+            assert!(limited.is_ok(), "(OpenProcess(QUERY_LIMITED)): received {limited:?}");
+            let waitable = open_process(grandchild, PROCESS_SYNCHRONIZE | PROCESS_TERMINATE);
+            assert!(
+                waitable.is_ok(),
+                "(OpenProcess(SYNCHRONIZE | TERMINATE)): received {waitable:?}"
+            );
+            for (name, right) in PROCESS_TAKEOVER {
+                assert_refused_unless_administrator(
+                    &format!("OpenProcess({name}) on the restricted child"),
+                    open_process(grandchild, right),
+                );
+            }
+            assert_refused_unless_administrator(
+                "OpenThread(takeover) on the first thread of the restricted child",
+                open_thread(thread, THREAD_TAKEOVER),
+            );
+        });
+    }
+
+    #[test]
+    fn restricted_list_gives_the_user_none_of_the_takeover_rights() {
+        for (name, right) in PROCESS_TAKEOVER {
+            assert_eq!(
+                OWNER_ACCESS & right,
+                0,
+                "(OWNER_ACCESS): expected no {name} for the user and the owner | received: allowed"
+            );
+        }
     }
 
     #[test]

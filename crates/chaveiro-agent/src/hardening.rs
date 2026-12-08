@@ -80,8 +80,8 @@ impl HardeningReport {
         for (name, outcome) in measures {
             match outcome {
                 MeasureOutcome::Applied => applied.push(*name),
-                // Measures of another system, or of another scope, are not news.
-                MeasureOutcome::Unsupported | MeasureOutcome::NotRequested => {}
+                // Measures of another system are not news.
+                MeasureOutcome::Unsupported => {}
                 MeasureOutcome::Failed(error) => {
                     failures.push(format!("({name}): expected it to apply | received: {error}"))
                 }
@@ -113,7 +113,7 @@ mod tests {
             ("not_dumpable", &MeasureOutcome::Applied),
             ("core_size_zeroed", &MeasureOutcome::Applied),
             ("working_set_raised", &MeasureOutcome::Unsupported),
-            ("default_access_restricted", &MeasureOutcome::NotRequested),
+            ("default_access_restricted", &MeasureOutcome::Unsupported),
             ("thread_access_restricted", &failed),
         ];
 

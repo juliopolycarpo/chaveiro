@@ -12,9 +12,11 @@
 //! no crash dialogs, no heap in crash reports, and access lists on the process, its threads
 //! and, for the daemon, its token's default list, that keep the user's other processes
 //! from reading this one's memory or taking over its threads. A daemon hardened that way
-//! starts children with [`crate::process::spawn_with_default_access`].
+//! starts the programs that harden themselves with [`crate::process::spawn_restricted`],
+//! which are born with the same lists, and makes the pipes they need inside
+//! [`crate::process::with_default_access`].
 //!
-//! On Windows one gap remains: whoever launched the daemon keeps the full-access process
+//! On Windows one gap remains: whoever launched the process keeps the full-access process
 //! handle `CreateProcess` returned, and another process of the same user can duplicate it
 //! out of that launcher.
 
@@ -44,8 +46,6 @@ pub enum MeasureOutcome {
     Applied,
     /// This system has no such measure.
     Unsupported,
-    /// The [`HardeningScope`] asked for leaves this measure out.
-    NotRequested,
     /// The system call failed; the process runs without the measure.
     Failed(io::Error),
 }
@@ -63,7 +63,6 @@ impl fmt::Display for MeasureOutcome {
         match self {
             Self::Applied => f.write_str("applied"),
             Self::Unsupported => f.write_str("unsupported"),
-            Self::NotRequested => f.write_str("not requested"),
             Self::Failed(error) => write!(f, "failed: {error}"),
         }
     }
@@ -94,8 +93,8 @@ pub struct Hardening {
     /// Windows: the same list on every thread that exists. Without it, a process of the
     /// same user could suspend a thread and rewrite its context.
     pub thread_access_restricted: MeasureOutcome,
-    /// Windows, [`HardeningScope::Daemon`] only: the same list as the token's default list,
-    /// so threads and other unnamed objects created later are born with it.
+    /// Windows: the same list as the token's default list, so threads and other unnamed
+    /// objects created later are born with it.
     pub default_access_restricted: MeasureOutcome,
 }
 
@@ -134,12 +133,17 @@ impl Hardening {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HardeningScope {
     /// The daemon: every measure, including the token's default access list on Windows.
-    /// Its children then have to start through
-    /// [`crate::process::spawn_with_default_access`].
+    /// Its children then start through [`crate::process::spawn_restricted`], or, when they
+    /// need pipes of the user's normal access, with those made inside
+    /// [`crate::process::with_default_access`].
     Daemon,
-    /// The prompter, the GUI or the CLI: every measure except the default access list, so
-    /// the pipes, threads and children they create keep the user's normal access.
-    Interactive,
+    /// The prompter and the GUI, which the daemon starts with
+    /// [`crate::process::spawn_restricted`]: the same measures, except that the user's
+    /// normal default list is not kept. These programs start no programs and make no pipes
+    /// of their own, so they live with the restricted list for good. The token of a child
+    /// the daemon spawned carries that list from the start; this makes sure of it when
+    /// something else started the program, and sweeps the threads that exist.
+    Leaf,
 }
 
 /// Applies the process-wide hardening of this system for `scope`, best effort, and
@@ -152,14 +156,23 @@ pub fn harden_process(scope: HardeningScope) -> Hardening {
     sys::harden_process(scope)
 }
 
-/// Spawns `command`, running `during_window` just before, with the user's normal default
-/// access list in place when [`HardeningScope::Daemon`] restricted it. `during_window` lets
-/// a test create a thread inside the window.
-pub(crate) fn spawn_in_open_window(
+/// See [`crate::process::with_default_access`].
+pub(crate) fn with_open_window<T>(work: impl FnOnce() -> T) -> io::Result<T> {
+    sys::with_open_window(work)
+}
+
+/// See [`crate::process::spawn_restricted`].
+pub(crate) fn spawn_restricted(
     command: &mut std::process::Command,
-    during_window: impl FnOnce(),
 ) -> io::Result<std::process::Child> {
-    sys::spawn_in_open_window(command, during_window)
+    sys::spawn_restricted(command)
+}
+
+/// See [`crate::process::spawn_restricted_after`].
+pub(crate) fn spawn_restricted_after<P>(
+    prepare: impl FnOnce() -> io::Result<(std::process::Command, P)>,
+) -> io::Result<(std::process::Child, P)> {
+    sys::spawn_restricted_after(prepare)
 }
 
 /// Pins and releases whole pages. The system implementation calls `mlock`/`VirtualLock`;
@@ -545,7 +558,6 @@ mod tests {
     fn measures_are_named_in_field_order_and_display_their_outcome() {
         let mut hardening = Hardening::unsupported();
         hardening.not_dumpable = MeasureOutcome::Applied;
-        hardening.default_access_restricted = MeasureOutcome::NotRequested;
         hardening.process_access_restricted =
             MeasureOutcome::Failed(io::Error::new(io::ErrorKind::PermissionDenied, "denied"));
         let rendered: Vec<String> = hardening
@@ -563,7 +575,7 @@ mod tests {
                 "crash_report_heap_excluded=unsupported",
                 "process_access_restricted=failed: denied",
                 "thread_access_restricted=unsupported",
-                "default_access_restricted=not requested",
+                "default_access_restricted=unsupported",
             ]
         );
         assert!(hardening.not_dumpable.is_applied());

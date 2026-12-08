@@ -72,12 +72,25 @@ pub(super) fn harden_process(_scope: HardeningScope) -> Hardening {
     }
 }
 
-pub(super) fn spawn_in_open_window(
-    command: &mut Command,
-    during_window: impl FnOnce(),
-) -> io::Result<Child> {
-    during_window();
+/// Nothing on this system restricts what new objects are born with, so there is no window
+/// to open.
+pub(super) fn with_open_window<T>(work: impl FnOnce() -> T) -> io::Result<T> {
+    Ok(work())
+}
+
+/// A child is covered from its `exec`, with no step of ours: see
+/// [`crate::process::spawn_restricted`].
+pub(super) fn spawn_restricted(command: &mut Command) -> io::Result<Child> {
     command.spawn()
+}
+
+/// See [`crate::process::spawn_restricted_after`]: with no window to open, it prepares
+/// and spawns.
+pub(super) fn spawn_restricted_after<P>(
+    prepare: impl FnOnce() -> io::Result<(Command, P)>,
+) -> io::Result<(Child, P)> {
+    let (mut command, prepared) = prepare()?;
+    Ok((command.spawn()?, prepared))
 }
 
 #[cfg(target_os = "linux")]

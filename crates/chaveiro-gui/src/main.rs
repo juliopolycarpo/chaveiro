@@ -85,8 +85,9 @@ fn main() -> ExitCode {
 /// Opens the window on the agent, or on a fixture, and runs it until it closes.
 fn open(fixture: Option<&Path>, scheme: Option<Scheme>) -> Result<(), String> {
     // Revealed and copied secrets pass through this process: keep them out of dumps and
-    // out of the reach of the user's other programs.
-    let _hardening = harden_process(HardeningScope::Interactive);
+    // out of the reach of the user's other programs. The daemon starts the window with the
+    // process and first thread already restricted; this covers the threads it starts later.
+    let _hardening = harden_process(HardeningScope::Leaf);
 
     let daemon: Arc<dyn Daemon> = match fixture {
         Some(directory) => Arc::new(FixtureDaemon::open(directory)?),

@@ -6,9 +6,9 @@
 //! passphrase live in a process that exits as soon as the answer is in, and nothing but
 //! the program the daemon itself started can approve a request.
 
-use std::io::{self, BufReader};
+use std::io::{self, BufReader, PipeReader, PipeWriter};
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::sync::{Mutex, PoisonError};
 use std::thread;
@@ -40,6 +40,8 @@ pub type DisplayFinder = Box<dyn Fn() -> DisplayEnvironment + Send + Sync>;
 pub struct ProcessApprover {
     program: PathBuf,
     arguments: Vec<String>,
+    /// See [`ProcessApprover::bundled`].
+    bundled: bool,
     find_display: DisplayFinder,
     recent_display: Mutex<Option<(Instant, DisplayEnvironment)>>,
 }
@@ -60,7 +62,13 @@ impl ProcessApprover {
     /// Like [`ProcessApprover::new`], with the search for the user's display replaced.
     #[must_use]
     pub fn with_display(program: PathBuf, find_display: DisplayFinder) -> Self {
-        Self { program, arguments: Vec::new(), find_display, recent_display: Mutex::new(None) }
+        Self {
+            program,
+            arguments: Vec::new(),
+            bundled: false,
+            find_display,
+            recent_display: Mutex::new(None),
+        }
     }
 
     /// How a prompter gets to the user's display: the answer of a moment ago, or a new
@@ -77,6 +85,15 @@ impl ProcessApprover {
         display
     }
 
+    /// Says the prompter is the bundled `chaveiro-prompt`, which hardens itself and lives
+    /// with the daemon's restricted access lists. On Windows it is then started with them
+    /// from its first instant; any other program starts with the user's normal access.
+    #[must_use]
+    pub fn bundled(mut self) -> Self {
+        self.bundled = true;
+        self
+    }
+
     /// Passes `arguments` to the prompter on every run.
     #[must_use]
     pub fn with_arguments(mut self, arguments: Vec<String>) -> Self {
@@ -90,24 +107,51 @@ impl ProcessApprover {
         &self.program
     }
 
-    fn spawn(&self) -> io::Result<Child> {
-        let mut command = Command::new(&self.program);
-        command.args(&self.arguments);
-        command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::inherit());
-        // A daemon that started before the graphical session tells the prompter where
-        // the session is.
-        command.envs(self.display().variables().iter().map(|(name, value)| (name, value)));
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            // CREATE_NO_WINDOW: a prompter built as a console program must not flash a
-            // console window before its dialog.
-            command.creation_flags(0x0800_0000);
-        }
-        // The hardened daemon gives new objects a restricted access list; the prompter
-        // and its pipes need the user's normal one.
-        chaveiro_platform::process::spawn_with_default_access(&mut command)
+    fn spawn(&self) -> io::Result<RunningPrompter> {
+        let display = self.display();
+        // The hardened daemon gives new objects a restricted access list, and the dialog
+        // could not open its end of a pipe made that way: this runs at the user's normal
+        // access, where `Stdio::piped` at spawn time would not.
+        let prepare = || {
+            let ((child_input, input), (output, child_output)) = (io::pipe()?, io::pipe()?);
+            let mut command = Command::new(&self.program);
+            command.args(&self.arguments);
+            command.stdin(child_input).stdout(child_output).stderr(Stdio::inherit());
+            // A daemon that started before the graphical session tells the prompter where
+            // the session is.
+            command.envs(display.variables().iter().map(|(name, value)| (name, value)));
+            #[cfg(windows)]
+            {
+                use std::os::windows::process::CommandExt;
+                // CREATE_NO_WINDOW: a prompter built as a console program must not flash a
+                // console window before its dialog.
+                command.creation_flags(0x0800_0000);
+            }
+            Ok((command, (input, output)))
+        };
+        // Either way the command, which holds the dialog's ends of the pipes, is gone when
+        // the call returns: the dialog's input ends when ours does.
+        let (child, (input, output)) = if self.bundled {
+            // The dialog is born with the daemon's restricted access lists, as the window
+            // is, so no program of the user's can open it before it hardens itself.
+            chaveiro_platform::process::spawn_restricted_after(prepare)?
+        } else {
+            // A program of the user's choosing neither hardens itself nor was written for
+            // a restricted default list: it starts with the user's normal access.
+            chaveiro_platform::process::with_default_access(|| {
+                let (mut command, ours) = prepare()?;
+                Ok::<_, io::Error>((command.spawn()?, ours))
+            })??
+        };
+        Ok(RunningPrompter { child, input, output })
     }
+}
+
+/// A prompter and our ends of its pipes.
+struct RunningPrompter {
+    child: Child,
+    input: PipeWriter,
+    output: PipeReader,
 }
 
 impl Approver for ProcessApprover {
@@ -130,8 +174,8 @@ impl Approver for ProcessApprover {
     ) -> AskOutcome {
         let started = Instant::now();
         let timeout = Duration::from_millis(request.timeout_ms);
-        let mut child = match self.spawn() {
-            Ok(child) => child,
+        let RunningPrompter { child, input: mut stdin, output: stdout } = match self.spawn() {
+            Ok(prompter) => prompter,
             Err(error) => {
                 let reason = format!(
                     "(prompter {}): expected it to start | received: {error}",
@@ -140,10 +184,6 @@ impl Approver for ProcessApprover {
                 diagnostics::error(format_args!("{reason}"));
                 return AskOutcome::Failed(reason);
             }
-        };
-        let (Some(mut stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
-            stop(child);
-            return AskOutcome::Failed("the prompter started without its pipes".to_owned());
         };
         if let Err(error) = proto::write_message(&mut stdin, request) {
             stop(child);
@@ -170,7 +210,7 @@ impl Approver for ProcessApprover {
 
 /// Reads the prompter's responses on a thread, so the conversation can also watch the
 /// clock and the client.
-fn read_responses(stdout: std::process::ChildStdout) -> Receiver<io::Result<PromptResponse>> {
+fn read_responses(stdout: PipeReader) -> Receiver<io::Result<PromptResponse>> {
     let (sender, receiver) = mpsc::channel();
     let reader = thread::Builder::new().name("prompter-reader".to_owned()).spawn(move || {
         let mut stdout = BufReader::new(stdout);
@@ -198,7 +238,7 @@ fn read_responses(stdout: std::process::ChildStdout) -> Receiver<io::Result<Prom
 
 fn converse(
     responses: &Receiver<io::Result<PromptResponse>>,
-    stdin: &mut ChildStdin,
+    stdin: &mut PipeWriter,
     started: Instant,
     timeout: Duration,
     cancelled: &dyn Fn() -> bool,
@@ -333,6 +373,23 @@ mod tests {
     #[test]
     fn answer_is_passed_to_the_agent_and_accepted() {
         let (outcome, seen) = ask_with("secret:hunter2", 10_000, &|| false, |_| Verdict::Accepted);
+        assert_eq!(outcome, AskOutcome::Answered);
+        assert_eq!(seen, [(Decision::Approve, Some("hunter2".to_owned()))]);
+    }
+
+    #[test]
+    fn bundled_prompter_gets_its_pipes_and_its_answer_is_accepted() {
+        // The same exchange over the path that starts the program restricted. This test
+        // process is not hardened, so the restriction itself is checked in
+        // `chaveiro-platform`; here the pipes made apart from `Command` must still carry
+        // the request in and the answer out, and close when the exchange ends.
+        let approver = ProcessApprover::with_display(
+            scripted_prompter(),
+            Box::new(|| DisplayEnvironment::Inherited),
+        )
+        .bundled();
+        let (outcome, seen) =
+            ask_through(&approver, "secret:hunter2", 10_000, &|| false, |_| Verdict::Accepted);
         assert_eq!(outcome, AskOutcome::Answered);
         assert_eq!(seen, [(Decision::Approve, Some("hunter2".to_owned()))]);
     }

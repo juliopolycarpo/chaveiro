@@ -74,8 +74,10 @@ fn main() -> ExitCode {
 /// Shows one request and sees it through to the end.
 fn ask(request_file: Option<&Path>) -> Result<(), String> {
     // The passphrase passes through this process: keep it out of dumps and out of the
-    // reach of the user's other programs for as long as it is here.
-    let _hardening = harden_process(HardeningScope::Interactive);
+    // reach of the user's other programs for as long as it is here. The daemon starts the
+    // dialog with the process and first thread already restricted; this covers the
+    // threads it starts later.
+    let _hardening = harden_process(HardeningScope::Leaf);
 
     let request = read_request(request_file)?;
     let received = Instant::now();

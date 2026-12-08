@@ -99,9 +99,10 @@ impl WindowLauncher for ProgramWindowLauncher {
             // CREATE_NO_WINDOW: no console flashes up beside the window.
             command.creation_flags(0x0800_0000);
         }
-        // As for the prompter: the hardened daemon's restricted access list is not the
-        // window's, which hardens itself once it runs.
-        let mut child = chaveiro_platform::process::spawn_with_default_access(&mut command)
+        // Born with the daemon's restricted access lists on its process and first thread,
+        // so no program of the user's can open the window before it hardens itself: the
+        // agent answers the window's reads of vault fields without a dialog.
+        let mut child = chaveiro_platform::process::spawn_restricted(&mut command)
             .map_err(|error| self.failed(error))?;
         let pid = child.id();
         // The same reading the peer of a connection gets, so the two compare.

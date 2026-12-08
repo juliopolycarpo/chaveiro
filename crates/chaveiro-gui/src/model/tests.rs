@@ -678,10 +678,11 @@ fn an_absent_agent_shows_how_to_start_it_and_forgets_the_vault() {
     let (mut model, _, now) = unlocked_model();
     model.apply(poll_once(&fixture("absent")), now);
     let view = model.view(now);
-    let ConnectionView::Down { title, detail } = &view.connection else {
+    let ConnectionView::Down { title, detail, note } = &view.connection else {
         panic!("expected down | received: {:?}", view.connection)
     };
     assert_eq!(title, "The agent is not running");
+    assert_eq!(note, "Checking again every few seconds");
     assert!(detail.contains("chaveiro autostart enable"), "{detail}");
     assert_eq!(view.footer.agent, FooterLine::of(Tone::Caution, "Agent not running"));
     assert_eq!(view.vault.screen, VaultScreen::AgentDown);
@@ -1078,6 +1079,34 @@ fn the_daemons_window_ended_without_a_shutdown_is_no_longer_its_window_and_close
     );
     let not_running = DaemonError::NotRunning { endpoint: "e".into() };
     assert_eq!(gone.apply(Event::WatchFailed { error: not_running }, now), [Effect::Close]);
+}
+
+#[test]
+fn an_agent_that_does_not_answer_is_named_and_waited_for() {
+    let (mut model, _, now) = unlocked_model();
+    let late = DaemonError::NoAnswer(
+        "(agent): expected an answer within 10s | received: none yet; if it hangs, `chaveiro stop --force` ends it"
+            .into(),
+    );
+    assert!(model.apply(Event::Unreachable { error: late }, now).is_empty());
+    let view = model.view(now);
+    let ConnectionView::Down { title, detail, note } = &view.connection else {
+        panic!("(no answer): expected the agent down | received: {:?}", view.connection)
+    };
+    assert_eq!(title, "The agent does not answer");
+    // Words for a person, not the error a terminal would print.
+    assert_eq!(
+        detail,
+        "It is running, and has been silent for a while. If it stays that way, end it from a terminal and start it again:\nchaveiro stop --force"
+    );
+    assert_eq!(note, "Waiting for its answer");
+    assert_eq!(view.footer.agent, FooterLine::of(Tone::Caution, "Agent not answering"));
+    assert_eq!(model.tray_view().status, "Agent not answering");
+    assert_eq!(view.vault.screen, VaultScreen::AgentDown);
+
+    // The late answer comes: the window is back with the agent.
+    model.apply(poll_once(&fixture("vault")), now);
+    assert_eq!(model.view(now).connection, ConnectionView::Up);
 }
 
 #[test]

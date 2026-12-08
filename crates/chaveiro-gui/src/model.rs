@@ -1416,6 +1416,7 @@ impl AppModel {
     }
 
     fn connection_view(&self) -> ConnectionView {
+        const CHECKING_AGAIN: &str = "Checking again every few seconds";
         match &self.connection {
             Connection::Connecting => ConnectionView::Connecting,
             Connection::Up => ConnectionView::Up,
@@ -1424,11 +1425,30 @@ impl AppModel {
                 detail: format!(
                     "Start chaveiro-agent, or run “chaveiro autostart enable” to start it at every login. This window finds it by itself.\nLooked for it at {endpoint}."
                 ),
+                note: CHECKING_AGAIN.to_owned(),
+            },
+            // The poll keeps waiting on its connection: asking again would take another.
+            // The error's own text is for a terminal; a person reading the window gets
+            // what to do.
+            Connection::Down(DaemonError::NoAnswer(_)) => ConnectionView::Down {
+                title: "The agent does not answer".to_owned(),
+                detail: "It is running, and has been silent for a while. If it stays that way, end it from a terminal and start it again:\nchaveiro stop --force"
+                    .to_owned(),
+                note: "Waiting for its answer".to_owned(),
             },
             Connection::Down(error) => ConnectionView::Down {
                 title: "The agent does not answer".to_owned(),
                 detail: format!("{error}\nThis window keeps trying."),
+                note: CHECKING_AGAIN.to_owned(),
             },
+        }
+    }
+
+    /// The agent in a few words, for the footer and the tray, when it is out of reach.
+    const fn agent_down_words(&self) -> &'static str {
+        match &self.connection {
+            Connection::Down(DaemonError::NoAnswer(_)) => "Agent not answering",
+            _ => "Agent not running",
         }
     }
 
@@ -1437,7 +1457,7 @@ impl AppModel {
             (Connection::Up, Some(status)) => {
                 FooterLine::of(Tone::Good, &format!("Agent {} running", status.version))
             }
-            (Connection::Down(_), _) => FooterLine::of(Tone::Caution, "Agent not running"),
+            (Connection::Down(_), _) => FooterLine::of(Tone::Caution, self.agent_down_words()),
             _ => FooterLine::of(Tone::Neutral, "Looking for the agent"),
         };
         let vault = match (&self.connection, self.vault()) {
@@ -1662,7 +1682,7 @@ impl AppModel {
     pub fn tray_view(&self) -> TrayView {
         let status = match &self.connection {
             Connection::Connecting => "Connecting to the agent".to_owned(),
-            Connection::Down(_) => "Agent not running".to_owned(),
+            Connection::Down(_) => self.agent_down_words().to_owned(),
             Connection::Up => {
                 let vault = self.vault_state().map(|state| match state {
                     VaultState::Unlocked => "Vault unlocked".to_owned(),

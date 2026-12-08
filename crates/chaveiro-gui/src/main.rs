@@ -695,13 +695,16 @@ impl Shell {
             Section::SshKeys => ui::Section::Keys,
             Section::Activity => ui::Section::Activity,
         });
-        let (down, down_title, down_detail) = match &view.connection {
-            ConnectionView::Down { title, detail } => (true, title.as_str(), detail.as_str()),
-            ConnectionView::Connecting | ConnectionView::Up => (false, "", ""),
+        let (down, down_title, down_detail, down_note) = match &view.connection {
+            ConnectionView::Down { title, detail, note } => {
+                (true, title.as_str(), detail.as_str(), note.as_str())
+            }
+            ConnectionView::Connecting | ConnectionView::Up => (false, "", "", ""),
         };
         app.set_agent_down(down);
         app.set_down_title(down_title.into());
         app.set_down_detail(down_detail.into());
+        app.set_down_note(down_note.into());
 
         app.set_agent_line(view.footer.agent.text.as_str().into());
         app.set_agent_tone(tone(view.footer.agent.tone));

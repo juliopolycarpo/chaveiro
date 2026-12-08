@@ -116,9 +116,9 @@ pub fn refusal_words(doing: &str, error: &DaemonError) -> String {
         DaemonError::Refused(ControlError { code: ErrorCode::UnknownRequest, .. }) => format!(
             "Could not {doing}: the agent is older than this window. Restart it: `chaveiro stop`, then start `chaveiro-agent`."
         ),
-        DaemonError::Refused(ControlError { message, .. }) | DaemonError::Failed(message) => {
-            format!("Could not {doing}: {message}")
-        }
+        DaemonError::Refused(ControlError { message, .. })
+        | DaemonError::NoAnswer(message)
+        | DaemonError::Failed(message) => format!("Could not {doing}: {message}"),
     }
 }
 
@@ -489,6 +489,10 @@ mod tests {
         assert_eq!(
             refusal_words("sync", &DaemonError::Failed("broken pipe".into())),
             "Could not sync: broken pipe"
+        );
+        assert_eq!(
+            refusal_words("lock", &DaemonError::NoAnswer("no answer within 10s".into())),
+            "Could not lock: no answer within 10s"
         );
         assert_eq!(
             refusal_words("lock", &DaemonError::NotRunning { endpoint: "e".into() }),

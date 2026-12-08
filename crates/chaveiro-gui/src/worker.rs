@@ -11,12 +11,13 @@
 //! Plain threads and channels: there is no async runtime in the workspace.
 
 use std::sync::Arc;
-use std::sync::mpsc::{self, RecvTimeoutError, Sender};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, TryRecvError};
 use std::thread;
 use std::time::Duration;
 
 use chaveiro_proto::{
-    DaemonStatus, ErrorCode, Event as DaemonEvent, Request, Response, SshKey, SshKeyPolicy,
+    DaemonStatus, ErrorCode, Event as DaemonEvent, QUICK_ANSWER_WAIT, Request, Response, SshKey,
+    SshKeyPolicy,
 };
 
 use crate::activity::REQUESTED_RECORDS;
@@ -157,7 +158,13 @@ pub enum Event {
 
 /// Asks the daemon how it is doing, and returns the event that says so.
 pub fn poll_once(daemon: &dyn Daemon) -> Event {
-    match daemon.call(&Request::Status) {
+    event_of_status(daemon, daemon.call(&Request::Status))
+}
+
+/// The event that says how the daemon is doing, from its answer to `status`; the keys are
+/// asked for next.
+fn event_of_status(daemon: &dyn Daemon, status: Result<Response, DaemonError>) -> Event {
+    match status {
         Ok(Response::Status(status)) => {
             let keys = match daemon.call(&Request::SshKeys) {
                 Ok(Response::SshKeys { keys }) => Some(keys),
@@ -198,9 +205,26 @@ enum PollerControl {
     Cadence(Option<Duration>),
 }
 
+/// How long a poll waits for the agent's answer before the window says the agent does not
+/// answer: as long as a `chaveiro` command waits.
+pub const NO_ANSWER_AFTER: Duration = QUICK_ANSWER_WAIT;
+
+/// How long the window waits before it tries again when the agent took no connection in
+/// time: its pipe instances or its queue were all taken.
+pub const POLL_NO_CONNECTION: Duration = Duration::from_secs(60);
+
+/// How often a poll that waits for a late answer looks at what the window asked meanwhile.
+const LATE_ANSWER_CHECK: Duration = Duration::from_millis(250);
+
 /// A thread that polls the daemon. It polls once at start, then every cadence, and at once
 /// when asked. Without a cadence it polls only when asked, and sleeps meanwhile. It ends
 /// when the `Poller` is dropped.
+///
+/// A poll whose answer is [`NO_ANSWER_AFTER`] late reports [`DaemonError::NoAnswer`] and
+/// keeps waiting on the same connection, asking nothing more until the answer comes: on
+/// Windows every connection to an agent that hangs keeps one of its four pipe instances
+/// taken, which a poll every few seconds would use up. A poll that got no connection at all
+/// is tried again after [`POLL_NO_CONNECTION`].
 pub struct Poller {
     control: Sender<PollerControl>,
 }
@@ -216,24 +240,21 @@ impl Poller {
         sink: EventSink,
         cadence: Option<Duration>,
     ) -> Result<Self, String> {
+        Self::start_patient(daemon, sink, cadence, NO_ANSWER_AFTER)
+    }
+
+    /// As [`Poller::start`], saying the agent does not answer after `patience`.
+    fn start_patient(
+        daemon: Arc<dyn Daemon>,
+        sink: EventSink,
+        cadence: Option<Duration>,
+        patience: Duration,
+    ) -> Result<Self, String> {
         let (control, requests) = mpsc::channel();
+        let poll_loop = PollLoop { daemon, sink, requests, cadence, patience };
         thread::Builder::new()
             .name("chaveiro-gui-poll".to_owned())
-            .spawn(move || {
-                let mut cadence = cadence;
-                loop {
-                    sink(poll_once(daemon.as_ref()));
-                    let request = match cadence {
-                        Some(cadence) => requests.recv_timeout(cadence),
-                        None => requests.recv().map_err(|_| RecvTimeoutError::Disconnected),
-                    };
-                    match request {
-                        Ok(PollerControl::Now) | Err(RecvTimeoutError::Timeout) => {}
-                        Ok(PollerControl::Cadence(new)) => cadence = new,
-                        Err(RecvTimeoutError::Disconnected) => break,
-                    }
-                }
-            })
+            .spawn(move || poll_loop.run())
             .map_err(|error| format!("(poll thread): expected it to start | received: {error}"))?;
         Ok(Self { control })
     }
@@ -247,6 +268,97 @@ impl Poller {
     pub fn set_cadence(&self, cadence: Option<Duration>) {
         let _ = self.control.send(PollerControl::Cadence(cadence));
     }
+}
+
+/// The poll thread of a [`Poller`].
+struct PollLoop {
+    daemon: Arc<dyn Daemon>,
+    sink: EventSink,
+    requests: Receiver<PollerControl>,
+    cadence: Option<Duration>,
+    patience: Duration,
+}
+
+impl PollLoop {
+    fn run(mut self) {
+        loop {
+            let Some(event) = self.poll() else { return };
+            let no_connection =
+                matches!(&event, Event::Unreachable { error: DaemonError::NoAnswer(_) });
+            (self.sink)(event);
+            let wait = if no_connection { Some(POLL_NO_CONNECTION) } else { self.cadence };
+            let request = match wait {
+                Some(wait) => self.requests.recv_timeout(wait),
+                None => self.requests.recv().map_err(|_| RecvTimeoutError::Disconnected),
+            };
+            match request {
+                Ok(PollerControl::Now) | Err(RecvTimeoutError::Timeout) => {}
+                Ok(PollerControl::Cadence(new)) => self.cadence = new,
+                Err(RecvTimeoutError::Disconnected) => return,
+            }
+        }
+    }
+
+    /// One poll; `None` when the [`Poller`] was dropped while it waited.
+    fn poll(&mut self) -> Option<Event> {
+        let status = self.status_waiting_for_a_late_answer()?;
+        Some(event_of_status(self.daemon.as_ref(), status))
+    }
+
+    /// Asks for the status on a connection of its own, on a thread of its own. An answer
+    /// [`PollLoop::patience`] late is reported as [`DaemonError::NoAnswer`], and waited for
+    /// on the same connection; whatever the window asks meanwhile, a poll now or a new
+    /// cadence, opens no other one.
+    fn status_waiting_for_a_late_answer(&mut self) -> Option<Result<Response, DaemonError>> {
+        let (answered, answer) = mpsc::channel();
+        let daemon = Arc::clone(&self.daemon);
+        let asked =
+            thread::Builder::new().name("chaveiro-gui-status".to_owned()).spawn(move || {
+                let _ = answered.send(daemon.call_unbounded(&Request::Status));
+            });
+        if let Err(error) = asked {
+            return Some(Err(DaemonError::Failed(format!(
+                "(status thread): expected it to start | received: {error}"
+            ))));
+        }
+        let ended_unanswered = || {
+            Err(DaemonError::Failed(
+                "(status thread): expected an answer | received: the thread ended without one"
+                    .to_owned(),
+            ))
+        };
+        match answer.recv_timeout(self.patience) {
+            Ok(status) => return Some(status),
+            Err(RecvTimeoutError::Disconnected) => return Some(ended_unanswered()),
+            Err(RecvTimeoutError::Timeout) => {}
+        }
+        (self.sink)(Event::Unreachable { error: late_answer_error(self.patience) });
+        loop {
+            match answer.recv_timeout(LATE_ANSWER_CHECK) {
+                Ok(status) => return Some(status),
+                Err(RecvTimeoutError::Disconnected) => return Some(ended_unanswered()),
+                Err(RecvTimeoutError::Timeout) => {}
+            }
+            loop {
+                match self.requests.try_recv() {
+                    Ok(PollerControl::Cadence(new)) => self.cadence = new,
+                    Ok(PollerControl::Now) => {}
+                    Err(TryRecvError::Empty) => break,
+                    // The status thread ends with the answer or with the connection.
+                    Err(TryRecvError::Disconnected) => return None,
+                }
+            }
+        }
+    }
+}
+
+/// What the window says of an agent that has not answered `status` within `waited`.
+fn late_answer_error(waited: Duration) -> DaemonError {
+    DaemonError::NoAnswer(format!(
+        "(agent): expected an answer within {}s | received: none yet; if it hangs, \
+         `chaveiro stop --force` ends it",
+        waited.as_secs_f32()
+    ))
 }
 
 /// How long the [`Watcher`] waits before it subscribes again after a failure; it doubles
@@ -492,6 +604,144 @@ mod tests {
         poller.poll_now();
         assert!(matches!(events.recv_timeout(Duration::from_secs(5)), Ok(Event::Polled { .. })));
         drop(poller);
+    }
+
+    /// The `vault` fixture as an agent that hangs: it takes each connection, and holds every
+    /// `status` without an answer until [`HungDaemon::recover`]. It counts the `status`
+    /// requests, each of which would be a connection of its own.
+    struct HungDaemon {
+        fixture: Arc<FixtureDaemon>,
+        recovered: Mutex<bool>,
+        recovery: std::sync::Condvar,
+        status_requests: std::sync::atomic::AtomicUsize,
+    }
+
+    impl HungDaemon {
+        fn new() -> Arc<Self> {
+            Arc::new(Self {
+                fixture: fixture("vault"),
+                recovered: Mutex::new(false),
+                recovery: std::sync::Condvar::new(),
+                status_requests: std::sync::atomic::AtomicUsize::new(0),
+            })
+        }
+
+        /// The agent runs again and answers what it holds.
+        fn recover(&self) {
+            *self.recovered.lock().unwrap() = true;
+            self.recovery.notify_all();
+        }
+
+        fn status_requests(&self) -> usize {
+            self.status_requests.load(std::sync::atomic::Ordering::SeqCst)
+        }
+    }
+
+    impl Daemon for HungDaemon {
+        fn call(&self, request: &Request) -> Result<Response, DaemonError> {
+            if *request == Request::Status {
+                self.status_requests.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let mut recovered = self.recovered.lock().unwrap();
+                while !*recovered {
+                    recovered = self.recovery.wait(recovered).unwrap();
+                }
+            }
+            self.fixture.call(request)
+        }
+
+        fn watch(&self) -> Result<Box<dyn crate::daemon::EventFeed>, DaemonError> {
+            self.fixture.watch()
+        }
+    }
+
+    /// An agent whose every connection times out, as when all its pipe instances are
+    /// taken. It counts the attempts.
+    struct UnreachableDaemon {
+        attempts: std::sync::atomic::AtomicUsize,
+    }
+
+    impl Daemon for UnreachableDaemon {
+        fn call(&self, _request: &Request) -> Result<Response, DaemonError> {
+            self.attempts.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Err(DaemonError::NoAnswer("every pipe instance busy".to_owned()))
+        }
+
+        fn watch(&self) -> Result<Box<dyn crate::daemon::EventFeed>, DaemonError> {
+            Err(DaemonError::NoAnswer("every pipe instance busy".to_owned()))
+        }
+    }
+
+    #[test]
+    fn a_poll_of_an_agent_that_hangs_says_so_and_waits_on_its_one_connection() {
+        let daemon = HungDaemon::new();
+        let (sink, events) = channel_sink();
+        let poller = Poller::start_patient(
+            Arc::clone(&daemon) as Arc<dyn Daemon>,
+            sink,
+            Some(Duration::from_millis(20)),
+            Duration::from_millis(100),
+        )
+        .unwrap();
+
+        match next(&events) {
+            Event::Unreachable { error: DaemonError::NoAnswer(message) } => assert_eq!(
+                message,
+                "(agent): expected an answer within 0.1s | received: none yet; if it hangs, \
+                 `chaveiro stop --force` ends it"
+            ),
+            other => panic!("(late status): expected NoAnswer | received: {other:?}"),
+        }
+        // Neither the cadence nor a request opens another connection meanwhile.
+        poller.poll_now();
+        poller.set_cadence(Some(Duration::from_millis(10)));
+        poller.poll_now();
+        thread::sleep(Duration::from_millis(400));
+        assert_eq!(
+            daemon.status_requests(),
+            1,
+            "(agent that hangs): expected one status request kept waiting"
+        );
+
+        daemon.recover();
+        assert!(
+            matches!(next(&events), Event::Polled { .. }),
+            "(late answer): expected the poll to report it"
+        );
+        // Answering again, it is polled at the cadence the window set meanwhile.
+        assert!(matches!(next(&events), Event::Polled { .. }));
+        assert!(daemon.status_requests() >= 2, "(after the answer): expected polls to resume");
+    }
+
+    #[test]
+    fn a_poll_that_got_no_connection_is_tried_again_after_the_long_interval() {
+        let daemon =
+            Arc::new(UnreachableDaemon { attempts: std::sync::atomic::AtomicUsize::new(0) });
+        let (sink, events) = channel_sink();
+        let poller = Poller::start(
+            Arc::clone(&daemon) as Arc<dyn Daemon>,
+            sink,
+            Some(Duration::from_millis(20)),
+        )
+        .unwrap();
+
+        assert!(matches!(next(&events), Event::Unreachable { error: DaemonError::NoAnswer(_) }));
+        assert!(
+            events.recv_timeout(Duration::from_millis(300)).is_err(),
+            "(no connection): expected no poll at the 20 ms cadence"
+        );
+        assert_eq!(daemon.attempts.load(std::sync::atomic::Ordering::SeqCst), 1);
+        // Asked by the window, it tries at once.
+        poller.poll_now();
+        assert!(matches!(next(&events), Event::Unreachable { error: DaemonError::NoAnswer(_) }));
+    }
+
+    #[test]
+    fn a_late_answer_names_the_wait_and_the_way_out() {
+        assert_eq!(
+            late_answer_error(Duration::from_secs(10)).to_string(),
+            "(agent): expected an answer within 10s | received: none yet; if it hangs, \
+             `chaveiro stop --force` ends it"
+        );
     }
 
     #[test]

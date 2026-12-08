@@ -25,6 +25,9 @@ pub enum DaemonError {
     },
     /// The agent answered that it did not carry the request out.
     Refused(ControlError),
+    /// The agent took no connection, or gave no answer, in the time a client waits for
+    /// one: it hangs, or is suspended. The message names what was waited for.
+    NoAnswer(String),
     /// The connection failed, or the answer could not be read.
     Failed(String),
 }
@@ -39,7 +42,7 @@ impl fmt::Display for DaemonError {
                 )
             }
             Self::Refused(error) => write!(f, "{error}"),
-            Self::Failed(message) => f.write_str(message),
+            Self::NoAnswer(message) | Self::Failed(message) => f.write_str(message),
         }
     }
 }
@@ -57,6 +60,19 @@ pub trait Daemon: Send + Sync {
     ///
     /// See [`DaemonError`].
     fn call(&self, request: &Request) -> Result<Response, DaemonError>;
+
+    /// As [`Daemon::call`], but once connected it waits for the answer as long as it
+    /// takes. For the window's poll, which says by itself when the agent is late and then
+    /// keeps waiting on this one connection: on Windows each new connection to an agent
+    /// that hangs keeps one of its four pipe instances taken.
+    ///
+    /// # Errors
+    ///
+    /// See [`DaemonError`]: [`DaemonError::NoAnswer`] when the agent takes no connection in
+    /// time.
+    fn call_unbounded(&self, request: &Request) -> Result<Response, DaemonError> {
+        self.call(request)
+    }
 
     /// Subscribes to the daemon's events on a connection of its own. A daemon older than
     /// events refuses with [`chaveiro_proto::ErrorCode::UnknownRequest`].
@@ -100,6 +116,14 @@ impl ControlDaemon {
 }
 
 impl ControlDaemon {
+    /// A connection to the agent, which waits for each answer as long as it takes. The
+    /// connection itself is bounded by [`chaveiro_platform::ipc::CONNECT_WAIT`].
+    fn connect_unbounded(&self) -> Result<Client<Stream>, DaemonError> {
+        Stream::connect(&self.endpoint)
+            .map(Client::new)
+            .map_err(|error| connect_error(&self.endpoint, &error))
+    }
+
     /// A connection to the agent that gives up on a late answer, so that a hung agent
     /// does not hold a thread of the window forever. A request that waits on the user has
     /// no bound: see [`chaveiro_proto::AnswerWait`].
@@ -124,9 +148,15 @@ impl Daemon for ControlDaemon {
         self.connect()?.call(request).map_err(call_error)
     }
 
+    fn call_unbounded(&self, request: &Request) -> Result<Response, DaemonError> {
+        self.connect_unbounded()?.call(request).map_err(call_error)
+    }
+
     fn watch(&self) -> Result<Box<dyn EventFeed>, DaemonError> {
-        // Only the answer to the subscription is bounded: events come when they come.
-        let watch = self.connect()?.watch().map_err(call_error)?;
+        // Not bounded, the answer to the subscription included: events come when they
+        // come. A subscription that gave up on a hung agent and tried again would take one
+        // more of its pipe instances each time; this one waits on the connection it has.
+        let watch = self.connect_unbounded()?.watch().map_err(call_error)?;
         Ok(Box::new(ControlEventFeed { watch }))
     }
 }
@@ -134,6 +164,7 @@ impl Daemon for ControlDaemon {
 fn call_error(error: CallError) -> DaemonError {
     match error {
         CallError::Refused(refusal) => DaemonError::Refused(refusal),
+        no_answer @ CallError::NoAnswer { .. } => DaemonError::NoAnswer(no_answer.to_string()),
         other => DaemonError::Failed(other.to_string()),
     }
 }
@@ -164,7 +195,7 @@ fn connect_error(endpoint: &Endpoint, error: &io::Error) -> DaemonError {
             DaemonError::NotRunning { endpoint: endpoint.to_string() }
         }
         // The error names the endpoint and the wait.
-        io::ErrorKind::TimedOut => DaemonError::Failed(format!(
+        io::ErrorKind::TimedOut => DaemonError::NoAnswer(format!(
             "{error}; if the agent hangs, `chaveiro stop --force` ends it"
         )),
         _ => DaemonError::Failed(format!(
@@ -223,37 +254,84 @@ mod tests {
         assert!(matches!(connect_error(&endpoint, &refused), DaemonError::NotRunning { .. }));
         let busy = io::Error::new(io::ErrorKind::TimedOut, "every pipe instance busy");
         assert_eq!(
-            connect_error(&endpoint, &busy).to_string(),
-            "every pipe instance busy; if the agent hangs, `chaveiro stop --force` ends it"
+            connect_error(&endpoint, &busy),
+            DaemonError::NoAnswer(
+                "every pipe instance busy; if the agent hangs, `chaveiro stop --force` ends it"
+                    .to_owned()
+            ),
+            "(connect timed out): expected the agent taken for one that does not answer"
         );
     }
 
     #[test]
-    fn a_call_goes_through_a_bounded_connection_and_returns_the_answer() {
-        let endpoint = if cfg!(windows) {
-            Endpoint::NamedPipe(format!("chaveiro-gui-test-bounded-{}", std::process::id()))
-        } else {
-            Endpoint::UnixSocket(
-                std::env::temp_dir()
-                    .join(format!("chaveiro-gui-test-bounded-{}", std::process::id()))
-                    .join("control.sock"),
-            )
+    fn a_late_answer_is_no_answer_and_other_call_errors_are_failures() {
+        let late = CallError::NoAnswer {
+            daemon: r"\\.\pipe\chaveiro-control".to_owned(),
+            waited: std::time::Duration::from_secs(10),
         };
-        let listener = chaveiro_platform::ipc::Listener::bind(&endpoint).unwrap();
-        let answering_daemon = std::thread::spawn(move || {
+        let message = late.to_string();
+        assert_eq!(call_error(late), DaemonError::NoAnswer(message));
+        assert!(
+            matches!(call_error(CallError::Closed), DaemonError::Failed(_)),
+            "(closed connection): expected a failure"
+        );
+        let refusal = ControlError::new(ErrorCode::NotApproved, "denied");
+        assert_eq!(call_error(CallError::Refused(refusal.clone())), DaemonError::Refused(refusal));
+    }
+
+    /// An endpoint of this test process, named after `label`.
+    fn test_endpoint(label: &str) -> Endpoint {
+        let name = format!("chaveiro-gui-test-{label}-{}", std::process::id());
+        if cfg!(windows) {
+            Endpoint::NamedPipe(name)
+        } else {
+            Endpoint::UnixSocket(std::env::temp_dir().join(name).join("control.sock"))
+        }
+    }
+
+    /// A daemon on `endpoint` that answers one `request` with `answer`.
+    fn answer_once(
+        endpoint: &Endpoint,
+        request: Request,
+        answer: Response,
+    ) -> std::thread::JoinHandle<()> {
+        let listener = chaveiro_platform::ipc::Listener::bind(endpoint).unwrap();
+        std::thread::spawn(move || {
             let mut connection = io::BufReader::new(listener.accept().unwrap());
-            let request = chaveiro_proto::read_request(&mut connection).unwrap().unwrap();
-            assert_eq!(request.unwrap().request, Request::Stop);
-            chaveiro_proto::write_response(connection.get_mut(), &Response::Stopping).unwrap();
-        });
+            let received = chaveiro_proto::read_request(&mut connection).unwrap().unwrap();
+            assert_eq!(received.unwrap().request, request);
+            chaveiro_proto::write_response(connection.get_mut(), &answer).unwrap();
+        })
+    }
+
+    fn remove_test_endpoint(endpoint: &Endpoint) {
+        if let Endpoint::UnixSocket(path) = endpoint {
+            let _ = std::fs::remove_dir_all(path.parent().unwrap());
+        }
+    }
+
+    #[test]
+    fn a_call_goes_through_a_bounded_connection_and_returns_the_answer() {
+        let endpoint = test_endpoint("bounded");
+        let answering_daemon = answer_once(&endpoint, Request::Stop, Response::Stopping);
 
         let answer = ControlDaemon::new(endpoint.clone()).call(&Request::Stop);
 
         answering_daemon.join().unwrap();
         assert_eq!(answer, Ok(Response::Stopping));
-        if let Endpoint::UnixSocket(path) = &endpoint {
-            let _ = std::fs::remove_dir_all(path.parent().unwrap());
-        }
+        remove_test_endpoint(&endpoint);
+    }
+
+    #[test]
+    fn an_unbounded_call_returns_the_answer() {
+        let endpoint = test_endpoint("unbounded");
+        let answering_daemon = answer_once(&endpoint, Request::Stop, Response::Stopping);
+
+        let answer = ControlDaemon::new(endpoint.clone()).call_unbounded(&Request::Stop);
+
+        answering_daemon.join().unwrap();
+        assert_eq!(answer, Ok(Response::Stopping));
+        remove_test_endpoint(&endpoint);
     }
 
     #[test]
@@ -261,6 +339,7 @@ mod tests {
         let refusal = DaemonError::Refused(ControlError::new(ErrorCode::NotApproved, "denied"));
         assert_eq!(refusal.to_string(), "denied");
         assert_eq!(DaemonError::Failed("broken".into()).to_string(), "broken");
+        assert_eq!(DaemonError::NoAnswer("late".into()).to_string(), "late");
         let absent = DaemonError::NotRunning { endpoint: "/run/x.sock".into() };
         assert_eq!(
             absent.to_string(),

@@ -125,7 +125,9 @@ chaveiro: (agent at \\.\pipe\chaveiro-control): expected an answer within 10s | 
 
 On Windows, each command that gave up keeps one of the agent's four pipe instances taken
 until the agent disconnects it, which a hung agent never does. After four, the next command
-finds no free instance and says so after 10 seconds. Only ending the agent frees them.
+finds no free instance and says so after 10 seconds. Only ending the agent frees them. An
+open [window](window.md#when-the-agent-does-not-answer) takes one of them at most: once its
+request goes unanswered, it waits on that connection instead of asking again.
 
 `chaveiro stop` needs the agent to answer. `chaveiro stop --force` asks the same way, and
 ends the agent's process when the agent does not answer within 5 seconds, or says it is

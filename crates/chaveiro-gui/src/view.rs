@@ -39,6 +39,8 @@ pub enum ConnectionView {
         title: String,
         /// What to do about it.
         detail: String,
+        /// What the window does meanwhile, in a quiet line under it.
+        note: String,
     },
 }
 

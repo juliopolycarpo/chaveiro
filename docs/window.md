@@ -274,6 +274,17 @@ of a second, for all subscribers together, for it to be written. With the keyboa
 window also reads the status once a minute, to keep "synced 5 minutes ago" and the keys' remaining time current. An agent older
 than events gets asked every 3 seconds, or every 15 without the keyboard.
 
+## When the agent does not answer
+
+An agent that takes the window's request and gives no answer within 10 seconds, because it
+hangs or is suspended, gets the screen "The agent does not answer", which names
+`chaveiro stop --force` to end it; the sidebar says "Agent not answering". The window then
+waits for that answer on the same connection and asks nothing more, whatever you click: on
+Windows each connection to an agent that hangs keeps one of its pipe instances taken, and
+the `chaveiro` commands need them. When the answer comes, the window picks up where it
+was. An agent that takes no connection at all, its instances taken, is tried again once a
+minute.
+
 ## Trying it without an agent
 
 `chaveiro-gui --fixture <dir>` runs the window on canned data instead of the agent. The

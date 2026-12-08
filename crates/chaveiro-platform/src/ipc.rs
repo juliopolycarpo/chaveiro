@@ -81,6 +81,43 @@ impl Stream {
     pub fn peer_has_hung_up(&self) -> bool {
         self.inner.peer_has_hung_up()
     }
+
+    /// A handle that ends this stream's I/O from another thread. See [`Interrupter`].
+    ///
+    /// # Errors
+    ///
+    /// The system could not duplicate the socket or pipe handle.
+    pub fn interrupter(&self) -> io::Result<Interrupter> {
+        self.inner.interrupter().map(|inner| Interrupter { inner })
+    }
+}
+
+/// Ends the I/O of one [`Stream`] from another thread.
+///
+/// A thread blocked reading a connection whose peer stays silent cannot be woken by
+/// dropping the stream: the thread owns it. [`Interrupter::interrupt`] makes the read or
+/// write in progress fail, and every later one, with [`io::ErrorKind::ConnectionAborted`].
+///
+/// The interrupter holds a duplicate of the connection, so the peer sees it closed only
+/// once both the stream and its interrupters are dropped.
+#[derive(Debug)]
+pub struct Interrupter {
+    inner: sys::Interrupter,
+}
+
+impl Interrupter {
+    /// Makes the stream's pending and later I/O fail. Calling it again changes nothing.
+    pub fn interrupt(&self) {
+        self.inner.interrupt();
+    }
+}
+
+/// The error of any I/O on a stream after [`Interrupter::interrupt`].
+fn interrupted_error() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::ConnectionAborted,
+        "(stream): expected an open connection | received: interrupted by this process",
+    )
 }
 
 impl Read for Stream {
@@ -260,6 +297,75 @@ pub(crate) mod tests {
         };
         assert_eq!(Listener::bind(&foreign).unwrap_err().kind(), io::ErrorKind::Unsupported);
         assert_eq!(Stream::connect(&foreign).unwrap_err().kind(), io::ErrorKind::Unsupported);
+    }
+
+    /// A connected pair whose client never writes: a read on the server end blocks.
+    fn silent_pair(label: &str) -> (Endpoint, Listener, Stream, Stream) {
+        let endpoint = unique_endpoint(label);
+        let listener = Listener::bind(&endpoint).unwrap();
+        let client = Stream::connect(&endpoint).unwrap();
+        let server = listener.accept().unwrap();
+        (endpoint, listener, client, server)
+    }
+
+    fn assert_interrupted<T: std::fmt::Debug>(what: &str, result: io::Result<T>) {
+        let error = result.expect_err("expected the I/O to fail");
+        assert_eq!(
+            error.kind(),
+            io::ErrorKind::ConnectionAborted,
+            "({what}): expected ConnectionAborted | received: {error:?}"
+        );
+    }
+
+    #[test]
+    fn interrupt_ends_a_blocked_read_and_every_later_one() {
+        let (endpoint, _listener, _client, server) = silent_pair("interrupt");
+        let interrupter = server.interrupter().unwrap();
+        let (started, blocked) = std::sync::mpsc::channel();
+        let reader = thread::spawn(move || {
+            let mut server = server;
+            started.send(()).unwrap();
+            let mut byte = [0_u8; 1];
+            let result = server.read(&mut byte);
+            (result, server)
+        });
+        blocked.recv().unwrap();
+        // Give the reader time to enter the system call; the interrupt must work either way.
+        thread::sleep(Duration::from_millis(50));
+
+        let interrupted_at = Instant::now();
+        interrupter.interrupt();
+        let (result, mut server) = reader.join().unwrap();
+        assert!(
+            interrupted_at.elapsed() < Duration::from_secs(2),
+            "(blocked read): expected it to end within 2s | received: {:?}",
+            interrupted_at.elapsed()
+        );
+        assert_interrupted("pending read", result);
+        assert_interrupted("later read", server.read(&mut [0_u8; 1]));
+        assert_interrupted("later write", server.write(b"x"));
+        // A second call is harmless.
+        interrupter.interrupt();
+        remove(&endpoint);
+    }
+
+    #[test]
+    fn interrupt_before_any_io_makes_the_first_read_fail_at_once() {
+        let (endpoint, _listener, _client, mut server) = silent_pair("interrupt-early");
+        server.interrupter().unwrap().interrupt();
+        assert_interrupted("first read", server.read(&mut [0_u8; 1]));
+        remove(&endpoint);
+    }
+
+    #[test]
+    fn peer_sees_the_hang_up_once_the_interrupted_stream_is_gone() {
+        let (endpoint, _listener, client, server) = silent_pair("interrupt-hangup");
+        let interrupter = server.interrupter().unwrap();
+        interrupter.interrupt();
+        drop(server);
+        drop(interrupter);
+        wait_until("the client to see the server gone", || client.peer_has_hung_up());
+        remove(&endpoint);
     }
 
     #[test]

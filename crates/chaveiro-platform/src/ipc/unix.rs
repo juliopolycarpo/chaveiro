@@ -6,14 +6,17 @@
 
 use std::fs::{self, DirBuilder, Permissions};
 use std::io::{self, Read, Write};
+use std::net::Shutdown;
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use chaveiro_peercred::Peer;
 
-use super::unsupported_endpoint;
+use super::{interrupted_error, unsupported_endpoint};
 use crate::paths::Endpoint;
 
 /// The effective user id of this process.
@@ -89,7 +92,7 @@ impl Listener {
     }
 
     pub(super) fn accept(&self) -> io::Result<Stream> {
-        self.listener.accept().map(|(stream, _address)| Stream { stream })
+        self.listener.accept().map(|(stream, _address)| Stream::new(stream))
     }
 }
 
@@ -135,9 +138,39 @@ pub(crate) fn prepare_private_directory(directory: &Path) -> io::Result<()> {
 #[derive(Debug)]
 pub(super) struct Stream {
     stream: UnixStream,
+    /// Set by an [`Interrupter`]. Checked around every call, because a shut-down socket
+    /// reads as a clean end of stream, not as a failure.
+    interrupted: Arc<AtomicBool>,
 }
 
 impl Stream {
+    fn new(stream: UnixStream) -> Self {
+        Self { stream, interrupted: Arc::default() }
+    }
+
+    /// Runs one read or write, failing it when the stream was interrupted before or
+    /// during the call.
+    fn unless_interrupted<T>(
+        &mut self,
+        io: impl FnOnce(&mut UnixStream) -> io::Result<T>,
+    ) -> io::Result<T> {
+        if self.interrupted.load(Ordering::SeqCst) {
+            return Err(interrupted_error());
+        }
+        let result = io(&mut self.stream);
+        if self.interrupted.load(Ordering::SeqCst) {
+            return Err(interrupted_error());
+        }
+        result
+    }
+
+    pub(super) fn interrupter(&self) -> io::Result<Interrupter> {
+        Ok(Interrupter {
+            socket: self.stream.try_clone()?,
+            interrupted: Arc::clone(&self.interrupted),
+        })
+    }
+
     pub(super) fn connect(endpoint: &Endpoint) -> io::Result<Self> {
         let path = socket_path(endpoint)?;
         let stream = UnixStream::connect(path)?;
@@ -162,7 +195,7 @@ impl Stream {
                 ),
             ));
         }
-        Ok(Self { stream })
+        Ok(Self::new(stream))
     }
 
     pub(super) fn peer(&self) -> io::Result<Peer> {
@@ -180,15 +213,31 @@ impl Stream {
     }
 }
 
+#[derive(Debug)]
+pub(super) struct Interrupter {
+    /// A second descriptor of the same socket: shutting it down wakes a thread blocked on
+    /// the first.
+    socket: UnixStream,
+    interrupted: Arc<AtomicBool>,
+}
+
+impl Interrupter {
+    pub(super) fn interrupt(&self) {
+        // The flag first: a call that the shutdown ends sees it set when it returns.
+        self.interrupted.store(true, Ordering::SeqCst);
+        let _ = self.socket.shutdown(Shutdown::Both);
+    }
+}
+
 impl Read for Stream {
     fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
-        self.stream.read(buffer)
+        self.unless_interrupted(|stream| stream.read(buffer))
     }
 }
 
 impl Write for Stream {
     fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
-        self.stream.write(buffer)
+        self.unless_interrupted(|stream| stream.write(buffer))
     }
 
     fn flush(&mut self) -> io::Result<()> {
@@ -198,8 +247,6 @@ impl Write for Stream {
 
 #[cfg(test)]
 mod tests {
-    use std::net::Shutdown;
-
     use super::*;
     use crate::ipc::tests::{remove, unique_endpoint};
 

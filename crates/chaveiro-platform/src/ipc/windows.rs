@@ -14,7 +14,7 @@ use std::io::{self, Read, Write};
 use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::io::{AsHandle, AsRawHandle, FromRawHandle, OwnedHandle};
 use std::ptr;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
@@ -35,12 +35,13 @@ use windows_sys::Win32::Security::{
 use windows_sys::Win32::Storage::FileSystem::{
     FILE_FLAG_FIRST_PIPE_INSTANCE, PIPE_ACCESS_DUPLEX, SECURITY_IDENTIFICATION,
 };
+use windows_sys::Win32::System::IO::CancelIoEx;
 use windows_sys::Win32::System::Pipes::{
     ConnectNamedPipe, CreateNamedPipeW, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS,
     PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES, PIPE_WAIT, PeekNamedPipe, WaitNamedPipeW,
 };
 
-use super::unsupported_endpoint;
+use super::{interrupted_error, unsupported_endpoint};
 use crate::paths::Endpoint;
 use crate::win32::{CurrentUser, LocalAllocation, last_error, wide};
 
@@ -210,7 +211,7 @@ impl Listener {
         let instance = accepted.recv().map_err(|_| {
             io::Error::new(io::ErrorKind::BrokenPipe, "the pipe listener has stopped")
         })??;
-        Ok(Stream { pipe: File::from(instance) })
+        Ok(Stream::new(File::from(instance)))
     }
 }
 
@@ -234,12 +235,54 @@ impl Drop for Listener {
     }
 }
 
+/// What an [`Interrupter`] shares with its stream.
+#[derive(Debug, Default)]
+struct IoGuard {
+    /// Set once by the interrupter; no I/O starts after it.
+    stopped: AtomicBool,
+    /// Reads and writes in progress on the stream.
+    in_progress: AtomicUsize,
+}
+
 #[derive(Debug)]
 pub(super) struct Stream {
     pipe: File,
+    guard: Arc<IoGuard>,
 }
 
 impl Stream {
+    fn new(pipe: File) -> Self {
+        Self { pipe, guard: Arc::default() }
+    }
+
+    /// Runs one read or write so that an interrupter can end it.
+    ///
+    /// The call is counted before `stopped` is checked, and the interrupter sets `stopped`
+    /// before it looks at the count. With sequentially consistent ordering one of the two
+    /// sees the other: either this call fails without starting, or the interrupter keeps
+    /// cancelling until the call has returned.
+    fn unless_interrupted<T>(
+        &mut self,
+        io: impl FnOnce(&mut File) -> io::Result<T>,
+    ) -> io::Result<T> {
+        self.guard.in_progress.fetch_add(1, Ordering::SeqCst);
+        let result = if self.guard.stopped.load(Ordering::SeqCst) {
+            Err(interrupted_error())
+        } else {
+            io(&mut self.pipe)
+        };
+        self.guard.in_progress.fetch_sub(1, Ordering::SeqCst);
+        // A cancelled call fails with ERROR_OPERATION_ABORTED; report it like any other.
+        if self.guard.stopped.load(Ordering::SeqCst) { Err(interrupted_error()) } else { result }
+    }
+
+    pub(super) fn interrupter(&self) -> io::Result<Interrupter> {
+        Ok(Interrupter {
+            pipe: OwnedHandle::from(self.pipe.try_clone()?),
+            guard: Arc::clone(&self.guard),
+        })
+    }
+
     pub(super) fn connect(endpoint: &Endpoint) -> io::Result<Self> {
         let path = pipe_path(endpoint)?;
         let wide_path = wide(&path);
@@ -266,7 +309,7 @@ impl Stream {
             }
         };
         ensure_owned_by_current_user(&pipe)?;
-        Ok(Self { pipe })
+        Ok(Self::new(pipe))
     }
 
     pub(super) fn peer(&self) -> io::Result<Peer> {
@@ -333,19 +376,42 @@ fn ensure_owned_by_current_user(pipe: &File) -> io::Result<()> {
     Ok(())
 }
 
+#[derive(Debug)]
+pub(super) struct Interrupter {
+    /// A duplicate of the stream's handle. Cancelling I/O through it cancels what was
+    /// started through the original: both name the same open pipe.
+    pipe: OwnedHandle,
+    guard: Arc<IoGuard>,
+}
+
+impl Interrupter {
+    pub(super) fn interrupt(&self) {
+        self.guard.stopped.store(true, Ordering::SeqCst);
+        // A call counted just before `stopped` was set may not have reached the system
+        // yet, and a cancel finds nothing to cancel then: repeat until it has returned.
+        while self.guard.in_progress.load(Ordering::SeqCst) > 0 {
+            // SAFETY: the handle is open for as long as `self`; a null OVERLAPPED cancels
+            // every pending I/O this process started on the pipe, synchronous reads
+            // included. Its result does not matter: the loop checks what it achieved.
+            unsafe { CancelIoEx(self.pipe.as_raw_handle(), ptr::null()) };
+            thread::sleep(Duration::from_millis(1));
+        }
+    }
+}
+
 impl Read for Stream {
     fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
-        match self.pipe.read(buffer) {
+        self.unless_interrupted(|pipe| match pipe.read(buffer) {
             // The other end closed: that is end of stream, as on a socket.
             Err(error) if error.kind() == io::ErrorKind::BrokenPipe => Ok(0),
             other => other,
-        }
+        })
     }
 }
 
 impl Write for Stream {
     fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
-        self.pipe.write(buffer)
+        self.unless_interrupted(|pipe| pipe.write(buffer))
     }
 
     fn flush(&mut self) -> io::Result<()> {

@@ -78,7 +78,8 @@ target/release/chaveiro vault get GitHub totp
 - [Command line](docs/command-line.md): `chaveiro-agent`, `chaveiro`, the audit log.
 - [The approval dialog](docs/approval-dialog.md): what it shows, how it behaves, how to
   replace it.
-- [WSL](docs/wsl.md): using the Windows agent from `ssh` inside WSL 2.
+- [WSL](docs/wsl.md): using the Windows agent from `ssh` inside WSL 2, set up with
+  `chaveiro-wsl install`.
 - [Security](docs/security.md): what chaveiro protects against, what it does not, and how
   the agent protects itself.
 

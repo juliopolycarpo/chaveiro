@@ -41,63 +41,81 @@ path = "~/.ssh/id_ed25519_git"
 origins = ["local", "wsl"]
 ```
 
-Start the listener, naming the relay by its path inside WSL:
+Then, inside WSL:
 
 ```sh
-chaveiro-wsl --relay /mnt/c/Users/you/chaveiro/chaveiro-wsl.exe
+chaveiro-wsl install
 ```
 
-`CHAVEIRO_WSL_RELAY` does the same as `--relay`. The listener takes the socket the Linux
-agent would use, `$XDG_RUNTIME_DIR/chaveiro/agent.sock`; `--socket <path>` picks another.
-`--pipe-prefix <name>` reaches an agent started with `CHAVEIRO_PIPE_PREFIX`: Windows
-variables do not cross into WSL, so the listener passes it to the relay.
-
-Point `ssh` at the socket, in `~/.ssh/config`:
+It writes the systemd user service `chaveiro-wsl.service`, starts it now and with the
+distribution from then on, and prints the lines to point `ssh` at its socket:
 
 ```
 Host *
     IdentityAgent /run/user/1000/chaveiro/agent.sock
 ```
 
-or for every program of the shell, in `~/.bashrc`:
+in `~/.ssh/config`, or for every program of the shell, in `~/.bashrc`:
 
 ```sh
-export SSH_AUTH_SOCK="$XDG_RUNTIME_DIR/chaveiro/agent.sock"
+export SSH_AUTH_SOCK=/run/user/1000/chaveiro/agent.sock
 ```
 
 `ssh-add -l` lists the agent's keys.
 
-## Start it with the distribution
+`install` needs systemd in the distribution (`[boot] systemd=true` in `/etc/wsl.conf`) and
+WSL 2.5.7 or later (`wsl.exe --version`), the first release that lets a systemd unit start a
+Windows program. It refuses, saying what to change, outside WSL or with interop turned off.
 
-With systemd enabled in the distribution, a user unit starts the listener. Starting a
-Windows program from a systemd unit needs WSL 2.5.7 or later (`wsl.exe --version`).
+It finds the relay in `--relay <path>`, then `CHAVEIRO_WSL_RELAY`, then on `PATH`: WSL
+appends the Windows `PATH`, so a `chaveiro-wsl.exe` in a directory listed there is found
+without naming it. The service gets the absolute path it found. The listener takes the
+socket the Linux agent would use, `$XDG_RUNTIME_DIR/chaveiro/agent.sock`; `--socket <path>`
+picks another. `--pipe-prefix <name>` reaches an agent started with `CHAVEIRO_PIPE_PREFIX`:
+Windows variables do not cross into WSL, so the listener passes it to the relay.
 
-`~/.config/systemd/user/chaveiro-wsl.service`:
+Run `install` again to change any of these, or after moving either program: it replaces
+the service and restarts the listener.
+
+```sh
+chaveiro-wsl status      # the service, what it runs, and whether the agent answers
+chaveiro-wsl uninstall   # stops the listener and removes the service
+journalctl --user -u chaveiro-wsl     # what the listener and the relay report
+```
+
+## What install writes
+
+`~/.config/systemd/user/chaveiro-wsl.service` (`$XDG_CONFIG_HOME` when set), with the
+paths it found:
 
 ```ini
 [Unit]
 Description=chaveiro WSL relay
+Documentation=https://github.com/juliopolycarpo/chaveiro
 
 [Service]
-ExecStart=%h/.local/bin/chaveiro-wsl --relay /mnt/c/Users/you/chaveiro/chaveiro-wsl.exe
-# The user manager does not get WSL's variables: name the distribution for the dialog.
-Environment=WSL_DISTRO_NAME=Ubuntu
+ExecStart="/home/you/.local/bin/chaveiro-wsl" "--relay" "/mnt/c/Users/you/chaveiro/chaveiro-wsl.exe" "--socket" "/run/user/1000/chaveiro/agent.sock"
+Environment="WSL_DISTRO_NAME=Ubuntu"
 Restart=on-failure
+# 2: the command line was not understood. 3: something already listens on the socket.
+RestartPreventExitStatus=2 3
 
 [Install]
 WantedBy=default.target
 ```
 
-```sh
-systemctl --user daemon-reload
-systemctl --user enable --now chaveiro-wsl.service
-journalctl --user -u chaveiro-wsl     # what the listener and the relay report
-```
+then runs `systemctl --user daemon-reload`, `enable` and `restart`. Every word of
+`ExecStart=` is quoted, with `%` and `$` doubled where systemd would expand them.
 
-Without `WSL_DISTRO_NAME` the dialog says `WSL` without a name and the audit log records
-`wsl`. A listener started from a shell, rather than by systemd, works only while that
-terminal's `wsl.exe` session stays open: when it ends, the relay exits and every relay the
-listener starts after that exits at once.
+The user manager does not get WSL's variables, so `install` copies `WSL_DISTRO_NAME` into
+the unit for the dialog. Without it, `install` warns, the dialog says `WSL` without a name
+and the audit log records `wsl`.
+
+You can write the same unit by hand, or run the listener in a terminal with the same
+options: `chaveiro-wsl --relay /mnt/c/Users/you/chaveiro/chaveiro-wsl.exe`. A listener
+started from a shell, rather than by systemd, works only while that terminal's `wsl.exe`
+session stays open: when it ends, the relay exits and every relay the listener starts after
+that exits at once.
 
 ## When something is off
 

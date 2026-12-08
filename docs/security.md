@@ -68,6 +68,27 @@ Refused always:
 - At most 128 connections are served at once, and a request whose client hangs up closes its
   dialog.
 
+## WSL
+
+A request that comes through the [WSL relay](wsl.md) has the origin `wsl`. It is weaker
+than `local`, which is why no key allows it unless its `origins` say so:
+
+- Any Windows program running as you can start programs inside WSL, and can open the
+  agent's WSL pipe itself. The pipe admits your account only, like the agent's own, but
+  it cannot tell the relay from another program of yours.
+- The program named in the dialog for a WSL request, its parents and the distribution are
+  what the listener inside WSL reports. The agent cannot check them against the kernel,
+  as it does for a local process. They are shown and recorded as reported, they scope
+  "allow this process", and they never allow a request by themselves: the key's gate
+  still applies.
+- The agent bounds what the listener reports and strips control and direction characters
+  from it, so a name cannot break or disguise the dialog's lines.
+- Inside WSL, the listener's socket sits in a directory only you can enter, as the Linux
+  agent's does. Root in the distribution can reach it.
+
+Hanging up still works across the relay: when the program inside WSL gives up while the
+dialog is open, the relay drops its connection to the agent and the dialog closes.
+
 ## The vault
 
 - The master password is typed in the dialog and goes to the agent only. No command sees

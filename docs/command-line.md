@@ -234,6 +234,7 @@ start when it cannot write the log.
 | `outcome` | `allowed`, `denied` (you said no or did not answer), `refused` (a rule said no before you were asked), `failed` |
 | `reason` | Why, for anything but a plain success: `origin-not-allowed`, `user-denied`, `timeout`, `wrong-secret`, `sha1-refused`, `agent-is-read-only`, `ssh-private-key`, `unknown-item`, `ambiguous-item`, `unknown-field`, `field-absent`, ... |
 | `approval` | `none`, `confirm`, `passphrase`, `master-password`, `master-password+code` (a login with a second step), `burst` |
+| `origin` | `local`, `wsl:<distribution>` (`wsl` from a relay that names none), `unknown`, `forwarded:<host>` |
 
 A `reveal` entry names the item in `subject`, its id in `subject_id` and the field in
 `purpose`; the value is never written.

@@ -10,10 +10,12 @@ gone a moment later.
   commit or tag?", "Reveal the password of “GitHub”?".
 - **The key**: its name, type and where it lives. For a field of the vault, the item and
   the field.
-- **From**: this computer, or the host the request was forwarded through.
+- **From**: this computer, a WSL distribution (`WSL · Ubuntu`), or the host the request was
+  forwarded through.
 - **Asked by**: the program that connected and up to three of the programs that started it
   (`ssh ← git ← code`). For a forwarded request the line reads **Carried by** and names the
-  local `ssh`; the remote program is not visible to the agent.
+  local `ssh`; the remote program is not visible to the agent. For a request from WSL it is
+  the program inside WSL, as the [WSL listener](wsl.md) reports it.
 - **A warning band** when the request is forwarded, when its origin cannot be told, or when
   the data to sign is not something an SSH client produces.
 

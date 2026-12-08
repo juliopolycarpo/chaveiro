@@ -78,6 +78,7 @@ target/release/chaveiro vault get GitHub totp
 - [Command line](docs/command-line.md): `chaveiro-agent`, `chaveiro`, the audit log.
 - [The approval dialog](docs/approval-dialog.md): what it shows, how it behaves, how to
   replace it.
+- [WSL](docs/wsl.md): using the Windows agent from `ssh` inside WSL 2.
 - [Security](docs/security.md): what chaveiro protects against, what it does not, and how
   the agent protects itself.
 
@@ -92,7 +93,8 @@ target/release/chaveiro vault get GitHub totp
 | Start at login | systemd | yes |
 | SSH keys of a vault: login, offline unlock, sync, idle lock | yes | yes |
 | Items of a vault on the command line: list, one field at a time | yes | yes |
-| Password manager window, WSL relay | planned | planned |
+| WSL relay: `ssh` inside WSL 2 through the Windows agent | n/a | yes |
+| Password manager window | planned | planned |
 
 The vault client is tested against Vaultwarden. Logins use the master password, with an
 authenticator or emailed code as the second step.
@@ -122,6 +124,7 @@ git cliff --unreleased            # preview the next changelog section
 | `chaveiro-agent` | The daemon: connections, prompter, audit log, control channel. |
 | `chaveiro` | The command. |
 | `chaveiro-prompt` | The approval dialog. |
+| `chaveiro-wsl` | The WSL relay: a listener inside WSL and a relay to the Windows agent. |
 | `chaveiro-core` | Policy, configuration, audit records. No I/O. |
 | `chaveiro-ssh` | The agent logic: keys, signing, origin classification, `known_hosts`. |
 | `chaveiro-vault` | The vault client: API, cryptography, item model, account state. |

@@ -86,7 +86,7 @@ A request from an origin that is not listed is refused before any dialog opens.
 | `forwarded:<host>` | A program on a remote host you reached with `ssh -A`, where `<host>` is the name that host's key has in `known_hosts`. `*` and `?` are wildcards. A host on a port other than 22 is written as `known_hosts` writes it: `forwarded:[bastion.example.com]:2222`. |
 | `forwarded:SHA256:<fingerprint>` | The same, by the fingerprint of the host key. |
 | `unknown` | A client that does not say which connection it signs for: OpenSSH older than 8.9, or another SSH implementation. Local cannot be told from forwarded for these. |
-| `wsl` | A program inside WSL, through the relay. |
+| `wsl` | A program inside WSL, through the [relay](wsl.md). Weaker than `local`: see [Security](security.md#wsl). |
 
 The agent learns the origin from what `ssh` itself tells it (`session-bind@openssh.com`), not
 from the request. A forwarded request names the host key of the server it came through; the
@@ -157,6 +157,7 @@ origins = ["local"]
 | Vault cache | `~/.cache/chaveiro/` | `%LOCALAPPDATA%\chaveiro\cache\` |
 | Agent endpoint | `$XDG_RUNTIME_DIR/chaveiro/agent.sock` | `\\.\pipe\chaveiro-<user>-agent` |
 | Control endpoint | `$XDG_RUNTIME_DIR/chaveiro/control.sock` | `\\.\pipe\chaveiro-<user>-control` |
+| WSL endpoint | | `\\.\pipe\chaveiro-<user>-wsl` |
 
 The XDG variables are honoured on Linux. Each location can also be moved by itself, which is
 how a second instance runs beside the real one:

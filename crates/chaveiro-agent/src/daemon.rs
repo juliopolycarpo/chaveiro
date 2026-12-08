@@ -196,6 +196,16 @@ impl DaemonState {
         config.vault.as_ref().map_or(Gate::Confirm, |vault| vault.cli_gate)
     }
 
+    /// How long a client keeps a copied secret on the clipboard, by the configuration in
+    /// effect.
+    pub(crate) fn vault_clipboard_clear(&self) -> Duration {
+        let config = self.config.lock().unwrap_or_else(PoisonError::into_inner);
+        config
+            .vault
+            .as_ref()
+            .map_or(VaultConfig::DEFAULT_CLIPBOARD_CLEAR, |vault| vault.clipboard_clear)
+    }
+
     /// How often an unlocked vault syncs, by the configuration in effect.
     fn vault_sync_interval(&self) -> Duration {
         let config = self.config.lock().unwrap_or_else(PoisonError::into_inner);

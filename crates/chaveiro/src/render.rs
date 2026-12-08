@@ -607,6 +607,9 @@ mod tests {
             ssh_keys: 2,
             synced_seconds_ago: None,
             sync_problem: None,
+            configured_email: None,
+            cli_gate: None,
+            clipboard_clear_seconds: None,
         }
     }
 

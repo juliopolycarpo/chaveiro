@@ -841,6 +841,10 @@ mod tests {
                 ssh_keys: 1,
                 synced_seconds_ago: Some(0),
                 sync_problem: None,
+                // The configuration names no email and leaves the rest to the defaults.
+                configured_email: None,
+                cli_gate: Some("confirm".into()),
+                clipboard_clear_seconds: Some(30),
             }
         );
         assert_eq!(vault_key_gate(&mut control), (SshKeyState::Locked, "confirm".to_owned()));
@@ -1231,6 +1235,23 @@ mod tests {
             error.message,
             "(vault login): expected ana@example.com, the account on this device | received: bob@example.com; log out first to change accounts"
         );
+    }
+
+    #[test]
+    fn the_vault_status_tells_a_client_the_settings_it_follows() {
+        let config = format!(
+            "{}email = \"ana@example.com\"\ncli_gate = \"master\"\nclipboard_clear = \"45s\"\n",
+            vault_config()
+        );
+        let sandbox = Sandbox::new("control-vault-settings", &config);
+        let _daemon = start_with_vault(&sandbox, "deny", FakeVaultAccount::logged_out());
+        let vault = vault_of(sandbox.control().call(&Request::VaultStatus));
+        assert_eq!(
+            (vault.configured_email.as_deref(), vault.cli_gate.as_deref()),
+            (Some("ana@example.com"), Some("master")),
+            "received: {vault:?}"
+        );
+        assert_eq!(vault.clipboard_clear_seconds, Some(45), "received: {vault:?}");
     }
 
     #[test]

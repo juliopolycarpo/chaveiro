@@ -31,9 +31,9 @@ pub(super) fn open_vault(state: &DaemonState) -> Result<&OpenVault, ControlError
 }
 
 /// The vault as the control channel shows it.
-pub(crate) fn status_of(state: &DaemonState, vault: &OpenVault) -> VaultStatus {
+pub(crate) fn status_of(daemon: &DaemonState, vault: &OpenVault) -> VaultStatus {
     let ssh_keys =
-        state.agent.statuses().iter().filter(|key| key.kind == prompt::KeySource::Vault).count();
+        daemon.agent.statuses().iter().filter(|key| key.kind == prompt::KeySource::Vault).count();
     let (state, account, login_required, reason) = match vault.service.state() {
         VaultState::LoggedOut { reason } => {
             (chaveiro_proto::VaultState::LoggedOut, None, false, reason)
@@ -55,6 +55,9 @@ pub(crate) fn status_of(state: &DaemonState, vault: &OpenVault) -> VaultStatus {
         ssh_keys: u32::try_from(ssh_keys).unwrap_or(u32::MAX),
         synced_seconds_ago: vault.service.last_sync().map(|synced| now.saturating_sub(synced)),
         sync_problem: vault.service.sync_problem(),
+        configured_email: daemon.vault_email(),
+        cli_gate: Some(daemon.vault_cli_gate().to_string()),
+        clipboard_clear_seconds: Some(daemon.vault_clipboard_clear().as_secs()),
     }
 }
 

@@ -383,6 +383,19 @@ pub struct VaultStatus {
     /// stays usable.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sync_problem: Option<String>,
+    /// The account `email` of `[vault]` names: what a login that names none uses. Absent
+    /// when the configuration names none, and from a daemon older than the field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub configured_email: Option<String>,
+    /// `cli_gate` of `[vault]` as the configuration writes it: what a secret field read
+    /// through [`Request::VaultGet`] requires, `none`, `confirm` or `master`. Absent from a
+    /// daemon older than the field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cli_gate: Option<String>,
+    /// `clipboard_clear` of `[vault]`, in seconds: how long a client keeps a copied secret
+    /// on the clipboard. Absent from a daemon older than the field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clipboard_clear_seconds: Option<u64>,
 }
 
 /// What it takes to read the vault's secrets.
@@ -1212,7 +1225,37 @@ mod tests {
             ssh_keys: 2,
             synced_seconds_ago: None,
             sync_problem: None,
+            configured_email: None,
+            cli_gate: None,
+            clipboard_clear_seconds: None,
         }
+    }
+
+    #[test]
+    fn a_vault_status_carries_the_settings_a_client_follows_only_when_it_has_them() {
+        let configured = VaultStatus {
+            configured_email: Some("ana@example.com".into()),
+            cli_gate: Some("confirm".into()),
+            clipboard_clear_seconds: Some(45),
+            ..sample_vault()
+        };
+        let line = serde_json::to_string(&configured).unwrap();
+        assert!(
+            line.ends_with(
+                "\"ssh_keys\":2,\"configured_email\":\"ana@example.com\",\
+                 \"cli_gate\":\"confirm\",\"clipboard_clear_seconds\":45}"
+            ),
+            "received: {line}"
+        );
+        assert_eq!(serde_json::from_str::<VaultStatus>(&line).unwrap(), configured);
+
+        // An older daemon says none of them.
+        let old = "{\"server\":\"https://vault.example.com\",\"state\":\"locked\",\"ssh_keys\":2}";
+        let read: VaultStatus = serde_json::from_str(old).unwrap();
+        assert_eq!(
+            (read.configured_email, read.cli_gate, read.clipboard_clear_seconds),
+            (None, None, None)
+        );
     }
 
     #[test]

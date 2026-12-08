@@ -21,15 +21,15 @@ pub struct ProcessIdentity {
 }
 
 impl ProcessIdentity {
-    /// True when both describe the same process. With a start time missing on either side
-    /// only the process id is compared.
+    /// True when both describe the same process: the same id and the same start time.
+    ///
+    /// A start time that could not be read on either side settles it as "no". The process
+    /// id alone can have changed hands, on Windows within moments, and the cost of saying
+    /// no is one more question, while a wrong yes lets a stranger sign.
     #[must_use]
     pub fn is_same_process(&self, other: &Self) -> bool {
         self.pid == other.pid
-            && match (self.start_time, other.start_time) {
-                (Some(mine), Some(theirs)) => mine == theirs,
-                _ => true,
-            }
+            && matches!((self.start_time, other.start_time), (Some(mine), Some(theirs)) if mine == theirs)
     }
 }
 
@@ -151,13 +151,28 @@ mod tests {
     }
 
     #[test]
-    fn identity_needs_matching_start_time_when_both_are_known() {
+    fn identity_needs_the_same_id_and_a_start_time_known_on_both_sides() {
         let original = ProcessIdentity { pid: 100, start_time: Some(5) };
         assert!(original.is_same_process(&ProcessIdentity { pid: 100, start_time: Some(5) }));
         // Same pid, later start: the pid was recycled.
         assert!(!original.is_same_process(&ProcessIdentity { pid: 100, start_time: Some(9) }));
         assert!(!original.is_same_process(&ProcessIdentity { pid: 101, start_time: Some(5) }));
-        assert!(original.is_same_process(&ProcessIdentity { pid: 100, start_time: None }));
+        // A start time nobody could read proves nothing: the pid may have changed hands.
+        let unread = ProcessIdentity { pid: 100, start_time: None };
+        assert!(!original.is_same_process(&unread), "(one start time unread)");
+        assert!(!unread.is_same_process(&original), "(one start time unread, other side)");
+        assert!(!unread.is_same_process(&unread), "(both start times unread)");
+    }
+
+    #[test]
+    fn a_grant_does_not_pass_to_a_process_whose_start_time_is_unread() {
+        let approved = lineage(10, None, &[2, 1]);
+        let mut same_pid = lineage(10, None, &[7, 1]);
+        same_pid.process.start_time = None;
+        assert!(!approved.covers(&same_pid), "(same pid, start time unread)");
+        let mut same_parent_pid = lineage(11, None, &[2, 1]);
+        same_parent_pid.ancestors[0].start_time = None;
+        assert!(!approved.covers(&same_parent_pid), "(parent's start time unread)");
     }
 
     #[test]

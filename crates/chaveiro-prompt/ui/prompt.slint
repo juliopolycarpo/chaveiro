@@ -4,7 +4,7 @@
 // user's choice through three callbacks; every word and every decision comes from the host.
 
 import { Button, LineEdit } from "std-widgets.slint";
-import { Theme } from "theme.slint";
+import { Theme } from "@chaveiro/theme.slint";
 
 // One labelled line under the headline, such as "From: this computer".
 export struct Fact {
@@ -28,7 +28,7 @@ component EmblemBadge inherits Rectangle {
     Image {
         width: 24px;
         height: 24px;
-        source: root.emblem == Emblem.vault ? @image-url("icons/vault.svg") : root.caution ? @image-url("icons/caution.svg") : @image-url("icons/key.svg");
+        source: root.emblem == Emblem.vault ? @image-url("@chaveiro/icons/vault.svg") : root.caution ? @image-url("@chaveiro/icons/caution.svg") : @image-url("@chaveiro/icons/key.svg");
         colorize: root.caution ? Theme.caution : Theme.brass;
     }
 }
@@ -218,7 +218,7 @@ export component PromptWindow inherits Window {
     }
 
     title: "Chaveiro";
-    icon: @image-url("icons/key.svg");
+    icon: @image-url("@chaveiro/icons/key.svg");
     background: Theme.surface;
     always-on-top: true;
     // A fixed size, as tall as the content: the system then offers no resize or maximize.

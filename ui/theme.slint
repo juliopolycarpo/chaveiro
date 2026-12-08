@@ -2,8 +2,10 @@
 
 import { Palette } from "std-widgets.slint";
 
-// Every color and length the dialog uses. Components read tokens from here and never
-// write a literal, so the two color schemes cannot drift apart.
+// Every color and length the approval dialog and the password manager window use. Both
+// import this file as `@chaveiro/theme.slint` (see each crate's `ui/slint-project.json`).
+// Components read tokens from here and never write a literal, so the two color schemes,
+// and the two programs, cannot drift apart.
 export global Theme {
     out property <bool> dark: Palette.color-scheme == ColorScheme.dark;
 

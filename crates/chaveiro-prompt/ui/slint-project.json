@@ -1,0 +1,7 @@
+{
+  "main": "prompt.slint",
+  "edition": "1.19",
+  "library-paths": {
+    "chaveiro": "../../../ui"
+  }
+}

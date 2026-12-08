@@ -11,7 +11,7 @@
 use std::io::{self, BufReader};
 use std::sync::{Arc, Mutex, PoisonError};
 
-use chaveiro_core::engine::Prompter;
+use chaveiro_core::engine::{Prompter, Protection};
 use chaveiro_core::policy::{PromptMode, Retention};
 use chaveiro_platform::ipc::{Listener, Stream};
 use chaveiro_prompt_proto::KeySource;
@@ -413,6 +413,7 @@ fn ssh_key(status: &KeyStatus) -> SshKey {
                 remaining_seconds: remaining.map(|remaining| remaining.as_secs()),
             },
         },
+        passphrase: Some(status.protection == Protection::Passphrase),
         policy: SshKeyPolicy {
             gate: policy.gate.to_string(),
             retain: policy.retain.to_string(),
@@ -520,6 +521,7 @@ mod tests {
         assert_eq!((key.name.as_str(), key.algorithm.as_str()), ("work", "ED25519"));
         assert_eq!(key.source, SshKeySource::File);
         assert_eq!(key.state, SshKeyState::Locked);
+        assert_eq!(key.passphrase, Some(true), "(encrypted key file): expected a passphrase");
         assert!(key.fingerprint.starts_with("SHA256:"), "received: {}", key.fingerprint);
         assert!(key.public_key.starts_with("ssh-ed25519 AAAA"), "received: {}", key.public_key);
         assert!(key.public_key.ends_with(" work"), "received: {}", key.public_key);
@@ -888,6 +890,12 @@ mod tests {
             }
         );
         assert_eq!(vault_key_gate(&mut control), (SshKeyState::Locked, "confirm".to_owned()));
+        // The vault, not a passphrase of its own, is what unlocks a vault key.
+        let Response::SshKeys { keys } = control.call(&Request::SshKeys).unwrap() else {
+            panic!("expected the keys");
+        };
+        let deploy = keys.iter().find(|key| key.name == "deploy").map(|key| key.passphrase);
+        assert_eq!(deploy, Some(Some(false)), "(vault key deploy): expected no passphrase");
 
         // A wrong password first: the dialog asks again and the second one opens it.
         let unlocked = vault_of(control.call(&Request::VaultUnlock));

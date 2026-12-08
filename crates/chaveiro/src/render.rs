@@ -575,6 +575,7 @@ mod tests {
             public_key: format!("ssh-ed25519 AAAA {name}"),
             source: SshKeySource::File,
             state,
+            passphrase: Some(true),
             policy: SshKeyPolicy {
                 gate: "confirm".into(),
                 retain: "8h".into(),

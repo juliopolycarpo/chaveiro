@@ -11,7 +11,9 @@ use std::time::{Duration, Instant};
 
 use chaveiro_core::audit::{AuditAction, AuditEvent, AuditOutcome, AuditProcess, AuditSink};
 use chaveiro_core::burst::{BurstGrants, Lineage};
-use chaveiro_core::engine::{Ask, AskPlan, Decision, Material, Prompter, UseRequest, decide};
+use chaveiro_core::engine::{
+    Ask, AskPlan, Decision, Material, Prompter, Protection, UseRequest, decide,
+};
 use chaveiro_core::policy::{Gate, KeyPolicy, Origin, RelockEvent, Retention};
 use chaveiro_core::secret::SecretBytes;
 use chaveiro_prompt_proto as proto;
@@ -153,6 +155,8 @@ pub struct KeyStatus {
     pub kind: proto::KeySource,
     /// Locked or unlocked.
     pub state: KeyState,
+    /// What protects the key at rest, and so what an unlock would ask for.
+    pub protection: Protection,
     /// The effective policy.
     pub policy: KeyPolicy,
 }
@@ -450,6 +454,7 @@ impl Agent {
                     public: slot.entry.public.clone(),
                     kind: slot.entry.kind,
                     state,
+                    protection: slot.entry.source.protection(),
                     policy: policy_in_effect(&slot.entry).into_owned(),
                 }
             })

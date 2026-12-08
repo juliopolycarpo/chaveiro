@@ -1354,8 +1354,8 @@ impl SealedVaultKey {
 }
 
 impl KeySource for SealedVaultKey {
-    fn protection(&self) -> chaveiro_core::engine::Protection {
-        chaveiro_core::engine::Protection::MasterPassword
+    fn protection(&self) -> Protection {
+        Protection::MasterPassword
     }
 
     fn ready(&self) -> Option<SecretBytes> {
@@ -1886,6 +1886,28 @@ fn ssh_unlock_refuses_what_it_cannot_or_must_not_unlock_and_records_why() {
     assert_eq!(
         unlock_work(&harness, None, Some(&terminal)),
         Ok(KeyUnlocked::Now(Retention::Session))
+    );
+}
+
+#[test]
+fn a_key_status_says_whether_a_passphrase_protects_the_file() {
+    let mut harness = Harness::new();
+    let free = policy(Gate::None, Retention::Session);
+    let plain = harness.entry("plain", "id_ed25519_plain", free.clone());
+    let encrypted = harness.entry("work", "id_ed25519", free);
+    harness.agent.replace_keys(vec![plain, encrypted]);
+    let protections: Vec<(String, Protection)> = harness
+        .agent
+        .statuses()
+        .into_iter()
+        .map(|status| (status.name, status.protection))
+        .collect();
+    assert_eq!(
+        protections,
+        [
+            ("plain".to_owned(), Protection::Unprotected),
+            ("work".to_owned(), Protection::Passphrase)
+        ]
     );
 }
 

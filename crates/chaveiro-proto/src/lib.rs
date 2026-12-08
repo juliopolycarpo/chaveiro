@@ -637,6 +637,11 @@ pub struct SshKey {
     /// Locked or unlocked.
     #[serde(flatten)]
     pub state: SshKeyState,
+    /// Whether a passphrase protects the key file, so that [`Request::SshUnlock`] has
+    /// something to unlock. `false` for a file loaded with `allow_unencrypted` and for a
+    /// vault key. `None` from a daemon older than the field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub passphrase: Option<bool>,
     /// The policy in effect.
     pub policy: SshKeyPolicy,
 }
@@ -1515,6 +1520,7 @@ mod tests {
             public_key: "ssh-ed25519 AAAA work".into(),
             source: SshKeySource::File,
             state: SshKeyState::Unlocked { remaining_seconds: Some(120) },
+            passphrase: Some(true),
             policy: SshKeyPolicy {
                 gate: "confirm".into(),
                 retain: "8h".into(),
@@ -1525,6 +1531,16 @@ mod tests {
                 burst: true,
             },
         }
+    }
+
+    #[test]
+    fn a_key_says_whether_a_passphrase_protects_it_and_an_old_daemon_says_nothing() {
+        let line = serde_json::to_string(&sample_key()).unwrap();
+        assert!(line.contains(r#""passphrase":true"#), "received: {line}");
+        let older = line.replace(r#""passphrase":true,"#, "");
+        assert_ne!(older, line, "(older line): expected the field removed from {line}");
+        let read: SshKey = serde_json::from_str(&older).unwrap();
+        assert_eq!(read.passphrase, None);
     }
 
     fn sample_status() -> DaemonStatus {
@@ -1695,7 +1711,7 @@ mod tests {
         assert!(json.contains(r#""state":"unlocked","remaining_seconds":120"#), "received: {json}");
         let locked = SshKey { state: SshKeyState::Locked, ..sample_key() };
         let json = serde_json::to_string(&locked).unwrap();
-        assert!(json.contains(r#""state":"locked","policy""#), "received: {json}");
+        assert!(json.contains(r#""state":"locked","passphrase""#), "received: {json}");
     }
 
     fn refusal(line: &str) -> ControlError {

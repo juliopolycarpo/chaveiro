@@ -956,6 +956,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "chaveiro-wsl"
+version = "0.1.0"
+dependencies = [
+ "chaveiro-core",
+ "chaveiro-peercred",
+ "chaveiro-platform",
+ "chaveiro-ssh-parse",
+]
+
+[[package]]
 name = "chrono"
 version = "0.4.45"
 source = "registry+https://github.com/rust-lang/crates.io-index"

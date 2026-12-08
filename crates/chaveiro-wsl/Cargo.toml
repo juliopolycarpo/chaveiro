@@ -1,0 +1,18 @@
+[package]
+name = "chaveiro-wsl"
+description = "Lets ssh inside WSL 2 use the chaveiro agent on Windows: a listener inside WSL and a relay to the agent's pipe"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+chaveiro-core = { workspace = true }
+chaveiro-peercred = { workspace = true }
+chaveiro-platform = { workspace = true }
+chaveiro-ssh-parse = { workspace = true }
+
+[lints]
+workspace = true

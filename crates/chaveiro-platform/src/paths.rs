@@ -119,7 +119,13 @@ pub struct Paths {
 impl Paths {
     /// Resolves the locations for the running process.
     pub fn from_process_environment() -> Result<Self, PathsError> {
-        Self::resolve(System::current(), &|name| std::env::var_os(name), &current_user_id())
+        Self::from_variables(&|name| std::env::var_os(name))
+    }
+
+    /// Resolves the locations for the running process with `variable` in place of the
+    /// environment, for a program that takes some of them from its command line.
+    pub fn from_variables(variable: &dyn Fn(&str) -> Option<OsString>) -> Result<Self, PathsError> {
+        Self::resolve(System::current(), variable, &current_user_id())
     }
 
     /// Resolves the locations for `system` from `variable`, a lookup of environment
@@ -419,6 +425,22 @@ mod tests {
         let socket = Endpoint::UnixSocket("/run/user/1000/chaveiro/agent.sock".into());
         assert_eq!(socket.identity_agent(), "/run/user/1000/chaveiro/agent.sock");
         assert_eq!(socket.to_string(), "/run/user/1000/chaveiro/agent.sock");
+    }
+
+    #[test]
+    fn variables_given_in_place_of_the_environment_are_used() {
+        let given = [
+            ("HOME", "/home/ana"),
+            ("APPDATA", r"C:\a"),
+            ("LOCALAPPDATA", r"C:\l"),
+            ("CHAVEIRO_CONFIG_DIR", if cfg!(windows) { r"C:\given" } else { "/given" }),
+            ("CHAVEIRO_PIPE_PREFIX", "sandbox"),
+        ];
+        let paths = Paths::from_variables(&lookup(&given)).unwrap();
+        assert!(paths.config_dir.ends_with("given"), "received: {:?}", paths.config_dir);
+        if cfg!(windows) {
+            assert_eq!(paths.wsl, Some(Endpoint::NamedPipe("sandbox-wsl".into())));
+        }
     }
 
     #[test]

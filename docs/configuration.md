@@ -112,9 +112,9 @@ puts the account on the device.
 The vault also locks with `chaveiro vault lock` and when the agent stops. Every lock is
 in the audit log with its reason: `user`, `idle`, or the event.
 
-`clipboard_clear` (`30s`) is read and validated, and nothing acts on it yet: the agent does
-not pass it to its clients, and the [password manager window](window.md#the-clipboard)
-clears a copied secret after 30 seconds whatever it says.
+`clipboard_clear` (`30s`) is how long a client keeps a copied secret on the clipboard. The
+agent copies nothing itself: it reports the setting in `vault-status`, and the
+[password manager window](window.md#the-clipboard) clears a copied secret after that long.
 
 ### Vault keys
 

@@ -100,6 +100,8 @@ pub struct FieldView {
     pub shown: bool,
     /// Whether the row offers to show the value: it comes from the daemon.
     pub can_reveal: bool,
+    /// Whether the row offers to copy the value: there is one.
+    pub can_copy: bool,
     /// Whether a request for it is on its way.
     pub waiting: bool,
     /// A line under the value: what went wrong, or what is awaited.
@@ -251,6 +253,7 @@ mod tests {
             secret: true,
             shown,
             can_reveal: true,
+            can_copy: true,
             waiting: false,
             note: String::new(),
             note_tone: Tone::Neutral,

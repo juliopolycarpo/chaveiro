@@ -545,6 +545,7 @@ fn field_row(field: &view::FieldView) -> ui::FieldRow {
         secret: field.secret,
         shown: field.shown,
         can_reveal: field.can_reveal,
+        can_copy: field.can_copy,
         waiting: field.waiting,
         note: field.note.as_str().into(),
         note_tone: tone(field.note_tone),

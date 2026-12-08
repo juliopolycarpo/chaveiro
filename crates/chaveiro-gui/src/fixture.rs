@@ -66,8 +66,11 @@ pub struct Scenario {
     /// Fields whose dialog the user denies.
     pub deny_fields: Vec<String>,
     /// Behave as a daemon older than events: `watch` is a request it does not know, so the
-    /// window falls back to polling.
+    /// window falls back to polling. Its items do not list their filled fields, and its
+    /// status carries none of the vault's settings.
     pub without_events: bool,
+    /// `clipboard_clear` of the configuration, in seconds; 30 when absent.
+    pub clipboard_clear_seconds: Option<u64>,
     /// Subscriptions say this process is the window the daemon started.
     pub as_window: bool,
 }
@@ -188,6 +191,25 @@ fn refusal(code: ErrorCode, message: impl Into<String>) -> DaemonError {
     DaemonError::Refused(ControlError::new(code, message))
 }
 
+/// A refusal with the reason the daemon's audit log would record.
+fn refusal_for(code: ErrorCode, reason: &str, message: impl Into<String>) -> DaemonError {
+    DaemonError::Refused(ControlError::new(code, message).with_reason(reason))
+}
+
+/// The names of the fields of `item` that hold a value, as `vault-items` lists them:
+/// user name and websites from the listing, the rest from the made-up secrets.
+fn filled_fields_of(item: &VaultItem, secrets: Option<&HashMap<String, String>>) -> Vec<String> {
+    fields_of(item.item_type)
+        .iter()
+        .filter(|spec| match spec.source {
+            FieldSource::Subtitle => item.subtitle.as_ref().is_some_and(|text| !text.is_empty()),
+            FieldSource::Uris => item.uris.iter().any(|uri| !uri.is_empty()),
+            FieldSource::Daemon => secrets.is_some_and(|stored| stored.contains_key(spec.name)),
+        })
+        .map(|spec| spec.name.to_owned())
+        .collect()
+}
+
 impl FixtureDaemon {
     /// Reads the scenario in `directory`.
     ///
@@ -216,10 +238,20 @@ impl FixtureDaemon {
             Some(count) => generated_items(count),
             None => read_json(&required("items.json")?, "a list of vault items")?,
         };
-        let secrets = match find_file(&directories, "secrets.json") {
-            Some(path) => read_json(&path, "field values by item id")?,
-            None => HashMap::new(),
-        };
+        let secrets: HashMap<String, HashMap<String, String>> =
+            match find_file(&directories, "secrets.json") {
+                Some(path) => read_json(&path, "field values by item id")?,
+                None => HashMap::new(),
+            };
+        let mut items = items;
+        // Made-up items say nothing of their fields, as a daemon older than the list.
+        if scenario.generated_items.is_none() && !scenario.without_events {
+            for item in &mut items {
+                if item.filled_fields.is_none() {
+                    item.filled_fields = Some(filled_fields_of(item, secrets.get(&item.id)));
+                }
+            }
+        }
         if let Some(vault) = &mut status.vault {
             if let Some(state) = scenario.vault_state {
                 vault.state = state;
@@ -253,6 +285,22 @@ impl FixtureDaemon {
         })
     }
 
+    /// Reads the scenario in `directory`, then lets `adjust` change it, for a variant no
+    /// directory holds. What the scenario sets up when it opens (the vault's state, a sync
+    /// problem, made-up items, the filled fields) keeps the directory's value.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::open`].
+    pub fn with_scenario(
+        directory: &Path,
+        adjust: impl FnOnce(&mut Scenario),
+    ) -> Result<Self, String> {
+        let mut daemon = Self::open(directory)?;
+        adjust(&mut daemon.scenario);
+        Ok(daemon)
+    }
+
     fn state(&self) -> std::sync::MutexGuard<'_, FixtureState> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -279,6 +327,12 @@ impl FixtureDaemon {
         vault.synced_seconds_ago = state.synced_at.map(|at| at.elapsed().as_secs());
         if vault.state == VaultState::LoggedOut {
             vault.synced_seconds_ago = None;
+        }
+        if !self.scenario.without_events {
+            vault.configured_email.clone_from(&self.scenario.configured_email);
+            vault.cli_gate = Some(self.scenario.gate.clone().unwrap_or_else(|| "confirm".into()));
+            vault.clipboard_clear_seconds =
+                Some(self.scenario.clipboard_clear_seconds.unwrap_or(30));
         }
         Ok(vault)
     }
@@ -460,8 +514,9 @@ impl FixtureDaemon {
                 .cloned()
         };
         let Some(item) = item else {
-            return Err(refusal(
+            return Err(refusal_for(
                 ErrorCode::Failed,
+                "unknown-item",
                 format!(
                     "(vault item {asked_item:?}): expected an item of the vault | received: none of that id or name"
                 ),
@@ -469,23 +524,15 @@ impl FixtureDaemon {
         };
         let Some(spec) = fields_of(item.item_type).iter().find(|spec| spec.name == asked_field)
         else {
-            return Err(refusal(
+            return Err(refusal_for(
                 ErrorCode::Failed,
+                "unknown-field",
                 format!(
                     "(vault item {:?}): expected one of its fields | received: {asked_field:?}",
                     item.name
                 ),
             ));
         };
-        if spec.secret && self.scenario.gate.as_deref() != Some("none") {
-            self.answer_dialog();
-            if self.scenario.deny_fields.iter().any(|denied| denied == asked_field) {
-                return Err(refusal(
-                    ErrorCode::NotApproved,
-                    "(vault get): expected an approval in the dialog | received: the dialog was denied",
-                ));
-            }
-        }
         let stored =
             self.state().secrets.get(&item.id).and_then(|fields| fields.get(asked_field)).cloned();
         let (value, seconds_remaining) = match (spec.source, asked_field) {
@@ -505,15 +552,27 @@ impl FixtureDaemon {
             }
             (FieldSource::Daemon, _) => (stored, None),
         };
+        // As the daemon does: a field with nothing in it is refused before any dialog.
         let Some(value) = value else {
-            return Err(refusal(
+            return Err(refusal_for(
                 ErrorCode::Failed,
+                "field-absent",
                 format!(
                     "(vault item {:?}): expected a value in {asked_field} | received: none stored",
                     item.name
                 ),
             ));
         };
+        if spec.secret && self.scenario.gate.as_deref() != Some("none") {
+            self.answer_dialog();
+            if self.scenario.deny_fields.iter().any(|denied| denied == asked_field) {
+                return Err(refusal_for(
+                    ErrorCode::NotApproved,
+                    "user-denied",
+                    "(vault get): expected an approval in the dialog | received: the dialog was denied",
+                ));
+            }
+        }
         Ok(Response::VaultField(VaultFieldValue {
             item: item.name,
             item_id: item.id,
@@ -828,8 +887,12 @@ mod tests {
     }
 
     #[test]
-    fn an_absent_value_is_refused_as_none_stored() {
-        let daemon = quick(Scenario::default());
+    fn an_absent_value_is_refused_as_none_stored_before_the_dialog() {
+        // A dialog of an hour: reaching it would hang the test.
+        let daemon = FixtureDaemon {
+            scenario: Scenario { dialog_ms: 3_600_000, ..Scenario::default() },
+            ..open("vault")
+        };
         let Err(DaemonError::Refused(absent)) = daemon.call(&Request::VaultGet {
             item: "Home router".into(),
             field: "totp".into(),
@@ -838,6 +901,55 @@ mod tests {
             panic!("expected a refusal");
         };
         assert!(absent.message.ends_with("received: none stored"), "{absent}");
+        assert_eq!(absent.reason.as_deref(), Some("field-absent"));
+    }
+
+    #[test]
+    fn items_list_their_filled_fields_and_the_status_its_settings() {
+        let daemon = quick(Scenario {
+            configured_email: Some("ana@example.com".into()),
+            clipboard_clear_seconds: Some(45),
+            ..Scenario::default()
+        });
+        let Ok(Response::VaultItems { items }) =
+            daemon.call(&Request::VaultItems { search: Some("Home router".into()), prompt: true })
+        else {
+            panic!("expected items");
+        };
+        let router = items.first().and_then(|item| item.filled_fields.clone());
+        assert_eq!(
+            router.as_deref(),
+            Some(["username", "password", "uri", "notes"].map(str::to_owned).as_slice()),
+            "(Home router): expected every field but the one-time code"
+        );
+        let Ok(Response::Vault(vault)) = daemon.call(&Request::VaultStatus) else {
+            panic!("expected a vault");
+        };
+        assert_eq!(
+            (
+                vault.configured_email.as_deref(),
+                vault.cli_gate.as_deref(),
+                vault.clipboard_clear_seconds
+            ),
+            (Some("ana@example.com"), Some("confirm"), Some(45))
+        );
+        let Ok(Response::Vault(old)) = open("old-agent").call(&Request::VaultStatus) else {
+            panic!("expected a vault");
+        };
+        assert_eq!((old.cli_gate, old.clipboard_clear_seconds), (None, None));
+
+        let adjusted = FixtureDaemon::with_scenario(&scenario_directory("vault"), |scenario| {
+            scenario.gate = Some("none".into());
+        })
+        .unwrap_or_else(|message| panic!("{message}"));
+        let Ok(Response::Vault(vault)) = adjusted.call(&Request::VaultStatus) else {
+            panic!("expected a vault");
+        };
+        assert_eq!(
+            vault.cli_gate.as_deref(),
+            Some("none"),
+            "(adjusted scenario): expected its gate"
+        );
     }
 
     #[test]

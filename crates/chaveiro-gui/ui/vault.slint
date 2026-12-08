@@ -251,7 +251,7 @@ component FieldLine inherits Rectangle {
                 }
             }
 
-            VerticalLayout {
+            if root.field.can-copy: VerticalLayout {
                 alignment: center;
                 FlatButton {
                     icon: Icons.copy;
@@ -643,7 +643,7 @@ export component VaultPane inherits Rectangle {
         icon: Icons.vault;
         heading: App.heading;
         explanation: App.explanation;
-        detail: App.server;
+        detail: App.account == "" ? App.server : "\{App.account} · \{App.server}";
 
         if App.ask-email: LineEdit {
             placeholder-text: "Account email";

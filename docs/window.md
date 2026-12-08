@@ -41,7 +41,10 @@ search, which narrows the list and the search to one folder, or to the items in 
 The fields of an item are those the command line names (see
 [`chaveiro vault get`](command-line.md)): user name, password, one-time code, website and
 notes for a login, number and code for a card, and so on. User names and websites come with
-the list and show at once. Every other field shows as dots until you ask for it.
+the list and show at once. Every other field shows as dots until you ask for it. A field the
+item holds nothing in says "Not set" and has no buttons: the agent lists which fields hold a
+value, never the values. An agent too old to list them leaves every field its buttons, and
+says "Not set" when asked.
 
 **SSH keys.** Every key the agent serves: its name, type and fingerprint, whether it lives in
 a key file or the vault, whether it is unlocked and for how long, what each use requires,
@@ -68,8 +71,9 @@ again only when you ask.
 
 ## The clipboard
 
-A copied password, code or other secret is taken off the clipboard after 30 seconds, unless
-something else was copied since. The window shows a quiet countdown, "Copied password ·
+A copied password, code or other secret is taken off the clipboard after `clipboard_clear`
+under `[vault]` (30 seconds unless the configuration says otherwise), unless something else
+was copied since. The window shows a quiet countdown, "Copied password ·
 clears in 27 s". Closing the window does not cut that short: the window goes, and the
 process stays until the clipboard is clean. User names, websites, public keys and
 fingerprints are not secrets and stay.

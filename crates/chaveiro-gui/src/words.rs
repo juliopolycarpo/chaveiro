@@ -100,17 +100,8 @@ pub fn origins_words(key: &SshKey) -> String {
 pub fn refusal_words(doing: &str, error: &DaemonError) -> String {
     match error {
         DaemonError::NotRunning { .. } => format!("Could not {doing}: the agent is not running."),
-        DaemonError::Refused(ControlError { code: ErrorCode::NotApproved, message, .. }) => {
-            let why = if message.contains("timed out") || message.contains("no answer in time") {
-                "the dialog timed out"
-            } else if message.contains("too many") {
-                "the password was wrong too many times"
-            } else if message.contains("no way to ask") {
-                "the agent could not show its dialog"
-            } else {
-                "the dialog was closed without approving"
-            };
-            format!("Did not {doing}: {why}.")
+        DaemonError::Refused(ControlError { code: ErrorCode::NotApproved, message, reason }) => {
+            format!("Did not {doing}: {}.", not_approved_words(reason.as_deref(), message))
         }
         DaemonError::Refused(ControlError { code: ErrorCode::KdfChanged, message, .. }) => format!(
             "{message}\nNothing was sent to the server. If you changed these settings in the web vault \
@@ -122,6 +113,25 @@ pub fn refusal_words(doing: &str, error: &DaemonError) -> String {
         DaemonError::Refused(ControlError { message, .. }) | DaemonError::Failed(message) => {
             format!("Could not {doing}: {message}")
         }
+    }
+}
+
+/// Why an approval did not come, from the refusal's reason. A daemon older than reasons
+/// sends none, and its message is read instead.
+fn not_approved_words(reason: Option<&str>, message: &str) -> &'static str {
+    match reason {
+        Some("timeout") => "the dialog timed out",
+        Some("too-many-attempts") => "the password was wrong too many times",
+        Some("no-prompter") => "the agent could not show its dialog",
+        Some("cancelled") => "the request was cancelled",
+        Some("not-asked") => "it needs an approval in the agent's dialog",
+        Some(_) => "the dialog was closed without approving",
+        None if message.contains("timed out") || message.contains("no answer in time") => {
+            "the dialog timed out"
+        }
+        None if message.contains("too many") => "the password was wrong too many times",
+        None if message.contains("no way to ask") => "the agent could not show its dialog",
+        None => "the dialog was closed without approving",
     }
 }
 
@@ -232,6 +242,23 @@ mod tests {
             ),
             "Did not unlock: the password was wrong too many times."
         );
+        // A reason wins over the words of the message.
+        let with_reason = |reason: &str| {
+            DaemonError::Refused(
+                ControlError::new(ErrorCode::NotApproved, "no answer in time").with_reason(reason),
+            )
+        };
+        for (reason, words) in [
+            ("user-denied", "Did not show it: the dialog was closed without approving."),
+            ("timeout", "Did not show it: the dialog timed out."),
+            ("too-many-attempts", "Did not show it: the password was wrong too many times."),
+            ("no-prompter", "Did not show it: the agent could not show its dialog."),
+            ("cancelled", "Did not show it: the request was cancelled."),
+            ("not-asked", "Did not show it: it needs an approval in the agent's dialog."),
+            ("from-the-future", "Did not show it: the dialog was closed without approving."),
+        ] {
+            assert_eq!(refusal_words("show it", &with_reason(reason)), words, "reason {reason}");
+        }
         assert!(
             refusal_words("log in", &refused(ErrorCode::KdfChanged, "(server KDF): weaker"))
                 .contains("--accept-kdf-change")

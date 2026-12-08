@@ -382,6 +382,12 @@ impl AppModel {
         }
         let vault = status.vault.clone();
         self.status = Some(status);
+        if let Some(vault) = vault.as_ref().filter(|vault| vault.state == VaultState::LoggedOut)
+            && reports_settings(vault)
+        {
+            // The login screen asks for the email up front when there is none to use.
+            self.ask_email = vault.configured_email.is_none();
+        }
         let Some(vault) = vault.filter(|vault| vault.state == VaultState::Unlocked) else {
             self.forget_vault();
             return Vec::new();
@@ -538,7 +544,8 @@ impl AppModel {
                 self.vault_notice =
                     Some(Notice::lasting(Tone::Danger, "The agent answered with something else."));
             }
-            // A login that names no account, to a daemon that knows none: ask for it.
+            // A login that names no account, to a daemon that knows none: ask for it. Only
+            // a daemon that does not report its settings gets this far without an email.
             Err(DaemonError::Refused(refusal))
                 if matches!(job, Job::Login { email: None })
                     && refusal.code == ErrorCode::Malformed =>
@@ -615,7 +622,11 @@ impl AppModel {
             ),
             Err(error) => {
                 let (tone, text) = match &error {
-                    DaemonError::Refused(refusal) if refusal.message.ends_with("none stored") => {
+                    // A daemon older than reasons says it in its message only.
+                    DaemonError::Refused(refusal)
+                        if refusal.reason.as_deref() == Some("field-absent")
+                            || refusal.message.ends_with("none stored") =>
+                    {
                         (Tone::Neutral, "Not set on this item.".to_owned())
                     }
                     DaemonError::Refused(refusal) if refusal.code == ErrorCode::NotApproved => {
@@ -647,10 +658,20 @@ impl AppModel {
         }
     }
 
+    /// How long a copied secret stays on the clipboard: `clipboard_clear` of the
+    /// configuration, or 30 seconds from a daemon that does not say. At least a second:
+    /// a copy cleared at once could not be pasted.
+    fn clipboard_clear_after(&self) -> Duration {
+        self.vault()
+            .and_then(|vault| vault.clipboard_clear_seconds)
+            .map_or(CLEAR_AFTER, |seconds| Duration::from_secs(seconds.max(1)))
+    }
+
     fn copy_text(&mut self, text: &str, label: &str, sensitive: bool, now: Instant) {
+        let clear_after = self.clipboard_clear_after();
         match self.clipboard.put(text, sensitive) {
             Ok(mark) if sensitive => {
-                self.clipboard_watch.copied(mark, label, now, CLEAR_AFTER);
+                self.clipboard_watch.copied(mark, label, now, clear_after);
                 self.toast = None;
             }
             Ok(_) => {
@@ -813,6 +834,14 @@ impl AppModel {
     ) -> Vec<Effect> {
         let Some(spec) = self.selected_fields().get(index).copied() else { return Vec::new() };
         let Some(item) = self.selected_item().cloned() else { return Vec::new() };
+        if known_empty(&item, &spec) {
+            // Only a shortcut gets here: the row has no buttons.
+            if purpose == FieldPurpose::Copy {
+                let text = format!("No {} on this item", spec.label.to_lowercase());
+                self.toast = Some(Notice::passing(Tone::Neutral, text, now));
+            }
+            return Vec::new();
+        }
         match (purpose, self.fields.get(index)) {
             (FieldPurpose::Reveal, Some(FieldState::Shown { .. })) => {
                 if let Some(state) = self.fields.get_mut(index) {
@@ -836,9 +865,7 @@ impl AppModel {
                     FieldSource::Subtitle => item.subtitle.unwrap_or_default(),
                     _ => item.uris.join("\n"),
                 };
-                if text.is_empty() {
-                    self.fail_field(Some(index), Tone::Neutral, "Not set on this item.");
-                } else if purpose == FieldPurpose::Copy {
+                if purpose == FieldPurpose::Copy {
                     self.copy_text(&text, &spec.label.to_lowercase(), false, now);
                 }
                 Vec::new()
@@ -1143,7 +1170,10 @@ impl AppModel {
             screen,
             heading,
             explanation,
-            account: vault.and_then(|vault| vault.account.clone()).unwrap_or_default(),
+            // Logged out, the account a login will use.
+            account: vault
+                .and_then(|vault| vault.account.clone().or_else(|| vault.configured_email.clone()))
+                .unwrap_or_default(),
             server: vault.map(|vault| vault.server.clone()).unwrap_or_default(),
             ask_email: self.ask_email,
             busy: self.vault_action,
@@ -1221,6 +1251,13 @@ impl AppModel {
     }
 }
 
+/// Whether the daemon reports the vault's settings: it always names the gate then, so an
+/// absent `configured_email` means the configuration names none. An older daemon names no
+/// gate, and the window learns of a missing email only from a refused login.
+const fn reports_settings(vault: &VaultStatus) -> bool {
+    vault.cli_gate.is_some()
+}
+
 fn vault_footer(vault: &VaultStatus) -> FooterLine {
     match vault.state {
         VaultState::LoggedOut => {
@@ -1287,6 +1324,21 @@ fn grouped_code(code: &str) -> String {
     format!("{first} {second}")
 }
 
+/// Whether the daemon said `item` holds nothing in the field `spec`. A daemon older than
+/// the list of filled fields says nothing, and every field may hold a value.
+fn known_empty(item: &VaultItem, spec: &FieldSpec) -> bool {
+    let listed_empty = match spec.source {
+        FieldSource::Subtitle => item.subtitle.as_ref().is_none_or(String::is_empty),
+        FieldSource::Uris => item.uris.iter().all(String::is_empty),
+        FieldSource::Daemon => false,
+    };
+    let unlisted = item
+        .filled_fields
+        .as_ref()
+        .is_some_and(|filled| !filled.iter().any(|name| name == spec.name));
+    listed_empty || (spec.source == FieldSource::Daemon && unlisted)
+}
+
 fn field_view(spec: &FieldSpec, state: &FieldState, item: &VaultItem, now: Instant) -> FieldView {
     let listed = match spec.source {
         FieldSource::Subtitle => Some(item.subtitle.clone().unwrap_or_default()),
@@ -1301,17 +1353,23 @@ fn field_view(spec: &FieldSpec, state: &FieldState, item: &VaultItem, now: Insta
         secret: spec.secret,
         shown: false,
         can_reveal: spec.source == FieldSource::Daemon,
+        can_copy: true,
         waiting: false,
         note: String::new(),
         note_tone: Tone::Neutral,
         countdown: None,
         shortcut: copy_shortcut(spec.name).to_owned(),
     };
+    if known_empty(item, spec) {
+        // Nothing to show or copy, so no buttons that would ask the daemon for nothing.
+        view.value = "Not set".to_owned();
+        view.can_reveal = false;
+        view.can_copy = false;
+        view.shortcut.clear();
+        return view;
+    }
     if let Some(text) = listed {
         view.shown = true;
-        if text.is_empty() {
-            view.note = "Not set".to_owned();
-        }
         view.value = text;
         return view;
     }

@@ -214,10 +214,42 @@ fn a_locked_vault_unlocks_once_at_a_time_and_says_why_it_did_not() {
     );
 }
 
+/// The poll of a logged-out vault, as a daemon would answer it whose configuration names
+/// `configured_email`, or as a daemon older than the vault's settings would.
+fn logged_out_poll(configured_email: Option<&str>, reports_settings: bool) -> Event {
+    let Event::Polled { mut status, keys } = poll_once(&fixture("logged-out")) else {
+        panic!("(logged-out fixture): expected a poll result");
+    };
+    if let Some(vault) = status.vault.as_mut() {
+        vault.configured_email = configured_email.map(str::to_owned);
+        if !reports_settings {
+            (vault.cli_gate, vault.clipboard_clear_seconds) = (None, None);
+        }
+    }
+    Event::Polled { status, keys }
+}
+
 #[test]
-fn a_login_asks_for_the_email_only_when_the_daemon_knows_none() {
+fn a_login_asks_for_the_email_up_front_when_the_configuration_names_none() {
     let (mut model, _, now) = new_model();
-    model.apply(poll_once(&fixture("logged-out")), now);
+    model.apply(logged_out_poll(None, true), now);
+    let view = model.view(now).vault;
+    assert_eq!(view.screen, VaultScreen::LoggedOut);
+    assert!(view.ask_email, "(no configured email): expected the email field at once");
+    assert!(model.login("").is_empty(), "(no email typed): expected nothing sent");
+
+    let (mut configured, _, now) = new_model();
+    configured.apply(logged_out_poll(Some("ana@example.com"), true), now);
+    let view = configured.view(now).vault;
+    assert!(!view.ask_email);
+    assert_eq!(view.account, "ana@example.com", "(login screen): expected the account it uses");
+    assert_eq!(configured.login(""), [Effect::Run(Job::Login { email: None })]);
+}
+
+#[test]
+fn an_older_daemon_asks_for_the_email_only_after_a_login_without_one() {
+    let (mut model, _, now) = new_model();
+    model.apply(logged_out_poll(None, false), now);
     assert_eq!(model.view(now).vault.screen, VaultScreen::LoggedOut);
     assert!(!model.view(now).vault.ask_email);
     assert_eq!(model.login("  "), [Effect::Run(Job::Login { email: None })]);
@@ -467,15 +499,21 @@ fn a_field_says_it_waits_for_the_dialog_only_after_a_moment() {
 #[test]
 fn refused_and_absent_fields_say_so_on_their_row() {
     let (mut model, _, now) = unlocked_model();
-    select_named(&mut model, "home router");
-    let index = field_index(&model, "totp");
+    // Emptied since the list came: the daemon refuses with the reason.
+    select_named(&mut model, "fastmail");
+    let index = field_index(&model, "password");
     let job = the_job(&model.field_action(index, FieldPurpose::Reveal, now));
-    let absent = Err(DaemonError::Refused(ControlError::new(
-        ErrorCode::Failed,
-        "(vault item \"Home router\"): expected a value in totp | received: none stored",
-    )));
+    let absent = Err(DaemonError::Refused(
+        ControlError::new(
+            ErrorCode::Failed,
+            "(vault item \"Fastmail\"): expected a value in password | received: nothing",
+        )
+        .with_reason("field-absent"),
+    ));
     model.apply(Event::Finished { job, outcome: absent, took: Duration::ZERO }, now);
-    assert_eq!(field(&model, "totp", now).note, "Not set on this item.");
+    assert_eq!(field(&model, "password", now).note, "Not set on this item.");
+
+    select_named(&mut model, "home router");
 
     let index = field_index(&model, "password");
     let job = the_job(&model.field_action(index, FieldPurpose::Copy, now));
@@ -489,6 +527,65 @@ fn refused_and_absent_fields_say_so_on_their_row() {
         (password.note.as_str(), password.note_tone),
         ("Did not show it: the dialog timed out.", Tone::Neutral)
     );
+}
+
+#[test]
+fn a_field_the_list_says_is_empty_offers_nothing_and_asks_nothing() {
+    let (mut model, _, now) = unlocked_model();
+    select_named(&mut model, "home router");
+    let code = field(&model, "totp", now);
+    assert_eq!(
+        (code.value.as_str(), code.can_reveal, code.can_copy, code.shortcut.as_str()),
+        ("Not set", false, false, ""),
+        "(Home router one-time code): expected an empty row without buttons"
+    );
+    let index = field_index(&model, "totp");
+    assert!(model.field_action(index, FieldPurpose::Reveal, now).is_empty());
+    assert!(model.copy_field_named("totp", now).is_empty(), "(Ctrl+T): expected no request");
+    assert_eq!(model.view(now).toast, (Tone::Neutral, "No one-time code on this item".to_owned()));
+    let password = field(&model, "password", now);
+    assert!(password.can_reveal && password.can_copy, "(password): expected its buttons");
+
+    // From a daemon that does not list filled fields, every field keeps its buttons.
+    let mut items = match fixture("vault").call(&Request::VaultItems { search: None, prompt: true })
+    {
+        Ok(Response::VaultItems { items }) => items,
+        other => panic!("expected items | received: {other:?}"),
+    };
+    for item in &mut items {
+        item.filled_fields = None;
+    }
+    model.apply(
+        Event::Finished {
+            job: Job::FetchItems,
+            outcome: Ok(Response::VaultItems { items }),
+            took: Duration::ZERO,
+        },
+        now,
+    );
+    select_named(&mut model, "home router");
+    assert!(field(&model, "totp", now).can_copy, "(old daemon): expected the code's buttons");
+}
+
+#[test]
+fn a_copied_secret_stays_as_long_as_the_configuration_says() {
+    let (mut model, clipboard, now) = new_model();
+    let daemon = FixtureDaemon::with_scenario(
+        &Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures/vault"),
+        |scenario| scenario.clipboard_clear_seconds = Some(5),
+    )
+    .unwrap_or_else(|message| panic!("{message}"));
+    model.apply(poll_once(&daemon), now);
+    let items = daemon.call(&Request::VaultItems { search: None, prompt: true });
+    model
+        .apply(Event::Finished { job: Job::FetchItems, outcome: items, took: Duration::ZERO }, now);
+    select_named(&mut model, "fastmail");
+    fetch_field(&mut model, "password", FieldPurpose::Copy, "secret", None, Duration::ZERO, now);
+    assert_eq!(clipboard.text().as_deref(), Some("secret"));
+    model.tick(now + Duration::from_secs(4));
+    assert_eq!(clipboard.text().as_deref(), Some("secret"), "(after 4 s of 5): expected it kept");
+    model.tick(now + Duration::from_secs(5));
+    assert_eq!(clipboard.text(), None, "(after 5 s of 5): expected it cleared");
 }
 
 #[test]

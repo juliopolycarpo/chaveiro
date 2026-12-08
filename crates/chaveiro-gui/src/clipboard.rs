@@ -28,8 +28,8 @@ use zeroize::Zeroize;
 #[cfg(windows)]
 mod windows;
 
-/// How long a copied secret stays on the clipboard. The configuration's `clipboard_clear`
-/// would set it, but the control protocol does not carry it yet.
+/// How long a copied secret stays on the clipboard when the daemon does not report the
+/// configuration's `clipboard_clear`: the default of that setting.
 pub const CLEAR_AFTER: Duration = Duration::from_secs(30);
 
 /// What identifies one copy on the clipboard, without the copied text.

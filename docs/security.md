@@ -196,6 +196,31 @@ stays: names, user names and websites, which the window holds whenever the vault
 unlocked. Hidden, the window holds the vault no longer than any client does: it forgets the
 items when the vault locks.
 
+## Editing a policy
+
+Any control client may send `ssh-set-policy`, the window included, and the window's trust
+does not count for it. The agent:
+
+- checks the new policy with the rules it applies to the file, and refuses a vault key's
+  policy that goes beyond its vault item;
+- always asks in its dialog, whatever the key's `prompt`, an earlier burst, or a terminal.
+  Nothing a client can say skips that dialog, and the dialog's answer is the only approval.
+  A change that only makes the key stricter takes a click. One that loosens anything takes
+  the key's passphrase, or the master password for a vault key, so a program that can click
+  Approve still cannot make a key easier to use. A key file without a passphrase has no
+  secret to ask for, and takes a click either way;
+- writes the file only if it still holds what the agent loaded, both before the dialog and
+  after it, so it never overwrites a change made by hand meanwhile. It writes through a
+  temporary file in the same directory and a rename. It changes only the key's table, by
+  `item_id` for a vault key, and keeps every comment and the layout of the rest;
+- records every attempt in the audit log as `policy`, with the changes it asked for, how it
+  was approved, and, for a refusal, why. An edit that asks for the policy the key already
+  has changes nothing and is not recorded.
+
+What this does not stop: a program running as you can write the configuration file
+directly, as it always could, and the agent loads it on `chaveiro reload`. The edit from the
+window raises no bar the file did not have, and lowers none.
+
 ## WSL
 
 A request that comes through the [WSL relay](wsl.md) has the origin `wsl`. It is weaker

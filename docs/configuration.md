@@ -159,6 +159,25 @@ gate = "master"
 origins = ["local"]
 ```
 
+## Changing a policy from the window
+
+The [window](window.md#editing-a-keys-policy) can change a key's policy. The agent asks in
+its dialog, then writes this file and reloads it, as `chaveiro reload` would. Comments,
+order, blank lines, quoting and line endings stay as they are. Only the values of the
+settings that change are replaced, each keeping the comment beside it, and a setting the
+entry did not have is added at the end of the entry. When a new gate would move a default the
+entry relies on (`passphrase` needs `retain = "never"`), that setting is written out too.
+
+A vault key without an entry gets one at the end of the file, `source = "vault"` with the
+item's `item_id`. An entry that names its item by `item` is switched to `item_id`, keeping
+the comment beside it: a name can later be given to another item, an id cannot. One that
+names it by `fingerprint` stays as it is.
+
+The agent writes only a file that still holds what it loaded. After an edit by hand, run
+`chaveiro reload` before you edit from the window again; until then the window's edit is
+refused with `config-changed` and the file is left alone. A file that is a symbolic link is
+written through it, and the link stays. On Linux a file another user owns is not written.
+
 ## Locations
 
 | What | Linux | Windows |

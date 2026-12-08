@@ -30,7 +30,11 @@ Commands:
                       Print one field of an item: password unless named
   vault login [<email>]
                       Log in on this device; the agent asks for the master password
-  vault logout        Remove the account from this device
+  vault login --api-key
+                      Log in with the account's personal API key, typed here or given
+                      as two lines on standard input; no second step is asked, the
+                      master password still is
+  vault logout        Remove the account, its session and API key from this device
   gui                 Open the agent's password manager window, or bring it forward
   log              The latest entries of the audit log
   reload              Read the configuration and the keys again
@@ -52,7 +56,8 @@ Options:
       --accept-kdf-change
                       Log in although the server offers weaker key derivation
                       settings than this device knows (vault login)
-  -V, --version       Print the version
+      --api-key       Log in with a personal API key instead of the email (vault login)
+  -V, --version      Print the version
   -h, --help          Print this help
 ";
 
@@ -107,6 +112,12 @@ pub enum Command {
     VaultLogin {
         /// The account. `None` leaves the choice to the agent.
         email: Option<String>,
+        /// Go on past changed key derivation settings.
+        accept_kdf_change: bool,
+    },
+    /// `chaveiro vault login --api-key`. The key is read when the command runs, never
+    /// from the arguments.
+    VaultLoginApiKey {
         /// Go on past changed key derivation settings.
         accept_kdf_change: bool,
     },
@@ -187,7 +198,7 @@ fn option_misplaced(option: &str, belongs_to: &str, words: &[String]) -> String 
 pub fn parse(arguments: impl IntoIterator<Item = OsString>) -> Result<Command, String> {
     let mut parser = lexopt::Parser::from_args(arguments);
     let mut words: Vec<String> = Vec::new();
-    let (mut json, mut public, mut accept_kdf_change) = (false, false, false);
+    let (mut json, mut public, mut accept_kdf_change, mut api_key) = (false, false, false, false);
     let mut lines: Option<u32> = None;
     let mut keep_for: Option<String> = None;
 
@@ -198,6 +209,7 @@ pub fn parse(arguments: impl IntoIterator<Item = OsString>) -> Result<Command, S
             Long("json") => json = true,
             Long("public") => public = true,
             Long("accept-kdf-change") => accept_kdf_change = true,
+            Long("api-key") => api_key = true,
             Short('n') | Long("lines") => {
                 let value = parser.value().map_err(|_| {
                     "(--lines): expected a number after it | received: nothing".to_owned()
@@ -216,7 +228,7 @@ pub fn parse(arguments: impl IntoIterator<Item = OsString>) -> Result<Command, S
             Value(word) => words.push(word.to_string_lossy().into_owned()),
             Short(_) | Long(_) => {
                 return Err(format!(
-                    "(option): expected --json | --public | --lines <n> | --for <time> | --accept-kdf-change | --version | --help | received: {}",
+                    "(option): expected --json | --public | --lines <n> | --for <time> | --accept-kdf-change | --api-key | --version | --help | received: {}",
                     argument.unexpected()
                 ));
             }
@@ -248,7 +260,14 @@ pub fn parse(arguments: impl IntoIterator<Item = OsString>) -> Result<Command, S
         ["vault"] | ["vault", "status"] => Command::VaultStatus { json },
         ["vault", "unlock"] => Command::VaultUnlock,
         ["vault", "lock"] => Command::VaultLock,
+        ["vault", "login"] if api_key => Command::VaultLoginApiKey { accept_kdf_change },
         ["vault", "login"] => Command::VaultLogin { email: None, accept_kdf_change },
+        // The key names the account; an email beside it could only disagree.
+        ["vault", "login", _] if api_key => {
+            return Err("(vault login --api-key): expected no email, the key names the account | \
+                 received: an email"
+                .to_owned());
+        }
         ["vault", "login", email] => {
             Command::VaultLogin { email: Some((*email).to_owned()), accept_kdf_change }
         }
@@ -304,8 +323,13 @@ pub fn parse(arguments: impl IntoIterator<Item = OsString>) -> Result<Command, S
     if lines.is_some() && !matches!(command, Command::Log { .. }) {
         return Err(option_misplaced("--lines", "log", &words));
     }
-    if accept_kdf_change && !matches!(command, Command::VaultLogin { .. }) {
+    if accept_kdf_change
+        && !matches!(command, Command::VaultLogin { .. } | Command::VaultLoginApiKey { .. })
+    {
         return Err(option_misplaced("--accept-kdf-change", "vault login", &words));
+    }
+    if api_key && !matches!(command, Command::VaultLoginApiKey { .. }) {
+        return Err(option_misplaced("--api-key", "vault login", &words));
     }
     if keep_for.is_some() && !matches!(command, Command::SshUnlock { .. }) {
         return Err(option_misplaced("--for", "ssh unlock", &words));
@@ -392,6 +416,29 @@ mod tests {
         for (arguments, expected) in cases {
             assert_eq!(parse_all(arguments), Ok(expected), "arguments {arguments:?}");
         }
+    }
+
+    #[test]
+    fn an_api_key_login_takes_no_email_and_the_flag_belongs_to_vault_login() {
+        assert_eq!(
+            parse_all(&["vault", "login", "--api-key"]),
+            Ok(Command::VaultLoginApiKey { accept_kdf_change: false })
+        );
+        assert_eq!(
+            parse_all(&["--api-key", "--accept-kdf-change", "vault", "login"]),
+            Ok(Command::VaultLoginApiKey { accept_kdf_change: true })
+        );
+        assert_eq!(
+            parse_all(&["vault", "login", "ana@example.com", "--api-key"]).unwrap_err(),
+            "(vault login --api-key): expected no email, the key names the account | received: \
+             an email"
+        );
+        assert_eq!(
+            parse_all(&["vault", "unlock", "--api-key"]).unwrap_err(),
+            "(--api-key): expected it with vault login | received: it with \"vault unlock\""
+        );
+        // A key given as a value is not an option the parser knows how to take.
+        assert!(parse_all(&["vault", "login", "--api-key=user.1"]).is_err());
     }
 
     #[test]
@@ -523,8 +570,10 @@ mod tests {
             "vault list [<search>]",
             "vault get <item> [<field>]",
             "vault login [<email>]",
+            "vault login --api-key",
             "vault logout",
             "--accept-kdf-change",
+            "--api-key",
             "gui",
             "log",
             "reload",

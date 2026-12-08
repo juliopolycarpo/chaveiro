@@ -7,6 +7,7 @@
 use std::io::{self, IsTerminal, Write};
 use std::process::ExitCode;
 
+use chaveiro::api_key_input::{ApiKeyInput, read_api_key_from_terminal, read_api_key_lines};
 use chaveiro::cli::{self, Command};
 use chaveiro::render::{self, Style};
 use chaveiro::terminal_prompt::TerminalPrompter;
@@ -40,6 +41,18 @@ fn terminal_for(command: &Command) -> Option<TerminalPrompter<ControllingTermina
     })
     .ok()?;
     Some(TerminalPrompter::new(device))
+}
+
+/// The personal API key: typed without echo when standard input is a terminal, otherwise
+/// two lines of standard input, so that a script can pipe it from a file.
+fn read_api_key() -> Result<ApiKeyInput, String> {
+    if !io::stdin().is_terminal() {
+        return read_api_key_lines(&mut io::stdin().lock());
+    }
+    let mut device = ControllingTerminal::open().map_err(|error| {
+        format!("(terminal): expected one to type the API key in | received: {error}")
+    })?;
+    read_api_key_from_terminal(&mut device)
 }
 
 /// Colors when a person is reading: a terminal, and no `NO_COLOR` (<https://no-color.org>).
@@ -135,7 +148,18 @@ fn main() -> ExitCode {
         prompter.as_mut().map_or(TerminalAnswer::Refused, |prompter| prompter.answer(ask))
     };
     let terminal: Option<run::TerminalAnswerer<'_>> = has_terminal.then_some(&mut answer);
-    match run::execute(&command, &mut Client::new(stream), style, &mut notice, terminal) {
+    let mut client = Client::new(stream);
+    let outcome = match command {
+        Command::VaultLoginApiKey { accept_kdf_change } => run::login_with_api_key(
+            &mut client,
+            accept_kdf_change,
+            &mut read_api_key,
+            &mut notice,
+            terminal,
+        ),
+        _ => run::execute(&command, &mut client, style, &mut notice, terminal),
+    };
+    match outcome {
         Ok(text) => print(&text),
         Err(failure) => {
             eprintln!("chaveiro: {failure}");

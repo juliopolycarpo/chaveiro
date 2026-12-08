@@ -12,7 +12,7 @@ use chaveiro_platform::autostart::AutostartState;
 use chaveiro_platform::paths::Endpoint;
 use chaveiro_proto::{
     AuditAction, AuditOutcome, AuditRecord, DaemonStatus, Problem, SHORT_ITEM_ID_LENGTH, SshKey,
-    SshKeyState, VaultItem, VaultItemType, VaultState, VaultStatus,
+    SshKeyState, VaultItem, VaultItemType, VaultLoginMethod, VaultState, VaultStatus,
 };
 
 /// How to decorate the text.
@@ -185,6 +185,9 @@ pub fn vault_status(style: Style, vault: &VaultStatus) -> String {
     if let Some(account) = &vault.account {
         rows.push(("account", account.clone()));
     }
+    if let Some(method) = vault.login_method {
+        rows.push(("login", login_method_words(method).to_owned()));
+    }
     if let Some(reason) = &vault.reason {
         rows.push(("why", reason.clone()));
     }
@@ -243,7 +246,17 @@ pub fn vault_synced(vault: &VaultStatus) -> String {
 /// `chaveiro vault logout`.
 #[must_use]
 pub fn vault_logged_out() -> String {
-    "Logged out: the account's offline copy and session are off this device.\n".to_owned()
+    "Logged out: the account's offline copy, session and API key are off this device.\n".to_owned()
+}
+
+/// How the session was opened, as `vault status` says it.
+const fn login_method_words(method: VaultLoginMethod) -> &'static str {
+    match method {
+        VaultLoginMethod::Password => "email and master password",
+        VaultLoginMethod::ApiKey => "personal API key, kept to renew the session",
+        // A newer agent's method: this chaveiro has no words for it.
+        VaultLoginMethod::Other => "another method",
+    }
 }
 
 /// `chaveiro gui`. `already` when the window was open and was asked to come forward.
@@ -635,6 +648,31 @@ mod tests {
     }
 
     #[test]
+    fn vault_status_says_how_the_session_was_opened_when_the_agent_tells() {
+        let by_key = VaultStatus {
+            login_method: Some(VaultLoginMethod::ApiKey),
+            ..sample_vault(VaultState::Locked)
+        };
+        assert_eq!(
+            vault_status(Style::PLAIN, &by_key),
+            "vault https://vault.example.com\n\
+             \x20 state     locked\n\
+             \x20 account   ana@example.com\n\
+             \x20 login     personal API key, kept to renew the session\n\
+             \x20 ssh keys  2 SSH keys served\n"
+        );
+        for (method, words) in [
+            (VaultLoginMethod::Password, "email and master password"),
+            (VaultLoginMethod::Other, "another method"),
+        ] {
+            let vault =
+                VaultStatus { login_method: Some(method), ..sample_vault(VaultState::Locked) };
+            let shown = vault_status(Style::PLAIN, &vault);
+            assert!(shown.contains(&format!("login     {words}\n")), "{method:?}: {shown}");
+        }
+    }
+
+    #[test]
     fn vault_status_shows_what_it_takes_to_use_it() {
         assert_eq!(
             vault_status(Style::PLAIN, &sample_vault(VaultState::Locked)),
@@ -711,7 +749,7 @@ mod tests {
         );
         assert_eq!(
             vault_logged_out(),
-            "Logged out: the account's offline copy and session are off this device.\n"
+            "Logged out: the account's offline copy, session and API key are off this device.\n"
         );
         assert_eq!(vault_synced(&unlocked), "Vault synced: 2 SSH keys at hand.\n");
     }

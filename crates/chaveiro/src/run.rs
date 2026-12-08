@@ -11,6 +11,7 @@ use chaveiro_proto::{
 };
 use zeroize::Zeroizing;
 
+use crate::api_key_input::ApiKeyInput;
 use crate::cli::{Command, KeysFormat};
 use crate::render::{self, Style};
 
@@ -28,8 +29,11 @@ pub enum Failure {
         /// The request that was sent.
         request: &'static str,
     },
-    /// The command is not one the daemon carries out.
+    /// The command is not one [`execute`] carries out: a local one, or
+    /// `vault login --api-key`, which [`login_with_api_key`] does.
     NotForTheDaemon,
+    /// The API key could not be read; the message names the half and why.
+    ApiKeyInput(String),
 }
 
 impl fmt::Display for Failure {
@@ -54,6 +58,7 @@ impl fmt::Display for Failure {
             Self::NotForTheDaemon => {
                 f.write_str("(command): expected one the agent carries out | received: a local one")
             }
+            Self::ApiKeyInput(message) => f.write_str(message),
         }
     }
 }
@@ -88,6 +93,7 @@ pub const fn may_ask_for_a_secret(command: &Command) -> bool {
         Command::SshUnlock { .. }
             | Command::VaultUnlock
             | Command::VaultLogin { .. }
+            | Command::VaultLoginApiKey { .. }
             | Command::VaultList { .. }
             | Command::VaultGet { .. }
     )
@@ -156,6 +162,63 @@ fn value_line(field: &VaultFieldValue) -> Zeroizing<String> {
     line.push_str(value);
     line.push('\n');
     line
+}
+
+/// Sends `request`, answering the agent's questions in `terminal` when there is one, and
+/// reads the refusals a client has to explain differently.
+fn send<S: Read + Write>(
+    client: &mut Client<S>,
+    request: &Request,
+    terminal: Option<TerminalAnswerer<'_>>,
+) -> Result<Response, Failure> {
+    let response = match terminal {
+        Some(answer) => client.call_answering(request, answer),
+        None => client.call(request),
+    };
+    response.map_err(|error| match error {
+        CallError::Refused(refusal) if refusal.code == ErrorCode::KdfChanged => {
+            Failure::KdfChanged(refusal)
+        }
+        CallError::Refused(refusal) if refusal.code == ErrorCode::UnknownRequest => {
+            Failure::OlderAgent(refusal)
+        }
+        other => Failure::Call(other),
+    })
+}
+
+/// What `chaveiro vault login --api-key` says while the agent's dialog is open.
+pub const API_KEY_LOGIN_NOTICE: &str =
+    "Once the server takes the key, type the master password in the chaveiro dialog.";
+
+/// Carries out `chaveiro vault login --api-key`: asks the daemon whether a login is due,
+/// and only then calls `read_key` for the key and sends it. The answer and the rest work
+/// as in [`execute`].
+///
+/// # Errors
+/// [`Failure::ApiKeyInput`] when `read_key` fails; otherwise as [`execute`].
+pub fn login_with_api_key<S: Read + Write>(
+    client: &mut Client<S>,
+    accept_kdf_change: bool,
+    read_key: &mut dyn FnMut() -> Result<ApiKeyInput, String>,
+    notice: &mut dyn FnMut(&str),
+    terminal: Option<TerminalAnswerer<'_>>,
+) -> Result<Zeroizing<String>, Failure> {
+    let Response::Vault(vault) = client.call(&Request::VaultStatus)? else {
+        return Err(Failure::UnexpectedAnswer { request: "vault-status" });
+    };
+    // Nothing is read while the session holds: the key would only be typed for nothing.
+    if vault.state != VaultState::LoggedOut && !vault.login_required {
+        return Ok(Zeroizing::new(render::vault_logged_in(&vault, false)));
+    }
+    let ApiKeyInput { client_id, client_secret } = read_key().map_err(Failure::ApiKeyInput)?;
+    if the_dialog_asks(client, terminal.is_some())? {
+        notice(API_KEY_LOGIN_NOTICE);
+    }
+    let request = Request::VaultLoginApiKey { client_id, client_secret, accept_kdf_change };
+    match send(client, &request, terminal)? {
+        Response::Vault(vault) => Ok(Zeroizing::new(render::vault_logged_in(&vault, true))),
+        _ => Err(Failure::UnexpectedAnswer { request: request.name() }),
+    }
 }
 
 /// Sends what `command` needs to the daemon and returns the text to print, in a buffer
@@ -236,23 +299,16 @@ pub fn execute<S: Read + Write>(
         Command::Reload => Request::Reload,
         Command::Stop => Request::Stop,
         Command::Gui => Request::OpenWindow,
-        Command::Help | Command::Version | Command::SshSetup | Command::Autostart(_) => {
+        Command::Help
+        | Command::Version
+        | Command::SshSetup
+        | Command::Autostart(_)
+        | Command::VaultLoginApiKey { .. } => {
             return Err(Failure::NotForTheDaemon);
         }
     };
-    let response = match terminal {
-        Some(answer) if offers_terminal => client.call_answering(&request, answer),
-        _ => client.call(&request),
-    };
-    let response = response.map_err(|error| match error {
-        CallError::Refused(refusal) if refusal.code == ErrorCode::KdfChanged => {
-            Failure::KdfChanged(refusal)
-        }
-        CallError::Refused(refusal) if refusal.code == ErrorCode::UnknownRequest => {
-            Failure::OlderAgent(refusal)
-        }
-        other => Failure::Call(other),
-    })?;
+    let terminal = terminal.filter(|_| offers_terminal);
+    let response = send(client, &request, terminal)?;
     let text = match (command, response) {
         (Command::Status { json: true }, Response::Status(status)) => pretty_json(&status),
         (Command::Status { json: false }, Response::Status(status)) => {
@@ -643,6 +699,93 @@ mod tests {
         );
     }
 
+    /// A key reader that hands out a fixed key and counts how often it was asked.
+    struct FixedApiKeyReader {
+        reads: usize,
+    }
+
+    impl FixedApiKeyReader {
+        const CLIENT_ID: &str = "user.6f2b1c0e-3d4a-4b5c-8d9e-0a1b2c3d4e5f";
+        const CLIENT_SECRET: &str = "readerSecret0123456789";
+
+        fn read(&mut self) -> Result<ApiKeyInput, String> {
+            self.reads += 1;
+            Ok(ApiKeyInput {
+                client_id: SecretText::new(Self::CLIENT_ID.to_owned()),
+                client_secret: SecretText::new(Self::CLIENT_SECRET.to_owned()),
+            })
+        }
+    }
+
+    /// Runs `vault login --api-key` against `responses`, with no terminal offered.
+    /// Returns the result, what the daemon was sent, the notices and the key reads.
+    fn converse_api_key_login(
+        responses: &[Response],
+    ) -> (Result<String, Failure>, String, Vec<String>, usize) {
+        let mut client = ScriptedDaemon::answering_each(responses);
+        let mut reader = FixedApiKeyReader { reads: 0 };
+        let mut notices = Vec::new();
+        let result = login_with_api_key(
+            &mut client,
+            false,
+            &mut || reader.read(),
+            &mut |text| notices.push(text.to_owned()),
+            None,
+        )
+        .map(|text| String::clone(&text));
+        (result, String::from_utf8(client.into_inner().received).unwrap(), notices, reader.reads)
+    }
+
+    #[test]
+    fn an_api_key_login_reads_the_key_only_when_a_login_is_due() {
+        let held = Response::Vault(sample_vault(VaultState::Unlocked));
+        let (result, sent, notices, reads) = converse_api_key_login(&[held]);
+        assert_eq!(reads, 0, "(key reads): expected none while the session holds");
+        assert!(result.unwrap().starts_with("Already logged in"));
+        assert!(notices.is_empty());
+        assert_eq!(sent.lines().count(), 1, "sent: {sent}");
+
+        let logged_out = Response::Vault(sample_vault(VaultState::LoggedOut));
+        let logged_in = Response::Vault(sample_vault(VaultState::Unlocked));
+        let (result, sent, notices, reads) = converse_api_key_login(&[logged_out, logged_in]);
+        assert_eq!(reads, 1);
+        assert!(result.is_ok(), "{result:?}");
+        // Without a terminal the dialog asks, and the user is told where to look.
+        assert_eq!(notices, [API_KEY_LOGIN_NOTICE]);
+        let request = sent.lines().nth(1).unwrap();
+        assert!(request.contains("\"vault-login-api-key\""), "sent: {request}");
+        assert!(request.contains(FixedApiKeyReader::CLIENT_SECRET), "the key goes to the agent");
+    }
+
+    #[test]
+    fn an_api_key_login_against_an_older_agent_says_to_restart_it_and_a_bad_read_stops_it() {
+        let logged_out = Response::Vault(sample_vault(VaultState::LoggedOut));
+        let unknown = Response::Error(ControlError::new(
+            ErrorCode::UnknownRequest,
+            "(control request): expected one of status | stop | received: \"vault-login-api-key\"",
+        ));
+        let (result, _, _, _) = converse_api_key_login(&[logged_out.clone(), unknown]);
+        let message = result.unwrap_err().to_string();
+        assert!(message.ends_with("then start `chaveiro-agent` again."), "{message}");
+        assert!(!message.contains(FixedApiKeyReader::CLIENT_SECRET));
+
+        let mut client = ScriptedDaemon::answering(&logged_out);
+        let failed = login_with_api_key(
+            &mut client,
+            false,
+            &mut || Err("(client_id): expected it typed | received: end of input".to_owned()),
+            &mut |_| {},
+            None,
+        )
+        .unwrap_err();
+        assert_eq!(failed.to_string(), "(client_id): expected it typed | received: end of input");
+        let sent = String::from_utf8(client.into_inner().received).unwrap();
+        assert!(
+            !sent.contains("vault-login-api-key"),
+            "(sent): expected no login | received: {sent}"
+        );
+    }
+
     fn sample_vault(state: VaultState) -> VaultStatus {
         VaultStatus {
             server: "https://vault.example.com".into(),
@@ -793,7 +936,7 @@ mod tests {
         let (result, sent, notices) = converse(&Command::VaultLogout, &logged_out);
         assert_eq!(
             result.unwrap(),
-            "Logged out: the account's offline copy and session are off this device.\n"
+            "Logged out: the account's offline copy, session and API key are off this device.\n"
         );
         assert_eq!(sent, "{\"version\":1,\"request\":\"vault-logout\"}\n");
         assert!(notices.is_empty());

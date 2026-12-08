@@ -1317,7 +1317,7 @@ impl AppModel {
                     unlocked: matches!(key.state, SshKeyState::Unlocked { .. }),
                     unlocking: self.key_unlocking.as_deref() == Some(key.name.as_str()),
                     can_unlock: can_unlock(key),
-                    state: words::key_state_words(key.state),
+                    state: words::key_state_words(key),
                     policy: words::policy_words(key),
                     origins: words::origins_words(key),
                 })

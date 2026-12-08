@@ -327,6 +327,10 @@ pub fn keys_table(style: Style, keys: &[SshKey]) -> String {
         vec![header.iter().map(|title| ((*title).to_owned(), Some(Tone::Dim))).collect()];
     for key in keys {
         let (state, tone) = match key.state {
+            // Nothing locks a key file without a passphrase: the agent just has not read it.
+            SshKeyState::Locked if key.passphrase == Some(false) => {
+                ("no passphrase".to_owned(), Tone::Dim)
+            }
             SshKeyState::Locked => ("locked".to_owned(), Tone::Dim),
             SshKeyState::Unlocked { remaining_seconds: Some(seconds) } => {
                 (format!("unlocked {}", human_duration(seconds)), Tone::Good)
@@ -946,6 +950,24 @@ mod tests {
         }
         stripped.push_str(rest);
         assert_eq!(stripped, keys_table(Style::PLAIN, &keys));
+    }
+
+    #[test]
+    fn a_key_file_without_a_passphrase_is_not_called_locked() {
+        let plain = SshKey {
+            passphrase: Some(false),
+            ..key("plain", "ED25519", SshKeyState::Locked, &["local"])
+        };
+        // An agent too old to say reads as before.
+        let unknown =
+            SshKey { passphrase: None, ..key("old", "ED25519", SshKeyState::Locked, &["local"]) };
+        let table = keys_table(Style::PLAIN, &[plain, unknown]);
+        let state_of = |name: &str| {
+            let row = table.lines().find(|line| line.starts_with(name)).unwrap_or_default();
+            row.split("ED25519").nth(1).unwrap_or_default().split("confirm").next().unwrap().trim()
+        };
+        assert_eq!(state_of("plain"), "no passphrase", "received: {table}");
+        assert_eq!(state_of("old"), "locked", "received: {table}");
     }
 
     #[test]

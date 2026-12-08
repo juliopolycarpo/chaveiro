@@ -34,8 +34,10 @@ pub fn synced_words(seconds_ago: u64) -> String {
 
 /// A key's state: "Locked", "Unlocked · 7h 59m left", "Unlocked".
 #[must_use]
-pub fn key_state_words(state: SshKeyState) -> String {
-    match state {
+pub fn key_state_words(key: &SshKey) -> String {
+    match key.state {
+        // Nothing locks a key file without a passphrase: the agent just has not read it.
+        SshKeyState::Locked if key.passphrase == Some(false) => "No passphrase".to_owned(),
         SshKeyState::Locked => "Locked".to_owned(),
         SshKeyState::Unlocked { remaining_seconds: Some(seconds) } => {
             format!("Unlocked · {} left", human_duration(seconds))
@@ -181,12 +183,20 @@ mod tests {
     #[test]
     fn a_key_reads_as_its_state_origin_and_policy() {
         let key = sample_key();
-        assert_eq!(key_state_words(SshKeyState::Locked), "Locked");
+        let in_state = |state| key_state_words(&SshKey { state, ..sample_key() });
+        assert_eq!(in_state(SshKeyState::Locked), "Locked");
         assert_eq!(
-            key_state_words(SshKeyState::Unlocked { remaining_seconds: Some(28_740) }),
+            in_state(SshKeyState::Unlocked { remaining_seconds: Some(28_740) }),
             "Unlocked · 7h 59m left"
         );
-        assert_eq!(key_state_words(SshKeyState::Unlocked { remaining_seconds: None }), "Unlocked");
+        assert_eq!(in_state(SshKeyState::Unlocked { remaining_seconds: None }), "Unlocked");
+        // An agent too old to say whether a passphrase protects the file.
+        assert_eq!(key_state_words(&SshKey { passphrase: None, ..sample_key() }), "Locked");
+        assert_eq!(
+            key_state_words(&SshKey { passphrase: Some(false), ..sample_key() }),
+            "No passphrase",
+            "(key file nothing protects): expected no \"Locked\""
+        );
         assert_eq!(key_origin_words(&key), "ED25519 · key file");
         assert_eq!(
             policy_words(&key),

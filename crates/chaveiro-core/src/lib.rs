@@ -13,6 +13,7 @@
 //! - [`burst`]: grants behind "allow this process for 30 s".
 //! - [`audit`]: the record written for every use and refusal.
 //! - [`secret`]: buffers for key material.
+//! - [`wsl_hello`]: how the WSL relay names the client a connection speaks for.
 
 #![forbid(unsafe_code)]
 
@@ -23,3 +24,4 @@ pub mod duration;
 pub mod engine;
 pub mod policy;
 pub mod secret;
+pub mod wsl_hello;

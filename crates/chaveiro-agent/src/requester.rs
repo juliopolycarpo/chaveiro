@@ -3,6 +3,7 @@
 //! Who is on the other end of a connection, for the dialog, the audit log and burst grants.
 
 use chaveiro_core::burst::{Lineage, ProcessIdentity};
+use chaveiro_core::wsl_hello::{Hello, HelloProcess};
 use chaveiro_peercred::{Peer, ProcessInfo};
 use chaveiro_prompt_proto::Process;
 use chaveiro_ssh::agent::Requester;
@@ -43,6 +44,38 @@ pub fn describe(process: &ProcessInfo, ancestors: &[ProcessInfo]) -> Requester {
             ancestors: ancestors.iter().map(identity).collect(),
         }),
         is_ssh_client: is_ssh_client_name(&process.name),
+        distribution: None,
+    }
+}
+
+/// Describes the client a WSL connection speaks for, from the hello the relay sent.
+///
+/// Everything here is what the listener inside WSL claims, already bounded and cleaned by
+/// [`Hello::decode`]. It is shown and recorded, and it scopes burst grants to the claimed
+/// process tree, under the `wsl` origin that the key had to allow anyway.
+#[must_use]
+pub fn requester_from_hello(hello: &Hello) -> Requester {
+    let Some(process) = &hello.process else {
+        return Requester { distribution: hello.distribution.clone(), ..Requester::default() };
+    };
+    let identity = |claimed: &HelloProcess| ProcessIdentity {
+        pid: claimed.pid,
+        start_time: claimed.start_time,
+    };
+    Requester {
+        process: Some(Process {
+            pid: process.pid,
+            name: process.name.clone(),
+            executable: process.executable.clone(),
+            ancestors: hello.ancestors.iter().map(|ancestor| ancestor.name.clone()).collect(),
+        }),
+        lineage: Some(Lineage {
+            process: identity(process),
+            process_group: process.process_group,
+            ancestors: hello.ancestors.iter().map(identity).collect(),
+        }),
+        is_ssh_client: is_ssh_client_name(&process.name),
+        distribution: hello.distribution.clone(),
     }
 }
 
@@ -91,6 +124,50 @@ mod tests {
             ]
         );
         assert!(requester.is_ssh_client);
+    }
+
+    fn claimed(pid: u32, name: &str) -> HelloProcess {
+        HelloProcess {
+            pid,
+            name: name.to_owned(),
+            executable: Some(format!("/usr/bin/{name}")),
+            start_time: Some(u64::from(pid) * 10),
+            process_group: Some(7),
+        }
+    }
+
+    #[test]
+    fn a_hello_describes_the_claimed_process_its_tree_and_distribution() {
+        let hello = Hello {
+            version: chaveiro_core::wsl_hello::HELLO_VERSION,
+            distribution: Some("Ubuntu".to_owned()),
+            process: Some(claimed(30, "ssh")),
+            ancestors: vec![claimed(29, "git"), claimed(28, "bash")],
+        };
+        let requester = requester_from_hello(&hello);
+        assert_eq!(requester.distribution.as_deref(), Some("Ubuntu"));
+        assert!(requester.is_ssh_client);
+        let shown = requester.process.unwrap();
+        assert_eq!((shown.pid, shown.name.as_str()), (30, "ssh"));
+        assert_eq!(shown.executable.as_deref(), Some("/usr/bin/ssh"));
+        assert_eq!(shown.ancestors, ["git", "bash"]);
+        let lineage = requester.lineage.unwrap();
+        assert_eq!(lineage.process, ProcessIdentity { pid: 30, start_time: Some(300) });
+        assert_eq!(lineage.process_group, Some(7));
+        assert_eq!(lineage.ancestors.len(), 2);
+    }
+
+    #[test]
+    fn a_hello_without_a_process_names_only_the_distribution() {
+        let hello = Hello {
+            version: chaveiro_core::wsl_hello::HELLO_VERSION,
+            distribution: Some("Debian".to_owned()),
+            ..Hello::default()
+        };
+        assert_eq!(
+            requester_from_hello(&hello),
+            Requester { distribution: Some("Debian".to_owned()), ..Requester::default() }
+        );
     }
 
     #[test]

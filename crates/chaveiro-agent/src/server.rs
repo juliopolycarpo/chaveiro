@@ -5,13 +5,15 @@
 use std::io::{self, Write};
 use std::sync::Arc;
 
+use chaveiro_core::wsl_hello::Hello;
 use chaveiro_platform::ipc::{Listener, Stream};
 use chaveiro_ssh::agent::{Agent, Requester};
 use chaveiro_ssh::origin::Transport;
 use chaveiro_ssh_parse::read_frame;
 
 use crate::acceptor::accept_each;
-use crate::requester::requester_of;
+use crate::diagnostics;
+use crate::requester::{requester_from_hello, requester_of};
 
 /// Connections served at once. `ssh -A` holds one per forwarded session, so the limit is
 /// generous.
@@ -28,16 +30,238 @@ pub fn serve(listener: &Listener, transport: Transport, agent: &Arc<Agent>) -> i
 
 /// Serves one client until it disconnects or sends something that is not a frame.
 fn serve_connection(mut stream: Stream, transport: Transport, agent: &Agent) {
-    // Identify the peer before anything else: the record is taken at connect time.
-    let requester = stream.peer().map_or_else(|_| Requester::default(), |peer| requester_of(&peer));
-    let mut connection = agent.connect(transport, requester);
     let mut body = Vec::new();
     let mut reply = Vec::new();
-    while matches!(read_frame(&mut stream, &mut body), Ok(true)) {
+    // Whether `body` already holds the first request, read while looking for a hello.
+    let (requester, mut first_request_read) = match transport {
+        // Identify the peer before anything else: the record is taken at connect time.
+        Transport::Local => {
+            (stream.peer().map_or_else(|_| Requester::default(), |peer| requester_of(&peer)), false)
+        }
+        // The peer of this pipe is the relay; the client is the one its hello names.
+        Transport::Wsl => match wsl_requester(&mut stream, &mut body) {
+            Some(found) => found,
+            None => return,
+        },
+    };
+    let mut connection = agent.connect(transport, requester);
+    while std::mem::take(&mut first_request_read)
+        || matches!(read_frame(&mut stream, &mut body), Ok(true))
+    {
         reply.clear();
         connection.handle(&mut body, &mut reply, &|| stream.peer_has_hung_up());
         if stream.write_all(&reply).is_err() {
             break;
         }
+    }
+}
+
+/// Reads the first frame of a connection on the WSL pipe.
+///
+/// A hello names the client. Anything else is the first request of an anonymous client,
+/// from a relay that sends no hello, such as `npiperelay` behind `socat`; the second value
+/// says so. `None` ends the connection: it closed, or its hello was refused.
+fn wsl_requester(stream: &mut Stream, body: &mut Vec<u8>) -> Option<(Requester, bool)> {
+    if !matches!(read_frame(stream, body), Ok(true)) {
+        return None;
+    }
+    if !Hello::starts(body) {
+        return Some((Requester::default(), true));
+    }
+    match Hello::decode(body) {
+        Ok(hello) => Some((requester_from_hello(&hello), false)),
+        Err(error) => {
+            diagnostics::warning(format_args!("a WSL connection was closed: {error}"));
+            None
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::io::Read;
+    use std::sync::Mutex;
+    use std::thread;
+
+    use chaveiro_core::engine::Prompter;
+    use chaveiro_core::wsl_hello::{HELLO_VERSION, HelloProcess};
+    use chaveiro_platform::paths::Endpoint;
+    use chaveiro_prompt_proto as proto;
+    use chaveiro_ssh::agent::{Approver, AskOutcome};
+    use chaveiro_ssh_parse::wire::{Reader, Writer};
+
+    use super::*;
+    use crate::daemon::Daemon;
+    use crate::daemon::tests::Sandbox;
+
+    const PASSPHRASE: &str = "correct horse battery staple";
+
+    /// Approves with the passphrase of the key fixtures and keeps every request it was
+    /// shown, so a test can check what the dialog would have said.
+    #[derive(Clone, Default)]
+    struct RecordingApprover {
+        shown: Arc<Mutex<Vec<proto::PromptRequest>>>,
+    }
+
+    impl RecordingApprover {
+        fn shown(&self) -> Vec<proto::PromptRequest> {
+            self.shown.lock().unwrap().clone()
+        }
+    }
+
+    impl Approver for RecordingApprover {
+        fn available(&self) -> Prompter {
+            Prompter::Graphical
+        }
+
+        fn ask(
+            &self,
+            request: &proto::PromptRequest,
+            _cancelled: &dyn Fn() -> bool,
+            respond: &mut dyn FnMut(proto::PromptResponse) -> proto::Verdict,
+        ) -> AskOutcome {
+            self.shown.lock().unwrap().push(request.clone());
+            respond(proto::PromptResponse {
+                id: request.id.clone(),
+                decision: proto::Decision::Approve,
+                secret: Some(proto::Secret::new(PASSPHRASE.to_owned())),
+                retention: None,
+                burst: false,
+            });
+            AskOutcome::Answered
+        }
+    }
+
+    const WSL_KEY_CONFIG: &str =
+        "[keys.work]\npath = \"~/id_ed25519\"\ngate = \"confirm\"\norigins = [\"wsl\"]\n";
+
+    /// A daemon whose dialogs `approver` answers, and the endpoint of its WSL listener. On
+    /// Windows that is the daemon's own pipe; elsewhere the daemon opens none, so the test
+    /// serves one with the daemon's agent.
+    fn daemon_with_wsl_endpoint(
+        sandbox: &Sandbox,
+        approver: &RecordingApprover,
+    ) -> (Daemon, Endpoint) {
+        let daemon =
+            Daemon::start_with(&sandbox.options, Some(Box::new(approver.clone()))).unwrap();
+        let endpoint = sandbox.options.paths.wsl.clone().unwrap_or_else(|| {
+            let Endpoint::UnixSocket(agent) = &sandbox.options.paths.agent else {
+                panic!("(agent endpoint): expected a Unix socket off Windows");
+            };
+            let endpoint = Endpoint::UnixSocket(agent.with_file_name("wsl.sock"));
+            let listener = Listener::bind(&endpoint).unwrap();
+            let agent = Arc::clone(daemon.agent());
+            thread::spawn(move || serve(&listener, Transport::Wsl, &agent));
+            endpoint
+        });
+        (daemon, endpoint)
+    }
+
+    fn write_frame(stream: &mut Stream, body: &[u8]) {
+        let mut frame = Vec::new();
+        Writer::new(&mut frame).string(body);
+        stream.write_all(&frame).unwrap();
+    }
+
+    fn read_reply(stream: &mut Stream) -> Vec<u8> {
+        let mut reply = Vec::new();
+        assert!(
+            read_frame(stream, &mut reply).unwrap(),
+            "(reply): expected a frame | received: end"
+        );
+        reply
+    }
+
+    /// Asks for the keys, then for a file signature with the first one.
+    fn list_and_sign(stream: &mut Stream) -> Vec<u8> {
+        write_frame(stream, &[11]);
+        let identities = read_reply(stream);
+        let mut reader = Reader::new(&identities);
+        assert_eq!(reader.u8("type").unwrap(), 12, "(reply): expected IDENTITIES_ANSWER 12");
+        assert_eq!(reader.u32("count").unwrap(), 1);
+        let key = reader.string("blob").unwrap().to_vec();
+
+        let mut data = b"SSHSIG".to_vec();
+        Writer::new(&mut data).string(b"file").string(b"").string(b"sha512").string(&[7; 64]);
+        let mut sign = Vec::new();
+        Writer::new(&mut sign).u8(13).string(&key).string(&data).u32(0);
+        write_frame(stream, &sign);
+        read_reply(stream)
+    }
+
+    fn last_audit_record(sandbox: &Sandbox) -> String {
+        let audit = fs::read_to_string(sandbox.options.paths.audit_log()).unwrap();
+        audit.lines().last().unwrap_or_default().to_owned()
+    }
+
+    #[test]
+    fn a_wsl_client_is_shown_and_recorded_as_its_hello_describes_it() {
+        let sandbox = Sandbox::new("wsl-hello", WSL_KEY_CONFIG);
+        let approver = RecordingApprover::default();
+        let (_daemon, endpoint) = daemon_with_wsl_endpoint(&sandbox, &approver);
+        let claimed = |pid, name: &str| HelloProcess {
+            pid,
+            name: name.to_owned(),
+            executable: Some(format!("/usr/bin/{name}")),
+            start_time: Some(99),
+            process_group: Some(pid),
+        };
+        let hello = Hello {
+            version: HELLO_VERSION,
+            distribution: Some("Ubuntu".to_owned()),
+            process: Some(claimed(4242, "ssh-keygen")),
+            ancestors: vec![claimed(4200, "git"), claimed(4100, "bash")],
+        };
+
+        let mut stream = Stream::connect(&endpoint).unwrap();
+        write_frame(&mut stream, &hello.encode().unwrap());
+        let reply = list_and_sign(&mut stream);
+        assert_eq!(reply[0], 14, "(reply): expected SIGN_RESPONSE 14 | received: {reply:?}");
+
+        let shown = approver.shown();
+        assert_eq!(shown.len(), 1, "received: {shown:?}");
+        assert_eq!(shown[0].origin, proto::Origin::Wsl { distribution: Some("Ubuntu".into()) });
+        let process = shown[0].process.clone().unwrap();
+        assert_eq!((process.pid, process.name.as_str()), (4242, "ssh-keygen"));
+        assert_eq!(process.ancestors, ["git", "bash"]);
+        // The client is not an ssh client and sent no bind: a file signature from WSL.
+        let record = last_audit_record(&sandbox);
+        assert!(record.contains(r#""origin":"wsl:Ubuntu""#), "received: {record}");
+        assert!(record.contains(r#""name":"ssh-keygen""#), "received: {record}");
+        assert!(record.contains(r#""outcome":"allowed""#), "received: {record}");
+    }
+
+    #[test]
+    fn a_wsl_client_without_a_hello_is_served_anonymously() {
+        let sandbox = Sandbox::new("wsl-anonymous", WSL_KEY_CONFIG);
+        let approver = RecordingApprover::default();
+        let (_daemon, endpoint) = daemon_with_wsl_endpoint(&sandbox, &approver);
+
+        let mut stream = Stream::connect(&endpoint).unwrap();
+        let reply = list_and_sign(&mut stream);
+        assert_eq!(reply[0], 14, "(reply): expected SIGN_RESPONSE 14 | received: {reply:?}");
+
+        let shown = approver.shown();
+        assert_eq!(shown[0].origin, proto::Origin::Wsl { distribution: None });
+        // Not the relay's process: whoever connected is not who asked.
+        assert_eq!(shown[0].process, None);
+        let record = last_audit_record(&sandbox);
+        assert!(record.contains(r#""origin":"wsl""#), "received: {record}");
+        assert!(!record.contains(r#""process""#), "received: {record}");
+    }
+
+    #[test]
+    fn a_hello_of_another_version_closes_the_connection() {
+        let sandbox = Sandbox::new("wsl-version", WSL_KEY_CONFIG);
+        let approver = RecordingApprover::default();
+        let (_daemon, endpoint) = daemon_with_wsl_endpoint(&sandbox, &approver);
+
+        let mut stream = Stream::connect(&endpoint).unwrap();
+        write_frame(&mut stream, br#"{"version":2}"#);
+        let mut rest = Vec::new();
+        // The daemon closes its end; a request written now would get no answer.
+        assert_eq!(stream.read_to_end(&mut rest).unwrap(), 0, "received: {rest:?}");
+        assert!(approver.shown().is_empty());
     }
 }

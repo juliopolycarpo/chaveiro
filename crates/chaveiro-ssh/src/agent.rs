@@ -122,6 +122,9 @@ pub struct Requester {
     pub lineage: Option<Lineage>,
     /// True when the process is an `ssh` client, which may be relaying for a remote host.
     pub is_ssh_client: bool,
+    /// The WSL distribution the process runs in, when it came through the WSL relay and
+    /// the relay named one.
+    pub distribution: Option<String>,
 }
 
 /// Whether a key is usable without typing its secret.
@@ -237,6 +240,9 @@ struct Described {
     /// Every origin that has to be allowed: each forwarding hop, and `wsl` when the path
     /// starts there.
     required_origins: Vec<Origin>,
+    /// The origin as the audit log writes it: the origin's label, with the distribution
+    /// for a request from WSL (`wsl:Ubuntu`).
+    audit_origin: String,
     prompt_origin: proto::Origin,
     action: proto::Action,
     purpose_label: String,
@@ -535,10 +541,10 @@ impl Agent {
                 return Err(self.refuse(event, AuditOutcome::Refused, violation.as_str()));
             }
         };
-        let described = self.describe(&classified);
+        let described = self.describe(&classified, context.requester.distribution.as_deref());
         event.purpose = Some(described.purpose_label.clone());
         event.host.clone_from(&described.host_label);
-        event.origin = Some(described.origin.label());
+        event.origin = Some(described.audit_origin.clone());
 
         // Every hop of a forwarded path has to be allowed, not only the last one: a key
         // that trusts one bastion does not thereby trust whatever that bastion forwards.
@@ -712,7 +718,8 @@ impl Agent {
         entry.source.ready()
     }
 
-    fn describe(&self, classified: &Classified) -> Described {
+    /// `distribution` is the WSL distribution the requester named, if any.
+    fn describe(&self, classified: &Classified, distribution: Option<&str>) -> Described {
         let label = |host: &HostKey, names: &[String]| {
             names.first().cloned().unwrap_or_else(|| host.fingerprint.clone())
         };
@@ -731,9 +738,11 @@ impl Agent {
             Route::Direct(Transport::Local) => {
                 (Origin::Local, vec![Origin::Local], proto::Origin::Local)
             }
-            Route::Direct(Transport::Wsl) => {
-                (Origin::Wsl, vec![Origin::Wsl], proto::Origin::Wsl { distribution: None })
-            }
+            Route::Direct(Transport::Wsl) => (
+                Origin::Wsl,
+                vec![Origin::Wsl],
+                proto::Origin::Wsl { distribution: distribution.map(ToOwned::to_owned) },
+            ),
             Route::Unknown => (Origin::Unknown, vec![Origin::Unknown], proto::Origin::Unknown),
             Route::Forwarded { transport, hops } => {
                 let mut required: Vec<Origin> = Vec::new();
@@ -787,7 +796,19 @@ impl Agent {
                 (proto::Action::SshUnrecognized, "unrecognized".to_owned(), None)
             }
         };
-        Described { origin, required_origins, prompt_origin, action, purpose_label, host_label }
+        let audit_origin = match (&origin, distribution) {
+            (Origin::Wsl, Some(distribution)) => format!("wsl:{distribution}"),
+            _ => origin.label(),
+        };
+        Described {
+            origin,
+            required_origins,
+            audit_origin,
+            prompt_origin,
+            action,
+            purpose_label,
+            host_label,
+        }
     }
 
     /// Runs one dialog. On approval returns the key material and what the user chose.

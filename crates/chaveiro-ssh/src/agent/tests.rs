@@ -304,6 +304,7 @@ fn requester(pid: u32, name: &str, is_ssh_client: bool) -> Requester {
             ancestors: Vec::new(),
         }),
         is_ssh_client,
+        distribution: None,
     }
 }
 
@@ -772,7 +773,7 @@ fn burst_is_not_offered_when_the_policy_or_the_transport_cannot_support_it() {
 
     // A requester the transport could not identify cannot be recognised again.
     let harness = Harness::with_key("id_ed25519", policy(Gate::Confirm, Retention::Session));
-    let anonymous = Requester { process: None, lineage: None, is_ssh_client: false };
+    let anonymous = Requester::default();
     harness.approver.answer(Answer::secret(PASSPHRASE));
     call(
         &mut harness.agent.connect(Transport::Local, anonymous),
@@ -1141,6 +1142,24 @@ fn wsl_requests_are_their_own_origin() {
     let data = sshsig_data("git");
     assert_signed(&call(&mut connection, sign_request(&ed25519(), &data, 0)), &ed25519(), &data);
     assert_eq!(harness.approver.requests()[0].origin, proto::Origin::Wsl { distribution: None });
+}
+
+#[test]
+fn a_named_wsl_distribution_reaches_the_dialog_and_the_audit_log() {
+    let mut key_policy = policy(Gate::Confirm, Retention::Session);
+    key_policy.origins = vec![OriginRule::Wsl];
+    let harness = Harness::with_key("id_ed25519", key_policy);
+    let from_ubuntu =
+        Requester { distribution: Some("Ubuntu".into()), ..requester(100, "ssh-keygen", false) };
+    let mut connection = harness.agent.connect(Transport::Wsl, from_ubuntu);
+    harness.approver.answer(Answer::secret(PASSPHRASE));
+    let data = sshsig_data("git");
+    assert_signed(&call(&mut connection, sign_request(&ed25519(), &data, 0)), &ed25519(), &data);
+    assert_eq!(
+        harness.approver.requests()[0].origin,
+        proto::Origin::Wsl { distribution: Some("Ubuntu".into()) }
+    );
+    assert_eq!(harness.audit.last().origin.as_deref(), Some("wsl:Ubuntu"));
 }
 
 #[test]

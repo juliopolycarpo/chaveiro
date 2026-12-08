@@ -59,8 +59,10 @@ is `never`, and a vault key (which unlocks with the vault) have none.
 
 **Show** and **Copy** ask the agent for that one field. Whether that opens a dialog is the
 agent's policy (`cli_gate` under `[vault]`): with the default, each field takes one click in
-the dialog. The window stays usable meanwhile; after a moment the field says it waits for
-the dialog, and a refusal or a dialog that timed out is said on the field's row.
+the dialog. The window stays usable meanwhile; after a moment the field says what it waits
+for, a click or the master password in the dialog, as `cli_gate` has it. In the window the
+agent started, a field behind `"confirm"` waits for no dialog and says so. A refusal or a
+dialog that timed out is said on the field's row.
 
 A shown value hides again:
 

@@ -518,6 +518,23 @@ fn a_field_says_it_waits_for_the_dialog_only_after_a_moment() {
 }
 
 #[test]
+fn a_slow_field_says_what_it_waits_for_as_the_gate_and_the_window_decide() {
+    let note = |gate: &str, window: bool| {
+        let (mut model, now) = unlocked_model_with(|scenario| scenario.gate = Some(gate.into()));
+        model.apply(Event::Watching { window }, now);
+        select_named(&mut model, "fastmail");
+        let index = field_index(&model, "password");
+        assert_eq!(model.field_action(index, FieldPurpose::Reveal, now).len(), 1);
+        field(&model, "password", now + Duration::from_secs(1)).note.clone()
+    };
+    assert_eq!(note("confirm", false), "Waiting for approval in the chaveiro dialog…");
+    // The daemon's own window gets no dialog under `confirm`: it says none.
+    assert_eq!(note("confirm", true), "Loading…");
+    assert_eq!(note("none", false), "Loading…");
+    assert_eq!(note("master", true), "Type the master password in the chaveiro dialog…");
+}
+
+#[test]
 fn refused_and_absent_fields_say_so_on_their_row() {
     let (mut model, _, now) = unlocked_model();
     // Emptied since the list came: the daemon refuses with the reason.

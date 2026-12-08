@@ -1276,12 +1276,25 @@ impl AppModel {
         }
     }
 
+    /// What a secret field waits for, in words, as the gate the daemon reports decides it
+    /// for this window. A daemon that reports no gate is taken to ask for a click.
+    fn secret_wait_words(&self) -> &'static str {
+        let gate = self.vault().and_then(|vault| vault.cli_gate.as_deref());
+        let window = self.watch == (Watch::Open { window: true });
+        match (gate, window) {
+            (Some("none"), _) | (Some("confirm"), true) => "Loading…",
+            (Some("master"), _) => "Type the master password in the chaveiro dialog…",
+            _ => "Waiting for approval in the chaveiro dialog…",
+        }
+    }
+
     fn detail_view(&self, now: Instant) -> Option<DetailView> {
         let item = self.selected_item()?;
+        let secret_wait = self.secret_wait_words();
         let fields = fields_of(item.item_type)
             .iter()
             .zip(&self.fields)
-            .map(|(spec, state)| field_view(spec, state, item, now))
+            .map(|(spec, state)| field_view(spec, state, item, secret_wait, now))
             .collect();
         Some(DetailView {
             name: display_name(item),
@@ -1437,7 +1450,14 @@ fn known_empty(item: &VaultItem, spec: &FieldSpec) -> bool {
     listed_empty || (spec.source == FieldSource::Daemon && unlisted)
 }
 
-fn field_view(spec: &FieldSpec, state: &FieldState, item: &VaultItem, now: Instant) -> FieldView {
+/// `secret_wait` is what a secret field says while its answer is slow to come.
+fn field_view(
+    spec: &FieldSpec,
+    state: &FieldState,
+    item: &VaultItem,
+    secret_wait: &str,
+    now: Instant,
+) -> FieldView {
     let listed = match spec.source {
         FieldSource::Subtitle => Some(item.subtitle.clone().unwrap_or_default()),
         FieldSource::Uris => Some(item.uris.join("\n")),
@@ -1482,7 +1502,7 @@ fn field_view(spec: &FieldSpec, state: &FieldState, item: &VaultItem, now: Insta
             view.waiting = true;
             if now.duration_since(*since) >= WAITING_NOTE_AFTER {
                 view.note = match (spec.secret, purpose) {
-                    (true, _) => "Waiting for approval in the chaveiro dialog…".to_owned(),
+                    (true, _) => secret_wait.to_owned(),
                     (false, _) => "Loading…".to_owned(),
                 };
             }

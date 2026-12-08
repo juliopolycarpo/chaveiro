@@ -541,8 +541,8 @@ impl Daemon for FixtureDaemon {
                 self.vault_status().map(Response::Vault)
             }
             Request::VaultSync => self.sync(),
-            Request::VaultItems { search } => self.items(search.as_deref()),
-            Request::VaultGet { item, field } => self.field(item, field),
+            Request::VaultItems { search, .. } => self.items(search.as_deref()),
+            Request::VaultGet { item, field, .. } => self.field(item, field),
             Request::Stop => Ok(Response::Stopping),
         }
     }
@@ -594,7 +594,8 @@ mod tests {
     #[test]
     fn the_standard_vault_is_realistic() {
         let daemon = open("vault");
-        let Ok(Response::VaultItems { items }) = daemon.call(&Request::VaultItems { search: None })
+        let Ok(Response::VaultItems { items }) =
+            daemon.call(&Request::VaultItems { search: None, prompt: true })
         else {
             panic!("expected items");
         };
@@ -644,7 +645,7 @@ mod tests {
     #[test]
     fn the_large_scenario_makes_up_five_thousand_items() {
         let Ok(Response::VaultItems { items }) =
-            open("large").call(&Request::VaultItems { search: None })
+            open("large").call(&Request::VaultItems { search: None, prompt: true })
         else {
             panic!("expected items");
         };
@@ -705,7 +706,11 @@ mod tests {
     fn fields_follow_the_gate_and_the_stored_values() {
         let daemon = quick(Scenario { deny_fields: vec!["notes".into()], ..Scenario::default() });
         let get = |field: &str| {
-            daemon.call(&Request::VaultGet { item: "GitHub".into(), field: field.into() })
+            daemon.call(&Request::VaultGet {
+                item: "GitHub".into(),
+                field: field.into(),
+                prompt: true,
+            })
         };
         let Ok(Response::VaultField(password)) = get("password") else {
             panic!("expected a password");
@@ -729,9 +734,11 @@ mod tests {
     #[test]
     fn an_absent_value_is_refused_as_none_stored() {
         let daemon = quick(Scenario::default());
-        let Err(DaemonError::Refused(absent)) =
-            daemon.call(&Request::VaultGet { item: "Home router".into(), field: "totp".into() })
-        else {
+        let Err(DaemonError::Refused(absent)) = daemon.call(&Request::VaultGet {
+            item: "Home router".into(),
+            field: "totp".into(),
+            prompt: true,
+        }) else {
             panic!("expected a refusal");
         };
         assert!(absent.message.ends_with("received: none stored"), "{absent}");

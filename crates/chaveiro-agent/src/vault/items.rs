@@ -330,13 +330,19 @@ fn plain_value(value: Option<String>) -> Option<RevealedSecret> {
         .map(|value| RevealedSecret { value: Zeroizing::new(value), seconds_remaining: None })
 }
 
+/// The audit reason, and the error reason, of a `vault-get` that would have had to ask
+/// and was told not to.
+const NOT_ASKED: &str = "not-asked";
+
 /// Answers `vault-get`: field `asked_field` of the item `asked_item` names, once whatever
-/// the gate asks for was given.
+/// the gate asks for was given. With `prompt` false nothing is asked: what would need a
+/// dialog is refused instead.
 pub(crate) fn get(
     state: &DaemonState,
     caller: &Caller<'_>,
     asked_item: &str,
     asked_field: &str,
+    prompt: bool,
 ) -> Result<VaultFieldValue, ControlError> {
     let vault = open_vault(state)?;
     let refuse = |item: &str, item_id: Option<&str>, field: &str, refusal: Refusal| {
@@ -357,6 +363,20 @@ pub(crate) fn get(
         VaultState::LoggedOut { .. } => {
             let refusal =
                 Refusal { reason: "logged-out", error: logged_out(vault, "read its items") };
+            return Err(refuse(asked_item, None, asked_field, refusal));
+        }
+        VaultState::Locked { .. } if !prompt => {
+            let refusal = Refusal {
+                reason: NOT_ASKED,
+                error: ControlError::new(
+                    ErrorCode::VaultLocked,
+                    format!(
+                        "(vault {}): expected an unlocked vault to read a field without asking \
+                         | received: locked",
+                        vault.server
+                    ),
+                ),
+            };
             return Err(refuse(asked_item, None, asked_field, refusal));
         }
         VaultState::Locked { .. } => {
@@ -412,6 +432,20 @@ pub(crate) fn get(
                 && state.agent.prompter_with(caller.terminal) == Prompter::Terminal
             {
                 (ask, approval) = (Some(prompt::Ask::MasterPassword), "master-password");
+            }
+            if ask.is_some() && !prompt {
+                state.audit.record(AuditEvent {
+                    reason: Some(NOT_ASKED.to_owned()),
+                    ..event(AuditOutcome::Refused)
+                });
+                return Err(ControlError::new(
+                    ErrorCode::NotApproved,
+                    format!(
+                        "(vault get): expected a field `cli_gate = \"{}\"` releases without a \
+                         dialog | received: a request that may not open one",
+                        state.vault_cli_gate()
+                    ),
+                ));
             }
             if let Some(ask) = ask {
                 let outcome = ask_about_reveal(state, vault, caller, name, &field.label, ask);
@@ -483,15 +517,26 @@ pub(crate) fn get(
 
 /// Answers `vault-items`: the items whose name, subtitle or a URI contains `search` in
 /// any case, all of them without one, by name. A locked vault is unlocked first, as
-/// `vault-unlock` does.
+/// `vault-unlock` does, when `prompt` allows a dialog; otherwise it is refused as locked.
 pub(crate) fn list(
     state: &DaemonState,
     caller: &Caller<'_>,
     search: Option<&str>,
+    prompt: bool,
 ) -> Result<Vec<chaveiro_proto::VaultItem>, ControlError> {
     let vault = open_vault(state)?;
     match vault.service.state() {
         VaultState::LoggedOut { .. } => return Err(logged_out(vault, "list its items")),
+        VaultState::Locked { .. } if !prompt => {
+            return Err(ControlError::new(
+                ErrorCode::VaultLocked,
+                format!(
+                    "(vault {}): expected an unlocked vault to list its items without asking \
+                     | received: locked",
+                    vault.server
+                ),
+            ));
+        }
         VaultState::Locked { .. } => {
             unlock(state, caller)?;
         }

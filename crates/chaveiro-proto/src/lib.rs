@@ -125,12 +125,19 @@ pub enum Request {
     VaultSync,
     /// The items of the vault, without the deleted ones and without any secret. A locked
     /// vault is unlocked first: the daemon asks for the master password as for
-    /// [`Request::VaultUnlock`].
+    /// [`Request::VaultUnlock`], unless `prompt` is false.
     VaultItems {
         /// Only the items whose name, subtitle or one of whose URIs contains this text,
         /// in any case.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         search: Option<String>,
+        /// Whether a locked vault may open the dialog for the master password. False is
+        /// for a fetch nobody clicked for, such as a window that refreshes its list on its
+        /// own: a locked vault then answers [`ErrorCode::VaultLocked`] at once. A daemon
+        /// older than this field ignores it and asks, so such a client asks only for the
+        /// items of a vault it saw unlocked.
+        #[serde(default = "is_asked_by_default", skip_serializing_if = "is_true")]
+        prompt: bool,
     },
     /// One field of one item. A secret field is released as `[vault].cli_gate` says; a
     /// locked vault asks for the master password instead, and typing it is the approval.
@@ -140,6 +147,13 @@ pub enum Request {
         item: String,
         /// `password`, `totp`, `notes` and the like, or the name of a custom field.
         field: String,
+        /// Whether the request may open a dialog. False is for a fetch nobody clicked
+        /// for, such as the next code of a TOTP field already on screen: a locked vault
+        /// then answers [`ErrorCode::VaultLocked`], and a field the gate would ask about
+        /// [`ErrorCode::NotApproved`], both without a dialog.
+        /// A daemon older than this field ignores it and asks.
+        #[serde(default = "is_asked_by_default", skip_serializing_if = "is_true")]
+        prompt: bool,
     },
     /// Locks every key and ends the daemon.
     Stop,
@@ -838,6 +852,17 @@ const fn is_false(value: &bool) -> bool {
     !*value
 }
 
+#[expect(clippy::trivially_copy_pass_by_ref, reason = "serde passes the field by reference")]
+const fn is_true(value: &bool) -> bool {
+    *value
+}
+
+/// What a request that may ask the user does when it does not say: it asks, as it did
+/// before it could be told otherwise.
+const fn is_asked_by_default() -> bool {
+    true
+}
+
 /// Writes `response` as one line.
 pub fn write_response(sink: &mut impl Write, response: &Response) -> io::Result<()> {
     write_line(sink, response)
@@ -1006,9 +1031,11 @@ mod tests {
             Request::VaultLogin { email: Some("ana@example.com".into()), accept_kdf_change: true },
             Request::VaultLogout,
             Request::VaultSync,
-            Request::VaultItems { search: None },
-            Request::VaultItems { search: Some("git".into()) },
-            Request::VaultGet { item: "GitHub".into(), field: "totp".into() },
+            Request::VaultItems { search: None, prompt: true },
+            Request::VaultItems { search: Some("git".into()), prompt: true },
+            Request::VaultItems { search: None, prompt: false },
+            Request::VaultGet { item: "GitHub".into(), field: "totp".into(), prompt: true },
+            Request::VaultGet { item: "GitHub".into(), field: "totp".into(), prompt: false },
             Request::Stop,
         ]
     }
@@ -1016,16 +1043,29 @@ mod tests {
     #[test]
     fn item_requests_have_a_stable_wire_form() {
         assert_eq!(
-            request_line(&Request::VaultItems { search: None }),
+            request_line(&Request::VaultItems { search: None, prompt: true }),
             "{\"version\":1,\"request\":\"vault-items\"}\n"
         );
         assert_eq!(
-            request_line(&Request::VaultItems { search: Some("git".into()) }),
+            request_line(&Request::VaultItems { search: Some("git".into()), prompt: true }),
             "{\"version\":1,\"request\":\"vault-items\",\"search\":\"git\"}\n"
         );
         assert_eq!(
-            request_line(&Request::VaultGet { item: "GitHub".into(), field: "password".into() }),
-            "{\"version\":1,\"request\":\"vault-get\",\"item\":\"GitHub\",\"field\":\"password\"}\n"
+            request_line(&Request::VaultItems { search: None, prompt: false }),
+            "{\"version\":1,\"request\":\"vault-items\",\"prompt\":false}\n"
+        );
+        // A client older than the field asks, as it always did.
+        let older = decode_request(b"{\"version\":1,\"request\":\"vault-items\"}").unwrap();
+        assert_eq!(older.request, Request::VaultItems { search: None, prompt: true });
+        let get =
+            |prompt| Request::VaultGet { item: "GitHub".into(), field: "totp".into(), prompt };
+        assert_eq!(
+            request_line(&get(true)),
+            "{\"version\":1,\"request\":\"vault-get\",\"item\":\"GitHub\",\"field\":\"totp\"}\n"
+        );
+        assert_eq!(
+            request_line(&get(false)),
+            "{\"version\":1,\"request\":\"vault-get\",\"item\":\"GitHub\",\"field\":\"totp\",\"prompt\":false}\n"
         );
     }
 

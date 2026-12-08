@@ -292,7 +292,7 @@ fn the_items_of_the_vault_are_listed_and_read_one_field_at_a_time() {
     vault_of(control.call(&Request::VaultLogin { email: None, accept_kdf_change: false }));
 
     let Response::VaultItems { items } =
-        control.call(&Request::VaultItems { search: Some("git".into()) }).unwrap()
+        control.call(&Request::VaultItems { search: Some("git".into()), prompt: true }).unwrap()
     else {
         panic!("expected the items");
     };
@@ -307,9 +307,11 @@ fn the_items_of_the_vault_are_listed_and_read_one_field_at_a_time() {
         }]
     );
 
-    let mut get = |item: &str, field: &str| match control
-        .call(&Request::VaultGet { item: item.into(), field: field.into() })
-    {
+    let mut get = |item: &str, field: &str| match control.call(&Request::VaultGet {
+        item: item.into(),
+        field: field.into(),
+        prompt: true,
+    }) {
         Ok(Response::VaultField(value)) => value,
         other => panic!("({item} {field}): expected the field | received: {other:?}"),
     };

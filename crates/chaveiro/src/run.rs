@@ -226,11 +226,11 @@ pub fn execute<S: Read + Write>(
         Command::VaultSync => Request::VaultSync,
         Command::VaultList { search, .. } => {
             announce_a_locked_vault(client, notice, offers_terminal)?;
-            Request::VaultItems { search: search.clone() }
+            Request::VaultItems { search: search.clone(), prompt: true }
         }
         Command::VaultGet { item, field, .. } => {
             announce_a_locked_vault(client, notice, offers_terminal)?;
-            Request::VaultGet { item: item.clone(), field: field.clone() }
+            Request::VaultGet { item: item.clone(), field: field.clone(), prompt: true }
         }
         Command::Log { lines, .. } => Request::AuditTail { limit: *lines },
         Command::Reload => Request::Reload,

@@ -67,7 +67,7 @@ impl Job {
     #[must_use]
     pub fn request(&self) -> Request {
         match self {
-            Self::FetchItems => Request::VaultItems { search: None },
+            Self::FetchItems => Request::VaultItems { search: None, prompt: true },
             Self::Login { email } => {
                 Request::VaultLogin { email: email.clone(), accept_kdf_change: false }
             }
@@ -75,7 +75,7 @@ impl Job {
             Self::Lock => Request::VaultLock,
             Self::Sync => Request::VaultSync,
             Self::GetField { item_id, field, .. } => {
-                Request::VaultGet { item: item_id.clone(), field: field.clone() }
+                Request::VaultGet { item: item_id.clone(), field: field.clone(), prompt: true }
             }
             Self::LockKeys { key } => Request::SshLock { key: key.clone() },
         }

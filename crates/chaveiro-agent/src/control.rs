@@ -122,14 +122,18 @@ pub(crate) fn respond(state: &DaemonState, request: &Request, caller: &Caller<'_
         }
         Request::VaultLogout => vault(commands::logout(state, caller)),
         Request::VaultSync => vault(commands::sync(state)),
-        Request::VaultItems { search } => match items::list(state, caller, search.as_deref()) {
-            Ok(items) => Response::VaultItems { items },
-            Err(error) => Response::Error(error),
-        },
-        Request::VaultGet { item, field } => match items::get(state, caller, item, field) {
-            Ok(value) => Response::VaultField(value),
-            Err(error) => Response::Error(error),
-        },
+        Request::VaultItems { search, prompt } => {
+            match items::list(state, caller, search.as_deref(), *prompt) {
+                Ok(items) => Response::VaultItems { items },
+                Err(error) => Response::Error(error),
+            }
+        }
+        Request::VaultGet { item, field, prompt } => {
+            match items::get(state, caller, item, field, *prompt) {
+                Ok(value) => Response::VaultField(value),
+                Err(error) => Response::Error(error),
+            }
+        }
         Request::Reload => match state.reload() {
             Ok(keys) => Response::Reloaded {
                 keys: count(keys),
@@ -1295,7 +1299,7 @@ mod tests {
     }
 
     fn get(item: &str, field: &str) -> Request {
-        Request::VaultGet { item: item.into(), field: field.into() }
+        Request::VaultGet { item: item.into(), field: field.into(), prompt: true }
     }
 
     /// The master password for the master password dialogs; the approval dialogs follow
@@ -1312,7 +1316,7 @@ mod tests {
         let mut control = sandbox.control();
 
         let Response::VaultItems { items } =
-            control.call(&Request::VaultItems { search: None }).unwrap()
+            control.call(&Request::VaultItems { search: None, prompt: true }).unwrap()
         else {
             panic!("expected the items");
         };
@@ -1338,9 +1342,8 @@ mod tests {
         assert_eq!(audit.len(), 1, "received: {audit:?}");
         assert!(audit[0].contains(r#""action":"unlock","outcome":"allowed""#), "{}", audit[0]);
 
-        let Response::VaultItems { items } =
-            control.call(&Request::VaultItems { search: Some("WORK.example".into()) }).unwrap()
-        else {
+        let search = Request::VaultItems { search: Some("WORK.example".into()), prompt: true };
+        let Response::VaultItems { items } = control.call(&search).unwrap() else {
             panic!("expected the items");
         };
         let names: Vec<&str> = items.iter().map(|item| item.name.as_str()).collect();
@@ -1348,18 +1351,49 @@ mod tests {
     }
 
     #[test]
+    fn a_list_that_may_not_ask_leaves_a_locked_vault_locked_and_says_so() {
+        let sandbox = Sandbox::new("control-items-no-prompt", &vault_config());
+        // The dialog would unlock the vault, had it been opened.
+        let _daemon =
+            start_with_vault(&sandbox, &script_confirming_with("approve"), account_with_items());
+        let mut control = sandbox.control();
+
+        let error = refusal(control.call(&Request::VaultItems { search: None, prompt: false }));
+
+        assert_eq!(error.code, ErrorCode::VaultLocked, "received: {error:?}");
+        assert_eq!(
+            error.message,
+            "(vault https://vault.example.com): expected an unlocked vault to list its items \
+             without asking | received: locked"
+        );
+        assert_eq!(vault_of(control.call(&Request::VaultStatus)).state, VaultState::Locked);
+        let audit = audit_lines(&sandbox);
+        assert!(audit.is_empty(), "(no dialog): expected no record | received: {audit:?}");
+
+        // Once unlocked, the same request lists.
+        vault_of(control.call(&Request::VaultUnlock));
+        let listed = control.call(&Request::VaultItems { search: None, prompt: false });
+        assert!(
+            matches!(&listed, Ok(Response::VaultItems { items }) if items.len() == 4),
+            "(unlocked vault): expected the 4 items | received: {listed:?}"
+        );
+    }
+
+    #[test]
     fn a_list_or_a_field_of_a_vault_that_is_not_there_says_why() {
         let sandbox = Sandbox::new("control-items-no-vault", &config_with_key("work"));
         let _daemon = Daemon::start_with(&sandbox.options, scripted("deny")).unwrap();
         let mut control = sandbox.control();
-        for request in [Request::VaultItems { search: None }, get("GitHub", "password")] {
+        for request in
+            [Request::VaultItems { search: None, prompt: true }, get("GitHub", "password")]
+        {
             assert_eq!(refusal(control.call(&request)).code, ErrorCode::NoVault);
         }
 
         let sandbox = Sandbox::new("control-items-logged-out", &vault_config());
         let _daemon = start_with_vault(&sandbox, "deny", FakeVaultAccount::logged_out());
         let mut control = sandbox.control();
-        let listed = refusal(control.call(&Request::VaultItems { search: None }));
+        let listed = refusal(control.call(&Request::VaultItems { search: None, prompt: true }));
         assert_eq!(listed.code, ErrorCode::VaultLoggedOut);
         assert_eq!(
             listed.message,
@@ -1375,7 +1409,8 @@ mod tests {
 
         let sandbox = Sandbox::new("control-items-locked-denied", &vault_config());
         let _daemon = start_with_vault(&sandbox, "deny", account_with_items());
-        let error = refusal(sandbox.control().call(&Request::VaultItems { search: None }));
+        let error =
+            refusal(sandbox.control().call(&Request::VaultItems { search: None, prompt: true }));
         assert_eq!(error.code, ErrorCode::NotApproved);
     }
 
@@ -1508,6 +1543,54 @@ mod tests {
                 audit[0]
             );
         }
+    }
+
+    #[test]
+    fn a_field_read_without_asking_is_refused_where_a_dialog_would_open() {
+        let quiet = |item: &str, field: &str| Request::VaultGet {
+            item: item.into(),
+            field: field.into(),
+            prompt: false,
+        };
+        // Approves anything it is asked: nothing may be asked.
+        let sandbox = Sandbox::new("control-get-quiet", &vault_config());
+        let _daemon =
+            start_with_vault(&sandbox, &script_confirming_with("approve"), account_with_items());
+        let mut control = sandbox.control();
+
+        let locked = refusal(control.call(&quiet("item-2", "totp")));
+        assert_eq!(locked.code, ErrorCode::VaultLocked, "received: {locked:?}");
+        assert_eq!(vault_of(control.call(&Request::VaultStatus)).state, VaultState::Locked);
+
+        vault_of(control.call(&Request::VaultUnlock));
+        let gated = refusal(control.call(&quiet("item-2", "totp")));
+        assert_eq!(gated.code, ErrorCode::NotApproved, "received: {gated:?}");
+        assert_eq!(
+            gated.message,
+            "(vault get): expected a field `cli_gate = \"confirm\"` releases without a dialog | \
+             received: a request that may not open one"
+        );
+        // A field that is no secret is never gated.
+        assert_eq!(field_of(control.call(&quiet("item-2", "username"))).value.expose(), "ana");
+
+        let audit = audit_lines(&sandbox);
+        let expected = [
+            r#""action":"reveal","outcome":"refused","reason":"not-asked","subject":"item-2","purpose":"totp""#,
+            r#""action":"unlock","outcome":"allowed""#,
+            r#""action":"reveal","outcome":"refused","reason":"not-asked","subject":"GitHub","subject_id":"item-2","purpose":"totp""#,
+            r#""action":"reveal","outcome":"allowed""#,
+        ];
+        assert_eq!(audit.len(), expected.len(), "received: {audit:?}");
+        for (line, expected) in audit.iter().zip(expected) {
+            assert!(line.contains(expected), "(audit): expected {expected} | received: {line}");
+        }
+
+        // A gate that asks nothing releases the code, as a refresh needs.
+        let config = format!("{}cli_gate = \"none\"\n", vault_config());
+        let sandbox = Sandbox::new("control-get-quiet-none", &config);
+        let _daemon = start_with_vault(&sandbox, "deny", account_with_items().already_unlocked());
+        let code = field_of(sandbox.control().call(&quiet("item-2", "totp")));
+        assert_eq!(code.value.expose(), FAKE_TOTP_CODE);
     }
 
     #[test]

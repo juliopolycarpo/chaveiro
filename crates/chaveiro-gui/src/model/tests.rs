@@ -58,7 +58,7 @@ fn unlocked_model() -> (AppModel, SharedFakeClipboard, Instant) {
         [Effect::Run(Job::FetchItems)],
         "(first poll of an unlocked vault): expected the items fetched"
     );
-    let items = daemon.call(&Request::VaultItems { search: None });
+    let items = daemon.call(&Request::VaultItems { search: None, prompt: true });
     model
         .apply(Event::Finished { job: Job::FetchItems, outcome: items, took: Duration::ZERO }, now);
     (model, clipboard, now)
@@ -142,7 +142,7 @@ fn an_unlocked_vault_lists_its_items_and_selects_the_first() {
     // A second poll while the items are on their way does not ask again.
     assert!(model.apply(poll_once(&daemon), now).is_empty());
 
-    let items = daemon.call(&Request::VaultItems { search: None });
+    let items = daemon.call(&Request::VaultItems { search: None, prompt: true });
     model
         .apply(Event::Finished { job: Job::FetchItems, outcome: items, took: Duration::ZERO }, now);
     let view = model.view(now).vault;

@@ -295,7 +295,7 @@ start when it cannot write the log.
 | --- | --- |
 | `action` | `sign`, `unlock`, `lock`, `login`, `logout`, `reveal` (a `vault get`), `mutate` (an `ssh-add` that tried to change the agent; always refused) |
 | `outcome` | `allowed`, `denied` (you said no or did not answer), `refused` (a rule said no before you were asked), `failed` |
-| `reason` | Why, for anything but a plain success: `origin-not-allowed`, `user-denied`, `timeout`, `wrong-secret`, `sha1-refused`, `agent-is-read-only`, `ssh-private-key`, `unknown-item`, `ambiguous-item`, `unknown-field`, `field-absent`, ... |
+| `reason` | Why, for anything but a plain success: `origin-not-allowed`, `user-denied`, `timeout`, `wrong-secret`, `sha1-refused`, `agent-is-read-only`, `ssh-private-key`, `unknown-item`, `ambiguous-item`, `unknown-field`, `field-absent`, `not-asked` (a client read a field on its own, such as the window's next TOTP code, and the gate or a locked vault would have opened a dialog), ... |
 | `approval` | `none`, `confirm`, `passphrase`, `master-password`, `master-password+code` (a login with a second step), `burst` |
 | `origin` | `local`, `wsl:<distribution>` (`wsl` from a relay that names none), `unknown`, `forwarded:<host>` |
 

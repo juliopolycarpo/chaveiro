@@ -177,9 +177,14 @@ read, and the private key of an SSH key item is never read.
 The window hardens itself on start, as the dialog does: no core dumps, and no ptrace or
 `/proc/<pid>/mem` by your other programs on Linux; on Windows an access list on its process
 and threads that lets your other programs only query, wait for and end it. On Windows the
-agent also starts it with that list on its process and first thread from the first instant,
-and the window gives its token the same list as default, so the threads it starts later
-carry it as well. The dialog is started and hardened the same way.
+agent creates it with that list on its process and its first thread, so from the first
+instant your other programs can do no more than that to either. The rest of the window
+starts the way any program of yours does: its token carries your normal default access
+list, which is what the dialog toolkit needs to start when the agent runs without
+elevation. The window replaces that default list with the same restricted one in its first
+lines, so the threads and objects it makes from then on carry it, and it sweeps the threads
+that exist. That is the only part restricted after creation, and it happens before the
+window reads anything. The dialog is started and hardened the same way.
 
 A program running as you can still:
 
@@ -201,8 +206,12 @@ A program running as you can still:
   that wins that race can read its memory and then read fields as the window. The dialog
   has the same gap. With Yama's `ptrace_scope` at 1, the default on Ubuntu and Fedora,
   only the agent could attach in that moment; with 0, any of your programs could. On
-  Windows there is no such moment: the agent creates both with the restricted access list,
-  and the handle it keeps from that creation is the only one with more access.
+  Windows there is no such moment for the process or its first thread: the agent creates
+  both with the restricted access list, and the handle it keeps from that creation is the
+  only one with more access. The objects the loader and the system make for the child
+  before its `main` restricts its default list carry your normal one, and none of them
+  holds a secret yet. Only the three standard handles reach the window and the dialog; no
+  other handle the agent has open is inherited.
 
 The agent opens the window by itself only when `start_in_tray` under `[window]` says so,
 when it starts, and then hidden in the tray. It is the same process as one opened by

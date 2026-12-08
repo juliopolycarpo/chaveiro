@@ -212,6 +212,21 @@ dialog is open, the relay drops its connection to the agent and the dialog close
 - The session tokens are kept by Credential Manager on Windows, and in files only you can
   read on Linux. They let the agent sync; they do not open the vault, which takes the
   master password every time.
+- A [personal API key](command-line.md#logging-in-with-a-personal-api-key) is kept in the
+  same place as the tokens, so the agent can open a new session when the old one ends.
+  It is typed into `chaveiro` or piped to it, never a command argument, and crosses the
+  control channel once, like the master password. It never reaches the configuration
+  file, the agent's log, the audit log or an error message. `vault logout` deletes it with
+  the tokens.
+- Someone who reads the stored key can do from anywhere what the tokens already allow:
+  log in as you through the API and download the vault, still encrypted. The key decrypts
+  nothing: that takes the master password. It can delete items or replace them with
+  garbage, since the server cannot read them either; a backup of your own is what covers
+  that. Changing the master password, the email or the second step asks for the master
+  password, so the key alone cannot take the account over. It skips the second step of the login, which is why the
+  copy is in the credential store and not beside the vault. If you think it leaked,
+  rotate it in the web vault (Account settings, Security, Keys); the old one then stops
+  working everywhere. An organization's key is refused: it is not tied to a person.
 - A sync is checked against the account's own keys before it replaces the copy on the
   device, and an answer for another account is refused.
 - A field of an item leaves the agent through `chaveiro vault get` only, one at a time, as

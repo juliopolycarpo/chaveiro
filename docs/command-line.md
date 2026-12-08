@@ -38,7 +38,9 @@ chaveiro vault get <item> [<field>]
                              Print one field of an item: password unless named
 chaveiro vault login [<email>]
                              Log in on this device; the agent asks for the master password
-chaveiro vault logout        Remove the account from this device
+chaveiro vault login --api-key
+                             Log in with the account's personal API key instead
+chaveiro vault logout        Remove the account, its session and API key from this device
 chaveiro gui                 Open the agent's password manager window, or bring it forward
 chaveiro log                 The latest entries of the audit log
 chaveiro reload              Read the configuration and the keys again
@@ -182,6 +184,33 @@ A login is refused before anything is sent when the server offers weaker key der
 settings than this device knows for the account: a server that lies about them would get
 a password hash that is cheap to guess. `--accept-kdf-change` goes on, for the case where
 you changed them in the web vault yourself.
+
+### Logging in with a personal API key
+
+Where the second step cannot be answered, on a server with no mailbox at hand or for an
+account with a second factor chaveiro does not support, log in with the account's personal
+API key. The web vault shows it under Account settings, Security, Keys. It stands in for the
+email and the second step; the master password is still asked, as for any login.
+
+```console
+$ chaveiro vault login --api-key
+API key client_id: 
+API key client_secret: 
+Master password for ana@example.com on https://vault.example.com: 
+Logged in as ana@example.com: the vault is unlocked, 2 SSH keys at hand.
+```
+
+- At a terminal both halves are typed, or pasted, without echo. Otherwise standard input
+  gives them as two lines, `client_id` first: `chaveiro vault login --api-key < key.txt`
+  for a file only you can read. The key is never a command argument, where other users
+  could see it in the process list.
+- Nothing is read while the session holds: the command says you are logged in.
+- The server checks the key before the master password is asked, so a wrong key costs
+  nothing to type. A key of an organization is refused, and so is a key of another account
+  than the one on the device: log out first.
+- The agent keeps the key [beside the session](security.md#the-vault) and uses it to log in
+  again when the session runs out, so the device does not need a new login every few
+  weeks. `chaveiro vault` shows `login  personal API key` then. `vault logout` deletes it.
 
 A signature with a key of a locked vault asks for the master password the same way, so
 unlocking ahead is a convenience, not a requirement. A vault key is at hand exactly while

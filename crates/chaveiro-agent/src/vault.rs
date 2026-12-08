@@ -569,7 +569,13 @@ pub fn load_vault_keys(
     config: &Config,
     served: &[KeyEntry],
 ) -> LoadedKeys {
-    let items = service.ssh_keys();
+    let mut items = service.ssh_keys();
+    // The server lists items in an order of its own, which changes from one sync to the
+    // next. `ssh` offers keys in the order it gets them and servers count each offer, so
+    // the order has to be one the user can predict: by name, then by id.
+    items.sort_by(|one, other| {
+        (one.name.to_lowercase(), &one.id).cmp(&(other.name.to_lowercase(), &other.id))
+    });
     let mut loaded = LoadedKeys::default();
     // Which entry of the configuration claims each item, by item id.
     let mut claimed: BTreeMap<String, &chaveiro_core::config::KeyConfig> = BTreeMap::new();
@@ -1372,15 +1378,37 @@ pub(crate) mod tests {
         assert_eq!(names, ["first"]);
         let problems: Vec<&str> =
             loaded.problems.iter().map(|problem| problem.name.as_str()).collect();
-        assert_eq!(problems, ["same key again", "no public", "garbage"]);
+        assert_eq!(problems, ["garbage", "no public", "same key again"]);
         assert_eq!(
-            loaded.problems[0].message,
+            loaded.problems[2].message,
             "(vault item \"same key again\"): expected a key no other entry uses | received: the key of \"first\""
         );
         assert_eq!(
             loaded.problems[1].message,
             "(vault item \"no public\"): expected a public key | received: none"
         );
+    }
+
+    /// Regression: the keys came in the server's order, which a sync could reverse.
+    #[test]
+    fn vault_keys_are_listed_by_name_whatever_order_the_server_has_them_in() {
+        let item = |id: &str, name: &str, key_fixture: &str| VaultSshKey {
+            id: id.into(),
+            name: name.into(),
+            public_key: Some(fixture(key_fixture)),
+            policy: None,
+        };
+        let (service, _changes) = service(
+            FakeVaultAccount::locked()
+                .with_item(item("item-9", "work", "id_rsa.pub"), "")
+                .with_item(item("item-5", "Backup", "id_ed25519.pub"), "")
+                .with_item(item("item-7", "archive", "id_ecdsa_p256.pub"), ""),
+        );
+
+        let loaded = load_vault_keys(&service, &config(SERVER), &[]);
+
+        let names: Vec<&str> = loaded.entries.iter().map(|entry| entry.name.as_str()).collect();
+        assert_eq!(names, ["archive", "Backup", "work"]);
     }
 
     #[test]

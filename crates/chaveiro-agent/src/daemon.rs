@@ -18,7 +18,9 @@ use chaveiro_platform::paths::{Endpoint, Paths};
 use chaveiro_platform::termination::Termination;
 use chaveiro_proto::Event;
 use chaveiro_session::{SessionEvent, SessionMonitor};
-use chaveiro_ssh::agent::{Agent, AgentSettings, Approver, SystemClock};
+use chaveiro_ssh::agent::{
+    Agent, AgentSettings, Approver, LOCKED_BY_STOP, SystemClock, lock_event,
+};
 use chaveiro_ssh::hosts::KnownHostsFiles;
 use chaveiro_ssh::origin::Transport;
 
@@ -799,10 +801,11 @@ impl Daemon {
         let reason = self.stopped.recv().unwrap_or(StopReason::Requested);
         // Told first, so the subscribers write it while the keys are wiped below.
         let announcement = self.state.events.announce_stop();
-        self.state.agent.lock(None);
+        self.state.agent.lock_recording(None, lock_event(LOCKED_BY_STOP));
         if let Some(vault) = &self.state.vault {
-            // Wipes the vault's keys, as the line above wiped the ones from files.
-            vault.service.lock();
+            // Wipes the vault's keys, as the line above wiped the ones from files, and
+            // records it as the keys' lock is.
+            commands::lock_unattended(&self.state, vault, LOCKED_BY_STOP);
         }
         // The caller ends the process when this returns, and a subscription not written
         // by then is lost. The wait is for all of them together, not for each.

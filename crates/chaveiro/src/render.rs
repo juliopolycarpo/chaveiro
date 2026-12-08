@@ -1050,6 +1050,29 @@ mod tests {
                     ..AuditEvent::new(AuditAction::Lock, AuditOutcome::Allowed)
                 },
             },
+            AuditRecord {
+                time: "2026-12-07T18:05:00.000Z".into(),
+                event: AuditEvent {
+                    subject: Some("work".into()),
+                    subject_id: Some("SHA256:abc".into()),
+                    origin: Some("local".into()),
+                    reason: Some("user".into()),
+                    process: Some(AuditProcess {
+                        pid: 5_120,
+                        name: "chaveiro".into(),
+                        executable: None,
+                        ancestors: Vec::new(),
+                    }),
+                    ..AuditEvent::new(AuditAction::Lock, AuditOutcome::Allowed)
+                },
+            },
+            AuditRecord {
+                time: "2026-12-07T18:10:00.000Z".into(),
+                event: AuditEvent {
+                    reason: Some("expired".into()),
+                    ..AuditEvent::new(AuditAction::Lock, AuditOutcome::Allowed)
+                },
+            },
         ]
     }
 
@@ -1060,7 +1083,9 @@ mod tests {
             "TIME (UTC)      RESULT   WHAT  KEY   FOR                               FROM                        HOW                 BY\n\
              12-07 17:36:40  allowed  sign  work  login tester at [localhost]:2222  local                       passphrase          ssh (46208)\n\
              12-07 17:36:41  refused  sign  work  signature git                     forwarded:[localhost]:2223  origin-not-allowed  -\n\
-             12-07 18:00:00  allowed  lock  -     -                                 -                           screen-lock         -\n"
+             12-07 18:00:00  allowed  lock  -     -                                 -                           screen-lock         -\n\
+             12-07 18:05:00  allowed  lock  work  -                                 local                       user                chaveiro (5120)\n\
+             12-07 18:10:00  allowed  lock  -     -                                 -                           expired             -\n"
         );
         assert_eq!(audit_table(Style::PLAIN, &[]), "The audit log is empty.\n");
     }
@@ -1090,7 +1115,7 @@ mod tests {
     #[test]
     fn audit_json_is_one_record_per_line() {
         let lines = audit_json_lines(&records());
-        assert_eq!(lines.lines().count(), 3);
+        assert_eq!(lines.lines().count(), records().len());
         assert!(
             lines.starts_with(
                 r#"{"time":"2026-12-07T17:36:40.123Z","action":"sign","outcome":"allowed""#

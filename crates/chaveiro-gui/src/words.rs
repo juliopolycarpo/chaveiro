@@ -258,6 +258,8 @@ pub fn reason_words(reason: &str) -> String {
         "idle" => "Unused for a while",
         "logout" => "Logged out of the session",
         "user" => "Locked by you",
+        "expired" => "Its time to stay unlocked ran out",
+        "agent-stopped" => "The agent stopped",
         other => return other.to_owned(),
     }
     .to_owned()
@@ -534,6 +536,9 @@ mod tests {
             "screen-lock",
             "suspend",
             "idle",
+            "user",
+            "expired",
+            "agent-stopped",
         ] {
             assert_ne!(
                 reason_words(reason),
@@ -579,6 +584,22 @@ mod tests {
         };
         assert_eq!(activity_title(&locked), "Lock the keys");
         assert_eq!(how_words(&locked), "Screen locked", "(a lock says why in the sentence)");
+
+        let locked_by_hand = AuditEvent {
+            subject: Some("work".into()),
+            reason: Some("user".into()),
+            ..event_of(AuditAction::Lock, AuditOutcome::Allowed)
+        };
+        assert_eq!(activity_title(&locked_by_hand), "Lock work");
+        assert_eq!(how_words(&locked_by_hand), "Locked by you");
+        let expired = AuditEvent {
+            reason: Some("expired".into()),
+            ..event_of(AuditAction::Lock, AuditOutcome::Allowed)
+        };
+        assert_eq!(
+            (activity_title(&expired), how_words(&expired)),
+            ("Lock the keys".to_owned(), "Its time to stay unlocked ran out".to_owned())
+        );
 
         assert_eq!(
             activity_title(&event_of(AuditAction::Mutate, AuditOutcome::Refused)),

@@ -366,6 +366,8 @@ mod tests {
         assert!(matches!(next(&events), Event::Watching { window: false }));
         daemon.call(&Request::SshLock { key: None }).unwrap();
         assert!(matches!(next(&events), Event::Changed(DaemonEvent::SshKeys)));
+        // The lock is in the audit log.
+        assert!(matches!(next(&events), Event::Changed(DaemonEvent::Audit)));
         daemon.call(&Request::Stop).unwrap();
         assert!(matches!(next(&events), Event::Changed(DaemonEvent::Stopping)));
         assert!(matches!(next(&events), Event::WatchEnded));

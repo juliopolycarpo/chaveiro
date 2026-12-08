@@ -214,8 +214,36 @@ impl State {
 struct Sweep {
     /// When the next retained key runs out.
     next_expiry: Option<Instant>,
-    /// Whether it wiped a key.
-    wiped: bool,
+    /// The keys it wiped.
+    expired: Vec<LockedKey>,
+}
+
+/// A key a lock or a sweep wiped, as its audit record names it.
+struct LockedKey {
+    name: String,
+    fingerprint: String,
+}
+
+impl LockedKey {
+    fn of(entry: &KeyEntry) -> Self {
+        Self { name: entry.name.clone(), fingerprint: entry.public.fingerprint.clone() }
+    }
+}
+
+/// The reason of a lock the user asked for: `chaveiro ssh lock`, or the window's Lock.
+pub const LOCKED_BY_USER: &str = "user";
+/// The reason of a lock because a key's time to stay unlocked ran out.
+pub const LOCKED_BY_EXPIRY: &str = "expired";
+/// The reason of the lock of every key when the agent stops.
+pub const LOCKED_BY_STOP: &str = "agent-stopped";
+
+/// A lock record with `reason`, before the agent names the keys.
+#[must_use]
+pub fn lock_event(reason: &str) -> AuditEvent {
+    AuditEvent {
+        reason: Some(reason.to_owned()),
+        ..AuditEvent::new(AuditAction::Lock, AuditOutcome::Allowed)
+    }
 }
 
 /// Told that the keys changed. See [`Agent::watch_keys`].
@@ -461,38 +489,51 @@ impl Agent {
             .collect()
     }
 
-    /// Locks one key by name, or every key. Returns how many were unlocked.
+    /// Locks one key by name, or every key, because the user asked. Returns how many were
+    /// unlocked. See [`Agent::lock_recording`].
     pub fn lock(&self, name: Option<&str>) -> usize {
+        self.lock_recording(name, lock_event(LOCKED_BY_USER))
+    }
+
+    /// Locks one key by name, or every key, and records `record` once if that locked
+    /// anything: the caller says why and for whom (reason, origin, process), and the
+    /// agent fills in which keys. Returns how many were unlocked.
+    pub fn lock_recording(&self, name: Option<&str>, record: AuditEvent) -> usize {
         let locked = self.lock_where(|entry| name.is_none_or(|name| entry.name == name));
-        if locked > 0 {
-            self.audit.record(AuditEvent {
-                subject: name.map(str::to_owned),
-                reason: Some("user".to_owned()),
-                ..AuditEvent::new(AuditAction::Lock, AuditOutcome::Allowed)
-            });
-        }
-        locked
+        self.record_lock(&locked, record);
+        locked.len()
     }
 
     /// Locks every key whose policy lists `event`. Returns how many were unlocked.
     pub fn relock(&self, event: RelockEvent) -> usize {
         let locked = self.lock_where(|entry| entry.policy.relock_on.contains(&event));
-        if locked > 0 {
-            self.audit.record(AuditEvent {
-                reason: Some(event.to_string()),
-                ..AuditEvent::new(AuditAction::Lock, AuditOutcome::Allowed)
-            });
-        }
-        locked
+        self.record_lock(&locked, lock_event(&event.to_string()));
+        locked.len()
     }
 
-    fn lock_where(&self, matches: impl Fn(&KeyEntry) -> bool) -> usize {
+    /// Records one lock that locked `locked`, nothing when it locked nothing. One key is
+    /// named, with its fingerprint; several leave the subject empty, which reads as "the
+    /// keys", so that locking everything stays one record whatever the number.
+    fn record_lock(&self, locked: &[LockedKey], record: AuditEvent) {
+        let event = match locked {
+            [] => return,
+            [key] => AuditEvent {
+                subject: Some(key.name.clone()),
+                subject_id: Some(key.fingerprint.clone()),
+                ..record
+            },
+            _ => AuditEvent { subject: None, subject_id: None, ..record },
+        };
+        self.audit.record(event);
+    }
+
+    fn lock_where(&self, matches: impl Fn(&KeyEntry) -> bool) -> Vec<LockedKey> {
         let mut state = self.state();
-        let mut locked = 0;
+        let mut locked = Vec::new();
         let mut revoked = Vec::new();
         for slot in state.slots.iter_mut().filter(|slot| matches(&slot.entry)) {
             if slot.retained.take().is_some() {
-                locked += 1;
+                locked.push(LockedKey::of(&slot.entry));
             }
             revoked.push(slot.entry.public.fingerprint.clone());
         }
@@ -500,7 +541,7 @@ impl Agent {
             state.grants.revoke(&fingerprint);
         }
         drop(state);
-        if locked > 0 {
+        if !locked.is_empty() {
             self.keys_changed();
         }
         locked
@@ -511,10 +552,17 @@ impl Agent {
     /// the sweep exists so an expired key does not sit in memory until then.
     pub fn sweep(&self) -> Option<Instant> {
         let swept = Self::sweep_locked(&mut self.state(), self.clock.now());
-        if swept.wiped {
-            self.keys_changed();
-        }
+        self.after_sweep(&swept);
         swept.next_expiry
+    }
+
+    /// Records and announces what a sweep wiped, with `state` unlocked.
+    fn after_sweep(&self, swept: &Sweep) {
+        if swept.expired.is_empty() {
+            return;
+        }
+        self.record_lock(&swept.expired, lock_event(LOCKED_BY_EXPIRY));
+        self.keys_changed();
     }
 
     /// Wipes expired keys, then sleeps until the next one expires, a key is retained, or
@@ -526,11 +574,11 @@ impl Agent {
         let now = self.clock.now();
         let mut state = self.state();
         let swept = Self::sweep_locked(&mut state, now);
-        if swept.wiped {
+        if !swept.expired.is_empty() {
             // Told without the lock, since the watcher may call the agent. The caller's
             // loop comes back for the wait.
             drop(state);
-            self.keys_changed();
+            self.after_sweep(&swept);
             return;
         }
         let wait = swept
@@ -546,12 +594,12 @@ impl Agent {
     }
 
     fn sweep_locked(state: &mut State, now: Instant) -> Sweep {
-        let mut swept = Sweep { next_expiry: None, wiped: false };
+        let mut swept = Sweep { next_expiry: None, expired: Vec::new() };
         for slot in &mut state.slots {
             match slot.retained.as_ref().and_then(|retained| retained.expires_at) {
                 Some(expires_at) if expires_at <= now => {
                     slot.retained = None;
-                    swept.wiped = true;
+                    swept.expired.push(LockedKey::of(&slot.entry));
                 }
                 Some(expires_at) => {
                     swept.next_expiry =

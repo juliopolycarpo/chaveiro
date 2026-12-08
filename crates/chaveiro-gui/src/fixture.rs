@@ -573,20 +573,32 @@ impl FixtureDaemon {
                 format!("(key): expected one of: {} | received: {name:?}", known.join(", ")),
             ));
         }
-        let mut locked = 0;
+        let mut locked = Vec::new();
         for key in &mut state.keys {
             if name.is_none_or(|name| key.name == name)
                 && matches!(key.state, SshKeyState::Unlocked { .. })
             {
                 key.state = SshKeyState::Locked;
-                locked += 1;
+                locked.push((key.name.clone(), key.fingerprint.clone()));
             }
         }
         drop(state);
-        if locked > 0 {
+        if !locked.is_empty() {
             self.publish(&Event::SshKeys);
+            // One record per lock, naming the key only when it was one, as the agent does.
+            let (subject, subject_id) = match locked.as_slice() {
+                [(name, fingerprint)] => (Some(name.clone()), Some(fingerprint.clone())),
+                _ => (None, None),
+            };
+            self.record_audit(AuditEvent {
+                reason: Some("user".to_owned()),
+                subject,
+                subject_id,
+                origin: Some("local".to_owned()),
+                ..AuditEvent::new(AuditAction::Lock, AuditOutcome::Allowed)
+            });
         }
-        Ok(Response::SshLocked { locked })
+        Ok(Response::SshLocked { locked: u32::try_from(locked.len()).unwrap_or(u32::MAX) })
     }
 
     /// Unlocks the key `name` as if the passphrase had been typed in the agent's dialog,
@@ -1505,7 +1517,7 @@ mod tests {
         // A raise is for the daemon's window only.
         daemon.call(&Request::OpenWindow).unwrap();
         daemon.call(&Request::Stop).unwrap();
-        let heard: Vec<Option<Event>> = (0..9).map(|_| next_of(feed.as_mut())).collect();
+        let heard: Vec<Option<Event>> = (0..10).map(|_| next_of(feed.as_mut())).collect();
         assert_eq!(
             heard,
             [
@@ -1516,6 +1528,8 @@ mod tests {
                 Some(Event::Audit),
                 Some(Event::Vault { change: VaultChange::Replaced }),
                 Some(Event::SshKeys),
+                // So is the keys' lock.
+                Some(Event::Audit),
                 Some(Event::Reloaded),
                 Some(Event::Stopping),
                 None,

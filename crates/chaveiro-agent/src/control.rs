@@ -21,7 +21,7 @@ use chaveiro_proto::{
     SshKeySource, SshKeyState, VaultStatus, WipingBufReader, read_request, write_response,
 };
 use chaveiro_ssh::agent::{
-    Approver, KeyState, KeyStatus, KeyUnlockRefusal, KeyUnlocked, Requester,
+    Approver, KeyState, KeyStatus, KeyUnlockRefusal, KeyUnlocked, LOCKED_BY_USER, Requester,
 };
 
 use crate::acceptor::accept_each;
@@ -271,7 +271,10 @@ fn lock(state: &DaemonState, key: Option<&str>, caller: &Caller<'_>) -> Response
     {
         return Response::Error(unknown_key(&served, name));
     }
-    let mut locked = state.agent.lock(key);
+    let mut locked = state.agent.lock_recording(
+        key,
+        commands::caller_event(chaveiro_ssh::agent::lock_event(LOCKED_BY_USER), caller),
+    );
     // A vault key is at hand exactly while the vault is unlocked, so locking one means
     // locking the vault, and with it the vault's other keys.
     let from_vault = |served: &&KeyStatus| served.kind == KeySource::Vault;
@@ -557,11 +560,32 @@ mod tests {
         let locked = control.call(&Request::SshLock { key: Some("work".into()) }).unwrap();
         assert_eq!(locked, Response::SshLocked { locked: 1 });
         assert_eq!(keys(&mut control)[0].state, SshKeyState::Locked);
-        // Nothing is left to lock.
+        // Recorded like a vault lock: why, by whom, and which key.
+        let Response::AuditTail { records } =
+            control.call(&Request::AuditTail { limit: 1 }).unwrap()
+        else {
+            panic!("(audit-tail): expected records");
+        };
+        let event = &records[0].event;
+        assert_eq!(
+            (event.action, event.reason.as_deref(), event.subject.as_deref()),
+            (chaveiro_core::audit::AuditAction::Lock, Some("user"), Some("work")),
+            "(ssh lock record): received {event:?}"
+        );
+        assert_eq!(event.subject_id.as_deref(), Some(key.fingerprint.as_str()));
+        assert_eq!(event.origin.as_deref(), Some("local"), "(ssh lock record): expected origin");
+        assert!(event.process.is_some(), "(ssh lock record): expected the requesting process");
+        // Nothing is left to lock, and a lock that locked nothing is not recorded.
         assert_eq!(
             control.call(&Request::SshLock { key: None }).unwrap(),
             Response::SshLocked { locked: 0 }
         );
+        let Response::AuditTail { records: after } =
+            control.call(&Request::AuditTail { limit: 1 }).unwrap()
+        else {
+            panic!("(audit-tail): expected records");
+        };
+        assert_eq!(after, records, "(empty lock): expected no new record");
     }
 
     #[test]

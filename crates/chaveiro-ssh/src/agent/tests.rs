@@ -1245,6 +1245,11 @@ fn lock_wipes_the_key_and_its_burst_grants() {
         (event.action, event.reason.as_deref(), event.subject.as_deref()),
         (AuditAction::Lock, Some("user"), Some("work"))
     );
+    assert_eq!(
+        event.subject_id.as_deref(),
+        harness.agent.statuses().first().map(|status| status.public.fingerprint.as_str()),
+        "(lock record): expected the locked key's fingerprint"
+    );
     // Locking twice changes nothing and records nothing.
     assert_eq!(harness.agent.lock(None), 0);
     assert_eq!(harness.audit.events().len(), 2);
@@ -1278,7 +1283,98 @@ fn session_events_lock_only_the_keys_that_list_them() {
     let states: Vec<KeyState> =
         harness.agent.statuses().into_iter().map(|status| status.state).collect();
     assert_eq!(states, [KeyState::Locked, KeyState::Unlocked { remaining: None }]);
-    assert_eq!(harness.audit.last().reason.as_deref(), Some("screen-lock"));
+    let event = harness.audit.last();
+    assert_eq!(
+        (event.reason.as_deref(), event.subject.as_deref()),
+        (Some("screen-lock"), Some("strict")),
+        "(screen-lock record): expected the one key it locked named"
+    );
+}
+
+/// Two keys from files, both unlocked with no time limit.
+fn two_unlocked_keys(retention: Retention) -> Harness {
+    let mut harness = Harness::new();
+    let entries = vec![
+        harness.entry("work", "id_ed25519", policy(Gate::None, retention)),
+        harness.entry("deploy", "id_ecdsa_p256", policy(Gate::None, retention)),
+    ];
+    harness.agent.replace_keys(entries);
+    for name in ["id_ed25519", "id_ecdsa_p256"] {
+        harness.approver.answer(Answer::secret(PASSPHRASE));
+        call(
+            &mut harness.local(),
+            sign_request(&fixture_public_blob(name), &sshsig_data("git"), 0),
+        );
+    }
+    harness
+}
+
+#[test]
+fn locking_every_key_is_one_record_that_names_none_of_them() {
+    let harness = two_unlocked_keys(Retention::Session);
+    let before = harness.audit.events().len();
+
+    assert_eq!(harness.agent.lock(None), 2);
+
+    let records = harness.audit.events();
+    assert_eq!(
+        records.len(),
+        before + 1,
+        "(lock of two keys): expected one record | received: {:?}",
+        records.get(before..)
+    );
+    let event = harness.audit.last();
+    assert_eq!(
+        (event.action, event.reason.as_deref(), event.subject.as_deref(), event.subject_id),
+        (AuditAction::Lock, Some(LOCKED_BY_USER), None, None)
+    );
+}
+
+#[test]
+fn a_lock_with_a_record_keeps_what_the_caller_said_and_names_the_key() {
+    let harness = Harness::with_key("id_ed25519", policy(Gate::None, Retention::Session));
+    harness.approver.answer(Answer::secret(PASSPHRASE));
+    call(&mut harness.local(), sign_request(&ed25519(), &sshsig_data("git"), 0));
+    let record = AuditEvent { origin: Some("local".to_owned()), ..lock_event("user") };
+
+    assert_eq!(harness.agent.lock_recording(Some("work"), record), 1);
+
+    let event = harness.audit.last();
+    assert_eq!(
+        (event.origin.as_deref(), event.subject.as_deref()),
+        (Some("local"), Some("work")),
+        "(user lock): expected the caller's origin and the key's name"
+    );
+    assert!(
+        event.subject_id.as_deref().is_some_and(|id| id.starts_with("SHA256:")),
+        "(user lock): expected the key's fingerprint | received: {:?}",
+        event.subject_id
+    );
+}
+
+#[test]
+fn a_key_whose_time_runs_out_is_recorded_as_expired_once() {
+    let harness = two_unlocked_keys(Retention::For(Duration::from_secs(60)));
+    let before = harness.audit.events().len();
+    harness.agent.sweep();
+    assert_eq!(harness.audit.events().len(), before, "(sweep before expiry): expected no record");
+
+    harness.clock.advance(Duration::from_secs(60));
+    harness.agent.sweep();
+    harness.agent.sweep();
+
+    let records = harness.audit.events();
+    assert_eq!(
+        records.len(),
+        before + 1,
+        "(two keys expiring together): expected one record | received: {:?}",
+        records.get(before..)
+    );
+    let event = harness.audit.last();
+    assert_eq!(
+        (event.action, event.reason.as_deref(), event.subject.as_deref()),
+        (AuditAction::Lock, Some(LOCKED_BY_EXPIRY), None)
+    );
 }
 
 #[test]

@@ -77,8 +77,16 @@ pub(super) fn vault_event(
     account: &str,
     caller: &Caller<'_>,
 ) -> AuditEvent {
+    caller_event(
+        AuditEvent { subject: Some(account.to_owned()), ..AuditEvent::new(action, outcome) },
+        caller,
+    )
+}
+
+/// `record` with where a control request came from: the local machine, since the control
+/// channel takes no forwarded clients, and the program that sent it.
+pub(crate) fn caller_event(record: AuditEvent, caller: &Caller<'_>) -> AuditEvent {
     AuditEvent {
-        subject: Some(account.to_owned()),
         origin: Some("local".to_owned()),
         process: caller.requester.process.as_ref().map(|process| AuditProcess {
             pid: process.pid,
@@ -86,7 +94,7 @@ pub(super) fn vault_event(
             executable: process.executable.clone(),
             ancestors: process.ancestors.clone(),
         }),
-        ..AuditEvent::new(action, outcome)
+        ..record
     }
 }
 

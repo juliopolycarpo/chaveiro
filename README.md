@@ -63,7 +63,13 @@ target/release/chaveiro vault login you@example.com   # the password goes in the
 ```
 
 Each key follows the policy its vault item carries, and asks for the master password when
-the vault is locked.
+the vault is locked. The other items are read one field at a time, after a click in the
+dialog:
+
+```sh
+target/release/chaveiro vault list git
+target/release/chaveiro vault get GitHub totp
+```
 
 ## Documentation
 
@@ -85,6 +91,7 @@ the vault is locked.
 | Lock on screen lock, suspend, logout | logind | yes |
 | Start at login | systemd | yes |
 | SSH keys of a vault: login, offline unlock, sync, idle lock | yes | yes |
+| Items of a vault on the command line: list, one field at a time | yes | yes |
 | Password manager window, WSL relay | planned | planned |
 
 The vault client is tested against Vaultwarden. Logins use the master password, with an

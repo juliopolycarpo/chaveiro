@@ -29,6 +29,10 @@ chaveiro vault               How the vault is doing: account, state, keys
 chaveiro vault unlock        Unlock the vault; the agent asks for the master password
 chaveiro vault lock          Lock the vault and every key it holds
 chaveiro vault sync          Bring the vault from the server now
+chaveiro vault list [<search>]
+                             The items of the vault, without their secrets
+chaveiro vault get <item> [<field>]
+                             Print one field of an item: password unless named
 chaveiro vault login [<email>]
                              Log in on this device; the agent asks for the master password
 chaveiro vault logout        Remove the account from this device
@@ -40,8 +44,10 @@ chaveiro autostart enable    Start the agent at login, and now
 chaveiro autostart disable   Stop starting it at login (a running agent keeps running)
 ```
 
-`--json` prints machine-readable output for `status`, `ssh keys`, `vault` and `log`. Colour
-is used on a terminal only, and never when `NO_COLOR` is set.
+`--json` prints machine-readable output for `status`, `ssh keys`, `vault`, `vault list`,
+`vault get` and `log`. Colour is used on a terminal only, and never when `NO_COLOR` is set.
+A command the running agent does not know yet says so: the agent is older than `chaveiro`,
+and restarting it fixes that.
 
 ```console
 $ chaveiro status
@@ -132,6 +138,62 @@ vault https://vault.example.com
   sync      failed: (server connection): expected an answer in time | received: a timeout
 ```
 
+#### Items
+
+`chaveiro vault list` shows the items of the vault, without the ones in the trash and
+without any secret. A word after it keeps the items whose name, subtitle or one of whose
+URIs contains it, in any case. A locked vault is unlocked first, as `vault unlock` does.
+
+```console
+$ chaveiro vault list git
+NAME    TYPE   SUBTITLE          ID
+GitHub  login  ana               0b9c1a6e
+github  login  ana@work.example  7f1e2d3c
+
+$ chaveiro vault get 0b9c1a6e
+correct horse battery staple
+
+$ chaveiro vault get GitHub totp | wl-copy
+chaveiro: (vault item "GitHub"): expected one item | received: 2 of them; name one by its id:
+  GitHub  ana  0b9c1a6e-5f43-4d0a-9c1e-2a7f3b8d4e10
+  github  ana@work.example  7f1e2d3c-91aa-4c55-8e0f-62d1c0b7a3f4
+
+$ chaveiro vault get 0b9c1a6e totp | wl-copy
+The code is good for 17 more seconds.
+```
+
+`chaveiro vault get <item> [<field>]` prints one field and a newline on standard output,
+and nothing else, so it pipes. The item is its id, the first eight or more characters of
+the id, or its name in any case. A name several items share is refused with each of them
+listed. The field is `password` unless named:
+
+| Item | Fields |
+| --- | --- |
+| login | `username`, `uri`, `password`, `totp` |
+| card | `card-number`, `card-code` |
+| identity | `ssn`, `passport-number`, `license-number` |
+| bank account | `account-number`, `pin` |
+| driver's licence | `license-number` |
+| passport | `passport-number` |
+| SSH key | `public-key`, `fingerprint` |
+
+Every item also has `notes`, and its custom fields go by their own names; a linked field
+has no value of its own. `totp` is the current code, not the secret behind it; how long the
+code lasts goes to standard error, or into the output of `--json`. `uri` prints one URI per
+line. An unknown field is refused with the list of the fields the item has.
+
+`username`, `uri`, `public-key` and `fingerprint` are not secret and print as they are. The
+other fields follow [`cli_gate`](configuration.md#vault): `confirm` opens the dialog for
+each one, `master` asks for the master password each time, `none` prints them. A locked
+vault asks for the master password instead, once: typing it is the approval. That dialog
+names the item and the field as you typed them, since the vault is not open yet to look
+them up.
+
+The private key of an SSH key item is never printed: it is used through `ssh`, under the
+key's own gate. `private-key` is refused before any dialog opens. Each `vault get` is one
+entry of the audit log, printed or not, and one that printed counts as a use of the vault
+for [`lock_after`](configuration.md#vault).
+
 ### Starting at login
 
 `chaveiro autostart enable` registers the `chaveiro-agent` next to `chaveiro` and starts
@@ -151,13 +213,13 @@ agent is not the one beside it. These commands work whether or not the agent run
 | Status | Meaning |
 | --- | --- |
 | 0 | Done. |
-| 1 | The agent answered with an error, or the answer could not be printed. |
+| 1 | The agent answered with an error, or the answer could not be printed. A field `vault get` was refused leaves standard output empty. |
 | 2 | The command line was not understood. |
 | 3 | The agent is not running. |
 
 ## The audit log
 
-Every signature, refusal, lock and unlock is one JSON line in `audit.jsonl`
+Every signature, field read, refusal, lock and unlock is one JSON line in `audit.jsonl`
 ([where](configuration.md#locations)). Entries carry names, fingerprints and hosts, never a
 secret. The file is rotated at 10 MiB; four files and 90 days are kept. The agent does not
 start when it cannot write the log.
@@ -168,7 +230,10 @@ start when it cannot write the log.
 
 | Field | Values |
 | --- | --- |
-| `action` | `sign`, `unlock`, `lock`, `login`, `logout`, `reveal`, `mutate` (an `ssh-add` that tried to change the agent; always refused) |
+| `action` | `sign`, `unlock`, `lock`, `login`, `logout`, `reveal` (a `vault get`), `mutate` (an `ssh-add` that tried to change the agent; always refused) |
 | `outcome` | `allowed`, `denied` (you said no or did not answer), `refused` (a rule said no before you were asked), `failed` |
-| `reason` | Why, for anything but a plain success: `origin-not-allowed`, `user-denied`, `timeout`, `wrong-secret`, `sha1-refused`, `agent-is-read-only`, ... |
+| `reason` | Why, for anything but a plain success: `origin-not-allowed`, `user-denied`, `timeout`, `wrong-secret`, `sha1-refused`, `agent-is-read-only`, `ssh-private-key`, `unknown-item`, `ambiguous-item`, `unknown-field`, `field-absent`, ... |
 | `approval` | `none`, `confirm`, `passphrase`, `master-password`, `master-password+code` (a login with a second step), `burst` |
+
+A `reveal` entry names the item in `subject`, its id in `subject_id` and the field in
+`purpose`; the value is never written.

@@ -88,6 +88,11 @@ Refused always:
   master password every time.
 - A sync is checked against the account's own keys before it replaces the copy on the
   device, and an answer for another account is refused.
+- A field of an item leaves the agent through `chaveiro vault get` only, one at a time, as
+  `cli_gate` allows: one click by default, the master password if you ask for it. A list
+  of the items carries no secret. Each read is in the audit log, without its value.
+- The private key of an SSH key item never leaves the agent: reading it would go around
+  the gate of the key.
 - The vault is read only: chaveiro changes nothing on the server.
 
 ## Dependencies

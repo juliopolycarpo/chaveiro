@@ -7,8 +7,9 @@ gone a moment later.
 ## What it shows
 
 - **The question**, in one sentence: "Log in to web1.example.com as deploy?", "Sign a Git
-  commit or tag?".
-- **The key**: its name, type and where it lives.
+  commit or tag?", "Reveal the password of “GitHub”?".
+- **The key**: its name, type and where it lives. For a field of the vault, the item and
+  the field.
 - **From**: this computer, or the host the request was forwarded through.
 - **Asked by**: the program that connected and up to three of the programs that started it
   (`ssh ← git ← code`). For a forwarded request the line reads **Carried by** and names the

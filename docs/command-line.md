@@ -111,6 +111,22 @@ The agent keeps the configuration in force. C:\Users\ana\AppData\Roaming\chaveir
 
 ### Stopping an agent that hangs
 
+A command gives up on an agent that hangs instead of waiting with it. It waits 10 seconds
+for the agent to take the connection, then 10 seconds for the answer; `vault sync` waits 20
+minutes, enough for the agent's own limits on the server. A command that may open a dialog
+or ask in the terminal (`ssh unlock`, `vault unlock`, `vault login`, `vault list`,
+`vault get`, `reload`) has no limit once its request is sent: the dialog waits for you, and
+each question ends after `agent.prompt_timeout`. Ctrl+C ends such a wait.
+
+```console
+$ chaveiro status
+chaveiro: (agent at \\.\pipe\chaveiro-control): expected an answer within 10s | received: none; if it hangs, `chaveiro stop --force` ends it
+```
+
+On Windows, each command that gave up keeps one of the agent's four pipe instances taken
+until the agent disconnects it, which a hung agent never does. After four, the next command
+finds no free instance and says so after 10 seconds. Only ending the agent frees them.
+
 `chaveiro stop` needs the agent to answer. `chaveiro stop --force` asks the same way, and
 ends the agent's process when the agent does not answer within 5 seconds, or says it is
 stopping and still runs 10 seconds later. An agent that stops on request stops as usual,
@@ -381,7 +397,7 @@ agent is not the one beside it. These commands work whether or not the agent run
 | Status | Meaning |
 | --- | --- |
 | 0 | Done. |
-| 1 | The agent answered with an error, or the answer could not be printed. A field `vault get` was refused leaves standard output empty. A question nobody could answer, with no dialog and no terminal, is this status too. |
+| 1 | The agent answered with an error, did not answer in time, or the answer could not be printed. A field `vault get` was refused leaves standard output empty. A question nobody could answer, with no dialog and no terminal, is this status too. |
 | 2 | The command line was not understood. |
 | 3 | The agent is not running. |
 | 130 | Ended by Ctrl+C, or by another request to end, during a command that may ask in the terminal. |

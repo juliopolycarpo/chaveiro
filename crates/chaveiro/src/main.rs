@@ -16,7 +16,7 @@ use chaveiro_platform::ipc::Stream;
 use chaveiro_platform::paths::Paths;
 use chaveiro_platform::terminal::{self, ControllingTerminal};
 use chaveiro_platform::termination::on_termination;
-use chaveiro_proto::{Client, DaemonGaveUp, TerminalAnswer, TerminalAsk};
+use chaveiro_proto::{AnswerDeadline, Client, DaemonGaveUp, TerminalAnswer, TerminalAsk};
 
 /// Exit status for a command line that was not understood.
 const EXIT_USAGE: u8 = 2;
@@ -151,6 +151,10 @@ fn main() -> ExitCode {
             );
             return ExitCode::from(EXIT_NOT_RUNNING);
         }
+        Err(error) if error.kind() == io::ErrorKind::TimedOut => {
+            eprintln!("chaveiro: {error}; if the agent hangs, `chaveiro stop --force` ends it");
+            return ExitCode::FAILURE;
+        }
         Err(error) => {
             eprintln!(
                 "chaveiro: (control endpoint {}): expected to connect | received: {error}",
@@ -172,7 +176,20 @@ fn main() -> ExitCode {
     let input_pending = |stream: &Stream| stream.input_waiting() || stream.peer_has_hung_up();
     let terminal = has_terminal
         .then_some(run::TerminalAnswerer { input_pending: &input_pending, answer: &mut answer });
-    let mut client = Client::new(stream);
+    // A hung agent takes the connection and never answers: give up on a late answer.
+    let interrupter = match stream.interrupter() {
+        Ok(interrupter) => interrupter,
+        Err(error) => {
+            eprintln!(
+                "chaveiro: (control connection {}): expected a way to bound the wait for the \
+                 agent | received: {error}",
+                paths.control
+            );
+            return ExitCode::FAILURE;
+        }
+    };
+    let deadline = AnswerDeadline::new(paths.control.to_string(), move || interrupter.interrupt());
+    let mut client = Client::with_answer_deadline(stream, deadline);
     let outcome = match command {
         Command::VaultLoginApiKey { accept_kdf_change } => run::login_with_api_key(
             &mut client,

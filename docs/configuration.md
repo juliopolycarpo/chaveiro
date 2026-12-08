@@ -147,6 +147,13 @@ it does not believe that copy about what a key may do. Until the unlock every va
 has the cautious default, and what a dialog granted is cut back to the item's real policy
 once the vault opens.
 
+A request from anywhere but this machine, such as one forwarded from a remote host, is
+refused by that default without a dialog. To be offered the unlock for it instead, give
+the key an entry whose `origins` name that place, as the item's `chaveiro.origins` do.
+The dialog then asks for the master password, with the path the request took, and the
+signature is judged by the item's own policy once the vault is open. When that refuses it,
+the vault stays unlocked.
+
 An entry with `source = "vault"` gives a vault key a name and a place in the order, and
 can only tighten the policy the item carries: a stricter gate, a shorter retention, fewer
 origins. It names the item by `item_id`, `fingerprint` or `item` (its name):

@@ -745,9 +745,22 @@ impl Agent {
         loop {
             // Asked again on every round: a dialog in front of this one may have unlocked
             // the vault, and with it the policy this key really carries.
-            let policy = policy_in_effect(&entry);
+            let mut policy = policy_in_effect(&entry);
             if !allows_every_hop(&policy) {
-                return Err(self.refuse(event, AuditOutcome::Refused, "origin-not-allowed"));
+                // A locked vault's key may yet allow this path; ask for the unlock under
+                // the origins its local entry names, and judge by the real policy after.
+                match unlock_offered_under(&entry, &policy) {
+                    Some(provisional) if allows_every_hop(&provisional) => {
+                        policy = Cow::Owned(provisional);
+                    }
+                    _ => {
+                        return Err(self.refuse(
+                            event,
+                            AuditOutcome::Refused,
+                            "origin-not-allowed",
+                        ));
+                    }
+                }
             }
             let now = self.clock.now();
             let ready = self.ready_material(&entry, now);
@@ -1207,6 +1220,25 @@ impl Agent {
             self.keys_changed();
         }
     }
+}
+
+/// The policy to offer a locked vault key's unlock under, for a request that `listed`, the
+/// cautious policy the key was listed with, refuses by origin: `listed` with the origins
+/// the key's local entry names. `None` unless the vault is locked and nothing vouches for
+/// the key's own policy yet.
+///
+/// The answer is a master password, which the user types only with the request's path on
+/// screen, and the policy the unlock reveals still decides the signature.
+fn unlock_offered_under(entry: &KeyEntry, listed: &KeyPolicy) -> Option<KeyPolicy> {
+    let source = &entry.source;
+    if source.protection() != Protection::MasterPassword
+        || source.is_ready()
+        || source.policy_now().is_some()
+    {
+        return None;
+    }
+    let origins = source.origins_named_locally();
+    (!origins.is_empty()).then(|| KeyPolicy { origins, ..listed.clone() })
 }
 
 /// The key as a dialog names it.

@@ -276,6 +276,12 @@ dialog is open, the relay drops its connection to the agent and the dialog close
   the unlock a vault key is treated with the cautious default: local requests only, and
   the master password before it signs. The unlock shows the policy the item really
   carries.
+- A request from another origin for a key of a locked vault, such as one forwarded from a
+  remote host, gets the master password dialog only when the key's entry in the
+  configuration file names that origin; otherwise it is refused without one. A remote
+  host can make that dialog appear only from a place you named on this machine, and a
+  Deny holds it back for a few seconds ([After you say no](#after-you-say-no)). Your
+  answer unlocks the vault; the item's own policy then decides the signature.
 - A private key of the vault is decrypted in the agent's memory when it is first used and
   dropped when the vault locks. It is never written to disk outside the encrypted copy.
 - The session tokens are kept by Credential Manager on Windows, and in files only you can

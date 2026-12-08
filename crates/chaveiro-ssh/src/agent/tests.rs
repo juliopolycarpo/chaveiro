@@ -1466,6 +1466,8 @@ const MASTER_PASSWORD: &str = "open sesame";
 struct SealedVaultKey {
     private_key: Vec<u8>,
     carried_policy: KeyPolicy,
+    /// The `origins` of the key's local entry.
+    named_locally: Vec<OriginRule>,
     unlocked: Arc<std::sync::atomic::AtomicBool>,
 }
 
@@ -1502,6 +1504,10 @@ impl KeySource for SealedVaultKey {
     fn policy_now(&self) -> Option<KeyPolicy> {
         self.is_unlocked().then(|| self.carried_policy.clone())
     }
+
+    fn origins_named_locally(&self) -> Vec<OriginRule> {
+        self.named_locally.clone()
+    }
 }
 
 /// Serves the unencrypted fixture key as a vault key listed with the default policy of a
@@ -1509,7 +1515,16 @@ impl KeySource for SealedVaultKey {
 fn harness_with_sealed_vault_key(
     carried_policy: KeyPolicy,
 ) -> (Harness, Arc<std::sync::atomic::AtomicBool>) {
-    let harness = Harness::new();
+    sealed_vault_key_behind(Harness::new(), carried_policy, Vec::new())
+}
+
+/// As [`harness_with_sealed_vault_key`], served by `harness`, with a local entry whose
+/// `origins` are `named_locally`.
+fn sealed_vault_key_behind(
+    harness: Harness,
+    carried_policy: KeyPolicy,
+    named_locally: Vec<OriginRule>,
+) -> (Harness, Arc<std::sync::atomic::AtomicBool>) {
     let fixture = FixtureKey::new("id_ed25519_plain");
     let (file, public) = FileKeySource::open(&fixture.path, true).unwrap();
     let unlocked = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -1521,6 +1536,7 @@ fn harness_with_sealed_vault_key(
         source: Box::new(SealedVaultKey {
             private_key: file.unlock(None).unwrap().expose().to_vec(),
             carried_policy,
+            named_locally,
             unlocked: Arc::clone(&unlocked),
         }),
     }]);
@@ -2325,4 +2341,117 @@ fn a_denied_ssh_unlock_is_refused_to_the_same_process_for_a_moment() {
     let paused = records_with_reason(&harness, "recently-denied");
     assert_eq!(paused.len(), 1, "(retries): expected one record | received: {paused:?}");
     assert_eq!((paused[0].action, paused[0].outcome), (AuditAction::Unlock, AuditOutcome::Refused));
+}
+
+/// A vault key whose vault is locked, served by an agent that knows `hop.example.com`,
+/// with a local entry naming `named_locally` and an item carrying `carried`.
+fn locked_vault_key_seen_from_hop(
+    carried: KeyPolicy,
+    named_locally: Vec<OriginRule>,
+) -> (Harness, Arc<std::sync::atomic::AtomicBool>) {
+    let hosts = StaticHosts::default().with("host_ed25519", &["hop.example.com"]);
+    sealed_vault_key_behind(Harness::with_hosts(hosts), carried, named_locally)
+}
+
+/// Asks for a signature with the vault key through `ssh -A hop`.
+fn sign_through_hop(harness: &Harness) -> Vec<u8> {
+    let mut connection = harness.agent.connect(Transport::Local, requester(7, "ssh", true));
+    let bind = extension_request(
+        "session-bind@openssh.com",
+        &bind_contents("host_ed25519", b"to-hop", true),
+    );
+    assert_eq!(call(&mut connection, bind), [SUCCESS]);
+    let blob = fixture_public_blob("id_ed25519_plain");
+    call(&mut connection, sign_request(&blob, &sshsig_data("git"), 0))
+}
+
+fn hop_rule() -> OriginRule {
+    OriginRule::ForwardedHost("hop.example.com".into())
+}
+
+/// Regression for #7: a forwarded request for a key of a locked vault was refused before
+/// the user could unlock it, even when the item allows that host.
+#[test]
+fn a_forwarded_request_for_a_locked_vault_key_is_offered_the_unlock() {
+    let carried =
+        KeyPolicy { origins: vec![OriginRule::Local, hop_rule()], ..KeyPolicy::vault_default() };
+    let (harness, unlocked) = locked_vault_key_seen_from_hop(carried, vec![hop_rule()]);
+    harness.approver.answer(Answer::secret(MASTER_PASSWORD));
+
+    let blob = fixture_public_blob("id_ed25519_plain");
+    assert_signed(&sign_through_hop(&harness), &blob, &sshsig_data("git"));
+
+    let asked = &harness.approver.requests()[0];
+    assert_eq!(asked.ask, proto::Ask::MasterPassword);
+    assert!(
+        matches!(&asked.origin, proto::Origin::Forwarded { host: Some(host), .. } if host == "hop.example.com"),
+        "(dialog origin): expected forwarded from hop.example.com | received: {:?}",
+        asked.origin
+    );
+    assert!(unlocked.load(Ordering::SeqCst));
+    let record = harness.audit.last();
+    assert_eq!(
+        (record.outcome, record.approval.as_deref(), record.origin.as_deref()),
+        (AuditOutcome::Allowed, Some("master-password"), Some("forwarded:hop.example.com"))
+    );
+}
+
+#[test]
+fn an_unlock_offered_to_a_forwarded_request_is_still_judged_by_the_item() {
+    // The local entry names the hop; the item does not allow it.
+    let (harness, unlocked) =
+        locked_vault_key_seen_from_hop(KeyPolicy::vault_default(), vec![hop_rule()]);
+    harness.approver.answer(Answer::secret(MASTER_PASSWORD));
+
+    assert_failure(&sign_through_hop(&harness));
+
+    assert_eq!(harness.approver.requests().len(), 1, "(locked): expected the unlock offered");
+    let record = harness.audit.last();
+    assert_eq!(
+        (record.outcome, record.reason.as_deref()),
+        (AuditOutcome::Refused, Some("origin-not-allowed"))
+    );
+    // The password was right: the vault stays unlocked, and the next try asks nothing.
+    assert!(unlocked.load(Ordering::SeqCst));
+    assert_failure(&sign_through_hop(&harness));
+    assert_eq!(harness.approver.requests().len(), 1, "(unlocked): expected no dialog");
+}
+
+#[test]
+fn a_forwarded_request_from_a_host_no_local_entry_names_gets_no_unlock_dialog() {
+    let carried = KeyPolicy { origins: vec![hop_rule()], ..KeyPolicy::vault_default() };
+    let other_host = OriginRule::ForwardedHost("elsewhere.example.com".into());
+    for named_locally in [Vec::new(), vec![other_host]] {
+        let (harness, unlocked) =
+            locked_vault_key_seen_from_hop(carried.clone(), named_locally.clone());
+
+        assert_failure(&sign_through_hop(&harness));
+
+        assert!(
+            harness.approver.requests().is_empty(),
+            "(local entry naming {named_locally:?}): expected no dialog | received: {:?}",
+            harness.approver.requests()
+        );
+        assert_eq!(harness.audit.last().reason.as_deref(), Some("origin-not-allowed"));
+        assert!(!unlocked.load(Ordering::SeqCst));
+    }
+}
+
+#[test]
+fn an_unlock_is_offered_only_while_the_key_is_behind_a_locked_vault() {
+    let mut harness = Harness::new();
+    let file = harness.entry("work", "id_ed25519", policy(Gate::Confirm, Retention::Session));
+    assert_eq!(unlock_offered_under(&file, &file.policy), None, "(key file)");
+
+    let (vault, unlocked) =
+        sealed_vault_key_behind(Harness::new(), KeyPolicy::vault_default(), vec![hop_rule()]);
+    let entry = Arc::clone(&vault.agent.state().slots[0].entry);
+    let offered = unlock_offered_under(&entry, &entry.policy);
+    assert_eq!(
+        offered.map(|offered| offered.origins),
+        Some(vec![hop_rule()]),
+        "(locked vault): expected the local entry's origins"
+    );
+    unlocked.store(true, Ordering::SeqCst);
+    assert_eq!(unlock_offered_under(&entry, &entry.policy), None, "(unlocked vault)");
 }

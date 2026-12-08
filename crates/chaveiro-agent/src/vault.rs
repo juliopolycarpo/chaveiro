@@ -16,7 +16,7 @@ use std::time::Instant;
 
 use chaveiro_core::config::{Config, KeySource as ConfiguredSource, VaultKeySelector};
 use chaveiro_core::engine::Protection;
-use chaveiro_core::policy::{KeyPolicy, PolicyOverride};
+use chaveiro_core::policy::{KeyPolicy, OriginRule, PolicyOverride};
 use chaveiro_core::secret::SecretBytes;
 use chaveiro_prompt_proto as proto;
 use chaveiro_ssh::agent::KeyEntry;
@@ -722,6 +722,12 @@ impl KeySource for VaultKeySource {
         self.service
             .carried_policy(&self.item_id)
             .map(|carried| effective_policy(Some(carried), &self.tighten))
+    }
+
+    /// The `origins` of the local entry for this item. Without an entry, or with one that
+    /// leaves `origins` to the item, none: a locked vault cannot say what the item allows.
+    fn origins_named_locally(&self) -> Vec<OriginRule> {
+        self.tighten.origins.clone().unwrap_or_default()
     }
 
     fn ready(&self) -> Option<SecretBytes> {
@@ -1853,6 +1859,39 @@ pub(crate) mod tests {
 
         service.lock();
         assert_eq!(entry.source.policy_now(), None);
+    }
+
+    #[test]
+    fn a_vault_key_names_the_origins_of_its_local_entry_and_none_without_them() {
+        let (service, _changes) = service(
+            FakeVaultAccount::locked()
+                .with_key("item-1", "deploy", KeyPolicy::vault_default())
+                .with_item(
+                    VaultSshKey {
+                        id: "item-2".into(),
+                        name: "backup".into(),
+                        public_key: Some(fixture("id_rsa.pub")),
+                        policy: None,
+                    },
+                    "",
+                ),
+        );
+        let config = config(&format!(
+            "{SERVER}[keys.infra]\nsource = \"vault\"\nitem = \"deploy\"\norigins = [\"forwarded:hop.example.com\"]\n"
+        ));
+        let loaded = load_vault_keys(&service, &config, &[]);
+        let named: Vec<(&str, Vec<OriginRule>)> = loaded
+            .entries
+            .iter()
+            .map(|entry| (entry.name.as_str(), entry.source.origins_named_locally()))
+            .collect();
+        assert_eq!(
+            named,
+            [
+                ("backup", Vec::new()),
+                ("infra", vec![OriginRule::ForwardedHost("hop.example.com".into())]),
+            ]
+        );
     }
 
     #[test]

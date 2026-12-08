@@ -9,7 +9,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use chaveiro_core::engine::Protection;
-use chaveiro_core::policy::KeyPolicy;
+use chaveiro_core::policy::{KeyPolicy, OriginRule};
 use chaveiro_core::secret::SecretBytes;
 use ssh_key::private::KeypairData;
 use ssh_key::public::KeyData;
@@ -196,6 +196,18 @@ pub trait KeySource: Send + Sync {
     /// policy stands.
     fn policy_now(&self) -> Option<KeyPolicy> {
         None
+    }
+
+    /// The origins the local configuration names for this key, which the policy the key
+    /// really carries may allow once [`KeySource::policy_now`] can tell.
+    ///
+    /// While a vault is locked its keys are listed as local only, so a forwarded request
+    /// would be refused before the user could open the vault. A request from origins
+    /// named here is offered the unlock instead, and then judged by the real policy. The
+    /// local entry bounds who can make that dialog appear: a host the user never named
+    /// on this machine is still refused without one. Empty by default.
+    fn origins_named_locally(&self) -> Vec<OriginRule> {
+        Vec::new()
     }
 }
 

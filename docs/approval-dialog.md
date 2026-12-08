@@ -68,7 +68,8 @@ fingerprint.
   Windows it takes the keyboard only when the program in front is the one that asked, one
   that started it, or the window that shows the asking program's console (Windows Terminal
   as the default terminal, for a shell started from Explorer or Run): a request out of the
-  background waits for a click and cannot catch what you are typing elsewhere. A request
+  background opens inactive, waits for a click and cannot catch what you are typing
+  elsewhere, even when you had stopped typing for a while. A request
   from WSL waits for a click too, since Windows cannot tell which terminal it came from,
   and so does a forwarded one: the host at the other end decides when it arrives, and you
   may be typing into that session.

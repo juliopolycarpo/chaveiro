@@ -56,8 +56,10 @@ Refused always:
 
 On Windows the dialog takes the keyboard only for a request you are waiting for: the
 window in front belongs to the program that asked, to one that started it, or shows its
-console. Otherwise it opens on top and waits for a click, so a request from the background
-cannot catch what you are typing elsewhere. A key or click that arrives while the dialog
+console. Otherwise it opens on top without becoming the active window and waits for a
+click, so a request from the background cannot catch what you are typing elsewhere. The
+window is created that way, not just left alone: Windows activates a new window by itself
+once you have been idle for a few seconds. A key or click that arrives while the dialog
 is taking the keyboard could still land on its approving button, so for 400 ms after the
 window appears, anything that approves is dropped: Allow, the burst button, Save, Load,
 `Enter` on them and `Enter` in the password field. Each time the window is activated again,

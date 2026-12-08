@@ -91,6 +91,17 @@ fn ask(request_file: Option<&Path>) -> Result<(), String> {
         ));
     }
 
+    // Decided before the window exists, because it shapes how the window is shown: for a
+    // request nobody is waiting for it must open without becoming the active window. The
+    // system otherwise activates a new window whenever the user has been idle for a few
+    // seconds, and what they type next lands in the dialog. Where the toolkit cannot open
+    // a window inactive (X11, Wayland) this changes nothing.
+    let takes_keyboard = attention::requester_to_follow(&request).is_some_and(user_is_waiting_for);
+    slint::BackendSelector::new()
+        .with_winit_window_attributes_hook(move |attributes| attributes.with_active(takes_keyboard))
+        .select()
+        .map_err(|error| format!("(window backend): expected winit | received: {error}"))?;
+
     let window = PromptWindow::new()
         .map_err(|error| format!("(window): expected it to open | received: {error}"))?;
     let prompt_view = view::describe(&request);
@@ -200,14 +211,13 @@ fn ask(request_file: Option<&Path>) -> Result<(), String> {
 
     // Runs on the first turn of the event loop, when the window exists and its first frame
     // is about to be drawn: the hold counts from here, not from setting the window up.
-    let requester = attention::requester_to_follow(&request);
     Timer::single_shot(Duration::ZERO, {
         let dialog = Arc::clone(&dialog);
         let hold_timer = Rc::clone(&hold_timer);
         move || {
             dialog.grace().restart(Instant::now());
             dialog.show_hold(&hold_timer);
-            if requester.is_some_and(user_is_waiting_for) {
+            if takes_keyboard {
                 // The window stays on top either way; without the keyboard it waits for a click.
                 let _ = screen::take_keyboard();
             }

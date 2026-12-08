@@ -217,7 +217,104 @@ pub(super) fn restore_saved_mode() {
 
 #[cfg(test)]
 mod tests {
+    use windows_sys::Win32::System::Console::{
+        AllocConsole, COORD, FreeConsole, INPUT_RECORD, INPUT_RECORD_0, KEY_EVENT,
+        KEY_EVENT_RECORD, KEY_EVENT_RECORD_0, ReadConsoleOutputCharacterW, WriteConsoleInputW,
+    };
+
+    use super::super::{Echo, read_line};
     use super::*;
+
+    /// Puts `text` in the console's input buffer as key presses, as someone typing would.
+    fn type_on_console(input: &File, text: &str) {
+        let records: Vec<INPUT_RECORD> = text
+            .encode_utf16()
+            .flat_map(|unit| {
+                [1, 0].map(|down| INPUT_RECORD {
+                    EventType: u16::try_from(KEY_EVENT).unwrap(),
+                    Event: INPUT_RECORD_0 {
+                        KeyEvent: KEY_EVENT_RECORD {
+                            bKeyDown: down,
+                            wRepeatCount: 1,
+                            // Enter needs its key code for the console to end the line.
+                            wVirtualKeyCode: if unit == 13 { 0x0D } else { 0 },
+                            wVirtualScanCode: 0,
+                            uChar: KEY_EVENT_RECORD_0 { UnicodeChar: unit },
+                            dwControlKeyState: 0,
+                        },
+                    },
+                })
+            })
+            .collect();
+        let mut written = 0_u32;
+        // SAFETY: `records` holds the count passed, and `written` is writable.
+        let ok = unsafe {
+            WriteConsoleInputW(
+                input.as_raw_handle(),
+                records.as_ptr(),
+                u32::try_from(records.len()).unwrap(),
+                &raw mut written,
+            )
+        };
+        assert_ne!(ok, 0, "(WriteConsoleInputW): received: {}", io::Error::last_os_error());
+    }
+
+    /// The first `length` characters of the console screen.
+    fn screen_text(output: &File, length: usize) -> String {
+        let mut characters = vec![0_u16; length];
+        let mut read = 0_u32;
+        // SAFETY: `characters` has room for `length` units, and `read` is writable.
+        let ok = unsafe {
+            ReadConsoleOutputCharacterW(
+                output.as_raw_handle(),
+                characters.as_mut_ptr(),
+                u32::try_from(length).unwrap(),
+                COORD { X: 0, Y: 0 },
+                &raw mut read,
+            )
+        };
+        assert_ne!(
+            ok,
+            0,
+            "(ReadConsoleOutputCharacterW): received: {}",
+            io::Error::last_os_error()
+        );
+        String::from_utf16_lossy(&characters[..usize::try_from(read).unwrap()])
+    }
+
+    // A console of its own, so that nobody's typing is mixed in: Windows opens a window
+    // for it, which is why it does not run with the others.
+    #[test]
+    #[ignore = "opens a console window; run with `--run-ignored only` on a desktop"]
+    fn a_passphrase_typed_on_a_console_is_read_without_echo() {
+        // SAFETY: plain calls about this test process's console; the result that matters
+        // is checked.
+        unsafe { FreeConsole() };
+        // SAFETY: as above.
+        let allocated = unsafe { AllocConsole() };
+        assert_ne!(allocated, 0, "(AllocConsole): received: {}", io::Error::last_os_error());
+        let mut terminal = ControllingTerminal::open().unwrap();
+        let before = console_mode(&terminal.input).unwrap();
+        type_on_console(&terminal.input, "s3cret phrase\r");
+
+        let line = read_line(&mut terminal, "Passphrase: ", Echo::Hidden).unwrap();
+
+        assert_eq!(line.as_deref().map(String::as_str), Some("s3cret phrase"));
+        let screen = screen_text(&terminal.output, 200);
+        assert!(screen.starts_with("Passphrase: "), "received: {screen:?}");
+        assert!(!screen.contains("s3cret"), "(screen): expected no echo | received: {screen:?}");
+        assert_eq!(
+            console_mode(&terminal.input).unwrap(),
+            before,
+            "(after the read): expected the mode back"
+        );
+
+        // A code is shown as it is typed.
+        type_on_console(&terminal.input, "123456\r");
+        let code = read_line(&mut terminal, "Code: ", Echo::Shown).unwrap();
+        assert_eq!(code.as_deref().map(String::as_str), Some("123456"));
+        assert!(screen_text(&terminal.output, 400).contains("Code: 123456"));
+    }
 
     #[test]
     fn opening_the_console_names_what_is_missing() {

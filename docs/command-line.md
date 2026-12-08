@@ -1,6 +1,6 @@
 # Command line
 
-Four programs:
+Five programs:
 
 | Program | What it is |
 | --- | --- |
@@ -8,6 +8,7 @@ Four programs:
 | `chaveiro` | Talks to the daemon. |
 | `chaveiro-prompt` | The approval dialog. The daemon starts it for each question; you never run it yourself. |
 | `chaveiro-gui` | The password manager [window](window.md). `chaveiro gui` has the daemon start it. |
+| `chaveiro-wsl` | Lets `ssh` inside WSL use the agent on Windows. Its commands are in [WSL](wsl.md). |
 
 ## `chaveiro-agent`
 

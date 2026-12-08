@@ -7,12 +7,15 @@
 
 use std::fmt::Write as _;
 use std::path::Path;
+use std::time::UNIX_EPOCH;
 
 use chaveiro_platform::autostart::AutostartState;
+use chaveiro_platform::local_time::UtcOffsets;
 use chaveiro_platform::paths::Endpoint;
 use chaveiro_proto::{
     AuditAction, AuditOutcome, AuditRecord, DaemonStatus, Problem, SHORT_ITEM_ID_LENGTH, SshKey,
     SshKeyState, VaultItem, VaultItemType, VaultLoginMethod, VaultState, VaultStatus,
+    local_time_words, parse_rfc3339_utc, utc_time_words,
 };
 
 /// How to decorate the text.
@@ -379,19 +382,32 @@ const fn outcome_word(outcome: AuditOutcome) -> (&'static str, Tone) {
     (outcome.as_str(), tone)
 }
 
-/// `2026-12-07T17:09:14.123Z` as `12-07 17:09:14`: the year and the fraction say little
-/// in a list of recent entries. Anything of another shape is shown as it is.
-fn short_time(time: &str) -> &str {
-    time.get(5..19).filter(|_| time.len() >= 20).unwrap_or(time)
+/// `2026-12-07T17:09:14.123Z` in local time with the offset of that instant, without the
+/// year and the fraction, which say little in a list of recent entries:
+/// `12-07 14:09:14 UTC-03:00`. Without an offset it is the UTC time, `12-07 17:09:14 UTC`.
+/// Anything that does not read as a log timestamp is shown as it is.
+fn short_time(time: &str, offsets: &dyn UtcOffsets) -> String {
+    let Some(unix_seconds) = parse_rfc3339_utc(time)
+        .and_then(|instant| instant.duration_since(UNIX_EPOCH).ok())
+        .map(|since_epoch| since_epoch.as_secs())
+    else {
+        return time.to_owned();
+    };
+    let words = match offsets.utc_offset_at(unix_seconds) {
+        Some(offset) => local_time_words(unix_seconds, offset),
+        None => utc_time_words(unix_seconds),
+    };
+    words.get(5..).unwrap_or(&words).to_owned()
 }
 
-/// `chaveiro log`: one line per record, oldest first. Times are UTC.
+/// `chaveiro log`: one line per record, oldest first. Times are local, each with the offset
+/// from UTC it was written under, so that a change to summer time does not reorder them.
 #[must_use]
-pub fn audit_table(style: Style, records: &[AuditRecord]) -> String {
+pub fn audit_table(style: Style, records: &[AuditRecord], offsets: &dyn UtcOffsets) -> String {
     if records.is_empty() {
         return "The audit log is empty.\n".to_owned();
     }
-    let header = ["TIME (UTC)", "RESULT", "WHAT", "KEY", "FOR", "FROM", "HOW", "BY"];
+    let header = ["TIME", "RESULT", "WHAT", "KEY", "FOR", "FROM", "HOW", "BY"];
     let mut rows =
         vec![header.iter().map(|title| ((*title).to_owned(), Some(Tone::Dim))).collect()];
     for record in records {
@@ -409,7 +425,7 @@ pub fn audit_table(style: Style, records: &[AuditRecord]) -> String {
             event.process.as_ref().map(|process| format!("{} ({})", process.name, process.pid));
         let dash = || "-".to_owned();
         rows.push(vec![
-            (short_time(&record.time).replace('T', " "), Some(Tone::Dim)),
+            (short_time(&record.time, offsets), Some(Tone::Dim)),
             (outcome.to_owned(), Some(tone)),
             (event.action.as_str().to_owned(), None),
             (event.subject.clone().unwrap_or_else(dash), Some(Tone::Strong)),
@@ -1076,25 +1092,45 @@ mod tests {
         ]
     }
 
+    /// A zone 3 hours behind UTC that moves to 2 hours behind at 18:00 UTC on 2026-12-07,
+    /// in the middle of [`records`].
+    struct SummerTimeAtSix;
+
+    impl UtcOffsets for SummerTimeAtSix {
+        fn utc_offset_at(&self, unix_seconds: u64) -> Option<i32> {
+            const SIX_PM_UTC: u64 = 1_796_666_400; // 2026-12-07T18:00:00Z
+            Some(if unix_seconds < SIX_PM_UTC { -3 * 3600 } else { -2 * 3600 })
+        }
+    }
+
+    /// A system that cannot say what its offset is.
+    struct UnknownOffsets;
+
+    impl UtcOffsets for UnknownOffsets {
+        fn utc_offset_at(&self, _unix_seconds: u64) -> Option<i32> {
+            None
+        }
+    }
+
     #[test]
     fn audit_records_read_as_sentences_in_columns() {
         assert_eq!(
-            audit_table(Style::PLAIN, &records()),
-            "TIME (UTC)      RESULT   WHAT  KEY   FOR                               FROM                        HOW                 BY\n\
-             12-07 17:36:40  allowed  sign  work  login tester at [localhost]:2222  local                       passphrase          ssh (46208)\n\
-             12-07 17:36:41  refused  sign  work  signature git                     forwarded:[localhost]:2223  origin-not-allowed  -\n\
-             12-07 18:00:00  allowed  lock  -     -                                 -                           screen-lock         -\n\
-             12-07 18:05:00  allowed  lock  work  -                                 local                       user                chaveiro (5120)\n\
-             12-07 18:10:00  allowed  lock  -     -                                 -                           expired             -\n"
+            audit_table(Style::PLAIN, &records(), &SummerTimeAtSix),
+            "TIME                      RESULT   WHAT  KEY   FOR                               FROM                        HOW                 BY\n\
+             12-07 14:36:40 UTC-03:00  allowed  sign  work  login tester at [localhost]:2222  local                       passphrase          ssh (46208)\n\
+             12-07 14:36:41 UTC-03:00  refused  sign  work  signature git                     forwarded:[localhost]:2223  origin-not-allowed  -\n\
+             12-07 16:00:00 UTC-02:00  allowed  lock  -     -                                 -                           screen-lock         -\n\
+             12-07 16:05:00 UTC-02:00  allowed  lock  work  -                                 local                       user                chaveiro (5120)\n\
+             12-07 16:10:00 UTC-02:00  allowed  lock  -     -                                 -                           expired             -\n"
         );
-        assert_eq!(audit_table(Style::PLAIN, &[]), "The audit log is empty.\n");
+        assert_eq!(audit_table(Style::PLAIN, &[], &SummerTimeAtSix), "The audit log is empty.\n");
     }
 
     #[test]
     fn a_log_with_signatures_refused_for_want_of_a_dialog_says_what_to_do() {
         let mut with_headless = records();
         with_headless[1].event.reason = Some("no-prompter".into());
-        let text = audit_table(Style::PLAIN, &with_headless);
+        let text = audit_table(Style::PLAIN, &with_headless, &SummerTimeAtSix);
         assert!(
             text.ends_with(
                 "\nno-prompter: no dialog could open. `chaveiro ssh unlock <key>` asks for the \
@@ -1102,14 +1138,22 @@ mod tests {
             ),
             "received:\n{text}"
         );
-        assert!(!audit_table(Style::PLAIN, &records()).contains("no-prompter:"));
+        assert!(!audit_table(Style::PLAIN, &records(), &SummerTimeAtSix).contains("no-prompter:"));
+    }
+
+    #[test]
+    fn a_log_time_is_local_with_its_offset_or_else_utc() {
+        assert_eq!(
+            short_time("2026-12-07T17:36:40.123Z", &SummerTimeAtSix),
+            "12-07 14:36:40 UTC-03:00"
+        );
+        assert_eq!(short_time("2026-12-07T17:36:40.123Z", &UnknownOffsets), "12-07 17:36:40 UTC");
     }
 
     #[test]
     fn time_of_another_shape_is_shown_as_it_is() {
-        assert_eq!(short_time("2026-12-07T17:36:40.123Z"), "12-07T17:36:40");
-        assert_eq!(short_time("yesterday"), "yesterday");
-        assert_eq!(short_time(""), "");
+        assert_eq!(short_time("yesterday", &SummerTimeAtSix), "yesterday");
+        assert_eq!(short_time("", &SummerTimeAtSix), "");
     }
 
     #[test]

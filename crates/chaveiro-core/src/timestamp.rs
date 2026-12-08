@@ -70,6 +70,35 @@ pub fn parse_rfc3339_utc(text: &str) -> Option<SystemTime> {
     Some(UNIX_EPOCH + Duration::from_secs(seconds) + Duration::from_millis(milliseconds))
 }
 
+/// `unix_seconds` as a UTC clock reads it, for people: `2026-12-07 17:09:14 UTC`.
+#[must_use]
+pub fn utc_time_words(unix_seconds: u64) -> String {
+    format!("{} UTC", wall_clock(unix_seconds))
+}
+
+/// `unix_seconds` as a clock `offset_seconds` east of UTC reads it, then that offset:
+/// `2026-12-07 14:09:14 UTC-03:00`. The offset is written even when it is zero, so a local
+/// time never reads as UTC by accident.
+#[must_use]
+pub fn local_time_words(unix_seconds: u64, offset_seconds: i32) -> String {
+    let local = unix_seconds.saturating_add_signed(i64::from(offset_seconds));
+    let sign = if offset_seconds < 0 { '-' } else { '+' };
+    let magnitude = offset_seconds.unsigned_abs();
+    format!("{} UTC{sign}{:02}:{:02}", wall_clock(local), magnitude / 3600, magnitude % 3600 / 60)
+}
+
+/// `2026-12-07 17:09:14`, with no zone.
+fn wall_clock(seconds: u64) -> String {
+    let (year, month, day) = civil_date(seconds / 86_400);
+    let second_of_day = seconds % 86_400;
+    format!(
+        "{year:04}-{month:02}-{day:02} {:02}:{:02}:{:02}",
+        second_of_day / 3_600,
+        second_of_day % 3_600 / 60,
+        second_of_day % 60
+    )
+}
+
 fn days_in_month(year: u64, month: u64) -> u64 {
     let leap = year.is_multiple_of(4) && (!year.is_multiple_of(100) || year.is_multiple_of(400));
     match month {
@@ -191,6 +220,37 @@ mod tests {
         }
         // 2028 is a leap year: its 29th of February exists.
         assert!(parsed("2028-02-29T00:00:00.000Z").is_some());
+    }
+
+    #[test]
+    fn utc_words_read_the_utc_clock() {
+        assert_eq!(utc_time_words(1_796_663_354), "2026-12-07 17:09:14 UTC");
+        assert_eq!(utc_time_words(0), "1970-01-01 00:00:00 UTC");
+    }
+
+    #[test]
+    fn local_words_move_the_clock_by_the_offset_and_name_it() {
+        let then = 1_796_663_354; // 2026-12-07 17:09:14 UTC
+        for (offset, words) in [
+            (-10_800, "2026-12-07 14:09:14 UTC-03:00"),
+            (0, "2026-12-07 17:09:14 UTC+00:00"),
+            (3_600, "2026-12-07 18:09:14 UTC+01:00"),
+            (19_800, "2026-12-07 22:39:14 UTC+05:30"),
+            // Past midnight: the date moves too.
+            (31_500, "2026-12-08 01:54:14 UTC+08:45"),
+            (-12 * 3600 - 2 * 3600, "2026-12-07 03:09:14 UTC-14:00"),
+        ] {
+            assert_eq!(
+                local_time_words(then, offset),
+                words,
+                "(local time at offset {offset}): expected {words}"
+            );
+        }
+    }
+
+    #[test]
+    fn local_words_before_the_epoch_stop_at_the_epoch() {
+        assert_eq!(local_time_words(0, -3_600), "1970-01-01 00:00:00 UTC-01:00");
     }
 
     #[test]

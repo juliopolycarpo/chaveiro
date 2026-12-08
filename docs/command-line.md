@@ -73,10 +73,15 @@ infra   ED25519   unlocked 7h 59m  confirm     8h      local, forwarded:*.exampl
 legacy  RSA 3072  locked           passphrase  never   local
 
 $ chaveiro log -n 2
-TIME (UTC)      RESULT   WHAT  KEY    FOR                               FROM   HOW         BY
-12-07 21:02:17  allowed  sign  infra  login deploy at web1.example.com  local  passphrase  ssh (79510)
-12-07 21:04:40  denied   sign  infra  signature git                     local  confirm     ssh-keygen (79733)
+TIME                      RESULT   WHAT  KEY    FOR                               FROM   HOW         BY
+12-07 18:02:17 UTC-03:00  allowed  sign  infra  login deploy at web1.example.com  local  passphrase  ssh (79510)
+12-07 18:04:40 UTC-03:00  denied   sign  infra  signature git                     local  confirm     ssh-keygen (79733)
 ```
+
+`chaveiro log` shows times in local time, each with the offset from UTC it had at that
+moment, so records from before and after a change to summer time read correctly. Where the
+system cannot give an offset, the time is in UTC and ends in `UTC`. `chaveiro log --json`
+and the log file keep UTC.
 
 `chaveiro ssh keys --public` prints the public keys as `authorized_keys` lines.
 

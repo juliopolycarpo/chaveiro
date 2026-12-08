@@ -11,8 +11,10 @@
 //! Records hold names, fingerprints and hosts, never a secret, so nothing here needs the
 //! care the vault's fields do.
 
+use std::sync::Arc;
 use std::time::UNIX_EPOCH;
 
+use chaveiro_platform::local_time::{SystemUtcOffsets, UtcOffsets};
 use chaveiro_proto::{AuditAction, AuditOutcome, AuditRecord, Response, parse_rfc3339_utc};
 
 use crate::daemon::DaemonError;
@@ -156,9 +158,33 @@ pub struct ActivityLog {
     detail_open: bool,
     /// Bumped each time `entries` is replaced, so that the window rebuilds its rows.
     generation: u64,
+    /// Where local times come from.
+    utc_offsets: OffsetSource,
+}
+
+/// The source of local time offsets the log shows times with: the system's by default.
+struct OffsetSource(Arc<dyn UtcOffsets>);
+
+impl Default for OffsetSource {
+    fn default() -> Self {
+        Self(Arc::new(SystemUtcOffsets))
+    }
+}
+
+impl std::fmt::Debug for OffsetSource {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("OffsetSource")
+    }
 }
 
 impl ActivityLog {
+    /// A log that shows local times with the offsets of `utc_offsets` instead of the
+    /// system's.
+    #[must_use]
+    pub fn with_utc_offsets(utc_offsets: Arc<dyn UtcOffsets>) -> Self {
+        Self { utc_offsets: OffsetSource(utc_offsets), ..Self::default() }
+    }
+
     /// Whether a fetch is due: the log may have grown since it was read, and none is on its
     /// way. A fetch that is on its way and began before the growth does not count; the
     /// answer to it leaves the log stale, and this says yes again.
@@ -365,7 +391,8 @@ impl ActivityLog {
     /// Every loaded record as a row, newest first, with times relative to `now_unix`.
     #[must_use]
     pub fn rows(&self, now_unix: u64) -> Vec<ActivityRowView> {
-        self.entries.iter().map(|entry| row_of(entry, now_unix)).collect()
+        let offsets = self.utc_offsets.0.as_ref();
+        self.entries.iter().map(|entry| row_of(entry, now_unix, offsets)).collect()
     }
 
     /// What the view shows at `now_unix`, seconds since 1970.
@@ -386,7 +413,7 @@ impl ActivityLog {
             .filter(|_| self.detail_open)
             .and_then(|position| self.visible.get(position))
             .and_then(|index| self.entries.get(*index))
-            .map(|entry| detail_of(entry, now_unix));
+            .map(|entry| detail_of(entry, now_unix, self.utc_offsets.0.as_ref()));
         ActivityView {
             screen,
             problem: self.problem.clone().unwrap_or_default(),
@@ -426,7 +453,7 @@ impl ActivityLog {
     }
 }
 
-fn row_of(entry: &Entry, now_unix: u64) -> ActivityRowView {
+fn row_of(entry: &Entry, now_unix: u64, offsets: &dyn UtcOffsets) -> ActivityRowView {
     let event = &entry.record.event;
     let program =
         event.process.as_ref().map(|process| format!("{} ({})", process.name, process.pid));
@@ -446,7 +473,11 @@ fn row_of(entry: &Entry, now_unix: u64) -> ActivityRowView {
         context: context.join(" · "),
         when: entry.unix_seconds.map_or_else(
             || entry.record.time.clone(),
-            |then| words::ago_words(now_unix.saturating_sub(then), then),
+            |then| {
+                // The offset is asked only for the old records that show a date.
+                words::ago_words(now_unix.saturating_sub(then))
+                    .unwrap_or_else(|| words::date_words(then, offsets.utc_offset_at(then)))
+            },
         ),
     }
 }
@@ -467,7 +498,7 @@ fn capitalized(word: &str) -> String {
         .unwrap_or_default()
 }
 
-fn detail_of(entry: &Entry, now_unix: u64) -> ActivityDetailView {
+fn detail_of(entry: &Entry, now_unix: u64, offsets: &dyn UtcOffsets) -> ActivityDetailView {
     let event = &entry.record.event;
     let mut facts = Vec::new();
     let mut fact = |label: &str, value: String, note: String, mono: bool| {
@@ -475,10 +506,23 @@ fn detail_of(entry: &Entry, now_unix: u64) -> ActivityDetailView {
             facts.push(ActivityFact { label: label.to_owned(), value, note, mono });
         }
     };
+    // Local time with its offset first, the one the user's clock showed; under it the UTC
+    // time `chaveiro log --json` and the log file hold, and how long ago.
     let (when, exact) = match entry.unix_seconds {
-        Some(then) => {
-            (words::ago_words(now_unix.saturating_sub(then), then), words::absolute_words(then))
-        }
+        Some(then) => match offsets.utc_offset_at(then) {
+            Some(offset) => {
+                let utc = words::absolute_words(then, None);
+                let note = match words::ago_words(now_unix.saturating_sub(then)) {
+                    Some(ago) => format!("{utc} · {ago}"),
+                    None => utc,
+                };
+                (words::absolute_words(then, Some(offset)), note)
+            }
+            None => (
+                words::absolute_words(then, None),
+                words::ago_words(now_unix.saturating_sub(then)).unwrap_or_default(),
+            ),
+        },
         None => (entry.record.time.clone(), String::new()),
     };
     fact("When", when, exact, false);

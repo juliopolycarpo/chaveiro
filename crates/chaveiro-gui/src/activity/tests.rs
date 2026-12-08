@@ -38,9 +38,35 @@ fn answer(records: Vec<AuditRecord>) -> Result<Response, DaemonError> {
     Ok(Response::AuditTail { records })
 }
 
-/// A log holding `records`, oldest first, as the agent answers.
+/// A zone 3 hours behind UTC that moves to 2 hours behind at `summer_from`, the way a
+/// zone with summer time does. Records on either side read with their own offset.
+struct SummerTimeOffsets {
+    summer_from: u64,
+}
+
+impl UtcOffsets for SummerTimeOffsets {
+    fn utc_offset_at(&self, unix_seconds: u64) -> Option<i32> {
+        Some(if unix_seconds < self.summer_from { -3 * 3600 } else { -2 * 3600 })
+    }
+}
+
+/// A system that cannot say what its offset is.
+struct UnknownOffsets;
+
+impl UtcOffsets for UnknownOffsets {
+    fn utc_offset_at(&self, _unix_seconds: u64) -> Option<i32> {
+        None
+    }
+}
+
+/// A log holding `records`, oldest first, as the agent answers, with times in a zone that
+/// changes its offset an hour after `BASE`.
 fn loaded(records: Vec<AuditRecord>) -> ActivityLog {
-    let mut log = ActivityLog::default();
+    loaded_with(records, Arc::new(SummerTimeOffsets { summer_from: BASE + 3600 }))
+}
+
+fn loaded_with(records: Vec<AuditRecord>, offsets: Arc<dyn UtcOffsets>) -> ActivityLog {
+    let mut log = ActivityLog::with_utc_offsets(offsets);
     log.begin_fetch();
     log.finished(answer(records));
     log
@@ -292,7 +318,11 @@ fn the_detail_lists_what_the_log_holds_and_the_raw_names_under_the_words() {
     let detail = log.view(BASE + 7200).detail.unwrap();
     let fact = |label: &str| detail.facts.iter().find(|fact| fact.label == label).cloned();
     let when = fact("When").unwrap();
-    assert_eq!((when.value.as_str(), when.note.as_str()), ("2h ago", "2026-12-07 17:09:14 UTC"));
+    assert_eq!(
+        (when.value.as_str(), when.note.as_str()),
+        ("2026-12-07 14:09:14 UTC-03:00", "2026-12-07 17:09:14 UTC · 2h ago"),
+        "(when): expected local time first, then UTC and the age"
+    );
     assert_eq!(fact("Result").unwrap().value, "Denied");
     let reason = fact("Reason").unwrap();
     assert_eq!(
@@ -332,6 +362,59 @@ fn a_reveal_names_its_field_and_never_holds_a_value() {
         (approval.value.as_str(), approval.note.as_str()),
         ("Approved in the dialog", "confirm")
     );
+}
+
+fn when_of(log: &mut ActivityLog, now: u64) -> (String, String) {
+    log.open_detail();
+    let detail = log.view(now).detail.unwrap();
+    let when = detail.facts.into_iter().find(|fact| fact.label == "When").unwrap();
+    (when.value, when.note)
+}
+
+#[test]
+fn each_record_reads_with_the_offset_of_its_own_instant() {
+    // One second before the zone moves its clock, and one second after.
+    let before = BASE + 3599;
+    let mut log = loaded(vec![
+        record(before, signature("winter", AuditOutcome::Allowed)),
+        record(before + 2, signature("summer", AuditOutcome::Allowed)),
+    ]);
+    // Newest first: the summer record is at the top.
+    log.select_visible(0);
+    assert_eq!(
+        when_of(&mut log, BASE + 7200).0,
+        "2026-12-07 16:09:15 UTC-02:00",
+        "(after the change): expected the new offset"
+    );
+    log.select_visible(1);
+    assert_eq!(
+        when_of(&mut log, BASE + 7200).0,
+        "2026-12-07 15:09:13 UTC-03:00",
+        "(before the change): expected the old offset, though it is read after"
+    );
+}
+
+#[test]
+fn without_an_offset_the_detail_says_utc() {
+    let mut log = loaded_with(
+        vec![record(BASE, signature("infra", AuditOutcome::Allowed))],
+        Arc::new(UnknownOffsets),
+    );
+    assert_eq!(
+        when_of(&mut log, BASE + 60),
+        ("2026-12-07 17:09:14 UTC".to_owned(), "1m ago".to_owned())
+    );
+}
+
+#[test]
+fn an_old_record_lists_its_local_date() {
+    // 23:30 UTC is 20:30 three hours west, still the 7th.
+    let late = BASE + 6 * 3600 + 20 * 60 + 46;
+    let log = loaded_with(
+        vec![record(late, signature("infra", AuditOutcome::Allowed))],
+        Arc::new(SummerTimeOffsets { summer_from: u64::MAX }),
+    );
+    assert_eq!(log.rows(late + 30 * 86_400)[0].when, "2026-12-07");
 }
 
 #[test]

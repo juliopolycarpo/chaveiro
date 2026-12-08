@@ -76,7 +76,9 @@ use std::{fmt, mem};
 pub use chaveiro_core::audit::{AuditAction, AuditEvent, AuditOutcome, AuditProcess, AuditRecord};
 // A client that shows records reads their `time` back with the function the daemon writes
 // it with.
-pub use chaveiro_core::timestamp::{parse_rfc3339_utc, rfc3339_utc};
+pub use chaveiro_core::timestamp::{
+    local_time_words, parse_rfc3339_utc, rfc3339_utc, utc_time_words,
+};
 use serde::de::{DeserializeOwned, IgnoredAny};
 use serde::{Deserialize, Serialize};
 use zeroize::{Zeroize, Zeroizing};

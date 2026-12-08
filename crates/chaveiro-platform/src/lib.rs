@@ -24,6 +24,7 @@ pub mod autostart;
 pub mod credentials;
 pub mod display;
 pub mod ipc;
+pub mod local_time;
 pub mod memory;
 pub mod paths;
 pub mod process;

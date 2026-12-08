@@ -362,7 +362,7 @@ pub fn execute<S: Read + Write + Sync>(
             render::audit_json_lines(&records)
         }
         (Command::Log { json: false, .. }, Response::AuditTail { records }) => {
-            render::audit_table(style, &records)
+            render::audit_table(style, &records, &chaveiro_platform::local_time::SystemUtcOffsets)
         }
         (Command::Reload, Response::Reloaded { keys, problems }) => {
             render::reloaded(style, keys, &problems)

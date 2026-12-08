@@ -3,11 +3,9 @@
 //! The window's wording for what the daemon reports: times, key states, policies, and
 //! the refusals a person can act on.
 
-use std::time::{Duration, UNIX_EPOCH};
-
 use chaveiro_proto::{
     AuditAction, AuditEvent, AuditOutcome, ControlError, ErrorCode, SshKey, SshKeySource,
-    SshKeyState, VaultItemType, rfc3339_utc,
+    SshKeyState, VaultItemType, local_time_words, utc_time_words,
 };
 
 use crate::daemon::DaemonError;
@@ -143,28 +141,35 @@ fn not_approved_words(reason: Option<&str>, message: &str) -> &'static str {
     }
 }
 
-/// How long ago a record happened, for a list: `just now`, `5m ago`, `3h ago`, `2d ago`;
-/// the date once it is more than two weeks old. `then_unix` is the record's time in
-/// seconds since 1970, for the date.
+/// How long ago a record happened, for a list: `just now`, `5m ago`, `3h ago`, `2d ago`.
+/// `None` once it is more than two weeks old: the list shows the date instead.
 #[must_use]
-pub fn ago_words(seconds_ago: u64, then_unix: u64) -> String {
+pub fn ago_words(seconds_ago: u64) -> Option<String> {
     const TWO_WEEKS: u64 = 14 * 86_400;
     match seconds_ago {
-        0..60 => "just now".to_owned(),
-        60..3600 => format!("{}m ago", seconds_ago / 60),
-        3600..86_400 => format!("{}h ago", seconds_ago / 3600),
-        86_400..TWO_WEEKS => format!("{}d ago", seconds_ago / 86_400),
-        _ => absolute_words(then_unix).chars().take(10).collect(),
+        0..60 => Some("just now".to_owned()),
+        60..3600 => Some(format!("{}m ago", seconds_ago / 60)),
+        3600..86_400 => Some(format!("{}h ago", seconds_ago / 3600)),
+        86_400..TWO_WEEKS => Some(format!("{}d ago", seconds_ago / 86_400)),
+        _ => None,
     }
 }
 
-/// An exact time for a detail: `2026-12-07 21:02:17 UTC`. The window has no way to ask
-/// the system for the time zone without code the workspace forbids, so it says UTC, as
-/// `chaveiro log` does.
+/// An exact time for a detail, in local time with its offset from UTC:
+/// `2026-12-07 14:09:14 UTC-03:00`. `utc_offset` is the offset at that instant, so a summer
+/// record keeps its summer time. Without one it is the UTC time.
 #[must_use]
-pub fn absolute_words(unix_seconds: u64) -> String {
-    let text = rfc3339_utc(UNIX_EPOCH + Duration::from_secs(unix_seconds));
-    format!("{} UTC", text.get(..19).unwrap_or(&text).replace('T', " "))
+pub fn absolute_words(unix_seconds: u64, utc_offset: Option<i32>) -> String {
+    match utc_offset {
+        Some(offset) => local_time_words(unix_seconds, offset),
+        None => utc_time_words(unix_seconds),
+    }
+}
+
+/// The date of [`absolute_words`]: `2026-12-07`.
+#[must_use]
+pub fn date_words(unix_seconds: u64, utc_offset: Option<i32>) -> String {
+    absolute_words(unix_seconds, utc_offset).chars().take(10).collect()
 }
 
 /// A field of a vault item as the detail pane labels it: `One-time code` for `totp`. A
@@ -480,11 +485,24 @@ mod tests {
             (86_399, "23h ago"),
             (86_400, "1d ago"),
             (13 * 86_400 + 5, "13d ago"),
-            (14 * 86_400, "2026-12-07"),
         ] {
-            assert_eq!(ago_words(seconds, then), words, "(age {seconds}s): expected {words}");
+            assert_eq!(
+                ago_words(seconds).as_deref(),
+                Some(words),
+                "(age {seconds}s): expected {words}"
+            );
         }
-        assert_eq!(absolute_words(then), "2026-12-07 17:09:14 UTC");
+        assert_eq!(ago_words(14 * 86_400), None, "(two weeks old): expected the date instead");
+        assert_eq!(date_words(then, Some(-10_800)), "2026-12-07");
+        // 17:09 UTC is the next day eight hours east.
+        assert_eq!(date_words(then, Some(8 * 3600)), "2026-12-08");
+    }
+
+    #[test]
+    fn an_exact_time_is_local_with_its_offset_or_else_utc() {
+        let then = 1_796_663_354; // 2026-12-07 17:09:14 UTC
+        assert_eq!(absolute_words(then, Some(-10_800)), "2026-12-07 14:09:14 UTC-03:00");
+        assert_eq!(absolute_words(then, None), "2026-12-07 17:09:14 UTC");
     }
 
     #[test]

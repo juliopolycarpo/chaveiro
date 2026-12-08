@@ -97,7 +97,8 @@ use that went through says how it was approved, such as "Passphrase typed in the
 "Covered by an earlier approval". One that did not carries a **Refused**, **Denied** (you
 said no, or did not answer) or **Failed** mark in amber or red, and says why in plain words,
 such as "The key does not allow requests from there". Opening a row (`Enter`, or a click)
-shows the exact time in UTC, the key's fingerprint or the item's id, the program's path and
+shows the exact time in local time with its offset from UTC, then the same moment in UTC
+under it, the key's fingerprint or the item's id, the program's path and
 the programs it was started from, and under each plain word the name the log writes, which
 is what `chaveiro log` prints. The log holds names and ids, never a secret value.
 

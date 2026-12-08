@@ -18,6 +18,12 @@ component KeyCard inherits Rectangle {
     background: Theme.raised;
     border-width: root.active ? 2px : 1px;
     border-color: root.active ? Theme.focus-ring : Theme.hairline;
+    // One line of a list to a screen reader, which reads the key and its state first and
+    // the rest on request; the buttons below say which key they act on.
+    accessible-role: list-item;
+    accessible-label: "\{root.key.name}, \{root.key.state}";
+    accessible-description: "\{root.key.origin}. \{root.key.policy}. From \{root.key.origins}";
+    accessible-item-selected: root.active;
 
     // The arrows can move the keyboard to a card below the fold: the list follows it.
     changed active => {
@@ -107,6 +113,7 @@ component KeyCard inherits Rectangle {
             FlatButton {
                 icon: Icons.copy;
                 label: "Public key";
+                spoken: "Copy the public key of \{root.key.name}";
                 tab-stop: false;
                 clicked => {
                     Actions.copy-key(root.index, false);
@@ -116,6 +123,7 @@ component KeyCard inherits Rectangle {
             FlatButton {
                 icon: Icons.copy;
                 label: "Fingerprint";
+                spoken: "Copy the fingerprint of \{root.key.name}";
                 tab-stop: false;
                 clicked => {
                     Actions.copy-key(root.index, true);
@@ -125,6 +133,7 @@ component KeyCard inherits Rectangle {
             if root.key.unlocked: FlatButton {
                 icon: Icons.vault;
                 label: "Lock";
+                spoken: "Lock \{root.key.name}";
                 tab-stop: false;
                 clicked => {
                     Actions.lock-key(root.index);
@@ -134,6 +143,7 @@ component KeyCard inherits Rectangle {
             if root.key.can-unlock || root.key.unlocking: FlatButton {
                 icon: Icons.key;
                 label: root.key.unlocking ? "Waiting for the dialog…" : "Unlock";
+                spoken: root.key.unlocking ? "Waiting for the dialog to unlock \{root.key.name}" : "Unlock \{root.key.name}";
                 enabled: !App.any-key-unlocking;
                 tab-stop: false;
                 clicked => {
@@ -154,6 +164,7 @@ component KeyCard inherits Rectangle {
             if root.key.editable && App.editor-key != root.index: FlatButton {
                 icon: Icons.sliders;
                 label: "Edit policy";
+                spoken: "Edit the policy of \{root.key.name}";
                 hint: "E";
                 enabled: root.key.edit-blocked == "" && !App.editor-waiting;
                 tab-stop: false;
@@ -338,6 +349,9 @@ export component KeysPane inherits Rectangle {
                     }
 
                     cards := VerticalLayout {
+                        // Spelled out: `list` alone is the scroll view above.
+                        accessible-role: AccessibleRole.list;
+                        accessible-label: "SSH keys";
                         width: parent.width;
                         padding-left: Theme.gap-large;
                         padding-right: Theme.gap-large;

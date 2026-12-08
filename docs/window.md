@@ -259,6 +259,11 @@ A list is one stop for `Tab`: the arrows choose a line in it and the keys above 
 that line, so the buttons on each line are for the pointer. From a toolbar button, `↑` or
 `↓` in SSH keys goes back to the list.
 
+To a screen reader the items, the keys and the records are lists, each line named by what
+it is and its state ("infra, Unlocked · 7h 59m left"), and a button on a line says what it
+acts on ("Lock infra"). A field on the screen is read with its value; a hidden one is only
+named.
+
 ## When the agent is not running
 
 The window says so, how to start it, and where it looked. It keeps asking every few seconds

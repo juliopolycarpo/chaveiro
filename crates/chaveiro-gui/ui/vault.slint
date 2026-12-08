@@ -214,7 +214,9 @@ component FieldLine inherits Rectangle {
                     letter-spacing: root.field.shown && root.field.look != Look.totp ? 0 : 1px;
                     wrap: root.field.look == Look.notes && root.field.shown ? word-wrap : no-wrap;
                     overflow: elide;
-                    accessible-label: root.field.shown ? root.field.label : "\{root.field.label}, hidden";
+                    // A value on the screen is read out as it is seen; a hidden one is
+                    // only named, never its mask.
+                    accessible-label: root.field.shown ? "\{root.field.label}: \{root.field.value}" : "\{root.field.label}, hidden";
                 }
 
                 if !root.field.waiting && root.field.note != "": Text {
@@ -537,6 +539,7 @@ component UnlockedVault inherits VerticalLayout {
             width: root.list-width;
 
             list := ListView {
+                accessible-label: "Vault items";
                 for row[index] in App.rows: ItemListRow {
                     item: row;
                     selected: index == App.selected-row;

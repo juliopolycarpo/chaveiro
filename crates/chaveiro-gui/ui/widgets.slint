@@ -75,6 +75,9 @@ export component FlatButton inherits Rectangle {
     // Off for a button that repeats what a key of its pane already does on the line the
     // keyboard is on, where a stop on every line would only lengthen the way through.
     in property <bool> tab-stop: true;
+    // What a screen reader says instead of the label, for a button whose label repeats on
+    // every line of a list and means something only beside what it sits on.
+    in property <string> spoken;
     callback clicked();
 
     height: 30px;
@@ -84,7 +87,7 @@ export component FlatButton inherits Rectangle {
     background: !root.enabled ? transparent : touch.pressed ? Theme.pressed : touch.has-hover ? Theme.hover : transparent;
     animate background { duration: 120ms; }
     accessible-role: button;
-    accessible-label: root.label;
+    accessible-label: root.spoken != "" ? root.spoken : root.label;
     accessible-enabled: root.enabled;
     accessible-action-default => {
         if (root.enabled) {

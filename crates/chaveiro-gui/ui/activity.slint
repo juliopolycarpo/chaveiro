@@ -450,6 +450,7 @@ component ActivityList inherits VerticalLayout {
             horizontal-stretch: 1;
 
             list := ListView {
+                accessible-label: "Activity records";
                 for row[index] in App.activity-rows: ActivityListRow {
                     record: row;
                     selected: index == App.activity-selected;

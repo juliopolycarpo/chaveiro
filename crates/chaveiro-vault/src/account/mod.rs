@@ -397,6 +397,9 @@ pub struct Account<T, S, C, R> {
     /// Changes, to a value unique in the process, whenever the state or the stored session
     /// does. A sync result fetched under another generation is stale.
     generation: u64,
+    /// Changes whenever the stored session is written or deleted. A stale sync result
+    /// whose session is still the stored one may keep the tokens it renewed.
+    session_generation: u64,
 }
 
 /// A generation no other account state in this process had.
@@ -469,6 +472,7 @@ where
             cache,
             state,
             generation: next_generation(),
+            session_generation: next_generation(),
         })
     }
 
@@ -766,7 +770,11 @@ where
             client: Arc::clone(&self.client),
             session,
             now: self.clock.now_unix(),
-            origin: SyncOrigin { generation: self.generation, user_id },
+            origin: SyncOrigin {
+                generation: self.generation,
+                session_generation: self.session_generation,
+                user_id,
+            },
         })
     }
 
@@ -775,14 +783,25 @@ where
     /// replaces the cache, all as [`Account::sync`] does.
     ///
     /// A result whose ticket was taken before the account last changed (locked, logged
-    /// out, logged in again, synced, or anything else) is refused and changes nothing,
-    /// not even the session; sync again.
+    /// out, logged in again, synced, or anything else) is refused and changes nothing of
+    /// the vault; sync again. Tokens it renewed are still kept when the stored session is
+    /// the one they renewed, as after a lock: a server that rotates refresh tokens no
+    /// longer accepts the stored one, and dropping the new one would cost a login.
     ///
     /// # Errors
     /// [`AccountError::StaleSync`] for such a result; otherwise as [`Account::sync`].
     pub fn finish_sync(&mut self, fetched: FetchedSync) -> Result<Report, AccountError> {
         let FetchedSync { origin, renewed, outcome } = fetched;
-        self.check_sync_origin(&origin)?;
+        if let Err(stale) = self.check_sync_origin(&origin) {
+            // A session the server ended is not ended here: the next sync finds out.
+            if origin.session_generation == self.session_generation
+                && !matches!(outcome, SyncFetchOutcome::SessionEnded { .. })
+                && let Some(session) = &renewed
+            {
+                self.save_session(session)?;
+            }
+            return Err(stale);
+        }
         match outcome {
             // The renewed session, if any, is deleted with the rest.
             SyncFetchOutcome::SessionEnded { reason } => Err(self.end_session(reason)),
@@ -916,6 +935,7 @@ where
     /// account is logged out either way.
     pub fn logout(&mut self) -> Result<(), AccountError> {
         self.set_state(State::LoggedOut { reason: None });
+        self.session_generation = next_generation();
         let results = [
             self.tokens.delete(SESSION).map_err(AccountError::from),
             self.tokens.delete(REMEMBER).map_err(AccountError::from),
@@ -1004,12 +1024,14 @@ where
     fn save_session(&mut self, session: &Session) -> Result<(), AccountError> {
         // Another sync in flight carries the session this one replaces.
         self.generation = next_generation();
+        self.session_generation = next_generation();
         Ok(self.tokens.set(SESSION, &session.to_json()?)?)
     }
 
     /// Deletes the session and marks the account as needing a login.
     fn end_session(&mut self, reason: &str) -> AccountError {
         self.generation = next_generation();
+        self.session_generation = next_generation();
         // The session is unusable anyway; a store that fails to delete it changes nothing.
         let _ = self.tokens.delete(SESSION);
         self.require_login(reason)
@@ -1038,6 +1060,8 @@ where
 /// Which account, at which point, a sync was started on.
 struct SyncOrigin {
     generation: u64,
+    /// The generation of the stored session the ticket took its copy of.
+    session_generation: u64,
     user_id: String,
 }
 

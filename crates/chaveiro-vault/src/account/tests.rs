@@ -1058,6 +1058,32 @@ fn a_stale_result_neither_ends_nor_replaces_the_session() {
 
     account.unlock(PASSWORD).unwrap();
     harness.clock.advance(3600 - 30);
+    // Two syncs renew the same session: the one that finishes first stores its tokens,
+    // and the other's do not replace them.
+    harness
+        .server
+        .expect(Method::Post, TOKEN, 200, &tokens("access-2", Some("refresh-2")))
+        .expect(Method::Get, SYNC, 200, &harness.remote().sync())
+        .expect(Method::Post, TOKEN, 200, &tokens("access-3", Some("refresh-3")))
+        .expect(Method::Get, SYNC, 200, &harness.remote().sync());
+    let first = account.start_sync().unwrap();
+    let second = account.start_sync().unwrap();
+    let first = first.fetch();
+    let second = second.fetch();
+    account.finish_sync(first).unwrap();
+    assert_refused_as_stale(&harness, &mut account, second, "the account unlocked, changed since");
+    assert_eq!(stored_access_token(&harness).as_deref(), Some("access-2"));
+    harness.server.assert_done();
+}
+
+/// Regression: a lock while a sync was on the network threw away the tokens the sync had
+/// renewed. A server that rotates refresh tokens then refused the stored one, and the
+/// next sync asked for a login.
+#[test]
+fn a_stale_result_keeps_the_tokens_it_renewed_when_the_stored_session_is_the_one_it_renewed() {
+    let harness = Harness::new("stale-renewed");
+    let mut account = harness.logged_in();
+    harness.clock.advance(3600 - 30);
     harness.server.expect(Method::Post, TOKEN, 200, &tokens("access-2", Some("refresh-2"))).expect(
         Method::Get,
         SYNC,
@@ -1066,8 +1092,17 @@ fn a_stale_result_neither_ends_nor_replaces_the_session() {
     );
     let renewed = account.start_sync().unwrap().fetch();
     account.lock();
-    assert_refused_as_stale(&harness, &mut account, renewed, "the account locked, changed since");
-    assert_eq!(stored_access_token(&harness).as_deref(), Some("access-1"));
+    let cache = cached_sync_record(&harness);
+
+    let error = account.finish_sync(renewed).unwrap_err();
+
+    assert!(
+        matches!(error, AccountError::StaleSync { .. }),
+        "(finish_sync): expected a stale sync refused | received: {error}"
+    );
+    assert_eq!(stored_access_token(&harness).as_deref(), Some("access-2"));
+    assert_eq!(account.status(), locked(false), "a stale sync changed the status");
+    assert_eq!(cached_sync_record(&harness), cache, "a stale sync changed the cache");
     harness.server.assert_done();
 }
 

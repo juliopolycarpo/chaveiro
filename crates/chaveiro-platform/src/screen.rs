@@ -42,6 +42,12 @@ impl WorkArea {
         )]
         (self.x.saturating_add(left.round() as i32), self.y.saturating_add(top.round() as i32))
     }
+
+    /// The height of the area in logical pixels, the unit a dialog is laid out in.
+    #[must_use]
+    pub fn logical_height(&self) -> f32 {
+        self.height as f32 / self.scale
+    }
 }
 
 /// The work area of the monitor the user is working on: the one showing the window that
@@ -131,6 +137,16 @@ mod tests {
 
         // The dialog covers 690 x 600 physical pixels there.
         assert_eq!(scaled.dialog_position(460.0, 400.0), (-2560 + 935, 120 + 320));
+    }
+
+    #[test]
+    fn logical_height_divides_out_the_scale() {
+        let scaled = WorkArea { x: 0, y: 0, width: 2560, height: 1400, scale: 1.75 };
+        assert!(
+            (scaled.logical_height() - 800.0).abs() < 0.001,
+            "(1400 px at 175 %): expected 800 logical px | received: {}",
+            scaled.logical_height()
+        );
     }
 
     #[test]

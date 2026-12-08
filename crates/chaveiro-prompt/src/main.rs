@@ -92,11 +92,36 @@ fn ask(request_file: Option<&Path>) -> Result<(), String> {
         .map_err(|error| format!("(window): expected it to open | received: {error}"))?;
     let prompt_view = view::describe(&request);
     show_view(&window, &prompt_view);
-    if prompt_view.starts_on_deny() {
+    let work_area = screen::active_work_area();
+    window.set_height_limit(view::dialog_height_limit(
+        work_area.as_ref().map(screen::WorkArea::logical_height),
+    ));
+    let list_reading = Arc::new(Mutex::new(view::ListReading::default()));
+    window.on_list_moved({
+        let window = window.as_weak();
+        let list_reading = Arc::clone(&list_reading);
+        move |offset, visible, total| {
+            let read = list_reading
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .observe(offset, visible, total);
+            if let Some(window) = window.upgrade() {
+                window.set_read_to_end(read);
+            }
+        }
+    });
+    // The lines under `if` and `for` in the window exist only once it is shown: until then
+    // its height leaves them out, and the list cannot tell whether it scrolls. The window
+    // appears on screen with its first frame, after the position below is set.
+    window.show().map_err(|error| format!("(window): expected it to show | received: {error}"))?;
+    window.invoke_report_list();
+    if prompt_view.starts_on_list(window.get_list_overflows()) {
+        window.invoke_focus_list();
+    } else if prompt_view.starts_on_deny() {
         window.invoke_focus_deny();
     }
     // Open where the user is looking, not where the system stacks new windows.
-    if let Some(area) = screen::active_work_area() {
+    if let Some(area) = work_area {
         let (x, y) = area.dialog_position(window.get_natural_width(), window.get_natural_height());
         window.window().set_position(slint::PhysicalPosition::new(x, y));
     }
@@ -221,6 +246,8 @@ fn show_view(window: &PromptWindow, prompt_view: &PromptView) {
     window.set_retention_index(i32::try_from(prompt_view.retention_default).unwrap_or(0));
     window.set_approve_label(prompt_view.approve_label.into());
     window.set_burst_label(prompt_view.burst_label.as_deref().unwrap_or_default().into());
+    window.set_must_read_to_end(prompt_view.must_read_to_end());
+    window.set_read_to_end_hint(prompt_view.read_to_end_hint().into());
 }
 
 /// Reads the daemon's verdicts on a thread of their own and hands each to the window.

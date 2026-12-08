@@ -199,20 +199,58 @@ export component PromptWindow inherits Window {
     callback approve(secret: string, burst: bool);
     callback deny();
 
+    // The tallest the window may be; past it the list of facts scrolls.
+    in property <length> height-limit: 640px;
+    // True when the approving buttons wait until the end of a scrolling list was shown.
+    in property <bool> must-read-to-end;
+    // Set by the host once the end of the list has been on screen.
+    in property <bool> read-to-end;
+    // Why the approving buttons are disabled while the list is still unread.
+    in property <string> read-to-end-hint;
+    // True when the list of facts is taller than its box and scrolls.
+    out property <bool> list-overflows: facts-view.content-height > facts-view.height + 1px;
+
+    // Which part of the list is on screen: `visible` pixels from `offset` down, of `total`.
+    callback list-moved(offset: length, visible: length, total: length);
+
     // The size the window takes, for the host to place it before it is shown.
     out property <length> natural-width: self.width;
-    out property <length> natural-height: content.preferred-height;
+    out property <length> natural-height: min(content.preferred-height, root.height-limit);
 
     // Moves the keyboard from the approve button, where it starts, to the deny button.
     public function focus-deny() {
         deny-button.focus();
     }
 
+    // Moves the keyboard to the list of facts, where the arrow and page keys scroll it.
+    public function focus-list() {
+        list-scope.focus();
+    }
+
+    // Tells the host which part of the list is on screen.
+    public function report-list() {
+        root.list-moved(-facts-view.content-y, facts-view.height, facts-view.content-height);
+    }
+
     // What the user typed in the password field. The field is cleared as soon as the text
     // is handed to the host, so it lives here only while it is being typed.
     private property <string> typed;
 
+    // Whether the approving buttons answer: not while a list that must be read is unread.
+    private property <bool> approvable: !root.must-read-to-end || !root.list-overflows || root.read-to-end;
+    private property <length> line-step: 40px;
+    private property <length> page-step: max(root.line-step, facts-view.height - root.line-step);
+
+    function scroll-list-by(delta: length) {
+        facts-view.scroll-to({ x: 0px, y: -facts-view.content-y + delta }, ScrollBehavior.instant);
+        root.report-list();
+    }
+
     function submit(burst: bool) {
+        // Enter in the password field lands here too.
+        if (!root.approvable) {
+            return;
+        }
         root.approve(root.typed, burst);
         root.typed = "";
     }
@@ -221,9 +259,10 @@ export component PromptWindow inherits Window {
     icon: @image-url("@chaveiro/icons/key.svg");
     background: Theme.surface;
     always-on-top: true;
-    // A fixed size, as tall as the content: the system then offers no resize or maximize.
+    // A fixed size, as tall as the content up to the limit: the system then offers no
+    // resize or maximize.
     width: 460px;
-    height: content.preferred-height;
+    height: min(content.preferred-height, root.height-limit);
     default-font-size: 14px;
     forward-focus: approve-button;
 
@@ -237,13 +276,28 @@ export component PromptWindow inherits Window {
             }
             reject
         }
+        // Page Up and Down scroll the list from anywhere. They are caught before the
+        // focused control sees them, because the password field would take them.
+        capture-key-pressed(event) => {
+            if (event.text == Key.PageDown && root.list-overflows) {
+                root.scroll-list-by(root.page-step);
+                return accept;
+            }
+            if (event.text == Key.PageUp && root.list-overflows) {
+                root.scroll-list-by(-root.page-step);
+                return accept;
+            }
+            reject
+        }
 
         content := VerticalLayout {
             padding: Theme.inset;
             spacing: Theme.gap-wide;
             alignment: start;
 
+            // Everything but the list keeps its height when the window reaches its limit.
             HorizontalLayout {
+                vertical-stretch: 0;
                 spacing: Theme.gap-wide - 2px;
 
                 VerticalLayout {
@@ -275,6 +329,7 @@ export component PromptWindow inherits Window {
             }
 
             if root.warning != "": Rectangle {
+                vertical-stretch: 0;
                 border-radius: Theme.radius;
                 background: Theme.caution-wash;
 
@@ -289,22 +344,106 @@ export component PromptWindow inherits Window {
                 }
             }
 
-            if root.facts.length > 0: Rectangle {
+            // Always present: every request has at least the line saying where it comes from.
+            // The only part of the dialog that gives way when the window reaches its height
+            // limit; the list then scrolls inside it.
+            Rectangle {
+                vertical-stretch: 1;
+                // A few lines stay in view however short the window gets.
+                min-height: min(facts-view.preferred-height, 96px);
                 border-radius: Theme.radius;
                 background: Theme.raised;
-                border-width: 1px;
-                border-color: Theme.hairline;
+                border-width: list-scope.has-focus ? 2px : 1px;
+                border-color: list-scope.has-focus ? Theme.focus-ring : Theme.hairline;
+                clip: true;
 
-                VerticalLayout {
-                    padding: 12px;
-                    spacing: Theme.gap;
-                    for fact in root.facts: FactRow {
-                        fact: fact;
+                // The arrow keys, Home and End scroll the list when it has the
+                // keyboard. It takes the keyboard only when there is something to scroll.
+                list-scope := FocusScope {
+                    enabled: root.list-overflows;
+                    key-pressed(event) => {
+                        if (event.text == Key.DownArrow) {
+                            root.scroll-list-by(root.line-step);
+                            return accept;
+                        }
+                        if (event.text == Key.UpArrow) {
+                            root.scroll-list-by(-root.line-step);
+                            return accept;
+                        }
+                        if (event.text == Key.End) {
+                            root.scroll-list-by(facts-view.content-height);
+                            return accept;
+                        }
+                        if (event.text == Key.Home) {
+                            root.scroll-list-by(-facts-view.content-height);
+                            return accept;
+                        }
+                        reject
+                    }
+
+                    facts-view := Flickable {
+                        // Wrapped lines take the width of the box, so only the height scrolls.
+                        content-width: self.width;
+                        changed content-y => {
+                            root.report-list();
+                        }
+                        changed height => {
+                            root.report-list();
+                        }
+
+                        VerticalLayout {
+                            padding: 12px;
+                            spacing: Theme.gap;
+                            for fact in root.facts: FactRow {
+                                fact: fact;
+                            }
+                        }
+                    }
+                }
+
+                // A slim thumb says the list is longer than its box, and how far down it is.
+                if root.list-overflows: Rectangle {
+                    property <float> shown: facts-view.height / facts-view.content-height;
+                    property <float> scrolled: -facts-view.content-y / (facts-view.content-height - facts-view.height);
+                    x: parent.width - self.width - 4px;
+                    y: 4px + (parent.height - 8px - self.height) * self.scrolled;
+                    width: 4px;
+                    height: max(24px, (parent.height - 8px) * self.shown);
+                    border-radius: 2px;
+                    background: Theme.faint;
+                }
+
+                // Over the bottom of the list, until its end has been shown: what is below
+                // and why the approving buttons are disabled. An overlay, not a line of the
+                // layout, because it depends on the height the layout gives the list.
+                if root.list-overflows && root.must-read-to-end && !root.read-to-end: Rectangle {
+                    x: 1px;
+                    y: parent.height - self.height - 1px;
+                    width: parent.width - 2px;
+                    height: hint.preferred-height + 16px;
+                    border-radius: Theme.radius - 1px;
+                    background: Theme.raised;
+
+                    Rectangle {
+                        y: 0;
+                        height: 1px;
+                        background: Theme.hairline;
+                    }
+
+                    hint := Text {
+                        x: 12px;
+                        width: parent.width - 24px;
+                        text: "↓ " + root.read-to-end-hint;
+                        color: Theme.caution;
+                        font-size: Theme.secondary;
+                        font-weight: 600;
+                        wrap: word-wrap;
                     }
                 }
             }
 
             if root.ask-secret: SecretEntry {
+                vertical-stretch: 0;
                 label: root.secret-label;
                 shown: root.secret-shown;
                 error: root.error;
@@ -317,6 +456,7 @@ export component PromptWindow inherits Window {
             }
 
             if root.retention-choices.length > 1: VerticalLayout {
+                vertical-stretch: 0;
                 spacing: Theme.gap-tight + 2px;
 
                 Text {
@@ -334,6 +474,7 @@ export component PromptWindow inherits Window {
             }
 
             HorizontalLayout {
+                vertical-stretch: 0;
                 spacing: Theme.gap;
 
                 deny-button := Button {
@@ -349,7 +490,7 @@ export component PromptWindow inherits Window {
 
                 if root.burst-label != "": Button {
                     text: root.burst-label;
-                    enabled: !root.busy;
+                    enabled: !root.busy && root.approvable;
                     clicked => {
                         root.submit(true);
                     }
@@ -358,7 +499,7 @@ export component PromptWindow inherits Window {
                 approve-button := Button {
                     text: root.approve-label;
                     primary: true;
-                    enabled: !root.busy;
+                    enabled: !root.busy && root.approvable;
                     clicked => {
                         root.submit(false);
                     }

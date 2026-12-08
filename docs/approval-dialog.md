@@ -33,6 +33,17 @@ fingerprint.
   takes a deliberate Tab or click.
 - A yes/no dialog ignores approval for its first 400 ms, so a key you were already pressing
   when it opened does not answer it.
+- The window grows with its list up to the height of the screen it opens on, less a margin
+  (640 px where the system does not report the screen, as on Linux). Past that the list
+  scrolls inside its box, with a bar at its edge, while the question, the warning, the
+  password field and the buttons stay in view. Wheel, drag, or the keyboard scroll it: `Page
+  Up`/`Page Down` from anywhere, and the arrows, `Home` and `End` once Tab has put the
+  keyboard on the list.
+- A request marked for caution whose list scrolls keeps Allow, Save or Load disabled until
+  the end of the list has been on screen, and says so under the list. A reload names each
+  key before its changes, so a loosening line can sit anywhere; reading to the end is what
+  makes sure none was skipped. Without a password field, such a dialog starts with the
+  keyboard on the list: `End`, then Tab to Cancel and Tab again to the button.
 - A wrong passphrase is asked again in the same window.
 - **Keep unlocked** offers the times your policy allows, up to `max_retain`. Arrow keys move
   between them.

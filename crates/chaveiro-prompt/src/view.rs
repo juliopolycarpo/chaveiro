@@ -82,6 +82,79 @@ impl PromptView {
     pub fn starts_on_deny(&self) -> bool {
         self.emblem == Emblem::Caution && self.secret_label.is_none()
     }
+
+    /// True when the approving buttons stay disabled until the end of the list of facts has
+    /// been on screen, should the list be too long to show whole.
+    ///
+    /// A request marked for caution may carry its reason anywhere in the list: a reload
+    /// lists each key before its changes, so the loosening lines cannot all be moved to the
+    /// top without losing which key they belong to. A routine request has nothing to hide
+    /// below the fold, so it is never held back.
+    #[must_use]
+    pub fn must_read_to_end(&self) -> bool {
+        self.emblem == Emblem::Caution
+    }
+
+    /// True when the keyboard should start on the list of facts: the list scrolls
+    /// (`list_overflows`) and must be read to the end, and there is no password field to
+    /// type in. The arrow and page keys then scroll it, and Tab moves on to the buttons.
+    #[must_use]
+    pub fn starts_on_list(&self, list_overflows: bool) -> bool {
+        list_overflows && self.must_read_to_end() && self.secret_label.is_none()
+    }
+
+    /// The line under a list that must still be read, saying why the approving button is
+    /// disabled.
+    #[must_use]
+    pub fn read_to_end_hint(&self) -> String {
+        format!("Scroll to the end of the list to enable {}.", self.approve_label)
+    }
+}
+
+/// The tallest the dialog may be, in logical pixels, when the system does not say how much
+/// room the screen has. It fits a 1366 x 768 screen with a taskbar.
+pub const FALLBACK_HEIGHT_LIMIT: f32 = 640.0;
+
+/// Room left on the screen by a dialog that fills it, in logical pixels: its title bar,
+/// which the system adds outside the content, and a gap above and below so it still reads
+/// as a window and not as a screen of its own.
+const SCREEN_MARGIN: f32 = 96.0;
+
+/// The dialog never gets shorter than this, in logical pixels, however small the screen
+/// claims to be: below it the buttons and a few lines of the list no longer fit.
+const SMALLEST_HEIGHT_LIMIT: f32 = 320.0;
+
+/// The tallest the dialog may be, given the height of the work area of its screen in
+/// logical pixels, when the system reports one. Past it the list of facts scrolls.
+#[must_use]
+pub fn dialog_height_limit(work_area_height: Option<f32>) -> f32 {
+    work_area_height
+        .map_or(FALLBACK_HEIGHT_LIMIT, |height| (height - SCREEN_MARGIN).max(SMALLEST_HEIGHT_LIMIT))
+}
+
+/// How far the user has read down the list of facts.
+///
+/// It remembers that the end of the list has been on screen, so scrolling back up does not
+/// take the approval away again.
+#[derive(Debug, Default)]
+pub struct ListReading {
+    reached_end: bool,
+}
+
+/// Distance from the end, in logical pixels, that counts as the end: scrolling stops on
+/// fractional pixels at some scales.
+const END_SLACK: f32 = 2.0;
+
+impl ListReading {
+    /// Records that the list shows `visible` pixels starting `offset` pixels below its top,
+    /// out of `total`, and returns whether its end has been on screen at any point. A list
+    /// that fits its box has been read to the end as soon as it is shown.
+    pub fn observe(&mut self, offset: f32, visible: f32, total: f32) -> bool {
+        if offset + visible >= total - END_SLACK {
+            self.reached_end = true;
+        }
+        self.reached_end
+    }
 }
 
 const FORWARDED_WARNING: &str = "This request comes from another machine through agent forwarding. Allow it only if you started it.";
@@ -1189,6 +1262,67 @@ mod tests {
             fact,
             Fact { label: "Setting", value: "colour: red → blue".into(), caution: true }
         );
+    }
+
+    #[test]
+    fn only_a_request_marked_for_caution_must_be_read_to_the_end() {
+        let routine = describe(&login_request());
+        assert!(!routine.must_read_to_end(), "(routine login): expected no reading gate");
+        assert!(!routine.starts_on_list(true), "(routine login): expected focus off the list");
+
+        let reload = describe(&reload_request(
+            Ask::Confirm,
+            vec![reloaded_key("work", false, vec![change("gate", "confirm", "none", true)])],
+            Vec::new(),
+            None,
+        ));
+        assert!(reload.must_read_to_end(), "(loosening reload): expected the reading gate");
+        assert_eq!(reload.read_to_end_hint(), "Scroll to the end of the list to enable Load.");
+        assert!(reload.starts_on_list(true), "(long loosening reload): expected focus on list");
+        assert!(!reload.starts_on_list(false), "(short loosening reload): expected focus on deny");
+
+        // With a password field the keyboard stays in the field; the page keys still scroll.
+        let protected = describe(&policy_request(
+            Ask::Passphrase,
+            vec![change("gate", "passphrase", "confirm", true)],
+        ));
+        assert!(protected.must_read_to_end(), "(loosening edit): expected the reading gate");
+        assert!(!protected.starts_on_list(true), "(secret asked): expected focus in the field");
+    }
+
+    #[test]
+    fn height_limit_follows_the_screen_within_bounds() {
+        let cases = [
+            (None, FALLBACK_HEIGHT_LIMIT),
+            (Some(1032.0), 936.0),
+            (Some(700.0), 604.0),
+            // A tiny or nonsense work area still leaves room for the buttons.
+            (Some(200.0), SMALLEST_HEIGHT_LIMIT),
+            (Some(0.0), SMALLEST_HEIGHT_LIMIT),
+        ];
+        for (area, limit) in cases {
+            let received = dialog_height_limit(area);
+            assert!(
+                (received - limit).abs() < f32::EPSILON,
+                "(work area height {area:?}): expected limit {limit} | received: {received}"
+            );
+        }
+    }
+
+    #[test]
+    fn list_that_fits_counts_as_read_at_once() {
+        let mut reading = ListReading::default();
+        assert!(reading.observe(0.0, 200.0, 180.0), "(list 180 in 200): expected read");
+    }
+
+    #[test]
+    fn long_list_counts_as_read_once_its_end_was_shown_and_stays_so() {
+        let mut reading = ListReading::default();
+        assert!(!reading.observe(0.0, 300.0, 900.0), "(top of 900 in 300): expected unread");
+        assert!(!reading.observe(500.0, 300.0, 900.0), "(800 of 900 shown): expected unread");
+        // Within the slack of a fractional scroll stop.
+        assert!(reading.observe(598.5, 300.0, 900.0), "(898.5 of 900 shown): expected read");
+        assert!(reading.observe(0.0, 300.0, 900.0), "(back at the top): expected still read");
     }
 
     #[test]

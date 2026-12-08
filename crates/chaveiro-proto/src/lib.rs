@@ -150,7 +150,8 @@ pub enum Request {
         /// Whether the request may open a dialog. False is for a fetch nobody clicked
         /// for, such as the next code of a TOTP field already on screen: a locked vault
         /// then answers [`ErrorCode::VaultLocked`], and a field the gate would ask about
-        /// [`ErrorCode::NotApproved`], both without a dialog.
+        /// [`ErrorCode::NotApproved`], both with the reason `not-asked` and without a
+        /// dialog.
         /// A daemon older than this field ignores it and asks.
         #[serde(default = "is_asked_by_default", skip_serializing_if = "is_true")]
         prompt: bool,
@@ -246,13 +247,28 @@ pub struct ControlError {
     pub code: ErrorCode,
     /// The failure in words, for people. It names the invalid value and what was expected.
     pub message: String,
+    /// Why, for programs, as the audit log records it, when the refusal has a record:
+    /// for [`ErrorCode::NotApproved`] one of `user-denied`, `timeout`,
+    /// `too-many-attempts`, `cancelled`, `no-prompter` and `not-asked`; for a field
+    /// `vault-get` did not read, `unknown-item`, `unknown-field`, `field-absent` and the
+    /// like. A client keeps working with a reason it does not know, and without one: a
+    /// daemon older than this field sends none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
 }
 
 impl ControlError {
-    /// An error of kind `code`.
+    /// An error of kind `code`, without a reason.
     #[must_use]
     pub fn new(code: ErrorCode, message: impl Into<String>) -> Self {
-        Self { code, message: message.into() }
+        Self { code, message: message.into(), reason: None }
+    }
+
+    /// The same error, with `reason` for programs. See [`ControlError::reason`].
+    #[must_use]
+    pub fn with_reason(mut self, reason: impl Into<String>) -> Self {
+        self.reason = Some(reason.into());
+        self
     }
 }
 
@@ -1253,7 +1269,34 @@ mod tests {
             Response::VaultField(sample_field()),
             Response::Stopping,
             Response::Error(ControlError::new(ErrorCode::UnknownKey, "no key named x")),
+            Response::Error(
+                ControlError::new(ErrorCode::NotApproved, "denied").with_reason("user-denied"),
+            ),
         ]
+    }
+
+    #[test]
+    fn a_refusal_carries_its_reason_only_when_it_has_one() {
+        let mut line = Vec::new();
+        let denied = ControlError::new(ErrorCode::NotApproved, "denied").with_reason("user-denied");
+        write_response(&mut line, &Response::Error(denied)).unwrap();
+        assert_eq!(
+            String::from_utf8(line).unwrap(),
+            "{\"response\":\"error\",\"code\":\"not-approved\",\"message\":\"denied\",\
+             \"reason\":\"user-denied\"}\n"
+        );
+        let mut line = Vec::new();
+        let plain = ControlError::new(ErrorCode::Failed, "broken");
+        write_response(&mut line, &Response::Error(plain)).unwrap();
+        assert_eq!(
+            String::from_utf8(line).unwrap(),
+            "{\"response\":\"error\",\"code\":\"failed\",\"message\":\"broken\"}\n"
+        );
+        // From a daemon older than the field.
+        let older: Response =
+            serde_json::from_str(r#"{"response":"error","code":"not-approved","message":"no"}"#)
+                .unwrap();
+        assert_eq!(older, Response::Error(ControlError::new(ErrorCode::NotApproved, "no")));
     }
 
     #[test]

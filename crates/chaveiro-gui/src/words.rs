@@ -100,7 +100,7 @@ pub fn origins_words(key: &SshKey) -> String {
 pub fn refusal_words(doing: &str, error: &DaemonError) -> String {
     match error {
         DaemonError::NotRunning { .. } => format!("Could not {doing}: the agent is not running."),
-        DaemonError::Refused(ControlError { code: ErrorCode::NotApproved, message }) => {
+        DaemonError::Refused(ControlError { code: ErrorCode::NotApproved, message, .. }) => {
             let why = if message.contains("timed out") || message.contains("no answer in time") {
                 "the dialog timed out"
             } else if message.contains("too many") {
@@ -112,7 +112,7 @@ pub fn refusal_words(doing: &str, error: &DaemonError) -> String {
             };
             format!("Did not {doing}: {why}.")
         }
-        DaemonError::Refused(ControlError { code: ErrorCode::KdfChanged, message }) => format!(
+        DaemonError::Refused(ControlError { code: ErrorCode::KdfChanged, message, .. }) => format!(
             "{message}\nNothing was sent to the server. If you changed these settings in the web vault \
              yourself, run `chaveiro vault login --accept-kdf-change`."
         ),

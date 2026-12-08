@@ -288,6 +288,7 @@ fn unlock_refused(
         Prompter::Graphical | Prompter::Unavailable => "in the dialog",
     };
     let operation = format!("(ssh unlock {name:?})");
+    let reason = refusal.audit_reason();
     let (code, message) = match refusal {
         KeyUnlockRefusal::UnknownKey => return unknown_key(&served, name),
         KeyUnlockRefusal::VaultKey => (
@@ -353,7 +354,7 @@ fn unlock_refused(
             format!("{operation}: expected the key unlocked | received: {reason}"),
         ),
     };
-    ControlError::new(code, message)
+    ControlError::new(code, message).with_reason(reason)
 }
 
 /// A key as the control channel shows it, policy values in configuration syntax.
@@ -616,6 +617,7 @@ mod tests {
         let error = refusal(control.call(&ssh_unlock("work", None)));
         assert_eq!(error.code, ErrorCode::NotApproved);
         assert!(error.message.ends_with("the client offered no terminal"), "received: {error}");
+        assert_eq!(error.reason.as_deref(), Some("no-prompter"), "received: {error:?}");
 
         let error = refusal(control.call(&ssh_unlock("work", Some("never"))));
         assert_eq!(error.code, ErrorCode::Malformed);
@@ -1533,6 +1535,7 @@ mod tests {
                 error.message,
                 format!("(vault get): expected {wanted} in the dialog | received: {received}")
             );
+            assert_eq!(error.reason.as_deref(), Some(reason), "received: {error:?}");
             let audit = audit_lines(&sandbox);
             assert_eq!(audit.len(), 1, "received: {audit:?}");
             assert!(
@@ -1560,11 +1563,13 @@ mod tests {
 
         let locked = refusal(control.call(&quiet("item-2", "totp")));
         assert_eq!(locked.code, ErrorCode::VaultLocked, "received: {locked:?}");
+        assert_eq!(locked.reason.as_deref(), Some("not-asked"), "received: {locked:?}");
         assert_eq!(vault_of(control.call(&Request::VaultStatus)).state, VaultState::Locked);
 
         vault_of(control.call(&Request::VaultUnlock));
         let gated = refusal(control.call(&quiet("item-2", "totp")));
         assert_eq!(gated.code, ErrorCode::NotApproved, "received: {gated:?}");
+        assert_eq!(gated.reason.as_deref(), Some("not-asked"), "received: {gated:?}");
         assert_eq!(
             gated.message,
             "(vault get): expected a field `cli_gate = \"confirm\"` releases without a dialog | \
@@ -1666,11 +1671,13 @@ mod tests {
             "(vault item \"GitHub\"): expected a field of username | uri | password | totp | \
              notes | \"Recovery\" | received: \"pasword\""
         );
+        assert_eq!(unknown.reason.as_deref(), Some("unknown-field"));
         let absent = refusal(control.call(&get("Mail", "password")));
         assert_eq!(
             absent.message,
             "(vault item \"Mail\"): expected a value in password | received: none stored"
         );
+        assert_eq!(absent.reason.as_deref(), Some("field-absent"));
         let nobody = refusal(control.call(&get("Gmail", "password")));
         assert!(nobody.message.contains("received: \"Gmail\""), "received: {nobody}");
 

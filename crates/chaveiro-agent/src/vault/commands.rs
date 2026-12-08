@@ -97,13 +97,14 @@ pub(super) const fn audit_outcome_of(outcome: &QuestionOutcome) -> AuditOutcome 
 }
 
 /// Why `operation` did not happen, when the question for `wanted` that `asker` asked
-/// ended with anything but an accepted answer.
+/// ended with anything but an accepted answer. The error carries the audit log's reason.
 pub(super) fn not_answered(
     operation: &str,
     wanted: &str,
     outcome: QuestionOutcome,
     asker: Prompter,
 ) -> ControlError {
+    let reason = outcome.audit_reason();
     let (place, refused) = match asker {
         Prompter::Terminal => ("in the terminal", "it was refused"),
         Prompter::Graphical | Prompter::Unavailable => ("in the dialog", "the dialog was denied"),
@@ -127,10 +128,14 @@ pub(super) fn not_answered(
             (ErrorCode::Failed, reason)
         }
     };
-    ControlError::new(
+    let error = ControlError::new(
         code,
         format!("({operation}): expected {wanted} {place} | received: {received}"),
-    )
+    );
+    match reason {
+        Some(reason) => error.with_reason(reason),
+        None => error,
+    }
 }
 
 /// What the master password typed in a dialog of `vault` comes to: it unlocks a locked

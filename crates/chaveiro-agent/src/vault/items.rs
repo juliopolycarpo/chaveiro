@@ -350,7 +350,7 @@ pub(crate) fn get(
             reason: Some(refusal.reason.to_owned()),
             ..reveal_event(caller, AuditOutcome::Refused, item, item_id, field)
         });
-        refusal.error
+        refusal.error.with_reason(refusal.reason)
     };
     if asked_field.eq_ignore_ascii_case(PRIVATE_KEY_FIELD) {
         let refusal = Refusal::new("ssh-private-key", PRIVATE_KEY_REFUSAL.to_owned());
@@ -445,7 +445,8 @@ pub(crate) fn get(
                          dialog | received: a request that may not open one",
                         state.vault_cli_gate()
                     ),
-                ));
+                )
+                .with_reason(NOT_ASKED));
             }
             if let Some(ask) = ask {
                 let outcome = ask_about_reveal(state, vault, caller, name, &field.label, ask);
@@ -488,7 +489,8 @@ pub(crate) fn get(
                     "(vault item {name:?}): expected a value in {} | received: none stored",
                     field.name
                 ),
-            ));
+            )
+            .with_reason("field-absent"));
         }
         Err(error) => {
             state.audit.record(AuditEvent {
@@ -496,7 +498,9 @@ pub(crate) fn get(
                 approval: Some(approval.to_owned()),
                 ..event(AuditOutcome::Failed)
             });
-            return Err(ControlError::new(ErrorCode::Failed, error.to_string()));
+            return Err(
+                ControlError::new(ErrorCode::Failed, error.to_string()).with_reason("unavailable")
+            );
         }
     };
     // A secret marked the vault as used when it was decrypted; the rest counts too.

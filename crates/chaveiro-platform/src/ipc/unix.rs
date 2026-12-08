@@ -202,6 +202,12 @@ impl Stream {
         Peer::of_unix_stream(&self.stream)
     }
 
+    /// On the client end, `SO_PEERCRED` names the process that called `listen`, recorded
+    /// at `connect` time, before and without any `accept`.
+    pub(super) fn listener_process_id(&self) -> io::Result<u32> {
+        Peer::of_unix_stream(&self.stream).map(|peer| peer.process_id())
+    }
+
     pub(super) fn peer_has_hung_up(&self) -> bool {
         let mut poll = libc::pollfd { fd: self.stream.as_raw_fd(), events: 0, revents: 0 };
         // SAFETY: `poll` points to one valid pollfd for the duration of the call, and a

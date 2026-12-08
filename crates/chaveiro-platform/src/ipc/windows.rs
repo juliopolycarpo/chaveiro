@@ -37,8 +37,9 @@ use windows_sys::Win32::Storage::FileSystem::{
 };
 use windows_sys::Win32::System::IO::CancelIoEx;
 use windows_sys::Win32::System::Pipes::{
-    ConnectNamedPipe, CreateNamedPipeW, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS,
-    PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES, PIPE_WAIT, PeekNamedPipe, WaitNamedPipeW,
+    ConnectNamedPipe, CreateNamedPipeW, GetNamedPipeServerProcessId, PIPE_READMODE_BYTE,
+    PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES, PIPE_WAIT, PeekNamedPipe,
+    WaitNamedPipeW,
 };
 
 use super::{interrupted_error, unsupported_endpoint};
@@ -314,6 +315,17 @@ impl Stream {
 
     pub(super) fn peer(&self) -> io::Result<Peer> {
         Peer::of_named_pipe(self.pipe.as_handle())
+    }
+
+    pub(super) fn listener_process_id(&self) -> io::Result<u32> {
+        let mut process_id = 0_u32;
+        // SAFETY: the handle is an open pipe client end and `process_id` a writable u32.
+        if unsafe { GetNamedPipeServerProcessId(self.pipe.as_raw_handle(), &raw mut process_id) }
+            == 0
+        {
+            return Err(last_error("GetNamedPipeServerProcessId"));
+        }
+        Ok(process_id)
     }
 
     pub(super) fn peer_has_hung_up(&self) -> bool {

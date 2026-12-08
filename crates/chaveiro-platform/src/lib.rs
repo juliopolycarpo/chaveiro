@@ -20,7 +20,10 @@
 //! - [`screen`]: where a dialog belongs on the monitor the user is working on.
 //! - [`termination`]: hearing `SIGTERM`, Ctrl+C and a closing console in time to clean up.
 //! - [`terminal`]: reading a secret from the terminal a command runs in, without echo.
+//! - [`agent_process`]: finding the agent's process by what the kernel says and ending it,
+//!   for an agent that no longer answers.
 
+pub mod agent_process;
 pub mod autostart;
 pub mod config_file;
 pub mod credentials;

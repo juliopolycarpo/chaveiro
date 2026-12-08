@@ -73,6 +73,18 @@ impl Stream {
         self.inner.peer()
     }
 
+    /// The process id of the listener, on a connected client end, as the kernel recorded
+    /// it: the creator of the pipe instance on Windows, the process that called `listen`
+    /// on Linux (`SO_PEERCRED`). Nothing the listener says is involved.
+    ///
+    /// # Errors
+    ///
+    /// The error of the system call, and [`io::ErrorKind::Unsupported`] on Unixes other
+    /// than Linux.
+    pub(crate) fn listener_process_id(&self) -> io::Result<u32> {
+        self.inner.listener_process_id()
+    }
+
     /// Whether the other end has closed the connection, checked without reading.
     ///
     /// A request that waits on the user polls this, so a dialog does not outlive the
@@ -175,7 +187,7 @@ pub(crate) mod tests {
         }
     }
 
-    pub(super) fn remove(endpoint: &Endpoint) {
+    pub(crate) fn remove(endpoint: &Endpoint) {
         if let Endpoint::UnixSocket(path) = endpoint
             && let Some(directory) = path.parent()
         {
@@ -217,6 +229,22 @@ pub(crate) mod tests {
         assert_eq!(&request, b"ping");
         server.write_all(b"pong").unwrap();
         assert_eq!(&client.join().unwrap(), b"pong");
+        remove(&endpoint);
+    }
+
+    #[test]
+    #[cfg(any(target_os = "linux", windows))]
+    fn client_names_the_listener_process_before_any_accept() {
+        let endpoint = unique_endpoint("listener-pid");
+        let listener = Listener::bind(&endpoint).unwrap();
+        // Nobody accepts: a listener that hangs looks like this to its clients.
+        let client = Stream::connect(&endpoint).unwrap();
+        assert_eq!(
+            client.listener_process_id().unwrap(),
+            std::process::id(),
+            "(listener process id): expected this process, which listens"
+        );
+        drop(listener);
         remove(&endpoint);
     }
 

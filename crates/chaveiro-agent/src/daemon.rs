@@ -1098,7 +1098,10 @@ pub(crate) mod tests {
         assert!(vault.service.state().is_unlocked());
 
         eventually("the idle vault locked", || !vault.service.state().is_unlocked());
-        let audit = fs::read_to_string(sandbox.options.paths.audit_log()).unwrap();
+        // The record is written right after the lock it describes.
+        let audit = || fs::read_to_string(sandbox.options.paths.audit_log()).unwrap_or_default();
+        eventually("the record of the lock", || audit().contains(r#""action":"lock""#));
+        let audit = audit();
         let record = audit.lines().last().unwrap();
         assert!(record.contains(r#""action":"lock""#), "received: {record}");
         assert!(record.contains(r#""reason":"idle""#), "received: {record}");

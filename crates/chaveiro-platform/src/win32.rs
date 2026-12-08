@@ -62,7 +62,11 @@ pub(crate) unsafe fn from_wide_nul(text: *const u16) -> String {
 pub(crate) struct CurrentUser {
     // u64 elements give the alignment `TOKEN_USER` needs. 128 bytes hold the structure
     // and the largest possible SID (68 bytes).
-    buffer: [u64; 16],
+    //
+    // On the heap, because the structure points into itself: its `User.Sid` is the
+    // address of the SID a few bytes further on. A buffer held in place would move with
+    // the value, on the return from `query` already, and leave that pointer behind.
+    buffer: Box<[u64; 16]>,
 }
 
 impl CurrentUser {
@@ -77,7 +81,7 @@ impl CurrentUser {
         // SAFETY: `OpenProcessToken` succeeded, so `token` is an open handle this code owns.
         let token = unsafe { OwnedHandle::from_raw_handle(token) };
 
-        let mut user = Self { buffer: [0; 16] };
+        let mut user = Self { buffer: Box::new([0; 16]) };
         let mut written = 0_u32;
         // SAFETY: the buffer is writable for the length passed and aligned for TOKEN_USER.
         let ok = unsafe {
@@ -85,7 +89,7 @@ impl CurrentUser {
                 token.as_raw_handle(),
                 TokenUser,
                 user.buffer.as_mut_ptr().cast(),
-                size_of_val(&user.buffer) as u32,
+                size_of_val(&*user.buffer) as u32,
                 &raw mut written,
             )
         };
@@ -121,6 +125,24 @@ mod tests {
     fn current_user_sid_is_an_account_sid() {
         let sid = CurrentUser::query().unwrap().sid_string().unwrap();
         assert!(sid.starts_with("S-1-"), "(sid): expected S-1-... | received: {sid}");
+    }
+
+    #[test]
+    fn current_user_sid_survives_the_value_moving() {
+        let user = CurrentUser::query().unwrap();
+        let expected = user.sid_string().unwrap();
+        // Moved to the heap and on into a vector, with the first place overwritten: the
+        // SID pointer must follow, not stay behind in memory that now holds something else.
+        let moved = Box::new(user);
+        let mut held = vec![*moved];
+        held.reserve(64);
+        let sid = held[0].sid();
+        let buffer = held[0].buffer.as_ptr_range();
+        assert!(
+            buffer.contains(&sid.cast_const().cast()),
+            "(SID pointer): expected it inside the buffer {buffer:?} | received: {sid:?}"
+        );
+        assert_eq!(held[0].sid_string().unwrap(), expected);
     }
 
     #[test]

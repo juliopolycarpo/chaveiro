@@ -201,11 +201,15 @@ fn terminal_ask(request: &prompt::PromptRequest) -> Option<TerminalAsk> {
         prompt::Action::SshLogin { .. }
         | prompt::Action::SshSignature { .. }
         | prompt::Action::SshUnrecognized => TerminalAction::Other,
-        // Only the agent's own dialog approves a policy edit, whatever it asks for: the
-        // daemon never offers it to a terminal, and a terminal never answers it.
-        prompt::Action::ChangePolicy { .. } => return None,
+        // Only the agent's own dialog approves a policy edit or a loosening reload, whatever
+        // it asks for: the daemon never offers it to a terminal, and a terminal never
+        // answers it.
+        prompt::Action::ChangePolicy { .. } | prompt::Action::ReloadConfiguration { .. } => {
+            return None;
+        }
     };
     let subject = match &request.subject {
+        prompt::Subject::Configuration { .. } => return None,
         prompt::Subject::SshKey { name, fingerprint, algorithm, .. } => TerminalSubject::SshKey {
             name: name.clone(),
             fingerprint: fingerprint.clone(),
@@ -587,6 +591,24 @@ mod tests {
             terminal_ask(&edit),
             None,
             "(policy edit asking for a passphrase): expected no terminal question"
+        );
+    }
+
+    #[test]
+    fn a_loosening_reload_is_never_put_to_a_terminal_even_with_a_secret() {
+        let reload = prompt::PromptRequest {
+            action: prompt::Action::ReloadConfiguration {
+                keys: Vec::new(),
+                settings: Vec::new(),
+                passphrase_of: None,
+            },
+            subject: prompt::Subject::Configuration { path: "config.toml".to_owned() },
+            ..passphrase_request(10_000)
+        };
+        assert_eq!(
+            terminal_ask(&reload),
+            None,
+            "(reload asking for a passphrase): expected no terminal question"
         );
     }
 

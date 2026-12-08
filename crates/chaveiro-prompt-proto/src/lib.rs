@@ -135,6 +135,14 @@ pub enum Subject {
         /// Server the account lives on.
         server: String,
     },
+    /// The daemon's configuration file, for an [`Action::ReloadConfiguration`].
+    ///
+    /// Added in version 1 of the contract without a change of number: a prompter older
+    /// than this subject fails to read the request, which counts as a denial.
+    Configuration {
+        /// Where the file is, as the daemon names it.
+        path: String,
+    },
 }
 
 /// Where an SSH key is stored.
@@ -192,14 +200,53 @@ pub enum Action {
         /// The settings that change, in the order the configuration documents them.
         changes: Vec<PolicyChange>,
     },
+    /// Load the configuration file in the subject, read again since the daemon last loaded
+    /// it, which loosens what is listed. The daemon asks only when something loosens, and
+    /// keeps the configuration it has unless the user approves. The prompter should mark
+    /// the request and start on its refusing button, as for a loosening policy change.
+    ///
+    /// Added in version 1 of the contract without a change of number: a prompter older
+    /// than this action fails to read the request, which counts as a denial.
+    ReloadConfiguration {
+        /// The keys whose policy loosens, in the order the configuration lists them. Each
+        /// carries all its changes, the loosening ones marked.
+        keys: Vec<KeyPolicyChanges>,
+        /// Settings outside the keys that loosen, such as `vault.cli_gate`.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        settings: Vec<PolicyChange>,
+        /// For an [`Ask::Passphrase`] request, the name of the key whose passphrase is
+        /// asked for: one of `keys`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        passphrase_of: Option<String>,
+    },
 }
 
-/// One setting of an [`Action::ChangePolicy`].
+/// One key of an [`Action::ReloadConfiguration`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+pub struct KeyPolicyChanges {
+    /// Name the configuration gives the key.
+    pub name: String,
+    /// `SHA256:...` fingerprint of the public key.
+    pub fingerprint: String,
+    /// Where the key lives.
+    pub source: KeySource,
+    /// True for a key the daemon did not serve before. Its changes are then counted from
+    /// the policy of an entry that sets nothing but its path.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub added: bool,
+    /// The settings that change, in the order the configuration documents them.
+    pub changes: Vec<PolicyChange>,
+}
+
+/// One setting of an [`Action::ChangePolicy`] or an [`Action::ReloadConfiguration`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
 pub struct PolicyChange {
     /// The setting as the daemon's configuration names it: `gate`, `retain`, `max_retain`,
-    /// `relock_on`, `origins`, `prompt` or `burst`.
+    /// `relock_on`, `origins`, `prompt` or `burst` for a key; a setting outside the keys,
+    /// in [`Action::ReloadConfiguration::settings`], is named with its table, as in
+    /// `vault.cli_gate`.
     pub setting: String,
     /// Its value before, as the configuration writes it: `confirm`, `8h`, `[local, wsl]`.
     pub from: String,
@@ -683,6 +730,87 @@ mod tests {
             })
         );
         assert_eq!(serde_json::from_value::<Action>(json).unwrap(), action);
+    }
+
+    #[test]
+    fn a_reload_lists_each_loosened_key_and_setting_with_a_stable_wire_form() {
+        let request = PromptRequest {
+            ask: Ask::Passphrase,
+            subject: Subject::Configuration {
+                path: "/home/ana/.config/chaveiro/config.toml".into(),
+            },
+            action: Action::ReloadConfiguration {
+                keys: vec![KeyPolicyChanges {
+                    name: "work".into(),
+                    fingerprint: "SHA256:abc".into(),
+                    source: KeySource::File,
+                    added: false,
+                    changes: vec![PolicyChange {
+                        setting: "gate".into(),
+                        from: "confirm".into(),
+                        to: "none".into(),
+                        loosens: true,
+                    }],
+                }],
+                settings: vec![PolicyChange {
+                    setting: "vault.cli_gate".into(),
+                    from: "confirm".into(),
+                    to: "none".into(),
+                    loosens: true,
+                }],
+                passphrase_of: Some("work".into()),
+            },
+            origin: Origin::Local,
+            process: None,
+            retention: None,
+            burst_seconds: None,
+            ..login_request()
+        };
+        let json = serde_json::to_value(&request).unwrap();
+        assert_eq!(
+            json["subject"],
+            serde_json::json!({
+                "type": "configuration", "path": "/home/ana/.config/chaveiro/config.toml"
+            })
+        );
+        assert_eq!(
+            json["action"],
+            serde_json::json!({
+                "type": "reload-configuration",
+                "keys": [{
+                    "name": "work", "fingerprint": "SHA256:abc", "source": "file",
+                    "changes": [
+                        { "setting": "gate", "from": "confirm", "to": "none", "loosens": true }
+                    ]
+                }],
+                "settings": [
+                    { "setting": "vault.cli_gate", "from": "confirm", "to": "none", "loosens": true }
+                ],
+                "passphrase-of": "work"
+            })
+        );
+        assert_eq!(serde_json::from_value::<PromptRequest>(json).unwrap(), request);
+    }
+
+    /// What lets a new action fail closed in an older prompter: a request whose action or
+    /// subject it does not know is not a request, and the daemon counts that as a denial.
+    #[test]
+    fn a_request_with_an_action_or_subject_this_prompter_does_not_know_is_refused() {
+        let mut json = serde_json::to_value(login_request()).unwrap();
+        json["action"] = serde_json::json!({ "type": "from-a-newer-daemon" });
+        let line = format!("{json}\n");
+        let error = read_message::<PromptRequest>(&mut Cursor::new(line.into_bytes())).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData, "received: {error}");
+        assert!(
+            error.to_string().contains("unknown variant `from-a-newer-daemon`"),
+            "(action from-a-newer-daemon): expected an unknown variant error | received: {error}"
+        );
+
+        let mut json = serde_json::to_value(login_request()).unwrap();
+        json["subject"] = serde_json::json!({ "type": "from-a-newer-daemon", "path": "x" });
+        let line = format!("{json}\n");
+        let error = read_message::<PromptRequest>(&mut Cursor::new(line.into_bytes())).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData, "received: {error}");
     }
 
     #[test]

@@ -6,7 +6,8 @@
 //! that decides wording, so the text can be read and tested without opening a window.
 
 use chaveiro_prompt_proto::{
-    Action, Ask, CodeSource, KeySource, Origin, PolicyChange, Process, PromptRequest, Subject,
+    Action, Ask, CodeSource, KeyPolicyChanges, KeySource, Origin, PolicyChange, Process,
+    PromptRequest, Subject,
 };
 
 /// The picture next to the headline.
@@ -89,13 +90,19 @@ const UNKNOWN_ORIGIN_WARNING: &str =
 const UNRECOGNIZED_WARNING: &str =
     "This is neither a login nor a file signature. Deny it unless you know what is asking.";
 const LOOSENING_WARNING: &str = "This change makes the key ask for less or answer more places. Save it only if you are changing this key's policy yourself, now.";
+const RELOAD_WARNING: &str = "The configuration file was edited, and it makes these keys or settings ask for less or answer more places. Load it only if you edited it yourself, now. Cancel keeps the configuration in force.";
 
 /// Describes `request` in the words the window shows.
 #[must_use]
 pub fn describe(request: &PromptRequest) -> PromptView {
     let unusual_origin = matches!(request.origin, Origin::Forwarded { .. } | Origin::Unknown);
     let unrecognized = matches!(request.action, Action::SshUnrecognized);
-    let loosening = matches!(&request.action, Action::ChangePolicy { changes } if changes.iter().any(|change| change.loosens));
+    let loosening = match &request.action {
+        Action::ChangePolicy { changes } => changes.iter().any(|change| change.loosens),
+        // The daemon asks about a reload only when it loosens something.
+        Action::ReloadConfiguration { .. } => true,
+        _ => false,
+    };
     let emblem = if unusual_origin || unrecognized || loosening {
         Emblem::Caution
     } else if matches!(request.subject, Subject::SshKey { .. }) {
@@ -104,9 +111,18 @@ pub fn describe(request: &PromptRequest) -> PromptView {
         Emblem::Vault
     };
 
-    // A policy edit is read change by change, before anything about who asked.
+    // A policy edit is read change by change, before anything about who asked; a reload
+    // key by key, each followed by its changes.
     let mut facts: Vec<Fact> = match &request.action {
         Action::ChangePolicy { changes } => changes.iter().map(policy_change_fact).collect(),
+        Action::ReloadConfiguration { keys, settings, .. } => keys
+            .iter()
+            .flat_map(|key| {
+                std::iter::once(reloaded_key_fact(key))
+                    .chain(key.changes.iter().map(policy_change_fact))
+            })
+            .chain(settings.iter().map(policy_change_fact))
+            .collect(),
         _ => Vec::new(),
     };
     facts.push(origin_fact(&request.origin));
@@ -125,7 +141,7 @@ pub fn describe(request: &PromptRequest) -> PromptView {
         subject: subject_line(&request.subject),
         emblem,
         facts,
-        warning: warning(&request.origin, unrecognized, loosening),
+        warning: warning(&request.origin, &request.action, unrecognized, loosening),
         secret_label: secret_label(request),
         secret_shown: request.ask == Ask::Code,
         retention,
@@ -135,6 +151,7 @@ pub fn describe(request: &PromptRequest) -> PromptView {
             Action::Login => "Log in",
             Action::Reveal => "Reveal",
             Action::ChangePolicy { .. } => "Save",
+            Action::ReloadConfiguration { .. } => "Load",
             _ => "Allow",
         },
         decline_label: decline_label(&request.action),
@@ -166,31 +183,60 @@ fn headline(action: &Action, subject: &Subject) -> String {
             Subject::VaultField { item, field } => {
                 format!("Reveal the {field} of \u{201c}{item}\u{201d}?")
             }
-            Subject::Vault { .. } => "Reveal the vault?".into(),
+            Subject::Vault { .. } | Subject::Configuration { .. } => "Reveal the vault?".into(),
         },
         Action::Unlock => match subject {
             Subject::SshKey { name, .. } => format!("Unlock the key {name}?"),
             Subject::VaultField { item, .. } => format!("Unlock {item}?"),
-            Subject::Vault { .. } => "Unlock the vault?".into(),
+            Subject::Vault { .. } | Subject::Configuration { .. } => "Unlock the vault?".into(),
         },
         Action::Login => match subject {
             Subject::Vault { server, .. } => format!("Log in to {server}?"),
-            Subject::SshKey { .. } | Subject::VaultField { .. } => "Log in?".into(),
+            Subject::SshKey { .. } | Subject::VaultField { .. } | Subject::Configuration { .. } => {
+                "Log in?".into()
+            }
         },
         Action::ChangePolicy { .. } => match subject {
             Subject::SshKey { name, .. } => format!("Change the policy of {name}?"),
-            Subject::VaultField { .. } | Subject::Vault { .. } => "Change a policy?".into(),
+            Subject::VaultField { .. } | Subject::Vault { .. } | Subject::Configuration { .. } => {
+                "Change a policy?".into()
+            }
         },
+        Action::ReloadConfiguration { keys, settings, .. } => {
+            match (keys.as_slice(), settings.is_empty()) {
+                ([key], true) => format!("Load a configuration that loosens {}?", key.name),
+                ([], false) => "Load a configuration that loosens the agent's settings?".into(),
+                _ => "Load a configuration that loosens several keys or settings?".into(),
+            }
+        }
     }
 }
 
-/// The word on the button that refuses. Unlocking, logging in and editing a policy are
-/// things the user set out to do, so there is nobody to deny.
+/// The word on the button that refuses. Unlocking, logging in, editing a policy and
+/// loading the configuration are things the user set out to do, so there is nobody to
+/// deny.
 fn decline_label(action: &Action) -> &'static str {
     match action {
-        Action::Unlock | Action::Login | Action::ChangePolicy { .. } => "Cancel",
+        Action::Unlock
+        | Action::Login
+        | Action::ChangePolicy { .. }
+        | Action::ReloadConfiguration { .. } => "Cancel",
         _ => "Deny",
     }
+}
+
+/// The line that opens the changes of one key of a reload: its name and where it lives.
+fn reloaded_key_fact(key: &KeyPolicyChanges) -> Fact {
+    let place = match key.source {
+        KeySource::File => "key file",
+        KeySource::Vault => "vault",
+    };
+    let value = if key.added {
+        format!("{} \u{b7} {place} \u{b7} new, compared with the defaults", key.name)
+    } else {
+        format!("{} \u{b7} {place}", key.name)
+    };
+    Fact { label: "Key", value, caution: false }
 }
 
 /// One setting of a policy edit: what it was and what it becomes, in words. A loosening
@@ -204,6 +250,11 @@ fn policy_change_fact(change: &PolicyChange) -> Fact {
         "origins" => "Answers",
         "prompt" => "Dialog",
         "burst" => "Burst",
+        "agent.burst" => "Burst lasts",
+        "vault.cli_gate" => "Vault reads",
+        "vault.lock_after" => "Vault idle",
+        "vault.relock_on" => "Vault locks",
+        "vault.clipboard_clear" => "Clipboard",
         _ => "Setting",
     };
     let value = format!(
@@ -229,14 +280,18 @@ fn policy_value_words(setting: &str, value: &str) -> String {
             .collect()
     };
     match (setting, value) {
-        ("gate", "none") => "no approval".into(),
-        ("gate", "confirm") => "one click per use".into(),
+        ("gate" | "vault.cli_gate", "none") => "no approval".into(),
+        ("gate" | "vault.cli_gate", "confirm") => "one click per use".into(),
         ("gate", "passphrase") => "passphrase every use".into(),
-        ("gate", "master") => "master password every use".into(),
+        ("gate" | "vault.cli_gate", "master") => "master password every use".into(),
         ("retain" | "max_retain", "never") => "not kept unlocked".into(),
         ("retain" | "max_retain", "session") => "until logout".into(),
-        ("retain" | "max_retain", duration) => retention_label(duration),
-        ("relock_on", events) => {
+        ("vault.lock_after", "never") => "never locks".into(),
+        (
+            "retain" | "max_retain" | "agent.burst" | "vault.lock_after" | "vault.clipboard_clear",
+            duration,
+        ) => retention_label(duration),
+        ("relock_on" | "vault.relock_on", events) => {
             let events = list(events);
             if events.is_empty() { "nothing".into() } else { events.join(", ").replace('-', " ") }
         }
@@ -271,6 +326,7 @@ fn subject_line(subject: &Subject) -> String {
         }
         Subject::VaultField { item, field } => format!("{item} \u{b7} {field}"),
         Subject::Vault { account, server } => format!("{account} \u{b7} {server}"),
+        Subject::Configuration { path } => path.clone(),
     }
 }
 
@@ -334,7 +390,7 @@ fn process_fact(process: &Process, origin: &Origin) -> Fact {
     Fact { label, value, caution: false }
 }
 
-fn warning(origin: &Origin, unrecognized: bool, loosening: bool) -> String {
+fn warning(origin: &Origin, action: &Action, unrecognized: bool, loosening: bool) -> String {
     let about_origin = match origin {
         Origin::Forwarded { .. } => Some(FORWARDED_WARNING),
         Origin::Unknown => Some(UNKNOWN_ORIGIN_WARNING),
@@ -342,6 +398,8 @@ fn warning(origin: &Origin, unrecognized: bool, loosening: bool) -> String {
     };
     let about_action = if unrecognized {
         Some(UNRECOGNIZED_WARNING)
+    } else if matches!(action, Action::ReloadConfiguration { .. }) {
+        Some(RELOAD_WARNING)
     } else {
         loosening.then_some(LOOSENING_WARNING)
     };
@@ -351,13 +409,19 @@ fn warning(origin: &Origin, unrecognized: bool, loosening: bool) -> String {
 fn secret_label(request: &PromptRequest) -> Option<String> {
     match request.ask {
         Ask::Confirm => None,
-        Ask::Passphrase => Some(match &request.subject {
-            Subject::SshKey { name, .. } => format!("Passphrase for {name}"),
-            Subject::VaultField { .. } | Subject::Vault { .. } => "Passphrase".to_owned(),
+        Ask::Passphrase => Some(match (&request.subject, &request.action) {
+            (Subject::SshKey { name, .. }, _)
+            | (
+                Subject::Configuration { .. },
+                Action::ReloadConfiguration { passphrase_of: Some(name), .. },
+            ) => format!("Passphrase for {name}"),
+            _ => "Passphrase".to_owned(),
         }),
         Ask::MasterPassword => Some(match &request.subject {
             Subject::Vault { account, .. } => format!("Master password for {account}"),
-            Subject::SshKey { .. } | Subject::VaultField { .. } => "Master password".to_owned(),
+            Subject::SshKey { .. } | Subject::VaultField { .. } | Subject::Configuration { .. } => {
+                "Master password".to_owned()
+            }
         }),
         Ask::Code => Some(match &request.code_source {
             Some(CodeSource::Authenticator) => "Code from your authenticator app".to_owned(),
@@ -972,6 +1036,136 @@ mod tests {
         assert_eq!(view.secret_label.as_deref(), Some("Passphrase for git-signing"));
         assert_eq!(view.emblem, Emblem::Caution);
         assert_eq!(view.facts[0].value, "passphrase every use → one click per use");
+    }
+
+    fn reload_request(
+        ask: Ask,
+        keys: Vec<KeyPolicyChanges>,
+        settings: Vec<PolicyChange>,
+        passphrase_of: Option<&str>,
+    ) -> PromptRequest {
+        PromptRequest {
+            ask,
+            action: Action::ReloadConfiguration {
+                keys,
+                settings,
+                passphrase_of: passphrase_of.map(str::to_owned),
+            },
+            subject: Subject::Configuration {
+                path: "C:\\Users\\ana\\chaveiro\\config.toml".into(),
+            },
+            retention: None,
+            process: Some(Process {
+                pid: 4242,
+                name: "chaveiro.exe".into(),
+                executable: None,
+                ancestors: vec!["pwsh.exe".into()],
+            }),
+            ..login_request()
+        }
+    }
+
+    fn reloaded_key(name: &str, added: bool, changes: Vec<PolicyChange>) -> KeyPolicyChanges {
+        KeyPolicyChanges {
+            name: name.into(),
+            fingerprint: "SHA256:abc".into(),
+            source: KeySource::File,
+            added,
+            changes,
+        }
+    }
+
+    #[test]
+    fn a_loosening_reload_lists_each_key_then_its_changes_and_starts_on_cancel() {
+        let view = describe(&reload_request(
+            Ask::Confirm,
+            vec![
+                reloaded_key(
+                    "work",
+                    false,
+                    vec![
+                        change("gate", "confirm", "none", true),
+                        change("relock_on", "[]", "[screen-lock]", false),
+                    ],
+                ),
+                reloaded_key("scratch", true, vec![change("gate", "confirm", "none", true)]),
+            ],
+            vec![change("vault.cli_gate", "confirm", "none", true)],
+            None,
+        ));
+
+        assert_eq!(view.headline, "Load a configuration that loosens several keys or settings?");
+        assert_eq!(view.subject, "C:\\Users\\ana\\chaveiro\\config.toml");
+        assert_eq!(view.emblem, Emblem::Caution);
+        assert_eq!(view.warning, RELOAD_WARNING);
+        let lines: Vec<(&str, &str, bool)> =
+            view.facts.iter().map(|fact| (fact.label, fact.value.as_str(), fact.caution)).collect();
+        assert_eq!(
+            lines,
+            [
+                ("Key", "work · key file", false),
+                ("Approval", "one click per use → no approval", true),
+                ("Locks on", "nothing → screen lock", false),
+                ("Key", "scratch · key file · new, compared with the defaults", false),
+                ("Approval", "one click per use → no approval", true),
+                ("Vault reads", "one click per use → no approval", true),
+                ("From", "This computer", false),
+                ("Asked by", "chaveiro (pid 4242) ← pwsh", false),
+            ]
+        );
+        assert_eq!((view.approve_label, view.decline_label), ("Load", "Cancel"));
+        assert_eq!(view.secret_label, None);
+        assert!(view.starts_on_deny(), "(loosening reload): expected Enter to cancel");
+    }
+
+    #[test]
+    fn a_reload_that_needs_a_secret_names_whose_it_is() {
+        let key = || reloaded_key("work", false, vec![change("gate", "passphrase", "none", true)]);
+        let passphrase =
+            describe(&reload_request(Ask::Passphrase, vec![key()], Vec::new(), Some("work")));
+        assert_eq!(passphrase.headline, "Load a configuration that loosens work?");
+        assert_eq!(passphrase.secret_label.as_deref(), Some("Passphrase for work"));
+        let master = describe(&reload_request(Ask::MasterPassword, vec![key()], Vec::new(), None));
+        assert_eq!(master.secret_label.as_deref(), Some("Master password"));
+    }
+
+    #[test]
+    fn the_settings_of_a_reload_read_in_words() {
+        let cases = [
+            (change("agent.burst", "30s", "5m", true), ("Burst lasts", "30 s → 5 min")),
+            (
+                change("vault.lock_after", "15m", "never", true),
+                ("Vault idle", "15 min → never locks"),
+            ),
+            (
+                change("vault.relock_on", "[screen-lock, suspend]", "[]", true),
+                ("Vault locks", "screen lock, suspend → nothing"),
+            ),
+            (change("vault.clipboard_clear", "30s", "2m", true), ("Clipboard", "30 s → 2 min")),
+            (
+                change("vault.cli_gate", "master", "confirm", true),
+                ("Vault reads", "master password every use → one click per use"),
+            ),
+        ];
+        for (setting, (label, value)) in cases {
+            let fact = policy_change_fact(&setting);
+            assert_eq!(
+                (fact.label, fact.value.as_str()),
+                (label, value),
+                "({}): expected {label}: {value} | received: {fact:?}",
+                setting.setting
+            );
+        }
+        let only_settings = describe(&reload_request(
+            Ask::Confirm,
+            Vec::new(),
+            vec![change("agent.burst", "30s", "5m", true)],
+            None,
+        ));
+        assert_eq!(
+            only_settings.headline,
+            "Load a configuration that loosens the agent's settings?"
+        );
     }
 
     #[test]

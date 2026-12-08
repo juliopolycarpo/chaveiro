@@ -39,7 +39,25 @@ setting that changes, its value before and after, and whether the change loosens
 
 A prompter should mark a loosening change and start on its refusing button. The action
 came after the first release of version 1: a prompter that does not know it fails to read
-the request, and the edit is denied. Any program that honors the contract can replace
+the request, and the edit is denied.
+
+The `reload-configuration` action, with the `configuration` subject, asks to approve a
+configuration file that was edited and loosens one or more keys or settings. Each key
+carries all its changes; `added` marks a key the daemon did not serve before, compared
+with the defaults. `passphrase-of` names the key whose passphrase an `ask` of
+`passphrase` wants:
+
+```json
+{"type":"reload-configuration",
+ "keys":[{"name":"work","fingerprint":"SHA256:...","source":"file","changes":[
+   {"setting":"gate","from":"confirm","to":"none","loosens":true}]}],
+ "settings":[{"setting":"vault.cli_gate","from":"confirm","to":"none","loosens":true}],
+ "passphrase-of":"work"}
+```
+
+It came later than `change-policy`, with the same rule: a prompter that does not know the
+action or the subject fails to read the request, and the reload is denied. Any program
+that honors the contract can replace
 the stock prompter: a GNOME Shell system prompt, a Win32 dialog, a terminal UI.
 
 The crate holds the serde types and the line framing, nothing else.

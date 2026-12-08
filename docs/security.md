@@ -52,6 +52,14 @@ Refused always:
   from the configuration only.
 - A fourth passphrase attempt in one dialog, or in one question in a terminal.
 
+### The dialog and the keyboard
+
+On Windows the dialog takes the keyboard only for a request you are waiting for: the
+window in front belongs to the program that asked, to one that started it, or shows its
+console. Otherwise it opens on top and waits for a click, so a request from the background
+cannot catch what you are typing elsewhere. There is no pause for input after the dialog
+takes the keyboard: a key pressed in the instant it appears reaches it.
+
 ### After you say no
 
 One dialog is open at a time, and every other request waits behind it. A program that asks

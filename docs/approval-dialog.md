@@ -52,9 +52,11 @@ fingerprint.
   signing every commit). The grant is tied to the key and the origin.
 - No answer within `prompt_timeout` is a denial. The deny button counts down the last 15 s.
 - The window opens on the monitor you are working on and stays above other windows. On
-  Windows it takes the keyboard only when the program in front is the one that asked, or one
-  that started it: a request out of the background waits for a click and cannot catch what
-  you are typing elsewhere.
+  Windows it takes the keyboard only when the program in front is the one that asked, one
+  that started it, or the window that shows the asking program's console (Windows Terminal
+  as the default terminal, for a shell started from Explorer or Run): a request out of the
+  background waits for a click and cannot catch what you are typing elsewhere. A request
+  from WSL waits for a click too, since Windows cannot tell which terminal it came from.
 - On Linux, an agent that started before the desktop (a service at login) finds the display
   when a dialog is due: from what the session imported into the systemd user manager
   (`DISPLAY`, `WAYLAND_DISPLAY`, `XAUTHORITY`), or else from the Wayland and X11 sockets of

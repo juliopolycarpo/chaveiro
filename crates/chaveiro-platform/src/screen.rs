@@ -84,6 +84,26 @@ pub fn foreground_process_id() -> Option<u32> {
     }
 }
 
+/// True when the console `process` is attached to is shown in the window in front: a classic
+/// console window, or the window of the terminal that hosts it.
+///
+/// A console program started from Explorer, Run or a shortcut while Windows Terminal is the
+/// default terminal has no terminal among its parents (`ssh` → `cmd.exe` → `explorer.exe`),
+/// yet the user is typing in that terminal's window. `false` when `process` has no console,
+/// is gone, or on systems without consoles in windows.
+#[must_use]
+pub fn console_is_in_front(process: u32) -> bool {
+    #[cfg(windows)]
+    {
+        windows::console_is_in_front(process)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = process;
+        false
+    }
+}
+
 /// Gives the keyboard to the window this process has on screen, and reports whether it now
 /// has it.
 ///
@@ -114,6 +134,12 @@ mod tests {
     fn foreground_process_is_a_real_process_when_there_is_one() {
         // Whether a window has the keyboard depends on the desktop; a process id never is 0.
         assert_ne!(foreground_process_id(), Some(0));
+    }
+
+    #[test]
+    fn process_that_does_not_exist_has_no_console_in_front() {
+        // u32::MAX is no process id: there is no console to attach to, desktop or not.
+        assert!(!console_is_in_front(u32::MAX));
     }
 
     #[test]

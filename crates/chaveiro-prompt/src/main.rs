@@ -167,7 +167,7 @@ fn ask(request_file: Option<&Path>) -> Result<(), String> {
     dialog.show_time_left(timeout.saturating_sub(received.elapsed()));
 
     // Runs on the first turn of the event loop, when the window exists.
-    let requester = request.process.as_ref().map(|process| process.pid);
+    let requester = attention::requester_to_follow(&request);
     Timer::single_shot(Duration::ZERO, move || {
         if requester.is_some_and(user_is_waiting_for) {
             // The window stays on top either way; without the keyboard it waits for a click.
@@ -194,6 +194,7 @@ fn user_is_waiting_for(requester: u32) -> bool {
         screen::foreground_process_id(),
         requester,
         ancestors.iter().map(|ancestor| ancestor.process_id),
+        screen::console_is_in_front(requester),
     )
 }
 

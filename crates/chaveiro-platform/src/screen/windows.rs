@@ -11,6 +11,7 @@ use windows_sys::Win32::Graphics::Gdi::{
     GetMonitorInfoW, HMONITOR, MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromPoint,
     MonitorFromWindow,
 };
+use windows_sys::Win32::System::Console::{AttachConsole, FreeConsole, GetConsoleWindow};
 use windows_sys::Win32::System::Threading::GetCurrentProcessId;
 use windows_sys::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
@@ -18,8 +19,8 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     SendInput, VK_MENU,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GetClassNameW, GetCursorPos, GetForegroundWindow, GetWindowThreadProcessId,
-    IsWindowVisible, SetForegroundWindow,
+    EnumWindows, GA_ROOTOWNER, GetAncestor, GetClassNameW, GetCursorPos, GetForegroundWindow,
+    GetWindowThreadProcessId, IsWindowVisible, SetForegroundWindow,
 };
 use windows_sys::core::BOOL;
 
@@ -39,6 +40,52 @@ pub(super) fn foreground_process_id() -> Option<u32> {
         return None;
     }
     process_of(foreground)
+}
+
+pub(super) fn console_is_in_front(process: u32) -> bool {
+    // SAFETY: the call takes no arguments and returns a window handle or null.
+    let foreground = unsafe { GetForegroundWindow() };
+    if foreground.is_null() {
+        return false;
+    }
+    console_window_of(process).is_some_and(|console| root_owner(console) == root_owner(foreground))
+}
+
+/// Undoes [`AttachConsole`] when it goes out of scope, on every path.
+struct AttachedConsole;
+
+impl Drop for AttachedConsole {
+    fn drop(&mut self) {
+        // SAFETY: the value exists only after a successful `AttachConsole`, so this process
+        // has a console to leave.
+        unsafe { FreeConsole() };
+    }
+}
+
+/// The window of the console `process` is attached to, read by attaching to that console
+/// for the moment it takes to ask.
+///
+/// For a console that Windows Terminal hosts this is the hidden pseudo-console window, which
+/// the terminal owns by its own window: that is the link from a shell to the terminal that
+/// `ssh` → `cmd.exe` → `explorer.exe` lacks in the chain of parents. `None` when the process
+/// has no console, is gone, or when this process already has a console (a process attaches
+/// to one at a time; the dialog is built without a console in release).
+fn console_window_of(process: u32) -> Option<HWND> {
+    // SAFETY: the call takes a process id and fails cleanly for one that has no console.
+    if unsafe { AttachConsole(process) } == 0 {
+        return None;
+    }
+    let _attached = AttachedConsole;
+    // SAFETY: the call takes no arguments and returns a window handle or null.
+    let console = unsafe { GetConsoleWindow() };
+    (!console.is_null()).then_some(console)
+}
+
+/// The window that owns `window` through any number of owner links, or `window` itself.
+fn root_owner(window: HWND) -> HWND {
+    // SAFETY: `window` came from the system; one that closed meanwhile makes the call return
+    // null, which compares unequal to every live window.
+    unsafe { GetAncestor(window, GA_ROOTOWNER) }
 }
 
 pub(super) fn take_keyboard() -> bool {

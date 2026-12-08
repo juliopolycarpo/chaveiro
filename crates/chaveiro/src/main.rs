@@ -9,15 +9,38 @@ use std::process::ExitCode;
 
 use chaveiro::cli::{self, Command};
 use chaveiro::render::{self, Style};
+use chaveiro::terminal_prompt::TerminalPrompter;
 use chaveiro::{autostart, run};
 use chaveiro_platform::ipc::Stream;
 use chaveiro_platform::paths::Paths;
-use chaveiro_proto::Client;
+use chaveiro_platform::terminal::{self, ControllingTerminal};
+use chaveiro_platform::termination::on_termination;
+use chaveiro_proto::{Client, TerminalAnswer, TerminalAsk};
 
 /// Exit status for a command line that was not understood.
 const EXIT_USAGE: u8 = 2;
 /// Exit status when the agent is not running.
 const EXIT_NOT_RUNNING: u8 = 3;
+/// Exit status after Ctrl+C or another request to end, as shells report `SIGINT`.
+const EXIT_INTERRUPTED: u8 = 130;
+
+/// The terminal to answer the agent in, when `command` may be asked something and the
+/// program has a controlling terminal. Standard input does not matter: it may be a pipe.
+fn terminal_for(command: &Command) -> Option<TerminalPrompter<ControllingTerminal>> {
+    if !run::may_ask_for_a_secret(command) {
+        return None;
+    }
+    let device = ControllingTerminal::open().ok()?;
+    // Ctrl+C at a prompt ends the program from another thread, with echo still off:
+    // turn it back on first. Without that guarantee the terminal is not used at all.
+    on_termination(|_| {
+        terminal::restore_after_termination();
+        eprintln!();
+        std::process::exit(i32::from(EXIT_INTERRUPTED));
+    })
+    .ok()?;
+    Some(TerminalPrompter::new(device))
+}
 
 /// Colors when a person is reading: a terminal, and no `NO_COLOR` (<https://no-color.org>).
 /// The classic Windows console shows escape sequences as text unless a program switches
@@ -106,7 +129,13 @@ fn main() -> ExitCode {
     // What to read on the side goes to stderr: stdout is the command's answer, which for
     // `vault get` is a value meant for a pipe.
     let mut notice = |text: &str| eprintln!("{text}");
-    match run::execute(&command, &mut Client::new(stream), style, &mut notice) {
+    let mut prompter = terminal_for(&command);
+    let has_terminal = prompter.is_some();
+    let mut answer = |ask: &TerminalAsk| {
+        prompter.as_mut().map_or(TerminalAnswer::Refused, |prompter| prompter.answer(ask))
+    };
+    let terminal: Option<run::TerminalAnswerer<'_>> = has_terminal.then_some(&mut answer);
+    match run::execute(&command, &mut Client::new(stream), style, &mut notice, terminal) {
         Ok(text) => print(&text),
         Err(failure) => {
             eprintln!("chaveiro: {failure}");

@@ -9,6 +9,7 @@ license.workspace = true
 publish = false
 
 [dependencies]
+chaveiro-core = { workspace = true }
 chaveiro-platform = { workspace = true }
 chaveiro-proto = { workspace = true }
 lexopt = { workspace = true }

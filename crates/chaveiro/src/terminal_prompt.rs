@@ -1,0 +1,272 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+//! Answering the agent's questions in the terminal the command runs in.
+//!
+//! The agent asks here only when no dialog can open, and only for something typed: a
+//! passphrase, the master password, a login code. Each answer is read from the terminal
+//! device itself, so a pipe on standard input is never taken for the user, and the
+//! secret never shows: only a login code is echoed, since it is short-lived and easy to
+//! mistype.
+
+use chaveiro_platform::terminal::{Echo, TerminalDevice, read_line};
+use chaveiro_proto::{
+    SecretText, TerminalAnswer, TerminalAsk, TerminalCodeSource, TerminalSecret, TerminalSubject,
+};
+
+/// Asks on `device` what the agent wants to know.
+pub struct TerminalPrompter<D> {
+    device: D,
+}
+
+impl<D: TerminalDevice> TerminalPrompter<D> {
+    /// Asks on `device`.
+    pub const fn new(device: D) -> Self {
+        Self { device }
+    }
+
+    /// Shows `ask` and reads the answer. End of input (Ctrl+D) and an ask this program
+    /// does not understand are refusals.
+    pub fn answer(&mut self, ask: &TerminalAsk) -> TerminalAnswer {
+        if let Some(rejected) = &ask.rejected {
+            // The answer was typed already; failing to say why it was refused changes
+            // nothing about what to do next.
+            let _ = self.device.write_text(&format!("{rejected}\n"));
+        }
+        let Some(prompt) = prompt_for(ask) else {
+            let _ = self.device.write_text(
+                "The agent asks for something this chaveiro does not know how to ask. \
+                 Update chaveiro, or answer in the agent's dialog.\n",
+            );
+            return TerminalAnswer::Refused;
+        };
+        let echo = if ask.ask == TerminalSecret::Code { Echo::Shown } else { Echo::Hidden };
+        match read_line(&mut self.device, &prompt, echo) {
+            Ok(Some(mut line)) => {
+                // Moved, not copied: the line's buffer becomes the answer's, which is
+                // wiped when it is dropped.
+                TerminalAnswer::Secret { secret: SecretText::new(std::mem::take(&mut *line)) }
+            }
+            Ok(None) => {
+                let _ = self.device.write_text("\n");
+                TerminalAnswer::Refused
+            }
+            Err(error) => {
+                let _ = self.device.write_text(&format!(
+                    "(terminal): expected a line of text | received: {error}\n"
+                ));
+                TerminalAnswer::Refused
+            }
+        }
+    }
+}
+
+/// The prompt for `ask`. `None` for a secret of a kind this program does not know, as a
+/// newer agent may send: it cannot tell whether the answer may show.
+fn prompt_for(ask: &TerminalAsk) -> Option<String> {
+    let prompt = match (ask.ask, &ask.subject) {
+        (TerminalSecret::Other, _) => return None,
+        (TerminalSecret::Passphrase, TerminalSubject::SshKey { name, fingerprint, algorithm }) => {
+            format!("Passphrase for SSH key {name} ({algorithm} {fingerprint}): ")
+        }
+        (TerminalSecret::Passphrase, _) => "Passphrase: ".to_owned(),
+        (TerminalSecret::MasterPassword, TerminalSubject::Vault { account, server }) => {
+            format!("Master password for {account} on {server}: ")
+        }
+        (TerminalSecret::MasterPassword, TerminalSubject::VaultField { item, field }) => {
+            format!("Master password, to read the {field} of {item}: ")
+        }
+        (TerminalSecret::MasterPassword, _) => "Master password: ".to_owned(),
+        (TerminalSecret::Code, _) => match &ask.code_source {
+            Some(TerminalCodeSource::Authenticator) => {
+                "Code from your authenticator app: ".to_owned()
+            }
+            Some(TerminalCodeSource::Email { address: Some(address) }) => {
+                format!("Code from the email sent to {address}: ")
+            }
+            Some(TerminalCodeSource::Email { address: None }) => {
+                "Code from the email the server sent: ".to_owned()
+            }
+            Some(TerminalCodeSource::NewDevice) => {
+                "Code from the email the server sent to confirm this device: ".to_owned()
+            }
+            Some(TerminalCodeSource::Other) | None => "Login code: ".to_owned(),
+        },
+    };
+    Some(prompt)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::VecDeque;
+    use std::io;
+
+    use super::*;
+
+    /// A terminal that types `typed` and records what was shown and whether input was
+    /// hidden while it was read.
+    #[derive(Default)]
+    struct ScriptedTerminal {
+        typed: VecDeque<u8>,
+        shown: String,
+        hidden: bool,
+        read_while_hidden: Vec<bool>,
+    }
+
+    impl ScriptedTerminal {
+        fn typing(text: &str) -> Self {
+            Self { typed: text.bytes().collect(), ..Self::default() }
+        }
+    }
+
+    impl TerminalDevice for ScriptedTerminal {
+        fn write_text(&mut self, text: &str) -> io::Result<()> {
+            self.shown.push_str(text);
+            Ok(())
+        }
+
+        fn hide_input(&mut self) -> io::Result<()> {
+            self.hidden = true;
+            Ok(())
+        }
+
+        fn restore_input(&mut self) -> io::Result<()> {
+            self.hidden = false;
+            Ok(())
+        }
+
+        fn read_input(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+            self.read_while_hidden.push(self.hidden);
+            let Some(byte) = self.typed.pop_front() else { return Ok(0) };
+            let Some(slot) = buffer.first_mut() else { return Ok(0) };
+            *slot = byte;
+            Ok(1)
+        }
+    }
+
+    fn ask(secret: TerminalSecret, subject: TerminalSubject) -> TerminalAsk {
+        TerminalAsk {
+            ask: secret,
+            action: chaveiro_proto::TerminalAction::Unlock,
+            subject,
+            code_source: None,
+            rejected: None,
+        }
+    }
+
+    fn work_key() -> TerminalSubject {
+        TerminalSubject::SshKey {
+            name: "work".into(),
+            fingerprint: "SHA256:abc".into(),
+            algorithm: "ED25519".into(),
+        }
+    }
+
+    fn typed_secret(answer: &TerminalAnswer) -> Option<&str> {
+        match answer {
+            TerminalAnswer::Secret { secret } => Some(secret.expose()),
+            TerminalAnswer::Refused => None,
+        }
+    }
+
+    #[test]
+    fn a_passphrase_is_read_hidden_after_the_reason_the_last_one_failed() {
+        let mut prompter = TerminalPrompter::new(ScriptedTerminal::typing("s3cret\n"));
+        let again = TerminalAsk {
+            rejected: Some("Wrong passphrase. Try again.".into()),
+            ..ask(TerminalSecret::Passphrase, work_key())
+        };
+
+        let answer = prompter.answer(&again);
+
+        assert_eq!(typed_secret(&answer), Some("s3cret"));
+        let device = &prompter.device;
+        assert_eq!(
+            device.shown,
+            "Wrong passphrase. Try again.\nPassphrase for SSH key work (ED25519 SHA256:abc): \n"
+        );
+        assert!(
+            device.read_while_hidden.iter().all(|hidden| *hidden),
+            "(passphrase): expected every read with echo off"
+        );
+        assert!(!device.hidden, "(after the read): expected echo back on");
+    }
+
+    #[test]
+    fn a_login_code_shows_as_it_is_typed_and_names_where_it_comes_from() {
+        let mut prompter = TerminalPrompter::new(ScriptedTerminal::typing("123456\n"));
+        let code = TerminalAsk {
+            code_source: Some(TerminalCodeSource::Email {
+                address: Some("a***@example.com".into()),
+            }),
+            ..ask(
+                TerminalSecret::Code,
+                TerminalSubject::Vault {
+                    account: "ana@example.com".into(),
+                    server: "https://vault.example.com".into(),
+                },
+            )
+        };
+
+        let answer = prompter.answer(&code);
+
+        assert_eq!(typed_secret(&answer), Some("123456"));
+        assert_eq!(prompter.device.shown, "Code from the email sent to a***@example.com: ");
+        assert!(prompter.device.read_while_hidden.iter().all(|hidden| !hidden));
+    }
+
+    #[test]
+    fn end_of_input_or_an_unknown_ask_is_a_refusal() {
+        let mut prompter = TerminalPrompter::new(ScriptedTerminal::typing(""));
+        let answer = prompter.answer(&ask(TerminalSecret::Passphrase, work_key()));
+        assert_eq!(answer, TerminalAnswer::Refused);
+        assert!(!prompter.device.hidden);
+
+        let mut prompter = TerminalPrompter::new(ScriptedTerminal::typing("typed\n"));
+        let answer = prompter.answer(&ask(TerminalSecret::Other, work_key()));
+        assert_eq!(answer, TerminalAnswer::Refused);
+        assert!(prompter.device.read_while_hidden.is_empty(), "(unknown ask): expected no read");
+        assert!(
+            prompter.device.shown.contains("Update chaveiro"),
+            "received: {}",
+            prompter.device.shown
+        );
+    }
+
+    #[test]
+    fn each_question_has_a_prompt_that_says_what_it_is_for() {
+        let vault = TerminalSubject::Vault {
+            account: "ana@example.com".into(),
+            server: "https://vault.example.com".into(),
+        };
+        let field = TerminalSubject::VaultField { item: "GitHub".into(), field: "password".into() };
+        let code = |source| TerminalAsk {
+            code_source: source,
+            ..ask(TerminalSecret::Code, TerminalSubject::Other)
+        };
+        let cases = [
+            (
+                ask(TerminalSecret::MasterPassword, vault),
+                "Master password for ana@example.com on https://vault.example.com: ",
+            ),
+            (
+                ask(TerminalSecret::MasterPassword, field),
+                "Master password, to read the password of GitHub: ",
+            ),
+            (ask(TerminalSecret::MasterPassword, TerminalSubject::Other), "Master password: "),
+            (ask(TerminalSecret::Passphrase, TerminalSubject::Other), "Passphrase: "),
+            (code(Some(TerminalCodeSource::Authenticator)), "Code from your authenticator app: "),
+            (
+                code(Some(TerminalCodeSource::Email { address: None })),
+                "Code from the email the server sent: ",
+            ),
+            (
+                code(Some(TerminalCodeSource::NewDevice)),
+                "Code from the email the server sent to confirm this device: ",
+            ),
+            (code(None), "Login code: "),
+        ];
+        for (asked, expected) in cases {
+            assert_eq!(prompt_for(&asked).as_deref(), Some(expected), "received for {asked:?}");
+        }
+    }
+}

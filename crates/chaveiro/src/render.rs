@@ -130,7 +130,12 @@ pub fn status(style: Style, status: &DaemonStatus) -> String {
         format!(
             "{}  {}",
             status.prompter,
-            style.paint(Tone::Warning, "(cannot ask: requests that need an approval are refused)")
+            style.paint(
+                Tone::Warning,
+                "(no dialog can open: signatures that need an approval are refused; \
+                 `chaveiro ssh unlock <key>` asks in this terminal, and a key with \
+                 gate = \"none\" then signs unattended)"
+            )
         )
     };
     let mut rows = vec![("keys", keys)];
@@ -399,7 +404,20 @@ pub fn audit_table(style: Style, records: &[AuditRecord]) -> String {
             (by.unwrap_or_else(dash), Some(Tone::Dim)),
         ]);
     }
-    table(style, &rows)
+    let mut out = table(style, &rows);
+    let refused_for_want_of_a_dialog = records.iter().any(|record| {
+        record.event.action == AuditAction::Sign
+            && record.event.outcome == AuditOutcome::Refused
+            && record.event.reason.as_deref() == Some("no-prompter")
+    });
+    if refused_for_want_of_a_dialog {
+        out.push_str(&style.paint(
+            Tone::Dim,
+            "\nno-prompter: no dialog could open. `chaveiro ssh unlock <key>` asks for the \
+             passphrase in a terminal; a key with gate = \"none\" then signs unattended.\n",
+        ));
+    }
+    out
 }
 
 /// `chaveiro log --json`: the records as JSON Lines, the format of the log file.
@@ -421,6 +439,25 @@ pub fn locked(key: Option<&str>, locked: u32) -> String {
         (None, 0) => "No key was unlocked.\n".to_owned(),
         (None, 1) => "Locked 1 key.\n".to_owned(),
         (None, locked) => format!("Locked {locked} keys.\n"),
+    }
+}
+
+/// `chaveiro ssh unlock`.
+#[must_use]
+pub fn ssh_unlocked(key: &str, already: bool, remaining_seconds: Option<u64>) -> String {
+    match (already, remaining_seconds) {
+        (true, Some(seconds)) => {
+            format!("{key} was already unlocked, for {} more.\n", human_duration(seconds))
+        }
+        (true, None) => format!("{key} was already unlocked, until it is locked.\n"),
+        (false, Some(0)) => format!(
+            "The passphrase of {key} was right, but the dialog chose to keep it for no time: \
+             it is locked again.\n"
+        ),
+        (false, Some(seconds)) => {
+            format!("Unlocked {key} for {}.\n", human_duration(seconds))
+        }
+        (false, None) => format!("Unlocked {key} until it is locked.\n"),
     }
 }
 
@@ -798,6 +835,21 @@ mod tests {
     }
 
     #[test]
+    fn ssh_unlock_says_for_how_long_the_key_is_kept() {
+        assert_eq!(ssh_unlocked("work", false, Some(3600)), "Unlocked work for 1h.\n");
+        assert_eq!(ssh_unlocked("work", false, None), "Unlocked work until it is locked.\n");
+        assert!(ssh_unlocked("work", false, Some(0)).ends_with("it is locked again.\n"));
+        assert_eq!(
+            ssh_unlocked("work", true, Some(5400)),
+            "work was already unlocked, for 1h 30m more.\n"
+        );
+        assert_eq!(
+            ssh_unlocked("work", true, None),
+            "work was already unlocked, until it is locked.\n"
+        );
+    }
+
+    #[test]
     fn status_points_out_what_does_not_work() {
         let broken = DaemonStatus {
             keys: 1,
@@ -813,7 +865,13 @@ mod tests {
         let text = status(Style::PLAIN, &broken);
         assert!(text.contains("  keys      1 served, all locked\n"), "received:\n{text}");
         assert!(text.contains("  wsl       \\\\.\\pipe\\chaveiro-ana-wsl\n"), "received:\n{text}");
-        assert!(text.contains("(cannot ask: requests that need an approval are refused)"));
+        assert!(
+            text.contains(
+                "(no dialog can open: signatures that need an approval are refused; \
+                 `chaveiro ssh unlock <key>` asks in this terminal"
+            ),
+            "received:\n{text}"
+        );
         assert!(
             text.ends_with(
                 "\nproblems\n  old  (key file): expected a readable file | received: not found\n"
@@ -936,6 +994,21 @@ mod tests {
              12-07 18:00:00  allowed  lock  -     -                                 -                           screen-lock         -\n"
         );
         assert_eq!(audit_table(Style::PLAIN, &[]), "The audit log is empty.\n");
+    }
+
+    #[test]
+    fn a_log_with_signatures_refused_for_want_of_a_dialog_says_what_to_do() {
+        let mut with_headless = records();
+        with_headless[1].event.reason = Some("no-prompter".into());
+        let text = audit_table(Style::PLAIN, &with_headless);
+        assert!(
+            text.ends_with(
+                "\nno-prompter: no dialog could open. `chaveiro ssh unlock <key>` asks for the \
+                 passphrase in a terminal; a key with gate = \"none\" then signs unattended.\n"
+            ),
+            "received:\n{text}"
+        );
+        assert!(!audit_table(Style::PLAIN, &records()).contains("no-prompter:"));
     }
 
     #[test]

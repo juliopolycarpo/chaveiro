@@ -6,6 +6,7 @@
 //! - [`cli`]: the command line.
 //! - [`run`]: carrying out a command against the daemon.
 //! - [`render`]: the daemon's answers as text.
+//! - [`terminal_prompt`]: answering the agent's questions in the terminal.
 
 #![forbid(unsafe_code)]
 
@@ -13,3 +14,4 @@ pub mod autostart;
 pub mod cli;
 pub mod render;
 pub mod run;
+pub mod terminal_prompt;

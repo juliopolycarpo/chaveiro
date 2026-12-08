@@ -6,7 +6,8 @@ use std::fmt;
 use std::io::{Read, Write};
 
 use chaveiro_proto::{
-    CallError, Client, ControlError, ErrorCode, Request, Response, VaultFieldValue, VaultState,
+    CallError, Client, ControlError, ErrorCode, Request, Response, SshKeyState, TerminalAnswer,
+    TerminalAsk, VaultFieldValue, VaultState,
 };
 use zeroize::Zeroizing;
 
@@ -75,21 +76,76 @@ pub const UNLOCK_NOTICE: &str = "Type the master password in the chaveiro dialog
 pub const LOGIN_NOTICE: &str = "Type the master password in the chaveiro dialog. \
                                 It asks for a code next if the account needs one.";
 
+/// Answers the agent's questions in the terminal: see [`Client::call_answering`].
+pub type TerminalAnswerer<'a> = &'a mut dyn FnMut(&TerminalAsk) -> TerminalAnswer;
+
+/// Whether `command` may make the agent ask for something typed, and so is worth
+/// offering the terminal to.
+#[must_use]
+pub const fn may_ask_for_a_secret(command: &Command) -> bool {
+    matches!(
+        command,
+        Command::SshUnlock { .. }
+            | Command::VaultUnlock
+            | Command::VaultLogin { .. }
+            | Command::VaultList { .. }
+            | Command::VaultGet { .. }
+    )
+}
+
+/// Whether a question of the agent goes to its dialog. Always, without a terminal to
+/// offer: the dialog is then the only way, and the request says so if it cannot open.
+/// With one, only when the agent says a dialog can open; otherwise the terminal shows
+/// its own prompt.
+fn the_dialog_asks<S: Read + Write>(
+    client: &mut Client<S>,
+    offers_terminal: bool,
+) -> Result<bool, Failure> {
+    if !offers_terminal {
+        return Ok(true);
+    }
+    match client.call(&Request::Status)? {
+        Response::Status(status) => Ok(status.prompter_available),
+        _ => Err(Failure::UnexpectedAnswer { request: "status" }),
+    }
+}
+
 /// Asks the daemon how the vault is, and when it is locked tells the user that the
 /// request about to be sent opens the dialog for the master password.
 fn announce_a_locked_vault<S: Read + Write>(
     client: &mut Client<S>,
     notice: &mut dyn FnMut(&str),
+    offers_terminal: bool,
 ) -> Result<(), Failure> {
     match client.call(&Request::VaultStatus)? {
         Response::Vault(vault) => {
-            if vault.state == VaultState::Locked {
+            if vault.state == VaultState::Locked && the_dialog_asks(client, offers_terminal)? {
                 notice(UNLOCK_NOTICE);
             }
             Ok(())
         }
         _ => Err(Failure::UnexpectedAnswer { request: "vault-status" }),
     }
+}
+
+/// Asks the daemon whether key `key` is locked, and when it is tells the user that the
+/// request about to be sent opens the dialog for its passphrase. An unknown key is left
+/// to the request to report.
+fn announce_a_locked_key<S: Read + Write>(
+    client: &mut Client<S>,
+    key: &str,
+    notice: &mut dyn FnMut(&str),
+    offers_terminal: bool,
+) -> Result<(), Failure> {
+    let Response::SshKeys { keys } = client.call(&Request::SshKeys)? else {
+        return Err(Failure::UnexpectedAnswer { request: "ssh-keys" });
+    };
+    let locked =
+        keys.iter().any(|served| served.name == key && served.state == SshKeyState::Locked);
+    if locked && the_dialog_asks(client, offers_terminal)? {
+        notice(&format!("Type the passphrase of {key} in the chaveiro dialog."));
+    }
+    Ok(())
 }
 
 /// The value of a field and a newline, in a buffer that is wiped and never grows: a copy
@@ -104,7 +160,8 @@ fn value_line(field: &VaultFieldValue) -> Zeroizing<String> {
 
 /// Sends what `command` needs to the daemon and returns the text to print, in a buffer
 /// that is wiped: for `vault get` it is a secret. `notice` is given what the user should
-/// read on the side: that a dialog is about to open, how long a code lasts.
+/// read on the side: that a dialog is about to open, how long a code lasts. `terminal`,
+/// when there is one, answers what the agent asks in it.
 ///
 /// # Errors
 ///
@@ -115,11 +172,17 @@ pub fn execute<S: Read + Write>(
     client: &mut Client<S>,
     style: Style,
     notice: &mut dyn FnMut(&str),
+    terminal: Option<TerminalAnswerer<'_>>,
 ) -> Result<Zeroizing<String>, Failure> {
+    let offers_terminal = terminal.is_some() && may_ask_for_a_secret(command);
     let request = match command {
         Command::Status { .. } => Request::Status,
         Command::SshKeys { .. } => Request::SshKeys,
         Command::SshLock { key } => Request::SshLock { key: key.clone() },
+        Command::SshUnlock { key, keep_for } => {
+            announce_a_locked_key(client, key, notice, offers_terminal)?;
+            Request::SshUnlock { key: key.clone(), keep_for: keep_for.clone() }
+        }
         Command::VaultStatus { .. } => Request::VaultStatus,
         Command::VaultUnlock => {
             // Ask first: an unlocked vault opens no dialog, and a locked one opens it
@@ -129,7 +192,9 @@ pub fn execute<S: Read + Write>(
                     return Ok(Zeroizing::new(render::vault_unlocked(&vault, false)));
                 }
                 Response::Vault(vault) if vault.state == VaultState::Locked => {
-                    notice(UNLOCK_NOTICE);
+                    if the_dialog_asks(client, offers_terminal)? {
+                        notice(UNLOCK_NOTICE);
+                    }
                 }
                 // A logged-out vault: the unlock itself says what is missing.
                 Response::Vault(_) => {}
@@ -152,7 +217,7 @@ pub fn execute<S: Read + Write>(
             }
             // Another account than the one on the device opens no dialog: the agent
             // answers that a logout comes first.
-            if !session_is_good {
+            if !session_is_good && the_dialog_asks(client, offers_terminal)? {
                 notice(LOGIN_NOTICE);
             }
             Request::VaultLogin { email: email.clone(), accept_kdf_change: *accept_kdf_change }
@@ -160,11 +225,11 @@ pub fn execute<S: Read + Write>(
         Command::VaultLogout => Request::VaultLogout,
         Command::VaultSync => Request::VaultSync,
         Command::VaultList { search, .. } => {
-            announce_a_locked_vault(client, notice)?;
+            announce_a_locked_vault(client, notice, offers_terminal)?;
             Request::VaultItems { search: search.clone() }
         }
         Command::VaultGet { item, field, .. } => {
-            announce_a_locked_vault(client, notice)?;
+            announce_a_locked_vault(client, notice, offers_terminal)?;
             Request::VaultGet { item: item.clone(), field: field.clone() }
         }
         Command::Log { lines, .. } => Request::AuditTail { limit: *lines },
@@ -174,7 +239,11 @@ pub fn execute<S: Read + Write>(
             return Err(Failure::NotForTheDaemon);
         }
     };
-    let response = client.call(&request).map_err(|error| match error {
+    let response = match terminal {
+        Some(answer) if offers_terminal => client.call_answering(&request, answer),
+        _ => client.call(&request),
+    };
+    let response = response.map_err(|error| match error {
         CallError::Refused(refusal) if refusal.code == ErrorCode::KdfChanged => {
             Failure::KdfChanged(refusal)
         }
@@ -195,6 +264,9 @@ pub fn execute<S: Read + Write>(
         },
         (Command::SshLock { key }, Response::SshLocked { locked }) => {
             render::locked(key.as_deref(), locked)
+        }
+        (Command::SshUnlock { .. }, Response::SshUnlocked { key, already, remaining_seconds }) => {
+            render::ssh_unlocked(&key, already, remaining_seconds)
         }
         (Command::VaultStatus { json: true }, Response::Vault(vault)) => pretty_json(&vault),
         (Command::VaultStatus { json: false }, Response::Vault(vault)) => {
@@ -246,7 +318,8 @@ mod tests {
 
     use chaveiro_proto::{
         ControlError, DaemonStatus, ErrorCode, Problem, SecretText, SshKey, SshKeyPolicy,
-        SshKeySource, SshKeyState, VaultItem, VaultItemType, VaultStatus, write_response,
+        SshKeySource, TerminalAction, TerminalSecret, TerminalSubject, VaultItem, VaultItemType,
+        VaultStatus, write_response, write_terminal_ask,
     };
 
     use super::*;
@@ -281,10 +354,170 @@ mod tests {
     ) -> (Result<String, Failure>, String, Vec<String>) {
         let mut client = ScriptedDaemon::answering_each(responses);
         let mut notices = Vec::new();
-        let result =
-            execute(command, &mut client, Style::PLAIN, &mut |text| notices.push(text.to_owned()))
-                .map(|text| String::clone(&text));
+        let result = execute(
+            command,
+            &mut client,
+            Style::PLAIN,
+            &mut |text| notices.push(text.to_owned()),
+            None,
+        )
+        .map(|text| String::clone(&text));
         (result, String::from_utf8(client.into_inner().received).unwrap(), notices)
+    }
+
+    /// Like [`converse`] with a terminal offered, where each ask in `script` is answered
+    /// with `typed`. Returns also the asks the terminal saw.
+    fn converse_in_terminal(
+        command: &Command,
+        script: &[Said],
+        typed: &str,
+    ) -> (Result<String, Failure>, String, Vec<String>, Vec<TerminalAsk>) {
+        let mut answers = Vec::new();
+        for said in script {
+            match said {
+                Said::Response(response) => write_response(&mut answers, response).unwrap(),
+                Said::Ask(ask) => write_terminal_ask(&mut answers, ask).unwrap(),
+            }
+        }
+        let mut client =
+            Client::new(ScriptedDaemon { answers: Cursor::new(answers), received: Vec::new() });
+        let (mut notices, mut asked) = (Vec::new(), Vec::new());
+        let mut answer = |ask: &TerminalAsk| {
+            asked.push(ask.clone());
+            TerminalAnswer::Secret { secret: SecretText::new(typed.to_owned()) }
+        };
+        let result = execute(
+            command,
+            &mut client,
+            Style::PLAIN,
+            &mut |text| notices.push(text.to_owned()),
+            Some(&mut answer),
+        )
+        .map(|text| String::clone(&text));
+        (result, String::from_utf8(client.into_inner().received).unwrap(), notices, asked)
+    }
+
+    /// One line from a [`ScriptedDaemon`].
+    enum Said {
+        Response(Response),
+        Ask(TerminalAsk),
+    }
+
+    fn passphrase_ask() -> TerminalAsk {
+        TerminalAsk {
+            ask: TerminalSecret::Passphrase,
+            action: TerminalAction::Unlock,
+            subject: TerminalSubject::Other,
+            code_source: None,
+            rejected: None,
+        }
+    }
+
+    fn keys_with_work(state: SshKeyState) -> Response {
+        Response::SshKeys { keys: vec![SshKey { state, ..sample_key() }] }
+    }
+
+    fn status_with_dialog(prompter_available: bool) -> Response {
+        Response::Status(Box::new(DaemonStatus { prompter_available, ..sample_status() }))
+    }
+
+    #[test]
+    fn ssh_unlock_asks_in_the_terminal_when_no_dialog_can_open() {
+        let unlock = Command::SshUnlock { key: "work".into(), keep_for: Some("1h".into()) };
+        let unlocked = Response::SshUnlocked {
+            key: "work".into(),
+            already: false,
+            remaining_seconds: Some(3600),
+        };
+        let script = [
+            Said::Response(keys_with_work(SshKeyState::Locked)),
+            Said::Response(status_with_dialog(false)),
+            Said::Ask(passphrase_ask()),
+            Said::Response(unlocked.clone()),
+        ];
+
+        let (result, sent, notices, asked) = converse_in_terminal(&unlock, &script, "s3cret");
+
+        assert_eq!(result.unwrap(), "Unlocked work for 1h.\n");
+        assert!(
+            notices.is_empty(),
+            "(no dialog): expected no dialog notice | received: {notices:?}"
+        );
+        assert_eq!(asked, [passphrase_ask()]);
+        assert!(
+            sent.ends_with(
+                "{\"version\":1,\"terminal\":true,\"request\":\"ssh-unlock\",\"key\":\"work\",\"for\":\"1h\"}\n\
+                 {\"answer\":\"secret\",\"secret\":\"s3cret\"}\n"
+            ),
+            "received: {sent}"
+        );
+
+        // A dialog that can open is announced, and the request still offers the terminal.
+        let script = [
+            Said::Response(keys_with_work(SshKeyState::Locked)),
+            Said::Response(status_with_dialog(true)),
+            Said::Response(unlocked.clone()),
+        ];
+        let (_, _, notices, asked) = converse_in_terminal(&unlock, &script, "unused");
+        assert_eq!(notices, ["Type the passphrase of work in the chaveiro dialog."]);
+        assert!(asked.is_empty());
+
+        // An unlocked key: no notice and no question about the dialog.
+        let already =
+            Response::SshUnlocked { key: "work".into(), already: true, remaining_seconds: None };
+        let unlocked_state = SshKeyState::Unlocked { remaining_seconds: None };
+        let script = [Said::Response(keys_with_work(unlocked_state)), Said::Response(already)];
+        let (result, sent, notices, _) = converse_in_terminal(&unlock, &script, "unused");
+        assert_eq!(result.unwrap(), "work was already unlocked, until it is locked.\n");
+        assert!(notices.is_empty());
+        assert!(!sent.contains("\"status\""), "received: {sent}");
+    }
+
+    #[test]
+    fn without_a_terminal_ssh_unlock_announces_the_dialog_and_offers_nothing() {
+        let unlock = Command::SshUnlock { key: "work".into(), keep_for: None };
+        let unlocked =
+            Response::SshUnlocked { key: "work".into(), already: false, remaining_seconds: None };
+        let (result, sent, notices) =
+            converse(&unlock, &[keys_with_work(SshKeyState::Locked), unlocked]);
+        assert_eq!(result.unwrap(), "Unlocked work until it is locked.\n");
+        assert_eq!(notices, ["Type the passphrase of work in the chaveiro dialog."]);
+        assert_eq!(
+            sent,
+            "{\"version\":1,\"request\":\"ssh-keys\"}\n{\"version\":1,\"request\":\"ssh-unlock\",\"key\":\"work\"}\n"
+        );
+    }
+
+    #[test]
+    fn a_vault_unlock_in_the_terminal_announces_no_dialog() {
+        let locked = Response::Vault(sample_vault(VaultState::Locked));
+        let unlocked = Response::Vault(sample_vault(VaultState::Unlocked));
+        let ask = TerminalAsk { ask: TerminalSecret::MasterPassword, ..passphrase_ask() };
+        let script = [
+            Said::Response(locked),
+            Said::Response(status_with_dialog(false)),
+            Said::Ask(ask.clone()),
+            Said::Response(unlocked),
+        ];
+        let (result, _, notices, asked) =
+            converse_in_terminal(&Command::VaultUnlock, &script, "open sesame");
+        assert_eq!(result.unwrap(), "Vault unlocked: ana@example.com, 2 SSH keys at hand.\n");
+        assert!(notices.is_empty(), "received: {notices:?}");
+        assert_eq!(asked, [ask]);
+    }
+
+    #[test]
+    fn only_commands_that_may_ask_offer_the_terminal() {
+        assert!(may_ask_for_a_secret(&Command::VaultUnlock));
+        assert!(may_ask_for_a_secret(&Command::SshUnlock { key: "work".into(), keep_for: None }));
+        assert!(!may_ask_for_a_secret(&Command::SshLock { key: None }));
+        assert!(!may_ask_for_a_secret(&Command::Status { json: false }));
+
+        // A terminal handed to a command that asks nothing is not offered.
+        let script = [Said::Response(Response::SshLocked { locked: 0 })];
+        let (_, sent, _, _) =
+            converse_in_terminal(&Command::SshLock { key: None }, &script, "unused");
+        assert_eq!(sent, "{\"version\":1,\"request\":\"ssh-lock\"}\n");
     }
 
     fn sample_items() -> Vec<VaultItem> {
@@ -667,7 +900,7 @@ mod tests {
         ];
         for (command, response, expected) in cases {
             let mut client = ScriptedDaemon::answering(&response);
-            execute(&command, &mut client, Style::PLAIN, &mut |_| {}).unwrap();
+            execute(&command, &mut client, Style::PLAIN, &mut |_| {}, None).unwrap();
             let sent = String::from_utf8(client.into_inner().received).unwrap();
             assert_eq!(sent, expected, "command {command:?}");
         }
@@ -742,7 +975,8 @@ mod tests {
             Command::Autostart(AutostartAction::Enable),
         ] {
             let mut client = ScriptedDaemon::answering(&Response::Stopping);
-            let failure = execute(&command, &mut client, Style::PLAIN, &mut |_| {}).unwrap_err();
+            let failure =
+                execute(&command, &mut client, Style::PLAIN, &mut |_| {}, None).unwrap_err();
             assert!(matches!(failure, Failure::NotForTheDaemon), "received: {failure}");
             assert!(client.into_inner().received.is_empty());
         }

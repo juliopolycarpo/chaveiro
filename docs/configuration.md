@@ -104,11 +104,15 @@ puts the account on the device.
 | --- | --- | --- |
 | `server` | required | Base URL of the server. `http` is accepted for a loopback address only. The agent opens the vault when it starts: after changing the server, restart it. |
 | `email` | none | The account `chaveiro vault login` logs in to when it names none. |
+| `lock_after` | `15m` | How long an unlocked vault may go unused before it locks: a duration, or `never`. A use is an unlock, a typed master password that was right, or a signature with one of its keys. |
+| `relock_on` | none | Events that lock the vault: `screen-lock`, `suspend`, `logout`. |
 | `sync_interval` | `30m` | How often an unlocked vault is brought from the server again. At least `1m`. It also syncs after each unlock. |
 
-These are read and validated, and nothing acts on them yet: `lock_after` (`15m`),
-`relock_on`, `cli_gate` (`confirm`) and `clipboard_clear` (`30s`). Until then the vault
-locks with `chaveiro vault lock` and when the agent stops.
+The vault also locks with `chaveiro vault lock` and when the agent stops. Every lock is
+in the audit log with its reason: `user`, `idle`, or the event.
+
+`cli_gate` (`confirm`) and `clipboard_clear` (`30s`) are read and validated, and nothing
+acts on them yet.
 
 ### Vault keys
 
@@ -122,7 +126,9 @@ for one click per use and signs for local requests only. Its strictest gate is `
 the master password on every use.
 
 A vault key has no passphrase of its own. It is at hand exactly while the vault is
-unlocked, so `retain` does not keep it past a lock.
+unlocked, so `retain` does not keep it past a lock, and locking it means locking the
+vault: an event in an item's `chaveiro.relock_on` locks the whole vault, as if
+`relock_on` of `[vault]` named it.
 
 While the vault is locked the agent knows the keys from a copy on disk that nothing
 vouches for. It lists them, and asks for the master password before the first signature;

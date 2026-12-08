@@ -198,6 +198,31 @@ impl DaemonState {
             .map_or(VaultConfig::DEFAULT_SYNC_INTERVAL, |vault| vault.sync_interval)
     }
 
+    /// How long an unlocked vault may go unused before it locks, by the configuration in
+    /// effect. `None` never locks it for that.
+    fn vault_lock_after(&self) -> Option<Duration> {
+        let config = self.config.lock().unwrap_or_else(PoisonError::into_inner);
+        config
+            .vault
+            .as_ref()
+            .map_or(Some(VaultConfig::DEFAULT_LOCK_AFTER), |vault| vault.lock_after)
+    }
+
+    /// Whether `event` locks the vault: the configuration says so, or one of the vault's
+    /// keys does. A vault key is at hand while the vault is unlocked, so the vault is
+    /// what there is to lock.
+    fn vault_relocks_on(&self, event: RelockEvent) -> bool {
+        let configured = {
+            let config = self.config.lock().unwrap_or_else(PoisonError::into_inner);
+            config.vault.as_ref().is_some_and(|vault| vault.relock_on.contains(&event))
+        };
+        configured
+            || self.agent.statuses().iter().any(|key| {
+                key.kind == chaveiro_prompt_proto::KeySource::Vault
+                    && key.policy.relock_on.contains(&event)
+            })
+    }
+
     /// How long the daemon has been running.
     pub(crate) fn uptime(&self) -> Duration {
         self.started_at.elapsed()
@@ -379,6 +404,62 @@ fn sync_is_due(wake: &mpsc::Receiver<()>, interval: Duration) -> bool {
     true
 }
 
+/// What the watcher of an idle vault does next.
+#[derive(Debug, PartialEq, Eq)]
+enum IdleStep {
+    /// Nobody used the unlocked vault for as long as `lock_after` allows: lock it.
+    Lock,
+    /// Look again after this long, or sooner when the vault changes.
+    LookAgainIn(Duration),
+    /// A locked vault has nothing to time: wait for it to change.
+    WaitForChange,
+}
+
+/// The longest the watcher sleeps while the vault is unlocked. A use moves the moment the
+/// vault locks further away, which waiting longer handles; a reload can bring it closer,
+/// which only looking again does.
+const IDLE_LOOK_INTERVAL: Duration = Duration::from_secs(60);
+
+/// Decides what to do about a vault that was last used `idle` ago.
+fn idle_step(unlocked: bool, idle: Duration, lock_after: Option<Duration>) -> IdleStep {
+    match (unlocked, lock_after) {
+        (false, _) => IdleStep::WaitForChange,
+        (true, None) => IdleStep::LookAgainIn(IDLE_LOOK_INTERVAL),
+        (true, Some(limit)) if idle >= limit => IdleStep::Lock,
+        (true, Some(limit)) => {
+            IdleStep::LookAgainIn(limit.saturating_sub(idle).min(IDLE_LOOK_INTERVAL))
+        }
+    }
+}
+
+/// Locks `vault` once nobody used it for the configured `lock_after`. Returns when the
+/// vault can no longer change.
+fn lock_vault_when_idle(state: &DaemonState, vault: &OpenVault, changed: &mpsc::Receiver<()>) {
+    loop {
+        let step = idle_step(
+            vault.service.state().is_unlocked(),
+            vault.service.last_used().elapsed(),
+            state.vault_lock_after(),
+        );
+        match step {
+            // Locked now, so the next step waits for a change.
+            IdleStep::Lock => {
+                commands::lock_unattended(state, vault, "idle");
+            }
+            IdleStep::LookAgainIn(wait) => {
+                if changed.recv_timeout(wait) == Err(mpsc::RecvTimeoutError::Disconnected) {
+                    return;
+                }
+            }
+            IdleStep::WaitForChange => {
+                if changed.recv().is_err() {
+                    return;
+                }
+            }
+        }
+    }
+}
+
 /// Stops a running daemon from another thread. See [`Daemon::stopper`].
 #[derive(Clone)]
 pub struct Stopper {
@@ -554,6 +635,7 @@ impl Daemon {
 
         if let Some(changes) = vault_changes {
             let (sync_wanted, sync_wake) = mpsc::channel();
+            let (idle_changed, idle_wake) = mpsc::channel();
             let follower = Arc::clone(&state);
             thread::Builder::new()
                 .name("vault-changes".to_owned())
@@ -566,6 +648,16 @@ impl Daemon {
                         if change == VaultChange::Unlocked {
                             let _ = sync_wanted.send(());
                         }
+                        let _ = idle_changed.send(());
+                    }
+                })
+                .map_err(StartError::Thread)?;
+            let idle_watcher = Arc::clone(&state);
+            thread::Builder::new()
+                .name("vault-idle".to_owned())
+                .spawn(move || {
+                    if let Some(vault) = &idle_watcher.vault {
+                        lock_vault_when_idle(&idle_watcher, vault, &idle_wake);
                     }
                 })
                 .map_err(StartError::Thread)?;
@@ -605,7 +697,7 @@ impl Daemon {
             })
             .map_err(StartError::Thread)?;
 
-        let session_monitor = start_session_monitor(&agent);
+        let session_monitor = start_session_monitor(&state);
         Ok(Self { state, stopped, _session_monitor: session_monitor })
     }
 
@@ -647,23 +739,33 @@ impl Daemon {
     }
 }
 
+/// Locks what `event` is set to lock: the keys from files whose policy names it, and the
+/// vault when its configuration or one of its keys does.
+fn on_session_event(state: &DaemonState, event: SessionEvent) {
+    let relock = match event {
+        SessionEvent::Locked => RelockEvent::ScreenLock,
+        SessionEvent::Suspending => RelockEvent::Suspend,
+        SessionEvent::Ending => RelockEvent::Logout,
+        // Nothing unlocks by itself.
+        SessionEvent::Unlocked | SessionEvent::Resumed => return,
+    };
+    let locks_the_vault = state.vault_relocks_on(relock);
+    let locked = state.agent.relock(relock);
+    if locked > 0 {
+        diagnostics::info(format_args!("{relock}: locked {locked} key(s)"));
+    }
+    if let Some(vault) = &state.vault
+        && locks_the_vault
+    {
+        commands::lock_unattended(state, vault, &relock.to_string());
+    }
+}
+
 /// Locks keys on session events. Without the monitor the daemon still works; keys then
 /// lock by retention and by hand only.
-fn start_session_monitor(agent: &Arc<Agent>) -> Option<SessionMonitor> {
-    let agent = Arc::clone(agent);
-    let monitor = SessionMonitor::start(move |event| {
-        let relock = match event {
-            SessionEvent::Locked => RelockEvent::ScreenLock,
-            SessionEvent::Suspending => RelockEvent::Suspend,
-            SessionEvent::Ending => RelockEvent::Logout,
-            // Nothing unlocks by itself.
-            SessionEvent::Unlocked | SessionEvent::Resumed => return,
-        };
-        let locked = agent.relock(relock);
-        if locked > 0 {
-            diagnostics::info(format_args!("{relock}: locked {locked} key(s)"));
-        }
-    });
+fn start_session_monitor(state: &Arc<DaemonState>) -> Option<SessionMonitor> {
+    let state = Arc::clone(state);
+    let monitor = SessionMonitor::start(move |event| on_session_event(&state, event));
     match monitor {
         Ok(monitor) => Some(monitor),
         Err(error) => {
@@ -950,6 +1052,112 @@ pub(crate) mod tests {
 
         eventually("the keys the sync after the unlock brought", || served() == ["work", "backup"]);
         assert_eq!(server.fetches(), 1);
+    }
+
+    #[test]
+    fn an_unlocked_vault_nobody_uses_is_locked_when_its_time_is_up() {
+        let minute = Duration::from_secs(60);
+        let cases = [
+            // A locked vault has nothing to time, whatever the setting.
+            (false, 99 * minute, Some(15 * minute), IdleStep::WaitForChange),
+            (false, 99 * minute, None, IdleStep::WaitForChange),
+            // `lock_after = "never"`: only a reload can change that.
+            (true, 99 * minute, None, IdleStep::LookAgainIn(IDLE_LOOK_INTERVAL)),
+            (true, 15 * minute, Some(15 * minute), IdleStep::Lock),
+            (true, 16 * minute, Some(15 * minute), IdleStep::Lock),
+            // Twenty seconds left: look again exactly then.
+            (
+                true,
+                15 * minute - Duration::from_secs(20),
+                Some(15 * minute),
+                IdleStep::LookAgainIn(Duration::from_secs(20)),
+            ),
+            // Far from it: look again soon enough to notice a shorter setting.
+            (true, minute, Some(15 * minute), IdleStep::LookAgainIn(IDLE_LOOK_INTERVAL)),
+        ];
+        for (unlocked, idle, lock_after, expected) in cases {
+            assert_eq!(
+                idle_step(unlocked, idle, lock_after),
+                expected,
+                "(unlocked {unlocked}, idle {idle:?}, lock_after {lock_after:?})"
+            );
+        }
+    }
+
+    #[test]
+    fn the_daemon_locks_a_vault_left_unused_and_records_why() {
+        let config = format!("{}{VAULT_SECTION}lock_after = \"1s\"\n", config_with_key("work"));
+        let sandbox = Sandbox::new("vault-idle-lock", &config);
+        let account =
+            FakeVaultAccount::locked().with_key("item-1", "deploy", KeyPolicy::vault_default());
+        let daemon = start_with_vault(&sandbox, "deny", account);
+        let vault = daemon.state.vault.as_ref().unwrap();
+        assert_eq!(daemon.state.vault_lock_after(), Some(Duration::from_secs(1)));
+
+        vault.service.prove_password(MASTER_PASSWORD).unwrap();
+        assert!(vault.service.state().is_unlocked());
+
+        eventually("the idle vault locked", || !vault.service.state().is_unlocked());
+        let audit = fs::read_to_string(sandbox.options.paths.audit_log()).unwrap();
+        let record = audit.lines().last().unwrap();
+        assert!(record.contains(r#""action":"lock""#), "received: {record}");
+        assert!(record.contains(r#""reason":"idle""#), "received: {record}");
+        assert!(record.contains(r#""subject":"ana@example.com""#), "received: {record}");
+        eventually("the key list rebuilt after the lock", || {
+            daemon.agent().statuses().iter().all(|key| key.state == KeyState::Locked)
+        });
+
+        // `never` keeps it; without the section the vault opened at start gets the default.
+        sandbox.write_config(&format!(
+            "{}{VAULT_SECTION}lock_after = \"never\"\n",
+            config_with_key("work")
+        ));
+        daemon.state.reload().unwrap();
+        assert_eq!(daemon.state.vault_lock_after(), None);
+        sandbox.write_config(&config_with_key("work"));
+        daemon.state.reload().unwrap();
+        assert_eq!(daemon.state.vault_lock_after(), Some(VaultConfig::DEFAULT_LOCK_AFTER));
+    }
+
+    #[test]
+    fn a_session_event_locks_the_vault_when_its_section_or_one_of_its_keys_says_so() {
+        let config = format!(
+            "{}{VAULT_SECTION}lock_after = \"never\"\nrelock_on = [\"screen-lock\"]\n",
+            config_with_key("work")
+        );
+        let sandbox = Sandbox::new("vault-session-lock", &config);
+        // The item asks for more than the section: it also goes on suspend.
+        let carried =
+            KeyPolicy { relock_on: [RelockEvent::Suspend].into(), ..KeyPolicy::vault_default() };
+        let account = FakeVaultAccount::locked().with_key("item-1", "deploy", carried);
+        let daemon = start_with_vault(&sandbox, "deny", account);
+        let vault = daemon.state.vault.as_ref().unwrap();
+        let unlock = || {
+            vault.service.prove_password(MASTER_PASSWORD).unwrap();
+            // The item's policy is known once the list is rebuilt from the open vault.
+            eventually("the key list rebuilt after the unlock", || {
+                daemon.agent().statuses().iter().any(|key| !key.policy.relock_on.is_empty())
+            });
+        };
+        let last_audit_record = || {
+            let audit = fs::read_to_string(sandbox.options.paths.audit_log()).unwrap();
+            audit.lines().last().unwrap_or_default().to_owned()
+        };
+
+        unlock();
+        // Nothing names these two.
+        on_session_event(&daemon.state, SessionEvent::Ending);
+        on_session_event(&daemon.state, SessionEvent::Unlocked);
+        assert!(vault.service.state().is_unlocked());
+
+        on_session_event(&daemon.state, SessionEvent::Locked);
+        assert!(!vault.service.state().is_unlocked(), "(screen lock): expected the vault locked");
+        assert!(last_audit_record().contains(r#""reason":"screen-lock""#));
+
+        unlock();
+        on_session_event(&daemon.state, SessionEvent::Suspending);
+        assert!(!vault.service.state().is_unlocked(), "(suspend): expected the vault locked");
+        assert!(last_audit_record().contains(r#""reason":"suspend""#));
     }
 
     #[test]

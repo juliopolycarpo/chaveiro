@@ -293,6 +293,23 @@ pub(crate) fn lock_on_request(state: &DaemonState, vault: &OpenVault, caller: &C
     true
 }
 
+/// Locks `vault` without anybody asking: it went unused for too long, or the session
+/// changed. `reason` goes to the audit log. Returns whether the vault was unlocked. The
+/// key list follows as after any change of the vault.
+pub(crate) fn lock_unattended(state: &DaemonState, vault: &OpenVault, reason: &str) -> bool {
+    let VaultState::Unlocked { email, .. } = vault.service.state() else { return false };
+    if !vault.service.lock() {
+        return false;
+    }
+    state.audit.record(AuditEvent {
+        subject: Some(email),
+        reason: Some(reason.to_owned()),
+        ..AuditEvent::new(AuditAction::Lock, AuditOutcome::Allowed)
+    });
+    diagnostics::info(format_args!("vault {}: locked ({reason})", vault.server));
+    true
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -18,6 +18,7 @@
 //!   graphical session.
 //! - [`screen`]: where a dialog belongs on the monitor the user is working on.
 //! - [`termination`]: hearing `SIGTERM`, Ctrl+C and a closing console in time to clean up.
+//! - [`terminal`]: reading a secret from the terminal a command runs in, without echo.
 
 pub mod autostart;
 pub mod credentials;
@@ -27,6 +28,7 @@ pub mod memory;
 pub mod paths;
 pub mod process;
 pub mod screen;
+pub mod terminal;
 pub mod termination;
 #[cfg(windows)]
 mod win32;

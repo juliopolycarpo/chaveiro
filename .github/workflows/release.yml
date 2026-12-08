@@ -1,0 +1,258 @@
+name: release
+
+# A `v*` tag builds every target and drafts a GitHub release with the archives, SHA256SUMS
+# and notes from git-cliff; a maintainer reviews the draft and publishes it by hand.
+# A manual run, or a pull request that touches the pipeline, builds and checks the same
+# archives and keeps them as workflow artifacts, with no release.
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - .github/workflows/release.yml
+      - cliff.toml
+      - .cliffignore
+      - rust-toolchain.toml
+
+permissions: {}
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+
+# Actions are pinned to a commit: a tag can be moved to other code, a commit cannot.
+# Dependabot proposes the updates.
+jobs:
+  version:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # A release is named after its tag and its binaries print the workspace version; the
+      # two must agree before anything is built.
+      - id: version
+        run: |
+          version=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"])')
+          if [[ "$GITHUB_REF_TYPE" == tag && "$GITHUB_REF_NAME" != "v$version" ]]; then
+            echo "::error::(tag): expected v$version, from the workspace version in Cargo.toml | received: $GITHUB_REF_NAME"
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: version
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-pc-windows-msvc
+            os: windows-latest
+          - target: aarch64-pc-windows-msvc
+            os: windows-11-arm
+          # The oldest supported Ubuntu sets the oldest glibc the binaries run on (2.35).
+          # GitHub retires ubuntu-22.04 on 2027-04-17; move to ubuntu-24.04 (glibc 2.39)
+          # before then, and update docs/install.md.
+          - target: x86_64-unknown-linux-gnu
+            os: ubuntu-22.04
+          - target: aarch64-unknown-linux-gnu
+            os: ubuntu-22.04-arm
+    runs-on: ${{ matrix.os }}
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    defaults:
+      run:
+        shell: bash
+    env:
+      NAME: chaveiro-${{ needs.version.outputs.version }}-${{ matrix.target }}
+      VERSION: ${{ needs.version.outputs.version }}
+      TARGET: ${{ matrix.target }}
+      BINARIES: chaveiro chaveiro-agent chaveiro-gui chaveiro-prompt chaveiro-wsl
+      EXE: ${{ contains(matrix.target, 'windows') && '.exe' || '' }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # rust-toolchain.toml pins the version and components; rustup installs them on first use.
+      - run: rustup show active-toolchain || rustup toolchain install
+      # The dialog's toolkit links fontconfig; X11, Wayland and xkbcommon load at run time.
+      - if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install --yes --no-install-recommends libfontconfig1-dev
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: ${{ matrix.target }}
+      # An explicit --target fails the build on a runner of another architecture instead of
+      # packaging its binaries under this target's name.
+      - name: Build
+        run: |
+          packages=()
+          for binary in $BINARIES; do packages+=(-p "$binary"); done
+          cargo build --release --locked --target "$TARGET" "${packages[@]}"
+      - name: Report the glibc floor
+        if: runner.os == 'Linux'
+        working-directory: target/${{ matrix.target }}/release
+        run: |
+          floor=$(objdump -T $BINARIES | grep -o 'GLIBC_[0-9.]*' | sort -u -V | tail -n 1)
+          {
+            echo "### $TARGET"
+            echo "Built against $(ldd --version | sed -n 1p)."
+            echo "Newest glibc symbol version required: \`$floor\`."
+            echo
+            echo "| Binary | Shared libraries (NEEDED) |"
+            echo "| --- | --- |"
+            for binary in $BINARIES; do
+              needed=$(readelf -d "$binary" | sed -n 's/.*Shared library: \[\(.*\)\]/\1/p' | paste -s -d ' ')
+              echo "| $binary | $needed |"
+            done
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Package
+        run: |
+          staging="$RUNNER_TEMP/package/$NAME"
+          mkdir -p "$staging" dist
+          for binary in $BINARIES; do
+            cp "target/$TARGET/release/$binary$EXE" "$staging/"
+          done
+          cp LICENSE README.md "$staging/"
+          if [[ "$TARGET" == *windows* ]]; then
+            (cd "$RUNNER_TEMP/package" && 7z a -tzip -bso0 "$GITHUB_WORKSPACE/dist/$NAME.zip" "$NAME")
+          else
+            chmod 0755 "$staging"/chaveiro*
+            chmod 0644 "$staging/LICENSE" "$staging/README.md"
+            # Fixed order, owner and times, so the archive depends only on its files.
+            tar --sort=name --owner=0 --group=0 --numeric-owner \
+              --mtime="@$(git log -1 --format=%ct)" \
+              -C "$RUNNER_TEMP/package" -czf "dist/$NAME.tar.gz" "$NAME"
+          fi
+          ls -l dist
+      # Unpacks the archive where no build output is in reach and runs what it holds, so an
+      # archive with a missing, foreign or unloadable binary fails here.
+      - name: Smoke test the archive
+        run: |
+          smoke="$RUNNER_TEMP/smoke"
+          rm -rf "$smoke" && mkdir -p "$smoke"
+          if [[ "$TARGET" == *windows* ]]; then
+            7z x -bso0 -o"$smoke" "dist/$NAME.zip"
+          else
+            tar -xzf "dist/$NAME.tar.gz" -C "$smoke"
+          fi
+          expected="LICENSE README.md"
+          for binary in $BINARIES; do expected="$expected $binary$EXE"; done
+          expected=$(tr ' ' '\n' <<< "$expected" | sort | paste -s -d ' ')
+          received=$(ls -A "$smoke/$NAME" | sort | paste -s -d ' ')
+          if [[ "$received" != "$expected" ]]; then
+            echo "::error::(archive contents): expected $expected | received: $received"
+            exit 1
+          fi
+          for binary in $BINARIES; do
+            program="$smoke/$NAME/$binary$EXE"
+            if [[ "$TARGET" == *linux* ]]; then
+              missing=$(ldd "$program" | grep 'not found' || true)
+              if [[ -n "$missing" ]]; then
+                echo "::error::($binary): expected every shared library found | received: $missing"
+                exit 1
+              fi
+            fi
+            # chaveiro-wsl names its role after the version: "(listener)" or "(relay)".
+            output=$("$program" --version)
+            echo "$output"
+            if [[ "$output" != "$binary $VERSION" && "$output" != "$binary $VERSION ("* ]]; then
+              echo "::error::($binary --version): expected $binary $VERSION | received: $output"
+              exit 1
+            fi
+          done
+      # Pull requests from forks get no OIDC token, so they cannot attest.
+      - if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: dist/${{ env.NAME }}.*
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ env.NAME }}
+          path: dist/
+          if-no-files-found: error
+          retention-days: 14
+
+  # Checksums and notes for the release, kept as an artifact so a dry run shows them too.
+  assemble:
+    needs: [version, build]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+    steps:
+      # git-cliff reads the whole history and the tags.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: taiki-e/install-action@ba5e746c23a7afe3397118297613968c6e2d46e6 # v2.90.16
+        with:
+          tool: git-cliff
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: chaveiro-${{ env.VERSION }}-*
+          path: release/
+          merge-multiple: true
+      - name: Checksums
+        working-directory: release
+        run: |
+          sha256sum chaveiro-*.zip chaveiro-*.tar.gz > SHA256SUMS
+          cat SHA256SUMS
+      # The header is the changelog file's own; the footer keeps the version heading a link.
+      - name: Release notes
+        run: |
+          if [[ "$GITHUB_REF_TYPE" == tag ]]; then
+            git cliff --current --strip header --output release-notes.md
+          else
+            git cliff --unreleased --tag "v$VERSION" --strip header --output release-notes.md
+          fi
+          if ! grep -q '^- ' release-notes.md; then
+            echo "::error::(release notes): expected at least one entry | received: $(wc -c < release-notes.md) bytes with none"
+            exit 1
+          fi
+          cat release-notes.md >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release
+          path: |
+            release/
+            release-notes.md
+          if-no-files-found: error
+          retention-days: 14
+
+  # The only job that can write to the repository, and it runs only for a tag.
+  draft-release:
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    needs: [version, assemble]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release
+          path: assets/
+      - name: Draft the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" \
+            --repo "$GITHUB_REPOSITORY" \
+            --draft \
+            --verify-tag \
+            --title "chaveiro $VERSION" \
+            --notes-file assets/release-notes.md \
+            assets/release/chaveiro-* assets/release/SHA256SUMS

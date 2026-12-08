@@ -84,6 +84,64 @@ fn a_loosening_edit_is_marked() {
     assert!(view.loosens);
 }
 
+fn open_key() -> SshKey {
+    SshKey {
+        policy: SshKeyPolicy {
+            gate: "none".into(),
+            retain: "session".into(),
+            max_retain: "session".into(),
+            burst: false,
+            ..file_key().policy
+        },
+        ..file_key()
+    }
+}
+
+/// Issue: a key that goes from no approval to a click, with its burst on, is stricter.
+#[test]
+fn asking_for_a_click_with_a_burst_is_not_marked_as_loosening() {
+    let mut editor = editor(&open_key());
+    editor.apply(PolicyEdit::Gate(1));
+    editor.apply(PolicyEdit::Burst(true));
+    let view = editor.view();
+    assert_eq!(
+        view.summary.iter().map(|line| (line.text.as_str(), line.loosens)).collect::<Vec<_>>(),
+        [("Approval: no approval → one click per use", false), ("Burst: false → true", false),],
+        "(none → confirm, burst on): expected both changes listed, none marked"
+    );
+    assert!(view.can_save && !view.loosens);
+
+    // The same burst turned on while the key already asked is a loosening.
+    let mut asking = self::editor(&SshKey {
+        policy: SshKeyPolicy { burst: false, ..file_key().policy },
+        ..file_key()
+    });
+    asking.apply(PolicyEdit::Burst(true));
+    assert!(asking.view().loosens, "(confirm, burst off → on): expected loosening");
+}
+
+#[test]
+fn a_vault_item_with_no_gate_does_not_hold_the_burst_back() {
+    let carried = SshKeyPolicy {
+        gate: "none".into(),
+        retain: "8h".into(),
+        max_retain: "8h".into(),
+        burst: false,
+        ..file_key().policy
+    };
+    let key = SshKey {
+        policy: SshKeyPolicy { gate: "none".into(), burst: false, ..file_key().policy },
+        policy_edit: Some(SshKeyPolicyEdit { ceiling: Some(carried), blocked: None }),
+        ..vault_key()
+    };
+    let mut editor = editor(&key);
+    editor.apply(PolicyEdit::Gate(1));
+    editor.apply(PolicyEdit::Burst(true));
+    let view = editor.view();
+    assert!(view.problems.is_empty(), "(problems): expected none | received: {}", view.problems);
+    assert!(view.can_save && !view.loosens, "(none → confirm with a burst, under a none ceiling)");
+}
+
 #[test]
 fn an_invalid_duration_names_the_value_and_blocks_save() {
     let mut editor = editor(&file_key());

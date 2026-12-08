@@ -331,8 +331,16 @@ impl PolicyEditor {
             .is_some_and(|ceiling| ceiling.relock_on.iter().any(|held| held.to_string() == event))
     }
 
+    /// A burst may be turned on unless a retyping gate forbids it or the item's ceiling has
+    /// none. A ceiling whose gate asks nothing has no burst to offer, so it holds none back:
+    /// the agent compares with the same rule (`policy_changes`) and takes a burst under a
+    /// gate that asks as stricter than no approval at all.
     fn burst_allowed(&self) -> bool {
-        !retypes(&self.gate) && self.ceiling.as_ref().is_none_or(|ceiling| ceiling.burst)
+        !retypes(&self.gate)
+            && self
+                .ceiling
+                .as_ref()
+                .is_none_or(|ceiling| ceiling.burst || ceiling.gate == Gate::None)
     }
 
     /// Why the typed origin cannot be added, or `None` when it can (or nothing is typed).

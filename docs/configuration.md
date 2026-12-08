@@ -18,7 +18,9 @@ are problems too, so a typo never turns into a silent default.
 A reload that loosens a key's policy or a setting such as `[vault].cli_gate` is asked
 first, in one dialog that lists everything it loosens, with the passphrase or master
 password a policy edit would take. Tightening, adding a key with the defaults or stricter,
-and removing one load without a dialog. A refused reload keeps the configuration in force
+and removing one load without a dialog. Changing a gate from `none` to `confirm` is
+tightening even though the `burst` default turns on with it: a burst only skips an approval
+that would otherwise be asked. A refused reload keeps the configuration in force
 and leaves the file as you wrote it. A restart loads the file without comparing it with
 anything. See [Reloading the configuration](security.md#reloading-the-configuration).
 

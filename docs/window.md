@@ -103,7 +103,8 @@ vault key (which unlocks with the vault) have none.
   uses for one process.
 
 A box at the bottom says what Save would change. A change that makes the key easier to use
-is marked in amber. Save stays off until something changed and every setting reads the way
+is marked in amber; the agent applies the same rules, so a key that goes from no approval to a
+click, with a burst, is listed but not marked. Save stays off until something changed and every setting reads the way
 the configuration file would accept it; a problem is named in place, such as
 `(keys.infra.retain): expected never | session | a duration such as 15m or 8h | received: "8 hours"`.
 `Enter` saves, `Escape` cancels, and `Tab` moves between the controls.

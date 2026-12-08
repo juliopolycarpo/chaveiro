@@ -277,7 +277,15 @@ A running agent therefore compares the file with what it has in force before it 
 anything:
 
 - Each key the file would serve is matched by its fingerprint, so a renamed key is the same
-  key, and its policy is compared setting by setting, as an edit's is. A key file the agent
+  key, and its policy is compared setting by setting, as an edit's is, except that `burst`
+  is judged with the gate. A burst lets the same process skip the approval for a short
+  time after one approval, so it means nothing under `gate = "none"`, where nothing is
+  asked. Turning it on loosens a key only when the gate asked before the change and still
+  asks after it; `none` to `confirm` with the burst default coming on asks more than the
+  key did, and loads without a dialog. The dialog still lists that burst line, unmarked,
+  when it opens for another reason. `retain`, `max_retain` and `prompt` stay judged alone:
+  a key with a passphrase is asked for it at unlock even under `none`, and those settings
+  shape that dialog. A key file the agent
   did not serve is compared with the policy of an entry that sets only its path: a new key
   with the defaults or stricter loosens nothing. A removed key loosens nothing.
 - Outside the keys, a longer `[agent].burst`, a weaker `[vault].cli_gate`, a longer

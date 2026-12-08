@@ -12,7 +12,15 @@
 //! | `relock_on`  | an event is removed                                                |
 //! | `origins`    | a rule is added, even one another rule seems to cover              |
 //! | `prompt`     | `gui-only` becomes `any`                                           |
-//! | `burst`      | `false` becomes `true`                                             |
+//! | `burst`      | `false` becomes `true`, under a gate that asked before and after   |
+//!
+//! A setting that changes what another one means is judged with that other setting. A
+//! `burst` has no effect under `gate = "none"`, so turning it on while the gate goes from
+//! `none` to a gate that asks is stricter, not looser (see [`policy_changes`]). `retain`,
+//! `max_retain` and `prompt` stay judged alone even under `gate = "none"`: a key that is
+//! protected is still asked for its passphrase when it unlocks, and that dialog offers the
+//! retention and honours `gui-only`. The comparison sees only policies, not whether a key
+//! is protected, so it assumes the setting matters.
 //!
 //! A change that goes both ways, such as an origin swapped for another, loosens: the
 //! classification errs on the side that asks for the stronger approval. So does a gate
@@ -134,7 +142,7 @@ pub fn policy_changes(old: &KeyPolicy, new: &KeyPolicy) -> Vec<PolicyChange> {
                     !new.origins.iter().all(|rule| old.origins.contains(rule))
                 }
                 Setting::Prompt if old.prompt != new.prompt => new.prompt == PromptMode::Any,
-                Setting::Burst if old.burst != new.burst => new.burst,
+                Setting::Burst if old.burst != new.burst => burst_loosens(old, new),
                 _ => return None,
             };
             Some(PolicyChange {
@@ -148,6 +156,19 @@ pub fn policy_changes(old: &KeyPolicy, new: &KeyPolicy) -> Vec<PolicyChange> {
 }
 
 use PolicySetting as Setting;
+
+/// Whether a changed `burst` loosens the key, judged by what the pair (gate, burst) allows
+/// rather than by the flag alone.
+///
+/// A burst lets the same process skip the approval for a short time after one approval, so
+/// it means something only where the gate asks. Under `gate = "none"` nothing is asked and
+/// the flag does nothing. Hence a burst that turns on loosens only when the gate before the
+/// change asked, and the gate after it still asks: going from no approval at all to one
+/// approval with a burst is stricter, however the burst default moved with the gate. Turning
+/// a burst off never loosens, and neither does a change under a gate that does not ask.
+fn burst_loosens(old: &KeyPolicy, new: &KeyPolicy) -> bool {
+    !old.burst && new.burst && old.gate != Gate::None && new.gate != Gate::None
+}
 
 /// True when both lists hold the same rules, in any order.
 #[must_use]
@@ -373,6 +394,87 @@ mod tests {
             .map(|change| (change.setting, change.loosens))
             .collect();
         assert_eq!(loosens, [(Setting::Gate, false), (Setting::MaxRetain, true)]);
+    }
+
+    /// Every gate before and after, with the burst turning on, off, or staying: what each
+    /// change reports. The burst loosens only when it turns on and the gate asked both
+    /// before and after (issue: `none` → `confirm` turned it on by default and was read as
+    /// loosening). The gate entry follows its own ordering and never depends on the burst.
+    #[test]
+    fn burst_loosens_only_under_a_gate_that_asks_before_and_after() {
+        use Gate::{Confirm as C, Master as M, None as N, Passphrase as P};
+        // (gate before, gate after, gate entry loosens, burst false → true loosens)
+        let rows: [(Gate, Gate, Option<bool>, bool); 16] = [
+            (N, N, None, false),
+            (N, C, Some(false), false),
+            (N, P, Some(false), false),
+            (N, M, Some(false), false),
+            (C, N, Some(true), false),
+            (C, C, None, true),
+            (C, P, Some(false), true),
+            (C, M, Some(false), true),
+            (P, N, Some(true), false),
+            (P, C, Some(true), true),
+            (P, P, None, true),
+            (P, M, Some(true), true),
+            (M, N, Some(true), false),
+            (M, C, Some(true), true),
+            (M, P, Some(true), true),
+            (M, M, None, true),
+        ];
+        let policy = |gate, burst| KeyPolicy { gate, burst, ..confirm_policy() };
+        let report = |old: &KeyPolicy, new: &KeyPolicy, setting| {
+            policy_changes(old, new)
+                .into_iter()
+                .find(|change| change.setting == setting)
+                .map(|change| change.loosens)
+        };
+        for (before, after, gate_loosens, burst_on_loosens) in rows {
+            let label = format!("gate {before} → {after}");
+            // Same-strictness swaps (passphrase ↔ master) loosen by the module's rule, and
+            // an unchanged gate has no entry.
+            let gate_entry = report(&policy(before, false), &policy(after, false), Setting::Gate);
+            assert_eq!(gate_entry, gate_loosens, "({label}): gate entry");
+
+            let turned_on = report(&policy(before, false), &policy(after, true), Setting::Burst);
+            assert_eq!(
+                turned_on,
+                Some(burst_on_loosens),
+                "({label}, burst false → true): expected loosens = {burst_on_loosens} | received: {turned_on:?}"
+            );
+            let turned_off = report(&policy(before, true), &policy(after, false), Setting::Burst);
+            assert_eq!(
+                turned_off,
+                Some(false),
+                "({label}, burst true → false): expected loosens = false | received: {turned_off:?}"
+            );
+            let kept = report(&policy(before, true), &policy(after, true), Setting::Burst);
+            assert_eq!(kept, None, "({label}, burst true → true): expected no burst entry");
+        }
+    }
+
+    /// The reported case: a gate that starts asking, with the burst default following it.
+    #[test]
+    fn a_gate_that_starts_asking_loosens_nothing_although_its_burst_default_turns_on() {
+        let free = KeyPolicy {
+            gate: Gate::None,
+            retain: Retention::Session,
+            max_retain: Retention::Session,
+            burst: false,
+            ..confirm_policy()
+        };
+        let asking = KeyPolicy { gate: Gate::Confirm, burst: true, ..confirm_policy() };
+        let changes = policy_changes(&free, &asking);
+        let settings: Vec<PolicySetting> = changes.iter().map(|change| change.setting).collect();
+        assert_eq!(
+            settings,
+            [Setting::Gate, Setting::Retain, Setting::MaxRetain, Setting::Burst],
+            "the burst change stays listed"
+        );
+        assert!(
+            changes.iter().all(|change| !change.loosens),
+            "(none → confirm): expected no change to loosen | received: {changes:?}"
+        );
     }
 
     #[test]

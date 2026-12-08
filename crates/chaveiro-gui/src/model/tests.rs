@@ -683,10 +683,7 @@ fn an_absent_agent_shows_how_to_start_it_and_forgets_the_vault() {
     };
     assert_eq!(title, "The agent is not running");
     assert!(detail.contains("chaveiro autostart enable"), "{detail}");
-    assert_eq!(
-        view.footer.agent,
-        FooterLine { tone: Tone::Caution, text: "Agent not running".to_owned() }
-    );
+    assert_eq!(view.footer.agent, FooterLine::of(Tone::Caution, "Agent not running"));
     assert_eq!(view.vault.screen, VaultScreen::AgentDown);
     assert!(model.keys().is_empty());
     assert!(
@@ -738,9 +735,15 @@ fn the_footer_lists_what_the_daemon_reports_as_not_working() {
     let (mut model, _, now) = new_model();
     model.apply(poll_once(&fixture("sync-problem")), now);
     let footer = model.view(now).footer;
+    // The state and what qualifies it are apart, so a narrow sidebar can put the second
+    // under the first and cut neither.
     assert_eq!(
         footer.vault,
-        FooterLine { tone: Tone::Caution, text: "Vault unlocked · sync failed".to_owned() }
+        FooterLine {
+            tone: Tone::Caution,
+            text: "Vault unlocked".to_owned(),
+            detail: "sync failed".to_owned()
+        }
     );
     let subjects: Vec<&str> = footer.problems.iter().map(|(subject, _)| subject.as_str()).collect();
     assert_eq!(subjects, ["sync", "old"]);

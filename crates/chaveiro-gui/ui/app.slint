@@ -75,21 +75,42 @@ component StatusLine inherits HorizontalLayout {
     in property <Tone> tone;
     in property <string> text;
 
+    // What qualifies the text, such as how fresh the vault is. Always on its own line: on
+    // one line the two fit only while the age is short, an ellipsis cut exactly the part
+    // that changes, and a line that comes and goes would move the footer about.
+    in property <string> detail;
+
     spacing: Theme.gap;
 
+    // Beside the first line.
     VerticalLayout {
-        alignment: center;
+        alignment: start;
+        padding-top: 4px;
         Dot {
             tone: root.tone;
         }
     }
 
-    Text {
-        text: root.text;
-        color: Theme.muted;
-        font-size: Theme.caption;
-        vertical-alignment: center;
-        overflow: elide;
+    VerticalLayout {
+        horizontal-stretch: 1;
+        spacing: 1px;
+
+        Text {
+            text: root.text;
+            color: Theme.muted;
+            font-size: Theme.caption;
+            overflow: elide;
+            // Read as one sentence; the line under it is not announced again.
+            accessible-label: root.detail == "" ? root.text : "\{root.text}, \{root.detail}";
+        }
+
+        if root.detail != "": Text {
+            text: root.detail;
+            color: Theme.faint;
+            font-size: Theme.caption;
+            overflow: elide;
+            accessible-role: none;
+        }
     }
 }
 
@@ -247,6 +268,7 @@ component Sidebar inherits Rectangle {
             if App.vault-line != "": StatusLine {
                 tone: App.vault-tone;
                 text: App.vault-line;
+                detail: App.vault-detail;
             }
         }
     }

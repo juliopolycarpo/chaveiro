@@ -1435,19 +1435,15 @@ impl AppModel {
     fn footer_view(&self) -> FooterView {
         let agent = match (&self.connection, &self.status) {
             (Connection::Up, Some(status)) => {
-                FooterLine { tone: Tone::Good, text: format!("Agent {} running", status.version) }
+                FooterLine::of(Tone::Good, &format!("Agent {} running", status.version))
             }
-            (Connection::Down(_), _) => {
-                FooterLine { tone: Tone::Caution, text: "Agent not running".to_owned() }
-            }
-            _ => FooterLine { tone: Tone::Neutral, text: "Looking for the agent".to_owned() },
+            (Connection::Down(_), _) => FooterLine::of(Tone::Caution, "Agent not running"),
+            _ => FooterLine::of(Tone::Neutral, "Looking for the agent"),
         };
         let vault = match (&self.connection, self.vault()) {
             (Connection::Up, Some(vault)) => vault_footer(vault),
-            (Connection::Up, None) => {
-                FooterLine { tone: Tone::Neutral, text: "No vault configured".to_owned() }
-            }
-            _ => FooterLine { tone: Tone::Neutral, text: String::new() },
+            (Connection::Up, None) => FooterLine::of(Tone::Neutral, "No vault configured"),
+            _ => FooterLine::default(),
         };
         let mut problems: Vec<(String, String)> = Vec::new();
         if let (Connection::Up, Some(status)) = (&self.connection, &self.status) {
@@ -1740,10 +1736,8 @@ const fn reports_settings(vault: &VaultStatus) -> bool {
 
 fn vault_footer(vault: &VaultStatus) -> FooterLine {
     match vault.state {
-        VaultState::LoggedOut => {
-            FooterLine { tone: Tone::Caution, text: "Vault logged out".to_owned() }
-        }
-        VaultState::Locked => FooterLine { tone: Tone::Neutral, text: "Vault locked".to_owned() },
+        VaultState::LoggedOut => FooterLine::of(Tone::Caution, "Vault logged out"),
+        VaultState::Locked => FooterLine::of(Tone::Neutral, "Vault locked"),
         VaultState::Unlocked => {
             let troubled = vault.sync_problem.is_some() || vault.login_required;
             let freshness = if troubled {
@@ -1753,11 +1747,8 @@ fn vault_footer(vault: &VaultStatus) -> FooterLine {
             };
             FooterLine {
                 tone: if troubled { Tone::Caution } else { Tone::Good },
-                text: if freshness.is_empty() {
-                    "Vault unlocked".to_owned()
-                } else {
-                    format!("Vault unlocked · {freshness}")
-                },
+                text: "Vault unlocked".to_owned(),
+                detail: freshness,
             }
         }
     }

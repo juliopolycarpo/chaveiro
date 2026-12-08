@@ -49,6 +49,17 @@ pub struct FooterLine {
     pub tone: Tone,
     /// The words; empty hides the line.
     pub text: String,
+    /// What qualifies them, such as "synced 5m ago"; empty when nothing does. The sidebar
+    /// writes it on a line of its own under the words.
+    pub detail: String,
+}
+
+impl FooterLine {
+    /// A line of `text` alone, with nothing to qualify it.
+    #[must_use]
+    pub fn of(tone: Tone, text: &str) -> Self {
+        Self { tone, text: text.to_owned(), detail: String::new() }
+    }
 }
 
 /// The status footer of the sidebar.

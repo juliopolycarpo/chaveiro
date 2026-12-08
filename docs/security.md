@@ -34,7 +34,8 @@ It does not defend a machine that is already compromised at a higher privilege.
 1. `ssh` asks for the identities and gets every public key, locked or not.
 2. `ssh` asks for a signature. The agent works out where the request came from and refuses
    it when the key's `origins` do not allow that.
-3. An unlocked key with `gate = "none"` signs. Anything else opens the dialog.
+3. An unlocked key with `gate = "none"` signs. Anything else opens the dialog, and is
+   refused when no dialog can open.
 4. The decision goes to the audit log, whatever it was.
 
 The agent parses what it is asked to sign. A login is shown with its user and host; a
@@ -47,7 +48,47 @@ Refused always:
 - SSH certificates.
 - Changing the agent through the protocol: `ssh-add`, `ssh-add -d`, `ssh-add -x`. Keys come
   from the configuration only.
-- A fourth passphrase attempt in one dialog.
+- A fourth passphrase attempt in one dialog, or in one question in a terminal.
+
+## Asking in a terminal
+
+With no graphical session the agent asks in the terminal of the `chaveiro` command that
+made the request ([how](command-line.md#without-a-graphical-session)). That changes less
+than it may seem:
+
+- Only typed secrets are asked there: a passphrase, the master password, a login code. A
+  terminal never answers yes or no. The program at the other end of the control channel
+  could be any program of yours, and only a secret shows that you are there. Signatures
+  are never asked in a terminal; with no dialog they are refused.
+- A graphical session always wins: when a dialog can open, the terminal is not asked.
+- `prompt = "gui-only"` keeps a key file's passphrase out of terminals: `chaveiro ssh unlock`
+  refuses such a key. It cannot do the same for a vault key, whose policy is unknown until
+  the vault is unlocked: the master password unlocks the vault whatever its keys say, so a
+  `gui-only` vault key can be used after `chaveiro vault unlock` in a terminal.
+- `chaveiro` reads the answer from the terminal device with echo off, never from standard
+  input, and turns echo back on whatever happens, Ctrl+C included.
+- The answer goes to the agent as one line on the control channel, which only your account
+  can open. Both ends hold it in buffers that are wiped, `Debug` output shows it as
+  redacted, and it is never logged. Copies that the JSON parser and the buffered reader
+  make are out of reach, as for a field of `vault get`.
+
+A program of yours can drive this path as well: open the control channel, offer a terminal,
+and answer the questions itself. That gives it nothing it could not already get. It has to
+know the secret to unlock anything, and a program that runs as you can read your key files
+and the copy of the vault, and test guesses against them offline at full speed. What the
+agent adds to that is bounded:
+
+- Each answer that is not accepted costs a one-second pause, and the agent asks one
+  question at a time across all its connections. Guesses through it run at about one per
+  second, however many connections are open. Three wrong answers end a question; a new
+  request gets three more, after the same pauses.
+- Every question that ends without the secret is in the audit log (`too-many-attempts`,
+  `user-denied`), so a run of guesses shows there.
+- The master password of a login goes to the server, which applies its own limits.
+
+While a question waits in a terminal, other questions wait behind it, dialogs included,
+until it is answered or times out. A program of yours can hold the agent up that way; it
+could also stop the agent outright.
 
 ## The agent process
 
@@ -91,9 +132,10 @@ dialog is open, the relay drops its connection to the agent and the dialog close
 
 ## The vault
 
-- The master password is typed in the dialog and goes to the agent only. No command sees
-  it and it never crosses the control channel. The agent uses it to derive keys and wipes
-  it; the server gets a hash of it, as the Bitwarden protocol defines.
+- The master password is typed in the dialog and goes to the agent only. With no dialog it
+  is typed in the terminal of `chaveiro` and crosses the control channel once, as above;
+  it is never an argument of a command. The agent uses it to derive keys and wipes it; the
+  server gets a hash of it, as the Bitwarden protocol defines.
 - The copy of the vault on the device is the server's answer as received, still encrypted
   with the account's keys. Beside it sits an index in cleartext, so a locked vault can
   list its SSH keys: the account's email and server, and the name, public key and

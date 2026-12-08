@@ -45,7 +45,7 @@ offered against their attempt limit, so put the ones you use most first.
 
 | Field | Default | Meaning |
 | --- | --- | --- |
-| `prompt_timeout` | `90s` | How long a dialog waits before it denies. Between `5s` and `110s`: `sshd` gives a login 120 s. |
+| `prompt_timeout` | `90s` | How long a dialog, or a question in the terminal, waits before it denies. Between `5s` and `110s`: `sshd` gives a login 120 s. |
 | `burst` | `30s` | How long "allow this process" lasts. At most `5m`. |
 | `prompter` | the bundled `chaveiro-prompt` | A program to run instead. It has to speak the [prompter contract](../crates/chaveiro-prompt-proto/README.md). Read at start only. |
 
@@ -62,7 +62,7 @@ The name is yours: it is what the dialog, `chaveiro ssh keys` and the audit log 
 | `relock_on` | none | Events that lock the key again: `screen-lock`, `suspend`, `logout`. |
 | `origins` | `["local"]` | Where requests may come from. See below. |
 | `burst` | `true` for `confirm` | Whether the dialog offers "allow this process for 30 s". |
-| `prompt` | `any` | `gui-only` refuses the request when no graphical session can show the dialog. |
+| `prompt` | `any` | Where the passphrase may be typed. `any`: the dialog, or the terminal of [`chaveiro ssh unlock`](command-line.md#unlocking-a-key-ahead) when no dialog can open. `gui-only`: the dialog only, and a request is refused when no graphical session can show it. |
 | `allow_unencrypted` | `false` | Load a key file that has no passphrase. Logged as a warning; cannot be combined with `gate = "passphrase"`. |
 
 The gate decides the default retention, and the three combinations are the profiles the
@@ -71,7 +71,7 @@ defaults are built around:
 | Gate | Default `retain` | What you live with |
 | --- | --- | --- |
 | `confirm` | `8h` | Passphrase on the first use of the day, one click on the next ones. |
-| `none` | `session` | Passphrase once, nothing after that until logout. |
+| `none` | `session` | Passphrase once, nothing after that until logout. Without a graphical session, the passphrase goes in with [`chaveiro ssh unlock`](command-line.md#unlocking-a-key-ahead). |
 | `passphrase` | `never` (the only value accepted) | Passphrase on every use. The key exists decrypted only while it signs, and typing the passphrase is the approval. |
 
 Durations are written `30s`, `15m`, `8h`, `90d`, or combined as `1h30m`.

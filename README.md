@@ -90,6 +90,7 @@ target/release/chaveiro vault get GitHub totp
 | Agent for OpenSSH: login, `ssh -A`, `ssh-keygen -Y sign` | yes | yes |
 | Ed25519, ECDSA P-256/384/521, RSA with SHA-2 | yes | yes |
 | Approval dialog | yes | yes |
+| No graphical session: passphrase and master password in the terminal, `chaveiro ssh unlock` | yes | yes |
 | Lock on screen lock, suspend, logout | logind | yes |
 | Start at login | systemd | yes |
 | SSH keys of a vault: login, offline unlock, sync, idle lock | yes | yes |

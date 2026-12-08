@@ -24,6 +24,8 @@ way: keys wiped, sockets removed, exit status 0.
 chaveiro status              How the agent is doing: endpoints, keys, problems
 chaveiro ssh keys            The SSH keys with their state and policy
 chaveiro ssh lock [<key>]    Lock one SSH key, or all of them
+chaveiro ssh unlock <key> [--for <time>]
+                             Unlock an SSH key now and keep it as its policy allows
 chaveiro ssh setup           How to point ssh at the agent
 chaveiro vault               How the vault is doing: account, state, keys
 chaveiro vault unlock        Unlock the vault; the agent asks for the master password
@@ -78,11 +80,71 @@ TIME (UTC)      RESULT   WHAT  KEY    FOR                               FROM   H
 policies. A file with a problem changes nothing and the problems are printed. A key that is
 unlocked stays unlocked, unless its new policy forbids that.
 
+### Unlocking a key ahead
+
+`chaveiro ssh unlock <key>` asks for the passphrase of a key file now, so that later
+signatures find the key unlocked. The key is kept as its first signature would keep it:
+for [`retain`](configuration.md#keys), in the dialog for what you pick there, and never
+longer than `max_retain`. `--for 1h` keeps it for less. It locks again on the events of
+`relock_on`, and `chaveiro ssh lock` locks it at once.
+
+```console
+$ chaveiro ssh unlock work --for 2h
+Passphrase for SSH key work (ED25519 SHA256:Xk3…): 
+Unlocked work for 2h.
+```
+
+Unlocking is not signing: the key's `origins` still apply to every signature, and its
+`gate` still asks before each one. With `gate = "none"` an unlocked key signs without
+asking, which is what a machine without a graphical session needs.
+
+`ssh unlock` refuses, and says why:
+
+- a vault key: `chaveiro vault unlock` unlocks the vault and its keys;
+- a key file without a passphrase: there is nothing to unlock;
+- a key kept for no time, `gate = "passphrase"` or `max_retain = "never"`: each signature
+  asks for the passphrase anyway;
+- a `prompt = "gui-only"` key when only the terminal could ask.
+
+Every unlock and refusal is an entry of the audit log, with `unlock` as the action.
+
+### Without a graphical session
+
+On a server over SSH, in a container or on a console, no dialog can open. Then the agent
+asks in the terminal of the `chaveiro` command instead, for what has to be typed: the
+passphrase for `ssh unlock`, the master password for `vault unlock`, `vault login`,
+`vault list` and `vault get`, and a login code. A question with a yes or no answer is
+never asked there: a `vault get` under `cli_gate = "confirm"` asks for the master password
+instead.
+
+```console
+$ chaveiro vault unlock
+Master password for ana@example.com on https://vault.example.com: 
+Wrong master password. Try again.
+Master password for ana@example.com on https://vault.example.com: 
+Vault unlocked: ana@example.com, 2 SSH keys at hand.
+```
+
+- A graphical session always wins: when a dialog can open, the agent asks there.
+- The answer is read from the terminal itself (`/dev/tty`, or the Windows console), not
+  from standard input, which may be a pipe. Nothing typed shows, except a login code.
+- A wrong answer is asked again, three times in all, as in the dialog, and the same
+  [`prompt_timeout`](configuration.md#agent) applies.
+- Ctrl+D refuses the question. Ctrl+C ends the command, with status 130, and leaves the
+  terminal as it was.
+- Without a terminal (a cron job, a pipeline with no terminal at all) nothing is asked,
+  and the command fails as before with "no way to ask".
+
+Signatures are not asked for in a terminal: `ssh` and `git` talk to the agent, not to a
+terminal of yours. With no dialog they are refused; `chaveiro status`, `chaveiro log` and
+the agent's own log say so and point to `chaveiro ssh unlock`.
+
 ### The vault
 
 These commands need a [`[vault]` section](configuration.md#vault) that names the server.
-None of them sees the master password: the command asks the agent, the agent opens its
-dialog, and the command waits for the outcome. Ctrl+C closes the dialog.
+The master password goes to the agent, never through the command's arguments: the agent
+opens its dialog, or asks in the terminal when no dialog can open, and the command waits
+for the outcome. Ctrl+C closes the dialog.
 
 ```console
 $ chaveiro vault login ana@example.com
@@ -213,9 +275,10 @@ agent is not the one beside it. These commands work whether or not the agent run
 | Status | Meaning |
 | --- | --- |
 | 0 | Done. |
-| 1 | The agent answered with an error, or the answer could not be printed. A field `vault get` was refused leaves standard output empty. |
+| 1 | The agent answered with an error, or the answer could not be printed. A field `vault get` was refused leaves standard output empty. A question nobody could answer, with no dialog and no terminal, is this status too. |
 | 2 | The command line was not understood. |
 | 3 | The agent is not running. |
+| 130 | Ended by Ctrl+C, or by another request to end, during a command that may ask in the terminal. |
 
 ## The audit log
 

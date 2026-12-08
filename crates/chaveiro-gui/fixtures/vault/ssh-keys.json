@@ -6,6 +6,7 @@
     "public_key": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAID98VNmPC5XoYnzOEwStCNn9c1JI4zioRBmkfGZ+VFqA ana@infra",
     "source": "file",
     "state": "unlocked",
+    "passphrase": true,
     "remaining_seconds": 28740,
     "policy": {
       "gate": "confirm",
@@ -24,6 +25,7 @@
     "public_key": "ecdsa-sha2-nistp256 AAAAE2VjZHNhLXNoYTItbmlzdHAyNTYAAAAIbmlzdHAyNTYAAABBBEy/KmjbSehG6SSy1L71TB4Ue7I4HVDHDhQtImrueyzpWkVDwrvsiodUjywPpULLXN8YzwhB/q1hzgn7upL93KM= ana@git",
     "source": "file",
     "state": "unlocked",
+    "passphrase": true,
     "policy": {
       "gate": "none",
       "retain": "session",
@@ -41,6 +43,7 @@
     "public_key": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIHn3bV8cX1zL6kJ9gF2dS5aP0oI7uY4tR1eW8qM3nB6v ana@backup",
     "source": "file",
     "state": "locked",
+    "passphrase": true,
     "policy": {
       "gate": "confirm",
       "retain": "1h",
@@ -58,6 +61,7 @@
     "public_key": "ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAABAQDA8W2kJUiCQvEyYDSxauiNAAoilcyvILeFNoJLnwM1Gwe3raassEs91ggpm9PYXglVGldagdJeaKEV9ugcsfveRfluo1I/wZt9Y0KSXbmUM3lENXb6FyYxOP+uV4cvMqCFIpOvpV1KFebzWoCl4HIBQBF71vKGb62tLF/0snvW80UG1qj+1DHRSMLElosTmiw7ZApaNBQxmQ82yFd4kha7QHUA2D9jvZu9Z8xQwwj+fjrvFny2H4UeZyQGteFmD/NB6etFYRPHoSTl+Ivp5JYtYmwoVIP3xeo++/4Q3ywyysOW5u/my8LAOTJ8z2UNgM1RntNXdhfwTnAye19rwJlr ana@legacy",
     "source": "file",
     "state": "locked",
+    "passphrase": true,
     "policy": {
       "gate": "passphrase",
       "retain": "never",
@@ -75,6 +79,7 @@
     "public_key": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIJAk8rMdppHW/0a8n6LYvbL3J6VTPMaHqLDu+zVs8MAP deploy@vault",
     "source": "vault",
     "state": "locked",
+    "passphrase": false,
     "policy": {
       "gate": "master",
       "retain": "never",
@@ -83,6 +88,24 @@
       "origins": ["local", "forwarded:[bastion.example.com]:2222"],
       "gui_only": false,
       "burst": false
+    }
+  },
+  {
+    "name": "ci-bot",
+    "fingerprint": "SHA256:Tz5cN2vB8xM1qW4eR7tY0uI3oP6aS9dF2gH5jK8lZ1x",
+    "algorithm": "ED25519",
+    "public_key": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITz5cN2vB8xM1qW4eR7tY0uI3oP6aS9dF2gH5jK8lZ1x ci@build",
+    "source": "file",
+    "state": "locked",
+    "passphrase": false,
+    "policy": {
+      "gate": "confirm",
+      "retain": "1h",
+      "max_retain": "8h",
+      "relock_on": [],
+      "origins": ["local"],
+      "gui_only": false,
+      "burst": true
     }
   }
 ]

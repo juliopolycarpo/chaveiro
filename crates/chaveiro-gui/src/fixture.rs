@@ -66,8 +66,9 @@ pub struct Scenario {
     /// Fields whose dialog the user denies.
     pub deny_fields: Vec<String>,
     /// Behave as a daemon older than events: `watch` is a request it does not know, so the
-    /// window falls back to polling. Its items do not list their filled fields, and its
-    /// status carries none of the vault's settings.
+    /// window falls back to polling. Its items do not list their filled fields, its keys
+    /// do not say whether a passphrase protects them, and its status carries none of the
+    /// vault's settings.
     pub without_events: bool,
     /// `clipboard_clear` of the configuration, in seconds; 30 when absent.
     pub clipboard_clear_seconds: Option<u64>,
@@ -481,6 +482,15 @@ impl FixtureDaemon {
                 remaining_seconds,
             });
         }
+        if key.passphrase == Some(false) {
+            return Err(refusal(
+                ErrorCode::NotAllowed,
+                format!(
+                    "(ssh-unlock {name}): expected a key file with a passphrase | received: \
+                     one without, which needs no unlock"
+                ),
+            ));
+        }
         let remaining_seconds = retained_seconds(&key.policy.retain);
         // The dialog takes its time; the state stays readable meanwhile.
         drop(state);
@@ -683,7 +693,16 @@ impl Daemon for FixtureDaemon {
         self.require_agent()?;
         match request {
             Request::Status => Ok(self.status()),
-            Request::SshKeys => Ok(Response::SshKeys { keys: self.state().keys.clone() }),
+            Request::SshKeys => {
+                let mut keys = self.state().keys.clone();
+                if self.scenario.without_events {
+                    // Older than the field: it says nothing of a passphrase.
+                    for key in &mut keys {
+                        key.passphrase = None;
+                    }
+                }
+                Ok(Response::SshKeys { keys })
+            }
             Request::SshLock { key } => self.lock_keys(key.as_deref()),
             Request::SshUnlock { key, .. } => self.unlock_key(key),
             Request::Reload => {
@@ -1061,6 +1080,17 @@ mod tests {
     }
 
     #[test]
+    fn ssh_unlock_refuses_a_key_file_without_a_passphrase() {
+        let daemon = quick(Scenario::default());
+        let refused = daemon.call(&Request::SshUnlock { key: "ci-bot".into(), keep_for: None });
+        let Err(DaemonError::Refused(refusal)) = refused else {
+            panic!("(ci-bot, no passphrase): expected a refusal | received: {refused:?}");
+        };
+        assert_eq!(refusal.code, ErrorCode::NotAllowed, "{refusal}");
+        assert!(refusal.message.contains("expected a key file with a passphrase"), "{refusal}");
+    }
+
+    #[test]
     fn a_watch_sent_as_a_call_is_refused() {
         let Err(DaemonError::Refused(refused)) = open("vault").call(&Request::Watch) else {
             panic!("(watch as a call): expected a refusal");
@@ -1135,6 +1165,14 @@ mod tests {
             Ok(_) => panic!("(watch): expected UnknownRequest | received: a subscription"),
         }
         assert!(matches!(open("absent").watch(), Err(DaemonError::NotRunning { .. })));
+        let Ok(Response::SshKeys { keys }) = old.call(&Request::SshKeys) else {
+            panic!("(old daemon): expected the keys");
+        };
+        let said: Vec<Option<bool>> = keys.iter().map(|key| key.passphrase).collect();
+        assert!(
+            said.iter().all(Option::is_none),
+            "(old daemon passphrase): expected none | received: {said:?}"
+        );
     }
 
     #[test]

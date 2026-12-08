@@ -53,7 +53,8 @@ fingerprint, and to lock it; **Lock all** locks every key. A locked key file tha
 keeps unlocked for a while has an **Unlock** button: the agent asks for its passphrase in its
 dialog, the window waits without a timeout of its own, and the card then shows how long the
 key stays unlocked. A key whose gate asks for its secret at every use, one whose `max_retain`
-is `never`, and a vault key (which unlocks with the vault) have none.
+is `never`, a file without a passphrase (`allow_unencrypted`, nothing to unlock), and a
+vault key (which unlocks with the vault) have none.
 
 ## Showing and copying a field
 
@@ -149,7 +150,7 @@ state:
 
 | Fixture | What it shows |
 | --- | --- |
-| `vault` | An unlocked vault of 42 items of every kind, in folders, and five SSH keys |
+| `vault` | An unlocked vault of 42 items of every kind, in folders, and six SSH keys |
 | `locked`, `logged-out` | The vault locked; no account on the device and no email configured |
 | `sync-problem` | A sync that fails, and a key file the agent cannot read |
 | `absent` | No agent |

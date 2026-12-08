@@ -1334,6 +1334,7 @@ impl AppModel {
                     .map(|notice| (notice.tone, notice.text.clone())),
             },
             any_unlocking: self.key_unlocking.is_some(),
+            any_can_unlock: self.keys.iter().any(can_unlock),
             any_unlocked: self
                 .keys
                 .iter()
@@ -1352,12 +1353,15 @@ impl AppModel {
     }
 }
 
-/// Whether `ssh-unlock` can unlock `key`, as the daemon decides it: a locked key file whose
-/// policy keeps it unlocked for a while. A vault key unlocks with the vault, and a key whose
-/// gate asks for its secret at every use, or whose `max_retain` is `never`, is not kept.
+/// Whether `ssh-unlock` can unlock `key`, as the daemon decides it: a locked key file with a
+/// passphrase, whose policy keeps it unlocked for a while. A vault key unlocks with the
+/// vault, a file without a passphrase has nothing to unlock, and a key whose gate asks for
+/// its secret at every use, or whose `max_retain` is `never`, is not kept. A daemon older
+/// than `passphrase` gets the offer, and its refusal says why.
 fn can_unlock(key: &SshKey) -> bool {
     key.state == SshKeyState::Locked
         && key.source == SshKeySource::File
+        && key.passphrase != Some(false)
         && !matches!(key.policy.gate.as_str(), "passphrase" | "master")
         && key.policy.max_retain != "never"
 }

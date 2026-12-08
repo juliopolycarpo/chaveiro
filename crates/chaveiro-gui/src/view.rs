@@ -224,6 +224,8 @@ pub struct KeysView {
     pub any_unlocked: bool,
     /// Some key's unlock waits for the daemon's dialog: no second one starts.
     pub any_unlocking: bool,
+    /// Some key offers an unlock, so the keyboard hint names `Space`.
+    pub any_can_unlock: bool,
 }
 
 /// Everything the window shows.

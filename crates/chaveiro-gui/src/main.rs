@@ -483,6 +483,7 @@ impl Shell {
         app.set_keys_notice_tone(tone(keys_tone));
         app.set_any_key_unlocked(keys.any_unlocked);
         app.set_any_key_unlocking(keys.any_unlocking);
+        app.set_any_key_can_unlock(keys.any_can_unlock);
 
         app.set_toast(view.toast.1.as_str().into());
         app.set_toast_tone(tone(view.toast.0));

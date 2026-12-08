@@ -255,7 +255,8 @@ export component KeysPane inherits Rectangle {
                 height: 32px;
 
                 Text {
-                    text: "↑ ↓ choose a key · Enter copies its public key · Shift+Enter its fingerprint · Space unlocks it · Delete locks it";
+                    text: "↑ ↓ choose a key · Enter copies its public key · Shift+Enter its fingerprint"
+                        + (App.any-key-can-unlock ? " · Space unlocks it" : "") + " · Delete locks it";
                     color: Theme.faint;
                     font-size: Theme.caption;
                     vertical-alignment: center;

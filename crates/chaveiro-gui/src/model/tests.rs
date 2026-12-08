@@ -737,7 +737,7 @@ fn the_footer_lists_what_the_daemon_reports_as_not_working() {
 fn keys_are_listed_with_their_policy_and_lock_one_by_one_or_all() {
     let (mut model, clipboard, now) = unlocked_model();
     let keys = model.view(now).keys;
-    assert_eq!(keys.rows.len(), 5);
+    assert_eq!(keys.rows.len(), 6);
     let infra = keys.rows.first().cloned().unwrap_or_else(|| panic!("expected a key"));
     assert_eq!(
         (infra.name.as_str(), infra.state.as_str(), infra.unlocked),
@@ -918,6 +918,18 @@ fn a_locked_key_unlocks_through_the_dialog_and_shows_its_time_left() {
     );
     assert_eq!(keys.notice, Some((Tone::Good, format!("Unlocked {name} for 7h 59m."))));
     assert!(model.unlock_key(locked).is_empty(), "(unlocked key): expected no request");
+    // It was the only key with an unlock to offer: the hint stops naming Space.
+    assert!(!keys.any_can_unlock, "(nothing left to unlock): expected no Space in the hint");
+}
+
+#[test]
+fn a_key_from_a_daemon_that_says_nothing_of_its_passphrase_still_offers_an_unlock() {
+    let (model, now) = unlocked_model_with(|scenario| scenario.without_events = true);
+    let keys = model.view(now).keys;
+    let offer = keys.rows.iter().find(|row| row.name == "ci-bot").map(|row| row.can_unlock);
+    // The daemon refuses if the file has none, and the refusal says why.
+    assert_eq!(offer, Some(true), "(ci-bot from an old daemon): expected the offer");
+    assert!(keys.any_can_unlock, "(old daemon): expected Space in the hint");
 }
 
 #[test]
@@ -930,13 +942,15 @@ fn only_a_key_the_daemon_would_keep_unlocked_offers_an_unlock() {
         ("infra", false),
         ("git-signing", false),
         ("backup", true),
-        // Its passphrase every use; a vault key that unlocks with the vault.
+        // Its passphrase every use; a vault key that unlocks with the vault; a file
+        // without a passphrase, which has nothing to unlock.
         ("legacy", false),
         ("deploy", false),
+        ("ci-bot", false),
     ]
     .map(|(name, offer)| (name.to_owned(), offer));
     assert_eq!(offers, expected);
-    for index in [0, 1, 3, 4] {
+    for index in [0, 1, 3, 4, 5] {
         assert!(model.unlock_key(index).is_empty(), "(key {index}): expected no request");
     }
 }

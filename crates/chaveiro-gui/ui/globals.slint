@@ -103,6 +103,8 @@ export global App {
     in property <Tone> keys-notice-tone;
     in property <bool> any-key-unlocked;
     in property <bool> any-key-unlocking;
+    // Some key offers an unlock: the keyboard hint names Space.
+    in property <bool> any-key-can-unlock;
 
     in property <string> toast;
     in property <Tone> toast-tone;

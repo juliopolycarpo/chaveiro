@@ -25,9 +25,10 @@ without you noticing. chaveiro puts a policy in front of every signature:
 
 ## Try it
 
-```sh
-cargo build --release
-```
+Download the archive for your system from the
+[releases](https://github.com/juliopolycarpo/chaveiro/releases) and put the programs on
+your `PATH` ([Installing](docs/install.md)), or build them as in
+[Development](#development).
 
 Describe a key in `~/.config/chaveiro/config.toml` (`%APPDATA%\chaveiro\config.toml` on
 Windows):
@@ -43,10 +44,10 @@ origins = ["local"]
 Start the agent and point `ssh` at it:
 
 ```sh
-target/release/chaveiro-agent &
-target/release/chaveiro ssh setup     # prints the lines for ~/.ssh/config
-ssh-add -l                            # the keys the agent serves
-target/release/chaveiro autostart enable   # start it at every login
+chaveiro-agent &
+chaveiro ssh setup          # prints the lines for ~/.ssh/config
+ssh-add -l                  # the keys the agent serves
+chaveiro autostart enable   # start it at every login
 ```
 
 The next `ssh` or `git commit -S` opens the dialog.
@@ -59,7 +60,7 @@ server = "https://vault.example.com"
 ```
 
 ```sh
-target/release/chaveiro vault login you@example.com   # the password goes in the dialog
+chaveiro vault login you@example.com   # the password goes in the dialog
 ```
 
 Each key follows the policy its vault item carries, and asks for the master password when
@@ -67,18 +68,20 @@ the vault is locked. The other items are read one field at a time, after a click
 dialog:
 
 ```sh
-target/release/chaveiro vault list git
-target/release/chaveiro vault get GitHub totp
+chaveiro vault list git
+chaveiro vault get GitHub totp
 ```
 
 or in a window, with search as you type and the SSH keys beside them:
 
 ```sh
-target/release/chaveiro-gui
+chaveiro-gui
 ```
 
 ## Documentation
 
+- [Installing](docs/install.md): the release archives, checking them, first run, start at
+  login, removal.
 - [Configuration](docs/configuration.md): keys, gates, retention, origins, the vault, file
   locations.
 - [Command line](docs/command-line.md): `chaveiro-agent`, `chaveiro`, the audit log.
@@ -122,6 +125,7 @@ The toolchain is pinned in `rust-toolchain.toml`, rust-analyzer included. Tests 
 (`libfontconfig1-dev` on Debian and Ubuntu).
 
 ```sh
+cargo build --release             # the programs, in target/release
 cargo nextest run --workspace     # unit and integration tests
 cargo test --workspace --doc      # doctests, which nextest does not run
 cargo clippy --workspace --all-targets -- -D warnings

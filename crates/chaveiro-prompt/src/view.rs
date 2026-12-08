@@ -6,7 +6,7 @@
 //! that decides wording, so the text can be read and tested without opening a window.
 
 use chaveiro_prompt_proto::{
-    Action, Ask, CodeSource, KeySource, Origin, Process, PromptRequest, Subject,
+    Action, Ask, CodeSource, KeySource, Origin, PolicyChange, Process, PromptRequest, Subject,
 };
 
 /// The picture next to the headline.
@@ -88,13 +88,15 @@ const UNKNOWN_ORIGIN_WARNING: &str =
     "The client did not say where this request comes from. It may come from another machine.";
 const UNRECOGNIZED_WARNING: &str =
     "This is neither a login nor a file signature. Deny it unless you know what is asking.";
+const LOOSENING_WARNING: &str = "This change makes the key ask for less or answer more places. Save it only if you are changing this key's policy yourself, now.";
 
 /// Describes `request` in the words the window shows.
 #[must_use]
 pub fn describe(request: &PromptRequest) -> PromptView {
     let unusual_origin = matches!(request.origin, Origin::Forwarded { .. } | Origin::Unknown);
     let unrecognized = matches!(request.action, Action::SshUnrecognized);
-    let emblem = if unusual_origin || unrecognized {
+    let loosening = matches!(&request.action, Action::ChangePolicy { changes } if changes.iter().any(|change| change.loosens));
+    let emblem = if unusual_origin || unrecognized || loosening {
         Emblem::Caution
     } else if matches!(request.subject, Subject::SshKey { .. }) {
         Emblem::Key
@@ -102,7 +104,12 @@ pub fn describe(request: &PromptRequest) -> PromptView {
         Emblem::Vault
     };
 
-    let mut facts = vec![origin_fact(&request.origin)];
+    // A policy edit is read change by change, before anything about who asked.
+    let mut facts: Vec<Fact> = match &request.action {
+        Action::ChangePolicy { changes } => changes.iter().map(policy_change_fact).collect(),
+        _ => Vec::new(),
+    };
+    facts.push(origin_fact(&request.origin));
     if let Some(process) = &request.process {
         facts.push(process_fact(process, &request.origin));
     }
@@ -118,7 +125,7 @@ pub fn describe(request: &PromptRequest) -> PromptView {
         subject: subject_line(&request.subject),
         emblem,
         facts,
-        warning: warning(&request.origin, unrecognized),
+        warning: warning(&request.origin, unrecognized, loosening),
         secret_label: secret_label(request),
         secret_shown: request.ask == Ask::Code,
         retention,
@@ -127,6 +134,7 @@ pub fn describe(request: &PromptRequest) -> PromptView {
             Action::Unlock => "Unlock",
             Action::Login => "Log in",
             Action::Reveal => "Reveal",
+            Action::ChangePolicy { .. } => "Save",
             _ => "Allow",
         },
         decline_label: decline_label(&request.action),
@@ -169,15 +177,86 @@ fn headline(action: &Action, subject: &Subject) -> String {
             Subject::Vault { server, .. } => format!("Log in to {server}?"),
             Subject::SshKey { .. } | Subject::VaultField { .. } => "Log in?".into(),
         },
+        Action::ChangePolicy { .. } => match subject {
+            Subject::SshKey { name, .. } => format!("Change the policy of {name}?"),
+            Subject::VaultField { .. } | Subject::Vault { .. } => "Change a policy?".into(),
+        },
     }
 }
 
-/// The word on the button that refuses. Unlocking and logging in are things the user set
-/// out to do, so there is nobody to deny.
+/// The word on the button that refuses. Unlocking, logging in and editing a policy are
+/// things the user set out to do, so there is nobody to deny.
 fn decline_label(action: &Action) -> &'static str {
     match action {
-        Action::Unlock | Action::Login => "Cancel",
+        Action::Unlock | Action::Login | Action::ChangePolicy { .. } => "Cancel",
         _ => "Deny",
+    }
+}
+
+/// One setting of a policy edit: what it was and what it becomes, in words. A loosening
+/// change is marked.
+fn policy_change_fact(change: &PolicyChange) -> Fact {
+    let label = match change.setting.as_str() {
+        "gate" => "Approval",
+        "retain" => "Kept for",
+        "max_retain" => "At most",
+        "relock_on" => "Locks on",
+        "origins" => "Answers",
+        "prompt" => "Dialog",
+        "burst" => "Burst",
+        _ => "Setting",
+    };
+    let value = format!(
+        "{} \u{2192} {}",
+        policy_value_words(&change.setting, &change.from),
+        policy_value_words(&change.setting, &change.to)
+    );
+    // A setting the dialog does not know is named, so the line is never a bare value.
+    let value = if label == "Setting" { format!("{}: {value}", change.setting) } else { value };
+    Fact { label, value, caution: change.loosens }
+}
+
+/// A value of a policy setting, as the configuration writes it, in words. A value the
+/// dialog does not know is shown as it came.
+fn policy_value_words(setting: &str, value: &str) -> String {
+    let list = |value: &str| -> Vec<String> {
+        value
+            .trim_start_matches('[')
+            .trim_end_matches(']')
+            .split(", ")
+            .filter(|item| !item.is_empty())
+            .map(str::to_owned)
+            .collect()
+    };
+    match (setting, value) {
+        ("gate", "none") => "never ask".into(),
+        ("gate", "confirm") => "ask every time".into(),
+        ("gate", "passphrase") => "passphrase every time".into(),
+        ("gate", "master") => "master password every time".into(),
+        ("retain" | "max_retain", "never") => "not kept unlocked".into(),
+        ("retain" | "max_retain", "session") => "until logout".into(),
+        ("retain" | "max_retain", duration) => retention_label(duration),
+        ("relock_on", events) => {
+            let events = list(events);
+            if events.is_empty() { "nothing".into() } else { events.join(", ").replace('-', " ") }
+        }
+        ("origins", origins) => list(origins)
+            .iter()
+            .map(|origin| match origin.as_str() {
+                "local" => "this computer".to_owned(),
+                "wsl" => "WSL".to_owned(),
+                "unknown" => "clients that do not say".to_owned(),
+                other => other
+                    .strip_prefix("forwarded:")
+                    .map_or_else(|| other.to_owned(), |host| format!("forwarded from {host}")),
+            })
+            .collect::<Vec<_>>()
+            .join(", "),
+        ("prompt", "gui-only") => "dialog only".into(),
+        ("prompt", "any") => "dialog or terminal".into(),
+        ("burst", "true") => "offered".into(),
+        ("burst", "false") => "not offered".into(),
+        (_, other) => other.to_owned(),
     }
 }
 
@@ -255,13 +334,17 @@ fn process_fact(process: &Process, origin: &Origin) -> Fact {
     Fact { label, value, caution: false }
 }
 
-fn warning(origin: &Origin, unrecognized: bool) -> String {
+fn warning(origin: &Origin, unrecognized: bool, loosening: bool) -> String {
     let about_origin = match origin {
         Origin::Forwarded { .. } => Some(FORWARDED_WARNING),
         Origin::Unknown => Some(UNKNOWN_ORIGIN_WARNING),
         Origin::Local | Origin::Wsl { .. } => None,
     };
-    let about_action = unrecognized.then_some(UNRECOGNIZED_WARNING);
+    let about_action = if unrecognized {
+        Some(UNRECOGNIZED_WARNING)
+    } else {
+        loosening.then_some(LOOSENING_WARNING)
+    };
     about_action.into_iter().chain(about_origin).collect::<Vec<_>>().join(" ")
 }
 
@@ -781,6 +864,123 @@ mod tests {
         // With a password field the keyboard belongs in the field.
         forwarded.ask = Ask::Passphrase;
         assert!(!describe(&forwarded).starts_on_deny());
+    }
+
+    fn policy_request(ask: Ask, changes: Vec<PolicyChange>) -> PromptRequest {
+        PromptRequest {
+            ask,
+            action: Action::ChangePolicy { changes },
+            subject: Subject::SshKey {
+                name: "git-signing".into(),
+                fingerprint: "SHA256:abc".into(),
+                algorithm: "ED25519".into(),
+                source: KeySource::File,
+            },
+            retention: None,
+            process: Some(Process {
+                pid: 812,
+                name: "chaveiro-gui.exe".into(),
+                executable: None,
+                ancestors: Vec::new(),
+            }),
+            ..login_request()
+        }
+    }
+
+    fn change(setting: &str, from: &str, to: &str, loosens: bool) -> PolicyChange {
+        PolicyChange { setting: setting.into(), from: from.into(), to: to.into(), loosens }
+    }
+
+    #[test]
+    fn a_tightening_policy_edit_reads_change_by_change_and_saves_on_enter() {
+        let view = describe(&policy_request(
+            Ask::Confirm,
+            vec![
+                change("gate", "none", "confirm", false),
+                change("relock_on", "[]", "[screen-lock, suspend]", false),
+                change("origins", "[local, wsl]", "[local]", false),
+            ],
+        ));
+
+        assert_eq!(view.headline, "Change the policy of git-signing?");
+        assert_eq!(view.emblem, Emblem::Key);
+        assert_eq!(view.warning, "");
+        assert_eq!(
+            view.facts,
+            [
+                Fact {
+                    label: "Approval",
+                    value: "never ask → ask every time".into(),
+                    caution: false
+                },
+                Fact {
+                    label: "Locks on",
+                    value: "nothing → screen lock, suspend".into(),
+                    caution: false
+                },
+                Fact {
+                    label: "Answers",
+                    value: "this computer, WSL → this computer".into(),
+                    caution: false
+                },
+                Fact { label: "From", value: "This computer".into(), caution: false },
+                Fact { label: "Asked by", value: "chaveiro-gui (pid 812)".into(), caution: false },
+            ]
+        );
+        assert_eq!((view.approve_label, view.decline_label), ("Save", "Cancel"));
+        assert!(!view.starts_on_deny(), "(tightening edit): expected Enter to save");
+    }
+
+    #[test]
+    fn a_loosening_policy_edit_is_marked_and_starts_on_cancel() {
+        let view = describe(&policy_request(
+            Ask::Confirm,
+            vec![
+                change("gate", "confirm", "none", true),
+                change("retain", "8h", "session", true),
+                change("max_retain", "8h", "1h", false),
+                change("origins", "[local]", "[local, forwarded:*.example.com]", true),
+                change("prompt", "gui-only", "any", true),
+                change("burst", "false", "true", true),
+            ],
+        ));
+
+        assert_eq!(view.emblem, Emblem::Caution);
+        assert_eq!(view.warning, LOOSENING_WARNING);
+        let lines: Vec<(&str, &str, bool)> =
+            view.facts.iter().map(|fact| (fact.label, fact.value.as_str(), fact.caution)).collect();
+        assert_eq!(
+            lines[..6],
+            [
+                ("Approval", "ask every time → never ask", true),
+                ("Kept for", "8 hours → until logout", true),
+                ("At most", "8 hours → 1 hour", false),
+                ("Answers", "this computer → this computer, forwarded from *.example.com", true),
+                ("Dialog", "dialog only → dialog or terminal", true),
+                ("Burst", "not offered → offered", true),
+            ]
+        );
+        assert!(view.starts_on_deny(), "(loosening edit): expected Enter to cancel");
+    }
+
+    #[test]
+    fn a_loosening_edit_of_a_protected_key_asks_for_its_secret() {
+        let view = describe(&policy_request(
+            Ask::Passphrase,
+            vec![change("gate", "passphrase", "confirm", true)],
+        ));
+        assert_eq!(view.secret_label.as_deref(), Some("Passphrase for git-signing"));
+        assert_eq!(view.emblem, Emblem::Caution);
+        assert_eq!(view.facts[0].value, "passphrase every time → ask every time");
+    }
+
+    #[test]
+    fn an_unknown_policy_setting_is_named_with_its_raw_values() {
+        let fact = policy_change_fact(&change("colour", "red", "blue", true));
+        assert_eq!(
+            fact,
+            Fact { label: "Setting", value: "colour: red → blue".into(), caution: true }
+        );
     }
 
     #[test]

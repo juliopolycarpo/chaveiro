@@ -181,6 +181,34 @@ pub enum Action {
     Unlock,
     /// Log in to the account on this device: the vault is downloaded and unlocked.
     Login,
+    /// Change the policy of the SSH key in the subject: the daemon rewrites its
+    /// configuration once the user approves. Each change names the setting, its value
+    /// before and after, and whether it loosens the key. A change that loosens deserves
+    /// the user's attention: the prompter should mark it and start on its refusing button.
+    ///
+    /// Added in version 1 of the contract without a change of number: a prompter older
+    /// than this action fails to read the request, which counts as a denial.
+    ChangePolicy {
+        /// The settings that change, in the order the configuration documents them.
+        changes: Vec<PolicyChange>,
+    },
+}
+
+/// One setting of an [`Action::ChangePolicy`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+pub struct PolicyChange {
+    /// The setting as the daemon's configuration names it: `gate`, `retain`, `max_retain`,
+    /// `relock_on`, `origins`, `prompt` or `burst`.
+    pub setting: String,
+    /// Its value before, as the configuration writes it: `confirm`, `8h`, `[local, wsl]`.
+    pub from: String,
+    /// Its value after.
+    pub to: String,
+    /// True when the new value asks for less or reaches further: a weaker gate, a longer
+    /// retention, an added origin and the like.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub loosens: bool,
 }
 
 /// Where the user finds the code an [`Ask::Code`] request asks for.
@@ -623,6 +651,38 @@ mod tests {
             "received: {json}"
         );
         assert_eq!(serde_json::from_str::<PromptRequest>(&json).unwrap(), request);
+    }
+
+    #[test]
+    fn a_policy_change_lists_each_setting_and_marks_the_loosening_ones() {
+        let action = Action::ChangePolicy {
+            changes: vec![
+                PolicyChange {
+                    setting: "gate".into(),
+                    from: "confirm".into(),
+                    to: "none".into(),
+                    loosens: true,
+                },
+                PolicyChange {
+                    setting: "relock_on".into(),
+                    from: "[]".into(),
+                    to: "[screen-lock]".into(),
+                    loosens: false,
+                },
+            ],
+        };
+        let json = serde_json::to_value(&action).unwrap();
+        assert_eq!(
+            json,
+            serde_json::json!({
+                "type": "change-policy",
+                "changes": [
+                    { "setting": "gate", "from": "confirm", "to": "none", "loosens": true },
+                    { "setting": "relock_on", "from": "[]", "to": "[screen-lock]" }
+                ]
+            })
+        );
+        assert_eq!(serde_json::from_value::<Action>(json).unwrap(), action);
     }
 
     #[test]

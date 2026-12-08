@@ -26,7 +26,20 @@ daemon  -> prompter   Verdict              accepted, rejected (ask again) or can
 ```
 
 A non-zero exit, malformed output or a missed deadline counts as a denial, so a prompter
-can fail but cannot approve by accident. Any program that honors the contract can replace
+can fail but cannot approve by accident.
+
+The `change-policy` action asks to approve an edit of a key's policy. It lists each
+setting that changes, its value before and after, and whether the change loosens the key:
+
+```json
+{"type":"change-policy","changes":[
+  {"setting":"gate","from":"confirm","to":"none","loosens":true},
+  {"setting":"relock_on","from":"[]","to":"[screen-lock]"}]}
+```
+
+A prompter should mark a loosening change and start on its refusing button. The action
+came after the first release of version 1: a prompter that does not know it fails to read
+the request, and the edit is denied. Any program that honors the contract can replace
 the stock prompter: a GNOME Shell system prompt, a Win32 dialog, a terminal UI.
 
 The crate holds the serde types and the line framing, nothing else.

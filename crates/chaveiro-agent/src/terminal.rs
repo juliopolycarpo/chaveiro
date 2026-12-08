@@ -185,8 +185,8 @@ impl Approver for ConnectionTerminal<'_> {
     }
 }
 
-/// `request` as the client's terminal sees it. `None` for a yes/no question, which a
-/// terminal is never asked.
+/// `request` as the client's terminal sees it. `None` for a yes/no question and for a
+/// policy edit, which a terminal is never asked.
 fn terminal_ask(request: &prompt::PromptRequest) -> Option<TerminalAsk> {
     let ask = match request.ask {
         prompt::Ask::Passphrase => TerminalSecret::Passphrase,
@@ -201,6 +201,9 @@ fn terminal_ask(request: &prompt::PromptRequest) -> Option<TerminalAsk> {
         prompt::Action::SshLogin { .. }
         | prompt::Action::SshSignature { .. }
         | prompt::Action::SshUnrecognized => TerminalAction::Other,
+        // Only the agent's own dialog approves a policy edit, whatever it asks for: the
+        // daemon never offers it to a terminal, and a terminal never answers it.
+        prompt::Action::ChangePolicy { .. } => return None,
     };
     let subject = match &request.subject {
         prompt::Subject::SshKey { name, fingerprint, algorithm, .. } => TerminalSubject::SshKey {
@@ -571,6 +574,19 @@ mod tests {
         assert_eq!(
             ask.subject,
             TerminalSubject::VaultField { item: "mail".to_owned(), field: "password".to_owned() }
+        );
+    }
+
+    #[test]
+    fn a_policy_edit_is_never_put_to_a_terminal_even_with_a_secret() {
+        let edit = prompt::PromptRequest {
+            action: prompt::Action::ChangePolicy { changes: Vec::new() },
+            ..passphrase_request(10_000)
+        };
+        assert_eq!(
+            terminal_ask(&edit),
+            None,
+            "(policy edit asking for a passphrase): expected no terminal question"
         );
     }
 

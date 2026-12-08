@@ -158,7 +158,19 @@ A program running as you can still:
   Windows there is no such moment: the agent creates both with the restricted access list,
   and the handle it keeps from that creation is the only one with more access.
 
-The agent never opens the window by itself, autostart included.
+The agent opens the window by itself only when `start_in_tray` under `[window]` says so,
+when it starts, and then hidden in the tray. It is the same process as one opened by
+`chaveiro gui`, started and trusted the same way.
+
+The tray icon belongs to the window's process; it is not a separate program, and nothing
+about it is trusted that the window is not. Its menu shows the state of the vault and the
+keys, never a secret, and "Lock all" is a request any client may send. Closing the window
+into the tray takes every revealed value off the screen and out of the window's state, as
+a lock does, and a value asked for before it went is dropped when it arrives. A secret it
+copied is taken off the clipboard on time, as when the window is open. The list of items
+stays: names, user names and websites, which the window holds whenever the vault is
+unlocked. Hidden, the window holds the vault no longer than any client does: it forgets the
+items when the vault locks.
 
 ## WSL
 

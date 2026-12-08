@@ -26,6 +26,8 @@ use crate::policy::{
 pub struct Config {
     /// Agent-wide settings.
     pub agent: AgentConfig,
+    /// How the agent runs its password manager window.
+    pub window: WindowConfig,
     /// The vault server. `None` runs the agent with local key files only.
     pub vault: Option<VaultConfig>,
     /// Configured keys, in the order they appear in the file. The agent lists them to
@@ -60,6 +62,22 @@ impl Default for AgentConfig {
             burst: Self::DEFAULT_BURST,
             prompter: None,
         }
+    }
+}
+
+/// How the agent runs its window, `chaveiro-gui`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WindowConfig {
+    /// The window the agent starts gets a tray icon, and closing it hides it in the tray.
+    /// Without a tray to show the icon in, closing the window closes it.
+    pub tray: bool,
+    /// The agent starts its window when it starts, hidden in the tray. Needs `tray`.
+    pub start_in_tray: bool,
+}
+
+impl Default for WindowConfig {
+    fn default() -> Self {
+        Self { tray: true, start_in_tray: false }
     }
 }
 
@@ -184,6 +202,7 @@ impl FromStr for Config {
         let mut problems = Problems::default();
         let config = Self {
             agent: validate_agent(raw.agent.unwrap_or_default(), &mut problems),
+            window: validate_window(raw.window.unwrap_or_default(), &mut problems),
             vault: raw.vault.map(|vault| validate_vault(vault, &mut problems)),
             keys: validate_keys(raw.keys, &mut problems),
         };
@@ -207,6 +226,7 @@ pub fn expand_home(path: &str, home: &Path) -> PathBuf {
 #[serde(deny_unknown_fields)]
 struct RawConfig {
     agent: Option<RawAgent>,
+    window: Option<RawWindow>,
     vault: Option<RawVault>,
     #[serde(default)]
     keys: BTreeMap<String, Spanned<RawKey>>,
@@ -218,6 +238,13 @@ struct RawAgent {
     prompt_timeout: Option<String>,
     burst: Option<String>,
     prompter: Option<String>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+struct RawWindow {
+    tray: Option<bool>,
+    start_in_tray: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -325,6 +352,22 @@ fn validate_agent(raw: RawAgent, problems: &mut Problems) -> AgentConfig {
     }
     agent.prompter = raw.prompter.filter(|prompter| !prompter.is_empty());
     agent
+}
+
+fn validate_window(raw: RawWindow, problems: &mut Problems) -> WindowConfig {
+    let defaults = WindowConfig::default();
+    let window = WindowConfig {
+        tray: raw.tray.unwrap_or(defaults.tray),
+        start_in_tray: raw.start_in_tray.unwrap_or(defaults.start_in_tray),
+    };
+    // A window started hidden with no tray icon would have no way back but `chaveiro gui`.
+    if window.start_in_tray && !window.tray {
+        problems.add(
+            "window.start_in_tray",
+            "expected false while window.tray is false | received: true",
+        );
+    }
+    window
 }
 
 fn validate_vault(raw: RawVault, problems: &mut Problems) -> VaultConfig {
@@ -1022,5 +1065,32 @@ prompt = "tty"
         let error =
             "[agent]\nburst = \"x\"\nprompt_timeout = \"y\"\n".parse::<Config>().unwrap_err();
         assert_eq!(error.to_string().lines().count(), 2);
+    }
+
+    #[test]
+    fn the_window_table_defaults_to_a_tray_and_no_start_with_the_agent() {
+        let defaults: Config = "".parse().unwrap();
+        assert_eq!(
+            defaults.window,
+            WindowConfig { tray: true, start_in_tray: false },
+            "(no [window]): expected the tray on and no start with the agent"
+        );
+
+        let configured: Config = "[window]\nstart_in_tray = true\n".parse().unwrap();
+        assert_eq!(configured.window, WindowConfig { tray: true, start_in_tray: true });
+        let without_tray: Config = "[window]\ntray = false\n".parse().unwrap();
+        assert_eq!(without_tray.window, WindowConfig { tray: false, start_in_tray: false });
+
+        let contradiction =
+            "[window]\ntray = false\nstart_in_tray = true\n".parse::<Config>().unwrap_err();
+        assert_eq!(
+            contradiction.to_string(),
+            "(window.start_in_tray): expected false while window.tray is false | received: true"
+        );
+        let typo = "[window]\ntrays = true\n".parse::<Config>().unwrap_err();
+        assert!(
+            typo.to_string().contains("trays"),
+            "(unknown key): expected it named | received: {typo}"
+        );
     }
 }

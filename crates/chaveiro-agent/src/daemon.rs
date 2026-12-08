@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex, PoisonError, mpsc};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
-use chaveiro_core::config::{Config, ConfigErrors, VaultConfig, expand_home};
+use chaveiro_core::config::{Config, ConfigErrors, VaultConfig, WindowConfig, expand_home};
 use chaveiro_core::policy::{Gate, RelockEvent};
 use chaveiro_platform::credentials;
 use chaveiro_platform::ipc::Listener;
@@ -211,6 +211,11 @@ impl DaemonState {
             .vault
             .as_ref()
             .map_or(VaultConfig::DEFAULT_CLIPBOARD_CLEAR, |vault| vault.clipboard_clear)
+    }
+
+    /// How the daemon runs its window, by the configuration in effect.
+    pub(crate) fn window_config(&self) -> WindowConfig {
+        self.config.lock().unwrap_or_else(PoisonError::into_inner).window
     }
 
     /// How often an unlocked vault syncs, by the configuration in effect.
@@ -542,6 +547,19 @@ fn read_configuration(path: &Path) -> Result<Config, StartError> {
     }
 }
 
+/// Starts the window hidden in the tray when the configuration asks for it. A daemon that
+/// starts before the graphical session, or without one, says why at info level only: the
+/// window opens on `chaveiro gui` as usual.
+fn start_window_in_tray(state: &DaemonState) {
+    let window = state.window_config();
+    if !(window.tray && window.start_in_tray) {
+        return;
+    }
+    if let Err(error) = state.window.start_in_tray() {
+        diagnostics::info(format_args!("window not started in the tray: {}", error.message));
+    }
+}
+
 /// The prompter to run: the configured one, or `chaveiro-prompt` beside this executable.
 fn prompter_program(config: &Config, home: &Path) -> PathBuf {
     if let Some(configured) = &config.agent.prompter {
@@ -677,6 +695,7 @@ impl Daemon {
             ),
         });
         state.apply(config);
+        start_window_in_tray(&state);
 
         if let Some(changes) = vault_changes {
             let (sync_wanted, sync_wake) = mpsc::channel();

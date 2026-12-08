@@ -24,14 +24,35 @@ use chaveiro_ssh::agent::Requester;
 use crate::diagnostics;
 use crate::events::EventHub;
 
+/// How the daemon starts its window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct WindowStart {
+    /// With a tray icon, which closing the window hides it in: `tray` under `[window]`.
+    pub tray: bool,
+    /// Hidden in the tray, for `start_in_tray` when the daemon starts.
+    pub hidden: bool,
+}
+
+impl WindowStart {
+    /// The command line of `chaveiro-gui` that asks for this start.
+    #[must_use]
+    pub fn arguments(self) -> Vec<&'static str> {
+        match (self.tray, self.hidden) {
+            (false, _) => Vec::new(),
+            (true, false) => vec!["--tray"],
+            (true, true) => vec!["--tray", "--hidden"],
+        }
+    }
+}
+
 /// Starts the window program.
 pub trait WindowLauncher: Send + Sync {
-    /// Starts a window.
+    /// Starts a window, as `start` says.
     ///
     /// # Errors
     ///
     /// A [`ControlError`] that says why no window could start, for the client.
-    fn launch(&self) -> Result<Box<dyn LaunchedWindow>, ControlError>;
+    fn launch(&self, start: WindowStart) -> Result<Box<dyn LaunchedWindow>, ControlError>;
 }
 
 /// A window the daemon started.
@@ -78,7 +99,7 @@ impl ProgramWindowLauncher {
 }
 
 impl WindowLauncher for ProgramWindowLauncher {
-    fn launch(&self) -> Result<Box<dyn LaunchedWindow>, ControlError> {
+    fn launch(&self, start: WindowStart) -> Result<Box<dyn LaunchedWindow>, ControlError> {
         if !self.program.is_file() {
             return Err(self.failed("no such file"));
         }
@@ -90,6 +111,7 @@ impl WindowLauncher for ProgramWindowLauncher {
             ));
         }
         let mut command = Command::new(&self.program);
+        command.args(start.arguments());
         command.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
         // A daemon that started before the graphical session tells the window where it is.
         command.envs(environment.variables().iter().map(|(name, value)| (name, value)));
@@ -163,18 +185,34 @@ impl WindowSlot {
         current
     }
 
-    /// Opens the window, or asks the open one to come to the front through `events`.
-    /// Returns whether it was open already.
-    pub(crate) fn open(&self, events: &EventHub) -> Result<bool, ControlError> {
+    /// Opens the window, with a tray icon if `tray`, or asks the open one to come to the
+    /// front through `events`, out of the tray if it hides there. Returns whether it was
+    /// open already.
+    pub(crate) fn open(&self, events: &EventHub, tray: bool) -> Result<bool, ControlError> {
         let mut current = self.open_window();
         if current.is_some() {
             events.publish_to_window(&Event::Raise);
             return Ok(true);
         }
-        let window = self.launcher.launch()?;
+        let window = self.launcher.launch(WindowStart { tray, hidden: false })?;
         diagnostics::info(format_args!("window started as process {}", window.identity().pid));
         *current = Some(window);
         Ok(false)
+    }
+
+    /// Starts the window hidden in the tray, unless one is open. For `start_in_tray`, as
+    /// the daemon starts.
+    pub(crate) fn start_in_tray(&self) -> Result<(), ControlError> {
+        let mut current = self.open_window();
+        if current.is_none() {
+            let window = self.launcher.launch(WindowStart { tray: true, hidden: true })?;
+            diagnostics::info(format_args!(
+                "window started in the tray as process {}",
+                window.identity().pid
+            ));
+            *current = Some(window);
+        }
+        Ok(())
     }
 
     /// Whether `requester` is the window: the very process the daemon started, by id and
@@ -206,6 +244,7 @@ pub(crate) mod tests {
         identity: ProcessIdentity,
         ended: Arc<AtomicBool>,
         launches: Arc<AtomicUsize>,
+        starts: Arc<Mutex<Vec<WindowStart>>>,
     }
 
     impl FakeWindowLauncher {
@@ -223,7 +262,13 @@ pub(crate) mod tests {
                 identity,
                 ended: Arc::new(AtomicBool::new(false)),
                 launches: Arc::new(AtomicUsize::new(0)),
+                starts: Arc::new(Mutex::new(Vec::new())),
             }
+        }
+
+        /// How each window was asked to start, in order.
+        pub(crate) fn starts(&self) -> Vec<WindowStart> {
+            self.starts.lock().unwrap_or_else(PoisonError::into_inner).clone()
         }
 
         /// Ends the window it started.
@@ -252,8 +297,9 @@ pub(crate) mod tests {
     }
 
     impl WindowLauncher for FakeWindowLauncher {
-        fn launch(&self) -> Result<Box<dyn LaunchedWindow>, ControlError> {
+        fn launch(&self, start: WindowStart) -> Result<Box<dyn LaunchedWindow>, ControlError> {
             self.launches.fetch_add(1, Ordering::SeqCst);
+            self.starts.lock().unwrap_or_else(PoisonError::into_inner).push(start);
             self.ended.store(false, Ordering::SeqCst);
             Ok(Box::new(FakeWindow { identity: self.identity, ended: Arc::clone(&self.ended) }))
         }
@@ -275,14 +321,49 @@ pub(crate) mod tests {
         let events = EventHub::default();
         let window_events = events.subscribe(true).unwrap();
 
-        assert_eq!(slot.open(&events), Ok(false));
-        assert_eq!(slot.open(&events), Ok(true));
+        assert_eq!(slot.open(&events, true), Ok(false));
+        assert_eq!(slot.open(&events, true), Ok(true));
         assert_eq!(launcher.launches(), 1, "(second request): expected no second window");
         assert_eq!(window_events.queued(), [Event::Raise]);
 
         launcher.end_window();
-        assert_eq!(slot.open(&EventHub::default()), Ok(false), "(after it ended)");
+        assert_eq!(slot.open(&EventHub::default(), false), Ok(false), "(after it ended)");
         assert_eq!(launcher.launches(), 2);
+        assert_eq!(
+            launcher.starts(),
+            [WindowStart { tray: true, hidden: false }, WindowStart { tray: false, hidden: false }],
+            "(starts): expected each window shown, with the tray as asked"
+        );
+    }
+
+    #[test]
+    fn a_start_in_the_tray_is_hidden_and_a_later_open_raises_it() {
+        let launcher = FakeWindowLauncher::as_process(WINDOW);
+        let slot = WindowSlot::new(Box::new(launcher.clone()));
+        let events = EventHub::default();
+        let window_events = events.subscribe(true).unwrap();
+
+        slot.start_in_tray().unwrap();
+        slot.start_in_tray().unwrap();
+        assert_eq!(launcher.launches(), 1, "(second start): expected the open window kept");
+        assert_eq!(launcher.starts(), [WindowStart { tray: true, hidden: true }]);
+        assert!(slot.is_window(&requester_as(WINDOW)), "(hidden in the tray): still the window");
+
+        assert_eq!(slot.open(&events, true), Ok(true));
+        assert_eq!(window_events.queued(), [Event::Raise]);
+    }
+
+    #[test]
+    fn a_window_start_names_its_command_line() {
+        let cases = [
+            (WindowStart { tray: false, hidden: false }, Vec::<&str>::new()),
+            (WindowStart { tray: false, hidden: true }, Vec::new()),
+            (WindowStart { tray: true, hidden: false }, vec!["--tray"]),
+            (WindowStart { tray: true, hidden: true }, vec!["--tray", "--hidden"]),
+        ];
+        for (start, expected) in cases {
+            assert_eq!(start.arguments(), expected, "({start:?}): expected these arguments");
+        }
     }
 
     #[test]
@@ -291,7 +372,7 @@ pub(crate) mod tests {
         let slot = WindowSlot::new(Box::new(launcher.clone()));
         assert!(!slot.is_window(&requester_as(WINDOW)), "(before any window)");
 
-        slot.open(&EventHub::default()).unwrap();
+        slot.open(&EventHub::default(), true).unwrap();
         assert!(slot.is_window(&requester_as(WINDOW)));
         let reused = ProcessIdentity { start_time: Some(78), ..WINDOW };
         assert!(!slot.is_window(&requester_as(reused)), "(same id, other start time)");
@@ -308,7 +389,7 @@ pub(crate) mod tests {
         let launcher =
             FakeWindowLauncher::as_process(ProcessIdentity { pid: 4242, start_time: None });
         let slot = WindowSlot::new(Box::new(launcher));
-        slot.open(&EventHub::default()).unwrap();
+        slot.open(&EventHub::default(), true).unwrap();
         let anyone = ProcessIdentity { pid: 4242, start_time: None };
         assert!(!slot.is_window(&requester_as(anyone)));
     }
@@ -316,7 +397,10 @@ pub(crate) mod tests {
     #[test]
     fn a_missing_window_program_is_named() {
         let program = std::env::temp_dir().join("chaveiro-no-such-window-program");
-        let refused = ProgramWindowLauncher::new(program.clone()).launch().map(|_| ()).unwrap_err();
+        let refused = ProgramWindowLauncher::new(program.clone())
+            .launch(WindowStart::default())
+            .map(|_| ())
+            .unwrap_err();
         assert_eq!(
             refused.message,
             format!(

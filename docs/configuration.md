@@ -49,6 +49,15 @@ offered against their attempt limit, so put the ones you use most first.
 | `burst` | `30s` | How long "allow this process" lasts. At most `5m`. |
 | `prompter` | the bundled `chaveiro-prompt` | A program to run instead. It has to speak the [prompter contract](../crates/chaveiro-prompt-proto/README.md). Read at start only. |
 
+## `[window]`
+
+How the agent runs its [window](window.md#the-tray).
+
+| Field | Default | Meaning |
+| --- | --- | --- |
+| `tray` | `true` | The window the agent starts gets a tray icon, and closing the window hides it there. Without a tray on the desktop, closing it closes it either way. Applies to the next window the agent starts. |
+| `start_in_tray` | `false` | The agent starts its window when it starts, hidden in the tray, so `chaveiro gui` shows it at once. It costs a process from login on: on Windows about 17 MB of working set, 3 MB of it private, until the window first shows, and no CPU while hidden. Needs `tray`. Read at start only. |
+
 ## `[keys.<name>]`
 
 The name is yours: it is what the dialog, `chaveiro ssh keys` and the audit log show.

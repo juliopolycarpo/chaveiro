@@ -16,8 +16,39 @@ its own: a field behind `cli_gate = "confirm"` shows in it without the dialog, b
 click in the window is the confirmation. [Security](security.md#the-agents-window) says why
 that holds and where it stops. Starting `chaveiro-gui` by hand gives an ordinary client,
 which gets the dialog like the `chaveiro` command. When the agent stops, the window it
-started takes any secret it copied off the clipboard and closes; a window started by hand
-stays and waits for the agent.
+started takes any secret it copied off the clipboard and closes, tray icon included; a
+window started by hand stays and waits for the agent.
+
+## The tray
+
+The window the agent starts puts an icon in the tray: the notification area on Windows, a
+StatusNotifierItem on Linux. The icon is a padlock, closed on grey while everything is
+locked and open on brass while the vault or a key is unlocked. A click opens the window;
+the menu holds:
+
+- **Open chaveiro**;
+- one line on how things are, such as "Vault unlocked · 2 keys unlocked";
+- **Lock all**, which locks the vault and every key, when something is unlocked;
+- **Quit window (the agent keeps running)**, which ends the window's process. The agent
+  and its keys stay; `chaveiro gui` opens the window again.
+
+Closing the window hides it in the tray. Every value it showed is hidden first, as when the
+vault locks, and a value on its way does not show. A copied secret still leaves the
+clipboard on time. Hidden, the window neither redraws nor reads the agent on a timer: it
+hears the agent's events and reads only what they say changed, to keep the icon current.
+The tray's Open and `chaveiro gui` bring it back at once, where it was.
+
+Without a tray (GNOME without the *AppIndicator and KStatusNotifierItem Support*
+extension, WSLg, a desktop with only an X11 tray), there is no icon and closing the window
+closes it, as before. The window asks D-Bus whether a StatusNotifierItem host is there
+when it starts; a host that comes up later is not noticed until the window starts again.
+
+`tray = false` under [`[window]`](configuration.md#window) leaves the icon out, and
+`start_in_tray = true` has the agent start its window hidden in the tray when it starts,
+so the first `chaveiro gui` shows it at once; without a tray that window ends by itself. A
+`chaveiro-gui` started by hand has no icon: it is not the agent's window, and a second icon
+beside the agent's would say nothing new. `chaveiro-gui --tray` gives it one, to try the
+tray on a fixture.
 
 ## What it shows
 
@@ -110,8 +141,8 @@ kind.
 A copied password, code or other secret is taken off the clipboard after `clipboard_clear`
 under `[vault]` (30 seconds unless the configuration says otherwise), unless something else
 was copied since. The window shows a quiet countdown, "Copied password ·
-clears in 27 s". Closing the window does not cut that short: the window goes, and the
-process stays until the clipboard is clean. A clipboard another program holds open at that
+clears in 27 s". Closing the window does not cut that short: the window goes to the tray,
+or, without one, goes while the process stays until the clipboard is clean. A clipboard another program holds open at that
 moment is read again, up to three times within about 40 ms. If it still cannot be read, the
 window clears it anyway, since the secret may be on it, and says so only when it could not
 read the clipboard afterwards either: "Cleared the clipboard but could not confirm it".
@@ -197,4 +228,5 @@ The fixture plays the agent's part, dialogs included: an unlock or a field behin
 confirmation takes a moment, as a click in the dialog would. Its audit log is moved in time
 when it opens, so that the newest record is a minute and a half old; what you do in the
 session (unlocking a key or the vault, releasing a field, a denied dialog) is added to it,
-as the agent would write it. `--scheme light|dark` overrides the system's color scheme.
+as the agent would write it. `--scheme light|dark` overrides the system's color scheme, and
+`--tray` adds the tray icon (`--tray --hidden` starts in it).

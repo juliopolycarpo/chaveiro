@@ -198,7 +198,7 @@ pub(crate) fn respond(state: &DaemonState, request: &Request, caller: &Caller<'_
             "(watch): expected it on a control connection of its own | received: it as one \
              request among others",
         )),
-        Request::OpenWindow => match state.window.open(&state.events) {
+        Request::OpenWindow => match state.window.open(&state.events, state.window_config().tray) {
             Ok(already) => Response::WindowOpened { already },
             Err(error) => Response::Error(error),
         },
@@ -464,6 +464,7 @@ mod tests {
         FAKE_TOTP_CODE, FakeVaultAccount, LOGIN_CODE, MASTER_PASSWORD, login_item,
     };
     use crate::vault::{CodeRequest, SyncError};
+    use crate::window::WindowStart;
     use crate::window::tests::FakeWindowLauncher;
 
     fn refusal(result: Result<Response, CallError>) -> ControlError {
@@ -1960,6 +1961,35 @@ mod tests {
         launcher.end_window();
         let after = refusal(control.call(&get("item-2", "password")));
         assert_eq!(after.reason.as_deref(), Some("user-denied"), "received: {after}");
+    }
+
+    #[test]
+    fn the_window_table_decides_the_tray_and_the_start_with_the_daemon() {
+        let config = format!("{}\n[window]\nstart_in_tray = true\n", vault_config());
+        let sandbox = Sandbox::new("control-window-tray-start", &config);
+        let launcher = FakeWindowLauncher::this_process();
+        let _daemon = start_with_window(&sandbox, "deny", &launcher);
+        assert_eq!(
+            launcher.starts(),
+            [WindowStart { tray: true, hidden: true }],
+            "(start_in_tray): expected the window started hidden in the tray with the daemon"
+        );
+        let mut control = sandbox.control();
+        assert_eq!(
+            control.call(&Request::OpenWindow).unwrap(),
+            Response::WindowOpened { already: true },
+            "(chaveiro gui): expected the window in the tray raised, not a second one"
+        );
+
+        let sandbox = Sandbox::new(
+            "control-window-no-tray",
+            &format!("{}\n[window]\ntray = false\n", vault_config()),
+        );
+        let launcher = FakeWindowLauncher::this_process();
+        let _daemon = start_with_window(&sandbox, "deny", &launcher);
+        assert!(launcher.starts().is_empty(), "(default): expected no window before asked");
+        sandbox.control().call(&Request::OpenWindow).unwrap();
+        assert_eq!(launcher.starts(), [WindowStart { tray: false, hidden: false }]);
     }
 
     #[test]

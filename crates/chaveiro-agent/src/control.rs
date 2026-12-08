@@ -1693,9 +1693,10 @@ mod tests {
     }
 
     #[test]
-    fn an_unknown_field_or_an_empty_one_is_refused_by_name() {
-        let config = format!("{}cli_gate = \"none\"\n", vault_config());
-        let sandbox = Sandbox::new("control-get-unknown", &config);
+    fn an_unknown_field_or_an_empty_one_is_refused_by_name_before_any_dialog() {
+        // `cli_gate = "confirm"`, and a dialog that denies: a refusal that names the field
+        // rather than the dialog shows that none opened.
+        let sandbox = Sandbox::new("control-get-unknown", &vault_config());
         let _daemon = start_with_vault(&sandbox, "deny", account_with_items().already_unlocked());
         let mut control = sandbox.control();
 
@@ -1718,7 +1719,7 @@ mod tests {
         let audit = audit_lines(&sandbox);
         let reasons: Vec<bool> = [
             r#""outcome":"refused","reason":"unknown-field""#,
-            r#""outcome":"failed","reason":"field-absent""#,
+            r#""outcome":"refused","reason":"field-absent""#,
             r#""outcome":"refused","reason":"unknown-item""#,
         ]
         .iter()

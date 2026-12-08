@@ -330,6 +330,14 @@ fn plain_value(value: Option<String>) -> Option<RevealedSecret> {
         .map(|value| RevealedSecret { value: Zeroizing::new(value), seconds_remaining: None })
 }
 
+/// The refusal of field `field` of item `item`, which holds no value.
+fn absent_field(item: &str, field: &str) -> Refusal {
+    Refusal::new(
+        "field-absent",
+        format!("(vault item {item:?}): expected a value in {field} | received: none stored"),
+    )
+}
+
 /// The audit reason, and the error reason, of a `vault-get` that would have had to ask
 /// and was told not to.
 const NOT_ASKED: &str = "not-asked";
@@ -419,6 +427,11 @@ pub(crate) fn get(
     let name = shown_name(item);
     let field = find_field(item, asked_field)
         .map_err(|refusal| refuse(name, Some(&item.id), asked_field, refusal))?;
+    // A field that holds nothing is refused before the gate asks: a dialog that leads
+    // to "none stored" asks the user for nothing. The list says as much already.
+    if !is_filled(item, field.field) {
+        return Err(refuse(name, Some(&item.id), &field.name, absent_field(name, &field.name)));
+    }
     let event = |outcome| reveal_event(caller, outcome, name, Some(&item.id), &field.name);
 
     let approval = match approved_with {
@@ -477,20 +490,15 @@ pub(crate) fn get(
     };
     let revealed = match revealed {
         Ok(Some(revealed)) => revealed,
+        // A value stored empty decrypts to nothing: the list could not tell.
         Ok(None) => {
+            let absent = absent_field(name, &field.name);
             state.audit.record(AuditEvent {
-                reason: Some("field-absent".to_owned()),
+                reason: Some(absent.reason.to_owned()),
                 approval: Some(approval.to_owned()),
                 ..event(AuditOutcome::Failed)
             });
-            return Err(ControlError::new(
-                ErrorCode::Failed,
-                format!(
-                    "(vault item {name:?}): expected a value in {} | received: none stored",
-                    field.name
-                ),
-            )
-            .with_reason("field-absent"));
+            return Err(absent.error.with_reason(absent.reason));
         }
         Err(error) => {
             state.audit.record(AuditEvent {

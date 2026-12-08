@@ -19,7 +19,9 @@ use std::sync::PoisonError;
 
 use chaveiro_core::audit::{AuditAction, AuditEvent, AuditSink};
 use chaveiro_core::config::Config;
-use chaveiro_core::config_loosening::{SettingChange, new_key_changes, setting_changes};
+use chaveiro_core::config_loosening::{
+    RELOAD_PURPOSE_PREFIX, SettingChange, new_key_changes, setting_changes,
+};
 use chaveiro_core::engine::{Prompter, Protection};
 use chaveiro_core::policy_change::{PolicyChange, changes_line, policy_changes};
 use chaveiro_prompt_proto as prompt;
@@ -109,7 +111,7 @@ impl Loosening {
             format!("{}{added}: {}", key.entry.name, changes_line(&key.changes))
         });
         let settings = self.settings.iter().map(ToString::to_string);
-        format!("reload: {}", keys.chain(settings).collect::<Vec<_>>().join("; "))
+        format!("{RELOAD_PURPOSE_PREFIX}{}", keys.chain(settings).collect::<Vec<_>>().join("; "))
     }
 }
 

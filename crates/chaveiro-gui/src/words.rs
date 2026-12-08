@@ -309,6 +309,14 @@ pub fn activity_title(event: &AuditEvent) -> String {
         (AuditAction::Logout, Some(account)) => format!("Log out {account}"),
         (AuditAction::Logout, None) => "Log out".to_owned(),
         (AuditAction::Mutate, _) => "Change the agent's keys".to_owned(),
+        // A loosening reload names every key it loosened, and `settings` for the rest.
+        (AuditAction::Policy, Some(keys))
+            if event.purpose.as_deref().is_some_and(|purpose| {
+                purpose.starts_with(chaveiro_core::config_loosening::RELOAD_PURPOSE_PREFIX)
+            }) =>
+        {
+            format!("Load a configuration that loosens {keys}")
+        }
         (AuditAction::Policy, Some(key)) => format!("Edit the policy of {key}"),
         (AuditAction::Policy, None) => "Edit a key's policy".to_owned(),
         // Written by a newer agent: what it did has no words here.
@@ -654,6 +662,14 @@ mod tests {
         };
         assert_eq!(activity_title(&edited), "Edit the policy of work");
         assert_ne!(how_words(&edited), "", "(policy edit): expected the approval in words");
+        let reloaded = AuditEvent {
+            subject: Some("work, settings".into()),
+            purpose: Some("reload: work: gate confirm → none; agent.burst 30s → 5m".into()),
+            reason: Some("user-denied".into()),
+            ..event_of(AuditAction::Policy, AuditOutcome::Denied)
+        };
+        assert_eq!(activity_title(&reloaded), "Load a configuration that loosens work, settings");
+        assert_eq!(how_words(&reloaded), "You said no in the dialog");
         let stale = AuditEvent {
             reason: Some("config-changed".into()),
             ..event_of(AuditAction::Policy, AuditOutcome::Refused)

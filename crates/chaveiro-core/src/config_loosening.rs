@@ -29,6 +29,10 @@ use crate::duration::format_duration;
 use crate::policy::{Gate, KeyPolicy, RelockEvent};
 use crate::policy_change::{PolicyChange, policy_changes};
 
+/// How the `purpose` of the audit record of a loosening reload starts, before its changes:
+/// it tells the record from the one of a policy edit, which has the same action.
+pub const RELOAD_PURPOSE_PREFIX: &str = "reload: ";
+
 /// One setting outside the keys that differs between two configurations.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SettingChange {

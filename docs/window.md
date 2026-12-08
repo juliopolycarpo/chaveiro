@@ -92,10 +92,15 @@ fingerprints are not secrets and stay.
   clipboard manager, if there is one, takes a copy, and without one the content goes with
   the process. Whether the clipboard still holds the copy is told by comparing a keyed
   hash of its text.
-- **WSL.** Under WSLg the window runs and copies, but WSLg hands the copy to the Windows
-  clipboard without the hints above, so it can land in Windows clipboard history, and
-  clearing it inside WSL leaves the Windows copy in place. With the agent on Windows and
-  the [WSL relay](wsl.md), use the Windows build of the window.
+- **WSL.** Under WSLg the window runs and copies, and WSLg mirrors the copy to the Windows
+  clipboard at once. It drops the hints above and marks the copy as fit for clipboard
+  history and cloud sync, so a secret can land in `Win+V` history. Clearing reaches
+  Windows: the window puts an empty text on the clipboard, which WSLg mirrors too. Giving
+  the clipboard up instead, the usual X11 way, would not do: WSLg would offer the Windows
+  copy of the secret again. After clearing, the window checks that the secret is gone and
+  says so if it is not. The Windows copy outlives the window's process, so a process that
+  is killed before the 30 seconds are up leaves the secret on the Windows clipboard. With
+  the agent on Windows and the [WSL relay](wsl.md), use the Windows build of the window.
 
 ## Keyboard
 

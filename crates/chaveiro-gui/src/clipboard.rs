@@ -15,10 +15,15 @@
 //!   `x-kde-passwordManagerHint`, which KDE's Klipper and other history managers honour.
 //!   Whether the clipboard still holds it is told by comparing a keyed hash of the text.
 //!   The clipboard on X11 lives in the process that copied: it is gone when the window's
-//!   process ends, unless a clipboard manager takes it over first.
+//!   process ends, unless a clipboard manager takes it over first. Clearing writes an empty
+//!   text instead of giving the selection up: under WSLg, Weston takes a selection nobody
+//!   owns and offers the Windows clipboard's copy of the secret again, so giving it up
+//!   clears nothing, on either side.
 //!
 //! [`ClipboardWatch`] keeps the bookkeeping: what was copied, when it has to go, and whether
 //! it is still there to be taken away. Time is passed in, so tests run on a made-up clock.
+//! After clearing it checks that the secret is gone, so the window never reports a clear
+//! that did not happen.
 
 use std::hash::{BuildHasher, RandomState};
 use std::time::{Duration, Instant};
@@ -54,7 +59,8 @@ pub trait SecretClipboard {
     /// Whether the clipboard still holds the copy `mark` was given for.
     fn still_holds(&mut self, mark: &ClipboardMark) -> bool;
 
-    /// Empties the clipboard.
+    /// Empties the clipboard, or puts an empty text on it where that is what reaches every
+    /// copy of it.
     ///
     /// # Errors
     ///
@@ -152,9 +158,17 @@ impl SecretClipboard for SystemClipboard {
     }
 
     fn clear(&mut self) -> Result<(), String> {
-        self.open()?
-            .clear()
-            .map_err(|error| format!("(clipboard): expected to empty it | received: {error}"))
+        let clipboard = self.open()?;
+        // On X11 `arboard::Clipboard::clear` gives the selection up. Under WSLg, Weston then
+        // takes it and offers the text it mirrored to Windows: the secret stays on both
+        // sides. Owning the selection with an empty text reaches Windows at once, and is as
+        // good as empty everywhere else. The selection is kept, not given up after the
+        // write: Weston may not have read the empty text yet and would keep the secret.
+        #[cfg(all(unix, not(target_os = "macos")))]
+        let emptied = clipboard.set_text("");
+        #[cfg(not(all(unix, not(target_os = "macos"))))]
+        let emptied = clipboard.clear();
+        emptied.map_err(|error| format!("(clipboard): expected to empty it | received: {error}"))
     }
 }
 
@@ -176,7 +190,7 @@ pub enum ClearOutcome {
     Cleared,
     /// Something else had been copied since: the clipboard was left alone.
     Replaced,
-    /// The clipboard could not be emptied.
+    /// The clipboard could not be emptied, or still held the secret afterwards.
     Failed(String),
 }
 
@@ -236,10 +250,18 @@ impl ClipboardWatch {
         if !clipboard.still_holds(&pending.mark) {
             return ClearOutcome::Replaced;
         }
-        match clipboard.clear() {
-            Ok(()) => ClearOutcome::Cleared,
-            Err(message) => ClearOutcome::Failed(message),
+        if let Err(message) = clipboard.clear() {
+            return ClearOutcome::Failed(message);
         }
+        // A clear the system accepted is not always a clear that happened: a bridge to
+        // another clipboard can put the secret straight back.
+        if clipboard.still_holds(&pending.mark) {
+            return ClearOutcome::Failed(format!(
+                "(clipboard): expected the {} gone after clearing | received: still there",
+                pending.label
+            ));
+        }
+        ClearOutcome::Cleared
     }
 }
 
@@ -384,6 +406,41 @@ mod tests {
             watch.tick(&mut StuckClipboard, start + CLEAR_AFTER),
             ClearOutcome::Failed("(clipboard): expected to empty it | received: busy".to_owned())
         );
+    }
+
+    /// A clipboard that accepts a clear and keeps its text, the way WSLg put a secret back
+    /// on X11 when the selection was given up.
+    struct ClipboardThatPutsTheSecretBack {
+        inner: FakeClipboard,
+    }
+
+    impl SecretClipboard for ClipboardThatPutsTheSecretBack {
+        fn put(&mut self, text: &str, sensitive: bool) -> Result<ClipboardMark, String> {
+            self.inner.put(text, sensitive)
+        }
+        fn still_holds(&mut self, mark: &ClipboardMark) -> bool {
+            self.inner.still_holds(mark)
+        }
+        fn clear(&mut self) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_clear_that_leaves_the_secret_is_reported_as_failed() {
+        let mut clipboard = ClipboardThatPutsTheSecretBack { inner: FakeClipboard::default() };
+        let mut watch = ClipboardWatch::new();
+        let start = Instant::now();
+        let mark = clipboard.put("hunter2", true).unwrap();
+        watch.copied(mark, "password", start, CLEAR_AFTER);
+        assert_eq!(
+            watch.tick(&mut clipboard, start + CLEAR_AFTER),
+            ClearOutcome::Failed(
+                "(clipboard): expected the password gone after clearing | received: still there"
+                    .to_owned()
+            )
+        );
+        assert_eq!(watch.deadline(), None, "(watch): expected it to stop retrying");
     }
 
     #[test]

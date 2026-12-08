@@ -82,6 +82,9 @@ pub enum Request {
     },
     /// Removes the account from this device: its offline copy and its session.
     VaultLogout,
+    /// Brings the vault from the server now. The daemon also does it by itself, after
+    /// each unlock and at an interval. The vault has to be unlocked.
+    VaultSync,
     /// Locks every key and ends the daemon.
     Stop,
 }
@@ -101,6 +104,7 @@ impl Request {
             Self::VaultLock => "vault-lock",
             Self::VaultLogin { .. } => "vault-login",
             Self::VaultLogout => "vault-logout",
+            Self::VaultSync => "vault-sync",
             Self::Stop => "stop",
         }
     }
@@ -185,6 +189,8 @@ pub enum ErrorCode {
     NoVault,
     /// The vault's account is not logged in on this device.
     VaultLoggedOut,
+    /// The request needs an unlocked vault, and the vault is locked.
+    VaultLocked,
     /// The user did not approve: the dialog was denied, timed out or could not be shown,
     /// or the secret was wrong too often.
     NotApproved,
@@ -256,6 +262,14 @@ pub struct VaultStatus {
     pub reason: Option<String>,
     /// How many SSH keys of the vault the daemon serves.
     pub ssh_keys: u32,
+    /// Seconds since the copy on this device came from the server: the login or the
+    /// latest sync. Absent while logged out.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub synced_seconds_ago: Option<u64>,
+    /// Why the latest sync brought nothing, when it did not. What is on this device
+    /// stays usable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sync_problem: Option<String>,
 }
 
 /// What it takes to read the vault's secrets.
@@ -466,7 +480,7 @@ fn decode_request(line: &[u8]) -> Result<Request, ControlError> {
 }
 
 /// Every request name, for the error that answers an unknown one.
-const KNOWN_REQUESTS: [&str; 11] = [
+const KNOWN_REQUESTS: [&str; 12] = [
     "status",
     "ssh-keys",
     "ssh-lock",
@@ -477,6 +491,7 @@ const KNOWN_REQUESTS: [&str; 11] = [
     "vault-lock",
     "vault-login",
     "vault-logout",
+    "vault-sync",
     "stop",
 ];
 
@@ -587,6 +602,7 @@ mod tests {
             Request::VaultLogin { email: None, accept_kdf_change: false },
             Request::VaultLogin { email: Some("ana@example.com".into()), accept_kdf_change: true },
             Request::VaultLogout,
+            Request::VaultSync,
             Request::Stop,
         ]
     }
@@ -614,7 +630,31 @@ mod tests {
             login_required: false,
             reason: None,
             ssh_keys: 2,
+            synced_seconds_ago: None,
+            sync_problem: None,
         }
+    }
+
+    #[test]
+    fn a_vault_status_says_how_fresh_the_copy_is_only_when_it_knows() {
+        let fresh = VaultStatus {
+            synced_seconds_ago: Some(90),
+            sync_problem: Some("offline".into()),
+            ..sample_vault()
+        };
+        let line = serde_json::to_string(&fresh).unwrap();
+        assert!(
+            line.ends_with(
+                "\"ssh_keys\":2,\"synced_seconds_ago\":90,\"sync_problem\":\"offline\"}"
+            ),
+            "received: {line}"
+        );
+        assert_eq!(serde_json::from_str::<VaultStatus>(&line).unwrap(), fresh);
+
+        // An older daemon says neither.
+        let old = "{\"server\":\"https://vault.example.com\",\"state\":\"locked\",\"ssh_keys\":2}";
+        let read: VaultStatus = serde_json::from_str(old).unwrap();
+        assert_eq!((read.synced_seconds_ago, read.sync_problem), (None, None));
     }
 
     fn sample_key() -> SshKey {
@@ -818,9 +858,12 @@ mod tests {
     #[test]
     fn error_code_from_a_newer_daemon_reads_as_other() {
         let error: ControlError =
-            serde_json::from_str(r#"{"code":"vault-locked","message":"m"}"#).unwrap();
+            serde_json::from_str(r#"{"code":"not-invented-yet","message":"m"}"#).unwrap();
         assert_eq!(error.code, ErrorCode::Other);
         assert_eq!(error.to_string(), "m");
+        let known: ControlError =
+            serde_json::from_str(r#"{"code":"vault-locked","message":"m"}"#).unwrap();
+        assert_eq!(known.code, ErrorCode::VaultLocked);
     }
 
     /// A stream that answers every request with prepared bytes.

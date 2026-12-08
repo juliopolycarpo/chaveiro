@@ -101,6 +101,7 @@ pub(crate) fn respond(state: &DaemonState, request: &Request, caller: &Caller<'_
             vault(login::login(state, caller, email.as_deref(), *accept_kdf_change))
         }
         Request::VaultLogout => vault(commands::logout(state, caller)),
+        Request::VaultSync => vault(commands::sync(state)),
         Request::Reload => match state.reload() {
             Ok(keys) => Response::Reloaded {
                 keys: count(keys),
@@ -243,8 +244,8 @@ mod tests {
     use crate::daemon::tests::{
         PASSPHRASE_SCRIPT, Sandbox, VAULT_SECTION, config_with_key, scripted, start_with_vault,
     };
-    use crate::vault::CodeRequest;
     use crate::vault::tests::{FakeVaultAccount, LOGIN_CODE, MASTER_PASSWORD};
+    use crate::vault::{CodeRequest, SyncError};
 
     fn refusal(result: Result<Response, CallError>) -> ControlError {
         match result {
@@ -457,6 +458,8 @@ mod tests {
                 login_required: false,
                 reason: None,
                 ssh_keys: 1,
+                synced_seconds_ago: Some(0),
+                sync_problem: None,
             }
         );
         assert_eq!(vault_key_gate(&mut control), (SshKeyState::Locked, "confirm".to_owned()));
@@ -587,6 +590,90 @@ mod tests {
         assert_eq!(
             error.message,
             "(vault https://vault.example.com): expected a logged-in account to unlock | received: logged out"
+        );
+    }
+
+    fn served_names(control: &mut chaveiro_proto::Client<Stream>) -> Vec<String> {
+        let Response::SshKeys { keys } = control.call(&Request::SshKeys).unwrap() else {
+            panic!("expected the keys");
+        };
+        keys.into_iter().map(|key| key.name).collect()
+    }
+
+    #[test]
+    fn a_sync_on_request_serves_what_the_server_holds_now() {
+        let sandbox = Sandbox::new("control-vault-sync", &vault_config());
+        let account = account_with_a_key();
+        let server = account.server();
+        let _daemon = start_with_vault(&sandbox, &format!("secret:{MASTER_PASSWORD}"), account);
+        let mut control = sandbox.control();
+
+        let locked = refusal(control.call(&Request::VaultSync));
+        assert_eq!(locked.code, ErrorCode::VaultLocked);
+        assert_eq!(
+            locked.message,
+            "(vault https://vault.example.com): expected an unlocked vault to sync | received: \
+             locked; `chaveiro vault unlock` first"
+        );
+        assert_eq!(server.syncs_started(), 0, "(locked vault): expected no sync started");
+
+        vault_of(control.call(&Request::VaultUnlock));
+        assert_eq!(served_names(&mut control), ["work", "deploy"]);
+        let free = KeyPolicy { gate: Gate::None, ..KeyPolicy::vault_default() };
+        server.hold_only_the_rsa_key("item-2", "backup", free);
+
+        // The answer already counts the keys the sync brought.
+        let synced = vault_of(control.call(&Request::VaultSync));
+        assert_eq!((synced.state, synced.ssh_keys), (VaultState::Unlocked, 1));
+        assert_eq!(synced.sync_problem, None);
+        assert_eq!(served_names(&mut control), ["work", "backup"]);
+    }
+
+    #[test]
+    fn a_sync_that_fails_says_why_and_the_status_keeps_saying_it() {
+        let sandbox = Sandbox::new("control-vault-sync-fails", &vault_config());
+        let account = account_with_a_key();
+        let server = account.server();
+        server.fail_syncs_with(Some(SyncError::Unavailable(
+            "(server): expected an answer | received: none".into(),
+        )));
+        let _daemon = start_with_vault(&sandbox, &format!("secret:{MASTER_PASSWORD}"), account);
+        let mut control = sandbox.control();
+        vault_of(control.call(&Request::VaultUnlock));
+
+        let offline = refusal(control.call(&Request::VaultSync));
+        assert_eq!(offline.code, ErrorCode::Failed);
+        assert_eq!(
+            offline.message,
+            "(vault sync): expected the vault from https://vault.example.com | received: \
+             (server): expected an answer | received: none"
+        );
+        let status = vault_of(control.call(&Request::VaultStatus));
+        assert_eq!(
+            status.sync_problem.as_deref(),
+            Some("(server): expected an answer | received: none")
+        );
+        // What the device holds is still served.
+        assert_eq!(served_names(&mut control), ["work", "deploy"]);
+
+        server.fail_syncs_with(Some(SyncError::LoginRequired(
+            "the server refused to renew the session".into(),
+        )));
+        let ended = refusal(control.call(&Request::VaultSync));
+        assert_eq!(
+            ended.message,
+            "(vault sync): expected a session the server accepts | received: the server \
+             refused to renew the session; `chaveiro vault login` starts a new one"
+        );
+        assert!(vault_of(control.call(&Request::VaultStatus)).login_required);
+
+        let sandbox = Sandbox::new("control-vault-sync-logged-out", &vault_config());
+        let _daemon = start_with_vault(&sandbox, "deny", FakeVaultAccount::logged_out());
+        let logged_out = refusal(sandbox.control().call(&Request::VaultSync));
+        assert_eq!(logged_out.code, ErrorCode::VaultLoggedOut);
+        assert_eq!(
+            logged_out.message,
+            "(vault https://vault.example.com): expected a logged-in account to sync | received: logged out"
         );
     }
 

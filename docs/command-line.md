@@ -28,6 +28,7 @@ chaveiro ssh setup           How to point ssh at the agent
 chaveiro vault               How the vault is doing: account, state, keys
 chaveiro vault unlock        Unlock the vault; the agent asks for the master password
 chaveiro vault lock          Lock the vault and every key it holds
+chaveiro vault sync          Bring the vault from the server now
 chaveiro vault login [<email>]
                              Log in on this device; the agent asks for the master password
 chaveiro vault logout        Remove the account from this device
@@ -112,6 +113,24 @@ unlocking ahead is a convenience, not a requirement. A vault key is at hand exac
 the vault is unlocked: `chaveiro vault lock` locks all of them, and so does
 `chaveiro ssh lock` when it names one. `chaveiro vault logout` removes the offline copy
 and the session; the keys of the vault are no longer served.
+
+The agent brings the vault from the server after each unlock and every
+[`sync_interval`](configuration.md#vault) while it stays unlocked, so a key added in the
+web vault shows up by itself. `chaveiro vault sync` does it now and waits for the result.
+Signatures go on while the server answers. A locked vault is not synced: the answer is
+checked against the vault's own keys, which a locked vault does not have. When a sync
+fails the copy on the device stays in use, and `chaveiro vault` says how old it is and
+what went wrong:
+
+```console
+$ chaveiro vault
+vault https://vault.example.com
+  state     unlocked
+  account   ana@example.com
+  ssh keys  2 SSH keys served
+  synced    2h 5m ago
+  sync      failed: (server connection): expected an answer in time | received: a timeout
+```
 
 ### Starting at login
 

@@ -8,6 +8,7 @@
 //! agent reaches the private key of one item: the key is at hand while the vault is
 //! unlocked, and the master password unlocks the whole vault otherwise.
 
+use std::any::Any;
 use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, mpsc};
@@ -170,6 +171,70 @@ impl fmt::Display for LoginError {
 
 impl std::error::Error for LoginError {}
 
+/// Why a sync brought nothing. Never carries a secret.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SyncError {
+    /// The server ended the session: a login comes first. What is on the device stays
+    /// usable.
+    LoginRequired(String),
+    /// The account was locked, logged out or synced by someone else while the server
+    /// answered. Nothing was applied, and nothing is wrong.
+    Superseded(String),
+    /// Anything else, in words that name what was expected and what was found.
+    Unavailable(String),
+}
+
+impl fmt::Display for SyncError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::LoginRequired(reason) | Self::Superseded(reason) | Self::Unavailable(reason) => {
+                f.write_str(reason)
+            }
+        }
+    }
+}
+
+impl std::error::Error for SyncError {}
+
+/// What the network half of a sync brought back. Only the account that started the sync
+/// knows what is inside.
+pub struct FetchedVault(Box<dyn Any + Send>);
+
+impl FetchedVault {
+    /// Wraps what an account's own fetch returned.
+    #[must_use]
+    pub fn new<T: Any + Send>(fetched: T) -> Self {
+        Self(Box::new(fetched))
+    }
+
+    /// What is inside, when it is a `T`.
+    #[must_use]
+    pub fn into_inner<T: Any>(self) -> Option<T> {
+        self.0.downcast().ok().map(|fetched| *fetched)
+    }
+}
+
+impl fmt::Debug for FetchedVault {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("FetchedVault").finish_non_exhaustive()
+    }
+}
+
+/// The network half of a sync, from [`VaultAccount::start_sync`]. It runs without the
+/// account, so the account is free while the server answers.
+pub type VaultFetch = Box<dyn FnOnce() -> FetchedVault + Send>;
+
+/// What changed about the vault.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VaultChange {
+    /// The master password unlocked it.
+    Unlocked,
+    /// It was locked.
+    Locked,
+    /// What the device holds was replaced or removed: a login, a logout, a sync.
+    Replaced,
+}
+
 /// One account on one server, as much of it as the daemon needs.
 pub trait VaultAccount: Send {
     /// The state the account is in.
@@ -213,6 +278,17 @@ pub trait VaultAccount: Send {
     /// Removes the account from this device: its offline copy and its session. The
     /// account is logged out afterwards even when something could not be removed.
     fn logout(&mut self) -> Result<(), VaultError>;
+
+    /// When the offline copy last came from the server, in Unix seconds. `None` when
+    /// logged out.
+    fn last_sync(&self) -> Option<u64>;
+
+    /// Starts a sync of an unlocked vault and returns its network half. Run that without
+    /// the account, then hand what it returns to [`VaultAccount::finish_sync`].
+    fn start_sync(&mut self) -> Result<VaultFetch, SyncError>;
+
+    /// Checks what the network half of a sync brought back and makes it the vault.
+    fn finish_sync(&mut self, fetched: FetchedVault) -> Result<(), SyncError>;
 }
 
 /// The account, shared by the control channel and the keys the agent serves.
@@ -220,7 +296,12 @@ pub struct VaultService {
     account: Mutex<Box<dyn VaultAccount>>,
     /// Told after every change of state. Whoever listens rebuilds the key list, which
     /// carries the policy: it differs between a locked and an unlocked vault.
-    changed: mpsc::Sender<()>,
+    changed: mpsc::Sender<VaultChange>,
+    /// Held for a whole sync: a second one would fetch what the first is about to store.
+    sync_turn: Mutex<()>,
+    /// Why the latest sync brought nothing. A sync that works, a login and a logout
+    /// clear it.
+    sync_problem: Mutex<Option<String>>,
 }
 
 impl fmt::Debug for VaultService {
@@ -230,19 +311,65 @@ impl fmt::Debug for VaultService {
 }
 
 impl VaultService {
-    /// Wraps `account`. A unit is sent on `changed` after each change of state.
+    /// Wraps `account`. What changed is sent on `changed` after each change of state.
     #[must_use]
-    pub fn new(account: Box<dyn VaultAccount>, changed: mpsc::Sender<()>) -> Arc<Self> {
-        Arc::new(Self { account: Mutex::new(account), changed })
+    pub fn new(account: Box<dyn VaultAccount>, changed: mpsc::Sender<VaultChange>) -> Arc<Self> {
+        Arc::new(Self {
+            account: Mutex::new(account),
+            changed,
+            sync_turn: Mutex::new(()),
+            sync_problem: Mutex::new(None),
+        })
     }
 
     fn account(&self) -> MutexGuard<'_, Box<dyn VaultAccount>> {
         self.account.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn announce_change(&self) {
+    fn announce(&self, change: VaultChange) {
         // Nobody listening means the daemon is going down.
-        let _ = self.changed.send(());
+        let _ = self.changed.send(change);
+    }
+
+    fn set_sync_problem(&self, problem: Option<String>) {
+        *self.sync_problem.lock().unwrap_or_else(PoisonError::into_inner) = problem;
+    }
+
+    /// Why the latest sync brought nothing, if it did not.
+    #[must_use]
+    pub fn sync_problem(&self) -> Option<String> {
+        self.sync_problem.lock().unwrap_or_else(PoisonError::into_inner).clone()
+    }
+
+    /// When the offline copy last came from the server, in Unix seconds.
+    #[must_use]
+    pub fn last_sync(&self) -> Option<u64> {
+        self.account().last_sync()
+    }
+
+    /// Brings the vault from the server. The account is held only to start and to finish:
+    /// signatures go on while the server answers. One sync runs at a time; another waits
+    /// for it and then runs.
+    pub fn sync(&self) -> Result<(), SyncError> {
+        let _turn = self.sync_turn.lock().unwrap_or_else(PoisonError::into_inner);
+        let result = self.sync_once();
+        match &result {
+            Ok(()) => {
+                self.set_sync_problem(None);
+                self.announce(VaultChange::Replaced);
+            }
+            // Nothing failed: the vault this sync was for is no longer there.
+            Err(SyncError::Superseded(_)) => {}
+            Err(error) => self.set_sync_problem(Some(error.to_string())),
+        }
+        result
+    }
+
+    fn sync_once(&self) -> Result<(), SyncError> {
+        // Each guard is dropped at the end of its statement, so the fetch runs unlocked.
+        let fetch = self.account().start_sync()?;
+        let fetched = fetch();
+        self.account().finish_sync(fetched)
     }
 
     /// The state the account is in.
@@ -271,7 +398,7 @@ impl VaultService {
             }
         };
         if unlocked_now {
-            self.announce_change();
+            self.announce(VaultChange::Unlocked);
         }
         Ok(())
     }
@@ -285,7 +412,7 @@ impl VaultService {
             was_unlocked
         };
         if was_unlocked {
-            self.announce_change();
+            self.announce(VaultChange::Locked);
         }
         was_unlocked
     }
@@ -300,8 +427,11 @@ impl VaultService {
         accept_kdf_change: bool,
     ) -> Result<(), LoginError> {
         let result = self.account().login(email, password, code, accept_kdf_change);
+        if result.is_ok() {
+            self.set_sync_problem(None);
+        }
         // A login that fails late may still have changed what the device holds.
-        self.announce_change();
+        self.announce(VaultChange::Replaced);
         result
     }
 
@@ -318,7 +448,8 @@ impl VaultService {
     /// Removes the account from this device, as [`VaultAccount::logout`].
     pub fn logout(&self) -> Result<(), VaultError> {
         let result = self.account().logout();
-        self.announce_change();
+        self.set_sync_problem(None);
+        self.announce(VaultChange::Replaced);
         result
     }
 
@@ -573,11 +704,75 @@ pub(crate) mod tests {
         kdf_changed: bool,
         /// How many login emails the server was asked for.
         emails_sent: Arc<AtomicU32>,
+        /// The session with the server ended.
+        login_required: bool,
+        /// Counts what happened to the vault on the device: a sync started before the
+        /// latest of them comes too late.
+        generation: u32,
+        server: Arc<FakeVaultServer>,
     }
 
+    #[derive(Clone)]
     struct FakeItem {
         key: VaultSshKey,
         private_key: String,
+    }
+
+    /// What a sync finds on [`FakeVaultAccount`]'s server. A test keeps it to change the
+    /// server after the account went into a service.
+    #[derive(Default)]
+    pub(crate) struct FakeVaultServer {
+        /// The items a sync brings. `None` brings the ones the device has.
+        items: Mutex<Option<Vec<FakeItem>>>,
+        /// What the next syncs fail with.
+        failure: Mutex<Option<SyncError>>,
+        started: AtomicU32,
+        fetches: AtomicU32,
+        /// Held by a test to keep a sync on the network.
+        network: Mutex<()>,
+    }
+
+    impl FakeVaultServer {
+        /// Makes the server hold one SSH key item, the RSA fixture key, instead of what
+        /// the device has.
+        pub(crate) fn hold_only_the_rsa_key(&self, id: &str, name: &str, policy: KeyPolicy) {
+            let item = FakeItem {
+                key: VaultSshKey {
+                    id: id.into(),
+                    name: name.into(),
+                    public_key: Some(fixture("id_rsa.pub")),
+                    policy: Some(policy),
+                },
+                private_key: fixture("id_rsa"),
+            };
+            *self.items.lock().unwrap() = Some(vec![item]);
+        }
+
+        /// Makes every sync from now on fail with `failure`; `None` lets them through.
+        pub(crate) fn fail_syncs_with(&self, failure: Option<SyncError>) {
+            *self.failure.lock().unwrap() = failure;
+        }
+
+        /// How many syncs the account started, whether or not they reached the server yet.
+        pub(crate) fn syncs_started(&self) -> u32 {
+            self.started.load(Ordering::Relaxed)
+        }
+
+        /// How many syncs the server answered.
+        pub(crate) fn fetches(&self) -> u32 {
+            self.fetches.load(Ordering::Relaxed)
+        }
+
+        /// Keeps every sync on the network until the guard is dropped.
+        pub(crate) fn hold_the_network(&self) -> MutexGuard<'_, ()> {
+            self.network.lock().unwrap()
+        }
+    }
+
+    /// What the network half of the fake's sync brings back.
+    struct FakeFetched {
+        generation: u32,
+        outcome: Result<Option<Vec<FakeItem>>, SyncError>,
     }
 
     fn fixture(name: &str) -> String {
@@ -597,7 +792,15 @@ pub(crate) mod tests {
                 second_step: None,
                 kdf_changed: false,
                 emails_sent: Arc::new(AtomicU32::new(0)),
+                login_required: false,
+                generation: 0,
+                server: Arc::new(FakeVaultServer::default()),
             }
+        }
+
+        /// The server, to change what a sync finds after the account went into a service.
+        pub(crate) fn server(&self) -> Arc<FakeVaultServer> {
+            Arc::clone(&self.server)
         }
 
         /// An account that was never logged in.
@@ -667,12 +870,14 @@ pub(crate) mod tests {
         fn state(&self) -> VaultState {
             match (self.logged_in, self.unlocked) {
                 (false, _) => VaultState::LoggedOut { reason: None },
-                (true, false) => {
-                    VaultState::Locked { email: self.email.clone(), login_required: false }
-                }
-                (true, true) => {
-                    VaultState::Unlocked { email: self.email.clone(), login_required: false }
-                }
+                (true, false) => VaultState::Locked {
+                    email: self.email.clone(),
+                    login_required: self.login_required,
+                },
+                (true, true) => VaultState::Unlocked {
+                    email: self.email.clone(),
+                    login_required: self.login_required,
+                },
             }
         }
 
@@ -698,6 +903,7 @@ pub(crate) mod tests {
             }
             self.verify_password(password)?;
             self.unlocked = true;
+            self.generation += 1;
             Ok(())
         }
 
@@ -707,6 +913,7 @@ pub(crate) mod tests {
 
         fn lock(&mut self) {
             self.unlocked = false;
+            self.generation += 1;
         }
 
         fn ssh_private_key(&self, item_id: &str) -> Result<SecretBytes, VaultError> {
@@ -745,6 +952,8 @@ pub(crate) mod tests {
             }
             self.logged_in = true;
             self.unlocked = true;
+            self.login_required = false;
+            self.generation += 1;
             Ok(())
         }
 
@@ -762,11 +971,67 @@ pub(crate) mod tests {
         fn logout(&mut self) -> Result<(), VaultError> {
             self.logged_in = false;
             self.unlocked = false;
+            self.generation += 1;
             Ok(())
+        }
+
+        fn last_sync(&self) -> Option<u64> {
+            // The year 2100, later than any test run: the daemon then reports a copy zero
+            // seconds old, whenever the test runs. Each sync the server answered moves
+            // the time by a minute.
+            self.logged_in.then(|| 4_102_444_800 + 60 * u64::from(self.server.fetches()))
+        }
+
+        fn start_sync(&mut self) -> Result<VaultFetch, SyncError> {
+            if !self.unlocked {
+                return Err(SyncError::Unavailable(
+                    "(sync): expected the account unlocked | received: locked".into(),
+                ));
+            }
+            let generation = self.generation;
+            let server = Arc::clone(&self.server);
+            server.started.fetch_add(1, Ordering::Relaxed);
+            Ok(Box::new(move || {
+                let _on_the_network = server.network.lock().unwrap();
+                let outcome = match server.failure.lock().unwrap().clone() {
+                    Some(failure) => Err(failure),
+                    None => {
+                        server.fetches.fetch_add(1, Ordering::Relaxed);
+                        Ok(server.items.lock().unwrap().clone())
+                    }
+                };
+                FetchedVault::new(FakeFetched { generation, outcome })
+            }))
+        }
+
+        fn finish_sync(&mut self, fetched: FetchedVault) -> Result<(), SyncError> {
+            let fetched: FakeFetched = fetched.into_inner().expect("the fake's own fetch");
+            if fetched.generation != self.generation {
+                return Err(SyncError::Superseded(
+                    "(sync result): expected the account unchanged since the sync started | \
+                     received: changed; nothing applied, sync again"
+                        .into(),
+                ));
+            }
+            match fetched.outcome {
+                Ok(items) => {
+                    if let Some(items) = items {
+                        self.items = items;
+                    }
+                    self.generation += 1;
+                    Ok(())
+                }
+                Err(failure) => {
+                    self.login_required = matches!(failure, SyncError::LoginRequired(_));
+                    Err(failure)
+                }
+            }
         }
     }
 
-    pub(crate) fn service(account: FakeVaultAccount) -> (Arc<VaultService>, mpsc::Receiver<()>) {
+    pub(crate) fn service(
+        account: FakeVaultAccount,
+    ) -> (Arc<VaultService>, mpsc::Receiver<VaultChange>) {
         let (changed, changes) = mpsc::channel();
         (VaultService::new(Box::new(account), changed), changes)
     }
@@ -797,7 +1062,7 @@ pub(crate) mod tests {
 
         service.prove_password(MASTER_PASSWORD).unwrap();
         assert!(service.state().is_unlocked());
-        assert_eq!(changes.try_recv(), Ok(()));
+        assert_eq!(changes.try_recv(), Ok(VaultChange::Unlocked));
 
         // Unlocked already: the password is checked, nothing changes.
         assert_eq!(service.prove_password("wrong"), Err(VaultError::WrongPassword));
@@ -837,8 +1102,101 @@ pub(crate) mod tests {
         service.prove_password(MASTER_PASSWORD).unwrap();
         let _ = changes.try_recv();
         assert!(service.lock());
-        assert_eq!(changes.try_recv(), Ok(()));
+        assert_eq!(changes.try_recv(), Ok(VaultChange::Locked));
         assert!(!service.state().is_unlocked());
+    }
+
+    #[test]
+    fn a_sync_brings_what_the_server_holds_and_announces_it() {
+        let account = FakeVaultAccount::locked().with_key("item-1", "deploy", strict_policy());
+        let server = account.server();
+        let (service, changes) = service(account);
+        assert_eq!(
+            service.sync(),
+            Err(SyncError::Unavailable(
+                "(sync): expected the account unlocked | received: locked".into()
+            ))
+        );
+        service.prove_password(MASTER_PASSWORD).unwrap();
+        let before = service.last_sync();
+        server.hold_only_the_rsa_key("item-2", "backup", KeyPolicy::vault_default());
+        while changes.try_recv().is_ok() {}
+
+        service.sync().unwrap();
+
+        let names: Vec<String> = service.ssh_keys().into_iter().map(|key| key.name).collect();
+        assert_eq!(names, ["backup"]);
+        assert_eq!(changes.try_recv(), Ok(VaultChange::Replaced));
+        assert_eq!(service.sync_problem(), None);
+        assert_eq!(service.last_sync(), before.map(|time| time + 60));
+    }
+
+    #[test]
+    fn the_account_is_free_while_a_sync_is_on_the_network() {
+        let account = FakeVaultAccount::locked().with_key("item-1", "deploy", strict_policy());
+        let server = account.server();
+        let (service, changes) = service(account);
+        service.prove_password(MASTER_PASSWORD).unwrap();
+        while changes.try_recv().is_ok() {}
+
+        let network = server.hold_the_network();
+        let syncing = {
+            let service = Arc::clone(&service);
+            std::thread::spawn(move || service.sync())
+        };
+        while server.syncs_started() == 0 {
+            std::thread::yield_now();
+        }
+        // A sync that kept the account would block these two until the server answered,
+        // which it does not before the guard is dropped.
+        assert!(service.state().is_unlocked());
+        assert!(service.lock());
+        drop(network);
+
+        // The vault it was for is locked now: nothing is applied, and nothing is wrong.
+        let outcome = syncing.join().unwrap();
+        assert!(matches!(outcome, Err(SyncError::Superseded(_))), "received: {outcome:?}");
+        assert_eq!(service.sync_problem(), None);
+        assert_eq!(changes.try_recv(), Ok(VaultChange::Locked));
+        assert!(changes.try_recv().is_err(), "(late sync): expected no change announced");
+    }
+
+    #[test]
+    fn a_sync_that_fails_is_remembered_until_one_works() {
+        let account = FakeVaultAccount::locked();
+        let server = account.server();
+        let (service, changes) = service(account);
+        service.prove_password(MASTER_PASSWORD).unwrap();
+        while changes.try_recv().is_ok() {}
+
+        let offline =
+            SyncError::Unavailable("(server): expected an answer | received: none".into());
+        server.fail_syncs_with(Some(offline.clone()));
+        assert_eq!(service.sync(), Err(offline));
+        assert_eq!(
+            service.sync_problem().as_deref(),
+            Some("(server): expected an answer | received: none")
+        );
+        assert!(changes.try_recv().is_err(), "(failed sync): expected no change announced");
+
+        let ended = SyncError::LoginRequired("the server refused to renew the session".into());
+        server.fail_syncs_with(Some(ended.clone()));
+        assert_eq!(service.sync(), Err(ended));
+        assert_eq!(
+            service.state(),
+            VaultState::Unlocked { email: "ana@example.com".into(), login_required: true }
+        );
+
+        server.fail_syncs_with(None);
+        service.sync().unwrap();
+        assert_eq!(service.sync_problem(), None);
+    }
+
+    #[test]
+    fn what_a_fetch_brought_back_opens_only_as_what_it_is() {
+        assert_eq!(FetchedVault::new(7_u32).into_inner::<u32>(), Some(7));
+        assert_eq!(FetchedVault::new(7_u32).into_inner::<String>(), None);
+        assert_eq!(format!("{:?}", FetchedVault::new("secret")), "FetchedVault { .. }");
     }
 
     #[test]

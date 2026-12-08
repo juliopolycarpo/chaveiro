@@ -104,11 +104,11 @@ puts the account on the device.
 | --- | --- | --- |
 | `server` | required | Base URL of the server. `http` is accepted for a loopback address only. The agent opens the vault when it starts: after changing the server, restart it. |
 | `email` | none | The account `chaveiro vault login` logs in to when it names none. |
+| `sync_interval` | `30m` | How often an unlocked vault is brought from the server again. At least `1m`. It also syncs after each unlock. |
 
 These are read and validated, and nothing acts on them yet: `lock_after` (`15m`),
-`relock_on`, `cli_gate` (`confirm`), `clipboard_clear` (`30s`) and `sync_interval` (`30m`).
-Until then the vault locks with `chaveiro vault lock` and when the agent stops, and the
-offline copy is as fresh as the last login.
+`relock_on`, `cli_gate` (`confirm`) and `clipboard_clear` (`30s`). Until then the vault
+locks with `chaveiro vault lock` and when the agent stops.
 
 ### Vault keys
 

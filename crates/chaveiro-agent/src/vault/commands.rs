@@ -1,19 +1,22 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-//! What the control channel asks of the vault: its status, an unlock, a lock, a logout.
-//! A login is in [`super::login`].
+//! What the control channel asks of the vault: its status, an unlock, a lock, a sync, a
+//! logout. A login is in [`super::login`].
 //!
 //! The master password is asked for in the daemon's own dialog and never travels over the
 //! control channel: a client can start an unlock, only the user can finish it.
+
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use chaveiro_core::audit::{AuditAction, AuditEvent, AuditOutcome, AuditProcess, AuditSink};
 use chaveiro_prompt_proto as prompt;
 use chaveiro_proto::{ControlError, ErrorCode, VaultStatus};
 use chaveiro_ssh::agent::{Judgement, Question, QuestionOutcome};
 
-use super::{VaultError, VaultState};
+use super::{SyncError, VaultError, VaultState};
 use crate::control::Caller;
 use crate::daemon::{DaemonState, OpenVault};
+use crate::diagnostics;
 
 /// The vault of a daemon that has one.
 pub(super) fn open_vault(state: &DaemonState) -> Result<&OpenVault, ControlError> {
@@ -41,6 +44,7 @@ pub(crate) fn status_of(state: &DaemonState, vault: &OpenVault) -> VaultStatus {
             (chaveiro_proto::VaultState::Unlocked, Some(email), login_required, None)
         }
     };
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |since| since.as_secs());
     VaultStatus {
         server: vault.server.clone(),
         state,
@@ -48,6 +52,8 @@ pub(crate) fn status_of(state: &DaemonState, vault: &OpenVault) -> VaultStatus {
         login_required,
         reason,
         ssh_keys: u32::try_from(ssh_keys).unwrap_or(u32::MAX),
+        synced_seconds_ago: vault.service.last_sync().map(|synced| now.saturating_sub(synced)),
+        sync_problem: vault.service.sync_problem(),
     }
 }
 
@@ -120,6 +126,70 @@ pub(super) fn not_answered(
     )
 }
 
+/// The answer to a request that needs an account on this device, when there is none.
+fn logged_out(vault: &OpenVault, wanted: &str) -> ControlError {
+    ControlError::new(
+        ErrorCode::VaultLoggedOut,
+        format!(
+            "(vault {}): expected a logged-in account to {wanted} | received: logged out",
+            vault.server
+        ),
+    )
+}
+
+/// Answers `vault-sync`: brings the vault from the server and serves what it holds now.
+pub(crate) fn sync(state: &DaemonState) -> Result<VaultStatus, ControlError> {
+    let vault = open_vault(state)?;
+    match vault.service.state() {
+        VaultState::LoggedOut { .. } => return Err(logged_out(vault, "sync")),
+        VaultState::Locked { .. } => {
+            // A sync is checked against the keys of the vault, which a locked one lacks.
+            return Err(ControlError::new(
+                ErrorCode::VaultLocked,
+                format!(
+                    "(vault {}): expected an unlocked vault to sync | received: locked; \
+                     `chaveiro vault unlock` first",
+                    vault.server
+                ),
+            ));
+        }
+        VaultState::Unlocked { .. } => {}
+    }
+    vault.service.sync().map_err(|error| {
+        let message = match error {
+            SyncError::LoginRequired(reason) => format!(
+                "(vault sync): expected a session the server accepts | received: {reason}; \
+                 `chaveiro vault login` starts a new one"
+            ),
+            other => format!(
+                "(vault sync): expected the vault from {} | received: {other}",
+                vault.server
+            ),
+        };
+        ControlError::new(ErrorCode::Failed, message)
+    })?;
+    // The answer shows the keys the sync brought.
+    state.rebuild_keys();
+    Ok(status_of(state, vault))
+}
+
+/// The sync nobody asked for: after an unlock, and at the configured interval. It takes
+/// an unlocked vault whose session the server still accepts, and reports to the daemon's
+/// log; `vault-status` shows a failure until a sync works.
+pub(crate) fn sync_unattended(vault: &OpenVault) {
+    if !matches!(vault.service.state(), VaultState::Unlocked { login_required: false, .. }) {
+        return;
+    }
+    match vault.service.sync() {
+        Ok(()) => diagnostics::info(format_args!("vault {}: synced", vault.server)),
+        // The vault was locked or replaced meanwhile: there is nothing to report.
+        Err(SyncError::Superseded(_)) => {}
+        Err(error) => {
+            diagnostics::warning(format_args!("vault {}: sync failed: {error}", vault.server));
+        }
+    }
+}
+
 /// Answers `vault-unlock`: asks the user for the master password and unlocks with it.
 pub(crate) fn unlock(
     state: &DaemonState,
@@ -128,15 +198,7 @@ pub(crate) fn unlock(
     let vault = open_vault(state)?;
     let account = match vault.service.state() {
         VaultState::Unlocked { .. } => return Ok(status_of(state, vault)),
-        VaultState::LoggedOut { .. } => {
-            return Err(ControlError::new(
-                ErrorCode::VaultLoggedOut,
-                format!(
-                    "(vault {}): expected a logged-in account to unlock | received: logged out",
-                    vault.server
-                ),
-            ));
-        }
+        VaultState::LoggedOut { .. } => return Err(logged_out(vault, "unlock")),
         VaultState::Locked { email, .. } => email,
     };
 
@@ -229,4 +291,34 @@ pub(crate) fn lock_on_request(state: &DaemonState, vault: &OpenVault, caller: &C
     });
     state.rebuild_keys();
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::vault::tests::{FakeVaultAccount, MASTER_PASSWORD, service};
+
+    #[test]
+    fn the_unattended_sync_leaves_a_vault_it_cannot_sync_alone() {
+        let account = FakeVaultAccount::locked();
+        let server = account.server();
+        let (service, _changes) = service(account);
+        let vault = OpenVault { server: "https://vault.example.com".into(), service };
+
+        sync_unattended(&vault);
+        assert_eq!(server.syncs_started(), 0, "(locked vault): expected no sync started");
+
+        vault.service.prove_password(MASTER_PASSWORD).unwrap();
+        sync_unattended(&vault);
+        assert_eq!(server.fetches(), 1);
+
+        // The server ended the session: asking again every interval would get the same
+        // answer, so it waits for the login.
+        server.fail_syncs_with(Some(SyncError::LoginRequired("the session ended".into())));
+        sync_unattended(&vault);
+        assert_eq!(server.syncs_started(), 2);
+        sync_unattended(&vault);
+        assert_eq!(server.syncs_started(), 2, "(login due): expected no sync started");
+        assert_eq!(vault.service.sync_problem().as_deref(), Some("the session ended"));
+    }
 }

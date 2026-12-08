@@ -126,6 +126,7 @@ pub fn describe(request: &PromptRequest) -> PromptView {
         approve_label: match request.action {
             Action::Unlock => "Unlock",
             Action::Login => "Log in",
+            Action::Reveal => "Reveal",
             _ => "Allow",
         },
         decline_label: decline_label(&request.action),
@@ -151,9 +152,12 @@ fn headline(action: &Action, subject: &Subject) -> String {
             other => format!("Sign data for \u{201c}{other}\u{201d}?"),
         },
         Action::SshUnrecognized => "Sign unrecognized data?".into(),
+        // An item's name is whatever its owner typed, so it is set apart from the sentence.
         Action::Reveal => match subject {
             Subject::SshKey { name, .. } => format!("Reveal the private key {name}?"),
-            Subject::VaultField { item, field } => format!("Reveal the {field} of {item}?"),
+            Subject::VaultField { item, field } => {
+                format!("Reveal the {field} of \u{201c}{item}\u{201d}?")
+            }
             Subject::Vault { .. } => "Reveal the vault?".into(),
         },
         Action::Unlock => match subject {
@@ -662,9 +666,27 @@ mod tests {
 
         let view = describe(&request);
 
-        assert_eq!(view.headline, "Reveal the password of GitHub?");
+        assert_eq!(view.headline, "Reveal the password of “GitHub”?");
         assert_eq!(view.subject, "GitHub · password");
+        assert_eq!(view.emblem, Emblem::Vault);
         assert_eq!(view.secret_label, None);
+        assert_eq!((view.approve_label, view.decline_label), ("Reveal", "Deny"));
+    }
+
+    #[test]
+    fn revealing_a_field_of_a_locked_vault_asks_for_the_master_password() {
+        let mut request = login_request();
+        request.ask = Ask::MasterPassword;
+        request.action = Action::Reveal;
+        request.retention = None;
+        request.subject = Subject::VaultField { item: "GitHub".into(), field: "TOTP code".into() };
+
+        let view = describe(&request);
+
+        assert_eq!(view.headline, "Reveal the TOTP code of “GitHub”?");
+        assert_eq!(view.secret_label.as_deref(), Some("Master password"));
+        assert!(!view.secret_shown, "(master password): expected it hidden as it is typed");
+        assert_eq!(view.approve_label, "Reveal");
     }
 
     #[test]

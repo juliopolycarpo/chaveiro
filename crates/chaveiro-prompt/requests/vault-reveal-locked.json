@@ -1,0 +1,1 @@
+{"version":1,"id":"7","ask":"master-password","subject":{"type":"vault-field","item":"GitHub","field":"TOTP code"},"action":{"type":"reveal"},"origin":{"type":"local"},"process":{"pid":3020,"name":"chaveiro","ancestors":["pwsh"]},"timeout-ms":100000}

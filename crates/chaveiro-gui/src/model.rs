@@ -33,10 +33,6 @@ use crate::worker::{Event, FieldPurpose, Job};
 /// How long a revealed secret stays visible.
 pub const REVEAL_FOR: Duration = Duration::from_secs(20);
 
-/// The daemon's dialog ignores approval for its first 400 ms, so a field answered sooner
-/// was released without one: the gate is `none`, and refreshing a code costs no click.
-pub const NO_DIALOG_BELOW: Duration = Duration::from_millis(400);
-
 /// How long one-time codes keep refreshing by themselves after the user asked for one.
 pub const TOTP_REFRESH_FOR: Duration = Duration::from_secs(300);
 
@@ -325,7 +321,7 @@ impl AppModel {
                 }
                 Vec::new()
             }
-            Event::Finished { job, outcome, took } => self.finished(job, outcome, took, now),
+            Event::Finished { job, outcome } => self.finished(job, outcome, now),
             Event::Watching { window } => {
                 if self.watch == Watch::WindowLost && !window {
                     // A daemon that started again knows nothing of this process: the
@@ -431,7 +427,6 @@ impl AppModel {
         &mut self,
         job: Job,
         outcome: Result<Response, DaemonError>,
-        took: Duration,
         now: Instant,
     ) -> Vec<Effect> {
         match job {
@@ -451,8 +446,8 @@ impl AppModel {
             Job::Login { .. } | Job::Unlock | Job::Lock | Job::Sync => {
                 self.vault_finished(&job, outcome, now)
             }
-            Job::GetField { item_id, field, purpose } => {
-                self.field_finished(&item_id, &field, purpose, outcome, took, now)
+            Job::GetField { item_id, field, purpose, .. } => {
+                self.field_finished(&item_id, &field, purpose, outcome, now)
             }
             Job::LockKeys { key } => {
                 self.keys_notice = Some(match outcome {
@@ -576,7 +571,6 @@ impl AppModel {
         field: &str,
         purpose: FieldPurpose,
         outcome: Result<Response, DaemonError>,
-        took: Duration,
         now: Instant,
     ) -> Vec<Effect> {
         self.field_request = None;
@@ -606,9 +600,9 @@ impl AppModel {
                 }
                 let is_code = spec.is_some_and(|spec| spec.look == FieldLook::Totp);
                 if is_code && purpose == FieldPurpose::Reveal {
-                    // Refreshing by itself is fine only when nobody had to click: a code
-                    // that needs an approval asks each time it is wanted.
-                    if took < NO_DIALOG_BELOW {
+                    // A code that needs an approval asks each time it is wanted; one the
+                    // daemon releases without a dialog follows by itself.
+                    if self.codes_refresh_quietly() {
                         self.totp_refreshing_since.get_or_insert(now);
                     } else {
                         self.totp_refreshing_since = None;
@@ -620,6 +614,15 @@ impl AppModel {
                 Tone::Danger,
                 "The agent answered with something else.",
             ),
+            // A refresh the daemon would have had to ask for: the code just goes, quietly.
+            Err(DaemonError::Refused(refusal))
+                if refusal.reason.as_deref() == Some("not-asked") =>
+            {
+                self.totp_refreshing_since = None;
+                if let Some(state) = selected_index.and_then(|index| self.fields.get_mut(index)) {
+                    *state = FieldState::Idle;
+                }
+            }
             Err(error) => {
                 let (tone, text) = match &error {
                     // A daemon older than reasons says it in its message only.
@@ -641,6 +644,16 @@ impl AppModel {
             }
         }
         Vec::new()
+    }
+
+    /// Whether the daemon releases a one-time code to this window without a dialog, so the
+    /// next code can follow by itself: the gate is `none`, or `confirm` and this is the
+    /// window the daemon started. A daemon that does not report its gate may not know
+    /// `prompt: false` either, and its codes are fetched only when asked.
+    fn codes_refresh_quietly(&self) -> bool {
+        let gate = self.vault().and_then(|vault| vault.cli_gate.as_deref());
+        let window = self.watch == (Watch::Open { window: true });
+        matches!((gate, window), (Some("none"), _) | (Some("confirm"), true))
     }
 
     fn fail_field(&mut self, index: Option<usize>, tone: Tone, text: &str) {
@@ -832,6 +845,18 @@ impl AppModel {
         purpose: FieldPurpose,
         now: Instant,
     ) -> Vec<Effect> {
+        self.request_field(index, purpose, true, now)
+    }
+
+    /// As [`Self::field_action`]; `prompt` false for a fetch the user did not ask for,
+    /// which the daemon refuses rather than open its dialog for.
+    fn request_field(
+        &mut self,
+        index: usize,
+        purpose: FieldPurpose,
+        prompt: bool,
+        now: Instant,
+    ) -> Vec<Effect> {
         let Some(spec) = self.selected_fields().get(index).copied() else { return Vec::new() };
         let Some(item) = self.selected_item().cloned() else { return Vec::new() };
         if known_empty(&item, &spec) {
@@ -886,6 +911,7 @@ impl AppModel {
                     item_id: item.id,
                     field: spec.name.to_owned(),
                     purpose,
+                    prompt,
                 })]
             }
         }
@@ -944,7 +970,7 @@ impl AppModel {
         if let (Some(index), Some(since)) = (expired_code, self.totp_refreshing_since) {
             if self.focused && now.duration_since(since) < TOTP_REFRESH_FOR {
                 let keep_since = since;
-                effects = self.field_action(index, FieldPurpose::Reveal, now);
+                effects = self.request_field(index, FieldPurpose::Reveal, false, now);
                 self.totp_refreshing_since = Some(keep_since);
             } else {
                 self.totp_refreshing_since = None;

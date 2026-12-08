@@ -9,7 +9,7 @@ use chaveiro_proto::{ControlError, Request, VaultItemType};
 use super::*;
 use crate::clipboard::{ClipboardMark, FakeClipboard};
 use crate::daemon::Daemon;
-use crate::fixture::FixtureDaemon;
+use crate::fixture::{FixtureDaemon, Scenario};
 use crate::worker::poll_once;
 
 /// A fake clipboard the test keeps a handle on while the model owns it.
@@ -59,8 +59,7 @@ fn unlocked_model() -> (AppModel, SharedFakeClipboard, Instant) {
         "(first poll of an unlocked vault): expected the items fetched"
     );
     let items = daemon.call(&Request::VaultItems { search: None, prompt: true });
-    model
-        .apply(Event::Finished { job: Job::FetchItems, outcome: items, took: Duration::ZERO }, now);
+    model.apply(Event::Finished { job: Job::FetchItems, outcome: items }, now);
     (model, clipboard, now)
 }
 
@@ -130,7 +129,7 @@ fn fetch_field(
     };
     assert_eq!(field, name);
     let outcome = answered(item_id, name, value, seconds);
-    model.apply(Event::Finished { job, outcome, took }, now + took);
+    model.apply(Event::Finished { job, outcome }, now + took);
 }
 
 #[test]
@@ -143,8 +142,7 @@ fn an_unlocked_vault_lists_its_items_and_selects_the_first() {
     assert!(model.apply(poll_once(&daemon), now).is_empty());
 
     let items = daemon.call(&Request::VaultItems { search: None, prompt: true });
-    model
-        .apply(Event::Finished { job: Job::FetchItems, outcome: items, took: Duration::ZERO }, now);
+    model.apply(Event::Finished { job: Job::FetchItems, outcome: items }, now);
     let view = model.view(now).vault;
     assert_eq!(view.screen, VaultScreen::Unlocked);
     assert_eq!((view.item_count, view.visible_count, view.selected_position), (42, 42, Some(0)));
@@ -198,10 +196,7 @@ fn a_locked_vault_unlocks_once_at_a_time_and_says_why_it_did_not() {
         ErrorCode::NotApproved,
         "(vault unlock): expected the master password in the dialog | received: the dialog was denied",
     )));
-    let effects = model.apply(
-        Event::Finished { job: Job::Unlock, outcome: denied, took: Duration::from_secs(4) },
-        now,
-    );
+    let effects = model.apply(Event::Finished { job: Job::Unlock, outcome: denied }, now);
     assert_eq!(effects, [Effect::PollNow]);
     let view = model.view(now).vault;
     assert_eq!(view.busy, None);
@@ -257,14 +252,7 @@ fn an_older_daemon_asks_for_the_email_only_after_a_login_without_one() {
         ErrorCode::Malformed,
         "(vault login): expected the account's email, in the request or as `email` in [vault] | received: neither",
     )));
-    model.apply(
-        Event::Finished {
-            job: Job::Login { email: None },
-            outcome: no_email,
-            took: Duration::ZERO,
-        },
-        now,
-    );
+    model.apply(Event::Finished { job: Job::Login { email: None }, outcome: no_email }, now);
     let view = model.view(now).vault;
     assert!(view.ask_email);
     assert_eq!(view.notice.map(|notice| notice.0), Some(Tone::Caution));
@@ -428,55 +416,88 @@ fn copying_a_shown_value_asks_the_daemon_nothing_more() {
     );
 }
 
+/// An unlocked model over the standard vault, with `adjust` applied to its scenario.
+fn unlocked_model_with(adjust: impl FnOnce(&mut Scenario)) -> (AppModel, Instant) {
+    let directory = Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures/vault");
+    let daemon = FixtureDaemon::with_scenario(&directory, adjust)
+        .unwrap_or_else(|message| panic!("{message}"));
+    let (mut model, _, now) = new_model();
+    model.apply(poll_once(&daemon), now);
+    let items = daemon.call(&Request::VaultItems { search: None, prompt: false });
+    model.apply(Event::Finished { job: Job::FetchItems, outcome: items }, now);
+    (model, now)
+}
+
+/// Shows Fastmail's code, then lets it run out: the refresh the window asks for, if any.
+fn refresh_after_expiry(model: &mut AppModel, now: Instant) -> Vec<Effect> {
+    select_named(model, "fastmail");
+    fetch_field(model, "totp", FieldPurpose::Reveal, "492039", Some(17), Duration::ZERO, now);
+    model.tick(now + Duration::from_secs(17))
+}
+
 #[test]
-fn a_code_refreshes_by_itself_only_when_no_dialog_was_needed() {
-    let (mut model, _, now) = unlocked_model();
+fn a_code_refreshes_by_itself_without_a_prompt_when_the_gate_lets_it() {
+    let (mut model, now) = unlocked_model_with(|scenario| scenario.gate = Some("none".into()));
     select_named(&mut model, "fastmail");
-    fetch_field(
-        &mut model,
-        "totp",
-        FieldPurpose::Reveal,
-        "492039",
-        Some(17),
-        Duration::from_millis(50),
-        now,
-    );
-    // The answer came 50 ms after the request: the code counts from then.
-    let code = field(&model, "totp", now + Duration::from_millis(50));
+    fetch_field(&mut model, "totp", FieldPurpose::Reveal, "492039", Some(17), Duration::ZERO, now);
+    let code = field(&model, "totp", now);
     assert_eq!((code.value.as_str(), code.countdown), ("492 039", Some(17)));
     assert_eq!(field(&model, "totp", now + Duration::from_millis(4_500)).countdown, Some(13));
 
-    let expiry = now + Duration::from_millis(50) + Duration::from_secs(17);
+    let expiry = now + Duration::from_secs(17);
     let job = the_job(&model.tick(expiry));
-    assert!(
-        matches!(&job, Job::GetField { field, purpose: FieldPurpose::Reveal, .. } if field == "totp"),
-        "received: {job:?}"
+    let Job::GetField { item_id, field: name, purpose, prompt } = &job else {
+        panic!("(expired code): expected a field request | received: {job:?}")
+    };
+    assert_eq!(
+        (name.as_str(), *purpose, *prompt),
+        ("totp", FieldPurpose::Reveal, false),
+        "(refresh): expected the code without a prompt"
     );
-    let Job::GetField { item_id, .. } = &job else { unreachable!() };
     let outcome = answered(item_id, "totp", "771204", Some(30));
-    model.apply(
-        Event::Finished { job: job.clone(), outcome, took: Duration::from_millis(40) },
-        expiry,
-    );
+    model.apply(Event::Finished { job: job.clone(), outcome }, expiry);
     assert_eq!(field(&model, "totp", expiry).value, "771 204");
+}
 
-    // A code behind a confirmation is not fetched again unasked.
-    let (mut model, _, now) = unlocked_model();
-    select_named(&mut model, "fastmail");
-    fetch_field(
-        &mut model,
-        "totp",
-        FieldPurpose::Reveal,
-        "492039",
-        Some(17),
-        Duration::from_secs(3),
-        now,
-    );
-    assert!(model.tick(now + Duration::from_secs(20)).is_empty());
+#[test]
+fn a_code_refreshes_in_the_daemons_window_under_confirm_and_nowhere_else() {
+    let (mut window, now) = unlocked_model_with(|_| {});
+    window.apply(Event::Watching { window: true }, now);
+    assert_eq!(refresh_after_expiry(&mut window, now).len(), 1, "(daemon's window)");
+
+    let (mut ordinary, now) = unlocked_model_with(|_| {});
+    ordinary.apply(Event::Watching { window: false }, now);
+    assert!(refresh_after_expiry(&mut ordinary, now).is_empty(), "(ordinary client)");
+    assert!(!field(&ordinary, "totp", now + Duration::from_secs(17)).shown);
+
+    let (mut master, now) = unlocked_model_with(|scenario| scenario.gate = Some("master".into()));
+    master.apply(Event::Watching { window: true }, now);
+    assert!(refresh_after_expiry(&mut master, now).is_empty(), "(master gate)");
+
+    // An older daemon may not know `prompt`: its codes are fetched only when asked.
+    let (mut old, now) = unlocked_model_with(|scenario| scenario.without_events = true);
+    assert!(refresh_after_expiry(&mut old, now).is_empty(), "(daemon without settings)");
+}
+
+#[test]
+fn a_refresh_the_daemon_would_have_asked_for_ends_quietly() {
+    let (mut model, now) = unlocked_model_with(|scenario| scenario.gate = Some("none".into()));
+    let expiry = now + Duration::from_secs(17);
+    let job = the_job(&refresh_after_expiry(&mut model, now));
+    let not_asked = Err(DaemonError::Refused(
+        ControlError::new(
+            ErrorCode::NotApproved,
+            "(vault get): expected no dialog | received: one needed",
+        )
+        .with_reason("not-asked"),
+    ));
+    model.apply(Event::Finished { job, outcome: not_asked }, expiry);
+    let code = field(&model, "totp", expiry);
     assert!(
-        !field(&model, "totp", now + Duration::from_secs(20)).shown,
-        "(expired code): expected it hidden"
+        !code.shown && !code.waiting && code.note.is_empty(),
+        "(refused refresh): expected the code hidden without a note | received: {code:?}"
     );
+    assert!(model.tick(expiry + Duration::from_secs(30)).is_empty(), "expected no further refresh");
 }
 
 #[test]
@@ -510,7 +531,7 @@ fn refused_and_absent_fields_say_so_on_their_row() {
         )
         .with_reason("field-absent"),
     ));
-    model.apply(Event::Finished { job, outcome: absent, took: Duration::ZERO }, now);
+    model.apply(Event::Finished { job, outcome: absent }, now);
     assert_eq!(field(&model, "password", now).note, "Not set on this item.");
 
     select_named(&mut model, "home router");
@@ -521,7 +542,7 @@ fn refused_and_absent_fields_say_so_on_their_row() {
         ErrorCode::NotApproved,
         "(vault get): expected an approval in the dialog | received: no answer in time",
     )));
-    model.apply(Event::Finished { job, outcome: denied, took: Duration::from_secs(90) }, now);
+    model.apply(Event::Finished { job, outcome: denied }, now);
     let password = field(&model, "password", now);
     assert_eq!(
         (password.note.as_str(), password.note_tone),
@@ -556,11 +577,7 @@ fn a_field_the_list_says_is_empty_offers_nothing_and_asks_nothing() {
         item.filled_fields = None;
     }
     model.apply(
-        Event::Finished {
-            job: Job::FetchItems,
-            outcome: Ok(Response::VaultItems { items }),
-            took: Duration::ZERO,
-        },
+        Event::Finished { job: Job::FetchItems, outcome: Ok(Response::VaultItems { items }) },
         now,
     );
     select_named(&mut model, "home router");
@@ -577,8 +594,7 @@ fn a_copied_secret_stays_as_long_as_the_configuration_says() {
     .unwrap_or_else(|message| panic!("{message}"));
     model.apply(poll_once(&daemon), now);
     let items = daemon.call(&Request::VaultItems { search: None, prompt: true });
-    model
-        .apply(Event::Finished { job: Job::FetchItems, outcome: items, took: Duration::ZERO }, now);
+    model.apply(Event::Finished { job: Job::FetchItems, outcome: items }, now);
     select_named(&mut model, "fastmail");
     fetch_field(&mut model, "password", FieldPurpose::Copy, "secret", None, Duration::ZERO, now);
     assert_eq!(clipboard.text().as_deref(), Some("secret"));
@@ -642,10 +658,7 @@ fn a_sync_fetches_the_items_again_or_says_why_it_failed() {
     assert_eq!(model.sync(), [Effect::Run(Job::Sync)]);
     assert_eq!(model.view(now).vault.busy, Some(VaultAction::Sync));
     let vault = fixture("vault").call(&Request::VaultStatus);
-    let effects = model.apply(
-        Event::Finished { job: Job::Sync, outcome: vault, took: Duration::from_secs(1) },
-        now,
-    );
+    let effects = model.apply(Event::Finished { job: Job::Sync, outcome: vault }, now);
     assert_eq!(effects, [Effect::Run(Job::FetchItems), Effect::PollNow]);
     assert_eq!(model.view(now).vault.notice, Some((Tone::Good, "Synced.".to_owned())));
 
@@ -654,10 +667,7 @@ fn a_sync_fetches_the_items_again_or_says_why_it_failed() {
         ErrorCode::Failed,
         "(server connection): expected an answer in time | received: a timeout",
     )));
-    model.apply(
-        Event::Finished { job: Job::Sync, outcome: failed, took: Duration::from_secs(1) },
-        now,
-    );
+    model.apply(Event::Finished { job: Job::Sync, outcome: failed }, now);
     assert_eq!(
         model.view(now).vault.notice,
         Some((
@@ -725,14 +735,7 @@ fn keys_are_listed_with_their_policy_and_lock_one_by_one_or_all() {
     assert!(model.lock_keys(Some(99)).is_empty());
     assert_eq!(model.lock_keys(None), [Effect::Run(Job::LockKeys { key: None })]);
     let job = Job::LockKeys { key: None };
-    model.apply(
-        Event::Finished {
-            job,
-            outcome: Ok(Response::SshLocked { locked: 2 }),
-            took: Duration::ZERO,
-        },
-        now,
-    );
+    model.apply(Event::Finished { job, outcome: Ok(Response::SshLocked { locked: 2 }) }, now);
     assert_eq!(model.view(now).keys.notice, Some((Tone::Good, "Locked 2 keys.".to_owned())));
 
     model.copy_key(0, true, now);

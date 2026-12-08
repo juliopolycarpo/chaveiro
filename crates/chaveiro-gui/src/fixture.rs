@@ -502,7 +502,12 @@ impl FixtureDaemon {
         Ok(Response::VaultItems { items })
     }
 
-    fn field(&self, asked_item: &str, asked_field: &str) -> Result<Response, DaemonError> {
+    fn field(
+        &self,
+        asked_item: &str,
+        asked_field: &str,
+        prompt: bool,
+    ) -> Result<Response, DaemonError> {
         self.require_state(VaultState::Unlocked, "read a field")?;
         let item = {
             let state = self.state();
@@ -563,7 +568,19 @@ impl FixtureDaemon {
                 ),
             ));
         };
-        if spec.secret && self.scenario.gate.as_deref() != Some("none") {
+        // As the daemon decides: its own window needs no dialog for `confirm`, and a
+        // request that may not prompt is refused where a dialog would open.
+        let gate = self.scenario.gate.as_deref().unwrap_or("confirm");
+        let dialog =
+            spec.secret && gate != "none" && !(gate == "confirm" && self.scenario.as_window);
+        if dialog && !prompt {
+            return Err(refusal_for(
+                ErrorCode::NotApproved,
+                "not-asked",
+                "(vault get): expected a field released without a dialog | received: one that needs the dialog, and the request asked for none",
+            ));
+        }
+        if dialog {
             self.answer_dialog();
             if self.scenario.deny_fields.iter().any(|denied| denied == asked_field) {
                 return Err(refusal_for(
@@ -680,7 +697,7 @@ impl Daemon for FixtureDaemon {
             }
             Request::VaultSync => self.sync(),
             Request::VaultItems { search, .. } => self.items(search.as_deref()),
-            Request::VaultGet { item, field, .. } => self.field(item, field),
+            Request::VaultGet { item, field, prompt } => self.field(item, field, *prompt),
             Request::Stop => {
                 // The daemon says it ends, then its connections close.
                 self.publish(&Event::Stopping);
@@ -902,6 +919,32 @@ mod tests {
         };
         assert!(absent.message.ends_with("received: none stored"), "{absent}");
         assert_eq!(absent.reason.as_deref(), Some("field-absent"));
+    }
+
+    #[test]
+    fn a_field_that_needs_the_dialog_is_refused_without_a_prompt_except_to_the_window() {
+        let get_code = |daemon: &FixtureDaemon| {
+            daemon.call(&Request::VaultGet {
+                item: "GitHub".into(),
+                field: "totp".into(),
+                prompt: false,
+            })
+        };
+        // A dialog of an hour: reaching it would hang the test.
+        let slow = |as_window| Scenario { dialog_ms: 3_600_000, as_window, ..Scenario::default() };
+        let ordinary = FixtureDaemon { scenario: slow(false), ..open("vault") };
+        let Err(DaemonError::Refused(refused)) = get_code(&ordinary) else {
+            panic!("(no prompt, confirm gate): expected a refusal");
+        };
+        assert_eq!(
+            (refused.code, refused.reason.as_deref()),
+            (ErrorCode::NotApproved, Some("not-asked"))
+        );
+        let window = FixtureDaemon { scenario: slow(true), ..open("vault") };
+        assert!(
+            matches!(get_code(&window), Ok(Response::VaultField(_))),
+            "(the daemon's window, confirm gate): expected the code without a dialog"
+        );
     }
 
     #[test]

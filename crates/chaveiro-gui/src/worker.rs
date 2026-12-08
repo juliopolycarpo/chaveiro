@@ -13,7 +13,7 @@
 use std::sync::Arc;
 use std::sync::mpsc::{self, RecvTimeoutError, Sender};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use chaveiro_proto::{DaemonStatus, ErrorCode, Event as DaemonEvent, Request, Response, SshKey};
 
@@ -55,6 +55,10 @@ pub enum Job {
         field: String,
         /// What the value is for.
         purpose: FieldPurpose,
+        /// Whether the daemon may open its dialog for it. False for a fetch the user did not
+        /// ask for, a one-time code refreshing by itself: what would need a dialog is
+        /// refused instead.
+        prompt: bool,
     },
     /// Locks one SSH key, or all of them.
     LockKeys {
@@ -68,15 +72,17 @@ impl Job {
     #[must_use]
     pub fn request(&self) -> Request {
         match self {
-            Self::FetchItems => Request::VaultItems { search: None, prompt: true },
+            // In the background, after an unlock or a change: a vault locked meanwhile is
+            // refused rather than asking for the master password out of the blue.
+            Self::FetchItems => Request::VaultItems { search: None, prompt: false },
             Self::Login { email } => {
                 Request::VaultLogin { email: email.clone(), accept_kdf_change: false }
             }
             Self::Unlock => Request::VaultUnlock,
             Self::Lock => Request::VaultLock,
             Self::Sync => Request::VaultSync,
-            Self::GetField { item_id, field, .. } => {
-                Request::VaultGet { item: item_id.clone(), field: field.clone(), prompt: true }
+            Self::GetField { item_id, field, prompt, .. } => {
+                Request::VaultGet { item: item_id.clone(), field: field.clone(), prompt: *prompt }
             }
             Self::LockKeys { key } => Request::SshLock { key: key.clone() },
         }
@@ -104,9 +110,6 @@ pub enum Event {
         job: Job,
         /// The daemon's answer.
         outcome: Result<Response, DaemonError>,
-        /// How long the answer took: a field answered faster than the daemon's dialog can
-        /// be answered was released without one.
-        took: Duration,
     },
     /// A subscription to the daemon's events is open.
     Watching {
@@ -152,9 +155,8 @@ pub fn start_job(daemon: &Arc<dyn Daemon>, job: Job, sink: &EventSink) {
     let thread_sink = Arc::clone(sink);
     let job_for_thread = job.clone();
     let spawned = thread::Builder::new().name("chaveiro-gui-job".to_owned()).spawn(move || {
-        let started = Instant::now();
         let outcome = daemon.call(&job_for_thread.request());
-        thread_sink(Event::Finished { job: job_for_thread, outcome, took: started.elapsed() });
+        thread_sink(Event::Finished { job: job_for_thread, outcome });
     });
     if let Err(error) = spawned {
         sink(Event::Finished {
@@ -162,7 +164,6 @@ pub fn start_job(daemon: &Arc<dyn Daemon>, job: Job, sink: &EventSink) {
                 "(job thread): expected it to start | received: {error}"
             ))),
             job,
-            took: Duration::ZERO,
         });
     }
 }
@@ -432,7 +433,7 @@ mod tests {
     }
 
     #[test]
-    fn a_job_reports_its_outcome_and_how_long_it_took() {
+    fn a_job_reports_its_outcome() {
         let daemon: Arc<dyn Daemon> = Arc::new(ScriptedDaemon {
             calls: Mutex::default(),
             answer: |_| {
@@ -442,13 +443,8 @@ mod tests {
         let (sink, events) = channel_sink();
         start_job(&daemon, Job::Unlock, &sink);
         match events.recv_timeout(Duration::from_secs(5)) {
-            Ok(Event::Finished {
-                job: Job::Unlock,
-                outcome: Err(DaemonError::Refused(error)),
-                took,
-            }) => {
+            Ok(Event::Finished { job: Job::Unlock, outcome: Err(DaemonError::Refused(error)) }) => {
                 assert_eq!(error.code, ErrorCode::NotApproved);
-                assert!(took < Duration::from_secs(5));
             }
             other => panic!("expected the unlock to finish refused | received: {other:?}"),
         }
@@ -484,6 +480,7 @@ mod tests {
                     item_id: "1".into(),
                     field: "password".into(),
                     purpose: FieldPurpose::Copy,
+                    prompt: true,
                 },
                 "vault-get",
             ),
@@ -492,6 +489,18 @@ mod tests {
         for (job, name) in cases {
             assert_eq!(job.request().name(), name, "job {job:?}");
         }
+        // Only what the user asked for may open the daemon's dialog.
+        assert_eq!(Job::FetchItems.request(), Request::VaultItems { search: None, prompt: false });
+        let refresh = Job::GetField {
+            item_id: "1".into(),
+            field: "totp".into(),
+            purpose: FieldPurpose::Reveal,
+            prompt: false,
+        };
+        assert_eq!(
+            refresh.request(),
+            Request::VaultGet { item: "1".into(), field: "totp".into(), prompt: false }
+        );
         assert_eq!(
             Job::Login { email: Some("ana@example.com".into()) }.request(),
             Request::VaultLogin { email: Some("ana@example.com".into()), accept_kdf_change: false }

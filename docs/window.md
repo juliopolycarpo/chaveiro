@@ -64,10 +64,13 @@ A shown value hides again:
 - when the window loses the keyboard;
 - when you select another item, and when the vault locks.
 
-A one-time code shows the seconds it has left. When the agent released it without a dialog
-(`cli_gate = "none"`), the next code is fetched by itself when this one expires, for five
-minutes and only while the window has the keyboard. A code that needed a click is asked for
-again only when you ask.
+A one-time code shows the seconds it has left. When the agent releases codes to the window
+without a dialog (`cli_gate = "none"`, or `"confirm"` in the window the agent started), the
+next code is fetched by itself when this one expires, for five minutes and only while the
+window has the keyboard. Such a fetch tells the agent not to open its dialog: if one would be
+needed after all, for a vault locked meanwhile, the code just goes. A code that needs a click
+is asked for again only when you ask. Listing the items is a background fetch of the same
+kind.
 
 ## The clipboard
 

@@ -164,8 +164,10 @@ gone or was not running, and with 1 when nothing could be ended.
 A forced end skips the agent's own shutdown. Its keys were in its memory and go with the
 process. What it leaves:
 
-- **The window** stays open and says the agent is not running; close it. The dialog, if
-  one was open, closes by itself.
+- **The window** the agent started takes any secret it copied off the clipboard and closes
+  within a few seconds, tray icon included; `chaveiro gui` on the next agent opens a new
+  one. A window you started yourself stays and says the agent is not running. The dialog,
+  if one was open, closes by itself.
 - **The sockets** on Linux stay in place, and the next agent replaces them when it starts.
   Pipes on Windows go with the process.
 - **The WSL relay** keeps running; its connections fail until an agent runs again.

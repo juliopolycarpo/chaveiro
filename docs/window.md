@@ -15,9 +15,10 @@ agent starts `chaveiro-gui` from the directory it runs from, and treats that one
 its own: a field behind `cli_gate = "confirm"` shows in it without the dialog, because the
 click in the window is the confirmation. [Security](security.md#the-agents-window) says why
 that holds and where it stops. Starting `chaveiro-gui` by hand gives an ordinary client,
-which gets the dialog like the `chaveiro` command. When the agent stops, the window it
-started takes any secret it copied off the clipboard and closes, tray icon included; a
-window started by hand stays and waits for the agent.
+which gets the dialog like the `chaveiro` command. When the agent stops, or its process
+ends without stopping (`chaveiro stop --force`, a crash), the window it started takes any
+secret it copied off the clipboard and closes, tray icon included; a window started by hand
+stays and waits for the agent.
 
 ## The tray
 

@@ -198,6 +198,14 @@ control connection whose peer is that process is the window. Nothing the client 
 itself counts, nor its path: a `chaveiro-gui` you start yourself is a client like any other,
 and its Show and Copy open the dialog as `chaveiro vault get` does.
 
+The standing ends with the agent's process. A new agent trusts only a window it started
+itself, so a window left by an agent that ended without its shutdown (`chaveiro stop
+--force`, a crash) is an ordinary client to it, and nothing that window sends changes that.
+Such a window does not stay: once its subscription breaks and the agent is gone, or the
+agent that answers no longer takes it for its window, it takes any secret it copied off the
+clipboard and ends, tray icon included. Revealed fields go before that, as soon as the
+agent stops answering.
+
 What the window may do that other clients may not is one thing. With `cli_gate =
 "confirm"`, a field it reads needs no dialog: the click on Show or Copy is the confirmation,
 and a dialog would ask the same person the same question a second time. The audit log

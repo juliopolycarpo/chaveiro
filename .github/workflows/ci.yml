@@ -58,6 +58,27 @@ jobs:
       # nextest does not run doctests.
       - run: cargo test --workspace --doc --locked
 
+  # The same tests as built for a release. Code that is wrong only when optimized, such as
+  # a pointer left behind by a value the unoptimized build happens not to move, shows here.
+  test-release:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup show active-toolchain || rustup toolchain install
+      - if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install --yes --no-install-recommends libfontconfig1-dev
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - uses: taiki-e/install-action@ba5e746c23a7afe3397118297613968c6e2d46e6 # v2.90.16
+        with:
+          tool: cargo-nextest
+      - run: cargo nextest run --workspace --locked --profile ci --release
+
   deny:
     runs-on: ubuntu-latest
     steps:

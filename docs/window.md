@@ -172,8 +172,9 @@ thread.
 While the agent runs, the window does not ask on a timer. It holds a subscription to the
 agent's events, and the agent says when the vault, a key or its configuration changed, or
 that the audit log grew; the window reads again only what changed, and the log only while
-Activity is on screen. With the keyboard it also reads the status once a
-minute, to keep "synced 5 minutes ago" and the keys' remaining time current. An agent older
+Activity is on screen. When the agent stops it sends a last event and waits up to a quarter
+of a second, for all subscribers together, for it to be written. With the keyboard the
+window also reads the status once a minute, to keep "synced 5 minutes ago" and the keys' remaining time current. An agent older
 than events gets asked every 3 seconds, or every 15 without the keyboard.
 
 ## Trying it without an agent

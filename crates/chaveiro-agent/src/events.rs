@@ -6,11 +6,17 @@
 //! The hub never waits for a subscriber. Each has a short queue, and one whose queue is
 //! full is dropped: its connection closes, and the client reads the state again when it
 //! subscribes again. A slow window cannot hold up a signature that unlocked a key.
+//!
+//! A client that stops reading cannot hold a thread either: a write that takes longer than
+//! [`WRITE_TIMEOUT`] is interrupted and the subscription ends. And the last event,
+//! [`Event::Stopping`], is given a moment to reach the subscribers before the daemon goes
+//! (see [`EventHub::announce_stop`]).
 
 use std::io;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender};
-use std::sync::{Arc, Mutex, PoisonError, Weak};
-use std::time::Duration;
+use std::sync::{Arc, Condvar, Mutex, PoisonError, Weak};
+use std::thread;
+use std::time::{Duration, Instant};
 
 use chaveiro_platform::ipc::Stream;
 use chaveiro_proto::{ControlError, ErrorCode, Event, write_event};
@@ -29,6 +35,15 @@ const QUEUE_LENGTH: usize = 16;
 
 /// How often a subscription with nothing to send checks that its client is still there.
 const HANG_UP_CHECK: Duration = Duration::from_secs(5);
+
+/// How long writing one event line may take. A line is under a hundred bytes and goes into
+/// the connection's buffer, so a write that is still blocked after this long is a client
+/// that has stopped reading with the buffer full.
+const WRITE_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// How long, in all, the daemon waits for subscribers to write [`Event::Stopping`] before
+/// it goes.
+pub(crate) const STOPPING_FLUSH: Duration = Duration::from_millis(250);
 
 /// One subscriber as the hub holds it.
 #[derive(Debug)]
@@ -55,17 +70,50 @@ impl Subscription {
     }
 }
 
+/// What the hub keeps under its lock.
+#[derive(Debug, Default)]
+struct HubState {
+    subscribers: Vec<Subscriber>,
+    /// Set by [`EventHub::announce_stop`]: whoever subscribes later hears
+    /// [`Event::Stopping`] first, and nothing else matters to it.
+    stopping: bool,
+}
+
 /// Hands every event to every subscriber.
 #[derive(Debug, Default)]
 pub(crate) struct EventHub {
-    subscribers: Mutex<Vec<Subscriber>>,
+    state: Mutex<HubState>,
+}
+
+/// The subscribers that were told [`Event::Stopping`], to wait for until they have
+/// written it.
+#[derive(Debug)]
+pub(crate) struct StopAnnouncement {
+    told: Vec<Weak<()>>,
+}
+
+impl StopAnnouncement {
+    /// Waits until every subscriber told has ended its subscription, which it does right
+    /// after writing [`Event::Stopping`], or until `patience` has passed in all. Returns
+    /// how many were still writing.
+    pub(crate) fn wait_until_written(self, patience: Duration) -> usize {
+        let deadline = Instant::now() + patience;
+        loop {
+            let pending = self.told.iter().filter(|alive| alive.strong_count() > 0).count();
+            if pending == 0 || Instant::now() >= deadline {
+                return pending;
+            }
+            thread::sleep(Duration::from_millis(2));
+        }
+    }
 }
 
 impl EventHub {
     /// A new subscription, for the daemon's own window when `window` is true, or a
     /// refusal when [`MAX_SUBSCRIBERS`] are served already.
     pub(crate) fn subscribe(&self, window: bool) -> Result<Subscription, ControlError> {
-        let mut subscribers = self.subscribers.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let HubState { subscribers, stopping } = &mut *state;
         subscribers.retain(|subscriber| subscriber.alive.strong_count() > 0);
         // Counted apart, so that other clients cannot take the window's places.
         let (kind, limit) = if window {
@@ -86,6 +134,11 @@ impl EventHub {
         }
         let (events, receiver) = mpsc::sync_channel(QUEUE_LENGTH);
         let alive = Arc::new(());
+        if *stopping {
+            // The announcement is over: this one would otherwise wait for an event that
+            // was published before it came. The queue is empty, so this cannot fail.
+            let _ = events.try_send(Event::Stopping);
+        }
         subscribers.push(Subscriber { events, alive: Arc::downgrade(&alive), window });
         Ok(Subscription { events: receiver, _alive: alive })
     }
@@ -101,10 +154,31 @@ impl EventHub {
     }
 
     fn publish_to(&self, event: &Event, wanted: impl Fn(&Subscriber) -> bool) {
-        let mut subscribers = self.subscribers.lock().unwrap_or_else(PoisonError::into_inner);
-        subscribers.retain(|subscriber| {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        state.subscribers.retain(|subscriber| {
             !wanted(subscriber) || subscriber.events.try_send(event.clone()).is_ok()
         });
+    }
+
+    /// How many subscribers the hub still holds: not the ones it dropped for being behind.
+    #[cfg(test)]
+    pub(crate) fn held(&self) -> usize {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner).subscribers.len()
+    }
+
+    /// Tells every subscriber that the daemon is stopping, without waiting, and returns
+    /// what [`StopAnnouncement::wait_until_written`] waits on. The daemon calls it first
+    /// and does its other clean-up while the subscribers write.
+    ///
+    /// A subscriber that subscribes from now on hears the event as its first.
+    pub(crate) fn announce_stop(&self) -> StopAnnouncement {
+        // Under one lock: a subscription made between the two steps would hear nothing.
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        state.subscribers.retain(|subscriber| subscriber.events.try_send(Event::Stopping).is_ok());
+        state.stopping = true;
+        StopAnnouncement {
+            told: state.subscribers.iter().map(|subscriber| subscriber.alive.clone()).collect(),
+        }
     }
 }
 
@@ -126,21 +200,118 @@ impl EventSink for Stream {
     }
 }
 
-/// Writes the events of `subscription` to `sink` until the client hangs up, a write
-/// fails, or the hub drops the subscription.
-pub(crate) fn forward_events(subscription: &Subscription, sink: &mut dyn EventSink) {
-    forward_events_checking_every(subscription, sink, HANG_UP_CHECK);
+/// What the thread that watches the writes of one subscription is told.
+#[derive(Debug, Clone, Copy)]
+enum WritePhase {
+    /// Waiting for an event.
+    Idle,
+    /// Inside a write that has to end by `deadline`.
+    Writing { deadline: Instant },
+    /// The subscription is over.
+    Finished,
 }
 
-fn forward_events_checking_every(
+/// Shared between a subscription's loop and the thread that interrupts its blocked write.
+struct WriteWatch {
+    phase: Mutex<WritePhase>,
+    changed: Condvar,
+}
+
+impl WriteWatch {
+    fn set(&self, phase: WritePhase) {
+        *self.phase.lock().unwrap_or_else(PoisonError::into_inner) = phase;
+        self.changed.notify_all();
+    }
+
+    /// Calls `interrupt` once a write has lasted past its deadline, and returns; or
+    /// returns when the subscription is finished. Runs on the watching thread.
+    fn interrupt_late_write(&self, interrupt: &dyn Fn()) {
+        let mut phase = self.phase.lock().unwrap_or_else(PoisonError::into_inner);
+        loop {
+            match *phase {
+                WritePhase::Finished => return,
+                WritePhase::Idle => {
+                    phase = self.changed.wait(phase).unwrap_or_else(PoisonError::into_inner);
+                }
+                WritePhase::Writing { deadline } => {
+                    let left = deadline.saturating_duration_since(Instant::now());
+                    if left.is_zero() {
+                        drop(phase);
+                        interrupt();
+                        return;
+                    }
+                    phase = self
+                        .changed
+                        .wait_timeout(phase, left)
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .0;
+                }
+            }
+        }
+    }
+}
+
+/// Ends the watching thread when the subscription's loop does, however it ends.
+struct FinishOnDrop<'a>(&'a WriteWatch);
+
+impl Drop for FinishOnDrop<'_> {
+    fn drop(&mut self) {
+        self.0.set(WritePhase::Finished);
+    }
+}
+
+/// Writes the events of `subscription` to `sink` until the client hangs up, a write
+/// fails, the hub drops the subscription, or [`Event::Stopping`] has been written.
+///
+/// `interrupt` makes a write blocked in `sink` fail. It is called from another thread when
+/// one write has taken longer than [`WRITE_TIMEOUT`]: the client has stopped reading, and
+/// this thread would otherwise wait for it for good.
+pub(crate) fn forward_events(
     subscription: &Subscription,
     sink: &mut dyn EventSink,
+    interrupt: &(dyn Fn() + Sync),
+) {
+    forward_events_within(subscription, sink, interrupt, HANG_UP_CHECK, WRITE_TIMEOUT);
+}
+
+fn forward_events_within(
+    subscription: &Subscription,
+    sink: &mut dyn EventSink,
+    interrupt: &(dyn Fn() + Sync),
     hang_up_check: Duration,
+    write_timeout: Duration,
+) {
+    let watch = WriteWatch { phase: Mutex::new(WritePhase::Idle), changed: Condvar::new() };
+    thread::scope(|scope| {
+        let watching = thread::Builder::new()
+            .name("event-write-watch".to_owned())
+            .spawn_scoped(scope, || watch.interrupt_late_write(interrupt));
+        // Without the thread a blocked write could not be ended: end the subscription
+        // rather than risk holding this one for good.
+        if watching.is_err() {
+            return;
+        }
+        let _finish = FinishOnDrop(&watch);
+        forward_loop(subscription, sink, &watch, hang_up_check, write_timeout);
+    });
+}
+
+fn forward_loop(
+    subscription: &Subscription,
+    sink: &mut dyn EventSink,
+    watch: &WriteWatch,
+    hang_up_check: Duration,
+    write_timeout: Duration,
 ) {
     loop {
         match subscription.events.recv_timeout(hang_up_check) {
             Ok(event) => {
-                if sink.send(&event).is_err() {
+                watch.set(WritePhase::Writing { deadline: Instant::now() + write_timeout });
+                let written = sink.send(&event);
+                watch.set(WritePhase::Idle);
+                // Nothing follows the last event: the subscription ends, and the daemon
+                // sees that it was written.
+                if written.is_err() || event == Event::Stopping {
                     return;
                 }
             }
@@ -283,5 +454,190 @@ mod tests {
         let mut sink = RecordingEventSink::default();
         forward_events_checking_every(&subscription, &mut sink, Duration::from_secs(60));
         assert!(sink.sent.is_empty(), "(hub gone): expected the end at once");
+    }
+
+    #[test]
+    fn forwarding_ends_once_stopping_is_written() {
+        let hub = EventHub::default();
+        let subscription = hub.subscribe(false).unwrap();
+        let _announcement = hub.announce_stop();
+        hub.publish(&Event::SshKeys);
+        let mut sink = RecordingEventSink::default();
+        forward_events_checking_every(&subscription, &mut sink, Duration::from_secs(60));
+        assert_eq!(sink.sent, [Event::Stopping], "(after stopping): expected nothing more");
+    }
+
+    /// A sink whose write blocks until it is let go, as a write to a client that stopped
+    /// reading does until the connection is interrupted.
+    #[derive(Clone, Default)]
+    struct BlockedEventSink {
+        let_go: Arc<(Mutex<bool>, Condvar)>,
+        entered: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl BlockedEventSink {
+        /// What interrupting the connection does: the blocked write fails.
+        fn let_go(&self) {
+            *self.let_go.0.lock().unwrap() = true;
+            self.let_go.1.notify_all();
+        }
+    }
+
+    impl EventSink for BlockedEventSink {
+        fn send(&mut self, _: &Event) -> io::Result<()> {
+            self.entered.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let mut released = self.let_go.0.lock().unwrap();
+            while !*released {
+                released = self.let_go.1.wait(released).unwrap();
+            }
+            Err(io::Error::from(io::ErrorKind::ConnectionAborted))
+        }
+
+        fn hung_up(&self) -> bool {
+            false
+        }
+    }
+
+    #[test]
+    fn a_write_that_never_returns_is_interrupted_after_the_timeout() {
+        let hub = EventHub::default();
+        let subscription = hub.subscribe(false).unwrap();
+        hub.publish(&Event::SshKeys);
+        let mut sink = BlockedEventSink::default();
+        let interrupter = sink.clone();
+        let interrupts = std::sync::atomic::AtomicUsize::new(0);
+        let started = Instant::now();
+        forward_events_within(
+            &subscription,
+            &mut sink,
+            &|| {
+                interrupts.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                interrupter.let_go();
+            },
+            Duration::from_secs(60),
+            Duration::from_millis(100),
+        );
+        let took = started.elapsed();
+        assert_eq!(
+            interrupts.into_inner(),
+            1,
+            "(blocked write): expected one interrupt after 100 ms"
+        );
+        assert!(
+            took >= Duration::from_millis(100) && took < Duration::from_secs(5),
+            "(blocked write): expected the end after 100 ms and well under 5 s | received: {took:?}"
+        );
+    }
+
+    #[test]
+    fn a_write_that_finishes_in_time_is_not_interrupted() {
+        /// Takes a while to write each event, but less than the timeout.
+        struct SlowEventSink(Vec<Event>);
+        impl EventSink for SlowEventSink {
+            fn send(&mut self, event: &Event) -> io::Result<()> {
+                thread::sleep(Duration::from_millis(30));
+                self.0.push(event.clone());
+                Ok(())
+            }
+            fn hung_up(&self) -> bool {
+                true
+            }
+        }
+
+        let hub = EventHub::default();
+        let subscription = hub.subscribe(false).unwrap();
+        for _ in 0..3 {
+            hub.publish(&Event::SshKeys);
+        }
+        let mut sink = SlowEventSink(Vec::new());
+        let interrupts = std::sync::atomic::AtomicUsize::new(0);
+        forward_events_within(
+            &subscription,
+            &mut sink,
+            &|| {
+                interrupts.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            },
+            Duration::from_millis(1),
+            Duration::from_secs(5),
+        );
+        assert_eq!(sink.0.len(), 3, "(slow writes): expected all three events written");
+        assert_eq!(interrupts.into_inner(), 0, "(slow writes): expected no interrupt");
+    }
+
+    #[test]
+    fn the_wait_for_stopping_is_shared_by_all_subscribers_not_paid_by_each() {
+        let hub = EventHub::default();
+        let sinks: Vec<BlockedEventSink> =
+            (0..MAX_SUBSCRIBERS).map(|_| BlockedEventSink::default()).collect();
+        thread::scope(|scope| {
+            for sink in &sinks {
+                let subscription = hub.subscribe(false).unwrap();
+                let (mut sink, release) = (sink.clone(), sink.clone());
+                // The interrupt is what lets a blocked write go: here it never comes
+                // inside the wait, so every subscriber is still writing when it ends.
+                scope.spawn(move || {
+                    forward_events_within(
+                        &subscription,
+                        &mut sink,
+                        &|| release.let_go(),
+                        Duration::from_secs(60),
+                        Duration::from_secs(30),
+                    );
+                });
+            }
+            let announcement = hub.announce_stop();
+            let patience = Duration::from_millis(100);
+            let started = Instant::now();
+            let unwritten = announcement.wait_until_written(patience);
+            let took = started.elapsed();
+            assert_eq!(unwritten, MAX_SUBSCRIBERS, "(blocked subscribers): expected all unwritten");
+            assert!(
+                took >= patience && took < patience * 3,
+                "(wait): expected about {patience:?} in all, not per subscriber | received: {took:?}"
+            );
+            for sink in &sinks {
+                sink.let_go();
+            }
+        });
+    }
+
+    #[test]
+    fn the_wait_for_stopping_ends_as_soon_as_every_subscriber_has_written_it() {
+        let hub = EventHub::default();
+        let subscriptions: Vec<Subscription> =
+            (0..MAX_SUBSCRIBERS).map(|_| hub.subscribe(false).unwrap()).collect();
+        let announcement = hub.announce_stop();
+        thread::scope(|scope| {
+            for subscription in subscriptions {
+                scope.spawn(move || {
+                    let mut sink = RecordingEventSink::default();
+                    forward_events_checking_every(
+                        &subscription,
+                        &mut sink,
+                        Duration::from_secs(60),
+                    );
+                    assert_eq!(sink.sent, [Event::Stopping]);
+                });
+            }
+            let unwritten = announcement.wait_until_written(Duration::from_secs(30));
+            assert_eq!(unwritten, 0, "(subscribers that read): expected none left to wait for");
+        });
+    }
+
+    #[test]
+    fn a_subscriber_that_arrives_after_the_announcement_hears_stopping() {
+        let hub = EventHub::default();
+        let _announcement = hub.announce_stop();
+        let late = hub.subscribe(false).unwrap();
+        assert_eq!(late.queued(), [Event::Stopping], "(late subscriber): expected Stopping");
+    }
+
+    /// Forwards with no way to interrupt and no practical write timeout.
+    fn forward_events_checking_every(
+        subscription: &Subscription,
+        sink: &mut dyn EventSink,
+        hang_up_check: Duration,
+    ) {
+        forward_events_within(subscription, sink, &|| {}, hang_up_check, Duration::from_secs(600));
     }
 }

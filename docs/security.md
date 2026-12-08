@@ -108,7 +108,8 @@ could also stop the agent outright.
   to wipe the text you typed, so the process ending is what clears it.
 - At most 128 connections are served at once on the agent's socket, and 16 on the control
   channel, 4 of which may be event subscriptions. A request whose client hangs up closes
-  its dialog.
+  its dialog. A subscriber whose connection stays full for 3 seconds because it stopped
+  reading is disconnected, so it cannot hold a thread.
 
 ## The agent's window
 

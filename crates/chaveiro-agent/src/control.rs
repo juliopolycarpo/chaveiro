@@ -86,7 +86,17 @@ fn serve_connection(stream: Stream, state: &DaemonState) {
                 Ok(subscription) => {
                     // The connection is the subscription from here on: nothing more is read.
                     if write_response(stream.get_mut(), &Response::Watching { window }).is_ok() {
-                        forward_events(&subscription, stream.get_mut());
+                        // Lets a write to a client that stopped reading be ended.
+                        match stream.get_ref().interrupter() {
+                            Ok(interrupter) => {
+                                forward_events(&subscription, stream.get_mut(), &|| {
+                                    interrupter.interrupt()
+                                })
+                            }
+                            Err(error) => diagnostics::warning(format_args!(
+                                "watch connection closed: no way to bound its writes: {error}"
+                            )),
+                        }
                     }
                     return;
                 }
@@ -431,6 +441,7 @@ mod tests {
     use std::collections::VecDeque;
     use std::io::{BufRead, Write};
     use std::sync::atomic::Ordering;
+    use std::time::Duration;
 
     use chaveiro_proto::{
         CallError, Event, SecretText, TerminalAction, TerminalAnswer, TerminalAsk,
@@ -1812,7 +1823,7 @@ mod tests {
     }
 
     impl EventListener {
-        const PATIENCE: std::time::Duration = std::time::Duration::from_secs(5);
+        const PATIENCE: Duration = Duration::from_secs(5);
 
         fn start(mut watch: chaveiro_proto::Watch<Stream>) -> Self {
             let (heard, events) = std::sync::mpsc::channel();
@@ -2033,6 +2044,88 @@ mod tests {
         );
         listener.until(&Event::Raise);
         assert_eq!(launcher.launches(), 1);
+    }
+
+    /// A connection that has subscribed to events and is not read from again, the way a
+    /// watcher that hung or was suspended looks to the daemon.
+    fn subscribed_and_never_read(sandbox: &Sandbox) -> Stream {
+        let mut stream = Stream::connect(&sandbox.options.paths.control).unwrap();
+        stream.write_all(b"{\"version\":1,\"request\":\"watch\"}\n").unwrap();
+        let mut answer = Vec::new();
+        let mut byte = [0_u8; 1];
+        while answer.last() != Some(&b'\n') {
+            io::Read::read_exact(&mut stream, &mut byte).unwrap();
+            answer.push(byte[0]);
+        }
+        let answer = String::from_utf8(answer).unwrap();
+        assert!(
+            answer.contains("watching"),
+            "(watch): expected the subscription | received: {answer}"
+        );
+        stream
+    }
+
+    #[test]
+    fn a_watcher_that_stops_reading_loses_its_connection_within_a_few_seconds() {
+        let sandbox = Sandbox::new("control-watch-stuck", &config_with_key("work"));
+        let daemon = Daemon::start_with(&sandbox.options, scripted(PASSPHRASE_SCRIPT)).unwrap();
+        let mut stuck = subscribed_and_never_read(&sandbox);
+
+        // Publish more than the connection buffers hold, in small batches so that the
+        // forwarding thread keeps up until the buffer is full. The hub drops a subscriber
+        // whose queue is full, and that happens only once the thread is blocked in a write.
+        let hub = daemon.events();
+        let (mut published, give_up) = (0_u32, std::time::Instant::now() + Duration::from_secs(60));
+        while hub.held() > 0 {
+            assert!(
+                std::time::Instant::now() < give_up,
+                "(buffer): expected it full after {published} events | received: still draining"
+            );
+            for _ in 0..8 {
+                hub.publish(&Event::SshKeys);
+                published += 1;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(
+            published > 100,
+            "(buffer): expected more than 100 events to fill it | received: {published}, the \
+             subscriber was dropped before the connection was blocked"
+        );
+
+        // The thread is blocked now. The daemon ends the connection by itself: writing to
+        // it fails once the daemon has closed its end.
+        let started = std::time::Instant::now();
+        let patience = Duration::from_secs(10);
+        while stuck.write_all(b"\n").is_ok() {
+            assert!(
+                started.elapsed() < patience,
+                "(stuck watcher): expected its connection closed within {patience:?} | received: \
+                 still open after {published} events"
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    #[test]
+    fn stopping_is_in_every_watchers_connection_by_the_time_the_daemon_has_stopped() {
+        // The process ends when `wait` returns, so what is not written by then is lost.
+        for round in 0..50 {
+            let sandbox =
+                Sandbox::new(&format!("control-stopping-{round}"), &config_with_key("work"));
+            let daemon = Daemon::start_with(&sandbox.options, scripted(PASSPHRASE_SCRIPT)).unwrap();
+            let mut watcher = subscribed_and_never_read(&sandbox);
+            daemon.stopper().stop(StopReason::Requested);
+            let _ = daemon.wait();
+            assert!(
+                watcher.input_waiting(),
+                "(round {round}): expected the stopping event in the connection when the daemon \
+                 returned | received: nothing yet"
+            );
+            let mut line = String::new();
+            BufReader::new(&mut watcher).read_line(&mut line).unwrap();
+            assert_eq!(line, "{\"event\":\"stopping\"}\n", "(round {round})");
+        }
     }
 
     #[test]

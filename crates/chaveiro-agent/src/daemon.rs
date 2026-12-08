@@ -25,7 +25,7 @@ use chaveiro_ssh::origin::Transport;
 use crate::audit_log::{AuditLimits, AuditLog};
 use crate::control::serve_control;
 use crate::diagnostics;
-use crate::events::EventHub;
+use crate::events::{EventHub, STOPPING_FLUSH};
 use crate::keys::{
     KeyProblem, forwarded_host_candidates, in_configured_order, known_hosts_paths, load_file_keys,
 };
@@ -757,6 +757,12 @@ impl Daemon {
         &self.state.agent
     }
 
+    /// The hub the daemon's events go through, for tests that publish their own.
+    #[cfg(test)]
+    pub(crate) fn events(&self) -> &Arc<EventHub> {
+        &self.state.events
+    }
+
     /// A handle that makes [`Daemon::wait`] return, for whoever hears that the process
     /// has to end.
     #[must_use]
@@ -772,12 +778,20 @@ impl Daemon {
     #[must_use]
     pub fn wait(self) -> StopReason {
         let reason = self.stopped.recv().unwrap_or(StopReason::Requested);
-        // Best effort: the process may end before a subscription writes it out.
-        self.state.events.publish(&Event::Stopping);
+        // Told first, so the subscribers write it while the keys are wiped below.
+        let announcement = self.state.events.announce_stop();
         self.state.agent.lock(None);
         if let Some(vault) = &self.state.vault {
             // Wipes the vault's keys, as the line above wiped the ones from files.
             vault.service.lock();
+        }
+        // The caller ends the process when this returns, and a subscription not written
+        // by then is lost. The wait is for all of them together, not for each.
+        let unwritten = announcement.wait_until_written(STOPPING_FLUSH);
+        if unwritten > 0 {
+            diagnostics::warning(format_args!(
+                "stopping: {unwritten} watcher(s) did not read the event in {STOPPING_FLUSH:?}"
+            ));
         }
         let paths = &self.state.options.paths;
         for endpoint in [Some(&paths.agent), Some(&paths.control), paths.wsl.as_ref()] {

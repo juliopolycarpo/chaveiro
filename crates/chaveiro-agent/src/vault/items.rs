@@ -16,6 +16,7 @@
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use chaveiro_core::audit::{AuditAction, AuditEvent, AuditOutcome, AuditSink};
+use chaveiro_core::engine::Prompter;
 use chaveiro_core::policy::Gate;
 use chaveiro_prompt_proto as prompt;
 use chaveiro_proto::{
@@ -297,7 +298,7 @@ fn ask_about_reveal(
         process: caller.requester.process.clone(),
         code_source: None,
     };
-    state.agent.ask_question(question, None, caller.hung_up, &mut |response| match ask {
+    state.agent.ask_question(question, caller.terminal, caller.hung_up, &mut |response| match ask {
         prompt::Ask::MasterPassword => judge_master_password(vault, response),
         _ => Judgement::Accept,
     })
@@ -381,7 +382,8 @@ pub(crate) fn get(
                         asked_field,
                     )
                 });
-                return Err(not_answered("vault get", "the master password", outcome));
+                let asker = state.agent.prompter_with(caller.terminal);
+                return Err(not_answered("vault get", "the master password", outcome, asker));
             }
             approved_with = Some("master-password");
         }
@@ -403,7 +405,14 @@ pub(crate) fn get(
         Some(approval) => approval,
         None if !field.field.is_secret() => "none",
         None => {
-            let (ask, approval) = gate_question(state.vault_cli_gate());
+            let (mut ask, mut approval) = gate_question(state.vault_cli_gate());
+            // A terminal never answers yes or no: there, the master password stands in
+            // for the approval, as a passphrase does for a key's.
+            if ask == Some(prompt::Ask::Confirm)
+                && state.agent.prompter_with(caller.terminal) == Prompter::Terminal
+            {
+                (ask, approval) = (Some(prompt::Ask::MasterPassword), "master-password");
+            }
             if let Some(ask) = ask {
                 let outcome = ask_about_reveal(state, vault, caller, name, &field.label, ask);
                 if outcome != QuestionOutcome::Accepted {
@@ -416,7 +425,8 @@ pub(crate) fn get(
                     } else {
                         "the master password"
                     };
-                    return Err(not_answered("vault get", wanted, outcome));
+                    let asker = state.agent.prompter_with(caller.terminal);
+                    return Err(not_answered("vault get", wanted, outcome, asker));
                 }
             }
             approval

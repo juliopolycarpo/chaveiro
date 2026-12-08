@@ -1,0 +1,586 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+//! Asking in the terminal of a control client, when no dialog can open.
+//!
+//! A client that offers its terminal gets each question as a
+//! [`TerminalAsk`] line on its connection, and answers it with one [`TerminalAnswer`]
+//! line, before the response to its request comes. [`ConnectionTerminal`] is that
+//! conversation as an [`Approver`], so every question the daemon asks can go there
+//! without code of its own. The agent decides when: typed secrets only, and only with
+//! no dialog. See `chaveiro_proto` for the messages.
+//!
+//! A wrong answer costs a pause before the next ask. Questions are asked one at a time
+//! across the daemon, so the pause bounds how fast any program of the user can test
+//! guesses at a passphrase or the master password through this path.
+
+use std::io::{self, BufReader};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, RecvTimeoutError};
+use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use chaveiro_core::engine::Prompter;
+use chaveiro_platform::ipc::Stream;
+use chaveiro_prompt_proto as prompt;
+use chaveiro_proto::{
+    TerminalAction, TerminalAnswer, TerminalAsk, TerminalCodeSource, TerminalSecret,
+    TerminalSubject, read_terminal_answer, write_terminal_ask,
+};
+use chaveiro_ssh::agent::{Approver, AskOutcome};
+
+/// How often the wait for an answer looks at the clock and the client.
+const POLL_INTERVAL: Duration = Duration::from_millis(50);
+
+/// How long past the timeout a client may take to finish an answer it started sending.
+/// A client that stalls mid-line longer has its connection cut, so it cannot hold the
+/// daemon's one question at a time.
+#[cfg(not(test))]
+const LINE_GRACE: Duration = Duration::from_secs(5);
+#[cfg(test)]
+const LINE_GRACE: Duration = Duration::from_millis(100);
+
+/// The pause after an answer that was not accepted, before the next ask goes out.
+#[cfg(not(test))]
+const WRONG_ANSWER_PAUSE: Duration = Duration::from_secs(1);
+#[cfg(test)]
+const WRONG_ANSWER_PAUSE: Duration = Duration::from_millis(20);
+
+/// A control connection, shared between the requests it carries and the questions
+/// asked through it.
+pub(crate) type Connection = Mutex<BufReader<Stream>>;
+
+/// The terminal of the client of one control connection, as an [`Approver`].
+pub(crate) struct ConnectionTerminal<'a> {
+    connection: &'a Connection,
+    pause_after_wrong_answer: Duration,
+    out_of_step: AtomicBool,
+}
+
+/// How the wait for an answer ended.
+enum Waited {
+    Ready,
+    Cancelled,
+    TimedOut,
+}
+
+impl<'a> ConnectionTerminal<'a> {
+    pub(crate) const fn new(connection: &'a Connection) -> Self {
+        Self {
+            connection,
+            pause_after_wrong_answer: WRONG_ANSWER_PAUSE,
+            out_of_step: AtomicBool::new(false),
+        }
+    }
+
+    /// True once an ask went out that will not be answered in step: the client may
+    /// still send its answer, and the next line would be read as a request. The
+    /// connection must close after the response.
+    pub(crate) fn out_of_step(&self) -> bool {
+        self.out_of_step.load(Ordering::SeqCst)
+    }
+
+    fn connection(&self) -> MutexGuard<'_, BufReader<Stream>> {
+        self.connection.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn give_up(&self, outcome: AskOutcome) -> AskOutcome {
+        self.out_of_step.store(true, Ordering::SeqCst);
+        outcome
+    }
+
+    /// Waits without reading until an answer starts to come, the client goes away, or
+    /// `deadline` passes. The connection is not locked meanwhile, so `cancelled` can
+    /// look at it.
+    fn wait_for_answer(&self, deadline: Instant, cancelled: &dyn Fn() -> bool) -> Waited {
+        loop {
+            {
+                let connection = self.connection();
+                if !connection.buffer().is_empty() || connection.get_ref().input_waiting() {
+                    return Waited::Ready;
+                }
+            }
+            if cancelled() {
+                return Waited::Cancelled;
+            }
+            if Instant::now() >= deadline {
+                return Waited::TimedOut;
+            }
+            thread::sleep(POLL_INTERVAL);
+        }
+    }
+
+    /// Reads one answer. A line still unfinished [`LINE_GRACE`] past `deadline` cuts
+    /// the connection, and the read fails with [`io::ErrorKind::ConnectionAborted`].
+    fn read_answer(&self, deadline: Instant) -> io::Result<Option<TerminalAnswer>> {
+        let mut connection = self.connection();
+        let interrupter = connection.get_ref().interrupter()?;
+        let (read_done, read_finished) = mpsc::channel::<()>();
+        let allowed = deadline.saturating_duration_since(Instant::now()) + LINE_GRACE;
+        thread::scope(|scope| {
+            scope.spawn(move || {
+                // Dropping `read_done` ends the wait early with `Disconnected`.
+                if read_finished.recv_timeout(allowed) == Err(RecvTimeoutError::Timeout) {
+                    interrupter.interrupt();
+                }
+            });
+            let answer = read_terminal_answer(&mut *connection);
+            drop(read_done);
+            answer
+        })
+    }
+}
+
+impl Approver for ConnectionTerminal<'_> {
+    fn available(&self) -> Prompter {
+        Prompter::Terminal
+    }
+
+    fn ask(
+        &self,
+        request: &prompt::PromptRequest,
+        cancelled: &dyn Fn() -> bool,
+        respond: &mut dyn FnMut(prompt::PromptResponse) -> prompt::Verdict,
+    ) -> AskOutcome {
+        let Some(mut ask) = terminal_ask(request) else {
+            return AskOutcome::Failed(format!(
+                "(terminal): expected a question with a typed answer | received: {:?}",
+                request.ask
+            ));
+        };
+        let deadline = Instant::now() + Duration::from_millis(request.timeout_ms);
+        loop {
+            if write_terminal_ask(self.connection().get_mut(), &ask).is_err() {
+                return AskOutcome::Cancelled;
+            }
+            match self.wait_for_answer(deadline, cancelled) {
+                Waited::Ready => {}
+                Waited::Cancelled => return self.give_up(AskOutcome::Cancelled),
+                Waited::TimedOut => return self.give_up(AskOutcome::TimedOut),
+            }
+            let answer = match self.read_answer(deadline) {
+                Ok(Some(answer)) => answer,
+                Ok(None) => return AskOutcome::Cancelled,
+                Err(error) if error.kind() == io::ErrorKind::ConnectionAborted => {
+                    return self.give_up(AskOutcome::TimedOut);
+                }
+                Err(error) => return self.give_up(AskOutcome::Failed(error.to_string())),
+            };
+            let typed = matches!(answer, TerminalAnswer::Secret { .. });
+            match respond(prompt_response(request, answer)) {
+                prompt::Verdict::Accepted => return AskOutcome::Answered,
+                prompt::Verdict::Rejected { message } => {
+                    thread::sleep(self.pause_after_wrong_answer);
+                    ask.rejected = Some(message);
+                }
+                prompt::Verdict::Cancelled => {
+                    // The last wrong answer costs the same as the others.
+                    if typed {
+                        thread::sleep(self.pause_after_wrong_answer);
+                    }
+                    return AskOutcome::Cancelled;
+                }
+            }
+        }
+    }
+}
+
+/// `request` as the client's terminal sees it. `None` for a yes/no question, which a
+/// terminal is never asked.
+fn terminal_ask(request: &prompt::PromptRequest) -> Option<TerminalAsk> {
+    let ask = match request.ask {
+        prompt::Ask::Passphrase => TerminalSecret::Passphrase,
+        prompt::Ask::MasterPassword => TerminalSecret::MasterPassword,
+        prompt::Ask::Code => TerminalSecret::Code,
+        prompt::Ask::Confirm => return None,
+    };
+    let action = match request.action {
+        prompt::Action::Unlock => TerminalAction::Unlock,
+        prompt::Action::Login => TerminalAction::Login,
+        prompt::Action::Reveal => TerminalAction::Reveal,
+        prompt::Action::SshLogin { .. }
+        | prompt::Action::SshSignature { .. }
+        | prompt::Action::SshUnrecognized => TerminalAction::Other,
+    };
+    let subject = match &request.subject {
+        prompt::Subject::SshKey { name, fingerprint, algorithm, .. } => TerminalSubject::SshKey {
+            name: name.clone(),
+            fingerprint: fingerprint.clone(),
+            algorithm: algorithm.clone(),
+        },
+        prompt::Subject::Vault { account, server } => {
+            TerminalSubject::Vault { account: account.clone(), server: server.clone() }
+        }
+        prompt::Subject::VaultField { item, field } => {
+            TerminalSubject::VaultField { item: item.clone(), field: field.clone() }
+        }
+    };
+    let code_source = request.code_source.as_ref().map(|source| match source {
+        prompt::CodeSource::Authenticator => TerminalCodeSource::Authenticator,
+        prompt::CodeSource::Email { address } => {
+            TerminalCodeSource::Email { address: address.clone() }
+        }
+        prompt::CodeSource::NewDevice => TerminalCodeSource::NewDevice,
+    });
+    Some(TerminalAsk { ask, action, subject, code_source, rejected: None })
+}
+
+/// The client's answer as a dialog would have given it. A terminal offers no retention
+/// or burst choice, so the agent's defaults apply.
+fn prompt_response(
+    request: &prompt::PromptRequest,
+    answer: TerminalAnswer,
+) -> prompt::PromptResponse {
+    let (decision, secret) = match answer {
+        TerminalAnswer::Secret { secret } => {
+            (prompt::Decision::Approve, Some(prompt::Secret::new(secret.expose().to_owned())))
+        }
+        TerminalAnswer::Refused => (prompt::Decision::Deny, None),
+    };
+    prompt::PromptResponse {
+        id: request.id.clone(),
+        decision,
+        secret,
+        retention: None,
+        burst: false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::{BufRead, Write};
+    use std::sync::atomic::AtomicU32;
+
+    use chaveiro_platform::ipc::Listener;
+    use chaveiro_platform::paths::Endpoint;
+    use chaveiro_proto::SecretText;
+
+    use super::*;
+
+    /// The client end of a control connection that offered its terminal: it reads asks
+    /// and writes answers as raw lines, as a client of any version would.
+    struct TerminalClient {
+        connection: BufReader<Stream>,
+    }
+
+    impl TerminalClient {
+        /// The next ask, or `None` when the daemon closed the connection.
+        fn next_ask(&mut self) -> Option<TerminalAsk> {
+            let mut line = String::new();
+            let read = self.connection.read_line(&mut line).ok()?;
+            (read > 0).then(|| serde_json::from_str(&line).unwrap())
+        }
+
+        fn send(&mut self, line: &str) {
+            self.connection.get_mut().write_all(line.as_bytes()).unwrap();
+        }
+
+        fn answer(&mut self, answer: &TerminalAnswer) {
+            let line = serde_json::to_string(answer).unwrap();
+            self.send(&format!("{line}\n"));
+        }
+
+        fn type_secret(&mut self, secret: &str) {
+            self.answer(&TerminalAnswer::Secret { secret: SecretText::new(secret.to_owned()) });
+        }
+    }
+
+    /// The daemon end of a fresh control connection; [`ConnectedPair::new`] also returns
+    /// the client end. Removes the socket directory when dropped.
+    struct ConnectedPair {
+        daemon: Connection,
+        endpoint: Endpoint,
+    }
+
+    impl ConnectedPair {
+        fn new() -> (Self, TerminalClient) {
+            static NEXT: AtomicU32 = AtomicU32::new(0);
+            let name = format!(
+                "chaveiro-agent-test-terminal-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            );
+            let endpoint = if cfg!(windows) {
+                Endpoint::NamedPipe(name)
+            } else {
+                Endpoint::UnixSocket(std::env::temp_dir().join(name).join("test.sock"))
+            };
+            let listener = Listener::bind(&endpoint).unwrap();
+            let client = Stream::connect(&endpoint).unwrap();
+            let daemon = listener.accept().unwrap();
+            let pair = Self { daemon: Mutex::new(BufReader::new(daemon)), endpoint };
+            (pair, TerminalClient { connection: BufReader::new(client) })
+        }
+    }
+
+    const PASSPHRASE: &str = "correct horse battery staple";
+
+    fn passphrase_request(timeout_ms: u64) -> prompt::PromptRequest {
+        prompt::PromptRequest {
+            version: prompt::PROTOCOL_VERSION,
+            id: "7".to_owned(),
+            ask: prompt::Ask::Passphrase,
+            subject: prompt::Subject::SshKey {
+                name: "work".to_owned(),
+                fingerprint: "SHA256:abc".to_owned(),
+                algorithm: "ED25519".to_owned(),
+                source: prompt::KeySource::File,
+            },
+            action: prompt::Action::Unlock,
+            origin: prompt::Origin::Local,
+            process: None,
+            retention: Some(prompt::RetentionChoices {
+                choices: vec!["never".to_owned(), "1h".to_owned()],
+                default: "1h".to_owned(),
+            }),
+            burst_seconds: None,
+            code_source: None,
+            timeout_ms,
+        }
+    }
+
+    /// The daemon's side of a question: accepts [`PASSPHRASE`] and rejects anything else
+    /// twice before it gives up, like the agent. Keeps every response it judged.
+    struct PassphraseJudge {
+        responses: Vec<prompt::PromptResponse>,
+    }
+
+    impl PassphraseJudge {
+        fn respond(&mut self, response: prompt::PromptResponse) -> prompt::Verdict {
+            let right =
+                response.secret.as_ref().is_some_and(|secret| secret.expose() == PASSPHRASE);
+            let refused = response.decision == prompt::Decision::Deny;
+            self.responses.push(response);
+            if right || refused {
+                prompt::Verdict::Accepted
+            } else if self.responses.len() < 3 {
+                prompt::Verdict::Rejected { message: "Wrong passphrase. Try again.".to_owned() }
+            } else {
+                prompt::Verdict::Cancelled
+            }
+        }
+    }
+
+    /// Asks `request` on `pair` while `play` acts as the user on its own thread. The
+    /// client end closes when `play` returns.
+    fn converse(
+        pair: &ConnectedPair,
+        request: &prompt::PromptRequest,
+        cancelled: &dyn Fn() -> bool,
+        client: TerminalClient,
+        play: impl FnOnce(TerminalClient) -> Vec<TerminalAsk> + Send,
+    ) -> (AskOutcome, Vec<prompt::PromptResponse>, Vec<TerminalAsk>, bool) {
+        let terminal = ConnectionTerminal::new(&pair.daemon);
+        let mut judge = PassphraseJudge { responses: Vec::new() };
+        let (outcome, asks) = thread::scope(|scope| {
+            let user = scope.spawn(move || play(client));
+            let outcome = terminal.ask(request, cancelled, &mut |response| judge.respond(response));
+            (outcome, user.join().unwrap())
+        });
+        (outcome, judge.responses, asks, terminal.out_of_step())
+    }
+
+    #[test]
+    fn a_typed_secret_is_the_answer_and_a_rejection_shows_on_the_next_ask() {
+        let (pair, client) = ConnectedPair::new();
+        let started = Instant::now();
+
+        let (outcome, responses, asks, out_of_step) =
+            converse(&pair, &passphrase_request(10_000), &|| false, client, |mut user| {
+                let first = user.next_ask().unwrap();
+                user.type_secret("guess");
+                let second = user.next_ask().unwrap();
+                user.type_secret(PASSPHRASE);
+                vec![first, second]
+            });
+
+        assert!(matches!(outcome, AskOutcome::Answered), "received: {outcome:?}");
+        assert!(!out_of_step, "(answered ask): expected the connection in step");
+        assert_eq!(
+            asks[0],
+            TerminalAsk {
+                ask: TerminalSecret::Passphrase,
+                action: TerminalAction::Unlock,
+                subject: TerminalSubject::SshKey {
+                    name: "work".to_owned(),
+                    fingerprint: "SHA256:abc".to_owned(),
+                    algorithm: "ED25519".to_owned(),
+                },
+                code_source: None,
+                rejected: None,
+            }
+        );
+        assert_eq!(asks[1].rejected.as_deref(), Some("Wrong passphrase. Try again."));
+        let secrets: Vec<_> = responses
+            .iter()
+            .map(|response| {
+                (response.id.as_str(), response.secret.as_ref().map(prompt::Secret::expose))
+            })
+            .collect();
+        assert_eq!(secrets, [("7", Some("guess")), ("7", Some(PASSPHRASE))]);
+        // No retention picked: the agent applies the offer's default.
+        assert!(responses.iter().all(|response| response.retention.is_none() && !response.burst));
+        assert!(
+            started.elapsed() >= WRONG_ANSWER_PAUSE,
+            "(wrong answer): expected a pause of {WRONG_ANSWER_PAUSE:?} before the next ask"
+        );
+    }
+
+    #[test]
+    fn a_refusal_is_a_denial_and_three_wrong_secrets_end_the_ask() {
+        let (pair, client) = ConnectedPair::new();
+        let (outcome, responses, _, _) =
+            converse(&pair, &passphrase_request(10_000), &|| false, client, |mut user| {
+                user.next_ask();
+                user.answer(&TerminalAnswer::Refused);
+                Vec::new()
+            });
+        assert!(matches!(outcome, AskOutcome::Answered), "received: {outcome:?}");
+        assert_eq!(responses[0].decision, prompt::Decision::Deny);
+        assert_eq!(responses[0].secret, None);
+
+        let (pair, client) = ConnectedPair::new();
+        let (outcome, responses, asks, _) =
+            converse(&pair, &passphrase_request(10_000), &|| false, client, |mut user| {
+                let mut asks = Vec::new();
+                while let Some(ask) = user.next_ask() {
+                    asks.push(ask);
+                    user.type_secret("guess");
+                    if asks.len() == 3 {
+                        break;
+                    }
+                }
+                asks
+            });
+        assert!(matches!(outcome, AskOutcome::Cancelled), "received: {outcome:?}");
+        assert_eq!((responses.len(), asks.len()), (3, 3));
+    }
+
+    #[test]
+    fn a_yes_or_no_question_is_never_sent_to_a_terminal() {
+        let (pair, mut client) = ConnectedPair::new();
+        let confirm =
+            prompt::PromptRequest { ask: prompt::Ask::Confirm, ..passphrase_request(10_000) };
+        let outcome = ConnectionTerminal::new(&pair.daemon)
+            .ask(&confirm, &|| false, &mut |_| prompt::Verdict::Accepted);
+
+        assert!(
+            matches!(&outcome, AskOutcome::Failed(reason) if reason.contains("received: Confirm")),
+            "(confirm): expected a failure naming the question | received: {outcome:?}"
+        );
+        drop(pair);
+        assert!(client.next_ask().is_none(), "(confirm): expected nothing written");
+    }
+
+    #[test]
+    fn an_unanswered_ask_times_out_and_leaves_the_connection_out_of_step() {
+        let (pair, client) = ConnectedPair::new();
+        let (outcome, responses, _, out_of_step) =
+            converse(&pair, &passphrase_request(100), &|| false, client, |mut user| {
+                let ask = user.next_ask().unwrap();
+                // Open, and silent, until well past the timeout.
+                thread::sleep(Duration::from_millis(400));
+                vec![ask]
+            });
+        assert!(matches!(outcome, AskOutcome::TimedOut), "received: {outcome:?}");
+        assert!(responses.is_empty());
+        assert!(out_of_step, "(timed-out ask): expected the connection marked out of step");
+    }
+
+    #[test]
+    fn an_answer_stalled_mid_line_cuts_the_connection_after_a_grace() {
+        let (pair, client) = ConnectedPair::new();
+        let started = Instant::now();
+        let (outcome, _, _, out_of_step) =
+            converse(&pair, &passphrase_request(100), &|| false, client, |mut user| {
+                let ask = user.next_ask().unwrap();
+                user.send("{\"answer\":\"secret\",\"sec");
+                // Open until well past the timeout and its grace.
+                thread::sleep(Duration::from_millis(100) + LINE_GRACE * 4);
+                vec![ask]
+            });
+        assert!(matches!(outcome, AskOutcome::TimedOut), "received: {outcome:?}");
+        assert!(out_of_step);
+        assert!(started.elapsed() >= Duration::from_millis(100) + LINE_GRACE / 2);
+    }
+
+    #[test]
+    fn a_client_that_goes_away_cancels_the_ask() {
+        let (pair, client) = ConnectedPair::new();
+        let (outcome, responses, _, _) =
+            converse(&pair, &passphrase_request(10_000), &|| false, client, |mut user| {
+                user.next_ask();
+                // The client end closes on return, as when the user presses Ctrl+C.
+                Vec::new()
+            });
+        assert!(matches!(outcome, AskOutcome::Cancelled), "received: {outcome:?}");
+        assert!(responses.is_empty());
+
+        let (pair, client) = ConnectedPair::new();
+        let gone = AtomicBool::new(false);
+        let (outcome, _, _, out_of_step) = converse(
+            &pair,
+            &passphrase_request(10_000),
+            &|| gone.load(Ordering::SeqCst),
+            client,
+            |mut user| {
+                let ask = user.next_ask().unwrap();
+                gone.store(true, Ordering::SeqCst);
+                // Kept open: only the cancel check says the asker is gone.
+                thread::sleep(POLL_INTERVAL * 4);
+                vec![ask]
+            },
+        );
+        assert!(matches!(outcome, AskOutcome::Cancelled), "received: {outcome:?}");
+        assert!(out_of_step);
+    }
+
+    #[test]
+    fn a_code_ask_names_where_the_code_is() {
+        let request = prompt::PromptRequest {
+            ask: prompt::Ask::Code,
+            action: prompt::Action::Login,
+            subject: prompt::Subject::Vault {
+                account: "me@example.com".to_owned(),
+                server: "https://vault.example.com".to_owned(),
+            },
+            code_source: Some(prompt::CodeSource::Email {
+                address: Some("m***@example.com".to_owned()),
+            }),
+            ..passphrase_request(10_000)
+        };
+        let ask = terminal_ask(&request).unwrap();
+        assert_eq!(
+            (ask.ask, ask.action, ask.code_source),
+            (
+                TerminalSecret::Code,
+                TerminalAction::Login,
+                Some(TerminalCodeSource::Email { address: Some("m***@example.com".to_owned()) })
+            )
+        );
+        let reveal = prompt::PromptRequest {
+            ask: prompt::Ask::MasterPassword,
+            action: prompt::Action::Reveal,
+            subject: prompt::Subject::VaultField {
+                item: "mail".to_owned(),
+                field: "password".to_owned(),
+            },
+            ..passphrase_request(10_000)
+        };
+        let ask = terminal_ask(&reveal).unwrap();
+        assert_eq!(
+            ask.subject,
+            TerminalSubject::VaultField { item: "mail".to_owned(), field: "password".to_owned() }
+        );
+    }
+
+    impl Drop for ConnectedPair {
+        fn drop(&mut self) {
+            if let Endpoint::UnixSocket(path) = &self.endpoint
+                && let Some(directory) = path.parent()
+            {
+                let _ = std::fs::remove_dir_all(directory);
+            }
+        }
+    }
+}

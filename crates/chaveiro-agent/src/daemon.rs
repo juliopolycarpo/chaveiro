@@ -902,6 +902,26 @@ pub(crate) mod tests {
         Some(Box::new(approver))
     }
 
+    /// An approver as on a machine with no graphical session: the prompter is there, but
+    /// finds no display to open in.
+    pub(crate) fn headless() -> Option<Box<dyn Approver>> {
+        let approver = ProcessApprover::with_display(
+            scripted_prompter(),
+            Box::new(|| DisplayEnvironment::Absent),
+        );
+        Some(Box::new(approver))
+    }
+
+    /// A daemon with no display and the vault of `account`.
+    pub(crate) fn start_headless_with_vault(
+        sandbox: &Sandbox,
+        account: FakeVaultAccount,
+    ) -> Daemon {
+        let replacements =
+            Replacements { approver: headless(), vault_account: Some(Box::new(account)) };
+        Daemon::start_replacing(&sandbox.options, replacements).unwrap()
+    }
+
     pub(crate) fn config_with_key(name: &str) -> String {
         format!(
             "[agent]\nprompter = \"{{prompter}}\"\n\n[keys.\"{name}\"]\npath = \"~/id_ed25519\"\ngate = \"none\"\n"

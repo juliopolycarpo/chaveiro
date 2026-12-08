@@ -104,7 +104,7 @@ fn converse(
             process: caller.requester.process.clone(),
             code_source,
         };
-        state.agent.ask_question(question, None, caller.hung_up, judge)
+        state.agent.ask_question(question, caller.terminal, caller.hung_up, judge)
     };
     let kdf_changed = Cell::new(false);
     // What any step can end with, whatever it asked for.
@@ -205,7 +205,8 @@ pub(crate) fn login(
     if accepted {
         return Ok(status_of(state, vault));
     }
-    let mut error = not_answered("vault login", ended.wanted, ended.outcome);
+    let asker = state.agent.prompter_with(caller.terminal);
+    let mut error = not_answered("vault login", ended.wanted, ended.outcome, asker);
     if ended.kdf_changed {
         error.code = ErrorCode::KdfChanged;
     }

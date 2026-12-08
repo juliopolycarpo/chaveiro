@@ -31,6 +31,7 @@ pub mod keys;
 pub mod prompter;
 pub mod requester;
 pub mod server;
+mod terminal;
 #[cfg(test)]
 mod test_support;
 pub mod timestamp;

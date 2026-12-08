@@ -9,6 +9,7 @@
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use chaveiro_core::audit::{AuditAction, AuditEvent, AuditOutcome, AuditProcess, AuditSink};
+use chaveiro_core::engine::Prompter;
 use chaveiro_prompt_proto as prompt;
 use chaveiro_proto::{ControlError, ErrorCode, VaultStatus};
 use chaveiro_ssh::agent::{Judgement, Question, QuestionOutcome};
@@ -95,25 +96,31 @@ pub(super) const fn audit_outcome_of(outcome: &QuestionOutcome) -> AuditOutcome 
     }
 }
 
-/// Why `operation` did not happen, when the dialog that asked for `wanted` ended with
-/// anything but an accepted answer.
+/// Why `operation` did not happen, when the question for `wanted` that `asker` asked
+/// ended with anything but an accepted answer.
 pub(super) fn not_answered(
     operation: &str,
     wanted: &str,
     outcome: QuestionOutcome,
+    asker: Prompter,
 ) -> ControlError {
+    let (place, refused) = match asker {
+        Prompter::Terminal => ("in the terminal", "it was refused"),
+        Prompter::Graphical | Prompter::Unavailable => ("in the dialog", "the dialog was denied"),
+    };
     let (code, received) = match outcome {
         QuestionOutcome::Accepted | QuestionOutcome::Cancelled => {
             (ErrorCode::NotApproved, "the request was withdrawn".to_owned())
         }
-        QuestionOutcome::Denied => (ErrorCode::NotApproved, "the dialog was denied".to_owned()),
+        QuestionOutcome::Denied => (ErrorCode::NotApproved, refused.to_owned()),
         QuestionOutcome::TooManyAttempts => {
             (ErrorCode::NotApproved, "a wrong one too many times".to_owned())
         }
         QuestionOutcome::TimedOut => (ErrorCode::NotApproved, "no answer in time".to_owned()),
         QuestionOutcome::NoPrompter => (
             ErrorCode::NotApproved,
-            "no way to ask: the prompter is missing or the agent has no session to show it in"
+            "no way to ask: no dialog can open, as the prompter is missing or there is no \
+             graphical session, and the client offered no terminal"
                 .to_owned(),
         ),
         QuestionOutcome::Stopped(reason) | QuestionOutcome::Failed(reason) => {
@@ -122,7 +129,7 @@ pub(super) fn not_answered(
     };
     ControlError::new(
         code,
-        format!("({operation}): expected {wanted} in the dialog | received: {received}"),
+        format!("({operation}): expected {wanted} {place} | received: {received}"),
     )
 }
 
@@ -229,9 +236,10 @@ pub(crate) fn unlock(
     // The dialog of a signature may unlock the vault while this request waits behind it:
     // then there is nothing left to ask.
     let no_longer_needed = || (caller.hung_up)() || vault.service.state().is_unlocked();
-    let outcome = state.agent.ask_question(question, None, &no_longer_needed, &mut |response| {
-        judge_master_password(vault, response)
-    });
+    let outcome =
+        state.agent.ask_question(question, caller.terminal, &no_longer_needed, &mut |response| {
+            judge_master_password(vault, response)
+        });
 
     if outcome == QuestionOutcome::Accepted {
         state.audit.record(AuditEvent {
@@ -245,7 +253,8 @@ pub(crate) fn unlock(
             reason: outcome.audit_reason().map(str::to_owned),
             ..vault_event(AuditAction::Unlock, audit_outcome_of(&outcome), &account, caller)
         });
-        return Err(not_answered("vault unlock", "the master password", outcome));
+        let asker = state.agent.prompter_with(caller.terminal);
+        return Err(not_answered("vault unlock", "the master password", outcome, asker));
     }
     // The answer shows the keys under the policies the unlock revealed.
     state.rebuild_keys();

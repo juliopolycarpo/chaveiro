@@ -3,21 +3,25 @@
 //! The control channel: what the CLI and the GUI ask of the daemon.
 //!
 //! The endpoint can be opened by the user's own processes only, like the agent's. No
-//! request carries a secret in: an unlock is typed into the daemon's own dialog. One
-//! hands a secret out, `vault-get`, and only as `[vault].cli_gate` allows.
+//! request carries a secret in: an unlock is typed into the daemon's own dialog, or, with
+//! no dialog, into the client's terminal when the request offers it, as an answer to the
+//! daemon's question (see [`crate::terminal`]). One request hands a secret out,
+//! `vault-get`, and only as `[vault].cli_gate` allows.
 
 use std::io::{self, BufReader};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use chaveiro_core::engine::Prompter;
-use chaveiro_core::policy::PromptMode;
+use chaveiro_core::policy::{PromptMode, Retention};
 use chaveiro_platform::ipc::{Listener, Stream};
 use chaveiro_prompt_proto::KeySource;
 use chaveiro_proto::{
     ControlError, DaemonStatus, ErrorCode, Problem, Request, Response, SshKey, SshKeyPolicy,
     SshKeySource, SshKeyState, VaultStatus, read_request, write_response,
 };
-use chaveiro_ssh::agent::{KeyState, KeyStatus, Requester};
+use chaveiro_ssh::agent::{
+    Approver, KeyState, KeyStatus, KeyUnlockRefusal, KeyUnlocked, Requester,
+};
 
 use crate::acceptor::accept_each;
 use crate::daemon::{DaemonState, StopReason};
@@ -25,6 +29,7 @@ use crate::diagnostics;
 use crate::hardening;
 use crate::keys::KeyProblem;
 use crate::requester::requester_of;
+use crate::terminal::{Connection, ConnectionTerminal};
 use crate::timestamp::rfc3339_utc;
 use crate::vault::{commands, items, login};
 
@@ -48,15 +53,19 @@ pub(crate) struct Caller<'a> {
     pub(crate) requester: &'a Requester,
     /// True once it has gone away: nobody waits for the answer any more.
     pub(crate) hung_up: &'a dyn Fn() -> bool,
+    /// Its terminal, when it offered one for typed secrets.
+    pub(crate) terminal: Option<&'a dyn Approver>,
 }
 
 /// Answers the requests of one client until it disconnects.
 fn serve_connection(stream: Stream, state: &DaemonState) {
     // Identify the peer before anything else: the record is taken at connect time.
     let requester = stream.peer().map_or_else(|_| Requester::default(), |peer| requester_of(&peer));
-    let mut stream = BufReader::new(stream);
+    // Shared with the questions a request asks in the client's terminal.
+    let connection: Connection = Mutex::new(BufReader::new(stream));
+    let locked = || connection.lock().unwrap_or_else(PoisonError::into_inner);
     loop {
-        let request = match read_request(&mut stream) {
+        let request = match read_request(&mut *locked()) {
             Ok(Some(request)) => request,
             Ok(None) => return,
             Err(error) => {
@@ -64,18 +73,24 @@ fn serve_connection(stream: Stream, state: &DaemonState) {
                 return;
             }
         };
+        let terminal = ConnectionTerminal::new(&connection);
         let response = match &request {
             Ok(incoming) => {
-                let hung_up = || stream.get_ref().peer_has_hung_up();
-                respond(
-                    state,
-                    &incoming.request,
-                    &Caller { requester: &requester, hung_up: &hung_up },
-                )
+                // Held only for moments by the terminal: a connection it holds is busy,
+                // not gone.
+                let hung_up = || {
+                    connection.try_lock().is_ok_and(|stream| stream.get_ref().peer_has_hung_up())
+                };
+                let caller = Caller {
+                    requester: &requester,
+                    hung_up: &hung_up,
+                    terminal: incoming.terminal.then_some(&terminal as &dyn Approver),
+                };
+                respond(state, &incoming.request, &caller)
             }
             Err(error) => Response::Error(error.clone()),
         };
-        if write_response(stream.get_mut(), &response).is_err() {
+        if write_response(locked().get_mut(), &response).is_err() || terminal.out_of_step() {
             return;
         }
         if matches!(response, Response::Stopping) {
@@ -98,6 +113,7 @@ pub(crate) fn respond(state: &DaemonState, request: &Request, caller: &Caller<'_
             Response::SshKeys { keys: state.agent.statuses().iter().map(ssh_key).collect() }
         }
         Request::SshLock { key } => lock(state, key.as_deref(), caller),
+        Request::SshUnlock { key, keep_for } => unlock(state, key, keep_for.as_deref(), caller),
         Request::VaultStatus => vault(commands::status(state)),
         Request::VaultUnlock => vault(commands::unlock(state, caller)),
         Request::VaultLock => vault(commands::lock(state, caller)),
@@ -178,18 +194,22 @@ fn status(state: &DaemonState) -> DaemonStatus {
     }
 }
 
+/// The error for a request naming `name`, which is none of the `served` keys.
+fn unknown_key(served: &[KeyStatus], name: &str) -> ControlError {
+    let names: Vec<&str> = served.iter().map(|served| served.name.as_str()).collect();
+    let expected = if names.is_empty() { "no key is served".to_owned() } else { names.join(" | ") };
+    ControlError::new(
+        ErrorCode::UnknownKey,
+        format!("(key): expected one of: {expected} | received: {name:?}"),
+    )
+}
+
 fn lock(state: &DaemonState, key: Option<&str>, caller: &Caller<'_>) -> Response {
     let served = state.agent.statuses();
     if let Some(name) = key
         && !served.iter().any(|served| served.name == name)
     {
-        let names: Vec<&str> = served.iter().map(|served| served.name.as_str()).collect();
-        let expected =
-            if names.is_empty() { "no key is served".to_owned() } else { names.join(" | ") };
-        return Response::Error(ControlError::new(
-            ErrorCode::UnknownKey,
-            format!("(key): expected one of: {expected} | received: {name:?}"),
-        ));
+        return Response::Error(unknown_key(&served, name));
     }
     let mut locked = state.agent.lock(key);
     // A vault key is at hand exactly while the vault is unlocked, so locking one means
@@ -208,6 +228,128 @@ fn lock(state: &DaemonState, key: Option<&str>, caller: &Caller<'_>) -> Response
             .count();
     }
     Response::SshLocked { locked: count(locked) }
+}
+
+/// Answers `ssh-unlock`: asks for the passphrase of key `name` and keeps the key.
+fn unlock(
+    state: &DaemonState,
+    name: &str,
+    keep_for: Option<&str>,
+    caller: &Caller<'_>,
+) -> Response {
+    let wanted = match keep_for.map(str::parse::<Retention>) {
+        None => None,
+        Some(Ok(Retention::Never) | Err(_)) => {
+            return Response::Error(ControlError::new(
+                ErrorCode::Malformed,
+                format!(
+                    "(ssh unlock --for): expected a duration such as 15m or 8h, or session | \
+                     received: {:?}",
+                    keep_for.unwrap_or_default()
+                ),
+            ));
+        }
+        Some(Ok(wanted)) => Some(wanted),
+    };
+    match state.agent.unlock_key(name, wanted, caller.requester, caller.terminal, caller.hung_up) {
+        Ok(KeyUnlocked::Now(kept)) => Response::SshUnlocked {
+            key: name.to_owned(),
+            already: false,
+            remaining_seconds: match kept {
+                Retention::Never => Some(0),
+                Retention::For(duration) => Some(duration.as_secs()),
+                Retention::Session => None,
+            },
+        },
+        Ok(KeyUnlocked::Already { remaining }) => Response::SshUnlocked {
+            key: name.to_owned(),
+            already: true,
+            remaining_seconds: remaining.map(|remaining| remaining.as_secs()),
+        },
+        Err(refusal) => Response::Error(unlock_refused(state, name, refusal, caller)),
+    }
+}
+
+/// Why `ssh-unlock` of key `name` did not unlock it, with what to do instead.
+fn unlock_refused(
+    state: &DaemonState,
+    name: &str,
+    refusal: KeyUnlockRefusal,
+    caller: &Caller<'_>,
+) -> ControlError {
+    let served = state.agent.statuses();
+    let policy = served.iter().find(|served| served.name == name).map(|served| &served.policy);
+    let place = match state.agent.prompter_with(caller.terminal) {
+        Prompter::Terminal => "in the terminal",
+        Prompter::Graphical | Prompter::Unavailable => "in the dialog",
+    };
+    let operation = format!("(ssh unlock {name:?})");
+    let (code, message) = match refusal {
+        KeyUnlockRefusal::UnknownKey => return unknown_key(&served, name),
+        KeyUnlockRefusal::VaultKey => (
+            ErrorCode::NotAllowed,
+            format!(
+                "{operation}: expected a key file | received: a vault key, which unlocks with \
+                 the vault: run `chaveiro vault unlock`"
+            ),
+        ),
+        KeyUnlockRefusal::Unprotected => (
+            ErrorCode::NotAllowed,
+            format!(
+                "{operation}: expected a key file with a passphrase | received: one without, \
+                 which needs no unlock"
+            ),
+        ),
+        KeyUnlockRefusal::RetainsNothing => {
+            let received = match policy {
+                Some(policy) if policy.gate.retypes_secret() => {
+                    format!("gate = {:?}", policy.gate.as_str())
+                }
+                _ => "max_retain = \"never\"".to_owned(),
+            };
+            (
+                ErrorCode::NotAllowed,
+                format!(
+                    "{operation}: expected a key its policy keeps unlocked | received: \
+                     {received}, so each signature asks for the passphrase"
+                ),
+            )
+        }
+        KeyUnlockRefusal::GuiOnly => (
+            ErrorCode::NotAllowed,
+            format!(
+                "{operation}: expected a key that may be asked for in a terminal | received: \
+                 prompt = gui-only; unlock it from a graphical session"
+            ),
+        ),
+        KeyUnlockRefusal::NoPrompter => (
+            ErrorCode::NotApproved,
+            format!(
+                "{operation}: expected the passphrase in the dialog or the terminal | \
+                 received: no way to ask: no dialog can open, and the client offered no \
+                 terminal"
+            ),
+        ),
+        KeyUnlockRefusal::NotApproved(reason) => {
+            let received = match reason {
+                "user-denied" if place == "in the terminal" => "it was refused",
+                "user-denied" => "the dialog was denied",
+                "too-many-attempts" => "a wrong one too many times",
+                "timeout" => "no answer in time",
+                "cancelled" => "the request was withdrawn",
+                other => other,
+            };
+            (
+                ErrorCode::NotApproved,
+                format!("{operation}: expected the passphrase {place} | received: {received}"),
+            )
+        }
+        KeyUnlockRefusal::Failed(reason) => (
+            ErrorCode::Failed,
+            format!("{operation}: expected the key unlocked | received: {reason}"),
+        ),
+    };
+    ControlError::new(code, message)
 }
 
 /// A key as the control channel shows it, policy values in configuration syntax.
@@ -243,10 +385,14 @@ fn ssh_key(status: &KeyStatus) -> SshKey {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::VecDeque;
     use std::io::{BufRead, Write};
     use std::sync::atomic::Ordering;
 
-    use chaveiro_proto::CallError;
+    use chaveiro_proto::{
+        CallError, SecretText, TerminalAction, TerminalAnswer, TerminalAsk, TerminalCodeSource,
+        TerminalSecret, TerminalSubject,
+    };
 
     use chaveiro_core::policy::{Gate, KeyPolicy};
     use chaveiro_proto::{VaultFieldValue, VaultItemType, VaultState};
@@ -255,7 +401,8 @@ mod tests {
     use super::*;
     use crate::daemon::Daemon;
     use crate::daemon::tests::{
-        PASSPHRASE_SCRIPT, Sandbox, VAULT_SECTION, config_with_key, scripted, start_with_vault,
+        PASSPHRASE_SCRIPT, Sandbox, VAULT_SECTION, config_with_key, headless, scripted,
+        start_headless_with_vault, start_with_vault,
     };
     use crate::vault::tests::{
         FAKE_TOTP_CODE, FakeVaultAccount, LOGIN_CODE, MASTER_PASSWORD, login_item,
@@ -355,6 +502,219 @@ mod tests {
         let error = refusal(sandbox.control().call(&Request::SshLock { key: Some("wrok".into()) }));
         assert_eq!(error.code, ErrorCode::UnknownKey);
         assert_eq!(error.message, "(key): expected one of: work | received: \"wrok\"");
+    }
+
+    const PASSPHRASE: &str = "correct horse battery staple";
+
+    /// The reply an agent client gets for a refused signature: SSH_AGENT_FAILURE.
+    const AGENT_FAILURE: [u8; 1] = [5];
+
+    /// Someone at the client's terminal, who types `typed` in turn and then refuses. Keeps
+    /// every ask shown.
+    struct TypingUser {
+        typed: VecDeque<String>,
+        asked: Vec<TerminalAsk>,
+    }
+
+    impl TypingUser {
+        fn typing(typed: &[&str]) -> Self {
+            Self { typed: typed.iter().map(|&text| text.to_owned()).collect(), asked: Vec::new() }
+        }
+
+        fn call(
+            &mut self,
+            control: &mut chaveiro_proto::Client<Stream>,
+            request: &Request,
+        ) -> Result<Response, CallError> {
+            control.call_answering(request, &mut |ask| {
+                self.asked.push(ask.clone());
+                self.typed.pop_front().map_or(TerminalAnswer::Refused, |typed| {
+                    TerminalAnswer::Secret { secret: SecretText::new(typed) }
+                })
+            })
+        }
+
+        fn rejections(&self) -> Vec<Option<&str>> {
+            self.asked.iter().map(|ask| ask.rejected.as_deref()).collect()
+        }
+    }
+
+    fn ssh_unlock(key: &str, keep_for: Option<&str>) -> Request {
+        Request::SshUnlock { key: key.into(), keep_for: keep_for.map(str::to_owned) }
+    }
+
+    #[test]
+    fn ssh_unlock_in_the_terminal_lets_a_key_sign_with_no_display() {
+        let sandbox = Sandbox::new("control-ssh-unlock", &config_with_key("work"));
+        let _daemon = Daemon::start_with(&sandbox.options, headless()).unwrap();
+        // With no display a signature finds nobody to ask, and the terminal is no help.
+        assert_eq!(sandbox.sign_a_file(), AGENT_FAILURE);
+        let mut control = sandbox.control();
+        let mut user = TypingUser::typing(&["guess", PASSPHRASE]);
+
+        let unlocked = user.call(&mut control, &ssh_unlock("work", Some("1h"))).unwrap();
+
+        assert_eq!(
+            unlocked,
+            Response::SshUnlocked {
+                key: "work".into(),
+                already: false,
+                remaining_seconds: Some(3600)
+            }
+        );
+        assert_eq!(user.rejections(), [None, Some("Wrong passphrase. Try again.")]);
+        assert_eq!(user.asked[0].ask, TerminalSecret::Passphrase);
+        assert!(
+            matches!(&user.asked[0].subject, TerminalSubject::SshKey { name, .. } if name == "work"),
+            "received: {:?}",
+            user.asked[0].subject
+        );
+        // gate = "none": the unlocked key signs with nobody to ask.
+        assert_eq!(sandbox.sign_a_file()[0], 14);
+
+        // The same connection goes on, and a second unlock asks nothing.
+        let again = user.call(&mut control, &ssh_unlock("work", None)).unwrap();
+        assert!(
+            matches!(again, Response::SshUnlocked { already: true, remaining_seconds: Some(seconds), .. } if seconds <= 3600),
+            "received: {again:?}"
+        );
+        assert_eq!(user.asked.len(), 2);
+
+        let audit = audit_lines(&sandbox);
+        let unlock = audit.iter().find(|line| line.contains(r#""action":"unlock""#)).unwrap();
+        assert!(
+            unlock.contains(r#""outcome":"allowed""#)
+                && unlock.contains(r#""subject":"work""#)
+                && unlock.contains(r#""approval":"passphrase""#)
+                && unlock.contains(r#""process":{"pid":"#),
+            "received: {unlock}"
+        );
+    }
+
+    #[test]
+    fn ssh_unlock_says_why_it_cannot_ask_or_must_not() {
+        let gui_only = format!("{}prompt = \"gui-only\"\n", config_with_key("work"));
+        let sandbox = Sandbox::new("control-ssh-unlock-no", &gui_only);
+        let _daemon = Daemon::start_with(&sandbox.options, headless()).unwrap();
+        let mut control = sandbox.control();
+        let mut user = TypingUser::typing(&[PASSPHRASE]);
+
+        let error = refusal(user.call(&mut control, &ssh_unlock("work", None)));
+        assert_eq!(error.code, ErrorCode::NotAllowed);
+        assert_eq!(
+            error.message,
+            "(ssh unlock \"work\"): expected a key that may be asked for in a terminal | \
+             received: prompt = gui-only; unlock it from a graphical session"
+        );
+        assert!(user.asked.is_empty(), "(gui-only): expected nothing asked");
+
+        // Without a terminal offered there is nobody to ask at all.
+        let error = refusal(control.call(&ssh_unlock("work", None)));
+        assert_eq!(error.code, ErrorCode::NotApproved);
+        assert!(error.message.ends_with("the client offered no terminal"), "received: {error}");
+
+        let error = refusal(control.call(&ssh_unlock("work", Some("never"))));
+        assert_eq!(error.code, ErrorCode::Malformed);
+        assert_eq!(
+            error.message,
+            "(ssh unlock --for): expected a duration such as 15m or 8h, or session | received: \"never\""
+        );
+        let error = refusal(control.call(&ssh_unlock("wrok", None)));
+        assert_eq!(error.code, ErrorCode::UnknownKey);
+
+        let audit = audit_lines(&sandbox);
+        assert!(
+            audit.iter().any(|line| line
+                .contains(r#""action":"unlock","outcome":"refused","reason":"gui-only""#)),
+            "received: {audit:?}"
+        );
+    }
+
+    #[test]
+    fn ssh_unlock_of_a_vault_key_points_to_the_vault() {
+        let sandbox = Sandbox::new("control-ssh-unlock-vault", &vault_config());
+        let _daemon = start_headless_with_vault(&sandbox, account_with_a_key());
+        let error = refusal(sandbox.control().call(&ssh_unlock("deploy", None)));
+        assert_eq!(error.code, ErrorCode::NotAllowed);
+        assert!(error.message.ends_with("run `chaveiro vault unlock`"), "received: {error}");
+    }
+
+    #[test]
+    fn a_vault_unlocks_and_logs_in_through_the_terminal_with_no_display() {
+        let sandbox = Sandbox::new("control-vault-terminal", &vault_config());
+        let _daemon = start_headless_with_vault(&sandbox, account_with_a_key());
+        let mut control = sandbox.control();
+
+        // Without a terminal the answer is as before.
+        let error = refusal(control.call(&Request::VaultUnlock));
+        assert!(error.message.ends_with("the client offered no terminal"), "received: {error}");
+
+        let mut user = TypingUser::typing(&["wrong", MASTER_PASSWORD]);
+        let vault = vault_of(user.call(&mut control, &Request::VaultUnlock));
+        assert_eq!(vault.state, VaultState::Unlocked);
+        assert_eq!(user.rejections(), [None, Some("Wrong master password. Try again.")]);
+        assert_eq!(
+            (user.asked[0].ask, user.asked[0].action),
+            (TerminalSecret::MasterPassword, TerminalAction::Unlock)
+        );
+
+        // A refusal in the terminal is a denial, and says where it happened.
+        assert_eq!(vault_of(control.call(&Request::VaultLock)).state, VaultState::Locked);
+        let error = refusal(TypingUser::typing(&[]).call(&mut control, &Request::VaultUnlock));
+        assert_eq!(
+            error.message,
+            "(vault unlock): expected the master password in the terminal | received: it was refused"
+        );
+
+        let sandbox = Sandbox::new("control-login-terminal", &vault_config());
+        let account = FakeVaultAccount::logged_out().asking_for(CodeRequest::Authenticator);
+        let _daemon = start_headless_with_vault(&sandbox, account);
+        let mut user = TypingUser::typing(&[MASTER_PASSWORD, LOGIN_CODE]);
+        let vault = vault_of(user.call(&mut sandbox.control(), &login_as("ana@example.com")));
+        assert_eq!(vault.state, VaultState::Unlocked);
+        let asked: Vec<_> =
+            user.asked.iter().map(|ask| (ask.ask, ask.action, ask.code_source.clone())).collect();
+        assert_eq!(
+            asked,
+            [
+                (TerminalSecret::MasterPassword, TerminalAction::Login, None),
+                (
+                    TerminalSecret::Code,
+                    TerminalAction::Login,
+                    Some(TerminalCodeSource::Authenticator)
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_field_the_cli_gate_confirms_takes_the_master_password_in_a_terminal() {
+        // cli_gate = "confirm" is the default.
+        let sandbox = Sandbox::new("control-get-terminal", &vault_config());
+        let _daemon = start_headless_with_vault(&sandbox, account_with_items().already_unlocked());
+        let mut user = TypingUser::typing(&[MASTER_PASSWORD]);
+
+        let value = field_of(user.call(&mut sandbox.control(), &get("item-2", "Recovery")));
+
+        assert_eq!(value.value.expose(), "4729-1180");
+        assert_eq!(user.asked.len(), 1);
+        assert_eq!(
+            (user.asked[0].ask, user.asked[0].action, &user.asked[0].subject),
+            (
+                TerminalSecret::MasterPassword,
+                TerminalAction::Reveal,
+                // The field as the dialog labels it.
+                &TerminalSubject::VaultField {
+                    item: "GitHub".into(),
+                    field: "field \u{201c}Recovery\u{201d}".into()
+                }
+            )
+        );
+        let audit = audit_lines(&sandbox);
+        assert!(
+            audit.last().is_some_and(|line| line.contains(r#""approval":"master-password""#)),
+            "received: {audit:?}"
+        );
     }
 
     #[test]

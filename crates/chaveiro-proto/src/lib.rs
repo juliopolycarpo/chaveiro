@@ -76,6 +76,18 @@ pub enum Request {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         key: Option<String>,
     },
+    /// Unlocks an SSH key file now, so that later signatures find it unlocked. The daemon
+    /// asks for the passphrase in its dialog, or in the client's terminal when no dialog
+    /// can open and the request offers it. The answer comes when the question ends.
+    SshUnlock {
+        /// The configured name of the key.
+        key: String,
+        /// How long to keep the key, as in the configuration: `15m`, `8h`, `session`.
+        /// Only a time shorter than the key's policy allows changes anything. `None`
+        /// keeps it as the policy says.
+        #[serde(default, rename = "for", skip_serializing_if = "Option::is_none")]
+        keep_for: Option<String>,
+    },
     /// Reads the configuration and the keys again.
     Reload,
     /// The newest records of the audit log, oldest first.
@@ -86,14 +98,14 @@ pub enum Request {
     /// How the vault is doing.
     VaultStatus,
     /// Unlocks the vault. The daemon asks the user for the master password in a dialog of
-    /// its own: the password never travels over this channel. The answer comes when the
-    /// dialog ends.
+    /// its own, or in the client's terminal when no dialog can open and the request
+    /// offers it. The answer comes when the question ends.
     VaultUnlock,
     /// Locks the vault, and with it every SSH key it holds.
     VaultLock,
     /// Logs in to the vault's account on this device: the vault is downloaded and
     /// unlocked. The daemon asks for the master password, and for a code when the server
-    /// wants one, in dialogs of its own. The answer comes when they end.
+    /// wants one, as for [`Request::VaultUnlock`]. The answer comes when they end.
     VaultLogin {
         /// The account. `None` takes the one of the configuration, or the one this device
         /// already holds.
@@ -112,7 +124,8 @@ pub enum Request {
     /// each unlock and at an interval. The vault has to be unlocked.
     VaultSync,
     /// The items of the vault, without the deleted ones and without any secret. A locked
-    /// vault is unlocked first: the daemon asks for the master password in its dialog.
+    /// vault is unlocked first: the daemon asks for the master password as for
+    /// [`Request::VaultUnlock`].
     VaultItems {
         /// Only the items whose name, subtitle or one of whose URIs contains this text,
         /// in any case.
@@ -140,6 +153,7 @@ impl Request {
             Self::Status => "status",
             Self::SshKeys => "ssh-keys",
             Self::SshLock { .. } => "ssh-lock",
+            Self::SshUnlock { .. } => "ssh-unlock",
             Self::Reload => "reload",
             Self::AuditTail { .. } => "audit-tail",
             Self::VaultStatus => "vault-status",
@@ -170,6 +184,18 @@ pub enum Response {
     SshLocked {
         /// How many keys were unlocked and are now locked.
         locked: u32,
+    },
+    /// Answer to [`Request::SshUnlock`]: the key is unlocked.
+    SshUnlocked {
+        /// The configured name of the key.
+        key: String,
+        /// The key was unlocked already, and nothing was asked.
+        #[serde(default, skip_serializing_if = "is_false")]
+        already: bool,
+        /// Seconds until the key locks itself. Absent when it stays unlocked until a
+        /// session event; zero when the dialog chose to keep it for no time.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        remaining_seconds: Option<u64>,
     },
     /// Answer to [`Request::Reload`].
     Reloaded {
@@ -247,6 +273,10 @@ pub enum ErrorCode {
     /// The user did not approve: the dialog was denied, timed out or could not be shown,
     /// or the secret was wrong too often.
     NotApproved,
+    /// The kind or the policy of the key rules out what the request asks: a vault key
+    /// or one without a passphrase to unlock, one kept for no time, a `gui-only` one
+    /// with only a terminal to ask in.
+    NotAllowed,
     /// A login met key derivation settings it refuses unless told to accept the change.
     KdfChanged,
     /// The daemon tried and failed.
@@ -785,10 +815,11 @@ fn decode_request(line: &[u8]) -> Result<IncomingRequest, ControlError> {
 }
 
 /// Every request name, for the error that answers an unknown one.
-const KNOWN_REQUESTS: [&str; 14] = [
+const KNOWN_REQUESTS: [&str; 15] = [
     "status",
     "ssh-keys",
     "ssh-lock",
+    "ssh-unlock",
     "reload",
     "audit-tail",
     "vault-status",
@@ -964,6 +995,8 @@ mod tests {
             Request::SshKeys,
             Request::SshLock { key: None },
             Request::SshLock { key: Some("work".into()) },
+            Request::SshUnlock { key: "work".into(), keep_for: None },
+            Request::SshUnlock { key: "work".into(), keep_for: Some("1h".into()) },
             Request::Reload,
             Request::AuditTail { limit: 20 },
             Request::VaultStatus,
@@ -1154,6 +1187,12 @@ mod tests {
             Response::Status(Box::new(sample_status())),
             Response::SshKeys { keys: vec![sample_key()] },
             Response::SshLocked { locked: 2 },
+            Response::SshUnlocked {
+                key: "work".into(),
+                already: false,
+                remaining_seconds: Some(3600),
+            },
+            Response::SshUnlocked { key: "work".into(), already: true, remaining_seconds: None },
             Response::Reloaded { keys: 3, problems: Vec::new() },
             Response::AuditTail {
                 records: vec![AuditRecord {
@@ -1217,6 +1256,15 @@ mod tests {
             request_line(&Request::AuditTail { limit: 5 }),
             "{\"version\":1,\"request\":\"audit-tail\",\"limit\":5}\n"
         );
+        assert_eq!(
+            request_line(&Request::SshUnlock { key: "work".into(), keep_for: Some("1h".into()) }),
+            "{\"version\":1,\"request\":\"ssh-unlock\",\"key\":\"work\",\"for\":\"1h\"}\n"
+        );
+        let mut line = Vec::new();
+        let unlocked =
+            Response::SshUnlocked { key: "work".into(), already: false, remaining_seconds: None };
+        write_response(&mut line, &unlocked).unwrap();
+        assert_eq!(line, b"{\"response\":\"ssh-unlocked\",\"key\":\"work\"}\n");
     }
 
     #[test]

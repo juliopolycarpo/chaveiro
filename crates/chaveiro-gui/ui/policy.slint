@@ -119,9 +119,6 @@ component RetentionChoice inherits VerticalLayout {
 }
 
 export component PolicyEditor inherits Rectangle {
-    // The editor closed, by Save or Cancel: the key list takes the keyboard back.
-    callback done();
-
     border-radius: Theme.radius;
     background: Theme.surface;
     border-width: 1px;
@@ -140,7 +137,6 @@ export component PolicyEditor inherits Rectangle {
             if (event.text == Key.Escape) {
                 if (!App.editor-waiting) {
                     Actions.editor-cancel();
-                    root.done();
                 }
                 return accept;
             }
@@ -357,7 +353,6 @@ export component PolicyEditor inherits Rectangle {
                     enabled: !App.editor-waiting;
                     clicked => {
                         Actions.editor-cancel();
-                        root.done();
                     }
                 }
 

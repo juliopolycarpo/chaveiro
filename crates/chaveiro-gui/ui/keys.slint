@@ -13,8 +13,6 @@ component KeyCard inherits Rectangle {
     in property <int> index;
     // The keyboard is on this card.
     in property <bool> active;
-    // The policy editor under this card closed.
-    callback editor-done();
 
     border-radius: Theme.radius;
     background: Theme.raised;
@@ -158,11 +156,7 @@ component KeyCard inherits Rectangle {
             wrap: word-wrap;
         }
 
-        if App.editor-key == root.index: PolicyEditor {
-            done => {
-                root.editor-done();
-            }
-        }
+        if App.editor-key == root.index: PolicyEditor { }
     }
 }
 
@@ -170,6 +164,15 @@ component KeyCard inherits Rectangle {
 // the fingerprint, Space unlocks the key, Delete locks it.
 export component KeysPane inherits Rectangle {
     in-out property <int> active-key;
+
+    // An editor that closes takes the keyboard with it, after a save as after a cancel:
+    // the key list gets it back.
+    property <int> open-editor: App.editor-key;
+    changed open-editor => {
+        if (root.open-editor == -1) {
+            scope.focus();
+        }
+    }
 
     public function enter() {
         scope.focus();
@@ -276,9 +279,6 @@ export component KeysPane inherits Rectangle {
                         key: key;
                         index: index;
                         active: scope.has-focus && index == root.active-key;
-                        editor-done => {
-                            scope.focus();
-                        }
                     }
                 }
             }

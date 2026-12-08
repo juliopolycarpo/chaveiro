@@ -62,8 +62,8 @@ export component Badge inherits Rectangle {
 }
 
 // A flat button: an icon, an optional label and an optional key hint. Hover, press and a
-// disabled state; the keyboard reaches these actions through shortcuts and the panes' own
-// keys, so they take no focus of their own.
+// disabled state. Tab reaches it, and Enter or Space press it; any other key goes on to
+// the pane around it, so a section's own keys and shortcuts keep working from a button.
 export component FlatButton inherits Rectangle {
     in property <image> icon;
     in property <string> label;
@@ -72,9 +72,9 @@ export component FlatButton inherits Rectangle {
     in property <bool> enabled: true;
     // Draws the label in the brand color, for the one action that matters most.
     in property <bool> emphasized;
-    // Tab reaches the button, and Enter or Space press it. Off by default: most buttons
-    // are for the pointer, and a section's own keys act on them.
-    in property <bool> tab-stop: false;
+    // Off for a button that repeats what a key of its pane already does on the line the
+    // keyboard is on, where a stop on every line would only lengthen the way through.
+    in property <bool> tab-stop: true;
     callback clicked();
 
     height: 30px;

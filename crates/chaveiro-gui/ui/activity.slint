@@ -144,8 +144,8 @@ component FilterChoice inherits Rectangle {
     width: label-text.preferred-width + 22px;
     border-radius: 6px;
     background: root.selected ? Theme.raised : touch.has-hover ? Theme.hover : transparent;
-    border-width: root.selected ? 1px : 0px;
-    border-color: Theme.hairline;
+    border-width: key-focus.has-focus ? 2px : root.selected ? 1px : 0px;
+    border-color: key-focus.has-focus ? Theme.focus-ring : Theme.hairline;
     accessible-role: radio-button;
     accessible-label: root.label;
     accessible-checked: root.selected;
@@ -160,6 +160,18 @@ component FilterChoice inherits Rectangle {
         font-weight: root.selected ? 600 : 400;
         horizontal-alignment: center;
         vertical-alignment: center;
+    }
+
+    // The filter has no key of its own, so Tab reaches each choice, and Enter or Space
+    // pick it.
+    key-focus := FocusScope {
+        key-pressed(event) => {
+            if (event.text == Key.Return || event.text == " ") {
+                root.clicked();
+                return accept;
+            }
+            reject
+        }
     }
 
     touch := TouchArea {

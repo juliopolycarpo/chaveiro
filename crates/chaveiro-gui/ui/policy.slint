@@ -341,7 +341,6 @@ export component PolicyEditor inherits Rectangle {
                         icon: Icons.close;
                         label: "Remove \{origin}";
                         show-label: false;
-                        tab-stop: true;
                         clicked => {
                             Actions.editor-remove-origin(index);
                         }
@@ -370,7 +369,6 @@ export component PolicyEditor inherits Rectangle {
                     FlatButton {
                         icon: Icons.plug;
                         label: "Add";
-                        tab-stop: true;
                         enabled: App.editor-origin-text != "" && App.editor-origin-problem == "";
                         clicked => {
                             Actions.editor-add-origin();
@@ -503,7 +501,6 @@ export component PolicyEditorFooter inherits Rectangle {
             FlatButton {
                 icon: Icons.close;
                 label: "Cancel";
-                tab-stop: true;
                 enabled: !App.editor-waiting;
                 clicked => {
                     Actions.editor-cancel();
@@ -514,7 +511,6 @@ export component PolicyEditorFooter inherits Rectangle {
                 icon: Icons.key;
                 label: "Save";
                 emphasized: true;
-                tab-stop: true;
                 enabled: App.editor-can-save;
                 clicked => {
                     Actions.editor-save();

@@ -166,7 +166,6 @@ component Sidebar inherits Rectangle {
         NavItem {
             icon: Icons.activity;
             label: "Activity";
-            count: "";
             hint: "Ctrl+3";
             selected: App.section == Section.activity;
             clicked => {
@@ -357,6 +356,10 @@ export component AppWindow inherits Window {
     }
 
     scope := FocusScope {
+        // It catches what the focused element lets through, and holds the keyboard when
+        // nothing else does. As a stop for Tab it would be one press that shows nothing.
+        focus-on-tab-navigation: false;
+
         KeyBinding {
             keys: @keys(Control + F);
             activated => {

@@ -102,9 +102,12 @@ component KeyCard inherits Rectangle {
             spacing: Theme.gap-tight;
             alignment: start;
 
+            // No stops for Tab on a card: the list is one stop, the arrows choose the key
+            // and the pane's keys do what these buttons do, on the key the arrows chose.
             FlatButton {
                 icon: Icons.copy;
                 label: "Public key";
+                tab-stop: false;
                 clicked => {
                     Actions.copy-key(root.index, false);
                 }
@@ -113,6 +116,7 @@ component KeyCard inherits Rectangle {
             FlatButton {
                 icon: Icons.copy;
                 label: "Fingerprint";
+                tab-stop: false;
                 clicked => {
                     Actions.copy-key(root.index, true);
                 }
@@ -121,6 +125,7 @@ component KeyCard inherits Rectangle {
             if root.key.unlocked: FlatButton {
                 icon: Icons.vault;
                 label: "Lock";
+                tab-stop: false;
                 clicked => {
                     Actions.lock-key(root.index);
                 }
@@ -130,6 +135,7 @@ component KeyCard inherits Rectangle {
                 icon: Icons.key;
                 label: root.key.unlocking ? "Waiting for the dialog…" : "Unlock";
                 enabled: !App.any-key-unlocking;
+                tab-stop: false;
                 clicked => {
                     Actions.unlock-key(root.index);
                 }
@@ -150,6 +156,7 @@ component KeyCard inherits Rectangle {
                 label: "Edit policy";
                 hint: "E";
                 enabled: root.key.edit-blocked == "" && !App.editor-waiting;
+                tab-stop: false;
                 clicked => {
                     Actions.edit-policy(root.index);
                 }
@@ -235,6 +242,15 @@ export component KeysPane inherits Rectangle {
                 }
                 // The key list's own keys stay out of the editor.
                 if (event.text == Key.UpArrow || event.text == Key.DownArrow || event.text == Key.Delete || event.text == " " || event.text == "e" || event.text == "E") {
+                    return accept;
+                }
+                return reject;
+            }
+            // The keyboard is on a button of the pane, and no key is shown as chosen: the
+            // arrows bring it back to the list, and the keys that act on a key wait for that.
+            if (!self.has-focus) {
+                if (event.text == Key.UpArrow || event.text == Key.DownArrow) {
+                    self.focus();
                     return accept;
                 }
                 return reject;

@@ -251,6 +251,12 @@ fingerprints are not secrets and stay.
 | `↑` `↓`, `Page Up` `Page Down` in Activity | Move between records |
 | `Enter` in Activity | Open the selected record |
 | `Esc` in Activity | Close the record; clear the search |
+| `Tab`, `Shift+Tab` | Move between the search, the toolbar's buttons, the Activity filter and the list |
+| `Enter` / `Space` on a button | Press it |
+
+A list is one stop for `Tab`: the arrows choose a line in it and the keys above act on
+that line, so the buttons on each line are for the pointer. From a toolbar button, `↑` or
+`↓` in SSH keys goes back to the list.
 
 ## When the agent is not running
 

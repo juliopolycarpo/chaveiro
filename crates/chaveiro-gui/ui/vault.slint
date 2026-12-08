@@ -245,6 +245,9 @@ component FieldLine inherits Rectangle {
                     label: root.field.shown ? "Hide \{root.field.label}" : "Show \{root.field.label}";
                     show-label: false;
                     enabled: !root.field.waiting;
+                    // The detail is one stop for Tab: arrows choose the field, and Space
+                    // and Enter do what these two buttons do.
+                    tab-stop: false;
                     clicked => {
                         root.reveal();
                     }
@@ -258,6 +261,7 @@ component FieldLine inherits Rectangle {
                     label: "Copy \{root.field.label}";
                     show-label: false;
                     enabled: !root.field.waiting;
+                    tab-stop: false;
                     clicked => {
                         root.copy();
                     }

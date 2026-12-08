@@ -43,6 +43,8 @@ pub(crate) fn agent_service(program: &Path) -> systemd::UserService {
                 meaning: "another agent already serves this user".to_owned(),
             },
         ],
+        // Unchanged since the agent's unit was first written: see the test that pins it.
+        restart_pacing: None,
     }
 }
 

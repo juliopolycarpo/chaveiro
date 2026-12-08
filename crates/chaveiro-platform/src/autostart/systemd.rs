@@ -13,7 +13,7 @@
 //! that talk to `systemctl` fail with [`io::ErrorKind::Unsupported`] outside Linux.
 //!
 //! ```
-//! use chaveiro_platform::autostart::systemd::{FinalExitStatus, UserService};
+//! use chaveiro_platform::autostart::systemd::{FinalExitStatus, RestartPacing, UserService};
 //!
 //! let service = UserService {
 //!     name: "example.service".to_owned(),
@@ -25,12 +25,14 @@
 //!         status: 2,
 //!         meaning: "the command line was not understood".to_owned(),
 //!     }],
+//!     restart_pacing: Some(RestartPacing { delay_seconds: 5, starts: 10, window_seconds: 120 }),
 //! };
 //! let text = service.unit_text()?;
 //! assert!(text.contains(
 //!     "ExecStart=\"/opt/example/bin/example\" \"--socket\" \"/run/user/1000/example.sock\"\n"
 //! ));
 //! assert!(text.contains("Environment=\"EXAMPLE_MODE=quiet\"\n"));
+//! assert!(text.contains("StartLimitBurst=10\n") && text.contains("RestartSec=5\n"));
 //! # Ok::<(), std::io::Error>(())
 //! ```
 
@@ -69,6 +71,21 @@ pub struct UserService {
     /// Exit statuses after which systemd must not restart the program, because a restart
     /// would only fail again the same way.
     pub final_exit_statuses: Vec<FinalExitStatus>,
+    /// How fast and how often systemd restarts the program after a failure. `None` keeps
+    /// systemd's defaults: a restart 100 ms later, at most 5 starts in 10 seconds.
+    pub restart_pacing: Option<RestartPacing>,
+}
+
+/// How systemd paces the restarts of a failing service: a pause before each, and a limit
+/// on starts within a window, after which the service stays failed until started again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RestartPacing {
+    /// Seconds between a failure and the restart (`RestartSec=`).
+    pub delay_seconds: u32,
+    /// Starts allowed within [`window_seconds`](Self::window_seconds) (`StartLimitBurst=`).
+    pub starts: u32,
+    /// The window the starts are counted in (`StartLimitIntervalSec=`).
+    pub window_seconds: u32,
 }
 
 /// An exit status that ends a service for good, and what it means. The meaning becomes a
@@ -167,6 +184,19 @@ impl UserService {
                 statuses.join(" ")
             );
         }
+        // The start limit belongs to [Unit], the pause between restarts to [Service].
+        let (start_limit, restart_delay) = self.restart_pacing.map_or_else(
+            || (String::new(), String::new()),
+            |pacing| {
+                (
+                    format!(
+                        "StartLimitIntervalSec={}\nStartLimitBurst={}\n",
+                        pacing.window_seconds, pacing.starts
+                    ),
+                    format!("RestartSec={}\n", pacing.delay_seconds),
+                )
+            },
+        );
         // `default.target` is reached at every login, on every system. `graphical-session.target`
         // would hand the program the session's display, but a plain window manager and WSL never
         // start it, and `ssh` needs the agent there too. The agent finds the display by itself
@@ -175,11 +205,11 @@ impl UserService {
             "[Unit]
 Description={description}
 Documentation={DOCUMENTATION}
-
+{start_limit}
 [Service]
 ExecStart={exec_start}
 {environment}Restart=on-failure
-{final_exits}
+{restart_delay}{final_exits}
 [Install]
 WantedBy=default.target
 "
@@ -723,6 +753,7 @@ mod tests {
                 status: 3,
                 meaning: "something already listens on the socket".to_owned(),
             }],
+            restart_pacing: None,
         }
     }
 
@@ -901,6 +932,31 @@ WantedBy=default.target
             assert!(!text.contains(absent), "(unit text): expected no {absent} | received: {text}");
         }
         assert!(text.contains("Restart=on-failure\n\n[Install]"), "received: {text}");
+    }
+
+    #[test]
+    fn restart_pacing_puts_the_start_limit_in_unit_and_the_delay_in_service() {
+        let service = UserService {
+            restart_pacing: Some(RestartPacing {
+                delay_seconds: 5,
+                starts: 10,
+                window_seconds: 120,
+            }),
+            ..listener_like_service()
+        };
+        let text = service.unit_text().unwrap();
+        let (unit, rest) = text.split_once("[Service]").unwrap();
+        let (service_section, _) = rest.split_once("[Install]").unwrap();
+        for line in ["StartLimitIntervalSec=120", "StartLimitBurst=10"] {
+            assert!(
+                unit.lines().any(|candidate| candidate == line),
+                "([Unit]): expected {line} | received: {unit}"
+            );
+        }
+        assert!(
+            service_section.contains("Restart=on-failure\nRestartSec=5\n# 3:"),
+            "([Service]): expected RestartSec=5 after Restart= | received: {service_section}"
+        );
     }
 
     #[test]

@@ -92,11 +92,14 @@ paths it found:
 [Unit]
 Description=chaveiro WSL relay
 Documentation=https://github.com/juliopolycarpo/chaveiro
+StartLimitIntervalSec=120
+StartLimitBurst=12
 
 [Service]
 ExecStart="/home/you/.local/bin/chaveiro-wsl" "--relay" "/mnt/c/Users/you/chaveiro/chaveiro-wsl.exe" "--socket" "/run/user/1000/chaveiro/agent.sock"
 Environment="WSL_DISTRO_NAME=Ubuntu"
 Restart=on-failure
+RestartSec=5
 # 2: the command line was not understood. 3: something already listens on the socket.
 RestartPreventExitStatus=2 3
 
@@ -106,6 +109,12 @@ WantedBy=default.target
 
 then runs `systemctl --user daemon-reload`, `enable` and `restart`. Every word of
 `ExecStart=` is quoted, with `%` and `$` doubled where systemd would expand them.
+
+A listener that fails is started again 5 seconds later. At boot that covers the moment
+before WSL lets programs inside it start Windows programs, which it does only once systemd
+runs. After 12 starts in 2 minutes, about a minute of failures, systemd gives up and the
+service stays failed until `chaveiro-wsl install` or `systemctl --user restart
+chaveiro-wsl`. Statuses 2 and 3 are not retried: a restart would fail the same way.
 
 The user manager does not get WSL's variables, so `install` copies `WSL_DISTRO_NAME` into
 the unit for the dialog. Without it, `install` warns, the dialog says `WSL` without a name
@@ -127,6 +136,19 @@ that exits at once.
 - `chaveiro-wsl` exits with status 3 when something already listens on its socket: another
   listener, or a Linux `chaveiro-agent` in the same distribution. Give one of them another
   socket.
+- It exits with status 4 when the relay cannot be found or run, after it was moved or
+  deleted for instance. The service retries it as above; run `install` again once the relay
+  is back where the service expects it, or with its new place.
+
+`chaveiro-wsl status` prints what it found and says it in its exit status too, for scripts:
+
+| Status | Meaning |
+| --- | --- |
+| 0 | The service runs and the agent answers through the socket. |
+| 1 | The status could not be read: no user manager, or a unit file it cannot read. |
+| 3 | The service is not installed. |
+| 4 | The service is installed but does not run: stopped, or failed and out of restarts. |
+| 5 | The service runs, but nothing answers through the socket: the relay cannot reach the agent on Windows, or the socket is not the one it listens on. |
 - A request from WSL to a key whose `origins` do not list `wsl` is refused without a
   dialog, and the audit log says `origin-not-allowed`.
 

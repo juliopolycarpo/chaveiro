@@ -15,9 +15,9 @@ fn main() -> ExitCode {
     match arguments::parse(role, std::env::args_os().skip(1)) {
         Ok(Invocation::Run(options)) => run(options),
         Ok(Invocation::Service(command)) => match manage_service(command) {
-            Ok(text) => {
+            Ok((text, status)) => {
                 print!("{text}");
-                ExitCode::SUCCESS
+                ExitCode::from(status)
             }
             Err(message) => {
                 eprintln!("{message}");
@@ -41,14 +41,16 @@ fn main() -> ExitCode {
 
 /// The relay has no service: the command line of its role has no such command.
 #[cfg(windows)]
-fn manage_service(command: ServiceCommand) -> Result<String, String> {
+fn manage_service(command: ServiceCommand) -> Result<(String, u8), String> {
     Err(format!("(command): expected one for the listener inside WSL | received: {command:?}"))
 }
 
 /// Installs, reports or removes the listener's systemd user service, and returns what to
-/// print.
+/// print and the exit status: 0, or for `status` the one its [`ListenerHealth`] names.
+///
+/// [`ListenerHealth`]: chaveiro_wsl::service::ListenerHealth
 #[cfg(not(windows))]
-fn manage_service(command: ServiceCommand) -> Result<String, String> {
+fn manage_service(command: ServiceCommand) -> Result<(String, u8), String> {
     use std::path::Path;
     use std::time::Duration;
 
@@ -108,7 +110,7 @@ fn manage_service(command: ServiceCommand) -> Result<String, String> {
                 }
                 std::thread::sleep(START_INTERVAL);
             }
-            Ok(service::installed_text(&setup, &answer))
+            Ok((service::installed_text(&setup, &answer), 0))
         }
         ServiceCommand::Status => {
             let state = systemd::state(SERVICE_NAME).map_err(|error| error.to_string())?;
@@ -124,15 +126,16 @@ fn manage_service(command: ServiceCommand) -> Result<String, String> {
                 None => service::default_socket(&variable)?,
             };
             let answer = probe_socket(&socket, PROBE_TIMEOUT);
-            Ok(service::status_text(&state, active, &socket, &answer))
+            let health = service::ListenerHealth::of(&state, active, &answer);
+            Ok((service::status_text(&state, active, &socket, &answer), health.exit_status()))
         }
         ServiceCommand::Uninstall => {
             // Stop it too, unlike `chaveiro autostart disable`, which leaves the agent
             // running: a listener left without its unit is only a socket nobody manages.
             if systemd::remove(SERVICE_NAME, OnRemove::Stop).map_err(|error| error.to_string())? {
-                Ok(format!("{SERVICE_NAME} stopped and removed\n"))
+                Ok((format!("{SERVICE_NAME} stopped and removed\n"), 0))
             } else {
-                Ok(format!("no {SERVICE_NAME} to remove\n"))
+                Ok((format!("no {SERVICE_NAME} to remove\n"), 0))
             }
         }
     }
@@ -203,8 +206,10 @@ fn run(options: Options) -> ExitCode {
     ) {
         Ok(relay) => relay,
         Err(message) => {
-            eprintln!("{message}\n\n{}", Role::Listener.usage());
-            return ExitCode::from(EXIT_USAGE);
+            // Its own status, not the usage one: the command line was understood, and the
+            // relay may only be on a drive that is not mounted yet, which a restart fixes.
+            diagnostics::error(format_args!("{message}"));
+            return ExitCode::from(service::EXIT_RELAY_MISSING);
         }
     };
     let socket = match options.socket {

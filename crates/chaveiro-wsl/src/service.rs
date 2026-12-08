@@ -11,7 +11,9 @@ use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use chaveiro_platform::autostart::systemd::{FinalExitStatus, UserService, UserServiceState};
+use chaveiro_platform::autostart::systemd::{
+    FinalExitStatus, RestartPacing, UserService, UserServiceState,
+};
 use chaveiro_platform::paths::{Endpoint, Paths};
 
 use crate::arguments::{self, Invocation, Options, Role};
@@ -34,6 +36,64 @@ pub const SYSTEMD_BOOTED_DIRECTORY: &str = "/run/systemd/system";
 pub const NO_DISTRIBUTION_WARNING: &str = "WSL_DISTRO_NAME is not set, so the service runs \
     without it: the dialog will say just \"WSL\" and the audit log will record the origin as \
     wsl";
+
+/// The listener's exit status when the relay cannot be found or run: moved, deleted, or
+/// on a drive not mounted yet. The service retries it like any failure, slowly.
+pub const EXIT_RELAY_MISSING: u8 = 4;
+
+/// How the service restarts a listener that fails. What makes it fail is usually passing:
+/// at boot, WSL registers interop for Windows programs only once systemd runs, and a
+/// listener started before that cannot start its relay. A pause of a few seconds rides
+/// that out; after the starts the window allows, about a minute of failures, the service
+/// stays failed and `status` says so. A Windows agent that is not running does not fail
+/// the listener: each connection reports it, and the next one tries again.
+pub const LISTENER_RESTART_PACING: RestartPacing =
+    RestartPacing { delay_seconds: 5, starts: 12, window_seconds: 120 };
+
+/// How `chaveiro-wsl status` found the listener, and the exit status that says so to a
+/// script. 1 stays for a status that could not be read at all, such as no user manager.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ListenerHealth {
+    /// The service runs and the agent answers through its socket. Exit status 0.
+    Healthy,
+    /// There is no service. Exit status 3.
+    NotInstalled,
+    /// The service is installed but does not run: stopped, or failed and out of
+    /// restarts. Exit status 4.
+    NotRunning,
+    /// The service runs, but nothing answers through the socket: the relay cannot reach
+    /// the agent, or the socket is not the one it listens on. Exit status 5.
+    NotAnswering,
+}
+
+impl ListenerHealth {
+    /// What `state`, `active` and the socket's `answer` add up to.
+    #[must_use]
+    pub const fn of(state: &UserServiceState, active: Option<bool>, answer: &SocketAnswer) -> Self {
+        match (state, active) {
+            (UserServiceState::NotInstalled, _) => Self::NotInstalled,
+            (UserServiceState::Installed { .. }, Some(true)) => match answer {
+                // The agent answered, whatever it said.
+                SocketAnswer::Keys(_) | SocketAnswer::Refused => Self::Healthy,
+                SocketAnswer::Closed | SocketAnswer::NotListening(_) | SocketAnswer::Failed(_) => {
+                    Self::NotAnswering
+                }
+            },
+            (UserServiceState::Installed { .. }, _) => Self::NotRunning,
+        }
+    }
+
+    /// The exit status of `chaveiro-wsl status`.
+    #[must_use]
+    pub const fn exit_status(self) -> u8 {
+        match self {
+            Self::Healthy => 0,
+            Self::NotInstalled => 3,
+            Self::NotRunning => 4,
+            Self::NotAnswering => 5,
+        }
+    }
+}
 
 /// What the listener's service runs.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -91,6 +151,7 @@ pub fn listener_service(setup: &ListenerSetup) -> Result<UserService, String> {
                 meaning: "something already listens on the socket".to_owned(),
             },
         ],
+        restart_pacing: Some(LISTENER_RESTART_PACING),
     })
 }
 
@@ -307,11 +368,14 @@ mod tests {
             "[Unit]
 Description=chaveiro WSL relay
 Documentation=https://github.com/juliopolycarpo/chaveiro
+StartLimitIntervalSec=120
+StartLimitBurst=12
 
 [Service]
 ExecStart=\"/home/ana/.local/bin/chaveiro-wsl\" \"--relay\" \"/mnt/c/Program Files/chaveiro/chaveiro-wsl.exe\" \"--socket\" \"/run/user/1000/chaveiro/agent.sock\"
 Environment=\"WSL_DISTRO_NAME=Ubuntu\"
 Restart=on-failure
+RestartSec=5
 # 2: the command line was not understood. 3: something already listens on the socket.
 RestartPreventExitStatus=2 3
 
@@ -484,6 +548,51 @@ socket /run/user/1000/chaveiro/agent.sock: answers; the agent lists 2 keys
 socket /run/user/1000/chaveiro/agent.sock: nothing listens there (No such file or directory)
 "
         );
+    }
+
+    #[test]
+    fn listener_restarts_are_paced_so_a_failing_one_stops_within_the_window() {
+        let RestartPacing { delay_seconds, starts, window_seconds } = LISTENER_RESTART_PACING;
+        assert!(delay_seconds >= 1, "(RestartSec): expected a pause | received: {delay_seconds}");
+        // Every start allowed must fit in the window, or the limit never trips and a
+        // failing listener restarts forever.
+        assert!(
+            delay_seconds * starts < window_seconds,
+            "(pacing): expected {starts} starts {delay_seconds}s apart within {window_seconds}s"
+        );
+    }
+
+    #[test]
+    fn status_health_maps_each_case_to_its_exit_status() {
+        let installed = |enabled| UserServiceState::Installed {
+            program: PathBuf::from("/x"),
+            arguments: Vec::new(),
+            enabled,
+        };
+        let not_listening = SocketAnswer::NotListening("No such file or directory".to_owned());
+        let cases = [
+            (installed(true), Some(true), SocketAnswer::Keys(2), ListenerHealth::Healthy, 0),
+            (installed(true), Some(true), SocketAnswer::Refused, ListenerHealth::Healthy, 0),
+            (
+                UserServiceState::NotInstalled,
+                None,
+                SocketAnswer::Keys(1),
+                ListenerHealth::NotInstalled,
+                3,
+            ),
+            (installed(true), Some(false), not_listening.clone(), ListenerHealth::NotRunning, 4),
+            (installed(false), None, not_listening.clone(), ListenerHealth::NotRunning, 4),
+            (installed(true), Some(true), SocketAnswer::Closed, ListenerHealth::NotAnswering, 5),
+            (installed(true), Some(true), not_listening, ListenerHealth::NotAnswering, 5),
+        ];
+        for (state, active, answer, health, status) in cases {
+            let found = ListenerHealth::of(&state, active, &answer);
+            assert_eq!(
+                (found, found.exit_status()),
+                (health, status),
+                "(chaveiro-wsl status for {state:?}, active {active:?}, {answer:?}): expected exit {status}"
+            );
+        }
     }
 
     #[test]

@@ -13,6 +13,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use chaveiro_core::engine::{Prompter, Protection};
 use chaveiro_core::policy::{PromptMode, Retention};
+use chaveiro_core::timestamp::rfc3339_utc;
 use chaveiro_platform::ipc::{Listener, Stream};
 use chaveiro_prompt_proto::KeySource;
 use chaveiro_proto::{
@@ -31,7 +32,6 @@ use crate::hardening;
 use crate::keys::KeyProblem;
 use crate::requester::requester_of;
 use crate::terminal::{Connection, ConnectionTerminal};
-use crate::timestamp::rfc3339_utc;
 use crate::vault::{commands, items, login};
 
 /// Control connections served at once: a GUI, a few CLI calls, and room to spare.

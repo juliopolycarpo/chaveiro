@@ -35,6 +35,5 @@ pub mod server;
 mod terminal;
 #[cfg(test)]
 mod test_support;
-pub mod timestamp;
 pub mod vault;
 pub mod window;

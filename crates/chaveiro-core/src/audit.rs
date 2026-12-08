@@ -25,6 +25,22 @@ pub enum AuditAction {
     Mutate,
 }
 
+impl AuditAction {
+    /// The action as the log writes it, and as `chaveiro log` and the window name it.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Sign => "sign",
+            Self::Reveal => "reveal",
+            Self::Unlock => "unlock",
+            Self::Lock => "lock",
+            Self::Login => "login",
+            Self::Logout => "logout",
+            Self::Mutate => "mutate",
+        }
+    }
+}
+
 /// How it ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -37,6 +53,19 @@ pub enum AuditOutcome {
     Refused,
     /// It was approved but failed.
     Failed,
+}
+
+impl AuditOutcome {
+    /// The outcome as the log writes it, and as `chaveiro log` and the window name it.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Allowed => "allowed",
+            Self::Denied => "denied",
+            Self::Refused => "refused",
+            Self::Failed => "failed",
+        }
+    }
 }
 
 /// The process behind a request.
@@ -160,6 +189,37 @@ mod tests {
             *sink.0.lock().unwrap(),
             [AuditEvent::new(AuditAction::Lock, AuditOutcome::Allowed)]
         );
+    }
+
+    #[test]
+    fn names_are_the_ones_the_log_writes() {
+        for action in [
+            AuditAction::Sign,
+            AuditAction::Reveal,
+            AuditAction::Unlock,
+            AuditAction::Lock,
+            AuditAction::Login,
+            AuditAction::Logout,
+            AuditAction::Mutate,
+        ] {
+            assert_eq!(
+                serde_json::to_string(&action).unwrap(),
+                format!("\"{}\"", action.as_str()),
+                "(action {action:?}): expected the name the log writes"
+            );
+        }
+        for outcome in [
+            AuditOutcome::Allowed,
+            AuditOutcome::Denied,
+            AuditOutcome::Refused,
+            AuditOutcome::Failed,
+        ] {
+            assert_eq!(
+                serde_json::to_string(&outcome).unwrap(),
+                format!("\"{}\"", outcome.as_str()),
+                "(outcome {outcome:?}): expected the name the log writes"
+            );
+        }
     }
 
     #[test]

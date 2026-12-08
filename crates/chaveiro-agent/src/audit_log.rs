@@ -10,9 +10,9 @@ use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, SystemTime};
 
 use chaveiro_core::audit::{AuditAction, AuditEvent, AuditOutcome, AuditRecord, AuditSink};
+use chaveiro_core::timestamp::rfc3339_utc;
 
 use crate::diagnostics;
-use crate::timestamp::rfc3339_utc;
 
 /// How much audit history is kept.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

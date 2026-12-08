@@ -13,7 +13,7 @@ use std::path::Path;
 use std::sync::{Mutex, PoisonError};
 use std::time::SystemTime;
 
-use crate::timestamp::rfc3339_utc;
+use chaveiro_core::timestamp::rfc3339_utc;
 
 /// A log file is started over once it is this large, keeping the previous one.
 const MAX_LOG_BYTES: u64 = 1024 * 1024;

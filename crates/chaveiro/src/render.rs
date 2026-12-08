@@ -357,25 +357,13 @@ pub fn public_keys(keys: &[SshKey]) -> String {
     keys.iter().map(|key| format!("{}\n", key.public_key)).collect()
 }
 
-const fn action_word(action: AuditAction) -> &'static str {
-    match action {
-        AuditAction::Sign => "sign",
-        AuditAction::Reveal => "reveal",
-        AuditAction::Unlock => "unlock",
-        AuditAction::Lock => "lock",
-        AuditAction::Login => "login",
-        AuditAction::Logout => "logout",
-        AuditAction::Mutate => "mutate",
-    }
-}
-
 const fn outcome_word(outcome: AuditOutcome) -> (&'static str, Tone) {
-    match outcome {
-        AuditOutcome::Allowed => ("allowed", Tone::Good),
-        AuditOutcome::Denied => ("denied", Tone::Bad),
-        AuditOutcome::Refused => ("refused", Tone::Bad),
-        AuditOutcome::Failed => ("failed", Tone::Warning),
-    }
+    let tone = match outcome {
+        AuditOutcome::Allowed => Tone::Good,
+        AuditOutcome::Denied | AuditOutcome::Refused => Tone::Bad,
+        AuditOutcome::Failed => Tone::Warning,
+    };
+    (outcome.as_str(), tone)
 }
 
 /// `2026-12-07T17:09:14.123Z` as `12-07 17:09:14`: the year and the fraction say little
@@ -410,7 +398,7 @@ pub fn audit_table(style: Style, records: &[AuditRecord]) -> String {
         rows.push(vec![
             (short_time(&record.time).replace('T', " "), Some(Tone::Dim)),
             (outcome.to_owned(), Some(tone)),
-            (action_word(event.action).to_owned(), None),
+            (event.action.as_str().to_owned(), None),
             (event.subject.clone().unwrap_or_else(dash), Some(Tone::Strong)),
             (purpose, None),
             (event.origin.clone().unwrap_or_else(dash), None),
@@ -1093,7 +1081,7 @@ mod tests {
             (AuditAction::Mutate, "mutate"),
         ];
         for (action, word) in actions {
-            assert_eq!(action_word(action), word);
+            assert_eq!(action.as_str(), word);
         }
     }
 

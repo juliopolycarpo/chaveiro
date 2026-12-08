@@ -117,7 +117,7 @@ acts on them yet.
 ### Vault keys
 
 Every SSH key item of the vault is served, under the item's name. `ssh` is offered the keys
-in the order of `[keys.*]` in this file, then the vault's other keys.
+in the order of `[keys.*]` in this file, then the vault's other keys by name.
 
 The policy of a vault key travels with the item, as custom fields named after the fields
 above: `chaveiro.gate`, `chaveiro.retain`, `chaveiro.max_retain`, `chaveiro.relock_on`,

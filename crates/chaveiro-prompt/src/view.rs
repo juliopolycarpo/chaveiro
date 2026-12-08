@@ -121,6 +121,13 @@ pub fn describe(request: &PromptRequest) -> PromptView {
                 std::iter::once(reloaded_key_fact(key))
                     .chain(key.changes.iter().map(policy_change_fact))
             })
+            // After a key's changes, settings would read as that key's: a line of their
+            // own opens them. Alone, the headline already says what they are.
+            .chain((!keys.is_empty() && !settings.is_empty()).then_some(Fact {
+                label: "Settings",
+                value: "the agent and the vault".into(),
+                caution: false,
+            }))
             .chain(settings.iter().map(policy_change_fact))
             .collect(),
         _ => Vec::new(),
@@ -1108,6 +1115,7 @@ mod tests {
                 ("Locks on", "nothing → screen lock", false),
                 ("Key", "scratch · key file · new, compared with the defaults", false),
                 ("Approval", "one click per use → no approval", true),
+                ("Settings", "the agent and the vault", false),
                 ("Vault reads", "one click per use → no approval", true),
                 ("From", "This computer", false),
                 ("Asked by", "chaveiro (pid 4242) ← pwsh", false),
@@ -1165,6 +1173,12 @@ mod tests {
         assert_eq!(
             only_settings.headline,
             "Load a configuration that loosens the agent's settings?"
+        );
+        // With no key before them the settings need no line to set them apart.
+        assert_eq!(
+            only_settings.facts.first().map(|fact| fact.label),
+            Some("Burst lasts"),
+            "(settings alone): expected the first setting to open the list"
         );
     }
 

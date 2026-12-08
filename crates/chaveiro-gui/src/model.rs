@@ -361,6 +361,8 @@ impl AppModel {
     fn daemon_changed(&mut self, event: &DaemonEvent) -> Vec<Effect> {
         match event {
             DaemonEvent::Raise => vec![Effect::Raise],
+            // Nothing in the window lists the audit log yet.
+            DaemonEvent::Audit => Vec::new(),
             DaemonEvent::Vault { change: VaultChange::Locked | VaultChange::SyncFailed }
             | DaemonEvent::SshKeys
             | DaemonEvent::Reloaded

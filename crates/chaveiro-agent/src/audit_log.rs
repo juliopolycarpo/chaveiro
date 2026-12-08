@@ -6,7 +6,7 @@ use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Mutex, OnceLock, PoisonError};
 use std::time::{Duration, SystemTime};
 
 use chaveiro_core::audit::{AuditAction, AuditEvent, AuditOutcome, AuditRecord, AuditSink};
@@ -41,11 +41,16 @@ struct OpenLog {
     size: u64,
 }
 
+/// Called after each record is written, to say that the log grew.
+type AppendListener = Box<dyn Fn() + Send + Sync>;
+
 /// The audit log file.
 pub struct AuditLog {
     path: PathBuf,
     limits: AuditLimits,
     open: Mutex<OpenLog>,
+    /// Set once, by whoever tells clients that the log grew.
+    on_append: OnceLock<AppendListener>,
 }
 
 impl std::fmt::Debug for AuditLog {
@@ -65,9 +70,21 @@ impl AuditLog {
             create_private_directory(directory)?;
         }
         let open = open_for_append(path)?;
-        let log = Self { path: path.to_owned(), limits, open: Mutex::new(open) };
+        let log = Self {
+            path: path.to_owned(),
+            limits,
+            open: Mutex::new(open),
+            on_append: OnceLock::new(),
+        };
         log.delete_expired(SystemTime::now());
         Ok(log)
+    }
+
+    /// Calls `listener` after every record written from now on, on the thread that wrote
+    /// it. It must not block, and it runs with the log unlocked, so it may read the log.
+    /// Only the first listener is kept: there is one daemon to tell.
+    pub fn on_append(&self, listener: impl Fn() + Send + Sync + 'static) {
+        let _ = self.on_append.set(Box::new(listener));
     }
 
     /// Appends `event`, stamped with `time`.
@@ -77,13 +94,19 @@ impl AuditLog {
         line.push(b'\n');
         let length = line.len() as u64;
 
-        let mut open = self.open.lock().unwrap_or_else(PoisonError::into_inner);
-        if open.size > 0 && open.size + length > self.limits.max_file_bytes {
-            self.rotate(&mut open, time)?;
+        {
+            let mut open = self.open.lock().unwrap_or_else(PoisonError::into_inner);
+            if open.size > 0 && open.size + length > self.limits.max_file_bytes {
+                self.rotate(&mut open, time)?;
+            }
+            // One write per record: with the file in append mode the line lands whole.
+            open.file.write_all(&line)?;
+            open.size += length;
         }
-        // One write per record: with the file in append mode the line lands whole.
-        open.file.write_all(&line)?;
-        open.size += length;
+        // After the lock, so a listener that reads the log back does not wait for itself.
+        if let Some(listener) = self.on_append.get() {
+            listener();
+        }
         Ok(())
     }
 
@@ -217,6 +240,7 @@ fn create_private_directory(directory: &Path) -> io::Result<()> {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
     use std::time::UNIX_EPOCH;
 
     use super::*;
@@ -290,6 +314,48 @@ mod tests {
             "{\"time\":\"2026-12-07T17:09:14.000Z\",\"action\":\"sign\",\"outcome\":\"allowed\",\"subject\":\"work\"}\n\
              {\"time\":\"2026-12-07T17:09:15.000Z\",\"action\":\"sign\",\"outcome\":\"allowed\",\"subject\":\"home\"}\n"
         );
+    }
+
+    #[test]
+    fn the_listener_hears_each_written_record_with_the_log_unlocked() {
+        let temporary = TemporaryLog::new("listener");
+        let log = Arc::new(AuditLog::open(&temporary.path, AuditLimits::default()).unwrap());
+        let heard = Arc::new(Mutex::new(Vec::<usize>::new()));
+        let (reader, record_of) = (Arc::clone(&log), Arc::clone(&heard));
+        // The listener reads the log back, as a client woken by the event does: it would
+        // wait for itself if the append still held the lock.
+        log.on_append(move || {
+            record_of.lock().unwrap().push(reader.recent(100).unwrap().len());
+        });
+        log.append(&sign_event("one"), at(1)).unwrap();
+        log.append(&sign_event("two"), at(2)).unwrap();
+        assert_eq!(
+            *heard.lock().unwrap(),
+            [1, 2],
+            "(records on disk when the listener ran): expected one more each time"
+        );
+    }
+
+    #[test]
+    fn a_record_that_could_not_be_written_is_not_announced() {
+        let temporary = TemporaryLog::new("unwritten");
+        let writable = AuditLog::open(&temporary.path, AuditLimits::default()).unwrap();
+        drop(writable);
+        // The same file opened for reading only: every write to it fails.
+        let unwritable = AuditLog {
+            path: temporary.path.clone(),
+            limits: AuditLimits::default(),
+            open: Mutex::new(OpenLog { file: File::open(&temporary.path).unwrap(), size: 0 }),
+            on_append: OnceLock::new(),
+        };
+        let heard = Arc::new(Mutex::new(0_u32));
+        let counter = Arc::clone(&heard);
+        unwritable.on_append(move || *counter.lock().unwrap() += 1);
+        assert!(
+            unwritable.append(&sign_event("lost"), at(1)).is_err(),
+            "(append to a read-only handle): expected an error"
+        );
+        assert_eq!(*heard.lock().unwrap(), 0, "(announcements after a failed write): expected 0");
     }
 
     #[test]

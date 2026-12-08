@@ -649,6 +649,10 @@ impl Daemon {
         let events = Arc::new(EventHub::default());
         let keys_events = Arc::clone(&events);
         agent.watch_keys(Arc::new(move || keys_events.publish(&Event::SshKeys)));
+        // Every record written from here on, by any thread, tells the windows that the log
+        // grew. `publish` never blocks: a subscriber that falls behind is dropped.
+        let audit_events = Arc::clone(&events);
+        audit.on_append(move || audit_events.publish(&Event::Audit));
 
         let (stop, stopped) = mpsc::channel();
         let state = Arc::new(DaemonState {

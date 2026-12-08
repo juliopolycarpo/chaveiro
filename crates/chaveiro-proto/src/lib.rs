@@ -54,6 +54,10 @@
 //! <- {"event":"ssh-keys"}
 //! ```
 //!
+//! `{"event":"audit"}` says the audit log grew. It names no record and leaks nothing the
+//! client could not read with [`Request::AuditTail`]; a client that lists the log reads it
+//! again, and one that does not can ignore the event.
+//!
 //! An event says what to read again; the client reads it on its other connection. The
 //! daemon keeps a few events per subscriber and closes the connection of one that falls
 //! behind, and it serves a few subscriptions at once and refuses more. A client whose
@@ -310,6 +314,10 @@ pub enum Event {
     /// [`Request::OpenWindow`] found the window open: come to the front. Sent to the
     /// daemon's own window only.
     Raise,
+    /// The audit log grew: read [`Request::AuditTail`] again. The event carries no record,
+    /// and says nothing of how many were written since the last one: a burst of records
+    /// may come as one event or as several.
+    Audit,
     /// An event from a newer daemon. Reading everything again is always correct.
     #[serde(other)]
     Other,
@@ -1276,11 +1284,22 @@ mod tests {
         assert_eq!(line(&Event::Reloaded), "{\"event\":\"reloaded\"}\n");
         assert_eq!(line(&Event::Stopping), "{\"event\":\"stopping\"}\n");
         assert_eq!(line(&Event::Raise), "{\"event\":\"raise\"}\n");
+        assert_eq!(line(&Event::Audit), "{\"event\":\"audit\"}\n");
         let newer: Event = serde_json::from_str("{\"event\":\"window-moved\",\"x\":3}").unwrap();
         assert_eq!(newer, Event::Other);
         let newer_change: Event =
             serde_json::from_str("{\"event\":\"vault\",\"change\":\"renamed\"}").unwrap();
         assert_eq!(newer_change, Event::Vault { change: VaultChange::Other });
+    }
+
+    #[test]
+    fn an_audit_event_reads_back_and_a_newer_one_with_fields_still_reads_as_audit() {
+        let plain: Event = serde_json::from_str("{\"event\":\"audit\"}").unwrap();
+        assert_eq!(plain, Event::Audit);
+        // A daemon that one day says how many records is still understood.
+        let with_count: Event =
+            serde_json::from_str("{\"event\":\"audit\",\"records\":3}").unwrap();
+        assert_eq!(with_count, Event::Audit, "(audit event with an unknown field): expected audit");
     }
 
     #[test]

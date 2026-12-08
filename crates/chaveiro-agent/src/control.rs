@@ -1870,6 +1870,32 @@ mod tests {
     }
 
     #[test]
+    fn a_watcher_is_told_the_audit_log_grew_once_the_record_can_be_read() {
+        let sandbox = Sandbox::new("control-watch-audit", &vault_config());
+        let account = account_with_a_key();
+        let _daemon = start_with_vault(&sandbox, &format!("secret:{MASTER_PASSWORD}"), account);
+        let listener = EventListener::start(sandbox.control().watch().unwrap());
+        let mut control = sandbox.control();
+
+        vault_of(control.call(&Request::VaultUnlock));
+        listener.until(&Event::Audit);
+        // The event follows the write: what it announces is already in the log.
+        let Response::AuditTail { records } =
+            control.call(&Request::AuditTail { limit: 10 }).unwrap()
+        else {
+            panic!("(audit-tail): expected the records");
+        };
+        let unlocks = records
+            .iter()
+            .filter(|record| {
+                record.event.action == chaveiro_proto::AuditAction::Unlock
+                    && record.event.outcome == chaveiro_proto::AuditOutcome::Allowed
+            })
+            .count();
+        assert_eq!(unlocks, 1, "(unlocks in the log after the audit event): received: {records:?}");
+    }
+
+    #[test]
     fn watchers_are_capped_and_a_refused_one_keeps_its_connection() {
         let sandbox = Sandbox::new("control-watch-cap", &config_with_key("work"));
         let _daemon = Daemon::start_with(&sandbox.options, scripted(PASSPHRASE_SCRIPT)).unwrap();

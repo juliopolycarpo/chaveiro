@@ -119,7 +119,7 @@ const fn outcome_tone(outcome: AuditOutcome) -> Tone {
     match outcome {
         AuditOutcome::Allowed => Tone::Neutral,
         AuditOutcome::Refused => Tone::Danger,
-        AuditOutcome::Denied | AuditOutcome::Failed => Tone::Caution,
+        AuditOutcome::Denied | AuditOutcome::Failed | AuditOutcome::Unknown => Tone::Caution,
     }
 }
 
@@ -129,7 +129,7 @@ const fn kind_of(action: AuditAction) -> ActivityKind {
         AuditAction::Reveal => ActivityKind::Reveal,
         AuditAction::Unlock | AuditAction::Lock => ActivityKind::Lock,
         AuditAction::Login | AuditAction::Logout => ActivityKind::Account,
-        AuditAction::Mutate => ActivityKind::Caution,
+        AuditAction::Mutate | AuditAction::Unknown => ActivityKind::Caution,
     }
 }
 

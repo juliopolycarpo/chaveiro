@@ -377,7 +377,8 @@ const fn outcome_word(outcome: AuditOutcome) -> (&'static str, Tone) {
     let tone = match outcome {
         AuditOutcome::Allowed => Tone::Good,
         AuditOutcome::Denied | AuditOutcome::Refused => Tone::Bad,
-        AuditOutcome::Failed => Tone::Warning,
+        // Written by a newer agent: not known to be good or bad.
+        AuditOutcome::Failed | AuditOutcome::Unknown => Tone::Warning,
     };
     (outcome.as_str(), tone)
 }
@@ -1187,9 +1188,21 @@ mod tests {
             (AuditAction::Login, "login"),
             (AuditAction::Logout, "logout"),
             (AuditAction::Mutate, "mutate"),
+            (AuditAction::Unknown, "unknown"),
         ];
         for (action, word) in actions {
             assert_eq!(action.as_str(), word);
+        }
+    }
+
+    #[test]
+    fn a_record_from_a_newer_agent_is_listed_with_what_is_known() {
+        let line = r#"{"time":"2026-12-08T10:00:00.000Z","action":"teleport","outcome":"postponed","subject":"work","purpose":"somewhere"}"#;
+        let record: AuditRecord = serde_json::from_str(line).unwrap();
+        let out = audit_table(Style::PLAIN, &[record], &SummerTimeAtSix);
+        let row = out.lines().nth(1).unwrap_or_default();
+        for part in ["unknown", "work", "somewhere"] {
+            assert!(row.contains(part), "(log line): expected {part} | received: {row}");
         }
     }
 

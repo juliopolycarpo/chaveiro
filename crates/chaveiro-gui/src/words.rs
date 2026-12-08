@@ -303,6 +303,9 @@ pub fn activity_title(event: &AuditEvent) -> String {
         (AuditAction::Logout, Some(account)) => format!("Log out {account}"),
         (AuditAction::Logout, None) => "Log out".to_owned(),
         (AuditAction::Mutate, _) => "Change the agent's keys".to_owned(),
+        // Written by a newer agent: what it did has no words here.
+        (AuditAction::Unknown, Some(subject)) => format!("Something newer with {subject}"),
+        (AuditAction::Unknown, None) => "Something this window does not know".to_owned(),
     }
 }
 
@@ -623,6 +626,11 @@ mod tests {
             activity_title(&event_of(AuditAction::Mutate, AuditOutcome::Refused)),
             "Change the agent's keys"
         );
+        let newer = AuditEvent {
+            subject: Some("work".into()),
+            ..event_of(AuditAction::Unknown, AuditOutcome::Unknown)
+        };
+        assert_eq!(activity_title(&newer), "Something newer with work");
         assert_eq!(how_words(&event_of(AuditAction::Sign, AuditOutcome::Allowed)), "");
         assert_eq!(
             purpose_words(Some("login ana"), Some("web1.example.com")).as_deref(),

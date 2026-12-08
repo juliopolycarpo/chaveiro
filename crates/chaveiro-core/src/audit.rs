@@ -23,6 +23,10 @@ pub enum AuditAction {
     /// A request to add or remove keys or to lock the agent through the ssh-agent
     /// protocol. These are always refused.
     Mutate,
+    /// An action a newer agent wrote and this reader does not know. It is read so that
+    /// the rest of the log stays readable; written back, it says `unknown`.
+    #[serde(other)]
+    Unknown,
 }
 
 impl AuditAction {
@@ -37,6 +41,7 @@ impl AuditAction {
             Self::Login => "login",
             Self::Logout => "logout",
             Self::Mutate => "mutate",
+            Self::Unknown => "unknown",
         }
     }
 }
@@ -53,6 +58,9 @@ pub enum AuditOutcome {
     Refused,
     /// It was approved but failed.
     Failed,
+    /// An outcome a newer agent wrote and this reader does not know.
+    #[serde(other)]
+    Unknown,
 }
 
 impl AuditOutcome {
@@ -64,6 +72,7 @@ impl AuditOutcome {
             Self::Denied => "denied",
             Self::Refused => "refused",
             Self::Failed => "failed",
+            Self::Unknown => "unknown",
         }
     }
 }
@@ -201,6 +210,7 @@ mod tests {
             AuditAction::Login,
             AuditAction::Logout,
             AuditAction::Mutate,
+            AuditAction::Unknown,
         ] {
             assert_eq!(
                 serde_json::to_string(&action).unwrap(),
@@ -213,6 +223,7 @@ mod tests {
             AuditOutcome::Denied,
             AuditOutcome::Refused,
             AuditOutcome::Failed,
+            AuditOutcome::Unknown,
         ] {
             assert_eq!(
                 serde_json::to_string(&outcome).unwrap(),
@@ -220,6 +231,22 @@ mod tests {
                 "(outcome {outcome:?}): expected the name the log writes"
             );
         }
+    }
+
+    #[test]
+    fn a_record_from_a_newer_agent_still_parses() {
+        let newer = r#"{"time":"2026-12-08T10:00:00.000Z","action":"teleport","outcome":"postponed","subject":"work","purpose":"gate confirm → none"}"#;
+        let record: AuditRecord = serde_json::from_str(newer).unwrap();
+        assert_eq!(
+            (record.event.action, record.event.outcome),
+            (AuditAction::Unknown, AuditOutcome::Unknown),
+            "(newer record): expected unknown action and outcome | received: {record:?}"
+        );
+        assert_eq!(record.event.subject.as_deref(), Some("work"));
+        // What it knows survives a round trip; the unknown words become `unknown`.
+        let again: AuditRecord =
+            serde_json::from_str(&serde_json::to_string(&record).unwrap()).unwrap();
+        assert_eq!(again, record);
     }
 
     #[test]

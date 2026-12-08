@@ -50,6 +50,15 @@ jobs:
             exit 1
           fi
           echo "version=$version" >> "$GITHUB_OUTPUT"
+      # A release is cut from the reviewed history: a tag on a commit that never reached
+      # main would publish code nobody merged.
+      - if: github.ref_type == 'tag'
+        run: |
+          git fetch --quiet --no-tags origin main
+          if ! git merge-base --is-ancestor "$GITHUB_SHA" FETCH_HEAD; then
+            echo "::error::(tagged commit): expected a commit on main | received: $GITHUB_SHA, which main does not contain"
+            exit 1
+          fi
 
   # The licence texts of the crates linked into the programs, once for every archive.
   notices:
@@ -286,6 +295,12 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           VERSION: ${{ needs.version.outputs.version }}
         run: |
+          # A second run for the same tag would leave two drafts, or a draft beside the
+          # published release, with different builds of the same version.
+          if gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
+            echo "::error::(release $GITHUB_REF_NAME): expected none yet | received: one exists; delete it to draft it again"
+            exit 1
+          fi
           gh release create "$GITHUB_REF_NAME" \
             --repo "$GITHUB_REPOSITORY" \
             --draft \

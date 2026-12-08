@@ -4,7 +4,7 @@
 
 use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, BufRead, BufReader, Write};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock, PoisonError};
 use std::time::{Duration, SystemTime};
@@ -161,15 +161,16 @@ impl AuditLog {
             if count >= limit {
                 break;
             }
-            let file = match File::open(&path) {
+            let mut file = match File::open(&path) {
                 Ok(file) => file,
                 Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
                 Err(error) => return Err(error),
             };
-            let records: Vec<AuditRecord> = BufReader::new(file)
-                .lines()
-                .map_while(Result::ok)
-                .filter_map(|line| serde_json::from_str(&line).ok())
+            // Only the end of the file is read: a client that follows the log asks again
+            // after every record, and signatures wait for this lock.
+            let records: Vec<AuditRecord> = last_lines(&mut file, limit - count)?
+                .iter()
+                .filter_map(|line| serde_json::from_slice(line).ok())
                 .collect();
             count += records.len();
             newest_first.push(records);
@@ -179,6 +180,39 @@ impl AuditLog {
         records.drain(..excess);
         Ok(records)
     }
+}
+
+/// How much of a file [`last_lines`] reads at a time, from its end backwards. A record
+/// is a few hundred bytes, so one block holds the few records most questions are about.
+const TAIL_BLOCK_BYTES: u64 = 64 * 1024;
+
+/// The last `wanted` lines of `file`, oldest first, without their line ends. Only as much
+/// of the end of the file is read as holds them. A last line cut short, with no line end,
+/// counts as a line; empty lines do not.
+fn last_lines<F: Read + Seek>(file: &mut F, wanted: usize) -> io::Result<Vec<Vec<u8>>> {
+    let mut start = file.seek(SeekFrom::End(0))?;
+    // The bytes from `start` to the end of the file.
+    let mut tail: Vec<u8> = Vec::new();
+    // A line is whole once the line end before it was read, or the file starts with it:
+    // one more line end than lines wanted, to be sure of the first of them.
+    let enough = |tail: &[u8]| tail.iter().filter(|&&byte| byte == b'\n').count() > wanted;
+    while start > 0 && !enough(&tail) {
+        let block = TAIL_BLOCK_BYTES.min(start);
+        start -= block;
+        file.seek(SeekFrom::Start(start))?;
+        let mut read = vec![0; usize::try_from(block).map_err(io::Error::other)?];
+        file.read_exact(&mut read)?;
+        read.extend_from_slice(&tail);
+        tail = read;
+    }
+    let mut lines: Vec<&[u8]> = tail.split(|&byte| byte == b'\n').collect();
+    if start > 0 {
+        // The first piece began before what was read.
+        lines.remove(0);
+    }
+    lines.retain(|line| !line.is_empty());
+    let excess = lines.len().saturating_sub(wanted);
+    Ok(lines.into_iter().skip(excess).map(<[u8]>::to_vec).collect())
 }
 
 /// What to do about a signature refused because no dialog could open, for the daemon's
@@ -413,6 +447,62 @@ mod tests {
         assert_eq!(subjects(&log.recent(3).unwrap()), ["key-4", "key-5", "key-6"]);
         assert_eq!(subjects(&log.recent(1).unwrap()), ["key-6"]);
         assert!(log.recent(0).unwrap().is_empty());
+    }
+
+    #[test]
+    fn last_lines_reads_only_the_end_and_keeps_whole_lines() {
+        let read = |text: &[u8], wanted| {
+            let lines = last_lines(&mut io::Cursor::new(text.to_vec()), wanted).unwrap();
+            lines.iter().map(|line| String::from_utf8_lossy(line).into_owned()).collect::<Vec<_>>()
+        };
+        assert_eq!(read(b"a\nb\nc\n", 2), ["b", "c"]);
+        assert_eq!(read(b"a\nb\nc\n", 9), ["a", "b", "c"], "(more wanted than there are)");
+        assert_eq!(read(b"a\nb\nc", 2), ["b", "c"], "(last line cut short)");
+        assert_eq!(read(b"a\n\n\nb\n", 5), ["a", "b"], "(empty lines)");
+        assert!(read(b"", 3).is_empty(), "(empty file)");
+        assert!(read(b"a\nb\n", 0).is_empty(), "(none wanted)");
+
+        // Lines longer than a block, and a file of several blocks: whole lines only.
+        let long = "x".repeat(usize::try_from(TAIL_BLOCK_BYTES).unwrap() + 7);
+        let text = format!("first\n{long}\nlast\n");
+        assert_eq!(read(text.as_bytes(), 1), ["last"]);
+        assert_eq!(read(text.as_bytes(), 2), [long.as_str(), "last"]);
+        assert_eq!(read(text.as_bytes(), 3), ["first", long.as_str(), "last"]);
+    }
+
+    /// A file that counts the bytes read from it.
+    struct CountingFile {
+        content: io::Cursor<Vec<u8>>,
+        bytes_read: usize,
+    }
+
+    impl Read for CountingFile {
+        fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+            let read = self.content.read(buffer)?;
+            self.bytes_read += read;
+            Ok(read)
+        }
+    }
+
+    impl Seek for CountingFile {
+        fn seek(&mut self, position: SeekFrom) -> io::Result<u64> {
+            self.content.seek(position)
+        }
+    }
+
+    #[test]
+    fn last_lines_of_a_large_file_read_one_block() {
+        let line = format!("{}\n", "r".repeat(199));
+        let content = line.repeat(50_000).into_bytes();
+        let mut file = CountingFile { content: io::Cursor::new(content), bytes_read: 0 };
+        let lines = last_lines(&mut file, 100).unwrap();
+        assert_eq!(lines.len(), 100);
+        let block = usize::try_from(TAIL_BLOCK_BYTES).unwrap();
+        assert_eq!(
+            file.bytes_read, block,
+            "(10 MB log, 100 records wanted): expected one block read | received: {} bytes",
+            file.bytes_read
+        );
     }
 
     #[test]

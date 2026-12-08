@@ -173,6 +173,14 @@ Some copies remain out of reach:
   an access list that keeps your other programs from reading its memory, and it is left out
   of crash reports. These slow a same-user attacker down; they do not stop one with
   administrator rights.
+- On Windows that access list lets your other programs query the agent's basic state,
+  wait for it and end it, nothing more. `Stop-Process` and `taskkill /F` ask for more
+  than the right to end a process, so without elevation they fail with "access denied"
+  on the agent, the window and the dialog. The list is not widened for them: full query
+  access would open the agent's token and its working set to every program you run.
+  To end an agent that hangs, run `chaveiro stop --force`, which asks for that right
+  alone ([how it finds the process](command-line.md#stopping-an-agent-that-hangs)), or
+  end it from an elevated shell.
 - The dialog is a separate program that lives for one question. A UI toolkit cannot promise
   to wipe the text you typed, so the process ending is what clears it.
 - At most 128 connections are served at once on the agent's socket, and 16 on the control

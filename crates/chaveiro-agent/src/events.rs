@@ -15,9 +15,13 @@ use std::time::Duration;
 use chaveiro_platform::ipc::Stream;
 use chaveiro_proto::{ControlError, ErrorCode, Event, write_event};
 
-/// Subscriptions served at once. Each holds a control connection for as long as it
-/// lasts, and the window needs one: the rest of the connections stay for requests.
+/// Subscriptions served at once to clients other than the daemon's own window. Each
+/// holds a control connection for as long as it lasts: the rest stay for requests.
 pub(crate) const MAX_SUBSCRIBERS: usize = 4;
+
+/// Subscriptions the daemon's own window may hold on top of those. It needs one; the
+/// second covers the moment it subscribes again before the hub saw the first one end.
+const MAX_WINDOW_SUBSCRIBERS: usize = 2;
 
 /// Events a subscriber may have waiting before it is dropped. A change sends two or three
 /// at most, so a client that is reading never comes near.
@@ -63,13 +67,19 @@ impl EventHub {
     pub(crate) fn subscribe(&self, window: bool) -> Result<Subscription, ControlError> {
         let mut subscribers = self.subscribers.lock().unwrap_or_else(PoisonError::into_inner);
         subscribers.retain(|subscriber| subscriber.alive.strong_count() > 0);
-        if subscribers.len() >= MAX_SUBSCRIBERS {
+        // Counted apart, so that other clients cannot take the window's places.
+        let (kind, limit) = if window {
+            ("subscriptions of the window", MAX_WINDOW_SUBSCRIBERS)
+        } else {
+            ("subscriptions", MAX_SUBSCRIBERS)
+        };
+        let held = subscribers.iter().filter(|subscriber| subscriber.window == window).count();
+        if held >= limit {
             return Err(ControlError::new(
                 ErrorCode::Failed,
                 format!(
-                    "(watch): expected at most {MAX_SUBSCRIBERS} subscriptions at once | \
-                     received: {}",
-                    subscribers.len() + 1
+                    "(watch): expected at most {limit} {kind} at once | received: {}",
+                    held + 1
                 ),
             )
             .with_reason("too-many-watchers"));
@@ -230,6 +240,26 @@ mod tests {
         );
         drop(held.pop());
         assert!(hub.subscribe(false).is_ok(), "(after one closed): expected a place");
+    }
+
+    #[test]
+    fn other_clients_cannot_take_the_windows_places() {
+        let hub = EventHub::default();
+        let _others: Vec<Subscription> =
+            (0..MAX_SUBSCRIBERS).map(|_| hub.subscribe(false).unwrap()).collect();
+        let _window: Vec<Subscription> = (0..MAX_WINDOW_SUBSCRIBERS)
+            .map(|_| hub.subscribe(true).expect("(window, hub full of others): expected a place"))
+            .collect();
+        let refused = hub.subscribe(true).unwrap_err();
+        assert_eq!(refused.reason.as_deref(), Some("too-many-watchers"));
+        assert_eq!(
+            refused.message,
+            format!(
+                "(watch): expected at most {MAX_WINDOW_SUBSCRIBERS} subscriptions of the window \
+                 at once | received: {}",
+                MAX_WINDOW_SUBSCRIBERS + 1
+            )
+        );
     }
 
     #[test]

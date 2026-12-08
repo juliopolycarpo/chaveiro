@@ -21,12 +21,20 @@ use chaveiro_core::secret::SecretBytes;
 use chaveiro_prompt_proto as proto;
 use chaveiro_ssh::agent::KeyEntry;
 use chaveiro_ssh::key::{KeySource, PublicKeyInfo, UnlockError, private_key_from_openssh_text};
+use chaveiro_vault::model::{FieldSummary, ItemType, SecretField};
+use zeroize::Zeroizing;
 
 use crate::keys::{KeyProblem, LoadedKeys};
 
 pub mod client;
 pub(crate) mod commands;
+pub(crate) mod items;
 pub(crate) mod login;
+
+/// Why the private key of an SSH key item is never read out of the vault.
+pub(crate) const PRIVATE_KEY_REFUSAL: &str = "(vault field): expected a field other than the \
+    SSH private key | received: the private key; it stays in the agent and is used through \
+    ssh, under the key's own gate";
 
 /// What state the account is in.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -91,6 +99,45 @@ pub struct VaultSshKey {
     /// from a copy nothing authenticates, which may say who the keys are and never what
     /// they may do.
     pub policy: Option<KeyPolicy>,
+}
+
+/// One item of an unlocked vault, as much of it as a list shows: never a secret.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VaultItem {
+    /// The item's id.
+    pub id: String,
+    /// The item's name; empty when it did not decrypt.
+    pub name: String,
+    /// What kind of item it is.
+    pub item_type: ItemType,
+    /// A second line for lists: a login's user name, a card's brand and last digits.
+    pub subtitle: Option<String>,
+    /// A login's user name.
+    pub username: Option<String>,
+    /// A login's URIs.
+    pub uris: Vec<String>,
+    /// An SSH key item's public key line.
+    pub public_key: Option<String>,
+    /// An SSH key item's `SHA256:` fingerprint.
+    pub fingerprint: Option<String>,
+    /// The custom fields, in order: [`SecretField::CustomField`] takes the index.
+    pub custom_fields: Vec<FieldSummary>,
+}
+
+/// One secret of an item, decrypted for [`VaultAccount::reveal`].
+pub struct RevealedSecret {
+    /// The value; for a TOTP field, the current code. Wiped when dropped.
+    pub value: Zeroizing<String>,
+    /// For a TOTP field: how many seconds the code stays valid.
+    pub seconds_remaining: Option<u32>,
+}
+
+impl fmt::Debug for RevealedSecret {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RevealedSecret")
+            .field("seconds_remaining", &self.seconds_remaining)
+            .finish_non_exhaustive()
+    }
 }
 
 /// Why a vault operation failed. Never carries a secret.
@@ -256,6 +303,19 @@ pub trait VaultAccount: Send {
     /// The private key of the SSH key item `item_id`, as the OpenSSH text the item stores.
     /// Needs an unlocked vault.
     fn ssh_private_key(&self, item_id: &str) -> Result<SecretBytes, VaultError>;
+
+    /// The items of an unlocked vault, without the ones in the trash.
+    fn items(&self) -> Result<Vec<VaultItem>, VaultError>;
+
+    /// One secret of item `item_id`, `None` when the item holds no such value. For
+    /// [`SecretField::Totp`] it is the code current at `unix_seconds`, never the seed.
+    /// Needs an unlocked vault.
+    fn reveal(
+        &self,
+        item_id: &str,
+        field: SecretField,
+        unix_seconds: u64,
+    ) -> Result<Option<RevealedSecret>, VaultError>;
 
     /// Logs in to the server, downloads the vault and unlocks it, replacing what this
     /// device held. `code` answers an earlier [`LoginError::CodeRequired`].
@@ -469,6 +529,33 @@ impl VaultService {
         self.set_sync_problem(None);
         self.announce(VaultChange::Replaced);
         result
+    }
+
+    /// The items of the unlocked vault, as [`VaultAccount::items`].
+    pub fn items(&self) -> Result<Vec<VaultItem>, VaultError> {
+        self.account().items()
+    }
+
+    /// One secret of item `item_id`, as [`VaultAccount::reveal`]; an empty value counts
+    /// as none. Never the private key of an SSH key item: that one is used through the
+    /// agent, under the key's own gate, and reading it would go around that gate.
+    pub fn reveal(
+        &self,
+        item_id: &str,
+        field: SecretField,
+        unix_seconds: u64,
+    ) -> Result<Option<RevealedSecret>, VaultError> {
+        if field == SecretField::SshPrivateKey {
+            return Err(VaultError::Unavailable(PRIVATE_KEY_REFUSAL.to_owned()));
+        }
+        let revealed = self
+            .account()
+            .reveal(item_id, field, unix_seconds)?
+            .filter(|revealed| !revealed.value.is_empty());
+        if revealed.is_some() {
+            self.mark_used();
+        }
+        Ok(revealed)
     }
 
     /// The policy the SSH key item `item_id` carries. `None` while the vault is locked,
@@ -717,13 +804,18 @@ pub(crate) mod tests {
     /// The code [`FakeVaultAccount`]'s server accepts as the second step of a login.
     pub(crate) const LOGIN_CODE: &str = "246813";
 
-    /// A vault account in memory: a fixed set of SSH key items behind one password, on a
-    /// server that knows one email.
+    /// The TOTP code [`FakeVaultAccount`] gives for any item with a TOTP seed, at any time.
+    pub(crate) const FAKE_TOTP_CODE: &str = "135790";
+
+    /// A vault account in memory: a fixed set of items behind one password, on a server
+    /// that knows one email.
     pub(crate) struct FakeVaultAccount {
         email: String,
         unlocked: bool,
         logged_in: bool,
         items: Vec<FakeItem>,
+        /// Items of other kinds than SSH keys, with their secrets.
+        other_items: Vec<FakeSecretItem>,
         /// The code the server wants after the password, if any.
         second_step: Option<CodeRequest>,
         /// The server offers other key derivation settings than the device knows.
@@ -742,6 +834,28 @@ pub(crate) mod tests {
     struct FakeItem {
         key: VaultSshKey,
         private_key: String,
+    }
+
+    /// An item of [`FakeVaultAccount`] that is not an SSH key, and the secrets it holds.
+    struct FakeSecretItem {
+        item: VaultItem,
+        secrets: Vec<(SecretField, String)>,
+    }
+
+    /// A login item as [`FakeVaultAccount::with_item_of`] takes it: user name `ana`, one
+    /// URI, no custom field.
+    pub(crate) fn login_item(id: &str, name: &str) -> VaultItem {
+        VaultItem {
+            id: id.into(),
+            name: name.into(),
+            item_type: ItemType::Login,
+            subtitle: Some("ana".into()),
+            username: Some("ana".into()),
+            uris: vec![format!("https://{}.example.com", name.to_lowercase())],
+            public_key: None,
+            fingerprint: None,
+            custom_fields: Vec::new(),
+        }
     }
 
     /// What a sync finds on [`FakeVaultAccount`]'s server. A test keeps it to change the
@@ -815,6 +929,7 @@ pub(crate) mod tests {
                 unlocked: false,
                 logged_in: true,
                 items: Vec::new(),
+                other_items: Vec::new(),
                 second_step: None,
                 kdf_changed: false,
                 emails_sent: Arc::new(AtomicU32::new(0)),
@@ -832,6 +947,12 @@ pub(crate) mod tests {
         /// An account that was never logged in.
         pub(crate) fn logged_out() -> Self {
             Self { logged_in: false, ..Self::locked() }
+        }
+
+        /// The same account, unlocked from the start.
+        pub(crate) fn already_unlocked(mut self) -> Self {
+            self.unlocked = true;
+            self
         }
 
         /// Makes the server ask for `request` after the password.
@@ -889,6 +1010,24 @@ pub(crate) mod tests {
         pub(crate) fn with_item(mut self, key: VaultSshKey, private_key: &str) -> Self {
             self.items.push(FakeItem { key, private_key: private_key.into() });
             self
+        }
+
+        /// Adds an item that is not an SSH key, holding `secrets`.
+        pub(crate) fn with_item_of(
+            mut self,
+            item: VaultItem,
+            secrets: &[(SecretField, &str)],
+        ) -> Self {
+            let secrets =
+                secrets.iter().map(|(field, value)| (*field, (*value).to_owned())).collect();
+            self.other_items.push(FakeSecretItem { item, secrets });
+            self
+        }
+
+        fn locked_error() -> VaultError {
+            VaultError::Unavailable(
+                "(vault items): expected an unlocked vault | received: locked".into(),
+            )
         }
     }
 
@@ -957,6 +1096,64 @@ pub(crate) mod tests {
                         "(vault item): expected {item_id} | received: no such item"
                     ))
                 })
+        }
+
+        fn items(&self) -> Result<Vec<VaultItem>, VaultError> {
+            if !self.unlocked {
+                return Err(Self::locked_error());
+            }
+            let ssh_keys = self.items.iter().map(|item| VaultItem {
+                id: item.key.id.clone(),
+                name: item.key.name.clone(),
+                item_type: ItemType::SshKey,
+                subtitle: None,
+                username: None,
+                uris: Vec::new(),
+                public_key: item.key.public_key.clone(),
+                fingerprint: item
+                    .key
+                    .public_key
+                    .as_deref()
+                    .and_then(|line| PublicKeyInfo::from_openssh_line(line).ok())
+                    .map(|public| public.fingerprint),
+                custom_fields: Vec::new(),
+            });
+            Ok(ssh_keys.chain(self.other_items.iter().map(|other| other.item.clone())).collect())
+        }
+
+        fn reveal(
+            &self,
+            item_id: &str,
+            field: SecretField,
+            unix_seconds: u64,
+        ) -> Result<Option<RevealedSecret>, VaultError> {
+            if !self.unlocked {
+                return Err(Self::locked_error());
+            }
+            if field == SecretField::SshPrivateKey {
+                return self.ssh_private_key(item_id).map(|key| {
+                    let text = String::from_utf8_lossy(key.expose()).into_owned();
+                    Some(RevealedSecret { value: Zeroizing::new(text), seconds_remaining: None })
+                });
+            }
+            let item = self.other_items.iter().find(|other| other.item.id == item_id).ok_or_else(
+                || {
+                    VaultError::Unavailable(format!(
+                        "(item): expected an item with id {item_id} | received: none"
+                    ))
+                },
+            )?;
+            let stored = item.secrets.iter().find(|(stored, _)| *stored == field);
+            Ok(stored.map(|(_, value)| match field {
+                // The fake's TOTP code is the same at any time; how long it lasts is not.
+                SecretField::Totp => RevealedSecret {
+                    value: Zeroizing::new(FAKE_TOTP_CODE.to_owned()),
+                    seconds_remaining: Some(30 - u32::try_from(unix_seconds % 30).unwrap()),
+                },
+                _ => {
+                    RevealedSecret { value: Zeroizing::new(value.clone()), seconds_remaining: None }
+                }
+            }))
         }
 
         fn login(
@@ -1495,6 +1692,76 @@ pub(crate) mod tests {
 
         assert!(matches!(error, UnlockError::KeyChanged), "received: {error}");
         assert!(source.ready().is_none(), "(changed item): expected it never at hand");
+    }
+
+    fn account_with_a_login() -> FakeVaultAccount {
+        FakeVaultAccount::locked().with_key("item-1", "deploy", strict_policy()).with_item_of(
+            login_item("item-2", "GitHub"),
+            &[
+                (SecretField::Password, "hunter2"),
+                (SecretField::Totp, "JBSWY3DPEHPK3PXP"),
+                (SecretField::Notes, ""),
+            ],
+        )
+    }
+
+    #[test]
+    fn items_and_their_secrets_are_read_from_an_unlocked_vault_only() {
+        let (service, _changes) = service(account_with_a_login());
+        let locked = "(vault items): expected an unlocked vault | received: locked";
+        assert_eq!(service.items(), Err(VaultError::Unavailable(locked.into())));
+        let refused = service.reveal("item-2", SecretField::Password, 0).map(|_| ()).unwrap_err();
+        assert_eq!(refused, VaultError::Unavailable(locked.into()));
+
+        service.prove_password(MASTER_PASSWORD).unwrap();
+
+        let items = service.items().unwrap();
+        let listed: Vec<(&str, ItemType)> =
+            items.iter().map(|item| (item.name.as_str(), item.item_type)).collect();
+        assert_eq!(listed, [("deploy", ItemType::SshKey), ("GitHub", ItemType::Login)]);
+        let password = service.reveal("item-2", SecretField::Password, 0).unwrap().unwrap();
+        assert_eq!(password.value.as_str(), "hunter2");
+        assert_eq!(format!("{password:?}"), "RevealedSecret { seconds_remaining: None, .. }");
+    }
+
+    #[test]
+    fn a_totp_field_reveals_the_current_code_and_how_long_it_lasts() {
+        let (service, _changes) = service(account_with_a_login());
+        service.prove_password(MASTER_PASSWORD).unwrap();
+
+        let code = service.reveal("item-2", SecretField::Totp, 1_000_000_007).unwrap().unwrap();
+
+        assert_eq!(code.value.as_str(), FAKE_TOTP_CODE);
+        // 17 seconds into a 30-second step.
+        assert_eq!(code.seconds_remaining, Some(13));
+    }
+
+    #[test]
+    fn a_revealed_secret_counts_as_use_and_an_absent_or_empty_one_does_not() {
+        let (service, _changes) = service(account_with_a_login());
+        service.prove_password(MASTER_PASSWORD).unwrap();
+        let unlocked = service.last_used();
+        std::thread::sleep(std::time::Duration::from_millis(2));
+
+        // Notes stored empty, and no card number at all.
+        assert!(service.reveal("item-2", SecretField::Notes, 0).unwrap().is_none());
+        assert!(service.reveal("item-2", SecretField::CardNumber, 0).unwrap().is_none());
+        assert_eq!(service.last_used(), unlocked, "(nothing revealed): expected no use counted");
+
+        assert!(service.reveal("item-2", SecretField::Password, 0).unwrap().is_some());
+        assert!(service.last_used() > unlocked, "(password revealed): expected a use counted");
+    }
+
+    #[test]
+    fn the_private_key_of_an_ssh_key_item_is_never_revealed() {
+        let (service, _changes) = service(account_with_a_login());
+        service.prove_password(MASTER_PASSWORD).unwrap();
+
+        // The account would hand it over; the service does not ask.
+        let refused =
+            service.reveal("item-1", SecretField::SshPrivateKey, 0).map(|_| ()).unwrap_err();
+
+        assert_eq!(refused, VaultError::Unavailable(PRIVATE_KEY_REFUSAL.into()));
     }
 
     #[test]

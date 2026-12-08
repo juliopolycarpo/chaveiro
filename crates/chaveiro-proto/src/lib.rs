@@ -13,6 +13,8 @@
 //! Every request carries the protocol version. A daemon that speaks another version
 //! answers with an [`ErrorCode::UnsupportedVersion`] error that names both, so an old
 //! client beside a new daemon says what to update instead of failing on a missing field.
+//! A request added without a change of version is one an older daemon answers with
+//! [`ErrorCode::UnknownRequest`]: a client that sends it says the daemon is older.
 //!
 //! The transport (a Unix socket or a named pipe that only the user can open) is not part
 //! of this crate: [`Client`] and the server functions work on any byte stream.
@@ -25,7 +27,7 @@ use std::io::{self, BufRead, BufReader, Read, Write};
 pub use chaveiro_core::audit::{AuditAction, AuditEvent, AuditOutcome, AuditProcess, AuditRecord};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 /// The version this crate speaks.
 pub const PROTOCOL_VERSION: u32 = 1;
@@ -85,6 +87,23 @@ pub enum Request {
     /// Brings the vault from the server now. The daemon also does it by itself, after
     /// each unlock and at an interval. The vault has to be unlocked.
     VaultSync,
+    /// The items of the vault, without the deleted ones and without any secret. A locked
+    /// vault is unlocked first: the daemon asks for the master password in its dialog.
+    VaultItems {
+        /// Only the items whose name, subtitle or one of whose URIs contains this text,
+        /// in any case.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        search: Option<String>,
+    },
+    /// One field of one item. A secret field is released as `[vault].cli_gate` says; a
+    /// locked vault asks for the master password instead, and typing it is the approval.
+    VaultGet {
+        /// The item's id, the first [`SHORT_ITEM_ID_LENGTH`] or more characters of it, or
+        /// the item's name in any case.
+        item: String,
+        /// `password`, `totp`, `notes` and the like, or the name of a custom field.
+        field: String,
+    },
     /// Locks every key and ends the daemon.
     Stop,
 }
@@ -105,6 +124,8 @@ impl Request {
             Self::VaultLogin { .. } => "vault-login",
             Self::VaultLogout => "vault-logout",
             Self::VaultSync => "vault-sync",
+            Self::VaultItems { .. } => "vault-items",
+            Self::VaultGet { .. } => "vault-get",
             Self::Stop => "stop",
         }
     }
@@ -138,8 +159,16 @@ pub enum Response {
         /// The records, oldest first.
         records: Vec<AuditRecord>,
     },
-    /// Answer to every vault request: the vault as the request left it.
+    /// Answer to the vault requests that change or show its state: the vault as the
+    /// request left it.
     Vault(VaultStatus),
+    /// Answer to [`Request::VaultItems`].
+    VaultItems {
+        /// The items, by name.
+        items: Vec<VaultItem>,
+    },
+    /// Answer to [`Request::VaultGet`].
+    VaultField(VaultFieldValue),
     /// Answer to [`Request::Stop`]. The daemon ends after sending it.
     Stopping,
     /// The request was not carried out.
@@ -282,6 +311,105 @@ pub enum VaultState {
     Locked,
     /// Nothing more.
     Unlocked,
+}
+
+/// How many characters of an item id a list shows. [`Request::VaultGet`] takes an id
+/// that long, or longer, when it begins one item's id only.
+pub const SHORT_ITEM_ID_LENGTH: usize = 8;
+
+/// One item of the vault, without its secrets.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VaultItem {
+    /// The item's id.
+    pub id: String,
+    /// The item's name. Empty when it did not decrypt.
+    pub name: String,
+    /// What kind of item it is.
+    #[serde(rename = "type")]
+    pub item_type: VaultItemType,
+    /// A second line for lists: a login's user name, a card's brand and last digits, an
+    /// identity's name, an SSH key's fingerprint.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subtitle: Option<String>,
+    /// A login's URIs.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub uris: Vec<String>,
+}
+
+/// The kinds of vault items.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum VaultItemType {
+    /// A login: user name, password, URIs, TOTP.
+    Login,
+    /// Notes only.
+    SecureNote,
+    /// A payment card.
+    Card,
+    /// A person's details.
+    Identity,
+    /// An SSH key.
+    SshKey,
+    /// A bank account.
+    BankAccount,
+    /// A driver's licence.
+    DriversLicense,
+    /// A passport.
+    Passport,
+    /// A kind this version does not know.
+    #[serde(other)]
+    Other,
+}
+
+/// One field of an item, as [`Request::VaultGet`] released it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VaultFieldValue {
+    /// The item's name.
+    pub item: String,
+    /// The item's id.
+    pub item_id: String,
+    /// The field, as the daemon names it: `password`, `totp`, or a custom field's name.
+    pub field: String,
+    /// The value. For `totp`, the current code.
+    pub value: SecretText,
+    /// For `totp`: how many seconds the code stays valid.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seconds_remaining: Option<u32>,
+}
+
+/// A secret value on its way to the client: a password, a code, a card number.
+///
+/// The buffer is wiped when the value is dropped, and `Debug` never prints it. The JSON
+/// line it travels in is wiped by the framing of this crate; copies the JSON parser makes
+/// along the way are out of its reach.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct SecretText(String);
+
+impl SecretText {
+    /// Wraps `value`.
+    #[must_use]
+    pub const fn new(value: String) -> Self {
+        Self(value)
+    }
+
+    /// The secret text.
+    #[must_use]
+    pub fn expose(&self) -> &str {
+        &self.0
+    }
+}
+
+impl Drop for SecretText {
+    fn drop(&mut self) {
+        self.0.zeroize();
+    }
+}
+
+impl fmt::Debug for SecretText {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("SecretText(<redacted>)")
+    }
 }
 
 /// Something that does not work.
@@ -480,7 +608,7 @@ fn decode_request(line: &[u8]) -> Result<Request, ControlError> {
 }
 
 /// Every request name, for the error that answers an unknown one.
-const KNOWN_REQUESTS: [&str; 12] = [
+const KNOWN_REQUESTS: [&str; 14] = [
     "status",
     "ssh-keys",
     "ssh-lock",
@@ -492,6 +620,8 @@ const KNOWN_REQUESTS: [&str; 12] = [
     "vault-login",
     "vault-logout",
     "vault-sync",
+    "vault-items",
+    "vault-get",
     "stop",
 ];
 
@@ -603,8 +733,90 @@ mod tests {
             Request::VaultLogin { email: Some("ana@example.com".into()), accept_kdf_change: true },
             Request::VaultLogout,
             Request::VaultSync,
+            Request::VaultItems { search: None },
+            Request::VaultItems { search: Some("git".into()) },
+            Request::VaultGet { item: "GitHub".into(), field: "totp".into() },
             Request::Stop,
         ]
+    }
+
+    #[test]
+    fn item_requests_have_a_stable_wire_form() {
+        assert_eq!(
+            request_line(&Request::VaultItems { search: None }),
+            "{\"version\":1,\"request\":\"vault-items\"}\n"
+        );
+        assert_eq!(
+            request_line(&Request::VaultItems { search: Some("git".into()) }),
+            "{\"version\":1,\"request\":\"vault-items\",\"search\":\"git\"}\n"
+        );
+        assert_eq!(
+            request_line(&Request::VaultGet { item: "GitHub".into(), field: "password".into() }),
+            "{\"version\":1,\"request\":\"vault-get\",\"item\":\"GitHub\",\"field\":\"password\"}\n"
+        );
+    }
+
+    fn sample_item() -> VaultItem {
+        VaultItem {
+            id: "0b9c1a6e-5f43-4d0a-9c1e-2a7f3b8d4e10".into(),
+            name: "GitHub".into(),
+            item_type: VaultItemType::Login,
+            subtitle: Some("ana".into()),
+            uris: vec!["https://github.com".into()],
+        }
+    }
+
+    fn sample_field() -> VaultFieldValue {
+        VaultFieldValue {
+            item: "GitHub".into(),
+            item_id: "0b9c1a6e-5f43-4d0a-9c1e-2a7f3b8d4e10".into(),
+            field: "totp".into(),
+            value: SecretText::new("492039".into()),
+            seconds_remaining: Some(17),
+        }
+    }
+
+    #[test]
+    fn item_answers_have_a_stable_wire_form() {
+        let mut line = Vec::new();
+        write_response(&mut line, &Response::VaultItems { items: vec![sample_item()] }).unwrap();
+        assert_eq!(
+            String::from_utf8(line).unwrap(),
+            "{\"response\":\"vault-items\",\"items\":[{\"id\":\"0b9c1a6e-5f43-4d0a-9c1e-2a7f3b8d4e10\",\
+             \"name\":\"GitHub\",\"type\":\"login\",\"subtitle\":\"ana\",\"uris\":[\"https://github.com\"]}]}\n"
+        );
+        let mut line = Vec::new();
+        let password = VaultFieldValue {
+            field: "password".into(),
+            value: SecretText::new("hunter2".into()),
+            seconds_remaining: None,
+            ..sample_field()
+        };
+        write_response(&mut line, &Response::VaultField(password)).unwrap();
+        assert_eq!(
+            String::from_utf8(line).unwrap(),
+            "{\"response\":\"vault-field\",\"item\":\"GitHub\",\"item_id\":\"0b9c1a6e-5f43-4d0a-9c1e-2a7f3b8d4e10\",\
+             \"field\":\"password\",\"value\":\"hunter2\"}\n"
+        );
+    }
+
+    #[test]
+    fn an_item_type_from_a_newer_daemon_reads_as_other() {
+        let item: VaultItem =
+            serde_json::from_str(r#"{"id":"1","name":"n","type":"hologram"}"#).unwrap();
+        assert_eq!(
+            (item.item_type, item.subtitle, item.uris),
+            (VaultItemType::Other, None, vec![])
+        );
+    }
+
+    #[test]
+    fn a_secret_value_never_shows_in_debug_output() {
+        let field = sample_field();
+        assert_eq!(field.value.expose(), "492039");
+        let printed = format!("{field:?}");
+        assert!(!printed.contains("492039"), "received: {printed}");
+        assert!(printed.contains("value: SecretText(<redacted>)"), "received: {printed}");
     }
 
     #[test]
@@ -717,6 +929,9 @@ mod tests {
                 ssh_keys: 0,
                 ..sample_vault()
             }),
+            Response::VaultItems { items: vec![sample_item()] },
+            Response::VaultItems { items: Vec::new() },
+            Response::VaultField(sample_field()),
             Response::Stopping,
             Response::Error(ControlError::new(ErrorCode::UnknownKey, "no key named x")),
         ]

@@ -11,7 +11,7 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
 use chaveiro_core::config::{Config, ConfigErrors, VaultConfig, expand_home};
-use chaveiro_core::policy::RelockEvent;
+use chaveiro_core::policy::{Gate, RelockEvent};
 use chaveiro_platform::credentials;
 use chaveiro_platform::ipc::Listener;
 use chaveiro_platform::paths::{Endpoint, Paths};
@@ -186,6 +186,14 @@ impl DaemonState {
     pub(crate) fn vault_email(&self) -> Option<String> {
         let config = self.config.lock().unwrap_or_else(PoisonError::into_inner);
         config.vault.as_ref().and_then(|vault| vault.email.clone())
+    }
+
+    /// What a secret field read over the control channel requires, by the configuration
+    /// in effect.
+    pub(crate) fn vault_cli_gate(&self) -> Gate {
+        let config = self.config.lock().unwrap_or_else(PoisonError::into_inner);
+        // A reload that dropped the section leaves the vault open: the default applies.
+        config.vault.as_ref().map_or(Gate::Confirm, |vault| vault.cli_gate)
     }
 
     /// How often an unlocked vault syncs, by the configuration in effect.

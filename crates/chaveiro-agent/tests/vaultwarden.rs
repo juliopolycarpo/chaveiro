@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 //! The daemon against a real Vaultwarden, through the vault client it ships with: a
-//! login, a signature with a vault key, a sync, a lock and a logout. It runs only when
+//! login, a signature with a vault key, a sync, a lock and a logout, and the items read
+//! one field at a time. It runs only when
 //! `CHAVEIRO_TEST_VAULTWARDEN_URL` is set (see
 //! `crates/chaveiro-vault/tests/vaultwarden/README.md`) and prints a note otherwise.
 
@@ -23,7 +24,10 @@ use chaveiro_core::engine::Prompter;
 use chaveiro_platform::ipc::Stream;
 use chaveiro_platform::paths::{Paths, System};
 use chaveiro_prompt_proto as prompt;
-use chaveiro_proto::{CallError, Client, ErrorCode, Request, Response, VaultState, VaultStatus};
+use chaveiro_proto::{
+    CallError, Client, ErrorCode, Request, Response, VaultItem, VaultItemType, VaultState,
+    VaultStatus,
+};
 use chaveiro_ssh::agent::{Approver, AskOutcome};
 use chaveiro_ssh::key::PublicKeyInfo;
 use chaveiro_ssh_parse::wire::{Reader, Writer};
@@ -259,6 +263,70 @@ fn a_login_serves_the_vault_keys_and_a_sync_brings_the_ones_added_since() {
         !sandbox.options.paths.cache_dir.join("vault").join("index.json").exists(),
         "(logout): expected the offline copy removed"
     );
+}
+
+#[test]
+fn the_items_of_the_vault_are_listed_and_read_one_field_at_a_time() {
+    let Some(url) = seed::server_url() else { return };
+    let seeded = seed::register(&url);
+    let login = json!({
+        "name": "GitHub",
+        "notes": "recovery codes are in the safe",
+        "login": {
+            "username": "ana",
+            "password": "correct horse",
+            "totp": "JBSWY3DPEHPK3PXP",
+            "uris": [{"uri": "https://github.com", "match": null}],
+        },
+        "fields": [seed::hidden("Recovery", "4729-1180")],
+    });
+    let login_id = seeded.create_item(1, &login);
+    seeded.create_item(5, &ssh_key_item("deploy", "id_ed25519_plain", &[]));
+
+    let config = format!("[vault]\nserver = \"{url}\"\nemail = \"{}\"\n", seeded.email);
+    let sandbox = Sandbox::new(&config);
+    let user = TypesTheMasterPassword(seeded.password.clone());
+    let replacements = Replacements { approver: Some(Box::new(user)), vault_account: None };
+    let _daemon = Daemon::start_replacing(&sandbox.options, replacements).unwrap();
+    let mut control = sandbox.control();
+    vault_of(control.call(&Request::VaultLogin { email: None, accept_kdf_change: false }));
+
+    let Response::VaultItems { items } =
+        control.call(&Request::VaultItems { search: Some("git".into()) }).unwrap()
+    else {
+        panic!("expected the items");
+    };
+    assert_eq!(
+        items,
+        [VaultItem {
+            id: login_id.clone(),
+            name: "GitHub".into(),
+            item_type: VaultItemType::Login,
+            subtitle: Some("ana".into()),
+            uris: vec!["https://github.com".into()],
+        }]
+    );
+
+    let mut get = |item: &str, field: &str| match control
+        .call(&Request::VaultGet { item: item.into(), field: field.into() })
+    {
+        Ok(Response::VaultField(value)) => value,
+        other => panic!("({item} {field}): expected the field | received: {other:?}"),
+    };
+    assert_eq!(get("github", "password").value.expose(), "correct horse");
+    assert_eq!(get(&login_id, "username").value.expose(), "ana");
+    assert_eq!(get("GitHub", "Recovery").value.expose(), "4729-1180");
+    assert_eq!(get("GitHub", "notes").value.expose(), "recovery codes are in the safe");
+    let code = get("GitHub", "totp");
+    assert!(
+        code.value.expose().len() == 6 && code.value.expose().bytes().all(|b| b.is_ascii_digit()),
+        "(totp): expected a 6-digit code | received: {} characters",
+        code.value.expose().len()
+    );
+    assert!(matches!(code.seconds_remaining, Some(1..=30)), "received: {code:?}");
+    assert!(get("deploy", "public-key").value.expose().starts_with("ssh-ed25519 "));
+    let audit = sandbox.audit();
+    assert!(!audit.contains("correct horse"), "(audit): expected no secret | received: {audit}");
 }
 
 #[test]

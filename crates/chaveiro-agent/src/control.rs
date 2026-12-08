@@ -2,9 +2,9 @@
 
 //! The control channel: what the CLI and the GUI ask of the daemon.
 //!
-//! The endpoint can be opened by the user's own processes only, like the agent's. Nothing
-//! here hands out a secret or takes one: these requests show state, lock, reload and
-//! stop, and an unlock is typed into the daemon's own dialog.
+//! The endpoint can be opened by the user's own processes only, like the agent's. No
+//! request carries a secret in: an unlock is typed into the daemon's own dialog. One
+//! hands a secret out, `vault-get`, and only as `[vault].cli_gate` allows.
 
 use std::io::{self, BufReader};
 use std::sync::Arc;
@@ -26,7 +26,7 @@ use crate::hardening;
 use crate::keys::KeyProblem;
 use crate::requester::requester_of;
 use crate::timestamp::rfc3339_utc;
-use crate::vault::{commands, login};
+use crate::vault::{commands, items, login};
 
 /// Control connections served at once: a GUI, a few CLI calls, and room to spare.
 const MAX_CONNECTIONS: usize = 16;
@@ -102,6 +102,14 @@ pub(crate) fn respond(state: &DaemonState, request: &Request, caller: &Caller<'_
         }
         Request::VaultLogout => vault(commands::logout(state, caller)),
         Request::VaultSync => vault(commands::sync(state)),
+        Request::VaultItems { search } => match items::list(state, caller, search.as_deref()) {
+            Ok(items) => Response::VaultItems { items },
+            Err(error) => Response::Error(error),
+        },
+        Request::VaultGet { item, field } => match items::get(state, caller, item, field) {
+            Ok(value) => Response::VaultField(value),
+            Err(error) => Response::Error(error),
+        },
         Request::Reload => match state.reload() {
             Ok(keys) => Response::Reloaded {
                 keys: count(keys),
@@ -237,14 +245,17 @@ mod tests {
     use chaveiro_proto::CallError;
 
     use chaveiro_core::policy::{Gate, KeyPolicy};
-    use chaveiro_proto::VaultState;
+    use chaveiro_proto::{VaultFieldValue, VaultItemType, VaultState};
+    use chaveiro_vault::model::{FieldKind, FieldSummary, SecretField};
 
     use super::*;
     use crate::daemon::Daemon;
     use crate::daemon::tests::{
         PASSPHRASE_SCRIPT, Sandbox, VAULT_SECTION, config_with_key, scripted, start_with_vault,
     };
-    use crate::vault::tests::{FakeVaultAccount, LOGIN_CODE, MASTER_PASSWORD};
+    use crate::vault::tests::{
+        FAKE_TOTP_CODE, FakeVaultAccount, LOGIN_CODE, MASTER_PASSWORD, login_item,
+    };
     use crate::vault::{CodeRequest, SyncError};
 
     fn refusal(result: Result<Response, CallError>) -> ControlError {
@@ -889,6 +900,344 @@ mod tests {
         // Nothing is left to log out of.
         assert_eq!(vault_of(control.call(&Request::VaultLogout)).state, VaultState::LoggedOut);
         assert_eq!(audit_lines(&sandbox).len(), 1);
+    }
+
+    /// The SSH key `deploy` (`item-1`), the login `GitHub` (`item-2`) with a password, a
+    /// TOTP seed and a custom field, and a second login named `github` (`item-3`).
+    fn account_with_items() -> FakeVaultAccount {
+        let mut github = login_item("item-2", "GitHub");
+        github.custom_fields =
+            vec![FieldSummary { name: "Recovery".into(), kind: FieldKind::Hidden }];
+        let mut work = login_item("item-3", "github");
+        work.subtitle = Some("ana@work.example".into());
+        account_with_a_key()
+            .with_item_of(
+                github,
+                &[
+                    (SecretField::Password, "hunter2"),
+                    (SecretField::Totp, "JBSWY3DPEHPK3PXP"),
+                    (SecretField::CustomField(0), "4729-1180"),
+                ],
+            )
+            .with_item_of(work, &[(SecretField::Password, "work password")])
+            .with_item_of(login_item("item-4", "Mail"), &[])
+    }
+
+    fn field_of(response: Result<Response, CallError>) -> VaultFieldValue {
+        match response {
+            Ok(Response::VaultField(value)) => value,
+            other => panic!("expected a field | received: {other:?}"),
+        }
+    }
+
+    fn get(item: &str, field: &str) -> Request {
+        Request::VaultGet { item: item.into(), field: field.into() }
+    }
+
+    /// The master password for the master password dialogs; the approval dialogs follow
+    /// `confirm`.
+    fn script_confirming_with(confirm: &str) -> String {
+        format!("master-password=secret:{MASTER_PASSWORD};confirm={confirm}")
+    }
+
+    #[test]
+    fn a_list_of_a_locked_vault_unlocks_it_and_shows_no_secret() {
+        let sandbox = Sandbox::new("control-items", &vault_config());
+        let _daemon =
+            start_with_vault(&sandbox, &script_confirming_with("deny"), account_with_items());
+        let mut control = sandbox.control();
+
+        let Response::VaultItems { items } =
+            control.call(&Request::VaultItems { search: None }).unwrap()
+        else {
+            panic!("expected the items");
+        };
+
+        let rows: Vec<(&str, &str, VaultItemType)> = items
+            .iter()
+            .map(|item| (item.id.as_str(), item.name.as_str(), item.item_type))
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                ("item-1", "deploy", VaultItemType::SshKey),
+                ("item-2", "GitHub", VaultItemType::Login),
+                ("item-3", "github", VaultItemType::Login),
+                ("item-4", "Mail", VaultItemType::Login),
+            ]
+        );
+        assert_eq!(vault_of(control.call(&Request::VaultStatus)).state, VaultState::Unlocked);
+        let wire = serde_json::to_string(&items).unwrap();
+        assert!(!wire.contains("hunter2"), "(list): expected no secret | received: {wire}");
+        // The unlock is the only record: a list releases nothing.
+        let audit = audit_lines(&sandbox);
+        assert_eq!(audit.len(), 1, "received: {audit:?}");
+        assert!(audit[0].contains(r#""action":"unlock","outcome":"allowed""#), "{}", audit[0]);
+
+        let Response::VaultItems { items } =
+            control.call(&Request::VaultItems { search: Some("WORK.example".into()) }).unwrap()
+        else {
+            panic!("expected the items");
+        };
+        let names: Vec<&str> = items.iter().map(|item| item.name.as_str()).collect();
+        assert_eq!(names, ["github"]);
+    }
+
+    #[test]
+    fn a_list_or_a_field_of_a_vault_that_is_not_there_says_why() {
+        let sandbox = Sandbox::new("control-items-no-vault", &config_with_key("work"));
+        let _daemon = Daemon::start_with(&sandbox.options, scripted("deny")).unwrap();
+        let mut control = sandbox.control();
+        for request in [Request::VaultItems { search: None }, get("GitHub", "password")] {
+            assert_eq!(refusal(control.call(&request)).code, ErrorCode::NoVault);
+        }
+
+        let sandbox = Sandbox::new("control-items-logged-out", &vault_config());
+        let _daemon = start_with_vault(&sandbox, "deny", FakeVaultAccount::logged_out());
+        let mut control = sandbox.control();
+        let listed = refusal(control.call(&Request::VaultItems { search: None }));
+        assert_eq!(listed.code, ErrorCode::VaultLoggedOut);
+        assert_eq!(
+            listed.message,
+            "(vault https://vault.example.com): expected a logged-in account to list its items | received: logged out"
+        );
+        let read = refusal(control.call(&get("GitHub", "password")));
+        assert_eq!(read.code, ErrorCode::VaultLoggedOut);
+        let audit = audit_lines(&sandbox);
+        assert!(
+            audit[0].contains(r#""action":"reveal","outcome":"refused","reason":"logged-out""#),
+            "received: {audit:?}"
+        );
+
+        let sandbox = Sandbox::new("control-items-locked-denied", &vault_config());
+        let _daemon = start_with_vault(&sandbox, "deny", account_with_items());
+        let error = refusal(sandbox.control().call(&Request::VaultItems { search: None }));
+        assert_eq!(error.code, ErrorCode::NotApproved);
+    }
+
+    #[test]
+    fn a_field_of_a_locked_vault_takes_one_dialog_for_the_master_password() {
+        let sandbox = Sandbox::new("control-get-locked", &vault_config());
+        // The approval `cli_gate = "confirm"` asks for would be denied.
+        let _daemon =
+            start_with_vault(&sandbox, &script_confirming_with("deny"), account_with_items());
+        let mut control = sandbox.control();
+
+        let value = field_of(control.call(&get("item-2", "password")));
+
+        assert_eq!(
+            (value.item.as_str(), value.item_id.as_str(), value.field.as_str()),
+            ("GitHub", "item-2", "password")
+        );
+        assert_eq!(value.value.expose(), "hunter2");
+        assert_eq!(value.seconds_remaining, None);
+        assert_eq!(vault_of(control.call(&Request::VaultStatus)).state, VaultState::Unlocked);
+        let audit = audit_lines(&sandbox);
+        assert_eq!(audit.len(), 1, "received: {audit:?}");
+        assert!(
+            audit[0].contains(
+                r#""action":"reveal","outcome":"allowed","subject":"GitHub","subject_id":"item-2","purpose":"password","origin":"local","approval":"master-password""#
+            ) && audit[0].contains(r#""process":{"pid":"#),
+            "received: {}",
+            audit[0]
+        );
+        assert!(
+            !audit[0].contains("hunter2"),
+            "(audit): expected no secret | received: {}",
+            audit[0]
+        );
+    }
+
+    #[test]
+    fn a_name_several_items_share_is_refused_after_the_unlock_with_each_of_them() {
+        let sandbox = Sandbox::new("control-get-ambiguous", &vault_config());
+        let _daemon =
+            start_with_vault(&sandbox, &script_confirming_with("approve"), account_with_items());
+        let mut control = sandbox.control();
+
+        let error = refusal(control.call(&get("GITHUB", "password")));
+
+        assert_eq!(error.code, ErrorCode::Failed);
+        assert_eq!(
+            error.message,
+            "(vault item \"GITHUB\"): expected one item | received: 2 of them; name one by its id:\n  \
+             GitHub  ana  item-2\n  github  ana@work.example  item-3"
+        );
+        // The master password went into the vault, which stays open for the next try.
+        assert_eq!(vault_of(control.call(&Request::VaultStatus)).state, VaultState::Unlocked);
+        let audit = audit_lines(&sandbox);
+        assert!(
+            audit[0].contains(
+                r#""action":"reveal","outcome":"refused","reason":"ambiguous-item","subject":"GITHUB","purpose":"password""#
+            ),
+            "received: {audit:?}"
+        );
+        assert_eq!(
+            field_of(control.call(&get("item-3", "password"))).value.expose(),
+            "work password"
+        );
+    }
+
+    #[test]
+    fn a_secret_field_of_an_unlocked_vault_asks_what_the_cli_gate_says() {
+        // (cli_gate, script, approval the record names). Each script denies the dialog
+        // the gate should not open.
+        let cases = [
+            ("", "master-password=deny;confirm=approve".to_owned(), "confirm"),
+            ("cli_gate = \"none\"\n", "deny".to_owned(), "none"),
+            ("cli_gate = \"master\"\n", script_confirming_with("deny"), "master-password"),
+        ];
+        for (index, (gate, script, approval)) in cases.into_iter().enumerate() {
+            let config = format!("{}{gate}", vault_config());
+            let sandbox = Sandbox::new(&format!("control-get-gate-{index}"), &config);
+            let account = account_with_items().already_unlocked();
+            let _daemon = start_with_vault(&sandbox, &script, account);
+
+            let value = field_of(sandbox.control().call(&get("item-2", "Recovery")));
+
+            assert_eq!(value.value.expose(), "4729-1180", "received for gate {gate:?}");
+            assert_eq!(value.field, "Recovery");
+            let audit = audit_lines(&sandbox);
+            assert_eq!(audit.len(), 1, "received: {audit:?}");
+            assert!(
+                audit[0].contains(&format!(
+                    r#""outcome":"allowed","subject":"GitHub","subject_id":"item-2","purpose":"Recovery","origin":"local","approval":"{approval}""#
+                )),
+                "received for gate {gate:?}: {}",
+                audit[0]
+            );
+        }
+    }
+
+    #[test]
+    fn a_secret_field_the_user_does_not_approve_stays_in_the_vault() {
+        let cases = [
+            ("", "deny", "an approval", "the dialog was denied", "user-denied"),
+            (
+                "cli_gate = \"master\"\n",
+                "secret:a,secret:b,secret:c",
+                "the master password",
+                "a wrong one too many times",
+                "too-many-attempts",
+            ),
+        ];
+        for (index, (gate, script, wanted, received, reason)) in cases.into_iter().enumerate() {
+            let config = format!("{}{gate}", vault_config());
+            let sandbox = Sandbox::new(&format!("control-get-no-{index}"), &config);
+            let account = account_with_items().already_unlocked();
+            let _daemon = start_with_vault(&sandbox, script, account);
+
+            let error = refusal(sandbox.control().call(&get("item-2", "password")));
+
+            assert_eq!(error.code, ErrorCode::NotApproved);
+            assert_eq!(
+                error.message,
+                format!("(vault get): expected {wanted} in the dialog | received: {received}")
+            );
+            let audit = audit_lines(&sandbox);
+            assert_eq!(audit.len(), 1, "received: {audit:?}");
+            assert!(
+                audit[0].contains(&format!(
+                    r#""action":"reveal","outcome":"denied","reason":"{reason}","subject":"GitHub","subject_id":"item-2","purpose":"password""#
+                )),
+                "received: {}",
+                audit[0]
+            );
+        }
+    }
+
+    #[test]
+    fn a_field_that_is_no_secret_needs_no_approval() {
+        let sandbox = Sandbox::new("control-get-plain", &vault_config());
+        let _daemon = start_with_vault(&sandbox, "deny", account_with_items().already_unlocked());
+        let mut control = sandbox.control();
+
+        assert_eq!(field_of(control.call(&get("item-2", "username"))).value.expose(), "ana");
+        assert_eq!(
+            field_of(control.call(&get("item-2", "URI"))).value.expose(),
+            "https://github.example.com"
+        );
+        let public_key = field_of(control.call(&get("deploy", "public-key")));
+        assert!(public_key.value.expose().starts_with("ssh-ed25519 AAAA"), "{public_key:?}");
+        let fingerprint = field_of(control.call(&get("deploy", "fingerprint")));
+        assert!(fingerprint.value.expose().starts_with("SHA256:"), "{fingerprint:?}");
+
+        let audit = audit_lines(&sandbox);
+        assert_eq!(audit.len(), 4, "received: {audit:?}");
+        assert!(
+            audit.iter().all(|line| line.contains(r#""outcome":"allowed""#)
+                && line.contains(r#""approval":"none""#)),
+            "received: {audit:?}"
+        );
+    }
+
+    #[test]
+    fn a_totp_field_gives_the_current_code_and_how_long_it_lasts() {
+        let config = format!("{}cli_gate = \"none\"\n", vault_config());
+        let sandbox = Sandbox::new("control-get-totp", &config);
+        let _daemon = start_with_vault(&sandbox, "deny", account_with_items().already_unlocked());
+
+        let code = field_of(sandbox.control().call(&get("item-2", "totp")));
+
+        assert_eq!(code.value.expose(), FAKE_TOTP_CODE);
+        assert!(matches!(code.seconds_remaining, Some(1..=30)), "received: {code:?}");
+    }
+
+    #[test]
+    fn a_private_key_is_never_read_and_its_refusal_opens_no_dialog() {
+        let sandbox = Sandbox::new("control-get-private-key", &vault_config());
+        // Approves anything it is asked: nothing may be asked.
+        let _daemon = start_with_vault(&sandbox, "approve", account_with_items());
+        let mut control = sandbox.control();
+
+        let error = refusal(control.call(&get("deploy", "Private-Key")));
+
+        assert_eq!(error.code, ErrorCode::Failed);
+        assert_eq!(error.message, crate::vault::PRIVATE_KEY_REFUSAL);
+        assert_eq!(vault_of(control.call(&Request::VaultStatus)).state, VaultState::Locked);
+        let audit = audit_lines(&sandbox);
+        assert_eq!(audit.len(), 1, "received: {audit:?}");
+        assert!(
+            audit[0].contains(
+                r#""action":"reveal","outcome":"refused","reason":"ssh-private-key","subject":"deploy","purpose":"private-key""#
+            ),
+            "received: {}",
+            audit[0]
+        );
+    }
+
+    #[test]
+    fn an_unknown_field_or_an_empty_one_is_refused_by_name() {
+        let config = format!("{}cli_gate = \"none\"\n", vault_config());
+        let sandbox = Sandbox::new("control-get-unknown", &config);
+        let _daemon = start_with_vault(&sandbox, "deny", account_with_items().already_unlocked());
+        let mut control = sandbox.control();
+
+        let unknown = refusal(control.call(&get("item-2", "pasword")));
+        assert_eq!(
+            unknown.message,
+            "(vault item \"GitHub\"): expected a field of username | uri | password | totp | \
+             notes | \"Recovery\" | received: \"pasword\""
+        );
+        let absent = refusal(control.call(&get("Mail", "password")));
+        assert_eq!(
+            absent.message,
+            "(vault item \"Mail\"): expected a value in password | received: none stored"
+        );
+        let nobody = refusal(control.call(&get("Gmail", "password")));
+        assert!(nobody.message.contains("received: \"Gmail\""), "received: {nobody}");
+
+        let audit = audit_lines(&sandbox);
+        let reasons: Vec<bool> = [
+            r#""outcome":"refused","reason":"unknown-field""#,
+            r#""outcome":"failed","reason":"field-absent""#,
+            r#""outcome":"refused","reason":"unknown-item""#,
+        ]
+        .iter()
+        .zip(&audit)
+        .map(|(expected, line)| line.contains(expected))
+        .collect();
+        assert_eq!(reasons, [true, true, true], "received: {audit:?}");
     }
 
     #[test]

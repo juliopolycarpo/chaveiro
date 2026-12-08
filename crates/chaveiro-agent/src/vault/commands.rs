@@ -126,8 +126,24 @@ pub(super) fn not_answered(
     )
 }
 
+/// What the master password typed in a dialog of `vault` comes to: it unlocks a locked
+/// vault and is checked against an unlocked one.
+pub(super) fn judge_master_password(
+    vault: &OpenVault,
+    response: &prompt::PromptResponse,
+) -> Judgement {
+    let password = response.secret.as_ref().map_or("", prompt::Secret::expose);
+    match vault.service.prove_password(password) {
+        Ok(()) => Judgement::Accept,
+        Err(VaultError::WrongPassword) => {
+            Judgement::Wrong("Wrong master password. Try again.".to_owned())
+        }
+        Err(VaultError::Unavailable(reason)) => Judgement::Stop(reason),
+    }
+}
+
 /// The answer to a request that needs an account on this device, when there is none.
-fn logged_out(vault: &OpenVault, wanted: &str) -> ControlError {
+pub(super) fn logged_out(vault: &OpenVault, wanted: &str) -> ControlError {
     ControlError::new(
         ErrorCode::VaultLoggedOut,
         format!(
@@ -214,14 +230,7 @@ pub(crate) fn unlock(
     // then there is nothing left to ask.
     let no_longer_needed = || (caller.hung_up)() || vault.service.state().is_unlocked();
     let outcome = state.agent.ask_question(question, &no_longer_needed, &mut |response| {
-        let password = response.secret.as_ref().map_or("", prompt::Secret::expose);
-        match vault.service.prove_password(password) {
-            Ok(()) => Judgement::Accept,
-            Err(VaultError::WrongPassword) => {
-                Judgement::Wrong("Wrong master password. Try again.".to_owned())
-            }
-            Err(VaultError::Unavailable(reason)) => Judgement::Stop(reason),
-        }
+        judge_master_password(vault, response)
     });
 
     if outcome == QuestionOutcome::Accepted {

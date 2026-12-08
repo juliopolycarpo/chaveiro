@@ -13,12 +13,12 @@ use chaveiro_vault::account::{
 };
 use chaveiro_vault::api::{ApiError, SecondFactor, ServerUrl, TwoFactorProvider, UreqTransport};
 use chaveiro_vault::crypto::CryptoError;
-use chaveiro_vault::model::SecretField;
+use chaveiro_vault::model::{ItemSummary, ItemType, SecretField, VaultError as ModelError};
 use zeroize::Zeroizing;
 
 use super::{
-    CodeRequest, FetchedVault, LoginCode, LoginError, SyncError, VaultAccount, VaultError,
-    VaultFetch, VaultSshKey, VaultState,
+    CodeRequest, FetchedVault, LoginCode, LoginError, RevealedSecret, SyncError, VaultAccount,
+    VaultError, VaultFetch, VaultItem, VaultSshKey, VaultState,
 };
 
 /// Most parts one token is stored in: 40 KiB, several times the largest session a server
@@ -167,6 +167,28 @@ fn vault_error(error: &AccountError) -> VaultError {
     }
 }
 
+/// What a request that needs an unlocked vault gets from a locked one.
+fn locked(what: &str) -> VaultError {
+    VaultError::Unavailable(format!("({what}): expected an unlocked vault | received: locked"))
+}
+
+/// An item of the client's vault, in the daemon's terms: what a list shows.
+fn vault_item(summary: &ItemSummary) -> VaultItem {
+    let ssh_key = summary.ssh_key.as_ref();
+    VaultItem {
+        id: summary.id.clone(),
+        name: summary.name.clone(),
+        item_type: summary.item_type,
+        subtitle: summary.subtitle.clone(),
+        // A login's subtitle is its user name; other kinds put something else there.
+        username: summary.subtitle.clone().filter(|_| summary.item_type == ItemType::Login),
+        uris: summary.uris.clone(),
+        public_key: ssh_key.and_then(|key| key.public_key.clone()),
+        fingerprint: ssh_key.and_then(|key| key.fingerprint.clone()),
+        custom_fields: summary.fields.clone(),
+    }
+}
+
 /// One account on one server, through the vault client.
 pub struct ClientAccount {
     account: Account<UreqTransport, CredentialTokenStore, SystemClock, SystemRng>,
@@ -251,6 +273,35 @@ impl VaultAccount for ClientAccount {
             .reveal(item_id, SecretField::SshPrivateKey)
             .map_err(|error| VaultError::Unavailable(error.to_string()))?;
         Ok(SecretBytes::new(text.as_bytes().to_vec()))
+    }
+
+    fn items(&self) -> Result<Vec<VaultItem>, VaultError> {
+        let vault = self.account.vault().ok_or_else(|| locked("vault items"))?;
+        Ok(vault.items().filter(|item| !item.deleted).map(vault_item).collect())
+    }
+
+    fn reveal(
+        &self,
+        item_id: &str,
+        field: SecretField,
+        unix_seconds: u64,
+    ) -> Result<Option<RevealedSecret>, VaultError> {
+        let vault = self.account.vault().ok_or_else(|| locked("vault field"))?;
+        let revealed = if field == SecretField::Totp {
+            vault.totp(item_id, unix_seconds).map(|code| RevealedSecret {
+                value: code.code,
+                seconds_remaining: Some(code.seconds_remaining),
+            })
+        } else {
+            vault
+                .reveal(item_id, field)
+                .map(|value| RevealedSecret { value, seconds_remaining: None })
+        };
+        match revealed {
+            Ok(revealed) => Ok(Some(revealed)),
+            Err(ModelError::FieldAbsent { .. }) => Ok(None),
+            Err(other) => Err(VaultError::Unavailable(other.to_string())),
+        }
     }
 
     fn login(
@@ -712,6 +763,19 @@ mod tests {
             no_key,
             Err(VaultError::Unavailable(
                 "(private key): expected an unlocked vault | received: locked".into()
+            ))
+        );
+        assert_eq!(
+            account.items(),
+            Err(VaultError::Unavailable(
+                "(vault items): expected an unlocked vault | received: locked".into()
+            ))
+        );
+        let no_secret = account.reveal("item-1", SecretField::Totp, 0).map(|_| ());
+        assert_eq!(
+            no_secret,
+            Err(VaultError::Unavailable(
+                "(vault field): expected an unlocked vault | received: locked".into()
             ))
         );
         account.lock();

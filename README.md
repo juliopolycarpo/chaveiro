@@ -23,6 +23,8 @@ without you noticing. chaveiro puts a policy in front of every signature:
   whether it is a login or a signature over a file;
 - every decision is written to an audit log you can read with `chaveiro log`.
 
+![The approval dialog asking whether ssh-keygen, started by git inside WSL, may sign a Git commit](docs/images/approval-dialog.png)
+
 ## Try it
 
 Download the archive for your system from the
@@ -77,6 +79,13 @@ or in a window, with search as you type and the SSH keys beside them:
 ```sh
 chaveiro-gui
 ```
+
+![The window's SSH keys page: each key with its state, its policy and the origins it accepts](docs/images/window-ssh-keys.png)
+
+![The window's vault page: the list of items and the fields of one, secrets hidden](docs/images/window-vault.png)
+
+The pictures show the sample data in `crates/chaveiro-gui/fixtures` and
+`crates/chaveiro-prompt/requests`.
 
 ## Documentation
 

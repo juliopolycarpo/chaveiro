@@ -71,6 +71,10 @@
 #![forbid(unsafe_code)]
 
 use std::io::{self, BufRead, Read, Write};
+use std::sync::mpsc::{self, RecvTimeoutError};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::thread;
+use std::time::Duration;
 use std::{fmt, mem};
 
 pub use chaveiro_core::audit::{AuditAction, AuditEvent, AuditOutcome, AuditProcess, AuditRecord};
@@ -255,7 +259,60 @@ impl Request {
             Self::OpenWindow => "open-window",
         }
     }
+
+    /// How long a client waits for the answer before it takes the daemon for hung. See
+    /// [`AnswerWait`].
+    #[must_use]
+    pub const fn answer_wait(&self) -> AnswerWait {
+        match self {
+            // Answered from what the daemon holds. Starting the window is a process
+            // started, not a question.
+            Self::Status
+            | Self::SshKeys
+            | Self::SshLock { .. }
+            | Self::AuditTail { .. }
+            | Self::VaultStatus
+            | Self::VaultLock
+            | Self::VaultLogout
+            | Self::VaultItems { prompt: false, .. }
+            | Self::VaultGet { prompt: false, .. }
+            | Self::Stop
+            | Self::Watch
+            | Self::OpenWindow => AnswerWait::Within(QUICK_ANSWER_WAIT),
+            Self::VaultSync => AnswerWait::Within(SERVER_ANSWER_WAIT),
+            // A dialog or a terminal prompt, maybe behind other dialogs: as long as the
+            // person takes. The daemon bounds each question by `prompt_timeout`.
+            Self::SshUnlock { .. }
+            | Self::SshSetPolicy { .. }
+            | Self::Reload
+            | Self::VaultUnlock
+            | Self::VaultLogin { .. }
+            | Self::VaultLoginApiKey { .. }
+            | Self::VaultItems { prompt: true, .. }
+            | Self::VaultGet { prompt: true, .. } => AnswerWait::OnPerson,
+        }
+    }
 }
+
+/// How long a client waits for the answer to a request: [`Request::answer_wait`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AnswerWait {
+    /// The daemon answers within this time unless it hangs.
+    Within(Duration),
+    /// The answer may wait on a person, in a dialog or a terminal prompt, and has no bound
+    /// a client could know: the daemon bounds each question by its `prompt_timeout`, but
+    /// a request may ask several and wait behind other dialogs.
+    OnPerson,
+}
+
+/// How long a request the daemon answers from what it holds may take.
+pub const QUICK_ANSWER_WAIT: Duration = Duration::from_secs(10);
+
+/// How long [`Request::VaultSync`] may take. It waits for a sync in progress, then runs
+/// its own; each renews the session in up to two exchanges with the server and downloads
+/// the vault in a third, and the daemon gives up on an exchange after 195 seconds (15 to
+/// connect, 180 for the rest). Two syncs of three exchanges come to 19.5 minutes.
+pub const SERVER_ANSWER_WAIT: Duration = Duration::from_secs(20 * 60);
 
 /// What the daemon answers.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1261,6 +1318,14 @@ pub enum CallError {
     Closed,
     /// The daemon answered that it did not carry the request out.
     Refused(ControlError),
+    /// No answer came within the request's [`AnswerWait`]: the daemon hangs. The
+    /// connection is of no further use.
+    NoAnswer {
+        /// Where the daemon was reached, as [`AnswerDeadline::new`] was told.
+        daemon: String,
+        /// How long the client waited.
+        waited: Duration,
+    },
 }
 
 impl fmt::Display for CallError {
@@ -1271,7 +1336,101 @@ impl fmt::Display for CallError {
                 "(control response): expected an answer | received: the daemon closed the connection",
             ),
             Self::Refused(error) => write!(f, "{error}"),
+            Self::NoAnswer { daemon, waited } => write!(
+                f,
+                "(agent at {daemon}): expected an answer within {}s | received: none; if it \
+                 hangs, `chaveiro stop --force` ends it",
+                waited.as_secs_f32()
+            ),
         }
+    }
+}
+
+/// Bounds the wait of a [`Client`] for each answer by the request's [`AnswerWait`]: an
+/// answer that is late is given up on by making the stream's I/O fail.
+///
+/// A timer thread runs for each bounded call. When the time is up it calls `interrupt`,
+/// which must make the read or write in progress on the stream fail, and every later one:
+/// a blocked read cannot be woken any other way on every system.
+pub struct AnswerDeadline {
+    daemon: String,
+    interrupt: Arc<dyn Fn() + Send + Sync>,
+    /// Caps every bounded wait, so that a test of the timeout takes a fraction of a second.
+    #[cfg(test)]
+    cap: Option<Duration>,
+}
+
+impl AnswerDeadline {
+    /// A deadline for the connection to the daemon at `daemon`, named in the error, which
+    /// `interrupt` ends.
+    pub fn new(daemon: impl Into<String>, interrupt: impl Fn() + Send + Sync + 'static) -> Self {
+        Self {
+            daemon: daemon.into(),
+            interrupt: Arc::new(interrupt),
+            #[cfg(test)]
+            cap: None,
+        }
+    }
+
+    /// How long a call of `request` may wait; `None` for no bound.
+    fn wait_for(&self, request: &Request) -> Option<Duration> {
+        let AnswerWait::Within(wait) = request.answer_wait() else { return None };
+        #[cfg(test)]
+        let wait = self.cap.map_or(wait, |cap| wait.min(cap));
+        Some(wait)
+    }
+}
+
+impl fmt::Debug for AnswerDeadline {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AnswerDeadline").field("daemon", &self.daemon).finish_non_exhaustive()
+    }
+}
+
+/// Where an [`AnswerClock`] stands. The timer thread and the call each change it under
+/// the lock, so exactly one of them decides how the call ends.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ClockState {
+    Running,
+    Stopped,
+    RanOut,
+}
+
+/// The timer of one bounded call.
+struct AnswerClock {
+    state: Arc<Mutex<ClockState>>,
+    /// Dropped to wake the timer thread, which then ends without interrupting.
+    _wake: mpsc::Sender<()>,
+}
+
+impl AnswerClock {
+    /// Starts a thread that calls `interrupt` once `wait` has passed, unless the clock is
+    /// stopped or dropped first.
+    fn start(wait: Duration, interrupt: Arc<dyn Fn() + Send + Sync>) -> io::Result<Self> {
+        let state = Arc::new(Mutex::new(ClockState::Running));
+        let (wake, woken) = mpsc::channel::<()>();
+        let timer_state = Arc::clone(&state);
+        thread::Builder::new().name("answer-deadline".to_owned()).spawn(move || {
+            if woken.recv_timeout(wait) != Err(RecvTimeoutError::Timeout) {
+                return;
+            }
+            let mut state = timer_state.lock().unwrap_or_else(PoisonError::into_inner);
+            if *state == ClockState::Running {
+                *state = ClockState::RanOut;
+                drop(state);
+                interrupt();
+            }
+        })?;
+        Ok(Self { state, _wake: wake })
+    }
+
+    /// Stops the clock. Returns whether it ran out first, in which case the stream was
+    /// interrupted, whatever the call got.
+    fn stop(self) -> bool {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let ran_out = *state == ClockState::RanOut;
+        *state = ClockState::Stopped;
+        ran_out
     }
 }
 
@@ -1296,12 +1455,19 @@ pub type DaemonGaveUp<'a> = &'a (dyn Fn() -> bool + Sync);
 #[derive(Debug)]
 pub struct Client<S: Read + Write> {
     stream: WipingBufReader<S>,
+    deadline: Option<AnswerDeadline>,
 }
 
 impl<S: Read + Write> Client<S> {
-    /// Speaks the protocol over `stream`.
+    /// Speaks the protocol over `stream`, waiting for each answer as long as it takes.
     pub fn new(stream: S) -> Self {
-        Self { stream: WipingBufReader::new(stream) }
+        Self { stream: WipingBufReader::new(stream), deadline: None }
+    }
+
+    /// Speaks the protocol over `stream`, giving up on an answer that takes longer than
+    /// its request's [`AnswerWait`]: see [`AnswerDeadline`].
+    pub fn with_answer_deadline(stream: S, deadline: AnswerDeadline) -> Self {
+        Self { stream: WipingBufReader::new(stream), deadline: Some(deadline) }
     }
 
     /// Ends the conversation and gives the stream back.
@@ -1309,15 +1475,42 @@ impl<S: Read + Write> Client<S> {
         self.stream.into_inner()
     }
 
+    /// Runs `exchange`, the sending of `request` and the reading of its answer, within
+    /// the request's [`AnswerWait`] when the client has a deadline.
+    fn within_deadline<T>(
+        &mut self,
+        request: &Request,
+        exchange: impl FnOnce(&mut Self) -> Result<T, CallError>,
+    ) -> Result<T, CallError> {
+        let Some((daemon, wait, clock)) = self.deadline.as_ref().and_then(|deadline| {
+            let wait = deadline.wait_for(request)?;
+            let clock = AnswerClock::start(wait, Arc::clone(&deadline.interrupt));
+            Some((deadline.daemon.clone(), wait, clock))
+        }) else {
+            return exchange(self);
+        };
+        let clock = clock?;
+        let result = exchange(self);
+        // Late is late, even when the answer slipped in as the clock ran out: the stream
+        // was interrupted either way.
+        if clock.stop() {
+            return Err(CallError::NoAnswer { daemon, waited: wait });
+        }
+        result
+    }
+
     /// Sends `request` and waits for its answer.
     ///
     /// # Errors
     ///
     /// [`CallError::Refused`] when the daemon answers with an error, so a returned
-    /// [`Response`] is never [`Response::Error`].
+    /// [`Response`] is never [`Response::Error`]. [`CallError::NoAnswer`] when the client
+    /// has an [`AnswerDeadline`] and the answer is late.
     pub fn call(&mut self, request: &Request) -> Result<Response, CallError> {
-        write_request(self.stream.get_mut(), request)?;
-        refused_as_error(read_response(&mut self.stream)?)
+        self.within_deadline(request, |client| {
+            write_request(client.stream.get_mut(), request)?;
+            refused_as_error(read_response(&mut client.stream)?)
+        })
     }
 
     /// Like [`Client::call`], offering the daemon to ask the user in this client's
@@ -1340,28 +1533,32 @@ impl<S: Read + Write> Client<S> {
     where
         S: Sync,
     {
-        write_line(
-            self.stream.get_mut(),
-            &OutgoingRequest { version: PROTOCOL_VERSION, terminal: true, request },
-        )?;
-        loop {
-            let Some(line) = read_line(&mut self.stream, MAX_RESPONSE_LENGTH, "control response")?
-            else {
-                return Err(CallError::Closed);
-            };
-            match decode_daemon_line(&line)? {
-                DaemonLine::Ask(ask) => {
-                    let stream = &self.stream;
-                    let gave_up = || !stream.buffer().is_empty() || input_pending(stream.get_ref());
-                    let reply = answer(&ask, &gave_up);
-                    // A daemon that gave up waiting has sent its response and closed the
-                    // connection; the write then fails and the read below finds the
-                    // response all the same.
-                    let _ = write_line(self.stream.get_mut(), &reply);
+        self.within_deadline(request, |client| {
+            write_line(
+                client.stream.get_mut(),
+                &OutgoingRequest { version: PROTOCOL_VERSION, terminal: true, request },
+            )?;
+            loop {
+                let Some(line) =
+                    read_line(&mut client.stream, MAX_RESPONSE_LENGTH, "control response")?
+                else {
+                    return Err(CallError::Closed);
+                };
+                match decode_daemon_line(&line)? {
+                    DaemonLine::Ask(ask) => {
+                        let stream = &client.stream;
+                        let gave_up =
+                            || !stream.buffer().is_empty() || input_pending(stream.get_ref());
+                        let reply = answer(&ask, &gave_up);
+                        // A daemon that gave up waiting has sent its response and closed
+                        // the connection; the write then fails and the read below finds
+                        // the response all the same.
+                        let _ = write_line(client.stream.get_mut(), &reply);
+                    }
+                    DaemonLine::Response(response) => return refused_as_error(Some(response)),
                 }
-                DaemonLine::Response(response) => return refused_as_error(Some(response)),
             }
-        }
+        })
     }
 
     /// Turns the connection into a subscription to the daemon's events.
@@ -2180,6 +2377,168 @@ mod tests {
         fn flush(&mut self) -> io::Result<()> {
             Ok(())
         }
+    }
+
+    /// A daemon that answers each request `delay` after it was sent, and whose reads fail
+    /// once `interrupted` is set, as a stream's do after its interrupter ran.
+    struct SlowDaemon {
+        answers: Cursor<Vec<u8>>,
+        delay: Duration,
+        sent_at: Option<std::time::Instant>,
+        interrupted: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    impl SlowDaemon {
+        fn answering(response: &Response, delay: Duration) -> Self {
+            let mut answers = Vec::new();
+            write_response(&mut answers, response).unwrap();
+            Self {
+                answers: Cursor::new(answers),
+                delay,
+                sent_at: None,
+                interrupted: Arc::default(),
+            }
+        }
+
+        /// A deadline that interrupts this daemon's stream, every bounded wait capped at
+        /// `cap`.
+        fn deadline_capped_at(&self, cap: Duration) -> AnswerDeadline {
+            let interrupted = Arc::clone(&self.interrupted);
+            AnswerDeadline {
+                cap: Some(cap),
+                ..AnswerDeadline::new(r"\\.\pipe\slow-control", move || {
+                    interrupted.store(true, std::sync::atomic::Ordering::SeqCst);
+                })
+            }
+        }
+    }
+
+    impl Read for SlowDaemon {
+        fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+            loop {
+                if self.interrupted.load(std::sync::atomic::Ordering::SeqCst) {
+                    return Err(io::Error::new(io::ErrorKind::ConnectionAborted, "interrupted"));
+                }
+                if self.sent_at.is_some_and(|sent_at| sent_at.elapsed() >= self.delay) {
+                    return self.answers.read(buffer);
+                }
+                thread::sleep(Duration::from_millis(2));
+            }
+        }
+    }
+
+    impl Write for SlowDaemon {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.sent_at.get_or_insert_with(std::time::Instant::now);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn only_requests_that_may_open_a_dialog_wait_on_a_person() {
+        for request in every_request() {
+            let expected = match request.name() {
+                "ssh-unlock"
+                | "ssh-set-policy"
+                | "reload"
+                | "vault-unlock"
+                | "vault-login"
+                | "vault-login-api-key" => AnswerWait::OnPerson,
+                "vault-items" | "vault-get" => {
+                    let asks = matches!(
+                        request,
+                        Request::VaultItems { prompt: true, .. }
+                            | Request::VaultGet { prompt: true, .. }
+                    );
+                    if asks { AnswerWait::OnPerson } else { AnswerWait::Within(QUICK_ANSWER_WAIT) }
+                }
+                "vault-sync" => AnswerWait::Within(SERVER_ANSWER_WAIT),
+                _ => AnswerWait::Within(QUICK_ANSWER_WAIT),
+            };
+            assert_eq!(request.answer_wait(), expected, "(answer wait of {request:?})");
+        }
+    }
+
+    #[test]
+    fn a_late_answer_is_given_up_on_within_the_wait_and_names_the_daemon() {
+        let daemon = SlowDaemon::answering(&Response::Stopping, Duration::from_secs(30));
+        let deadline = daemon.deadline_capped_at(Duration::from_millis(100));
+        let mut client = Client::with_answer_deadline(daemon, deadline);
+
+        let started = std::time::Instant::now();
+        let late = client.call(&Request::Status);
+        let waited = started.elapsed();
+
+        assert!(
+            waited >= Duration::from_millis(100) && waited < Duration::from_secs(5),
+            "(late answer): expected to give up after 0.1s | received: after {waited:?}"
+        );
+        let Err(error) = late else {
+            panic!("(late answer): expected NoAnswer | received: {late:?}")
+        };
+        assert_eq!(
+            error.to_string(),
+            r"(agent at \\.\pipe\slow-control): expected an answer within 0.1s | received: none; if it hangs, `chaveiro stop --force` ends it"
+        );
+    }
+
+    #[test]
+    fn an_answer_in_time_comes_back_and_leaves_the_stream_usable() {
+        let daemon = SlowDaemon::answering(&Response::Stopping, Duration::from_millis(20));
+        let deadline = daemon.deadline_capped_at(Duration::from_secs(5));
+        let mut client = Client::with_answer_deadline(daemon, deadline);
+
+        assert_eq!(client.call(&Request::Stop).unwrap(), Response::Stopping);
+        // The clock of that call is stopped: it never interrupts the stream later.
+        thread::sleep(Duration::from_millis(50));
+        let daemon = client.into_inner();
+        assert!(
+            !daemon.interrupted.load(std::sync::atomic::Ordering::SeqCst),
+            "(stream after an answer in time): expected it never interrupted"
+        );
+    }
+
+    #[test]
+    fn a_request_that_waits_on_a_person_is_never_cut_short() {
+        let unlocked =
+            Response::SshUnlocked { key: "work".into(), already: false, remaining_seconds: None };
+        let daemon = SlowDaemon::answering(&unlocked, Duration::from_millis(300));
+        let deadline = daemon.deadline_capped_at(Duration::from_millis(50));
+        let mut client = Client::with_answer_deadline(daemon, deadline);
+
+        let unlock = Request::SshUnlock { key: "work".into(), keep_for: None };
+        assert_eq!(client.call(&unlock).unwrap(), unlocked, "(answer after 0.3s, cap 0.05s)");
+    }
+
+    #[test]
+    fn a_client_without_a_deadline_waits_as_long_as_it_takes() {
+        let daemon = SlowDaemon::answering(&Response::Stopping, Duration::from_millis(150));
+        let mut client = Client::new(daemon);
+        assert_eq!(client.call(&Request::Status).unwrap(), Response::Stopping);
+    }
+
+    #[test]
+    fn a_clock_stopped_in_time_never_interrupts_and_one_run_out_says_so() {
+        let interrupts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = Arc::clone(&interrupts);
+        let interrupt: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+            counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        });
+
+        let stopped =
+            AnswerClock::start(Duration::from_millis(50), Arc::clone(&interrupt)).unwrap();
+        assert!(!stopped.stop(), "(clock stopped at once): expected it not run out");
+        thread::sleep(Duration::from_millis(150));
+        assert_eq!(interrupts.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+        let late = AnswerClock::start(Duration::from_millis(20), interrupt).unwrap();
+        thread::sleep(Duration::from_millis(200));
+        assert!(late.stop(), "(clock stopped after its wait): expected it run out");
+        assert_eq!(interrupts.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 
     fn assert_all_zero(bytes: &[u8], what: &str) {

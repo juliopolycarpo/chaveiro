@@ -221,6 +221,8 @@ impl Agent {
             }
             Some(_) => {
                 slot.retained = None;
+                drop(state);
+                self.keys_changed();
                 None
             }
             None => None,

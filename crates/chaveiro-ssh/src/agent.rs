@@ -206,6 +206,17 @@ impl State {
     }
 }
 
+/// What a sweep of expired keys did.
+struct Sweep {
+    /// When the next retained key runs out.
+    next_expiry: Option<Instant>,
+    /// Whether it wiped a key.
+    wiped: bool,
+}
+
+/// Told that the keys changed. See [`Agent::watch_keys`].
+pub type KeysWatcher = Arc<dyn Fn() + Send + Sync>;
+
 /// The SSH agent.
 pub struct Agent {
     state: Mutex<State>,
@@ -214,6 +225,9 @@ pub struct Agent {
     prompt_turn: Mutex<()>,
     // Signalled, with `state` locked, whenever a key is retained.
     retention_changed: Condvar,
+    // Called, with `state` unlocked, after a key was unlocked or locked or the key set
+    // changed. See [`Agent::watch_keys`].
+    keys_watcher: Mutex<Option<KeysWatcher>>,
     approver: Box<dyn Approver>,
     audit: Box<dyn AuditSink>,
     resolver: Box<dyn HostResolver>,
@@ -295,6 +309,7 @@ impl Agent {
             state: Mutex::new(State::default()),
             prompt_turn: Mutex::new(()),
             retention_changed: Condvar::new(),
+            keys_watcher: Mutex::new(None),
             approver,
             audit,
             resolver,
@@ -351,6 +366,23 @@ impl Agent {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    /// Calls `watcher` after each change that [`Agent::statuses`] would show: a key
+    /// unlocked, locked or run out, and a new key set. It replaces the watcher before it.
+    ///
+    /// It runs on the thread that made the change, which may be serving a signature, so
+    /// it should return at once. It may call the agent: no lock of the agent is held.
+    pub fn watch_keys(&self, watcher: KeysWatcher) {
+        *self.keys_watcher.lock().unwrap_or_else(PoisonError::into_inner) = Some(watcher);
+    }
+
+    /// Tells the watcher that the keys changed. The caller holds no lock of the agent.
+    fn keys_changed(&self) {
+        let watcher = self.keys_watcher.lock().unwrap_or_else(PoisonError::into_inner).clone();
+        if let Some(watcher) = watcher {
+            watcher();
+        }
+    }
+
     /// Replaces the key set, after a configuration load or a vault sync. A key that is in
     /// both sets, by fingerprint and kind, stays unlocked, for no longer than its new
     /// policy allows counted from now.
@@ -388,6 +420,8 @@ impl Agent {
         for fingerprint in gone {
             state.grants.revoke(&fingerprint);
         }
+        drop(state);
+        self.keys_changed();
     }
 
     /// The keys and their states.
@@ -460,6 +494,10 @@ impl Agent {
         for fingerprint in revoked {
             state.grants.revoke(&fingerprint);
         }
+        drop(state);
+        if locked > 0 {
+            self.keys_changed();
+        }
         locked
     }
 
@@ -467,7 +505,11 @@ impl Agent {
     /// caller's timer can sleep exactly that long. Retention is also checked at every use;
     /// the sweep exists so an expired key does not sit in memory until then.
     pub fn sweep(&self) -> Option<Instant> {
-        Self::sweep_locked(&mut self.state(), self.clock.now())
+        let swept = Self::sweep_locked(&mut self.state(), self.clock.now());
+        if swept.wiped {
+            self.keys_changed();
+        }
+        swept.next_expiry
     }
 
     /// Wipes expired keys, then sleeps until the next one expires, a key is retained, or
@@ -478,7 +520,16 @@ impl Agent {
     pub fn sweep_and_wait(&self, longest_wait: Duration) {
         let now = self.clock.now();
         let mut state = self.state();
-        let wait = Self::sweep_locked(&mut state, now)
+        let swept = Self::sweep_locked(&mut state, now);
+        if swept.wiped {
+            // Told without the lock, since the watcher may call the agent. The caller's
+            // loop comes back for the wait.
+            drop(state);
+            self.keys_changed();
+            return;
+        }
+        let wait = swept
+            .next_expiry
             .map_or(longest_wait, |next| next.saturating_duration_since(now).min(longest_wait));
         // The lock is released only inside the wait, so a retention applied after the
         // sweep above cannot slip by unnoticed.
@@ -489,18 +540,22 @@ impl Agent {
         );
     }
 
-    fn sweep_locked(state: &mut State, now: Instant) -> Option<Instant> {
-        let mut next: Option<Instant> = None;
+    fn sweep_locked(state: &mut State, now: Instant) -> Sweep {
+        let mut swept = Sweep { next_expiry: None, wiped: false };
         for slot in &mut state.slots {
             match slot.retained.as_ref().and_then(|retained| retained.expires_at) {
-                Some(expires_at) if expires_at <= now => slot.retained = None,
+                Some(expires_at) if expires_at <= now => {
+                    slot.retained = None;
+                    swept.wiped = true;
+                }
                 Some(expires_at) => {
-                    next = Some(next.map_or(expires_at, |next| next.min(expires_at)));
+                    swept.next_expiry =
+                        Some(swept.next_expiry.map_or(expires_at, |next| next.min(expires_at)));
                 }
                 None => {}
             }
         }
-        next
+        swept
     }
 
     /// The identities to list, in configuration order.
@@ -727,19 +782,26 @@ impl Agent {
     /// The decrypted key, if it is at hand without asking: retained and not expired, or
     /// offered by the source.
     fn ready_material(&self, entry: &Arc<KeyEntry>, now: Instant) -> Option<SecretBytes> {
-        {
+        let ran_out = {
             let mut state = self.state();
-            if let Some(slot) = state.slot_mut(entry) {
-                match &slot.retained {
+            match state.slot_mut(entry) {
+                Some(slot) => match &slot.retained {
                     Some(retained)
                         if retained.expires_at.is_none_or(|expires_at| expires_at > now) =>
                     {
                         return Some(retained.material.duplicate());
                     }
-                    Some(_) => slot.retained = None,
-                    None => {}
-                }
+                    Some(_) => {
+                        slot.retained = None;
+                        true
+                    }
+                    None => false,
+                },
+                None => false,
             }
+        };
+        if ran_out {
+            self.keys_changed();
         }
         entry.source.ready()
     }
@@ -965,6 +1027,7 @@ impl Agent {
         now: Instant,
     ) {
         let mut state = self.state();
+        let mut retained = false;
         if let Some(retain) = approved.retain
             && retain > Retention::Never
             // The key set may have been replaced while the dialog was open.
@@ -979,6 +1042,7 @@ impl Agent {
             };
             slot.retained = Some(Retained { material: approved.material.duplicate(), expires_at });
             self.retention_changed.notify_all();
+            retained = true;
         }
         if let Some(burst) = approved.burst
             && let Some(lineage) = lineage
@@ -990,6 +1054,10 @@ impl Agent {
                 now,
                 burst,
             );
+        }
+        drop(state);
+        if retained {
+            self.keys_changed();
         }
     }
 }

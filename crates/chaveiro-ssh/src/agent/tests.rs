@@ -1936,3 +1936,74 @@ fn ssh_unlock_that_the_user_does_not_finish_leaves_the_key_locked() {
         harness.agent.unlock_key("work", None, &Requester::default(), Some(&terminal), &|| true);
     assert_eq!(gone, Err(KeyUnlockRefusal::NotApproved("cancelled")));
 }
+
+/// A keys watcher that writes down, at each call, the state of every key as the agent
+/// reports it then: a watcher that reads the agent back, as the daemon's does.
+#[derive(Clone)]
+struct RecordingKeysWatcher {
+    agent: std::sync::Weak<Agent>,
+    seen: Arc<Mutex<Vec<Vec<KeyState>>>>,
+}
+
+impl RecordingKeysWatcher {
+    fn attach(agent: &Arc<Agent>) -> Self {
+        let watcher = Self { agent: Arc::downgrade(agent), seen: Arc::default() };
+        let recorder = watcher.clone();
+        agent.watch_keys(Arc::new(move || {
+            let states = recorder.agent.upgrade().map_or_else(Vec::new, |agent| {
+                agent.statuses().into_iter().map(|status| status.state).collect()
+            });
+            recorder.seen.lock().unwrap().push(states);
+        }));
+        watcher
+    }
+
+    fn take(&self) -> Vec<Vec<KeyState>> {
+        std::mem::take(&mut *self.seen.lock().unwrap())
+    }
+}
+
+#[test]
+fn the_keys_watcher_hears_each_change_after_it_is_made() {
+    let mut harness = Harness::new();
+    let watcher = RecordingKeysWatcher::attach(&harness.agent);
+    let entry =
+        harness.entry("work", "id_ed25519", policy(Gate::None, Retention::For(EIGHT_HOURS)));
+    harness.agent.replace_keys(vec![entry]);
+    assert_eq!(watcher.take(), [vec![KeyState::Locked]], "(new key set)");
+
+    let data = sshsig_data("git");
+    let mut connection = harness.local();
+    harness.approver.answer(Answer::secret(PASSPHRASE));
+    call(&mut connection, sign_request(&ed25519(), &data, 0));
+    let unlocked = KeyState::Unlocked { remaining: Some(EIGHT_HOURS) };
+    assert_eq!(watcher.take(), [vec![unlocked]], "(unlocked by a signature)");
+
+    // Signing with a key that is unlocked already changes nothing.
+    call(&mut connection, sign_request(&ed25519(), &data, 0));
+    assert!(watcher.take().is_empty(), "(signature with a retained key)");
+
+    harness.clock.advance(EIGHT_HOURS);
+    harness.agent.sweep();
+    assert_eq!(watcher.take(), [vec![KeyState::Locked]], "(ran out, swept)");
+    harness.agent.sweep();
+    assert!(watcher.take().is_empty(), "(sweep with nothing to wipe)");
+
+    // A key that runs out is noticed at its next use as well, before the sweep.
+    harness.approver.answer(Answer::secret(PASSPHRASE));
+    call(&mut connection, sign_request(&ed25519(), &data, 0));
+    harness.clock.advance(EIGHT_HOURS);
+    watcher.take();
+    harness.approver.answer(Answer::secret(PASSPHRASE));
+    call(&mut connection, sign_request(&ed25519(), &data, 0));
+    assert_eq!(
+        watcher.take(),
+        [vec![KeyState::Locked], vec![unlocked]],
+        "(ran out at its use, then unlocked again)"
+    );
+
+    assert_eq!(harness.agent.lock(None), 1);
+    assert_eq!(watcher.take(), [vec![KeyState::Locked]], "(locked)");
+    assert_eq!(harness.agent.lock(None), 0);
+    assert!(watcher.take().is_empty(), "(lock with nothing unlocked)");
+}

@@ -45,6 +45,7 @@ chaveiro gui                 Open the agent's password manager window, or bring 
 chaveiro log                 The latest entries of the audit log
 chaveiro reload              Read the configuration and the keys again
 chaveiro stop                Lock every key and stop the agent
+chaveiro stop --force        The same, and end the agent's process if it does not stop
 chaveiro autostart           Whether the agent starts at login
 chaveiro autostart enable    Start the agent at login, and now
 chaveiro autostart disable   Stop starting it at login (a running agent keeps running)
@@ -106,6 +107,51 @@ If the edit loosens a key or a setting, approve it in the chaveiro dialog.
 chaveiro: (reload): expected an approval of what it loosens in the dialog | received: the dialog was denied
 The agent keeps the configuration in force. C:\Users\ana\AppData\Roaming\chaveiro\config.toml still holds the edit: run `chaveiro reload` to be asked again, or undo it.
 ```
+
+### Stopping an agent that hangs
+
+`chaveiro stop` needs the agent to answer. `chaveiro stop --force` asks the same way, and
+ends the agent's process when the agent does not answer within 5 seconds, or says it is
+stopping and still runs 10 seconds later. An agent that stops on request stops as usual,
+keys locked first.
+
+```console
+$ chaveiro stop --force
+The agent did not answer within 5s: ended its process, pid 25204. Its keys went with it.
+```
+
+The process is the one the kernel names as the listener of the control connection
+(`GetNamedPipeServerProcessId` on Windows, `SO_PEERCRED` on Linux), held open from that
+moment so its id cannot pass to another process. Nothing the agent writes, such as a pid
+file, is trusted. The kernel completes a connection even for an agent that hangs, as long
+as the agent has a free pipe instance (Windows) or room in its socket's queue (Linux).
+
+- **Windows:** the process is ended with `TerminateProcess`, through a handle opened with
+  `PROCESS_TERMINATE | SYNCHRONIZE` only, which is what the agent's
+  [access list](security.md#the-agent-process) allows. When no pipe instance is free
+  (clients of the hung agent took them all), the command looks among your processes for
+  one running the `chaveiro-agent.exe` beside `chaveiro.exe`, by its full path. It ends
+  that process only when exactly one runs; with none or several it ends nothing and says
+  so.
+- **Linux:** `SIGTERM` first, which gives the agent the chance to lock its keys and remove
+  its sockets, then `SIGKILL` when it still runs 5 seconds later. Without a connection
+  nothing is ended: the agent hides its program from your other processes, so only its
+  name would be left to go by. The message says how to find and end it by hand.
+
+`stop --force` prints no JSON, as `stop` does not. It exits with 0 when the agent is
+gone or was not running, and with 1 when nothing could be ended.
+
+A forced end skips the agent's own shutdown. Its keys were in its memory and go with the
+process. What it leaves:
+
+- **The window** stays open and says the agent is not running; close it. The dialog, if
+  one was open, closes by itself.
+- **The sockets** on Linux stay in place, and the next agent replaces them when it starts.
+  Pipes on Windows go with the process.
+- **The WSL relay** keeps running; its connections fail until an agent runs again.
+- **The systemd unit** on Linux restarts an agent that `SIGKILL` ended (`Restart=on-failure`).
+  To keep it stopped, run `systemctl --user stop chaveiro-agent` instead.
+- **The audit log** has no `agent-stopped` lock for keys that were unlocked.
 
 ### Unlocking a key ahead
 

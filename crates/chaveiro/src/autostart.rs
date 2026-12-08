@@ -28,7 +28,7 @@ const START_INTERVAL: Duration = Duration::from_millis(100);
 ///
 /// A message naming the path where the agent was expected.
 pub fn agent_beside(executable: &Path) -> Result<PathBuf, String> {
-    let agent = executable.parent().unwrap_or(Path::new(".")).join(AGENT_FILE_NAME);
+    let agent = agent_path_beside(executable);
     if agent.is_file() {
         return Ok(agent);
     }
@@ -36,6 +36,13 @@ pub fn agent_beside(executable: &Path) -> Result<PathBuf, String> {
         "(agent program): expected {AGENT_FILE_NAME} beside chaveiro | received: no file at {}",
         agent.display()
     ))
+}
+
+/// Where the agent of this install is: in the directory of `executable`, the running
+/// `chaveiro`, whether or not a file is there.
+#[must_use]
+pub fn agent_path_beside(executable: &Path) -> PathBuf {
+    executable.parent().unwrap_or(Path::new(".")).join(AGENT_FILE_NAME)
 }
 
 /// Calls `check` up to `attempts` times, `interval` apart, until it returns true.
@@ -110,6 +117,12 @@ mod tests {
         let agent = install.0.join(AGENT_FILE_NAME);
         fs::write(&agent, b"").unwrap();
         assert_eq!(agent_beside(&install.0.join("chaveiro")), Ok(agent));
+    }
+
+    #[test]
+    fn agent_path_is_beside_the_command_even_without_a_file() {
+        let install = ScratchInstallDirectory::new("path");
+        assert_eq!(agent_path_beside(&install.0.join("chaveiro")), install.0.join(AGENT_FILE_NAME));
     }
 
     #[test]

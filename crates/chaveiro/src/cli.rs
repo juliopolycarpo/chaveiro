@@ -39,6 +39,8 @@ Commands:
   log              The latest entries of the audit log
   reload              Read the configuration and the keys again
   stop                Lock every key and stop the agent
+  stop --force        The same, and end the agent's process if it does not answer
+                      within 5s, or is still running 10s after it said it stops
   autostart           Whether the agent starts at login
   autostart enable    Start the agent at login, and now
   autostart disable   Stop starting it at login (a running agent keeps running)
@@ -57,6 +59,7 @@ Options:
                       Log in although the server offers weaker key derivation
                       settings than this device knows (vault login)
       --api-key       Log in with a personal API key instead of the email (vault login)
+      --force         End the agent's process if it does not stop when asked (stop)
   -V, --version      Print the version
   -h, --help          Print this help
 ";
@@ -154,6 +157,8 @@ pub enum Command {
     Reload,
     /// `chaveiro stop`.
     Stop,
+    /// `chaveiro stop --force`.
+    ForceStop,
     /// `chaveiro autostart [enable | disable]`.
     Autostart(AutostartAction),
 }
@@ -199,6 +204,7 @@ pub fn parse(arguments: impl IntoIterator<Item = OsString>) -> Result<Command, S
     let mut parser = lexopt::Parser::from_args(arguments);
     let mut words: Vec<String> = Vec::new();
     let (mut json, mut public, mut accept_kdf_change, mut api_key) = (false, false, false, false);
+    let mut force = false;
     let mut lines: Option<u32> = None;
     let mut keep_for: Option<String> = None;
 
@@ -210,6 +216,7 @@ pub fn parse(arguments: impl IntoIterator<Item = OsString>) -> Result<Command, S
             Long("public") => public = true,
             Long("accept-kdf-change") => accept_kdf_change = true,
             Long("api-key") => api_key = true,
+            Long("force") => force = true,
             Short('n') | Long("lines") => {
                 let value = parser.value().map_err(|_| {
                     "(--lines): expected a number after it | received: nothing".to_owned()
@@ -228,7 +235,7 @@ pub fn parse(arguments: impl IntoIterator<Item = OsString>) -> Result<Command, S
             Value(word) => words.push(word.to_string_lossy().into_owned()),
             Short(_) | Long(_) => {
                 return Err(format!(
-                    "(option): expected --json | --public | --lines <n> | --for <time> | --accept-kdf-change | --api-key | --version | --help | received: {}",
+                    "(option): expected --json | --public | --lines <n> | --for <time> | --accept-kdf-change | --api-key | --force | --version | --help | received: {}",
                     argument.unexpected()
                 ));
             }
@@ -288,6 +295,7 @@ pub fn parse(arguments: impl IntoIterator<Item = OsString>) -> Result<Command, S
         ["gui"] => Command::Gui,
         ["log"] => Command::Log { lines: lines.unwrap_or(DEFAULT_LOG_LINES), json },
         ["reload"] => Command::Reload,
+        ["stop"] if force => Command::ForceStop,
         ["stop"] => Command::Stop,
         ["autostart"] => Command::Autostart(AutostartAction::Status),
         ["autostart", "enable"] => Command::Autostart(AutostartAction::Enable),
@@ -334,6 +342,9 @@ pub fn parse(arguments: impl IntoIterator<Item = OsString>) -> Result<Command, S
     if keep_for.is_some() && !matches!(command, Command::SshUnlock { .. }) {
         return Err(option_misplaced("--for", "ssh unlock", &words));
     }
+    if force && command != Command::ForceStop {
+        return Err(option_misplaced("--force", "stop", &words));
+    }
     Ok(command)
 }
 
@@ -367,7 +378,9 @@ mod tests {
             key: "work".into(),
             keep_for: keep_for.map(str::to_owned),
         };
-        let cases: [(&[&str], Command); 35] = [
+        let cases: [(&[&str], Command); 37] = [
+            (&["stop", "--force"], Command::ForceStop),
+            (&["--force", "stop"], Command::ForceStop),
             (&["ssh", "unlock", "work"], unlock(None)),
             (&["ssh", "unlock", "work", "--for", "1h"], unlock(Some("1h"))),
             (&["--for=90m", "ssh", "unlock", "work"], unlock(Some("1h30m"))),
@@ -552,6 +565,12 @@ mod tests {
             parse_all(&["vault", "unlock", "--for", "1h"]).unwrap_err(),
             "(--for): expected it with ssh unlock | received: it with \"vault unlock\""
         );
+        assert_eq!(
+            parse_all(&["ssh", "lock", "--force"]).unwrap_err(),
+            "(--force): expected it with stop | received: it with \"ssh lock\""
+        );
+        // `stop` has no JSON output, forced or not.
+        assert!(parse_all(&["stop", "--force", "--json"]).unwrap_err().starts_with("(--json)"));
     }
 
     #[test]
@@ -578,6 +597,8 @@ mod tests {
             "log",
             "reload",
             "stop",
+            "stop --force",
+            "--force",
             "autostart",
             "autostart enable",
             "autostart disable",

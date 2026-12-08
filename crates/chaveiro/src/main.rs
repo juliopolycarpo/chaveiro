@@ -11,7 +11,7 @@ use chaveiro::api_key_input::{ApiKeyInput, read_api_key_from_terminal, read_api_
 use chaveiro::cli::{self, Command};
 use chaveiro::render::{self, Style};
 use chaveiro::terminal_prompt::TerminalPrompter;
-use chaveiro::{autostart, run};
+use chaveiro::{autostart, force_stop, run};
 use chaveiro_platform::ipc::Stream;
 use chaveiro_platform::paths::Paths;
 use chaveiro_platform::terminal::{self, ControllingTerminal};
@@ -103,6 +103,26 @@ fn main() -> ExitCode {
     let style = style_for_stdout();
     if command == Command::SshSetup {
         return print(&render::ssh_setup(style, &paths.agent));
+    }
+    if command == Command::ForceStop {
+        let access = match std::env::current_exe() {
+            Ok(executable) => force_stop::ControlChannelAccess {
+                control: paths.control.clone(),
+                agent_program: autostart::agent_path_beside(&executable),
+            },
+            Err(error) => {
+                eprintln!("chaveiro: (current executable): expected its path | received: {error}");
+                return ExitCode::FAILURE;
+            }
+        };
+        let waits = force_stop::FORCE_STOP_WAITS;
+        return match force_stop::force_stop(&access, &waits) {
+            Ok(outcome) => print(&force_stop::render_force_stop(&outcome, &waits)),
+            Err(message) => {
+                eprintln!("chaveiro: {message}");
+                ExitCode::FAILURE
+            }
+        };
     }
     if let Command::Autostart(action) = command {
         return match autostart::execute(action, &paths.control) {

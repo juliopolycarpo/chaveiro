@@ -317,6 +317,7 @@ pub fn execute<S: Read + Write + Sync>(
         | Command::Version
         | Command::SshSetup
         | Command::Autostart(_)
+        | Command::ForceStop
         | Command::VaultLoginApiKey { .. } => {
             return Err(Failure::NotForTheDaemon);
         }
@@ -1174,6 +1175,7 @@ mod tests {
             Command::Version,
             Command::SshSetup,
             Command::Autostart(AutostartAction::Enable),
+            Command::ForceStop,
         ] {
             let mut client = ScriptedDaemon::answering(&Response::Stopping);
             let failure =

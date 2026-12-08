@@ -180,13 +180,7 @@ impl Stream {
 
     pub(super) fn connect(endpoint: &Endpoint, wait: Duration) -> io::Result<Self> {
         let path = socket_path(endpoint)?;
-        let stream = connect_within(path, wait).map_err(|error| {
-            if error.kind() == io::ErrorKind::WouldBlock {
-                connect_timed_out(endpoint, wait, "its queue of connections stayed full")
-            } else {
-                error
-            }
-        })?;
+        let stream = connect_socket(path, wait)?;
         let user_id = effective_user_id();
         // Who is listening, from the kernel where it tells, else from the owner of the
         // socket file: only that user can have bound it.
@@ -240,6 +234,20 @@ impl Stream {
         // A closed or broken connection reads at once too: as the end of the stream.
         ready > 0 && poll.revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0
     }
+}
+
+/// Connects to the socket at `path`, waiting at most `wait` while the listener's queue is
+/// full; then it fails with [`io::ErrorKind::TimedOut`], naming the path and the wait.
+/// Nothing checks who listens.
+pub(super) fn connect_socket(path: &Path, wait: Duration) -> io::Result<UnixStream> {
+    connect_within(path, wait).map_err(|error| {
+        if error.kind() == io::ErrorKind::WouldBlock {
+            let endpoint = Endpoint::UnixSocket(path.to_owned());
+            connect_timed_out(&endpoint, wait, "its queue of connections stayed full")
+        } else {
+            error
+        }
+    })
 }
 
 /// Connects to the socket at `path`, waiting at most `wait` while the listener's queue is
@@ -478,6 +486,33 @@ mod tests {
             error.to_string().ends_with("received: its queue of connections stayed full"),
             "(full queue): received: {error}"
         );
+        remove(&endpoint);
+    }
+
+    #[test]
+    fn a_plain_socket_connect_gives_up_on_a_full_queue_and_names_the_socket() {
+        let endpoint = unique_endpoint("plain-full-queue");
+        let listener = Listener::bind(&endpoint).unwrap();
+        // SAFETY: the descriptor is the listener's, open and listening.
+        assert_eq!(unsafe { libc::listen(listener.listener.as_raw_fd(), 0) }, 0);
+        let path = path_of(&endpoint);
+
+        let wait = Duration::from_millis(300);
+        let mut queued = Vec::new();
+        let error = loop {
+            assert!(queued.len() < 16, "(full queue): expected a plain connect to time out");
+            match super::super::connect_unix_socket(path, wait) {
+                Ok(stream) => queued.push(stream),
+                Err(error) => break error,
+            }
+        };
+
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut, "(full queue): received: {error:?}");
+        assert!(
+            error.to_string().starts_with(&format!("(endpoint {}): expected", path.display())),
+            "(full queue): expected the socket named | received: {error}"
+        );
+        assert!(!queued.is_empty(), "(queue): expected a first connection to be queued");
         remove(&endpoint);
     }
 

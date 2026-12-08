@@ -70,19 +70,31 @@ pub fn answer_from_reply(body: &[u8]) -> SocketAnswer {
     }
 }
 
+/// What a connect to the socket that failed with `error` says: nothing listens, or, when
+/// the connect timed out, something listens and takes no connection.
+#[must_use]
+pub fn answer_to_a_failed_connect(error: &std::io::Error) -> SocketAnswer {
+    if error.kind() == std::io::ErrorKind::TimedOut {
+        SocketAnswer::Failed(error.to_string())
+    } else {
+        SocketAnswer::NotListening(error.to_string())
+    }
+}
+
 /// Connects to `socket`, asks for the agent's keys and reads the answer, waiting at most
-/// `timeout` for each step.
+/// `timeout` for each step, the connection included: a listener that hangs with its queue
+/// full gives no answer rather than a probe that never returns.
 #[cfg(unix)]
 #[must_use]
 pub fn probe_socket(socket: &std::path::Path, timeout: std::time::Duration) -> SocketAnswer {
     use std::io::Write;
-    use std::os::unix::net::UnixStream;
 
+    use chaveiro_platform::ipc::connect_unix_socket;
     use chaveiro_ssh_parse::read_frame;
 
-    let mut stream = match UnixStream::connect(socket) {
+    let mut stream = match connect_unix_socket(socket, timeout) {
         Ok(stream) => stream,
-        Err(error) => return SocketAnswer::NotListening(error.to_string()),
+        Err(error) => return answer_to_a_failed_connect(&error),
     };
     let asked = stream
         .set_read_timeout(Some(timeout))
@@ -126,6 +138,23 @@ mod tests {
         assert_eq!(
             SocketAnswer::NotListening("refused".to_owned()).to_string(),
             "nothing listens there (refused)"
+        );
+    }
+
+    #[test]
+    fn a_connect_that_timed_out_is_no_answer_and_others_are_nothing_listening() {
+        use std::io::{Error, ErrorKind};
+
+        let full = Error::new(ErrorKind::TimedOut, "its queue of connections stayed full");
+        assert_eq!(
+            answer_to_a_failed_connect(&full),
+            SocketAnswer::Failed("its queue of connections stayed full".to_owned()),
+            "(connect timed out): expected a listener that gives no answer"
+        );
+        let absent = Error::new(ErrorKind::NotFound, "No such file or directory");
+        assert_eq!(
+            answer_to_a_failed_connect(&absent),
+            SocketAnswer::NotListening("No such file or directory".to_owned())
         );
     }
 

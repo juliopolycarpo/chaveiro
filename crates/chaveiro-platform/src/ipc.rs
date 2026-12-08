@@ -162,6 +162,23 @@ impl Write for Stream {
     }
 }
 
+/// Connects to the Unix socket at `path`, waiting at most `wait` for a listener whose queue
+/// of connections is full, as one that hangs leaves it. Unlike [`Stream::connect`] it does
+/// not check who listens: for a program that probes a socket it made itself.
+///
+/// # Errors
+///
+/// [`io::ErrorKind::TimedOut`] when the listener took no connection within `wait`, naming
+/// the path; otherwise the error of `connect`, such as [`io::ErrorKind::NotFound`] or
+/// [`io::ErrorKind::ConnectionRefused`] when nothing listens.
+#[cfg(unix)]
+pub fn connect_unix_socket(
+    path: &std::path::Path,
+    wait: Duration,
+) -> io::Result<std::os::unix::net::UnixStream> {
+    unix::connect_socket(path, wait)
+}
+
 /// The error of a connection the listener at `endpoint` did not take within `wait`;
 /// `received` says what stood in the way.
 fn connect_timed_out(endpoint: &Endpoint, wait: Duration, received: &str) -> io::Error {

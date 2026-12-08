@@ -615,6 +615,21 @@ struct FilePolicyInput {
     burst: Option<bool>,
 }
 
+/// The policy of a `[keys.<name>]` file entry that sets nothing but its path.
+#[must_use]
+pub fn default_file_key_policy() -> KeyPolicy {
+    let nothing_set = FilePolicyInput {
+        gate: None,
+        retain: None,
+        max_retain: None,
+        relock_on: None,
+        origins: None,
+        prompt: None,
+        burst: None,
+    };
+    file_key_policy("keys.default", nothing_set, false, &mut Problems::default())
+}
+
 /// Builds the policy of a file key, filling the defaults of its profile.
 fn file_key_policy(
     location: &str,
@@ -733,6 +748,13 @@ origins = ["local"]
             KeySource::File { policy, .. } => policy.clone(),
             other => panic!("expected a file key | received: {other:?}"),
         }
+    }
+
+    #[test]
+    fn the_default_file_key_policy_is_what_an_entry_with_only_a_path_gets() {
+        let config: Config = "[keys.bare]\npath = \"~/.ssh/id_ed25519\"\n".parse().unwrap();
+        assert_eq!(file_policy(&config, "bare"), default_file_key_policy());
+        assert_eq!(default_file_key_policy().gate, Gate::Confirm);
     }
 
     #[test]

@@ -11,6 +11,7 @@
 //! - [`policy`]: gate, retention, origins and how a local entry tightens a synced policy.
 //! - [`policy_change`]: what a policy edit changes, and whether it loosens the key.
 //! - [`config_edit`]: a policy edit written into the configuration text, layout kept.
+//! - [`config_loosening`]: what a reload loosens beyond the policies of served keys.
 //! - [`engine`]: [`engine::decide`], the single place where "sign, ask or deny" is decided.
 //! - [`burst`]: grants behind "allow this process for 30 s".
 //! - [`refusal_pause`]: the short pause after the user refuses a dialog.
@@ -25,6 +26,7 @@ pub mod audit;
 pub mod burst;
 pub mod config;
 pub mod config_edit;
+pub mod config_loosening;
 pub mod duration;
 pub mod engine;
 pub mod policy;

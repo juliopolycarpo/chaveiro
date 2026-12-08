@@ -57,9 +57,16 @@ Refused always:
 On Windows the dialog takes the keyboard only for a request you are waiting for: the
 window in front belongs to the program that asked, to one that started it, or shows its
 console. Otherwise it opens on top and waits for a click, so a request from the background
-cannot catch what you are typing elsewhere. There is no pause for input after the dialog
-takes the keyboard: a key pressed in the instant it appears reaches it. To take the
-keyboard it presses no key: it sends one empty mouse event, which moves nothing and
+cannot catch what you are typing elsewhere. A key or click that arrives while the dialog
+is taking the keyboard could still land on its approving button, so for 400 ms after the
+window appears, anything that approves is dropped: Allow, the burst button, Save, Load,
+`Enter` on them and `Enter` in the password field. Each time the window is activated again,
+`Enter` and `Space` are held for another 400 ms; clicks are not, since a click on a window
+you can see is your answer. Deny, Cancel and `Esc` work at once, and typing is never
+swallowed. An `Enter` that comes during the hold is dropped, not kept for when it ends: a
+kept one would answer the question the moment the hold ran out, with nothing to show the
+user had seen it. A key held down since before the dialog opened does not repeat into an
+answer. To take the keyboard it presses no key: it sends one empty mouse event, which moves nothing and
 clicks nothing, and asks for the foreground. It never changes the system's foreground
 lock time-out.
 

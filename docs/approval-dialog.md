@@ -31,8 +31,17 @@ fingerprint.
 
 - `Enter` approves and `Esc` denies. On a request with a warning, `Enter` denies: approving
   takes a deliberate Tab or click.
-- A yes/no dialog ignores approval for its first 400 ms, so a key you were already pressing
-  when it opened does not answer it.
+- For 400 ms after the window appears, anything that would approve is ignored, so a key you
+  were already pressing or a click aimed at the window below does not answer it. That is
+  Allow, the burst button, Save and Load, `Enter` on any of them, and `Enter` in the
+  password field. The approving buttons look disabled until the hold ends. Deny, Cancel
+  and `Esc` work at once, and typing in the password field is never held: what you type
+  stays, and only the `Enter` that submits it is dropped, so press it again. A key held
+  down since before the dialog opened is not read as repeated `Enter` presses either.
+- Each time the window becomes the active one again, by being raised or reached with
+  Alt+Tab, `Enter` and `Space` are held for another 400 ms. Clicks are not: a click on a
+  window you can see is your answer, and a dialog opened in the background would
+  otherwise need two.
 - The window grows with its list up to the height of the screen it opens on, less a margin
   (640 px where the system does not report the screen, as on Linux). Past that the list
   scrolls inside its box, with a bar at its edge, while the question, the warning, the

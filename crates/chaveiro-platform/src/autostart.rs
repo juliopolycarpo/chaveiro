@@ -9,6 +9,9 @@
 //! - Other systems: [`io::ErrorKind::Unsupported`].
 //!
 //! Disabling removes the registration only: an agent that is running keeps running.
+//!
+//! [`systemd`] holds the general form of the Linux side, for other user services such as
+//! the WSL listener.
 
 use std::fmt;
 use std::io;
@@ -16,8 +19,32 @@ use std::path::{Path, PathBuf};
 
 #[cfg(windows)]
 mod run_key;
+pub mod systemd;
+
+/// The name of the agent's systemd user unit.
+pub const AGENT_SERVICE_NAME: &str = "chaveiro-agent.service";
+
+/// The agent's systemd user service, running `program` with no arguments.
 #[cfg(any(target_os = "linux", test))]
-mod systemd;
+pub(crate) fn agent_service(program: &Path) -> systemd::UserService {
+    systemd::UserService {
+        name: AGENT_SERVICE_NAME.to_owned(),
+        description: "chaveiro SSH agent".to_owned(),
+        program: program.to_path_buf(),
+        arguments: Vec::new(),
+        environment: Vec::new(),
+        final_exit_statuses: vec![
+            systemd::FinalExitStatus {
+                status: 2,
+                meaning: "the command line was not understood".to_owned(),
+            },
+            systemd::FinalExitStatus {
+                status: 3,
+                meaning: "another agent already serves this user".to_owned(),
+            },
+        ],
+    }
+}
 
 /// Whether the agent starts at login, and which program does.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -50,7 +77,12 @@ impl fmt::Display for AutostartState {
 pub fn status() -> io::Result<AutostartState> {
     #[cfg(target_os = "linux")]
     {
-        systemd::SystemdUserUnit::for_current_user()?.status()
+        Ok(match systemd::state(AGENT_SERVICE_NAME)? {
+            systemd::UserServiceState::Installed { program, enabled: true, .. } => {
+                AutostartState::Registered { program }
+            }
+            _ => AutostartState::NotRegistered,
+        })
     }
     #[cfg(windows)]
     {
@@ -74,7 +106,8 @@ pub fn status() -> io::Result<AutostartState> {
 pub fn enable(program: &Path) -> io::Result<()> {
     #[cfg(target_os = "linux")]
     {
-        systemd::SystemdUserUnit::for_current_user()?.enable(program)
+        // A running agent keeps its unlocked keys: it is started only when stopped.
+        systemd::install(&agent_service(program), systemd::OnInstall::StartIfStopped)
     }
     #[cfg(windows)]
     {
@@ -98,7 +131,7 @@ pub fn enable(program: &Path) -> io::Result<()> {
 pub fn disable() -> io::Result<bool> {
     #[cfg(target_os = "linux")]
     {
-        systemd::SystemdUserUnit::for_current_user()?.disable()
+        systemd::remove(AGENT_SERVICE_NAME, systemd::OnRemove::KeepRunning)
     }
     #[cfg(windows)]
     {

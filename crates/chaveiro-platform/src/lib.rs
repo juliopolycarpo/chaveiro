@@ -10,7 +10,8 @@
 //!   dumps, crash reports and other processes of the same user reading the daemon's memory.
 //! - [`process`]: starting children with the user's normal access from a hardened daemon.
 //! - [`autostart`]: starting the agent at login, with a systemd user unit on Linux and
-//!   the per-user `Run` key on Windows.
+//!   the per-user `Run` key on Windows; [`autostart::systemd`] installs other user
+//!   services the same way.
 //! - [`credentials`]: the few named secrets kept across restarts, in Credential Manager on
 //!   Windows and in private files elsewhere.
 //! - [`display`]: finding the user's display from a daemon that started before the

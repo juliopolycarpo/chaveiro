@@ -13,7 +13,7 @@
 //! across the daemon, so the pause bounds how fast any program of the user can test
 //! guesses at a passphrase or the master password through this path.
 
-use std::io::{self, BufReader};
+use std::io;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Mutex, MutexGuard, PoisonError};
@@ -25,7 +25,7 @@ use chaveiro_platform::ipc::Stream;
 use chaveiro_prompt_proto as prompt;
 use chaveiro_proto::{
     TerminalAction, TerminalAnswer, TerminalAsk, TerminalCodeSource, TerminalSecret,
-    TerminalSubject, read_terminal_answer, write_terminal_ask,
+    TerminalSubject, WipingBufReader, read_terminal_answer, write_terminal_ask,
 };
 use chaveiro_ssh::agent::{Approver, AskOutcome};
 
@@ -47,8 +47,8 @@ const WRONG_ANSWER_PAUSE: Duration = Duration::from_secs(1);
 const WRONG_ANSWER_PAUSE: Duration = Duration::from_millis(20);
 
 /// A control connection, shared between the requests it carries and the questions
-/// asked through it.
-pub(crate) type Connection = Mutex<BufReader<Stream>>;
+/// asked through it. Requests and answers may carry secrets, so its read buffer is wiped.
+pub(crate) type Connection = Mutex<WipingBufReader<Stream>>;
 
 /// The terminal of the client of one control connection, as an [`Approver`].
 pub(crate) struct ConnectionTerminal<'a> {
@@ -80,7 +80,7 @@ impl<'a> ConnectionTerminal<'a> {
         self.out_of_step.load(Ordering::SeqCst)
     }
 
-    fn connection(&self) -> MutexGuard<'_, BufReader<Stream>> {
+    fn connection(&self) -> MutexGuard<'_, WipingBufReader<Stream>> {
         self.connection.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
@@ -248,7 +248,7 @@ fn prompt_response(
 
 #[cfg(test)]
 mod tests {
-    use std::io::{BufRead, Write};
+    use std::io::{BufRead, BufReader, Write};
     use std::sync::atomic::AtomicU32;
 
     use chaveiro_platform::ipc::Listener;
@@ -308,7 +308,7 @@ mod tests {
             let listener = Listener::bind(&endpoint).unwrap();
             let client = Stream::connect(&endpoint).unwrap();
             let daemon = listener.accept().unwrap();
-            let pair = Self { daemon: Mutex::new(BufReader::new(daemon)), endpoint };
+            let pair = Self { daemon: Mutex::new(WipingBufReader::new(daemon)), endpoint };
             (pair, TerminalClient { connection: BufReader::new(client) })
         }
     }

@@ -70,8 +70,8 @@
 
 #![forbid(unsafe_code)]
 
-use std::fmt;
-use std::io::{self, BufRead, BufReader, Read, Write};
+use std::io::{self, BufRead, Read, Write};
+use std::{fmt, mem};
 
 pub use chaveiro_core::audit::{AuditAction, AuditEvent, AuditOutcome, AuditProcess, AuditRecord};
 // A client that shows records reads their `time` back with the function the daemon writes
@@ -627,8 +627,12 @@ pub struct VaultFieldValue {
 /// number, a passphrase typed in the client's terminal.
 ///
 /// The buffer is wiped when the value is dropped, and `Debug` never prints it. The JSON
-/// line it travels in is wiped by the framing of this crate; copies the JSON parser makes
-/// along the way are out of its reach.
+/// line it travels in is wiped by the framing of this crate, and so is the read buffer of
+/// [`Client`] and [`WipingBufReader`]. When the JSON string has an escape (`\"`, `\\`,
+/// `\uXXXX`), copies stay out of reach: the parser unescapes it into a scratch buffer of
+/// its own, and the messages, being tagged enums, keep that text in an owned `String`
+/// until the variant is known; both are freed unwiped. A secret without escapes is copied
+/// straight from the wiped line into this value.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct SecretText(String);
@@ -871,7 +875,7 @@ fn read_line(
     limit: usize,
     what: &str,
 ) -> io::Result<Option<Zeroizing<Vec<u8>>>> {
-    let mut line = Zeroizing::new(Vec::new());
+    let mut line = Zeroizing::new(Vec::with_capacity(LINE_CAPACITY));
     loop {
         let available = source.fill_buf()?;
         if available.is_empty() {
@@ -892,7 +896,7 @@ fn read_line(
                 line.len() + take
             )));
         }
-        line.extend_from_slice(available.get(..take).unwrap_or_default());
+        extend_wiped(&mut line, available.get(..take).unwrap_or_default());
         source.consume(take + usize::from(newline.is_some()));
         if newline.is_some() {
             return Ok(Some(line));
@@ -900,11 +904,147 @@ fn read_line(
     }
 }
 
+/// What a line buffer starts with: a status, a request or a typed secret fits, so most
+/// lines never grow.
+const LINE_CAPACITY: usize = 1024;
+
+/// Makes room for `additional` more bytes in `line`. A `Vec` that grows by itself leaves
+/// its old allocation to the allocator unwiped, so this moves the bytes to a larger buffer
+/// and wipes the old one. Returns that retired buffer, zeroed, when it grew.
+fn grow_wiped(line: &mut Vec<u8>, additional: usize) -> Option<Vec<u8>> {
+    let needed = line.len().saturating_add(additional);
+    if needed <= line.capacity() {
+        return None;
+    }
+    let mut grown = Vec::with_capacity(needed.max(line.capacity() * 2).max(LINE_CAPACITY));
+    grown.extend_from_slice(line);
+    let mut retired = mem::replace(line, grown);
+    // Only the first `len` bytes were ever written: the rest of the capacity holds nothing.
+    retired.as_mut_slice().zeroize();
+    Some(retired)
+}
+
+/// Appends `bytes` to `line`, wiping any buffer the line outgrows.
+fn extend_wiped(line: &mut Vec<u8>, bytes: &[u8]) {
+    drop(grow_wiped(line, bytes.len()));
+    line.extend_from_slice(bytes);
+}
+
+/// A line being serialized: grows without leaving copies and is wiped when dropped.
+struct WipedLineWriter {
+    line: Zeroizing<Vec<u8>>,
+}
+
+impl WipedLineWriter {
+    fn new() -> Self {
+        Self { line: Zeroizing::new(Vec::with_capacity(LINE_CAPACITY)) }
+    }
+}
+
+impl Write for WipedLineWriter {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        extend_wiped(&mut self.line, bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
 fn write_line<T: Serialize>(sink: &mut impl Write, message: &T) -> io::Result<()> {
-    let mut line = Zeroizing::new(serde_json::to_vec(message).map_err(io::Error::other)?);
-    line.push(b'\n');
-    sink.write_all(&line)?;
+    let mut writer = WipedLineWriter::new();
+    serde_json::to_writer(&mut writer, message).map_err(io::Error::other)?;
+    extend_wiped(&mut writer.line, b"\n");
+    sink.write_all(&writer.line)?;
     sink.flush()
+}
+
+/// How much a [`WipingBufReader`] reads from its stream at once.
+const READ_BUFFER_CAPACITY: usize = 8 * 1024;
+
+/// A buffered reader for connections that carry secrets. Unlike [`io::BufReader`], it wipes
+/// the bytes of its buffer as they are consumed, and the whole buffer when dropped, so a
+/// line read through it leaves no copy behind once its own buffer is wiped. Bytes read but
+/// not yet consumed (the start of the next line) stay until they are.
+#[derive(Debug)]
+pub struct WipingBufReader<S> {
+    inner: S,
+    buffer: Zeroizing<Box<[u8]>>,
+    /// The unconsumed bytes are `buffer[start..end]`.
+    start: usize,
+    end: usize,
+}
+
+impl<S> WipingBufReader<S> {
+    /// Reads from `inner`.
+    pub fn new(inner: S) -> Self {
+        Self {
+            inner,
+            buffer: Zeroizing::new(vec![0; READ_BUFFER_CAPACITY].into_boxed_slice()),
+            start: 0,
+            end: 0,
+        }
+    }
+
+    /// The stream, to write to it.
+    pub const fn get_mut(&mut self) -> &mut S {
+        &mut self.inner
+    }
+
+    /// The stream.
+    pub const fn get_ref(&self) -> &S {
+        &self.inner
+    }
+
+    /// Gives the stream back; bytes read but not consumed are wiped and lost.
+    pub fn into_inner(self) -> S {
+        self.inner
+    }
+
+    /// The bytes read from the stream and not consumed yet.
+    #[must_use]
+    pub fn buffer(&self) -> &[u8] {
+        self.buffer.get(self.start..self.end).unwrap_or_default()
+    }
+
+    /// The whole buffer, consumed or not, for tests that check what it still holds.
+    #[cfg(test)]
+    fn whole_buffer(&self) -> &[u8] {
+        &self.buffer
+    }
+}
+
+impl<S: Read> Read for WipingBufReader<S> {
+    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        let available = self.fill_buf()?;
+        let count = available.len().min(out.len());
+        if let (Some(target), Some(source)) = (out.get_mut(..count), available.get(..count)) {
+            target.copy_from_slice(source);
+        }
+        self.consume(count);
+        Ok(count)
+    }
+}
+
+impl<S: Read> BufRead for WipingBufReader<S> {
+    fn fill_buf(&mut self) -> io::Result<&[u8]> {
+        if self.start == self.end {
+            // Everything read was consumed, and so wiped: start over at the front.
+            self.start = 0;
+            self.end = 0;
+            self.end = self.inner.read(&mut self.buffer)?;
+        }
+        Ok(WipingBufReader::buffer(self))
+    }
+
+    fn consume(&mut self, amount: usize) {
+        let end = self.start.saturating_add(amount).min(self.end);
+        if let Some(consumed) = self.buffer.get_mut(self.start..end) {
+            consumed.zeroize();
+        }
+        self.start = end;
+    }
 }
 
 /// A request as it travels: the version and what the client offers, beside the request's
@@ -1104,13 +1244,13 @@ impl From<io::Error> for CallError {
 /// The client side of a control connection.
 #[derive(Debug)]
 pub struct Client<S: Read + Write> {
-    stream: BufReader<S>,
+    stream: WipingBufReader<S>,
 }
 
 impl<S: Read + Write> Client<S> {
     /// Speaks the protocol over `stream`.
     pub fn new(stream: S) -> Self {
-        Self { stream: BufReader::new(stream) }
+        Self { stream: WipingBufReader::new(stream) }
     }
 
     /// Ends the conversation and gives the stream back.
@@ -1182,7 +1322,7 @@ impl<S: Read + Write> Client<S> {
 /// A connection that receives the daemon's events. See [Events](self#events).
 #[derive(Debug)]
 pub struct Watch<S: Read + Write> {
-    stream: BufReader<S>,
+    stream: WipingBufReader<S>,
     window: bool,
 }
 
@@ -1928,6 +2068,105 @@ mod tests {
         fn flush(&mut self) -> io::Result<()> {
             Ok(())
         }
+    }
+
+    fn assert_all_zero(bytes: &[u8], what: &str) {
+        let left = bytes.iter().filter(|byte| **byte != 0).count();
+        assert_eq!(
+            left,
+            0,
+            "({what}): expected every byte wiped | received: {left} of {} bytes not zero",
+            bytes.len()
+        );
+    }
+
+    #[test]
+    fn grow_wiped_moves_the_line_and_retires_a_zeroed_buffer() {
+        let mut line = Vec::with_capacity(4);
+        line.extend_from_slice(b"hunt");
+        let retired = grow_wiped(&mut line, 3).expect("a full buffer grows");
+        assert_eq!(line, b"hunt", "(grown line): expected the same bytes | received: {line:?}");
+        assert!(line.capacity() >= LINE_CAPACITY, "capacity {} below the start", line.capacity());
+        assert_eq!(retired.len(), 4, "(retired buffer): expected its 4 bytes kept to look at");
+        assert_all_zero(&retired, "retired buffer");
+        assert!(grow_wiped(&mut line, 3).is_none(), "a buffer with room must not grow");
+    }
+
+    #[test]
+    fn extend_wiped_keeps_every_byte_across_growth() {
+        let mut line = Vec::new();
+        let chunk = [b'x'; 700];
+        for _ in 0..10 {
+            extend_wiped(&mut line, &chunk);
+        }
+        assert_eq!(line.len(), 7000, "(line length): expected 7000 | received: {}", line.len());
+        assert!(line.iter().all(|byte| *byte == b'x'), "(line): expected only x bytes");
+    }
+
+    #[test]
+    fn wiped_line_writer_writes_what_serde_json_writes() {
+        // Long enough to grow the writer past its first buffer.
+        let field = VaultFieldValue {
+            item: "Mail".into(),
+            item_id: "0f3c".into(),
+            field: "notes".into(),
+            value: SecretText::new("long secret ".repeat(400)),
+            seconds_remaining: None,
+        };
+        let response = Response::VaultField(field);
+        let mut written = Vec::new();
+        write_response(&mut written, &response).unwrap();
+        let mut expected = serde_json::to_vec(&response).unwrap();
+        expected.push(b'\n');
+        assert!(written == expected, "(written line): expected the serde_json bytes and a newline");
+    }
+
+    #[test]
+    fn wiping_reader_wipes_a_consumed_line_and_keeps_the_next() {
+        let lines = b"{\"answer\":\"secret\",\"secret\":\"hunter2\"}\n{\"answer\":\"refused\"}\n";
+        let mut reader = WipingBufReader::new(Cursor::new(lines.to_vec()));
+        let Some(TerminalAnswer::Secret { secret }) = read_terminal_answer(&mut reader).unwrap()
+        else {
+            panic!("(first answer): expected a secret");
+        };
+        assert_eq!(secret.expose(), "hunter2");
+        let first = lines.iter().position(|byte| *byte == b'\n').unwrap() + 1;
+        assert_all_zero(&reader.whole_buffer()[..first], "consumed answer in the read buffer");
+        assert_eq!(reader.buffer(), &lines[first..], "(unread bytes): expected the second line");
+        assert_eq!(read_terminal_answer(&mut reader).unwrap(), Some(TerminalAnswer::Refused));
+        assert_all_zero(reader.whole_buffer(), "read buffer after both answers");
+    }
+
+    #[test]
+    fn wiping_reader_reads_a_line_longer_than_its_buffer() {
+        let long = "y".repeat(READ_BUFFER_CAPACITY * 3);
+        let mut source = format!("{long}\n").into_bytes();
+        source.extend_from_slice(b"next\n");
+        let mut reader = WipingBufReader::new(Cursor::new(source));
+        let line = read_line(&mut reader, MAX_RESPONSE_LENGTH, "long line").unwrap().unwrap();
+        assert!(line.as_slice() == long.as_bytes(), "(long line): expected {} y bytes", long.len());
+        let next = read_line(&mut reader, MAX_RESPONSE_LENGTH, "next line").unwrap().unwrap();
+        assert_eq!(next.as_slice(), b"next");
+        assert_eq!(read_line(&mut reader, MAX_RESPONSE_LENGTH, "end").unwrap(), None);
+    }
+
+    #[test]
+    fn client_read_buffer_holds_no_revealed_secret_after_the_call() {
+        let field = VaultFieldValue {
+            item: "Mail".into(),
+            item_id: "0f3c".into(),
+            field: "password".into(),
+            value: SecretText::new("hunter2".into()),
+            seconds_remaining: None,
+        };
+        let mut client = Client::new(ScriptedDaemon::answering(&[Response::VaultField(field)]));
+        let request =
+            Request::VaultGet { item: "Mail".into(), field: "password".into(), prompt: false };
+        let Response::VaultField(released) = client.call(&request).unwrap() else {
+            panic!("(vault-get): expected a vault-field answer");
+        };
+        assert_eq!(released.value.expose(), "hunter2");
+        assert_all_zero(client.stream.whole_buffer(), "client read buffer after vault-get");
     }
 
     #[test]

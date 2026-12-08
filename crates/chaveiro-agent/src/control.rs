@@ -8,7 +8,7 @@
 //! daemon's question (see [`crate::terminal`]). One request hands a secret out,
 //! `vault-get`, and only as `[vault].cli_gate` allows.
 
-use std::io::{self, BufReader};
+use std::io;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use chaveiro_core::engine::{Prompter, Protection};
@@ -18,7 +18,7 @@ use chaveiro_platform::ipc::{Listener, Stream};
 use chaveiro_prompt_proto::KeySource;
 use chaveiro_proto::{
     ControlError, DaemonStatus, ErrorCode, Problem, Request, Response, SshKey, SshKeyPolicy,
-    SshKeySource, SshKeyState, VaultStatus, read_request, write_response,
+    SshKeySource, SshKeyState, VaultStatus, WipingBufReader, read_request, write_response,
 };
 use chaveiro_ssh::agent::{
     Approver, KeyState, KeyStatus, KeyUnlockRefusal, KeyUnlocked, Requester,
@@ -66,7 +66,7 @@ fn serve_connection(stream: Stream, state: &DaemonState) {
     // Identify the peer before anything else: the record is taken at connect time.
     let requester = stream.peer().map_or_else(|_| Requester::default(), |peer| requester_of(&peer));
     // Shared with the questions a request asks in the client's terminal.
-    let connection: Connection = Mutex::new(BufReader::new(stream));
+    let connection: Connection = Mutex::new(WipingBufReader::new(stream));
     let locked = || connection.lock().unwrap_or_else(PoisonError::into_inner);
     loop {
         let request = match read_request(&mut *locked()) {
@@ -448,7 +448,7 @@ fn ssh_key(status: &KeyStatus) -> SshKey {
 #[cfg(test)]
 mod tests {
     use std::collections::VecDeque;
-    use std::io::{BufRead, Write};
+    use std::io::{BufRead, BufReader, Write};
     use std::sync::atomic::Ordering;
     use std::time::Duration;
 

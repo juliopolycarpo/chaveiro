@@ -69,8 +69,8 @@ than it may seem:
   input, and turns echo back on whatever happens, Ctrl+C included.
 - The answer goes to the agent as one line on the control channel, which only your account
   can open. Both ends hold it in buffers that are wiped, `Debug` output shows it as
-  redacted, and it is never logged. Copies that the JSON parser and the buffered reader
-  make are out of reach, as for a field of `vault get`.
+  redacted, and it is never logged. What is left is described under
+  [The control channel](#the-control-channel).
 
 A program of yours can drive this path as well: open the control channel, offer a terminal,
 and answer the questions itself. That gives it nothing it could not already get. It has to
@@ -89,6 +89,30 @@ agent adds to that is bounded:
 While a question waits in a terminal, other questions wait behind it, dialogs included,
 until it is answered or times out. A program of yours can hold the agent up that way; it
 could also stop the agent outright.
+
+## The control channel
+
+Master passwords and passphrases typed in a terminal, the halves of a personal API key, and
+the fields `vault get` releases cross the control channel as JSON lines. On both ends:
+
+- Each line is read through a buffer that wipes the bytes it hands on, and the line is
+  collected in a buffer that is wiped when dropped. When a line outgrows that buffer, the
+  bytes move to a larger one and the old one is wiped before it is freed, so growth leaves
+  no copy behind.
+- Each line is serialized into a buffer that grows the same way and is wiped once written.
+- The secret itself is held in a value that is wiped when dropped.
+
+Some copies remain out of reach:
+
+- When the secret has a character JSON escapes (`"`, `\`, a control character), the parser
+  unescapes it into a scratch buffer of its own, and the message, a tagged enum, keeps that
+  text in a plain string until its kind is known. Both are freed without being wiped. A
+  secret without such characters is copied straight from the wiped line.
+- The bytes of the next line that were read along with the current one stay in the read
+  buffer until that line is read.
+- The operating system keeps its own copy in the socket or pipe buffer until it is read,
+  and the allocator may keep freed memory around until it is reused. Memory of the
+  `chaveiro` command and the window is not pinned out of swap.
 
 ## The agent process
 

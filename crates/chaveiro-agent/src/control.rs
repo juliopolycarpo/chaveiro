@@ -2331,29 +2331,44 @@ mod tests {
     fn a_watcher_that_stops_reading_loses_its_connection_within_a_few_seconds() {
         let sandbox = Sandbox::new("control-watch-stuck", &config_with_key("work"));
         let daemon = Daemon::start_with(&sandbox.options, scripted(PASSPHRASE_SCRIPT)).unwrap();
-        let mut stuck = subscribed_and_never_read(&sandbox);
-
-        // Publish more than the connection buffers hold, in small batches so that the
-        // forwarding thread keeps up until the buffer is full. The hub drops a subscriber
-        // whose queue is full, and that happens only once the thread is blocked in a write.
         let hub = daemon.events();
-        let (mut published, give_up) = (0_u32, std::time::Instant::now() + Duration::from_secs(60));
-        while hub.held() > 0 {
-            assert!(
-                std::time::Instant::now() < give_up,
-                "(buffer): expected it full after {published} events | received: still draining"
-            );
-            for _ in 0..8 {
-                hub.publish(&Event::SshKeys);
-                published += 1;
+
+        // Publish more than the connection buffers hold, a few at a time so that the
+        // forwarding thread keeps up until the buffer is full. The hub drops a subscriber
+        // whose queue is full, and that should happen only once the thread is blocked in a
+        // write. On a busy machine the thread can also fall behind before that, which
+        // proves nothing: that attempt is thrown away and a new connection tried.
+        let fill_until_dropped = || {
+            let stuck = subscribed_and_never_read(&sandbox);
+            let give_up = std::time::Instant::now() + Duration::from_secs(60);
+            let mut published = 0_u32;
+            while hub.held() > 0 {
+                assert!(
+                    std::time::Instant::now() < give_up,
+                    "(buffer): expected it full after {published} events | received: still \
+                     draining"
+                );
+                for _ in 0..4 {
+                    hub.publish(&Event::SshKeys);
+                    published += 1;
+                }
+                std::thread::sleep(Duration::from_millis(1));
             }
-            std::thread::sleep(Duration::from_millis(1));
-        }
-        assert!(
-            published > 100,
-            "(buffer): expected more than 100 events to fill it | received: {published}, the \
-             subscriber was dropped before the connection was blocked"
-        );
+            (stuck, published)
+        };
+        let mut attempts = Vec::new();
+        let (mut stuck, published) = loop {
+            let (stuck, published) = fill_until_dropped();
+            if published > 100 {
+                break (stuck, published);
+            }
+            attempts.push(published);
+            assert!(
+                attempts.len() < 5,
+                "(buffer): expected more than 100 events to fill it | received: {attempts:?} in \
+                 five attempts, the subscriber was dropped before the connection was blocked"
+            );
+        };
 
         // The thread is blocked now. The daemon ends the connection by itself: writing to
         // it fails once the daemon has closed its end.

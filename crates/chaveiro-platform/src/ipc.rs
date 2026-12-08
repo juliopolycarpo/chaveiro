@@ -82,6 +82,14 @@ impl Stream {
         self.inner.peer_has_hung_up()
     }
 
+    /// Whether a read would return at once: bytes are waiting, or the other end closed
+    /// the connection or broke it. A conversation that also watches a clock polls this
+    /// instead of blocking in a read.
+    #[must_use]
+    pub fn input_waiting(&self) -> bool {
+        self.inner.input_waiting()
+    }
+
     /// A handle that ends this stream's I/O from another thread. See [`Interrupter`].
     ///
     /// # Errors
@@ -250,6 +258,26 @@ pub(crate) mod tests {
         assert!(!server.peer_has_hung_up());
         drop(client);
         wait_until("the server to see the client gone", || server.peer_has_hung_up());
+        remove(&endpoint);
+    }
+
+    #[test]
+    fn input_waiting_is_seen_without_reading_and_so_is_a_hang_up() {
+        let endpoint = unique_endpoint("waiting");
+        let listener = Listener::bind(&endpoint).unwrap();
+        let mut client = Stream::connect(&endpoint).unwrap();
+        let mut server = listener.accept().unwrap();
+
+        assert!(!server.input_waiting(), "(silent client): expected nothing waiting");
+        client.write_all(b"x").unwrap();
+        wait_until("the byte to be waiting", || server.input_waiting());
+        let mut byte = [0_u8; 1];
+        server.read_exact(&mut byte).unwrap();
+        assert!(!server.input_waiting(), "(after the read): expected nothing waiting");
+
+        drop(client);
+        wait_until("the hang-up to read at once", || server.input_waiting());
+        assert_eq!(server.read(&mut byte).unwrap(), 0, "(closed client): expected end of stream");
         remove(&endpoint);
     }
 

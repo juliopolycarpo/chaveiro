@@ -336,6 +336,23 @@ impl Stream {
                 Some(ERROR_BROKEN_PIPE | ERROR_PIPE_NOT_CONNECTED)
             )
     }
+
+    pub(super) fn input_waiting(&self) -> bool {
+        let mut available = 0_u32;
+        // SAFETY: as in `peer_has_hung_up`: only the count of waiting bytes is written.
+        let ok = unsafe {
+            PeekNamedPipe(
+                self.pipe.as_raw_handle(),
+                ptr::null_mut(),
+                0,
+                ptr::null_mut(),
+                &raw mut available,
+                ptr::null_mut(),
+            )
+        };
+        // A pipe that cannot be peeked is closed or broken, and a read says which at once.
+        ok == 0 || available > 0
+    }
 }
 
 /// Refuses a pipe created by anyone but the current user.

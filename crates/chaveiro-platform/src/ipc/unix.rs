@@ -211,6 +211,16 @@ impl Stream {
         // writing side after sending a request is still waiting for the reply.
         ready > 0 && poll.revents & (libc::POLLHUP | libc::POLLERR) != 0
     }
+
+    pub(super) fn input_waiting(&self) -> bool {
+        let mut poll =
+            libc::pollfd { fd: self.stream.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+        // SAFETY: `poll` points to one valid pollfd for the duration of the call, and a
+        // zero timeout returns at once.
+        let ready = unsafe { libc::poll(&raw mut poll, 1, 0) };
+        // A closed or broken connection reads at once too: as the end of the stream.
+        ready > 0 && poll.revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0
+    }
 }
 
 #[derive(Debug)]

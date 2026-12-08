@@ -81,6 +81,11 @@ pub const UNLOCK_NOTICE: &str = "Type the master password in the chaveiro dialog
 pub const LOGIN_NOTICE: &str = "Type the master password in the chaveiro dialog. \
                                 It asks for a code next if the account needs one.";
 
+/// What `chaveiro reload` says before it asks: the agent opens its dialog only when the
+/// edit loosens something, and the command cannot know beforehand whether it does.
+pub const RELOAD_NOTICE: &str =
+    "If the edit loosens a key or a setting, approve it in the chaveiro dialog.";
+
 /// Answers the agent's questions in the terminal: see [`Client::call_answering`].
 pub struct TerminalAnswerer<'a, S> {
     /// Whether a read of the connection would return at once, which while a question is
@@ -302,7 +307,10 @@ pub fn execute<S: Read + Write + Sync>(
             Request::VaultGet { item: item.clone(), field: field.clone(), prompt: true }
         }
         Command::Log { lines, .. } => Request::AuditTail { limit: *lines },
-        Command::Reload => Request::Reload,
+        Command::Reload => {
+            notice(RELOAD_NOTICE);
+            Request::Reload
+        }
         Command::Stop => Request::Stop,
         Command::Gui => Request::OpenWindow,
         Command::Help
@@ -1130,6 +1138,24 @@ mod tests {
         ));
         let failure = run(&Command::SshLock { key: Some("wrok".into()) }, &refused).unwrap_err();
         assert_eq!(failure.to_string(), "(key): expected one of: work | received: \"wrok\"");
+    }
+
+    #[test]
+    fn reload_says_where_a_loosening_edit_is_approved_and_prints_a_refusal_whole() {
+        let (result, _, notices) =
+            converse(&Command::Reload, &[Response::Reloaded { keys: 1, problems: Vec::new() }]);
+        assert_eq!(result.unwrap(), "Configuration reloaded: 1 key served.\n");
+        assert_eq!(notices, [RELOAD_NOTICE]);
+
+        let refused = "(reload): expected an approval of what it loosens in the dialog | \
+                       received: the dialog was denied\nThe agent keeps the configuration in force.";
+        let (result, _, _) = converse(
+            &Command::Reload,
+            &[Response::Error(
+                ControlError::new(ErrorCode::NotApproved, refused).with_reason("user-denied"),
+            )],
+        );
+        assert_eq!(result.unwrap_err().to_string(), refused);
     }
 
     #[test]

@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 //! The daemon against a real Vaultwarden, through the vault client it ships with: a
-//! login, a signature with a vault key, a sync, a lock and a logout, and the items read
-//! one field at a time. It runs only when
+//! login, a signature with a vault key, a sync, a lock and a logout, the items read one
+//! field at a time, and a login created, edited and trashed. It runs only when
 //! `CHAVEIRO_TEST_VAULTWARDEN_URL` is set (see
 //! `crates/chaveiro-vault/tests/vaultwarden/README.md`) and prints a note otherwise.
 
@@ -25,8 +25,8 @@ use chaveiro_platform::ipc::Stream;
 use chaveiro_platform::paths::{Paths, System};
 use chaveiro_prompt_proto as prompt;
 use chaveiro_proto::{
-    CallError, Client, ErrorCode, Request, Response, SecretText, VaultItem, VaultItemType,
-    VaultLoginMethod, VaultState, VaultStatus,
+    CallError, Client, ErrorCode, Request, Response, SecretText, VaultCustomField, VaultItem,
+    VaultItemType, VaultLogin, VaultLoginChanges, VaultLoginMethod, VaultState, VaultStatus,
 };
 use chaveiro_ssh::agent::{Approver, AskOutcome};
 use chaveiro_ssh::key::PublicKeyInfo;
@@ -337,6 +337,76 @@ fn the_items_of_the_vault_are_listed_and_read_one_field_at_a_time() {
     assert!(get("deploy", "public-key").value.expose().starts_with("ssh-ed25519 "));
     let audit = sandbox.audit();
     assert!(!audit.contains("correct horse"), "(audit): expected no secret | received: {audit}");
+}
+
+#[test]
+fn a_login_created_over_the_control_channel_reads_back_and_goes_to_the_trash() {
+    let Some(url) = seed::server_url() else { return };
+    let seeded = seed::register(&url);
+    let config = format!("[vault]\nserver = \"{url}\"\nemail = \"{}\"\n", seeded.email);
+    let sandbox = Sandbox::new(&config);
+    let user = TypesTheMasterPassword(seeded.password.clone());
+    let replacements = Replacements { approver: Some(Box::new(user)), ..Replacements::default() };
+    let _daemon = Daemon::start_replacing(&sandbox.options, replacements).unwrap();
+    let mut control = sandbox.control();
+    vault_of(control.call(&Request::VaultLogin { email: None, accept_kdf_change: false }));
+    let mut written = |request: &Request| match control.call(request) {
+        Ok(Response::VaultWritten(written)) => written,
+        other => panic!("({}): expected vault-written | received: {other:?}", request.name()),
+    };
+
+    let login = VaultLogin {
+        name: "Mail".into(),
+        username: Some("ana".into()),
+        password: Some(SecretText::new("correct horse".into())),
+        uris: vec!["https://mail.example.com".into()],
+        fields: vec![VaultCustomField {
+            name: "pin".into(),
+            value: SecretText::new("4729".into()),
+            hidden: Some(true),
+        }],
+        ..VaultLogin::default()
+    };
+    let created = written(&Request::VaultCreateLogin { login });
+    assert_eq!((created.item.as_str(), created.sync_problem.as_deref()), ("Mail", None));
+
+    let changes =
+        VaultLoginChanges { username: Some("ana.new".into()), ..VaultLoginChanges::default() };
+    let edited = written(&Request::VaultEditLogin { item: "mail".into(), changes });
+    assert_eq!(edited.item_id, created.item_id);
+
+    let mut control = sandbox.control();
+    let mut get = |item: &str, field: &str| match control.call(&Request::VaultGet {
+        item: item.into(),
+        field: field.into(),
+        prompt: true,
+    }) {
+        Ok(Response::VaultField(value)) => value,
+        other => panic!("({item} {field}): expected the field | received: {other:?}"),
+    };
+    assert_eq!(get("Mail", "password").value.expose(), "correct horse");
+    assert_eq!(get(&created.item_id, "username").value.expose(), "ana.new");
+    assert_eq!(get("Mail", "pin").value.expose(), "4729");
+
+    let mut control = sandbox.control();
+    let trashed = match control.call(&Request::VaultTrash { item: created.item_id.clone() }) {
+        Ok(Response::VaultWritten(written)) => written,
+        other => panic!("(vault-trash): expected vault-written | received: {other:?}"),
+    };
+    assert_eq!(trashed.item, "Mail");
+    let Response::VaultItems { items } =
+        control.call(&Request::VaultItems { search: None, prompt: true }).unwrap()
+    else {
+        panic!("expected the items");
+    };
+    assert!(items.is_empty(), "(after the trash): expected no item listed | received: {items:?}");
+
+    let audit = sandbox.audit();
+    let writes = audit.lines().filter(|line| line.contains(r#""action":"write""#)).count();
+    assert_eq!(writes, 3, "(audit): expected a record per write | received: {audit}");
+    for secret in ["correct horse", "4729", seeded.password.as_str()] {
+        assert!(!audit.contains(secret), "(audit): expected no secret | received: {audit}");
+    }
 }
 
 /// The credentials the daemon of `sandbox` stored for its vault, by name. On Linux and

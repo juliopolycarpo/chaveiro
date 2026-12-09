@@ -23,7 +23,9 @@ pub use chaveiro_proto::VaultWarning;
 use chaveiro_ssh::agent::KeyEntry;
 use chaveiro_ssh::key::{KeySource, PublicKeyInfo, UnlockError, private_key_from_openssh_text};
 pub use chaveiro_vault::account::LoginMethod;
+pub use chaveiro_vault::account::VaultWrite;
 pub use chaveiro_vault::api::ApiKey;
+pub use chaveiro_vault::model::LoginItem;
 use chaveiro_vault::model::{FieldSummary, ItemType, SecretField};
 use zeroize::Zeroizing;
 
@@ -33,6 +35,7 @@ pub mod client;
 pub(crate) mod commands;
 pub(crate) mod items;
 pub(crate) mod login;
+pub(crate) mod write;
 
 /// Why the private key of an SSH key item is never read out of the vault.
 pub(crate) const PRIVATE_KEY_REFUSAL: &str = "(vault field): expected a field other than the \
@@ -131,6 +134,15 @@ pub struct VaultItem {
     pub folder: Option<String>,
     /// The secrets that hold a value, custom fields included. Never the values.
     pub stored_secrets: Vec<SecretField>,
+    /// The organization that owns the item; `None` for a personal item.
+    pub organization_id: Option<String>,
+    /// Why the account would refuse to change the item's content, in `expected |
+    /// received` words; `None` when it would not. Whether the content reads back is
+    /// [`VaultAccount::login_item`]'s to say.
+    pub edit_refusal: Option<String>,
+    /// Why the account would refuse to move the item to the trash; `None` when it would
+    /// not.
+    pub trash_refusal: Option<String>,
 }
 
 /// One secret of an item, decrypted for [`VaultAccount::reveal`].
@@ -354,6 +366,110 @@ impl fmt::Debug for PendingApiKeyLogin {
 /// account, so the account is free while the server answers.
 pub type VaultFetch = Box<dyn FnOnce() -> FetchedVault + Send>;
 
+/// Why a write to the vault did not go through. Never carries a secret.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WriteError {
+    /// The item changed on the server since this device last synced. Nothing was
+    /// overwritten.
+    Conflict(String),
+    /// The item is gone from the server, or from the device since the write was asked
+    /// for: trashed, or removed by a sync.
+    ItemMissing(String),
+    /// The vault is not unlocked: it was locked or logged out since the write was asked
+    /// for.
+    NotUnlocked(String),
+    /// The client does not write this: an organization item, another kind of item, an
+    /// account whose items are sealed blobs, an empty name.
+    Refused(String),
+    /// The server ended the session: a login comes first.
+    LoginRequired(String),
+    /// Anything else, in words that name what was expected and what was found. A
+    /// transport error after the request went out does not prove the write failed.
+    Unavailable(String),
+}
+
+impl fmt::Display for WriteError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Conflict(reason)
+            | Self::ItemMissing(reason)
+            | Self::NotUnlocked(reason)
+            | Self::Refused(reason)
+            | Self::LoginRequired(reason)
+            | Self::Unavailable(reason) => f.write_str(reason),
+        }
+    }
+}
+
+impl std::error::Error for WriteError {}
+
+/// What the network half of a write brought back: the server's answer and the sync after
+/// it. Only the account that started the write knows what is inside.
+pub struct SentWrite(Box<dyn Any + Send>);
+
+impl SentWrite {
+    /// Wraps what an account's own send returned.
+    #[must_use]
+    pub fn new<T: Any + Send>(sent: T) -> Self {
+        Self(Box::new(sent))
+    }
+
+    /// What is inside, when it is a `T`.
+    #[must_use]
+    pub fn into_inner<T: Any>(self) -> Option<T> {
+        self.0.downcast().ok().map(|sent| *sent)
+    }
+}
+
+impl fmt::Debug for SentWrite {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SentWrite").finish_non_exhaustive()
+    }
+}
+
+/// The network half of a write, from [`VaultAccount::start_write`]. It runs without the
+/// account, so signatures go on while the server answers.
+pub type WriteSend = Box<dyn FnOnce() -> SentWrite + Send>;
+
+/// A write the server took, from [`VaultAccount::finish_write`].
+#[derive(Debug)]
+pub struct WriteDone {
+    /// The item's id: the new one, for a create.
+    pub item_id: String,
+    /// The sync that followed, with warnings as [`VaultAccount::finish_sync`] returns
+    /// them. The write stands even when the sync failed.
+    pub synced: Result<Vec<VaultWarning>, SyncError>,
+}
+
+/// What [`VaultService::write`] is asked to do. An edit is a function of the item as the
+/// account holds it when the write starts, so it never works from an older copy.
+pub enum PlannedWrite<'a> {
+    /// Create this login item.
+    Create(&'a LoginItem),
+    /// Replace login item `id` with what `change` makes of its content.
+    Edit {
+        /// The item.
+        id: &'a str,
+        /// The change, applied to the item's content.
+        change: &'a dyn Fn(LoginItem) -> Result<LoginItem, WriteError>,
+    },
+    /// Move item `id` to the trash.
+    Trash {
+        /// The item.
+        id: &'a str,
+    },
+}
+
+/// A write the server took, as [`VaultService::write`] reports it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Written {
+    /// The item's id: the new one, for a create.
+    pub item_id: String,
+    /// Why this device does not show the write yet, when the sync after it did not go
+    /// through.
+    pub sync_problem: Option<String>,
+}
+
 /// What changed about the vault.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VaultChange {
@@ -472,6 +588,19 @@ pub trait VaultAccount: Send {
     /// Checks what the network half of a sync brought back and makes it the vault.
     /// Returns warnings as [`VaultAccount::unlock`] does.
     fn finish_sync(&mut self, fetched: FetchedVault) -> Result<Vec<VaultWarning>, SyncError>;
+
+    /// The content of login item `item_id`, secrets included, as an edit starts from it.
+    /// Needs an unlocked vault.
+    fn login_item(&self, item_id: &str) -> Result<LoginItem, VaultError>;
+
+    /// Encrypts `write` under the unlocked keys and returns its network half, which sends
+    /// it and syncs. Run that without the account, then hand what it returns to
+    /// [`VaultAccount::finish_write`].
+    fn start_write(&mut self, write: VaultWrite<'_>) -> Result<WriteSend, WriteError>;
+
+    /// Takes what the network half of a write brought back and applies the sync after it
+    /// as [`VaultAccount::finish_sync`] does.
+    fn finish_write(&mut self, sent: SentWrite) -> Result<WriteDone, WriteError>;
 }
 
 /// The warnings that hold for the account, out of what its logins, unlocks and syncs
@@ -526,6 +655,13 @@ struct LockRequests {
 /// Lock order: `login_turn` or `sync_turn` first, then `account`, then the small locks
 /// (`lock_requests`, `warnings`, `sync_problem`, `last_used`). A turn is never taken while the account is
 /// held, and the two turns are never held together.
+///
+/// A write takes `sync_turn`, as a sync does, because a write ends with a sync. Two of
+/// them on the network at once would each start from the same account; the first to
+/// finish changes it, and the other's sync is then refused as stale, so the device would
+/// not show a write the server took. Both would also renew the session from the same
+/// refresh token, which the server may rotate. No dialog is open while the turn is held:
+/// the handlers ask first, then write.
 pub struct VaultService {
     account: Mutex<Box<dyn VaultAccount>>,
     /// Told after every change of state. Whoever listens rebuilds the key list, which
@@ -660,6 +796,87 @@ impl VaultService {
         self.kept_warnings().take(reported);
         drop(account);
         Ok(())
+    }
+
+    /// Writes to the vault, then syncs. The account is held only to start and to finish,
+    /// as in [`VaultService::sync`], and the write waits for a sync on the network and
+    /// takes its turn (see the lock order on [`VaultService`]).
+    ///
+    /// The vault has to be unlocked when the write starts. An edit reads the item's
+    /// content then, under the account. A sync after the write that does not go through
+    /// leaves the write standing; [`Written::sync_problem`] says why, and
+    /// [`VaultService::sync_problem`] too unless a lock or other change came first.
+    pub fn write(&self, plan: &PlannedWrite<'_>) -> Result<Written, WriteError> {
+        let _turn = self.sync_turn.lock().unwrap_or_else(PoisonError::into_inner);
+        let send = {
+            let mut account = self.account();
+            let state = account.state();
+            if !state.is_unlocked() {
+                return Err(WriteError::NotUnlocked(not_unlocked_for_write(&state)));
+            }
+            // The user approved a write to an item the device listed; a trash or a sync
+            // since may have taken it away.
+            if let PlannedWrite::Edit { id, .. } | PlannedWrite::Trash { id } = plan
+                && !account.items().is_ok_and(|items| items.iter().any(|item| item.id == *id))
+            {
+                return Err(WriteError::ItemMissing(format!(
+                    "(vault item {id}): expected it in the vault | received: none; it went to \
+                     the trash or a sync removed it since the write was asked for"
+                )));
+            }
+            match plan {
+                PlannedWrite::Create(item) => account.start_write(VaultWrite::CreateLogin(item))?,
+                PlannedWrite::Edit { id, change } => {
+                    let current = account.login_item(id).map_err(|error| match error {
+                        VaultError::WrongPassword => WriteError::Unavailable(error.to_string()),
+                        VaultError::Unavailable(reason) => WriteError::Refused(reason),
+                    })?;
+                    // Wiped when dropped, at the end of this block: the encrypted request
+                    // is all the network half takes.
+                    let edited = change(current)?;
+                    account.start_write(VaultWrite::UpdateLogin { id, item: &edited })?
+                }
+                PlannedWrite::Trash { id } => account.start_write(VaultWrite::Trash { id })?,
+            }
+        };
+        let sent = send();
+        let done = {
+            let mut account = self.account();
+            let done = account.finish_write(sent);
+            // Kept under the account, as in `sync_once`.
+            if let Ok(WriteDone { synced: Ok(reported), .. }) = &done {
+                self.kept_warnings().take(reported.clone());
+            }
+            done
+        };
+        let done = match done {
+            Ok(done) => done,
+            Err(WriteError::LoginRequired(reason)) => {
+                // The account now needs a login to sync, as after a sync the server refused.
+                self.set_sync_problem(Some(reason.clone()));
+                self.announce(VaultChange::SyncFailed);
+                return Err(WriteError::LoginRequired(reason));
+            }
+            Err(error) => return Err(error),
+        };
+        self.mark_used();
+        let sync_problem = match done.synced {
+            Ok(_) => {
+                self.set_sync_problem(None);
+                self.announce(VaultChange::Replaced);
+                None
+            }
+            // Nothing failed: a lock or another change came first, and the next sync
+            // brings the write.
+            Err(SyncError::Superseded(reason)) => Some(reason),
+            Err(error) => {
+                let reason = error.to_string();
+                self.set_sync_problem(Some(reason.clone()));
+                self.announce(VaultChange::SyncFailed);
+                Some(reason)
+            }
+        };
+        Ok(Written { item_id: done.item_id, sync_problem })
     }
 
     /// The state the account is in.
@@ -859,6 +1076,16 @@ impl VaultService {
         self.account().items()
     }
 
+    /// Checks that login `item_id` reads back as the content an edit starts from, as
+    /// [`VaultAccount::login_item`], so an edit it would refuse is refused before the user
+    /// is asked. The content read is wiped at once.
+    ///
+    /// # Errors
+    /// Why it does not read back.
+    pub fn check_readable_login(&self, item_id: &str) -> Result<(), VaultError> {
+        self.account().login_item(item_id).map(drop)
+    }
+
     /// One secret of item `item_id`, as [`VaultAccount::reveal`]; an empty value counts
     /// as none. Never the private key of an SSH key item: that one is used through the
     /// agent, under the key's own gate, and reading it would go around that gate.
@@ -921,6 +1148,16 @@ fn not_unlocked_for_sync(state: &VaultState) -> String {
         VaultState::Unlocked { .. } => "unlocked",
     };
     format!("(sync): expected the account unlocked | received: {received}")
+}
+
+/// What a write says of an account that is not unlocked when it starts.
+fn not_unlocked_for_write(state: &VaultState) -> String {
+    let received = match state {
+        VaultState::LoggedOut { .. } => "logged out; `chaveiro vault login` first",
+        VaultState::Locked { .. } => "locked; `chaveiro vault unlock` first",
+        VaultState::Unlocked { .. } => "unlocked",
+    };
+    format!("(vault write): expected the account unlocked | received: {received}")
 }
 
 fn effective_policy(carried: Option<KeyPolicy>, tighten: &PolicyOverride) -> KeyPolicy {
@@ -1135,6 +1372,7 @@ pub(crate) mod tests {
     use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
     use chaveiro_core::policy::{Gate, OriginRule, Retention};
+    use chaveiro_vault::model::{CustomField, CustomValue, FieldKind, LoginUri};
 
     use super::*;
 
@@ -1291,6 +1529,9 @@ pub(crate) mod tests {
             folder: None,
             // The fake fills it in from the secrets the item is given.
             stored_secrets: Vec::new(),
+            organization_id: None,
+            edit_refusal: None,
+            trash_refusal: None,
         }
     }
 
@@ -1310,6 +1551,13 @@ pub(crate) mod tests {
         network: Mutex<()>,
         /// The next sync finds new key derivation settings and takes them.
         kdf_change_at_sync: AtomicBool,
+        /// What the next writes fail with; `None` takes them.
+        write_failure: Mutex<Option<WriteError>>,
+        /// The writes the server took, as `create <name>`, `update <id>`, `trash <id>`.
+        writes: Mutex<Vec<String>>,
+        /// The contents of the logins the server took, by id, secrets included, so a test
+        /// can see what was sent.
+        written_logins: Mutex<BTreeMap<String, LoginItem>>,
     }
 
     impl FakeVaultServer {
@@ -1359,6 +1607,45 @@ pub(crate) mod tests {
             self.logins_started.load(Ordering::Relaxed)
         }
 
+        /// Makes the next writes fail as the server answers an update of an item that
+        /// changed since the device last synced.
+        pub(crate) fn answer_writes_with_a_conflict(&self) {
+            *self.write_failure.lock().unwrap() = Some(WriteError::Conflict(
+                "(item login-1): expected the revision this device last synced | received: a \
+                 newer one on the server; nothing overwritten, sync and edit again"
+                    .into(),
+            ));
+        }
+
+        /// Makes the next writes fail as for an item deleted on the server.
+        pub(crate) fn answer_writes_as_item_missing(&self) {
+            *self.write_failure.lock().unwrap() = Some(WriteError::ItemMissing(
+                "(vault write): expected item login-1 on the server | received: none; it was \
+                 deleted elsewhere, sync and try again"
+                    .into(),
+            ));
+        }
+
+        /// Makes the next writes fail as the client refuses an account whose items are
+        /// sealed blobs.
+        pub(crate) fn refuse_writes(&self) {
+            *self.write_failure.lock().unwrap() = Some(WriteError::Refused(
+                "(vault write): expected an account whose items are written field by field \
+                 (security version below 2) | received: security version 2"
+                    .into(),
+            ));
+        }
+
+        /// The writes the server took, as `create <name>`, `update <id>`, `trash <id>`.
+        pub(crate) fn writes(&self) -> Vec<String> {
+            self.writes.lock().unwrap().clone()
+        }
+
+        /// The content of login `id` as the latest write sent it.
+        pub(crate) fn written_login(&self, id: &str) -> Option<LoginItem> {
+            self.written_logins.lock().unwrap().get(id).cloned()
+        }
+
         /// What a login's network calls take: counted, then held while a test holds the
         /// network.
         fn answer_login(&self) {
@@ -1372,6 +1659,108 @@ pub(crate) mod tests {
         generation: u32,
         outcome: Result<Option<Vec<FakeItem>>, SyncError>,
         kdf_changed: bool,
+    }
+
+    /// A write the fake's server is asked for.
+    enum FakeWriteRequest {
+        Save { id: Option<String>, item: LoginItem },
+        Trash { id: String },
+    }
+
+    /// What the network half of the fake's write brings back.
+    struct FakeSentWrite {
+        request: FakeWriteRequest,
+        written: Result<String, WriteError>,
+        /// The sync after a write the server took.
+        fetched: Option<FakeFetched>,
+    }
+
+    /// A login as the fake keeps it: what a list shows, and its secrets.
+    fn fake_login(id: &str, login: &LoginItem) -> FakeSecretItem {
+        let mut secrets = Vec::new();
+        let mut keep = |field, value: Option<&str>| {
+            if let Some(value) = value.filter(|value| !value.is_empty()) {
+                secrets.push((field, value.to_owned()));
+            }
+        };
+        keep(SecretField::Password, login.password.as_deref().map(String::as_str));
+        keep(SecretField::Totp, login.totp.as_deref().map(String::as_str));
+        keep(SecretField::Notes, login.notes.as_deref().map(String::as_str));
+        let mut custom_fields = Vec::new();
+        for (index, field) in login.fields.iter().enumerate() {
+            let (kind, value) = match &field.value {
+                CustomValue::Text(text) => (FieldKind::Text, text.clone().unwrap_or_default()),
+                CustomValue::Hidden(text) => (
+                    FieldKind::Hidden,
+                    text.as_ref().map(|text| String::from(text.as_str())).unwrap_or_default(),
+                ),
+                CustomValue::Boolean(flag) => {
+                    (FieldKind::Boolean, flag.map(|flag| flag.to_string()).unwrap_or_default())
+                }
+                CustomValue::Linked(_) => (FieldKind::Linked, String::new()),
+            };
+            custom_fields.push(FieldSummary { name: field.name.clone().unwrap_or_default(), kind });
+            secrets.push((SecretField::CustomField(index), value));
+        }
+        FakeSecretItem {
+            item: VaultItem {
+                id: id.to_owned(),
+                name: login.name.clone(),
+                item_type: ItemType::Login,
+                subtitle: login.username.clone(),
+                username: login.username.clone(),
+                uris: login.uris.iter().filter_map(|uri| uri.uri.clone()).collect(),
+                public_key: None,
+                fingerprint: None,
+                custom_fields,
+                favorite: login.favorite,
+                folder: None,
+                stored_secrets: Vec::new(),
+                organization_id: None,
+                edit_refusal: None,
+                trash_refusal: None,
+            },
+            secrets,
+        }
+    }
+
+    /// The content of a login the fake keeps, as an edit starts from it.
+    fn login_content(kept: &FakeSecretItem) -> LoginItem {
+        let secret = |field| {
+            kept.secrets
+                .iter()
+                .find(|(stored, _)| *stored == field)
+                .map(|(_, value)| Zeroizing::new(value.clone()))
+        };
+        let fields = kept
+            .item
+            .custom_fields
+            .iter()
+            .enumerate()
+            .map(|(index, field)| {
+                let value = secret(SecretField::CustomField(index));
+                let value = match field.kind {
+                    FieldKind::Hidden => CustomValue::Hidden(value),
+                    FieldKind::Boolean => {
+                        CustomValue::Boolean(value.map(|value| value.as_str() == "true"))
+                    }
+                    FieldKind::Linked => CustomValue::Linked(None),
+                    _ => CustomValue::Text(value.map(|value| String::from(value.as_str()))),
+                };
+                CustomField { name: Some(field.name.clone()), value }
+            })
+            .collect();
+        LoginItem {
+            name: kept.item.name.clone(),
+            notes: secret(SecretField::Notes),
+            username: kept.item.username.clone(),
+            password: secret(SecretField::Password),
+            totp: secret(SecretField::Totp),
+            uris: kept.item.uris.iter().map(LoginUri::new).collect(),
+            fields,
+            favorite: kept.item.favorite,
+            folder_id: None,
+        }
     }
 
     fn fixture(name: &str) -> String {
@@ -1600,6 +1989,9 @@ pub(crate) mod tests {
                 favorite: false,
                 folder: None,
                 stored_secrets: vec![SecretField::SshPrivateKey],
+                organization_id: None,
+                edit_refusal: None,
+                trash_refusal: None,
             });
             // As the real vault does, an item says which of its secrets hold a value.
             let others = self.other_items.iter().map(|other| VaultItem {
@@ -1781,6 +2173,121 @@ pub(crate) mod tests {
                 }
             }
         }
+
+        fn login_item(&self, item_id: &str) -> Result<LoginItem, VaultError> {
+            if !self.unlocked {
+                return Err(Self::locked_error());
+            }
+            self.other_items
+                .iter()
+                .find(|kept| kept.item.id == item_id && kept.item.item_type == ItemType::Login)
+                .map(login_content)
+                .ok_or_else(|| {
+                    VaultError::Unavailable(format!(
+                        "(vault item): expected a login with id {item_id} | received: none"
+                    ))
+                })
+        }
+
+        fn start_write(&mut self, write: VaultWrite<'_>) -> Result<WriteSend, WriteError> {
+            if !self.unlocked {
+                return Err(WriteError::NotUnlocked(
+                    "(vault write): expected the account unlocked | received: locked".into(),
+                ));
+            }
+            let known = |id: &str| {
+                self.other_items
+                    .iter()
+                    .any(|kept| kept.item.id == id && kept.item.item_type == ItemType::Login)
+            };
+            let request = match write {
+                VaultWrite::CreateLogin(item) => {
+                    FakeWriteRequest::Save { id: None, item: item.clone() }
+                }
+                VaultWrite::UpdateLogin { id, item } if known(id) => {
+                    FakeWriteRequest::Save { id: Some(id.to_owned()), item: item.clone() }
+                }
+                VaultWrite::Trash { id } if known(id) => {
+                    FakeWriteRequest::Trash { id: id.to_owned() }
+                }
+                VaultWrite::UpdateLogin { id, .. } | VaultWrite::Trash { id } => {
+                    return Err(WriteError::Refused(format!(
+                        "(vault write): expected a login item | received: {id}"
+                    )));
+                }
+            };
+            let generation = self.generation;
+            let server = Arc::clone(&self.server);
+            server.started.fetch_add(1, Ordering::Relaxed);
+            Ok(Box::new(move || {
+                let _on_the_network = server.network.lock().unwrap();
+                if let Some(failure) = server.write_failure.lock().unwrap().clone() {
+                    return SentWrite::new(FakeSentWrite {
+                        request,
+                        written: Err(failure),
+                        fetched: None,
+                    });
+                }
+                let mut writes = server.writes.lock().unwrap();
+                let item_id = match &request {
+                    FakeWriteRequest::Save { id: Some(id), .. } => {
+                        writes.push(format!("update {id}"));
+                        id.clone()
+                    }
+                    FakeWriteRequest::Save { id: None, item } => {
+                        writes.push(format!("create {}", item.name));
+                        format!("new-login-{}", writes.len())
+                    }
+                    FakeWriteRequest::Trash { id } => {
+                        writes.push(format!("trash {id}"));
+                        id.clone()
+                    }
+                };
+                drop(writes);
+                if let FakeWriteRequest::Save { item, .. } = &request {
+                    server.written_logins.lock().unwrap().insert(item_id.clone(), item.clone());
+                }
+                server.fetches.fetch_add(1, Ordering::Relaxed);
+                let outcome = match server.failure.lock().unwrap().clone() {
+                    Some(failure) => Err(failure),
+                    None => Ok(server.items.lock().unwrap().clone()),
+                };
+                SentWrite::new(FakeSentWrite {
+                    request,
+                    written: Ok(item_id),
+                    fetched: Some(FakeFetched { generation, outcome, kdf_changed: false }),
+                })
+            }))
+        }
+
+        fn finish_write(&mut self, sent: SentWrite) -> Result<WriteDone, WriteError> {
+            let sent: FakeSentWrite = sent.into_inner().expect("the fake's own write");
+            let item_id = sent.written.inspect_err(|failure| {
+                if matches!(failure, WriteError::LoginRequired(_)) {
+                    self.login_required = true;
+                }
+            })?;
+            let fetched = sent.fetched.expect("a sync after a write the server took");
+            let applies = fetched.generation == self.generation && fetched.outcome.is_ok();
+            // As the real account does: the device sees the write through the sync after
+            // it, so a sync that does not apply leaves the device as it was.
+            if applies {
+                match sent.request {
+                    FakeWriteRequest::Save { item, .. } => {
+                        let kept = fake_login(&item_id, &item);
+                        match self.other_items.iter_mut().find(|other| other.item.id == item_id) {
+                            Some(other) => *other = kept,
+                            None => self.other_items.push(kept),
+                        }
+                    }
+                    FakeWriteRequest::Trash { id } => {
+                        self.other_items.retain(|other| other.item.id != id);
+                    }
+                }
+            }
+            let synced = self.finish_sync(FetchedVault::new(fetched));
+            Ok(WriteDone { item_id, synced })
+        }
     }
 
     pub(crate) fn service(
@@ -1943,6 +2450,162 @@ pub(crate) mod tests {
         assert_eq!(service.sync_problem(), None);
         assert_eq!(changes.try_recv(), Ok(VaultChange::Locked));
         assert!(changes.try_recv().is_err(), "(late sync): expected no change announced");
+    }
+
+    /// An unlocked account holding login `login-1`, GitHub, with password `hunter2`, and
+    /// the service around it with its announcements drained.
+    fn service_with_a_login()
+    -> (Arc<VaultService>, mpsc::Receiver<VaultChange>, Arc<FakeVaultServer>) {
+        let account = FakeVaultAccount::locked()
+            .already_unlocked()
+            .with_item_of(login_item("login-1", "GitHub"), &[(SecretField::Password, "hunter2")]);
+        let server = account.server();
+        let (service, changes) = service(account);
+        (service, changes, server)
+    }
+
+    fn new_login(name: &str) -> LoginItem {
+        LoginItem {
+            name: name.into(),
+            password: Some(Zeroizing::new("correct horse".into())),
+            ..LoginItem::default()
+        }
+    }
+
+    #[test]
+    fn a_created_login_is_listed_once_the_write_syncs() {
+        let (service, changes, server) = service_with_a_login();
+        let login = new_login("Mail");
+
+        let written = service.write(&PlannedWrite::Create(&login)).unwrap();
+
+        assert_eq!(written, Written { item_id: "new-login-1".into(), sync_problem: None });
+        assert_eq!(server.writes(), ["create Mail"]);
+        let names: Vec<String> =
+            service.items().unwrap().into_iter().map(|item| item.name).collect();
+        assert_eq!(names, ["GitHub", "Mail"]);
+        assert_eq!(changes.try_recv(), Ok(VaultChange::Replaced));
+    }
+
+    #[test]
+    fn an_edit_starts_from_the_item_as_the_account_holds_it() {
+        let (service, _changes, server) = service_with_a_login();
+        let change = |mut item: LoginItem| {
+            item.username = Some("ana.new".into());
+            Ok(item)
+        };
+
+        service.write(&PlannedWrite::Edit { id: "login-1", change: &change }).unwrap();
+
+        let sent = server.written_login("login-1").unwrap();
+        assert_eq!(sent.username.as_deref(), Some("ana.new"));
+        assert_eq!(
+            sent.password.as_deref().map(String::as_str),
+            Some("hunter2"),
+            "(edit of the user name): expected the password kept"
+        );
+    }
+
+    #[test]
+    fn a_failed_write_changes_nothing_on_the_device_and_says_why() {
+        type FailWrites = fn(&FakeVaultServer);
+        let cases: [(FailWrites, &str); 3] = [
+            (FakeVaultServer::answer_writes_with_a_conflict, "Conflict"),
+            (FakeVaultServer::answer_writes_as_item_missing, "ItemMissing"),
+            (FakeVaultServer::refuse_writes, "Refused"),
+        ];
+        for (fail, kind) in cases {
+            let (service, changes, server) = service_with_a_login();
+            fail(&server);
+
+            let error = service.write(&PlannedWrite::Trash { id: "login-1" }).unwrap_err();
+
+            assert!(
+                format!("{error:?}").starts_with(kind),
+                "(expected {kind}) received: {error:?}"
+            );
+            assert_eq!(server.writes(), Vec::<String>::new());
+            assert_eq!(service.items().unwrap().len(), 1, "({kind}): expected the item kept");
+            assert_eq!(service.sync_problem(), None);
+            assert!(changes.try_recv().is_err(), "({kind}): expected no change announced");
+        }
+    }
+
+    #[test]
+    fn a_locked_vault_is_not_written() {
+        let (service, _changes, server) = service_with_a_login();
+        assert!(service.lock("test"));
+        let error = service.write(&PlannedWrite::Trash { id: "login-1" }).unwrap_err();
+        assert_eq!(
+            error,
+            WriteError::NotUnlocked(
+                "(vault write): expected the account unlocked | received: locked; `chaveiro \
+                 vault unlock` first"
+                    .into()
+            )
+        );
+        assert_eq!(server.syncs_started(), 0);
+    }
+
+    #[test]
+    fn an_item_gone_since_the_write_was_asked_for_is_missing_not_refused() {
+        let (service, _changes, server) = service_with_a_login();
+        let keep = |item: LoginItem| Ok(item);
+
+        let edit = service.write(&PlannedWrite::Edit { id: "login-9", change: &keep });
+        let trash = service.write(&PlannedWrite::Trash { id: "login-9" });
+
+        for error in [edit.unwrap_err(), trash.unwrap_err()] {
+            assert!(
+                matches!(&error, WriteError::ItemMissing(reason) if reason.contains("login-9")),
+                "(item gone): expected ItemMissing naming it | received: {error:?}"
+            );
+        }
+        assert_eq!(server.syncs_started(), 0);
+    }
+
+    #[test]
+    fn a_write_whose_sync_fails_stands_and_reports_the_sync_problem() {
+        let (service, changes, server) = service_with_a_login();
+        server.fail_syncs_with(Some(SyncError::Unavailable("(sync): offline".into())));
+
+        let written = service.write(&PlannedWrite::Trash { id: "login-1" }).unwrap();
+
+        assert_eq!(written.sync_problem.as_deref(), Some("(sync): offline"));
+        assert_eq!(server.writes(), ["trash login-1"]);
+        assert_eq!(service.sync_problem().as_deref(), Some("(sync): offline"));
+        assert_eq!(changes.try_recv(), Ok(VaultChange::SyncFailed));
+    }
+
+    #[test]
+    fn the_account_is_free_while_a_write_is_on_the_network() {
+        let (service, changes, server) = service_with_a_login();
+        let network = server.hold_the_network();
+        let writing = {
+            let service = Arc::clone(&service);
+            std::thread::spawn(move || service.write(&PlannedWrite::Trash { id: "login-1" }))
+        };
+        while server.syncs_started() == 0 {
+            std::thread::yield_now();
+        }
+        // A write that kept the account would block these until the server answered.
+        assert!(service.state().is_unlocked());
+        assert_eq!(service.items().unwrap().len(), 1);
+        // A sync waits for the write's turn: it would otherwise make the write's own
+        // sync stale.
+        let syncing = {
+            let service = Arc::clone(&service);
+            std::thread::spawn(move || service.sync())
+        };
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        assert_eq!(server.syncs_started(), 1, "(sync during a write): expected it to wait");
+        drop(network);
+
+        let written = writing.join().unwrap().unwrap();
+        assert_eq!(written.sync_problem, None);
+        syncing.join().unwrap().unwrap();
+        assert!(service.items().unwrap().is_empty(), "(trashed item): expected it gone");
+        assert_eq!(changes.try_recv(), Ok(VaultChange::Replaced));
     }
 
     /// How long a test waits for something another thread should do at once.

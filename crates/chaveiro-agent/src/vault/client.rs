@@ -8,20 +8,23 @@ use std::path::Path;
 use chaveiro_core::secret::SecretBytes;
 use chaveiro_platform::credentials::{CredentialStore, MAX_SECRET_LENGTH};
 use chaveiro_vault::account::{
-    Account, AccountError, AccountStatus, AccountWarning, ApiKeyLogin, FetchedSync, KdfChange,
-    LoginMethod, Report, SystemClock, SystemRng, TokenStore, TokenStoreError, system_rng,
+    Account, AccountError, AccountStatus, AccountWarning, ApiKeyLogin, FetchedSync, FetchedWrite,
+    KdfChange, LoginMethod, Report, SystemClock, SystemRng, TokenStore, TokenStoreError,
+    VaultWrite, check_editable, check_trashable, system_rng,
 };
 use chaveiro_vault::api::{
     ApiError, ApiKey, SecondFactor, ServerUrl, TwoFactorProvider, UreqTransport,
 };
 use chaveiro_vault::crypto::CryptoError;
-use chaveiro_vault::model::{Folder, ItemSummary, ItemType, SecretField, VaultError as ModelError};
+use chaveiro_vault::model::{
+    Folder, ItemSummary, ItemType, LoginItem, SecretField, Vault, VaultError as ModelError,
+};
 use zeroize::Zeroizing;
 
 use super::{
     ApiKeyUnlock, CodeRequest, FetchedLogin, FetchedVault, LoginCode, LoginError, LoginStep,
-    PendingApiKeyLogin, RevealedSecret, SyncError, VaultAccount, VaultError, VaultFetch, VaultItem,
-    VaultSshKey, VaultState, VaultWarning,
+    PendingApiKeyLogin, RevealedSecret, SentWrite, SyncError, VaultAccount, VaultError, VaultFetch,
+    VaultItem, VaultSshKey, VaultState, VaultWarning, WriteDone, WriteError, WriteSend,
 };
 
 /// Most parts one token is stored in: 40 KiB, several times the largest session a server
@@ -203,9 +206,12 @@ fn folder_name(folder_id: Option<&str>, folders: &[Folder]) -> Option<String> {
 
 /// An item of the client's vault, in the daemon's terms: what a list shows. `folders` are
 /// the vault's folders, to name the item's own.
-fn vault_item(summary: &ItemSummary, folders: &[Folder]) -> VaultItem {
+fn vault_item(vault: &Vault, summary: &ItemSummary, folders: &[Folder]) -> VaultItem {
     let ssh_key = summary.ssh_key.as_ref();
     let folder = folder_name(summary.folder_id.as_deref(), folders);
+    // The checks the account makes when a write starts, so a write it would refuse is
+    // refused before the user is asked about it.
+    let refusal = |checked: Result<(), AccountError>| checked.err().map(|error| error.to_string());
     VaultItem {
         id: summary.id.clone(),
         name: summary.name.clone(),
@@ -220,6 +226,9 @@ fn vault_item(summary: &ItemSummary, folders: &[Folder]) -> VaultItem {
         favorite: summary.favorite,
         folder,
         stored_secrets: summary.stored_secrets.clone(),
+        organization_id: summary.organization_id.clone(),
+        edit_refusal: refusal(check_editable(vault, &summary.id)),
+        trash_refusal: refusal(check_trashable(vault, &summary.id)),
     }
 }
 
@@ -315,7 +324,7 @@ impl VaultAccount for ClientAccount {
         Ok(vault
             .items()
             .filter(|item| !item.deleted)
-            .map(|item| vault_item(item, folders))
+            .map(|item| vault_item(vault, item, folders))
             .collect())
     }
 
@@ -433,6 +442,49 @@ impl VaultAccount for ClientAccount {
             )
         })?;
         self.account.finish_sync(fetched).map(vault_warnings).map_err(|error| sync_error(&error))
+    }
+
+    fn login_item(&self, item_id: &str) -> Result<LoginItem, VaultError> {
+        let vault = self.account.vault().ok_or_else(|| locked("vault item"))?;
+        vault.login_item(item_id).map_err(|error| VaultError::Unavailable(error.to_string()))
+    }
+
+    fn start_write(&mut self, write: VaultWrite<'_>) -> Result<WriteSend, WriteError> {
+        let ticket = self.account.start_write(write).map_err(|error| write_error(&error))?;
+        Ok(Box::new(move || SentWrite::new(ticket.send())))
+    }
+
+    fn finish_write(&mut self, sent: SentWrite) -> Result<WriteDone, WriteError> {
+        let fetched: FetchedWrite = sent.into_inner().ok_or_else(|| {
+            WriteError::Unavailable(
+                "(write result): expected what this account's own write sent | received: \
+                 something else"
+                    .to_owned(),
+            )
+        })?;
+        let outcome = self.account.finish_write(fetched).map_err(|error| write_error(&error))?;
+        Ok(WriteDone {
+            item_id: outcome.item_id,
+            synced: outcome.synced.map(vault_warnings).map_err(|error| sync_error(&error)),
+        })
+    }
+}
+
+/// A client error at a write, in the daemon's terms. The client's own words already say
+/// what to do next.
+fn write_error(error: &AccountError) -> WriteError {
+    match error {
+        AccountError::WriteConflict { .. } => WriteError::Conflict(error.to_string()),
+        AccountError::WriteItemMissing { .. }
+        | AccountError::Vault(ModelError::ItemNotFound { .. }) => {
+            WriteError::ItemMissing(error.to_string())
+        }
+        AccountError::WrongState { .. } => WriteError::NotUnlocked(error.to_string()),
+        AccountError::WriteRefused { .. } => WriteError::Refused(error.to_string()),
+        AccountError::LoginRequired { .. }
+        | AccountError::KdfDowngrade { .. }
+        | AccountError::KdfAlgorithmChanged { .. } => WriteError::LoginRequired(error.to_string()),
+        other => WriteError::Unavailable(other.to_string()),
     }
 }
 
@@ -823,6 +875,79 @@ mod tests {
         );
         let offline = sync_error(&AccountError::Api(ApiError::Timeout));
         assert!(matches!(offline, SyncError::Unavailable(_)), "received: {offline:?}");
+    }
+
+    #[test]
+    fn write_errors_keep_the_clients_advice_and_their_kind() {
+        let cases = [
+            (AccountError::WriteConflict { id: "item-1".into() }, "sync and edit again"),
+            (AccountError::WriteItemMissing { id: "item-1".into() }, "deleted elsewhere"),
+            (
+                AccountError::WriteRefused {
+                    expected: "an item name".into(),
+                    received: "an empty one".into(),
+                },
+                "an item name",
+            ),
+            (AccountError::LoginRequired { reason: "no stored session".into() }, "no stored"),
+            (AccountError::Api(ApiError::Timeout), ""),
+            (AccountError::Vault(ModelError::ItemNotFound { id: "item-2".into() }), "item-2"),
+            (
+                AccountError::WrongState {
+                    operation: "vault write",
+                    expected: "unlocked",
+                    received: "locked",
+                },
+                "locked",
+            ),
+        ];
+        let kinds: Vec<String> = cases
+            .iter()
+            .map(|(error, advice)| {
+                let mapped = write_error(error);
+                assert!(
+                    mapped.to_string().contains(advice),
+                    "(advice {advice:?}) received: {mapped}"
+                );
+                format!("{mapped:?}").split('(').next().unwrap_or_default().to_owned()
+            })
+            .collect();
+        assert_eq!(
+            kinds,
+            [
+                "Conflict",
+                "ItemMissing",
+                "Refused",
+                "LoginRequired",
+                "Unavailable",
+                "ItemMissing",
+                "NotUnlocked"
+            ]
+        );
+    }
+
+    #[test]
+    fn an_account_refuses_to_write_while_logged_out_and_to_finish_a_write_that_is_not_its_own() {
+        let scratch = Scratch::new("client-write-refused");
+        let mut account = ClientAccount::open(
+            "https://vault.example.com",
+            &scratch.0.join("vault"),
+            scratch.credentials(),
+        )
+        .unwrap();
+        let refused =
+            account.start_write(VaultWrite::Trash { id: "item-1" }).map(drop).unwrap_err();
+        assert!(matches!(refused, WriteError::NotUnlocked(_)), "received: {refused:?}");
+        let refused = account.login_item("item-1").unwrap_err();
+        assert!(refused.to_string().contains("locked"), "received: {refused}");
+        assert_eq!(
+            account.finish_write(SentWrite::new("not a write")).map(drop),
+            Err(WriteError::Unavailable(
+                "(write result): expected what this account's own write sent | received: \
+                 something else"
+                    .into()
+            ))
+        );
     }
 
     #[test]

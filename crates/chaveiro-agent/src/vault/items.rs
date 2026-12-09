@@ -141,28 +141,28 @@ fn label_of_asked_field(asked: &str) -> String {
         .map_or_else(|| custom_field_label(asked), |named| named.label.to_owned())
 }
 
-/// A request `vault-get` turns down before anything is revealed.
+/// A request `vault-get`, or a write, turns down before anything is revealed or sent.
 #[derive(Debug)]
-struct Refusal {
+pub(super) struct Refusal {
     /// Why, as the audit log names it.
-    reason: &'static str,
+    pub(super) reason: &'static str,
     /// What the client is told.
-    error: ControlError,
+    pub(super) error: ControlError,
 }
 
 impl Refusal {
-    fn new(reason: &'static str, message: String) -> Self {
+    pub(super) fn new(reason: &'static str, message: String) -> Self {
         Self { reason, error: ControlError::new(ErrorCode::Failed, message) }
     }
 }
 
 /// The name an item is shown by: its own, or its id when the name did not decrypt.
-fn shown_name(item: &VaultItem) -> &str {
+pub(super) fn shown_name(item: &VaultItem) -> &str {
     if item.name.is_empty() { &item.id } else { &item.name }
 }
 
 /// The item `asked` names: its id, the start of its id, or its name in any case.
-fn find_item<'a>(items: &'a [VaultItem], asked: &str) -> Result<&'a VaultItem, Refusal> {
+pub(super) fn find_item<'a>(items: &'a [VaultItem], asked: &str) -> Result<&'a VaultItem, Refusal> {
     if let Some(item) = items.iter().find(|item| item.id.eq_ignore_ascii_case(asked)) {
         return Ok(item);
     }

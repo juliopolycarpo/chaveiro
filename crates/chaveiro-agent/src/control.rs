@@ -3,10 +3,12 @@
 //! The control channel: what the CLI and the GUI ask of the daemon.
 //!
 //! The endpoint can be opened by the user's own processes only, like the agent's. No
-//! request carries a secret in: an unlock is typed into the daemon's own dialog, or, with
+//! request carries the master password in: an unlock is typed into the daemon's own dialog, or, with
 //! no dialog, into the client's terminal when the request offers it, as an answer to the
-//! daemon's question (see [`crate::terminal`]). One request hands a secret out,
-//! `vault-get`, and only as `[vault].cli_gate` allows.
+//! daemon's question (see [`crate::terminal`]). Two requests hand a secret out:
+//! `vault-get`, only as `[vault].cli_gate` allows, and `vault-generate-password`, a new
+//! random one. The vault writes carry the secrets of the item they write, and are asked
+//! about in the dialog first.
 
 use std::io;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -36,7 +38,7 @@ use crate::policy_edit::{self, EditLimits};
 use crate::reload_approval;
 use crate::requester::requester_of;
 use crate::terminal::{Connection, ConnectionTerminal};
-use crate::vault::{commands, items, login};
+use crate::vault::{commands, items, login, write as vault_write};
 
 /// Control connections served at once: a GUI, a few CLI calls, and room to spare.
 const MAX_CONNECTIONS: usize = 16;
@@ -204,17 +206,17 @@ pub(crate) fn respond(state: &DaemonState, request: &Request, caller: &Caller<'_
                 Err(error) => Response::Error(error),
             }
         }
-        // Answered as by an agent older than these requests, until it carries them out.
-        Request::VaultCreateLogin { .. }
-        | Request::VaultEditLogin { .. }
-        | Request::VaultTrash { .. }
-        | Request::VaultGeneratePassword { .. } => Response::Error(ControlError::new(
-            ErrorCode::UnknownRequest,
-            format!(
-                "(control request): expected one this agent carries out | received: {:?}",
-                request.name()
-            ),
-        )),
+        Request::VaultCreateLogin { login } => {
+            written_or_error(vault_write::create(state, caller, login))
+        }
+        Request::VaultEditLogin { item, changes } => {
+            written_or_error(vault_write::edit(state, caller, item, changes))
+        }
+        Request::VaultTrash { item } => written_or_error(vault_write::trash(state, caller, item)),
+        Request::VaultGeneratePassword { rules } => match vault_write::generate(rules) {
+            Ok(password) => Response::GeneratedPassword { password },
+            Err(error) => Response::Error(error),
+        },
         Request::Reload => reload_approval::reload(state, caller),
         Request::AuditTail { limit } => {
             let limit = usize::try_from((*limit).min(MAX_AUDIT_RECORDS)).unwrap_or(usize::MAX);
@@ -237,6 +239,14 @@ pub(crate) fn respond(state: &DaemonState, request: &Request, caller: &Caller<'_
             Ok(already) => Response::WindowOpened { already },
             Err(error) => Response::Error(error),
         },
+    }
+}
+
+/// The answer to a vault write.
+fn written_or_error(written: Result<chaveiro_proto::VaultWritten, ControlError>) -> Response {
+    match written {
+        Ok(written) => Response::VaultWritten(written),
+        Err(error) => Response::Error(error),
     }
 }
 
@@ -883,6 +893,46 @@ mod tests {
         assert!(
             audit.last().is_some_and(|line| line.contains(r#""approval":"master-password""#)),
             "received: {audit:?}"
+        );
+    }
+
+    #[test]
+    fn a_write_the_cli_gate_confirms_takes_the_master_password_in_a_terminal() {
+        // cli_gate = "confirm" is the default: a dialog would ask one click, and a
+        // terminal, which cannot show one, asks for the master password instead.
+        let sandbox = Sandbox::new("control-write-terminal", &vault_config());
+        let _daemon = start_headless_with_vault(&sandbox, account_with_items().already_unlocked());
+        let mut user = TypingUser::typing(&["wrong", MASTER_PASSWORD]);
+        let edit = Request::VaultEditLogin {
+            item: "item-4".into(),
+            changes: chaveiro_proto::VaultLoginChanges {
+                password: Some(SecretText::new("correct horse".into())),
+                ..chaveiro_proto::VaultLoginChanges::default()
+            },
+        };
+
+        let written = user.call(&mut sandbox.control(), &edit).unwrap();
+
+        assert!(
+            matches!(&written, Response::VaultWritten(written) if written.item == "Mail"),
+            "(edit in a terminal): expected vault-written | received: {written:?}"
+        );
+        let asked: Vec<_> =
+            user.asked.iter().map(|ask| (ask.ask, ask.action, ask.subject.clone())).collect();
+        let mail = TerminalSubject::VaultItem { item: "Mail".into() };
+        assert_eq!(
+            asked,
+            [
+                (TerminalSecret::MasterPassword, TerminalAction::Save, mail.clone()),
+                (TerminalSecret::MasterPassword, TerminalAction::Save, mail),
+            ]
+        );
+        assert_eq!(user.rejections(), [None, Some("Wrong master password. Try again.")]);
+        let audit = audit_lines(&sandbox);
+        assert!(
+            audit.last().is_some_and(|line| line.contains(r#""action":"write""#)
+                && line.contains(r#""approval":"master-password""#)),
+            "(audit): expected a write approved by the master password | received: {audit:?}"
         );
     }
 

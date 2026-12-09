@@ -2049,9 +2049,10 @@ fn apply_common(item: Common<'_>, changes: CommonChanges<'_>) -> Result<(), Writ
     if let Some(favorite) = changes.favorite {
         *item.favorite = favorite;
     }
+    // By the name the item list gives: a field stored without one goes by `""`.
     item.fields.retain(|field| {
         matches!(field.value, CustomValue::Linked(_))
-            || !changes.remove_fields.iter().any(|name| field.is_named(name))
+            || !changes.remove_fields.iter().any(|name| field_name(field) == name)
     });
     for field in changes.fields {
         let holds_a_value = |old: &&mut CustomField| {
@@ -2918,6 +2919,33 @@ mod tests {
                     .into()
             )),
             "(an order the stored item outgrew): expected a refusal naming both"
+        );
+    }
+
+    /// The item list names a field stored without a name `""`, and `check_changes` takes
+    /// `""` as a field to remove: the write must remove that field, and an order sent with
+    /// the removal must still fit what is left.
+    #[test]
+    fn a_field_stored_without_a_name_is_removed_by_the_empty_name_the_list_gives_it() {
+        let note = NoteItem {
+            name: "Router".into(),
+            fields: vec![
+                CustomField::text("team", "a"),
+                CustomField { name: None, value: CustomValue::Text(Some("stray".into())) },
+                CustomField::text("site", "b"),
+            ],
+            ..NoteItem::default()
+        };
+        let changes = VaultNoteChanges {
+            remove_fields: vec![String::new()],
+            field_order: Some(names(&["site", "team"])),
+            ..VaultNoteChanges::default()
+        };
+        let edited = apply_note_changes(note, &changes).map(|note| note.fields);
+        assert_eq!(
+            edited,
+            Ok(vec![CustomField::text("site", "b"), CustomField::text("team", "a")]),
+            "(removal of \"\"): expected the unnamed field gone and the rest in the new order"
         );
     }
 

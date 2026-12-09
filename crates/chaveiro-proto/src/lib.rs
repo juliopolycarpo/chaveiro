@@ -573,6 +573,9 @@ pub enum ErrorCode {
     NotAllowed,
     /// A login met key derivation settings it refuses unless told to accept the change.
     KdfChanged,
+    /// A key file sent to import does not decrypt with the passphrase given, or needs one
+    /// and came without. No dialog was shown; the client may ask for it again.
+    WrongPassphrase,
     /// The daemon tried and failed.
     Failed,
     /// A code from a newer daemon.
@@ -632,13 +635,18 @@ pub mod capability {
     /// [`VaultCustomField::kind`](crate::VaultCustomField::kind) is read: a client may ask
     /// for a checkbox.
     pub const FIELD_KIND: &str = "vault-field-kind";
+    /// [`SshKeyMaterial::ImportFile`](crate::SshKeyMaterial::ImportFile) is read: the
+    /// daemon decrypts a key file a client sends.
+    pub const IMPORT_KEY_FILE: &str = "vault-import-key-file";
+    /// Every capability, in the order [`capabilities`](crate::capabilities) lists them.
+    pub const ALL: [&str; 2] = [FIELD_KIND, IMPORT_KEY_FILE];
 }
 
 /// What this version of the daemon supports, for [`DaemonStatus::capabilities`]: every
 /// request name, then every [`capability`].
 #[must_use]
 pub fn capabilities() -> Vec<String> {
-    KNOWN_REQUESTS.iter().chain(&[capability::FIELD_KIND]).map(|name| (*name).to_owned()).collect()
+    KNOWN_REQUESTS.iter().chain(&capability::ALL).map(|name| (*name).to_owned()).collect()
 }
 
 /// The vault as the daemon holds it.
@@ -1067,6 +1075,23 @@ pub enum SshKeyMaterial {
         /// The private key as an unencrypted OpenSSH PEM. The daemon derives the public
         /// key and the fingerprint from it.
         private_key: SecretText,
+    },
+    /// A key file the client read and did not decrypt, with its passphrase:
+    /// `{"import-file":{"contents":"-----BEGIN OPENSSH…","passphrase":"…"}}`. The daemon
+    /// decrypts it before its dialog, so the dialog shows the key's real fingerprint and a
+    /// wrong passphrase opens none: it answers [`ErrorCode::WrongPassphrase`]. Both texts
+    /// travel on this line, which this crate wipes. Only a daemon that lists
+    /// [`capability::IMPORT_KEY_FILE`] knows it.
+    ImportFile {
+        /// The file as read, at most 64 KiB.
+        contents: SecretText,
+        /// The passphrase, for a file that has one.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        passphrase: Option<SecretText>,
+        /// The file's name without its directory and extension: the item's name when the
+        /// request gives none and the key has no comment.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        file_name: Option<String>,
     },
 }
 
@@ -2622,6 +2647,37 @@ mod tests {
     }
 
     #[test]
+    fn a_key_file_to_decrypt_has_a_stable_wire_form_and_hides_both_secrets() {
+        let key = VaultNewSshKey {
+            name: String::new(),
+            material: SshKeyMaterial::ImportFile {
+                contents: SecretText::new(IMPORTED_PEM.into()),
+                passphrase: Some(SecretText::new("hunter2".into())),
+                file_name: Some("id_ed25519".into()),
+            },
+            notes: None,
+            favorite: false,
+            policy: VaultSshKeyPolicy::default(),
+        };
+        let line = request_line(&Request::VaultCreateSshKey { key: key.clone() });
+        assert_eq!(
+            line,
+            "{\"version\":1,\"request\":\"vault-create-ssh-key\",\"key\":{\"name\":\"\",\
+             \"material\":{\"import-file\":{\"contents\":\"-----BEGIN OPENSSH PRIVATE KEY-----\
+             \\nb3Blbn\\n\",\"passphrase\":\"hunter2\",\"file_name\":\"id_ed25519\"}}}}\n"
+        );
+        let back = decode_request(line.trim_end().as_bytes()).unwrap();
+        assert_eq!(back.request, Request::VaultCreateSshKey { key: key.clone() });
+        let printed = format!("{key:?}");
+        assert!(
+            !printed.contains("b3Blbn") && !printed.contains("hunter2"),
+            "(Debug of an import-file): expected no secret | received: {printed}"
+        );
+        let code: ErrorCode = serde_json::from_str("\"wrong-passphrase\"").unwrap();
+        assert_eq!(code, ErrorCode::WrongPassphrase);
+    }
+
+    #[test]
     fn ssh_key_requests_have_a_stable_wire_form_and_hide_the_key_from_debug() {
         assert_eq!(
             request_line(&Request::VaultCreateSshKey { key: generated_ssh_key() }),
@@ -3064,7 +3120,7 @@ mod tests {
     #[test]
     fn the_status_lists_every_request_and_capability_and_an_older_one_lists_none() {
         let listed = capabilities();
-        for name in KNOWN_REQUESTS.iter().chain(&[capability::FIELD_KIND]) {
+        for name in KNOWN_REQUESTS.iter().chain(&capability::ALL) {
             assert!(
                 listed.iter().any(|held| held == name),
                 "(capabilities): expected {name:?} | received: {listed:?}"
@@ -3072,7 +3128,7 @@ mod tests {
         }
         let json = serde_json::to_string(&sample_status()).unwrap();
         assert!(
-            json.ends_with(r#""vault-field-kind"]}"#)
+            json.ends_with(r#""vault-field-kind","vault-import-key-file"]}"#)
                 && json.contains(r#""capabilities":["status","#),
             "received: {json}"
         );

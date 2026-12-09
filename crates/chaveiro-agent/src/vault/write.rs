@@ -34,8 +34,8 @@ use chaveiro_proto::{
     VaultSshKeyPolicy, VaultWritten,
 };
 use chaveiro_ssh::agent::{Judgement, Question, QuestionOutcome};
-use chaveiro_ssh::key::PublicKeyInfo;
-use chaveiro_ssh::new_key::{NewKey, NewKeyAlgorithm};
+use chaveiro_ssh::key::{PublicKeyInfo, UnlockError};
+use chaveiro_ssh::new_key::{KeyFile, NewKey, NewKeyAlgorithm};
 use chaveiro_vault::account::system_rng;
 use chaveiro_vault::generator::{self, generate_password};
 use chaveiro_vault::model::{
@@ -362,7 +362,7 @@ pub(crate) fn create_ssh_key(
 ) -> Result<VaultSshKeyCreated, ControlError> {
     let operation = match new.material {
         SshKeyMaterial::Generate { .. } => "ssh new",
-        SshKeyMaterial::Import { .. } => "ssh import",
+        SshKeyMaterial::Import { .. } | SshKeyMaterial::ImportFile { .. } => "ssh import",
     };
     let vault = open_vault(state)?;
     let refuse = |target: &Target, refusal: Refusal| {
@@ -376,9 +376,10 @@ pub(crate) fn create_ssh_key(
         Target { name: new.name.clone(), id: None, purpose: "create ssh-key".to_owned() };
     check_unlocked(vault).map_err(|refusal| refuse(&target, refusal))?;
     let fields = policy_fields(&new.policy);
-    let (policy, prepared) =
+    let (policy, prepared, name) =
         check_new_ssh_key(operation, new, &fields).map_err(|refusal| refuse(&target, refusal))?;
-    check_name_free(operation, &new.name, &vault.service.ssh_keys(), &state.config_in_effect())
+    target.name.clone_from(&name);
+    check_name_free(operation, &name, &vault.service.ssh_keys(), &state.config_in_effect())
         .map_err(|refusal| refuse(&target, refusal))?;
     if let Prepared::Imported(key) = &prepared {
         target.purpose = format!("create ssh-key {}", key.fingerprint());
@@ -414,14 +415,14 @@ pub(crate) fn create_ssh_key(
         });
         refusal.error.with_reason(refusal.reason)
     };
-    check_name_free(operation, &new.name, &vault.service.ssh_keys(), &state.config_in_effect())
+    check_name_free(operation, &name, &vault.service.ssh_keys(), &state.config_in_effect())
         .map_err(refuse_approved)?;
     check_key_new(operation, state, vault, &key).map_err(refuse_approved)?;
     let (public_key, fingerprint) = (key.public_key().to_owned(), key.fingerprint().to_owned());
     let algorithm = key.algorithm().to_owned();
     // Wiped when dropped, once the write is sent.
     let item = SshKeyItem {
-        name: new.name.clone(),
+        name,
         private_key: key.into_private_key(),
         public_key: public_key.clone(),
         fingerprint: fingerprint.clone(),
@@ -518,17 +519,23 @@ fn policy_fields(policy: &VaultSshKeyPolicy) -> Vec<(String, String)> {
 
 /// Refuses a new SSH key no client should save: no name, a policy field that would not
 /// read back as given, a key type this agent does not generate, an imported key it cannot
-/// read or does not sign with. Returns the policy the item will carry and its key.
+/// read or does not sign with, a key file whose passphrase is wrong or missing. Returns the
+/// policy the item will carry, its key and its name.
 fn check_new_ssh_key(
     operation: &str,
     new: &VaultNewSshKey,
     fields: &[(String, String)],
-) -> Result<(KeyPolicy, Prepared), Refusal> {
-    if new.name.trim().is_empty() {
-        return Err(Refusal::new(
+) -> Result<(KeyPolicy, Prepared, String), Refusal> {
+    let unnamed = || {
+        Refusal::new(
             "invalid-item",
             format!("({operation}): expected a name for the new key | received: an empty one"),
-        ));
+        )
+    };
+    let import_file = matches!(new.material, SshKeyMaterial::ImportFile { .. });
+    // A key file sent whole may name itself, once it is read.
+    if new.name.trim().is_empty() && !import_file {
+        return Err(unnamed());
     }
     // Checked by the reader a sync uses: what it warns about would not say what was asked.
     let (policy, warnings) = ssh_key_policy(fields);
@@ -548,8 +555,61 @@ fn check_new_ssh_key(
             NewKey::from_openssh_text(private_key.expose())
                 .map_err(|error| Refusal::new("invalid-key", format!("({operation}) {error}")))?,
         ),
+        SshKeyMaterial::ImportFile { contents, passphrase, .. } => {
+            Prepared::Imported(decrypt_key_file(operation, contents, passphrase.as_ref())?)
+        }
     };
-    Ok((policy, prepared))
+    let mut name = if new.name.trim().is_empty() { String::new() } else { new.name.clone() };
+    if name.is_empty() {
+        // The key's comment, else the file's name, as `chaveiro ssh import` names it.
+        let comment = match &prepared {
+            Prepared::Imported(key) => key.comment().trim().to_owned(),
+            Prepared::Generate(_) => String::new(),
+        };
+        let file_name = match &new.material {
+            SshKeyMaterial::ImportFile { file_name, .. } => file_name.clone(),
+            _ => None,
+        };
+        name = Some(comment)
+            .filter(|comment| !comment.is_empty())
+            .or_else(|| file_name.map(|name| name.trim().to_owned()))
+            .unwrap_or_default();
+    }
+    if name.is_empty() {
+        return Err(unnamed());
+    }
+    Ok((policy, prepared, name))
+}
+
+/// The key in `contents`, a key file a client read, decrypted with `passphrase` when it
+/// has one. Done before the dialog, so the dialog shows the key's fingerprint, and a wrong
+/// or missing passphrase is answered with [`ErrorCode::WrongPassphrase`] and no dialog.
+/// The decrypted key is wiped with the [`NewKey`]; the request's texts with the request.
+fn decrypt_key_file(
+    operation: &str,
+    contents: &SecretText,
+    passphrase: Option<&SecretText>,
+) -> Result<NewKey, Refusal> {
+    let invalid = |error: &dyn std::fmt::Display| {
+        Refusal::new("invalid-key", format!("({operation}) {error}"))
+    };
+    let file =
+        KeyFile::from_bytes(contents.expose().as_bytes()).map_err(|error| invalid(&error))?;
+    let wrong = |received: &str| Refusal {
+        reason: "wrong-passphrase",
+        error: ControlError::new(
+            ErrorCode::WrongPassphrase,
+            format!(
+                "({operation}): expected the passphrase of the key file | received: {received}; \
+                 nothing was saved"
+            ),
+        ),
+    };
+    file.into_new_key(passphrase.map(SecretText::expose)).map_err(|error| match error {
+        UnlockError::WrongSecret => wrong("one that does not decrypt it"),
+        UnlockError::SecretRequired => wrong("none"),
+        other => invalid(&other),
+    })
 }
 
 /// Refuses a name an SSH key item has, or an `item = "<name>"` entry of the configuration
@@ -2302,6 +2362,64 @@ mod tests {
         }
 
         #[test]
+        fn a_key_file_is_decrypted_before_the_dialog_and_a_wrong_passphrase_opens_none() {
+            let running = Running::start(
+                "ssh-import-file",
+                "",
+                unlocked_account(),
+                &[DialogAnswer::Approve, DialogAnswer::Approve],
+            );
+            let file = |passphrase: Option<&str>| SshKeyMaterial::ImportFile {
+                contents: SecretText::new(crate::vault::tests::fixture("id_ed25519_gcm")),
+                passphrase: passphrase.map(|text| SecretText::new(text.into())),
+                file_name: Some("id_ed25519".into()),
+            };
+
+            for (passphrase, received) in [
+                (Some("not it"), "received: one that does not decrypt it"),
+                (None, "received: none"),
+            ] {
+                let error = refused(
+                    running.call(&new_ssh_key("", file(passphrase))),
+                    ErrorCode::WrongPassphrase,
+                    "wrong-passphrase",
+                );
+                assert!(error.message.contains(received), "({passphrase:?}): {error:?}");
+                assert!(!error.message.contains("not it"), "(message): {error:?}");
+            }
+            assert!(running.dialog.shown().is_empty(), "(wrong passphrase): expected no dialog");
+
+            let decrypted =
+                created(running.call(&new_ssh_key("", file(Some("correct horse battery staple")))));
+            let fingerprint = PublicKeyInfo::from_openssh_line(&crate::vault::tests::fixture(
+                "id_ed25519_gcm.pub",
+            ))
+            .unwrap()
+            .fingerprint;
+            assert_eq!(decrypted.fingerprint, fingerprint);
+            let shown = running.dialog.shown();
+            let prompt::Action::SaveSshKey { fingerprint: in_dialog, .. } = &shown[0].action else {
+                panic!("(dialog): expected a new SSH key | received: {:?}", shown[0].action);
+            };
+            assert_eq!(in_dialog.as_deref(), Some(fingerprint.as_str()));
+            assert_eq!(decrypted.item, "fixture gcm", "(no name): expected the key's comment");
+
+            // A key without a comment, sent without a name, is named after its file.
+            let plain = NewKey::generate(NewKeyAlgorithm::Ed25519, &mut system_rng()).unwrap();
+            assert_eq!(plain.comment(), "", "(generated key): expected no comment");
+            let uncommented = SshKeyMaterial::ImportFile {
+                contents: SecretText::new(plain.private_key().to_owned()),
+                passphrase: None,
+                file_name: Some("laptop".into()),
+            };
+            let named_after_file = created(running.call(&new_ssh_key(" ", uncommented)));
+            assert_eq!(
+                named_after_file.item, "laptop",
+                "(no name, no comment): expected the file's name"
+            );
+        }
+
+        #[test]
         fn what_a_new_ssh_key_can_be_refused_for_never_opens_the_dialog() {
             let invalid_policy = Request::VaultCreateSshKey {
                 key: VaultNewSshKey {
@@ -2460,7 +2578,7 @@ mod tests {
         fn a_key_the_agent_serves_from_a_file_is_refused_as_a_duplicate() {
             let running = Running::start("ssh-dup-file", "", unlocked_account(), &[]);
             // The key behind the file key "work", decrypted as `chaveiro ssh import` does.
-            let decrypted = chaveiro_ssh::new_key::KeyFile::read(&running.sandbox.key_file())
+            let decrypted = KeyFile::read(&running.sandbox.key_file())
                 .unwrap()
                 .into_new_key(Some("correct horse battery staple"))
                 .unwrap();

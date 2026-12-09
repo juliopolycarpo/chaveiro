@@ -214,10 +214,27 @@ impl KeyFile {
     pub fn read(path: &Path) -> Result<Self, KeyError> {
         // Read once, bounded and wiped; a parse error looks at these bytes, not the file.
         let bytes = read_key_file_bytes(path)?;
-        let private_key = parse_private_key(&bytes).map_err(|error| match error {
+        Self::from_bytes(&bytes)
+    }
+
+    /// The OpenSSH private key in `bytes`, the content of a key file a client read and
+    /// sent, checked as [`KeyFile::read`] checks a file: at most 64 KiB, of an algorithm
+    /// the agent signs with. Nothing is decrypted.
+    ///
+    /// # Errors
+    /// As [`KeyFile::read`], without the file's own errors.
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, KeyError> {
+        let size = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+        if size > crate::key::MAX_KEY_FILE_SIZE {
+            return Err(KeyError::Malformed(format!(
+                "{size} bytes, more than the {} byte limit",
+                crate::key::MAX_KEY_FILE_SIZE
+            )));
+        }
+        let private_key = parse_private_key(bytes).map_err(|error| match error {
             KeyError::Malformed(original) => {
                 // Borrowed, not copied: text that is not UTF-8 has no PEM label to name.
-                let label = std::str::from_utf8(&bytes).ok().and_then(legacy_pem_hint);
+                let label = std::str::from_utf8(bytes).ok().and_then(legacy_pem_hint);
                 KeyError::Malformed(label.unwrap_or(original))
             }
             other => other,
@@ -267,6 +284,21 @@ mod tests {
 
     fn generated() -> NewKey {
         NewKey::generate(NewKeyAlgorithm::Ed25519, &mut system_rng()).unwrap()
+    }
+
+    #[test]
+    fn a_key_file_sent_as_bytes_reads_as_the_file_does_and_keeps_the_size_limit() {
+        let fixture = FixtureKey::new("id_ed25519");
+        let bytes = std::fs::read(&fixture.path).unwrap();
+        let from_bytes = KeyFile::from_bytes(&bytes).unwrap();
+        assert!(from_bytes.is_encrypted(), "(encrypted fixture): expected it encrypted");
+        let key = from_bytes.into_new_key(Some(PASSPHRASE)).unwrap();
+        let read = KeyFile::read(&fixture.path).unwrap().into_new_key(Some(PASSPHRASE)).unwrap();
+        assert_eq!(key.fingerprint(), read.fingerprint());
+
+        let too_large = vec![b'a'; 64 * 1024 + 1];
+        let error = KeyFile::from_bytes(&too_large).unwrap_err();
+        assert!(error.to_string().contains("more than the 65536 byte limit"), "{error}");
     }
 
     #[test]

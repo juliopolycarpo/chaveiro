@@ -16,7 +16,7 @@ use ssh_key::public::KeyData;
 use ssh_key::{EcdsaCurve, HashAlg, PrivateKey, PublicKey};
 
 /// Largest private key file read. An RSA 16384 key in OpenSSH format is under 13 KiB.
-const MAX_KEY_FILE_SIZE: u64 = 64 * 1024;
+pub const MAX_KEY_FILE_SIZE: u64 = 64 * 1024;
 
 /// The public half of a key, in the forms the agent needs.
 #[derive(Debug, Clone, PartialEq, Eq)]

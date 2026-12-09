@@ -580,7 +580,12 @@ fn written_card() -> CardItem {
         exp_month: Some("3".into()),
         exp_year: Some("2031".into()),
         code: Some(Zeroizing::new("737".into())),
-        fields: vec![CustomField::text("bank", "Example Bank")],
+        // One field of each kind chaveiro writes.
+        fields: vec![
+            CustomField::text("bank", "Example Bank"),
+            CustomField::hidden("PIN", Zeroizing::new("2580".into())),
+            CustomField::boolean("contactless", true),
+        ],
         favorite: false,
         folder_id: None,
     }
@@ -611,7 +616,10 @@ fn written_identity() -> IdentityItem {
         username: some("ana.silva"),
         passport_number: secret("P9876543"),
         license_number: secret("D1234-5678"),
-        fields: Vec::new(),
+        fields: vec![
+            CustomField::hidden("member id", Zeroizing::new("Q7X-41".into())),
+            CustomField::boolean("donor", false),
+        ],
         favorite: false,
         folder_id: None,
     }
@@ -654,6 +662,27 @@ fn notes_cards_and_identities_written_by_chaveiro_round_trip_through_the_server(
     ] {
         assert_eq!(open_text(&card_key, field(on_card, key)), expected, "(card.{key})");
     }
+    let card_fields: Vec<(String, i64, String)> = field(&stored_card, "fields")
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|on_server| {
+            (
+                open_text(&card_key, field(on_server, "name")),
+                field(on_server, "type").as_i64().unwrap(),
+                open_text(&card_key, field(on_server, "value")),
+            )
+        })
+        .collect();
+    assert_eq!(
+        card_fields,
+        [
+            ("bank".to_owned(), 0, "Example Bank".to_owned()),
+            ("PIN".to_owned(), 1, "2580".to_owned()),
+            ("contactless".to_owned(), 2, "true".to_owned()),
+        ],
+        "(card.fields): expected text, hidden and boolean, in order, under the item key"
+    );
     let stored_identity = seeded.cipher(&identity_id);
     assert_eq!(field(&stored_identity, "type"), 4);
     let identity_key = server_item_key(&seeded, &stored_identity);
@@ -674,16 +703,32 @@ fn notes_cards_and_identities_written_by_chaveiro_round_trip_through_the_server(
     assert_eq!(vault.identity_item(&identity_id).unwrap(), identity, "(identity read back)");
     assert_eq!(vault.item(&card_id).unwrap().readability, Readability::Full);
 
-    // Update the card: the item key stays and the server takes the new revision.
+    // Update the card: the item key stays and the server takes the new revision. Its
+    // fields change too: the PIN gets a new value and goes first, the bank goes.
     std::thread::sleep(Duration::from_millis(1100));
     let mut renewed = account.vault().unwrap().card_item(&card_id).unwrap();
     renewed.exp_year = Some("2035".into());
     renewed.code = Some(Zeroizing::new("912".into()));
+    renewed.fields = vec![
+        CustomField::hidden("PIN", Zeroizing::new("1357".into())),
+        CustomField::boolean("contactless", true),
+    ];
     account.write(VaultWrite::UpdateCard { id: &card_id, item: &renewed }).unwrap().synced.unwrap();
     let after = seeded.cipher(&card_id);
     assert_eq!(field(&after, "key"), field(&stored_card, "key"));
     assert_eq!(open_text(&card_key, field(field(&after, "card"), "expYear")), "2035");
     assert_eq!(open_text(&card_key, field(field(&after, "card"), "number")), "4111111111111111");
+    let names: Vec<String> = field(&after, "fields")
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|on_server| open_text(&card_key, field(on_server, "name")))
+        .collect();
+    assert_eq!(names, ["PIN", "contactless"], "(card.fields after the update)");
+    // The PIN's old value went to the history, as an official client records a hidden field.
+    let history = field(&after, "passwordHistory").as_array().unwrap();
+    assert_eq!(history.len(), 1, "(card history): expected the old PIN | received: {history:?}");
+    assert_eq!(open_text(&card_key, field(&history[0], "password")), "PIN: 2580");
     assert_eq!(
         fresh_login(&seeded, &TempDir::new()).vault().unwrap().card_item(&card_id).unwrap(),
         renewed
@@ -1196,7 +1241,15 @@ fn chaveiro_item_types_read_by_the_official_client(account: &mut LiveAccount, cl
     ] {
         assert_eq!(bw_text(&read, pointer), expected, "(bw item {pointer})");
     }
-    assert_eq!(bw_fields(&read), owned(&[("bank", Some("Example Bank"), 0)]));
+    assert_eq!(
+        bw_fields(&read),
+        owned(&[
+            ("bank", Some("Example Bank"), 0),
+            ("PIN", Some("2580"), 1),
+            ("contactless", Some("true"), 2)
+        ]),
+        "(bw item /fields): expected chaveiro's card fields with their kinds, in order"
+    );
 
     let read = cli.item(&identity_id);
     assert_eq!(read["type"], 4, "(bw item /type): expected an identity");
@@ -1204,6 +1257,11 @@ fn chaveiro_item_types_read_by_the_official_client(account: &mut LiveAccount, cl
         let pointer = format!("/identity/{key}");
         assert_eq!(Some(bw_text(&read, &pointer)), expected, "(bw item {pointer})");
     }
+    assert_eq!(
+        bw_fields(&read),
+        owned(&[("member id", Some("Q7X-41"), 1), ("donor", Some("false"), 2)]),
+        "(bw item /fields): expected chaveiro's identity fields"
+    );
 
     // Trash and restore: the official client sees the card back among the active items.
     account.write(VaultWrite::Trash { id: &card_id }).unwrap().synced.unwrap();
@@ -1255,7 +1313,15 @@ fn official_item_types_read_by_chaveiro(account: &mut LiveAccount, cli: &Officia
                     "expMonth": "12", "expYear": "2029", "code": "321",
                 }),
             ),
-            ("fields", json!([{"name": "limit", "value": "1000", "type": 0}])),
+            (
+                "fields",
+                // A linked field too, which only another client makes: 305 is the number.
+                json!([
+                    {"name": "limit", "value": "1000", "type": 0},
+                    {"name": "PIN", "value": "4321", "type": 1},
+                    {"name": "number again", "value": null, "type": 3, "linkedId": 305},
+                ]),
+            ),
         ],
     );
     let identity_wire = json!({
@@ -1310,10 +1376,30 @@ fn official_item_types_read_by_chaveiro(account: &mut LiveAccount, cli: &Officia
         assert_eq!(read, identity_wire[key].as_str(), "(identity.{key} written by bw)");
     }
 
-    // chaveiro changes the code; bw keeps the rest, its reprompt and field included.
+    assert_eq!(
+        card.fields,
+        [
+            CustomField::text("limit", "1000"),
+            CustomField::hidden("PIN", Zeroizing::new("4321".into())),
+            CustomField {
+                name: Some("number again".into()),
+                value: CustomValue::Linked(Some(305))
+            },
+        ],
+        "(card fields written by bw, read by chaveiro)"
+    );
+
+    // chaveiro changes the code and the fields: a new PIN, a new checkbox, the linked field
+    // first. bw keeps the rest, its reprompt and the linked field's target included.
     std::thread::sleep(Duration::from_millis(1100));
     let mut edited = card;
     edited.code = Some(Zeroizing::new("654".into()));
+    edited.fields = vec![
+        CustomField { name: Some("number again".into()), value: CustomValue::Linked(Some(305)) },
+        CustomField::hidden("PIN", Zeroizing::new("8642".into())),
+        CustomField::text("limit", "1000"),
+        CustomField::boolean("virtual", true),
+    ];
     account.write(VaultWrite::UpdateCard { id: &card_id, item: &edited }).unwrap().synced.unwrap();
     cli.sync();
     let read = cli.item(&card_id);
@@ -1330,7 +1416,23 @@ fn official_item_types_read_by_chaveiro(account: &mut LiveAccount, cli: &Officia
         assert_eq!(bw_text(&read, pointer), expected, "(bw item {pointer} after chaveiro's edit)");
     }
     assert_eq!(read["reprompt"], 1, "(bw item /reprompt): expected bw's 1 kept by chaveiro");
-    assert_eq!(bw_fields(&read), owned(&[("limit", Some("1000"), 0)]));
+    assert_eq!(
+        bw_fields(&read),
+        owned(&[
+            ("number again", None, 3),
+            ("PIN", Some("8642"), 1),
+            ("limit", Some("1000"), 0),
+            ("virtual", Some("true"), 2),
+        ]),
+        "(bw item /fields): expected chaveiro's order and values"
+    );
+    assert_eq!(read["fields"][0]["linkedId"], 305, "(bw item /fields/0/linkedId)");
+    // The old PIN is in bw's history of the card, as bw records a changed hidden field.
+    let history = bw_history(&read);
+    assert!(
+        history.iter().any(|entry| entry == "PIN: 4321"),
+        "(bw item /passwordHistory): expected \"PIN: 4321\" | received: {history:?}"
+    );
 }
 
 #[test]

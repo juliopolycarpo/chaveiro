@@ -555,6 +555,18 @@ fn notes_cards_and_identities_are_written_and_a_restored_key_is_served_again() {
             // Not digits alone: three digits turn up by chance in the ids and paths of the
             // audit log, which the test searches for every secret.
             code: Some(SecretText::new("Q7Z".into())),
+            fields: vec![
+                VaultCustomField::of_kind(
+                    "bank".into(),
+                    SecretText::new("Example".into()),
+                    VaultFieldKind::Text,
+                ),
+                VaultCustomField::of_kind(
+                    "PIN".into(),
+                    SecretText::new("W2580".into()),
+                    VaultFieldKind::Hidden,
+                ),
+            ],
             ..VaultCard::default()
         },
     });
@@ -570,9 +582,27 @@ fn notes_cards_and_identities_are_written_and_a_restored_key_is_served_again() {
             ..VaultIdentity::default()
         },
     });
+    // A new PIN, a new checkbox, and the checkbox first.
     written(&Request::VaultEditCard {
         item: "visa".into(),
-        changes: VaultCardChanges { exp_year: Some("2035".into()), ..VaultCardChanges::default() },
+        changes: VaultCardChanges {
+            exp_year: Some("2035".into()),
+            fields: vec![
+                VaultCustomField {
+                    name: "PIN".into(),
+                    value: SecretText::new("W1357".into()),
+                    hidden: None,
+                    kind: None,
+                },
+                VaultCustomField::of_kind(
+                    "contactless".into(),
+                    SecretText::new("true".into()),
+                    VaultFieldKind::Boolean,
+                ),
+            ],
+            field_order: Some(vec!["contactless".into(), "bank".into(), "PIN".into()]),
+            ..VaultCardChanges::default()
+        },
     });
     written(&Request::VaultEditIdentity {
         item: "Ana".into(),
@@ -593,6 +623,36 @@ fn notes_cards_and_identities_are_written_and_a_restored_key_is_served_again() {
     let on_card = seed::field(&stored, "card");
     assert_eq!(stored_text(&seeded, &stored, seed::field(on_card, "expYear")), "2035");
     assert_eq!(stored_text(&seeded, &stored, seed::field(on_card, "code")), "Q7Z");
+    let card_fields: Vec<(String, i64, String)> = seed::field(&stored, "fields")
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|on_server| {
+            (
+                stored_text(&seeded, &stored, seed::field(on_server, "name")),
+                seed::field(on_server, "type").as_i64().unwrap(),
+                stored_text(&seeded, &stored, seed::field(on_server, "value")),
+            )
+        })
+        .collect();
+    assert_eq!(
+        card_fields,
+        [
+            ("contactless".to_owned(), 2, "true".to_owned()),
+            ("bank".to_owned(), 0, "Example".to_owned()),
+            ("PIN".to_owned(), 1, "W1357".to_owned()),
+        ],
+        "(card fields): expected the edit's values in its order, the PIN still hidden"
+    );
+    let history = seed::field(&stored, "passwordHistory").as_array().unwrap();
+    assert_eq!(
+        history
+            .iter()
+            .map(|entry| stored_text(&seeded, &stored, &entry["password"]))
+            .collect::<Vec<_>>(),
+        ["PIN: W2580"],
+        "(card history): expected the old PIN"
+    );
     let stored = seeded.cipher(&identity.item_id);
     let on_identity = seed::field(&stored, "identity");
     assert_eq!(stored_text(&seeded, &stored, seed::field(on_identity, "city")), "Lisbon");
@@ -632,8 +692,25 @@ fn notes_cards_and_identities_are_written_and_a_restored_key_is_served_again() {
         (listed(&note.item_id).card.as_ref(), listed(&note.item_id).identity.as_ref()),
         (None, None)
     );
+    let kinds: Vec<(&str, VaultFieldKind)> = listed(&card.item_id)
+        .custom_fields
+        .iter()
+        .flatten()
+        .map(|field| (field.name.as_str(), field.kind))
+        .collect();
+    assert_eq!(
+        kinds,
+        [
+            ("contactless", VaultFieldKind::Boolean),
+            ("bank", VaultFieldKind::Text),
+            ("PIN", VaultFieldKind::Hidden)
+        ],
+        "(vault-items): expected the card's fields listed in their new order"
+    );
     let wire = serde_json::to_string(&items).unwrap();
-    for secret in ["4111111111111111", "Q7Z", "123-45-6789", "X1234567", "correct horse"] {
+    for secret in
+        ["4111111111111111", "Q7Z", "123-45-6789", "X1234567", "correct horse", "W2580", "W1357"]
+    {
         assert!(
             !wire.contains(secret),
             "(vault-items): expected no secret | received: {secret} in the listing"
@@ -661,6 +738,10 @@ fn notes_cards_and_identities_are_written_and_a_restored_key_is_served_again() {
 
     let audit = sandbox.audit();
     assert!(audit.contains(r#""purpose":"restore""#), "(audit): expected the restore | {audit}");
+    assert!(
+        audit.contains(r#""purpose":"edit exp_year, field_order, PIN, contactless""#),
+        "(audit): expected the card edit by field names | {audit}"
+    );
     assert_no_secret_in_audit(
         &audit,
         &[
@@ -670,6 +751,8 @@ fn notes_cards_and_identities_are_written_and_a_restored_key_is_served_again() {
             "Q7Z",
             "123-45-6789",
             "X1234567",
+            "W2580",
+            "W1357",
         ],
     );
 }

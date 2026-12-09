@@ -430,7 +430,22 @@ dialog is open, the relay drops its connection to the agent and the dialog close
   have a second factor.
 - The private key of an SSH key item never leaves the agent: reading it would go around
   the gate of the key.
-- The vault is read only: chaveiro changes nothing on the server.
+- The vault library can create, edit and trash personal login items; nothing in the agent
+  or the command line calls it yet. A new item gets its own random key, sealed with your
+  account key, and every field (name, notes, username, password, TOTP secret, URIs and
+  their checksums, custom fields) is encrypted under that item key before it leaves the
+  process, as the official clients do. An edit keeps the item's key and carries over what
+  chaveiro does not show, such as passkeys. Like the official clients, an edit that
+  changes or removes the password or a hidden field puts the old value, encrypted under
+  the item key, in the item's password history, which keeps the five newest. Each write
+  names your user id (`encryptedFor`), so the server can refuse one encrypted for someone
+  else, and an edit names the revision it started from: if the item changed on the
+  server since (by more than the servers' one second of slack), the edit is refused and
+  nothing is overwritten. Delete moves the item to the trash, where the web vault can
+  restore it. chaveiro refuses to write to or trash anything but personal login items,
+  so an SSH key cannot be deleted this way, and refuses accounts at security version 2
+  or later, whose clients expect items in a format chaveiro does not write yet. After a write the vault syncs, and the copy on the device
+  is replaced only if the vault was not locked or logged out in the meantime.
 
 ## Dependencies
 

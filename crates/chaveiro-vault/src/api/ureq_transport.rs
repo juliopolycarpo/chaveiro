@@ -131,7 +131,9 @@ impl HttpTransport for UreqTransport {
         let agent = if bypasses_proxy(&request.url) { &self.direct } else { &self.agent };
         let response = match request.method {
             Method::Get => builder.body(()).map(|built| agent.run(built)),
-            Method::Post => builder.body(request.body.as_slice()).map(|built| agent.run(built)),
+            Method::Post | Method::Put => {
+                builder.body(request.body.as_slice()).map(|built| agent.run(built))
+            }
         };
         let mut response = response
             .map_err(|error| TransportError::Protocol { detail: error.to_string() })?

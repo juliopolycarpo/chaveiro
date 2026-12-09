@@ -23,7 +23,8 @@
 //! lock over the network: [`Account::start_sync`] and [`Account::finish_sync`] are short,
 //! and [`SyncTicket::fetch`] between them does not touch the account. Logins split the
 //! same way: [`Account::start_login`], then the network calls and the key derivation on
-//! the [`LoginTicket`] or the [`ApiKeyLogin`], then [`Account::finish_login`].
+//! the [`LoginTicket`] or the [`ApiKeyLogin`], then [`Account::finish_login`]. Writes
+//! too: [`Account::start_write`], [`WriteTicket::send`], [`Account::finish_write`].
 
 use std::fmt;
 use std::path::Path;
@@ -36,11 +37,13 @@ use zeroize::Zeroizing;
 
 mod cache;
 mod token_store;
+mod write;
 
 use cache::{CacheDir, CacheIndex, CacheProblem, CachedSshKey, FORMAT, uuid_v4};
 pub use token_store::{
     Clock, ManualClock, MemoryTokenStore, SystemClock, TokenStore, TokenStoreError,
 };
+pub use write::{FetchedWrite, VaultWrite, WriteOutcome, WriteTicket};
 
 use crate::api::{
     ApiClient, ApiError, ApiKey, Device, DeviceType, HttpTransport, SecondFactor, ServerUrl, Tokens,
@@ -245,6 +248,25 @@ pub enum AccountError {
     /// [`Account::start_login`]; nothing was applied or stored. The logout, the user's
     /// later action, wins.
     LoggedOutDuringLogin,
+    /// A write this client will not make; nothing was sent.
+    WriteRefused {
+        /// What a write needs.
+        expected: String,
+        /// What it met.
+        received: String,
+    },
+    /// The server refused an update because the item changed there since the last sync;
+    /// nothing was overwritten. Sync, then edit again.
+    WriteConflict {
+        /// The item.
+        id: String,
+    },
+    /// The server has no such item any more: it was deleted elsewhere. Sync, then try
+    /// again.
+    WriteItemMissing {
+        /// The item.
+        id: String,
+    },
 }
 
 impl fmt::Display for AccountError {
@@ -303,6 +325,19 @@ impl fmt::Display for AccountError {
             Self::LoggedOutDuringLogin => f.write_str(
                 "(login): expected the device as the login found it | received: logged out \
                  since the login started; log in again",
+            ),
+            Self::WriteRefused { expected, received } => {
+                write!(f, "(vault write): expected {expected} | received: {received}")
+            }
+            Self::WriteConflict { id } => write!(
+                f,
+                "(item {id}): expected the revision this device last synced | received: a \
+                 newer one on the server; nothing overwritten, sync and edit again"
+            ),
+            Self::WriteItemMissing { id } => write!(
+                f,
+                "(vault write): expected item {id} on the server | received: none; it was \
+                 deleted elsewhere, sync and try again"
             ),
         }
     }

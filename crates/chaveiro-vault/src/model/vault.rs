@@ -54,6 +54,17 @@ struct Item {
     summary: ItemSummary,
     /// `None` when the item's JSON did not parse; such an item can only be listed.
     wire: Option<CipherWire>,
+    /// The item as the server sent it, keys in camelCase. An update carries over what this
+    /// client does not model (passkeys, password history) from here, since the server
+    /// replaces them with whatever the request holds.
+    raw: Value,
+}
+
+/// An item as stored, for a write to start from.
+pub(crate) struct StoredItem<'a> {
+    pub(crate) summary: &'a ItemSummary,
+    pub(crate) wire: Option<&'a CipherWire>,
+    pub(crate) raw: &'a Value,
 }
 
 /// An unlocked vault.
@@ -254,7 +265,17 @@ impl Vault {
         })
     }
 
-    fn item_key(&self, wire: &CipherWire) -> Result<ItemKey<'_>, CryptoError> {
+    /// Item `id` as stored, for a write.
+    pub(crate) fn stored_item(&self, id: &str) -> Option<StoredItem<'_>> {
+        self.items.iter().find(|item| item.summary.id == id).map(|item| StoredItem {
+            summary: &item.summary,
+            wire: item.wire.as_ref(),
+            raw: &item.raw,
+        })
+    }
+
+    /// The key the fields of `wire` are encrypted under.
+    pub(crate) fn item_key(&self, wire: &CipherWire) -> Result<ItemKey<'_>, CryptoError> {
         let owner = owner_key(self.account.user_key(), wire.organization_id.as_deref(), |id| {
             self.organization_keys.get(id)
         })?;
@@ -264,6 +285,7 @@ impl Vault {
     fn read_item(&self, mut value: Value) -> Item {
         camel_case_keys(&mut value);
         let id = value.get("id").and_then(Value::as_str).unwrap_or_default().to_owned();
+        let raw = value.clone();
         let wire: CipherWire = match serde_json::from_value(value) {
             Ok(wire) => wire,
             Err(error) => {
@@ -274,7 +296,7 @@ impl Vault {
                         crate::api::sanitize_message(&error.to_string())
                     ),
                 };
-                return Item { summary, wire: None };
+                return Item { summary, wire: None, raw };
             }
         };
         let mut summary = skeleton(&wire.id, Some(&wire));
@@ -296,7 +318,7 @@ impl Vault {
                 reason: format!("(item type): expected 1 to 8 | received: {number}"),
             };
         }
-        Item { summary, wire: Some(wire) }
+        Item { summary, wire: Some(wire), raw }
     }
 }
 

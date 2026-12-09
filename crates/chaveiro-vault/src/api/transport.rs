@@ -13,6 +13,8 @@ pub enum Method {
     Get,
     /// `POST`.
     Post,
+    /// `PUT`.
+    Put,
 }
 
 impl Method {
@@ -22,6 +24,7 @@ impl Method {
         match self {
             Self::Get => "GET",
             Self::Post => "POST",
+            Self::Put => "PUT",
         }
     }
 }
@@ -191,6 +194,7 @@ mod tests {
         assert!(text.contains("<13 bytes redacted>"), "{text}");
         assert_eq!(request.header("authorization"), Some("Bearer secret-token"));
         assert_eq!(Method::Get.as_str(), "GET");
+        assert_eq!(Method::Put.as_str(), "PUT");
 
         let response = HttpResponse {
             status: 200,

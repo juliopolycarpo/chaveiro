@@ -228,6 +228,25 @@ impl Seeded {
             call_ok(&self.url, Method::Post, "/api/ciphers", Some(&self.access_token), &body);
         field(&created, "id").as_str().unwrap().to_owned()
     }
+
+    /// Creates a folder named `name`, encrypted under the user key. Returns its id.
+    pub(crate) fn create_folder(&self, name: &str) -> String {
+        let body = json!({"name": encrypt_field(&self.user_key, name, &mut system_rng()).unwrap()});
+        let created =
+            call_ok(&self.url, Method::Post, "/api/folders", Some(&self.access_token), &body);
+        field(&created, "id").as_str().unwrap().to_owned()
+    }
+
+    /// Item `id` as the server stores and returns it.
+    pub(crate) fn cipher(&self, id: &str) -> Value {
+        call_ok(
+            &self.url,
+            Method::Get,
+            &format!("/api/ciphers/{id}"),
+            Some(&self.access_token),
+            &Value::Null,
+        )
+    }
 }
 
 fn encrypt_strings(template: &Value, key: &SymmetricKey, rng: &mut SystemRng) -> Value {

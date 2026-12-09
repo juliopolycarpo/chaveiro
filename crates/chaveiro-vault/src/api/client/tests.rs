@@ -45,6 +45,60 @@ fn every_request_carries_the_version_device_type_and_user_agent() {
 }
 
 #[test]
+fn item_writes_send_json_with_the_token_and_read_the_answered_id() {
+    let server = ScriptedServer::new();
+    server
+        .expect(Method::Post, "/api/ciphers", 200, r#"{"Id":"c-1","Object":"cipherDetails"}"#)
+        .expect(Method::Put, "/api/ciphers/c-1/delete", 200, "")
+        .expect(Method::Put, "/api/ciphers/c-1", 400, r#"{"message":"out of date"}"#);
+    let client = client(&server);
+    let body = Zeroizing::new(br#"{"type":1}"#.to_vec());
+    assert_eq!(
+        client.write_cipher("access-1", Method::Post, "/api/ciphers", body).unwrap().as_deref(),
+        Some("c-1")
+    );
+    let request = server.last_request();
+    assert_eq!(request.header("Authorization"), Some("Bearer access-1"));
+    assert_eq!(request.header("Content-Type"), Some("application/json; charset=utf-8"));
+    assert_eq!(request.body, r#"{"type":1}"#);
+    let empty = Zeroizing::new(Vec::new());
+    assert_eq!(
+        client.write_cipher("access-1", Method::Put, "/api/ciphers/c-1/delete", empty).unwrap(),
+        None
+    );
+    assert_eq!(
+        server.last_request().header("Content-Type"),
+        Some("application/json; charset=utf-8")
+    );
+    assert_eq!(
+        client
+            .write_cipher("access-1", Method::Put, "/api/ciphers/c-1", Zeroizing::new(Vec::new()))
+            .unwrap_err(),
+        ApiError::Rejected { status: 400, message: "out of date".into() }
+    );
+    server.assert_done();
+}
+
+#[test]
+fn an_item_write_reads_a_garbled_2xx_as_done_and_a_404_as_a_missing_item() {
+    let server = ScriptedServer::new();
+    server.expect(Method::Put, "/api/ciphers/c-1", 200, "<html>ok</html>").expect(
+        Method::Put,
+        "/api/ciphers/c-2",
+        404,
+        "",
+    );
+    let client = client(&server);
+    let body = || Zeroizing::new(b"{}".to_vec());
+    assert_eq!(client.write_cipher("a", Method::Put, "/api/ciphers/c-1", body()).unwrap(), None);
+    assert_eq!(
+        client.write_cipher("a", Method::Put, "/api/ciphers/c-2", body()).unwrap_err(),
+        ApiError::Rejected { status: 404, message: "no such item".into() }
+    );
+    server.assert_done();
+}
+
+#[test]
 fn device_types_have_their_wire_numbers() {
     assert_eq!(DeviceType::WindowsDesktop.id(), 6);
     assert_eq!(DeviceType::MacOsDesktop.id(), 7);

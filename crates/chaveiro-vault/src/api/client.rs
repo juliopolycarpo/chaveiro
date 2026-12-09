@@ -406,6 +406,36 @@ impl<T: HttpTransport> ApiClient<T> {
         })
     }
 
+    /// A write to an item: `POST /api/ciphers` (create), `PUT /api/ciphers/{id}` (update)
+    /// or `PUT /api/ciphers/{id}/delete` (move to the trash). `body` is the JSON request,
+    /// empty for the delete. Returns the `id` of the item the server answers with, when it
+    /// answers with one.
+    ///
+    /// # Errors
+    /// [`ApiError::Unauthorized`] when the access token is refused; [`ApiError::Rejected`]
+    /// with the server's message for a refused write, status 404 for an item that is not
+    /// there; transport errors.
+    pub(crate) fn write_cipher(
+        &self,
+        access_token: &str,
+        method: Method,
+        path: &str,
+        body: Zeroizing<Vec<u8>>,
+    ) -> Result<Option<String>, ApiError> {
+        let response = self.exchange(method, path, body, Some(access_token))?;
+        // On an item path a 404 means the item is gone (the official server's answer for
+        // one deleted elsewhere), not that the server lacks the endpoint.
+        if response.status == 404 {
+            return Err(ApiError::Rejected { status: 404, message: "no such item".to_owned() });
+        }
+        let response = self.ensure_success(response)?;
+        // The write is done once the server says 2xx; a body that does not parse only
+        // means there is no id to read.
+        Ok(parse_json("item write response", &response.body)
+            .ok()
+            .and_then(|value| text_at(&value, "/id").map(str::to_owned)))
+    }
+
     /// `GET /api/config`: the server's version and name. Needs no login; a quick way to
     /// check that a URL points at a compatible server.
     ///
@@ -581,7 +611,7 @@ impl<T: HttpTransport> ApiClient<T> {
             ("Device-Type", text(&self.device.device_type.id().to_string())),
             ("User-Agent", text(USER_AGENT)),
         ];
-        if method == Method::Post {
+        if method != Method::Get {
             let content_type = if path == "/identity/connect/token" {
                 "application/x-www-form-urlencoded; charset=utf-8"
             } else {

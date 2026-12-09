@@ -1,0 +1,476 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+//! Writes against the scripted server: request shapes, conflicts, stale tickets and the
+//! refusals.
+
+use serde_json::{Value, json};
+use zeroize::Zeroizing;
+
+use super::*;
+use crate::crypto::cipher::decrypt_field;
+use crate::model::login::tests::sample_login;
+use crate::model::{CustomField, CustomValue, ItemType, LoginItem, VaultError};
+
+const CIPHERS: &str = "/api/ciphers";
+const LOGIN_ID: &str = "0a1b2c3d-login-0001";
+const REVISION: &str = "2026-12-01T10:00:00.000000Z";
+/// Plaintext of the stored login, none of which may show up in a request.
+const STORED_PASSWORD: &str = "old-password-value";
+/// The stored hidden field `pin`.
+const STORED_PIN: &str = "old-pin-value-1111";
+const STORED_PASSWORD_DATE: &str = "2026-02-02T00:00:00Z";
+/// [`NOW`] as the history and revision dates carry it.
+const NOW_STAMP: &str = "2027-01-15T08:00:00.000Z";
+
+/// `remote`'s sync with `extra` items after its SSH key item.
+fn sync_with(remote: &ServerAccount, extra: &[Value]) -> String {
+    let mut sync: Value = serde_json::from_str(&remote.sync()).unwrap();
+    let ciphers = sync["ciphers"].as_array_mut().unwrap();
+    ciphers.extend(extra.iter().cloned());
+    sync["folders"] = json!([{"id": "folder-1", "name": null}]);
+    sync.to_string()
+}
+
+/// A personal login with its own item key, a passkey, password history and a linked
+/// field, as an official client stores one. Returns the item and its item key.
+fn stored_login(remote: &mut ServerAccount, organization: Option<&str>) -> (Value, SymmetricKey) {
+    let item_key = SymmetricKey::generate_aes256_cbc_hmac(&mut remote.rng);
+    let wrapped = item_key.wrap_with(&remote.user_key, &mut remote.rng).unwrap().to_string();
+    let mut encrypt = |text: &str| encrypt_field(&item_key, text, &mut remote.rng).unwrap();
+    let item = json!({
+        "id": LOGIN_ID, "type": 1, "organizationId": organization, "folderId": null,
+        "key": wrapped, "name": encrypt("Old name"), "notes": null, "favorite": false,
+        "reprompt": 1, "revisionDate": REVISION, "deletedDate": null, "archivedDate": null,
+        "passwordHistory": [{"password": encrypt("older"), "lastUsedDate": "2026-01-01T00:00:00Z"}],
+        "fields": [
+            {"type": 0, "name": encrypt("old field"), "value": encrypt("x"), "linkedId": null},
+            {"type": 3, "name": encrypt("linked"), "value": null, "linkedId": 100},
+            {"type": 1, "name": encrypt("pin"), "value": encrypt(STORED_PIN), "linkedId": null},
+        ],
+        "login": {
+            "username": encrypt("old-user"), "password": encrypt(STORED_PASSWORD), "totp": null,
+            "uris": [], "autofillOnPageLoad": true, "passwordRevisionDate": STORED_PASSWORD_DATE,
+            "fido2Credentials": [{"credentialId": encrypt("cred"), "keyValue": encrypt("passkey")}],
+            "httpAuthenticationEnabled": true, "aFieldFromTheFuture": {"kept": 1},
+        },
+    });
+    (item, item_key)
+}
+
+/// Logs in with `extra` items in the vault.
+fn logged_in_with<'a>(harness: &'a Harness, extra: &[Value]) -> TestAccount<'a> {
+    let sync = sync_with(&harness.remote(), extra);
+    harness
+        .server
+        .expect(Method::Post, PRELOGIN, 200, &harness.remote().prelogin())
+        .expect(Method::Post, TOKEN, 200, &tokens("access-1", Some("refresh-1")))
+        .expect(Method::Get, SYNC, 200, &sync);
+    let mut account = harness.open();
+    account.login_with_password(EMAIL, PASSWORD, None, KdfChange::RefuseWeaker).unwrap();
+    account
+}
+
+fn text(key: &SymmetricKey, value: &Value) -> String {
+    let enc = value.as_str().unwrap_or_else(|| panic!("expected an EncString | received: {value}"));
+    decrypt_field(key, enc).unwrap().to_string()
+}
+
+/// Panics when any of `plaintexts` appears in `body`.
+fn assert_no_plaintext(body: &str, plaintexts: &[&str]) {
+    for plain in plaintexts {
+        assert!(
+            !body.contains(plain),
+            "(request body): expected no plaintext | received: {plain:?}"
+        );
+    }
+}
+
+#[test]
+fn create_encrypts_under_a_fresh_item_key_and_syncs() {
+    let harness = Harness::new("write-create");
+    let mut account = logged_in_with(&harness, &[]);
+    let (server_copy, _) = stored_login(&mut harness.remote.borrow_mut(), None);
+    let after = sync_with(&harness.remote(), &[server_copy]);
+    harness
+        .server
+        .expect(
+            Method::Post,
+            CIPHERS,
+            200,
+            &json!({"id": "new-1", "object": "cipherDetails"}).to_string(),
+        )
+        .expect(Method::Get, SYNC, 200, &after);
+    let mut item = sample_login();
+    item.folder_id = Some("folder-1".into());
+
+    let outcome = account.write(VaultWrite::CreateLogin(&item)).unwrap();
+    assert_eq!(outcome.item_id, "new-1");
+    assert!(outcome.synced.is_ok(), "{:?}", outcome.synced);
+    harness.server.assert_done();
+
+    let request = harness.server.requests()[3].clone();
+    assert_eq!(request.header("Authorization"), Some("Bearer access-1"));
+    assert_no_plaintext(
+        &request.body,
+        &[
+            "Mail account",
+            "note text",
+            "ana.user",
+            "hunter2-secret",
+            "JBSWY3DPEHPK3PXP",
+            "mail.example",
+            "pin-43210987",
+        ],
+    );
+    let body = request.json();
+    assert_eq!(body["encryptedFor"], "user-1");
+    assert_eq!((body["type"].as_i64(), body["reprompt"].as_i64()), (Some(1), Some(0)));
+    assert_eq!(body["folderId"], "folder-1");
+    assert_eq!(body["favorite"], true);
+    assert!(body["organizationId"].is_null() && body["lastKnownRevisionDate"].is_null());
+    // The item key opens with the user key; the fields open with the item key only.
+    let user_key = harness.remote().user_key.duplicate();
+    let item_key = crate::crypto::cipher::item_key(&user_key, body["key"].as_str()).unwrap();
+    assert!(item_key.is_item_key());
+    assert_eq!(text(&item_key, &body["name"]), "Mail account");
+    assert_eq!(text(&item_key, &body["login"]["password"]), "hunter2-secret");
+    assert_eq!(text(&item_key, &body["fields"][0]["value"]), "pin-43210987");
+    assert!(decrypt_field(&user_key, body["name"].as_str().unwrap()).is_err());
+
+    // The vault and the cache now hold the server's sync after the write.
+    assert_eq!(account.vault().unwrap().item(LOGIN_ID).unwrap().name, "Old name");
+    account.lock();
+    account.unlock(PASSWORD).unwrap();
+    assert_eq!(account.vault().unwrap().item(LOGIN_ID).unwrap().item_type, ItemType::Login);
+}
+
+#[test]
+fn update_keeps_the_item_key_and_what_it_does_not_model() {
+    let harness = Harness::new("write-update");
+    let (stored, item_key) = stored_login(&mut harness.remote.borrow_mut(), None);
+    let mut account = logged_in_with(&harness, std::slice::from_ref(&stored));
+    let after = sync_with(&harness.remote(), std::slice::from_ref(&stored));
+    harness
+        .server
+        .expect(Method::Put, &format!("{CIPHERS}/{LOGIN_ID}"), 200, &stored.to_string())
+        .expect(Method::Get, SYNC, 200, &after);
+    let item = LoginItem {
+        name: "New name".into(),
+        password: Some(Zeroizing::new("new-password".into())),
+        fields: vec![CustomField { name: "flag".into(), value: CustomValue::Boolean(false) }],
+        ..LoginItem::default()
+    };
+
+    let outcome = account.write(VaultWrite::UpdateLogin { id: LOGIN_ID, item: &item }).unwrap();
+    assert_eq!(outcome.item_id, LOGIN_ID);
+    harness.server.assert_done();
+    let request = harness.server.requests()[3].clone();
+    assert_no_plaintext(
+        &request.body,
+        &["New name", "new-password", "flag", STORED_PASSWORD, STORED_PIN],
+    );
+    let body = request.json();
+    assert_eq!(body["encryptedFor"], "user-1");
+    assert_eq!(body["lastKnownRevisionDate"], REVISION);
+    assert_eq!(body["key"], stored["key"], "the item key is kept");
+    assert_eq!(body["reprompt"], 1);
+    // The removed hidden field, then the changed password, go to the front, newest first,
+    // as the clients add them; the older entry stays behind them.
+    let history = body["passwordHistory"].as_array().unwrap();
+    assert_eq!(history.len(), 3);
+    assert_eq!(text(&item_key, &history[0]["password"]), format!("pin: {STORED_PIN}"));
+    assert_eq!(text(&item_key, &history[1]["password"]), STORED_PASSWORD);
+    assert_eq!(
+        (&history[0]["lastUsedDate"], &history[1]["lastUsedDate"]),
+        (&json!(NOW_STAMP), &json!(NOW_STAMP))
+    );
+    assert_eq!(history[2], stored["passwordHistory"][0]);
+    assert_eq!(body["login"]["passwordRevisionDate"], NOW_STAMP);
+    // The stored login is the base: what chaveiro does not model survives.
+    assert_eq!(body["login"]["fido2Credentials"], stored["login"]["fido2Credentials"]);
+    assert_eq!(body["login"]["autofillOnPageLoad"], true);
+    assert_eq!(body["login"]["httpAuthenticationEnabled"], true);
+    assert_eq!(body["login"]["aFieldFromTheFuture"], json!({"kept": 1}));
+    assert_eq!(text(&item_key, &body["name"]), "New name");
+    assert_eq!(text(&item_key, &body["login"]["password"]), "new-password");
+    assert!(body["login"]["username"].is_null());
+    let fields = body["fields"].as_array().unwrap();
+    assert_eq!(fields.len(), 2, "the caller's field, then the kept linked field");
+    assert_eq!(
+        (fields[0]["type"].as_i64(), text(&item_key, &fields[0]["value"])),
+        (Some(2), "false".into())
+    );
+    assert_eq!(fields[1], stored["fields"][1]);
+}
+
+#[test]
+fn a_newer_item_on_the_server_is_a_conflict_not_an_overwrite() {
+    let harness = Harness::new("write-conflict");
+    let (stored, _) = stored_login(&mut harness.remote.borrow_mut(), None);
+    let mut account = logged_in_with(&harness, &[stored]);
+    let message = r#"{"message":"The client copy of this cipher is out of date. Resync the client and try again.","object":"error"}"#;
+    harness.server.expect(Method::Put, &format!("{CIPHERS}/{LOGIN_ID}"), 400, message);
+    let item = LoginItem { name: "Mine".into(), ..LoginItem::default() };
+
+    let error = account.write(VaultWrite::UpdateLogin { id: LOGIN_ID, item: &item }).unwrap_err();
+    assert_eq!(error, AccountError::WriteConflict { id: LOGIN_ID.into() });
+    assert!(error.to_string().starts_with(&format!("(item {LOGIN_ID}): expected the revision")));
+    harness.server.assert_done();
+    assert_eq!(account.vault().unwrap().item(LOGIN_ID).unwrap().name, "Old name");
+}
+
+#[test]
+fn the_official_servers_out_of_date_message_is_a_conflict_too() {
+    let harness = Harness::new("write-conflict-official");
+    let (stored, _) = stored_login(&mut harness.remote.borrow_mut(), None);
+    let mut account = logged_in_with(&harness, &[stored]);
+    let message = r#"{"message":"The item cannot be saved because it is out of date. To edit this item, first sync your vault, or log out and back in.","validationErrors":null,"object":"error"}"#;
+    harness.server.expect(Method::Put, &format!("{CIPHERS}/{LOGIN_ID}"), 400, message);
+    let item = LoginItem { name: "Mine".into(), ..LoginItem::default() };
+    assert_eq!(
+        account.write(VaultWrite::UpdateLogin { id: LOGIN_ID, item: &item }).unwrap_err(),
+        AccountError::WriteConflict { id: LOGIN_ID.into() }
+    );
+}
+
+#[test]
+fn an_item_deleted_elsewhere_is_named_not_an_incompatible_server() {
+    let harness = Harness::new("write-404");
+    let (stored, _) = stored_login(&mut harness.remote.borrow_mut(), None);
+    let mut account = logged_in_with(&harness, &[stored]);
+    harness.server.expect(Method::Put, &format!("{CIPHERS}/{LOGIN_ID}/delete"), 404, "");
+    let error = account.write(VaultWrite::Trash { id: LOGIN_ID }).unwrap_err();
+    assert_eq!(error, AccountError::WriteItemMissing { id: LOGIN_ID.into() });
+    assert_eq!(
+        error.to_string(),
+        format!(
+            "(vault write): expected item {LOGIN_ID} on the server | received: none; it was \
+             deleted elsewhere, sync and try again"
+        )
+    );
+    harness.server.assert_done();
+}
+
+/// Nothing changed that the clients record: the history is the stored one and the
+/// password revision date stays. A history at its cap drops its oldest entry.
+#[test]
+fn history_grows_only_on_a_change_and_keeps_the_five_newest() {
+    let harness = Harness::new("write-history");
+    let (mut stored, item_key) = stored_login(&mut harness.remote.borrow_mut(), None);
+    let full: Vec<Value> = (0..5)
+        .map(|n| json!({"password": format!("2.old-{n}"), "lastUsedDate": "2026-01-01T00:00:00Z"}))
+        .collect();
+    stored["passwordHistory"] = Value::Array(full.clone());
+    let mut account = logged_in_with(&harness, std::slice::from_ref(&stored));
+    let path = format!("{CIPHERS}/{LOGIN_ID}");
+    let after = sync_with(&harness.remote(), std::slice::from_ref(&stored));
+    harness
+        .server
+        .expect(Method::Put, &path, 200, "{}")
+        .expect(Method::Get, SYNC, 200, &after)
+        .expect(Method::Put, &path, 200, "{}")
+        .expect(Method::Get, SYNC, 200, &after);
+    let same = LoginItem {
+        name: "Same".into(),
+        password: Some(Zeroizing::new(STORED_PASSWORD.into())),
+        fields: vec![CustomField {
+            name: "pin".into(),
+            value: CustomValue::Hidden(Zeroizing::new(STORED_PIN.into())),
+        }],
+        ..LoginItem::default()
+    };
+    account.write(VaultWrite::UpdateLogin { id: LOGIN_ID, item: &same }).unwrap();
+    let body = harness.server.requests()[3].json();
+    assert_eq!(body["passwordHistory"], Value::Array(full.clone()));
+    assert_eq!(body["login"]["passwordRevisionDate"], STORED_PASSWORD_DATE);
+
+    // Removing the password records it; the oldest entry falls off.
+    let no_password = LoginItem { password: None, ..same };
+    account.write(VaultWrite::UpdateLogin { id: LOGIN_ID, item: &no_password }).unwrap();
+    let body = harness.server.requests()[5].json();
+    let history = body["passwordHistory"].as_array().unwrap();
+    assert_eq!(history.len(), 5);
+    assert_eq!(text(&item_key, &history[0]["password"]), STORED_PASSWORD);
+    assert_eq!(history[1..], full[..4]);
+    assert_eq!(body["login"]["passwordRevisionDate"], NOW_STAMP);
+}
+
+#[test]
+fn trash_is_put_never_post_on_the_delete_path() {
+    let harness = Harness::new("write-trash-method");
+    let (stored, _) = stored_login(&mut harness.remote.borrow_mut(), None);
+    let mut account = logged_in_with(&harness, std::slice::from_ref(&stored));
+    harness.server.expect(Method::Put, &format!("{CIPHERS}/{LOGIN_ID}/delete"), 200, "").expect(
+        Method::Get,
+        SYNC,
+        200,
+        &sync_with(&harness.remote(), &[stored]),
+    );
+    account.write(VaultWrite::Trash { id: LOGIN_ID }).unwrap();
+    let request = harness.server.requests()[3].clone();
+    // POST on this path erases the item for good on Vaultwarden.
+    assert_eq!(
+        (request.method, request.path.as_str()),
+        (Method::Put, "/api/ciphers/0a1b2c3d-login-0001/delete")
+    );
+}
+
+#[test]
+fn trash_is_the_soft_delete_and_syncs() {
+    let harness = Harness::new("write-trash");
+    let (stored, _) = stored_login(&mut harness.remote.borrow_mut(), None);
+    let mut account = logged_in_with(&harness, std::slice::from_ref(&stored));
+    let mut trashed = stored;
+    trashed["deletedDate"] = json!("2026-12-09T00:00:00Z");
+    let after = sync_with(&harness.remote(), &[trashed]);
+    harness.server.expect(Method::Put, &format!("{CIPHERS}/{LOGIN_ID}/delete"), 200, "").expect(
+        Method::Get,
+        SYNC,
+        200,
+        &after,
+    );
+
+    let outcome = account.write(VaultWrite::Trash { id: LOGIN_ID }).unwrap();
+    assert_eq!(outcome.item_id, LOGIN_ID);
+    assert!(harness.server.requests()[3].body.is_empty());
+    assert!(account.vault().unwrap().item(LOGIN_ID).unwrap().deleted);
+}
+
+/// A lock between the ticket and the result: the write went through, but its sync is not
+/// applied to a vault that is no longer there.
+#[test]
+fn a_lock_while_the_write_is_out_leaves_the_vault_alone() {
+    let harness = Harness::new("write-stale");
+    let mut account = logged_in_with(&harness, &[]);
+    harness.server.expect(Method::Post, CIPHERS, 200, r#"{"id":"new-1"}"#).expect(
+        Method::Get,
+        SYNC,
+        200,
+        &sync_with(&harness.remote(), &[]),
+    );
+    let ticket = account.start_write(VaultWrite::CreateLogin(&sample_login())).unwrap();
+    account.lock();
+    let outcome = account.finish_write(ticket.send()).unwrap();
+    assert_eq!(outcome.item_id, "new-1");
+    assert!(
+        matches!(outcome.synced, Err(AccountError::StaleSync { .. })),
+        "(synced): expected StaleSync | received: {:?}",
+        outcome.synced
+    );
+    assert_eq!(account.status(), locked(false));
+}
+
+#[test]
+fn a_locked_or_logged_out_account_cannot_write() {
+    let harness = Harness::new("write-locked");
+    let mut account = logged_in_with(&harness, &[]);
+    account.lock();
+    let item = sample_login();
+    assert_eq!(
+        account.start_write(VaultWrite::CreateLogin(&item)).unwrap_err(),
+        AccountError::WrongState {
+            operation: "vault write",
+            expected: "unlocked",
+            received: "locked"
+        }
+    );
+    account.logout().unwrap();
+    assert!(matches!(
+        account.write(VaultWrite::Trash { id: LOGIN_ID }).unwrap_err(),
+        AccountError::WrongState { received: "logged out", .. }
+    ));
+    assert_eq!(harness.server.requests().len(), 3, "nothing sent after the login");
+}
+
+#[test]
+fn accounts_that_write_sealed_blobs_are_refused() {
+    let harness = Harness::new_v2("write-v2");
+    let mut account = logged_in_with(&harness, &[]);
+    let error = account.write(VaultWrite::CreateLogin(&sample_login())).unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "(vault write): expected an account whose items are written field by field (security \
+         version below 2) | received: security version 2"
+    );
+    assert_eq!(harness.server.requests().len(), 3, "nothing sent after the login");
+}
+
+#[test]
+fn writes_this_client_cannot_make_are_refused_before_sending() {
+    let harness = Harness::new("write-refused");
+    let (organization_item, _) = stored_login(&mut harness.remote.borrow_mut(), Some("org-1"));
+    let mut account =
+        logged_in_with(&harness, &[organization_item, harness.remote().ssh_item.clone()]);
+    let named = LoginItem { name: "Named".into(), ..LoginItem::default() };
+    let in_folder = LoginItem { folder_id: Some("folder-9".into()), ..named.clone() };
+    let unnamed = LoginItem { name: "  ".into(), ..LoginItem::default() };
+    let cases: [(VaultWrite<'_>, &str); 7] = [
+        (
+            VaultWrite::Trash { id: "ssh-1" },
+            "expected a login item (type 1) | received: a type 5 item",
+        ),
+        (VaultWrite::CreateLogin(&unnamed), "expected an item name | received: an empty one"),
+        (
+            VaultWrite::CreateLogin(&in_folder),
+            "expected the id of one of the vault's folders | received: \"folder-9\"",
+        ),
+        (
+            VaultWrite::Trash { id: LOGIN_ID },
+            "expected a personal item | received: an item of organization org-1",
+        ),
+        (
+            VaultWrite::UpdateLogin { id: "ssh-1", item: &named },
+            "expected a login item (type 1) | received: a type 5 item",
+        ),
+        (
+            VaultWrite::Trash { id: "../sync" },
+            "expected an item id of letters, digits and dashes | received: \"../sync\"",
+        ),
+        (
+            VaultWrite::UpdateLogin { id: "missing-1", item: &named },
+            "(item): expected an item with id missing-1 | received: none",
+        ),
+    ];
+    for (write, expected) in cases {
+        let error = account.write(write).unwrap_err().to_string();
+        assert!(error.contains(expected), "(refusal): expected {expected:?} | received: {error}");
+    }
+    assert!(matches!(
+        account.start_write(VaultWrite::Trash { id: "missing-1" }).unwrap_err(),
+        AccountError::Vault(VaultError::ItemNotFound { .. })
+    ));
+    assert_eq!(harness.server.requests().len(), 3, "nothing sent after the login");
+}
+
+#[test]
+fn an_expired_session_is_renewed_before_the_write_and_kept() {
+    let harness = Harness::new("write-renew");
+    let mut account = logged_in_with(&harness, &[]);
+    harness.clock.advance(7200);
+    harness
+        .server
+        .expect(Method::Post, TOKEN, 200, &tokens("access-2", None))
+        .expect(Method::Post, CIPHERS, 200, r#"{"id":"new-1"}"#)
+        .expect(Method::Get, SYNC, 200, &sync_with(&harness.remote(), &[]));
+    account.write(VaultWrite::CreateLogin(&sample_login())).unwrap();
+    let requests = harness.server.requests();
+    assert_eq!(requests[3].form_field("grant_type").as_deref(), Some("refresh_token"));
+    assert_eq!(requests[4].header("Authorization"), Some("Bearer access-2"));
+    assert_eq!(requests[5].header("Authorization"), Some("Bearer access-2"));
+}
+
+#[test]
+fn a_refused_write_reports_the_server_and_sends_no_sync() {
+    let harness = Harness::new("write-422");
+    let mut account = logged_in_with(&harness, &[]);
+    harness.server.expect(Method::Post, CIPHERS, 422, r#"{"message":"Invalid user cipher"}"#);
+    assert_eq!(
+        account.write(VaultWrite::CreateLogin(&sample_login())).unwrap_err(),
+        AccountError::Api(ApiError::Rejected {
+            status: 422,
+            message: "Invalid user cipher".into()
+        })
+    );
+    harness.server.assert_done();
+    assert_eq!(account.status(), unlocked(false));
+}

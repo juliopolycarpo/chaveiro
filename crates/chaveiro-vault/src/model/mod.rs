@@ -25,13 +25,15 @@
 
 use std::fmt;
 
+pub(crate) mod login;
 mod policy;
 mod ssh;
 mod summary;
 mod vault;
 pub(crate) mod wire;
 
-pub(crate) use vault::parse_sync;
+pub use login::{CustomField, CustomValue, LoginItem, LoginUri, UriMatch};
+pub(crate) use vault::{StoredItem, parse_sync};
 
 pub use summary::{
     CardSummary, Collection, FieldKind, FieldSummary, Folder, ItemFormat, ItemSummary, ItemType,

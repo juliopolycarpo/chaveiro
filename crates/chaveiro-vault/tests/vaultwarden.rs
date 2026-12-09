@@ -17,18 +17,27 @@
 use std::path::PathBuf;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD;
 use chaveiro_core::policy::{Gate, OriginRule, PromptMode};
 use chaveiro_vault::account::{
     Account, AccountError, AccountStatus, AccountWarning, KdfChange, LoginMethod, MemoryTokenStore,
-    SystemClock, SystemRng, system_rng,
+    SystemClock, SystemRng, VaultWrite, system_rng,
 };
 use chaveiro_vault::api::{
     ApiError, ApiKey, Method, SecondFactor, ServerUrl, TwoFactorProvider, UreqTransport,
 };
 use chaveiro_vault::crypto::CryptoError;
+use chaveiro_vault::crypto::cipher::decrypt_field;
+use chaveiro_vault::crypto::keys::SymmetricKey;
 use chaveiro_vault::crypto::totp::Totp;
-use chaveiro_vault::model::{FieldKind, ItemFormat, ItemType, Readability, SecretField};
-use serde_json::json;
+use chaveiro_vault::model::{
+    CustomField, CustomValue, FieldKind, ItemFormat, ItemType, LoginItem, LoginUri, Readability,
+    SecretField, UriMatch,
+};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use zeroize::Zeroizing;
 
 #[path = "vaultwarden/seed.rs"]
 mod seed;
@@ -318,4 +327,163 @@ fn totp_two_factor_login_and_remember_token() {
         .login_with_password(&seeded.email, &seeded.password, None, KdfChange::RefuseWeaker)
         .unwrap();
     assert!(matches!(account.status(), AccountStatus::Unlocked { .. }));
+}
+
+/// Logs `seeded` in on a fresh device in `dir`.
+fn fresh_login(seeded: &Seeded, dir: &TempDir) -> LiveAccount {
+    let mut account = seeded.open(dir);
+    account
+        .login_with_password(&seeded.email, &seeded.password, None, KdfChange::RefuseWeaker)
+        .unwrap();
+    account
+}
+
+/// Decrypts the EncString at `value` with `key`, outside the vault model.
+fn open_text(key: &SymmetricKey, value: &Value) -> String {
+    let text =
+        value.as_str().unwrap_or_else(|| panic!("expected an EncString | received: {value}"));
+    assert!(text.starts_with("2."), "(field): expected a type 2 EncString | received: {text}");
+    decrypt_field(key, text).unwrap().to_string()
+}
+
+fn written_login(folder: &str) -> LoginItem {
+    LoginItem {
+        name: "Written by chaveiro".into(),
+        notes: Some(Zeroizing::new("written notes".into())),
+        username: Some("writer-user".into()),
+        password: Some(Zeroizing::new("written-password".into())),
+        totp: Some(Zeroizing::new(TOTP_SEED.into())),
+        uris: vec![LoginUri {
+            uri: "https://written.example".into(),
+            match_type: Some(UriMatch::Host),
+        }],
+        fields: vec![
+            CustomField {
+                name: "pin".into(),
+                value: CustomValue::Hidden(Zeroizing::new("9876".into())),
+            },
+            CustomField { name: "note".into(), value: CustomValue::Text("plain".into()) },
+            CustomField { name: "admin".into(), value: CustomValue::Boolean(true) },
+        ],
+        favorite: true,
+        folder_id: Some(folder.to_owned()),
+    }
+}
+
+#[test]
+fn login_items_written_by_chaveiro_round_trip_through_the_server() {
+    let Some(url) = server_url() else { return };
+    let seeded = register(&url);
+    let folder = seeded.create_folder("Work");
+    let dir = TempDir::new();
+    let mut account = fresh_login(&seeded, &dir);
+
+    // Create.
+    let item = written_login(&folder);
+    let created = account.write(VaultWrite::CreateLogin(&item)).unwrap();
+    created.synced.as_ref().unwrap();
+    let id = created.item_id;
+    assert_eq!(account.vault().unwrap().item(&id).unwrap().name, "Written by chaveiro");
+
+    // The server's copy has the shape the official clients write: an item key wrapped by
+    // the user key, every text a type 2 EncString under the item key, URI checksums.
+    let stored = seeded.cipher(&id);
+    assert_eq!(field(&stored, "type"), 1);
+    assert_eq!(field(&stored, "folderId"), folder.as_str());
+    assert_eq!(field(&stored, "favorite"), true);
+    assert!(field(&stored, "organizationId").is_null());
+    let wrapped = field(&stored, "key").as_str().unwrap().parse().unwrap();
+    let item_key = SymmetricKey::unwrap_with(&seeded.user_key, &wrapped).unwrap();
+    assert_eq!(open_text(&item_key, field(&stored, "name")), "Written by chaveiro");
+    assert_eq!(open_text(&item_key, field(&stored, "notes")), "written notes");
+    let login = field(&stored, "login");
+    assert_eq!(open_text(&item_key, field(login, "username")), "writer-user");
+    assert_eq!(open_text(&item_key, field(login, "password")), "written-password");
+    assert_eq!(open_text(&item_key, field(login, "totp")), TOTP_SEED);
+    let uri = &field(login, "uris")[0];
+    assert_eq!(open_text(&item_key, field(uri, "uri")), "https://written.example");
+    assert_eq!(field(uri, "match"), 1);
+    let checksum = STANDARD.encode(Sha256::digest(b"https://written.example"));
+    assert_eq!(open_text(&item_key, field(uri, "uriChecksum")), checksum);
+    let fields = field(&stored, "fields").as_array().unwrap();
+    let kinds: Vec<i64> = fields.iter().map(|f| field(f, "type").as_i64().unwrap()).collect();
+    assert_eq!(kinds, [1, 0, 2]);
+    assert_eq!(open_text(&item_key, field(&fields[0], "value")), "9876");
+    assert_eq!(open_text(&item_key, field(&fields[2], "value")), "true");
+    assert!(
+        decrypt_field(&seeded.user_key, field(&stored, "name").as_str().unwrap()).is_err(),
+        "(name): expected it under the item key, not the user key"
+    );
+
+    // Read back on another device after a fresh login.
+    let other_dir = TempDir::new();
+    let other = fresh_login(&seeded, &other_dir);
+    let vault = other.vault().unwrap();
+    let summary = vault.item(&id).unwrap();
+    assert_eq!(summary.readability, Readability::Full);
+    assert_eq!(
+        (summary.name.as_str(), summary.subtitle.as_deref()),
+        ("Written by chaveiro", Some("writer-user"))
+    );
+    assert_eq!(summary.uris, ["https://written.example"]);
+    assert_eq!(summary.folder_id.as_deref(), Some(folder.as_str()));
+    assert!(summary.favorite && summary.has_password && summary.has_totp);
+    let kinds: Vec<FieldKind> = summary.fields.iter().map(|f| f.kind).collect();
+    assert_eq!(kinds, [FieldKind::Hidden, FieldKind::Text, FieldKind::Boolean]);
+    let reveal = |field: SecretField| vault.reveal(&id, field).unwrap().as_str().to_owned();
+    assert_eq!(reveal(SecretField::Password), "written-password");
+    assert_eq!(reveal(SecretField::Notes), "written notes");
+    assert_eq!(reveal(SecretField::Totp), TOTP_SEED);
+    assert_eq!(reveal(SecretField::CustomField(0)), "9876");
+
+    // Update: the server takes the item's revision date, and the item key stays.
+    std::thread::sleep(Duration::from_millis(2100));
+    let changed = LoginItem {
+        name: "Renamed".into(),
+        password: Some(Zeroizing::new("changed-password".into())),
+        ..written_login(&folder)
+    };
+    let updated = account.write(VaultWrite::UpdateLogin { id: &id, item: &changed }).unwrap();
+    updated.synced.as_ref().unwrap();
+    let stored_after = seeded.cipher(&id);
+    assert_eq!(field(&stored_after, "key"), field(&stored, "key"));
+    assert_ne!(field(&stored_after, "revisionDate"), field(&stored, "revisionDate"));
+    assert_eq!(open_text(&item_key, field(&stored_after, "name")), "Renamed");
+    // The old password went to the history, as an official client records it; the hidden
+    // field kept its value, so it adds nothing.
+    let history = field(&stored_after, "passwordHistory").as_array().unwrap();
+    assert_eq!(history.len(), 1, "(password history): expected one entry | received: {history:?}");
+    assert_eq!(open_text(&item_key, field(&history[0], "password")), "written-password");
+    assert!(field(&history[0], "lastUsedDate").is_string());
+    assert!(field(field(&stored_after, "login"), "passwordRevisionDate").is_string());
+    let reread = fresh_login(&seeded, &TempDir::new());
+    assert_eq!(reread.vault().unwrap().item(&id).unwrap().name, "Renamed");
+    assert_eq!(
+        reread.vault().unwrap().reveal(&id, SecretField::Password).unwrap().as_str(),
+        "changed-password"
+    );
+    assert_eq!(reread.vault().unwrap().item(&id).unwrap().readability, Readability::Full);
+
+    // The other device still holds the first revision: its update is refused, and the
+    // server keeps the newer one.
+    let mut stale = other;
+    let late = LoginItem { name: "Late edit".into(), ..written_login(&folder) };
+    assert_eq!(
+        stale.write(VaultWrite::UpdateLogin { id: &id, item: &late }).unwrap_err(),
+        AccountError::WriteConflict { id: id.clone() }
+    );
+    assert_eq!(open_text(&item_key, field(&seeded.cipher(&id), "name")), "Renamed");
+
+    // Trash: the soft delete, visible to a fresh login as deleted.
+    let trashed = account.write(VaultWrite::Trash { id: &id }).unwrap();
+    trashed.synced.as_ref().unwrap();
+    assert!(account.vault().unwrap().item(&id).unwrap().deleted);
+    assert!(!field(&seeded.cipher(&id), "deletedDate").is_null());
+    let after_trash = fresh_login(&seeded, &TempDir::new());
+    assert!(after_trash.vault().unwrap().item(&id).unwrap().deleted);
+
+    // The cache holds the synced state: an offline unlock sees the trashed item.
+    account.lock();
+    account.unlock(&seeded.password).unwrap();
+    assert!(account.vault().unwrap().item(&id).unwrap().deleted);
 }

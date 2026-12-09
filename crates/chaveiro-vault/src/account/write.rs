@@ -1,0 +1,655 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+//! Writes to the vault: create, update and move to the trash, for personal login items.
+//!
+//! A write splits like a sync. [`Account::start_write`] encrypts the request under the
+//! unlocked keys and takes a sync ticket; [`WriteTicket::send`] sends the write and then
+//! downloads the vault, without the account; [`Account::finish_write`] applies that
+//! download as [`Account::finish_sync`] does, refusing it when the account changed since
+//! the ticket was taken. The cache is the server's sync answer as received, so a fresh
+//! sync, not a patch of the server's write answer, is what keeps it exact.
+//!
+//! Wire format, after the official clients (`bitwarden/clients`,
+//! `libs/common/src/vault/services/cipher.service.ts` and `abstractions/api.service.ts`)
+//! and Vaultwarden's `src/api/core/ciphers.rs` (1.37.5):
+//!
+//! - create is `POST /api/ciphers`, update `PUT /api/ciphers/{id}`, and delete the soft
+//!   delete the clients' Delete button sends, `PUT /api/ciphers/{id}/delete`, which moves
+//!   the item to the trash; `DELETE /api/ciphers/{id}` would erase it for good and is not
+//!   used;
+//! - every create and update carries `encryptedFor`, the user id; Vaultwarden answers 422
+//!   without it;
+//! - an update carries `lastKnownRevisionDate`, the item's revision date from the last
+//!   sync. Both servers refuse the write when the stored item is more than one second
+//!   newer. Vaultwarden says "The client copy of this cipher is out of date. Resync the
+//!   client and try again."; the official server (`CipherService.cs`) "The item cannot be
+//!   saved because it is out of date. To edit this item, first sync your vault, or log
+//!   out and back in." Both become [`AccountError::WriteConflict`];
+//! - an item deleted elsewhere answers 404 on the official server, which becomes
+//!   [`AccountError::WriteItemMissing`];
+//! - the server replaces `login` and `passwordHistory` with what the request holds, so an
+//!   update starts `login` from the item as last synced and overwrites only the fields
+//!   this client models: passkeys, `httpAuthenticationEnabled` and fields added later
+//!   survive;
+//! - an update records the password history as the clients do (`cipher.service.ts`
+//!   `updatePasswordHistory`, SDK `login.rs` `detect_password_change`): a changed or
+//!   removed non-empty password, and each changed or removed non-empty hidden field as
+//!   `name: value`, go to the front of the history, which keeps the 5 newest; a changed
+//!   password also sets `passwordRevisionDate`.
+//!
+//! Item keys: a new item gets a fresh AES-256-CBC-HMAC item key wrapped by the user key,
+//! and its fields are encrypted under it, as the SDK's `generate_cipher_key` does
+//! (`bitwarden/sdk-internal`, `crates/bitwarden-vault/src/cipher/cipher.rs`). An update
+//! keeps the item's key, or its absence. That differs from the SDK, which gives an old
+//! keyless item a key on edit: doing so also means re-wrapping the item's attachment keys
+//! under the new key, which this client does not handle.
+
+use std::fmt;
+
+use serde_json::{Map, Value, json};
+use zeroize::Zeroizing;
+
+use super::{
+    Account, AccountError, FetchedSync, HttpTransport, RENEW_MARGIN_SECONDS, Report, Session,
+    State, SyncFetchOutcome, SyncTicket, TokenStore, fetch_sync, renew_session,
+};
+use crate::account::Clock;
+use crate::api::{ApiClient, ApiError, ApiKey, Method};
+use crate::crypto::cipher::{decrypt_field, encrypt_field};
+use crate::crypto::keys::SymmetricKey;
+use crate::model::login::encrypt_login;
+use crate::model::wire::CipherWire;
+use crate::model::{CustomValue, ItemType, LoginItem, StoredItem, Vault, VaultError};
+
+/// The lowest security state version whose accounts write items as sealed blobs.
+const SEALED_BLOB_SECURITY_VERSION: u64 = 2;
+
+/// A change to the vault.
+#[derive(Debug, Clone, Copy)]
+pub enum VaultWrite<'a> {
+    /// Create a personal login item.
+    CreateLogin(&'a LoginItem),
+    /// Replace the content of login item `id` with `item`. Passkeys, linked custom fields
+    /// and login settings this client does not model are kept; a changed password or
+    /// hidden field goes to the password history, as the official clients record it.
+    UpdateLogin {
+        /// The item.
+        id: &'a str,
+        /// Its new content.
+        item: &'a LoginItem,
+    },
+    /// Move login item `id` to the trash, as the official clients' Delete does; the web
+    /// vault can restore it. Other item types are refused.
+    Trash {
+        /// The item.
+        id: &'a str,
+    },
+}
+
+/// What a write did.
+#[derive(Debug)]
+pub struct WriteOutcome {
+    /// The id of the item written: the new item's for a create.
+    pub item_id: String,
+    /// The sync that followed the write, which refreshes the vault and the cache. The write
+    /// itself stands even when this failed; sync again to see it.
+    pub synced: Result<Report, AccountError>,
+}
+
+/// The encrypted request of a write.
+struct PreparedWrite {
+    method: Method,
+    path: String,
+    /// The JSON body: EncStrings, ids and flags, no plaintext.
+    body: Zeroizing<Vec<u8>>,
+    /// The item, unless the server names it (a create).
+    item_id: Option<String>,
+}
+
+/// A write ready to send, from [`Account::start_write`]. [`WriteTicket::send`] runs it
+/// without the account.
+///
+/// It holds the session's tokens and the API key, if any, wiped when it is dropped, and
+/// the request, which holds no plaintext.
+pub struct WriteTicket<T> {
+    sync: SyncTicket<T>,
+    request: PreparedWrite,
+}
+
+impl<T> fmt::Debug for WriteTicket<T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("WriteTicket")
+            .field("method", &self.request.method)
+            .field("path", &self.request.path)
+            .field("sync", &self.sync)
+            .finish_non_exhaustive()
+    }
+}
+
+/// The result of [`WriteTicket::send`], to hand to [`Account::finish_write`].
+pub struct FetchedWrite {
+    /// The item id, or why the write failed.
+    written: Result<String, AccountError>,
+    /// The sync after the write; when the write failed, its error and any renewed session.
+    sync: FetchedSync,
+}
+
+impl fmt::Debug for FetchedWrite {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("FetchedWrite")
+            .field("written", &self.written)
+            .field("sync", &self.sync)
+            .finish()
+    }
+}
+
+impl<T: HttpTransport> WriteTicket<T> {
+    /// Sends the write, renewing the access token first when it is about to expire and
+    /// once more after a 401, then downloads the vault. Touches neither the account nor
+    /// the token store.
+    #[must_use]
+    pub fn send(self) -> FetchedWrite {
+        let Self { sync: SyncTicket { client, mut session, api_key, now, origin }, request } = self;
+        let mut renewed = false;
+        let sent = send_write(&client, &mut session, api_key.as_ref(), now, &mut renewed, request);
+        let (written, outcome) = match sent {
+            Ok(item_id) => {
+                let outcome =
+                    fetch_sync(&client, &mut session, api_key.as_ref(), now, &mut renewed);
+                (Ok(item_id), outcome)
+            }
+            Err(failure) => {
+                let error = match &failure {
+                    WriteFailure::SessionEnded(reason) => {
+                        AccountError::LoginRequired { reason: (*reason).to_owned() }
+                    }
+                    WriteFailure::Failed(error) => error.clone(),
+                };
+                (Err(error), failure.into_outcome())
+            }
+        };
+        FetchedWrite {
+            written,
+            sync: FetchedSync { origin, renewed: renewed.then_some(session), outcome },
+        }
+    }
+}
+
+/// Why a write did not go through.
+enum WriteFailure {
+    /// The server refused the session or its renewal.
+    SessionEnded(&'static str),
+    Failed(AccountError),
+}
+
+impl WriteFailure {
+    /// The same failure as a sync outcome, so [`Account::finish_sync`] handles the session.
+    fn into_outcome(self) -> SyncFetchOutcome {
+        match self {
+            Self::SessionEnded(reason) => SyncFetchOutcome::SessionEnded { reason },
+            Self::Failed(error) => SyncFetchOutcome::Failed(Box::new(error)),
+        }
+    }
+}
+
+impl From<SyncFetchOutcome> for WriteFailure {
+    fn from(outcome: SyncFetchOutcome) -> Self {
+        match outcome {
+            SyncFetchOutcome::SessionEnded { reason } => Self::SessionEnded(reason),
+            SyncFetchOutcome::Failed(error) => Self::Failed(*error),
+            // Renewing a session never fetches a vault.
+            SyncFetchOutcome::Fetched { .. } => Self::Failed(AccountError::Inconsistent {
+                what: "session renewal",
+                expected: "new tokens".into(),
+                received: "a vault".into(),
+            }),
+        }
+    }
+}
+
+/// The network part of a write. Sets `renewed` when `session` got a new access token.
+fn send_write<T: HttpTransport>(
+    client: &ApiClient<T>,
+    session: &mut Session,
+    api_key: Option<&ApiKey>,
+    now: u64,
+    renewed: &mut bool,
+    request: PreparedWrite,
+) -> Result<String, WriteFailure> {
+    if session.expires_at <= now.saturating_add(RENEW_MARGIN_SECONDS) {
+        renew_session(client, session, api_key, now)?;
+        *renewed = true;
+    }
+    let send = |token: &str| {
+        client.write_cipher(token, request.method, &request.path, request.body.clone())
+    };
+    // A 401 means the server did not take the write, so sending it again is safe.
+    let answer = match send(&session.access_token) {
+        Err(ApiError::Unauthorized) => {
+            renew_session(client, session, api_key, now)?;
+            *renewed = true;
+            match send(&session.access_token) {
+                Err(ApiError::Unauthorized) => {
+                    return Err(WriteFailure::SessionEnded(
+                        "the server refused a fresh access token",
+                    ));
+                }
+                other => other,
+            }
+        }
+        other => other,
+    };
+    match answer {
+        // Updates and trash name their item, so any 2xx is done; only a create needs the
+        // id from the answer.
+        Ok(answered) => request.item_id.or(answered).ok_or_else(|| {
+            WriteFailure::Failed(AccountError::Inconsistent {
+                what: "item write response",
+                expected: "the id of the created item".into(),
+                received: "none".into(),
+            })
+        }),
+        Err(ApiError::Rejected { status: 400, message }) if is_conflict(&message) => {
+            Err(WriteFailure::Failed(AccountError::WriteConflict {
+                id: request.item_id.unwrap_or_default(),
+            }))
+        }
+        Err(ApiError::Rejected { status: 404, .. }) if request.item_id.is_some() => {
+            Err(WriteFailure::Failed(AccountError::WriteItemMissing {
+                id: request.item_id.unwrap_or_default(),
+            }))
+        }
+        Err(error) => Err(WriteFailure::Failed(error.into())),
+    }
+}
+
+/// Whether a refusal is the revision check of an update. Vaultwarden says "The client
+/// copy of this cipher is out of date", the official server "The item cannot be saved
+/// because it is out of date".
+fn is_conflict(message: &str) -> bool {
+    message.to_ascii_lowercase().contains("out of date")
+}
+
+impl<T, S, C, R> Account<T, S, C, R>
+where
+    T: HttpTransport,
+    S: TokenStore,
+    C: Clock,
+    R: rand_core::CryptoRng,
+{
+    /// Writes to the vault and syncs: [`Account::start_write`], [`WriteTicket::send`] and
+    /// [`Account::finish_write`] in a row, holding the account throughout.
+    ///
+    /// # Errors
+    /// As those three.
+    pub fn write(&mut self, write: VaultWrite<'_>) -> Result<WriteOutcome, AccountError> {
+        let ticket = self.start_write(write)?;
+        let fetched = ticket.send();
+        self.finish_write(fetched)
+    }
+
+    /// Encrypts `write` under the unlocked keys and takes what sending it needs. Nothing is
+    /// sent yet; run [`WriteTicket::send`] without the account, then
+    /// [`Account::finish_write`].
+    ///
+    /// # Errors
+    /// [`AccountError::WrongState`] unless unlocked; [`AccountError::WriteRefused`] for an
+    /// account whose items are sealed blobs (security version 2 or more), an organization
+    /// item, an item of another type or format, an empty name or an unknown folder;
+    /// [`VaultError::ItemNotFound`] for an unknown id; the errors of
+    /// [`Account::start_sync`].
+    pub fn start_write(&mut self, write: VaultWrite<'_>) -> Result<WriteTicket<T>, AccountError> {
+        let State::Unlocked { index, vault, .. } = &self.state else {
+            return Err(self.wrong_state("vault write", "unlocked"));
+        };
+        let now = self.clock.now_unix();
+        let request = prepare(vault, &index.user_id, write, now, &mut self.rng)?;
+        let sync = self.start_sync()?;
+        Ok(WriteTicket { sync, request })
+    }
+
+    /// Takes the result of [`WriteTicket::send`]. When the write went through, applies the
+    /// sync that followed as [`Account::finish_sync`] does, and reports its result in
+    /// [`WriteOutcome::synced`]: a lock, logout or other change since
+    /// [`Account::start_write`] leaves the vault and the cache as they are, with
+    /// [`AccountError::StaleSync`] there.
+    ///
+    /// # Errors
+    /// Why the write failed: [`AccountError::WriteConflict`] when the item changed on the
+    /// server since the last sync, [`AccountError::WriteItemMissing`] when it was deleted
+    /// there, [`AccountError::LoginRequired`] when the session ended, server errors. A
+    /// renewed session is kept as a sync keeps it.
+    ///
+    /// A transport error (timeout, lost connection) after the request went out does not
+    /// prove the write failed: the server may have taken it. Sync before trying again; a
+    /// create sent twice makes two items.
+    pub fn finish_write(&mut self, fetched: FetchedWrite) -> Result<WriteOutcome, AccountError> {
+        let FetchedWrite { written, sync } = fetched;
+        match written {
+            Ok(item_id) => Ok(WriteOutcome { item_id, synced: self.finish_sync(sync) }),
+            // The sync outcome carries the same failure; finishing it keeps or ends the
+            // session. When it is stale, the write's own error is still the one to report.
+            Err(error) => match self.finish_sync(sync) {
+                Err(AccountError::StaleSync { .. }) | Ok(_) => Err(error),
+                Err(sync_error) => Err(sync_error),
+            },
+        }
+    }
+}
+
+/// A [`AccountError::WriteRefused`].
+fn refused(expected: impl Into<String>, received: impl Into<String>) -> AccountError {
+    AccountError::WriteRefused { expected: expected.into(), received: received.into() }
+}
+
+/// Refuses writes on an account whose official clients write items as sealed blobs: an
+/// item written field by field there would be read, but the SDK expects blobs for new
+/// items, and this client does not write that format yet.
+fn check_format(vault: &Vault) -> Result<(), AccountError> {
+    match vault.account().security_state() {
+        Some(state) if state.version() >= SEALED_BLOB_SECURITY_VERSION => Err(refused(
+            "an account whose items are written field by field (security version below 2)",
+            format!("security version {}", state.version()),
+        )),
+        _ => Ok(()),
+    }
+}
+
+/// Refuses an item id that would not stay one path segment. Ids come from the server's
+/// sync, so this guards against a hostile server more than a typo.
+fn check_id(id: &str) -> Result<(), AccountError> {
+    if !id.is_empty() && id.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'-') {
+        Ok(())
+    } else {
+        Err(refused("an item id of letters, digits and dashes", format!("{id:?}")))
+    }
+}
+
+/// Refuses content no client would save: an empty name, a folder the vault does not have.
+fn check_content(vault: &Vault, item: &LoginItem) -> Result<(), AccountError> {
+    if item.name.trim().is_empty() {
+        return Err(refused("an item name", "an empty one"));
+    }
+    if let Some(folder) = &item.folder_id
+        && !vault.folders().iter().any(|known| &known.id == folder)
+    {
+        return Err(refused("the id of one of the vault's folders", format!("{folder:?}")));
+    }
+    Ok(())
+}
+
+/// The request of `write`, encrypted.
+fn prepare(
+    vault: &Vault,
+    user_id: &str,
+    write: VaultWrite<'_>,
+    now: u64,
+    rng: &mut impl rand_core::CryptoRng,
+) -> Result<PreparedWrite, AccountError> {
+    check_format(vault)?;
+    match write {
+        VaultWrite::CreateLogin(item) => prepare_create(vault, user_id, item, rng),
+        VaultWrite::UpdateLogin { id, item } => prepare_update(vault, user_id, id, item, now, rng),
+        VaultWrite::Trash { id } => {
+            personal_item(vault, id)?;
+            // PUT, never POST: on Vaultwarden `POST /api/ciphers/{id}/delete` erases the
+            // item for good.
+            Ok(PreparedWrite {
+                method: Method::Put,
+                path: format!("/api/ciphers/{id}/delete"),
+                body: Zeroizing::new(Vec::new()),
+                item_id: Some(id.to_owned()),
+            })
+        }
+    }
+}
+
+fn prepare_create(
+    vault: &Vault,
+    user_id: &str,
+    item: &LoginItem,
+    rng: &mut impl rand_core::CryptoRng,
+) -> Result<PreparedWrite, AccountError> {
+    check_content(vault, item)?;
+    let item_key = SymmetricKey::generate_aes256_cbc_hmac(rng);
+    let wrapped_key = item_key.wrap_with(vault.account().user_key(), rng)?.to_string();
+    let mut body = encrypt_login(item, &item_key, rng)?;
+    common_fields(&mut body, item, user_id);
+    body.insert("key".into(), Value::String(wrapped_key));
+    body.insert("reprompt".into(), json!(0));
+    body.insert("passwordHistory".into(), Value::Null);
+    body.insert("lastKnownRevisionDate".into(), Value::Null);
+    Ok(PreparedWrite {
+        method: Method::Post,
+        path: "/api/ciphers".into(),
+        body: to_body(&body)?,
+        item_id: None,
+    })
+}
+
+fn prepare_update(
+    vault: &Vault,
+    user_id: &str,
+    id: &str,
+    item: &LoginItem,
+    now: u64,
+    rng: &mut impl rand_core::CryptoRng,
+) -> Result<PreparedWrite, AccountError> {
+    check_content(vault, item)?;
+    let (stored, wire) = personal_item(vault, id)?;
+    if wire.sealed_blob().is_some() {
+        return Err(refused("an item stored field by field", "a sealed-blob item"));
+    }
+    let key = vault.item_key(wire)?;
+    let mut body = encrypt_login(item, &key, rng)?;
+    common_fields(&mut body, item, user_id);
+    let raw = stored.raw;
+    // Linked fields point at the item's own fields and carry no value; keep them as they
+    // are, after the caller's fields.
+    if let Some(Value::Array(fields)) = body.get_mut("fields")
+        && let Some(stored_fields) = raw.get("fields").and_then(Value::as_array)
+    {
+        fields.extend(
+            stored_fields
+                .iter()
+                .filter(|field| field.get("type").and_then(Value::as_i64) == Some(3))
+                .cloned(),
+        );
+    }
+    // `login` starts from the stored one, so passkeys, `httpAuthenticationEnabled` and
+    // anything clients add later survive; only the fields this client models change.
+    let mut login = raw.get("login").and_then(Value::as_object).cloned().unwrap_or_default();
+    if let Some(Value::Object(modelled)) = body.remove("login") {
+        login.extend(modelled);
+    }
+    // Older servers mirror the first URI in a flat `uri`; keep it in step when present.
+    if login.contains_key("uri") {
+        let first = login.get("uris").and_then(|uris| uris.get(0)).and_then(|uri| uri.get("uri"));
+        let first = first.cloned().unwrap_or(Value::Null);
+        login.insert("uri".into(), first);
+    }
+    let history = password_history(raw, item, &key, &timestamp(now), &mut login, rng)?;
+    body.insert("login".into(), Value::Object(login));
+    let carried = |name: &str| raw.get(name).cloned().unwrap_or(Value::Null);
+    body.insert("key".into(), wire.key.clone().map_or(Value::Null, Value::String));
+    body.insert("reprompt".into(), raw.get("reprompt").cloned().unwrap_or(json!(0)));
+    body.insert("passwordHistory".into(), history);
+    body.insert("archivedDate".into(), carried("archivedDate"));
+    body.insert(
+        "lastKnownRevisionDate".into(),
+        wire.revision_date.clone().map_or(Value::Null, Value::String),
+    );
+    Ok(PreparedWrite {
+        method: Method::Put,
+        path: format!("/api/ciphers/{id}"),
+        body: to_body(&body)?,
+        item_id: Some(id.to_owned()),
+    })
+}
+
+/// Item `id`, refused unless it is a readable personal item.
+fn personal_item<'a>(
+    vault: &'a Vault,
+    id: &str,
+) -> Result<(StoredItem<'a>, &'a CipherWire), AccountError> {
+    check_id(id)?;
+    let stored =
+        vault.stored_item(id).ok_or_else(|| VaultError::ItemNotFound { id: id.to_owned() })?;
+    let wire = stored.wire.ok_or_else(|| {
+        refused("an item this client can read", "an item whose JSON did not parse")
+    })?;
+    if let Some(organization) = &wire.organization_id {
+        return Err(refused(
+            "a personal item",
+            format!(
+                "an item of organization {organization}; organization writes are not supported"
+            ),
+        ));
+    }
+    // Trashing an SSH key item takes a key away from the agent; that needs its own
+    // decision, so this slice writes and trashes logins only.
+    if stored.summary.item_type != ItemType::Login {
+        return Err(refused(
+            "a login item (type 1)",
+            format!("a type {} item", stored.summary.item_type.wire_number()),
+        ));
+    }
+    Ok((stored, wire))
+}
+
+/// The most entries a password history keeps, as the clients cap it.
+const PASSWORD_HISTORY_LIMIT: usize = 5;
+
+/// The password history of an update, newest first, as the clients keep it: a changed or
+/// removed non-empty password, then each changed or removed non-empty hidden field as
+/// `name: value`, each put at the front, the 5 newest kept. A changed password also sets
+/// `login.passwordRevisionDate` to `now`. Old values are decrypted under `key` into
+/// zeroizing strings, and every new entry is encrypted under it.
+fn password_history(
+    raw: &Value,
+    item: &LoginItem,
+    key: &SymmetricKey,
+    now: &str,
+    login: &mut Map<String, Value>,
+    rng: &mut impl rand_core::CryptoRng,
+) -> Result<Value, AccountError> {
+    let mut history: Vec<Value> =
+        raw.get("passwordHistory").and_then(Value::as_array).cloned().unwrap_or_default();
+    let mut push = |text: &str, history: &mut Vec<Value>| -> Result<(), AccountError> {
+        let password = encrypt_field(key, text, rng)?;
+        history.insert(0, json!({"password": password, "lastUsedDate": now}));
+        Ok(())
+    };
+    let decrypt = |value: Option<&Value>| -> Result<Option<Zeroizing<String>>, AccountError> {
+        match value.and_then(Value::as_str) {
+            Some(text) if !text.is_empty() => Ok(Some(decrypt_field(key, text)?)),
+            _ => Ok(None),
+        }
+    };
+
+    let stored_login = raw.get("login");
+    let old_password = decrypt(stored_login.and_then(|login| login.get("password")))?;
+    if let Some(old) = old_password.filter(|old| !old.is_empty()) {
+        let new = item.password.as_deref().map(String::as_str);
+        if new != Some(old.as_str()) {
+            push(&old, &mut history)?;
+            login.insert("passwordRevisionDate".into(), Value::String(now.to_owned()));
+        }
+    }
+
+    let stored_fields = raw.get("fields").and_then(Value::as_array).map_or(&[][..], Vec::as_slice);
+    for field in stored_fields {
+        if field.get("type").and_then(Value::as_i64) != Some(1) {
+            continue;
+        }
+        let (Some(name), Some(old)) = (decrypt(field.get("name"))?, decrypt(field.get("value"))?)
+        else {
+            continue;
+        };
+        let kept = item.fields.iter().any(|new| {
+            new.name == name.as_str()
+                && matches!(&new.value, CustomValue::Hidden(value) if value.as_str() == old.as_str())
+        });
+        if !kept {
+            let mut entry = Zeroizing::new(String::with_capacity(name.len() + 2 + old.len()));
+            entry.push_str(&name);
+            entry.push_str(": ");
+            entry.push_str(&old);
+            push(&entry, &mut history)?;
+        }
+    }
+    history.truncate(PASSWORD_HISTORY_LIMIT);
+    Ok(if history.is_empty() { Value::Null } else { Value::Array(history) })
+}
+
+/// `unix_seconds` as the servers write dates, e.g. `2026-12-09T10:20:30.000Z`.
+fn timestamp(unix_seconds: u64) -> String {
+    let days = unix_seconds / 86_400;
+    let seconds = unix_seconds % 86_400;
+    let (year, month, day) = civil_from_days(days);
+    format!(
+        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}.000Z",
+        seconds / 3600,
+        seconds / 60 % 60,
+        seconds % 60
+    )
+}
+
+/// The Gregorian date `days` after 1970-01-01, after Howard Hinnant's `civil_from_days`
+/// (<https://howardhinnant.github.io/date_algorithms.html>).
+fn civil_from_days(days: u64) -> (u64, u64, u64) {
+    let z = days + 719_468;
+    let era = z / 146_097;
+    let day_of_era = z - era * 146_097;
+    let year_of_era =
+        (day_of_era - day_of_era / 1460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
+    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    let month_index = (5 * day_of_year + 2) / 153;
+    let day = day_of_year - (153 * month_index + 2) / 5 + 1;
+    let month = if month_index < 10 { month_index + 3 } else { month_index - 9 };
+    let year = year_of_era + era * 400 + u64::from(month <= 2);
+    (year, month, day)
+}
+
+/// The fields every create and update sends besides the encrypted ones.
+fn common_fields(body: &mut Map<String, Value>, item: &LoginItem, user_id: &str) {
+    body.insert("type".into(), json!(1));
+    body.insert("organizationId".into(), Value::Null);
+    body.insert("folderId".into(), item.folder_id.clone().map_or(Value::Null, Value::String));
+    body.insert("favorite".into(), Value::Bool(item.favorite));
+    body.insert("encryptedFor".into(), Value::String(user_id.to_owned()));
+}
+
+fn to_body(body: &Map<String, Value>) -> Result<Zeroizing<Vec<u8>>, AccountError> {
+    // A map of strings, numbers and nulls always serializes; the error is for form's sake.
+    serde_json::to_vec(body).map(Zeroizing::new).map_err(|error| AccountError::Inconsistent {
+        what: "item write request",
+        expected: "a body that serializes as JSON".into(),
+        received: error.to_string(),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn timestamps_are_utc_dates_as_the_servers_write_them() {
+        let cases = [
+            (0, "1970-01-01T00:00:00.000Z"),
+            (951_782_400, "2000-02-29T00:00:00.000Z"),
+            (1_800_000_000, "2027-01-15T08:00:00.000Z"),
+            (4_107_542_399, "2100-02-28T23:59:59.000Z"),
+        ];
+        for (unix, expected) in cases {
+            assert_eq!(timestamp(unix), expected, "(timestamp of {unix}): expected {expected}");
+        }
+    }
+
+    #[test]
+    fn only_out_of_date_refusals_are_conflicts() {
+        assert!(is_conflict("The client copy of this cipher is out of date. Resync"));
+        assert!(is_conflict("The item cannot be saved because it is out of date."));
+        assert!(!is_conflict("Invalid user cipher"));
+    }
+}

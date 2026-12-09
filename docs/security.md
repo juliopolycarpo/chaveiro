@@ -196,9 +196,16 @@ Some copies remain out of reach:
   `get-task-allow`), which builds from source and these unpackaged binaries do not have: a
   same-user program is still refused by the system's own `task_for_pid` rules, but one
   holding the debugger entitlement is not. Not covered either: a root process, a debugger
-  attached before the agent starts (the agent then exits), and the few named secrets kept
-  across restarts, which are private files and not Keychain items. Screen lock and sleep
-  do not lock the agent on macOS yet.
+  attached before the agent starts (the agent then exits). Screen lock and sleep do not
+  lock the agent on macOS yet.
+- On macOS the few named secrets kept across restarts (the API key and the refresh token)
+  are generic passwords in your login Keychain, service `chaveiro`, and no longer files.
+  They are `AfterFirstUnlockThisDeviceOnly` and never synchronized with iCloud. Files that
+  an earlier version wrote move into the Keychain when each is first read: the entry is
+  written, read back and compared, and only then is the file deleted; if any step fails
+  the file stays and the error names the entry. The Keychain's own access control applies:
+  the items are bound to the program that created them, so a rebuilt, unsigned binary may
+  be asked by the system for permission to read an item it did not make.
 - On Windows that access list lets your other programs query the agent's basic state,
   wait for it and end it, nothing more. `Stop-Process` and `taskkill /F` ask for more
   than the right to end a process, so without elevation they fail with "access denied"

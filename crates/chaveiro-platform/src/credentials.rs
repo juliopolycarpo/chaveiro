@@ -4,8 +4,10 @@
 //! key and the refresh token.
 //!
 //! On Windows the secrets go to Credential Manager (`CredentialManagerStore`), which
-//! encrypts them with the user's logon credentials. Elsewhere they are files only the user
-//! can read ([`FileCredentialStore`]); the Secret Service over D-Bus is a later step.
+//! encrypts them with the user's logon credentials; on macOS to the login Keychain
+//! (`KeychainStore`), with the files of earlier versions moved over on first use. Elsewhere
+//! they are files only the user can read ([`FileCredentialStore`]); the Secret Service over
+//! D-Bus is a later step.
 //!
 //! Only the daemon writes credentials; the CLI and the GUI go through it. Credential
 //! Manager loses writes and deletes when several processes change it at once, which two
@@ -24,10 +26,17 @@ use chaveiro_core::secret::SecretBytes;
 
 // Crate-visible for the scratch directory its tests share with the configuration file's.
 pub(crate) mod file;
+#[cfg(target_os = "macos")]
+mod keychain;
+// Built everywhere under test: its logic has no system calls, so Linux and Windows run it.
+#[cfg(any(target_os = "macos", test))]
+mod migrating;
 #[cfg(windows)]
 mod windows;
 
 pub use file::FileCredentialStore;
+#[cfg(target_os = "macos")]
+pub use keychain::KeychainStore;
 #[cfg(windows)]
 pub use windows::CredentialManagerStore;
 
@@ -69,8 +78,11 @@ pub trait CredentialStore: Send + Sync {
     fn delete(&self, name: &str) -> io::Result<bool>;
 }
 
-/// The store for this system: Credential Manager on Windows, files under
-/// `<state_dir>/credentials/` elsewhere.
+/// The store for this system: Credential Manager on Windows, the login Keychain on macOS
+/// and files under `<state_dir>/credentials/` elsewhere.
+///
+/// On macOS the files an earlier version wrote there move into the Keychain, one entry at
+/// a time, when each is first read.
 #[must_use]
 pub fn default_store(state_dir: &Path) -> Box<dyn CredentialStore> {
     #[cfg(windows)]
@@ -79,7 +91,14 @@ pub fn default_store(state_dir: &Path) -> Box<dyn CredentialStore> {
         let _ = state_dir;
         Box::new(CredentialManagerStore::new())
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    {
+        Box::new(migrating::MigratingStore::new(
+            KeychainStore::new(),
+            FileCredentialStore::new(state_dir),
+        ))
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
     {
         Box::new(FileCredentialStore::new(state_dir))
     }

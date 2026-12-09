@@ -48,7 +48,7 @@ use std::path::PathBuf;
 use std::ptr;
 
 use crate::audit_token::{AUDIT_TOKEN_BYTES, AUDIT_TOKEN_WORDS, AuditToken, kern_return_name};
-use crate::{Peer, ProcessInfo, proc_args};
+use crate::{Peer, PinStrength, ProcessInfo, proc_args};
 
 /// What ties a [`Peer`] to one process rather than to a PID.
 #[derive(Debug)]
@@ -228,6 +228,15 @@ fn running_start_time(info: libc::proc_bsdinfo) -> Option<u64> {
 
 fn start_time_of(info: &libc::proc_bsdinfo) -> u64 {
     info.pbi_start_tvsec.saturating_mul(1_000_000).saturating_add(info.pbi_start_tvusec)
+}
+
+/// `Pinned` when the audit token's PID version is pinned; otherwise the start time alone, with
+/// what made the token pin unavailable.
+pub(crate) fn pin_strength(pin: &Pin) -> PinStrength {
+    match &pin.version {
+        VersionPin::Pinned(_) => PinStrength::Pinned,
+        VersionPin::Unavailable(reason) => PinStrength::StartTimeOnly { reason: reason.clone() },
+    }
 }
 
 pub(crate) fn is_alive(pin: &Pin, process_id: u32) -> bool {
@@ -719,6 +728,7 @@ mod tests {
             "(pin): expected the live-token path | received: {}",
             fallback_reason(&peer.pin)
         );
+        assert_eq!(peer.pin_strength(), PinStrength::Pinned);
         assert!(peer.is_alive());
 
         let info = peer.process().unwrap();
@@ -926,6 +936,10 @@ mod tests {
             VersionPin::Unavailable("no live token: fake: no live token".to_owned())
         );
         assert!(peer.pin.start_time.is_some());
+        assert_eq!(
+            peer.pin_strength(),
+            PinStrength::StartTimeOnly { reason: "no live token: fake: no live token".to_owned() }
+        );
         // The start time still pins: a live token is not consulted, and the peer is alive.
         still_pinned(&tokens, &peer.pin, process_id).unwrap();
         assert!(peer.is_alive());
@@ -949,6 +963,8 @@ mod tests {
             fallback_reason(&peer.pin)
         );
         assert_eq!(peer.pin.version, VersionPin::Pinned(40));
+        // A peer found gone is not reported as a fallback.
+        assert_eq!(peer.pin_strength(), PinStrength::Pinned);
         assert!(!peer.is_alive());
         let error = peer.process().unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::NotFound, "{error}");
@@ -986,6 +1002,10 @@ mod tests {
             VersionPin::Unavailable("no peer token: fake: no peer token".to_owned())
         );
         assert!(peer.pin.start_time.is_some());
+        assert_eq!(
+            peer.pin_strength(),
+            PinStrength::StartTimeOnly { reason: "no peer token: fake: no peer token".to_owned() }
+        );
         assert!(peer.is_alive());
     }
 

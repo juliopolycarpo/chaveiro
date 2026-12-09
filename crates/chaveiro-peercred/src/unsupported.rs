@@ -5,10 +5,14 @@
 
 use std::io;
 
-use crate::ProcessInfo;
+use crate::{PinStrength, ProcessInfo};
 
 #[derive(Debug)]
 pub(crate) enum Pin {}
+
+pub(crate) fn pin_strength(pin: &Pin) -> PinStrength {
+    match *pin {}
+}
 
 #[cfg(unix)]
 pub(crate) fn peer_of_unix_stream(

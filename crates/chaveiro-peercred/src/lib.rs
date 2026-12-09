@@ -145,6 +145,12 @@ impl Peer {
         self.group_id
     }
 
+    /// How firmly the peer is tied to its process, so a server can log when the strongest pin
+    /// the platform offers was not available.
+    pub fn pin_strength(&self) -> PinStrength {
+        sys::pin_strength(&self.pin)
+    }
+
     /// Whether the peer process is still running. A zombie counts as exited.
     pub fn is_alive(&self) -> bool {
         sys::is_alive(&self.pin, self.process_id)
@@ -160,6 +166,21 @@ impl Peer {
     pub fn process(&self) -> io::Result<ProcessInfo> {
         sys::describe_pinned(&self.pin, self.process_id)
     }
+}
+
+/// What ties a [`Peer`] to one process rather than to a PID; see [`Peer::pin_strength`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum PinStrength {
+    /// The platform's strongest pin: a pidfd (Linux 6.5 or later), an open process handle
+    /// (Windows), or the audit token's PID version checked against the live token (macOS).
+    Pinned,
+    /// Only the start time read at accept time; a PID reused before that read is not caught,
+    /// and a process that started at the same time is not told apart.
+    StartTimeOnly {
+        /// Why nothing stronger was available, for a log line.
+        reason: String,
+    },
 }
 
 /// A snapshot of one process.

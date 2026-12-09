@@ -26,7 +26,7 @@ use windows_sys::Win32::System::Threading::{
 };
 use windows_sys::Win32::UI::Shell::CommandLineToArgvW;
 
-use crate::{Peer, ProcessInfo};
+use crate::{Peer, PinStrength, ProcessInfo};
 
 /// An open handle to the peer process. Windows does not hand its PID to another process
 /// while the handle stays open.
@@ -53,6 +53,11 @@ pub(crate) fn peer_of_named_pipe(server_end: BorrowedHandle<'_>) -> io::Result<P
         ));
     }
     Ok(Peer { process_id, user_id: None, group_id: None, pin: Pin { process } })
+}
+
+/// The open process handle is always the strongest pin Windows offers.
+pub(crate) fn pin_strength(_pin: &Pin) -> PinStrength {
+    PinStrength::Pinned
 }
 
 pub(crate) fn is_alive(pin: &Pin, _process_id: u32) -> bool {
@@ -413,6 +418,7 @@ mod tests {
         assert_eq!(peer.process_id(), std::process::id());
         assert_eq!(peer.user_id(), None);
         assert_eq!(peer.group_id(), None);
+        assert_eq!(peer.pin_strength(), PinStrength::Pinned);
         assert!(peer.is_alive());
 
         let info = peer.process().unwrap();

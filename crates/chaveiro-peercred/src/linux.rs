@@ -11,7 +11,7 @@ use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
 use std::os::unix::net::UnixStream;
 
 use crate::proc_stat::{self, ProcStat};
-use crate::{Peer, ProcessInfo};
+use crate::{Peer, PinStrength, ProcessInfo};
 
 /// What ties a [`Peer`] to one process rather than to a PID.
 #[derive(Debug)]
@@ -76,6 +76,16 @@ fn pin_peer(process_id: u32, pidfd: PeerPidfd) -> Pin {
             Pin { pidfd: None, start_time }
         }
         PeerPidfd::PeerGone => Pin { pidfd: None, start_time: None },
+    }
+}
+
+pub(crate) fn pin_strength(pin: &Pin) -> PinStrength {
+    if pin.pidfd.is_some() {
+        return PinStrength::Pinned;
+    }
+    PinStrength::StartTimeOnly {
+        reason: "no pidfd: SO_PEERPIDFD needs Linux 6.5 or later, or the peer had already exited"
+            .to_owned(),
     }
 }
 
@@ -291,6 +301,7 @@ mod tests {
         // SAFETY: getgid has no preconditions and cannot fail.
         assert_eq!(peer.group_id(), Some(unsafe { libc::getgid() }));
         assert!(peer.pin.pidfd.is_some(), "expected SO_PEERPIDFD (Linux 6.5+) | received: none");
+        assert_eq!(peer.pin_strength(), PinStrength::Pinned);
         assert!(peer.is_alive());
 
         let info = peer.process().unwrap();
@@ -346,6 +357,11 @@ mod tests {
         let process_id = std::process::id();
         let pin = pin_peer(process_id, PeerPidfd::Unsupported);
         assert!(pin.pidfd.is_none());
+        assert!(
+            matches!(pin_strength(&pin), PinStrength::StartTimeOnly { ref reason } if reason.contains("SO_PEERPIDFD")),
+            "(pin strength): expected start time only, naming SO_PEERPIDFD | received: {:?}",
+            pin_strength(&pin)
+        );
         assert!(is_alive(&pin, process_id));
         assert_eq!(describe_pinned(&pin, process_id).unwrap().process_id, process_id);
 

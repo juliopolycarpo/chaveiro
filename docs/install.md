@@ -11,6 +11,11 @@ build from source instead, see [Development](../README.md#development).
 | Linux, x86-64 | `chaveiro-<version>-x86_64-unknown-linux-gnu.tar.gz` |
 | Linux, ARM64 | `chaveiro-<version>-aarch64-unknown-linux-gnu.tar.gz` |
 
+There is no macOS archive yet. The code builds and its tests pass on macOS in CI, but it is
+not packaged, bundled, signed or notarized, and start at login and locking on screen lock
+are not implemented there. To try it, build from source with `cargo build --release` and run
+`chaveiro-agent` yourself.
+
 Each archive holds one directory with the five programs, `LICENSE`, `README.md` and
 `THIRD-PARTY-LICENSES.txt`, the licences of the libraries built into them:
 

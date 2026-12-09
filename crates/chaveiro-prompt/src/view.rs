@@ -362,8 +362,13 @@ fn login_change_facts(changes: &[LoginChange]) -> Vec<Fact> {
     let fact = |label, value| Fact { label, value, caution: false };
     let mut lines = Vec::new();
     let mut named = Vec::new();
+    // A change of kind comes first, never counted away: it changes how a value is shown.
+    let mut kinds = Vec::new();
     for change in changes {
         match change {
+            LoginChange::FieldKind { what, caution } => {
+                kinds.push(Fact { label: "Field", value: what.clone(), caution: *caution });
+            }
             LoginChange::Rename { name } => lines.push(fact("Name", quoted(name))),
             LoginChange::Username { username: Some(username) } => {
                 lines.push(fact("User name", quoted(username)));
@@ -388,7 +393,8 @@ fn login_change_facts(changes: &[LoginChange]) -> Vec<Fact> {
     if !named.is_empty() {
         lines.push(fact("Also", named.join(", ")));
     }
-    lines
+    kinds.extend(lines);
+    kinds
 }
 
 /// `text` between curly quotes.
@@ -1108,6 +1114,39 @@ mod tests {
         );
         assert_eq!(view.secret_label.as_deref(), Some("Master password"));
         assert_eq!(view.approve_label, "Save");
+    }
+
+    #[test]
+    fn a_field_changing_kind_leads_the_changes_and_a_hidden_one_shown_is_marked() {
+        let edit = Action::SaveLogin {
+            new: false,
+            changes: vec![
+                LoginChange::Named { what: "field PIN".into() },
+                LoginChange::FieldKind {
+                    what: "hidden field PIN, now shown".into(),
+                    caution: true,
+                },
+                LoginChange::FieldKind {
+                    what: "field team, now a checkbox".into(),
+                    caution: false,
+                },
+            ],
+        };
+        let view = describe(&vault_write_request(Ask::Confirm, edit));
+        let lines: Vec<(&str, &str, bool)> = view
+            .facts
+            .iter()
+            .take_while(|fact| fact.label != "From")
+            .map(|fact| (fact.label, fact.value.as_str(), fact.caution))
+            .collect();
+        assert_eq!(
+            lines,
+            [
+                ("Field", "hidden field PIN, now shown", true),
+                ("Field", "field team, now a checkbox", false),
+                ("Also", "field PIN", false),
+            ]
+        );
     }
 
     #[test]

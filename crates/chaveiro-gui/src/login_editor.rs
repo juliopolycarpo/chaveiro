@@ -680,6 +680,7 @@ impl LoginEditor {
                     name: field.name.trim().to_owned(),
                     value,
                     hidden: (!field.existing).then_some(field.hidden),
+                    kind: None,
                 })
             })
             .collect()

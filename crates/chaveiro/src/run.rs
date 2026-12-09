@@ -1516,6 +1516,7 @@ mod tests {
             name: "pin".into(),
             value: SecretText::new(String::new()),
             hidden: Some(true),
+            kind: None,
         };
         let command = Command::VaultAdd {
             login: VaultLogin {
@@ -1525,6 +1526,7 @@ mod tests {
                         name: "team".into(),
                         value: SecretText::new("infra".into()),
                         hidden: None,
+                        kind: None,
                     },
                     pending,
                 ],

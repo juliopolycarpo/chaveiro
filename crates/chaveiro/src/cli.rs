@@ -496,6 +496,7 @@ fn custom_field(
             name: name.to_owned(),
             value: SecretText::new(value.to_owned()),
             hidden,
+            kind: None,
         }),
         // The value is left out: it may be a secret.
         _ => Err(format!(
@@ -562,6 +563,7 @@ impl WriteOptions {
                         name: text.to_string(),
                         value: SecretText::new(String::new()),
                         hidden: Some(true),
+                        kind: None,
                     });
                 }
             }
@@ -1538,9 +1540,19 @@ mod tests {
             uris: vec!["https://mail.example.com".into(), "https://webmail.example.com".into()],
             notes: Some(secret("recovery codes in the safe")),
             fields: vec![
-                VaultCustomField { name: "account".into(), value: secret("42"), hidden: None },
+                VaultCustomField {
+                    name: "account".into(),
+                    value: secret("42"),
+                    hidden: None,
+                    kind: None,
+                },
                 // Split at the first `=`: a value may hold one.
-                VaultCustomField { name: "pin".into(), value: secret("1=2"), hidden: Some(true) },
+                VaultCustomField {
+                    name: "pin".into(),
+                    value: secret("1=2"),
+                    hidden: Some(true),
+                    kind: None,
+                },
             ],
             favorite: true,
         };
@@ -1625,7 +1637,12 @@ mod tests {
         assert_eq!((login.totp, login.username.as_deref()), (None, Some("ana")));
         assert_eq!(
             login.fields[1],
-            VaultCustomField { name: "pin".into(), value: secret(""), hidden: Some(true) }
+            VaultCustomField {
+                name: "pin".into(),
+                value: secret(""),
+                hidden: Some(true),
+                kind: None
+            }
         );
 
         // An edit with only a secret to type changes something.

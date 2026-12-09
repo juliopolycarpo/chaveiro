@@ -373,6 +373,7 @@ fn a_login_created_over_the_control_channel_reads_back_and_goes_to_the_trash() {
             name: "pin".into(),
             value: SecretText::new("4729".into()),
             hidden: Some(true),
+            kind: None,
         }],
         ..VaultLogin::default()
     };

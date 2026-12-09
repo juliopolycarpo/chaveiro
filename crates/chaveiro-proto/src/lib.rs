@@ -886,6 +886,24 @@ pub struct VaultCustomField {
     /// stays one), and makes a new field shown text.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hidden: Option<bool>,
+    /// The kind the field takes: `text`, `hidden` or `boolean`, whose value is `true` or
+    /// `false`. When set it decides, and `hidden`, if also set, has to agree with it;
+    /// `None` leaves the kind to `hidden` as above. A `linked` or unknown kind is refused.
+    ///
+    /// A daemon older than the field ignores it and goes by `hidden` alone, so a client
+    /// sends `hidden` beside it, and asks for `boolean` only from a daemon it knows to
+    /// read the field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<VaultFieldKind>,
+}
+
+impl VaultCustomField {
+    /// A field of `kind` set to `value`, with `hidden` set to agree, as a daemon older
+    /// than `kind` reads it.
+    #[must_use]
+    pub fn of_kind(name: String, value: SecretText, kind: VaultFieldKind) -> Self {
+        Self { name, value, hidden: Some(kind == VaultFieldKind::Hidden), kind: Some(kind) }
+    }
 }
 
 /// What [`Request::VaultEditLogin`] changes. A field left out keeps its value; an empty
@@ -2429,6 +2447,7 @@ mod tests {
                 name: "PIN".into(),
                 value: SecretText::new("4321".into()),
                 hidden: Some(true),
+                kind: None,
             }],
             favorite: true,
         }
@@ -2443,6 +2462,7 @@ mod tests {
                 name: "Region".into(),
                 value: SecretText::new("eu".into()),
                 hidden: None,
+                kind: None,
             }],
             remove_fields: vec!["PIN".into()],
             favorite: Some(false),
@@ -2490,6 +2510,32 @@ mod tests {
                 "(Debug of a write): expected no {secret:?} | received: {printed}"
             );
         }
+    }
+
+    #[test]
+    fn a_custom_field_of_a_kind_carries_hidden_beside_it_for_an_older_daemon() {
+        let checkbox = VaultCustomField::of_kind(
+            "admin".into(),
+            SecretText::new("true".into()),
+            VaultFieldKind::Boolean,
+        );
+        let json = serde_json::to_string(&checkbox).unwrap();
+        assert_eq!(json, r#"{"name":"admin","value":"true","hidden":false,"kind":"boolean"}"#);
+        assert_eq!(serde_json::from_str::<VaultCustomField>(&json).unwrap(), checkbox);
+        let hidden = VaultCustomField::of_kind(
+            "PIN".into(),
+            SecretText::new("4321".into()),
+            VaultFieldKind::Hidden,
+        );
+        assert_eq!((hidden.hidden, hidden.kind), (Some(true), Some(VaultFieldKind::Hidden)));
+        // A field from an older client names no kind; the hidden flag alone decides.
+        let older: VaultCustomField =
+            serde_json::from_str(r#"{"name":"PIN","value":"4321","hidden":true}"#).unwrap();
+        assert_eq!((older.hidden, older.kind), (Some(true), None));
+        // A kind this version does not know reads as other, which a daemon refuses.
+        let newer: VaultCustomField =
+            serde_json::from_str(r#"{"name":"d","value":"x","kind":"date"}"#).unwrap();
+        assert_eq!(newer.kind, Some(VaultFieldKind::Other));
     }
 
     #[test]
@@ -2675,6 +2721,7 @@ mod tests {
             name: "pin".into(),
             value: SecretText::new("1".into()),
             hidden,
+            kind: None,
         };
         let json = |hidden| serde_json::to_string(&field(hidden)).unwrap();
         assert_eq!(json(None), "{\"name\":\"pin\",\"value\":\"1\"}");
@@ -2695,6 +2742,7 @@ mod tests {
                 name: "PIN".into(),
                 value: SecretText::new("1".into()),
                 hidden: Some(true),
+                kind: None,
             }],
             remove_fields: vec!["PIN".into()],
             ..VaultLoginChanges::default()

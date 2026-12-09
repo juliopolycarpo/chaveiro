@@ -312,6 +312,15 @@ pub enum LoginChange {
         /// What it is.
         what: String,
     },
+    /// A custom field the item has takes another kind, in words: `hidden field pin, now
+    /// shown`, `field team, now a checkbox`.
+    FieldKind {
+        /// The field and its new kind.
+        what: String,
+        /// The value turns from hidden to shown, on screen to anyone who opens the item.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        caution: bool,
+    },
 }
 
 /// One key of an [`Action::ReloadConfiguration`].

@@ -30,8 +30,8 @@ use chaveiro_core::policy_change::{PolicySetting as CorePolicySetting, policy_ch
 use chaveiro_prompt_proto as prompt;
 use chaveiro_proto::{
     ControlError, ErrorCode, PasswordRules, SecretText, SshKeyMaterial, VaultCustomField,
-    VaultLogin, VaultLoginChanges, VaultNewSshKey, VaultSshKeyCreated, VaultSshKeyPolicy,
-    VaultWritten,
+    VaultFieldKind, VaultLogin, VaultLoginChanges, VaultNewSshKey, VaultSshKeyCreated,
+    VaultSshKeyPolicy, VaultWritten,
 };
 use chaveiro_ssh::agent::{Judgement, Question, QuestionOutcome};
 use chaveiro_ssh::key::PublicKeyInfo;
@@ -116,8 +116,7 @@ fn new_login_changes(login: &VaultLogin) -> Vec<prompt::LoginChange> {
         }
     }
     for field in &login.fields {
-        let kind = if field.hidden == Some(true) { "hidden field" } else { "field" };
-        shown.push(named(&format!("{kind} {}", field.name)));
+        shown.push(named(&format!("{} {}", kind_words(field, None), field.name)));
     }
     if login.favorite {
         shown.push(named("favorite"));
@@ -169,12 +168,11 @@ fn edit_changes(
             .map(|field| field.kind)
     };
     for field in &changes.fields {
-        let kind = match (field.hidden, kind_of(&field.name)) {
-            (Some(true), _) | (None, Some(FieldKind::Hidden)) => "hidden field",
-            (None, Some(FieldKind::Boolean)) => "checkbox",
-            _ => "field",
-        };
-        shown.push(named(&format!("{kind} {}", field.name)));
+        let old = kind_of(&field.name);
+        if let Some(change) = kind_change(field, old) {
+            shown.push(change);
+        }
+        shown.push(named(&format!("{} {}", kind_words(field, old), field.name)));
     }
     for name in &changes.remove_fields {
         shown.push(named(&format!("removal of field {name}")));
@@ -185,6 +183,115 @@ fn edit_changes(
         None => {}
     }
     shown
+}
+
+/// What the dialog calls `field` once written over a field of kind `old`, if any: a
+/// hidden field, a checkbox or a field.
+fn kind_words(field: &VaultCustomField, old: Option<FieldKind>) -> &'static str {
+    // A kind the request cannot ask for is refused before the dialog.
+    match asked_kind(field).ok().flatten().or(old) {
+        Some(FieldKind::Hidden) => "hidden field",
+        Some(FieldKind::Boolean) => "checkbox",
+        _ => "field",
+    }
+}
+
+/// The dialog's line for `field` when it asks for a kind other than `old`, the kind of the
+/// field the item has; `None` for a new field or the same kind. A hidden value turning
+/// shown is marked with caution: anyone who opens the item then sees it.
+fn kind_change(field: &VaultCustomField, old: Option<FieldKind>) -> Option<prompt::LoginChange> {
+    let old = old?;
+    let new = asked_kind(field).ok().flatten()?;
+    if new == old {
+        return None;
+    }
+    let was = match old {
+        FieldKind::Hidden => "hidden field",
+        FieldKind::Boolean => "checkbox",
+        _ => "field",
+    };
+    let now = match new {
+        FieldKind::Hidden => "now hidden",
+        FieldKind::Boolean => "now a checkbox",
+        _ if old == FieldKind::Hidden => "now shown",
+        _ => "now a text field",
+    };
+    Some(prompt::LoginChange::FieldKind {
+        what: format!("{was} {}, {now}", field.name),
+        caution: old == FieldKind::Hidden && new != FieldKind::Hidden,
+    })
+}
+
+/// The kind `field` asks for: its `kind` when set, else what `hidden` says, and `None`
+/// when it says neither, which keeps the kind of a field the item has and makes a new
+/// one text.
+///
+/// # Errors
+/// The words of the refusal for a kind no write makes (`linked`, or one this version does
+/// not know) and for a `hidden` that disagrees with `kind`.
+fn asked_kind(field: &VaultCustomField) -> Result<Option<FieldKind>, String> {
+    let from_hidden =
+        field.hidden.map(|hidden| if hidden { FieldKind::Hidden } else { FieldKind::Text });
+    let Some(kind) = field.kind else { return Ok(from_hidden) };
+    let kind = match kind {
+        VaultFieldKind::Text => FieldKind::Text,
+        VaultFieldKind::Hidden => FieldKind::Hidden,
+        VaultFieldKind::Boolean => FieldKind::Boolean,
+        VaultFieldKind::Linked | VaultFieldKind::Other => {
+            let received = if kind == VaultFieldKind::Linked {
+                "linked"
+            } else {
+                "a kind this version does not know"
+            };
+            return Err(format!(
+                "(field {:?}): expected the kind text | hidden | boolean | received: {received}",
+                field.name
+            ));
+        }
+    };
+    // A client sends `hidden` beside `kind` for an older daemon: the two have to agree.
+    if let Some(hidden) = field.hidden
+        && hidden != (kind == FieldKind::Hidden)
+    {
+        return Err(format!(
+            "(field {:?}): expected hidden {} with the kind {} | received: hidden {hidden}",
+            field.name,
+            !hidden,
+            match kind {
+                FieldKind::Hidden => "hidden",
+                FieldKind::Boolean => "boolean",
+                _ => "text",
+            }
+        ));
+    }
+    Ok(Some(kind))
+}
+
+/// The refusal of a checkbox `field` set to a value other than true or false. The value is
+/// not repeated: it could be a secret typed into the wrong field.
+fn not_a_checkbox_value(field: &VaultCustomField) -> String {
+    format!(
+        "(field {:?}): expected true or false for a checkbox | received: another value",
+        field.name
+    )
+}
+
+/// Refuses custom fields asking for a kind no write makes, or for a checkbox without true
+/// or false; `operation` starts the message.
+fn check_field_kinds(fields: &[VaultCustomField], operation: &str) -> Result<(), Refusal> {
+    for field in fields {
+        let problem = match asked_kind(field) {
+            Err(problem) => Some(problem),
+            Ok(Some(FieldKind::Boolean)) if checkbox_value(&field.value).is_none() => {
+                Some(not_a_checkbox_value(field))
+            }
+            Ok(_) => None,
+        };
+        if let Some(problem) = problem {
+            return Err(Refusal::new("invalid-item", format!("({operation}) {problem}")));
+        }
+    }
+    Ok(())
 }
 
 /// A change the dialog names without a value.
@@ -631,9 +738,9 @@ fn carry_out(
     let id = target.id.as_deref().unwrap_or_default();
     let written = match wanted {
         Wanted::Create(login) => {
-            // Wiped when dropped, once the write is sent.
-            let item = login_of(login);
-            vault.service.write(&PlannedWrite::Create(&item))
+            // Wiped when dropped, once the write is sent. The fields were checked before
+            // the dialog, so building the item does not fail in practice.
+            login_of(login).and_then(|item| vault.service.write(&PlannedWrite::Create(&item)))
         }
         Wanted::Edit { changes, .. } => {
             let change = |item: LoginItem| apply_changes(item, changes);
@@ -702,7 +809,8 @@ fn check_new_login(login: &VaultLogin) -> Result<(), Refusal> {
             "(item name): expected a name for the new login | received: an empty one".to_owned(),
         ));
     }
-    check_field_names(&login.fields)
+    check_field_names(&login.fields)?;
+    check_field_kinds(&login.fields, "vault add")
 }
 
 fn check_field_names(fields: &[VaultCustomField]) -> Result<(), Refusal> {
@@ -793,11 +901,13 @@ fn check_changes(item: &VaultItem, changes: &VaultLoginChanges) -> Result<(), Re
         ));
     }
     check_field_names(&changes.fields)?;
+    check_field_kinds(&changes.fields, &format!("vault edit {name:?}"))?;
     for field in &changes.fields {
         let Some(old) = item.custom_fields.iter().find(|old| old.name == field.name) else {
             continue;
         };
-        match (old.kind, field.hidden) {
+        // Checked above: what is left is a kind a write makes, or none.
+        match (old.kind, asked_kind(field).ok().flatten()) {
             // A linked field shows another field and holds no value to set.
             (FieldKind::Linked, _) => {
                 return Err(Refusal::new(
@@ -813,12 +923,7 @@ fn check_changes(item: &VaultItem, changes: &VaultLoginChanges) -> Result<(), Re
             (FieldKind::Boolean, None) if checkbox_value(&field.value).is_none() => {
                 return Err(Refusal::new(
                     "invalid-item",
-                    format!(
-                        "(vault edit {name:?} field {:?}): expected true or false for a checkbox \
-                         | received: {:?}",
-                        field.name,
-                        field.value.expose()
-                    ),
+                    format!("(vault edit {name:?}) {}", not_a_checkbox_value(field)),
                 ));
             }
             _ => {}
@@ -955,35 +1060,28 @@ fn write_failure(
     }
 }
 
-/// A new custom field of the wire as the vault stores it: hidden when asked, shown text
-/// otherwise.
-fn custom_field(field: &VaultCustomField) -> CustomField {
-    let value = field.value.expose();
-    if field.hidden == Some(true) {
-        CustomField::hidden(field.name.clone(), Zeroizing::new(value.to_owned()))
-    } else {
-        CustomField::text(field.name.clone(), value)
-    }
+/// A new custom field of the wire as the vault stores it: of the kind asked for, shown
+/// text when none is.
+fn custom_field(field: &VaultCustomField) -> Result<CustomField, WriteError> {
+    let value = changed_value(&CustomValue::Text(None), field)?;
+    Ok(CustomField { name: Some(field.name.clone()), value })
 }
 
 /// The value `field` sets on a custom field that holds `old`. The field keeps its kind
-/// unless `field` asks for hidden or shown text: a hidden field stays hidden, a checkbox
-/// stays a checkbox.
+/// unless `field` asks for another: a hidden field stays hidden, a checkbox stays a
+/// checkbox.
 fn changed_value(old: &CustomValue, field: &VaultCustomField) -> Result<CustomValue, WriteError> {
     let value = field.value.expose();
     let hidden = || CustomValue::Hidden(Some(Zeroizing::new(value.to_owned())));
     let shown = || CustomValue::Text(Some(value.to_owned()));
-    match (field.hidden, old) {
-        (Some(true), _) | (None, CustomValue::Hidden(_)) => Ok(hidden()),
-        (None, CustomValue::Boolean(_)) => checkbox_value(&field.value)
-            .map(|flag| CustomValue::Boolean(Some(flag)))
-            .ok_or_else(|| {
-                WriteError::Refused(format!(
-                    "(field {:?}): expected true or false for a checkbox | received: {value:?}",
-                    field.name
-                ))
-            }),
-        (Some(false) | None, _) => Ok(shown()),
+    match (asked_kind(field).map_err(WriteError::Refused)?, old) {
+        (Some(FieldKind::Hidden), _) | (None, CustomValue::Hidden(_)) => Ok(hidden()),
+        (Some(FieldKind::Boolean), _) | (None, CustomValue::Boolean(_)) => {
+            checkbox_value(&field.value)
+                .map(|flag| CustomValue::Boolean(Some(flag)))
+                .ok_or_else(|| WriteError::Refused(not_a_checkbox_value(field)))
+        }
+        _ => Ok(shown()),
     }
 }
 
@@ -1027,18 +1125,18 @@ fn uris_of(uris: &[String], kept: &[LoginUri]) -> Vec<LoginUri> {
 }
 
 /// The new login of a create, as the vault writes it.
-fn login_of(login: &VaultLogin) -> LoginItem {
-    LoginItem {
+fn login_of(login: &VaultLogin) -> Result<LoginItem, WriteError> {
+    Ok(LoginItem {
         name: login.name.clone(),
         notes: login.notes.as_ref().and_then(secret),
         username: login.username.as_deref().and_then(text),
         password: login.password.as_ref().and_then(secret),
         totp: login.totp.as_ref().and_then(secret),
         uris: uris_of(&login.uris, &[]),
-        fields: login.fields.iter().map(custom_field).collect(),
+        fields: login.fields.iter().map(custom_field).collect::<Result<_, _>>()?,
         favorite: login.favorite,
         folder_id: None,
-    }
+    })
 }
 
 /// `item` with `changes` made: what is set replaces, an empty text clears, the rest stays
@@ -1085,7 +1183,7 @@ fn apply_changes(
         };
         match item.fields.iter_mut().find(holds_a_value) {
             Some(old) => old.value = changed_value(&old.value, field)?,
-            None => item.fields.push(custom_field(field)),
+            None => item.fields.push(custom_field(field)?),
         }
     }
     Ok(item)
@@ -1102,6 +1200,7 @@ mod tests {
             name: name.into(),
             value: SecretText::new(value.into()),
             hidden: Some(true),
+            kind: None,
         }
     }
 
@@ -1174,7 +1273,12 @@ mod tests {
     }
 
     fn field(name: &str, value: &str, hidden: Option<bool>) -> VaultCustomField {
-        VaultCustomField { name: name.into(), value: SecretText::new(value.into()), hidden }
+        VaultCustomField {
+            name: name.into(),
+            value: SecretText::new(value.into()),
+            hidden,
+            kind: None,
+        }
     }
 
     /// Regression: `vault edit --field pin=…` on a hidden field turned it into shown text,
@@ -1222,7 +1326,8 @@ mod tests {
         assert_eq!(
             apply_changes(item.clone(), &not_a_flag).map(drop),
             Err(WriteError::Refused(
-                "(field \"admin\"): expected true or false for a checkbox | received: \"yes\""
+                "(field \"admin\"): expected true or false for a checkbox | received: another \
+                 value"
                     .into()
             ))
         );
@@ -1255,8 +1360,8 @@ mod tests {
         assert_eq!(refusal(set(field("admin", "on", Some(false)))), Ok(()));
         assert_eq!(
             refusal(set(field("admin", "on", None))),
-            Err("(vault edit \"GitHub\" field \"admin\"): expected true or false for a checkbox \
-                 | received: \"on\""
+            Err("(vault edit \"GitHub\") (field \"admin\"): expected true or false for a \
+                 checkbox | received: another value"
                 .to_owned())
         );
         assert_eq!(
@@ -1334,6 +1439,46 @@ mod tests {
     }
 
     #[test]
+    fn the_dialog_says_when_a_field_takes_another_kind_and_marks_a_hidden_one_shown() {
+        let mut found = crate::vault::tests::login_item("login-1", "GitHub");
+        let summary =
+            |name: &str, kind| chaveiro_vault::model::FieldSummary { name: name.into(), kind };
+        found.custom_fields =
+            vec![summary("PIN", FieldKind::Hidden), summary("team", FieldKind::Text)];
+        let of_kind = |name: &str, value: &str, kind| VaultCustomField {
+            kind: Some(kind),
+            ..field(name, value, None)
+        };
+        let changes = VaultLoginChanges {
+            fields: vec![
+                of_kind("PIN", "4417", VaultFieldKind::Text),
+                of_kind("team", "true", VaultFieldKind::Boolean),
+                of_kind("new", "x", VaultFieldKind::Boolean),
+                of_kind("PIN2", "y", VaultFieldKind::Hidden),
+            ],
+            ..VaultLoginChanges::default()
+        };
+        let kinds: Vec<_> = edit_changes(&changes, Some(&found))
+            .into_iter()
+            .filter(|change| matches!(change, prompt::LoginChange::FieldKind { .. }))
+            .collect();
+        assert_eq!(
+            kinds,
+            [
+                prompt::LoginChange::FieldKind {
+                    what: "hidden field PIN, now shown".into(),
+                    caution: true
+                },
+                prompt::LoginChange::FieldKind {
+                    what: "field team, now a checkbox".into(),
+                    caution: false
+                },
+            ],
+            "(kind changes): expected one line per field of the item whose kind changes"
+        );
+    }
+
+    #[test]
     fn an_edit_that_empties_the_name_is_refused() {
         let changes = VaultLoginChanges { name: Some(" ".into()), ..VaultLoginChanges::default() };
         let refused = apply_changes(github(), &changes).map(drop).unwrap_err();
@@ -1355,11 +1500,12 @@ mod tests {
                 name: "account".into(),
                 value: SecretText::new("42".into()),
                 hidden: None,
+                kind: None,
             }],
             favorite: true,
             ..VaultLogin::default()
         };
-        let item = login_of(&login);
+        let item = login_of(&login).unwrap();
         assert_eq!(item.username, None);
         assert_eq!(item.password.as_deref().map(String::as_str), Some("correct horse"));
         assert_eq!(item.totp, None);
@@ -1369,6 +1515,96 @@ mod tests {
         );
         assert_eq!(item.fields, [CustomField::text("account", "42")]);
         assert!(item.favorite);
+    }
+
+    fn of_kind(name: &str, value: &str, kind: VaultFieldKind) -> VaultCustomField {
+        VaultCustomField::of_kind(name.into(), SecretText::new(value.into()), kind)
+    }
+
+    #[test]
+    fn a_new_field_takes_the_kind_asked_for_checkbox_included() {
+        let login = VaultLogin {
+            name: "Mail".into(),
+            fields: vec![
+                of_kind("team", "infra", VaultFieldKind::Text),
+                of_kind("pin", "1234", VaultFieldKind::Hidden),
+                of_kind("admin", "TRUE", VaultFieldKind::Boolean),
+                // From a client older than kinds.
+                field("old", "x", Some(true)),
+            ],
+            ..VaultLogin::default()
+        };
+        assert_eq!(
+            login_of(&login).unwrap().fields,
+            [
+                CustomField::text("team", "infra"),
+                CustomField::hidden("pin", Zeroizing::new("1234".into())),
+                CustomField::boolean("admin", true),
+                CustomField::hidden("old", Zeroizing::new("x".into())),
+            ]
+        );
+        assert_eq!(
+            new_login_changes(&login)[..3],
+            [named("field team"), named("hidden field pin"), named("checkbox admin")]
+        );
+    }
+
+    #[test]
+    fn an_edit_given_a_kind_turns_the_field_into_it() {
+        let changes = VaultLoginChanges {
+            fields: vec![
+                of_kind("pin", "true", VaultFieldKind::Boolean),
+                of_kind("team", "platform", VaultFieldKind::Hidden),
+            ],
+            ..VaultLoginChanges::default()
+        };
+        let edited = apply_changes(github(), &changes).unwrap();
+        assert_eq!(
+            edited.fields,
+            [
+                CustomField::boolean("pin", true),
+                CustomField::hidden("team", Zeroizing::new("platform".into())),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_kind_no_write_makes_or_that_disagrees_with_hidden_is_refused_before_asking() {
+        let login = |field: VaultCustomField| VaultLogin {
+            name: "Mail".into(),
+            fields: vec![field],
+            ..VaultLogin::default()
+        };
+        let refusal =
+            |field| check_new_login(&login(field)).map_err(|refusal| refusal.error.message);
+        let mut conflicting = of_kind("admin", "true", VaultFieldKind::Boolean);
+        conflicting.hidden = Some(true);
+        let cases = [
+            (
+                of_kind("user", "x", VaultFieldKind::Linked),
+                "(vault add) (field \"user\"): expected the kind text | hidden | boolean | \
+                 received: linked",
+            ),
+            (
+                of_kind("date", "x", VaultFieldKind::Other),
+                "(vault add) (field \"date\"): expected the kind text | hidden | boolean | \
+                 received: a kind this version does not know",
+            ),
+            (
+                conflicting,
+                "(vault add) (field \"admin\"): expected hidden false with the kind boolean | \
+                 received: hidden true",
+            ),
+            (
+                of_kind("admin", "s3cret", VaultFieldKind::Boolean),
+                "(vault add) (field \"admin\"): expected true or false for a checkbox | \
+                 received: another value",
+            ),
+        ];
+        for (field, expected) in cases {
+            assert_eq!(refusal(field), Err(expected.to_owned()));
+        }
+        assert_eq!(refusal(of_kind("admin", "false", VaultFieldKind::Boolean)), Ok(()));
     }
 
     #[test]
@@ -1856,6 +2092,28 @@ mod tests {
                 }
             }
             assert!(running.dialog.shown().is_empty(), "(refused writes): expected no dialog");
+        }
+
+        #[test]
+        fn a_new_checkbox_is_written_as_one_and_named_so_in_the_dialog() {
+            let running =
+                Running::start("write-checkbox", "", unlocked_account(), &[DialogAnswer::Approve]);
+            let request = Request::VaultCreateLogin {
+                login: VaultLogin {
+                    name: "Mail".into(),
+                    fields: vec![of_kind("admin", "true", VaultFieldKind::Boolean)],
+                    ..VaultLogin::default()
+                },
+            };
+
+            written(running.call(&request));
+
+            assert_eq!(
+                running.dialog.shown()[0].action,
+                prompt::Action::SaveLogin { new: true, changes: vec![named("checkbox admin")] }
+            );
+            let sent = running.server.written_login("new-login-1").unwrap();
+            assert_eq!(sent.fields, [CustomField::boolean("admin", true)]);
         }
 
         #[test]

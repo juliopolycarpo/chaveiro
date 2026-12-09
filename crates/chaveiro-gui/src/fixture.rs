@@ -2362,6 +2362,7 @@ mod tests {
                 name: "PIN".into(),
                 value: SecretText::new("4321".into()),
                 hidden: Some(true),
+                kind: None,
             }],
             favorite: true,
             ..VaultLogin::default()

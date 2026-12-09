@@ -222,6 +222,38 @@ pub enum Request {
         #[serde(default = "is_asked_by_default", skip_serializing_if = "is_true")]
         prompt: bool,
     },
+    /// Creates a login item in the vault, then syncs. The vault has to be unlocked. The
+    /// daemon asks the user in its dialog first, whatever `[vault].cli_gate` says, and the
+    /// master password when the gate or a terminal wants it.
+    ///
+    /// The secrets travel on this line, which this crate wipes; see [`SecretText`]. A
+    /// daemon older than this request answers [`ErrorCode::UnknownRequest`], as for
+    /// [`Request::VaultEditLogin`], [`Request::VaultTrash`] and
+    /// [`Request::VaultGeneratePassword`].
+    VaultCreateLogin {
+        /// The new item.
+        login: VaultLogin,
+    },
+    /// Changes the fields of a login item that `changes` sets and keeps the rest, then
+    /// syncs. Asked about as [`Request::VaultCreateLogin`] is.
+    VaultEditLogin {
+        /// The item, named as [`Request::VaultGet`] names one.
+        item: String,
+        /// What changes.
+        changes: VaultLoginChanges,
+    },
+    /// Moves a login item to the vault's trash, from where the web vault can restore it,
+    /// then syncs. Asked about as [`Request::VaultCreateLogin`] is.
+    VaultTrash {
+        /// The item, named as [`Request::VaultGet`] names one.
+        item: String,
+    },
+    /// A random password made to `rules`. Needs no vault and asks nothing.
+    VaultGeneratePassword {
+        /// What the password is made of.
+        #[serde(default)]
+        rules: PasswordRules,
+    },
     /// Locks every key and ends the daemon.
     Stop,
     /// Turns the connection into a subscription: after [`Response::Watching`] the daemon
@@ -254,6 +286,10 @@ impl Request {
             Self::VaultSync => "vault-sync",
             Self::VaultItems { .. } => "vault-items",
             Self::VaultGet { .. } => "vault-get",
+            Self::VaultCreateLogin { .. } => "vault-create-login",
+            Self::VaultEditLogin { .. } => "vault-edit-login",
+            Self::VaultTrash { .. } => "vault-trash",
+            Self::VaultGeneratePassword { .. } => "vault-generate-password",
             Self::Stop => "stop",
             Self::Watch => "watch",
             Self::OpenWindow => "open-window",
@@ -276,6 +312,7 @@ impl Request {
             | Self::VaultLogout
             | Self::VaultItems { prompt: false, .. }
             | Self::VaultGet { prompt: false, .. }
+            | Self::VaultGeneratePassword { .. }
             | Self::Stop
             | Self::Watch
             | Self::OpenWindow => AnswerWait::Within(QUICK_ANSWER_WAIT),
@@ -289,7 +326,11 @@ impl Request {
             | Self::VaultLogin { .. }
             | Self::VaultLoginApiKey { .. }
             | Self::VaultItems { prompt: true, .. }
-            | Self::VaultGet { prompt: true, .. } => AnswerWait::OnPerson,
+            | Self::VaultGet { prompt: true, .. }
+            // A dialog, then a write and a sync that each wait on the server.
+            | Self::VaultCreateLogin { .. }
+            | Self::VaultEditLogin { .. }
+            | Self::VaultTrash { .. } => AnswerWait::OnPerson,
         }
     }
 }
@@ -372,6 +413,14 @@ pub enum Response {
     },
     /// Answer to [`Request::VaultGet`].
     VaultField(VaultFieldValue),
+    /// Answer to [`Request::VaultCreateLogin`], [`Request::VaultEditLogin`] and
+    /// [`Request::VaultTrash`]: the server took the write.
+    VaultWritten(VaultWritten),
+    /// Answer to [`Request::VaultGeneratePassword`].
+    GeneratedPassword {
+        /// The password.
+        password: SecretText,
+    },
     /// Answer to [`Request::Stop`]. The daemon ends after sending it.
     Stopping,
     /// Answer to [`Request::Watch`]: [`Event`] lines follow.
@@ -744,6 +793,154 @@ pub struct VaultFieldValue {
     pub seconds_remaining: Option<u32>,
 }
 
+/// A login item to create, for [`Request::VaultCreateLogin`].
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct VaultLogin {
+    /// The item's name; not empty.
+    pub name: String,
+    /// The user name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub username: Option<String>,
+    /// The password.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub password: Option<SecretText>,
+    /// The TOTP secret: base32, or an `otpauth://` URI.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub totp: Option<SecretText>,
+    /// The URIs, in order, matched as the account's default says.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub uris: Vec<String>,
+    /// Notes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notes: Option<SecretText>,
+    /// Custom fields, in order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fields: Vec<VaultCustomField>,
+    /// Shown among the favorites.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub favorite: bool,
+}
+
+/// A custom field of an item to write.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VaultCustomField {
+    /// The field's name.
+    pub name: String,
+    /// Its value. For a checkbox, `true` or `false`.
+    pub value: SecretText,
+    /// `Some(true)` for a hidden field, which clients show only on request, `Some(false)`
+    /// for shown text. `None` keeps the kind of the field the edit changes (a checkbox
+    /// stays one), and makes a new field shown text.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hidden: Option<bool>,
+}
+
+/// What [`Request::VaultEditLogin`] changes. A field left out keeps its value; an empty
+/// text clears one, except the name, which a login cannot be without.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct VaultLoginChanges {
+    /// A new name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// A new user name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub username: Option<String>,
+    /// A new password. The old one goes to the item's password history.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub password: Option<SecretText>,
+    /// A new TOTP secret.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub totp: Option<SecretText>,
+    /// New notes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notes: Option<SecretText>,
+    /// The URIs that replace all of the item's. A URI the item had keeps how it is
+    /// matched.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uris: Option<Vec<String>>,
+    /// Custom fields to set: one the item has by that name takes the value and the kind,
+    /// in its place; another is added at the end.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fields: Vec<VaultCustomField>,
+    /// Custom fields to remove, by name.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub remove_fields: Vec<String>,
+    /// Shown among the favorites, or not.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub favorite: Option<bool>,
+}
+
+impl VaultLoginChanges {
+    /// What the changes touch, by the names [`Request::VaultGet`] takes: `name`,
+    /// `username`, `password`, `totp`, `notes`, `uri`, `favorite`, then the custom
+    /// fields set and removed. Never a value. Empty when nothing changes.
+    #[must_use]
+    pub fn touched(&self) -> Vec<String> {
+        let named = [
+            ("name", self.name.is_some()),
+            ("username", self.username.is_some()),
+            ("password", self.password.is_some()),
+            ("totp", self.totp.is_some()),
+            ("notes", self.notes.is_some()),
+            ("uri", self.uris.is_some()),
+            ("favorite", self.favorite.is_some()),
+        ];
+        let mut touched: Vec<String> =
+            named.iter().filter(|(_, set)| *set).map(|(name, _)| (*name).to_owned()).collect();
+        for name in self.fields.iter().map(|field| &field.name).chain(&self.remove_fields) {
+            if !touched.contains(name) {
+                touched.push(name.clone());
+            }
+        }
+        touched
+    }
+}
+
+/// What a generated password is made of, for [`Request::VaultGeneratePassword`]. The
+/// default is 20 characters of all four classes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PasswordRules {
+    /// Number of characters.
+    pub length: u32,
+    /// Use and require `a` to `z`.
+    pub lowercase: bool,
+    /// Use and require `A` to `Z`.
+    pub uppercase: bool,
+    /// Use and require `0` to `9`.
+    pub digits: bool,
+    /// Use and require `!@#$%^&*`.
+    pub symbols: bool,
+    /// Leave out `l`, `I`, `O`, `0` and `1`.
+    pub avoid_ambiguous: bool,
+}
+
+impl Default for PasswordRules {
+    fn default() -> Self {
+        Self {
+            length: 20,
+            lowercase: true,
+            uppercase: true,
+            digits: true,
+            symbols: true,
+            avoid_ambiguous: false,
+        }
+    }
+}
+
+/// Answer to a write: the item as the server now holds it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VaultWritten {
+    /// The item's name, after the write.
+    pub item: String,
+    /// The item's id: the new one, for a create.
+    pub item_id: String,
+    /// Why the vault on this device does not show the write yet: the sync after it did
+    /// not go through. The write stands on the server; `chaveiro vault sync` brings it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sync_problem: Option<String>,
+}
+
 /// A secret value on its way between the daemon and a client: a password, a code, a card
 /// number, a passphrase typed in the client's terminal.
 ///
@@ -922,6 +1119,10 @@ pub enum TerminalAction {
     Login,
     /// Read a field of a vault item.
     Reveal,
+    /// Save a login item of the vault: a new one, or changes to one.
+    Save,
+    /// Move an item of the vault to the trash.
+    Trash,
     /// An action from a newer daemon.
     #[serde(other)]
     Other,
@@ -953,6 +1154,11 @@ pub enum TerminalSubject {
         item: String,
         /// The field, as named.
         field: String,
+    },
+    /// A vault item as a whole, for a write.
+    VaultItem {
+        /// The item's name.
+        item: String,
     },
     /// A subject from a newer daemon.
     #[serde(other)]
@@ -1289,7 +1495,7 @@ fn decode_request(line: &[u8]) -> Result<IncomingRequest, ControlError> {
 }
 
 /// Every request name, for the error that answers an unknown one.
-const KNOWN_REQUESTS: [&str; 19] = [
+const KNOWN_REQUESTS: [&str; 23] = [
     "status",
     "ssh-keys",
     "ssh-lock",
@@ -1306,6 +1512,10 @@ const KNOWN_REQUESTS: [&str; 19] = [
     "vault-sync",
     "vault-items",
     "vault-get",
+    "vault-create-login",
+    "vault-edit-login",
+    "vault-trash",
+    "vault-generate-password",
     "stop",
     "watch",
     "open-window",
@@ -1715,6 +1925,17 @@ mod tests {
             Request::VaultItems { search: None, prompt: false },
             Request::VaultGet { item: "GitHub".into(), field: "totp".into(), prompt: true },
             Request::VaultGet { item: "GitHub".into(), field: "totp".into(), prompt: false },
+            Request::VaultCreateLogin { login: sample_login() },
+            Request::VaultCreateLogin {
+                login: VaultLogin { name: "Bare".into(), ..VaultLogin::default() },
+            },
+            Request::VaultEditLogin { item: "GitHub".into(), changes: sample_changes() },
+            Request::VaultEditLogin {
+                item: "GitHub".into(),
+                changes: VaultLoginChanges::default(),
+            },
+            Request::VaultTrash { item: "GitHub".into() },
+            Request::VaultGeneratePassword { rules: PasswordRules::default() },
             Request::Stop,
             Request::Watch,
             Request::OpenWindow,
@@ -1960,6 +2181,199 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(error.code, ErrorCode::Malformed, "{error}");
+    }
+
+    fn sample_login() -> VaultLogin {
+        VaultLogin {
+            name: "GitHub".into(),
+            username: Some("ana".into()),
+            password: Some(SecretText::new("hunter2".into())),
+            totp: Some(SecretText::new("JBSWY3DPEHPK3PXP".into())),
+            uris: vec!["https://github.com".into()],
+            notes: Some(SecretText::new("recovery codes in the safe".into())),
+            fields: vec![VaultCustomField {
+                name: "PIN".into(),
+                value: SecretText::new("4321".into()),
+                hidden: Some(true),
+            }],
+            favorite: true,
+        }
+    }
+
+    fn sample_changes() -> VaultLoginChanges {
+        VaultLoginChanges {
+            username: Some("ana@work.example".into()),
+            password: Some(SecretText::new("n3w-secret".into())),
+            uris: Some(Vec::new()),
+            fields: vec![VaultCustomField {
+                name: "Region".into(),
+                value: SecretText::new("eu".into()),
+                hidden: None,
+            }],
+            remove_fields: vec!["PIN".into()],
+            favorite: Some(false),
+            ..VaultLoginChanges::default()
+        }
+    }
+
+    #[test]
+    fn write_requests_have_a_stable_wire_form_and_hide_their_secrets_from_debug() {
+        assert_eq!(
+            request_line(&Request::VaultCreateLogin { login: sample_login() }),
+            "{\"version\":1,\"request\":\"vault-create-login\",\"login\":{\"name\":\"GitHub\",\
+             \"username\":\"ana\",\"password\":\"hunter2\",\"totp\":\"JBSWY3DPEHPK3PXP\",\
+             \"uris\":[\"https://github.com\"],\"notes\":\"recovery codes in the safe\",\
+             \"fields\":[{\"name\":\"PIN\",\"value\":\"4321\",\"hidden\":true}],\"favorite\":true}}\n"
+        );
+        assert_eq!(
+            request_line(&Request::VaultEditLogin {
+                item: "GitHub".into(),
+                changes: sample_changes()
+            }),
+            "{\"version\":1,\"request\":\"vault-edit-login\",\"item\":\"GitHub\",\"changes\":{\
+             \"username\":\"ana@work.example\",\"password\":\"n3w-secret\",\"uris\":[],\
+             \"fields\":[{\"name\":\"Region\",\"value\":\"eu\"}],\"remove_fields\":[\"PIN\"],\
+             \"favorite\":false}}\n"
+        );
+        assert_eq!(
+            request_line(&Request::VaultTrash { item: "GitHub".into() }),
+            "{\"version\":1,\"request\":\"vault-trash\",\"item\":\"GitHub\"}\n"
+        );
+        assert_eq!(
+            request_line(&Request::VaultGeneratePassword { rules: PasswordRules::default() }),
+            "{\"version\":1,\"request\":\"vault-generate-password\",\"rules\":{\"length\":20,\
+             \"lowercase\":true,\"uppercase\":true,\"digits\":true,\"symbols\":true,\
+             \"avoid_ambiguous\":false}}\n"
+        );
+        let printed = format!(
+            "{:?} {:?}",
+            Request::VaultCreateLogin { login: sample_login() },
+            Request::VaultEditLogin { item: "GitHub".into(), changes: sample_changes() }
+        );
+        for secret in ["hunter2", "JBSWY3DPEHPK3PXP", "recovery codes", "4321", "n3w-secret"] {
+            assert!(
+                !printed.contains(secret),
+                "(Debug of a write): expected no {secret:?} | received: {printed}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_write_request_without_its_required_parts_is_malformed() {
+        for line in [
+            &b"{\"version\":1,\"request\":\"vault-create-login\"}"[..],
+            b"{\"version\":1,\"request\":\"vault-create-login\",\"login\":{\"username\":\"ana\"}}",
+            b"{\"version\":1,\"request\":\"vault-edit-login\",\"changes\":{}}",
+            b"{\"version\":1,\"request\":\"vault-trash\"}",
+        ] {
+            let error = decode_request(line).unwrap_err();
+            assert_eq!(
+                error.code,
+                ErrorCode::Malformed,
+                "(line {}): expected malformed | received: {error}",
+                String::from_utf8_lossy(line)
+            );
+        }
+        // Rules left out, wholly or in part, are the defaults.
+        let partial = decode_request(
+            b"{\"version\":1,\"request\":\"vault-generate-password\",\"rules\":{\"length\":32}}",
+        )
+        .unwrap();
+        assert_eq!(
+            partial.request,
+            Request::VaultGeneratePassword {
+                rules: PasswordRules { length: 32, ..PasswordRules::default() }
+            }
+        );
+        let bare =
+            decode_request(b"{\"version\":1,\"request\":\"vault-generate-password\"}").unwrap();
+        assert_eq!(
+            bare.request,
+            Request::VaultGeneratePassword { rules: PasswordRules::default() }
+        );
+    }
+
+    #[test]
+    fn a_custom_field_says_its_kind_only_when_asked_for_one() {
+        let field = |hidden| VaultCustomField {
+            name: "pin".into(),
+            value: SecretText::new("1".into()),
+            hidden,
+        };
+        let json = |hidden| serde_json::to_string(&field(hidden)).unwrap();
+        assert_eq!(json(None), "{\"name\":\"pin\",\"value\":\"1\"}");
+        assert_eq!(json(Some(false)), "{\"name\":\"pin\",\"value\":\"1\",\"hidden\":false}");
+        let read: VaultCustomField = serde_json::from_str(&json(Some(true))).unwrap();
+        assert_eq!(read, field(Some(true)));
+    }
+
+    #[test]
+    fn changes_name_what_they_touch_and_never_a_value() {
+        assert_eq!(
+            sample_changes().touched(),
+            ["username", "password", "uri", "favorite", "Region", "PIN"]
+        );
+        let both = VaultLoginChanges {
+            name: Some("Git".into()),
+            fields: vec![VaultCustomField {
+                name: "PIN".into(),
+                value: SecretText::new("1".into()),
+                hidden: Some(true),
+            }],
+            remove_fields: vec!["PIN".into()],
+            ..VaultLoginChanges::default()
+        };
+        assert_eq!(both.touched(), ["name", "PIN"], "(a field set and removed): expected it once");
+        assert!(VaultLoginChanges::default().touched().is_empty());
+    }
+
+    #[test]
+    fn write_answers_have_a_stable_wire_form() {
+        let line = |response: &Response| {
+            let mut line = Vec::new();
+            write_response(&mut line, response).unwrap();
+            String::from_utf8(line).unwrap()
+        };
+        let written = VaultWritten {
+            item: "GitHub".into(),
+            item_id: "0b9c1a6e-5f43-4d0a-9c1e-2a7f3b8d4e10".into(),
+            sync_problem: None,
+        };
+        assert_eq!(
+            line(&Response::VaultWritten(written.clone())),
+            "{\"response\":\"vault-written\",\"item\":\"GitHub\",\
+             \"item_id\":\"0b9c1a6e-5f43-4d0a-9c1e-2a7f3b8d4e10\"}\n"
+        );
+        let unsynced = VaultWritten { sync_problem: Some("server unreachable".into()), ..written };
+        let json = line(&Response::VaultWritten(unsynced.clone()));
+        assert!(json.ends_with(",\"sync_problem\":\"server unreachable\"}\n"), "received: {json}");
+        let back: Response = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, Response::VaultWritten(unsynced));
+        let generated = Response::GeneratedPassword { password: SecretText::new("x8!Kq".into()) };
+        assert_eq!(
+            line(&generated),
+            "{\"response\":\"generated-password\",\"password\":\"x8!Kq\"}\n"
+        );
+        assert!(!format!("{generated:?}").contains("x8!Kq"));
+    }
+
+    #[test]
+    fn a_terminal_ask_about_a_write_has_a_stable_wire_form() {
+        let ask = TerminalAsk {
+            ask: TerminalSecret::MasterPassword,
+            action: TerminalAction::Trash,
+            subject: TerminalSubject::VaultItem { item: "GitHub".into() },
+            code_source: None,
+            rejected: None,
+        };
+        let json = serde_json::to_string(&ask).unwrap();
+        assert_eq!(
+            json,
+            "{\"ask\":\"master-password\",\"action\":\"trash\",\"subject\":{\"type\":\"vault-item\",\"item\":\"GitHub\"}}"
+        );
+        assert_eq!(serde_json::from_str::<TerminalAsk>(&json).unwrap(), ask);
+        let save: TerminalAction = serde_json::from_str("\"save\"").unwrap();
+        assert_eq!(save, TerminalAction::Save);
     }
 
     #[test]
@@ -2535,7 +2949,10 @@ mod tests {
                 | "reload"
                 | "vault-unlock"
                 | "vault-login"
-                | "vault-login-api-key" => AnswerWait::OnPerson,
+                | "vault-login-api-key"
+                | "vault-create-login"
+                | "vault-edit-login"
+                | "vault-trash" => AnswerWait::OnPerson,
                 "vault-items" | "vault-get" => {
                     let asks = matches!(
                         request,

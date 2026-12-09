@@ -204,6 +204,17 @@ pub(crate) fn respond(state: &DaemonState, request: &Request, caller: &Caller<'_
                 Err(error) => Response::Error(error),
             }
         }
+        // Answered as by an agent older than these requests, until it carries them out.
+        Request::VaultCreateLogin { .. }
+        | Request::VaultEditLogin { .. }
+        | Request::VaultTrash { .. }
+        | Request::VaultGeneratePassword { .. } => Response::Error(ControlError::new(
+            ErrorCode::UnknownRequest,
+            format!(
+                "(control request): expected one this agent carries out | received: {:?}",
+                request.name()
+            ),
+        )),
         Request::Reload => reload_approval::reload(state, caller),
         Request::AuditTail { limit } => {
             let limit = usize::try_from((*limit).min(MAX_AUDIT_RECORDS)).unwrap_or(usize::MAX);

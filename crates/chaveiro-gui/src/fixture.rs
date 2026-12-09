@@ -1078,6 +1078,18 @@ impl Daemon for FixtureDaemon {
                 "(request): expected a request this daemon knows | received: \"ssh-set-policy\"",
             )),
             Request::SshSetPolicy { key, policy } => self.set_policy(key, policy),
+            // The window does not write to the vault yet, so the fixture answers as an
+            // older daemon would.
+            Request::VaultCreateLogin { .. }
+            | Request::VaultEditLogin { .. }
+            | Request::VaultTrash { .. }
+            | Request::VaultGeneratePassword { .. } => Err(refusal(
+                ErrorCode::UnknownRequest,
+                format!(
+                    "(request): expected a request this daemon knows | received: {:?}",
+                    request.name()
+                ),
+            )),
         }
     }
 }

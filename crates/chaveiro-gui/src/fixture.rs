@@ -1874,6 +1874,22 @@ impl FixtureDaemon {
             Request::VaultCreateSshKey { key } => {
                 self.write(&FixtureWrite::NewKey(key), withdrawal)
             }
+            // The window does not send these yet; the fixture answers as a daemon older
+            // than them would.
+            Request::VaultCreateNote { .. }
+            | Request::VaultEditNote { .. }
+            | Request::VaultCreateCard { .. }
+            | Request::VaultEditCard { .. }
+            | Request::VaultCreateIdentity { .. }
+            | Request::VaultEditIdentity { .. }
+            | Request::VaultRestore { .. }
+            | Request::VaultTrashed { .. } => Err(refusal(
+                ErrorCode::UnknownRequest,
+                format!(
+                    "(request): expected a request this daemon knows | received: {:?}",
+                    request.name()
+                ),
+            )),
         }
     }
 }

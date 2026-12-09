@@ -244,6 +244,21 @@ pub(crate) fn respond(state: &DaemonState, request: &Request, caller: &Caller<'_
             Ok(already) => Response::WindowOpened { already },
             Err(error) => Response::Error(error),
         },
+        // Served by the commit that teaches the daemon these item types.
+        Request::VaultCreateNote { .. }
+        | Request::VaultEditNote { .. }
+        | Request::VaultCreateCard { .. }
+        | Request::VaultEditCard { .. }
+        | Request::VaultCreateIdentity { .. }
+        | Request::VaultEditIdentity { .. }
+        | Request::VaultRestore { .. }
+        | Request::VaultTrashed { .. } => Response::Error(ControlError::new(
+            ErrorCode::UnknownRequest,
+            format!(
+                "(request): expected a request this daemon knows | received: {:?}",
+                request.name()
+            ),
+        )),
     }
 }
 

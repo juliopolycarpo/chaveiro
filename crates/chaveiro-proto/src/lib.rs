@@ -258,6 +258,61 @@ pub enum Request {
         /// The new item.
         key: VaultNewSshKey,
     },
+    /// Creates a secure note, then syncs. Asked about as [`Request::VaultCreateLogin`] is.
+    /// A daemon older than this request, and than the other note, card, identity and
+    /// restore requests, answers [`ErrorCode::UnknownRequest`].
+    VaultCreateNote {
+        /// The new item.
+        note: VaultNote,
+    },
+    /// Changes what `changes` sets on a secure note and keeps the rest, then syncs.
+    VaultEditNote {
+        /// The item, named as [`Request::VaultGet`] names one.
+        item: String,
+        /// What changes.
+        changes: VaultNoteChanges,
+    },
+    /// Creates a card, then syncs. The number and the code travel as [`SecretText`].
+    VaultCreateCard {
+        /// The new item.
+        card: VaultCard,
+    },
+    /// Changes what `changes` sets on a card and keeps the rest, then syncs.
+    VaultEditCard {
+        /// The item, named as [`Request::VaultGet`] names one.
+        item: String,
+        /// What changes.
+        changes: VaultCardChanges,
+    },
+    /// Creates an identity, then syncs. The social security, passport and licence numbers
+    /// travel as [`SecretText`].
+    VaultCreateIdentity {
+        /// The new item.
+        identity: VaultIdentity,
+    },
+    /// Changes what `changes` sets on an identity and keeps the rest, then syncs.
+    VaultEditIdentity {
+        /// The item, named as [`Request::VaultGet`] names one.
+        item: String,
+        /// What changes.
+        changes: VaultIdentityChanges,
+    },
+    /// Brings an item back from the trash, then syncs. `item` is looked up among the
+    /// trashed items only. Asked about as [`Request::VaultCreateLogin`] is.
+    VaultRestore {
+        /// The trashed item, named as [`Request::VaultGet`] names one.
+        item: String,
+    },
+    /// The items in the trash, as [`Request::VaultItems`] lists the others, and answered
+    /// with [`Response::VaultItems`].
+    VaultTrashed {
+        /// As for [`Request::VaultItems`].
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        search: Option<String>,
+        /// As for [`Request::VaultItems`].
+        #[serde(default = "is_asked_by_default", skip_serializing_if = "is_true")]
+        prompt: bool,
+    },
     /// A random password made to `rules`. Needs no vault and asks nothing.
     VaultGeneratePassword {
         /// What the password is made of.
@@ -300,6 +355,14 @@ impl Request {
             Self::VaultEditLogin { .. } => "vault-edit-login",
             Self::VaultTrash { .. } => "vault-trash",
             Self::VaultCreateSshKey { .. } => "vault-create-ssh-key",
+            Self::VaultCreateNote { .. } => "vault-create-note",
+            Self::VaultEditNote { .. } => "vault-edit-note",
+            Self::VaultCreateCard { .. } => "vault-create-card",
+            Self::VaultEditCard { .. } => "vault-edit-card",
+            Self::VaultCreateIdentity { .. } => "vault-create-identity",
+            Self::VaultEditIdentity { .. } => "vault-edit-identity",
+            Self::VaultRestore { .. } => "vault-restore",
+            Self::VaultTrashed { .. } => "vault-trashed",
             Self::VaultGeneratePassword { .. } => "vault-generate-password",
             Self::Stop => "stop",
             Self::Watch => "watch",
@@ -322,6 +385,7 @@ impl Request {
             | Self::VaultLock
             | Self::VaultLogout
             | Self::VaultItems { prompt: false, .. }
+            | Self::VaultTrashed { prompt: false, .. }
             | Self::VaultGet { prompt: false, .. }
             | Self::VaultGeneratePassword { .. }
             | Self::Stop
@@ -337,12 +401,20 @@ impl Request {
             | Self::VaultLogin { .. }
             | Self::VaultLoginApiKey { .. }
             | Self::VaultItems { prompt: true, .. }
+            | Self::VaultTrashed { prompt: true, .. }
             | Self::VaultGet { prompt: true, .. }
             // A dialog, then a write and a sync that each wait on the server.
             | Self::VaultCreateLogin { .. }
             | Self::VaultEditLogin { .. }
             | Self::VaultTrash { .. }
-            | Self::VaultCreateSshKey { .. } => AnswerWait::OnPerson,
+            | Self::VaultCreateSshKey { .. }
+            | Self::VaultCreateNote { .. }
+            | Self::VaultEditNote { .. }
+            | Self::VaultCreateCard { .. }
+            | Self::VaultEditCard { .. }
+            | Self::VaultCreateIdentity { .. }
+            | Self::VaultEditIdentity { .. }
+            | Self::VaultRestore { .. } => AnswerWait::OnPerson,
         }
     }
 }
@@ -976,24 +1048,338 @@ impl VaultLoginChanges {
     /// fields set and removed. Never a value. Empty when nothing changes.
     #[must_use]
     pub fn touched(&self) -> Vec<String> {
-        let named = [
-            ("name", self.name.is_some()),
-            ("username", self.username.is_some()),
-            ("password", self.password.is_some()),
-            ("totp", self.totp.is_some()),
-            ("notes", self.notes.is_some()),
-            ("uri", self.uris.is_some()),
-            ("favorite", self.favorite.is_some()),
-        ];
-        let mut touched: Vec<String> =
-            named.iter().filter(|(_, set)| *set).map(|(name, _)| (*name).to_owned()).collect();
-        for name in self.fields.iter().map(|field| &field.name).chain(&self.remove_fields) {
-            if !touched.contains(name) {
-                touched.push(name.clone());
-            }
-        }
-        touched
+        touched_names(
+            &[
+                ("name", self.name.is_some()),
+                ("username", self.username.is_some()),
+                ("password", self.password.is_some()),
+                ("totp", self.totp.is_some()),
+                ("notes", self.notes.is_some()),
+                ("uri", self.uris.is_some()),
+                ("favorite", self.favorite.is_some()),
+            ],
+            &self.fields,
+            &self.remove_fields,
+        )
     }
+}
+
+/// A secure note to create, for [`Request::VaultCreateNote`].
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct VaultNote {
+    /// The item's name; not empty.
+    pub name: String,
+    /// The note's text.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notes: Option<SecretText>,
+    /// Custom fields, in order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fields: Vec<VaultCustomField>,
+    /// Shown among the favorites.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub favorite: bool,
+}
+
+/// What [`Request::VaultEditNote`] changes, as [`VaultLoginChanges`] does for a login.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct VaultNoteChanges {
+    /// A new name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// New text; empty clears it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notes: Option<SecretText>,
+    /// Custom fields to set, as for [`VaultLoginChanges::fields`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fields: Vec<VaultCustomField>,
+    /// Custom fields to remove, by name.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub remove_fields: Vec<String>,
+    /// Shown among the favorites, or not.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub favorite: Option<bool>,
+}
+
+impl VaultNoteChanges {
+    /// What the changes touch: `name`, `notes`, `favorite`, then the custom fields set and
+    /// removed. Never a value.
+    #[must_use]
+    pub fn touched(&self) -> Vec<String> {
+        touched_names(
+            &[
+                ("name", self.name.is_some()),
+                ("notes", self.notes.is_some()),
+                ("favorite", self.favorite.is_some()),
+            ],
+            &self.fields,
+            &self.remove_fields,
+        )
+    }
+}
+
+/// A card to create, for [`Request::VaultCreateCard`]. The month and year are text, as the
+/// official clients store them: `3`, `2031`.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct VaultCard {
+    /// The item's name; not empty.
+    pub name: String,
+    /// The name on the card.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cardholder_name: Option<String>,
+    /// `Visa`, `Mastercard` and so on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub brand: Option<String>,
+    /// The card number.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub number: Option<SecretText>,
+    /// The expiry month, `1` to `12`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exp_month: Option<String>,
+    /// The expiry year, four digits.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exp_year: Option<String>,
+    /// The security code.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code: Option<SecretText>,
+    /// Notes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notes: Option<SecretText>,
+    /// Custom fields, in order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fields: Vec<VaultCustomField>,
+    /// Shown among the favorites.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub favorite: bool,
+}
+
+/// What [`Request::VaultEditCard`] changes. A field left out keeps its value; an empty text
+/// clears one, except the name.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct VaultCardChanges {
+    /// A new name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// A new name on the card.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cardholder_name: Option<String>,
+    /// A new brand.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub brand: Option<String>,
+    /// A new number.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub number: Option<SecretText>,
+    /// A new expiry month.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exp_month: Option<String>,
+    /// A new expiry year.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exp_year: Option<String>,
+    /// A new security code.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code: Option<SecretText>,
+    /// New notes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notes: Option<SecretText>,
+    /// Custom fields to set, as for [`VaultLoginChanges::fields`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fields: Vec<VaultCustomField>,
+    /// Custom fields to remove, by name.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub remove_fields: Vec<String>,
+    /// Shown among the favorites, or not.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub favorite: Option<bool>,
+}
+
+impl VaultCardChanges {
+    /// What the changes touch, by their names here (`cardholder_name`, `number`, ...),
+    /// then the custom fields set and removed. Never a value.
+    #[must_use]
+    pub fn touched(&self) -> Vec<String> {
+        touched_names(
+            &[
+                ("name", self.name.is_some()),
+                ("cardholder_name", self.cardholder_name.is_some()),
+                ("brand", self.brand.is_some()),
+                ("number", self.number.is_some()),
+                ("exp_month", self.exp_month.is_some()),
+                ("exp_year", self.exp_year.is_some()),
+                ("code", self.code.is_some()),
+                ("notes", self.notes.is_some()),
+                ("favorite", self.favorite.is_some()),
+            ],
+            &self.fields,
+            &self.remove_fields,
+        )
+    }
+}
+
+/// The fields of an identity, as both [`VaultIdentity`] and [`VaultIdentityChanges`] carry
+/// them: in a create, the value; in an edit, the new value, empty to clear.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct VaultIdentityFields {
+    /// `Mr`, `Ms`, `Dr` and the like.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    /// First name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_name: Option<String>,
+    /// Middle name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub middle_name: Option<String>,
+    /// Last name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_name: Option<String>,
+    /// First address line.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub address1: Option<String>,
+    /// Second address line.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub address2: Option<String>,
+    /// Third address line.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub address3: Option<String>,
+    /// City or town.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub city: Option<String>,
+    /// State or province.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state: Option<String>,
+    /// Postal code.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub postal_code: Option<String>,
+    /// Country.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub country: Option<String>,
+    /// Company.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub company: Option<String>,
+    /// Email address.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub email: Option<String>,
+    /// Phone number.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub phone: Option<String>,
+    /// Social security number.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ssn: Option<SecretText>,
+    /// User name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub username: Option<String>,
+    /// Passport number.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub passport_number: Option<SecretText>,
+    /// Driver's licence number.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub license_number: Option<SecretText>,
+}
+
+impl VaultIdentityFields {
+    /// Whether no field is set.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.named().iter().all(|(_, value)| value.is_none())
+    }
+
+    /// Each field by its name here, with its value when set, in the official clients'
+    /// order. The secrets are among them: for a caller that encrypts or compares, not one
+    /// that shows.
+    #[must_use]
+    pub fn named(&self) -> [(&'static str, Option<&str>); 18] {
+        [
+            ("title", self.title.as_deref()),
+            ("first_name", self.first_name.as_deref()),
+            ("middle_name", self.middle_name.as_deref()),
+            ("last_name", self.last_name.as_deref()),
+            ("address1", self.address1.as_deref()),
+            ("address2", self.address2.as_deref()),
+            ("address3", self.address3.as_deref()),
+            ("city", self.city.as_deref()),
+            ("state", self.state.as_deref()),
+            ("postal_code", self.postal_code.as_deref()),
+            ("country", self.country.as_deref()),
+            ("company", self.company.as_deref()),
+            ("email", self.email.as_deref()),
+            ("phone", self.phone.as_deref()),
+            ("ssn", self.ssn.as_ref().map(SecretText::expose)),
+            ("username", self.username.as_deref()),
+            ("passport_number", self.passport_number.as_ref().map(SecretText::expose)),
+            ("license_number", self.license_number.as_ref().map(SecretText::expose)),
+        ]
+    }
+}
+
+/// An identity to create, for [`Request::VaultCreateIdentity`].
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct VaultIdentity {
+    /// The item's name; not empty.
+    pub name: String,
+    /// The identity's own fields. Nested rather than flattened: serde buffers a flattened
+    /// object in copies of its own, which would keep the secrets unwiped.
+    #[serde(default, skip_serializing_if = "VaultIdentityFields::is_empty")]
+    pub identity: VaultIdentityFields,
+    /// Notes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notes: Option<SecretText>,
+    /// Custom fields, in order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fields: Vec<VaultCustomField>,
+    /// Shown among the favorites.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub favorite: bool,
+}
+
+/// What [`Request::VaultEditIdentity`] changes. A field left out keeps its value; an empty
+/// text clears one, except the name.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct VaultIdentityChanges {
+    /// A new name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// New values of the identity's own fields, nested as in [`VaultIdentity`].
+    #[serde(default, skip_serializing_if = "VaultIdentityFields::is_empty")]
+    pub identity: VaultIdentityFields,
+    /// New notes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notes: Option<SecretText>,
+    /// Custom fields to set, as for [`VaultLoginChanges::fields`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fields: Vec<VaultCustomField>,
+    /// Custom fields to remove, by name.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub remove_fields: Vec<String>,
+    /// Shown among the favorites, or not.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub favorite: Option<bool>,
+}
+
+impl VaultIdentityChanges {
+    /// What the changes touch, by their names here (`first_name`, `ssn`, ...), then the
+    /// custom fields set and removed. Never a value.
+    #[must_use]
+    pub fn touched(&self) -> Vec<String> {
+        let mut named = vec![("name", self.name.is_some())];
+        named.extend(self.identity.named().map(|(name, value)| (name, value.is_some())));
+        named.push(("notes", self.notes.is_some()));
+        named.push(("favorite", self.favorite.is_some()));
+        touched_names(&named, &self.fields, &self.remove_fields)
+    }
+}
+
+/// The names in `named` that are set, then the custom fields set and removed, each once.
+fn touched_names(
+    named: &[(&str, bool)],
+    fields: &[VaultCustomField],
+    remove_fields: &[String],
+) -> Vec<String> {
+    let mut touched: Vec<String> =
+        named.iter().filter(|(_, set)| *set).map(|(name, _)| (*name).to_owned()).collect();
+    for name in fields.iter().map(|field| &field.name).chain(remove_fields) {
+        if !touched.contains(name) {
+            touched.push(name.clone());
+        }
+    }
+    touched
 }
 
 /// What a generated password is made of, for [`Request::VaultGeneratePassword`]. The
@@ -1735,7 +2121,7 @@ fn decode_request(line: &[u8]) -> Result<IncomingRequest, ControlError> {
 }
 
 /// Every request name, for the error that answers an unknown one.
-const KNOWN_REQUESTS: [&str; 24] = [
+const KNOWN_REQUESTS: [&str; 32] = [
     "status",
     "ssh-keys",
     "ssh-lock",
@@ -1756,6 +2142,14 @@ const KNOWN_REQUESTS: [&str; 24] = [
     "vault-edit-login",
     "vault-trash",
     "vault-create-ssh-key",
+    "vault-create-note",
+    "vault-edit-note",
+    "vault-create-card",
+    "vault-edit-card",
+    "vault-create-identity",
+    "vault-edit-identity",
+    "vault-restore",
+    "vault-trashed",
     "vault-generate-password",
     "stop",
     "watch",
@@ -2178,6 +2572,15 @@ mod tests {
             Request::VaultTrash { item: "GitHub".into() },
             Request::VaultCreateSshKey { key: generated_ssh_key() },
             Request::VaultCreateSshKey { key: imported_ssh_key() },
+            Request::VaultCreateNote { note: sample_note() },
+            Request::VaultEditNote { item: "Wifi".into(), changes: VaultNoteChanges::default() },
+            Request::VaultCreateCard { card: sample_card() },
+            Request::VaultEditCard { item: "Visa".into(), changes: sample_card_changes() },
+            Request::VaultCreateIdentity { identity: sample_identity() },
+            Request::VaultEditIdentity { item: "Ana".into(), changes: sample_identity_changes() },
+            Request::VaultRestore { item: "GitHub".into() },
+            Request::VaultTrashed { search: None, prompt: true },
+            Request::VaultTrashed { search: Some("git".into()), prompt: false },
             Request::VaultGeneratePassword { rules: PasswordRules::default() },
             Request::Stop,
             Request::Watch,
@@ -2556,6 +2959,132 @@ mod tests {
                 "(Debug of a write): expected no {secret:?} | received: {printed}"
             );
         }
+    }
+
+    fn sample_note() -> VaultNote {
+        VaultNote {
+            name: "Wifi".into(),
+            notes: Some(SecretText::new("passphrase: correct horse".into())),
+            fields: Vec::new(),
+            favorite: false,
+        }
+    }
+
+    fn sample_card() -> VaultCard {
+        VaultCard {
+            name: "Visa".into(),
+            cardholder_name: Some("Ana Silva".into()),
+            brand: Some("Visa".into()),
+            number: Some(SecretText::new("4111111111111111".into())),
+            exp_month: Some("3".into()),
+            exp_year: Some("2031".into()),
+            code: Some(SecretText::new("737".into())),
+            ..VaultCard::default()
+        }
+    }
+
+    fn sample_card_changes() -> VaultCardChanges {
+        VaultCardChanges {
+            exp_year: Some("2035".into()),
+            code: Some(SecretText::new("912".into())),
+            remove_fields: vec!["bank".into()],
+            ..VaultCardChanges::default()
+        }
+    }
+
+    fn sample_identity() -> VaultIdentity {
+        VaultIdentity {
+            name: "Ana".into(),
+            identity: VaultIdentityFields {
+                first_name: Some("Ana".into()),
+                email: Some("ana@example.com".into()),
+                ssn: Some(SecretText::new("123-45-6789".into())),
+                passport_number: Some(SecretText::new("P9876543".into())),
+                ..VaultIdentityFields::default()
+            },
+            ..VaultIdentity::default()
+        }
+    }
+
+    fn sample_identity_changes() -> VaultIdentityChanges {
+        VaultIdentityChanges {
+            identity: VaultIdentityFields {
+                city: Some("Porto".into()),
+                license_number: Some(SecretText::new("D1234-5678".into())),
+                ..VaultIdentityFields::default()
+            },
+            favorite: Some(true),
+            ..VaultIdentityChanges::default()
+        }
+    }
+
+    #[test]
+    fn item_type_writes_have_a_stable_wire_form_and_hide_their_secrets_from_debug() {
+        assert_eq!(
+            request_line(&Request::VaultCreateCard { card: sample_card() }),
+            "{\"version\":1,\"request\":\"vault-create-card\",\"card\":{\"name\":\"Visa\",\
+             \"cardholder_name\":\"Ana Silva\",\"brand\":\"Visa\",\"number\":\"4111111111111111\",\
+             \"exp_month\":\"3\",\"exp_year\":\"2031\",\"code\":\"737\"}}\n"
+        );
+        assert_eq!(
+            request_line(&Request::VaultEditIdentity {
+                item: "Ana".into(),
+                changes: sample_identity_changes()
+            }),
+            "{\"version\":1,\"request\":\"vault-edit-identity\",\"item\":\"Ana\",\"changes\":{\
+             \"identity\":{\"city\":\"Porto\",\"license_number\":\"D1234-5678\"},\
+             \"favorite\":true}}\n"
+        );
+        assert_eq!(
+            request_line(&Request::VaultRestore { item: "GitHub".into() }),
+            "{\"version\":1,\"request\":\"vault-restore\",\"item\":\"GitHub\"}\n"
+        );
+        assert_eq!(
+            request_line(&Request::VaultTrashed { search: None, prompt: true }),
+            "{\"version\":1,\"request\":\"vault-trashed\"}\n"
+        );
+        let printed = format!(
+            "{:?} {:?} {:?} {:?} {:?}",
+            Request::VaultCreateNote { note: sample_note() },
+            Request::VaultCreateCard { card: sample_card() },
+            Request::VaultEditCard { item: "Visa".into(), changes: sample_card_changes() },
+            Request::VaultCreateIdentity { identity: sample_identity() },
+            Request::VaultEditIdentity { item: "Ana".into(), changes: sample_identity_changes() },
+        );
+        for secret in
+            ["correct horse", "4111111111111111", "737", "912", "123-45-6789", "P9876543", "D1234"]
+        {
+            assert!(
+                !printed.contains(secret),
+                "(Debug of a write): expected no {secret:?} | received: {printed}"
+            );
+        }
+    }
+
+    #[test]
+    fn item_type_changes_name_what_they_touch_and_never_a_value() {
+        assert_eq!(sample_card_changes().touched(), ["exp_year", "code", "bank"]);
+        assert_eq!(sample_identity_changes().touched(), ["city", "license_number", "favorite"]);
+        let note = VaultNoteChanges {
+            name: Some("Router".into()),
+            notes: Some(SecretText::new("new text".into())),
+            remove_fields: vec!["old".into()],
+            ..VaultNoteChanges::default()
+        };
+        assert_eq!(note.touched(), ["name", "notes", "old"]);
+        assert!(VaultCardChanges::default().touched().is_empty());
+    }
+
+    #[test]
+    fn identity_fields_are_named_in_the_clients_order_and_empty_when_none_is_set() {
+        let fields = sample_identity().identity;
+        let named = fields.named();
+        assert_eq!(named.len(), 18);
+        assert_eq!(named[0].0, "title");
+        assert_eq!(named[14], ("ssn", Some("123-45-6789")));
+        assert_eq!(named[17], ("license_number", None));
+        assert!(!fields.is_empty());
+        assert!(VaultIdentityFields::default().is_empty());
     }
 
     #[test]
@@ -3480,11 +4009,19 @@ mod tests {
                 | "vault-create-login"
                 | "vault-edit-login"
                 | "vault-trash"
-                | "vault-create-ssh-key" => AnswerWait::OnPerson,
-                "vault-items" | "vault-get" => {
+                | "vault-create-ssh-key"
+                | "vault-create-note"
+                | "vault-edit-note"
+                | "vault-create-card"
+                | "vault-edit-card"
+                | "vault-create-identity"
+                | "vault-edit-identity"
+                | "vault-restore" => AnswerWait::OnPerson,
+                "vault-items" | "vault-trashed" | "vault-get" => {
                     let asks = matches!(
                         request,
                         Request::VaultItems { prompt: true, .. }
+                            | Request::VaultTrashed { prompt: true, .. }
                             | Request::VaultGet { prompt: true, .. }
                     );
                     if asks { AnswerWait::OnPerson } else { AnswerWait::Within(QUICK_ANSWER_WAIT) }

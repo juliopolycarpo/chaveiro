@@ -18,5 +18,10 @@ signature = { workspace = true }
 ssh-key = { workspace = true }
 zeroize = { workspace = true }
 
+[dev-dependencies]
+# Decodes a generated key in a test, and gives it the system's random source.
+base64 = { workspace = true, features = ["alloc"] }
+getrandom = { workspace = true, features = ["sys_rng"] }
+
 [lints]
 workspace = true

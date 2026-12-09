@@ -12,5 +12,6 @@
 pub mod agent;
 pub mod hosts;
 pub mod key;
+pub mod new_key;
 pub mod origin;
 pub mod sign;

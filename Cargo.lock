@@ -958,9 +958,11 @@ dependencies = [
 name = "chaveiro-ssh"
 version = "0.1.0"
 dependencies = [
+ "base64",
  "chaveiro-core",
  "chaveiro-prompt-proto",
  "chaveiro-ssh-parse",
+ "getrandom 0.4.4",
  "hmac",
  "sha1",
  "signature",

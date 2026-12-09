@@ -312,19 +312,45 @@ pub(crate) fn ensure_supported(private_key: &PrivateKey) -> Result<(), KeyError>
     }
 }
 
-fn read_private_key(path: &Path) -> Result<PrivateKey, KeyError> {
+/// Reads the OpenSSH private key at `path`: at most [`MAX_KEY_FILE_SIZE`] bytes, private to
+/// the user, of a supported algorithm. Nothing is decrypted.
+pub(crate) fn read_private_key(path: &Path) -> Result<PrivateKey, KeyError> {
+    parse_private_key(&read_key_file_bytes(path)?)
+}
+
+/// The bytes of the key file at `path`, in a buffer that is wiped: at most
+/// [`MAX_KEY_FILE_SIZE`], private to the user. The read itself stops past the limit, so a
+/// file that grew since its size was checked is refused, not read whole.
+pub(crate) fn read_key_file_bytes(path: &Path) -> Result<zeroize::Zeroizing<Vec<u8>>, KeyError> {
+    use std::io::Read as _;
     let io_error = |error| KeyError::Io { path: path.to_path_buf(), error };
+    let too_large = |size: u64| {
+        KeyError::Malformed(format!(
+            "a file of {size} bytes, more than the {MAX_KEY_FILE_SIZE} byte limit"
+        ))
+    };
     let metadata = fs::metadata(path).map_err(io_error)?;
     if metadata.len() > MAX_KEY_FILE_SIZE {
-        return Err(KeyError::Malformed(format!(
-            "a file of {} bytes, more than the {MAX_KEY_FILE_SIZE} byte limit",
-            metadata.len()
-        )));
+        return Err(too_large(metadata.len()));
     }
     check_permissions(&metadata)?;
-    let pem = zeroize::Zeroizing::new(fs::read(path).map_err(io_error)?);
-    let private_key = PrivateKey::from_openssh(pem.as_slice())
-        .map_err(|error| KeyError::Malformed(error.to_string()))?;
+    // Sized up front so that the buffer never reallocates and leaves a copy unwiped.
+    let capacity = usize::try_from(MAX_KEY_FILE_SIZE + 1).unwrap_or(usize::MAX);
+    let mut bytes = zeroize::Zeroizing::new(Vec::with_capacity(capacity));
+    fs::File::open(path)
+        .and_then(|file| file.take(MAX_KEY_FILE_SIZE + 1).read_to_end(&mut bytes))
+        .map_err(io_error)?;
+    let read = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+    if read > MAX_KEY_FILE_SIZE {
+        return Err(too_large(read));
+    }
+    Ok(bytes)
+}
+
+/// The OpenSSH private key in `pem`, of a supported algorithm. Nothing is decrypted.
+pub(crate) fn parse_private_key(pem: &[u8]) -> Result<PrivateKey, KeyError> {
+    let private_key =
+        PrivateKey::from_openssh(pem).map_err(|error| KeyError::Malformed(error.to_string()))?;
     ensure_supported(&private_key)?;
     Ok(private_key)
 }

@@ -146,7 +146,7 @@ fn an_unlocked_vault_lists_its_items_and_selects_the_first() {
     model.apply(Event::Finished { job: Job::FetchItems, outcome: items }, now);
     let view = model.view(now).vault;
     assert_eq!(view.screen, VaultScreen::Unlocked);
-    assert_eq!((view.item_count, view.visible_count, view.selected_position), (42, 42, Some(0)));
+    assert_eq!((view.item_count, view.visible_count, view.selected_position), (43, 43, Some(0)));
     // Favorites first: the first GitHub by id is one.
     assert_eq!(view.detail.map(|detail| detail.name), Some("GitHub".to_owned()));
     assert!(

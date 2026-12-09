@@ -2,5 +2,9 @@
   "dialog_ms": 1500,
   "sync_ms": 1200,
   "gate": "confirm",
-  "deny_fields": ["ssn"]
+  "deny_fields": ["ssn"],
+  "write_refusals": {
+    "1f0c2a19-7b3e-4c51-9a2d-0e6f5b8c4d19": "(vault write): expected a personal item | received: one of the organization Acme"
+  },
+  "write_conflicts": ["1f0c2a14-7b3e-4c51-9a2d-0e6f5b8c4d14"]
 }

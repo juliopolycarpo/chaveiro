@@ -13,8 +13,12 @@ build = "build.rs"
 arboard = { workspace = true }
 # The policy editor checks a draft with the agent's own parsers and loosening rules.
 chaveiro-core = { workspace = true }
+# The fixtures generate passwords with the agent's own generator, from the system's RNG.
+chaveiro-passgen = { workspace = true }
 chaveiro-platform = { workspace = true }
 chaveiro-proto = { workspace = true }
+getrandom = { workspace = true, features = ["sys_rng"] }
+rand_core = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 # The winit hook tells the window when it loses the keyboard to another program, which

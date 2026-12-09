@@ -26,6 +26,11 @@
 //! a log of the last few days. What the session does that the real daemon would log (a key
 //! unlocked or locked, a field released or denied) is added to the log, and announced with
 //! the `audit` event.
+//!
+//! Writes go to the vault held in memory: a login created, edited or trashed after its
+//! dialog shows in the next `vault-items`, and passwords come from `chaveiro-passgen`, the
+//! agent's generator. The scenario names the items the account would not write and the
+//! edits the server takes for a conflict, so those answers can be seen.
 
 use std::collections::HashMap;
 use std::fs;
@@ -37,9 +42,10 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use chaveiro_proto::{
     AuditAction, AuditEvent, AuditOutcome, AuditProcess, AuditRecord, ControlError, DaemonStatus,
-    ErrorCode, Event, Request, Response, SecretText, SshKey, SshKeyPolicy, SshKeyPolicyEdit,
-    SshKeySource, SshKeyState, VaultChange, VaultFieldValue, VaultItem, VaultItemType,
-    VaultLoginMethod, VaultState, VaultStatus, parse_rfc3339_utc, rfc3339_utc,
+    ErrorCode, Event, PasswordRules, Request, Response, SecretText, SshKey, SshKeyPolicy,
+    SshKeyPolicyEdit, SshKeySource, SshKeyState, VaultChange, VaultFieldValue, VaultItem,
+    VaultItemType, VaultLogin, VaultLoginChanges, VaultLoginMethod, VaultState, VaultStatus,
+    VaultWritten, parse_rfc3339_utc, rfc3339_utc,
 };
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
@@ -87,6 +93,15 @@ pub struct Scenario {
     /// The answers to the dialogs of policy edits, in turn: `approve` or `deny`. Once
     /// they run out, every edit is approved.
     pub policy_answers: Vec<String>,
+    /// The answers to the dialogs of vault writes, in turn: `approve` or `deny`. Once
+    /// they run out, every write is approved.
+    pub write_answers: Vec<String>,
+    /// Items the account would not write, by id, with the reason the agent gives: an
+    /// organization's item, say. Edits and trashes of them are refused before any dialog.
+    pub write_refusals: HashMap<String, String>,
+    /// Items whose edit the server refuses after the dialog, as when another device
+    /// changed them since the last sync.
+    pub write_conflicts: Vec<String>,
 }
 
 /// The canned data and what the session changed in it.
@@ -98,6 +113,10 @@ struct FixtureState {
     carried: HashMap<String, SshKeyPolicy>,
     /// How many policy dialogs were answered.
     policy_dialogs: usize,
+    /// How many write dialogs were answered.
+    write_dialogs: usize,
+    /// How many items the session created, for their made-up ids.
+    created: usize,
     items: Vec<VaultItem>,
     secrets: HashMap<String, HashMap<String, String>>,
     /// The audit log, oldest first.
@@ -395,6 +414,8 @@ impl FixtureDaemon {
                     .map(|key| (key.name.clone(), key.policy.clone()))
                     .collect(),
                 policy_dialogs: 0,
+                write_dialogs: 0,
+                created: 0,
                 keys,
                 items,
                 secrets,
@@ -976,6 +997,367 @@ impl FixtureDaemon {
     }
 }
 
+/// The standard fields of a login, by the names `vault-get` takes; any other name the
+/// made-up secrets hold is a custom field.
+const LOGIN_FIELDS: [&str; 5] = ["username", "uri", "password", "totp", "notes"];
+
+/// A write the fixture was asked for.
+enum FixtureWrite<'a> {
+    Create(&'a VaultLogin),
+    Edit { item: &'a str, changes: &'a VaultLoginChanges },
+    Trash { item: &'a str },
+}
+
+impl FixtureWrite<'_> {
+    /// The agent's name for it, which its messages start with.
+    const fn operation(&self) -> &'static str {
+        match self {
+            Self::Create(_) => "vault add",
+            Self::Edit { .. } => "vault edit",
+            Self::Trash { .. } => "vault rm",
+        }
+    }
+
+    /// What the audit log records as the purpose.
+    fn purpose(&self) -> String {
+        match self {
+            Self::Create(_) => "create".to_owned(),
+            Self::Edit { changes, .. } => format!("edit {}", changes.touched().join(", ")),
+            Self::Trash { .. } => "trash".to_owned(),
+        }
+    }
+}
+
+/// `rules` as the generator takes them.
+fn generator_rules(rules: &PasswordRules) -> chaveiro_passgen::PasswordRules {
+    chaveiro_passgen::PasswordRules {
+        // Past `usize` on no platform this runs on; the generator refuses it anyway.
+        length: usize::try_from(rules.length).unwrap_or(usize::MAX),
+        lowercase: rules.lowercase,
+        uppercase: rules.uppercase,
+        digits: rules.digits,
+        symbols: rules.symbols,
+        avoid_ambiguous: rules.avoid_ambiguous,
+    }
+}
+
+/// The value a write stores for a secret or a text: an empty one is none.
+fn stored(value: &str) -> Option<String> {
+    Some(value).filter(|value| !value.is_empty()).map(str::to_owned)
+}
+
+impl FixtureDaemon {
+    /// A password made by the generator the agent uses, from the system's RNG.
+    fn generate(rules: &PasswordRules) -> Result<Response, DaemonError> {
+        let mut rng = rand_core::UnwrapErr(getrandom::SysRng);
+        chaveiro_passgen::generate_password(&generator_rules(rules), &mut rng)
+            .map(|password| Response::GeneratedPassword {
+                password: SecretText::new(password.as_str().to_owned()),
+            })
+            .map_err(|error| refusal(ErrorCode::Failed, error.to_string()))
+    }
+
+    /// The item a write names, by id or by name in any case, as the agent finds it.
+    fn find_written(&self, asked: &str, operation: &str) -> Result<VaultItem, DaemonError> {
+        let state = self.state();
+        let lowered = asked.to_lowercase();
+        let found: Vec<&VaultItem> = state
+            .items
+            .iter()
+            .filter(|item| item.id == asked || item.name.to_lowercase() == lowered)
+            .collect();
+        match found.as_slice() {
+            [item] => Ok((*item).clone()),
+            [] => Err(refusal_for(
+                ErrorCode::Failed,
+                "unknown-item",
+                format!(
+                    "({operation} {asked:?}): expected an item of the vault | received: none of that id or name; `chaveiro vault sync` shows what is left"
+                ),
+            )),
+            _ => Err(refusal_for(
+                ErrorCode::Failed,
+                "ambiguous-item",
+                format!(
+                    "({operation} {asked:?}): expected one item | received: {} of that name; name it by id",
+                    found.len()
+                ),
+            )),
+        }
+    }
+
+    /// Refuses, as the agent does before its dialog, what it would never write.
+    fn check_written(
+        &self,
+        item: &VaultItem,
+        wanted: &FixtureWrite<'_>,
+    ) -> Result<(), DaemonError> {
+        let operation = wanted.operation();
+        if item.item_type != VaultItemType::Login {
+            return Err(refusal_for(
+                ErrorCode::Failed,
+                "not-a-login",
+                format!(
+                    "({operation} {:?}): expected a login item | received: another kind; edit other kinds in the web vault",
+                    item.name
+                ),
+            ));
+        }
+        if item.name.is_empty() {
+            return Err(refusal_for(
+                ErrorCode::Failed,
+                "refused",
+                format!(
+                    "({operation} {:?}): expected an item that reads back as stored | received: one that did not decrypt; change it in the web vault",
+                    item.id
+                ),
+            ));
+        }
+        if let Some(reason) = self.scenario.write_refusals.get(&item.id) {
+            return Err(refusal_for(
+                ErrorCode::Failed,
+                "refused",
+                format!("({operation} {:?}): {reason}; change it in the web vault", item.name),
+            ));
+        }
+        if let FixtureWrite::Edit { changes, .. } = wanted {
+            if changes.touched().is_empty() {
+                return Err(refusal_for(
+                    ErrorCode::Failed,
+                    "nothing-to-change",
+                    format!(
+                        "({operation} {:?}): expected at least one field to change | received: none",
+                        item.name
+                    ),
+                ));
+            }
+            if changes.name.as_deref().is_some_and(|name| name.trim().is_empty()) {
+                return Err(refusal_for(
+                    ErrorCode::Failed,
+                    "invalid-item",
+                    format!(
+                        "({operation} {:?}): expected a new name | received: an empty one",
+                        item.name
+                    ),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// The dialog of a write, as the scenario answers it: the agent's refusal when it
+    /// was denied.
+    fn ask_about_write(&self, wanted: &FixtureWrite<'_>, name: &str) -> Result<(), DaemonError> {
+        self.answer_dialog();
+        let answer = {
+            let mut state = self.state();
+            let answer = self.scenario.write_answers.get(state.write_dialogs).cloned();
+            state.write_dialogs += 1;
+            answer
+        };
+        if answer.as_deref() != Some("deny") {
+            return Ok(());
+        }
+        self.record_audit(AuditEvent {
+            subject: Some(name.to_owned()),
+            purpose: Some(wanted.purpose()),
+            reason: Some("user-denied".to_owned()),
+            ..AuditEvent::new(AuditAction::Write, AuditOutcome::Denied)
+        });
+        Err(refusal_for(
+            ErrorCode::NotApproved,
+            "user-denied",
+            format!(
+                "({}): expected an approval in the dialog | received: the dialog was denied",
+                wanted.operation()
+            ),
+        ))
+    }
+
+    /// Carries out a write as the agent does: refusals first, then the dialog, then the
+    /// change to the vault held in memory, which the next `vault-items` lists.
+    fn write(&self, wanted: &FixtureWrite<'_>) -> Result<Response, DaemonError> {
+        let operation = wanted.operation();
+        let vault = self.vault_status()?;
+        match vault.state {
+            VaultState::Unlocked => {}
+            VaultState::Locked => {
+                return Err(refusal_for(
+                    ErrorCode::VaultLocked,
+                    "vault-locked",
+                    format!(
+                        "(vault {}): expected an unlocked vault to write to it | received: locked; `chaveiro vault unlock` first",
+                        vault.server
+                    ),
+                ));
+            }
+            VaultState::LoggedOut => {
+                return Err(refusal_for(
+                    ErrorCode::VaultLoggedOut,
+                    "logged-out",
+                    format!(
+                        "(vault {}): expected an account on this device to write to it | received: none; `chaveiro vault login` first",
+                        vault.server
+                    ),
+                ));
+            }
+        }
+        let found = match wanted {
+            FixtureWrite::Create(login) => {
+                if login.name.trim().is_empty() {
+                    return Err(refusal_for(
+                        ErrorCode::Failed,
+                        "invalid-item",
+                        "(item name): expected a name for the new login | received: an empty one",
+                    ));
+                }
+                None
+            }
+            FixtureWrite::Edit { item, .. } | FixtureWrite::Trash { item } => {
+                let found = self.find_written(item, operation)?;
+                self.check_written(&found, wanted)?;
+                Some(found)
+            }
+        };
+        let name = match (wanted, &found) {
+            (FixtureWrite::Create(login), _) => login.name.clone(),
+            (_, Some(item)) => item.name.clone(),
+            (_, None) => String::new(),
+        };
+        self.ask_about_write(wanted, &name)?;
+        if let (FixtureWrite::Edit { .. }, Some(item)) = (wanted, &found)
+            && self.scenario.write_conflicts.contains(&item.id)
+        {
+            self.record_audit(AuditEvent {
+                subject: Some(name.clone()),
+                subject_id: Some(item.id.clone()),
+                purpose: Some(wanted.purpose()),
+                reason: Some("conflict".to_owned()),
+                approval: Some("confirm".to_owned()),
+                ..AuditEvent::new(AuditAction::Write, AuditOutcome::Failed)
+            });
+            return Err(refusal_for(
+                ErrorCode::Failed,
+                "conflict",
+                format!(
+                    "({operation}): expected the item as this device last saw it | received: a newer one on the server; `chaveiro vault sync` brings the newer item, then run the command again"
+                ),
+            ));
+        }
+        let (item_name, item_id) = {
+            let mut state = self.state();
+            match (wanted, found) {
+                (FixtureWrite::Create(login), _) => {
+                    state.created += 1;
+                    let id = format!(
+                        "c0ffee{:02x}-0000-4000-8000-{:012x}",
+                        state.created, state.created
+                    );
+                    let mut item = VaultItem {
+                        id: id.clone(),
+                        name: login.name.clone(),
+                        item_type: VaultItemType::Login,
+                        subtitle: login.username.as_deref().and_then(stored),
+                        uris: login.uris.iter().filter(|uri| !uri.is_empty()).cloned().collect(),
+                        favorite: login.favorite,
+                        folder: None,
+                        filled_fields: None,
+                    };
+                    let mut secrets = HashMap::new();
+                    for (field, value) in [
+                        ("password", &login.password),
+                        ("totp", &login.totp),
+                        ("notes", &login.notes),
+                    ] {
+                        if let Some(value) = value.as_ref().and_then(|value| stored(value.expose()))
+                        {
+                            secrets.insert(field.to_owned(), value);
+                        }
+                    }
+                    for field in &login.fields {
+                        secrets.insert(field.name.clone(), field.value.expose().to_owned());
+                    }
+                    item.filled_fields = Some(listed_fields(&item, &secrets));
+                    state.secrets.insert(id.clone(), secrets);
+                    state.items.push(item);
+                    (login.name.clone(), id)
+                }
+                (FixtureWrite::Edit { changes, .. }, Some(found)) => {
+                    let id = found.id.clone();
+                    let mut secrets = state.secrets.remove(&id).unwrap_or_default();
+                    let mut set_secret = |field: &str, value: Option<&SecretText>| {
+                        if let Some(value) = value {
+                            match stored(value.expose()) {
+                                Some(value) => secrets.insert(field.to_owned(), value),
+                                None => secrets.remove(field),
+                            };
+                        }
+                    };
+                    set_secret("password", changes.password.as_ref());
+                    set_secret("totp", changes.totp.as_ref());
+                    set_secret("notes", changes.notes.as_ref());
+                    for name in &changes.remove_fields {
+                        secrets.remove(name);
+                    }
+                    for field in &changes.fields {
+                        secrets.insert(field.name.clone(), field.value.expose().to_owned());
+                    }
+                    let mut name = found.name.clone();
+                    if let Some(held) = state.items.iter_mut().find(|held| held.id == id) {
+                        if let Some(new) = &changes.name {
+                            held.name.clone_from(new);
+                        }
+                        if let Some(username) = &changes.username {
+                            held.subtitle = stored(username);
+                        }
+                        if let Some(uris) = &changes.uris {
+                            held.uris =
+                                uris.iter().filter(|uri| !uri.is_empty()).cloned().collect();
+                        }
+                        if let Some(favorite) = changes.favorite {
+                            held.favorite = favorite;
+                        }
+                        held.filled_fields = Some(listed_fields(held, &secrets));
+                        name.clone_from(&held.name);
+                    }
+                    state.secrets.insert(id.clone(), secrets);
+                    (name, id)
+                }
+                (FixtureWrite::Trash { .. }, Some(found)) => {
+                    state.items.retain(|held| held.id != found.id);
+                    state.secrets.remove(&found.id);
+                    (found.name, found.id)
+                }
+                (_, None) => (name.clone(), String::new()),
+            }
+        };
+        self.publish_vault(VaultChange::Replaced);
+        self.record_audit(AuditEvent {
+            subject: Some(item_name.clone()),
+            subject_id: Some(item_id.clone()),
+            purpose: Some(wanted.purpose()),
+            approval: Some("confirm".to_owned()),
+            ..AuditEvent::new(AuditAction::Write, AuditOutcome::Allowed)
+        });
+        Ok(Response::VaultWritten(VaultWritten {
+            item: item_name,
+            item_id,
+            sync_problem: self.scenario.sync_problem.clone(),
+        }))
+    }
+}
+
+/// The fields of a login that hold a value, as `vault-items` lists them: the standard
+/// ones in order, then the custom fields by name.
+fn listed_fields(item: &VaultItem, secrets: &HashMap<String, String>) -> Vec<String> {
+    let mut filled = filled_fields_of(item, Some(secrets));
+    let mut custom: Vec<&String> =
+        secrets.keys().filter(|name| !LOGIN_FIELDS.contains(&name.as_str())).collect();
+    custom.sort();
+    filled.extend(custom.into_iter().cloned());
+    filled
+}
+
 impl Daemon for FixtureDaemon {
     fn watch(&self) -> Result<Box<dyn EventFeed>, DaemonError> {
         self.require_agent()?;
@@ -1078,18 +1460,27 @@ impl Daemon for FixtureDaemon {
                 "(request): expected a request this daemon knows | received: \"ssh-set-policy\"",
             )),
             Request::SshSetPolicy { key, policy } => self.set_policy(key, policy),
-            // The window does not write to the vault yet, so the fixture answers as an
-            // older daemon would.
+            // A daemon older than events is older than writes too.
             Request::VaultCreateLogin { .. }
             | Request::VaultEditLogin { .. }
             | Request::VaultTrash { .. }
-            | Request::VaultGeneratePassword { .. } => Err(refusal(
-                ErrorCode::UnknownRequest,
-                format!(
-                    "(request): expected a request this daemon knows | received: {:?}",
-                    request.name()
-                ),
-            )),
+            | Request::VaultGeneratePassword { .. }
+                if self.scenario.without_events =>
+            {
+                Err(refusal(
+                    ErrorCode::UnknownRequest,
+                    format!(
+                        "(request): expected a request this daemon knows | received: {:?}",
+                        request.name()
+                    ),
+                ))
+            }
+            Request::VaultGeneratePassword { rules } => Self::generate(rules),
+            Request::VaultCreateLogin { login } => self.write(&FixtureWrite::Create(login)),
+            Request::VaultEditLogin { item, changes } => {
+                self.write(&FixtureWrite::Edit { item, changes })
+            }
+            Request::VaultTrash { item } => self.write(&FixtureWrite::Trash { item }),
         }
     }
 }
@@ -1860,5 +2251,205 @@ mod tests {
             panic!("(older agent): expected a refusal | received: {outcome:?}");
         };
         assert_eq!(refusal.code, ErrorCode::UnknownRequest);
+    }
+
+    const GITHUB: &str = "0b9c1a6e-5f43-4d0a-9c1e-2a7f3b8d4e10";
+    const ACME: &str = "1f0c2a19-7b3e-4c51-9a2d-0e6f5b8c4d19";
+    const HETZNER: &str = "1f0c2a14-7b3e-4c51-9a2d-0e6f5b8c4d14";
+
+    /// The standard vault with its refused and conflicting items, dialogs answered at once.
+    fn writable(write_answers: &[&str]) -> FixtureDaemon {
+        let daemon = open("vault");
+        let scenario = Scenario {
+            dialog_ms: 0,
+            sync_ms: 0,
+            write_answers: write_answers.iter().map(|answer| (*answer).to_owned()).collect(),
+            ..daemon.scenario.clone()
+        };
+        FixtureDaemon { scenario, ..daemon }
+    }
+
+    fn listed(daemon: &FixtureDaemon) -> Vec<VaultItem> {
+        match daemon.call(&Request::VaultItems { search: None, prompt: false }) {
+            Ok(Response::VaultItems { items }) => items,
+            other => panic!("(vault-items): expected items | received: {other:?}"),
+        }
+    }
+
+    fn written(outcome: Result<Response, DaemonError>) -> VaultWritten {
+        match outcome {
+            Ok(Response::VaultWritten(written)) => written,
+            other => panic!("(write): expected it written | received: {other:?}"),
+        }
+    }
+
+    fn refusal_of(outcome: Result<Response, DaemonError>) -> ControlError {
+        match outcome {
+            Err(DaemonError::Refused(refusal)) => refusal,
+            other => panic!("(write): expected a refusal | received: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_created_login_is_listed_with_its_filled_fields_and_its_secrets_readable() {
+        let daemon = writable(&[]);
+        let login = VaultLogin {
+            name: "Forgejo".into(),
+            username: Some("ana".into()),
+            password: Some(SecretText::new("s3cret-Value".into())),
+            uris: vec!["https://code.example".into(), String::new()],
+            fields: vec![chaveiro_proto::VaultCustomField {
+                name: "PIN".into(),
+                value: SecretText::new("4321".into()),
+                hidden: Some(true),
+            }],
+            favorite: true,
+            ..VaultLogin::default()
+        };
+        let done = written(daemon.call(&Request::VaultCreateLogin { login }));
+        assert_eq!(done.item, "Forgejo");
+        let items = listed(&daemon);
+        let Some(item) = items.iter().find(|item| item.id == done.item_id) else {
+            panic!("(vault-items): expected {} listed | received: none", done.item_id);
+        };
+        assert_eq!(item.subtitle.as_deref(), Some("ana"));
+        assert_eq!(item.uris, ["https://code.example"], "(uris): expected the empty one dropped");
+        assert!(item.favorite);
+        assert_eq!(
+            item.filled_fields.as_deref(),
+            Some(["username", "password", "uri", "PIN"].map(str::to_owned).as_slice())
+        );
+        let Ok(Response::VaultField(field)) = daemon.call(&Request::VaultGet {
+            item: done.item_id,
+            field: "password".into(),
+            prompt: true,
+        }) else {
+            panic!("(vault get): expected the new password");
+        };
+        assert_eq!(field.value.expose(), "s3cret-Value");
+    }
+
+    #[test]
+    fn an_edit_changes_what_it_sets_and_keeps_the_rest() {
+        let daemon = writable(&[]);
+        let changes = VaultLoginChanges {
+            name: Some("GitHub personal".into()),
+            totp: Some(SecretText::new(String::new())),
+            favorite: Some(false),
+            ..VaultLoginChanges::default()
+        };
+        let done = written(daemon.call(&Request::VaultEditLogin { item: GITHUB.into(), changes }));
+        assert_eq!((done.item.as_str(), done.item_id.as_str()), ("GitHub personal", GITHUB));
+        let items = listed(&daemon);
+        let item = items.iter().find(|item| item.id == GITHUB).unwrap();
+        assert_eq!(item.subtitle.as_deref(), Some("ana"), "(user name): expected it kept");
+        assert!(!item.favorite);
+        let filled = item.filled_fields.clone().unwrap_or_default();
+        assert!(
+            !filled.contains(&"totp".to_owned()) && filled.contains(&"password".to_owned()),
+            "(filled fields): expected the code cleared and the password kept | received: {filled:?}"
+        );
+    }
+
+    #[test]
+    fn a_trashed_login_leaves_the_list() {
+        let daemon = writable(&[]);
+        let before = listed(&daemon).len();
+        written(daemon.call(&Request::VaultTrash { item: GITHUB.into() }));
+        let after = listed(&daemon);
+        assert_eq!(after.len(), before - 1);
+        assert!(after.iter().all(|item| item.id != GITHUB), "(trash): expected GitHub gone");
+    }
+
+    #[test]
+    fn refusals_denials_and_conflicts_answer_as_the_agent_does_and_write_nothing() {
+        let daemon = writable(&["deny"]);
+        let before = listed(&daemon);
+        let rename = |name: &str| VaultLoginChanges {
+            name: Some(name.into()),
+            ..VaultLoginChanges::default()
+        };
+        let cases = [
+            (
+                Request::VaultEditLogin { item: GITHUB.into(), changes: rename("x") },
+                ErrorCode::NotApproved,
+                "user-denied",
+            ),
+            (
+                Request::VaultEditLogin { item: ACME.into(), changes: rename("x") },
+                ErrorCode::Failed,
+                "refused",
+            ),
+            (Request::VaultTrash { item: ACME.into() }, ErrorCode::Failed, "refused"),
+            (
+                Request::VaultEditLogin { item: HETZNER.into(), changes: rename("x") },
+                ErrorCode::Failed,
+                "conflict",
+            ),
+            (
+                Request::VaultEditLogin {
+                    item: GITHUB.into(),
+                    changes: VaultLoginChanges::default(),
+                },
+                ErrorCode::Failed,
+                "nothing-to-change",
+            ),
+            (Request::VaultTrash { item: "nowhere".into() }, ErrorCode::Failed, "unknown-item"),
+            (
+                Request::VaultTrash { item: "2a7c3b01-4d5e-4f60-8a71-9b82c3d4e501".into() },
+                ErrorCode::Failed,
+                "not-a-login",
+            ),
+            (
+                Request::VaultCreateLogin { login: VaultLogin::default() },
+                ErrorCode::Failed,
+                "invalid-item",
+            ),
+        ];
+        for (request, code, reason) in cases {
+            let refusal = refusal_of(daemon.call(&request));
+            assert_eq!(
+                (refusal.code, refusal.reason.as_deref()),
+                (code, Some(reason)),
+                "({}): expected {code:?} for {reason} | received: {refusal:?}",
+                request.name()
+            );
+        }
+        assert_eq!(listed(&daemon), before, "(refused writes): expected nothing changed");
+    }
+
+    #[test]
+    fn a_locked_vault_refuses_writes_and_an_older_agent_knows_none() {
+        let locked = open("locked");
+        let refusal = refusal_of(locked.call(&Request::VaultTrash { item: GITHUB.into() }));
+        assert_eq!(refusal.code, ErrorCode::VaultLocked);
+
+        let old = open("old-agent");
+        for request in [
+            Request::VaultTrash { item: GITHUB.into() },
+            Request::VaultGeneratePassword { rules: PasswordRules::default() },
+        ] {
+            assert_eq!(refusal_of(old.call(&request)).code, ErrorCode::UnknownRequest);
+        }
+    }
+
+    #[test]
+    fn generated_passwords_follow_the_rules_and_bad_rules_are_named() {
+        let rules = PasswordRules { length: 32, symbols: false, ..PasswordRules::default() };
+        let Ok(Response::GeneratedPassword { password }) = FixtureDaemon::generate(&rules) else {
+            panic!("(generate): expected a password");
+        };
+        assert_eq!(password.expose().len(), 32);
+        assert!(password.expose().chars().all(char::is_alphanumeric), "(no symbols)");
+
+        let none = PasswordRules {
+            lowercase: false,
+            uppercase: false,
+            digits: false,
+            symbols: false,
+            ..PasswordRules::default()
+        };
+        let refusal = refusal_of(FixtureDaemon::generate(&none));
+        assert!(refusal.message.contains("expected at least one of"), "{}", refusal.message);
     }
 }

@@ -21,6 +21,12 @@ pub enum CryptoError {
         /// What was being decrypted.
         what: &'static str,
     },
+    /// A signature did not verify under the signing key it names: the signed object was
+    /// changed, or someone else signed it.
+    BadSignature {
+        /// The signed object.
+        what: &'static str,
+    },
     /// Input that does not have the shape the format requires.
     Malformed {
         /// What was being read.
@@ -105,6 +111,11 @@ impl fmt::Display for CryptoError {
                 f,
                 "({what}): expected data that verifies under the key | received: a MAC or tag mismatch"
             ),
+            Self::BadSignature { what } => write!(
+                f,
+                "({what}): expected a signature that verifies under the signing key \
+                 | received: a signature that does not"
+            ),
             Self::Malformed { what, expected, received }
             | Self::Unsupported { what, expected, received }
             | Self::InvalidKdf { what, expected, received }
@@ -133,6 +144,10 @@ mod tests {
         assert_eq!(
             CryptoError::Unauthentic { what: "type 2 EncString" }.to_string(),
             "(type 2 EncString): expected data that verifies under the key | received: a MAC or tag mismatch"
+        );
+        assert_eq!(
+            CryptoError::BadSignature { what: "securityState" }.to_string(),
+            "(securityState): expected a signature that verifies under the signing key | received: a signature that does not"
         );
         assert!(CryptoError::WrongPassword.to_string().starts_with("(master password): expected"));
     }

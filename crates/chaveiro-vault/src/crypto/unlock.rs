@@ -3,29 +3,28 @@
 //! From the server's account fields and the master password to the user key and the RSA
 //! private key, for V1 and V2 accounts; and organization keys.
 //!
-//! # What a V2 unlock does not verify
+//! # What a V2 unlock verifies
 //!
-//! A V2 account also carries an ML-DSA-44 signing key, a public key signed with it and a
-//! signed security state. This module checks that those fields are present and shaped as
-//! signed objects of the right namespace, but it does not verify the signatures:
+//! A V2 account also carries an ML-DSA-44 signing key, wrapped under the user key, and two
+//! objects signed with it (see [`super::signing`]). The unlock opens the signing key and
+//! refuses the account unless both signatures verify under it:
 //!
-//! - not verified: `signedPublicKey`. Its signature binds the account's RSA public key to
-//!   the signing key; it protects people who encrypt to this account (organization admins
-//!   sharing keys), not a client that only decrypts.
-//! - not verified: `securityState`. Its version decides whether a writer must seal items as
-//!   blobs and must refuse a downgrade to field-level encryption. A server that rewrites it
-//!   could make a writer downgrade; a reader is unaffected because it reads both formats.
+//! - `signedPublicKey` binds the account's RSA public key to the signing key. Its claim must
+//!   also be the public half of the account's own private key.
+//! - `securityState` carries the security version a writer gates formats on, such as
+//!   sealing items as blobs instead of field-level encryption.
 //!
-//! Both are optional for a read-only client and needed by a writing client. Verifying them
-//! needs ML-DSA-44, which this crate does not depend on yet.
+//! The unlocked account keeps only the verified forms, so later code that encrypts to the
+//! account or reads its security version cannot use what the server sent unchecked.
 
 use rand_core::CryptoRng;
 
-use super::cbor::{self, Value};
 use super::enc_string::{EncString, into_secret};
-use super::encoding::b64_decode;
 use super::kdf::{Kdf, MasterKey};
 use super::keys::{RsaPrivateKey, SymmetricAlgorithm, SymmetricKey};
+use super::signing::{
+    SecurityState, SignedPublicKey, SignedSecurityState, VerifiedPublicKey, VerifyingKey,
+};
 use super::{ContentFormat, CryptoError};
 
 /// Account cryptography version, decided by the form of the wrapped private key.
@@ -69,6 +68,16 @@ pub struct UnlockedAccount {
     version: AccountVersion,
     user_key: SymmetricKey,
     private_key: Result<RsaPrivateKey, CryptoError>,
+    /// V2 only, and only once both signed objects verified under it.
+    signatures: Option<VerifiedSignatures>,
+}
+
+/// What a V2 unlock verified.
+#[derive(Debug)]
+struct VerifiedSignatures {
+    verifying_key: VerifyingKey,
+    public_key: VerifiedPublicKey,
+    security_state: SecurityState,
 }
 
 impl UnlockedAccount {
@@ -94,6 +103,25 @@ impl UnlockedAccount {
     /// Why the private key is unavailable.
     pub fn private_key(&self) -> Result<&RsaPrivateKey, CryptoError> {
         self.private_key.as_ref().map_err(Clone::clone)
+    }
+
+    /// The verifying half of the account's signing key; `None` on a V1 account.
+    #[must_use]
+    pub fn verifying_key(&self) -> Option<&VerifyingKey> {
+        self.signatures.as_ref().map(|signatures| &signatures.verifying_key)
+    }
+
+    /// The account's public key, verified under its signing key and checked against its
+    /// private key; `None` on a V1 account.
+    #[must_use]
+    pub fn public_key(&self) -> Option<&VerifiedPublicKey> {
+        self.signatures.as_ref().map(|signatures| &signatures.public_key)
+    }
+
+    /// The verified security state; `None` on a V1 account.
+    #[must_use]
+    pub fn security_state(&self) -> Option<SecurityState> {
+        self.signatures.as_ref().map(|signatures| signatures.security_state)
     }
 }
 
@@ -191,23 +219,22 @@ pub fn unlock_with_user_key(
                     received: "null".to_owned(),
                 }),
             };
-            Ok(UnlockedAccount { version, user_key, private_key })
+            Ok(UnlockedAccount { version, user_key, private_key, signatures: None })
         }
         AccountVersion::V2 => {
-            let required = [
-                ("signatureKeyPair.wrappedSigningKey", keys.wrapped_signing_key),
-                ("publicKeyEncryptionKeyPair.signedPublicKey", keys.signed_public_key),
-                ("securityState.securityState", keys.security_state),
-            ];
-            for (field, value) in required {
-                if value.is_none() {
-                    return Err(CryptoError::InconsistentAccount {
-                        what: field,
-                        expected: "a value on a V2 account (type 7 private key)",
-                        received: "null".to_owned(),
-                    });
-                }
-            }
+            let missing = |field| CryptoError::InconsistentAccount {
+                what: field,
+                expected: "a value on a V2 account (type 7 private key)",
+                received: "null".to_owned(),
+            };
+            let wrapped_signing_key = keys
+                .wrapped_signing_key
+                .ok_or_else(|| missing("signatureKeyPair.wrappedSigningKey"))?;
+            let signed_public_key = keys
+                .signed_public_key
+                .ok_or_else(|| missing("publicKeyEncryptionKeyPair.signedPublicKey"))?;
+            let security_state =
+                keys.security_state.ok_or_else(|| missing("securityState.securityState"))?;
             user_key.require("V2 user key", SymmetricAlgorithm::XAes256Gcm)?;
             let Some(wrapped) = &wrapped_private_key else {
                 return Err(CryptoError::malformed(
@@ -216,23 +243,50 @@ pub fn unlock_with_user_key(
                     "nothing",
                 ));
             };
+            // Parsed before any key is opened, so a swapped or truncated field is named
+            // as such.
+            let signed_public_key = SignedPublicKey::parse(signed_public_key)?;
+            let security_state = SignedSecurityState::parse(security_state)?;
             let private_key =
                 decrypt_private_key(&user_key, wrapped, Some(ContentFormat::Pkcs8PrivateKey))?;
-            // not verified: signatures; see the module documentation. Shape and namespace are
-            // checked so swapped or truncated fields fail here.
-            check_signed_object(
-                "signedPublicKey",
-                keys.signed_public_key.unwrap_or_default(),
-                NAMESPACE_PUBLIC_KEY,
+            let signatures = verify_signatures(
+                &user_key,
+                &private_key,
+                wrapped_signing_key,
+                &signed_public_key,
+                &security_state,
             )?;
-            check_signed_object(
-                "securityState",
-                keys.security_state.unwrap_or_default(),
-                NAMESPACE_SECURITY_STATE,
-            )?;
-            Ok(UnlockedAccount { version, user_key, private_key: Ok(private_key) })
+            Ok(UnlockedAccount {
+                version,
+                user_key,
+                private_key: Ok(private_key),
+                signatures: Some(signatures),
+            })
         }
     }
+}
+
+/// Opens the signing key and verifies both signed objects under it. The public-key claim
+/// must also name the public half of `private_key`: a claim the account signed over some
+/// other key would otherwise pass for its own.
+fn verify_signatures(
+    user_key: &SymmetricKey,
+    private_key: &RsaPrivateKey,
+    wrapped_signing_key: &str,
+    signed_public_key: &SignedPublicKey,
+    signed_security_state: &SignedSecurityState,
+) -> Result<VerifiedSignatures, CryptoError> {
+    let verifying_key = VerifyingKey::from_wrapped_signing_key(user_key, wrapped_signing_key)?;
+    let public_key = signed_public_key.verify(&verifying_key)?;
+    if !private_key.has_public_key(public_key.spki_der())? {
+        return Err(CryptoError::InconsistentAccount {
+            what: "signedPublicKey",
+            expected: "a claim on the public half of the account's private key",
+            received: "a claim on another public key".to_owned(),
+        });
+    }
+    let security_state = signed_security_state.verify(&verifying_key)?;
+    Ok(VerifiedSignatures { verifying_key, public_key, security_state })
 }
 
 fn decrypt_private_key(
@@ -265,56 +319,6 @@ pub fn decrypt_organization_key(
     let wrapped: EncString = wrapped_organization_key.parse()?;
     let plaintext = private_key.decrypt(&wrapped, rng)?;
     SymmetricKey::from_bytes(plaintext.expose())
-}
-
-/// Signed-object namespace of `signedPublicKey`.
-const NAMESPACE_PUBLIC_KEY: i128 = 1;
-/// Signed-object namespace of `securityState`.
-const NAMESPACE_SECURITY_STATE: i128 = 2;
-/// Private-use COSE header label carrying the signed-object namespace.
-const LABEL_SIGNATURE_NAMESPACE: i128 = -80_000;
-
-/// Checks that `text` is base64 of an untagged COSE_Sign1 with an embedded payload, CBOR
-/// content type and the expected namespace. Does not check the signature.
-fn check_signed_object(what: &'static str, text: &str, namespace: i128) -> Result<(), CryptoError> {
-    let bytes = b64_decode(what, text)?;
-    let value = cbor::decode(what, &bytes)?;
-    let Value::Array(items) = &value else {
-        return Err(CryptoError::malformed(what, "a COSE_Sign1 array of 4 items", value.kind()));
-    };
-    let [Value::Bytes(protected), Value::Map(_), Value::Bytes(_), Value::Bytes(_)] =
-        items.as_slice()
-    else {
-        return Err(CryptoError::malformed(
-            what,
-            "a COSE_Sign1 of protected bytes, header map, payload bytes and signature bytes",
-            value.kind(),
-        ));
-    };
-    let header = cbor::decode(what, protected)?;
-    let header = header.as_map(what)?;
-    match Value::map_get_int(header, LABEL_SIGNATURE_NAMESPACE) {
-        Some(Value::Int(found)) if *found == namespace => {}
-        other => {
-            return Err(CryptoError::InconsistentAccount {
-                what,
-                expected: if namespace == NAMESPACE_PUBLIC_KEY {
-                    "a signed object of namespace 1 (public key)"
-                } else {
-                    "a signed object of namespace 2 (security state)"
-                },
-                received: other.map_or_else(|| "no namespace".to_owned(), Value::kind),
-            });
-        }
-    }
-    match Value::map_get_int(header, 3) {
-        Some(Value::Int(60)) => Ok(()),
-        other => Err(CryptoError::malformed(
-            what,
-            "content type 60 (CBOR)",
-            other.map_or_else(|| "nothing".to_owned(), Value::kind),
-        )),
-    }
 }
 
 #[cfg(test)]

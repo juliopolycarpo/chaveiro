@@ -6,7 +6,7 @@ use std::fmt;
 
 use chaveiro_core::secret::SecretBytes;
 use rand_core::CryptoRng;
-use rsa::pkcs8::DecodePrivateKey;
+use rsa::pkcs8::{DecodePrivateKey, DecodePublicKey};
 use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
 
@@ -57,7 +57,7 @@ impl KeyId {
         Ok(Self(bytes))
     }
 
-    fn from_slice(what: &'static str, bytes: &[u8]) -> Result<Self, CryptoError> {
+    pub(crate) fn from_slice(what: &'static str, bytes: &[u8]) -> Result<Self, CryptoError> {
         <[u8; KEY_ID_SIZE]>::try_from(bytes).map(Self).map_err(|_| {
             CryptoError::malformed(what, "a 16-byte key id", format!("{} bytes", bytes.len()))
         })
@@ -536,6 +536,18 @@ impl RsaPrivateKey {
     #[must_use]
     pub fn pkcs8_der(&self) -> &[u8] {
         self.der.expose()
+    }
+
+    /// Whether `spki_der`, an RSA public key as SPKI DER, is the public half of this key.
+    /// Compares modulus and exponent, not encodings.
+    ///
+    /// # Errors
+    /// [`CryptoError::Malformed`] when `spki_der` is not an RSA public key.
+    pub(crate) fn has_public_key(&self, spki_der: &[u8]) -> Result<bool, CryptoError> {
+        let claimed = rsa::PublicKey::from_public_key_der(spki_der).map_err(|error| {
+            CryptoError::malformed("RSA public key", "SPKI DER of an RSA key", error.to_string())
+        })?;
+        Ok(parse_rsa(self.der.expose())?.to_public_key() == claimed)
     }
 
     /// Decrypts an RSA EncString (types 3 to 6): OAEP with SHA-256 for 3 and 5, SHA-1 for 4

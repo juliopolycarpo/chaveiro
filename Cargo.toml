@@ -58,6 +58,9 @@ hkdf = { version = "0.13.0", default-features = false }
 hmac = { version = "0.13.0", default-features = false }
 lexopt = "0.3.2"
 libc = "0.2.191"
+# Verifies the ML-DSA-44 signatures of new-format accounts. Already in the lockfile as an
+# optional dependency of ssh-key.
+ml-dsa = { version = "0.1.2", default-features = false }
 pbkdf2 = { version = "0.13.0", default-features = false }
 rand_core = { version = "0.10.1", default-features = false }
 rsa = { version = "0.10.0", default-features = false }

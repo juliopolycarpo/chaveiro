@@ -971,6 +971,7 @@ dependencies = [
  "getrandom 0.4.4",
  "hkdf",
  "hmac",
+ "ml-dsa",
  "pbkdf2",
  "rand_core",
  "rsa",

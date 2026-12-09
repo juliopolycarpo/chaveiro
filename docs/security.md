@@ -407,6 +407,15 @@ dialog is open, the relay drops its connection to the agent and the dialog close
   working everywhere. An organization's key is refused: it is not tied to a person.
 - A sync is checked against the account's own keys before it replaces the copy on the
   device, and an answer for another account is refused.
+- An account in the newer key format also has a signing key, sealed with its other keys,
+  and two objects signed with it: the claim that its public key is its own, and its
+  security state, the version that decides which item formats a client must write. Every
+  login, sync and unlock of the copy on the device checks both signatures (ML-DSA-44) under
+  that key, and checks that the claimed public key belongs to the account's private key.
+  If either fails, the account does not open, the error names the object, and nothing is
+  cached. A server, or anyone who can edit the cleartext index, cannot swap in another
+  public key or a security state the account did not sign. Replaying an older state the
+  account did sign is not detected.
 - A field of an item leaves the agent through `chaveiro vault get` only, one at a time, as
   `cli_gate` allows: one click by default, the master password if you ask for it. A list
   of the items carries no secret. Each read is in the audit log, without its value.

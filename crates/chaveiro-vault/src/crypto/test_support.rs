@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-//! Writers the library does not need but its tests do: sealed blobs, signed-object
-//! stand-ins, RSA-encrypted organization keys and whole test accounts. They are built from
+//! Writers the library does not need but its tests do: sealed blobs, signing keys and the
+//! objects they sign, RSA-encrypted organization keys and whole test accounts. They are built from
 //! the crate's own primitives so fixtures for both item formats can be made in tests.
 
 use rand_core::CryptoRng;
@@ -13,30 +13,142 @@ use super::cose::{enc_structure, encode_encrypt0};
 use super::encoding::{b64_decode, b64_encode};
 use super::keys::{SymmetricAlgorithm, SymmetricKey};
 use super::primitives::{aes256_gcm_encrypt, pad_to_minimum};
+use super::signing::sig_structure;
 use super::test_vectors::v2;
 use super::unlock::{UnlockedAccount, WrappedAccountKeys, unlock_with_user_key};
 use super::{ContentFormat, EncString};
 
-/// A structurally valid COSE_Sign1 in `namespace` with a dummy signature, standing in for
-/// the server's signed objects, whose signatures this crate does not verify.
-pub(crate) fn fake_signed_object(namespace: i64) -> String {
-    let mut protected = Vec::new();
-    write::map(&mut protected, 4);
-    write::int(&mut protected, 1);
-    write::int(&mut protected, -48);
-    write::int(&mut protected, 3);
-    write::int(&mut protected, 60);
-    write::int(&mut protected, 4);
-    write::bytes(&mut protected, &[0; 16]);
-    write::int(&mut protected, -80_000);
-    write::int(&mut protected, namespace);
+/// An ML-DSA-44 signing key built from a fixed seed, writing what the SDK writes: the
+/// wrapped COSE_Key and signed objects. Signatures are deterministic, so every run makes
+/// the same bytes.
+pub(crate) struct TestSigningKey {
+    seed: [u8; 32],
+    id: [u8; 16],
+}
+
+impl TestSigningKey {
+    /// A key whose seed bytes and id bytes are all `byte`.
+    pub(crate) fn new(byte: u8) -> Self {
+        Self { seed: [byte; 32], id: [byte; 16] }
+    }
+
+    /// The same key material under another key id.
+    pub(crate) fn with_id(byte: u8, id: [u8; 16]) -> Self {
+        Self { seed: [byte; 32], id }
+    }
+
+    pub(crate) fn id(&self) -> [u8; 16] {
+        self.id
+    }
+
+    fn expanded(&self) -> ml_dsa::ExpandedSigningKey<ml_dsa::MlDsa44> {
+        ml_dsa::ExpandedSigningKey::from_seed(&ml_dsa::B32::from(self.seed))
+    }
+
+    /// The encoded verifying key.
+    pub(crate) fn verifying_key_bytes(&self) -> Vec<u8> {
+        self.expanded().verifying_key().encode().to_vec()
+    }
+
+    /// The signing key COSE_Key in the SDK's label order: kty, kid, alg, key_ops, pub, priv.
+    pub(crate) fn cose_key(&self) -> Vec<u8> {
+        let mut out = Vec::new();
+        write::map(&mut out, 6);
+        write::int(&mut out, 1);
+        write::int(&mut out, 7);
+        write::int(&mut out, 2);
+        write::bytes(&mut out, &self.id);
+        write::int(&mut out, 3);
+        write::int(&mut out, -48);
+        write::int(&mut out, 4);
+        write::array(&mut out, 1);
+        write::int(&mut out, 1);
+        write::int(&mut out, -1);
+        write::bytes(&mut out, &self.verifying_key_bytes());
+        write::int(&mut out, -2);
+        write::bytes(&mut out, &self.seed);
+        out
+    }
+
+    /// The COSE_Key wrapped under `user_key`, as `signatureKeyPair.wrappedSigningKey`.
+    pub(crate) fn wrapped(&self, user_key: &SymmetricKey, rng: &mut impl CryptoRng) -> String {
+        EncString::encrypt(user_key, &self.cose_key(), ContentFormat::CoseKey, rng)
+            .unwrap()
+            .to_string()
+    }
+
+    /// The protected header `{1: -48, 3: 60, 4: kid, -80000: namespace}`.
+    pub(crate) fn protected_header(&self, namespace: i64) -> Vec<u8> {
+        let mut out = Vec::new();
+        write::map(&mut out, 4);
+        write::int(&mut out, 1);
+        write::int(&mut out, -48);
+        write::int(&mut out, 3);
+        write::int(&mut out, 60);
+        write::int(&mut out, 4);
+        write::bytes(&mut out, &self.id);
+        write::int(&mut out, -80_000);
+        write::int(&mut out, namespace);
+        out
+    }
+
+    /// The ML-DSA-44 signature over the `Sig_structure` of `protected` and `payload`.
+    pub(crate) fn signature(&self, protected: &[u8], payload: &[u8]) -> Vec<u8> {
+        let message = sig_structure(protected, payload);
+        self.expanded().sign_deterministic(&message, &[]).unwrap().encode().to_vec()
+    }
+
+    /// A COSE_Sign1 over `payload` in `namespace`, as raw bytes.
+    pub(crate) fn sign_raw(&self, namespace: i64, payload: &[u8]) -> Vec<u8> {
+        let protected = self.protected_header(namespace);
+        let signature = self.signature(&protected, payload);
+        encode_sign1(&protected, payload, &signature)
+    }
+
+    /// A public-key ownership claim over `spki_der`, base64 as the server sends it.
+    pub(crate) fn sign_public_key(&self, spki_der: &[u8]) -> String {
+        b64_encode(&self.sign_raw(1, &public_key_claim(spki_der)))
+    }
+
+    /// A security state of `version`, base64 as the server sends it.
+    pub(crate) fn sign_security_state(&self, version: i64) -> String {
+        let mut payload = Vec::new();
+        write::map(&mut payload, 1);
+        write::text(&mut payload, "version");
+        write::int(&mut payload, version);
+        b64_encode(&self.sign_raw(2, &payload))
+    }
+}
+
+/// The CBOR claim `{"algorithm": 0, "contentFormat": 0, "publicKey": spki_der}`.
+pub(crate) fn public_key_claim(spki_der: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    write::map(&mut out, 3);
+    write::text(&mut out, "algorithm");
+    write::int(&mut out, 0);
+    write::text(&mut out, "contentFormat");
+    write::int(&mut out, 0);
+    write::text(&mut out, "publicKey");
+    write::bytes(&mut out, spki_der);
+    out
+}
+
+/// An untagged COSE_Sign1 with an empty unprotected header.
+pub(crate) fn encode_sign1(protected: &[u8], payload: &[u8], signature: &[u8]) -> Vec<u8> {
     let mut out = Vec::new();
     write::array(&mut out, 4);
-    write::bytes(&mut out, &protected);
+    write::bytes(&mut out, protected);
     write::map(&mut out, 0);
-    write::bytes(&mut out, &[0xa0]);
-    write::bytes(&mut out, &[0; 8]);
-    b64_encode(&out)
+    write::bytes(&mut out, payload);
+    write::bytes(&mut out, signature);
+    out
+}
+
+/// The SPKI DER of the test private key's public half.
+pub(crate) fn test_public_key_spki() -> Vec<u8> {
+    use rsa::pkcs8::EncodePublicKey as _;
+    let private = rsa::PrivateKey::from_pkcs8_der(&test_private_key_der()).unwrap();
+    private.to_public_key().to_public_key_der().unwrap().as_bytes().to_vec()
 }
 
 /// The PKCS#8 DER of the V2 test vector's RSA key. Test accounts re-wrap it, so no test
@@ -74,9 +186,12 @@ impl TestAccountKeys {
     }
 }
 
+/// The signing key of V2 test accounts.
+pub(crate) const TEST_ACCOUNT_SIGNING_KEY: u8 = 0x51;
+
 /// Wrapped keys of an account with `user_key` and the test private key: V1 (type 2
-/// private key) for an AES-CBC-HMAC user key, V2 (type 7 private key, signing key and
-/// stand-in signed objects) for an XAES-256-GCM one.
+/// private key) for an AES-CBC-HMAC user key, V2 (type 7 private key, the signing key
+/// [`TEST_ACCOUNT_SIGNING_KEY`] and objects it signed) for an XAES-256-GCM one.
 pub(crate) fn test_account_keys(
     user_key: &SymmetricKey,
     rng: &mut impl CryptoRng,
@@ -92,12 +207,12 @@ pub(crate) fn test_account_keys(
         }
     } else {
         let wrapped = EncString::encrypt(user_key, &der, ContentFormat::Pkcs8PrivateKey, rng);
+        let signing_key = TestSigningKey::new(TEST_ACCOUNT_SIGNING_KEY);
         TestAccountKeys {
             wrapped_private_key: wrapped.unwrap().to_string(),
-            // Present but never opened by the unlock, so any type 7 value serves.
-            wrapped_signing_key: Some(v2::WRAPPED_SIGNING_KEY.to_owned()),
-            signed_public_key: Some(fake_signed_object(1)),
-            security_state: Some(fake_signed_object(2)),
+            wrapped_signing_key: Some(signing_key.wrapped(user_key, rng)),
+            signed_public_key: Some(signing_key.sign_public_key(&test_public_key_spki())),
+            security_state: Some(signing_key.sign_security_state(2)),
         }
     }
 }

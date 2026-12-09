@@ -1,9 +1,43 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 use super::*;
+use crate::crypto::encoding::b64_decode;
 use crate::crypto::test_rng::ScriptedRng;
-use crate::crypto::test_support::fake_signed_object;
-use crate::crypto::test_vectors::{PASSWORD, legacy, sha256_hex, v1, v2};
+use crate::crypto::test_support::{TestSigningKey, test_public_key_spki};
+use crate::crypto::test_vectors::{PASSWORD, legacy, sha256_hex, signing as upstream, v1, v2};
+
+/// The SDK's V2 test account with its genuine signed objects.
+fn genuine_v2_keys() -> WrappedAccountKeys<'static> {
+    v2_keys(v2::SIGNED_PUBLIC_KEY, v2::SECURITY_STATE)
+}
+
+/// The V2 test account's private key with the self-made signing key 0x33 as the account's,
+/// and objects `signer` signed: the account's key itself, or a forger.
+struct SelfSignedV2 {
+    wrapped_signing_key: String,
+    signed_public_key: String,
+    security_state: String,
+}
+
+impl SelfSignedV2 {
+    fn new(signer: &TestSigningKey, claimed_spki: &[u8]) -> Self {
+        let mut rng = ScriptedRng::new(&[]);
+        Self {
+            wrapped_signing_key: TestSigningKey::new(0x33).wrapped(&v2_user_key(), &mut rng),
+            signed_public_key: signer.sign_public_key(claimed_spki),
+            security_state: signer.sign_security_state(2),
+        }
+    }
+
+    fn keys(&self) -> WrappedAccountKeys<'_> {
+        WrappedAccountKeys {
+            wrapped_private_key: Some(v2::WRAPPED_PRIVATE_KEY),
+            wrapped_signing_key: Some(&self.wrapped_signing_key),
+            signed_public_key: Some(&self.signed_public_key),
+            security_state: Some(&self.security_state),
+        }
+    }
+}
 
 fn v2_keys<'a>(signed_public_key: &'a str, security_state: &'a str) -> WrappedAccountKeys<'a> {
     WrappedAccountKeys {
@@ -111,19 +145,22 @@ fn v2_account_unlocks_with_an_argon2id_master_key() {
         salt: " Test@Bitwarden.com ",
         master_key_wrapped_user_key: v2::WRAPPED_USER_KEY_ARGON2,
     };
-    let (public_key, state) = (fake_signed_object(1), fake_signed_object(2));
-    let account =
-        unlock_with_master_password(PASSWORD, &unlock, &v2_keys(&public_key, &state)).unwrap();
+    let account = unlock_with_master_password(PASSWORD, &unlock, &genuine_v2_keys()).unwrap();
     assert_eq!(account.version(), AccountVersion::V2);
     assert_eq!(account.user_key().algorithm(), SymmetricAlgorithm::XAes256Gcm);
     assert_eq!(account.user_key().id().to_string(), "b16642850e9a7bd0fe6658f98e8dfdf1");
     assert!(account.private_key().unwrap().pkcs8_der().len() > 1000);
+    assert_eq!(
+        account.verifying_key().unwrap().id().to_string(),
+        "e14faa66808d056522225362167e4941"
+    );
+    assert_eq!(account.public_key().unwrap().spki_der(), test_public_key_spki().as_slice());
+    assert_eq!(account.security_state().unwrap().version(), 2);
 }
 
 #[test]
 fn v2_fields_must_all_be_present() {
-    let (public_key, state) = (fake_signed_object(1), fake_signed_object(2));
-    let mut keys = v2_keys(&public_key, &state);
+    let mut keys = genuine_v2_keys();
     keys.security_state = None;
     assert_eq!(
         unlock_with_user_key(v2_user_key(), &keys).unwrap_err().to_string(),
@@ -147,10 +184,9 @@ fn v1_accounts_must_not_carry_v2_fields() {
 
 #[test]
 fn user_key_algorithm_must_match_the_account_version() {
-    let (public_key, state) = (fake_signed_object(1), fake_signed_object(2));
     let cbc_key = SymmetricKey::aes256_cbc_hmac_from_array(&[0; 64]);
     assert_eq!(
-        unlock_with_user_key(cbc_key, &v2_keys(&public_key, &state)).unwrap_err().to_string(),
+        unlock_with_user_key(cbc_key, &genuine_v2_keys()).unwrap_err().to_string(),
         "(V2 user key): expected XAES-256-GCM | received: AES-256-CBC-HMAC"
     );
     let keys = WrappedAccountKeys {
@@ -165,11 +201,61 @@ fn user_key_algorithm_must_match_the_account_version() {
 
 #[test]
 fn swapped_signed_objects_are_refused() {
-    let (public_key, state) = (fake_signed_object(1), fake_signed_object(2));
+    let swapped = v2_keys(v2::SECURITY_STATE, v2::SIGNED_PUBLIC_KEY);
     assert_eq!(
-        unlock_with_user_key(v2_user_key(), &v2_keys(&state, &public_key)).unwrap_err().to_string(),
+        unlock_with_user_key(v2_user_key(), &swapped).unwrap_err().to_string(),
         "(signedPublicKey): expected a signed object of namespace 1 (public key) | received: integer 2"
     );
+}
+
+/// Upstream data: another account's genuine security state in place of this account's.
+#[test]
+fn a_security_state_of_another_signing_key_does_not_unlock() {
+    let keys = v2_keys(v2::SIGNED_PUBLIC_KEY, upstream::SECURITY_STATE);
+    assert_eq!(
+        unlock_with_user_key(v2_user_key(), &keys).unwrap_err().to_string(),
+        "(securityState): expected a signature by signing key e14faa66808d056522225362167e4941 | received: key id 94b5f73d215545a1abfb7f5beaa27358"
+    );
+}
+
+/// Self-made: objects carrying the account's key id but signed by another key.
+#[test]
+fn forged_signatures_do_not_unlock_and_name_the_object() {
+    let forger = TestSigningKey::with_id(0x44, TestSigningKey::new(0x33).id());
+    let mut account = SelfSignedV2::new(&TestSigningKey::new(0x33), &test_public_key_spki());
+    account.security_state = forger.sign_security_state(2);
+    assert_eq!(
+        unlock_with_user_key(v2_user_key(), &account.keys()).unwrap_err(),
+        CryptoError::BadSignature { what: "securityState" }
+    );
+    let account = SelfSignedV2::new(&forger, &test_public_key_spki());
+    assert_eq!(
+        unlock_with_user_key(v2_user_key(), &account.keys()).unwrap_err(),
+        CryptoError::BadSignature { what: "signedPublicKey" }
+    );
+}
+
+/// A claim the account's own key signed, over a public key that is not the account's.
+#[test]
+fn a_claim_on_another_public_key_does_not_unlock() {
+    let other = b64_decode("t", upstream::OTHER_RSA_PUBLIC_KEY).unwrap();
+    let account = SelfSignedV2::new(&TestSigningKey::new(0x33), &other);
+    assert_eq!(
+        unlock_with_user_key(v2_user_key(), &account.keys()).unwrap_err().to_string(),
+        "(signedPublicKey): expected a claim on the public half of the account's private key | received: a claim on another public key"
+    );
+    let own = SelfSignedV2::new(&TestSigningKey::new(0x33), &test_public_key_spki());
+    let unlocked = unlock_with_user_key(v2_user_key(), &own.keys()).unwrap();
+    assert_eq!(unlocked.security_state().unwrap().version(), 2);
+}
+
+#[test]
+fn v1_accounts_have_no_signatures() {
+    let user_key = SymmetricKey::aes256_cbc_hmac_from_array(&[0; 64]);
+    let account = unlock_with_user_key(user_key, &WrappedAccountKeys::default()).unwrap();
+    assert!(account.verifying_key().is_none());
+    assert!(account.public_key().is_none());
+    assert!(account.security_state().is_none());
 }
 
 #[test]

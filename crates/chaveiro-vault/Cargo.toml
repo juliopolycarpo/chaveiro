@@ -18,6 +18,7 @@ chaveiro-core = { workspace = true }
 getrandom = { workspace = true, features = ["sys_rng"] }
 hkdf = { workspace = true }
 hmac = { workspace = true, features = ["zeroize"] }
+ml-dsa = { workspace = true, features = ["zeroize"] }
 pbkdf2 = { workspace = true, features = ["hmac"] }
 rand_core = { workspace = true }
 rsa = { workspace = true, features = ["std", "encoding"] }

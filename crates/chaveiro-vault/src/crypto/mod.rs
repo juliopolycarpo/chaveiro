@@ -7,6 +7,7 @@
 //! - [`keys`]: symmetric keys with their ids and serialized forms, the RSA private key.
 //! - [`unlock`]: from the server's fields and the master password to the user key and the
 //!   private key, for V1 and V2 accounts, and organization keys.
+//! - [`signing`]: the ML-DSA-44 signed objects of V2 accounts and their verification.
 //! - [`cipher`]: item key selection, field decryption and sealed item blobs.
 //! - [`totp`]: TOTP codes from a base32 secret, an `otpauth://` URI or a `steam://` secret.
 //!
@@ -22,6 +23,7 @@ mod error;
 pub mod kdf;
 pub mod keys;
 mod primitives;
+pub mod signing;
 pub mod totp;
 pub mod unlock;
 

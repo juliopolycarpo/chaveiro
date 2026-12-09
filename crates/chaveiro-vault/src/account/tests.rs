@@ -14,7 +14,10 @@ use crate::api::{Method, TwoFactorProvider};
 use crate::crypto::cipher::encrypt_field;
 use crate::crypto::keys::SymmetricKey;
 use crate::crypto::test_rng::HashRng;
-use crate::crypto::test_support::{TestAccountKeys, test_account_keys};
+use crate::crypto::test_support::{
+    TEST_ACCOUNT_SIGNING_KEY, TestAccountKeys, TestSigningKey, test_account_keys,
+    test_public_key_spki,
+};
 use crate::model::SecretField;
 
 const EMAIL: &str = "alice@example.com";
@@ -43,8 +46,17 @@ struct ServerAccount {
 
 impl ServerAccount {
     fn new() -> Self {
+        Self::with_user_key(SymmetricKey::generate_aes256_cbc_hmac)
+    }
+
+    /// A V2 account: XAES-256-GCM user key, signing key and signed objects.
+    fn new_v2() -> Self {
+        Self::with_user_key(SymmetricKey::generate_xaes256_gcm)
+    }
+
+    fn with_user_key(generate: fn(&mut HashRng) -> SymmetricKey) -> Self {
         let mut rng = HashRng::new(42);
-        let user_key = SymmetricKey::generate_aes256_cbc_hmac(&mut rng);
+        let user_key = generate(&mut rng);
         let keys = test_account_keys(&user_key, &mut rng);
         let mut account = Self {
             rng,
@@ -87,12 +99,24 @@ impl ServerAccount {
 
     fn sync(&self) -> String {
         let (kdf_type, iterations, memory, parallelism) = kdf_wire(self.kdf);
+        // V2 accounts send their keys under `accountKeys`, as the server does.
+        let account_keys = match &self.keys.wrapped_signing_key {
+            None => Value::Null,
+            Some(signing_key) => json!({
+                "publicKeyEncryptionKeyPair": {
+                    "wrappedPrivateKey": self.keys.wrapped_private_key,
+                    "signedPublicKey": self.keys.signed_public_key,
+                },
+                "signatureKeyPair": {"wrappedSigningKey": signing_key},
+                "securityState": {"securityState": self.keys.security_state, "securityVersion": 2},
+            }),
+        };
         json!({
             "object": "sync",
             "profile": {
                 "id": self.user_id, "email": self.profile_email, "securityStamp": self.security_stamp,
                 "key": self.wrapped_user_key, "privateKey": self.keys.wrapped_private_key,
-                "organizations": [],
+                "accountKeys": account_keys, "organizations": [],
             },
             "userDecryption": {"masterPasswordUnlock": {
                 "kdf": {"kdfType": kdf_type, "iterations": iterations, "memory": memory, "parallelism": parallelism},
@@ -143,12 +167,20 @@ struct Harness {
 
 impl Harness {
     fn new(label: &str) -> Self {
+        Self::serving(label, ServerAccount::new())
+    }
+
+    fn new_v2(label: &str) -> Self {
+        Self::serving(label, ServerAccount::new_v2())
+    }
+
+    fn serving(label: &str, remote: ServerAccount) -> Self {
         Self {
             server: Arc::new(ScriptedServer::new()),
             store: MemoryTokenStore::new(),
             clock: ManualClock::new(NOW),
             dir: TestDir::new(label),
-            remote: RefCell::new(ServerAccount::new()),
+            remote: RefCell::new(remote),
         }
     }
 
@@ -627,6 +659,85 @@ fn an_argon2id_account_logs_in_unlocks_offline_and_syncs() {
     assert!(report.warnings.is_empty(), "{:?}", report.warnings);
     let index = CacheDir::open(&harness.dir.0).unwrap().load().unwrap().0;
     assert_eq!(index.kdf.to_kdf().unwrap(), ARGON2ID);
+}
+
+/// A key that reuses the V2 test account's signing key id but is not its key.
+fn forger() -> TestSigningKey {
+    TestSigningKey::with_id(0x52, TestSigningKey::new(TEST_ACCOUNT_SIGNING_KEY).id())
+}
+
+/// The verified security version of the unlocked account, if any.
+fn security_version(account: &TestAccount<'_>) -> Option<u64> {
+    account.vault()?.account().security_state().map(|state| state.version())
+}
+
+#[test]
+fn a_v2_account_logs_in_unlocks_offline_and_syncs_with_verified_signatures() {
+    let harness = Harness::new_v2("v2");
+    let account = harness.logged_in();
+    assert_eq!(security_version(&account), Some(2));
+    drop(account);
+    let mut account = harness.open();
+    account.unlock(PASSWORD).unwrap();
+    assert_eq!(security_version(&account), Some(2));
+    harness.server.expect(Method::Get, SYNC, 200, &harness.remote().sync());
+    account.sync().unwrap();
+    assert_eq!(security_version(&account), Some(2));
+    assert_eq!(
+        account.vault().unwrap().reveal("ssh-1", SecretField::SshPrivateKey).unwrap().as_str(),
+        "PRIVATE"
+    );
+}
+
+#[test]
+fn a_v2_login_whose_security_state_does_not_verify_fails_and_caches_nothing() {
+    let harness = Harness::new_v2("v2-forged-login");
+    harness.remote.borrow_mut().keys.security_state = Some(forger().sign_security_state(3));
+    harness.script_password_login("access-1");
+    let mut account = harness.open();
+    let error =
+        account.login_with_password(EMAIL, PASSWORD, None, KdfChange::RefuseWeaker).unwrap_err();
+    assert_eq!(error, AccountError::Crypto(CryptoError::BadSignature { what: "securityState" }));
+    assert_eq!(account.status(), AccountStatus::LoggedOut { reason: None });
+    assert!(account.vault().is_none());
+    assert!(CacheDir::open(&harness.dir.0).unwrap().load().is_err(), "nothing was cached");
+    assert_eq!(harness.store.get(SESSION).unwrap(), None);
+}
+
+/// The cache index is cleartext; a signed object swapped in it must not unlock.
+#[test]
+fn a_cached_signed_public_key_that_does_not_verify_does_not_unlock() {
+    let harness = Harness::new_v2("v2-forged-cache");
+    drop(harness.logged_in());
+    let cache = CacheDir::open(&harness.dir.0).unwrap();
+    let mut index = cache.load().unwrap().0;
+    index.account_keys.signed_public_key = Some(forger().sign_public_key(&test_public_key_spki()));
+    cache.store_index(&index).unwrap();
+
+    let mut account = harness.open();
+    assert_eq!(
+        account.unlock(PASSWORD).unwrap_err().to_string(),
+        "(signedPublicKey): expected a signature that verifies under the signing key | received: a signature that does not"
+    );
+    assert_eq!(account.status(), locked(false));
+    assert!(account.vault().is_none());
+}
+
+#[test]
+fn a_v2_sync_whose_signed_public_key_does_not_verify_locks_and_keeps_the_cache() {
+    let harness = Harness::new_v2("v2-forged-sync");
+    let mut account = harness.logged_in();
+    let cached = CacheDir::open(&harness.dir.0).unwrap().load().unwrap().0.account_keys;
+    harness.remote.borrow_mut().keys.signed_public_key =
+        Some(forger().sign_public_key(&test_public_key_spki()));
+    harness.server.expect(Method::Get, SYNC, 200, &harness.remote().sync());
+    assert_eq!(
+        account.sync().unwrap_err(),
+        AccountError::Crypto(CryptoError::BadSignature { what: "signedPublicKey" })
+    );
+    assert_eq!(account.status(), locked(false));
+    let index = CacheDir::open(&harness.dir.0).unwrap().load().unwrap().0;
+    assert_eq!(index.account_keys, cached, "the cache keeps the verified keys");
 }
 
 /// Regression: Argon2id counted as stronger than any PBKDF2, so a server could move a

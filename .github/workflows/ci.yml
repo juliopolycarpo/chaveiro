@@ -51,6 +51,10 @@ jobs:
         with:
           persist-credentials: false
       - run: rustup show active-toolchain || rustup toolchain install
+      # The tests bind sockets under the temporary directory, and a path in macOS's default
+      # one (/var/folders/...) is too long for the 104 bytes of `sun_path`.
+      - if: runner.os == 'macOS'
+        run: echo "TMPDIR=/tmp" >> "$GITHUB_ENV"
       # OpenSSH for the sshd end-to-end tests below.
       - if: runner.os == 'Linux'
         run: .github/scripts/apt-install.sh libfontconfig1-dev openssh-client openssh-server
@@ -82,6 +86,8 @@ jobs:
         with:
           persist-credentials: false
       - run: rustup show active-toolchain || rustup toolchain install
+      - if: runner.os == 'macOS'
+        run: echo "TMPDIR=/tmp" >> "$GITHUB_ENV"
       - if: runner.os == 'Linux'
         run: .github/scripts/apt-install.sh libfontconfig1-dev
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3

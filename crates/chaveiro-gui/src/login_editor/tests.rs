@@ -12,6 +12,7 @@ fn github() -> VaultItem {
         favorite: true,
         folder: None,
         filled_fields: Some(["username", "password", "uri", "PIN"].map(str::to_owned).to_vec()),
+        custom_fields: None,
         edit_refusal: None,
         trash_refusal: None,
     }

@@ -27,8 +27,8 @@ use chaveiro_platform::paths::{Paths, System};
 use chaveiro_prompt_proto as prompt;
 use chaveiro_proto::{
     CallError, Client, ErrorCode, Request, Response, SecretText, SshKeyMaterial, VaultCustomField,
-    VaultItem, VaultItemType, VaultLogin, VaultLoginChanges, VaultLoginMethod, VaultNewSshKey,
-    VaultSshKeyPolicy, VaultState, VaultStatus,
+    VaultFieldKind, VaultFieldSummary, VaultItem, VaultItemType, VaultLogin, VaultLoginChanges,
+    VaultLoginMethod, VaultNewSshKey, VaultSshKeyPolicy, VaultState, VaultStatus,
 };
 use chaveiro_ssh::agent::{Approver, AskOutcome};
 use chaveiro_ssh::key::PublicKeyInfo;
@@ -314,6 +314,10 @@ fn the_items_of_the_vault_are_listed_and_read_one_field_at_a_time() {
                     .map(String::from)
                     .to_vec()
             ),
+            custom_fields: Some(vec![VaultFieldSummary {
+                name: "Recovery".into(),
+                kind: VaultFieldKind::Hidden
+            }]),
             // A personal login of an account at the security version this client writes.
             edit_refusal: None,
             trash_refusal: None,

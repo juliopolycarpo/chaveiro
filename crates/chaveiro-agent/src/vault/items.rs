@@ -20,7 +20,8 @@ use chaveiro_core::engine::Prompter;
 use chaveiro_core::policy::Gate;
 use chaveiro_prompt_proto as prompt;
 use chaveiro_proto::{
-    ControlError, ErrorCode, SHORT_ITEM_ID_LENGTH, SecretText, VaultFieldValue, VaultItemType,
+    ControlError, ErrorCode, SHORT_ITEM_ID_LENGTH, SecretText, VaultFieldKind, VaultFieldSummary,
+    VaultFieldValue, VaultItemType,
 };
 use chaveiro_ssh::agent::{Judgement, Question, QuestionOutcome};
 use chaveiro_vault::model::{FieldKind, ItemType, SecretField};
@@ -624,6 +625,15 @@ fn listed(item: VaultItem) -> chaveiro_proto::VaultItem {
     let filled_fields = Some(filled_fields(&item));
     // The same checks a write makes before its dialog, so the listing and the refusal agree.
     let (edit_refusal, trash_refusal) = super::write::listed_refusals(&item);
+    let custom_fields = Some(
+        item.custom_fields
+            .iter()
+            .map(|field| VaultFieldSummary {
+                name: field.name.clone(),
+                kind: field_kind_on_the_wire(field.kind),
+            })
+            .collect(),
+    );
     chaveiro_proto::VaultItem {
         id: item.id,
         name: item.name,
@@ -633,8 +643,19 @@ fn listed(item: VaultItem) -> chaveiro_proto::VaultItem {
         favorite: item.favorite,
         folder: item.folder,
         filled_fields,
+        custom_fields,
         edit_refusal,
         trash_refusal,
+    }
+}
+
+const fn field_kind_on_the_wire(kind: FieldKind) -> VaultFieldKind {
+    match kind {
+        FieldKind::Text => VaultFieldKind::Text,
+        FieldKind::Hidden => VaultFieldKind::Hidden,
+        FieldKind::Boolean => VaultFieldKind::Boolean,
+        FieldKind::Linked => VaultFieldKind::Linked,
+        FieldKind::Unknown(_) => VaultFieldKind::Other,
     }
 }
 
@@ -879,6 +900,7 @@ mod tests {
                 favorite: true,
                 folder: Some("Work".into()),
                 filled_fields: Some(vec!["username".into(), "uri".into(), "password".into()]),
+                custom_fields: Some(Vec::new()),
                 edit_refusal: None,
                 trash_refusal: None,
             }
@@ -926,6 +948,31 @@ mod tests {
         login.username = Some(String::new());
         login.uris = vec![String::new()];
         assert!(filled_fields(&login).is_empty(), "received: {:?}", filled_fields(&login));
+    }
+
+    #[test]
+    fn a_listed_item_names_every_custom_field_with_its_kind_filled_or_not() {
+        let mut login = login_item("item-1", "GitHub");
+        login.custom_fields = vec![
+            custom("team", FieldKind::Text),
+            custom("PIN", FieldKind::Hidden),
+            custom("admin", FieldKind::Boolean),
+            custom("user", FieldKind::Linked),
+            custom("later", FieldKind::Unknown(7)),
+        ];
+        login.stored_secrets = vec![SecretField::CustomField(1)];
+        let summary = |name: &str, kind| VaultFieldSummary { name: name.into(), kind };
+        assert_eq!(
+            listed(login).custom_fields,
+            Some(vec![
+                summary("team", VaultFieldKind::Text),
+                summary("PIN", VaultFieldKind::Hidden),
+                summary("admin", VaultFieldKind::Boolean),
+                summary("user", VaultFieldKind::Linked),
+                summary("later", VaultFieldKind::Other),
+            ]),
+            "(custom fields): expected each one, empty ones included, by name and kind"
+        );
     }
 
     #[test]

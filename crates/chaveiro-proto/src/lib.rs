@@ -764,6 +764,10 @@ pub struct VaultItem {
     /// from a daemon older than the field: it says nothing about which fields are set.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub filled_fields: Option<Vec<String>>,
+    /// Every custom field of the item, filled or not, in order: its name and its kind,
+    /// never its value. `None` from a daemon older than the field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub custom_fields: Option<Vec<VaultFieldSummary>>,
     /// Why [`Request::VaultEditLogin`] would refuse the item, in the words of that
     /// refusal; `None` when it would not, and from a daemon older than the field, which
     /// says nothing either way.
@@ -772,6 +776,33 @@ pub struct VaultItem {
     /// Why [`Request::VaultTrash`] would refuse the item; `None` as for `edit_refusal`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub trash_refusal: Option<String>,
+}
+
+/// One custom field of a listed item: what it is called and what kind it is.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VaultFieldSummary {
+    /// The field's name.
+    pub name: String,
+    /// Its kind.
+    pub kind: VaultFieldKind,
+}
+
+/// The kinds of custom fields.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum VaultFieldKind {
+    /// Shown text.
+    Text,
+    /// Text that clients show only on request.
+    Hidden,
+    /// A checkbox: `true` or `false`.
+    Boolean,
+    /// Shows another field of the item and holds no value of its own. Listed only: a
+    /// write cannot make one or set one.
+    Linked,
+    /// A kind this version does not know.
+    #[serde(other)]
+    Other,
 }
 
 /// The kinds of vault items.
@@ -2222,9 +2253,39 @@ mod tests {
             favorite: false,
             folder: None,
             filled_fields: None,
+            custom_fields: None,
             edit_refusal: None,
             trash_refusal: None,
         }
+    }
+
+    #[test]
+    fn an_item_lists_its_custom_fields_by_name_and_kind_and_reads_a_newer_kind_as_other() {
+        let field = |name: &str, kind| VaultFieldSummary { name: name.into(), kind };
+        let listed = VaultItem {
+            custom_fields: Some(vec![
+                field("team", VaultFieldKind::Text),
+                field("PIN", VaultFieldKind::Hidden),
+                field("admin", VaultFieldKind::Boolean),
+                field("login", VaultFieldKind::Linked),
+            ]),
+            ..sample_item()
+        };
+        let json = serde_json::to_string(&listed).unwrap();
+        assert!(
+            json.ends_with(
+                r#""custom_fields":[{"name":"team","kind":"text"},{"name":"PIN","kind":"hidden"},{"name":"admin","kind":"boolean"},{"name":"login","kind":"linked"}]}"#
+            ),
+            "received: {json}"
+        );
+        assert_eq!(serde_json::from_str::<VaultItem>(&json).unwrap(), listed);
+        let newer: VaultFieldSummary =
+            serde_json::from_str(r#"{"name":"x","kind":"date"}"#).unwrap();
+        assert_eq!(newer.kind, VaultFieldKind::Other);
+        // An older daemon says nothing of the kinds.
+        let older: VaultItem =
+            serde_json::from_str(r#"{"id":"1","name":"GitHub","type":"login"}"#).unwrap();
+        assert_eq!(older.custom_fields, None);
     }
 
     #[test]

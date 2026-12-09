@@ -2285,7 +2285,9 @@ pub(crate) mod tests {
                 VaultWrite::CreateNote(_)
                 | VaultWrite::UpdateNote { .. }
                 | VaultWrite::CreateCard(_)
-                | VaultWrite::UpdateCard { .. } => {
+                | VaultWrite::UpdateCard { .. }
+                | VaultWrite::CreateIdentity(_)
+                | VaultWrite::UpdateIdentity { .. } => {
                     return Err(WriteError::Refused(
                         "(vault write): expected a login or SSH key write | received: another \
                          type"

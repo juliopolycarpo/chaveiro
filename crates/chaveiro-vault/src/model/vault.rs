@@ -12,6 +12,7 @@ use zeroize::Zeroizing;
 
 use super::VaultError;
 use super::card::CardItem;
+use super::identity::IdentityItem;
 use super::login::{CustomField, CustomValue, LoginItem, LoginUri, UriMatch};
 use super::note::NoteItem;
 use super::policy::{no_looser_than_default, policy_from_fields, policy_setting};
@@ -297,6 +298,16 @@ impl Vault {
     /// # Errors
     /// As [`Vault::login_item`], for a card.
     pub fn card_item(&self, id: &str) -> Result<CardItem, VaultError> {
+        self.editable_content(id)
+    }
+
+    /// The content of identity `id` as [`crate::account::VaultWrite::UpdateIdentity`]
+    /// takes it, read back as [`Vault::login_item`] reads a login, the social security,
+    /// passport and licence numbers in zeroizing strings.
+    ///
+    /// # Errors
+    /// As [`Vault::login_item`], for an identity.
+    pub fn identity_item(&self, id: &str) -> Result<IdentityItem, VaultError> {
         self.editable_content(id)
     }
 
@@ -587,6 +598,49 @@ impl EditableContent for CardItem {
             exp_month: plain("expiry month", data.exp_month.as_ref())?,
             exp_year: plain("expiry year", data.exp_year.as_ref())?,
             code: read_back(key, "card code", data.code.as_ref())?,
+            fields: common.fields,
+            favorite: false,
+            folder_id: None,
+        })
+    }
+
+    fn place(&mut self, favorite: bool, folder_id: Option<String>) {
+        self.favorite = favorite;
+        self.folder_id = folder_id;
+    }
+}
+
+impl EditableContent for IdentityItem {
+    const ITEM_TYPE: ItemType = ItemType::Identity;
+    const WORDS: &'static str = "an identity";
+
+    fn from_view<S: FieldText>(view: &View<'_, S>, key: &SymmetricKey) -> Result<Self, String> {
+        let common = common_from_view(view, key)?;
+        let empty = TypeFields::default();
+        let data = view.data.unwrap_or(&empty);
+        let plain = |label: &str, value: Option<&S>| read_back_plain(key, label, value);
+        let secret = |label: &str, value: Option<&S>| read_back(key, label, value);
+        Ok(Self {
+            name: common.name,
+            notes: common.notes,
+            title: plain("title", data.title.as_ref())?,
+            first_name: plain("first name", data.first_name.as_ref())?,
+            middle_name: plain("middle name", data.middle_name.as_ref())?,
+            last_name: plain("last name", data.last_name.as_ref())?,
+            address1: plain("address 1", data.address1.as_ref())?,
+            address2: plain("address 2", data.address2.as_ref())?,
+            address3: plain("address 3", data.address3.as_ref())?,
+            city: plain("city", data.city.as_ref())?,
+            state: plain("state", data.state.as_ref())?,
+            postal_code: plain("postal code", data.postal_code.as_ref())?,
+            country: plain("country", data.country.as_ref())?,
+            company: plain("company", data.company.as_ref())?,
+            email: plain("email", data.email.as_ref())?,
+            phone: plain("phone", data.phone.as_ref())?,
+            ssn: secret("social security number", data.ssn.as_ref())?,
+            username: plain("username", data.username.as_ref())?,
+            passport_number: secret("passport number", data.passport_number.as_ref())?,
+            license_number: secret("licence number", data.license_number.as_ref())?,
             fields: common.fields,
             favorite: false,
             folder_id: None,

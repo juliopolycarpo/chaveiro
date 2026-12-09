@@ -188,7 +188,8 @@ fn an_ssh_key_item_goes_to_the_trash_but_is_not_edited() {
     let edit = check_editable(vault, "ssh-1").unwrap_err().to_string();
     assert!(
         edit.ends_with(
-            "expected a login, secure note or card item (type 1, 2 or 3) | received: a type 5 item"
+            "expected a login, secure note, card or identity item (type 1, 2, 3 or 4) | received: \
+             a type 5 item"
         ),
         "{edit}"
     );
@@ -823,6 +824,80 @@ fn a_card_update_starts_from_the_stored_card() {
     assert_eq!(body["reprompt"], 1);
     assert!(body["passwordHistory"].is_null(), "(history): expected none | {body}");
     assert!(card.get("passwordRevisionDate").is_none(), "{card}");
+}
+
+const IDENTITY_ID: &str = "0a1b2c3d-identity-0001";
+
+#[test]
+fn an_identity_is_created_with_its_secrets_encrypted() {
+    let harness = Harness::new("write-identity");
+    let mut account = logged_in_with(&harness, &[]);
+    harness.server.expect(Method::Post, CIPHERS, 200, r#"{"id":"new-identity-1"}"#).expect(
+        Method::Get,
+        SYNC,
+        200,
+        &sync_with(&harness.remote(), &[]),
+    );
+    let item = crate::model::identity::tests::sample_identity();
+
+    account.write(VaultWrite::CreateIdentity(&item)).unwrap();
+
+    let request = harness.server.requests()[3].clone();
+    let secrets = [
+        crate::model::identity::tests::SSN,
+        crate::model::identity::tests::PASSPORT,
+        crate::model::identity::tests::LICENCE,
+    ];
+    assert_no_plaintext(&request.body, &secrets);
+    assert_no_plaintext(&request.body, &["ana@example.com", "Lisbon", "Silva"]);
+    let body = request.json();
+    assert_eq!(body["type"], 4, "(item type): expected an identity");
+    let user_key = harness.remote().user_key.duplicate();
+    let item_key = crate::crypto::cipher::item_key(&user_key, body["key"].as_str()).unwrap();
+    assert_eq!(text(&item_key, &body["identity"]["ssn"]), secrets[0]);
+    assert_eq!(text(&item_key, &body["identity"]["postalCode"]), "1000-001");
+}
+
+#[test]
+fn an_identity_update_keeps_unknown_keys_and_a_changed_value() {
+    let harness = Harness::new("write-update-identity");
+    let item = crate::model::identity::tests::sample_identity();
+    let mut stored = {
+        let remote = &mut *harness.remote.borrow_mut();
+        let item_key = SymmetricKey::generate_aes256_cbc_hmac(&mut remote.rng);
+        let wrapped = item_key.wrap_with(&remote.user_key, &mut remote.rng).unwrap().to_string();
+        let mut body =
+            crate::model::identity::encrypt_identity(&item, &item_key, &mut remote.rng).unwrap();
+        body.insert("key".into(), json!(wrapped));
+        Value::Object(body)
+    };
+    stored["id"] = json!(IDENTITY_ID);
+    stored["type"] = json!(4);
+    stored["revisionDate"] = json!(REVISION);
+    stored["identity"]["aFieldFromTheFuture"] = json!("kept");
+    let mut account = logged_in_with(&harness, std::slice::from_ref(&stored));
+    let after = sync_with(&harness.remote(), std::slice::from_ref(&stored));
+    harness.server.expect(Method::Put, &format!("{CIPHERS}/{IDENTITY_ID}"), 200, "{}").expect(
+        Method::Get,
+        SYNC,
+        200,
+        &after,
+    );
+    let mut edited = account.vault().unwrap().identity_item(IDENTITY_ID).unwrap();
+    assert_eq!(edited, item, "(identity): expected all 18 fields read back as written");
+    edited.email = Some("ana@work.example".into());
+    edited.ssn = None;
+
+    account.write(VaultWrite::UpdateIdentity { id: IDENTITY_ID, item: &edited }).unwrap();
+
+    let body = harness.server.requests()[3].json();
+    let identity = &body["identity"];
+    assert_eq!(identity["aFieldFromTheFuture"], "kept");
+    assert!(identity["ssn"].is_null(), "(ssn): expected it cleared | {identity}");
+    let user_key = harness.remote().user_key.duplicate();
+    let item_key = crate::crypto::cipher::item_key(&user_key, body["key"].as_str()).unwrap();
+    assert_eq!(text(&item_key, &identity["email"]), "ana@work.example");
+    assert_eq!(text(&item_key, &identity["licenseNumber"]), item.license_number.unwrap().as_str());
 }
 
 #[test]

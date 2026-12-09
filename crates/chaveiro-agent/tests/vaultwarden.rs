@@ -26,9 +26,11 @@ use chaveiro_platform::ipc::Stream;
 use chaveiro_platform::paths::{Paths, System};
 use chaveiro_prompt_proto as prompt;
 use chaveiro_proto::{
-    CallError, Client, ErrorCode, Request, Response, SecretText, SshKeyMaterial, VaultCustomField,
-    VaultFieldKind, VaultFieldSummary, VaultItem, VaultItemType, VaultLogin, VaultLoginChanges,
-    VaultLoginMethod, VaultNewSshKey, VaultSshKeyPolicy, VaultState, VaultStatus,
+    CallError, Client, ErrorCode, Request, Response, SecretText, SshKeyMaterial, VaultCard,
+    VaultCardChanges, VaultCustomField, VaultFieldKind, VaultFieldSummary, VaultIdentity,
+    VaultIdentityChanges, VaultIdentityFields, VaultItem, VaultItemType, VaultLogin,
+    VaultLoginChanges, VaultLoginMethod, VaultNewSshKey, VaultNote, VaultSshKeyPolicy, VaultState,
+    VaultStatus,
 };
 use chaveiro_ssh::agent::{Approver, AskOutcome};
 use chaveiro_ssh::key::PublicKeyInfo;
@@ -477,6 +479,118 @@ fn an_ssh_key_made_over_the_control_channel_is_served_with_its_policy_and_trashe
     let audit = sandbox.audit();
     assert!(audit.contains(&created.fingerprint), "(audit): expected the fingerprint | {audit}");
     assert!(!audit.contains("PRIVATE KEY"), "(audit): expected no key material | {audit}");
+}
+
+/// The text of the EncString at `value` of a stored item, under the item key it carries.
+fn stored_text(seeded: &seed::Seeded, item: &Value, value: &Value) -> String {
+    use chaveiro_vault::crypto::cipher::decrypt_field;
+    use chaveiro_vault::crypto::keys::SymmetricKey;
+    let wrapped = seed::field(item, "key").as_str().unwrap().parse().unwrap();
+    let item_key = SymmetricKey::unwrap_with(&seeded.user_key, &wrapped).unwrap();
+    let text =
+        value.as_str().unwrap_or_else(|| panic!("expected an EncString | received: {value}"));
+    decrypt_field(&item_key, text).unwrap().to_string()
+}
+
+#[test]
+fn notes_cards_and_identities_are_written_and_a_restored_key_is_served_again() {
+    let Some(url) = seed::server_url() else { return };
+    let seeded = seed::register(&url);
+    let free = [seed::text("chaveiro.gate", "none")];
+    let key_id = seeded.create_item(5, &ssh_key_item("deploy", "id_ed25519_plain", &free));
+    let config = format!("[vault]\nserver = \"{url}\"\nemail = \"{}\"\n", seeded.email);
+    let sandbox = Sandbox::new(&config);
+    let user = TypesTheMasterPassword(seeded.password.clone());
+    let replacements = Replacements { approver: Some(Box::new(user)), ..Replacements::default() };
+    let _daemon = Daemon::start_replacing(&sandbox.options, replacements).unwrap();
+    let mut control = sandbox.control();
+    vault_of(control.call(&Request::VaultLogin { email: None, accept_kdf_change: false }));
+    let mut written = |request: &Request| match control.call(request) {
+        Ok(Response::VaultWritten(written)) => written,
+        other => panic!("({}): expected vault-written | received: {other:?}", request.name()),
+    };
+
+    let note = written(&Request::VaultCreateNote {
+        note: VaultNote {
+            name: "Wifi".into(),
+            notes: Some(SecretText::new("correct horse".into())),
+            ..VaultNote::default()
+        },
+    });
+    let card = written(&Request::VaultCreateCard {
+        card: VaultCard {
+            name: "Visa".into(),
+            brand: Some("Visa".into()),
+            number: Some(SecretText::new("4111111111111111".into())),
+            exp_month: Some("3".into()),
+            exp_year: Some("2031".into()),
+            code: Some(SecretText::new("737".into())),
+            ..VaultCard::default()
+        },
+    });
+    let identity = written(&Request::VaultCreateIdentity {
+        identity: VaultIdentity {
+            name: "Ana".into(),
+            identity: VaultIdentityFields {
+                first_name: Some("Ana".into()),
+                ssn: Some(SecretText::new("123-45-6789".into())),
+                ..VaultIdentityFields::default()
+            },
+            ..VaultIdentity::default()
+        },
+    });
+    written(&Request::VaultEditCard {
+        item: "visa".into(),
+        changes: VaultCardChanges { exp_year: Some("2035".into()), ..VaultCardChanges::default() },
+    });
+    written(&Request::VaultEditIdentity {
+        item: "Ana".into(),
+        changes: VaultIdentityChanges {
+            identity: VaultIdentityFields {
+                city: Some("Lisbon".into()),
+                ..VaultIdentityFields::default()
+            },
+            ..VaultIdentityChanges::default()
+        },
+    });
+
+    // The server holds each as written, the edits over the rest.
+    let stored = seeded.cipher(&note.item_id);
+    assert_eq!(seed::field(&stored, "type"), 2);
+    assert_eq!(stored_text(&seeded, &stored, seed::field(&stored, "notes")), "correct horse");
+    let stored = seeded.cipher(&card.item_id);
+    let on_card = seed::field(&stored, "card");
+    assert_eq!(stored_text(&seeded, &stored, seed::field(on_card, "expYear")), "2035");
+    assert_eq!(stored_text(&seeded, &stored, seed::field(on_card, "code")), "737");
+    let stored = seeded.cipher(&identity.item_id);
+    let on_identity = seed::field(&stored, "identity");
+    assert_eq!(stored_text(&seeded, &stored, seed::field(on_identity, "city")), "Lisbon");
+    assert_eq!(stored_text(&seeded, &stored, seed::field(on_identity, "ssn")), "123-45-6789");
+
+    // The key goes to the trash, is listed there, and comes back served.
+    written(&Request::VaultTrash { item: key_id.clone() });
+    assert!(sandbox.identities().is_empty(), "(trashed key): expected it no longer served");
+    let mut control = sandbox.control();
+    let Response::VaultItems { items } =
+        control.call(&Request::VaultTrashed { search: None, prompt: true }).unwrap()
+    else {
+        panic!("expected the trashed items");
+    };
+    let trashed: Vec<&str> = items.iter().map(|item| item.name.as_str()).collect();
+    assert_eq!(trashed, ["deploy"]);
+    let restored = match control.call(&Request::VaultRestore { item: "deploy".into() }) {
+        Ok(Response::VaultWritten(written)) => written,
+        other => panic!("(vault-restore): expected vault-written | received: {other:?}"),
+    };
+    assert_eq!(restored.item_id, key_id);
+    assert!(seed::field(&seeded.cipher(&key_id), "deletedDate").is_null());
+    assert_eq!(names(&sandbox.identities()), ["deploy"], "(restored key): expected it served");
+
+    let audit = sandbox.audit();
+    for secret in ["correct horse", "4111111111111111", "737", "123-45-6789"] {
+        assert!(!audit.contains(secret), "(audit): expected no secret | received: {audit}");
+    }
+    assert!(audit.contains(r#""purpose":"restore""#), "(audit): expected the restore | {audit}");
 }
 
 /// The credentials the daemon of `sandbox` stored for its vault, by name. On Linux and

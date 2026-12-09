@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-//! Writes to the vault over the control channel: create a login, edit one, create an SSH
-//! key item, move a login or an SSH key item to the trash, and generate a password.
+//! Writes to the vault over the control channel: create and edit a login, secure note,
+//! card or identity, create an SSH key item, move any of those to the trash and bring it
+//! back, and generate a password. A restore rebuilds the key list, so a restored SSH key
+//! item is served again.
 //!
 //! A new SSH key is generated here only after the user approves; an imported one arrives
 //! decrypted from the client, which read the key file. Either way the item holds the
@@ -15,12 +17,14 @@
 //! there is no approval of this item.
 //!
 //! What can be refused without the user is refused before the dialog: a vault that is not
-//! unlocked, an item that is unknown, ambiguous or not a login, an item the account would
-//! not write (an organization's, a sealed blob, an account at security version 2 or
-//! more), a login whose content does not read back as stored, an edit that changes
-//! nothing or sets a checkbox to something other than true or false. The dialog shows
-//! the values a save writes, except secrets, which it names. Every write that gets past those checks is one audit record, allowed, denied
-//! or failed, naming the item and what the write touched. Never a value.
+//! unlocked, an item that is unknown, ambiguous or of another type than the write is for,
+//! an item the account would not write (an organization's, a sealed blob, an account at
+//! security version 2 or more, one in the trash, or for a restore one outside it), content
+//! that does not read back as stored, an edit that changes nothing or sets a checkbox to
+//! something other than true or false. The dialog shows the values a save writes, except
+//! secrets, which it names; of a card number, only its last four digits. Every write that
+//! gets past those checks is one audit record, allowed, denied or failed, naming the item
+//! and what the write touched. Never a value.
 
 use chaveiro_core::audit::{AuditAction, AuditEvent, AuditOutcome, AuditSink};
 use chaveiro_core::config::{Config, KeySource as ConfiguredSource, VaultKeySelector};
@@ -29,9 +33,10 @@ use chaveiro_core::policy::{Gate, KeyPolicy};
 use chaveiro_core::policy_change::{PolicySetting as CorePolicySetting, policy_changes};
 use chaveiro_prompt_proto as prompt;
 use chaveiro_proto::{
-    ControlError, ErrorCode, PasswordRules, SecretText, SshKeyMaterial, VaultCustomField,
-    VaultFieldKind, VaultLogin, VaultLoginChanges, VaultNewSshKey, VaultSshKeyCreated,
-    VaultSshKeyPolicy, VaultWritten,
+    ControlError, ErrorCode, PasswordRules, SecretText, SshKeyMaterial, VaultCard,
+    VaultCardChanges, VaultCustomField, VaultFieldKind, VaultIdentity, VaultIdentityChanges,
+    VaultIdentityFields, VaultLogin, VaultLoginChanges, VaultNewSshKey, VaultNote,
+    VaultNoteChanges, VaultSshKeyCreated, VaultSshKeyPolicy, VaultWritten,
 };
 use chaveiro_ssh::agent::{Judgement, Question, QuestionOutcome};
 use chaveiro_ssh::key::{PublicKeyInfo, UnlockError};
@@ -39,7 +44,8 @@ use chaveiro_ssh::new_key::{KeyFile, NewKey, NewKeyAlgorithm};
 use chaveiro_vault::account::system_rng;
 use chaveiro_vault::generator::{self, generate_password};
 use chaveiro_vault::model::{
-    CustomField, CustomValue, FieldKind, ItemType, LoginItem, LoginUri, SshKeyItem, ssh_key_policy,
+    CardItem, CustomField, CustomValue, FieldKind, IdentityItem, ItemType, LoginItem, LoginUri,
+    NoteItem, SshKeyItem, ssh_key_policy,
 };
 use zeroize::Zeroizing;
 
@@ -47,20 +53,253 @@ use super::commands::{
     audit_outcome_of, judge_master_password, logged_out, not_answered, open_vault, vault_event,
 };
 use super::items::{Refusal, find_item, shown_name};
-use super::{PlannedWrite, VaultItem, VaultSshKey, VaultState, WriteError};
+use super::{EditableItem, PlannedWrite, VaultItem, VaultSshKey, VaultState, WriteError};
 use crate::control::Caller;
 use crate::daemon::{DaemonState, OpenVault};
 
+/// A new item a client asked for.
+#[derive(Clone, Copy)]
+pub(crate) enum NewItem<'a> {
+    Login(&'a VaultLogin),
+    Note(&'a VaultNote),
+    Card(&'a VaultCard),
+    Identity(&'a VaultIdentity),
+}
+
+impl NewItem<'_> {
+    fn name(&self) -> &str {
+        match self {
+            Self::Login(item) => &item.name,
+            Self::Note(item) => &item.name,
+            Self::Card(item) => &item.name,
+            Self::Identity(item) => &item.name,
+        }
+    }
+
+    fn fields(&self) -> &[VaultCustomField] {
+        match self {
+            Self::Login(item) => &item.fields,
+            Self::Note(item) => &item.fields,
+            Self::Card(item) => &item.fields,
+            Self::Identity(item) => &item.fields,
+        }
+    }
+
+    /// The item as the vault writes it. The fields were checked before the dialog, so
+    /// this does not fail in practice.
+    fn content(&self) -> Result<EditableItem, WriteError> {
+        Ok(match self {
+            Self::Login(login) => EditableItem::Login(login_of(login)?),
+            Self::Note(note) => EditableItem::Note(NoteItem {
+                name: note.name.clone(),
+                notes: note.notes.as_ref().and_then(secret),
+                fields: custom_fields(&note.fields)?,
+                favorite: note.favorite,
+                folder_id: None,
+            }),
+            Self::Card(card) => EditableItem::Card(CardItem {
+                name: card.name.clone(),
+                notes: card.notes.as_ref().and_then(secret),
+                cardholder_name: card.cardholder_name.as_deref().and_then(text),
+                brand: card.brand.as_deref().and_then(text),
+                number: card.number.as_ref().and_then(secret),
+                exp_month: card.exp_month.as_deref().and_then(text),
+                exp_year: card.exp_year.as_deref().and_then(text),
+                code: card.code.as_ref().and_then(secret),
+                fields: custom_fields(&card.fields)?,
+                favorite: card.favorite,
+                folder_id: None,
+            }),
+            Self::Identity(identity) => {
+                let mut item = IdentityItem {
+                    name: identity.name.clone(),
+                    notes: identity.notes.as_ref().and_then(secret),
+                    fields: custom_fields(&identity.fields)?,
+                    favorite: identity.favorite,
+                    ..IdentityItem::default()
+                };
+                set_identity_fields(&mut item, &identity.identity);
+                EditableItem::Identity(Box::new(item))
+            }
+        })
+    }
+
+    /// What the dialog shows of the new item.
+    fn dialog(&self) -> prompt::Action {
+        match self {
+            Self::Login(login) => {
+                prompt::Action::SaveLogin { new: true, changes: new_login_changes(login) }
+            }
+            Self::Note(note) => {
+                let mut shown = Vec::new();
+                common_new_changes(&mut shown, note.notes.as_ref(), &note.fields, note.favorite);
+                save_item(prompt::ItemKind::SecureNote, true, shown)
+            }
+            Self::Card(card) => {
+                let mut shown = Vec::new();
+                if let Some(brand) = card.brand.as_deref().and_then(text) {
+                    shown.push(prompt::LoginChange::Brand { brand: Some(brand) });
+                }
+                if let Some(number) = &card.number {
+                    shown.extend(number_change(number));
+                }
+                if let Some(expiry) = expiry(card.exp_month.as_deref(), card.exp_year.as_deref()) {
+                    shown.push(prompt::LoginChange::Expiry { expiry: Some(expiry) });
+                }
+                name_set(&mut shown, "cardholder name", card.cardholder_name.as_deref());
+                name_set(&mut shown, "security code", card.code.as_ref().map(SecretText::expose));
+                common_new_changes(&mut shown, card.notes.as_ref(), &card.fields, card.favorite);
+                save_item(prompt::ItemKind::Card, true, shown)
+            }
+            Self::Identity(identity) => {
+                let mut shown = Vec::new();
+                let fields = &identity.identity;
+                if let Some(name) = person_name(&fields.named(), None) {
+                    shown.push(prompt::LoginChange::PersonName { name: Some(name) });
+                }
+                if let Some(email) = fields.email.as_deref().and_then(text) {
+                    shown.push(prompt::LoginChange::Email { email: Some(email) });
+                }
+                for (field, value) in fields.named() {
+                    if value.is_some_and(|value| !value.is_empty())
+                        && let Some(words) = identity_words(field)
+                    {
+                        shown.push(named(words));
+                    }
+                }
+                common_new_changes(
+                    &mut shown,
+                    identity.notes.as_ref(),
+                    &identity.fields,
+                    identity.favorite,
+                );
+                save_item(prompt::ItemKind::Identity, true, shown)
+            }
+        }
+    }
+}
+
+/// The changes to an item a client asked for.
+#[derive(Clone, Copy)]
+pub(crate) enum Changes<'a> {
+    Login(&'a VaultLoginChanges),
+    Note(&'a VaultNoteChanges),
+    Card(&'a VaultCardChanges),
+    Identity(&'a VaultIdentityChanges),
+}
+
+impl Changes<'_> {
+    fn touched(&self) -> Vec<String> {
+        match self {
+            Self::Login(changes) => changes.touched(),
+            Self::Note(changes) => changes.touched(),
+            Self::Card(changes) => changes.touched(),
+            Self::Identity(changes) => changes.touched(),
+        }
+    }
+
+    fn name(&self) -> Option<&String> {
+        match self {
+            Self::Login(changes) => changes.name.as_ref(),
+            Self::Note(changes) => changes.name.as_ref(),
+            Self::Card(changes) => changes.name.as_ref(),
+            Self::Identity(changes) => changes.name.as_ref(),
+        }
+    }
+
+    fn fields(&self) -> (&[VaultCustomField], &[String]) {
+        match self {
+            Self::Login(changes) => (&changes.fields, &changes.remove_fields),
+            Self::Note(changes) => (&changes.fields, &changes.remove_fields),
+            Self::Card(changes) => (&changes.fields, &changes.remove_fields),
+            Self::Identity(changes) => (&changes.fields, &changes.remove_fields),
+        }
+    }
+
+    const fn item_type(&self) -> ItemType {
+        match self {
+            Self::Login(_) => ItemType::Login,
+            Self::Note(_) => ItemType::SecureNote,
+            Self::Card(_) => ItemType::Card,
+            Self::Identity(_) => ItemType::Identity,
+        }
+    }
+
+    /// `current` with the changes made, refused when it is another type than they are for.
+    fn apply(&self, current: EditableItem) -> Result<EditableItem, WriteError> {
+        match (self, current) {
+            (Self::Login(changes), EditableItem::Login(item)) => {
+                apply_changes(item, changes).map(EditableItem::Login)
+            }
+            (Self::Note(changes), EditableItem::Note(item)) => {
+                apply_note_changes(item, changes).map(EditableItem::Note)
+            }
+            (Self::Card(changes), EditableItem::Card(item)) => {
+                apply_card_changes(item, changes).map(EditableItem::Card)
+            }
+            (Self::Identity(changes), EditableItem::Identity(item)) => {
+                apply_identity_changes(*item, changes)
+                    .map(|item| EditableItem::Identity(Box::new(item)))
+            }
+            (changes, other) => Err(WriteError::Refused(format!(
+                "(vault edit): expected {} | received: {}",
+                item_kind(changes.item_type()),
+                item_kind(other.item_type())
+            ))),
+        }
+    }
+
+    /// What the dialog shows of the edit of `found`, which holds `current`.
+    fn dialog(&self, found: Option<&VaultItem>, current: Option<&EditableItem>) -> prompt::Action {
+        let (fields, remove_fields) = self.fields();
+        let mut shown = Vec::new();
+        if let Some(name) = self.name() {
+            shown.push(prompt::LoginChange::Rename { name: name.clone() });
+        }
+        let kind = match self {
+            Self::Login(changes) => {
+                return prompt::Action::SaveLogin {
+                    new: false,
+                    changes: edit_changes(changes, found),
+                };
+            }
+            Self::Note(changes) => {
+                name_changed(&mut shown, "notes", changes.notes.is_some());
+                prompt::ItemKind::SecureNote
+            }
+            Self::Card(changes) => {
+                card_edit_changes(&mut shown, changes, current);
+                prompt::ItemKind::Card
+            }
+            Self::Identity(changes) => {
+                identity_edit_changes(&mut shown, changes, current);
+                prompt::ItemKind::Identity
+            }
+        };
+        let favorite = match self {
+            Self::Note(changes) => changes.favorite,
+            Self::Card(changes) => changes.favorite,
+            Self::Identity(changes) => changes.favorite,
+            Self::Login(_) => None,
+        };
+        field_changes(&mut shown, fields, remove_fields, found);
+        favorite_change(&mut shown, favorite);
+        save_item(kind, false, shown)
+    }
+}
+
 /// One write a client asked for.
-enum Wanted<'a> {
-    Create(&'a VaultLogin),
-    Edit { item: &'a str, changes: &'a VaultLoginChanges },
+pub(crate) enum Wanted<'a> {
+    Create(NewItem<'a>),
+    Edit { item: &'a str, changes: Changes<'a> },
     Trash { item: &'a str },
+    Restore { item: &'a str },
 }
 
 impl Wanted<'_> {
     const EDIT_OPERATION: &'static str = "vault edit";
     const TRASH_OPERATION: &'static str = "vault rm";
+    const RESTORE_OPERATION: &'static str = "vault restore";
 
     /// The command line's name for it, which error messages start with.
     const fn operation(&self) -> &'static str {
@@ -68,29 +307,268 @@ impl Wanted<'_> {
             Self::Create(_) => "vault add",
             Self::Edit { .. } => Self::EDIT_OPERATION,
             Self::Trash { .. } => Self::TRASH_OPERATION,
+            Self::Restore { .. } => Self::RESTORE_OPERATION,
         }
     }
 
-    /// What the audit log records as its purpose: `create`, `edit <fields>`, `trash`.
+    /// What the audit log records as its purpose: `create`, `create card`, `edit
+    /// <fields>`, `trash`, `restore`.
     fn purpose(&self) -> String {
         match self {
-            Self::Create(_) => "create".to_owned(),
+            Self::Create(NewItem::Login(_)) => "create".to_owned(),
+            Self::Create(NewItem::Note(_)) => "create note".to_owned(),
+            Self::Create(NewItem::Card(_)) => "create card".to_owned(),
+            Self::Create(NewItem::Identity(_)) => "create identity".to_owned(),
             Self::Edit { changes, .. } => format!("edit {}", changes.touched().join(", ")),
             Self::Trash { .. } => "trash".to_owned(),
+            Self::Restore { .. } => "restore".to_owned(),
         }
     }
 
-    /// What the dialog asks to do. `found` is the item an edit changes, as listed.
-    fn action(&self, found: Option<&VaultItem>) -> prompt::Action {
+    /// What the dialog asks to do. `found` is the item an edit changes, as listed, and
+    /// `current` its content.
+    fn action(&self, found: Option<&VaultItem>, current: Option<&EditableItem>) -> prompt::Action {
         match self {
-            Self::Create(login) => {
-                prompt::Action::SaveLogin { new: true, changes: new_login_changes(login) }
-            }
-            Self::Edit { changes, .. } => {
-                prompt::Action::SaveLogin { new: false, changes: edit_changes(changes, found) }
-            }
+            Self::Create(new) => new.dialog(),
+            Self::Edit { changes, .. } => changes.dialog(found, current),
             Self::Trash { .. } => prompt::Action::TrashItem,
+            Self::Restore { .. } => prompt::Action::RestoreItem,
         }
+    }
+
+    /// The item types it may be about.
+    fn types(&self) -> &'static [ItemType] {
+        match self {
+            Self::Create(_) => &[],
+            Self::Edit { changes, .. } => match changes.item_type() {
+                ItemType::SecureNote => &[ItemType::SecureNote],
+                ItemType::Card => &[ItemType::Card],
+                ItemType::Identity => &[ItemType::Identity],
+                _ => &[ItemType::Login],
+            },
+            Self::Trash { .. } | Self::Restore { .. } => WRITTEN_TYPES,
+        }
+    }
+}
+
+/// The item types the daemon writes: the ones it moves to the trash and brings back.
+const WRITTEN_TYPES: &[ItemType] =
+    &[ItemType::Login, ItemType::SecureNote, ItemType::Card, ItemType::Identity, ItemType::SshKey];
+
+/// The item types whose content the daemon edits.
+const EDITED_TYPES: &[ItemType] =
+    &[ItemType::Login, ItemType::SecureNote, ItemType::Card, ItemType::Identity];
+
+/// A save of an item of `kind`, for the dialog.
+const fn save_item(
+    kind: prompt::ItemKind,
+    new: bool,
+    changes: Vec<prompt::LoginChange>,
+) -> prompt::Action {
+    prompt::Action::SaveItem { kind, new, changes }
+}
+
+/// Names `what` when `value` holds something.
+fn name_set(shown: &mut Vec<prompt::LoginChange>, what: &str, value: Option<&str>) {
+    name_changed(shown, what, value.is_some_and(|value| !value.is_empty()));
+}
+
+/// Names `what` when `changed`.
+fn name_changed(shown: &mut Vec<prompt::LoginChange>, what: &str, changed: bool) {
+    if changed {
+        shown.push(named(what));
+    }
+}
+
+/// The notes, custom fields and favorite of a new item, by name, as for a new login.
+fn common_new_changes(
+    shown: &mut Vec<prompt::LoginChange>,
+    notes: Option<&SecretText>,
+    fields: &[VaultCustomField],
+    favorite: bool,
+) {
+    name_set(shown, "notes", notes.map(SecretText::expose));
+    for field in fields {
+        shown.push(named(&format!("{} {}", kind_words(field, None), field.name)));
+    }
+    name_changed(shown, "favorite", favorite);
+}
+
+/// What the dialog shows of a card number: its last four ASCII digits, or its name alone
+/// when it has too few digits to show four without showing most of it. An empty number
+/// removes it. Counts and reads the digits in place: no copy of the whole number is made
+/// outside the zeroizing text it comes in.
+fn number_change(number: &SecretText) -> Option<prompt::LoginChange> {
+    let text = number.expose();
+    if text.trim().is_empty() {
+        return Some(prompt::LoginChange::CardNumber { last_four: None });
+    }
+    if text.bytes().filter(u8::is_ascii_digit).count() < 8 {
+        return Some(named("card number"));
+    }
+    // ASCII digits are single bytes in UTF-8 and never part of a longer character.
+    let reversed: String =
+        text.bytes().rev().filter(u8::is_ascii_digit).take(4).map(char::from).collect();
+    Some(prompt::LoginChange::CardNumber { last_four: Some(reversed.chars().rev().collect()) })
+}
+
+/// A card's expiry as the dialog shows it, `03/2031`, with `?` for an unknown half;
+/// `None` when both are unknown.
+fn expiry(month: Option<&str>, year: Option<&str>) -> Option<String> {
+    let month = month.map(str::trim).filter(|month| !month.is_empty());
+    let year = year.map(str::trim).filter(|year| !year.is_empty());
+    if month.is_none() && year.is_none() {
+        return None;
+    }
+    let month = month.map_or_else(
+        || "?".to_owned(),
+        |month| match month.parse::<u8>() {
+            Ok(number) => format!("{number:02}"),
+            Err(_) => month.to_owned(),
+        },
+    );
+    Some(format!("{month}/{}", year.unwrap_or("?")))
+}
+
+/// The title, first, middle and last name of an identity as one name, from `named`
+/// (the new values) over `current`; `None` when none is set.
+fn person_name(
+    named: &[(&'static str, Option<&str>)],
+    current: Option<&IdentityItem>,
+) -> Option<String> {
+    let current = current.map(IdentityItem::wire_fields);
+    let parts: Vec<&str> = [
+        ("title", "title"),
+        ("first_name", "firstName"),
+        ("middle_name", "middleName"),
+        ("last_name", "lastName"),
+    ]
+    .iter()
+    .filter_map(|(field, wire)| {
+        let new = named.iter().find(|(name, _)| name == field).and_then(|(_, value)| *value);
+        let old = current
+            .as_ref()
+            .and_then(|current| current.iter().find(|(name, _)| name == wire))
+            .and_then(|(_, value)| *value);
+        new.or(old).map(str::trim).filter(|part| !part.is_empty())
+    })
+    .collect();
+    (!parts.is_empty()).then(|| parts.join(" "))
+}
+
+/// How the dialog names an identity field it does not show; `None` for the ones it shows
+/// on lines of their own.
+fn identity_words(field: &str) -> Option<&'static str> {
+    Some(match field {
+        "ssn" => "SSN",
+        "passport_number" => "passport number",
+        "license_number" => "licence number",
+        "username" => "user name",
+        "address1" => "address line 1",
+        "address2" => "address line 2",
+        "address3" => "address line 3",
+        "city" => "city",
+        "state" => "state",
+        "postal_code" => "postal code",
+        "country" => "country",
+        "company" => "company",
+        "phone" => "phone",
+        _ => return None,
+    })
+}
+
+/// The dialog's lines for an edit of a card that holds `current`: the brand, the number's
+/// last digits and the expiry as they will be, the rest by name.
+fn card_edit_changes(
+    shown: &mut Vec<prompt::LoginChange>,
+    changes: &VaultCardChanges,
+    current: Option<&EditableItem>,
+) {
+    let current = match current {
+        Some(EditableItem::Card(card)) => Some(card),
+        _ => None,
+    };
+    if let Some(brand) = &changes.brand {
+        shown.push(prompt::LoginChange::Brand { brand: text(brand) });
+    }
+    if let Some(number) = &changes.number {
+        shown.extend(number_change(number));
+    }
+    if changes.exp_month.is_some() || changes.exp_year.is_some() {
+        let pick = |new: &Option<String>, old: Option<&Option<String>>| match new {
+            Some(new) => Some(new.clone()),
+            None => old.and_then(Clone::clone),
+        };
+        let month = pick(&changes.exp_month, current.map(|card| &card.exp_month));
+        let year = pick(&changes.exp_year, current.map(|card| &card.exp_year));
+        shown.push(prompt::LoginChange::Expiry {
+            expiry: expiry(month.as_deref(), year.as_deref()),
+        });
+    }
+    name_changed(shown, "cardholder name", changes.cardholder_name.is_some());
+    name_changed(shown, "security code", changes.code.is_some());
+    name_changed(shown, "notes", changes.notes.is_some());
+}
+
+/// The dialog's lines for an edit of an identity that holds `current`: the name and email
+/// as they will be, the rest by name.
+fn identity_edit_changes(
+    shown: &mut Vec<prompt::LoginChange>,
+    changes: &VaultIdentityChanges,
+    current: Option<&EditableItem>,
+) {
+    let current = match current {
+        Some(EditableItem::Identity(identity)) => Some(&**identity),
+        _ => None,
+    };
+    let named_now = changes.identity.named();
+    let name_parts = ["title", "first_name", "middle_name", "last_name"];
+    if named_now.iter().any(|(field, value)| value.is_some() && name_parts.contains(field)) {
+        shown.push(prompt::LoginChange::PersonName { name: person_name(&named_now, current) });
+    }
+    if let Some(email) = &changes.identity.email {
+        shown.push(prompt::LoginChange::Email { email: text(email) });
+    }
+    for (field, value) in named_now {
+        if value.is_some()
+            && let Some(words) = identity_words(field)
+        {
+            shown.push(named(words));
+        }
+    }
+    name_changed(shown, "notes", changes.notes.is_some());
+}
+
+/// The dialog's lines for custom fields set and removed on `found`, as for a login.
+fn field_changes(
+    shown: &mut Vec<prompt::LoginChange>,
+    fields: &[VaultCustomField],
+    remove_fields: &[String],
+    found: Option<&VaultItem>,
+) {
+    let kind_of = |name: &str| {
+        found
+            .and_then(|item| item.custom_fields.iter().find(|field| field.name == name))
+            .map(|field| field.kind)
+    };
+    for field in fields {
+        let old = kind_of(&field.name);
+        if let Some(change) = kind_change(field, old) {
+            shown.push(change);
+        }
+        shown.push(named(&format!("{} {}", kind_words(field, old), field.name)));
+    }
+    for name in remove_fields {
+        shown.push(named(&format!("removal of field {name}")));
+    }
+}
+
+/// The dialog's line for a change of favorite.
+fn favorite_change(shown: &mut Vec<prompt::LoginChange>, favorite: Option<bool>) {
+    match favorite {
+        Some(true) => shown.push(named("favorite")),
+        Some(false) => shown.push(named("no longer a favorite")),
+        None => {}
     }
 }
 
@@ -162,26 +640,8 @@ fn edit_changes(
             shown.push(named(what));
         }
     }
-    let kind_of = |name: &str| {
-        found
-            .and_then(|item| item.custom_fields.iter().find(|field| field.name == name))
-            .map(|field| field.kind)
-    };
-    for field in &changes.fields {
-        let old = kind_of(&field.name);
-        if let Some(change) = kind_change(field, old) {
-            shown.push(change);
-        }
-        shown.push(named(&format!("{} {}", kind_words(field, old), field.name)));
-    }
-    for name in &changes.remove_fields {
-        shown.push(named(&format!("removal of field {name}")));
-    }
-    match changes.favorite {
-        Some(true) => shown.push(named("favorite")),
-        Some(false) => shown.push(named("no longer a favorite")),
-        None => {}
-    }
+    field_changes(&mut shown, &changes.fields, &changes.remove_fields, found);
+    favorite_change(&mut shown, changes.favorite);
     shown
 }
 
@@ -315,7 +775,7 @@ pub(crate) fn create(
     caller: &Caller<'_>,
     login: &VaultLogin,
 ) -> Result<VaultWritten, ControlError> {
-    carry_out(state, caller, &Wanted::Create(login))
+    carry_out(state, caller, &Wanted::Create(NewItem::Login(login)))
 }
 
 /// Answers `vault-edit-login`.
@@ -325,7 +785,7 @@ pub(crate) fn edit(
     item: &str,
     changes: &VaultLoginChanges,
 ) -> Result<VaultWritten, ControlError> {
-    carry_out(state, caller, &Wanted::Edit { item, changes })
+    carry_out(state, caller, &Wanted::Edit { item, changes: Changes::Login(changes) })
 }
 
 /// Answers `vault-trash`.
@@ -335,6 +795,35 @@ pub(crate) fn trash(
     item: &str,
 ) -> Result<VaultWritten, ControlError> {
     carry_out(state, caller, &Wanted::Trash { item })
+}
+
+/// Answers `vault-restore`: brings `item`, looked up among the trashed items, back. The
+/// key list is rebuilt after, so a restored SSH key item is served again.
+pub(crate) fn restore(
+    state: &DaemonState,
+    caller: &Caller<'_>,
+    item: &str,
+) -> Result<VaultWritten, ControlError> {
+    carry_out(state, caller, &Wanted::Restore { item })
+}
+
+/// Answers `vault-create-note`, `vault-create-card` and `vault-create-identity`.
+pub(crate) fn create_item(
+    state: &DaemonState,
+    caller: &Caller<'_>,
+    new: NewItem<'_>,
+) -> Result<VaultWritten, ControlError> {
+    carry_out(state, caller, &Wanted::Create(new))
+}
+
+/// Answers `vault-edit-note`, `vault-edit-card` and `vault-edit-identity`.
+pub(crate) fn edit_item(
+    state: &DaemonState,
+    caller: &Caller<'_>,
+    item: &str,
+    changes: Changes<'_>,
+) -> Result<VaultWritten, ControlError> {
+    carry_out(state, caller, &Wanted::Edit { item, changes })
 }
 
 /// Answers `vault-generate-password`: a password made to `rules` from the system's
@@ -383,7 +872,8 @@ pub(crate) fn create_ssh_key(
         .map_err(|refusal| refuse(&target, refusal))?;
     if let Prepared::Imported(key) = &prepared {
         target.purpose = format!("create ssh-key {}", key.fingerprint());
-        check_key_new(operation, state, vault, key).map_err(|refusal| refuse(&target, refusal))?;
+        check_key_new(operation, state, vault, key.public_key(), None)
+            .map_err(|refusal| refuse(&target, refusal))?;
     }
     let action = prompt::Action::SaveSshKey {
         algorithm: prepared.algorithm().to_owned(),
@@ -417,7 +907,7 @@ pub(crate) fn create_ssh_key(
     };
     check_name_free(operation, &name, &vault.service.ssh_keys(), &state.config_in_effect())
         .map_err(refuse_approved)?;
-    check_key_new(operation, state, vault, &key).map_err(refuse_approved)?;
+    check_key_new(operation, state, vault, key.public_key(), None).map_err(refuse_approved)?;
     let (public_key, fingerprint) = (key.public_key().to_owned(), key.fingerprint().to_owned());
     let algorithm = key.algorithm().to_owned();
     // Wiped when dropped, once the write is sent.
@@ -651,16 +1141,17 @@ fn check_name_free(
     Ok(())
 }
 
-/// Refuses `key` when the vault or the agent holds it already, naming who holds it: an
-/// SSH key item, compared by its public key, or by fingerprint when that does not parse,
-/// or a key the agent serves from a file.
+/// Refuses the key of `public_key` when the vault or the agent holds it already, naming
+/// who holds it: an SSH key item other than `except_id`, compared by its public key, or by
+/// fingerprint when that does not parse, or a key the agent serves from a file.
 fn check_key_new(
     operation: &str,
     state: &DaemonState,
     vault: &OpenVault,
-    key: &NewKey,
+    public_key: &str,
+    except_id: Option<&str>,
 ) -> Result<(), Refusal> {
-    let public = PublicKeyInfo::from_openssh_line(key.public_key())
+    let public = PublicKeyInfo::from_openssh_line(public_key)
         .map_err(|error| Refusal::new("invalid-key", format!("({operation}) {error}")))?;
     let items =
         vault.service.items().map_err(|error| Refusal::new("unavailable", error.to_string()))?;
@@ -674,6 +1165,9 @@ fn check_key_new(
         ))
     };
     for held in vault.service.ssh_keys() {
+        if except_id == Some(held.id.as_str()) {
+            continue;
+        }
         let same = match held.public_key.as_deref().map(PublicKeyInfo::from_openssh_line) {
             Some(Ok(other)) => other.blob == public.blob,
             // An item whose public key does not parse still says its fingerprint.
@@ -696,6 +1190,81 @@ fn check_key_new(
         );
     }
     Ok(())
+}
+
+/// The trashed SSH key item `id` as a restore would serve it again, refused when it has no
+/// public key the agent reads: the dialog has to show which key comes back.
+fn restored_ssh_key(
+    operation: &str,
+    vault: &OpenVault,
+    id: &str,
+) -> Result<(VaultSshKey, PublicKeyInfo), Refusal> {
+    let key = vault
+        .service
+        .trashed_ssh_key(id)
+        .map_err(|error| Refusal::new("unavailable", error.to_string()))?
+        .ok_or_else(|| {
+            Refusal::new(
+                "unknown-item",
+                format!("({operation}): expected an SSH key item in the trash | received: {id}"),
+            )
+        })?;
+    let public = key
+        .public_key
+        .as_deref()
+        .map(PublicKeyInfo::from_openssh_line)
+        .transpose()
+        .map_err(|error| Refusal::new("invalid-key", format!("({operation}) {error}")))?
+        .ok_or_else(|| {
+            Refusal::new(
+                "invalid-key",
+                format!(
+                    "({operation} {:?}): expected a public key to show | received: none",
+                    key.name
+                ),
+            )
+        })?;
+    Ok((key, public))
+}
+
+/// Refuses to restore SSH key item `key` when it would come back beside a key the agent
+/// serves: an SSH key item of the same name, which `item = "<name>"` entries could no
+/// longer tell apart, or the same key held by another item or a key file, which `ssh`
+/// could reach only once and whose entry's tightening the restored copy could slip past.
+/// An entry that names the trashed item itself is no conflict: it tightens it once back.
+fn check_restored_key_free(
+    operation: &str,
+    state: &DaemonState,
+    vault: &OpenVault,
+    key: &VaultSshKey,
+) -> Result<(), Refusal> {
+    let live = vault.service.ssh_keys();
+    if let Some(existing) = live.iter().find(|held| held.name == key.name && held.id != key.id) {
+        return Err(Refusal::new(
+            "name-taken",
+            format!(
+                "({operation}): expected a name no SSH key item has | received: {:?}, the name \
+                 of item {}; rename or trash that item first",
+                key.name, existing.id
+            ),
+        ));
+    }
+    let public_key = key.public_key.as_deref().unwrap_or_default();
+    check_key_new(operation, state, vault, public_key, Some(&key.id))
+}
+
+/// What the dialog shows to restore SSH key item `key`: its type, fingerprint and the
+/// policy it will be served with, as a new key's dialog shows them.
+fn restore_ssh_key_action(
+    key: &VaultSshKey,
+    public: &PublicKeyInfo,
+    config: &Config,
+) -> prompt::Action {
+    prompt::Action::RestoreSshKey {
+        algorithm: public.algorithm.clone(),
+        fingerprint: public.fingerprint.clone(),
+        policy: dialog_policy(&super::served_policy(key, config)),
+    }
 }
 
 /// The policy the dialog shows: every setting of `policy`, the key's effective policy,
@@ -751,8 +1320,10 @@ fn carry_out(
     // The item as the request names it, until it is found.
     let asked = Target {
         name: match wanted {
-            Wanted::Create(login) => login.name.clone(),
-            Wanted::Edit { item, .. } | Wanted::Trash { item } => (*item).to_owned(),
+            Wanted::Create(new) => new.name().to_owned(),
+            Wanted::Edit { item, .. } | Wanted::Trash { item } | Wanted::Restore { item } => {
+                (*item).to_owned()
+            }
         },
         id: None,
         purpose: wanted.purpose(),
@@ -760,14 +1331,18 @@ fn carry_out(
     check_unlocked(vault).map_err(|refusal| refuse(&asked, refusal))?;
 
     let (target, action) = match wanted {
-        Wanted::Create(login) => {
-            check_new_login(login).map_err(|refusal| refuse(&asked, refusal))?;
-            (asked, wanted.action(None))
+        Wanted::Create(new) => {
+            check_new_item(new).map_err(|refusal| refuse(&asked, refusal))?;
+            (asked, wanted.action(None, None))
         }
-        Wanted::Edit { item, .. } | Wanted::Trash { item } => {
-            let items = vault
-                .service
-                .items()
+        Wanted::Edit { item, .. } | Wanted::Trash { item } | Wanted::Restore { item } => {
+            // A restore looks among the trashed items only, every other write outside them.
+            let items = if matches!(wanted, Wanted::Restore { .. }) {
+                vault.service.trashed_items()
+            } else {
+                vault.service.items()
+            };
+            let items = items
                 .map_err(|error| refuse(&asked, Refusal::new("unavailable", error.to_string())))?;
             let found = find_item(&items, item).map_err(|refusal| refuse(&asked, refusal))?;
             let target = Target {
@@ -775,11 +1350,13 @@ fn carry_out(
                 id: Some(found.id.clone()),
                 purpose: asked.purpose,
             };
-            check_login(found, wanted).map_err(|refusal| refuse(&target, refusal))?;
+            check_type(found, wanted).map_err(|refusal| refuse(&target, refusal))?;
+            let mut current = None;
             if let Wanted::Edit { changes, .. } = wanted {
-                check_changes(found, changes).map_err(|refusal| refuse(&target, refusal))?;
-                // The content an edit starts from has to read back as it is stored.
-                vault.service.check_readable_login(&found.id).map_err(|error| {
+                check_changes(found, *changes).map_err(|refusal| refuse(&target, refusal))?;
+                // The content an edit starts from has to read back as it is stored. Read
+                // now, it also gives the dialog what an edit leaves as it is.
+                current = Some(vault.service.editable_item(&found.id).map_err(|error| {
                     refuse(
                         &target,
                         Refusal::new(
@@ -787,26 +1364,57 @@ fn carry_out(
                             format!("(vault edit {:?}): {error}", shown_name(found)),
                         ),
                     )
-                })?;
+                })?);
             }
-            (target, wanted.action(Some(found)))
+            let mut action = wanted.action(Some(found), current.as_ref());
+            // Wiped now: the write reads the item again when it starts.
+            drop(current);
+            // A restored SSH key is served again at once, under the policy it carries: the
+            // dialog shows which key and that policy, as for a new key, and a key that
+            // would come back beside one the agent serves is refused first.
+            if matches!(wanted, Wanted::Restore { .. }) && found.item_type == ItemType::SshKey {
+                let operation = wanted.operation();
+                let (key, public) = restored_ssh_key(operation, vault, &found.id)
+                    .map_err(|refusal| refuse(&target, refusal))?;
+                check_restored_key_free(operation, state, vault, &key)
+                    .map_err(|refusal| refuse(&target, refusal))?;
+                action = restore_ssh_key_action(&key, &public, &state.config_in_effect());
+            }
+            (target, action)
         }
     };
+    let restores_a_key = matches!(action, prompt::Action::RestoreSshKey { .. });
 
     let approval = approve(state, vault, caller, wanted.operation(), action, &target)?;
 
     let id = target.id.as_deref().unwrap_or_default();
+    // Checked again: a sync, a reload or another write may have come while the dialog was
+    // open, bringing an item of that name or a key that is this one.
+    if restores_a_key {
+        let operation = wanted.operation();
+        restored_ssh_key(operation, vault, id)
+            .and_then(|(key, _)| check_restored_key_free(operation, state, vault, &key))
+            .map_err(|refusal| {
+                state.audit.record(AuditEvent {
+                    reason: Some(refusal.reason.to_owned()),
+                    approval: Some(approval.to_owned()),
+                    ..write_event(caller, AuditOutcome::Refused, &target)
+                });
+                refusal.error.with_reason(refusal.reason)
+            })?;
+    }
     let written = match wanted {
-        Wanted::Create(login) => {
+        Wanted::Create(new) => {
             // Wiped when dropped, once the write is sent. The fields were checked before
             // the dialog, so building the item does not fail in practice.
-            login_of(login).and_then(|item| vault.service.write(&PlannedWrite::Create(&item)))
+            new.content().and_then(|item| vault.service.write(&PlannedWrite::Create(&item)))
         }
         Wanted::Edit { changes, .. } => {
-            let change = |item: LoginItem| apply_changes(item, changes);
+            let change = |item: EditableItem| changes.apply(item);
             vault.service.write(&PlannedWrite::Edit { id, change: &change })
         }
         Wanted::Trash { .. } => vault.service.write(&PlannedWrite::Trash { id }),
+        Wanted::Restore { .. } => vault.service.write(&PlannedWrite::Restore { id }),
     };
     let written = match written {
         Ok(written) => written,
@@ -820,11 +1428,12 @@ fn carry_out(
             return Err(failure.with_reason(reason));
         }
     };
-    // The answer and the key list show what the sync after the write brought.
+    // The answer and the key list show what the sync after the write brought: a restored
+    // SSH key item is served again.
     state.rebuild_keys();
     let name = match wanted {
-        Wanted::Edit { changes, .. } => changes.name.clone().unwrap_or(target.name),
-        Wanted::Create(_) | Wanted::Trash { .. } => target.name,
+        Wanted::Edit { changes, .. } => changes.name().cloned().unwrap_or(target.name),
+        Wanted::Create(_) | Wanted::Trash { .. } | Wanted::Restore { .. } => target.name,
     };
     let done = Target { name, id: Some(written.item_id.clone()), purpose: target.purpose };
     state.audit.record(AuditEvent {
@@ -861,16 +1470,23 @@ fn check_unlocked(vault: &OpenVault) -> Result<(), Refusal> {
     }
 }
 
-/// Refuses a new login no client would save: no name, a custom field without a name.
-fn check_new_login(login: &VaultLogin) -> Result<(), Refusal> {
-    if login.name.trim().is_empty() {
+/// Refuses a new item no client would save: no name, a custom field without a name or of
+/// a kind no write makes.
+fn check_new_item(new: &NewItem<'_>) -> Result<(), Refusal> {
+    if new.name().trim().is_empty() {
+        let kind = match new {
+            NewItem::Login(_) => "login",
+            NewItem::Note(_) => "secure note",
+            NewItem::Card(_) => "card",
+            NewItem::Identity(_) => "identity",
+        };
         return Err(Refusal::new(
             "invalid-item",
-            "(item name): expected a name for the new login | received: an empty one".to_owned(),
+            format!("(item name): expected a name for the new {kind} | received: an empty one"),
         ));
     }
-    check_field_names(&login.fields)?;
-    check_field_kinds(&login.fields, "vault add")
+    check_field_names(new.fields())?;
+    check_field_kinds(new.fields(), "vault add")
 }
 
 fn check_field_names(fields: &[VaultCustomField]) -> Result<(), Refusal> {
@@ -886,44 +1502,84 @@ fn check_field_names(fields: &[VaultCustomField]) -> Result<(), Refusal> {
     }
 }
 
-/// Refuses an item this client does not write: one that is not a login, except an SSH key
-/// item going to the trash, and one the account would refuse to write: an organization's
-/// item, an account or item format this client does not write.
-fn check_login(item: &VaultItem, wanted: &Wanted<'_>) -> Result<(), Refusal> {
-    refusal_of(item, wanted.operation(), matches!(wanted, Wanted::Trash { .. }))
+/// Refuses an item this write is not for: an edit of another type than its changes are
+/// for, a trash or restore of a type the daemon does not write, and one the account would
+/// refuse to write: an organization's item, an account or item format this client does
+/// not write, an item in the trash or, for a restore, outside it.
+fn check_type(item: &VaultItem, wanted: &Wanted<'_>) -> Result<(), Refusal> {
+    let refusal = match wanted {
+        Wanted::Create(_) => &None,
+        Wanted::Edit { .. } => &item.edit_refusal,
+        Wanted::Trash { .. } => &item.trash_refusal,
+        Wanted::Restore { .. } => &item.restore_refusal,
+    };
+    refusal_of(item, wanted.operation(), wanted.types(), refusal.as_deref())
 }
 
-/// Why an edit (`trash` false) or a trash of `item` would be refused before the dialog, as
-/// [`check_login`] refuses it, for the item listing; `None` when it would not be.
+/// Why an edit or a trash of `item` would be refused before the dialog, as [`check_type`]
+/// refuses it, for the item listing; `None` when it would not be. The edit is a login's: the
+/// window's editor edits logins, and reads no refusal as leave to open an item in it.
 pub(super) fn listed_refusals(item: &VaultItem) -> (Option<String>, Option<String>) {
     let message = |checked: Result<(), Refusal>| checked.err().map(|refusal| refusal.error.message);
     (
-        message(refusal_of(item, Wanted::EDIT_OPERATION, false)),
-        message(refusal_of(item, Wanted::TRASH_OPERATION, true)),
+        message(refusal_of(
+            item,
+            Wanted::EDIT_OPERATION,
+            &[ItemType::Login],
+            item.edit_refusal.as_deref(),
+        )),
+        message(refusal_of(
+            item,
+            Wanted::TRASH_OPERATION,
+            WRITTEN_TYPES,
+            item.trash_refusal.as_deref(),
+        )),
     )
 }
 
-/// The checks of [`check_login`] for `operation`, a trash when `trash` is set.
-fn refusal_of(item: &VaultItem, operation: &str, trash: bool) -> Result<(), Refusal> {
-    let trashed_key = item.item_type == ItemType::SshKey && trash;
-    if item.item_type != ItemType::Login && !trashed_key {
+/// The checks of [`check_type`] for `operation` on an item of one of `types`, with the
+/// account's `refusal` of the item.
+fn refusal_of(
+    item: &VaultItem,
+    operation: &str,
+    types: &[ItemType],
+    refusal: Option<&str>,
+) -> Result<(), Refusal> {
+    if !types.is_empty() && !types.contains(&item.item_type) {
+        // The reason a login edit always gave stays its own.
+        let reason = if types == [ItemType::Login] { "not-a-login" } else { "wrong-type" };
+        let editable = EDITED_TYPES.contains(&item.item_type);
+        let hint = if editable {
+            "; edit it with the options of its type"
+        } else {
+            "; change other kinds in the web vault"
+        };
+        let expected: Vec<String> = types.iter().map(|kind| item_kind(*kind)).collect();
         return Err(Refusal::new(
-            "not-a-login",
+            reason,
             format!(
-                "({operation} {:?}): expected a login item | received: {}; edit other kinds in \
-                 the web vault",
+                "({operation} {:?}): expected {} item | received: {}{hint}",
                 shown_name(item),
+                join_or(&expected),
                 item_kind(item.item_type)
             ),
         ));
     }
-    let refusal = if trash { &item.trash_refusal } else { &item.edit_refusal };
     match refusal {
         Some(refusal) => Err(Refusal::new(
             "refused",
             format!("({operation} {:?}): {refusal}; change it in the web vault", shown_name(item)),
         )),
         None => Ok(()),
+    }
+}
+
+/// `words` joined as a list read out: `a`, `a or b`, `a, b or c`.
+fn join_or(words: &[String]) -> String {
+    match words {
+        [] => String::new(),
+        [only] => only.clone(),
+        [rest @ .., last] => format!("{} or {last}", rest.join(", ")),
     }
 }
 
@@ -944,8 +1600,9 @@ fn item_kind(item_type: ItemType) -> String {
 
 /// Refuses an edit that changes nothing, that empties the name, or that removes a custom
 /// field the item does not have.
-fn check_changes(item: &VaultItem, changes: &VaultLoginChanges) -> Result<(), Refusal> {
+fn check_changes(item: &VaultItem, changes: Changes<'_>) -> Result<(), Refusal> {
     let name = shown_name(item);
+    let (fields, remove_fields) = changes.fields();
     if changes.touched().is_empty() {
         return Err(Refusal::new(
             "nothing-to-change",
@@ -954,15 +1611,15 @@ fn check_changes(item: &VaultItem, changes: &VaultLoginChanges) -> Result<(), Re
             ),
         ));
     }
-    if changes.name.as_deref().is_some_and(|new| new.trim().is_empty()) {
+    if changes.name().is_some_and(|new| new.trim().is_empty()) {
         return Err(Refusal::new(
             "invalid-item",
             format!("(vault edit {name:?}): expected a new name | received: an empty one"),
         ));
     }
-    check_field_names(&changes.fields)?;
-    check_field_kinds(&changes.fields, &format!("vault edit {name:?}"))?;
-    for field in &changes.fields {
+    check_field_names(fields)?;
+    check_field_kinds(fields, &format!("vault edit {name:?}"))?;
+    for field in fields {
         let Some(old) = item.custom_fields.iter().find(|old| old.name == field.name) else {
             continue;
         };
@@ -995,9 +1652,7 @@ fn check_changes(item: &VaultItem, changes: &VaultLoginChanges) -> Result<(), Re
         .filter(|field| field.kind != FieldKind::Linked)
         .map(|field| field.name.as_str())
         .collect();
-    if let Some(missing) =
-        changes.remove_fields.iter().find(|asked| !known.contains(&asked.as_str()))
-    {
+    if let Some(missing) = remove_fields.iter().find(|asked| !known.contains(&asked.as_str())) {
         let known: Vec<String> = known.iter().map(|name| format!("{name:?}")).collect();
         return Err(Refusal::new(
             "unknown-field",
@@ -1207,14 +1862,21 @@ fn apply_changes(
     mut item: LoginItem,
     changes: &VaultLoginChanges,
 ) -> Result<LoginItem, WriteError> {
-    if let Some(name) = &changes.name {
-        if name.trim().is_empty() {
-            return Err(WriteError::Refused(
-                "(item name): expected a new name | received: an empty one".to_owned(),
-            ));
-        }
-        item.name.clone_from(name);
-    }
+    apply_common(
+        Common {
+            name: &mut item.name,
+            notes: &mut item.notes,
+            favorite: &mut item.favorite,
+            fields: &mut item.fields,
+        },
+        CommonChanges {
+            name: changes.name.as_ref(),
+            notes: changes.notes.as_ref(),
+            favorite: changes.favorite,
+            fields: &changes.fields,
+            remove_fields: &changes.remove_fields,
+        },
+    )?;
     if let Some(username) = &changes.username {
         item.username = text(username);
     }
@@ -1224,20 +1886,50 @@ fn apply_changes(
     if let Some(totp) = &changes.totp {
         item.totp = secret(totp);
     }
-    if let Some(notes) = &changes.notes {
-        item.notes = secret(notes);
-    }
     if let Some(uris) = &changes.uris {
         item.uris = uris_of(uris, &item.uris);
     }
+    Ok(item)
+}
+
+/// The parts every item type has, to change in place.
+struct Common<'a> {
+    name: &'a mut String,
+    notes: &'a mut Option<Zeroizing<String>>,
+    favorite: &'a mut bool,
+    fields: &'a mut Vec<CustomField>,
+}
+
+/// The changes every item type takes.
+struct CommonChanges<'a> {
+    name: Option<&'a String>,
+    notes: Option<&'a SecretText>,
+    favorite: Option<bool>,
+    fields: &'a [VaultCustomField],
+    remove_fields: &'a [String],
+}
+
+/// Makes `changes` to `item`, as [`apply_changes`] describes for a login.
+fn apply_common(item: Common<'_>, changes: CommonChanges<'_>) -> Result<(), WriteError> {
+    if let Some(name) = changes.name {
+        if name.trim().is_empty() {
+            return Err(WriteError::Refused(
+                "(item name): expected a new name | received: an empty one".to_owned(),
+            ));
+        }
+        item.name.clone_from(name);
+    }
+    if let Some(notes) = changes.notes {
+        *item.notes = secret(notes);
+    }
     if let Some(favorite) = changes.favorite {
-        item.favorite = favorite;
+        *item.favorite = favorite;
     }
     item.fields.retain(|field| {
         matches!(field.value, CustomValue::Linked(_))
             || !changes.remove_fields.iter().any(|name| field.is_named(name))
     });
-    for field in &changes.fields {
+    for field in changes.fields {
         let holds_a_value = |old: &&mut CustomField| {
             old.is_named(&field.name) && !matches!(old.value, CustomValue::Linked(_))
         };
@@ -1246,7 +1938,129 @@ fn apply_changes(
             None => item.fields.push(custom_field(field)?),
         }
     }
+    Ok(())
+}
+
+/// New custom fields of the wire, as the vault stores them.
+fn custom_fields(fields: &[VaultCustomField]) -> Result<Vec<CustomField>, WriteError> {
+    fields.iter().map(custom_field).collect()
+}
+
+/// A secure note with `changes` made, as [`apply_changes`] makes them to a login.
+fn apply_note_changes(
+    mut item: NoteItem,
+    changes: &VaultNoteChanges,
+) -> Result<NoteItem, WriteError> {
+    apply_common(
+        Common {
+            name: &mut item.name,
+            notes: &mut item.notes,
+            favorite: &mut item.favorite,
+            fields: &mut item.fields,
+        },
+        CommonChanges {
+            name: changes.name.as_ref(),
+            notes: changes.notes.as_ref(),
+            favorite: changes.favorite,
+            fields: &changes.fields,
+            remove_fields: &changes.remove_fields,
+        },
+    )?;
     Ok(item)
+}
+
+/// A card with `changes` made: what is set replaces, an empty text clears.
+fn apply_card_changes(
+    mut item: CardItem,
+    changes: &VaultCardChanges,
+) -> Result<CardItem, WriteError> {
+    apply_common(
+        Common {
+            name: &mut item.name,
+            notes: &mut item.notes,
+            favorite: &mut item.favorite,
+            fields: &mut item.fields,
+        },
+        CommonChanges {
+            name: changes.name.as_ref(),
+            notes: changes.notes.as_ref(),
+            favorite: changes.favorite,
+            fields: &changes.fields,
+            remove_fields: &changes.remove_fields,
+        },
+    )?;
+    let set = |slot: &mut Option<String>, new: &Option<String>| {
+        if let Some(new) = new {
+            *slot = text(new);
+        }
+    };
+    set(&mut item.cardholder_name, &changes.cardholder_name);
+    set(&mut item.brand, &changes.brand);
+    set(&mut item.exp_month, &changes.exp_month);
+    set(&mut item.exp_year, &changes.exp_year);
+    if let Some(number) = &changes.number {
+        item.number = secret(number);
+    }
+    if let Some(code) = &changes.code {
+        item.code = secret(code);
+    }
+    Ok(item)
+}
+
+/// An identity with `changes` made: what is set replaces, an empty text clears.
+fn apply_identity_changes(
+    mut item: IdentityItem,
+    changes: &VaultIdentityChanges,
+) -> Result<IdentityItem, WriteError> {
+    apply_common(
+        Common {
+            name: &mut item.name,
+            notes: &mut item.notes,
+            favorite: &mut item.favorite,
+            fields: &mut item.fields,
+        },
+        CommonChanges {
+            name: changes.name.as_ref(),
+            notes: changes.notes.as_ref(),
+            favorite: changes.favorite,
+            fields: &changes.fields,
+            remove_fields: &changes.remove_fields,
+        },
+    )?;
+    set_identity_fields(&mut item, &changes.identity);
+    Ok(item)
+}
+
+/// Sets each field of `item` that `fields` sets; an empty text clears it.
+fn set_identity_fields(item: &mut IdentityItem, fields: &VaultIdentityFields) {
+    let plain = |slot: &mut Option<String>, new: &Option<String>| {
+        if let Some(new) = new {
+            *slot = text(new);
+        }
+    };
+    plain(&mut item.title, &fields.title);
+    plain(&mut item.first_name, &fields.first_name);
+    plain(&mut item.middle_name, &fields.middle_name);
+    plain(&mut item.last_name, &fields.last_name);
+    plain(&mut item.address1, &fields.address1);
+    plain(&mut item.address2, &fields.address2);
+    plain(&mut item.address3, &fields.address3);
+    plain(&mut item.city, &fields.city);
+    plain(&mut item.state, &fields.state);
+    plain(&mut item.postal_code, &fields.postal_code);
+    plain(&mut item.country, &fields.country);
+    plain(&mut item.company, &fields.company);
+    plain(&mut item.email, &fields.email);
+    plain(&mut item.phone, &fields.phone);
+    plain(&mut item.username, &fields.username);
+    let hidden = |slot: &mut Option<Zeroizing<String>>, new: &Option<SecretText>| {
+        if let Some(new) = new {
+            *slot = secret(new);
+        }
+    };
+    hidden(&mut item.ssn, &fields.ssn);
+    hidden(&mut item.passport_number, &fields.passport_number);
+    hidden(&mut item.license_number, &fields.license_number);
 }
 
 #[cfg(test)]
@@ -1413,8 +2227,9 @@ mod tests {
             fields: vec![field],
             ..VaultLoginChanges::default()
         };
-        let refusal =
-            |changes| check_changes(&item, &changes).map_err(|refusal| refusal.error.message);
+        let refusal = |changes: VaultLoginChanges| {
+            check_changes(&item, Changes::Login(&changes)).map_err(|refusal| refusal.error.message)
+        };
 
         assert_eq!(refusal(set(field("admin", "false", None))), Ok(()));
         assert_eq!(refusal(set(field("admin", "on", Some(false)))), Ok(()));
@@ -1635,8 +2450,9 @@ mod tests {
             fields: vec![field],
             ..VaultLogin::default()
         };
-        let refusal =
-            |field| check_new_login(&login(field)).map_err(|refusal| refusal.error.message);
+        let refusal = |field| {
+            check_new_item(&NewItem::Login(&login(field))).map_err(|refusal| refusal.error.message)
+        };
         let mut conflicting = of_kind("admin", "true", VaultFieldKind::Boolean);
         conflicting.hidden = Some(true);
         let cases = [
@@ -1734,6 +2550,219 @@ mod tests {
     fn every_item_kind_has_words() {
         assert_eq!(item_kind(ItemType::SshKey), "an SSH key");
         assert_eq!(item_kind(ItemType::Unknown(9)), "an item of type 9");
+        let words = |list: &[&str]| {
+            join_or(&list.iter().map(|word| (*word).to_owned()).collect::<Vec<_>>())
+        };
+        assert_eq!(words(&["a"]), "a");
+        assert_eq!(words(&["a", "b"]), "a or b");
+        assert_eq!(words(&["a", "b", "c"]), "a, b or c");
+    }
+
+    #[test]
+    fn a_card_number_shows_its_last_four_digits_only_when_long_enough() {
+        let change = |number: &str| number_change(&SecretText::new(number.into()));
+        assert_eq!(
+            change("4111 1111 1111 1234"),
+            Some(prompt::LoginChange::CardNumber { last_four: Some("1234".into()) })
+        );
+        assert_eq!(change(""), Some(prompt::LoginChange::CardNumber { last_four: None }));
+        // Too short to show four digits of without showing most of it.
+        assert_eq!(change("12345"), Some(named("card number")));
+        // Regression: letters counted as digits and could be shown as the tail.
+        assert_eq!(
+            change("4111-1111 1111 12AB"),
+            Some(prompt::LoginChange::CardNumber { last_four: Some("1112".into()) })
+        );
+        assert_eq!(change("ABCDEFGH 12"), Some(named("card number")), "(letters): not digits");
+        assert_eq!(change("   "), Some(prompt::LoginChange::CardNumber { last_four: None }));
+    }
+
+    #[test]
+    fn an_expiry_reads_as_month_and_year_with_unknown_halves_marked() {
+        assert_eq!(expiry(Some("3"), Some("2031")), Some("03/2031".into()));
+        assert_eq!(expiry(Some("12"), None), Some("12/?".into()));
+        assert_eq!(expiry(None, Some("2031")), Some("?/2031".into()));
+        assert_eq!(expiry(Some("March"), Some("31")), Some("March/31".into()));
+        assert_eq!(expiry(Some(" "), None), None);
+    }
+
+    fn ana() -> IdentityItem {
+        IdentityItem {
+            name: "Ana".into(),
+            title: Some("Dr".into()),
+            first_name: Some("Ana".into()),
+            last_name: Some("Silva".into()),
+            email: Some("ana@example.com".into()),
+            ssn: Some(Zeroizing::new("123-45-6789".into())),
+            fields: vec![CustomField::text("team", "infra")],
+            ..IdentityItem::default()
+        }
+    }
+
+    #[test]
+    fn a_person_name_takes_the_new_parts_over_the_stored_ones() {
+        let fields = VaultIdentityFields {
+            first_name: Some("Beatriz".into()),
+            middle_name: Some("Maria".into()),
+            ..VaultIdentityFields::default()
+        };
+        assert_eq!(
+            person_name(&fields.named(), Some(&ana())),
+            Some("Dr Beatriz Maria Silva".into())
+        );
+        assert_eq!(person_name(&fields.named(), None), Some("Beatriz Maria".into()));
+        assert_eq!(person_name(&VaultIdentityFields::default().named(), None), None);
+        // An emptied part drops out.
+        let cleared =
+            VaultIdentityFields { title: Some(String::new()), ..VaultIdentityFields::default() };
+        assert_eq!(person_name(&cleared.named(), Some(&ana())), Some("Ana Silva".into()));
+    }
+
+    #[test]
+    fn an_identity_edit_sets_clears_and_keeps_fields() {
+        let changes = VaultIdentityChanges {
+            identity: VaultIdentityFields {
+                city: Some("Porto".into()),
+                ssn: Some(SecretText::new(String::new())),
+                passport_number: Some(SecretText::new("P1".into())),
+                ..VaultIdentityFields::default()
+            },
+            remove_fields: vec!["team".into()],
+            ..VaultIdentityChanges::default()
+        };
+        let edited = apply_identity_changes(ana(), &changes).unwrap();
+        assert_eq!(edited.city.as_deref(), Some("Porto"));
+        assert_eq!(edited.ssn, None, "(empty ssn): expected it cleared");
+        assert_eq!(edited.passport_number.as_deref().map(String::as_str), Some("P1"));
+        assert_eq!(edited.email.as_deref(), Some("ana@example.com"), "(email): expected it kept");
+        assert!(edited.fields.is_empty(), "(removed field): received {:?}", edited.fields);
+    }
+
+    #[test]
+    fn a_card_edit_sets_clears_and_keeps_fields() {
+        let card = CardItem {
+            name: "Visa".into(),
+            brand: Some("Visa".into()),
+            number: Some(Zeroizing::new("4111111111111111".into())),
+            exp_month: Some("3".into()),
+            code: Some(Zeroizing::new("737".into())),
+            ..CardItem::default()
+        };
+        let changes = VaultCardChanges {
+            exp_year: Some("2035".into()),
+            code: Some(SecretText::new(String::new())),
+            brand: Some(String::new()),
+            favorite: Some(true),
+            ..VaultCardChanges::default()
+        };
+        let edited = apply_card_changes(card, &changes).unwrap();
+        assert_eq!(
+            (edited.exp_month.as_deref(), edited.exp_year.as_deref()),
+            (Some("3"), Some("2035"))
+        );
+        assert_eq!((edited.code.is_none(), edited.brand.is_none()), (true, true));
+        assert_eq!(edited.number.as_deref().map(String::as_str), Some("4111111111111111"));
+        assert!(edited.favorite);
+    }
+
+    #[test]
+    fn a_note_edit_renames_and_refuses_an_empty_name() {
+        let note = NoteItem { name: "Wifi".into(), ..NoteItem::default() };
+        let renamed = VaultNoteChanges {
+            name: Some("Router".into()),
+            notes: Some(SecretText::new("passphrase".into())),
+            ..VaultNoteChanges::default()
+        };
+        let edited = apply_note_changes(note.clone(), &renamed).unwrap();
+        assert_eq!(
+            (edited.name.as_str(), edited.notes.as_deref().map(String::as_str)),
+            ("Router", Some("passphrase"))
+        );
+        let emptied = VaultNoteChanges { name: Some(" ".into()), ..VaultNoteChanges::default() };
+        assert!(matches!(apply_note_changes(note, &emptied), Err(WriteError::Refused(_))));
+    }
+
+    #[test]
+    fn changes_of_one_type_are_refused_on_an_item_of_another() {
+        let changes = VaultCardChanges::default();
+        let refused = Changes::Card(&changes).apply(EditableItem::Login(github())).unwrap_err();
+        assert_eq!(
+            refused,
+            WriteError::Refused("(vault edit): expected a card | received: a login".into())
+        );
+    }
+
+    #[test]
+    fn the_dialog_of_a_new_card_or_identity_shows_only_what_is_not_secret() {
+        let card = VaultCard {
+            name: "Visa".into(),
+            cardholder_name: Some("Ana Silva".into()),
+            brand: Some("Visa".into()),
+            number: Some(SecretText::new("4111111111111234".into())),
+            exp_month: Some("3".into()),
+            exp_year: Some("2031".into()),
+            code: Some(SecretText::new("737".into())),
+            ..VaultCard::default()
+        };
+        assert_eq!(
+            NewItem::Card(&card).dialog(),
+            prompt::Action::SaveItem {
+                kind: prompt::ItemKind::Card,
+                new: true,
+                changes: vec![
+                    prompt::LoginChange::Brand { brand: Some("Visa".into()) },
+                    prompt::LoginChange::CardNumber { last_four: Some("1234".into()) },
+                    prompt::LoginChange::Expiry { expiry: Some("03/2031".into()) },
+                    named("cardholder name"),
+                    named("security code"),
+                ],
+            }
+        );
+        let identity = VaultIdentity {
+            name: "Ana".into(),
+            identity: VaultIdentityFields {
+                first_name: Some("Ana".into()),
+                last_name: Some("Silva".into()),
+                email: Some("ana@example.com".into()),
+                ssn: Some(SecretText::new("123-45-6789".into())),
+                city: Some("Lisbon".into()),
+                ..VaultIdentityFields::default()
+            },
+            ..VaultIdentity::default()
+        };
+        assert_eq!(
+            NewItem::Identity(&identity).dialog(),
+            prompt::Action::SaveItem {
+                kind: prompt::ItemKind::Identity,
+                new: true,
+                changes: vec![
+                    prompt::LoginChange::PersonName { name: Some("Ana Silva".into()) },
+                    prompt::LoginChange::Email { email: Some("ana@example.com".into()) },
+                    named("city"),
+                    named("SSN"),
+                ],
+            }
+        );
+    }
+
+    #[test]
+    fn the_dialog_of_a_card_edit_completes_the_expiry_from_the_stored_card() {
+        let stored = EditableItem::Card(CardItem {
+            name: "Visa".into(),
+            exp_month: Some("3".into()),
+            exp_year: Some("2031".into()),
+            ..CardItem::default()
+        });
+        let changes =
+            VaultCardChanges { exp_year: Some("2035".into()), ..VaultCardChanges::default() };
+        assert_eq!(
+            Changes::Card(&changes).dialog(None, Some(&stored)),
+            prompt::Action::SaveItem {
+                kind: prompt::ItemKind::Card,
+                new: false,
+                changes: vec![prompt::LoginChange::Expiry { expiry: Some("03/2035".into()) }],
+            }
+        );
     }
 
     /// The handlers through the control channel's `respond`, on a daemon whose dialog
@@ -2088,6 +3117,152 @@ mod tests {
                     "(audit): expected a refused record of team-1 | received: {line}"
                 );
             }
+        }
+
+        /// A card the fake holds as `card-1`.
+        fn stored_card() -> EditableItem {
+            EditableItem::Card(CardItem {
+                name: "Visa".into(),
+                brand: Some("Visa".into()),
+                number: Some(Zeroizing::new("4111111111111111".into())),
+                exp_month: Some("3".into()),
+                exp_year: Some("2031".into()),
+                code: Some(Zeroizing::new("737".into())),
+                ..CardItem::default()
+            })
+        }
+
+        /// A secure note the fake holds as `note-1`, in the trash.
+        fn trashed_note() -> EditableItem {
+            EditableItem::Note(NoteItem { name: "Old wifi".into(), ..NoteItem::default() })
+        }
+
+        fn account_with_other_types() -> FakeVaultAccount {
+            unlocked_account()
+                .with_content("card-1", &stored_card())
+                .with_content("note-1", &trashed_note())
+                .with_trashed("note-1")
+        }
+
+        #[test]
+        fn a_new_card_is_shown_by_its_last_digits_written_whole_and_audited_without_them() {
+            let running =
+                Running::start("write-card", "", unlocked_account(), &[DialogAnswer::Approve]);
+            let request = Request::VaultCreateCard {
+                card: VaultCard {
+                    name: "Mastercard".into(),
+                    brand: Some("Mastercard".into()),
+                    number: Some(SecretText::new("5555555555554444".into())),
+                    code: Some(SecretText::new("321".into())),
+                    ..VaultCard::default()
+                },
+            };
+
+            let written = written(running.call(&request));
+
+            assert_eq!(written.item_id, "new-card-1");
+            let shown = running.dialog.shown();
+            assert_eq!(
+                shown[0].action,
+                prompt::Action::SaveItem {
+                    kind: prompt::ItemKind::Card,
+                    new: true,
+                    changes: vec![
+                        prompt::LoginChange::Brand { brand: Some("Mastercard".into()) },
+                        prompt::LoginChange::CardNumber { last_four: Some("4444".into()) },
+                        named("security code"),
+                    ],
+                }
+            );
+            let Some(EditableItem::Card(sent)) = running.server.written_item("new-card-1") else {
+                panic!("(written item): expected a card");
+            };
+            assert_eq!(sent.number.as_deref().map(String::as_str), Some("5555555555554444"));
+            let audit = running.writes_audited();
+            assert!(audit[0].contains(r#""purpose":"create card""#), "received: {}", audit[0]);
+            assert!(!audit[0].contains("5555") && !audit[0].contains("321"), "{}", audit[0]);
+        }
+
+        #[test]
+        fn a_card_edit_starts_from_the_stored_card_and_an_edit_of_another_type_is_refused() {
+            let running = Running::start(
+                "write-card-edit",
+                "",
+                account_with_other_types(),
+                &[DialogAnswer::Approve],
+            );
+            let renew =
+                VaultCardChanges { exp_year: Some("2035".into()), ..VaultCardChanges::default() };
+
+            written(
+                running
+                    .call(&Request::VaultEditCard { item: "Visa".into(), changes: renew.clone() }),
+            );
+
+            let Some(EditableItem::Card(sent)) = running.server.written_item("card-1") else {
+                panic!("(written item): expected the card");
+            };
+            assert_eq!(sent.exp_year.as_deref(), Some("2035"));
+            assert_eq!(sent.code.as_deref().map(String::as_str), Some("737"), "(code): kept");
+            // Card changes on a login, login changes on a card: refused before a dialog.
+            let error = refused(
+                running.call(&Request::VaultEditCard { item: "login-1".into(), changes: renew }),
+                ErrorCode::Failed,
+                "wrong-type",
+            );
+            assert_eq!(
+                error.message,
+                "(vault edit \"GitHub\"): expected a card item | received: a login; edit it with \
+                 the options of its type"
+            );
+            let error =
+                refused(running.call(&change_password("card-1")), ErrorCode::Failed, "not-a-login");
+            assert!(error.message.contains("received: a card"), "received: {error:?}");
+            assert_eq!(running.dialog.shown().len(), 1, "(refused edits): expected no dialog");
+        }
+
+        #[test]
+        fn a_trashed_item_is_listed_apart_restored_by_name_and_audited() {
+            let running = Running::start(
+                "write-restore",
+                "",
+                account_with_other_types(),
+                &[DialogAnswer::Approve],
+            );
+            let Response::VaultItems { items } =
+                running.call(&Request::VaultTrashed { search: None, prompt: false })
+            else {
+                panic!("(vault-trashed): expected the items");
+            };
+            let names: Vec<&str> = items.iter().map(|item| item.name.as_str()).collect();
+            assert_eq!(names, ["Old wifi"]);
+            assert!(listed_ids(&running).iter().all(|id| id != "note-1"));
+
+            let written = written(running.call(&Request::VaultRestore { item: "old wifi".into() }));
+
+            assert_eq!((written.item.as_str(), written.item_id.as_str()), ("Old wifi", "note-1"));
+            assert_eq!(running.dialog.shown()[0].action, prompt::Action::RestoreItem);
+            assert_eq!(running.server.writes(), ["restore note-1"]);
+            assert!(listed_ids(&running).iter().any(|id| id == "note-1"));
+            let audit = running.writes_audited();
+            assert!(audit[0].contains(r#""purpose":"restore""#), "received: {}", audit[0]);
+            // An item outside the trash is not found among the trashed ones.
+            refused(
+                running.call(&Request::VaultRestore { item: "GitHub".into() }),
+                ErrorCode::Failed,
+                "unknown-item",
+            );
+            assert_eq!(running.dialog.shown().len(), 1, "(unknown item): expected no dialog");
+        }
+
+        /// The ids `vault-items` lists.
+        fn listed_ids(running: &Running) -> Vec<String> {
+            let Response::VaultItems { items } =
+                running.call(&Request::VaultItems { search: None, prompt: false })
+            else {
+                panic!("(vault-items): expected the items");
+            };
+            items.into_iter().map(|item| item.id).collect()
         }
 
         /// The listed item of `id`, as `vault-items` gives it.
@@ -2660,6 +3835,138 @@ mod tests {
                 !running.served_keys().contains(&"deploy".to_owned()),
                 "(served keys): expected deploy gone | received: {:?}",
                 running.served_keys()
+            );
+        }
+
+        /// The gate setting of the policy in restore dialog `action`: (value, caution).
+        fn restored_gate(action: &prompt::Action) -> (String, bool) {
+            let prompt::Action::RestoreSshKey { policy, .. } = action else {
+                panic!("(dialog): expected a restore of an SSH key | received: {action:?}");
+            };
+            let gate = policy.iter().find(|setting| setting.setting == "gate").unwrap();
+            (gate.value.clone(), gate.caution)
+        }
+
+        #[test]
+        fn a_restored_gate_none_key_shows_its_key_and_loose_policy_then_is_served_again() {
+            let free = KeyPolicy { gate: Gate::None, ..KeyPolicy::vault_default() };
+            let account = FakeVaultAccount::locked()
+                .already_unlocked()
+                .with_key("item-1", "deploy", free)
+                .with_trashed("item-1");
+            let running = Running::start("ssh-restore", "", account, &[DialogAnswer::Approve]);
+            assert!(!running.served_keys().contains(&"deploy".to_owned()));
+
+            let restored = written(running.call(&Request::VaultRestore { item: "deploy".into() }));
+
+            assert_eq!(restored.item_id, "item-1");
+            let shown = running.dialog.shown();
+            // Regression: the dialog said "Restore “deploy” from the trash?" and nothing of
+            // the key, and one click put a gate-none key back into service.
+            let prompt::Action::RestoreSshKey { algorithm, fingerprint, .. } = &shown[0].action
+            else {
+                panic!("(dialog): expected a restore of an SSH key | received: {shown:?}");
+            };
+            let public = PublicKeyInfo::from_openssh_line(&crate::vault::tests::fixture(
+                "id_ed25519_plain.pub",
+            ))
+            .unwrap();
+            assert_eq!((algorithm.as_str(), fingerprint), ("ED25519", &public.fingerprint));
+            assert_eq!(restored_gate(&shown[0].action), ("none".to_owned(), true));
+            assert_eq!(running.server.writes(), ["restore item-1"]);
+            assert!(
+                running.served_keys().contains(&"deploy".to_owned()),
+                "(served keys): expected deploy back | received: {:?}",
+                running.served_keys()
+            );
+        }
+
+        #[test]
+        fn a_restored_key_shows_the_policy_a_configured_entry_tightens_it_to() {
+            let free = KeyPolicy { gate: Gate::None, ..KeyPolicy::vault_default() };
+            let account = FakeVaultAccount::locked()
+                .already_unlocked()
+                .with_key("item-1", "deploy", free)
+                .with_trashed("item-1");
+            let entry =
+                "[keys.pinned]\nsource = \"vault\"\nitem_id = \"item-1\"\ngate = \"master\"\n";
+            let running =
+                Running::start("ssh-restore-tight", entry, account, &[DialogAnswer::Approve]);
+
+            written(running.call(&Request::VaultRestore { item: "deploy".into() }));
+
+            assert_eq!(
+                restored_gate(&running.dialog.shown()[0].action),
+                ("master".to_owned(), false)
+            );
+            assert!(running.served_keys().contains(&"pinned".to_owned()));
+        }
+
+        #[test]
+        fn a_restore_beside_a_live_key_of_that_name_or_that_key_is_refused_before_the_dialog() {
+            let default = KeyPolicy::vault_default();
+            let second = VaultSshKey {
+                id: "item-2".into(),
+                name: "deploy".into(),
+                public_key: Some(crate::vault::tests::fixture("id_ed25519_plain_second.pub")),
+                policy: Some(default.clone()),
+            };
+            let account = FakeVaultAccount::locked()
+                .already_unlocked()
+                .with_key("item-1", "deploy", default.clone())
+                .with_item(second, &crate::vault::tests::fixture("id_ed25519_plain_second"))
+                .with_trashed("item-2")
+                // The live key again, under another name, in the trash.
+                .with_key("item-3", "spare", default)
+                .with_trashed("item-3");
+            let running = Running::start("ssh-restore-taken", "", account, &[]);
+
+            let error = refused(
+                running.call(&Request::VaultRestore { item: "item-2".into() }),
+                ErrorCode::Failed,
+                "name-taken",
+            );
+            assert_eq!(
+                error.message,
+                "(vault restore): expected a name no SSH key item has | received: \"deploy\", \
+                 the name of item item-1; rename or trash that item first"
+            );
+            let error = refused(
+                running.call(&Request::VaultRestore { item: "spare".into() }),
+                ErrorCode::Failed,
+                "duplicate-key",
+            );
+            assert!(error.message.ends_with("the key of \"deploy\""), "received: {error:?}");
+            assert!(running.dialog.shown().is_empty(), "(refused restores): expected no dialog");
+            assert!(running.server.writes().is_empty());
+        }
+
+        #[test]
+        fn a_restore_is_not_served_in_place_of_a_key_a_configured_entry_claims() {
+            let free = KeyPolicy { gate: Gate::None, ..KeyPolicy::vault_default() };
+            let account = FakeVaultAccount::locked()
+                .already_unlocked()
+                .with_key("item-1", "deploy", KeyPolicy::vault_default())
+                .with_key("item-2", "a-spare", free)
+                .with_trashed("item-2");
+            // The entry tightens the live key; the trashed copy sorts first by name, and
+            // would have been served under its own loose policy instead.
+            let entry =
+                "[keys.pinned]\nsource = \"vault\"\nitem_id = \"item-1\"\ngate = \"master\"\n";
+            let running = Running::start("ssh-restore-claimed", entry, account, &[]);
+            assert!(running.served_keys().contains(&"pinned".to_owned()));
+
+            refused(
+                running.call(&Request::VaultRestore { item: "a-spare".into() }),
+                ErrorCode::Failed,
+                "duplicate-key",
+            );
+
+            assert!(running.dialog.shown().is_empty());
+            let served = running.served_keys();
+            assert!(
+                served.contains(&"pinned".to_owned()) && !served.contains(&"a-spare".to_owned()),
+                "(served keys): expected the entry's key only | received: {served:?}"
             );
         }
 

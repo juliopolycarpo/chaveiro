@@ -10,21 +10,21 @@ use chaveiro_platform::credentials::{CredentialStore, MAX_SECRET_LENGTH};
 use chaveiro_vault::account::{
     Account, AccountError, AccountStatus, AccountWarning, ApiKeyLogin, FetchedSync, FetchedWrite,
     KdfChange, LoginMethod, Report, SystemClock, SystemRng, TokenStore, TokenStoreError,
-    VaultWrite, check_editable, check_trashable, system_rng,
+    VaultWrite, check_editable, check_restorable, check_trashable, system_rng,
 };
 use chaveiro_vault::api::{
     ApiError, ApiKey, SecondFactor, ServerUrl, TwoFactorProvider, UreqTransport,
 };
 use chaveiro_vault::crypto::CryptoError;
 use chaveiro_vault::model::{
-    Folder, ItemSummary, ItemType, LoginItem, SecretField, Vault, VaultError as ModelError,
+    Folder, ItemSummary, ItemType, SecretField, Vault, VaultError as ModelError,
 };
 use zeroize::Zeroizing;
 
 use super::{
-    ApiKeyUnlock, CodeRequest, FetchedLogin, FetchedVault, LoginCode, LoginError, LoginStep,
-    PendingApiKeyLogin, RevealedSecret, SentWrite, SyncError, VaultAccount, VaultError, VaultFetch,
-    VaultItem, VaultSshKey, VaultState, VaultWarning, WriteDone, WriteError, WriteSend,
+    ApiKeyUnlock, CodeRequest, EditableItem, FetchedLogin, FetchedVault, LoginCode, LoginError,
+    LoginStep, PendingApiKeyLogin, RevealedSecret, SentWrite, SyncError, VaultAccount, VaultError,
+    VaultFetch, VaultItem, VaultSshKey, VaultState, VaultWarning, WriteDone, WriteError, WriteSend,
 };
 
 /// Most parts one token is stored in: 40 KiB, several times the largest session a server
@@ -229,7 +229,20 @@ fn vault_item(vault: &Vault, summary: &ItemSummary, folders: &[Folder]) -> Vault
         organization_id: summary.organization_id.clone(),
         edit_refusal: refusal(check_editable(vault, &summary.id)),
         trash_refusal: refusal(check_trashable(vault, &summary.id)),
+        restore_refusal: refusal(check_restorable(vault, &summary.id)),
     }
+}
+
+/// The content of item `item_id` of `vault` as an edit starts from it, by the item's type.
+fn editable_content(vault: &Vault, item_id: &str) -> Result<EditableItem, ModelError> {
+    let item_type = vault.item(item_id).map(|item| item.item_type);
+    Ok(match item_type {
+        Some(ItemType::SecureNote) => EditableItem::Note(vault.note_item(item_id)?),
+        Some(ItemType::Card) => EditableItem::Card(vault.card_item(item_id)?),
+        Some(ItemType::Identity) => EditableItem::Identity(Box::new(vault.identity_item(item_id)?)),
+        // A login, and anything else, whose refusal reading it as a login names.
+        _ => EditableItem::Login(vault.login_item(item_id)?),
+    })
 }
 
 /// One account on one server, through the vault client.
@@ -326,6 +339,28 @@ impl VaultAccount for ClientAccount {
             .filter(|item| !item.deleted)
             .map(|item| vault_item(vault, item, folders))
             .collect())
+    }
+
+    fn trashed_items(&self) -> Result<Vec<VaultItem>, VaultError> {
+        let vault = self.account.vault().ok_or_else(|| locked("vault trash"))?;
+        let folders = vault.folders();
+        Ok(vault
+            .items()
+            .filter(|item| item.deleted)
+            .map(|item| vault_item(vault, item, folders))
+            .collect())
+    }
+
+    fn trashed_ssh_key(&self, item_id: &str) -> Result<Option<VaultSshKey>, VaultError> {
+        let vault = self.account.vault().ok_or_else(|| locked("vault trash"))?;
+        Ok(vault.item(item_id).filter(|item| item.deleted).and_then(|item| {
+            item.ssh_key.as_ref().map(|ssh_key| VaultSshKey {
+                id: item.id.clone(),
+                name: item.name.clone(),
+                public_key: ssh_key.public_key.clone(),
+                policy: Some(ssh_key.policy.clone()),
+            })
+        }))
     }
 
     fn reveal(
@@ -444,9 +479,9 @@ impl VaultAccount for ClientAccount {
         self.account.finish_sync(fetched).map(vault_warnings).map_err(|error| sync_error(&error))
     }
 
-    fn login_item(&self, item_id: &str) -> Result<LoginItem, VaultError> {
+    fn editable_item(&self, item_id: &str) -> Result<EditableItem, VaultError> {
         let vault = self.account.vault().ok_or_else(|| locked("vault item"))?;
-        vault.login_item(item_id).map_err(|error| VaultError::Unavailable(error.to_string()))
+        editable_content(vault, item_id).map_err(|error| VaultError::Unavailable(error.to_string()))
     }
 
     fn start_write(&mut self, write: VaultWrite<'_>) -> Result<WriteSend, WriteError> {
@@ -938,7 +973,9 @@ mod tests {
         let refused =
             account.start_write(VaultWrite::Trash { id: "item-1" }).map(drop).unwrap_err();
         assert!(matches!(refused, WriteError::NotUnlocked(_)), "received: {refused:?}");
-        let refused = account.login_item("item-1").unwrap_err();
+        let refused = account.editable_item("item-1").unwrap_err();
+        assert!(refused.to_string().contains("locked"), "received: {refused}");
+        let refused = account.trashed_items().unwrap_err();
         assert!(refused.to_string().contains("locked"), "received: {refused}");
         assert_eq!(
             account.finish_write(SentWrite::new("not a write")).map(drop),

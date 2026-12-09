@@ -548,6 +548,35 @@ pub(crate) fn list(
     search: Option<&str>,
     prompt: bool,
 ) -> Result<Vec<chaveiro_proto::VaultItem>, ControlError> {
+    list_from(state, caller, search, prompt, Listing::Active)
+}
+
+/// Answers `vault-trashed`: the items in the trash, as [`list`] lists the others.
+pub(crate) fn list_trashed(
+    state: &DaemonState,
+    caller: &Caller<'_>,
+    search: Option<&str>,
+    prompt: bool,
+) -> Result<Vec<chaveiro_proto::VaultItem>, ControlError> {
+    list_from(state, caller, search, prompt, Listing::Trash)
+}
+
+/// Which items a listing shows.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Listing {
+    /// The ones outside the trash.
+    Active,
+    /// The ones in it.
+    Trash,
+}
+
+fn list_from(
+    state: &DaemonState,
+    caller: &Caller<'_>,
+    search: Option<&str>,
+    prompt: bool,
+    listing: Listing,
+) -> Result<Vec<chaveiro_proto::VaultItem>, ControlError> {
     let vault = open_vault(state)?;
     match vault.service.state() {
         VaultState::LoggedOut { .. } => return Err(logged_out(vault, "list its items")),
@@ -566,10 +595,12 @@ pub(crate) fn list(
         }
         VaultState::Unlocked { .. } => {}
     }
-    let mut items = vault
-        .service
-        .items()
-        .map_err(|error| ControlError::new(ErrorCode::Failed, error.to_string()))?;
+    let items = match listing {
+        Listing::Active => vault.service.items(),
+        Listing::Trash => vault.service.trashed_items(),
+    };
+    let mut items =
+        items.map_err(|error| ControlError::new(ErrorCode::Failed, error.to_string()))?;
     if let Some(search) = search.map(str::to_lowercase).filter(|search| !search.is_empty()) {
         items.retain(|item| matches_search(item, &search));
     }

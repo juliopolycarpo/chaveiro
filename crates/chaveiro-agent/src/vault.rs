@@ -25,8 +25,8 @@ use chaveiro_ssh::key::{KeySource, PublicKeyInfo, UnlockError, private_key_from_
 pub use chaveiro_vault::account::LoginMethod;
 pub use chaveiro_vault::account::VaultWrite;
 pub use chaveiro_vault::api::ApiKey;
+pub use chaveiro_vault::model::{CardItem, IdentityItem, LoginItem, NoteItem, SshKeyItem};
 use chaveiro_vault::model::{FieldSummary, ItemType, SecretField};
-pub use chaveiro_vault::model::{LoginItem, SshKeyItem};
 use zeroize::Zeroizing;
 
 use crate::keys::{KeyProblem, LoadedKeys};
@@ -138,11 +138,61 @@ pub struct VaultItem {
     pub organization_id: Option<String>,
     /// Why the account would refuse to change the item's content, in `expected |
     /// received` words; `None` when it would not. Whether the content reads back is
-    /// [`VaultAccount::login_item`]'s to say.
+    /// [`VaultAccount::editable_item`]'s to say.
     pub edit_refusal: Option<String>,
     /// Why the account would refuse to move the item to the trash; `None` when it would
     /// not.
     pub trash_refusal: Option<String>,
+    /// Why the account would refuse to bring the item back from the trash; `None` when it
+    /// would not. Every item outside the trash has one.
+    pub restore_refusal: Option<String>,
+}
+
+/// The content of an item of a type the daemon edits, secrets included: what a create
+/// writes and what an edit starts from. Wiped when dropped, as each item type is.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EditableItem {
+    /// A login.
+    Login(LoginItem),
+    /// A secure note.
+    Note(NoteItem),
+    /// A card.
+    Card(CardItem),
+    /// An identity, boxed: its 18 fields make it the largest by far.
+    Identity(Box<IdentityItem>),
+}
+
+impl EditableItem {
+    /// The item's type.
+    #[must_use]
+    pub const fn item_type(&self) -> ItemType {
+        match self {
+            Self::Login(_) => ItemType::Login,
+            Self::Note(_) => ItemType::SecureNote,
+            Self::Card(_) => ItemType::Card,
+            Self::Identity(_) => ItemType::Identity,
+        }
+    }
+
+    /// The write that creates it.
+    fn create(&self) -> VaultWrite<'_> {
+        match self {
+            Self::Login(item) => VaultWrite::CreateLogin(item),
+            Self::Note(item) => VaultWrite::CreateNote(item),
+            Self::Card(item) => VaultWrite::CreateCard(item),
+            Self::Identity(item) => VaultWrite::CreateIdentity(item),
+        }
+    }
+
+    /// The write that makes item `id` hold it.
+    fn update<'a>(&'a self, id: &'a str) -> VaultWrite<'a> {
+        match self {
+            Self::Login(item) => VaultWrite::UpdateLogin { id, item },
+            Self::Note(item) => VaultWrite::UpdateNote { id, item },
+            Self::Card(item) => VaultWrite::UpdateCard { id, item },
+            Self::Identity(item) => VaultWrite::UpdateIdentity { id, item },
+        }
+    }
 }
 
 /// One secret of an item, decrypted for [`VaultAccount::reveal`].
@@ -444,19 +494,25 @@ pub struct WriteDone {
 /// What [`VaultService::write`] is asked to do. An edit is a function of the item as the
 /// account holds it when the write starts, so it never works from an older copy.
 pub enum PlannedWrite<'a> {
-    /// Create this login item.
-    Create(&'a LoginItem),
-    /// Replace login item `id` with what `change` makes of its content.
+    /// Create this item.
+    Create(&'a EditableItem),
+    /// Replace item `id` with what `change` makes of its content. The change returns an
+    /// item of the same type: the account refuses another.
     Edit {
         /// The item.
         id: &'a str,
         /// The change, applied to the item's content.
-        change: &'a dyn Fn(LoginItem) -> Result<LoginItem, WriteError>,
+        change: &'a dyn Fn(EditableItem) -> Result<EditableItem, WriteError>,
     },
     /// Create this SSH key item.
     CreateSshKey(&'a SshKeyItem),
     /// Move item `id` to the trash.
     Trash {
+        /// The item.
+        id: &'a str,
+    },
+    /// Bring item `id` back from the trash.
+    Restore {
         /// The item.
         id: &'a str,
     },
@@ -523,6 +579,13 @@ pub trait VaultAccount: Send {
 
     /// The items of an unlocked vault, without the ones in the trash.
     fn items(&self) -> Result<Vec<VaultItem>, VaultError>;
+
+    /// The items of an unlocked vault that are in the trash.
+    fn trashed_items(&self) -> Result<Vec<VaultItem>, VaultError>;
+
+    /// SSH key item `item_id` of an unlocked vault, when it is in the trash, as
+    /// [`VaultAccount::ssh_keys`] would give it once restored: its policy included.
+    fn trashed_ssh_key(&self, item_id: &str) -> Result<Option<VaultSshKey>, VaultError>;
 
     /// One secret of item `item_id`, `None` when the item holds no such value. For
     /// [`SecretField::Totp`] it is the code current at `unix_seconds`, never the seed.
@@ -591,9 +654,9 @@ pub trait VaultAccount: Send {
     /// Returns warnings as [`VaultAccount::unlock`] does.
     fn finish_sync(&mut self, fetched: FetchedVault) -> Result<Vec<VaultWarning>, SyncError>;
 
-    /// The content of login item `item_id`, secrets included, as an edit starts from it.
-    /// Needs an unlocked vault.
-    fn login_item(&self, item_id: &str) -> Result<LoginItem, VaultError>;
+    /// The content of item `item_id`, secrets included, as an edit starts from it: a
+    /// login, secure note, card or identity. Needs an unlocked vault.
+    fn editable_item(&self, item_id: &str) -> Result<EditableItem, VaultError>;
 
     /// Encrypts `write` under the unlocked keys and returns its network half, which sends
     /// it and syncs. Run that without the account, then hand what it returns to
@@ -837,22 +900,34 @@ impl VaultService {
                      the trash or a sync removed it since the write was asked for"
                 )));
             }
+            // As above, for an item a restore expects in the trash.
+            if let PlannedWrite::Restore { id } = plan
+                && !account
+                    .trashed_items()
+                    .is_ok_and(|items| items.iter().any(|item| item.id == *id))
+            {
+                return Err(WriteError::ItemMissing(format!(
+                    "(vault item {id}): expected it in the trash | received: none; it was \
+                     restored or a sync removed it since the write was asked for"
+                )));
+            }
             match plan {
-                PlannedWrite::Create(item) => account.start_write(VaultWrite::CreateLogin(item))?,
+                PlannedWrite::Create(item) => account.start_write(item.create())?,
                 PlannedWrite::CreateSshKey(item) => {
                     account.start_write(VaultWrite::CreateSshKey(item))?
                 }
                 PlannedWrite::Edit { id, change } => {
-                    let current = account.login_item(id).map_err(|error| match error {
+                    let current = account.editable_item(id).map_err(|error| match error {
                         VaultError::WrongPassword => WriteError::Unavailable(error.to_string()),
                         VaultError::Unavailable(reason) => WriteError::Refused(reason),
                     })?;
                     // Wiped when dropped, at the end of this block: the encrypted request
                     // is all the network half takes.
                     let edited = change(current)?;
-                    account.start_write(VaultWrite::UpdateLogin { id, item: &edited })?
+                    account.start_write(edited.update(id))?
                 }
                 PlannedWrite::Trash { id } => account.start_write(VaultWrite::Trash { id })?,
+                PlannedWrite::Restore { id } => account.start_write(VaultWrite::Restore { id })?,
             }
         };
         let sent = send();
@@ -1103,14 +1178,29 @@ impl VaultService {
         self.account().items()
     }
 
-    /// Checks that login `item_id` reads back as the content an edit starts from, as
-    /// [`VaultAccount::login_item`], so an edit it would refuse is refused before the user
-    /// is asked. The content read is wiped at once.
+    /// The items of the unlocked vault in the trash, as [`VaultAccount::trashed_items`].
+    pub fn trashed_items(&self) -> Result<Vec<VaultItem>, VaultError> {
+        self.account().trashed_items()
+    }
+
+    /// SSH key item `item_id` in the trash of the unlocked vault, with its policy, as
+    /// [`VaultAccount::trashed_ssh_key`]: what a restore would serve again.
+    ///
+    /// # Errors
+    /// A vault that is not unlocked.
+    pub fn trashed_ssh_key(&self, item_id: &str) -> Result<Option<VaultSshKey>, VaultError> {
+        self.account().trashed_ssh_key(item_id)
+    }
+
+    /// The content of item `item_id` as an edit starts from it, as
+    /// [`VaultAccount::editable_item`]: read before the user is asked, so an edit it would
+    /// refuse is refused first, and so the dialog can show what an edit leaves as it is.
+    /// Wiped when dropped.
     ///
     /// # Errors
     /// Why it does not read back.
-    pub fn check_readable_login(&self, item_id: &str) -> Result<(), VaultError> {
-        self.account().login_item(item_id).map(drop)
+    pub fn editable_item(&self, item_id: &str) -> Result<EditableItem, VaultError> {
+        self.account().editable_item(item_id)
     }
 
     /// One secret of item `item_id`, as [`VaultAccount::reveal`]; an empty value counts
@@ -1185,6 +1275,24 @@ fn not_unlocked_for_write(state: &VaultState) -> String {
         VaultState::Unlocked { .. } => "unlocked",
     };
     format!("(vault write): expected the account unlocked | received: {received}")
+}
+
+/// The policy `item` would be served with if it were in the key list: what it carries,
+/// tightened by every entry of `config` that names it, as [`load_vault_keys`] tightens a
+/// key an entry claims or names among others.
+#[must_use]
+pub(crate) fn served_policy(item: &VaultSshKey, config: &Config) -> KeyPolicy {
+    let tighten: Vec<PolicyOverride> = config
+        .keys
+        .iter()
+        .filter_map(|key| match &key.source {
+            ConfiguredSource::Vault { selector, tighten } if selects(selector, item) => {
+                Some(tighten.clone())
+            }
+            _ => None,
+        })
+        .collect();
+    effective_policy(item.policy.clone(), &tighten)
 }
 
 fn effective_policy(carried: Option<KeyPolicy>, tighten: &[PolicyOverride]) -> KeyPolicy {
@@ -1558,12 +1666,80 @@ pub(crate) mod tests {
     struct FakeItem {
         key: VaultSshKey,
         private_key: String,
+        /// In the trash: not served, listed by `trashed_items` only.
+        trashed: bool,
+    }
+
+    impl FakeItem {
+        /// The key item as a list shows it, its refusals set as the real account sets them.
+        fn listed(&self) -> VaultItem {
+            let in_trash = "(vault write): expected an item outside the trash | received: an \
+                            item in the trash; restore it first";
+            VaultItem {
+                id: self.key.id.clone(),
+                name: self.key.name.clone(),
+                item_type: ItemType::SshKey,
+                subtitle: None,
+                username: None,
+                uris: Vec::new(),
+                public_key: self.key.public_key.clone(),
+                fingerprint: self
+                    .key
+                    .public_key
+                    .as_deref()
+                    .and_then(|line| PublicKeyInfo::from_openssh_line(line).ok())
+                    .map(|public| public.fingerprint),
+                custom_fields: Vec::new(),
+                favorite: false,
+                folder: None,
+                stored_secrets: vec![SecretField::SshPrivateKey],
+                organization_id: None,
+                edit_refusal: self.trashed.then(|| in_trash.to_owned()),
+                trash_refusal: self.trashed.then(|| in_trash.to_owned()),
+                restore_refusal: (!self.trashed).then(|| {
+                    "(vault write): expected an item in the trash | received: an item outside it"
+                        .to_owned()
+                }),
+            }
+        }
     }
 
     /// An item of [`FakeVaultAccount`] that is not an SSH key, and the secrets it holds.
     struct FakeSecretItem {
         item: VaultItem,
         secrets: Vec<(SecretField, String)>,
+        /// The content of a secure note, card or identity, as an edit starts from it. A
+        /// login's is made from `item` and `secrets`.
+        content: Option<EditableItem>,
+        /// In the trash: listed by `trashed_items` only.
+        trashed: bool,
+    }
+
+    impl FakeSecretItem {
+        /// The item as a list shows it, its refusals set as the real account sets them.
+        fn listed(&self) -> VaultItem {
+            let in_trash = "(vault write): expected an item outside the trash | received: an \
+                            item in the trash; restore it first";
+            // A refusal the test gave the item stands; the trash adds its own.
+            let item = self.item.clone();
+            VaultItem {
+                stored_secrets: self.secrets.iter().map(|(field, _)| *field).collect(),
+                edit_refusal: item
+                    .edit_refusal
+                    .or_else(|| self.trashed.then(|| in_trash.to_owned())),
+                trash_refusal: item
+                    .trash_refusal
+                    .or_else(|| self.trashed.then(|| in_trash.to_owned())),
+                restore_refusal: item.restore_refusal.or_else(|| {
+                    (!self.trashed).then(|| {
+                        "(vault write): expected an item in the trash | received: an item outside \
+                         it"
+                        .to_owned()
+                    })
+                }),
+                ..item
+            }
+        }
     }
 
     /// A login item as [`FakeVaultAccount::with_item_of`] takes it: user name `ana`, one
@@ -1586,6 +1762,7 @@ pub(crate) mod tests {
             organization_id: None,
             edit_refusal: None,
             trash_refusal: None,
+            restore_refusal: None,
         }
     }
 
@@ -1609,9 +1786,9 @@ pub(crate) mod tests {
         write_failure: Mutex<Option<WriteError>>,
         /// The writes the server took, as `create <name>`, `update <id>`, `trash <id>`.
         writes: Mutex<Vec<String>>,
-        /// The contents of the logins the server took, by id, secrets included, so a test
+        /// The contents of the items the server took, by id, secrets included, so a test
         /// can see what was sent.
-        written_logins: Mutex<BTreeMap<String, LoginItem>>,
+        written_items: Mutex<BTreeMap<String, EditableItem>>,
         /// The SSH key items the server took, by id, private keys included.
         written_ssh_keys: Mutex<BTreeMap<String, SshKeyItem>>,
     }
@@ -1628,6 +1805,7 @@ pub(crate) mod tests {
                     policy: Some(policy),
                 },
                 private_key: fixture("id_rsa"),
+                trashed: false,
             };
             *self.items.lock().unwrap() = Some(vec![item]);
         }
@@ -1699,7 +1877,15 @@ pub(crate) mod tests {
 
         /// The content of login `id` as the latest write sent it.
         pub(crate) fn written_login(&self, id: &str) -> Option<LoginItem> {
-            self.written_logins.lock().unwrap().get(id).cloned()
+            match self.written_item(id) {
+                Some(EditableItem::Login(login)) => Some(login),
+                _ => None,
+            }
+        }
+
+        /// The content of item `id` as the latest write sent it.
+        pub(crate) fn written_item(&self, id: &str) -> Option<EditableItem> {
+            self.written_items.lock().unwrap().get(id).cloned()
         }
 
         /// The SSH key item `id` as the latest write sent it.
@@ -1724,9 +1910,10 @@ pub(crate) mod tests {
 
     /// A write the fake's server is asked for.
     enum FakeWriteRequest {
-        Save { id: Option<String>, item: LoginItem },
+        Save { id: Option<String>, item: EditableItem },
         SaveSshKey { item: SshKeyItem },
         Trash { id: String },
+        Restore { id: String },
     }
 
     /// What the network half of the fake's write brings back.
@@ -1781,8 +1968,45 @@ pub(crate) mod tests {
                 organization_id: None,
                 edit_refusal: None,
                 trash_refusal: None,
+                restore_refusal: None,
             },
             secrets,
+            content: None,
+            trashed: false,
+        }
+    }
+
+    /// An item the fake keeps: a login as [`fake_login`] keeps it, any other type with its
+    /// content as written and its name, notes and favorite for the list.
+    fn fake_item(id: &str, item: &EditableItem) -> FakeSecretItem {
+        let (name, notes, favorite, subtitle) = match item {
+            EditableItem::Login(login) => return fake_login(id, login),
+            EditableItem::Note(note) => (&note.name, &note.notes, note.favorite, None),
+            EditableItem::Card(card) => {
+                (&card.name, &card.notes, card.favorite, card.brand.clone())
+            }
+            EditableItem::Identity(identity) => {
+                (&identity.name, &identity.notes, identity.favorite, identity.email.clone())
+            }
+        };
+        let secrets = notes
+            .as_ref()
+            .map(|notes| (SecretField::Notes, String::from(notes.as_str())))
+            .into_iter()
+            .collect();
+        FakeSecretItem {
+            item: VaultItem {
+                name: name.clone(),
+                item_type: item.item_type(),
+                subtitle,
+                username: None,
+                uris: Vec::new(),
+                favorite,
+                ..login_item(id, name)
+            },
+            secrets,
+            content: Some(item.clone()),
+            trashed: false,
         }
     }
 
@@ -1933,13 +2157,14 @@ pub(crate) mod tests {
                     policy: Some(policy),
                 },
                 private_key: fixture("id_ed25519_plain"),
+                trashed: false,
             });
             self
         }
 
         /// Adds an item as it is, with `private_key` as its stored text.
         pub(crate) fn with_item(mut self, key: VaultSshKey, private_key: &str) -> Self {
-            self.items.push(FakeItem { key, private_key: private_key.into() });
+            self.items.push(FakeItem { key, private_key: private_key.into(), trashed: false });
             self
         }
 
@@ -1951,7 +2176,24 @@ pub(crate) mod tests {
         ) -> Self {
             let secrets =
                 secrets.iter().map(|(field, value)| (*field, (*value).to_owned())).collect();
-            self.other_items.push(FakeSecretItem { item, secrets });
+            self.other_items.push(FakeSecretItem { item, secrets, content: None, trashed: false });
+            self
+        }
+
+        /// Adds item `id` holding `content`, a secure note, card or identity.
+        pub(crate) fn with_content(mut self, id: &str, content: &EditableItem) -> Self {
+            self.other_items.push(fake_item(id, content));
+            self
+        }
+
+        /// Moves item `id`, added before, to the trash: an SSH key item too.
+        pub(crate) fn with_trashed(mut self, id: &str) -> Self {
+            for kept in self.other_items.iter_mut().filter(|kept| kept.item.id == id) {
+                kept.trashed = true;
+            }
+            for kept in self.items.iter_mut().filter(|kept| kept.key.id == id) {
+                kept.trashed = true;
+            }
             self
         }
 
@@ -1983,6 +2225,7 @@ pub(crate) mod tests {
             }
             self.items
                 .iter()
+                .filter(|item| !item.trashed)
                 .map(|item| VaultSshKey {
                     // As the real account does: no policy from a locked vault.
                     policy: item.key.policy.clone().filter(|_| self.unlocked),
@@ -2033,34 +2276,32 @@ pub(crate) mod tests {
             if !self.unlocked {
                 return Err(Self::locked_error());
             }
-            let ssh_keys = self.items.iter().map(|item| VaultItem {
-                id: item.key.id.clone(),
-                name: item.key.name.clone(),
-                item_type: ItemType::SshKey,
-                subtitle: None,
-                username: None,
-                uris: Vec::new(),
-                public_key: item.key.public_key.clone(),
-                fingerprint: item
-                    .key
-                    .public_key
-                    .as_deref()
-                    .and_then(|line| PublicKeyInfo::from_openssh_line(line).ok())
-                    .map(|public| public.fingerprint),
-                custom_fields: Vec::new(),
-                favorite: false,
-                folder: None,
-                stored_secrets: vec![SecretField::SshPrivateKey],
-                organization_id: None,
-                edit_refusal: None,
-                trash_refusal: None,
-            });
+            let ssh_keys = self.items.iter().filter(|item| !item.trashed).map(FakeItem::listed);
             // As the real vault does, an item says which of its secrets hold a value.
-            let others = self.other_items.iter().map(|other| VaultItem {
-                stored_secrets: other.secrets.iter().map(|(field, _)| *field).collect(),
-                ..other.item.clone()
-            });
+            let others =
+                self.other_items.iter().filter(|other| !other.trashed).map(FakeSecretItem::listed);
             Ok(ssh_keys.chain(others).collect())
+        }
+
+        fn trashed_items(&self) -> Result<Vec<VaultItem>, VaultError> {
+            if !self.unlocked {
+                return Err(Self::locked_error());
+            }
+            let ssh_keys = self.items.iter().filter(|item| item.trashed).map(FakeItem::listed);
+            let others =
+                self.other_items.iter().filter(|other| other.trashed).map(FakeSecretItem::listed);
+            Ok(ssh_keys.chain(others).collect())
+        }
+
+        fn trashed_ssh_key(&self, item_id: &str) -> Result<Option<VaultSshKey>, VaultError> {
+            if !self.unlocked {
+                return Err(Self::locked_error());
+            }
+            Ok(self
+                .items
+                .iter()
+                .find(|item| item.trashed && item.key.id == item_id)
+                .map(|item| item.key.clone()))
         }
 
         fn reveal(
@@ -2236,19 +2477,22 @@ pub(crate) mod tests {
             }
         }
 
-        fn login_item(&self, item_id: &str) -> Result<LoginItem, VaultError> {
+        fn editable_item(&self, item_id: &str) -> Result<EditableItem, VaultError> {
             if !self.unlocked {
                 return Err(Self::locked_error());
             }
-            self.other_items
-                .iter()
-                .find(|kept| kept.item.id == item_id && kept.item.item_type == ItemType::Login)
-                .map(login_content)
-                .ok_or_else(|| {
-                    VaultError::Unavailable(format!(
-                        "(vault item): expected a login with id {item_id} | received: none"
-                    ))
-                })
+            let kept =
+                self.other_items.iter().find(|kept| kept.item.id == item_id && !kept.trashed);
+            match kept {
+                Some(kept) if kept.content.is_some() => Ok(kept.content.clone().unwrap()),
+                Some(kept) if kept.item.item_type == ItemType::Login => {
+                    Ok(EditableItem::Login(login_content(kept)))
+                }
+                _ => Err(VaultError::Unavailable(format!(
+                    "(vault item): expected a login, secure note, card or identity with id \
+                     {item_id} | received: none"
+                ))),
+            }
         }
 
         fn start_write(&mut self, write: VaultWrite<'_>) -> Result<WriteSend, WriteError> {
@@ -2257,43 +2501,67 @@ pub(crate) mod tests {
                     "(vault write): expected the account unlocked | received: locked".into(),
                 ));
             }
-            let known = |id: &str| {
-                self.other_items
-                    .iter()
-                    .any(|kept| kept.item.id == id && kept.item.item_type == ItemType::Login)
+            // As the real account does: an update keeps the item's type.
+            let known = |id: &str, item_type: ItemType| {
+                self.other_items.iter().any(|kept| {
+                    kept.item.id == id && kept.item.item_type == item_type && !kept.trashed
+                })
+            };
+            let editable = |id: &str| {
+                [ItemType::Login, ItemType::SecureNote, ItemType::Card, ItemType::Identity]
+                    .into_iter()
+                    .any(|item_type| known(id, item_type))
             };
             // As the real account does, an SSH key item goes to the trash but is not edited.
-            let trashable = |id: &str| known(id) || self.items.iter().any(|kept| kept.key.id == id);
+            let trashable = |id: &str| {
+                editable(id) || self.items.iter().any(|kept| kept.key.id == id && !kept.trashed)
+            };
+            let in_trash = |id: &str| {
+                self.other_items.iter().any(|kept| kept.item.id == id && kept.trashed)
+                    || self.items.iter().any(|kept| kept.key.id == id && kept.trashed)
+            };
+            let save = |id: Option<&str>, item: EditableItem| FakeWriteRequest::Save {
+                id: id.map(str::to_owned),
+                item,
+            };
             let request = match write {
-                VaultWrite::CreateLogin(item) => {
-                    FakeWriteRequest::Save { id: None, item: item.clone() }
+                VaultWrite::CreateLogin(item) => save(None, EditableItem::Login(item.clone())),
+                VaultWrite::CreateNote(item) => save(None, EditableItem::Note(item.clone())),
+                VaultWrite::CreateCard(item) => save(None, EditableItem::Card(item.clone())),
+                VaultWrite::CreateIdentity(item) => {
+                    save(None, EditableItem::Identity(Box::new(item.clone())))
                 }
                 VaultWrite::CreateSshKey(item) => {
                     FakeWriteRequest::SaveSshKey { item: item.clone() }
                 }
-                VaultWrite::UpdateLogin { id, item } if known(id) => {
-                    FakeWriteRequest::Save { id: Some(id.to_owned()), item: item.clone() }
+                VaultWrite::UpdateLogin { id, item } if known(id, ItemType::Login) => {
+                    save(Some(id), EditableItem::Login(item.clone()))
+                }
+                VaultWrite::UpdateNote { id, item } if known(id, ItemType::SecureNote) => {
+                    save(Some(id), EditableItem::Note(item.clone()))
+                }
+                VaultWrite::UpdateCard { id, item } if known(id, ItemType::Card) => {
+                    save(Some(id), EditableItem::Card(item.clone()))
+                }
+                VaultWrite::UpdateIdentity { id, item } if known(id, ItemType::Identity) => {
+                    save(Some(id), EditableItem::Identity(Box::new(item.clone())))
                 }
                 VaultWrite::Trash { id } if trashable(id) => {
                     FakeWriteRequest::Trash { id: id.to_owned() }
                 }
-                VaultWrite::UpdateLogin { id, .. } | VaultWrite::Trash { id } => {
-                    return Err(WriteError::Refused(format!(
-                        "(vault write): expected a login item | received: {id}"
-                    )));
+                VaultWrite::Restore { id } if in_trash(id) => {
+                    FakeWriteRequest::Restore { id: id.to_owned() }
                 }
-                VaultWrite::CreateNote(_)
-                | VaultWrite::UpdateNote { .. }
-                | VaultWrite::CreateCard(_)
-                | VaultWrite::UpdateCard { .. }
-                | VaultWrite::CreateIdentity(_)
-                | VaultWrite::UpdateIdentity { .. }
-                | VaultWrite::Restore { .. } => {
-                    return Err(WriteError::Refused(
-                        "(vault write): expected a login or SSH key write | received: another \
-                         type"
-                            .into(),
-                    ));
+                VaultWrite::UpdateLogin { id, .. }
+                | VaultWrite::UpdateNote { id, .. }
+                | VaultWrite::UpdateCard { id, .. }
+                | VaultWrite::UpdateIdentity { id, .. }
+                | VaultWrite::Trash { id }
+                | VaultWrite::Restore { id } => {
+                    return Err(WriteError::Refused(format!(
+                        "(vault write): expected an item of the type the write is for | \
+                         received: {id}"
+                    )));
                 }
             };
             let generation = self.generation;
@@ -2315,8 +2583,14 @@ pub(crate) mod tests {
                         id.clone()
                     }
                     FakeWriteRequest::Save { id: None, item } => {
-                        writes.push(format!("create {}", item.name));
-                        format!("new-login-{}", writes.len())
+                        let (name, kind) = match item {
+                            EditableItem::Login(item) => (&item.name, "login"),
+                            EditableItem::Note(item) => (&item.name, "note"),
+                            EditableItem::Card(item) => (&item.name, "card"),
+                            EditableItem::Identity(item) => (&item.name, "identity"),
+                        };
+                        writes.push(format!("create {name}"));
+                        format!("new-{kind}-{}", writes.len())
                     }
                     FakeWriteRequest::SaveSshKey { item } => {
                         writes.push(format!("create ssh key {}", item.name));
@@ -2326,11 +2600,15 @@ pub(crate) mod tests {
                         writes.push(format!("trash {id}"));
                         id.clone()
                     }
+                    FakeWriteRequest::Restore { id } => {
+                        writes.push(format!("restore {id}"));
+                        id.clone()
+                    }
                 };
                 drop(writes);
                 match &request {
                     FakeWriteRequest::Save { item, .. } => {
-                        server.written_logins.lock().unwrap().insert(item_id.clone(), item.clone());
+                        server.written_items.lock().unwrap().insert(item_id.clone(), item.clone());
                     }
                     FakeWriteRequest::SaveSshKey { item } => {
                         server
@@ -2339,7 +2617,7 @@ pub(crate) mod tests {
                             .unwrap()
                             .insert(item_id.clone(), item.clone());
                     }
-                    FakeWriteRequest::Trash { .. } => {}
+                    FakeWriteRequest::Trash { .. } | FakeWriteRequest::Restore { .. } => {}
                 }
                 server.fetches.fetch_add(1, Ordering::Relaxed);
                 let outcome = match server.failure.lock().unwrap().clone() {
@@ -2368,7 +2646,7 @@ pub(crate) mod tests {
             if applies {
                 match sent.request {
                     FakeWriteRequest::Save { item, .. } => {
-                        let kept = fake_login(&item_id, &item);
+                        let kept = fake_item(&item_id, &item);
                         match self.other_items.iter_mut().find(|other| other.item.id == item_id) {
                             Some(other) => *other = kept,
                             None => self.other_items.push(kept),
@@ -2395,11 +2673,26 @@ pub(crate) mod tests {
                                 policy: Some(policy),
                             },
                             private_key: item.private_key.to_string(),
+                            trashed: false,
                         });
                     }
                     FakeWriteRequest::Trash { id } => {
-                        self.other_items.retain(|other| other.item.id != id);
-                        self.items.retain(|kept| kept.key.id != id);
+                        for other in self.other_items.iter_mut().filter(|other| other.item.id == id)
+                        {
+                            other.trashed = true;
+                        }
+                        for kept in self.items.iter_mut().filter(|kept| kept.key.id == id) {
+                            kept.trashed = true;
+                        }
+                    }
+                    FakeWriteRequest::Restore { id } => {
+                        for other in self.other_items.iter_mut().filter(|other| other.item.id == id)
+                        {
+                            other.trashed = false;
+                        }
+                        for kept in self.items.iter_mut().filter(|kept| kept.key.id == id) {
+                            kept.trashed = false;
+                        }
                     }
                 }
             }
@@ -2595,7 +2888,7 @@ pub(crate) mod tests {
         let (service, changes, server) = service_with_a_login();
         let login = new_login("Mail");
 
-        let written = service.write(&PlannedWrite::Create(&login)).unwrap();
+        let written = service.write(&PlannedWrite::Create(&EditableItem::Login(login))).unwrap();
 
         assert_eq!(written, Written { item_id: "new-login-1".into(), sync_problem: None });
         assert_eq!(server.writes(), ["create Mail"]);
@@ -2608,9 +2901,12 @@ pub(crate) mod tests {
     #[test]
     fn an_edit_starts_from_the_item_as_the_account_holds_it() {
         let (service, _changes, server) = service_with_a_login();
-        let change = |mut item: LoginItem| {
-            item.username = Some("ana.new".into());
-            Ok(item)
+        let change = |item: EditableItem| match item {
+            EditableItem::Login(mut item) => {
+                item.username = Some("ana.new".into());
+                Ok(EditableItem::Login(item))
+            }
+            other => Ok(other),
         };
 
         service.write(&PlannedWrite::Edit { id: "login-1", change: &change }).unwrap();
@@ -2668,12 +2964,13 @@ pub(crate) mod tests {
     #[test]
     fn an_item_gone_since_the_write_was_asked_for_is_missing_not_refused() {
         let (service, _changes, server) = service_with_a_login();
-        let keep = |item: LoginItem| Ok(item);
+        let keep = |item: EditableItem| Ok(item);
 
         let edit = service.write(&PlannedWrite::Edit { id: "login-9", change: &keep });
         let trash = service.write(&PlannedWrite::Trash { id: "login-9" });
+        let restore = service.write(&PlannedWrite::Restore { id: "login-9" });
 
-        for error in [edit.unwrap_err(), trash.unwrap_err()] {
+        for error in [edit.unwrap_err(), trash.unwrap_err(), restore.unwrap_err()] {
             assert!(
                 matches!(&error, WriteError::ItemMissing(reason) if reason.contains("login-9")),
                 "(item gone): expected ItemMissing naming it | received: {error:?}"

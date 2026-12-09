@@ -38,6 +38,7 @@ use crate::policy_edit::{self, EditLimits};
 use crate::reload_approval;
 use crate::requester::requester_of;
 use crate::terminal::{Connection, ConnectionTerminal};
+use crate::vault::write::{Changes, NewItem};
 use crate::vault::{commands, items, login, write as vault_write};
 
 /// Control connections served at once: a GUI, a few CLI calls, and room to spare.
@@ -244,21 +245,36 @@ pub(crate) fn respond(state: &DaemonState, request: &Request, caller: &Caller<'_
             Ok(already) => Response::WindowOpened { already },
             Err(error) => Response::Error(error),
         },
-        // Served by the commit that teaches the daemon these item types.
-        Request::VaultCreateNote { .. }
-        | Request::VaultEditNote { .. }
-        | Request::VaultCreateCard { .. }
-        | Request::VaultEditCard { .. }
-        | Request::VaultCreateIdentity { .. }
-        | Request::VaultEditIdentity { .. }
-        | Request::VaultRestore { .. }
-        | Request::VaultTrashed { .. } => Response::Error(ControlError::new(
-            ErrorCode::UnknownRequest,
-            format!(
-                "(request): expected a request this daemon knows | received: {:?}",
-                request.name()
-            ),
+        Request::VaultCreateNote { note } => {
+            written_or_error(vault_write::create_item(state, caller, NewItem::Note(note)))
+        }
+        Request::VaultCreateCard { card } => {
+            written_or_error(vault_write::create_item(state, caller, NewItem::Card(card)))
+        }
+        Request::VaultCreateIdentity { identity } => {
+            written_or_error(vault_write::create_item(state, caller, NewItem::Identity(identity)))
+        }
+        Request::VaultEditNote { item, changes } => {
+            written_or_error(vault_write::edit_item(state, caller, item, Changes::Note(changes)))
+        }
+        Request::VaultEditCard { item, changes } => {
+            written_or_error(vault_write::edit_item(state, caller, item, Changes::Card(changes)))
+        }
+        Request::VaultEditIdentity { item, changes } => written_or_error(vault_write::edit_item(
+            state,
+            caller,
+            item,
+            Changes::Identity(changes),
         )),
+        Request::VaultRestore { item } => {
+            written_or_error(vault_write::restore(state, caller, item))
+        }
+        Request::VaultTrashed { search, prompt } => {
+            match items::list_trashed(state, caller, search.as_deref(), *prompt) {
+                Ok(items) => Response::VaultItems { items },
+                Err(error) => Response::Error(error),
+            }
+        }
     }
 }
 

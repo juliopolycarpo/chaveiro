@@ -11,7 +11,8 @@
 //!
 //! An [`EndableProcess`] holds the process open from the moment it is found (a process
 //! handle on Windows, a pidfd on Linux), so its id cannot pass to another process before
-//! it is ended. On Windows that handle has `PROCESS_TERMINATE | SYNCHRONIZE` and nothing
+//! it is ended. (macOS has no such handle: it keeps the PID and start time and checks them
+//! before each signal.) On Windows that handle has `PROCESS_TERMINATE | SYNCHRONIZE` and nothing
 //! more, which is what the agent's access list grants the user's programs.
 //!
 //! The kernel records the listener when the pipe instance or the listening socket is
@@ -28,14 +29,18 @@ use crate::ipc::Stream;
 
 #[cfg(target_os = "linux")]
 mod linux;
-#[cfg(all(unix, not(target_os = "linux")))]
+#[cfg(target_os = "macos")]
+mod macos;
+#[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
 mod unsupported;
 #[cfg(windows)]
 mod windows;
 
 #[cfg(target_os = "linux")]
 use linux as sys;
-#[cfg(all(unix, not(target_os = "linux")))]
+#[cfg(target_os = "macos")]
+use macos as sys;
+#[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
 use unsupported as sys;
 #[cfg(windows)]
 use windows as sys;
@@ -68,7 +73,7 @@ impl EndableProcess {
     ///
     /// The error of the system calls; [`io::ErrorKind::NotFound`] when the listener exited
     /// while it was being opened; [`io::ErrorKind::Unsupported`] on Unixes other than
-    /// Linux.
+    /// Linux and macOS.
     pub fn listening_on(stream: &Stream) -> io::Result<Self> {
         let process_id = stream.listener_process_id()?;
         let handle = sys::ProcessHandle::open(process_id)?;
@@ -202,7 +207,7 @@ mod tests {
 
     /// A child that ignores `SIGTERM` and sleeps for a minute: the shell sets the
     /// disposition, and `exec` keeps an ignored signal ignored.
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     fn spawn_sigterm_ignoring_sleeper() -> Child {
         Command::new("/bin/sh").args(["-c", "trap '' TERM; exec sleep 60"]).spawn().unwrap()
     }
@@ -215,7 +220,7 @@ mod tests {
     }
 
     #[test]
-    #[cfg(any(target_os = "linux", windows))]
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     fn the_listener_of_a_connection_is_this_process_and_still_running() {
         let endpoint = unique_endpoint("endable");
         let listener = Listener::bind(&endpoint).unwrap();
@@ -233,7 +238,7 @@ mod tests {
     }
 
     #[test]
-    #[cfg(any(target_os = "linux", windows))]
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     fn a_sleeping_child_is_ended_and_waited_for() {
         let mut child = spawn_sleeper();
         let process = open_child(&child);
@@ -261,7 +266,7 @@ mod tests {
     }
 
     #[test]
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     fn a_child_that_ignores_sigterm_is_killed_after_the_grace_time() {
         let mut child = spawn_sigterm_ignoring_sleeper();
         let process = open_child(&child);

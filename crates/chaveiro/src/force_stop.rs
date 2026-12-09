@@ -767,7 +767,7 @@ Nothing was ended: the agent at \\.\pipe\chaveiro-test-control took no connectio
     }
 
     #[test]
-    #[cfg(any(target_os = "linux", windows))]
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     fn the_control_channel_holds_the_listener_and_relays_its_answer() {
         let control = unique_control("answer");
         let listener = Listener::bind(&control).unwrap();

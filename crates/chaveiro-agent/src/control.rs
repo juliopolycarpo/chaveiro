@@ -213,6 +213,12 @@ pub(crate) fn respond(state: &DaemonState, request: &Request, caller: &Caller<'_
             written_or_error(vault_write::edit(state, caller, item, changes))
         }
         Request::VaultTrash { item } => written_or_error(vault_write::trash(state, caller, item)),
+        // Answered as by a daemon that predates the request, until the agent carries it
+        // out.
+        Request::VaultCreateSshKey { .. } => Response::Error(ControlError::new(
+            ErrorCode::UnknownRequest,
+            "(request): expected a request this daemon knows | received: \"vault-create-ssh-key\"",
+        )),
         Request::VaultGeneratePassword { rules } => match vault_write::generate(rules) {
             Ok(password) => Response::GeneratedPassword { password },
             Err(error) => Response::Error(error),

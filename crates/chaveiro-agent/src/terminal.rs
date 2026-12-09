@@ -232,7 +232,7 @@ fn terminal_ask(request: &prompt::PromptRequest) -> Option<TerminalAsk> {
         }
         prompt::CodeSource::NewDevice => TerminalCodeSource::NewDevice,
     });
-    Some(TerminalAsk { ask, action, subject, code_source, rejected: None })
+    Some(TerminalAsk { ask, action, subject, code_source, rejected: None, details: Vec::new() })
 }
 
 /// The client's answer as a dialog would have given it. A terminal offers no retention
@@ -418,6 +418,7 @@ mod tests {
                 },
                 code_source: None,
                 rejected: None,
+                details: Vec::new(),
             }
         );
         assert_eq!(asks[1].rejected.as_deref(), Some("Wrong passphrase. Try again."));

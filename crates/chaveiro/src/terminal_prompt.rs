@@ -279,6 +279,7 @@ mod tests {
             subject,
             code_source: None,
             rejected: None,
+            details: Vec::new(),
         }
     }
 

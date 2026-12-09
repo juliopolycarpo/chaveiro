@@ -1526,6 +1526,15 @@ impl FixtureDaemon {
                 self.write(&FixtureWrite::Edit { item, changes }, withdrawal)
             }
             Request::VaultTrash { item } => self.write(&FixtureWrite::Trash { item }, withdrawal),
+            // The window does not create SSH keys yet: every fixture answers as an agent
+            // older than the request.
+            Request::VaultCreateSshKey { .. } => Err(refusal(
+                ErrorCode::UnknownRequest,
+                format!(
+                    "(request): expected a request this daemon knows | received: {:?}",
+                    request.name()
+                ),
+            )),
         }
     }
 }

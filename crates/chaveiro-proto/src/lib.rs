@@ -248,6 +248,16 @@ pub enum Request {
         /// The item, named as [`Request::VaultGet`] names one.
         item: String,
     },
+    /// Creates an SSH key item in the vault, then syncs; the agent serves the key at once.
+    /// Asked about as [`Request::VaultCreateLogin`] is. A generated key is made by the
+    /// daemon after the user approves, so a denied request makes no key; an imported one
+    /// travels unencrypted on this line, which this crate wipes (see [`SecretText`]): the
+    /// client decrypts a key file itself. A daemon older than this request answers
+    /// [`ErrorCode::UnknownRequest`].
+    VaultCreateSshKey {
+        /// The new item.
+        key: VaultNewSshKey,
+    },
     /// A random password made to `rules`. Needs no vault and asks nothing.
     VaultGeneratePassword {
         /// What the password is made of.
@@ -289,6 +299,7 @@ impl Request {
             Self::VaultCreateLogin { .. } => "vault-create-login",
             Self::VaultEditLogin { .. } => "vault-edit-login",
             Self::VaultTrash { .. } => "vault-trash",
+            Self::VaultCreateSshKey { .. } => "vault-create-ssh-key",
             Self::VaultGeneratePassword { .. } => "vault-generate-password",
             Self::Stop => "stop",
             Self::Watch => "watch",
@@ -330,7 +341,8 @@ impl Request {
             // A dialog, then a write and a sync that each wait on the server.
             | Self::VaultCreateLogin { .. }
             | Self::VaultEditLogin { .. }
-            | Self::VaultTrash { .. } => AnswerWait::OnPerson,
+            | Self::VaultTrash { .. }
+            | Self::VaultCreateSshKey { .. } => AnswerWait::OnPerson,
         }
     }
 }
@@ -416,6 +428,8 @@ pub enum Response {
     /// Answer to [`Request::VaultCreateLogin`], [`Request::VaultEditLogin`] and
     /// [`Request::VaultTrash`]: the server took the write.
     VaultWritten(VaultWritten),
+    /// Answer to [`Request::VaultCreateSshKey`]: the server took the item.
+    VaultSshKeyCreated(VaultSshKeyCreated),
     /// Answer to [`Request::VaultGeneratePassword`].
     GeneratedPassword {
         /// The password.
@@ -941,6 +955,123 @@ pub struct VaultWritten {
     pub sync_problem: Option<String>,
 }
 
+/// An SSH key item to create, for [`Request::VaultCreateSshKey`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VaultNewSshKey {
+    /// The item's name; not empty.
+    pub name: String,
+    /// Where the key comes from.
+    pub material: SshKeyMaterial,
+    /// Notes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notes: Option<SecretText>,
+    /// Shown among the favorites.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub favorite: bool,
+    /// The policy the item carries in its `chaveiro.*` custom fields. A setting left out
+    /// takes the vault default.
+    #[serde(default, skip_serializing_if = "VaultSshKeyPolicy::is_empty")]
+    pub policy: VaultSshKeyPolicy,
+}
+
+/// Where the key of a [`VaultNewSshKey`] comes from.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum SshKeyMaterial {
+    /// The daemon generates a key, once the user approved: `{"generate":{"algorithm":
+    /// "ed25519"}}`. Only `ed25519` is generated.
+    Generate {
+        /// The key type.
+        algorithm: String,
+    },
+    /// A key the client read: `{"import":{"private_key":"-----BEGIN OPENSSH…"}}`.
+    Import {
+        /// The private key as an unencrypted OpenSSH PEM. The daemon derives the public
+        /// key and the fingerprint from it.
+        private_key: SecretText,
+    },
+}
+
+/// The policy settings of a new vault SSH key, as the configuration writes them: `gate =
+/// "none"`, `retain = "8h"`, `origins = ["local", "wsl"]`. Each set one becomes a
+/// `chaveiro.<setting>` custom field of the item, lists joined with commas.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct VaultSshKeyPolicy {
+    /// `none`, `confirm` or `master`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gate: Option<String>,
+    /// `never`, `session` or a duration such as `8h`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retain: Option<String>,
+    /// As `retain`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_retain: Option<String>,
+    /// `screen-lock`, `suspend`, `logout`; empty for none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relock_on: Option<Vec<String>>,
+    /// `local`, `wsl`, `unknown`, `forwarded:<host>`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origins: Option<Vec<String>>,
+    /// `any` or `gui-only`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt: Option<String>,
+    /// Whether the dialog offers a burst.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub burst: Option<bool>,
+}
+
+impl VaultSshKeyPolicy {
+    /// Whether no setting is given.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+
+    /// The settings given, as (setting, value) in the order the configuration lists them:
+    /// `("gate", "none")`, `("origins", "local,wsl")`.
+    #[must_use]
+    pub fn settings(&self) -> Vec<(&'static str, String)> {
+        let list = |items: &Option<Vec<String>>| items.as_ref().map(|items| items.join(","));
+        [
+            ("gate", self.gate.clone()),
+            ("retain", self.retain.clone()),
+            ("max_retain", self.max_retain.clone()),
+            ("relock_on", list(&self.relock_on)),
+            ("origins", list(&self.origins)),
+            ("prompt", self.prompt.clone()),
+            ("burst", self.burst.map(|burst| burst.to_string())),
+        ]
+        .into_iter()
+        .filter_map(|(setting, value)| value.map(|value| (setting, value)))
+        .collect()
+    }
+}
+
+/// Answer to [`Request::VaultCreateSshKey`]: the item as the server now holds it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VaultSshKeyCreated {
+    /// The item's name.
+    pub item: String,
+    /// The new item's id.
+    pub item_id: String,
+    /// The public key as a line for `authorized_keys`.
+    pub public_key: String,
+    /// `SHA256:...` fingerprint.
+    pub fingerprint: String,
+    /// The algorithm in words: `ED25519`, `RSA 3072`.
+    pub algorithm: String,
+    /// The sync after the write did not go through: the item stands on the server, and
+    /// `chaveiro vault sync` brings it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sync_problem: Option<String>,
+    /// Whether the agent serves the key now, as it stood once the key list was rebuilt.
+    pub served: bool,
+    /// Why it does not, when it does not: the sync failed, or another key the agent
+    /// serves is the same key.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub not_served: Option<String>,
+}
+
 /// A secret value on its way between the daemon and a client: a password, a code, a card
 /// number, a passphrase typed in the client's terminal.
 ///
@@ -1091,6 +1222,10 @@ pub struct TerminalAsk {
     /// Why the previous answer was not accepted, when this ask repeats one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rejected: Option<String>,
+    /// Lines to read before answering, as the dialog would show them: the policy of a new
+    /// SSH key, for one.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub details: Vec<String>,
 }
 
 /// The secret a [`TerminalAsk`] wants.
@@ -1121,6 +1256,8 @@ pub enum TerminalAction {
     Reveal,
     /// Save a login item of the vault: a new one, or changes to one.
     Save,
+    /// Save a new SSH key item to the vault.
+    SaveSshKey,
     /// Move an item of the vault to the trash.
     Trash,
     /// An action from a newer daemon.
@@ -1495,7 +1632,7 @@ fn decode_request(line: &[u8]) -> Result<IncomingRequest, ControlError> {
 }
 
 /// Every request name, for the error that answers an unknown one.
-const KNOWN_REQUESTS: [&str; 23] = [
+const KNOWN_REQUESTS: [&str; 24] = [
     "status",
     "ssh-keys",
     "ssh-lock",
@@ -1515,6 +1652,7 @@ const KNOWN_REQUESTS: [&str; 23] = [
     "vault-create-login",
     "vault-edit-login",
     "vault-trash",
+    "vault-create-ssh-key",
     "vault-generate-password",
     "stop",
     "watch",
@@ -1935,6 +2073,8 @@ mod tests {
                 changes: VaultLoginChanges::default(),
             },
             Request::VaultTrash { item: "GitHub".into() },
+            Request::VaultCreateSshKey { key: generated_ssh_key() },
+            Request::VaultCreateSshKey { key: imported_ssh_key() },
             Request::VaultGeneratePassword { rules: PasswordRules::default() },
             Request::Stop,
             Request::Watch,
@@ -2293,6 +2433,148 @@ mod tests {
         );
     }
 
+    /// Stands in for an imported private key.
+    const IMPORTED_PEM: &str = "-----BEGIN OPENSSH PRIVATE KEY-----\nb3Blbn\n";
+
+    fn generated_ssh_key() -> VaultNewSshKey {
+        VaultNewSshKey {
+            name: "deploy".into(),
+            material: SshKeyMaterial::Generate { algorithm: "ed25519".into() },
+            notes: None,
+            favorite: false,
+            policy: VaultSshKeyPolicy {
+                gate: Some("none".into()),
+                origins: Some(vec!["local".into(), "wsl".into()]),
+                ..VaultSshKeyPolicy::default()
+            },
+        }
+    }
+
+    fn imported_ssh_key() -> VaultNewSshKey {
+        VaultNewSshKey {
+            name: "laptop".into(),
+            material: SshKeyMaterial::Import { private_key: SecretText::new(IMPORTED_PEM.into()) },
+            notes: Some(SecretText::new("old laptop".into())),
+            favorite: true,
+            policy: VaultSshKeyPolicy::default(),
+        }
+    }
+
+    #[test]
+    fn ssh_key_requests_have_a_stable_wire_form_and_hide_the_key_from_debug() {
+        assert_eq!(
+            request_line(&Request::VaultCreateSshKey { key: generated_ssh_key() }),
+            "{\"version\":1,\"request\":\"vault-create-ssh-key\",\"key\":{\"name\":\"deploy\",\
+             \"material\":{\"generate\":{\"algorithm\":\"ed25519\"}},\"policy\":{\"gate\":\
+             \"none\",\"origins\":[\"local\",\"wsl\"]}}}\n"
+        );
+        let imported = request_line(&Request::VaultCreateSshKey { key: imported_ssh_key() });
+        assert_eq!(
+            imported,
+            "{\"version\":1,\"request\":\"vault-create-ssh-key\",\"key\":{\"name\":\"laptop\",\
+             \"material\":{\"import\":{\"private_key\":\"-----BEGIN OPENSSH PRIVATE KEY-----\\n\
+             b3Blbn\\n\"}},\"notes\":\"old laptop\",\"favorite\":true}}\n"
+        );
+        let back = decode_request(imported.trim_end().as_bytes()).unwrap();
+        assert_eq!(back.request, Request::VaultCreateSshKey { key: imported_ssh_key() });
+        let printed = format!("{:?}", Request::VaultCreateSshKey { key: imported_ssh_key() });
+        assert!(
+            !printed.contains("b3Blbn") && !printed.contains("old laptop"),
+            "(Debug of an import): expected no secret | received: {printed}"
+        );
+        for line in [
+            &b"{\"version\":1,\"request\":\"vault-create-ssh-key\"}"[..],
+            b"{\"version\":1,\"request\":\"vault-create-ssh-key\",\"key\":{\"name\":\"x\"}}",
+            b"{\"version\":1,\"request\":\"vault-create-ssh-key\",\"key\":{\"name\":\"x\",\
+              \"material\":{\"steal\":{}}}}",
+        ] {
+            let error = decode_request(line).unwrap_err();
+            assert_eq!(
+                error.code,
+                ErrorCode::Malformed,
+                "(line {}): expected malformed | received: {error}",
+                String::from_utf8_lossy(line)
+            );
+        }
+    }
+
+    #[test]
+    fn policy_settings_come_in_configuration_order_with_lists_joined() {
+        let policy = VaultSshKeyPolicy {
+            burst: Some(false),
+            origins: Some(vec!["local".into(), "forwarded:*.example.com".into()]),
+            relock_on: Some(Vec::new()),
+            gate: Some("confirm".into()),
+            ..VaultSshKeyPolicy::default()
+        };
+        assert_eq!(
+            policy.settings(),
+            [
+                ("gate", "confirm".to_owned()),
+                ("relock_on", String::new()),
+                ("origins", "local,forwarded:*.example.com".to_owned()),
+                ("burst", "false".to_owned()),
+            ]
+        );
+        assert!(!policy.is_empty());
+        assert!(
+            VaultSshKeyPolicy::default().is_empty()
+                && VaultSshKeyPolicy::default().settings().is_empty()
+        );
+    }
+
+    #[test]
+    fn a_created_ssh_key_answer_carries_the_authorized_keys_line() {
+        let created = VaultSshKeyCreated {
+            item: "deploy".into(),
+            item_id: "0b9c1a6e".into(),
+            public_key: "ssh-ed25519 AAAAC3Nza".into(),
+            fingerprint: "SHA256:abc".into(),
+            algorithm: "ED25519".into(),
+            sync_problem: None,
+            served: true,
+            not_served: None,
+        };
+        let mut line = Vec::new();
+        write_response(&mut line, &Response::VaultSshKeyCreated(created.clone())).unwrap();
+        let line = String::from_utf8(line).unwrap();
+        assert_eq!(
+            line,
+            "{\"response\":\"vault-ssh-key-created\",\"item\":\"deploy\",\"item_id\":\"0b9c1a6e\",\
+             \"public_key\":\"ssh-ed25519 AAAAC3Nza\",\"fingerprint\":\"SHA256:abc\",\
+             \"algorithm\":\"ED25519\",\"served\":true}\n"
+        );
+        let back: Response = serde_json::from_str(&line).unwrap();
+        assert_eq!(back, Response::VaultSshKeyCreated(created));
+
+        let shadowed = VaultSshKeyCreated {
+            served: false,
+            not_served: Some("the same key as file key \"work\", which is served".into()),
+            ..created_like("deploy")
+        };
+        let json = serde_json::to_value(&shadowed).unwrap();
+        assert_eq!(
+            (json["served"].clone(), json["not_served"].clone()),
+            (
+                serde_json::json!(false),
+                serde_json::json!("the same key as file key \"work\", which is served")
+            )
+        );
+    }
+
+    fn created_like(item: &str) -> VaultSshKeyCreated {
+        VaultSshKeyCreated {
+            item: item.into(),
+            item_id: "0b9c1a6e".into(),
+            public_key: "ssh-ed25519 AAAAC3Nza".into(),
+            fingerprint: "SHA256:abc".into(),
+            algorithm: "ED25519".into(),
+            sync_problem: None,
+            served: true,
+            not_served: None,
+        }
+    }
+
     #[test]
     fn a_custom_field_says_its_kind_only_when_asked_for_one() {
         let field = |hidden| VaultCustomField {
@@ -2365,6 +2647,7 @@ mod tests {
             subject: TerminalSubject::VaultItem { item: "GitHub".into() },
             code_source: None,
             rejected: None,
+            details: Vec::new(),
         };
         let json = serde_json::to_string(&ask).unwrap();
         assert_eq!(
@@ -2952,7 +3235,8 @@ mod tests {
                 | "vault-login-api-key"
                 | "vault-create-login"
                 | "vault-edit-login"
-                | "vault-trash" => AnswerWait::OnPerson,
+                | "vault-trash"
+                | "vault-create-ssh-key" => AnswerWait::OnPerson,
                 "vault-items" | "vault-get" => {
                     let asks = matches!(
                         request,
@@ -3205,6 +3489,7 @@ mod tests {
             },
             code_source: None,
             rejected: rejected.map(str::to_owned),
+            details: Vec::new(),
         }
     }
 
@@ -3260,6 +3545,7 @@ mod tests {
                 address: Some("a***@example.com".into()),
             }),
             rejected: None,
+            details: Vec::new(),
         };
         assert_eq!(
             line_of(&code),
@@ -3267,6 +3553,23 @@ mod tests {
              \"account\":\"ana@example.com\",\"server\":\"https://vault.example.com\"},\
              \"code_source\":{\"type\":\"email\",\"address\":\"a***@example.com\"}}\n"
         );
+        let new_key = TerminalAsk {
+            ask: TerminalSecret::MasterPassword,
+            action: TerminalAction::SaveSshKey,
+            subject: TerminalSubject::VaultItem { item: "laptop".into() },
+            code_source: None,
+            rejected: None,
+            details: vec!["Policy: gate none (looser than the default)".into()],
+        };
+        assert_eq!(
+            line_of(&new_key),
+            "{\"ask\":\"master-password\",\"action\":\"save-ssh-key\",\"subject\":{\"type\":\
+             \"vault-item\",\"item\":\"laptop\"},\"details\":[\"Policy: gate none (looser than \
+             the default)\"]}\n"
+        );
+        // An older client reads the new action as one it does not know.
+        let older: TerminalAction = serde_json::from_str("\"save-something-else\"").unwrap();
+        assert_eq!(older, TerminalAction::Other);
         let secret = TerminalAnswer::Secret { secret: SecretText::new("hunter2".into()) };
         assert_eq!(line_of(&secret), "{\"answer\":\"secret\",\"secret\":\"hunter2\"}\n");
         assert_eq!(line_of(&TerminalAnswer::Refused), "{\"answer\":\"refused\"}\n");

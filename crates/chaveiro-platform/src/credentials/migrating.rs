@@ -101,8 +101,10 @@ impl<Current: CredentialStore, Legacy: CredentialStore> CredentialStore
     }
 
     fn delete(&self, name: &str) -> io::Result<bool> {
-        let removed = self.current.delete(name)?;
+        // The old file first: were the Keychain item gone and the file left, the next `get`
+        // would migrate the file back and the deleted secret would be live again.
         let removed_legacy = self.legacy.delete(name)?;
+        let removed = self.current.delete(name)?;
         Ok(removed || removed_legacy)
     }
 }
@@ -313,6 +315,29 @@ mod tests {
                 "(credential api-key): expected the old entry removed after the write | received:"
             ),
             "(error): expected the entry | received: {error}"
+        );
+    }
+
+    /// A delete that cannot remove the old file must leave the Keychain item alone: with the
+    /// item gone and the file left, the next `get` migrates the file back and a logged-out
+    /// token is live again.
+    #[test]
+    fn a_failed_delete_does_not_bring_the_old_entry_back() {
+        let (current, legacy, store) = pair();
+        legacy.set("api-key", b"old file").unwrap();
+        current.set("api-key", b"in the keychain").unwrap();
+        legacy.0.fail_deletes.store(true, Ordering::Relaxed);
+        let error = store.delete("api-key").unwrap_err();
+        assert!(
+            error.to_string().contains("injected delete failure"),
+            "(delete): expected the legacy failure | received: {error}"
+        );
+        legacy.0.fail_deletes.store(false, Ordering::Relaxed);
+        let after = store.get("api-key").unwrap().map(|secret| secret.expose().to_vec());
+        assert_eq!(
+            after.as_deref(),
+            Some(&b"in the keychain"[..]),
+            "(get after a failed delete): expected the Keychain item, not the old file's value"
         );
     }
 

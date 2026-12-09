@@ -3,18 +3,6 @@
 slow-timeout = { period = "20s", terminate-after = 3 }
 fail-fast = false
 
-# Credential Manager loses writes and deletes when several processes change it at the same
-# time, so the tests that use it run one at a time.
-[test-groups]
-credential-manager = { max-threads = 1 }
-
-# Each test here starts a daemon with the real vault client, which keeps its tokens in
-# Credential Manager on Windows: run in parallel, a lost write reads back as a lost
-# session or API key (issue #39).
-[[profile.default.overrides]]
-filter = 'package(chaveiro-agent) & binary(vaultwarden)'
-test-group = 'credential-manager'
-
 # Eight processes take turns on Credential Manager, a quarter of a second per change. A
 # test killed on timeout skips its cleanup and leaves its entries in the user's store, so
 # this one gets room.

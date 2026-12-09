@@ -7,9 +7,11 @@
 //! encrypts them with the user's logon credentials. Elsewhere they are files only the user
 //! can read ([`FileCredentialStore`]); the Secret Service over D-Bus is a later step.
 //!
-//! Only the daemon writes credentials, and only one daemon runs; the CLI and the GUI go
-//! through it. That rule matters: Credential Manager was seen losing writes and deletes
-//! when several processes changed it at once.
+//! Only the daemon writes credentials; the CLI and the GUI go through it. Credential
+//! Manager loses writes and deletes when several processes change it at once, which two
+//! daemons with directories of their own, or a test run beside the user's daemon, still
+//! do: `CredentialManagerStore` holds a per-user named mutex around every change and reads
+//! each change back before it returns.
 //!
 //! Names are `[a-z0-9._-]+`, at most [`MAX_NAME_LENGTH`] bytes and not starting with a
 //! dot, so a name is always a plain file name. Secrets are at most [`MAX_SECRET_LENGTH`]
@@ -51,7 +53,9 @@ pub trait CredentialStore: Send + Sync {
     /// # Errors
     ///
     /// [`io::ErrorKind::InvalidInput`] for an invalid name or a secret over
-    /// [`MAX_SECRET_LENGTH`], and the system's error when it cannot be written.
+    /// [`MAX_SECRET_LENGTH`], and the system's error when it cannot be written. On
+    /// Windows also [`io::ErrorKind::TimedOut`] when another process holds the write
+    /// lock too long, and an error naming the entry when the write does not read back.
     fn set(&self, name: &str, secret: &[u8]) -> io::Result<()>;
 
     /// Removes the secret under `name`. Returns false when there was none.
@@ -59,7 +63,9 @@ pub trait CredentialStore: Send + Sync {
     /// # Errors
     ///
     /// [`io::ErrorKind::InvalidInput`] for an invalid name, and the system's error when
-    /// it cannot be removed.
+    /// it cannot be removed. On Windows also [`io::ErrorKind::TimedOut`] when another
+    /// process holds the write lock too long, and an error naming the entry when it is
+    /// still there afterwards.
     fn delete(&self, name: &str) -> io::Result<bool>;
 }
 
@@ -200,17 +206,8 @@ pub(crate) mod tests {
         format!("{}-{nanos}", std::process::id())
     }
 
-    /// Held by every test that changes Credential Manager. It loses writes and deletes made
-    /// concurrently; nextest runs these tests one at a time (`.config/nextest.toml`), and
-    /// this lock does the same for the threads of `cargo test`.
-    pub(crate) fn credential_manager_lock() -> std::sync::MutexGuard<'static, ()> {
-        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-        LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
-    }
-
     #[test]
     fn default_store_keeps_a_secret_until_it_is_deleted() {
-        let _serial = credential_manager_lock();
         let state_dir = file::tests::ScratchDirectory::new("default-store");
         let store = default_store(state_dir.path());
         let name = format!("default-store-test-{}", unique_test_label());

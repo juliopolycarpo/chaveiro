@@ -391,7 +391,8 @@ dialog is open, the relay drops its connection to the agent and the dialog close
   dropped when the vault locks. It is never written to disk outside the encrypted copy.
 - The session tokens are kept by Credential Manager on Windows, and in files only you can
   read on Linux. They let the agent sync; they do not open the vault, which takes the
-  master password every time.
+  master password every time. On Windows each change is made under a per-user lock and
+  read back, so two agents writing at once cannot lose a token without an error.
 - A [personal API key](command-line.md#logging-in-with-a-personal-api-key) is kept in the
   same place as the tokens, so the agent can open a new session when the old one ends.
   It is typed into `chaveiro` or piped to it, never a command argument, and crosses the

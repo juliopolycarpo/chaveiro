@@ -468,6 +468,9 @@ WantedBy=default.target
         if cfg!(windows) {
             // Windows has pipes, not sockets: the listener is never built there.
             assert!(socket.is_err(), "(default socket on Windows): expected an error");
+        } else if cfg!(target_os = "macos") {
+            // macOS keeps its sockets under the home directory, short enough for `sun_path`.
+            assert_eq!(socket, Ok(PathBuf::from("/home/ana/.chaveiro/agent.sock")));
         } else {
             assert_eq!(socket, Ok(PathBuf::from("/run/user/1000/chaveiro/agent.sock")));
         }

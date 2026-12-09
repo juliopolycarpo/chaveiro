@@ -618,6 +618,27 @@ pub struct DaemonStatus {
     /// What does not work: keys of the configuration that are not served, hardening
     /// measures that did not apply, secrets that could not be kept out of swap.
     pub problems: Vec<Problem>,
+    /// What the daemon supports, as [`capabilities`] lists it: the name of every request it
+    /// answers, and of each [`capability`] it has. `None` from a daemon older than the
+    /// field, which says nothing: a client then tries a request and reads
+    /// [`ErrorCode::UnknownRequest`] as "not supported".
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capabilities: Option<Vec<String>>,
+}
+
+/// What a daemon can do besides answering a request, by the name
+/// [`DaemonStatus::capabilities`] lists it under. A request is listed by its own name.
+pub mod capability {
+    /// [`VaultCustomField::kind`](crate::VaultCustomField::kind) is read: a client may ask
+    /// for a checkbox.
+    pub const FIELD_KIND: &str = "vault-field-kind";
+}
+
+/// What this version of the daemon supports, for [`DaemonStatus::capabilities`]: every
+/// request name, then every [`capability`].
+#[must_use]
+pub fn capabilities() -> Vec<String> {
+    KNOWN_REQUESTS.iter().chain(&[capability::FIELD_KIND]).map(|name| (*name).to_owned()).collect()
 }
 
 /// The vault as the daemon holds it.
@@ -891,8 +912,8 @@ pub struct VaultCustomField {
     /// `None` leaves the kind to `hidden` as above. A `linked` or unknown kind is refused.
     ///
     /// A daemon older than the field ignores it and goes by `hidden` alone, so a client
-    /// sends `hidden` beside it, and asks for `boolean` only from a daemon it knows to
-    /// read the field.
+    /// sends `hidden` beside it, and asks for `boolean` only from a daemon that lists
+    /// [`capability::FIELD_KIND`] in [`DaemonStatus::capabilities`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kind: Option<VaultFieldKind>,
 }
@@ -3036,7 +3057,32 @@ mod tests {
             hardening: vec!["not_dumpable".into()],
             vault: Some(sample_vault()),
             problems: vec![Problem { subject: "old".into(), message: "no such file".into() }],
+            capabilities: Some(capabilities()),
         }
+    }
+
+    #[test]
+    fn the_status_lists_every_request_and_capability_and_an_older_one_lists_none() {
+        let listed = capabilities();
+        for name in KNOWN_REQUESTS.iter().chain(&[capability::FIELD_KIND]) {
+            assert!(
+                listed.iter().any(|held| held == name),
+                "(capabilities): expected {name:?} | received: {listed:?}"
+            );
+        }
+        let json = serde_json::to_string(&sample_status()).unwrap();
+        assert!(
+            json.ends_with(r#""vault-field-kind"]}"#)
+                && json.contains(r#""capabilities":["status","#),
+            "received: {json}"
+        );
+        // A status from a daemon older than the list: nothing is known, nothing is denied.
+        let mut older: serde_json::Value = serde_json::from_str(&json).unwrap();
+        older.as_object_mut().unwrap().remove("capabilities");
+        let read: DaemonStatus = serde_json::from_value(older).unwrap();
+        assert_eq!(read.capabilities, None);
+        let none = DaemonStatus { capabilities: None, ..sample_status() };
+        assert!(!serde_json::to_string(&none).unwrap().contains("capabilities"));
     }
 
     fn every_response() -> Vec<Response> {

@@ -292,6 +292,8 @@ fn status(state: &DaemonState) -> DaemonStatus {
         hardening: hardening::measures_in_effect(),
         vault: state.vault.as_ref().map(|vault| commands::status_of(state, vault)),
         problems: problems(&state.problems(), hardening::problems()),
+        // The daemon answers every request of the protocol crate it is built with.
+        capabilities: Some(chaveiro_proto::capabilities()),
     }
 }
 
@@ -566,6 +568,14 @@ mod tests {
         assert!(status.prompter.contains("scripted_prompter"), "received: {}", status.prompter);
         assert!(status.prompter_available);
         assert_eq!((status.keys, status.unlocked_keys), (1, 0));
+        // A client learns what this daemon does without trying it.
+        let capabilities = status.capabilities.as_deref().unwrap_or_default();
+        for supported in ["vault-create-login", "vault-create-ssh-key", "vault-field-kind"] {
+            assert!(
+                capabilities.iter().any(|held| held == supported),
+                "(capabilities): expected {supported:?} | received: {capabilities:?}"
+            );
+        }
         assert_eq!(status.problems.len(), 1);
         assert_eq!(status.problems[0].subject, "gone");
         // A test process is not hardened: the measures cannot be undone.

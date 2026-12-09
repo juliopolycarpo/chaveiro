@@ -1317,6 +1317,7 @@ mod tests {
             hardening: Vec::new(),
             vault: None,
             problems: Vec::new(),
+            capabilities: None,
         }
     }
 

@@ -700,6 +700,7 @@ mod tests {
             hardening: vec!["not_dumpable".into(), "core_size_zeroed".into()],
             vault: None,
             problems: Vec::new(),
+            capabilities: None,
         }
     }
 

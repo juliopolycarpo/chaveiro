@@ -3146,21 +3146,26 @@ mod tests {
 
         #[test]
         fn a_new_card_is_shown_by_its_last_digits_written_whole_and_audited_without_them() {
-            let running =
-                Running::start("write-card", "", unlocked_account(), &[DialogAnswer::Approve]);
+            let running = Running::start(
+                "write-card",
+                "",
+                unlocked_account(),
+                &[DialogAnswer::Approve, DialogAnswer::Approve],
+            );
             let request = Request::VaultCreateCard {
                 card: VaultCard {
                     name: "Mastercard".into(),
                     brand: Some("Mastercard".into()),
                     number: Some(SecretText::new("5555555555554444".into())),
-                    code: Some(SecretText::new("321".into())),
+                    // Not digits alone, which turn up by chance in the audit's pids.
+                    code: Some(SecretText::new("Q3Z".into())),
                     ..VaultCard::default()
                 },
             };
 
-            let written = written(running.call(&request));
+            let saved = written(running.call(&request));
 
-            assert_eq!(written.item_id, "new-card-1");
+            assert_eq!(saved.item_id, "new-card-1");
             let shown = running.dialog.shown();
             assert_eq!(
                 shown[0].action,
@@ -3178,9 +3183,74 @@ mod tests {
                 panic!("(written item): expected a card");
             };
             assert_eq!(sent.number.as_deref().map(String::as_str), Some("5555555555554444"));
+            // An identity's secrets go the same way.
+            written(running.call(&Request::VaultCreateIdentity {
+                identity: VaultIdentity {
+                    name: "Ana".into(),
+                    identity: VaultIdentityFields {
+                        ssn: Some(SecretText::new("123-45-6789".into())),
+                        passport_number: Some(SecretText::new("X1234567".into())),
+                        ..VaultIdentityFields::default()
+                    },
+                    ..VaultIdentity::default()
+                },
+            }));
             let audit = running.writes_audited();
             assert!(audit[0].contains(r#""purpose":"create card""#), "received: {}", audit[0]);
-            assert!(!audit[0].contains("5555") && !audit[0].contains("321"), "{}", audit[0]);
+            assert_no_secret_in_audit(
+                &audit,
+                &[
+                    "5555555555554444",
+                    "5555 5555 5555 4444",
+                    "4444",
+                    "Q3Z",
+                    "123-45-6789",
+                    "X1234567",
+                ],
+            );
+        }
+
+        /// Fails when a text field of any audit record in `records` contains one of
+        /// `secrets`. The record's time, the server's id and the calling process are left
+        /// out: they come from elsewhere, and short digit runs turn up in them by chance.
+        fn assert_no_secret_in_audit(records: &[String], secrets: &[&str]) {
+            fn texts<'a>(
+                value: &'a serde_json::Value,
+                found: &mut Vec<(String, &'a str)>,
+                at: &str,
+            ) {
+                match value {
+                    serde_json::Value::String(text) => found.push((at.to_owned(), text)),
+                    serde_json::Value::Array(items) => {
+                        items.iter().for_each(|item| texts(item, found, at));
+                    }
+                    serde_json::Value::Object(fields) => {
+                        for (key, field) in fields {
+                            if !["time", "subject_id", "process"].contains(&key.as_str()) {
+                                texts(field, found, key);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            for record in records {
+                let parsed: serde_json::Value =
+                    serde_json::from_str(record).unwrap_or_else(|error| {
+                        panic!("(audit record): expected JSON | received: {error}: {record}")
+                    });
+                let mut found = Vec::new();
+                texts(&parsed, &mut found, "");
+                assert!(found.iter().any(|(key, _)| key == "subject"), "(audit): {record}");
+                for (key, text) in found {
+                    for secret in secrets {
+                        assert!(
+                            !text.contains(secret),
+                            "(audit {key}): expected no secret | received: one in {text:?}"
+                        );
+                    }
+                }
+            }
         }
 
         #[test]

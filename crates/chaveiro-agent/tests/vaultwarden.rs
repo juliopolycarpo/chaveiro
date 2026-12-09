@@ -524,7 +524,9 @@ fn notes_cards_and_identities_are_written_and_a_restored_key_is_served_again() {
             number: Some(SecretText::new("4111111111111111".into())),
             exp_month: Some("3".into()),
             exp_year: Some("2031".into()),
-            code: Some(SecretText::new("737".into())),
+            // Not digits alone: three digits turn up by chance in the ids and paths of the
+            // audit log, which the test searches for every secret.
+            code: Some(SecretText::new("Q7Z".into())),
             ..VaultCard::default()
         },
     });
@@ -534,6 +536,7 @@ fn notes_cards_and_identities_are_written_and_a_restored_key_is_served_again() {
             identity: VaultIdentityFields {
                 first_name: Some("Ana".into()),
                 ssn: Some(SecretText::new("123-45-6789".into())),
+                passport_number: Some(SecretText::new("X1234567".into())),
                 ..VaultIdentityFields::default()
             },
             ..VaultIdentity::default()
@@ -561,7 +564,7 @@ fn notes_cards_and_identities_are_written_and_a_restored_key_is_served_again() {
     let stored = seeded.cipher(&card.item_id);
     let on_card = seed::field(&stored, "card");
     assert_eq!(stored_text(&seeded, &stored, seed::field(on_card, "expYear")), "2035");
-    assert_eq!(stored_text(&seeded, &stored, seed::field(on_card, "code")), "737");
+    assert_eq!(stored_text(&seeded, &stored, seed::field(on_card, "code")), "Q7Z");
     let stored = seeded.cipher(&identity.item_id);
     let on_identity = seed::field(&stored, "identity");
     assert_eq!(stored_text(&seeded, &stored, seed::field(on_identity, "city")), "Lisbon");
@@ -587,10 +590,53 @@ fn notes_cards_and_identities_are_written_and_a_restored_key_is_served_again() {
     assert_eq!(names(&sandbox.identities()), ["deploy"], "(restored key): expected it served");
 
     let audit = sandbox.audit();
-    for secret in ["correct horse", "4111111111111111", "737", "123-45-6789"] {
-        assert!(!audit.contains(secret), "(audit): expected no secret | received: {audit}");
-    }
     assert!(audit.contains(r#""purpose":"restore""#), "(audit): expected the restore | {audit}");
+    assert_no_secret_in_audit(
+        &audit,
+        &[
+            "correct horse",
+            "4111111111111111",
+            "4111 1111 1111 1111",
+            "Q7Z",
+            "123-45-6789",
+            "X1234567",
+        ],
+    );
+}
+
+/// Fails when a text field of any record of `audit` contains one of `secrets`. The
+/// record's time, the server's id and the calling process are left out: they come from
+/// elsewhere, and short digit runs turn up in them by chance.
+fn assert_no_secret_in_audit(audit: &str, secrets: &[&str]) {
+    fn texts<'a>(value: &'a Value, found: &mut Vec<(String, &'a str)>, at: &str) {
+        match value {
+            Value::String(text) => found.push((at.to_owned(), text)),
+            Value::Array(items) => items.iter().for_each(|item| texts(item, found, at)),
+            Value::Object(fields) => {
+                for (key, field) in fields {
+                    if !["time", "subject_id", "process"].contains(&key.as_str()) {
+                        texts(field, found, key);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    for record in audit.lines() {
+        let parsed: Value = serde_json::from_str(record).unwrap_or_else(|error| {
+            panic!("(audit record): expected JSON | received: {error}: {record}")
+        });
+        let mut found = Vec::new();
+        texts(&parsed, &mut found, "");
+        for (key, text) in found {
+            for secret in secrets {
+                assert!(
+                    !text.contains(secret),
+                    "(audit {key}): expected no secret | received: one in {text:?}"
+                );
+            }
+        }
+    }
 }
 
 /// The credentials the daemon of `sandbox` stored for its vault, by name. On Linux and

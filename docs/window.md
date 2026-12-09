@@ -442,7 +442,14 @@ minute.
 ## Trying it without an agent
 
 `chaveiro-gui --fixture <dir>` runs the window on canned data instead of the agent. The
-fixtures in [`crates/chaveiro-gui/fixtures`](../crates/chaveiro-gui/fixtures) cover each
+fixture mode is behind the `fixtures` cargo feature, which is off by default, so release
+builds leave it out and refuse `--fixture`. Run it from a checkout:
+
+```sh
+cargo run -p chaveiro-gui --features fixtures -- --fixture crates/chaveiro-gui/fixtures/vault
+```
+
+The fixtures in [`crates/chaveiro-gui/fixtures`](../crates/chaveiro-gui/fixtures) cover each
 state:
 
 | Fixture | What it shows |

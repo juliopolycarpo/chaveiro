@@ -86,7 +86,9 @@ chaveiro-gui
 ![The window's vault page: the list of items and the fields of one, secrets hidden](docs/images/window-vault.png)
 
 The pictures show the sample data in `crates/chaveiro-gui/fixtures` and
-`crates/chaveiro-prompt/requests`.
+`crates/chaveiro-prompt/requests`. To run the window on that data, build it with the
+`fixtures` feature:
+`cargo run -p chaveiro-gui --features fixtures -- --fixture crates/chaveiro-gui/fixtures/vault`.
 
 ## Documentation
 

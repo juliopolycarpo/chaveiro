@@ -1729,7 +1729,15 @@ fn check_changes(item: &VaultItem, changes: Changes<'_>) -> Result<(), Refusal> 
     check_field_names(fields)?;
     check_field_kinds(fields, &format!("vault edit {name:?}"))?;
     for field in fields {
-        let Some(old) = item.custom_fields.iter().find(|old| old.name == field.name) else {
+        // The write sets the first field of the name that holds a value, so that is the one
+        // to check; a linked field of the name only counts when no other field has it.
+        let named = |old: &&FieldSummary| old.name == field.name;
+        let Some(old) = item
+            .custom_fields
+            .iter()
+            .find(|old| named(old) && old.kind != FieldKind::Linked)
+            .or_else(|| item.custom_fields.iter().find(named))
+        else {
             continue;
         };
         // Checked above: what is left is a kind a write makes, or none.
@@ -3108,6 +3116,43 @@ mod tests {
             ..VaultLoginChanges::default()
         };
         assert_eq!(refusal(ordered), Ok(()), "(order of fields that share a name)");
+    }
+
+    /// The write sets the first field of a name that holds a value, so the check must look
+    /// at that field and not at a linked field of the same name listed before it.
+    #[test]
+    fn a_set_of_a_name_a_linked_field_has_before_a_text_field_is_checked_against_the_text_field() {
+        let mut item = crate::vault::tests::login_item("login-1", "Bank");
+        item.custom_fields = vec![
+            summary("user", FieldKind::Linked),
+            summary("user", FieldKind::Boolean),
+            summary("site", FieldKind::Linked),
+            summary("note", FieldKind::Linked),
+            summary("note", FieldKind::Text),
+        ];
+        let refusal = |field: VaultCustomField| {
+            let changes = VaultLoginChanges { fields: vec![field], ..VaultLoginChanges::default() };
+            check_changes(&item, Changes::Login(&changes)).map_err(|refusal| refusal.error.message)
+        };
+
+        assert_eq!(refusal(field("note", "hello", None)), Ok(()), "(text after a linked field)");
+        // The checkbox after the linked field is the one the write sets, so its rules apply.
+        assert_eq!(refusal(field("user", "true", None)), Ok(()), "(checkbox after a linked field)");
+        assert_eq!(
+            refusal(field("user", "maybe", None)),
+            Err("(vault edit \"Bank\") (field \"user\"): expected true or false for a checkbox | \
+                 received: another value"
+                .to_owned()),
+            "(checkbox value after a linked field)"
+        );
+        // A name only a linked field has still holds no value to set.
+        assert_eq!(
+            refusal(field("site", "x", None)),
+            Err("(vault edit \"Bank\" field \"site\"): expected a field that holds a value | \
+                 received: a linked field; change it in the web vault"
+                .to_owned()),
+            "(name only a linked field has)"
+        );
     }
 
     #[test]

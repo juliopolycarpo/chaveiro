@@ -8,9 +8,9 @@ repository.workspace = true
 license = "MIT OR Apache-2.0"
 readme = "README.md"
 keywords = ["peercred", "named-pipe", "unix-socket", "process", "pidfd"]
-categories = ["os", "os::linux-apis", "os::windows-apis"]
+categories = ["os", "os::linux-apis", "os::macos-apis", "os::windows-apis"]
 
-[target.'cfg(target_os = "linux")'.dependencies]
+[target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
 libc.workspace = true
 
 [target.'cfg(windows)'.dependencies]

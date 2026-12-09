@@ -1,13 +1,16 @@
 # chaveiro-peercred
 
 Identifies the process on the other end of a local connection: a Unix stream socket on
-Linux, a named pipe on Windows. A local server can show that process to the user, log it,
+Linux and macOS, a named pipe on Windows. A local server can show that process to the user, log it,
 and match it against process-tree grants without describing an unrelated process that
 inherited a recycled PID.
 
 - `Peer::of_unix_stream` (Linux): PID, UID and GID from `SO_PEERCRED`, pinned with a pidfd
   from `SO_PEERPIDFD` on Linux 6.5 and later, or with the start time from
   `/proc/<pid>/stat` on older kernels.
+- `Peer::of_unix_stream` (macOS): UID and GID from `getpeereid`, PID from `LOCAL_PEERPID`,
+  pinned with the start time from `proc_pidinfo`. macOS has no pidfd; a PID reused between
+  the peer's `connect` and the accept-time read is not caught.
 - `Peer::of_named_pipe` (Windows): PID from `GetNamedPipeClientProcessId`, pinned with a
   process handle opened right away.
 - `Peer::process` returns a `ProcessInfo` (name, executable, arguments, parent, start time,
@@ -29,9 +32,8 @@ for parent in process.ancestors(8) {
 }
 ```
 
-macOS and other platforms compile, and every call there returns
-`io::ErrorKind::Unsupported`. The only dependencies are `libc` on Linux and `windows-sys`
-on Windows.
+Other platforms compile, and every call there returns `io::ErrorKind::Unsupported`. The only
+dependencies are `libc` on Linux and macOS and `windows-sys` on Windows.
 
 ## License
 

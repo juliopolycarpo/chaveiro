@@ -32,7 +32,10 @@ pub(crate) fn describe(_process_id: u32) -> io::Result<ProcessInfo> {
 fn unsupported() -> io::Error {
     io::Error::new(
         io::ErrorKind::Unsupported,
-        format!("(platform): expected Linux or Windows | received: {}", std::env::consts::OS),
+        format!(
+            "(platform): expected Linux, macOS or Windows | received: {}",
+            std::env::consts::OS
+        ),
     )
 }
 

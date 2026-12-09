@@ -13,6 +13,9 @@
 //! - Linux: `SO_PEERCRED` for the PID, UID and GID, and a pidfd from `SO_PEERPIDFD`
 //!   (kernel 6.5 or later). On older kernels the start time read from `/proc/<pid>/stat`
 //!   at accept time stands in for the pidfd.
+//! - macOS: `getpeereid` for the UID and GID and `LOCAL_PEERPID` for the PID. There is no
+//!   pidfd, so the start time from `proc_pidinfo` read at accept time is the pin; the
+//!   window between `connect` and that read is the part it does not cover.
 //! - Windows: `GetNamedPipeClientProcessId`, then a process handle opened immediately.
 //!   Windows does not reuse a PID while a handle to its process is open.
 //!
@@ -22,7 +25,7 @@
 //! returns [`std::io::ErrorKind::Unsupported`].
 //!
 //! ```
-//! # #[cfg(target_os = "linux")]
+//! # #[cfg(any(target_os = "linux", target_os = "macos"))]
 //! # fn main() -> std::io::Result<()> {
 //! use chaveiro_peercred::Peer;
 //! use std::os::unix::net::UnixStream;
@@ -37,7 +40,7 @@
 //! println!("{} ({}), started by {:?}", process.name, process.process_id, parents.first());
 //! # Ok(())
 //! # }
-//! # #[cfg(not(target_os = "linux"))]
+//! # #[cfg(not(any(target_os = "linux", target_os = "macos")))]
 //! # fn main() {}
 //! ```
 
@@ -46,20 +49,28 @@ use std::path::PathBuf;
 
 #[cfg(target_os = "linux")]
 mod linux;
+#[cfg(target_os = "macos")]
+mod macos;
+// Parsers of what the system returns are built on every host in tests, so their layout is
+// checked without a machine of the kind that produces it.
+#[cfg(any(target_os = "macos", test))]
+mod proc_args;
 #[cfg(any(target_os = "linux", test))]
 mod proc_stat;
 // Two attributes, because clippy only treats a bare `cfg(test)` as test code.
 #[cfg(test)]
-#[cfg(any(target_os = "linux", windows))]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 mod test_support;
-#[cfg(not(any(target_os = "linux", windows)))]
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
 mod unsupported;
 #[cfg(windows)]
 mod windows;
 
 #[cfg(target_os = "linux")]
 use linux as sys;
-#[cfg(not(any(target_os = "linux", windows)))]
+#[cfg(target_os = "macos")]
+use macos as sys;
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
 use unsupported as sys;
 #[cfg(windows)]
 use windows as sys;
@@ -86,7 +97,8 @@ impl Peer {
     /// # Errors
     ///
     /// Fails if the socket has no peer credentials, if the peer's PID is not visible in this
-    /// PID namespace, and with [`io::ErrorKind::Unsupported`] on Unixes other than Linux.
+    /// PID namespace, and with [`io::ErrorKind::Unsupported`] on Unixes other than Linux and
+    /// macOS.
     #[cfg(unix)]
     pub fn of_unix_stream(stream: &std::os::unix::net::UnixStream) -> io::Result<Peer> {
         sys::peer_of_unix_stream(stream)
@@ -155,7 +167,8 @@ pub struct ProcessInfo {
     /// Arguments, starting with `argv[0]`; `None` when unreadable or empty.
     pub command_line: Option<Vec<String>>,
     /// Opaque start time, only comparable between processes on the same host: clock ticks
-    /// since boot on Linux, the creation `FILETIME` on Windows.
+    /// since boot on Linux, microseconds since the epoch on macOS, the creation `FILETIME`
+    /// on Windows.
     pub start_time: Option<u64>,
     /// Process group ID. Unix only.
     pub process_group_id: Option<u32>,
@@ -172,7 +185,7 @@ impl ProcessInfo {
     /// # Errors
     ///
     /// Fails if no process has this PID, if it cannot be opened or read, and with
-    /// [`io::ErrorKind::Unsupported`] on platforms other than Linux and Windows.
+    /// [`io::ErrorKind::Unsupported`] on platforms other than Linux, macOS and Windows.
     pub fn of(process_id: u32) -> io::Result<ProcessInfo> {
         sys::describe(process_id)
     }
@@ -228,7 +241,7 @@ mod tests {
 
 /// Tests that read real processes, on the platforms that have a backend.
 #[cfg(test)]
-#[cfg(any(target_os = "linux", windows))]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 mod live_tests {
     use super::*;
 

@@ -329,7 +329,18 @@ pub(crate) fn read_key_file_bytes(path: &Path) -> Result<zeroize::Zeroizing<Vec<
             "a file of {size} bytes, more than the {MAX_KEY_FILE_SIZE} byte limit"
         ))
     };
+    let not_a_file = || {
+        io_error(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "a FIFO, socket, device or directory, not a regular file",
+        ))
+    };
     let metadata = fs::metadata(path).map_err(io_error)?;
+    // Opening a FIFO waits for a writer, and reading a device may never end: only a
+    // regular file is opened. The open handle is checked again below.
+    if !metadata.is_file() {
+        return Err(not_a_file());
+    }
     if metadata.len() > MAX_KEY_FILE_SIZE {
         return Err(too_large(metadata.len()));
     }
@@ -337,9 +348,12 @@ pub(crate) fn read_key_file_bytes(path: &Path) -> Result<zeroize::Zeroizing<Vec<
     // Sized up front so that the buffer never reallocates and leaves a copy unwiped.
     let capacity = usize::try_from(MAX_KEY_FILE_SIZE + 1).unwrap_or(usize::MAX);
     let mut bytes = zeroize::Zeroizing::new(Vec::with_capacity(capacity));
-    fs::File::open(path)
-        .and_then(|file| file.take(MAX_KEY_FILE_SIZE + 1).read_to_end(&mut bytes))
-        .map_err(io_error)?;
+    let file = fs::File::open(path).map_err(io_error)?;
+    // The path may have been swapped since it was looked at.
+    if !file.metadata().map_err(io_error)?.is_file() {
+        return Err(not_a_file());
+    }
+    file.take(MAX_KEY_FILE_SIZE + 1).read_to_end(&mut bytes).map_err(io_error)?;
     let read = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
     if read > MAX_KEY_FILE_SIZE {
         return Err(too_large(read));
@@ -519,6 +533,29 @@ pub(crate) mod tests {
         fs::remove_file(&fixture.path).unwrap();
         let error = source.unlock(Some(PASSPHRASE)).unwrap_err();
         assert!(matches!(error, UnlockError::Unavailable(_)), "received: {error:?}");
+    }
+
+    #[test]
+    fn a_path_that_is_not_a_regular_file_is_refused_without_reading_it() {
+        let directory = std::env::temp_dir()
+            .join(format!("chaveiro-ssh-test-not-a-file-{}", std::process::id()));
+        fs::create_dir_all(&directory).unwrap();
+        let error = read_key_file_bytes(&directory).unwrap_err();
+        assert!(
+            error.to_string().contains("received: a FIFO, socket, device or directory"),
+            "(directory): received {error}"
+        );
+        // A FIFO with no writer would block the open for good.
+        #[cfg(unix)]
+        {
+            let fifo = directory.join("fifo");
+            let made = std::process::Command::new("mkfifo").arg(&fifo).status();
+            if made.is_ok_and(|status| status.success()) {
+                let error = read_key_file_bytes(&fifo).unwrap_err();
+                assert!(error.to_string().contains("not a regular file"), "(FIFO): {error}");
+            }
+        }
+        fs::remove_dir_all(&directory).unwrap();
     }
 
     #[test]

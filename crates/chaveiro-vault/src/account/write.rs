@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-//! Writes to the vault: create, update and move to the trash, for personal login items.
+//! Writes to the vault: create, update and move to the trash for personal login items;
+//! create and move to the trash for personal SSH key items.
 //!
 //! A write splits like a sync. [`Account::start_write`] encrypts the request under the
 //! unlocked keys and takes a sync ticket; [`WriteTicket::send`] sends the write and then
@@ -55,11 +56,13 @@ use super::{
 };
 use crate::account::Clock;
 use crate::api::{ApiClient, ApiError, ApiKey, Method};
+use crate::crypto::CryptoError;
 use crate::crypto::cipher::{decrypt_field, encrypt_field};
 use crate::crypto::keys::SymmetricKey;
 use crate::model::login::encrypt_login;
+use crate::model::ssh::{check_ssh_key_item, encrypt_ssh_key};
 use crate::model::wire::CipherWire;
-use crate::model::{CustomValue, ItemType, LoginItem, StoredItem, Vault, VaultError};
+use crate::model::{CustomValue, ItemType, LoginItem, SshKeyItem, StoredItem, Vault, VaultError};
 
 /// The lowest security state version whose accounts write items as sealed blobs.
 const SEALED_BLOB_SECURITY_VERSION: u64 = 2;
@@ -80,8 +83,10 @@ pub enum VaultWrite<'a> {
         /// Its new content.
         item: &'a LoginItem,
     },
-    /// Move login item `id` to the trash, as the official clients' Delete does; the web
-    /// vault can restore it. Other item types are refused.
+    /// Create a personal SSH key item, its private key encrypted under a new item key.
+    CreateSshKey(&'a SshKeyItem),
+    /// Move login or SSH key item `id` to the trash, as the official clients' Delete does;
+    /// the web vault can restore it. Other item types are refused.
     Trash {
         /// The item.
         id: &'a str,
@@ -368,16 +373,23 @@ fn check_id(id: &str) -> Result<(), AccountError> {
 }
 
 /// Refuses content no client would save: an empty name, a folder the vault does not have.
-fn check_content(vault: &Vault, item: &LoginItem) -> Result<(), AccountError> {
-    if item.name.trim().is_empty() {
+fn check_content(vault: &Vault, name: &str, folder_id: Option<&str>) -> Result<(), AccountError> {
+    if name.trim().is_empty() {
         return Err(refused("an item name", "an empty one"));
     }
-    if let Some(folder) = &item.folder_id
-        && !vault.folders().iter().any(|known| &known.id == folder)
+    if let Some(folder) = folder_id
+        && !vault.folders().iter().any(|known| known.id == folder)
     {
         return Err(refused("the id of one of the vault's folders", format!("{folder:?}")));
     }
     Ok(())
+}
+
+/// What a new item is, besides its encrypted parts.
+struct NewItem<'a> {
+    item_type: ItemType,
+    folder_id: Option<&'a str>,
+    favorite: bool,
 }
 
 /// The request of `write`, encrypted.
@@ -390,10 +402,27 @@ fn prepare(
 ) -> Result<PreparedWrite, AccountError> {
     check_format(vault)?;
     match write {
-        VaultWrite::CreateLogin(item) => prepare_create(vault, user_id, item, rng),
+        VaultWrite::CreateLogin(item) => {
+            check_content(vault, &item.name, item.folder_id.as_deref())?;
+            let new = NewItem {
+                item_type: ItemType::Login,
+                folder_id: item.folder_id.as_deref(),
+                favorite: item.favorite,
+            };
+            prepare_create(vault, user_id, &new, rng, |key, rng| encrypt_login(item, key, rng))
+        }
+        VaultWrite::CreateSshKey(item) => {
+            check_content(vault, &item.name, None)?;
+            check_ssh_key_item(item).map_err(|reason| {
+                refused("an SSH key item as the official clients store one", reason)
+            })?;
+            let new =
+                NewItem { item_type: ItemType::SshKey, folder_id: None, favorite: item.favorite };
+            prepare_create(vault, user_id, &new, rng, |key, rng| encrypt_ssh_key(item, key, rng))
+        }
         VaultWrite::UpdateLogin { id, item } => prepare_update(vault, user_id, id, item, now, rng),
         VaultWrite::Trash { id } => {
-            personal_item(vault, id)?;
+            personal_item(vault, id, TRASHABLE)?;
             // PUT, never POST: on Vaultwarden `POST /api/ciphers/{id}/delete` erases the
             // item for good.
             Ok(PreparedWrite {
@@ -406,17 +435,18 @@ fn prepare(
     }
 }
 
-fn prepare_create(
+/// The request that creates `new`, whose parts `encrypt` encrypts under a fresh item key.
+fn prepare_create<R: rand_core::CryptoRng>(
     vault: &Vault,
     user_id: &str,
-    item: &LoginItem,
-    rng: &mut impl rand_core::CryptoRng,
+    new: &NewItem<'_>,
+    rng: &mut R,
+    encrypt: impl FnOnce(&SymmetricKey, &mut R) -> Result<Map<String, Value>, CryptoError>,
 ) -> Result<PreparedWrite, AccountError> {
-    check_content(vault, item)?;
     let item_key = SymmetricKey::generate_aes256_cbc_hmac(rng);
     let wrapped_key = item_key.wrap_with(vault.account().user_key(), rng)?.to_string();
-    let mut body = encrypt_login(item, &item_key, rng)?;
-    common_fields(&mut body, item, user_id);
+    let mut body = encrypt(&item_key, rng)?;
+    common_fields(&mut body, new, user_id);
     body.insert("key".into(), Value::String(wrapped_key));
     body.insert("reprompt".into(), json!(0));
     body.insert("passwordHistory".into(), Value::Null);
@@ -437,11 +467,16 @@ fn prepare_update(
     now: u64,
     rng: &mut impl rand_core::CryptoRng,
 ) -> Result<PreparedWrite, AccountError> {
-    check_content(vault, item)?;
+    check_content(vault, &item.name, item.folder_id.as_deref())?;
     let (stored, wire) = editable_item(vault, id)?;
     let key = vault.item_key(wire)?;
     let mut body = encrypt_login(item, &key, rng)?;
-    common_fields(&mut body, item, user_id);
+    let new = NewItem {
+        item_type: ItemType::Login,
+        folder_id: item.folder_id.as_deref(),
+        favorite: item.favorite,
+    };
+    common_fields(&mut body, &new, user_id);
     let raw = stored.raw;
     // `login` starts from the stored one, so passkeys, `httpAuthenticationEnabled` and
     // anything clients add later survive; only the fields this client models change.
@@ -484,8 +519,16 @@ fn prepare_update(
 /// fail with.
 pub fn check_trashable(vault: &Vault, id: &str) -> Result<(), AccountError> {
     check_format(vault)?;
-    personal_item(vault, id).map(drop)
+    personal_item(vault, id, TRASHABLE).map(drop)
 }
+
+/// The item types this client moves to the trash. An SSH key item goes like a login: the
+/// trash is a soft delete the web vault undoes, and the sync after it takes the key out
+/// of the agent's list, as any change made elsewhere would.
+const TRASHABLE: &[ItemType] = &[ItemType::Login, ItemType::SshKey];
+
+/// The item types whose content this client rewrites.
+const EDITABLE: &[ItemType] = &[ItemType::Login];
 
 /// As [`check_trashable`], for replacing the content of item `id`, which also refuses an
 /// item stored as a sealed blob. Whether the content reads back is
@@ -503,17 +546,18 @@ fn editable_item<'a>(
     vault: &'a Vault,
     id: &str,
 ) -> Result<(StoredItem<'a>, &'a CipherWire), AccountError> {
-    let (stored, wire) = personal_item(vault, id)?;
+    let (stored, wire) = personal_item(vault, id, EDITABLE)?;
     if wire.sealed_blob().is_some() {
         return Err(refused("an item stored field by field", "a sealed-blob item"));
     }
     Ok((stored, wire))
 }
 
-/// Item `id`, refused unless it is a readable personal item.
+/// Item `id`, refused unless it is a readable personal item of one of `types`.
 fn personal_item<'a>(
     vault: &'a Vault,
     id: &str,
+    types: &[ItemType],
 ) -> Result<(StoredItem<'a>, &'a CipherWire), AccountError> {
     check_id(id)?;
     let stored =
@@ -537,11 +581,14 @@ fn personal_item<'a>(
             format!("an item moved to the trash on {deleted}; restore it in the web vault first"),
         ));
     }
-    // Trashing an SSH key item takes a key away from the agent; that needs its own
-    // decision, so this slice writes and trashes logins only.
-    if stored.summary.item_type != ItemType::Login {
+    if !types.contains(&stored.summary.item_type) {
+        let expected = if types == EDITABLE {
+            "a login item (type 1)"
+        } else {
+            "a login or SSH key item (type 1 or 5)"
+        };
         return Err(refused(
-            "a login item (type 1)",
+            expected,
             format!("a type {} item", stored.summary.item_type.wire_number()),
         ));
     }
@@ -643,10 +690,10 @@ fn civil_from_days(days: u64) -> (u64, u64, u64) {
 }
 
 /// The fields every create and update sends besides the encrypted ones.
-fn common_fields(body: &mut Map<String, Value>, item: &LoginItem, user_id: &str) {
-    body.insert("type".into(), json!(1));
+fn common_fields(body: &mut Map<String, Value>, item: &NewItem<'_>, user_id: &str) {
+    body.insert("type".into(), json!(item.item_type.wire_number()));
     body.insert("organizationId".into(), Value::Null);
-    body.insert("folderId".into(), item.folder_id.clone().map_or(Value::Null, Value::String));
+    body.insert("folderId".into(), item.folder_id.map_or(Value::Null, |id| json!(id)));
     body.insert("favorite".into(), Value::Bool(item.favorite));
     body.insert("encryptedFor".into(), Value::String(user_id.to_owned()));
 }

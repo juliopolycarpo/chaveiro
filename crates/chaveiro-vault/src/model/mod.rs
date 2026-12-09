@@ -27,12 +27,14 @@ use std::fmt;
 
 pub(crate) mod login;
 mod policy;
-mod ssh;
+pub(crate) mod ssh;
 mod summary;
 mod vault;
 pub(crate) mod wire;
 
 pub use login::{CustomField, CustomValue, LoginItem, LoginUri, UriMatch};
+pub use policy::ssh_key_policy;
+pub use ssh::SshKeyItem;
 pub(crate) use vault::{StoredItem, parse_sync};
 
 pub use summary::{

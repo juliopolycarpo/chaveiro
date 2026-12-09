@@ -185,6 +185,15 @@ pub(crate) fn policy_from_fields(
     (policy, warnings)
 }
 
+/// The policy a personal SSH key item whose custom fields are `fields`, as (name, value)
+/// pairs in item order, carries once synced, and the warnings the sync reports about them.
+/// For a client that writes `chaveiro.*` fields, to check them exactly as they will be
+/// read: no warning means every field says what it was meant to.
+#[must_use]
+pub fn ssh_key_policy(fields: &[(String, String)]) -> (KeyPolicy, Vec<String>) {
+    policy_from_fields(fields, false)
+}
+
 /// `synced` limited to what [`KeyPolicy::vault_default`] allows: per setting, the stricter
 /// of the two. For items owned by an organization, whose fields anyone who holds the
 /// organization key can write, including a server that added the user to an organization
@@ -591,6 +600,15 @@ mod tests {
         assert_eq!(limited.retain, Retention::For(Duration::from_secs(3600)));
         assert_eq!(limited.relock_on, BTreeSet::from([RelockEvent::Suspend]));
         assert_eq!(no_looser_than_default(&default), default);
+    }
+
+    #[test]
+    fn written_fields_are_checked_as_a_sync_reads_them() {
+        let (policy, warnings) = ssh_key_policy(&fields(&[("chaveiro.gate", "none")]));
+        assert_eq!((policy.gate, warnings.len()), (Gate::None, 0));
+        let (policy, warnings) = ssh_key_policy(&fields(&[("chaveiro.gate", "mastr")]));
+        assert_eq!(policy.gate, Gate::Master, "(invalid gate): expected the strict value");
+        assert_eq!(warnings.len(), 1, "(invalid gate): expected a warning | {warnings:?}");
     }
 
     #[test]

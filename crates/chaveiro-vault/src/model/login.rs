@@ -200,12 +200,17 @@ pub(crate) fn encrypt_login(
     key: &SymmetricKey,
     rng: &mut impl CryptoRng,
 ) -> Result<Map<String, Value>, CryptoError> {
+    let mut body = encrypt_common(
+        &item.name,
+        item.notes.as_deref().map(String::as_str),
+        &item.fields,
+        key,
+        rng,
+    )?;
     let mut encrypt = |text: &str| encrypt_field(key, text, rng).map(Value::String);
     let mut optional = |text: Option<&str>| -> Result<Value, CryptoError> {
         text.map_or(Ok(Value::Null), &mut encrypt)
     };
-    let name = optional(Some(&item.name))?;
-    let notes = optional(item.notes.as_deref().map(String::as_str))?;
     let username = optional(item.username.as_deref())?;
     let password = optional(item.password.as_deref().map(String::as_str))?;
     let totp = optional(item.totp.as_deref().map(String::as_str))?;
@@ -219,8 +224,30 @@ pub(crate) fn encrypt_login(
             "match": uri.match_type.map(UriMatch::wire_number),
         }));
     }
-    let mut fields = Vec::with_capacity(item.fields.len());
-    for field in &item.fields {
+    body.insert(
+        "login".into(),
+        json!({"username": username, "password": password, "totp": totp, "uris": uris}),
+    );
+    Ok(body)
+}
+
+/// The parts of a cipher request every item type has: `name`, `notes` and `fields`, each
+/// text an EncString under `key`, the item key.
+pub(crate) fn encrypt_common(
+    name: &str,
+    notes: Option<&str>,
+    custom_fields: &[CustomField],
+    key: &SymmetricKey,
+    rng: &mut impl CryptoRng,
+) -> Result<Map<String, Value>, CryptoError> {
+    let mut encrypt = |text: &str| encrypt_field(key, text, rng).map(Value::String);
+    let mut optional = |text: Option<&str>| -> Result<Value, CryptoError> {
+        text.map_or(Ok(Value::Null), &mut encrypt)
+    };
+    let name = optional(Some(name))?;
+    let notes = optional(notes)?;
+    let mut fields = Vec::with_capacity(custom_fields.len());
+    for field in custom_fields {
         let (kind, value, linked) = match &field.value {
             CustomValue::Text(text) => (0, optional(text.as_deref())?, None),
             CustomValue::Hidden(text) => (1, optional(text.as_deref().map(String::as_str))?, None),
@@ -240,10 +267,6 @@ pub(crate) fn encrypt_login(
     body.insert("name".into(), name);
     body.insert("notes".into(), notes);
     body.insert("fields".into(), Value::Array(fields));
-    body.insert(
-        "login".into(),
-        json!({"username": username, "password": password, "totp": totp, "uris": uris}),
-    );
     Ok(body)
 }
 

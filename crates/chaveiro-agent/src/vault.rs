@@ -2215,6 +2215,12 @@ pub(crate) mod tests {
                         "(vault write): expected a login item | received: {id}"
                     )));
                 }
+                VaultWrite::CreateSshKey(item) => {
+                    return Err(WriteError::Refused(format!(
+                        "(vault write): expected a login item | received: SSH key {:?}",
+                        item.name
+                    )));
+                }
             };
             let generation = self.generation;
             let server = Arc::clone(&self.server);

@@ -33,7 +33,7 @@ use chaveiro_vault::crypto::keys::SymmetricKey;
 use chaveiro_vault::crypto::totp::Totp;
 use chaveiro_vault::model::{
     CustomField, CustomValue, FieldKind, ItemFormat, ItemType, LoginItem, LoginUri, Readability,
-    SecretField, UriMatch,
+    SecretField, SshKeyItem, UriMatch,
 };
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -488,6 +488,78 @@ fn login_items_written_by_chaveiro_round_trip_through_the_server() {
     assert!(account.vault().unwrap().item(&id).unwrap().deleted);
 }
 
+/// A real unencrypted Ed25519 key, from the SSH crate's fixtures.
+const FIXTURE_PRIVATE_KEY: &str =
+    include_str!("../../chaveiro-ssh/tests/fixtures/id_ed25519_plain");
+const FIXTURE_PUBLIC_KEY: &str =
+    include_str!("../../chaveiro-ssh/tests/fixtures/id_ed25519_plain.pub");
+
+/// An SSH key item as the agent writes one for the fixture key: the public key without a
+/// comment, as the official clients store a generated key, and a policy field.
+fn written_ssh_key(name: &str) -> SshKeyItem {
+    let mut words = FIXTURE_PUBLIC_KEY.split_whitespace();
+    let public_key = format!("{} {}", words.next().unwrap(), words.next().unwrap());
+    let blob = STANDARD.decode(public_key.split(' ').nth(1).unwrap()).unwrap();
+    let digest = base64::engine::general_purpose::STANDARD_NO_PAD.encode(Sha256::digest(blob));
+    SshKeyItem {
+        name: name.into(),
+        private_key: Zeroizing::new(FIXTURE_PRIVATE_KEY.into()),
+        public_key,
+        fingerprint: format!("SHA256:{digest}"),
+        notes: Some(Zeroizing::new("key notes".into())),
+        fields: vec![
+            CustomField::text("chaveiro.gate", "none"),
+            CustomField::text("chaveiro.origins", "local,wsl"),
+        ],
+        favorite: false,
+    }
+}
+
+#[test]
+fn ssh_key_items_written_by_chaveiro_round_trip_through_the_server() {
+    let Some(url) = server_url() else { return };
+    let seeded = register(&url);
+    let dir = TempDir::new();
+    let mut account = fresh_login(&seeded, &dir);
+    let item = written_ssh_key("Written key");
+
+    let created = account.write(VaultWrite::CreateSshKey(&item)).unwrap();
+    created.synced.as_ref().unwrap();
+    let id = created.item_id;
+
+    // The server's copy: type 5, an item key wrapped by the user key, and the three texts
+    // of `sshKey` as type 2 EncStrings under it.
+    let stored = seeded.cipher(&id);
+    assert_eq!(field(&stored, "type"), 5);
+    let wrapped = field(&stored, "key").as_str().unwrap().parse().unwrap();
+    let item_key = SymmetricKey::unwrap_with(&seeded.user_key, &wrapped).unwrap();
+    let ssh = field(&stored, "sshKey");
+    assert_eq!(open_text(&item_key, field(ssh, "privateKey")), FIXTURE_PRIVATE_KEY);
+    assert_eq!(open_text(&item_key, field(ssh, "publicKey")), item.public_key);
+    assert_eq!(open_text(&item_key, field(ssh, "keyFingerprint")), item.fingerprint);
+
+    // Another device reads the key and the policy its fields carry.
+    let other = fresh_login(&seeded, &TempDir::new());
+    let vault = other.vault().unwrap();
+    let summary = vault.item(&id).unwrap();
+    assert_eq!(summary.item_type, ItemType::SshKey);
+    assert_eq!(summary.readability, Readability::Full);
+    let ssh_key = summary.ssh_key.as_ref().unwrap();
+    assert_eq!(ssh_key.public_key.as_deref(), Some(item.public_key.as_str()));
+    assert_eq!(ssh_key.fingerprint.as_deref(), Some(item.fingerprint.as_str()));
+    assert_eq!(ssh_key.policy.gate, Gate::None);
+    assert_eq!(ssh_key.policy.origins, [OriginRule::Local, OriginRule::Wsl]);
+    assert_eq!(
+        vault.reveal(&id, SecretField::SshPrivateKey).unwrap().as_str(),
+        FIXTURE_PRIVATE_KEY
+    );
+
+    // Trash: the soft delete, as for a login.
+    account.write(VaultWrite::Trash { id: &id }).unwrap().synced.unwrap();
+    assert!(!field(&seeded.cipher(&id), "deletedDate").is_null());
+    assert!(account.vault().unwrap().item(&id).unwrap().deleted);
+}
+
 /// The command that runs the official Bitwarden CLI (`tests/vaultwarden/bw.sh`), or `None`
 /// with a note when `CHAVEIRO_TEST_BW` is unset.
 fn official_cli_command() -> Option<String> {
@@ -898,6 +970,31 @@ fn seeded_ssh_key_read_by_the_official_client(seeded: &Seeded, cli: &OfficialCli
     assert_eq!(bw_text(&read, "/sshKey/keyFingerprint"), SSH_FINGERPRINT);
 }
 
+/// chaveiro creates and trashes an SSH key item; the official client reads the same
+/// private key, public key, fingerprint and policy fields, and sees it in the trash.
+fn chaveiro_ssh_key_read_by_the_official_client(account: &mut LiveAccount, cli: &OfficialCli) {
+    let item = written_ssh_key("Cross-client key from chaveiro");
+    let id = account.write(VaultWrite::CreateSshKey(&item)).unwrap().item_id;
+    cli.sync();
+    let read = cli.item(&id);
+    assert_eq!(read["type"], 5, "(bw item /type): expected an SSH key");
+    assert_eq!(bw_text(&read, "/name"), "Cross-client key from chaveiro");
+    assert_eq!(bw_text(&read, "/sshKey/privateKey"), FIXTURE_PRIVATE_KEY);
+    assert_eq!(bw_text(&read, "/sshKey/publicKey"), item.public_key);
+    assert_eq!(bw_text(&read, "/sshKey/keyFingerprint"), item.fingerprint);
+    assert_eq!(
+        bw_fields(&read),
+        owned(&[("chaveiro.gate", Some("none"), 0), ("chaveiro.origins", Some("local,wsl"), 0)])
+    );
+    account.write(VaultWrite::Trash { id: &id }).unwrap().synced.unwrap();
+    cli.sync();
+    let trash = cli.json(&["list", "items", "--trash"]);
+    assert!(
+        trash.as_array().is_some_and(|items| items.iter().any(|entry| entry["id"] == id.as_str())),
+        "(bw list items --trash): expected SSH key item {id} | received: {trash}"
+    );
+}
+
 #[test]
 fn the_official_client_and_chaveiro_read_each_others_items() {
     let Some(url) = server_url() else { return };
@@ -910,6 +1007,7 @@ fn the_official_client_and_chaveiro_read_each_others_items() {
     let dir = TempDir::new();
     let mut account = fresh_login(&seeded, &dir);
     chaveiro_writes_read_by_the_official_client(&mut account, &cli);
+    chaveiro_ssh_key_read_by_the_official_client(&mut account, &cli);
     official_writes_read_by_chaveiro(&seeded, &mut account, &cli);
     seeded_ssh_key_read_by_the_official_client(&seeded, &cli);
 }

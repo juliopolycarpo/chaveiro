@@ -9,7 +9,8 @@ use zeroize::Zeroizing;
 use super::*;
 use crate::crypto::cipher::decrypt_field;
 use crate::model::login::tests::sample_login;
-use crate::model::{CustomField, CustomValue, ItemType, LoginItem, VaultError};
+use crate::model::ssh::tests::{FINGERPRINT, PRIVATE_BODY, sample_ssh_key};
+use crate::model::{CustomField, CustomValue, ItemType, LoginItem, SshKeyItem, VaultError};
 
 const CIPHERS: &str = "/api/ciphers";
 const LOGIN_ID: &str = "0a1b2c3d-login-0001";
@@ -142,6 +143,64 @@ fn create_encrypts_under_a_fresh_item_key_and_syncs() {
     account.lock();
     account.unlock(PASSWORD).unwrap();
     assert_eq!(account.vault().unwrap().item(LOGIN_ID).unwrap().item_type, ItemType::Login);
+}
+
+#[test]
+fn an_ssh_key_item_is_created_under_a_fresh_item_key_as_type_5() {
+    let harness = Harness::new("write-create-ssh");
+    let mut account = logged_in_with(&harness, &[]);
+    harness.server.expect(Method::Post, CIPHERS, 200, r#"{"id":"new-ssh-1"}"#).expect(
+        Method::Get,
+        SYNC,
+        200,
+        &sync_with(&harness.remote(), &[]),
+    );
+    let item = sample_ssh_key();
+
+    let outcome = account.write(VaultWrite::CreateSshKey(&item)).unwrap();
+
+    assert_eq!(outcome.item_id, "new-ssh-1");
+    harness.server.assert_done();
+    let request = harness.server.requests()[3].clone();
+    assert_no_plaintext(&request.body, &[PRIVATE_BODY, "deploy key", "ssh notes", FINGERPRINT]);
+    let body = request.json();
+    assert_eq!(body["type"], 5, "(item type): expected an SSH key item");
+    assert_eq!(body["encryptedFor"], "user-1");
+    assert_eq!((body["favorite"].as_bool(), body["reprompt"].as_i64()), (Some(true), Some(0)));
+    assert!(body["folderId"].is_null() && body["organizationId"].is_null());
+    assert!(body.get("login").is_none(), "(body): expected no login object | received: {body}");
+    let user_key = harness.remote().user_key.duplicate();
+    let item_key = crate::crypto::cipher::item_key(&user_key, body["key"].as_str()).unwrap();
+    assert!(item_key.is_item_key());
+    assert_eq!(text(&item_key, &body["sshKey"]["privateKey"]), item.private_key.as_str());
+    assert_eq!(text(&item_key, &body["sshKey"]["publicKey"]), item.public_key);
+    assert_eq!(text(&item_key, &body["sshKey"]["keyFingerprint"]), FINGERPRINT);
+    assert_eq!(text(&item_key, &body["fields"][0]["value"]), "none");
+}
+
+#[test]
+fn an_ssh_key_item_goes_to_the_trash_but_is_not_edited() {
+    let harness = Harness::new("write-trash-ssh");
+    let ssh_item = harness.remote().ssh_item.clone();
+    let mut account = logged_in_with(&harness, &[]);
+    let vault = account.vault().unwrap();
+    assert!(check_trashable(vault, "ssh-1").is_ok(), "(SSH key item): expected it trashable");
+    let edit = check_editable(vault, "ssh-1").unwrap_err().to_string();
+    assert!(edit.ends_with("expected a login item (type 1) | received: a type 5 item"), "{edit}");
+    let mut trashed = ssh_item;
+    trashed["deletedDate"] = json!("2026-12-09T00:00:00Z");
+    let mut after: Value = serde_json::from_str(&harness.remote().sync()).unwrap();
+    after["ciphers"] = json!([trashed]);
+    harness.server.expect(Method::Put, &format!("{CIPHERS}/ssh-1/delete"), 200, "").expect(
+        Method::Get,
+        SYNC,
+        200,
+        &after.to_string(),
+    );
+
+    account.write(VaultWrite::Trash { id: "ssh-1" }).unwrap();
+
+    assert!(account.vault().unwrap().item("ssh-1").unwrap().deleted);
 }
 
 #[test]
@@ -449,7 +508,12 @@ fn writes_this_client_cannot_make_are_refused_before_sending() {
     let named = LoginItem { name: "Named".into(), ..LoginItem::default() };
     let in_folder = LoginItem { folder_id: Some("folder-9".into()), ..named.clone() };
     let unnamed = LoginItem { name: "  ".into(), ..LoginItem::default() };
-    let cases: [(VaultWrite<'_>, &str); 9] = [
+    let unnamed_key = SshKeyItem { name: " ".into(), ..sample_ssh_key() };
+    let pem_key = SshKeyItem {
+        private_key: Zeroizing::new("-----BEGIN RSA PRIVATE KEY-----\nx".into()),
+        ..sample_ssh_key()
+    };
+    let cases: [(VaultWrite<'_>, &str); 11] = [
         (
             VaultWrite::UpdateLogin { id: "trashed-1", item: &named },
             "expected an item outside the trash | received: an item moved to the trash on \
@@ -459,9 +523,15 @@ fn writes_this_client_cannot_make_are_refused_before_sending() {
             VaultWrite::Trash { id: "trashed-1" },
             "expected an item outside the trash | received: an item moved to the trash",
         ),
+        (VaultWrite::CreateSshKey(&unnamed_key), "expected an item name | received: an empty one"),
         (
-            VaultWrite::Trash { id: "ssh-1" },
-            "expected a login item (type 1) | received: a type 5 item",
+            VaultWrite::CreateSshKey(&pem_key),
+            "expected an SSH key item as the official clients store one | received: (SSH \
+             private key): expected an OpenSSH PEM",
+        ),
+        (
+            VaultWrite::Trash { id: "folder-1" },
+            "(item): expected an item with id folder-1 | received: none",
         ),
         (VaultWrite::CreateLogin(&unnamed), "expected an item name | received: an empty one"),
         (

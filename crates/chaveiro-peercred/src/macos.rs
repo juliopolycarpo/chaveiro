@@ -5,8 +5,8 @@
 //! macOS has no pidfd, so a [`Peer`] is pinned by the start time of its process, read when it
 //! is identified, and every later read must find the same start time. The kernel also offers
 //! the peer's audit token (`LOCAL_PEERTOKEN`), whose pid-version changes when a PID is
-//! reused, but no call turns another process's PID into a pid-version, so there is nothing
-//! to compare it with later. It is not used.
+//! reused; compared with the live token of that PID (`task_name_for_pid`, then
+//! `task_info(TASK_AUDIT_TOKEN)`), it would close the window below. It is not used yet.
 //!
 //! What stays open: a peer that exits and whose PID is reused between its `connect` and the
 //! first read here is pinned as the new process. The window is the time a connection waits

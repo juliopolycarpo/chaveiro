@@ -10,6 +10,11 @@
 /// Returns the arguments, starting with `argv[0]`; `None` if the buffer does not have that
 /// layout or holds no argument. An empty `argv[0]` is dropped with the padding NULs that
 /// precede it, which no real program starts with.
+///
+/// The count comes from the buffer, and a process can rewrite its own argument area: with
+/// fewer arguments than the count says, `KEY=VALUE` strings of its environment fill the
+/// rest. That is the peer's own data, as `/proc/<pid>/cmdline` is on Linux; no trust
+/// decision reads it, only what is shown and logged.
 pub(crate) fn parse(buffer: &[u8]) -> Option<Vec<String>> {
     let (count, rest) = buffer.split_at_checked(size_of::<i32>())?;
     let count = usize::try_from(i32::from_ne_bytes(count.try_into().ok()?)).ok()?;

@@ -104,9 +104,10 @@ fn clear_dumpable() -> MeasureOutcome {
 }
 
 /// macOS has no dumpable flag; `PT_DENY_ATTACH` is its closest measure. It stops a debugger
-/// from attaching and makes `task_for_pid` on this process fail, which is what a same-user
-/// program needs to read the secrets out of it. It does not stop a root process or one with
-/// the debugger entitlement, and a debugger already attached makes the process exit.
+/// from attaching through `ptrace`, and a debugger already attached makes the process exit.
+/// It does not govern the Mach task port: `task_for_pid` is ruled by code signing (the
+/// hardened runtime), so it stops neither a root process nor one with the debugger
+/// entitlement.
 #[cfg(target_os = "macos")]
 fn clear_dumpable() -> MeasureOutcome {
     // SAFETY: PT_DENY_ATTACH ignores the pid, address and data arguments, and touches no

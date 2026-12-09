@@ -178,13 +178,16 @@ Some copies remain out of reach:
 - macOS (built and tested in CI, not packaged): the agent identifies its peer with
   `getpeereid`, `LOCAL_PEERPID` and the start time from `proc_pidinfo`. macOS has no pidfd,
   so a process id reused between the peer's `connect` and the agent reading that start time
-  is not caught. `ptrace(PT_DENY_ATTACH)` keeps debuggers from attaching and makes
-  `task_for_pid` fail, the core size is zero, and secrets are pinned with `mlock`. Not
-  covered: a root process or one holding the debugger entitlement, a debugger attached
-  before the agent starts (the agent then exits), the peer's audit token
-  (`LOCAL_PEERTOKEN`, whose pid-version nothing can look up for another process), and the
-  few named secrets kept across restarts, which are private files and not Keychain items. Screen lock and sleep do not
-  lock the agent on macOS yet.
+  is not caught; the peer's audit token (`LOCAL_PEERTOKEN`) could close that window and is
+  not used yet. `ptrace(PT_DENY_ATTACH)` keeps debuggers from attaching with `ptrace`, the
+  core size is zero, and secrets are pinned with `mlock`. Reading the agent's memory through
+  its Mach task port is governed by code signing (the hardened runtime, no
+  `get-task-allow`), which builds from source and these unpackaged binaries do not have: a
+  same-user program is still refused by the system's own `task_for_pid` rules, but one
+  holding the debugger entitlement is not. Not covered either: a root process, a debugger
+  attached before the agent starts (the agent then exits), and the few named secrets kept
+  across restarts, which are private files and not Keychain items. Screen lock and sleep
+  do not lock the agent on macOS yet.
 - On Windows that access list lets your other programs query the agent's basic state,
   wait for it and end it, nothing more. `Stop-Process` and `taskkill /F` ask for more
   than the right to end a process, so without elevation they fail with "access denied"

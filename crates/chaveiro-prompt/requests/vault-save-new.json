@@ -1,0 +1,1 @@
+{"version":1,"id":"15","ask":"confirm","subject":{"type":"vault-item","item":"Mail"},"action":{"type":"save-login","new":true,"changes":[{"change":"username","username":"ana"},{"change":"uri-added","uri":"https://mail.example.com"},{"change":"named","what":"password"}]},"origin":{"type":"local"},"process":{"pid":3020,"name":"chaveiro","ancestors":["pwsh"]},"timeout-ms":100000}

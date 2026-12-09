@@ -503,11 +503,14 @@ impl CustomFields {
             .iter()
             .filter(|field| !field.name.trim().is_empty() && field.changed())
             .map(|field| {
-                let name = field.name.trim().to_owned();
                 let value = field.written_value();
                 if field.existing {
+                    // The agent finds the field by its exact name: a trimmed one would be a
+                    // new field.
+                    let name = field.name.clone();
                     return VaultCustomField { name, value, hidden: None, kind: None };
                 }
+                let name = field.name.trim().to_owned();
                 let kind = match field.kind {
                     DraftKind::Hidden => VaultFieldKind::Hidden,
                     DraftKind::Checkbox => VaultFieldKind::Boolean,

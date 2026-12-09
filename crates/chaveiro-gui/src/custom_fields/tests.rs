@@ -291,6 +291,34 @@ fn a_move_is_never_dropped_from_a_save_without_a_word() {
     );
 }
 
+/// The agent finds a field by its exact name: a field of the item is sent as listed,
+/// spaces and all, and only a name typed for a new field is trimmed.
+#[test]
+fn a_field_of_the_item_is_written_by_its_listed_name_and_a_new_one_trimmed() {
+    let item = VaultItem {
+        custom_fields: Some(vec![
+            VaultFieldSummary { name: " pin".into(), kind: VaultFieldKind::Hidden },
+            VaultFieldSummary { name: "bank".into(), kind: VaultFieldKind::Text },
+        ]),
+        ..visa()
+    };
+    let mut fields = CustomFields::listed(&item).taking_order(true).taking_kinds(true);
+    fields.apply(CustomEdit::Value(0, "4321".into()));
+    fields.apply(CustomEdit::Add);
+    fields.apply(CustomEdit::Name(2, "  branch ".into()));
+    fields.apply(CustomEdit::Value(2, "0042".into()));
+    fields.apply(CustomEdit::Down(0));
+
+    let written: Vec<String> = fields.written().into_iter().map(|field| field.name).collect();
+    assert_eq!(written, [" pin", "branch"], "(written names)");
+    assert_eq!(
+        fields.order(),
+        Some(["bank", " pin", "branch"].map(str::to_owned).to_vec()),
+        "(\" pin\" moved below \"bank\")"
+    );
+    assert!(fields.problems().is_empty(), "received: {:?}", fields.problems());
+}
+
 #[test]
 fn debug_names_an_edit_and_a_field_but_never_a_typed_value() {
     let mut fields = CustomFields::listed(&visa());

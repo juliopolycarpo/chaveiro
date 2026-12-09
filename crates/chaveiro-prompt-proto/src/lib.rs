@@ -246,6 +246,38 @@ pub enum Action {
     /// Added in version 1 of the contract without a change of number: a prompter older
     /// than this action fails to read the request, which counts as a denial.
     TrashItem,
+    /// Save a new SSH key item, named in the subject, to the vault. The agent serves the
+    /// key once it is saved.
+    ///
+    /// Added in version 1 of the contract without a change of number: a prompter older
+    /// than this action fails to read the request, which counts as a denial.
+    SaveSshKey {
+        /// The key type in words: `ED25519`, `RSA 3072`.
+        algorithm: String,
+        /// The `SHA256:` fingerprint of an imported key; `None` for a key the daemon
+        /// generates once the user approves, which has none yet.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        fingerprint: Option<String>,
+        /// The policy the key will be served with, every setting of it, defaults included,
+        /// in the order the configuration documents them.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        policy: Vec<PolicySetting>,
+    },
+}
+
+/// One setting of a policy, as the configuration writes it: `gate` = `confirm`, `origins`
+/// = `[local, wsl]`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+pub struct PolicySetting {
+    /// The setting: `gate`, `retain`, `origins` and so on.
+    pub setting: String,
+    /// Its value.
+    pub value: String,
+    /// The value asks for less or answers more places than the daemon's default for such a
+    /// key, judged as a policy edit from that default would be.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub caution: bool,
 }
 
 /// One thing an [`Action::SaveLogin`] writes. The non-secret values come with it, so the
@@ -894,6 +926,36 @@ mod tests {
         assert_eq!(
             serde_json::to_value(Action::TrashItem).unwrap(),
             serde_json::json!({ "type": "trash-item" })
+        );
+    }
+
+    #[test]
+    fn a_new_ssh_key_has_a_stable_wire_form() {
+        let imported = Action::SaveSshKey {
+            algorithm: "ED25519".into(),
+            fingerprint: Some("SHA256:abc".into()),
+            policy: vec![
+                PolicySetting { setting: "gate".into(), value: "none".into(), caution: true },
+                PolicySetting { setting: "retain".into(), value: "never".into(), caution: false },
+            ],
+        };
+        let json = serde_json::to_value(&imported).unwrap();
+        assert_eq!(
+            json,
+            serde_json::json!({ "type": "save-ssh-key", "algorithm": "ED25519",
+                "fingerprint": "SHA256:abc",
+                "policy": [{ "setting": "gate", "value": "none", "caution": true },
+                    { "setting": "retain", "value": "never" }] })
+        );
+        assert_eq!(serde_json::from_value::<Action>(json).unwrap(), imported);
+        let generated = Action::SaveSshKey {
+            algorithm: "ED25519".into(),
+            fingerprint: None,
+            policy: Vec::new(),
+        };
+        assert_eq!(
+            serde_json::to_value(generated).unwrap(),
+            serde_json::json!({ "type": "save-ssh-key", "algorithm": "ED25519" })
         );
     }
 

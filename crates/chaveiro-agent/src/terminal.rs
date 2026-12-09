@@ -199,6 +199,7 @@ fn terminal_ask(request: &prompt::PromptRequest) -> Option<TerminalAsk> {
         prompt::Action::Login => TerminalAction::Login,
         prompt::Action::Reveal => TerminalAction::Reveal,
         prompt::Action::SaveLogin { .. } => TerminalAction::Save,
+        prompt::Action::SaveSshKey { .. } => TerminalAction::SaveSshKey,
         prompt::Action::TrashItem => TerminalAction::Trash,
         prompt::Action::SshLogin { .. }
         | prompt::Action::SshSignature { .. }
@@ -232,7 +233,24 @@ fn terminal_ask(request: &prompt::PromptRequest) -> Option<TerminalAsk> {
         }
         prompt::CodeSource::NewDevice => TerminalCodeSource::NewDevice,
     });
-    Some(TerminalAsk { ask, action, subject, code_source, rejected: None, details: Vec::new() })
+    let details = match &request.action {
+        prompt::Action::SaveSshKey { policy, .. } => vec![policy_summary(policy)],
+        _ => Vec::new(),
+    };
+    Some(TerminalAsk { ask, action, subject, code_source, rejected: None, details })
+}
+
+/// The policy of a new SSH key on one line, as the configuration writes it, with each
+/// setting looser than the default marked: what the dialog shows, for a terminal.
+fn policy_summary(policy: &[prompt::PolicySetting]) -> String {
+    let settings: Vec<String> = policy
+        .iter()
+        .map(|setting| {
+            let mark = if setting.caution { " (looser than the default)" } else { "" };
+            format!("{} {}{mark}", setting.setting, setting.value)
+        })
+        .collect();
+    format!("Policy: {}", settings.join("; "))
 }
 
 /// The client's answer as a dialog would have given it. A terminal offers no retention
@@ -616,6 +634,36 @@ mod tests {
             ..passphrase_request(10_000)
         };
         assert_eq!(terminal_ask(&confirm), None);
+    }
+
+    #[test]
+    fn a_new_ssh_key_asks_the_terminal_with_its_policy_on_one_line() {
+        let setting = |setting: &str, value: &str, caution: bool| prompt::PolicySetting {
+            setting: setting.into(),
+            value: value.into(),
+            caution,
+        };
+        let request = prompt::PromptRequest {
+            ask: prompt::Ask::MasterPassword,
+            action: prompt::Action::SaveSshKey {
+                algorithm: "ED25519".into(),
+                fingerprint: None,
+                policy: vec![
+                    setting("gate", "none", true),
+                    setting("retain", "never", false),
+                    setting("origins", "[local, wsl]", true),
+                ],
+            },
+            subject: prompt::Subject::VaultItem { item: "laptop".to_owned() },
+            ..passphrase_request(10_000)
+        };
+        let ask = terminal_ask(&request).unwrap();
+        assert_eq!(ask.action, TerminalAction::SaveSshKey);
+        assert_eq!(
+            ask.details,
+            ["Policy: gate none (looser than the default); retain never; origins [local, wsl] \
+                 (looser than the default)"]
+        );
     }
 
     #[test]

@@ -7,7 +7,7 @@
 
 use chaveiro_prompt_proto::{
     Action, Ask, CodeSource, KeyPolicyChanges, KeySource, LoginChange, Origin, PolicyChange,
-    Process, PromptRequest, Subject,
+    PolicySetting, Process, PromptRequest, Subject,
 };
 
 /// The picture next to the headline.
@@ -163,6 +163,7 @@ const UNKNOWN_ORIGIN_WARNING: &str =
 const UNRECOGNIZED_WARNING: &str =
     "This is neither a login nor a file signature. Deny it unless you know what is asking.";
 const LOOSENING_WARNING: &str = "This change makes the key ask for less or answer more places. Save it only if you are changing this key's policy yourself, now.";
+const LOOSE_NEW_KEY_WARNING: &str = "This key will ask for less or answer more places than a vault key does by default. Save it only if you are creating this key yourself, now.";
 const RELOAD_WARNING: &str = "The configuration file was edited, and it makes these keys or settings ask for less or answer more places. Load it only if you edited it yourself, now. Cancel keeps the configuration in force.";
 
 /// Describes `request` in the words the window shows.
@@ -174,6 +175,7 @@ pub fn describe(request: &PromptRequest) -> PromptView {
         Action::ChangePolicy { changes } => changes.iter().any(|change| change.loosens),
         // The daemon asks about a reload only when it loosens something.
         Action::ReloadConfiguration { .. } => true,
+        Action::SaveSshKey { policy, .. } => policy.iter().any(|setting| setting.caution),
         _ => false,
     };
     let emblem = if unusual_origin || unrecognized || loosening {
@@ -204,6 +206,9 @@ pub fn describe(request: &PromptRequest) -> PromptView {
             .chain(settings.iter().map(policy_change_fact))
             .collect(),
         Action::SaveLogin { changes, .. } => login_change_facts(changes),
+        Action::SaveSshKey { algorithm, fingerprint, policy } => {
+            ssh_key_facts(algorithm, fingerprint.as_deref(), policy)
+        }
         _ => Vec::new(),
     };
     facts.push(origin_fact(&request.origin));
@@ -233,7 +238,7 @@ pub fn describe(request: &PromptRequest) -> PromptView {
             Action::Reveal => "Reveal",
             Action::ChangePolicy { .. } => "Save",
             Action::ReloadConfiguration { .. } => "Load",
-            Action::SaveLogin { .. } => "Save",
+            Action::SaveLogin { .. } | Action::SaveSshKey { .. } => "Save",
             Action::TrashItem => "Move to trash",
             _ => "Allow",
         },
@@ -305,6 +310,14 @@ fn headline(action: &Action, subject: &Subject) -> String {
                 format!("Save the changes to login{item}?")
             }
         }
+        Action::SaveSshKey { .. } => match subject {
+            Subject::VaultItem { item } | Subject::VaultField { item, .. } => {
+                format!("Save the new SSH key \u{201c}{item}\u{201d}?")
+            }
+            Subject::SshKey { .. } | Subject::Vault { .. } | Subject::Configuration { .. } => {
+                "Save a new SSH key?".into()
+            }
+        },
         Action::TrashItem => match subject {
             Subject::VaultItem { item } | Subject::VaultField { item, .. } => {
                 format!("Move \u{201c}{item}\u{201d} to the trash?")
@@ -414,7 +427,45 @@ fn reloaded_key_fact(key: &KeyPolicyChanges) -> Fact {
 /// One setting of a policy edit: what it was and what it becomes, in words. A loosening
 /// change is marked.
 fn policy_change_fact(change: &PolicyChange) -> Fact {
-    let label = match change.setting.as_str() {
+    let label = setting_label(&change.setting);
+    let value = format!(
+        "{} \u{2192} {}",
+        policy_value_words(&change.setting, &change.from),
+        policy_value_words(&change.setting, &change.to)
+    );
+    // A setting the dialog does not know is named, so the line is never a bare value.
+    let value = if label == "Setting" { format!("{}: {value}", change.setting) } else { value };
+    Fact { label, value, caution: change.loosens }
+}
+
+/// What a new SSH key is: its type, its fingerprint, then its policy in words, a line per
+/// setting. A generated key has no fingerprint until it is made, after the approval.
+fn ssh_key_facts(
+    algorithm: &str,
+    fingerprint: Option<&str>,
+    policy: &[PolicySetting],
+) -> Vec<Fact> {
+    let fact = |label, value| Fact { label, value, caution: false };
+    let mut facts = vec![
+        fact("Type", algorithm.to_owned()),
+        fact(
+            "Fingerprint",
+            fingerprint.map_or_else(|| "made when you save".to_owned(), str::to_owned),
+        ),
+    ];
+    for setting in policy {
+        let label = setting_label(&setting.setting);
+        let words = policy_value_words(&setting.setting, &setting.value);
+        let value =
+            if label == "Setting" { format!("{}: {words}", setting.setting) } else { words };
+        facts.push(Fact { label, value, caution: setting.caution });
+    }
+    facts
+}
+
+/// The label of a policy setting's line.
+fn setting_label(setting: &str) -> &'static str {
+    match setting {
         "gate" => "Approval",
         "retain" => "Kept for",
         "max_retain" => "At most",
@@ -428,15 +479,7 @@ fn policy_change_fact(change: &PolicyChange) -> Fact {
         "vault.relock_on" => "Vault locks",
         "vault.clipboard_clear" => "Clipboard",
         _ => "Setting",
-    };
-    let value = format!(
-        "{} \u{2192} {}",
-        policy_value_words(&change.setting, &change.from),
-        policy_value_words(&change.setting, &change.to)
-    );
-    // A setting the dialog does not know is named, so the line is never a bare value.
-    let value = if label == "Setting" { format!("{}: {value}", change.setting) } else { value };
-    Fact { label, value, caution: change.loosens }
+    }
 }
 
 /// A value of a policy setting, as the configuration writes it, in words. A value the
@@ -573,6 +616,8 @@ fn warning(origin: &Origin, action: &Action, unrecognized: bool, loosening: bool
         Some(UNRECOGNIZED_WARNING)
     } else if matches!(action, Action::ReloadConfiguration { .. }) {
         Some(RELOAD_WARNING)
+    } else if matches!(action, Action::SaveSshKey { .. }) {
+        loosening.then_some(LOOSE_NEW_KEY_WARNING)
     } else {
         loosening.then_some(LOOSENING_WARNING)
     };
@@ -1089,6 +1134,78 @@ mod tests {
         assert_eq!(lines[MAX_CHANGE_LINES + 1], ("Also", "password"));
         assert_eq!(elide_middle("short", 60), "short");
         assert_eq!(elide_middle("abcdefghij", 5), "ab\u{2026}ij");
+    }
+
+    #[test]
+    fn saving_a_new_ssh_key_shows_its_type_fingerprint_and_policy_in_words() {
+        let setting = |setting: &str, value: &str, caution: bool| PolicySetting {
+            setting: setting.into(),
+            value: value.into(),
+            caution,
+        };
+        let imported = Action::SaveSshKey {
+            algorithm: "ED25519".into(),
+            fingerprint: Some("SHA256:wF2yUDHG2QJXiXNE3m/bLs8Mq3a6DL7XL3pfPyUFhw8".into()),
+            policy: vec![
+                setting("gate", "none", true),
+                setting("retain", "8h", false),
+                setting("origins", "[local, wsl]", true),
+                setting("colour", "red", false),
+            ],
+        };
+        let view = describe(&vault_write_request(Ask::Confirm, imported));
+        assert_eq!(view.headline, "Save the new SSH key “GitHub”?");
+        assert_eq!((view.approve_label, view.decline_label), ("Save", "Deny"));
+        // Looser than the default: read before saving, so Enter denies.
+        assert_eq!(view.emblem, Emblem::Caution);
+        assert!(view.starts_on_deny());
+        assert_eq!(view.warning, LOOSE_NEW_KEY_WARNING);
+        let cautioned: Vec<&str> =
+            view.facts.iter().filter(|fact| fact.caution).map(|fact| fact.label).collect();
+        assert_eq!(cautioned, ["Approval", "Answers"]);
+        assert_eq!(
+            change_lines(&view),
+            [
+                ("Type", "ED25519"),
+                ("Fingerprint", "SHA256:wF2yUDHG2QJXiXNE3m/bLs8Mq3a6DL7XL3pfPyUFhw8"),
+                ("Approval", "no approval"),
+                ("Kept for", "8 hours"),
+                ("Answers", "this computer, WSL"),
+                ("Setting", "colour: red"),
+            ]
+        );
+
+        // The default policy, every setting shown and none cautioned.
+        let generated = Action::SaveSshKey {
+            algorithm: "ED25519".into(),
+            fingerprint: None,
+            policy: vec![setting("gate", "confirm", false), setting("burst", "false", false)],
+        };
+        let view = describe(&vault_write_request(Ask::MasterPassword, generated));
+        assert_eq!(view.emblem, Emblem::Vault);
+        assert_eq!(view.warning, "");
+        assert!(!view.starts_on_deny());
+        assert_eq!(
+            change_lines(&view),
+            [
+                ("Type", "ED25519"),
+                ("Fingerprint", "made when you save"),
+                ("Approval", "one click per use"),
+                ("Burst", "not offered"),
+            ]
+        );
+        assert_eq!(view.secret_label.as_deref(), Some("Master password"));
+        let mut other_subject = vault_write_request(
+            Ask::Confirm,
+            Action::SaveSshKey {
+                algorithm: "RSA 3072".into(),
+                fingerprint: None,
+                policy: Vec::new(),
+            },
+        );
+        other_subject.subject =
+            Subject::Vault { account: "ana@example.com".into(), server: "vault.example".into() };
+        assert_eq!(describe(&other_subject).headline, "Save a new SSH key?");
     }
 
     #[test]

@@ -77,10 +77,7 @@ fn read_password(source: PasswordSource, item: &str) -> Result<SecretText, Strin
 /// terminal after `prompt`.
 fn read_hidden(prompt: &str, what: &str) -> Result<SecretText, String> {
     let mut device = ControllingTerminal::open().map_err(|error| {
-        format!(
-            "(terminal): expected one to type the {what} in | received: {error}; give it as \
-             name=value, or --totp=<secret>"
-        )
+        format!("(terminal): expected one to type the {what} in | received: {error}")
     })?;
     read_hidden_value(&mut device, prompt, what)
 }
@@ -249,16 +246,19 @@ fn main() -> ExitCode {
             &mut notice,
             terminal,
         ),
-        Command::VaultAdd { .. } | Command::VaultEdit { .. } | Command::VaultRm { .. } => {
-            run::write_to_vault(
-                &command,
-                &mut client,
-                &mut read_password,
-                &mut read_hidden,
-                &mut notice,
-                terminal,
-            )
-        }
+        Command::VaultAdd { .. }
+        | Command::VaultEdit { .. }
+        | Command::VaultAddItem { .. }
+        | Command::VaultEditItem { .. }
+        | Command::VaultRm { .. }
+        | Command::VaultRestore { .. } => run::write_to_vault(
+            &command,
+            &mut client,
+            &mut read_password,
+            &mut read_hidden,
+            &mut notice,
+            terminal,
+        ),
         Command::SshNew { .. } | Command::SshImport { .. } => run::create_ssh_key(
             &command,
             &mut client,

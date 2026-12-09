@@ -252,26 +252,30 @@ pub fn vault_synced(vault: &VaultStatus) -> String {
 /// What a write did, for [`vault_written`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Written {
-    /// `vault add`.
-    Created,
+    /// `vault add`, of the kind of item named.
+    Created(&'static str),
     /// `vault edit`.
     Edited,
     /// `vault rm`.
     Trashed,
+    /// `vault restore`.
+    Restored,
 }
 
-/// `chaveiro vault add`, `edit` and `rm`. `generated` when the password was made here: it
-/// is not printed, and `vault get` reads it back.
+/// `chaveiro vault add`, `edit`, `rm` and `restore`. `generated` when the password was
+/// made here: it is not printed, and `vault get` reads it back.
 #[must_use]
 pub fn vault_written(written: Written, answer: &VaultWritten, generated: bool) -> String {
     let short_id: String = answer.item_id.chars().take(SHORT_ITEM_ID_LENGTH).collect();
     let item = &answer.item;
     let mut text = match written {
-        Written::Created => format!("Saved the new login {item} ({short_id})."),
+        Written::Created(kind) => format!("Saved the new {kind} {item} ({short_id})."),
         Written::Edited => format!("Saved the changes to {item} ({short_id})."),
-        Written::Trashed => {
-            format!("Moved {item} ({short_id}) to the trash; the web vault can restore it.")
-        }
+        Written::Trashed => format!(
+            "Moved {item} ({short_id}) to the trash; `chaveiro vault restore {short_id}` brings \
+             it back."
+        ),
+        Written::Restored => format!("Brought {item} ({short_id}) back from the trash."),
     };
     match (generated, &answer.sync_problem) {
         (true, None) => text.push_str(&format!(
@@ -377,6 +381,24 @@ pub fn vault_items(style: Style, items: &[VaultItem], search: Option<&str>) -> S
             None => "The vault has no items.\n".to_owned(),
         };
     }
+    items_table(style, items)
+}
+
+/// `chaveiro vault list --trash [<search>]`: as [`vault_items`], for the items in the
+/// trash.
+#[must_use]
+pub fn trashed_items(style: Style, items: &[VaultItem], search: Option<&str>) -> String {
+    if items.is_empty() {
+        return match search {
+            Some(search) => format!("No item in the trash matches \"{search}\".\n"),
+            None => "The trash is empty.\n".to_owned(),
+        };
+    }
+    items_table(style, items)
+}
+
+/// The table of `items`, with the id cut to the length `vault get` still takes.
+fn items_table(style: Style, items: &[VaultItem]) -> String {
     let header = ["NAME", "TYPE", "SUBTITLE", "ID"];
     let mut rows =
         vec![header.iter().map(|title| ((*title).to_owned(), Some(Tone::Dim))).collect()];
@@ -1402,7 +1424,7 @@ mod tests {
             sync_problem: sync_problem.map(str::to_owned),
         };
         assert_eq!(
-            vault_written(Written::Created, &answer(None), true),
+            vault_written(Written::Created("login"), &answer(None), true),
             "Saved the new login Mail (3f1c2a9e). Its password was generated: `chaveiro vault \
              get 3f1c2a9e` prints it.\n"
         );
@@ -1415,7 +1437,43 @@ mod tests {
         );
         assert_eq!(
             vault_written(Written::Trashed, &answer(None), false),
-            "Moved Mail (3f1c2a9e) to the trash; the web vault can restore it.\n"
+            "Moved Mail (3f1c2a9e) to the trash; `chaveiro vault restore 3f1c2a9e` brings it \
+             back.\n"
+        );
+        assert_eq!(
+            vault_written(Written::Created("card"), &answer(None), false),
+            "Saved the new card Mail (3f1c2a9e).\n"
+        );
+        assert_eq!(
+            vault_written(Written::Restored, &answer(None), false),
+            "Brought Mail (3f1c2a9e) back from the trash.\n"
+        );
+    }
+
+    #[test]
+    fn the_trash_listing_says_when_it_is_empty_and_lists_like_the_vault() {
+        assert_eq!(trashed_items(Style::PLAIN, &[], None), "The trash is empty.\n");
+        assert_eq!(
+            trashed_items(Style::PLAIN, &[], Some("git")),
+            "No item in the trash matches \"git\".\n"
+        );
+        let item = VaultItem {
+            id: "3f1c2a9e-77aa".into(),
+            name: "GitHub".into(),
+            item_type: VaultItemType::Login,
+            subtitle: Some("ana".into()),
+            uris: Vec::new(),
+            favorite: false,
+            folder: None,
+            filled_fields: None,
+            custom_fields: None,
+            edit_refusal: None,
+            trash_refusal: None,
+        };
+        let items = [item];
+        assert_eq!(
+            trashed_items(Style::PLAIN, &items, None),
+            vault_items(Style::PLAIN, &items, None)
         );
     }
 }

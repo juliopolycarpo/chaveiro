@@ -6,8 +6,9 @@ use std::ffi::OsString;
 
 use chaveiro_core::policy::Retention;
 use chaveiro_proto::{
-    PasswordRules, SecretText, SshKeyMaterial, VaultCustomField, VaultLogin, VaultLoginChanges,
-    VaultNewSshKey, VaultSshKeyPolicy,
+    PasswordRules, SecretText, SshKeyMaterial, VaultCard, VaultCardChanges, VaultCustomField,
+    VaultIdentity, VaultIdentityChanges, VaultIdentityFields, VaultLogin, VaultLoginChanges,
+    VaultNewSshKey, VaultNote, VaultNoteChanges, VaultSshKeyPolicy,
 };
 use lexopt::prelude::*;
 use zeroize::Zeroizing;
@@ -35,14 +36,18 @@ Commands:
   vault lock          Lock the vault and every key it holds
   vault sync          Bring the vault from the server now
   vault list [<search>]
-                      The items of the vault, without their secrets
+                      The items of the vault, without their secrets; with --trash,
+                      the items in the trash
   vault get <item> [<field>]
                       Print one field of an item: password unless named
   vault add <name>    Save a new login; the agent asks you to approve it. The password
                       is typed here without echo, unless given by --password-stdin or
-                      --generate
-  vault edit <item>   Change the fields given and keep the rest; asks as vault add
-  vault rm <item>     Move an item to the trash, from where the web vault restores it
+                      --generate. With --type, a secure note, card or identity
+  vault edit <item>   Change the fields given and keep the rest; asks as vault add.
+                      An item other than a login needs its --type
+  vault rm <item>     Move an item to the trash
+  vault restore <item>
+                      Bring an item back from the trash; asks as vault add
   vault generate      Print a new random password; needs no agent
   vault login [<email>]
                       Log in on this device; the agent asks for the master password
@@ -66,11 +71,29 @@ instead, for a passphrase, the master password or a login code.
 
 Options:
       --json          Print machine-readable JSON (status, ssh keys, ssh new, ssh import,
-                      vault, vault list, vault get, vault add, vault edit, vault rm, log)
+                      vault, vault list, vault get, vault add, vault edit, vault rm,
+                      vault restore, log)
+      --trash         List the items in the trash (vault list)
+      --type <type>   What vault add saves or vault edit changes: login (the default),
+                      note, card or identity. For ssh new, the type of the key
       --username <name>, --uri <uri>, --notes <text>
                       Fields of the login (vault add, vault edit). --uri repeats; in
                       an edit it replaces the list, and an empty value clears a field.
-                      --notes also goes with ssh new and ssh import
+                      --notes goes with every type, and with ssh new and ssh import;
+                      in vault add and vault edit, --notes alone, or followed by
+                      another option, is typed here without echo
+      --cardholder <name>, --brand <brand>, --exp-month <month>, --exp-year <year>
+                      Fields of the card (--type card)
+      --number[=<number>], --code[=<code>]
+                      The card number and security code, typed here without echo
+                      unless given (--type card)
+      --identity <field=value>
+                      A field of the identity; repeats (--type identity). The fields:
+                      title, first-name, middle-name, last-name, address1, address2,
+                      address3, city, state, postal-code, country, company, email,
+                      phone, ssn, username, passport-number, license-number. ssn,
+                      passport-number and license-number named alone are typed here
+                      without echo
       --totp[=<secret>]
                       The TOTP secret, base32 or an otpauth:// URI, typed here without
                       echo unless given (vault add, vault edit)
@@ -86,6 +109,8 @@ Options:
       --favorite, --no-favorite
                       Mark the item as a favorite, or not (vault add, vault edit;
                       --favorite also ssh new, ssh import)
+                      --field, --hidden-field, --remove-field, --name and the
+                      favorite flags go with every type
       --password      Type a new password (vault edit; vault add asks unless told
                       otherwise)
       --password-stdin
@@ -99,7 +124,6 @@ Options:
                       Password rules (vault generate, --generate); by default 20
                       characters of all four classes
       --public        Print the public keys as authorized_keys lines (ssh keys)
-      --type <type>   The type of a new key (ssh new; ed25519, the default and only one)
       --gate <gate>, --retain <time>, --max-retain <time>, --origins <list>,
       --relock-on <list>, --prompt <prompter>, --burst, --no-burst
                       The new key's policy, saved in its item as chaveiro.* fields and
@@ -203,10 +227,12 @@ pub enum Command {
     VaultLogout,
     /// `chaveiro vault sync`.
     VaultSync,
-    /// `chaveiro vault list [<search>]`.
+    /// `chaveiro vault list [<search>] [--trash]`.
     VaultList {
         /// Text the name, the subtitle or a URI has to contain.
         search: Option<String>,
+        /// List the items in the trash instead.
+        trash: bool,
         /// Print JSON.
         json: bool,
     },
@@ -243,9 +269,36 @@ pub enum Command {
         /// Print JSON.
         json: bool,
     },
+    /// `chaveiro vault add <name> --type note | card | identity`.
+    VaultAddItem {
+        /// The new item, without the secrets to type.
+        item: NewItem,
+        /// The secrets to type when the command runs.
+        asked: Vec<AskedSecret>,
+        /// Print JSON.
+        json: bool,
+    },
+    /// `chaveiro vault edit <item> --type note | card | identity`.
+    VaultEditItem {
+        /// The item's id or name.
+        item: String,
+        /// What changes, without the secrets to type.
+        changes: ItemChanges,
+        /// The secrets to type when the command runs.
+        asked: Vec<AskedSecret>,
+        /// Print JSON.
+        json: bool,
+    },
     /// `chaveiro vault rm <item>`.
     VaultRm {
         /// The item's id or name.
+        item: String,
+        /// Print JSON.
+        json: bool,
+    },
+    /// `chaveiro vault restore <item>`.
+    VaultRestore {
+        /// The id or name of an item in the trash.
         item: String,
         /// Print JSON.
         json: bool,
@@ -311,6 +364,272 @@ pub enum AskedSecret {
         /// Its place among the fields.
         index: usize,
     },
+    /// `--number`: the card number.
+    CardNumber,
+    /// `--code`: the card's security code.
+    CardCode,
+    /// `--identity <field>`, for a field of the identity that is a secret.
+    IdentityField(IdentitySecret),
+    /// `--notes`: the item's notes, which for a secure note are its secret.
+    Notes,
+}
+
+impl AskedSecret {
+    /// The option that asked for it.
+    #[must_use]
+    pub const fn option(&self) -> &'static str {
+        match self {
+            Self::Totp => "--totp",
+            Self::HiddenField { .. } => "--hidden-field",
+            Self::CardNumber => "--number",
+            Self::CardCode => "--code",
+            Self::IdentityField(_) => "--identity",
+            Self::Notes => "--notes",
+        }
+    }
+
+    /// How it is given bare, to be typed: `--identity ssn`.
+    #[must_use]
+    pub fn bare_form(&self) -> String {
+        match self {
+            Self::HiddenField { name, .. } => format!("--hidden-field {name}"),
+            Self::IdentityField(field) => format!("--identity {}", field.name()),
+            other => other.option().to_owned(),
+        }
+    }
+
+    /// How it is given with its value, which then shows in the process list:
+    /// `--identity ssn=<value>`.
+    #[must_use]
+    pub fn given_form(&self) -> String {
+        match self {
+            Self::Totp => "--totp=<secret>".to_owned(),
+            Self::CardNumber => "--number=<number>".to_owned(),
+            Self::CardCode => "--code=<code>".to_owned(),
+            Self::Notes => "--notes=<text>".to_owned(),
+            Self::HiddenField { .. } | Self::IdentityField(_) => {
+                format!("{}=<value>", self.bare_form())
+            }
+        }
+    }
+
+    /// What it is, for a hint: `a card number`.
+    fn what(&self) -> String {
+        match self {
+            Self::Totp => "a TOTP secret".to_owned(),
+            Self::HiddenField { .. } => "a hidden field".to_owned(),
+            Self::CardNumber => "a card number".to_owned(),
+            Self::CardCode => "a security code".to_owned(),
+            Self::IdentityField(field) => format!("a {}", field.label().to_lowercase()),
+            Self::Notes => "the notes".to_owned(),
+        }
+    }
+}
+
+/// A secure note, card or identity that `vault add` saves.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NewItem {
+    /// `--type note`.
+    Note(VaultNote),
+    /// `--type card`.
+    Card(VaultCard),
+    /// `--type identity`. Boxed: its eighteen fields dwarf the other kinds.
+    Identity(Box<VaultIdentity>),
+}
+
+impl NewItem {
+    /// The item's name.
+    #[must_use]
+    pub fn name(&self) -> &str {
+        match self {
+            Self::Note(note) => &note.name,
+            Self::Card(card) => &card.name,
+            Self::Identity(identity) => &identity.name,
+        }
+    }
+}
+
+/// What `vault edit` changes in a secure note, card or identity.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ItemChanges {
+    /// `--type note`.
+    Note(VaultNoteChanges),
+    /// `--type card`.
+    Card(VaultCardChanges),
+    /// `--type identity`.
+    Identity(Box<VaultIdentityChanges>),
+}
+
+/// The fields of an identity that are secrets: typed without echo when named alone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IdentitySecret {
+    /// `ssn`.
+    Ssn,
+    /// `passport-number`.
+    PassportNumber,
+    /// `license-number`.
+    LicenseNumber,
+}
+
+impl IdentitySecret {
+    /// The secret field `--identity` names `name`, if it is one.
+    fn named(name: &str) -> Option<Self> {
+        match name {
+            "ssn" => Some(Self::Ssn),
+            "passport-number" => Some(Self::PassportNumber),
+            "license-number" => Some(Self::LicenseNumber),
+            _ => None,
+        }
+    }
+
+    /// The field's name as `--identity` takes it.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Ssn => "ssn",
+            Self::PassportNumber => "passport-number",
+            Self::LicenseNumber => "license-number",
+        }
+    }
+
+    /// What the field holds, as a prompt names it.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Ssn => "Social security number",
+            Self::PassportNumber => "Passport number",
+            Self::LicenseNumber => "License number",
+        }
+    }
+
+    /// Where the value of the field goes in `fields`.
+    pub const fn slot(self, fields: &mut VaultIdentityFields) -> &mut Option<SecretText> {
+        match self {
+            Self::Ssn => &mut fields.ssn,
+            Self::PassportNumber => &mut fields.passport_number,
+            Self::LicenseNumber => &mut fields.license_number,
+        }
+    }
+}
+
+/// The fields `--identity` sets, by the name it takes.
+const IDENTITY_FIELDS: [&str; 18] = [
+    "title",
+    "first-name",
+    "middle-name",
+    "last-name",
+    "address1",
+    "address2",
+    "address3",
+    "city",
+    "state",
+    "postal-code",
+    "country",
+    "company",
+    "email",
+    "phone",
+    "ssn",
+    "username",
+    "passport-number",
+    "license-number",
+];
+
+/// Sets field `name` of `fields`, one of [`IDENTITY_FIELDS`], to `value`.
+fn set_identity_field(
+    fields: &mut VaultIdentityFields,
+    name: &str,
+    value: String,
+) -> Result<(), String> {
+    if let Some(secret) = IdentitySecret::named(name) {
+        *secret.slot(fields) = Some(SecretText::new(value));
+        return Ok(());
+    }
+    let slot = match name {
+        "title" => &mut fields.title,
+        "first-name" => &mut fields.first_name,
+        "middle-name" => &mut fields.middle_name,
+        "last-name" => &mut fields.last_name,
+        "address1" => &mut fields.address1,
+        "address2" => &mut fields.address2,
+        "address3" => &mut fields.address3,
+        "city" => &mut fields.city,
+        "state" => &mut fields.state,
+        "postal-code" => &mut fields.postal_code,
+        "country" => &mut fields.country,
+        "company" => &mut fields.company,
+        "email" => &mut fields.email,
+        "phone" => &mut fields.phone,
+        "username" => &mut fields.username,
+        _ => {
+            return Err(format!(
+                "(--identity): expected a field of {} | received: {name:?}",
+                IDENTITY_FIELDS.join(" | ")
+            ));
+        }
+    };
+    *slot = Some(value);
+    Ok(())
+}
+
+/// The kind of item `vault add` and `vault edit` write, from `--type`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ItemKind {
+    Login,
+    Note,
+    Card,
+    Identity,
+}
+
+impl ItemKind {
+    fn from_type(text: &str) -> Result<Self, String> {
+        match text {
+            "login" => Ok(Self::Login),
+            "note" => Ok(Self::Note),
+            "card" => Ok(Self::Card),
+            "identity" => Ok(Self::Identity),
+            other => Err(format!(
+                "(--type): expected login | note | card | identity | received: {other:?}"
+            )),
+        }
+    }
+
+    const fn word(self) -> &'static str {
+        match self {
+            Self::Login => "login",
+            Self::Note => "note",
+            Self::Card => "card",
+            Self::Identity => "identity",
+        }
+    }
+
+    /// The options only this kind takes.
+    const fn own_options(self) -> &'static [&'static str] {
+        match self {
+            Self::Login => &LOGIN_OPTIONS,
+            Self::Note => &[],
+            Self::Card => &CARD_OPTIONS,
+            Self::Identity => &IDENTITY_OPTIONS,
+        }
+    }
+
+    /// The kind that takes option `option`, when only one does.
+    fn of_option(option: &str) -> Option<Self> {
+        [Self::Login, Self::Card, Self::Identity]
+            .into_iter()
+            .find(|kind| kind.own_options().contains(&option))
+    }
+}
+
+/// The error for a word right after an option that asked for `secret`: most likely the
+/// secret, meant as its value, so it is not shown.
+fn bare_secret_error(secret: &AskedSecret) -> String {
+    format!(
+        "({}): expected {}, or {} alone to type it | received: a word right after it, not \
+         shown here",
+        secret.option(),
+        secret.given_form(),
+        secret.bare_form()
+    )
 }
 
 /// How `chaveiro ssh keys` prints.
@@ -328,7 +647,7 @@ pub enum KeysFormat {
 const COMMANDS: &str = "status | ssh keys | ssh lock [<key>] | ssh unlock <key> | \
                         ssh new <name> | ssh import <file> | ssh setup | \
                         vault [unlock | lock | sync | list [<search>] | get <item> [<field>] | \
-                        add <name> | edit <item> | rm <item> | generate | \
+                        add <name> | edit <item> | rm <item> | restore <item> | generate | \
                         login [<email>] | logout] | gui | log | reload | stop | \
                         autostart [enable | disable]";
 
@@ -345,8 +664,8 @@ fn command_words(words: &[String]) -> (String, usize) {
     let subcommands: &[&str] = match words.first().map(String::as_str) {
         Some("ssh") => &["keys", "status", "lock", "unlock", "new", "import", "setup"],
         Some("vault") => &[
-            "status", "unlock", "lock", "sync", "list", "get", "add", "edit", "rm", "generate",
-            "login", "logout",
+            "status", "unlock", "lock", "sync", "list", "get", "add", "edit", "rm", "restore",
+            "generate", "login", "logout",
         ],
         Some("autostart") => &["enable", "disable"],
         Some("status" | "gui" | "log" | "reload" | "stop" | "help") => &[],
@@ -368,15 +687,16 @@ fn arguments_expected(command: &str) -> Option<&'static str> {
         "vault list" => Some("at most one search"),
         "vault get" => Some("one item and at most one field"),
         "vault add" => Some("one name"),
-        "vault edit" | "vault rm" => Some("one item"),
+        "vault edit" | "vault rm" | "vault restore" => Some("one item"),
         "vault login" => Some("at most one email"),
         _ => None,
     }
 }
 
-/// The error for `words`, which name no command in the shape it takes. `bare_totp` when
-/// `--totp` came without `=`: the word after it was then most likely its value.
-fn command_error(words: &[String], bare_totp: bool) -> String {
+/// The error for `words`, which name no command in the shape it takes. `bare_secret` is
+/// the last secret asked for by an option given without its value: a word left over was
+/// then most likely that value.
+fn command_error(words: &[String], bare_secret: Option<&AskedSecret>) -> String {
     let (command, rest) = command_words(words);
     if command.is_empty() {
         return format!(
@@ -398,10 +718,14 @@ fn command_error(words: &[String], bare_totp: bool) -> String {
             expected.unwrap_or("a command after it")
         );
     }
-    let hint = if bare_totp {
-        "; a TOTP secret goes as --totp=<secret>, or --totp alone asks for it"
-    } else {
-        "; options that carry a value take it as --option=value"
+    let hint = match bare_secret {
+        Some(secret) => format!(
+            "; {} goes as {}, or {} alone asks for it",
+            secret.what(),
+            secret.given_form(),
+            secret.bare_form()
+        ),
+        None => "; options that carry a value take it as --option=value".to_owned(),
     };
     format!(
         "({command}): expected {} | received: {rest} more argument{}{hint}",
@@ -431,6 +755,16 @@ struct WriteOptions {
     generate: Option<Option<String>>,
     /// The rules flags, applied in order over the rules of `--generate` or the default.
     rule_flags: Vec<RuleFlag>,
+    cardholder: Option<String>,
+    brand: Option<String>,
+    number: Option<SecretText>,
+    exp_month: Option<String>,
+    exp_year: Option<String>,
+    code: Option<SecretText>,
+    identity: VaultIdentityFields,
+    /// The secret the option just taken asked for, if it did, for the parser to refuse a
+    /// word right after it.
+    just_asked: Option<AskedSecret>,
 }
 
 /// One flag that changes the password rules.
@@ -509,12 +843,67 @@ fn custom_field(
 impl WriteOptions {
     /// The option `--<long>` among these, as it is named in errors.
     fn named(long: &str) -> Option<&'static str> {
-        LOGIN_OPTIONS
+        COMMON_ITEM_OPTIONS
             .iter()
+            .chain(&LOGIN_OPTIONS)
+            .chain(&CARD_OPTIONS)
+            .chain(&IDENTITY_OPTIONS)
             .chain(&EDIT_ONLY_OPTIONS)
             .chain(&RULE_OPTIONS)
             .find(|option| option.strip_prefix("--") == Some(long))
             .copied()
+    }
+
+    /// The value of secret option `name` when given as `name=<value>`; `None` for a bare
+    /// one, added to the secrets to type as `asked` unless it already is. The word after a
+    /// bare one is never taken for its value.
+    fn secret_value(
+        &mut self,
+        name: &str,
+        parser: &mut lexopt::Parser,
+        asked: AskedSecret,
+    ) -> Result<Option<SecretText>, String> {
+        match parser.optional_value() {
+            Some(value) => {
+                let value = value.into_string().map_err(|_| {
+                    format!("({name}): expected text | received: a value that is not UTF-8")
+                })?;
+                Ok(Some(SecretText::new(value)))
+            }
+            None => {
+                self.ask(asked);
+                Ok(None)
+            }
+        }
+    }
+
+    /// Adds `secret` to the secrets to type, once, and notes that this option asked.
+    fn ask(&mut self, secret: AskedSecret) {
+        if !self.asked.contains(&secret) {
+            self.asked.push(secret.clone());
+        }
+        self.just_asked = Some(secret);
+    }
+
+    /// `--notes`: its value, or bare when nothing follows or an option does, so that
+    /// `--notes <text>` still takes the next word. Bare, the notes are typed later.
+    fn notes_value(&mut self, parser: &mut lexopt::Parser) -> Result<(), String> {
+        if let Some(value) = parser.optional_value() {
+            let value = value.into_string().map_err(|_| {
+                "(--notes): expected text | received: a value that is not UTF-8".to_owned()
+            })?;
+            self.notes = Some(SecretText::new(value));
+            return Ok(());
+        }
+        let next_is_value = parser.raw_args().is_ok_and(|raw| {
+            raw.peek().is_some_and(|next| !next.to_string_lossy().starts_with('-'))
+        });
+        if next_is_value {
+            self.notes = Some(SecretText::new(option_value(parser, "--notes", "text")?));
+        } else {
+            self.ask(AskedSecret::Notes);
+        }
+        Ok(())
     }
 
     /// Takes option `name`, one of [`WriteOptions::named`], and its value from `parser`.
@@ -524,21 +913,46 @@ impl WriteOptions {
             "--name" => self.name = Some(option_value(parser, name, "a name")?),
             "--username" => self.username = Some(option_value(parser, name, "a user name")?),
             "--uri" => self.uris.get_or_insert_default().push(option_value(parser, name, "a URI")?),
-            "--notes" => self.notes = Some(SecretText::new(option_value(parser, name, "text")?)),
-            // Only `--totp=<secret>` carries its value: a bare `--totp` asks for it, so
-            // the word after it is never taken for a secret.
-            "--totp" => match parser.optional_value() {
-                Some(value) => {
-                    let value = value.into_string().map_err(|_| {
-                        "(--totp): expected text | received: a value that is not UTF-8".to_owned()
-                    })?;
-                    self.totp = Some(SecretText::new(value));
+            "--notes" => self.notes_value(parser)?,
+            // Only `--totp=<secret>` carries its value: a bare `--totp` asks for it.
+            "--totp" => {
+                if let Some(value) = self.secret_value(name, parser, AskedSecret::Totp)? {
+                    self.totp = Some(value);
                 }
-                None if !self.asked.contains(&AskedSecret::Totp) => {
-                    self.asked.push(AskedSecret::Totp);
+            }
+            "--number" => {
+                if let Some(value) = self.secret_value(name, parser, AskedSecret::CardNumber)? {
+                    self.number = Some(value);
                 }
-                None => {}
-            },
+            }
+            "--code" => {
+                if let Some(value) = self.secret_value(name, parser, AskedSecret::CardCode)? {
+                    self.code = Some(value);
+                }
+            }
+            "--cardholder" => self.cardholder = Some(option_value(parser, name, "a name")?),
+            "--brand" => self.brand = Some(option_value(parser, name, "a brand")?),
+            "--exp-month" => self.exp_month = Some(option_value(parser, name, "a month")?),
+            "--exp-year" => self.exp_year = Some(option_value(parser, name, "a year")?),
+            "--identity" => {
+                let text = Zeroizing::new(option_value(parser, name, "field=value")?);
+                match text.split_once('=') {
+                    Some((field, value)) => {
+                        set_identity_field(&mut self.identity, field, value.to_owned())?;
+                    }
+                    // A secret field named alone is typed later.
+                    None => match IdentitySecret::named(&text) {
+                        Some(secret) => self.ask(AskedSecret::IdentityField(secret)),
+                        // Not shown: it may be a secret given without its field's name.
+                        None => {
+                            return Err("(--identity): expected field=value, or ssn | \
+                                        passport-number | license-number alone | received: a \
+                                        word without =, not shown here"
+                                .to_owned());
+                        }
+                    },
+                }
+            }
             "--field" => {
                 let text = Zeroizing::new(option_value(parser, name, "name=value")?);
                 self.fields.push(custom_field(name, &text, None)?);
@@ -555,7 +969,7 @@ impl WriteOptions {
                             .to_owned(),
                     );
                 } else {
-                    self.asked.push(AskedSecret::HiddenField {
+                    self.ask(AskedSecret::HiddenField {
                         name: text.to_string(),
                         index: self.fields.len(),
                     });
@@ -641,19 +1055,19 @@ impl WriteOptions {
     }
 }
 
-/// The options `vault add` and `vault edit` both take.
-const LOGIN_OPTIONS: [&str; 10] = [
-    "--username",
-    "--uri",
-    "--notes",
-    "--totp",
-    "--field",
-    "--hidden-field",
-    "--favorite",
-    "--password",
-    "--password-stdin",
-    "--generate",
-];
+/// The options `vault add` and `vault edit` take for every type of item.
+const COMMON_ITEM_OPTIONS: [&str; 4] = ["--notes", "--field", "--hidden-field", "--favorite"];
+
+/// The options only a login takes.
+const LOGIN_OPTIONS: [&str; 6] =
+    ["--username", "--uri", "--totp", "--password", "--password-stdin", "--generate"];
+
+/// The options only a card takes.
+const CARD_OPTIONS: [&str; 6] =
+    ["--cardholder", "--brand", "--number", "--exp-month", "--exp-year", "--code"];
+
+/// The options only an identity takes.
+const IDENTITY_OPTIONS: [&str; 1] = ["--identity"];
 
 /// The options only `vault edit` takes.
 const EDIT_ONLY_OPTIONS: [&str; 3] = ["--name", "--remove-field", "--no-favorite"];
@@ -668,16 +1082,36 @@ const RULE_OPTIONS: [&str; 6] = [
     "--avoid-ambiguous",
 ];
 
-/// `vault add`, `vault edit` or `vault generate`, from `words` and `options`. `all_words`
-/// are the words as typed, for errors.
+/// `vault add`, `vault edit` or `vault generate`, from `words`, `options` and the `--type`
+/// given, if any. `all_words` are the words as typed, for errors.
 fn write_command(
     options: WriteOptions,
+    item_type: Option<&str>,
     words: &[&str],
     json: bool,
     all_words: &[String],
 ) -> Result<Command, String> {
+    let kind = item_type.map_or(Ok(ItemKind::Login), ItemKind::from_type)?;
+    let is_generate = matches!(words, ["vault", "generate"]);
+    // An option of another type: named with the type that takes it.
+    if let Some((option, its_kind)) = options
+        .given
+        .iter()
+        .find_map(|option| ItemKind::of_option(option).map(|of| (option, of)))
+        .filter(|(_, of)| *of != kind && !is_generate)
+    {
+        return Err(format!(
+            "({option}): expected it with --type {} | received: it with --type {}",
+            its_kind.word(),
+            kind.word()
+        ));
+    }
+    if kind != ItemKind::Login {
+        return other_item_command(options, kind, words, json, all_words);
+    }
     let with_rules = |extra: &[&'static str]| -> Vec<&'static str> {
-        let mut takes: Vec<&'static str> = LOGIN_OPTIONS.iter().chain(extra).copied().collect();
+        let mut takes: Vec<&'static str> =
+            COMMON_ITEM_OPTIONS.iter().chain(&LOGIN_OPTIONS).chain(extra).copied().collect();
         // The rules belong to a password that is generated.
         if options.generate.is_some() {
             takes.extend(RULE_OPTIONS);
@@ -739,6 +1173,117 @@ fn write_command(
     }
 }
 
+/// `vault add` or `vault edit` of a secure note, card or identity (`kind`), from `words`
+/// and `options`. `all_words` are the words as typed, for errors.
+fn other_item_command(
+    options: WriteOptions,
+    kind: ItemKind,
+    words: &[&str],
+    json: bool,
+    all_words: &[String],
+) -> Result<Command, String> {
+    let favorite = options.favorite;
+    match words {
+        ["vault", "add", name] => {
+            let takes: Vec<&str> =
+                COMMON_ITEM_OPTIONS.iter().chain(kind.own_options()).copied().collect();
+            options.refuse_others(&takes, all_words)?;
+            let name = (*name).to_owned();
+            let (notes, fields, favorite) =
+                (options.notes, options.fields, favorite.unwrap_or(false));
+            let item = match kind {
+                ItemKind::Card => NewItem::Card(VaultCard {
+                    name,
+                    cardholder_name: options.cardholder,
+                    brand: options.brand,
+                    number: options.number,
+                    exp_month: options.exp_month,
+                    exp_year: options.exp_year,
+                    code: options.code,
+                    notes,
+                    fields,
+                    favorite,
+                }),
+                ItemKind::Identity => NewItem::Identity(Box::new(VaultIdentity {
+                    name,
+                    identity: options.identity,
+                    notes,
+                    fields,
+                    favorite,
+                })),
+                ItemKind::Note | ItemKind::Login => {
+                    NewItem::Note(VaultNote { name, notes, fields, favorite })
+                }
+            };
+            Ok(Command::VaultAddItem { item, asked: options.asked, json })
+        }
+        ["vault", "edit", item] => {
+            let takes: Vec<&str> = COMMON_ITEM_OPTIONS
+                .iter()
+                .chain(kind.own_options())
+                .chain(&EDIT_ONLY_OPTIONS)
+                .copied()
+                .collect();
+            options.refuse_others(&takes, all_words)?;
+            let (name, notes, fields, remove_fields) =
+                (options.name, options.notes, options.fields, options.remove_fields);
+            let (changes, nothing, example) = match kind {
+                ItemKind::Card => {
+                    let changes = VaultCardChanges {
+                        name,
+                        cardholder_name: options.cardholder,
+                        brand: options.brand,
+                        number: options.number,
+                        exp_month: options.exp_month,
+                        exp_year: options.exp_year,
+                        code: options.code,
+                        notes,
+                        fields,
+                        remove_fields,
+                        favorite,
+                    };
+                    let nothing = changes == VaultCardChanges::default();
+                    (ItemChanges::Card(changes), nothing, "--exp-year or --code")
+                }
+                ItemKind::Identity => {
+                    let changes = VaultIdentityChanges {
+                        name,
+                        identity: options.identity,
+                        notes,
+                        fields,
+                        remove_fields,
+                        favorite,
+                    };
+                    let nothing = changes == VaultIdentityChanges::default();
+                    (ItemChanges::Identity(Box::new(changes)), nothing, "--identity email=<email>")
+                }
+                ItemKind::Note | ItemKind::Login => {
+                    let changes = VaultNoteChanges { name, notes, fields, remove_fields, favorite };
+                    let nothing = changes == VaultNoteChanges::default();
+                    (ItemChanges::Note(changes), nothing, "--notes or --name")
+                }
+            };
+            if nothing && options.asked.is_empty() {
+                return Err(format!(
+                    "(vault edit {item} --type {}): expected a field to change, such as \
+                     {example} | received: none",
+                    kind.word()
+                ));
+            }
+            Ok(Command::VaultEditItem {
+                item: (*item).to_owned(),
+                changes,
+                asked: options.asked,
+                json,
+            })
+        }
+        _ => Err(format!(
+            "(--type): expected it with vault add, vault edit or ssh new | received: it with {}",
+            command_words(all_words).0
+        )),
+    }
+}
+
 /// The commands that take write option `option`.
 fn write_option_commands(option: &str) -> &'static str {
     if let Some(commands) =
@@ -789,6 +1334,12 @@ impl SshKeyOptions {
         SSH_KEY_OPTIONS.iter().find(|option| option.strip_prefix("--") == Some(long)).copied()
     }
 
+    /// The value of `--type`, taken out as the type of a vault item rather than of a key.
+    fn take_item_type(&mut self) -> Option<String> {
+        self.given.retain(|option| *option != "--type");
+        self.algorithm.take()
+    }
+
     /// Takes option `name`, one of [`SshKeyOptions::named`], and its value from `parser`.
     /// The values are checked by the agent, with the reader a sync uses, so that what is
     /// saved reads back as given.
@@ -827,6 +1378,14 @@ fn ssh_key_command(
     all_words: &[String],
 ) -> Result<Command, String> {
     let favorite = write.favorite.unwrap_or(false);
+    // A key's notes are not typed later: only the vault commands ask for secrets.
+    if write.asked.contains(&AskedSecret::Notes) {
+        return Err(format!(
+            "(--notes): expected --notes=<text> or --notes <text> | received: --notes alone, \
+             which only vault add and vault edit type at the terminal, with {}",
+            command_words(all_words).0
+        ));
+    }
     match words {
         ["ssh", "import", file] => {
             write.refuse_others(&["--name", "--notes", "--favorite"], all_words)?;
@@ -859,7 +1418,7 @@ fn ssh_key_command(
                 json,
             })
         }
-        _ => Err(command_error(all_words, false)),
+        _ => Err(command_error(all_words, None)),
     }
 }
 
@@ -878,22 +1437,28 @@ pub fn parse(arguments: impl IntoIterator<Item = OsString>) -> Result<Command, S
     let mut write = WriteOptions::default();
     let mut ssh_key = SshKeyOptions::default();
 
-    // Set right after a bare `--totp`: a word there is most likely the secret, meant as
-    // its value, and is refused without being shown.
-    let mut after_bare_totp = false;
+    // Set right after a bare secret option such as `--totp`: a word there is most likely
+    // the secret, meant as its value, and is refused without being shown.
+    let mut after_bare_secret: Option<AskedSecret> = None;
+    // The last secret asked for by an option given bare, for the hint of a word left over.
+    let mut last_bare_secret: Option<AskedSecret> = None;
+    let mut trash = false;
     while let Some(argument) = parser.next().map_err(|error| error.to_string())? {
-        if after_bare_totp && matches!(argument, Value(_)) {
-            return Err("(--totp): expected --totp=<secret>, or --totp alone to type it | \
-                        received: a word right after it, not shown here"
-                .to_owned());
+        if let Some(secret) = &after_bare_secret
+            && matches!(argument, Value(_))
+        {
+            return Err(bare_secret_error(secret));
         }
-        after_bare_totp = false;
+        after_bare_secret = None;
         if let Long(long) = argument
             && let Some(name) = WriteOptions::named(long)
         {
-            let asked_before = write.asked.len();
             write.take(name, &mut parser)?;
-            after_bare_totp = name == "--totp" && write.asked.len() > asked_before;
+            // Whatever option asked for a secret to type, the word after it is suspect.
+            if let Some(secret) = write.just_asked.take() {
+                after_bare_secret = Some(secret.clone());
+                last_bare_secret = Some(secret);
+            }
             continue;
         }
         if let Long(long) = argument
@@ -910,6 +1475,7 @@ pub fn parse(arguments: impl IntoIterator<Item = OsString>) -> Result<Command, S
             Long("accept-kdf-change") => accept_kdf_change = true,
             Long("api-key") => api_key = true,
             Long("force") => force = true,
+            Long("trash") => trash = true,
             Short('n') | Long("lines") => {
                 let value = parser.value().map_err(|_| {
                     "(--lines): expected a number after it | received: nothing".to_owned()
@@ -928,7 +1494,7 @@ pub fn parse(arguments: impl IntoIterator<Item = OsString>) -> Result<Command, S
             Value(word) => words.push(word.to_string_lossy().into_owned()),
             Short(_) | Long(_) => {
                 return Err(format!(
-                    "(option): expected --json | --public | --lines <n> | --for <time> | --accept-kdf-change | --api-key | --force | --version | --help, or one of vault add, edit and generate, or ssh new and import (see --help) | received: {}",
+                    "(option): expected --json | --public | --lines <n> | --for <time> | --accept-kdf-change | --api-key | --force | --trash | --version | --help, or one of vault add, edit and generate, or ssh new and import (see --help) | received: {}",
                     argument.unexpected()
                 ));
             }
@@ -980,9 +1546,9 @@ pub fn parse(arguments: impl IntoIterator<Item = OsString>) -> Result<Command, S
         }
         ["vault", "logout"] => Command::VaultLogout,
         ["vault", "sync"] => Command::VaultSync,
-        ["vault", "list"] => Command::VaultList { search: None, json },
+        ["vault", "list"] => Command::VaultList { search: None, trash, json },
         ["vault", "list", search] => {
-            Command::VaultList { search: Some((*search).to_owned()), json }
+            Command::VaultList { search: Some((*search).to_owned()), trash, json }
         }
         ["vault", "get", item] => Command::VaultGet {
             item: (*item).to_owned(),
@@ -992,10 +1558,22 @@ pub fn parse(arguments: impl IntoIterator<Item = OsString>) -> Result<Command, S
         ["vault", "get", item, field] => {
             Command::VaultGet { item: (*item).to_owned(), field: (*field).to_owned(), json }
         }
-        ["vault", "add" | "edit", _] | ["vault", "generate"] => {
-            write_command(std::mem::take(&mut write), &words_borrowed, json, &words)?
+        ["vault", "add" | "edit", _] => {
+            // `--type` names the kind of item here, and the kind of key for `ssh new`.
+            let item_type = ssh_key.take_item_type();
+            write_command(
+                std::mem::take(&mut write),
+                item_type.as_deref(),
+                &words_borrowed,
+                json,
+                &words,
+            )?
+        }
+        ["vault", "generate"] => {
+            write_command(std::mem::take(&mut write), None, &words_borrowed, json, &words)?
         }
         ["vault", "rm", item] => Command::VaultRm { item: (*item).to_owned(), json },
+        ["vault", "restore", item] => Command::VaultRestore { item: (*item).to_owned(), json },
         ["gui"] => Command::Gui,
         ["log"] => Command::Log { lines: lines.unwrap_or(DEFAULT_LOG_LINES), json },
         ["reload"] => Command::Reload,
@@ -1005,7 +1583,7 @@ pub fn parse(arguments: impl IntoIterator<Item = OsString>) -> Result<Command, S
         ["autostart", "enable"] => Command::Autostart(AutostartAction::Enable),
         ["autostart", "disable"] => Command::Autostart(AutostartAction::Disable),
         _ => {
-            return Err(command_error(&words, write.asked.contains(&AskedSecret::Totp)));
+            return Err(command_error(&words, last_bare_secret.as_ref()));
         }
     };
 
@@ -1021,22 +1599,32 @@ pub fn parse(arguments: impl IntoIterator<Item = OsString>) -> Result<Command, S
             | Command::VaultGet { .. }
             | Command::VaultAdd { .. }
             | Command::VaultEdit { .. }
+            | Command::VaultAddItem { .. }
+            | Command::VaultEditItem { .. }
             | Command::VaultRm { .. }
+            | Command::VaultRestore { .. }
             | Command::Log { .. }
     );
     if json && !takes_json {
         return Err(option_misplaced(
             "--json",
             "status, ssh keys, ssh new, ssh import, vault, vault list, vault get, vault add, \
-             vault edit, vault rm or log",
+             vault edit, vault rm, vault restore or log",
             &words,
         ));
     }
     // Taken by the write commands above; left here, they were given to another one.
     write.refuse_others(&[], &words)?;
     if let Some(option) = ssh_key.given.first() {
-        let commands = if *option == "--type" { "ssh new" } else { "ssh new or ssh import" };
+        let commands = if *option == "--type" {
+            "ssh new, vault add or vault edit"
+        } else {
+            "ssh new or ssh import"
+        };
         return Err(option_misplaced(option, commands, &words));
+    }
+    if trash && !matches!(command, Command::VaultList { .. }) {
+        return Err(option_misplaced("--trash", "vault list", &words));
     }
     if public && !matches!(command, Command::SshKeys { .. }) {
         return Err(option_misplaced("--public", "ssh keys", &words));
@@ -1091,17 +1679,25 @@ mod tests {
             key: "work".into(),
             keep_for: keep_for.map(str::to_owned),
         };
-        let cases: [(&[&str], Command); 37] = [
+        let cases: [(&[&str], Command); 39] = [
             (&["stop", "--force"], Command::ForceStop),
             (&["--force", "stop"], Command::ForceStop),
             (&["ssh", "unlock", "work"], unlock(None)),
             (&["ssh", "unlock", "work", "--for", "1h"], unlock(Some("1h"))),
             (&["--for=90m", "ssh", "unlock", "work"], unlock(Some("1h30m"))),
             (&["ssh", "unlock", "work", "--for", "logout"], unlock(Some("session"))),
-            (&["vault", "list"], Command::VaultList { search: None, json: false }),
+            (&["vault", "list"], Command::VaultList { search: None, trash: false, json: false }),
             (
                 &["vault", "list", "git hub", "--json"],
-                Command::VaultList { search: Some("git hub".into()), json: true },
+                Command::VaultList { search: Some("git hub".into()), trash: false, json: true },
+            ),
+            (
+                &["vault", "list", "--trash", "git"],
+                Command::VaultList { search: Some("git".into()), trash: true, json: false },
+            ),
+            (
+                &["vault", "restore", "GitHub", "--json"],
+                Command::VaultRestore { item: "GitHub".into(), json: true },
             ),
             (&["vault", "get", "GitHub"], get("GitHub", DEFAULT_VAULT_FIELD, false)),
             (&["vault", "get", "GitHub", "totp"], get("GitHub", "totp", false)),
@@ -1301,11 +1897,11 @@ mod tests {
     fn option_on_a_command_that_ignores_it_is_refused() {
         assert_eq!(
             parse_all(&["stop", "--json"]).unwrap_err(),
-            "(--json): expected it with status, ssh keys, ssh new, ssh import, vault, vault list, vault get, vault add, vault edit, vault rm or log | received: it with stop"
+            "(--json): expected it with status, ssh keys, ssh new, ssh import, vault, vault list, vault get, vault add, vault edit, vault rm, vault restore or log | received: it with stop"
         );
         assert_eq!(
             parse_all(&["vault", "unlock", "--json"]).unwrap_err(),
-            "(--json): expected it with status, ssh keys, ssh new, ssh import, vault, vault list, vault get, vault add, vault edit, vault rm or log | received: it with vault unlock"
+            "(--json): expected it with status, ssh keys, ssh new, ssh import, vault, vault list, vault get, vault add, vault edit, vault rm, vault restore or log | received: it with vault unlock"
         );
         assert_eq!(
             parse_all(&["status", "--public"]).unwrap_err(),
@@ -1356,6 +1952,8 @@ mod tests {
             "vault add <name>",
             "vault edit <item>",
             "vault rm <item>",
+            "vault restore <item>",
+            "--trash",
             "vault generate",
             "ssh new <name>",
             "ssh import <file>",
@@ -1377,7 +1975,11 @@ mod tests {
             "--help",
         ]
         .into_iter()
+        .chain(COMMON_ITEM_OPTIONS)
         .chain(LOGIN_OPTIONS)
+        .chain(CARD_OPTIONS)
+        .chain(IDENTITY_OPTIONS)
+        .chain(IDENTITY_FIELDS)
         .chain(EDIT_ONLY_OPTIONS)
         .chain(RULE_OPTIONS)
         .chain(SSH_KEY_OPTIONS)
@@ -1814,7 +2416,12 @@ mod tests {
             ),
             (
                 &["vault", "add", "Mail", "--type", "ed25519"],
-                "(--type): expected it with ssh new | received: it with vault add",
+                "(--type): expected login | note | card | identity | received: \"ed25519\"",
+            ),
+            (
+                &["vault", "rm", "Mail", "--type", "card"],
+                "(--type): expected it with ssh new, vault add or vault edit | received: it with \
+                 vault rm",
             ),
             (
                 &["ssh", "new", "laptop", "--name", "other"],
@@ -1883,6 +2490,323 @@ mod tests {
         assert_eq!(
             parse_all(&["vault", "add", "Mail", "--username"]).unwrap_err(),
             "(--username): expected a user name after it | received: nothing"
+        );
+    }
+
+    #[test]
+    fn vault_add_with_a_type_builds_a_note_a_card_or_an_identity() {
+        assert_eq!(
+            parse_all(&["vault", "add", "Wifi", "--type", "note", "--notes", "pass: x"]),
+            Ok(Command::VaultAddItem {
+                item: NewItem::Note(VaultNote {
+                    name: "Wifi".into(),
+                    notes: Some(SecretText::new("pass: x".into())),
+                    ..VaultNote::default()
+                }),
+                asked: Vec::new(),
+                json: false,
+            })
+        );
+        let card = parse_all(&[
+            "vault",
+            "add",
+            "Visa",
+            "--type=card",
+            "--brand",
+            "Visa",
+            "--number",
+            "--exp-month",
+            "3",
+            "--exp-year",
+            "2031",
+            "--code=737",
+            "--json",
+        ]);
+        assert_eq!(
+            card,
+            Ok(Command::VaultAddItem {
+                item: NewItem::Card(VaultCard {
+                    name: "Visa".into(),
+                    brand: Some("Visa".into()),
+                    exp_month: Some("3".into()),
+                    exp_year: Some("2031".into()),
+                    code: Some(SecretText::new("737".into())),
+                    ..VaultCard::default()
+                }),
+                asked: vec![AskedSecret::CardNumber],
+                json: true,
+            })
+        );
+        let identity = parse_all(&[
+            "vault",
+            "add",
+            "Ana",
+            "--type",
+            "identity",
+            "--identity",
+            "first-name=Ana",
+            "--identity",
+            "email=ana@example.com",
+            "--identity",
+            "ssn",
+        ]);
+        assert_eq!(
+            identity,
+            Ok(Command::VaultAddItem {
+                item: NewItem::Identity(Box::new(VaultIdentity {
+                    name: "Ana".into(),
+                    identity: VaultIdentityFields {
+                        first_name: Some("Ana".into()),
+                        email: Some("ana@example.com".into()),
+                        ..VaultIdentityFields::default()
+                    },
+                    ..VaultIdentity::default()
+                })),
+                asked: vec![AskedSecret::IdentityField(IdentitySecret::Ssn)],
+                json: false,
+            })
+        );
+    }
+
+    #[test]
+    fn vault_edit_with_a_type_changes_only_what_is_given() {
+        assert_eq!(
+            parse_all(&["vault", "edit", "Visa", "--type", "card", "--exp-year", "2035", "--code"]),
+            Ok(Command::VaultEditItem {
+                item: "Visa".into(),
+                changes: ItemChanges::Card(VaultCardChanges {
+                    exp_year: Some("2035".into()),
+                    ..VaultCardChanges::default()
+                }),
+                asked: vec![AskedSecret::CardCode],
+                json: false,
+            })
+        );
+        assert_eq!(
+            parse_all(&["vault", "edit", "Ana", "--type", "identity", "--identity", "city="]),
+            Ok(Command::VaultEditItem {
+                item: "Ana".into(),
+                changes: ItemChanges::Identity(Box::new(VaultIdentityChanges {
+                    identity: VaultIdentityFields {
+                        city: Some(String::new()),
+                        ..VaultIdentityFields::default()
+                    },
+                    ..VaultIdentityChanges::default()
+                })),
+                asked: Vec::new(),
+                json: false,
+            })
+        );
+        assert_eq!(
+            parse_all(&["vault", "edit", "Wifi", "--type", "note", "--name", "Home wifi"]),
+            Ok(Command::VaultEditItem {
+                item: "Wifi".into(),
+                changes: ItemChanges::Note(VaultNoteChanges {
+                    name: Some("Home wifi".into()),
+                    ..VaultNoteChanges::default()
+                }),
+                asked: Vec::new(),
+                json: false,
+            })
+        );
+        assert_eq!(
+            parse_all(&["vault", "edit", "Visa", "--type", "card"]).unwrap_err(),
+            "(vault edit Visa --type card): expected a field to change, such as --exp-year or \
+             --code | received: none"
+        );
+    }
+
+    #[test]
+    fn an_option_of_another_type_is_named_with_the_type_that_takes_it() {
+        for (words, error) in [
+            (
+                &["vault", "add", "Visa", "--type", "card", "--username", "ana"][..],
+                "(--username): expected it with --type login | received: it with --type card",
+            ),
+            (
+                &["vault", "add", "Mail", "--number=4111"],
+                "(--number): expected it with --type card | received: it with --type login",
+            ),
+            (
+                &["vault", "edit", "Ana", "--type", "note", "--identity", "city=Lisbon"],
+                "(--identity): expected it with --type identity | received: it with --type note",
+            ),
+            (
+                &["vault", "add", "Visa", "--type", "card", "--remove-field", "pin"],
+                "(--remove-field): expected it with vault edit | received: it with vault add",
+            ),
+            (
+                &["vault", "list", "--trash", "--type", "card"],
+                "(--type): expected it with ssh new, vault add or vault edit | received: it with \
+                 vault list",
+            ),
+            (
+                &["vault", "get", "Mail", "--trash"],
+                "(--trash): expected it with vault list | received: it with vault get",
+            ),
+        ] {
+            assert_eq!(parse_all(words).unwrap_err(), error, "({words:?})");
+        }
+    }
+
+    #[test]
+    fn a_secret_given_after_a_bare_secret_option_is_refused_unseen() {
+        const NUMBER: &str = "4111111111111111";
+        for (words, error) in [
+            (
+                &["vault", "add", "Visa", "--type", "card", "--number", NUMBER][..],
+                "(--number): expected --number=<number>, or --number alone to type it | \
+                 received: a word right after it, not shown here",
+            ),
+            (
+                &["vault", "add", "Visa", "--type", "card", "--code", "737"],
+                "(--code): expected --code=<code>, or --code alone to type it | received: a word \
+                 right after it, not shown here",
+            ),
+            (
+                &["vault", "add", "--type", "card", "--number", "--favorite", "Visa", NUMBER],
+                "(vault add): expected one name | received: 2 more arguments; a card number goes \
+                 as --number=<number>, or --number alone asks for it",
+            ),
+            (
+                &["vault", "add", "Ana", "--type", "identity", "--identity", "123-45-6789"],
+                "(--identity): expected field=value, or ssn | passport-number | license-number \
+                 alone | received: a word without =, not shown here",
+            ),
+            // Regression: the SSN after a bare `--identity ssn` became the item's name.
+            (
+                &["vault", "add", "--type", "identity", "--identity", "ssn", "123-45-6789"],
+                "(--identity): expected --identity ssn=<value>, or --identity ssn alone to type \
+                 it | received: a word right after it, not shown here",
+            ),
+            (
+                &["vault", "add", "Mail", "--hidden-field", "pin", "6789"],
+                "(--hidden-field): expected --hidden-field pin=<value>, or --hidden-field pin \
+                 alone to type it | received: a word right after it, not shown here",
+            ),
+            // A bare option given twice still guards the word after it.
+            (
+                &["vault", "add", "Visa", "--type", "card", "--code", "--code", "6789"],
+                "(--code): expected --code=<code>, or --code alone to type it | received: a word \
+                 right after it, not shown here",
+            ),
+            (
+                &[
+                    "vault",
+                    "add",
+                    "--type",
+                    "identity",
+                    "--identity",
+                    "ssn",
+                    "--favorite",
+                    "Ana",
+                    "123-45-6789",
+                ],
+                "(vault add): expected one name | received: 2 more arguments; a social security \
+                 number goes as --identity ssn=<value>, or --identity ssn alone asks for it",
+            ),
+        ] {
+            let message = parse_all(words).unwrap_err();
+            assert_eq!(message, error, "({words:?})");
+            assert!(!message.contains(NUMBER) && !message.contains("6789"), "{message}");
+        }
+    }
+
+    #[test]
+    fn bare_notes_are_typed_and_notes_with_a_word_still_take_it() {
+        let note = |words: &[&str]| match parse_all(words) {
+            Ok(Command::VaultAddItem { item: NewItem::Note(note), asked, .. }) => {
+                (note.notes.map(|notes| notes.expose().to_owned()), asked)
+            }
+            other => panic!("({words:?}): expected a note | received: {other:?}"),
+        };
+        assert_eq!(
+            note(&["vault", "add", "Wifi", "--type", "note", "--notes"]),
+            (None, vec![AskedSecret::Notes])
+        );
+        assert_eq!(
+            note(&["vault", "add", "Wifi", "--notes", "--type", "note"]),
+            (None, vec![AskedSecret::Notes])
+        );
+        assert_eq!(
+            note(&["vault", "add", "Wifi", "--type", "note", "--notes", "pass: x"]),
+            (Some("pass: x".to_owned()), Vec::new())
+        );
+        assert_eq!(
+            note(&["vault", "add", "Wifi", "--type", "note", "--notes=-x"]),
+            (Some("-x".to_owned()), Vec::new())
+        );
+        assert_eq!(
+            parse_all(&["ssh", "new", "laptop", "--notes"]).unwrap_err(),
+            "(--notes): expected --notes=<text> or --notes <text> | received: --notes alone, \
+             which only vault add and vault edit type at the terminal, with ssh new"
+        );
+    }
+
+    #[test]
+    fn each_asked_secret_names_its_option_and_both_forms() {
+        let ssn = AskedSecret::IdentityField(IdentitySecret::Ssn);
+        assert_eq!(
+            (ssn.option(), ssn.bare_form(), ssn.given_form()),
+            ("--identity", "--identity ssn".to_owned(), "--identity ssn=<value>".to_owned())
+        );
+        let pin = AskedSecret::HiddenField { name: "pin".into(), index: 0 };
+        assert_eq!(pin.given_form(), "--hidden-field pin=<value>");
+        for (secret, given) in [
+            (AskedSecret::Totp, "--totp=<secret>"),
+            (AskedSecret::CardNumber, "--number=<number>"),
+            (AskedSecret::CardCode, "--code=<code>"),
+            (AskedSecret::Notes, "--notes=<text>"),
+        ] {
+            assert_eq!(secret.given_form(), given);
+            assert_eq!(secret.bare_form(), secret.option());
+        }
+        assert_eq!(IdentitySecret::PassportNumber.name(), "passport-number");
+    }
+
+    #[test]
+    fn identity_fields_are_set_by_name_and_an_unknown_one_is_named() {
+        let mut fields = VaultIdentityFields::default();
+        for name in IDENTITY_FIELDS {
+            set_identity_field(&mut fields, name, format!("{name} value")).unwrap();
+        }
+        assert!(fields.named().iter().all(|(_, value)| value.is_some()), "{fields:?}");
+        assert_eq!(
+            fields.passport_number.as_ref().map(SecretText::expose),
+            Some("passport-number value")
+        );
+        assert_eq!(
+            set_identity_field(&mut fields, "nickname", "x".into()).unwrap_err(),
+            format!(
+                "(--identity): expected a field of {} | received: \"nickname\"",
+                IDENTITY_FIELDS.join(" | ")
+            )
+        );
+    }
+
+    #[test]
+    fn a_new_item_is_named_by_its_name_whatever_its_kind() {
+        let note = NewItem::Note(VaultNote { name: "Wifi".into(), ..VaultNote::default() });
+        let card = NewItem::Card(VaultCard { name: "Visa".into(), ..VaultCard::default() });
+        let identity = NewItem::Identity(Box::new(VaultIdentity {
+            name: "Ana".into(),
+            ..VaultIdentity::default()
+        }));
+        assert_eq!([note.name(), card.name(), identity.name()], ["Wifi", "Visa", "Ana"]);
+    }
+
+    #[test]
+    fn each_item_kind_has_its_type_word_and_options() {
+        for word in ["login", "note", "card", "identity"] {
+            assert_eq!(ItemKind::from_type(word).unwrap().word(), word);
+        }
+        assert_eq!(ItemKind::of_option("--number"), Some(ItemKind::Card));
+        assert_eq!(ItemKind::of_option("--totp"), Some(ItemKind::Login));
+        assert_eq!(ItemKind::of_option("--notes"), None, "(--notes): every kind takes it");
+        assert_eq!(IdentitySecret::LicenseNumber.label(), "License number");
+        assert_eq!(
+            bare_secret_error(&AskedSecret::Totp).split(" | ").next(),
+            Some("(--totp): expected --totp=<secret>, or --totp alone to type it")
         );
     }
 }

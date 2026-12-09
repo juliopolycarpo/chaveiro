@@ -9,15 +9,16 @@ use std::path::Path;
 use chaveiro_passgen as generator;
 use chaveiro_proto::{
     CallError, Client, ControlError, DaemonGaveUp, ErrorCode, InputPending, PasswordRules, Request,
-    Response, SecretText, SshKeyMaterial, SshKeyState, TerminalAnswer, TerminalAsk,
-    VaultCustomField, VaultFieldValue, VaultLogin, VaultNewSshKey, VaultState,
+    Response, SecretText, SshKeyMaterial, SshKeyState, TerminalAnswer, TerminalAsk, VaultCard,
+    VaultCardChanges, VaultCustomField, VaultFieldValue, VaultIdentity, VaultIdentityChanges,
+    VaultLogin, VaultNewSshKey, VaultState,
 };
 use chaveiro_ssh::key::UnlockError;
 use chaveiro_ssh::new_key::{KeyFile, NewKey};
 use zeroize::Zeroizing;
 
 use crate::api_key_input::ApiKeyInput;
-use crate::cli::{AskedSecret, Command, KeysFormat, PasswordSource};
+use crate::cli::{AskedSecret, Command, ItemChanges, KeysFormat, NewItem, PasswordSource};
 use crate::render::{self, Style};
 
 /// Why a command produced nothing to print.
@@ -124,7 +125,10 @@ pub const fn may_ask_for_a_secret(command: &Command) -> bool {
             | Command::VaultGet { .. }
             | Command::VaultAdd { .. }
             | Command::VaultEdit { .. }
+            | Command::VaultAddItem { .. }
+            | Command::VaultEditItem { .. }
             | Command::VaultRm { .. }
+            | Command::VaultRestore { .. }
             | Command::SshNew { .. }
             | Command::SshImport { .. }
     )
@@ -300,35 +304,151 @@ fn password_from(
 /// Reads one secret without echo: given the prompt, and what it is for error messages.
 pub type ReadHiddenValue<'a> = &'a mut dyn FnMut(&str, &str) -> Result<SecretText, String>;
 
-/// The secrets of `asked` for the login `item`, typed with `read_hidden`, set in `totp`
-/// and `fields`.
+/// The secrets of `asked` for the item `item`, typed with `read_hidden` and handed to
+/// `set`, each with the secret it answers.
 fn read_asked(
     asked: &[AskedSecret],
     item: &str,
-    totp: &mut Option<SecretText>,
-    fields: &mut [VaultCustomField],
     read_hidden: ReadHiddenValue<'_>,
+    set: &mut dyn FnMut(&AskedSecret, SecretText),
 ) -> Result<(), Failure> {
     for secret in asked {
-        match secret {
-            AskedSecret::Totp => {
-                let typed = read_hidden(&format!("TOTP secret for {item}: "), "TOTP secret")
-                    .map_err(Failure::PasswordInput)?;
-                *totp = Some(typed);
+        let (prompt, what) = match secret {
+            AskedSecret::Totp => (format!("TOTP secret for {item}: "), "TOTP secret".to_owned()),
+            AskedSecret::HiddenField { name, .. } => (
+                format!("Value of hidden field {name} for {item}: "),
+                format!("hidden field {name}"),
+            ),
+            AskedSecret::CardNumber => (format!("Card number for {item}: "), "card number".into()),
+            AskedSecret::CardCode => {
+                (format!("Security code for {item}: "), "security code".to_owned())
             }
-            AskedSecret::HiddenField { name, index } => {
-                let typed = read_hidden(
-                    &format!("Value of hidden field {name} for {item}: "),
-                    &format!("hidden field {name}"),
-                )
-                .map_err(Failure::PasswordInput)?;
-                if let Some(field) = fields.get_mut(*index) {
-                    field.value = typed;
-                }
+            AskedSecret::IdentityField(field) => {
+                (format!("{} for {item}: ", field.label()), field.label().to_lowercase())
             }
-        }
+            AskedSecret::Notes => (format!("Notes for {item}: "), "notes".to_owned()),
+        };
+        // Without a terminal to type in, say how to give this secret instead.
+        let typed = read_hidden(&prompt, &what).map_err(|error| {
+            Failure::PasswordInput(format!("{error}; give it as {}", secret.given_form()))
+        })?;
+        set(secret, typed);
     }
     Ok(())
+}
+
+/// A `set` for [`read_asked`] that puts the secrets every kind of item shares, and a
+/// login's TOTP secret, in `totp`, `notes` and `fields`.
+fn set_login_secret<'a>(
+    mut totp: Option<&'a mut Option<SecretText>>,
+    notes: &'a mut Option<SecretText>,
+    fields: &'a mut [VaultCustomField],
+) -> impl FnMut(&AskedSecret, SecretText) + 'a {
+    move |secret, value| match secret {
+        AskedSecret::Totp => {
+            if let Some(totp) = totp.as_deref_mut() {
+                *totp = Some(value);
+            }
+        }
+        AskedSecret::Notes => *notes = Some(value),
+        AskedSecret::HiddenField { index, .. } => {
+            if let Some(field) = fields.get_mut(*index) {
+                field.value = value;
+            }
+        }
+        // The parser asks for these with their own types only.
+        AskedSecret::CardNumber | AskedSecret::CardCode | AskedSecret::IdentityField(_) => {}
+    }
+}
+
+/// The request that saves `item`, with the secrets of `asked` typed in.
+fn new_item_request(
+    item: &NewItem,
+    asked: &[AskedSecret],
+    read_hidden: ReadHiddenValue<'_>,
+) -> Result<Request, Failure> {
+    let name = item.name().to_owned();
+    Ok(match item.clone() {
+        NewItem::Note(mut note) => {
+            read_asked(
+                asked,
+                &name,
+                read_hidden,
+                &mut set_login_secret(None, &mut note.notes, &mut note.fields),
+            )?;
+            Request::VaultCreateNote { note }
+        }
+        NewItem::Card(mut card) => {
+            let (mut number, mut code) = (card.number.take(), card.code.take());
+            let mut set_fields = set_login_secret(None, &mut card.notes, &mut card.fields);
+            read_asked(asked, &name, read_hidden, &mut |secret, value| match secret {
+                AskedSecret::CardNumber => number = Some(value),
+                AskedSecret::CardCode => code = Some(value),
+                other => set_fields(other, value),
+            })?;
+            drop(set_fields);
+            Request::VaultCreateCard { card: VaultCard { number, code, ..card } }
+        }
+        NewItem::Identity(identity) => {
+            let mut identity = *identity;
+            let mut fields = identity.identity.clone();
+            let mut set_fields = set_login_secret(None, &mut identity.notes, &mut identity.fields);
+            read_asked(asked, &name, read_hidden, &mut |secret, value| match secret {
+                AskedSecret::IdentityField(field) => *field.slot(&mut fields) = Some(value),
+                other => set_fields(other, value),
+            })?;
+            drop(set_fields);
+            Request::VaultCreateIdentity {
+                identity: VaultIdentity { identity: fields, ..identity },
+            }
+        }
+    })
+}
+
+/// The request that edits `item` with `changes`, with the secrets of `asked` typed in.
+fn edit_item_request(
+    item: &str,
+    changes: &ItemChanges,
+    asked: &[AskedSecret],
+    read_hidden: ReadHiddenValue<'_>,
+) -> Result<Request, Failure> {
+    let item_name = item.to_owned();
+    Ok(match changes.clone() {
+        ItemChanges::Note(mut changes) => {
+            let mut set = set_login_secret(None, &mut changes.notes, &mut changes.fields);
+            read_asked(asked, item, read_hidden, &mut set)?;
+            drop(set);
+            Request::VaultEditNote { item: item_name, changes }
+        }
+        ItemChanges::Card(mut changes) => {
+            let (mut number, mut code) = (changes.number.take(), changes.code.take());
+            let mut set_fields = set_login_secret(None, &mut changes.notes, &mut changes.fields);
+            read_asked(asked, item, read_hidden, &mut |secret, value| match secret {
+                AskedSecret::CardNumber => number = Some(value),
+                AskedSecret::CardCode => code = Some(value),
+                other => set_fields(other, value),
+            })?;
+            drop(set_fields);
+            Request::VaultEditCard {
+                item: item_name,
+                changes: VaultCardChanges { number, code, ..changes },
+            }
+        }
+        ItemChanges::Identity(changes) => {
+            let mut changes = *changes;
+            let mut fields = changes.identity.clone();
+            let mut set_fields = set_login_secret(None, &mut changes.notes, &mut changes.fields);
+            read_asked(asked, item, read_hidden, &mut |secret, value| match secret {
+                AskedSecret::IdentityField(field) => *field.slot(&mut fields) = Some(value),
+                other => set_fields(other, value),
+            })?;
+            drop(set_fields);
+            Request::VaultEditIdentity {
+                item: item_name,
+                changes: VaultIdentityChanges { identity: fields, ..changes },
+            }
+        }
+    })
 }
 
 /// Refuses `operation` on a vault that is not unlocked, saying how to unlock it: a write
@@ -462,7 +582,10 @@ pub fn write_to_vault<S: Read + Write + Sync>(
     let (operation, json) = match command {
         Command::VaultAdd { json, .. } => ("vault add", *json),
         Command::VaultEdit { json, .. } => ("vault edit", *json),
+        Command::VaultAddItem { json, .. } => ("vault add", *json),
+        Command::VaultEditItem { json, .. } => ("vault edit", *json),
         Command::VaultRm { json, .. } => ("vault rm", *json),
+        Command::VaultRestore { json, .. } => ("vault restore", *json),
         _ => return Err(Failure::NotForTheDaemon),
     };
     check_vault_unlocked(client, operation)?;
@@ -472,8 +595,12 @@ pub fn write_to_vault<S: Read + Write + Sync>(
             let (password, made) = password_from(*password, &login.name, read_password)?;
             generated = made;
             let mut login = VaultLogin { password: Some(password), ..login.clone() };
-            read_asked(asked, &login.name, &mut login.totp, &mut login.fields, read_hidden)?;
-            (Request::VaultCreateLogin { login }, render::Written::Created)
+            let name = login.name.clone();
+            let mut set =
+                set_login_secret(Some(&mut login.totp), &mut login.notes, &mut login.fields);
+            read_asked(asked, &name, read_hidden, &mut set)?;
+            drop(set);
+            (Request::VaultCreateLogin { login }, render::Written::Created("login"))
         }
         Command::VaultEdit { item, changes, password, asked, .. } => {
             let mut changes = changes.clone();
@@ -482,11 +609,28 @@ pub fn write_to_vault<S: Read + Write + Sync>(
                 generated = made;
                 changes.password = Some(password);
             }
-            read_asked(asked, item, &mut changes.totp, &mut changes.fields, read_hidden)?;
+            let mut set =
+                set_login_secret(Some(&mut changes.totp), &mut changes.notes, &mut changes.fields);
+            read_asked(asked, item, read_hidden, &mut set)?;
+            drop(set);
             (Request::VaultEditLogin { item: item.clone(), changes }, render::Written::Edited)
+        }
+        Command::VaultAddItem { item, asked, .. } => {
+            let kind = match item {
+                NewItem::Note(_) => "secure note",
+                NewItem::Card(_) => "card",
+                NewItem::Identity(_) => "identity",
+            };
+            (new_item_request(item, asked, read_hidden)?, render::Written::Created(kind))
+        }
+        Command::VaultEditItem { item, changes, asked, .. } => {
+            (edit_item_request(item, changes, asked, read_hidden)?, render::Written::Edited)
         }
         Command::VaultRm { item, .. } => {
             (Request::VaultTrash { item: item.clone() }, render::Written::Trashed)
+        }
+        Command::VaultRestore { item, .. } => {
+            (Request::VaultRestore { item: item.clone() }, render::Written::Restored)
         }
         _ => return Err(Failure::NotForTheDaemon),
     };
@@ -568,9 +712,13 @@ pub fn execute<S: Read + Write + Sync>(
         }
         Command::VaultLogout => Request::VaultLogout,
         Command::VaultSync => Request::VaultSync,
-        Command::VaultList { search, .. } => {
+        Command::VaultList { search, trash, .. } => {
             announce_a_locked_vault(client, notice, offers_terminal)?;
-            Request::VaultItems { search: search.clone(), prompt: true }
+            if *trash {
+                Request::VaultTrashed { search: search.clone(), prompt: true }
+            } else {
+                Request::VaultItems { search: search.clone(), prompt: true }
+            }
         }
         Command::VaultGet { item, field, .. } => {
             announce_a_locked_vault(client, notice, offers_terminal)?;
@@ -591,7 +739,10 @@ pub fn execute<S: Read + Write + Sync>(
         | Command::VaultLoginApiKey { .. }
         | Command::VaultAdd { .. }
         | Command::VaultEdit { .. }
+        | Command::VaultAddItem { .. }
+        | Command::VaultEditItem { .. }
         | Command::VaultRm { .. }
+        | Command::VaultRestore { .. }
         | Command::SshNew { .. }
         | Command::SshImport { .. }
         | Command::VaultGenerate { .. } => {
@@ -630,7 +781,11 @@ pub fn execute<S: Read + Write + Sync>(
         (Command::VaultList { json: true, .. }, Response::VaultItems { items }) => {
             pretty_json(&items)
         }
-        (Command::VaultList { search, json: false }, Response::VaultItems { items }) => {
+        (
+            Command::VaultList { search, trash: true, json: false },
+            Response::VaultItems { items },
+        ) => render::trashed_items(style, &items, search.as_deref()),
+        (Command::VaultList { search, json: false, .. }, Response::VaultItems { items }) => {
             render::vault_items(style, &items, search.as_deref())
         }
         (Command::VaultGet { json: true, .. }, Response::VaultField(field)) => {
@@ -672,7 +827,8 @@ mod tests {
     };
 
     use super::*;
-    use crate::cli::AutostartAction;
+    use crate::cli::{AutostartAction, IdentitySecret};
+    use chaveiro_proto::{VaultNote, VaultNoteChanges};
 
     /// A daemon that answers each request with the next prepared response and keeps what
     /// it was sent.
@@ -900,7 +1056,7 @@ mod tests {
 
     #[test]
     fn vault_list_says_a_dialog_opens_only_for_a_locked_vault_and_prints_the_items() {
-        let list = Command::VaultList { search: Some("git".into()), json: false };
+        let list = Command::VaultList { search: Some("git".into()), trash: false, json: false };
         let locked = Response::Vault(sample_vault(VaultState::Locked));
         let items = Response::VaultItems { items: sample_items() };
 
@@ -916,13 +1072,28 @@ mod tests {
         assert_eq!(notices, [UNLOCK_NOTICE]);
 
         let unlocked = Response::Vault(sample_vault(VaultState::Unlocked));
-        let json = Command::VaultList { search: None, json: true };
+        let json = Command::VaultList { search: None, trash: false, json: true };
         let (result, _, notices) = converse(&json, &[unlocked, items]);
         assert_eq!(
             serde_json::from_str::<Vec<VaultItem>>(&result.unwrap()).unwrap(),
             sample_items()
         );
         assert!(notices.is_empty(), "received: {notices:?}");
+    }
+
+    #[test]
+    fn vault_list_trash_asks_for_the_trashed_items_and_says_when_there_are_none() {
+        let list = Command::VaultList { search: None, trash: true, json: false };
+        let unlocked = Response::Vault(sample_vault(VaultState::Unlocked));
+
+        let (result, sent, _) =
+            converse(&list, &[unlocked, Response::VaultItems { items: Vec::new() }]);
+
+        assert_eq!(result.unwrap(), "The trash is empty.\n");
+        assert!(
+            sent.ends_with("{\"version\":1,\"request\":\"vault-trashed\"}\n"),
+            "(vault list --trash): expected a vault-trashed request | received: {sent}"
+        );
     }
 
     #[test]
@@ -984,7 +1155,7 @@ mod tests {
             ErrorCode::UnknownRequest,
             "(control request): expected one of status | stop | received: \"vault-items\"",
         ));
-        let list = Command::VaultList { search: None, json: false };
+        let list = Command::VaultList { search: None, trash: false, json: false };
 
         let (result, _, _) = converse(&list, &[unlocked, unknown]);
 
@@ -1572,6 +1743,177 @@ mod tests {
         );
     }
 
+    /// Runs `command` with a user who types each of `typed` in turn when a hidden value is
+    /// asked. Returns what the daemon was sent, the prompts shown, and the result.
+    fn write_typing(
+        command: &Command,
+        typed: &[&str],
+        responses: &[Response],
+    ) -> (String, Vec<(String, String)>, Result<String, Failure>) {
+        let mut client = ScriptedDaemon::answering_each(responses);
+        let mut prompts = Vec::new();
+        let mut typed = typed.iter();
+        let result = write_to_vault(
+            command,
+            &mut client,
+            &mut |_, _| Err("(test): expected no password read".to_owned()),
+            &mut |prompt, what| {
+                prompts.push((prompt.to_owned(), what.to_owned()));
+                Ok(SecretText::new(typed.next().copied().unwrap_or_default().to_owned()))
+            },
+            &mut |_| {},
+            None,
+        )
+        .map(|text| String::clone(&text));
+        (String::from_utf8(client.into_inner().received).unwrap(), prompts, result)
+    }
+
+    #[test]
+    fn without_a_terminal_each_secret_names_its_own_given_form() {
+        for (secret, given) in [
+            (AskedSecret::CardNumber, "--number=<number>"),
+            (AskedSecret::CardCode, "--code=<code>"),
+            (AskedSecret::IdentityField(IdentitySecret::Ssn), "--identity ssn=<value>"),
+            (AskedSecret::Notes, "--notes=<text>"),
+            (
+                AskedSecret::HiddenField { name: "pin".into(), index: 0 },
+                "--hidden-field pin=<value>",
+            ),
+        ] {
+            let error = read_asked(
+                std::slice::from_ref(&secret),
+                "Visa",
+                &mut |_, _| Err("(terminal): expected one | received: none".to_owned()),
+                &mut |_, _| panic!("(set): expected nothing typed"),
+            )
+            .unwrap_err();
+            assert_eq!(
+                error.to_string(),
+                format!("(terminal): expected one | received: none; give it as {given}"),
+                "({secret:?})"
+            );
+        }
+    }
+
+    #[test]
+    fn bare_notes_are_typed_into_the_note() {
+        let unlocked = Response::Vault(sample_vault(VaultState::Unlocked));
+        let command = Command::VaultAddItem {
+            item: NewItem::Note(VaultNote { name: "Wifi".into(), ..VaultNote::default() }),
+            asked: vec![AskedSecret::Notes],
+            json: false,
+        };
+
+        let (sent, prompts, result) =
+            write_typing(&command, &["pass: hunter2"], &[unlocked, written("Wifi", None)]);
+
+        result.unwrap();
+        assert_eq!(prompts, [("Notes for Wifi: ".to_owned(), "notes".to_owned())]);
+        assert!(
+            sent.contains(r#""request":"vault-create-note""#)
+                && sent.contains(r#""notes":"pass: hunter2""#),
+            "(request): expected the typed notes | received: {sent}"
+        );
+    }
+
+    #[test]
+    fn a_card_number_and_code_given_bare_are_typed_and_sent_with_the_card() {
+        let unlocked = Response::Vault(sample_vault(VaultState::Unlocked));
+        let command = Command::VaultAddItem {
+            item: NewItem::Card(VaultCard {
+                name: "Visa".into(),
+                brand: Some("Visa".into()),
+                ..VaultCard::default()
+            }),
+            asked: vec![AskedSecret::CardNumber, AskedSecret::CardCode],
+            json: false,
+        };
+
+        let (sent, prompts, result) = write_typing(
+            &command,
+            &["4111111111111111", "737"],
+            &[unlocked, written("Visa", None)],
+        );
+
+        assert_eq!(result.unwrap(), "Saved the new card Visa (3f1c2a9e).\n");
+        assert_eq!(
+            prompts,
+            [
+                ("Card number for Visa: ".to_owned(), "card number".to_owned()),
+                ("Security code for Visa: ".to_owned(), "security code".to_owned()),
+            ]
+        );
+        assert!(
+            sent.contains(r#""request":"vault-create-card""#)
+                && sent.contains(r#""number":"4111111111111111""#)
+                && sent.contains(r#""code":"737""#),
+            "(request): expected the typed values in the card | received: {sent}"
+        );
+    }
+
+    #[test]
+    fn an_identity_secret_named_alone_is_typed_into_its_field() {
+        let unlocked = Response::Vault(sample_vault(VaultState::Unlocked));
+        let command = Command::VaultEditItem {
+            item: "Ana".into(),
+            changes: ItemChanges::Identity(Box::default()),
+            asked: vec![AskedSecret::IdentityField(IdentitySecret::PassportNumber)],
+            json: false,
+        };
+
+        let (sent, prompts, result) =
+            write_typing(&command, &["X1234567"], &[unlocked, written("Ana", None)]);
+
+        assert_eq!(result.unwrap(), "Saved the changes to Ana (3f1c2a9e).\n");
+        assert_eq!(
+            prompts,
+            [("Passport number for Ana: ".to_owned(), "passport number".to_owned())]
+        );
+        assert!(
+            sent.contains(r#""request":"vault-edit-identity""#)
+                && sent.contains(r#""passport_number":"X1234567""#),
+            "(request): expected the passport number in the changes | received: {sent}"
+        );
+    }
+
+    #[test]
+    fn a_note_edit_types_its_hidden_field_and_a_restore_names_the_item() {
+        let unlocked = Response::Vault(sample_vault(VaultState::Unlocked));
+        let pending = VaultCustomField {
+            name: "pin".into(),
+            value: SecretText::new(String::new()),
+            hidden: Some(true),
+            kind: None,
+        };
+        let edit = Command::VaultEditItem {
+            item: "Wifi".into(),
+            changes: ItemChanges::Note(VaultNoteChanges {
+                fields: vec![pending],
+                ..VaultNoteChanges::default()
+            }),
+            asked: vec![AskedSecret::HiddenField { name: "pin".into(), index: 0 }],
+            json: false,
+        };
+        let (sent, _, result) =
+            write_typing(&edit, &["4321"], &[unlocked.clone(), written("Wifi", None)]);
+        result.unwrap();
+        assert!(
+            sent.contains(r#""request":"vault-edit-note""#)
+                && sent.contains(r#"{"name":"pin","value":"4321","hidden":true}"#),
+            "(request): expected the typed field | received: {sent}"
+        );
+
+        let restore = Command::VaultRestore { item: "Wifi".into(), json: false };
+        let (sent, prompts, result) =
+            write_typing(&restore, &[], &[unlocked, written("Wifi", None)]);
+        assert_eq!(result.unwrap(), "Brought Wifi (3f1c2a9e) back from the trash.\n");
+        assert!(prompts.is_empty(), "(vault restore): expected nothing typed | {prompts:?}");
+        assert!(
+            sent.ends_with("{\"version\":1,\"request\":\"vault-restore\",\"item\":\"Wifi\"}\n"),
+            "received: {sent}"
+        );
+    }
+
     fn written(item: &str, sync_problem: Option<&str>) -> Response {
         Response::VaultWritten(VaultWritten {
             item: item.into(),
@@ -1666,7 +2008,8 @@ mod tests {
 
         assert_eq!(
             result.unwrap(),
-            "Moved GitHub (3f1c2a9e) to the trash; the web vault can restore it.\nThe server has \
+            "Moved GitHub (3f1c2a9e) to the trash; `chaveiro vault restore 3f1c2a9e` brings it \
+             back.\nThe server has \
              it, but this device does not show it yet: (sync): offline. `chaveiro vault sync` \
              brings it.\n"
         );

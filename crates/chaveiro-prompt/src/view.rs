@@ -163,6 +163,7 @@ const UNKNOWN_ORIGIN_WARNING: &str =
 const UNRECOGNIZED_WARNING: &str =
     "This is neither a login nor a file signature. Deny it unless you know what is asking.";
 const LOOSENING_WARNING: &str = "This change makes the key ask for less or answer more places. Save it only if you are changing this key's policy yourself, now.";
+const LOOSE_RESTORED_KEY_WARNING: &str = "Once restored, this key asks for less or answers more places than a vault key does by default. Restore it only if you are bringing it back yourself, now.";
 const LOOSE_NEW_KEY_WARNING: &str = "This key will ask for less or answer more places than a vault key does by default. Save it only if you are creating this key yourself, now.";
 const RELOAD_WARNING: &str = "The configuration file was edited, and it makes these keys or settings ask for less or answer more places. Load it only if you edited it yourself, now. Cancel keeps the configuration in force.";
 
@@ -175,7 +176,9 @@ pub fn describe(request: &PromptRequest) -> PromptView {
         Action::ChangePolicy { changes } => changes.iter().any(|change| change.loosens),
         // The daemon asks about a reload only when it loosens something.
         Action::ReloadConfiguration { .. } => true,
-        Action::SaveSshKey { policy, .. } => policy.iter().any(|setting| setting.caution),
+        Action::SaveSshKey { policy, .. } | Action::RestoreSshKey { policy, .. } => {
+            policy.iter().any(|setting| setting.caution)
+        }
         _ => false,
     };
     let emblem = if unusual_origin || unrecognized || loosening {
@@ -205,9 +208,14 @@ pub fn describe(request: &PromptRequest) -> PromptView {
             }))
             .chain(settings.iter().map(policy_change_fact))
             .collect(),
-        Action::SaveLogin { changes, .. } => login_change_facts(changes),
+        Action::SaveLogin { changes, .. } | Action::SaveItem { changes, .. } => {
+            login_change_facts(changes)
+        }
         Action::SaveSshKey { algorithm, fingerprint, policy } => {
             ssh_key_facts(algorithm, fingerprint.as_deref(), policy)
+        }
+        Action::RestoreSshKey { algorithm, fingerprint, policy } => {
+            ssh_key_facts(algorithm, Some(fingerprint), policy)
         }
         _ => Vec::new(),
     };
@@ -238,8 +246,11 @@ pub fn describe(request: &PromptRequest) -> PromptView {
             Action::Reveal => "Reveal",
             Action::ChangePolicy { .. } => "Save",
             Action::ReloadConfiguration { .. } => "Load",
-            Action::SaveLogin { .. } | Action::SaveSshKey { .. } => "Save",
+            Action::SaveLogin { .. } | Action::SaveSshKey { .. } | Action::SaveItem { .. } => {
+                "Save"
+            }
             Action::TrashItem => "Move to trash",
+            Action::RestoreItem | Action::RestoreSshKey { .. } => "Restore",
             _ => "Allow",
         },
         decline_label: decline_label(&request.action),
@@ -295,21 +306,25 @@ fn headline(action: &Action, subject: &Subject) -> String {
             | Subject::Vault { .. }
             | Subject::Configuration { .. } => "Change a policy?".into(),
         },
-        Action::SaveLogin { new, .. } => {
-            let item = match subject {
-                Subject::VaultItem { item } | Subject::VaultField { item, .. } => {
-                    format!(" \u{201c}{item}\u{201d}")
-                }
-                Subject::SshKey { .. } | Subject::Vault { .. } | Subject::Configuration { .. } => {
-                    String::new()
-                }
-            };
-            if *new {
-                format!("Save the new login{item}?")
-            } else {
-                format!("Save the changes to login{item}?")
+        Action::SaveLogin { new, .. } => save_headline("login", *new, subject),
+        Action::SaveItem { kind, new, .. } => save_headline(kind.words(), *new, subject),
+        Action::RestoreItem => match subject {
+            Subject::VaultItem { item } | Subject::VaultField { item, .. } => {
+                format!("Restore \u{201c}{item}\u{201d} from the trash?")
             }
-        }
+            Subject::SshKey { .. } | Subject::Vault { .. } | Subject::Configuration { .. } => {
+                "Restore an item from the trash?".into()
+            }
+        },
+        // Once restored the key signs again, under its policy: the headline says so.
+        Action::RestoreSshKey { .. } => match subject {
+            Subject::VaultItem { item } | Subject::VaultField { item, .. } => format!(
+                "Restore the SSH key \u{201c}{item}\u{201d} from the trash and serve it again?"
+            ),
+            Subject::SshKey { .. } | Subject::Vault { .. } | Subject::Configuration { .. } => {
+                "Restore an SSH key from the trash and serve it again?".into()
+            }
+        },
         Action::SaveSshKey { .. } => match subject {
             Subject::VaultItem { item } | Subject::VaultField { item, .. } => {
                 format!("Save the new SSH key \u{201c}{item}\u{201d}?")
@@ -333,6 +348,24 @@ fn headline(action: &Action, subject: &Subject) -> String {
                 _ => "Load a configuration that loosens several keys or settings?".into(),
             }
         }
+    }
+}
+
+/// The headline of a save of an item of `kind` (`login`, `card`): "Save the new card
+/// “Visa”?", "Save the changes to card “Visa”?".
+fn save_headline(kind: &str, new: bool, subject: &Subject) -> String {
+    let item = match subject {
+        Subject::VaultItem { item } | Subject::VaultField { item, .. } => {
+            format!(" \u{201c}{item}\u{201d}")
+        }
+        Subject::SshKey { .. } | Subject::Vault { .. } | Subject::Configuration { .. } => {
+            String::new()
+        }
+    };
+    if new {
+        format!("Save the new {kind}{item}?")
+    } else {
+        format!("Save the changes to {kind}{item}?")
     }
 }
 
@@ -383,6 +416,20 @@ fn login_change_facts(changes: &[LoginChange]) -> Vec<Fact> {
                 lines.push(fact("Remove URI", elide_middle(uri, MAX_URI_CHARS)));
             }
             LoginChange::Named { what } => named.push(what.as_str()),
+            LoginChange::Brand { brand } => lines.push(fact("Brand", quoted_or_removed(brand))),
+            LoginChange::CardNumber { last_four: Some(last_four) } => {
+                lines.push(fact("Number", format!("ending {last_four}")));
+            }
+            LoginChange::CardNumber { last_four: None } => {
+                lines.push(fact("Number", "removed".into()));
+            }
+            LoginChange::Expiry { expiry } => {
+                lines.push(fact("Expires", expiry.clone().unwrap_or_else(|| "removed".into())));
+            }
+            LoginChange::PersonName { name } => {
+                lines.push(fact("Person", quoted_or_removed(name)));
+            }
+            LoginChange::Email { email } => lines.push(fact("Email", quoted_or_removed(email))),
         }
     }
     let hidden = lines.len().saturating_sub(MAX_CHANGE_LINES);
@@ -400,6 +447,11 @@ fn login_change_facts(changes: &[LoginChange]) -> Vec<Fact> {
 /// `text` between curly quotes.
 fn quoted(text: &str) -> String {
     format!("\u{201c}{text}\u{201d}")
+}
+
+/// `text` quoted, or `removed` for a value a change takes away.
+fn quoted_or_removed(text: &Option<String>) -> String {
+    text.as_deref().map_or_else(|| "removed".into(), quoted)
 }
 
 /// `text` cut to `max` characters by replacing its middle with an ellipsis: both the host
@@ -624,6 +676,8 @@ fn warning(origin: &Origin, action: &Action, unrecognized: bool, loosening: bool
         Some(RELOAD_WARNING)
     } else if matches!(action, Action::SaveSshKey { .. }) {
         loosening.then_some(LOOSE_NEW_KEY_WARNING)
+    } else if matches!(action, Action::RestoreSshKey { .. }) {
+        loosening.then_some(LOOSE_RESTORED_KEY_WARNING)
     } else {
         loosening.then_some(LOOSENING_WARNING)
     };
@@ -1255,6 +1309,128 @@ mod tests {
         assert_eq!((view.approve_label, view.decline_label), ("Move to trash", "Deny"));
         // Who asked is shown as for any request.
         assert!(view.facts.iter().any(|fact| fact.label == "From"), "received: {:?}", view.facts);
+    }
+
+    #[test]
+    fn restoring_an_item_names_it_and_the_trash() {
+        let mut request = vault_write_request(Ask::Confirm, Action::RestoreItem);
+        request.subject = Subject::VaultItem { item: "GitHub".into() };
+        let view = describe(&request);
+        assert_eq!(view.headline, "Restore “GitHub” from the trash?");
+        assert_eq!((view.approve_label, view.decline_label), ("Restore", "Deny"));
+        assert!(view.facts.iter().any(|fact| fact.label == "From"), "received: {:?}", view.facts);
+    }
+
+    #[test]
+    fn restoring_an_ssh_key_says_it_is_served_again_and_shows_its_policy() {
+        let setting = |setting: &str, value: &str, caution: bool| PolicySetting {
+            setting: setting.into(),
+            value: value.into(),
+            caution,
+        };
+        let loose = Action::RestoreSshKey {
+            algorithm: "ED25519".into(),
+            fingerprint: "SHA256:wF2yUDHG2QJXiXNE3m/bLs8Mq3a6DL7XL3pfPyUFhw8".into(),
+            policy: vec![setting("gate", "none", true), setting("retain", "8h", false)],
+        };
+        let mut request = vault_write_request(Ask::Confirm, loose);
+        request.subject = Subject::VaultItem { item: "deploy".into() };
+        let view = describe(&request);
+        assert_eq!(
+            view.headline,
+            "Restore the SSH key “deploy” from the trash and serve it again?"
+        );
+        assert_eq!((view.approve_label, view.decline_label), ("Restore", "Deny"));
+        // Regression: a gate-none key went back into service after one plain click.
+        assert_eq!(view.emblem, Emblem::Caution);
+        assert!(view.starts_on_deny());
+        assert_eq!(view.warning, LOOSE_RESTORED_KEY_WARNING);
+        assert_eq!(
+            change_lines(&view),
+            [
+                ("Type", "ED25519"),
+                ("Fingerprint", "SHA256:wF2yUDHG2QJXiXNE3m/bLs8Mq3a6DL7XL3pfPyUFhw8"),
+                ("Approval", "no approval"),
+                ("Kept for", "8 hours"),
+            ]
+        );
+
+        let default = Action::RestoreSshKey {
+            algorithm: "ED25519".into(),
+            fingerprint: "SHA256:abc".into(),
+            policy: vec![setting("gate", "confirm", false)],
+        };
+        let view = describe(&vault_write_request(Ask::Confirm, default));
+        assert_eq!(view.emblem, Emblem::Vault);
+        assert_eq!(view.warning, "");
+        assert!(!view.starts_on_deny());
+    }
+
+    #[test]
+    fn saving_a_card_shows_brand_last_four_and_expiry_and_names_the_code() {
+        let mut request = vault_write_request(
+            Ask::Confirm,
+            Action::SaveItem {
+                kind: chaveiro_prompt_proto::ItemKind::Card,
+                new: true,
+                changes: vec![
+                    LoginChange::Brand { brand: Some("Visa".into()) },
+                    LoginChange::CardNumber { last_four: Some("1111".into()) },
+                    LoginChange::Expiry { expiry: Some("03/2031".into()) },
+                    LoginChange::Named { what: "security code".into() },
+                ],
+            },
+        );
+        request.subject = Subject::VaultItem { item: "Visa".into() };
+        let view = describe(&request);
+        assert_eq!(view.headline, "Save the new card “Visa”?");
+        assert_eq!((view.approve_label, view.decline_label), ("Save", "Deny"));
+        assert_eq!(
+            change_lines(&view),
+            [
+                ("Brand", "“Visa”"),
+                ("Number", "ending 1111"),
+                ("Expires", "03/2031"),
+                ("Also", "security code"),
+            ]
+        );
+    }
+
+    #[test]
+    fn saving_an_identity_or_note_shows_its_kind_and_what_is_removed() {
+        let identity = Action::SaveItem {
+            kind: chaveiro_prompt_proto::ItemKind::Identity,
+            new: false,
+            changes: vec![
+                LoginChange::PersonName { name: Some("Dr Ana Silva".into()) },
+                LoginChange::Email { email: None },
+                LoginChange::CardNumber { last_four: None },
+                LoginChange::Brand { brand: None },
+                LoginChange::Expiry { expiry: None },
+                LoginChange::Named { what: "SSN".into() },
+            ],
+        };
+        let view = describe(&vault_write_request(Ask::Confirm, identity));
+        assert_eq!(view.headline, "Save the changes to identity “GitHub”?");
+        assert_eq!(
+            change_lines(&view),
+            [
+                ("Person", "“Dr Ana Silva”"),
+                ("Email", "removed"),
+                ("Number", "removed"),
+                ("Brand", "removed"),
+                ("Expires", "removed"),
+                ("Also", "SSN"),
+            ]
+        );
+        let note = Action::SaveItem {
+            kind: chaveiro_prompt_proto::ItemKind::SecureNote,
+            new: true,
+            changes: Vec::new(),
+        };
+        let mut request = vault_write_request(Ask::Confirm, note);
+        request.subject = Subject::Configuration { path: "chaveiro.toml".into() };
+        assert_eq!(describe(&request).headline, "Save the new secure note?");
     }
 
     #[test]

@@ -1,0 +1,1 @@
+{"version":1,"id":"21","ask":"confirm","subject":{"type":"vault-item","item":"GitHub"},"action":{"type":"restore-item"},"origin":{"type":"local"},"process":{"pid":3020,"name":"chaveiro","ancestors":["pwsh"]},"timeout-ms":100000}

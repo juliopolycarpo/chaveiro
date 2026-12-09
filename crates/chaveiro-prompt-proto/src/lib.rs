@@ -263,6 +263,65 @@ pub enum Action {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         policy: Vec<PolicySetting>,
     },
+    /// Save the secure note, card or identity in the subject to the vault: a new item, or
+    /// changes to one. As [`Action::SaveLogin`], for the other item types.
+    ///
+    /// Added in version 1 of the contract without a change of number: a prompter older
+    /// than this action fails to read the request, which counts as a denial.
+    SaveItem {
+        /// What kind of item it is.
+        kind: ItemKind,
+        /// True for a new item.
+        #[serde(default, skip_serializing_if = "is_false")]
+        new: bool,
+        /// As for [`Action::SaveLogin`]. A card number shows as its last four digits only.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        changes: Vec<LoginChange>,
+    },
+    /// Bring the item in the subject back from the vault's trash.
+    ///
+    /// Added in version 1 of the contract without a change of number: a prompter older
+    /// than this action fails to read the request, which counts as a denial.
+    RestoreItem,
+    /// Bring the SSH key item in the subject back from the vault's trash. The agent serves
+    /// its key again once it is restored, under the policy shown.
+    ///
+    /// Added in version 1 of the contract without a change of number: a prompter older
+    /// than this action fails to read the request, which counts as a denial.
+    RestoreSshKey {
+        /// The key type in words: `ED25519`, `RSA 3072`.
+        algorithm: String,
+        /// The `SHA256:` fingerprint of the key.
+        fingerprint: String,
+        /// The policy the key will be served with, as for [`Action::SaveSshKey`]: every
+        /// setting, defaults and the configuration's tightening included.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        policy: Vec<PolicySetting>,
+    },
+}
+
+/// The item types of an [`Action::SaveItem`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ItemKind {
+    /// A secure note.
+    SecureNote,
+    /// A payment card.
+    Card,
+    /// A person's details.
+    Identity,
+}
+
+impl ItemKind {
+    /// The kind in words, as a headline puts it: `secure note`, `card`, `identity`.
+    #[must_use]
+    pub const fn words(self) -> &'static str {
+        match self {
+            Self::SecureNote => "secure note",
+            Self::Card => "card",
+            Self::Identity => "identity",
+        }
+    }
 }
 
 /// One setting of a policy, as the configuration writes it: `gate` = `confirm`, `origins`
@@ -320,6 +379,38 @@ pub enum LoginChange {
         /// The value turns from hidden to shown, on screen to anyone who opens the item.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         caution: bool,
+    },
+    /// A card's brand becomes this; `None` removes it.
+    Brand {
+        /// The new brand: `Visa`, `Mastercard`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        brand: Option<String>,
+    },
+    /// A card's number changes. Only its last four digits travel; `None` removes it.
+    CardNumber {
+        /// The last four digits of the new number.
+        #[serde(default, rename = "last-four", skip_serializing_if = "Option::is_none")]
+        last_four: Option<String>,
+    },
+    /// A card's expiry becomes this, as `03/2031`, `03/?` or `?/2031` when one half is
+    /// unknown; `None` removes it.
+    Expiry {
+        /// The new expiry.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expiry: Option<String>,
+    },
+    /// An identity's name, title, first, middle and last name together, becomes this;
+    /// `None` removes it.
+    PersonName {
+        /// The new name.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        name: Option<String>,
+    },
+    /// An identity's email address becomes this; `None` removes it.
+    Email {
+        /// The new address.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        email: Option<String>,
     },
 }
 
@@ -939,6 +1030,55 @@ mod tests {
     }
 
     #[test]
+    fn item_type_saves_and_restore_have_a_stable_wire_form() {
+        let card = Action::SaveItem {
+            kind: ItemKind::Card,
+            new: true,
+            changes: vec![
+                LoginChange::Brand { brand: Some("Visa".into()) },
+                LoginChange::CardNumber { last_four: Some("1111".into()) },
+                LoginChange::Expiry { expiry: Some("03/2031".into()) },
+                LoginChange::Named { what: "security code".into() },
+            ],
+        };
+        let json = serde_json::to_value(&card).unwrap();
+        assert_eq!(
+            json,
+            serde_json::json!({ "type": "save-item", "kind": "card", "new": true, "changes": [
+                { "change": "brand", "brand": "Visa" },
+                { "change": "card-number", "last-four": "1111" },
+                { "change": "expiry", "expiry": "03/2031" },
+                { "change": "named", "what": "security code" },
+            ] })
+        );
+        assert_eq!(serde_json::from_value::<Action>(json).unwrap(), card);
+        let identity = Action::SaveItem {
+            kind: ItemKind::Identity,
+            new: false,
+            changes: vec![
+                LoginChange::PersonName { name: Some("Dr Ana Silva".into()) },
+                LoginChange::Email { email: None },
+            ],
+        };
+        let json = serde_json::to_value(&identity).unwrap();
+        assert_eq!(
+            json,
+            serde_json::json!({ "type": "save-item", "kind": "identity", "changes": [
+                { "change": "person-name", "name": "Dr Ana Silva" },
+                { "change": "email" },
+            ] })
+        );
+        assert_eq!(serde_json::from_value::<Action>(json).unwrap(), identity);
+        assert_eq!(
+            serde_json::to_value(Action::RestoreItem).unwrap(),
+            serde_json::json!({ "type": "restore-item" })
+        );
+        let words: Vec<&str> =
+            [ItemKind::SecureNote, ItemKind::Card, ItemKind::Identity].map(ItemKind::words).into();
+        assert_eq!(words, ["secure note", "card", "identity"]);
+    }
+
+    #[test]
     fn a_new_ssh_key_has_a_stable_wire_form() {
         let imported = Action::SaveSshKey {
             algorithm: "ED25519".into(),
@@ -966,6 +1106,27 @@ mod tests {
             serde_json::to_value(generated).unwrap(),
             serde_json::json!({ "type": "save-ssh-key", "algorithm": "ED25519" })
         );
+    }
+
+    #[test]
+    fn a_restored_ssh_key_has_a_stable_wire_form() {
+        let restored = Action::RestoreSshKey {
+            algorithm: "ED25519".into(),
+            fingerprint: "SHA256:abc".into(),
+            policy: vec![PolicySetting {
+                setting: "gate".into(),
+                value: "none".into(),
+                caution: true,
+            }],
+        };
+        let json = serde_json::to_value(&restored).unwrap();
+        assert_eq!(
+            json,
+            serde_json::json!({ "type": "restore-ssh-key", "algorithm": "ED25519",
+                "fingerprint": "SHA256:abc",
+                "policy": [{ "setting": "gate", "value": "none", "caution": true }] })
+        );
+        assert_eq!(serde_json::from_value::<Action>(json).unwrap(), restored);
     }
 
     /// What lets a new action fail closed in an older prompter: a request whose action or

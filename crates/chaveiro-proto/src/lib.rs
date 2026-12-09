@@ -1749,6 +1749,16 @@ pub enum TerminalAction {
     SaveSshKey,
     /// Move an item of the vault to the trash.
     Trash,
+    /// Save a secure note, card or identity: a new one, or changes to one. A client older
+    /// than it reads [`TerminalAction::Other`].
+    SaveItem,
+    /// Bring an item of the vault back from the trash. A client older than it reads
+    /// [`TerminalAction::Other`].
+    Restore,
+    /// Bring an SSH key item back from the trash, which the agent then serves again under
+    /// the policy in the ask's details. A client older than it reads
+    /// [`TerminalAction::Other`].
+    RestoreSshKey,
     /// An action from a newer daemon.
     #[serde(other)]
     Other,

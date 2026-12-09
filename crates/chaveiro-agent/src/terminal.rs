@@ -201,6 +201,9 @@ fn terminal_ask(request: &prompt::PromptRequest) -> Option<TerminalAsk> {
         prompt::Action::SaveLogin { .. } => TerminalAction::Save,
         prompt::Action::SaveSshKey { .. } => TerminalAction::SaveSshKey,
         prompt::Action::TrashItem => TerminalAction::Trash,
+        prompt::Action::SaveItem { .. } => TerminalAction::SaveItem,
+        prompt::Action::RestoreItem => TerminalAction::Restore,
+        prompt::Action::RestoreSshKey { .. } => TerminalAction::RestoreSshKey,
         prompt::Action::SshLogin { .. }
         | prompt::Action::SshSignature { .. }
         | prompt::Action::SshUnrecognized => TerminalAction::Other,
@@ -235,6 +238,10 @@ fn terminal_ask(request: &prompt::PromptRequest) -> Option<TerminalAsk> {
     });
     let details = match &request.action {
         prompt::Action::SaveSshKey { policy, .. } => vec![policy_summary(policy)],
+        // What the dialog shows: the key, and the policy it is served with again.
+        prompt::Action::RestoreSshKey { algorithm, fingerprint, policy } => {
+            vec![format!("Key: {algorithm} {fingerprint}"), policy_summary(policy)]
+        }
         _ => Vec::new(),
     };
     Some(TerminalAsk { ask, action, subject, code_source, rejected: None, details })
@@ -609,6 +616,15 @@ mod tests {
         for (action, expected) in [
             (prompt::Action::SaveLogin { new: true, changes: Vec::new() }, TerminalAction::Save),
             (prompt::Action::TrashItem, TerminalAction::Trash),
+            (
+                prompt::Action::SaveItem {
+                    kind: prompt::ItemKind::Card,
+                    new: true,
+                    changes: Vec::new(),
+                },
+                TerminalAction::SaveItem,
+            ),
+            (prompt::Action::RestoreItem, TerminalAction::Restore),
         ] {
             let request = prompt::PromptRequest {
                 ask: prompt::Ask::MasterPassword,
@@ -663,6 +679,30 @@ mod tests {
             ask.details,
             ["Policy: gate none (looser than the default); retain never; origins [local, wsl] \
                  (looser than the default)"]
+        );
+    }
+
+    #[test]
+    fn a_restored_ssh_key_asks_the_terminal_with_its_key_and_policy() {
+        let request = prompt::PromptRequest {
+            ask: prompt::Ask::MasterPassword,
+            action: prompt::Action::RestoreSshKey {
+                algorithm: "ED25519".into(),
+                fingerprint: "SHA256:abc".into(),
+                policy: vec![prompt::PolicySetting {
+                    setting: "gate".into(),
+                    value: "none".into(),
+                    caution: true,
+                }],
+            },
+            subject: prompt::Subject::VaultItem { item: "deploy".to_owned() },
+            ..passphrase_request(10_000)
+        };
+        let ask = terminal_ask(&request).unwrap();
+        assert_eq!(ask.action, TerminalAction::RestoreSshKey);
+        assert_eq!(
+            ask.details,
+            ["Key: ED25519 SHA256:abc", "Policy: gate none (looser than the default)"]
         );
     }
 

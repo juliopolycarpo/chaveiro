@@ -132,6 +132,13 @@ fn prompt_for(ask: &TerminalAsk) -> Option<String> {
             TerminalAction::Save => format!("Master password, to save login {item}: "),
             TerminalAction::SaveSshKey => format!("Master password, to save SSH key {item}: "),
             TerminalAction::Trash => format!("Master password, to move {item} to the trash: "),
+            TerminalAction::SaveItem => format!("Master password, to save {item}: "),
+            TerminalAction::Restore => {
+                format!("Master password, to restore {item} from the trash: ")
+            }
+            TerminalAction::RestoreSshKey => format!(
+                "Master password, to restore SSH key {item} from the trash and serve it again: "
+            ),
             _ => format!("Master password, for {item}: "),
         },
         (TerminalSecret::MasterPassword, _) => "Master password: ".to_owned(),
@@ -428,6 +435,36 @@ mod tests {
                     )
                 },
                 "Master password, to move GitHub to the trash: ",
+            ),
+            (
+                TerminalAsk {
+                    action: TerminalAction::Restore,
+                    ..ask(
+                        TerminalSecret::MasterPassword,
+                        TerminalSubject::VaultItem { item: "GitHub".into() },
+                    )
+                },
+                "Master password, to restore GitHub from the trash: ",
+            ),
+            (
+                TerminalAsk {
+                    action: TerminalAction::RestoreSshKey,
+                    ..ask(
+                        TerminalSecret::MasterPassword,
+                        TerminalSubject::VaultItem { item: "deploy".into() },
+                    )
+                },
+                "Master password, to restore SSH key deploy from the trash and serve it again: ",
+            ),
+            (
+                TerminalAsk {
+                    action: TerminalAction::SaveItem,
+                    ..ask(
+                        TerminalSecret::MasterPassword,
+                        TerminalSubject::VaultItem { item: "Visa".into() },
+                    )
+                },
+                "Master password, to save Visa: ",
             ),
             (
                 TerminalAsk {

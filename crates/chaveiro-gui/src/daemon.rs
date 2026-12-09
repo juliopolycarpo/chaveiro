@@ -8,6 +8,7 @@
 
 use std::fmt;
 use std::io;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use chaveiro_platform::ipc::Stream;
 use chaveiro_platform::paths::Endpoint;
@@ -81,6 +82,86 @@ pub trait Daemon: Send + Sync {
     ///
     /// See [`DaemonError`].
     fn watch(&self) -> Result<Box<dyn EventFeed>, DaemonError>;
+
+    /// As [`Daemon::call`], for a request that waits on the daemon's dialog and that the
+    /// user may withdraw meanwhile: [`Withdrawal::withdraw`] hangs up, which the daemon
+    /// takes as the question cancelled and closes its dialog. A daemon that cannot hang up
+    /// answers as [`Daemon::call`] does, and the window ignores the late answer.
+    ///
+    /// # Errors
+    ///
+    /// See [`DaemonError`]; a withdrawn call fails however the connection ended.
+    fn call_withdrawable(
+        &self,
+        request: &Request,
+        withdrawal: &Withdrawal,
+    ) -> Result<Response, DaemonError> {
+        let _ = withdrawal;
+        self.call(request)
+    }
+}
+
+/// What hangs up a call in flight.
+type HangUp = Box<dyn FnOnce() + Send>;
+
+/// A handle that withdraws one call of [`Daemon::call_withdrawable`] from another thread.
+/// Clones share the call.
+#[derive(Clone, Default)]
+pub struct Withdrawal {
+    state: Arc<Mutex<WithdrawalState>>,
+}
+
+#[derive(Default)]
+struct WithdrawalState {
+    withdrawn: bool,
+    hang_up: Option<HangUp>,
+}
+
+impl fmt::Debug for Withdrawal {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Withdrawal").field("withdrawn", &self.is_withdrawn()).finish()
+    }
+}
+
+impl Withdrawal {
+    fn state(&self) -> std::sync::MutexGuard<'_, WithdrawalState> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Withdraws the call: hangs up now if it is connected, or as soon as it is.
+    pub fn withdraw(&self) {
+        let hang_up = {
+            let mut state = self.state();
+            state.withdrawn = true;
+            state.hang_up.take()
+        };
+        if let Some(hang_up) = hang_up {
+            hang_up();
+        }
+    }
+
+    /// Whether the call was withdrawn.
+    #[must_use]
+    pub fn is_withdrawn(&self) -> bool {
+        self.state().withdrawn
+    }
+
+    /// Says how to hang up the connected call; runs it at once if it was withdrawn already.
+    pub fn on_withdraw(&self, hang_up: HangUp) {
+        let mut state = self.state();
+        if state.withdrawn {
+            drop(state);
+            hang_up();
+        } else {
+            state.hang_up = Some(hang_up);
+        }
+    }
+
+    /// The call ended: what would hang it up goes, and with it any handle that keeps the
+    /// connection open.
+    pub fn forget(&self) {
+        drop(self.state().hang_up.take());
+    }
 }
 
 /// The events of one subscription, in the order the daemon sent them.
@@ -158,6 +239,28 @@ impl Daemon for ControlDaemon {
         // more of its pipe instances each time; this one waits on the connection it has.
         let watch = self.connect_unbounded()?.watch().map_err(call_error)?;
         Ok(Box::new(ControlEventFeed { watch }))
+    }
+
+    fn call_withdrawable(
+        &self,
+        request: &Request,
+        withdrawal: &Withdrawal,
+    ) -> Result<Response, DaemonError> {
+        // Unbounded, as every request that waits on the user is: see `AnswerWait`.
+        let stream = Stream::connect(&self.endpoint)
+            .map_err(|error| connect_error(&self.endpoint, &error))?;
+        let interrupter = stream.interrupter().map_err(|error| {
+            DaemonError::Failed(format!(
+                "(control connection {}): expected a way to withdraw the request | received: {error}",
+                self.endpoint
+            ))
+        })?;
+        // The daemon sees the hang-up once both the stream and the interrupter are gone:
+        // the interrupt ends the read below, which drops the stream.
+        withdrawal.on_withdraw(Box::new(move || interrupter.interrupt()));
+        let answer = Client::new(stream).call(request).map_err(call_error);
+        withdrawal.forget();
+        answer
     }
 }
 
@@ -332,6 +435,59 @@ mod tests {
         answering_daemon.join().unwrap();
         assert_eq!(answer, Ok(Response::Stopping));
         remove_test_endpoint(&endpoint);
+    }
+
+    #[test]
+    fn a_withdrawn_call_hangs_up_and_the_daemon_sees_it() {
+        use std::io::Read;
+
+        let endpoint = test_endpoint("withdrawn");
+        let listener = chaveiro_platform::ipc::Listener::bind(&endpoint).unwrap();
+        // A daemon whose dialog never closes: it reads the request, then waits for the
+        // client to go, and reports whether it went.
+        let dialog_daemon = std::thread::spawn(move || {
+            let mut connection = io::BufReader::new(listener.accept().unwrap());
+            let _ = chaveiro_proto::read_request(&mut connection).unwrap().unwrap();
+            // Returns at end of stream or on a reset: either is the client gone.
+            let mut rest = Vec::new();
+            let _ = connection.read_to_end(&mut rest);
+            rest.is_empty()
+        });
+        let withdrawal = Withdrawal::default();
+        let caller = {
+            let withdrawal = withdrawal.clone();
+            let endpoint = endpoint.clone();
+            std::thread::spawn(move || {
+                ControlDaemon::new(endpoint)
+                    .call_withdrawable(&Request::VaultTrash { item: "x".into() }, &withdrawal)
+            })
+        };
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        withdrawal.withdraw();
+
+        let answer = caller.join().unwrap();
+        assert!(answer.is_err(), "(withdrawn call): expected no answer | received: {answer:?}");
+        assert!(dialog_daemon.join().unwrap(), "(daemon): expected the client to hang up");
+        assert!(withdrawal.is_withdrawn());
+        remove_test_endpoint(&endpoint);
+    }
+
+    #[test]
+    fn a_withdrawal_before_the_connection_hangs_up_as_soon_as_it_connects() {
+        let withdrawal = Withdrawal::default();
+        withdrawal.withdraw();
+        let hung_up = Arc::new(Mutex::new(false));
+        let flag = Arc::clone(&hung_up);
+        withdrawal.on_withdraw(Box::new(move || *flag.lock().unwrap() = true));
+        assert!(*hung_up.lock().unwrap(), "(late connection): expected an immediate hang-up");
+
+        let later = Withdrawal::default();
+        let flag = Arc::new(Mutex::new(false));
+        let seen = Arc::clone(&flag);
+        later.on_withdraw(Box::new(move || *seen.lock().unwrap() = true));
+        later.forget();
+        later.withdraw();
+        assert!(!*flag.lock().unwrap(), "(ended call): expected nothing left to hang up");
     }
 
     #[test]

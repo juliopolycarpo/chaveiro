@@ -16,12 +16,12 @@ use std::thread;
 use std::time::Duration;
 
 use chaveiro_proto::{
-    DaemonStatus, ErrorCode, Event as DaemonEvent, QUICK_ANSWER_WAIT, Request, Response, SshKey,
-    SshKeyPolicy,
+    DaemonStatus, ErrorCode, Event as DaemonEvent, PasswordRules, QUICK_ANSWER_WAIT, Request,
+    Response, SshKey, SshKeyPolicy, VaultLogin, VaultLoginChanges,
 };
 
 use crate::activity::REQUESTED_RECORDS;
-use crate::daemon::{Daemon, DaemonError};
+use crate::daemon::{Daemon, DaemonError, Withdrawal};
 
 /// Where results go. Called from worker threads.
 pub type EventSink = Arc<dyn Fn(Event) + Send + Sync>;
@@ -85,6 +85,41 @@ pub enum Job {
     },
     /// The newest records of the audit log.
     FetchActivity,
+    /// A random password made to `rules`; the daemon asks nothing.
+    GeneratePassword {
+        /// What it is made of.
+        rules: PasswordRules,
+        /// Which request of the window this is, so that only the latest answer counts;
+        /// 0 for the check of whether the daemon writes at all.
+        asked: u64,
+    },
+    /// A write to the vault; the daemon asks in its dialog first.
+    WriteLogin {
+        /// Which write of the window this is, to withdraw it and to match its answer.
+        write: u64,
+        /// What it writes.
+        what: LoginWrite,
+    },
+}
+
+/// What a [`Job::WriteLogin`] writes. The secrets of a new login or of an edit travel in
+/// [`chaveiro_proto::SecretText`], wiped when the job goes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LoginWrite {
+    /// A new login.
+    Create(Box<VaultLogin>),
+    /// Changes to the login of this id.
+    Edit {
+        /// The item's full id.
+        item_id: String,
+        /// What changes.
+        changes: Box<VaultLoginChanges>,
+    },
+    /// Moves the login of this id to the trash.
+    Trash {
+        /// The item's full id.
+        item_id: String,
+    },
 }
 
 impl Job {
@@ -111,6 +146,25 @@ impl Job {
             }
             // One more than the window keeps, to know whether the log holds older ones.
             Self::FetchActivity => Request::AuditTail { limit: REQUESTED_RECORDS },
+            Self::GeneratePassword { rules, .. } => {
+                Request::VaultGeneratePassword { rules: *rules }
+            }
+            Self::WriteLogin { what, .. } => match what {
+                LoginWrite::Create(login) => Request::VaultCreateLogin { login: (**login).clone() },
+                LoginWrite::Edit { item_id, changes } => {
+                    Request::VaultEditLogin { item: item_id.clone(), changes: (**changes).clone() }
+                }
+                LoginWrite::Trash { item_id } => Request::VaultTrash { item: item_id.clone() },
+            },
+        }
+    }
+
+    /// The number of a write, which the user may withdraw while its dialog is up.
+    #[must_use]
+    pub const fn write_number(&self) -> Option<u64> {
+        match self {
+            Self::WriteLogin { write, .. } => Some(*write),
+            _ => None,
         }
     }
 }
@@ -187,11 +241,35 @@ fn event_of_status(daemon: &dyn Daemon, status: Result<Response, DaemonError>) -
 
 /// Runs `job` against `daemon` on a thread of its own and reports through `sink`.
 pub fn start_job(daemon: &Arc<dyn Daemon>, job: Job, sink: &EventSink) {
+    start_on_thread(daemon, job, None, sink);
+}
+
+/// As [`start_job`], for a job the user may withdraw with `withdrawal` while the daemon's
+/// dialog is up.
+pub fn start_withdrawable_job(
+    daemon: &Arc<dyn Daemon>,
+    job: Job,
+    withdrawal: Withdrawal,
+    sink: &EventSink,
+) {
+    start_on_thread(daemon, job, Some(withdrawal), sink);
+}
+
+fn start_on_thread(
+    daemon: &Arc<dyn Daemon>,
+    job: Job,
+    withdrawal: Option<Withdrawal>,
+    sink: &EventSink,
+) {
     let daemon = Arc::clone(daemon);
     let thread_sink = Arc::clone(sink);
     let job_for_thread = job.clone();
     let spawned = thread::Builder::new().name("chaveiro-gui-job".to_owned()).spawn(move || {
-        let outcome = daemon.call(&job_for_thread.request());
+        let request = job_for_thread.request();
+        let outcome = match &withdrawal {
+            Some(withdrawal) => daemon.call_withdrawable(&request, withdrawal),
+            None => daemon.call(&request),
+        };
         thread_sink(Event::Finished { job: job_for_thread, outcome });
     });
     if let Err(error) = spawned {
@@ -594,6 +672,44 @@ mod tests {
     }
 
     #[test]
+    fn a_withdrawn_write_ends_while_its_dialog_is_up_and_writes_nothing() {
+        let directory = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures/vault");
+        // A dialog nobody answers for a minute.
+        let fixture = Arc::new(
+            FixtureDaemon::with_scenario(&directory, |scenario| scenario.dialog_ms = 60_000)
+                .unwrap(),
+        );
+        let daemon: Arc<dyn Daemon> = Arc::clone(&fixture) as Arc<dyn Daemon>;
+        let (sink, events) = channel_sink();
+        let withdrawal = Withdrawal::default();
+        let job = Job::WriteLogin {
+            write: 7,
+            what: LoginWrite::Trash { item_id: "0b9c1a6e-5f43-4d0a-9c1e-2a7f3b8d4e10".into() },
+        };
+        start_withdrawable_job(&daemon, job, withdrawal.clone(), &sink);
+        thread::sleep(Duration::from_millis(100));
+        withdrawal.withdraw();
+        match events.recv_timeout(Duration::from_secs(5)) {
+            Ok(Event::Finished { job, outcome: Err(DaemonError::Refused(refusal)) }) => {
+                assert_eq!(job.write_number(), Some(7));
+                assert_eq!(refusal.reason.as_deref(), Some("cancelled"));
+            }
+            other => {
+                panic!("(withdrawn trash): expected it cancelled at once | received: {other:?}")
+            }
+        }
+        let Ok(Response::VaultItems { items }) =
+            fixture.call(&Request::VaultItems { search: None, prompt: false })
+        else {
+            panic!("(vault-items): expected items");
+        };
+        assert!(
+            items.iter().any(|item| item.id.starts_with("0b9c1a6e")),
+            "(trash): expected nothing trashed"
+        );
+    }
+
+    #[test]
     fn the_poller_polls_at_start_and_when_asked() {
         let (sink, events) = channel_sink();
         let poller =
@@ -783,9 +899,44 @@ mod tests {
                 "ssh-set-policy",
             ),
             (Job::FetchActivity, "audit-tail"),
+            (
+                Job::GeneratePassword { rules: PasswordRules::default(), asked: 1 },
+                "vault-generate-password",
+            ),
+            (
+                Job::WriteLogin {
+                    write: 1,
+                    what: LoginWrite::Create(Box::new(VaultLogin {
+                        name: "Mail".into(),
+                        ..VaultLogin::default()
+                    })),
+                },
+                "vault-create-login",
+            ),
+            (
+                Job::WriteLogin {
+                    write: 2,
+                    what: LoginWrite::Edit {
+                        item_id: "1".into(),
+                        changes: Box::new(VaultLoginChanges::default()),
+                    },
+                },
+                "vault-edit-login",
+            ),
+            (
+                Job::WriteLogin { write: 3, what: LoginWrite::Trash { item_id: "1".into() } },
+                "vault-trash",
+            ),
         ];
         for (job, name) in cases {
             assert_eq!(job.request().name(), name, "job {job:?}");
+            assert_eq!(
+                job.write_number().is_some(),
+                name.starts_with("vault-create")
+                    || name.starts_with("vault-edit")
+                    || name == "vault-trash",
+                "(job {name}): expected only writes to be withdrawable"
+            );
         }
         // Only what the user asked for may open the daemon's dialog.
         assert_eq!(Job::FetchItems.request(), Request::VaultItems { search: None, prompt: false });

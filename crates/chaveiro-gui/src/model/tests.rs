@@ -10,7 +10,9 @@ use super::*;
 use crate::clipboard::{ClipboardMark, FakeClipboard, Holding};
 use crate::daemon::Daemon;
 use crate::fixture::{FixtureDaemon, Scenario};
-use crate::view::ActivityScreen;
+use crate::login_editor::LoginEdit;
+use crate::view::{ActivityScreen, WritesView};
+use crate::worker::LoginWrite;
 use crate::worker::poll_once;
 
 /// A fake clipboard the test keeps a handle on while the model owns it.
@@ -1616,4 +1618,252 @@ fn a_vault_key_editor_closes_when_the_vault_locks() {
     assert_eq!(model.view(now).keys.editor, None);
     let deploy = &model.view(now).keys.rows[key_index(&model, "deploy")];
     assert!(!deploy.edit_blocked.is_empty());
+}
+
+// Writes to the vault.
+
+/// Carries out every job in `effects` against `daemon` as the workers would, and the jobs
+/// those ask for in turn; a poll is a poll of `daemon`. Returns the withdrawals asked for.
+fn settle(
+    model: &mut AppModel,
+    daemon: &FixtureDaemon,
+    effects: Vec<Effect>,
+    now: Instant,
+) -> Vec<u64> {
+    let mut pending = effects;
+    let mut withdrawn = Vec::new();
+    for _ in 0..50 {
+        let Some(effect) = pending.pop() else { return withdrawn };
+        match effect {
+            Effect::Run(job) => {
+                let outcome = daemon.call(&job.request());
+                pending.extend(model.apply(Event::Finished { job, outcome }, now));
+            }
+            Effect::PollNow => pending.extend(model.apply(poll_once(daemon), now)),
+            Effect::Withdraw(write) => withdrawn.push(write),
+            Effect::Raise | Effect::Close => {}
+        }
+    }
+    panic!("(settle): expected the jobs to end within 50 steps");
+}
+
+/// A model over `daemon`, polled, with its items and the check of writes answered.
+fn writing_model(daemon: &FixtureDaemon) -> (AppModel, Instant) {
+    let (mut model, _, now) = new_model();
+    let effects = model.apply(poll_once(daemon), now);
+    settle(&mut model, daemon, effects, now);
+    (model, now)
+}
+
+fn writes(model: &AppModel, now: Instant) -> WritesView {
+    model.view(now).vault.writes
+}
+
+fn editor(model: &AppModel, now: Instant) -> crate::login_editor::LoginEditorView {
+    model.view(now).vault.editor.unwrap_or_else(|| panic!("(form): expected it open"))
+}
+
+fn selected_name(model: &AppModel, now: Instant) -> String {
+    model.view(now).vault.detail.map(|detail| detail.name).unwrap_or_default()
+}
+
+#[test]
+fn the_window_asks_once_whether_the_agent_writes_and_an_older_one_disables_writing() {
+    let daemon = fixture_with(|_| {});
+    let (mut model, now) = writing_model(&daemon);
+    let view = writes(&model, now);
+    assert!(view.can_create && view.can_edit && view.can_trash, "(agent that writes): {view:?}");
+    // Polled again, it asks nothing more.
+    assert!(
+        !model
+            .apply(poll_once(&daemon), now)
+            .iter()
+            .any(|effect| matches!(effect, Effect::Run(Job::GeneratePassword { .. })))
+    );
+
+    let old = fixture("old-agent");
+    let (model, now) = writing_model(&old);
+    let view = writes(&model, now);
+    assert!(!view.can_create && !view.can_edit && !view.can_trash, "(old agent): {view:?}");
+    assert!(view.blocked.contains("older than the window"), "(old agent): {}", view.blocked);
+}
+
+#[test]
+fn a_new_login_is_saved_after_the_dialog_and_selected_in_the_list() {
+    let daemon = fixture_with(|_| {});
+    let (mut model, now) = writing_model(&daemon);
+    let count = model.view(now).vault.item_count;
+    model.open_new_login();
+    assert_eq!(editor(&model, now).title, "New login");
+    assert!(!writes(&model, now).can_create, "(form open): expected New login off");
+    for edit in [
+        LoginEdit::Name("Forgejo".into()),
+        LoginEdit::Secret(crate::login_editor::SecretSlot::Password, "pw-123".into()),
+    ] {
+        assert!(model.edit_login(edit).is_empty());
+    }
+    let effects = model.save_login();
+    let Job::WriteLogin { what: LoginWrite::Create(login), .. } = the_job(&effects) else {
+        panic!("(save): expected a create | received: {effects:?}");
+    };
+    assert_eq!(login.name, "Forgejo");
+    let waiting = writes(&model, now);
+    assert!(waiting.waiting && editor(&model, now).waiting);
+    assert_eq!(waiting.wait_text, "Approve in the chaveiro dialog to save…");
+
+    settle(&mut model, &daemon, effects, now);
+    let view = model.view(now).vault;
+    assert_eq!(view.editor, None, "(saved): expected the form closed");
+    assert_eq!(view.item_count, count + 1);
+    assert_eq!(selected_name(&model, now), "Forgejo", "(saved): expected the new item selected");
+    assert_eq!(view.notice, Some((Tone::Good, "Saved Forgejo.".to_owned())));
+}
+
+#[test]
+fn an_edit_starts_from_the_listed_values_and_sends_only_the_change() {
+    let daemon = fixture_with(|_| {});
+    let (mut model, now) = writing_model(&daemon);
+    select_named(&mut model, "gitlab");
+    model.open_edit_login();
+    let form = editor(&model, now);
+    assert_eq!((form.name.as_str(), form.username.as_str()), ("GitLab", "ana.souza"));
+    assert!(form.secrets.iter().all(|secret| secret.is_empty()), "(edit): expected no secret");
+    assert!(!form.can_save, "(untouched edit): expected Save off");
+    model.edit_login(LoginEdit::Username("ana".into()));
+    let effects = model.save_login();
+    let Job::WriteLogin { what: LoginWrite::Edit { changes, .. }, .. } = the_job(&effects) else {
+        panic!("(save): expected an edit");
+    };
+    assert_eq!(changes.touched(), ["username"], "(edit): expected only the user name sent");
+    settle(&mut model, &daemon, effects, now);
+    assert_eq!(model.view(now).vault.detail.map(|detail| detail.subtitle), Some("ana".to_owned()));
+}
+
+#[test]
+fn a_denied_save_keeps_the_form_and_says_so_calmly() {
+    let daemon = fixture_with(|scenario| scenario.write_answers = vec!["deny".into()]);
+    let (mut model, now) = writing_model(&daemon);
+    model.open_new_login();
+    model.edit_login(LoginEdit::Name("Mail".into()));
+    let effects = model.save_login();
+    settle(&mut model, &daemon, effects, now);
+    let form = editor(&model, now);
+    assert_eq!(form.outcome, Some((Tone::Neutral, "Not saved: denied in the dialog.".into())));
+    assert!(form.can_save && !form.waiting, "(denied): expected the draft ready to save again");
+}
+
+#[test]
+fn a_refused_item_disables_its_buttons_with_the_reason_and_a_conflict_says_to_sync() {
+    let daemon = fixture_with(|_| {});
+    let (mut model, now) = writing_model(&daemon);
+    select_named(&mut model, "acme");
+    assert!(writes(&model, now).can_edit, "(acme): the list does not say it is refused");
+    model.open_edit_login();
+    model.edit_login(LoginEdit::Favorite(true));
+    let effects = model.save_login();
+    settle(&mut model, &daemon, effects, now);
+    let (tone, text) = editor(&model, now).outcome.unwrap_or_default();
+    assert_eq!(tone, Tone::Caution);
+    assert!(text.contains("expected a personal item"), "(refused edit): {text}");
+    model.close_login_editor();
+    let view = writes(&model, now);
+    assert!(!view.can_edit && !view.can_trash, "(refused item): expected its buttons off");
+    assert!(view.blocked.contains("organization Acme"), "(refused item): {}", view.blocked);
+
+    select_named(&mut model, "hetzner");
+    model.open_edit_login();
+    model.edit_login(LoginEdit::Favorite(true));
+    let effects = model.save_login();
+    settle(&mut model, &daemon, effects, now);
+    let (tone, text) = editor(&model, now).outcome.unwrap_or_default();
+    assert_eq!(tone, Tone::Caution);
+    assert!(text.contains("Sync (Ctrl+R)"), "(conflict): {text}");
+}
+
+#[test]
+fn only_logins_can_be_changed_and_a_trash_moves_the_selection_to_the_next_item() {
+    let daemon = fixture_with(|_| {});
+    let (mut model, now) = writing_model(&daemon);
+    select_named(&mut model, "wi-fi");
+    let view = writes(&model, now);
+    assert!(!view.can_edit && view.blocked.starts_with("Only logins"), "(note): {view:?}");
+    assert!(model.trash_selected().is_empty());
+
+    model.set_query("git");
+    let names: Vec<String> = model
+        .visible()
+        .iter()
+        .filter_map(|index| model.catalog().get(*index))
+        .map(display_name)
+        .collect();
+    model.select_visible(1);
+    let trashed = selected_name(&model, now);
+    let effects = model.trash_selected();
+    assert!(writes(&model, now).waiting);
+    assert!(writes(&model, now).wait_text.contains(&format!("to move {trashed} to the trash")));
+    settle(&mut model, &daemon, effects, now);
+    assert_eq!(
+        selected_name(&model, now),
+        names[2],
+        "(trash of {trashed}): expected the next item of {names:?} selected"
+    );
+    assert!(
+        model
+            .view(now)
+            .vault
+            .notice
+            .is_some_and(|(_, text)| text.starts_with(&format!("Moved {trashed}"))),
+    );
+}
+
+#[test]
+fn a_save_withdrawn_while_the_dialog_is_up_keeps_the_form_and_ignores_the_late_answer() {
+    let daemon = fixture_with(|scenario| scenario.write_answers = vec!["deny".into()]);
+    let (mut model, now) = writing_model(&daemon);
+    model.open_new_login();
+    model.edit_login(LoginEdit::Name("Mail".into()));
+    let effects = model.save_login();
+    let job = the_job(&effects);
+    let write = job.write_number().unwrap_or_default();
+    assert_eq!(model.close_login_editor(), [Effect::Withdraw(write)], "(Escape while waiting)");
+    let withdrawn = editor(&model, now).outcome.unwrap_or_default().1;
+    assert!(withdrawn.starts_with("Withdrawn"), "{withdrawn}");
+    // The answer of the hung-up call comes late, and changes nothing on screen.
+    let late = Err(DaemonError::Failed("connection aborted".into()));
+    model.apply(Event::Finished { job, outcome: late }, now);
+    assert_eq!(editor(&model, now).outcome.unwrap_or_default().1, withdrawn);
+    // Escape again closes it.
+    assert!(model.close_login_editor().is_empty());
+    assert_eq!(model.view(now).vault.editor, None);
+}
+
+#[test]
+fn the_generator_fills_the_password_through_the_agent() {
+    let daemon = fixture_with(|_| {});
+    let (mut model, now) = writing_model(&daemon);
+    model.open_new_login();
+    let effects = model.edit_login(LoginEdit::Generator(true));
+    let Job::GeneratePassword { rules, asked } = the_job(&effects) else {
+        panic!("(open generator): expected a password asked for");
+    };
+    assert!(asked > 0 && rules == PasswordRules::default());
+    settle(&mut model, &daemon, effects, now);
+    assert_eq!(editor(&model, now).secrets[0].len(), 20);
+    let effects = model.edit_login(LoginEdit::GeneratorLength(40));
+    settle(&mut model, &daemon, effects, now);
+    assert_eq!(editor(&model, now).secrets[0].len(), 40);
+}
+
+#[test]
+fn a_vault_that_locks_or_a_window_that_hides_closes_an_idle_form() {
+    let daemon = fixture_with(|_| {});
+    let (mut model, now) = writing_model(&daemon);
+    model.open_new_login();
+    model.hide_to_tray();
+    assert_eq!(model.view(now).vault.editor, None, "(tray): expected the form gone");
+    model.show_from_tray();
+    model.open_new_login();
+    daemon.call(&Request::VaultLock).unwrap();
+    model.apply(poll_once(&daemon), now);
+    assert_eq!(model.view(now).vault.editor, None, "(locked): expected the form gone");
 }

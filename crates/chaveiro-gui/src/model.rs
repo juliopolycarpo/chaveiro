@@ -12,11 +12,13 @@
 //! is shown. It hides again after [`REVEAL_FOR`], when the window loses the keyboard, when
 //! another item is selected and when the vault locks; the buffer is wiped when it goes.
 
+use std::collections::HashMap;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use chaveiro_proto::{
-    DaemonStatus, ErrorCode, Event as DaemonEvent, Response, SecretText, SshKey, SshKeySource,
-    SshKeyState, VaultChange, VaultFieldValue, VaultItem, VaultState, VaultStatus,
+    DaemonStatus, ErrorCode, Event as DaemonEvent, PasswordRules, Response, SecretText, SshKey,
+    SshKeySource, SshKeyState, VaultChange, VaultFieldValue, VaultItem, VaultItemType, VaultState,
+    VaultStatus, VaultWritten,
 };
 
 use crate::activity::{ActivityFilter, ActivityLog};
@@ -24,13 +26,14 @@ use crate::catalog::{Catalog, FolderFilter};
 use crate::clipboard::{CLEAR_AFTER, ClearOutcome, ClipboardWatch, SecretClipboard};
 use crate::daemon::DaemonError;
 use crate::fields::{FieldLook, FieldSource, FieldSpec, fields_of, item_type_words};
+use crate::login_editor::{LoginEdit, LoginEditor};
 use crate::policy_editor::{EditorPhase, PolicyEdit, PolicyEditor};
 use crate::view::{
     ActivityRowView, ConnectionView, DetailView, FieldView, FooterLine, FooterView, KeyView,
-    KeysView, Tone, TrayView, VaultScreen, VaultView, View,
+    KeysView, Tone, TrayView, VaultScreen, VaultView, View, WritesView,
 };
-use crate::words;
-use crate::worker::{Event, FieldPurpose, Job};
+use crate::words::{self, WriteKind};
+use crate::worker::{Event, FieldPurpose, Job, LoginWrite};
 
 /// How long a revealed secret stays visible.
 pub const REVEAL_FOR: Duration = Duration::from_secs(20);
@@ -126,6 +129,8 @@ pub enum Effect {
     /// Take any copied secret off the clipboard and close: this was the daemon's window,
     /// and the daemon is gone or no longer takes it for its window.
     Close,
+    /// Withdraw the write of this number: hang up, so the daemon closes its dialog.
+    Withdraw(u64),
 }
 
 /// One line the window shows for a while, or until the next action.
@@ -178,6 +183,35 @@ struct FieldRequest {
     purpose: FieldPurpose,
 }
 
+/// Whether the agent can write to the vault. The window asks once per connection with a
+/// password generated and thrown away, the one write request that needs no dialog: an
+/// agent older than writes does not know it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Writes {
+    /// Not asked yet.
+    Unknown,
+    /// Asked; the answer is on its way. The buttons stay on meanwhile.
+    Checking,
+    /// It writes.
+    Supported,
+    /// It is older than writes.
+    Unsupported,
+}
+
+/// A trash whose dialog is up.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Trashing {
+    write: u64,
+    item_id: String,
+    /// The item the selection moves to once it is gone: the next one in the list, or the
+    /// one before it at the end.
+    then_select: Option<String>,
+}
+
+/// What the window says of an agent older than writes.
+const WRITES_UNSUPPORTED: &str = "This agent is older than the window and cannot change the \
+     vault. Restart it with the new version to create and edit logins here.";
+
 /// The window's state. See the [module documentation](self).
 pub struct AppModel {
     connection: Connection,
@@ -219,6 +253,20 @@ pub struct AppModel {
     /// The policy editor, open on one key.
     policy_editor: Option<PolicyEditor>,
 
+    /// The login form, open on a new login or on one item.
+    login_editor: Option<LoginEditor>,
+    /// Whether the agent writes to the vault.
+    writes: Writes,
+    /// Why the agent refused to change an item, by item id, from its answers: the list
+    /// does not say which items the account cannot write.
+    write_refusals: HashMap<String, String>,
+    /// The number of the last write or generator request, to match answers to requests.
+    requests_made: u64,
+    /// The trash whose dialog is up.
+    trashing: Option<Trashing>,
+    /// The item to select once the list is read again: the one just saved.
+    select_after_fetch: Option<String>,
+
     activity: ActivityLog,
 
     clipboard: Box<dyn SecretClipboard>,
@@ -257,6 +305,12 @@ impl AppModel {
             keys_notice: None,
             key_unlocking: None,
             policy_editor: None,
+            login_editor: None,
+            writes: Writes::Unknown,
+            write_refusals: HashMap::new(),
+            requests_made: 0,
+            trashing: None,
+            select_after_fetch: None,
             activity: ActivityLog::default(),
             clipboard,
             clipboard_watch: ClipboardWatch::new(),
@@ -345,6 +399,8 @@ impl AppModel {
             Event::Unreachable { error } => {
                 if self.connection != Connection::Down(error.clone()) {
                     self.connection = Connection::Down(error);
+                    // The agent that comes back may be another version.
+                    self.writes = Writes::Unknown;
                     self.forget_vault();
                     self.keys.clear();
                     self.close_editor_of_a_key_gone();
@@ -465,6 +521,16 @@ impl AppModel {
         self.selected = None;
         self.fields.clear();
         self.totp_refreshing_since = None;
+        self.close_idle_login_editor();
+        self.select_after_fetch = None;
+    }
+
+    /// Closes the login form, wiping its draft, unless its save waits for the dialog,
+    /// whose answer decides.
+    fn close_idle_login_editor(&mut self) {
+        if self.login_editor.as_ref().is_some_and(|editor| editor.waiting_write().is_none()) {
+            self.login_editor = None;
+        }
     }
 
     fn finished(
@@ -485,7 +551,8 @@ impl AppModel {
                         self.items_problem = Some(words::refusal_words("list the items", &error))
                     }
                 }
-                Vec::new()
+                // Once the items show, the window learns whether it may offer writes.
+                self.check_writes_if_due()
             }
             Job::Login { .. } | Job::Unlock | Job::Lock | Job::Sync => {
                 self.vault_finished(&job, outcome, now)
@@ -522,6 +589,11 @@ impl AppModel {
                 // The log may have grown while the answer was on its way.
                 self.fetch_activity_if_due()
             }
+            Job::GeneratePassword { asked, .. } => {
+                self.generated(asked, outcome);
+                Vec::new()
+            }
+            Job::WriteLogin { write, what } => self.write_finished(write, &what, outcome, now),
         }
     }
 
@@ -754,6 +826,351 @@ impl AppModel {
         vec![Effect::Run(Job::UnlockKey { key: name })]
     }
 
+    // Writes to the vault.
+
+    /// Asks once per connection, once the items of an unlocked vault came, whether the
+    /// agent writes.
+    fn check_writes_if_due(&mut self) -> Vec<Effect> {
+        if self.writes != Writes::Unknown || !self.unlocked() {
+            return Vec::new();
+        }
+        self.writes = Writes::Checking;
+        vec![Effect::Run(Job::GeneratePassword { rules: PasswordRules::default(), asked: 0 })]
+    }
+
+    const fn next_request(&mut self) -> u64 {
+        self.requests_made += 1;
+        self.requests_made
+    }
+
+    /// The answer to a generator request: the check of writes, or the form's password.
+    fn generated(&mut self, asked: u64, outcome: Result<Response, DaemonError>) {
+        let unsupported = matches!(
+            &outcome,
+            Err(DaemonError::Refused(refusal)) if refusal.code == ErrorCode::UnknownRequest
+        );
+        if asked == 0 {
+            // Another failure says nothing of writes: a save will say what it is.
+            self.writes = if unsupported { Writes::Unsupported } else { Writes::Supported };
+            return;
+        }
+        if unsupported {
+            self.writes = Writes::Unsupported;
+        }
+        let Some(editor) = &mut self.login_editor else { return };
+        match outcome {
+            Ok(Response::GeneratedPassword { password }) => editor.generated(asked, &password),
+            Ok(_) => {
+                editor.generation_failed(asked, "The agent answered with something else.".into());
+            }
+            Err(error) => {
+                let text = if unsupported {
+                    WRITES_UNSUPPORTED.to_owned()
+                } else {
+                    words::refusal_words("generate a password", &error)
+                };
+                editor.generation_failed(asked, text);
+            }
+        }
+    }
+
+    /// Why `item` cannot be changed from this window, or nothing at all when `item` is
+    /// `None`; `None` when it can.
+    fn write_block(&self, item: Option<&VaultItem>) -> Option<String> {
+        if self.writes == Writes::Unsupported {
+            return Some(WRITES_UNSUPPORTED.to_owned());
+        }
+        let item = item?;
+        if item.item_type != VaultItemType::Login {
+            return Some(
+                "Only logins can be changed here; change other kinds in the web vault.".to_owned(),
+            );
+        }
+        if item.name.is_empty() {
+            return Some("This item could not be read; change it in the web vault.".to_owned());
+        }
+        self.write_refusals
+            .get(&item.id)
+            .map(|reason| format!("The agent cannot change this item: {reason}"))
+    }
+
+    /// A write waits for the daemon's dialog: the form's save or a trash.
+    fn write_waiting(&self) -> bool {
+        self.trashing.is_some()
+            || self.login_editor.as_ref().is_some_and(|editor| editor.waiting_write().is_some())
+    }
+
+    /// Opens the form on a new login. Nothing happens while another form is open, the
+    /// vault is out of reach, or the agent does not write.
+    pub fn open_new_login(&mut self) {
+        if self.login_editor.is_none()
+            && self.unlocked()
+            && self.write_block(None).is_none()
+            && !self.write_waiting()
+        {
+            self.login_editor = Some(LoginEditor::new_login());
+        }
+    }
+
+    /// Opens the form on the selected login, filled with what the list says of it.
+    pub fn open_edit_login(&mut self) {
+        if self.login_editor.is_some() || !self.unlocked() || self.write_waiting() {
+            return;
+        }
+        let Some(item) = self.selected_item() else { return };
+        if self.write_block(Some(item)).is_none() {
+            self.login_editor = LoginEditor::edit(item);
+        }
+    }
+
+    /// Takes in a change the user made in the form; one that asks for a generated
+    /// password sends the request.
+    pub fn edit_login(&mut self, edit: LoginEdit) -> Vec<Effect> {
+        let Some(rules) = self.login_editor.as_mut().and_then(|editor| editor.apply(edit)) else {
+            return Vec::new();
+        };
+        let asked = self.next_request();
+        if let Some(editor) = &mut self.login_editor {
+            editor.generating(asked);
+        }
+        vec![Effect::Run(Job::GeneratePassword { rules, asked })]
+    }
+
+    /// Sends the form to the agent, which asks in its dialog; the form waits as long as it
+    /// does, and can withdraw the request meanwhile.
+    pub fn save_login(&mut self) -> Vec<Effect> {
+        if self.trashing.is_some() || !self.unlocked() {
+            return Vec::new();
+        }
+        let write = self.requests_made + 1;
+        let Some(what) = self.login_editor.as_mut().and_then(|editor| editor.save(write)) else {
+            return Vec::new();
+        };
+        self.requests_made = write;
+        self.vault_notice = None;
+        vec![Effect::Run(Job::WriteLogin { write, what })]
+    }
+
+    /// Escape or Cancel in the form: closes it and wipes the draft, or, while its dialog is
+    /// up, withdraws the request and keeps the form.
+    pub fn close_login_editor(&mut self) -> Vec<Effect> {
+        if self.login_editor.as_ref().is_some_and(|editor| editor.waiting_write().is_some()) {
+            return self.withdraw_write();
+        }
+        self.login_editor = None;
+        Vec::new()
+    }
+
+    /// Withdraws the write whose dialog is up: the daemon closes its dialog when the
+    /// window hangs up. An approval given a moment before still stands; the list shows it.
+    pub fn withdraw_write(&mut self) -> Vec<Effect> {
+        if let Some(editor) = &mut self.login_editor
+            && let Some(write) = editor.waiting_write()
+        {
+            editor.failed(
+                Tone::Neutral,
+                "Withdrawn: the dialog closes and nothing is saved. If it was approved a moment \
+                 before, the change went through and the list shows it."
+                    .to_owned(),
+            );
+            return vec![Effect::Withdraw(write)];
+        }
+        if let Some(trashing) = self.trashing.take() {
+            self.vault_notice =
+                Some(Notice::lasting(Tone::Neutral, "Withdrawn: nothing moved to the trash."));
+            return vec![Effect::Withdraw(trashing.write)];
+        }
+        Vec::new()
+    }
+
+    /// Moves the selected login to the trash. The daemon's dialog is the confirmation: the
+    /// window asks nothing of its own.
+    pub fn trash_selected(&mut self) -> Vec<Effect> {
+        if self.write_waiting() || self.login_editor.is_some() || !self.unlocked() {
+            return Vec::new();
+        }
+        let Some(item) = self.selected_item() else { return Vec::new() };
+        if self.write_block(Some(item)).is_some() {
+            return Vec::new();
+        }
+        let item_id = item.id.clone();
+        let then_select = self.selected_position().and_then(|position| {
+            let next = self.visible.get(position + 1);
+            let before = position.checked_sub(1).and_then(|before| self.visible.get(before));
+            next.or(before).and_then(|index| self.catalog.get(*index)).map(|item| item.id.clone())
+        });
+        let write = self.next_request();
+        self.trashing = Some(Trashing { write, item_id: item_id.clone(), then_select });
+        self.vault_notice = None;
+        vec![Effect::Run(Job::WriteLogin { write, what: LoginWrite::Trash { item_id } })]
+    }
+
+    /// Reads the items again, now or right after the fetch on its way.
+    fn fetch_items_now(&mut self) -> Option<Effect> {
+        if self.items_loading {
+            self.items_stale = true;
+            return None;
+        }
+        self.items_loading = true;
+        Some(Effect::Run(Job::FetchItems))
+    }
+
+    /// Takes the item of `id` off the list at once, ahead of the fetch that confirms it.
+    fn drop_listed(&mut self, id: &str) {
+        if self.catalog.position_of(id).is_none() {
+            return;
+        }
+        let kept = self.catalog.items().filter(|item| item.id != id).cloned().collect();
+        let after = self.select_after_fetch.take();
+        self.items_arrived(kept);
+        self.select_after_fetch = after;
+    }
+
+    fn write_finished(
+        &mut self,
+        write: u64,
+        what: &LoginWrite,
+        outcome: Result<Response, DaemonError>,
+        now: Instant,
+    ) -> Vec<Effect> {
+        let trash = matches!(what, LoginWrite::Trash { .. });
+        let item_id = match what {
+            LoginWrite::Edit { item_id, .. } | LoginWrite::Trash { item_id } => {
+                Some(item_id.as_str())
+            }
+            LoginWrite::Create(_) => None,
+        };
+        // A write withdrawn meanwhile is no longer the one on screen.
+        let ours = if trash {
+            self.trashing.as_ref().is_some_and(|trashing| trashing.write == write)
+        } else {
+            self.login_editor.as_ref().and_then(LoginEditor::waiting_write) == Some(write)
+        };
+        let then_select = if trash && ours {
+            self.trashing.take().and_then(|trashing| trashing.then_select)
+        } else {
+            None
+        };
+        let mut effects = vec![Effect::PollNow];
+        match outcome {
+            Ok(Response::VaultWritten(written)) => {
+                effects.extend(self.fetch_items_now());
+                self.vault_notice = Some(Self::written_notice(trash, &written, now));
+                if trash {
+                    self.drop_listed(&written.item_id);
+                    if then_select.is_some() {
+                        self.select_id(then_select);
+                        self.refilter();
+                    }
+                } else {
+                    if ours {
+                        self.login_editor = None;
+                    }
+                    self.select_after_fetch = Some(written.item_id);
+                }
+            }
+            Ok(_) => self.write_failed(
+                trash,
+                ours,
+                Tone::Danger,
+                "The agent answered with something else.".to_owned(),
+            ),
+            Err(error) => {
+                if let DaemonError::Refused(refusal) = &error {
+                    match refusal.reason.as_deref() {
+                        _ if refusal.code == ErrorCode::UnknownRequest => {
+                            self.writes = Writes::Unsupported;
+                        }
+                        // The list does not say which items the account cannot write: the
+                        // buttons learn it from the refusal.
+                        Some("refused" | "not-a-login") => {
+                            if let Some(id) = item_id {
+                                self.write_refusals.insert(id.to_owned(), refusal.message.clone());
+                            }
+                        }
+                        Some("item-missing" | "unknown-item") => {
+                            effects.extend(self.fetch_items_now());
+                        }
+                        _ => {}
+                    }
+                }
+                let kind = if trash { WriteKind::Trash } else { WriteKind::Save };
+                let (tone, text) = words::write_failure_words(kind, &error);
+                self.write_failed(trash, ours, tone, text);
+            }
+        }
+        effects
+    }
+
+    /// What the vault line says after a write went through.
+    fn written_notice(trash: bool, written: &VaultWritten, now: Instant) -> Notice {
+        let name = &written.item;
+        match (&written.sync_problem, trash) {
+            (Some(problem), _) => Notice::lasting(
+                Tone::Caution,
+                format!(
+                    "The server took the change to {name}, but this device shows it only after \
+                     the next sync: {problem}"
+                ),
+            ),
+            (None, true) => Notice::passing(
+                Tone::Good,
+                format!("Moved {name} to the trash; the web vault can restore it."),
+                now,
+            ),
+            (None, false) => Notice::passing(Tone::Good, format!("Saved {name}."), now),
+        }
+    }
+
+    fn write_failed(&mut self, trash: bool, ours: bool, tone: Tone, text: String) {
+        if !ours {
+            return;
+        }
+        if trash {
+            self.vault_notice = Some(Notice::lasting(tone, text));
+        } else if let Some(editor) = &mut self.login_editor {
+            editor.failed(tone, text);
+        }
+    }
+
+    /// What a write waits for in the daemon's dialog, in words.
+    fn write_wait_words(&self) -> String {
+        let master = self.vault().and_then(|vault| vault.cli_gate.as_deref()) == Some("master");
+        let answer = if master {
+            "Type the master password in the chaveiro dialog"
+        } else {
+            "Approve in the chaveiro dialog"
+        };
+        match &self.trashing {
+            Some(trashing) => {
+                let name = self
+                    .catalog
+                    .position_of(&trashing.item_id)
+                    .and_then(|index| self.catalog.get(index))
+                    .map_or_else(|| "the item".to_owned(), display_name);
+                format!("{answer} to move {name} to the trash…")
+            }
+            None => format!("{answer} to save…"),
+        }
+    }
+
+    fn writes_view(&self) -> WritesView {
+        let unlocked = self.unlocked();
+        let item = self.selected_item();
+        let blocked = self.write_block(item);
+        let waiting = self.write_waiting();
+        let free = unlocked && !waiting && self.login_editor.is_none();
+        let item_free = free && item.is_some() && blocked.is_none();
+        WritesView {
+            can_create: free && self.write_block(None).is_none(),
+            can_edit: item_free,
+            can_trash: item_free,
+            blocked: blocked.unwrap_or_default(),
+            waiting,
+            wait_text: if waiting { self.write_wait_words() } else { String::new() },
+        }
+    }
+
     fn items_arrived(&mut self, items: Vec<VaultItem>) {
         self.catalog = Catalog::new(items);
         self.catalog_generation += 1;
@@ -763,6 +1180,12 @@ impl AppModel {
             self.folder = FolderFilter::All;
         }
         self.refilter();
+        // The item just saved, if the search and the folder show it.
+        if let Some(id) = self.select_after_fetch.take()
+            && self.catalog.position_of(&id).is_some_and(|index| self.visible.contains(&index))
+        {
+            self.select_id(Some(id));
+        }
     }
 
     /// The filters the folder choice offers, in order: every item, each folder, and the
@@ -1032,6 +1455,8 @@ impl AppModel {
         self.hidden = true;
         self.focused = false;
         self.hide_all();
+        // A hidden window holds no typed secret either.
+        self.close_idle_login_editor();
         self.totp_refreshing_since = None;
         for state in &mut self.fields {
             if matches!(state, FieldState::Waiting { purpose: FieldPurpose::Reveal, .. }) {
@@ -1543,6 +1968,8 @@ impl AppModel {
         };
         let empty_text = if self.items_problem.is_some() {
             self.items_problem.clone().unwrap_or_default()
+        } else if self.catalog.is_empty() && self.write_block(None).is_none() {
+            "The vault has no items. New login (Ctrl+N) adds one.".to_owned()
         } else if self.catalog.is_empty() {
             "The vault has no items. Add some in the web vault; they show up after the next sync."
                 .to_owned()
@@ -1598,6 +2025,8 @@ impl AppModel {
             folder_choices,
             folder_choice,
             detail: self.detail_view(now),
+            writes: self.writes_view(),
+            editor: self.login_editor.as_ref().map(LoginEditor::view),
         }
     }
 

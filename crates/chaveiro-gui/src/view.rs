@@ -10,6 +10,7 @@ use zeroize::Zeroize;
 
 use crate::activity::ActivityFilter;
 use crate::fields::FieldLook;
+use crate::login_editor::LoginEditorView;
 use crate::model::{Section, VaultAction};
 
 /// How a line should be read.
@@ -201,6 +202,28 @@ pub struct VaultView {
     pub folder_choice: usize,
     /// The selected item.
     pub detail: Option<DetailView>,
+    /// What the vault's write buttons offer.
+    pub writes: WritesView,
+    /// The login form, when it is open: it takes the detail's place.
+    pub editor: Option<LoginEditorView>,
+}
+
+/// The buttons that write to the vault, and why one is off.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct WritesView {
+    /// "New login" may open the form.
+    pub can_create: bool,
+    /// The selected item may be edited.
+    pub can_edit: bool,
+    /// The selected item may go to the trash.
+    pub can_trash: bool,
+    /// Why the selected item cannot be changed here, or why nothing can; empty when it
+    /// can. The detail shows it beside the disabled buttons.
+    pub blocked: String,
+    /// A write waits for the daemon's dialog: the form's save, or a trash.
+    pub waiting: bool,
+    /// What the user is expected to do meanwhile.
+    pub wait_text: String,
 }
 
 /// One SSH key.

@@ -11,6 +11,7 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 use std::path::Path;
 use std::process::ExitCode;
 use std::rc::Rc;
@@ -20,7 +21,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use chaveiro_gui::activity::ActivityFilter;
 use chaveiro_gui::arguments::{self, Invocation, Scheme, TrayRequest};
 use chaveiro_gui::clipboard::SystemClipboard;
-use chaveiro_gui::daemon::{ControlDaemon, Daemon};
+use chaveiro_gui::daemon::{ControlDaemon, Daemon, Withdrawal};
 use chaveiro_gui::fields::FieldLook;
 use chaveiro_gui::fixture::FixtureDaemon;
 use chaveiro_gui::model::{self, AppModel, Effect, Section};
@@ -396,6 +397,8 @@ struct Shell {
     model: RefCell<AppModel>,
     daemon: Arc<dyn Daemon>,
     sink: EventSink,
+    /// The writes in flight, by number, so the user can withdraw one while its dialog is up.
+    withdrawals: RefCell<HashMap<u64, Withdrawal>>,
     /// Dropped when the window closes, which ends the polling thread.
     poller: RefCell<Option<Poller>>,
     /// Holds the subscription to the daemon's events for as long as the process runs.
@@ -440,6 +443,7 @@ impl Shell {
             model: RefCell::new(model),
             daemon,
             sink,
+            withdrawals: RefCell::new(HashMap::new()),
             poller: RefCell::new(Some(poller)),
             _watcher: watcher,
             timer: Timer::default(),
@@ -539,6 +543,12 @@ impl Shell {
     }
 
     fn apply(&self, event: Event) {
+        // A write that ended has nothing left to withdraw.
+        if let Event::Finished { job, .. } = &event
+            && let Some(write) = job.write_number()
+        {
+            self.withdrawals.borrow_mut().remove(&write);
+        }
         self.update(|model, now| model.apply(event, now));
     }
 
@@ -554,7 +564,19 @@ impl Shell {
     fn perform(&self, effects: Vec<Effect>) {
         for effect in effects {
             match effect {
-                Effect::Run(job) => worker::start_job(&self.daemon, job, &self.sink),
+                Effect::Run(job) => match job.write_number() {
+                    Some(write) => {
+                        let withdrawal = Withdrawal::default();
+                        self.withdrawals.borrow_mut().insert(write, withdrawal.clone());
+                        worker::start_withdrawable_job(&self.daemon, job, withdrawal, &self.sink);
+                    }
+                    None => worker::start_job(&self.daemon, job, &self.sink),
+                },
+                Effect::Withdraw(write) => {
+                    if let Some(withdrawal) = self.withdrawals.borrow_mut().remove(&write) {
+                        withdrawal.withdraw();
+                    }
+                }
                 Effect::PollNow => {
                     if let Some(poller) = self.poller.borrow().as_ref() {
                         poller.poll_now();

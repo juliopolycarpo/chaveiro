@@ -10,6 +10,7 @@ use chaveiro_proto::{
 
 use crate::daemon::DaemonError;
 use crate::fields::fields_of;
+use crate::view::Tone;
 
 /// A span of time in at most two units: `45s`, `12m`, `3h 12m`, `2d 4h`, as the command
 /// line writes it.
@@ -342,11 +343,181 @@ pub fn purpose_words(purpose: Option<&str>, host: Option<&str>) -> Option<String
     }
 }
 
+/// Which write a failure is about, for its words.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WriteKind {
+    /// A new login or an edit, saved from the form.
+    Save,
+    /// A move to the trash.
+    Trash,
+}
+
+/// What a write that did not go through means, and what to do: the tone to show it in and
+/// the words. A denial in the dialog is the user's own answer, so it reads as neutral.
+#[must_use]
+pub fn write_failure_words(kind: WriteKind, error: &DaemonError) -> (Tone, String) {
+    let not_done = match kind {
+        WriteKind::Save => "Not saved",
+        WriteKind::Trash => "Not moved to the trash",
+    };
+    let again = match kind {
+        WriteKind::Save => "save again",
+        WriteKind::Trash => "try again",
+    };
+    let DaemonError::Refused(refusal) = error else {
+        let doing = match kind {
+            WriteKind::Save => "save",
+            WriteKind::Trash => "move it to the trash",
+        };
+        return (Tone::Danger, refusal_words(doing, error));
+    };
+    let reason = refusal.reason.as_deref();
+    match (refusal.code, reason) {
+        (ErrorCode::NotApproved, Some("user-denied") | None) => {
+            (Tone::Neutral, format!("{not_done}: denied in the dialog."))
+        }
+        (ErrorCode::NotApproved, Some("cancelled")) => {
+            (Tone::Neutral, format!("{not_done}: the request was withdrawn."))
+        }
+        (ErrorCode::NotApproved, Some(reason)) => (
+            Tone::Neutral,
+            format!(
+                "{not_done}: {}. Nothing changed; {again} to ask once more.",
+                not_approved_words(Some(reason), &refusal.message)
+            ),
+        ),
+        (ErrorCode::UnknownRequest, _) => (
+            Tone::Caution,
+            "The agent is older than this window and cannot change the vault. Restart it: \
+             `chaveiro stop`, then start `chaveiro-agent`."
+                .to_owned(),
+        ),
+        (ErrorCode::VaultLocked, _) => {
+            (Tone::Caution, format!("{not_done}: the vault is locked. Unlock it, then {again}."))
+        }
+        (ErrorCode::VaultLoggedOut, _) => (
+            Tone::Caution,
+            format!("{not_done}: no account is logged in on this device. Log in, then {again}."),
+        ),
+        (_, Some("conflict")) => (
+            Tone::Caution,
+            format!(
+                "{not_done}: the item changed on another device since the last sync. Sync \
+                 (Ctrl+R) to bring the newer version, then make the change again."
+            ),
+        ),
+        (_, Some("item-missing" | "unknown-item")) => (
+            Tone::Caution,
+            format!(
+                "{not_done}: the item is no longer in the vault. Sync (Ctrl+R) to see what is left."
+            ),
+        ),
+        (_, Some("login-required")) => (
+            Tone::Caution,
+            format!("{not_done}: the server wants a new login. Log in again, then {again}."),
+        ),
+        (_, Some("refused" | "not-a-login")) => (
+            Tone::Caution,
+            format!("{not_done}: the account cannot change this item here.\n{}", refusal.message),
+        ),
+        (_, Some("unavailable")) => (
+            Tone::Danger,
+            format!(
+                "{not_done}: the server did not answer. If it may have taken the change, sync \
+                 (Ctrl+R) and look before you {again}.\n{}",
+                refusal.message
+            ),
+        ),
+        _ => (Tone::Danger, format!("{not_done}: {}", refusal.message)),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use chaveiro_proto::SshKeyPolicy;
 
     use super::*;
+
+    fn refused(code: ErrorCode, reason: Option<&str>) -> DaemonError {
+        let error = ControlError::new(code, "(vault edit \"Acme\"): expected a personal item");
+        DaemonError::Refused(match reason {
+            Some(reason) => error.with_reason(reason),
+            None => error,
+        })
+    }
+
+    #[test]
+    fn write_failures_say_what_to_do_and_a_denial_is_neutral() {
+        let cases = [
+            (
+                WriteKind::Save,
+                refused(ErrorCode::NotApproved, Some("user-denied")),
+                Tone::Neutral,
+                "Not saved: denied in the dialog.",
+            ),
+            (
+                WriteKind::Trash,
+                refused(ErrorCode::NotApproved, None),
+                Tone::Neutral,
+                "Not moved to the trash: denied in the dialog.",
+            ),
+            (
+                WriteKind::Save,
+                refused(ErrorCode::NotApproved, Some("timeout")),
+                Tone::Neutral,
+                "the dialog timed out",
+            ),
+            (
+                WriteKind::Save,
+                refused(ErrorCode::Failed, Some("conflict")),
+                Tone::Caution,
+                "changed on another device",
+            ),
+            (
+                WriteKind::Save,
+                refused(ErrorCode::Failed, Some("item-missing")),
+                Tone::Caution,
+                "no longer in the vault",
+            ),
+            (
+                WriteKind::Save,
+                refused(ErrorCode::VaultLocked, Some("vault-locked")),
+                Tone::Caution,
+                "Unlock it, then save again",
+            ),
+            (
+                WriteKind::Save,
+                refused(ErrorCode::UnknownRequest, None),
+                Tone::Caution,
+                "older than this window",
+            ),
+            (
+                WriteKind::Trash,
+                refused(ErrorCode::Failed, Some("refused")),
+                Tone::Caution,
+                "expected a personal item",
+            ),
+            (
+                WriteKind::Save,
+                refused(ErrorCode::Failed, Some("unavailable")),
+                Tone::Danger,
+                "did not answer",
+            ),
+            (
+                WriteKind::Save,
+                DaemonError::NotRunning { endpoint: "e".into() },
+                Tone::Danger,
+                "agent is not running",
+            ),
+        ];
+        for (kind, error, tone, words) in cases {
+            let (got_tone, text) = write_failure_words(kind, &error);
+            assert!(
+                got_tone == tone && text.contains(words),
+                "({kind:?}, {error:?}): expected {tone:?} with {words:?} | received: {got_tone:?}, {text:?}"
+            );
+        }
+    }
 
     #[test]
     fn durations_use_at_most_two_units() {

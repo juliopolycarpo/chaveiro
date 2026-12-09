@@ -50,7 +50,7 @@ use chaveiro_proto::{
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 
-use crate::daemon::{Daemon, DaemonError, EventFeed};
+use crate::daemon::{Daemon, DaemonError, EventFeed, Withdrawal};
 use crate::fields::{FieldSource, fields_of};
 
 /// How a scenario differs from the data its files hold. Every field is optional.
@@ -1146,9 +1146,29 @@ impl FixtureDaemon {
     }
 
     /// The dialog of a write, as the scenario answers it: the agent's refusal when it
-    /// was denied.
-    fn ask_about_write(&self, wanted: &FixtureWrite<'_>, name: &str) -> Result<(), DaemonError> {
-        self.answer_dialog();
+    /// was denied. A request withdrawn while the dialog is up ends it, as the agent's
+    /// dialog closes when its client hangs up.
+    fn ask_about_write(
+        &self,
+        wanted: &FixtureWrite<'_>,
+        name: &str,
+        withdrawal: Option<&Withdrawal>,
+    ) -> Result<(), DaemonError> {
+        const LOOK_EVERY: Duration = Duration::from_millis(20);
+        let answered_at = Instant::now() + Duration::from_millis(self.scenario.dialog_ms);
+        while Instant::now() < answered_at {
+            if withdrawal.is_some_and(Withdrawal::is_withdrawn) {
+                return Err(refusal_for(
+                    ErrorCode::NotApproved,
+                    "cancelled",
+                    format!(
+                        "({}): expected an approval in the dialog | received: the request was withdrawn",
+                        wanted.operation()
+                    ),
+                ));
+            }
+            thread::sleep(LOOK_EVERY.min(answered_at.saturating_duration_since(Instant::now())));
+        }
         let answer = {
             let mut state = self.state();
             let answer = self.scenario.write_answers.get(state.write_dialogs).cloned();
@@ -1176,7 +1196,11 @@ impl FixtureDaemon {
 
     /// Carries out a write as the agent does: refusals first, then the dialog, then the
     /// change to the vault held in memory, which the next `vault-items` lists.
-    fn write(&self, wanted: &FixtureWrite<'_>) -> Result<Response, DaemonError> {
+    fn write(
+        &self,
+        wanted: &FixtureWrite<'_>,
+        withdrawal: Option<&Withdrawal>,
+    ) -> Result<Response, DaemonError> {
         let operation = wanted.operation();
         let vault = self.vault_status()?;
         match vault.state {
@@ -1224,7 +1248,7 @@ impl FixtureDaemon {
             (_, Some(item)) => item.name.clone(),
             (_, None) => String::new(),
         };
-        self.ask_about_write(wanted, &name)?;
+        self.ask_about_write(wanted, &name, withdrawal)?;
         if let (FixtureWrite::Edit { .. }, Some(item)) = (wanted, &found)
             && self.scenario.write_conflicts.contains(&item.id)
         {
@@ -1373,6 +1397,25 @@ impl Daemon for FixtureDaemon {
     }
 
     fn call(&self, request: &Request) -> Result<Response, DaemonError> {
+        self.answer(request, None)
+    }
+
+    fn call_withdrawable(
+        &self,
+        request: &Request,
+        withdrawal: &Withdrawal,
+    ) -> Result<Response, DaemonError> {
+        self.answer(request, Some(withdrawal))
+    }
+}
+
+impl FixtureDaemon {
+    /// The answer to `request`; a write's dialog ends early once `withdrawal` says so.
+    fn answer(
+        &self,
+        request: &Request,
+        withdrawal: Option<&Withdrawal>,
+    ) -> Result<Response, DaemonError> {
         self.require_agent()?;
         match request {
             Request::Status => Ok(self.status()),
@@ -1476,11 +1519,13 @@ impl Daemon for FixtureDaemon {
                 ))
             }
             Request::VaultGeneratePassword { rules } => Self::generate(rules),
-            Request::VaultCreateLogin { login } => self.write(&FixtureWrite::Create(login)),
-            Request::VaultEditLogin { item, changes } => {
-                self.write(&FixtureWrite::Edit { item, changes })
+            Request::VaultCreateLogin { login } => {
+                self.write(&FixtureWrite::Create(login), withdrawal)
             }
-            Request::VaultTrash { item } => self.write(&FixtureWrite::Trash { item }),
+            Request::VaultEditLogin { item, changes } => {
+                self.write(&FixtureWrite::Edit { item, changes }, withdrawal)
+            }
+            Request::VaultTrash { item } => self.write(&FixtureWrite::Trash { item }, withdrawal),
         }
     }
 }

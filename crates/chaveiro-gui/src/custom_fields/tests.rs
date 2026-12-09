@@ -266,6 +266,31 @@ fn two_fields_of_one_name_keep_their_order_and_are_not_edited_apart() {
     );
 }
 
+/// A move the form shows is either sent or named as a problem: a save never leaves the
+/// fields where they were while the form showed them moved.
+#[test]
+fn a_move_is_never_dropped_from_a_save_without_a_word() {
+    let item = VaultItem {
+        custom_fields: Some(vec![
+            VaultFieldSummary { name: " pin".into(), kind: VaultFieldKind::Hidden },
+            VaultFieldSummary { name: "bank".into(), kind: VaultFieldKind::Text },
+        ]),
+        ..visa()
+    };
+    let mut fields = CustomFields::listed(&item).taking_order(true);
+    fields.apply(CustomEdit::Value(0, "4321".into()));
+    fields.apply(CustomEdit::Down(0));
+
+    assert_eq!(names(&fields), ["bank", " pin"]);
+    assert!(
+        fields.order().is_some() || !fields.problems().is_empty(),
+        "(\" pin\" moved below \"bank\"): expected the order sent or a problem | received: \
+         order {:?}, problems {:?}",
+        fields.order(),
+        fields.problems()
+    );
+}
+
 #[test]
 fn debug_names_an_edit_and_a_field_but_never_a_typed_value() {
     let mut fields = CustomFields::listed(&visa());

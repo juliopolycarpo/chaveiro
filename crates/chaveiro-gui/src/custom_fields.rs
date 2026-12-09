@@ -250,6 +250,16 @@ impl fmt::Debug for CustomFieldView {
     }
 }
 
+/// How the fields of an edit, as shown, stand to the order the agent gives them itself.
+enum Arranged {
+    /// In that order, or a new item: no order to send.
+    AsTheAgentWould,
+    /// Moved: the names to send, in the order shown.
+    Moved(Vec<String>),
+    /// Not the fields the agent would leave, so it would refuse any order of them.
+    Misfit { natural: Vec<String>, shown: Vec<String> },
+}
+
 /// The custom fields of one form. See the [module documentation](self).
 #[derive(Clone, PartialEq, Eq, Default)]
 pub(crate) struct CustomFields {
@@ -449,6 +459,22 @@ impl CustomFields {
         for name in &self.removed {
             problems.extend(self.shared(&format!("removed custom field {name:?}"), name));
         }
+        // An order the agent would refuse is not sent, so the fields would stay where they
+        // were while the form shows them moved. Another problem above is usually the cause
+        // and keeps Save off already; this names what is left.
+        if problems.is_empty()
+            && let Arranged::Misfit { natural, shown } = self.arranged()
+        {
+            let quoted = |names: &[String]| {
+                names.iter().map(|name| format!("{name:?}")).collect::<Vec<_>>().join(", ")
+            };
+            problems.push(format!(
+                "(custom field order): expected the fields after the save, each once: {} | \
+                 received: {}",
+                quoted(&natural),
+                quoted(&shown)
+            ));
+        }
         problems
     }
 
@@ -504,10 +530,20 @@ impl CustomFields {
     }
 
     /// The order an edit sends: the names of the item's fields once the edit is made, as
-    /// the form shows them. `None` for a new item, and when the agent would make that order
-    /// itself.
+    /// the form shows them. `None` for a new item, when the agent would make that order
+    /// itself, and when the agent would refuse it, which [`Self::problems`] names.
     pub(crate) fn order(&self) -> Option<Vec<String>> {
-        let listed = self.listed.as_ref()?;
+        match self.arranged() {
+            Arranged::Moved(order) => Some(order),
+            Arranged::AsTheAgentWould | Arranged::Misfit { .. } => None,
+        }
+    }
+
+    /// How the fields shown stand to the order the agent makes on its own.
+    fn arranged(&self) -> Arranged {
+        let Some(listed) = self.listed.as_ref() else {
+            return Arranged::AsTheAgentWould;
+        };
         let written = self.written();
         // The fields after the edit as the agent makes them: a removed name takes every
         // field of that name but a linked one, and a written name no field of the item
@@ -538,14 +574,19 @@ impl CustomFields {
             .map(|field| if field.existing { field.name.as_str() } else { field.name.trim() })
             .collect();
         if shown == natural {
-            return None;
+            return Arranged::AsTheAgentWould;
         }
+        let owned = |names: &[&str]| names.iter().map(|name| (*name).to_owned()).collect();
         let mut sorted_shown = shown.clone();
-        let mut sorted_natural = natural;
+        let mut sorted_natural = natural.clone();
         sorted_shown.sort_unstable();
         sorted_natural.sort_unstable();
-        // Not the same fields: the agent would refuse the order, so the edit goes without.
-        (sorted_shown == sorted_natural).then(|| shown.into_iter().map(str::to_owned).collect())
+        if sorted_shown == sorted_natural {
+            Arranged::Moved(owned(&shown))
+        } else {
+            // Not the same fields: the agent would refuse the order.
+            Arranged::Misfit { natural: owned(&natural), shown: owned(&shown) }
+        }
     }
 
     /// One field as the window shows it, at `index`.

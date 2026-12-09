@@ -21,7 +21,9 @@
 //! Every call blocks. An account is `Send + Sync` and is meant to be owned by one thread
 //! or behind a lock. A caller that keeps it behind a lock can sync without holding the
 //! lock over the network: [`Account::start_sync`] and [`Account::finish_sync`] are short,
-//! and [`SyncTicket::fetch`] between them does not touch the account.
+//! and [`SyncTicket::fetch`] between them does not touch the account. Logins split the
+//! same way: [`Account::start_login`], then the network calls and the key derivation on
+//! the [`LoginTicket`] or the [`ApiKeyLogin`], then [`Account::finish_login`].
 
 use std::fmt;
 use std::path::Path;
@@ -47,7 +49,7 @@ use crate::crypto::CryptoError;
 use crate::crypto::kdf::{Kdf, KdfComparison, KdfShortfall, MasterKey};
 use crate::crypto::keys::SymmetricKey;
 use crate::crypto::signing::SecurityState;
-use crate::crypto::unlock::{decrypt_user_key, unlock_with_user_key};
+use crate::crypto::unlock::{UnlockedAccount, decrypt_user_key, unlock_with_user_key};
 use crate::model::wire::{KdfRecord, SyncResponse};
 use crate::model::{Vault, VaultError, parse_sync};
 
@@ -239,6 +241,10 @@ pub enum AccountError {
         /// What the account is now.
         received: String,
     },
+    /// A login result reached [`Account::finish_login`] after a logout that came since its
+    /// [`Account::start_login`]; nothing was applied or stored. The logout, the user's
+    /// later action, wins.
+    LoggedOutDuringLogin,
 }
 
 impl fmt::Display for AccountError {
@@ -294,6 +300,10 @@ impl fmt::Display for AccountError {
                 "(sync result): expected the account of user id {user_id} unchanged since the \
                  sync started | received: {received}; nothing applied, sync again"
             ),
+            Self::LoggedOutDuringLogin => f.write_str(
+                "(login): expected the device as the login found it | received: logged out \
+                 since the login started; log in again",
+            ),
         }
     }
 }
@@ -335,7 +345,7 @@ impl From<std::io::Error> for AccountError {
 
 /// The login session as kept in the token store. A session stored by an older version
 /// may also hold `clientId` and `clientSecret`; they are ignored.
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Session {
     access_token: Zeroizing<String>,
@@ -447,6 +457,9 @@ pub struct Account<T, S, C, R> {
     /// How the account logged in, when the token store still says: an API key is there,
     /// or only a session.
     login_method: Option<LoginMethod>,
+    /// Changes at each logout, and nothing else: a login started before one is refused.
+    /// The session generation would not do, as a sync that renews the token changes it.
+    logout_generation: u64,
     /// Changes, to a value unique in the process, whenever the state or the stored session
     /// does. A sync result fetched under another generation is stale.
     generation: u64,
@@ -538,6 +551,7 @@ where
             cache,
             state,
             login_method,
+            logout_generation: next_generation(),
             generation: next_generation(),
             session_generation: next_generation(),
         })
@@ -628,44 +642,29 @@ where
     /// # Errors
     /// As the prelogin and email calls; [`AccountError::KdfBelowMinimum`],
     /// [`AccountError::KdfDowngrade`] and [`AccountError::KdfAlgorithmChanged`] as for a
-    /// login.
+    /// login; token store failures.
+    ///
+    /// This is [`Account::start_login`] and [`LoginTicket::send_two_factor_email`] in a
+    /// row, holding the account throughout.
     pub fn send_two_factor_email(
         &self,
         email: &str,
         password: &str,
         kdf_change: KdfChange,
     ) -> Result<(), AccountError> {
-        let (kdf, salt, _) = self.checked_prelogin(email, kdf_change)?;
-        let master_key = MasterKey::derive(password, &salt, &kdf)?;
-        let hash = master_key.server_password_hash(password);
-        Ok(self.client.send_email_login_code(email, &hash)?)
+        self.start_login()?.send_two_factor_email(email, password, kdf_change)
     }
 
-    /// Prelogin, refused when it offers less than the minimum or, against a cached index
-    /// of the same account, a downgrade. Returns the KDF, the salt and the warnings about
-    /// them.
-    fn checked_prelogin(
-        &self,
-        email: &str,
-        kdf_change: KdfChange,
-    ) -> Result<(Kdf, String, Vec<AccountWarning>), AccountError> {
-        let prelogin = self.client.prelogin(email)?;
-        let salt = prelogin.salt.unwrap_or_else(|| email.to_owned());
-        let known = self.known_kdf(|index| same_email(&index.email, email));
-        let changed = check_kdf_change(known, prelogin.kdf, &salt, kdf_change)?;
-        // The prelogin KDF is the one that protects the hash on the wire.
-        Ok((prelogin.kdf, salt, kdf_warnings(prelogin.kdf, changed)))
-    }
-
-    /// The KDF and salt of the cached index, when there is one, it is valid and `matches`
-    /// says it belongs to the same account.
-    fn known_kdf(&self, matches: impl Fn(&CacheIndex) -> bool) -> Option<(Kdf, String)> {
+    /// What the device holds that a login checks the server's answers against.
+    fn known_account(&self) -> Option<KnownAccount> {
         match &self.state {
-            State::Locked { index, .. } | State::Unlocked { index, .. } if matches(index) => {
+            State::LoggedOut { .. } => None,
+            State::Locked { index, .. } | State::Unlocked { index, .. } => Some(KnownAccount {
+                user_id: index.user_id.clone(),
+                email: index.email.clone(),
                 // An index whose KDF does not validate gives no reference to compare with.
-                index.kdf.to_kdf().ok().map(|kdf| (kdf, index.salt.clone()))
-            }
-            _ => None,
+                kdf: index.kdf.to_kdf().ok().map(|kdf| (kdf, index.salt.clone())),
+            }),
         }
     }
 
@@ -710,6 +709,10 @@ where
     /// than prelogin did, or a security state older than the one the device holds for the
     /// account; [`CryptoError::WrongPassword`] if the server accepts the password
     /// but the user key does not decrypt; cache and token store failures.
+    ///
+    /// This is [`Account::start_login`], [`LoginTicket::login_with_password`] and
+    /// [`Account::finish_login`] in a row, holding the account throughout; split them to
+    /// keep it free during the network calls and the key derivation.
     pub fn login_with_password(
         &mut self,
         email: &str,
@@ -717,35 +720,9 @@ where
         second_factor: Option<SecondFactor>,
         kdf_change: KdfChange,
     ) -> Result<Report, AccountError> {
-        let (kdf, salt, warnings) = self.checked_prelogin(email, kdf_change)?;
-        let master_key = MasterKey::derive(password, &salt, &kdf)?;
-        let hash = master_key.server_password_hash(password);
-
-        let remembered = match second_factor {
-            Some(_) => None,
-            None => self
-                .tokens
-                .get(REMEMBER)?
-                .and_then(|bytes| String::from_utf8(bytes.to_vec()).ok())
-                .map(|token| SecondFactor::RememberToken(Zeroizing::new(token))),
-        };
-        let used_remembered = remembered.is_some();
-        let factor = second_factor.or(remembered);
-        let tokens = match self.client.login_with_password(email, &hash, factor.as_ref()) {
-            Err(error @ ApiError::TwoFactorRequired { .. }) if used_remembered => {
-                self.tokens.delete(REMEMBER)?;
-                return Err(error.into());
-            }
-            result => result?,
-        };
-        if let Some(token) = &tokens.remember_token {
-            self.tokens.set(REMEMBER, token.as_bytes())?;
-        }
-        let session = Session::new(tokens, self.clock.now_unix());
-        let bytes = self.client.sync(&session.access_token)?;
-        let sync = parse_sync(&bytes)?;
-        let login = Login::Password { master_key, kdf, salt, warnings };
-        self.complete_login(&session, &bytes, sync, login, password, None)
+        let fetched =
+            self.start_login()?.login_with_password(email, password, second_factor, kdf_change);
+        self.finish_login(fetched)
     }
 
     /// The first half of a login with a personal API key: the token grant and the
@@ -755,13 +732,13 @@ where
     ///
     /// # Errors
     /// [`ApiError::WrongCredentials`] for a key the server refuses; the other server
-    /// errors; [`AccountError::Vault`] for a sync that cannot be read.
+    /// errors; [`AccountError::Vault`] for a sync that cannot be read; token store
+    /// failures.
+    ///
+    /// This is [`Account::start_login`] and [`LoginTicket::start_api_key_login`] in a row,
+    /// holding the account throughout.
     pub fn start_api_key_login(&self, key: ApiKey) -> Result<ApiKeyLogin, AccountError> {
-        let tokens = self.client.login_with_api_key(&key)?;
-        let session = Session::new(tokens, self.clock.now_unix());
-        let sync_bytes = self.client.sync(&session.access_token)?;
-        let profile = parse_sync(&sync_bytes)?.profile;
-        Ok(ApiKeyLogin { key, session, sync_bytes, email: profile.email, user_id: profile.id })
+        self.start_login()?.start_api_key_login(key)
     }
 
     /// The second half of a login with a personal API key: unlocks the vault `login`
@@ -778,31 +755,75 @@ where
     /// [`AccountError::Inconsistent`] when the device holds another account: a logout
     /// comes first. [`CryptoError::WrongPassword`] for a wrong master password; the KDF
     /// errors of [`Account::login_with_password`]; cache and token store failures.
+    ///
+    /// This is [`ApiKeyLogin::unlock`] and [`Account::finish_login`] in a row, holding the
+    /// account throughout.
     pub fn finish_api_key_login(
         &mut self,
         login: &ApiKeyLogin,
         password: &str,
         kdf_change: KdfChange,
     ) -> Result<Report, AccountError> {
-        if let State::Locked { index, .. } | State::Unlocked { index, .. } = &self.state
-            && index.user_id != login.user_id
-        {
-            return Err(AccountError::Inconsistent {
-                what: "API key account",
-                expected: format!("{}, the account on this device; log out first", index.email),
-                received: login.email.clone(),
-            });
+        self.finish_login(login.unlock(password, kdf_change))
+    }
+
+    /// Takes what a login needs from the account: the client, the remember token of an
+    /// earlier login, and what the device holds to check the server's answers against.
+    /// Run the login on the ticket, without the account, then hand the result to
+    /// [`Account::finish_login`].
+    ///
+    /// # Errors
+    /// Token store failures.
+    pub fn start_login(&self) -> Result<LoginTicket<T>, AccountError> {
+        let remembered = self
+            .tokens
+            .get(REMEMBER)?
+            .and_then(|bytes| String::from_utf8(bytes.to_vec()).ok())
+            .map(Zeroizing::new);
+        Ok(LoginTicket {
+            client: Arc::clone(&self.client),
+            now: self.clock.now_unix(),
+            known: self.known_account(),
+            remembered,
+            logout_generation: self.logout_generation,
+        })
+    }
+
+    /// Applies a login run on a [`LoginTicket`], or unlocked by [`ApiKeyLogin::unlock`]:
+    /// replaces the cache, stores the session and unlocks, as
+    /// [`Account::login_with_password`] and [`Account::finish_api_key_login`] do.
+    ///
+    /// A logout since the login started wins: the result is refused and nothing is
+    /// stored, the remember token included. Any other change while the login was on the
+    /// network (a lock, a sync, another login) does not refuse it; the login is applied
+    /// as if it ran now, and every check against what the device holds (the cached KDF,
+    /// the security state, the account an API key belongs to) is made again against what
+    /// it holds now.
+    ///
+    /// A remember token the server refused is deleted, unless another login stored a
+    /// newer one since; a new one is stored, even when the rest of the login failed.
+    ///
+    /// # Errors
+    /// [`AccountError::LoggedOutDuringLogin`] after such a logout; what the login met on
+    /// the network, or the checks against what the device now holds, as
+    /// [`Account::login_with_password`] and [`Account::finish_api_key_login`] list them;
+    /// cache and token store failures.
+    pub fn finish_login(&mut self, fetched: FetchedLogin) -> Result<Report, AccountError> {
+        let FetchedLogin { logout_generation, remember, outcome } = fetched;
+        if logout_generation != self.logout_generation {
+            return Err(AccountError::LoggedOutDuringLogin);
         }
-        let sync = parse_sync(&login.sync_bytes)?;
-        let method = Login::ApiKey { kdf_change };
-        self.complete_login(
-            &login.session,
-            &login.sync_bytes,
-            sync,
-            method,
-            password,
-            Some(&login.key),
-        )
+        match remember {
+            RememberUpdate::Keep => {}
+            RememberUpdate::Forget(refused) => {
+                let stored = self.tokens.get(REMEMBER)?;
+                if stored.is_some_and(|stored| stored.as_slice() == refused.as_bytes()) {
+                    self.tokens.delete(REMEMBER)?;
+                }
+            }
+            RememberUpdate::Store(token) => self.tokens.set(REMEMBER, token.as_bytes())?,
+        }
+        self.apply_login(*outcome?)
     }
 
     /// Logs in with a personal API key and unlocks with the master password:
@@ -1107,6 +1128,7 @@ where
     pub fn logout(&mut self) -> Result<(), AccountError> {
         self.set_state(State::LoggedOut { reason: None });
         self.session_generation = next_generation();
+        self.logout_generation = next_generation();
         self.login_method = None;
         let results = [
             self.tokens.delete(SESSION).map_err(AccountError::from),
@@ -1117,66 +1139,40 @@ where
         results.into_iter().collect()
     }
 
-    /// Unlocks the `sync` a login downloaded (`bytes` as received), replaces the cache and
-    /// stores the session. `api_key` is the key an API key login used, kept to renew the
-    /// session; a password login removes any key an earlier login left.
-    fn complete_login(
-        &mut self,
-        session: &Session,
-        bytes: &[u8],
-        sync: SyncResponse,
-        login: Login,
-        password: &str,
-        api_key: Option<&ApiKey>,
-    ) -> Result<Report, AccountError> {
-        let (kdf_record, salt, wrapped_user_key) = match sync.master_password_unlock() {
-            Some(unlock) => unlock,
-            None => {
-                let wrapped =
-                    sync.profile.key.clone().ok_or_else(|| AccountError::Inconsistent {
-                        what: "sync profile key",
-                        expected: "the master-key-wrapped user key".into(),
-                        received: "none".into(),
-                    })?;
-                let (kdf, salt) = match &login {
-                    Login::Password { kdf, salt, .. } => (*kdf, salt.clone()),
-                    Login::ApiKey { .. } => {
-                        let answer = self.client.prelogin(&sync.profile.email)?;
-                        (answer.kdf, answer.salt.unwrap_or_else(|| sync.profile.email.clone()))
-                    }
-                };
-                (KdfRecord::from_kdf(kdf), salt, wrapped)
-            }
+    /// Checks a login that came back from the network against what the device holds now,
+    /// then replaces the cache, stores the session and unlocks. The key of an API key
+    /// login is kept to renew the session; a password login removes any key an earlier
+    /// login left.
+    fn apply_login(&mut self, ready: ReadyLogin) -> Result<Report, AccountError> {
+        let ReadyLogin {
+            login:
+                UnlockedLogin {
+                    session,
+                    bytes,
+                    sync,
+                    kdf_record,
+                    kdf,
+                    salt,
+                    wrapped_user_key,
+                    kdf_change,
+                    prelogin_email,
+                    user_key,
+                    api_key,
+                },
+            account,
+        } = ready;
+        let known = self.known_account();
+        if api_key.is_some() {
+            check_api_key_account(known.as_ref(), &sync.profile.id, &sync.profile.email)?;
+        }
+        // The ticket checked the same against what the device held when the login started;
+        // a login that finished meanwhile may have cached other settings since.
+        let known_kdf = match &prelogin_email {
+            Some(email) => known_kdf(known.as_ref(), |known| same_email(&known.email, email)),
+            None => known_kdf(known.as_ref(), |known| known.user_id == sync.profile.id),
         };
-        let kdf = kdf_record.to_kdf()?;
-        let (master_key, warnings) = match login {
-            Login::Password { master_key, kdf: used_kdf, salt: used_salt, warnings } => {
-                // The hash already went out under the prelogin KDF. A sync that names
-                // another one means the server told two stories; re-deriving with the
-                // second would hide that.
-                if used_kdf != kdf || !same_salt(&used_salt, &salt) {
-                    let salt_note =
-                        if same_salt(&used_salt, &salt) { "" } else { ", another salt" };
-                    return Err(AccountError::Inconsistent {
-                        what: "sync KDF",
-                        expected: format!("the KDF and salt prelogin offered ({used_kdf})"),
-                        received: format!(
-                            "{kdf}{salt_note}; the server gave two different answers"
-                        ),
-                    });
-                }
-                (master_key, warnings)
-            }
-            Login::ApiKey { kdf_change } => {
-                let known = self.known_kdf(|index| index.user_id == sync.profile.id);
-                let changed = check_kdf_change(known, kdf, &salt, kdf_change)?;
-                (MasterKey::derive(password, &salt, &kdf)?, kdf_warnings(kdf, changed))
-            }
-        };
-        let user_key = decrypt_user_key(&master_key, &wrapped_user_key)?;
+        let changed = check_kdf_change(known_kdf, kdf, &salt, kdf_change)?;
         let known_security_state = self.known_security_state(&sync.profile.id, &user_key);
-        let account =
-            unlock_with_user_key(user_key, &sync.profile.account_key_record().as_wrapped())?;
         check_security_state(known_security_state, account.security_state())?;
         let mut index = index_from_sync(
             self.client.server(),
@@ -1188,16 +1184,16 @@ where
         );
         let vault = Vault::from_sync(sync, account, &mut self.rng);
         index.ssh_keys = ssh_index(&vault);
-        self.cache.store(&mut index, bytes)?;
-        self.save_session(session)?;
-        match api_key {
+        self.cache.store(&mut index, &bytes)?;
+        self.save_session(&session)?;
+        match &api_key {
             Some(key) => self.tokens.set(API_KEY, &StoredApiKey::to_json(key)?)?,
             None => self.tokens.delete(API_KEY)?,
         }
         self.login_method =
             Some(if api_key.is_some() { LoginMethod::ApiKey } else { LoginMethod::Password });
         self.set_state(State::Unlocked { index, vault: Box::new(vault), login_required: false });
-        Ok(Report { warnings })
+        Ok(Report { warnings: kdf_warnings(kdf, changed) })
     }
 
     /// Replaces the state; any sync fetched before is stale from now on.
@@ -1430,6 +1426,15 @@ pub struct ApiKeyLogin {
     sync_bytes: Zeroizing<Vec<u8>>,
     email: String,
     user_id: String,
+    /// The KDF, salt and master-key-wrapped user key to unlock with, from the sync or,
+    /// for a server whose sync has none, from prelogin.
+    kdf_record: KdfRecord,
+    salt: String,
+    wrapped_user_key: String,
+    /// What the device held when the login started.
+    known: Option<KnownAccount>,
+    /// The account's logout generation when the login started.
+    logout_generation: u64,
 }
 
 impl ApiKeyLogin {
@@ -1437,6 +1442,44 @@ impl ApiKeyLogin {
     #[must_use]
     pub fn email(&self) -> &str {
         &self.email
+    }
+
+    /// Derives the master key from `password` and unlocks what the key login downloaded,
+    /// without the account and without the network. The result goes to
+    /// [`Account::finish_login`], which checks it again against what the device holds
+    /// then and applies it. `self` stays usable for another try.
+    ///
+    /// A device that held another account when the login started, and a KDF weaker than
+    /// the cached one, are refused here already, before the slow derivation.
+    #[must_use]
+    pub fn unlock(&self, password: &str, kdf_change: KdfChange) -> FetchedLogin {
+        FetchedLogin::of(
+            self.logout_generation,
+            RememberUpdate::Keep,
+            self.unlocked(password, kdf_change),
+        )
+    }
+
+    fn unlocked(&self, password: &str, kdf_change: KdfChange) -> Result<ReadyLogin, AccountError> {
+        check_api_key_account(self.known.as_ref(), &self.user_id, &self.email)?;
+        let kdf = self.kdf_record.to_kdf()?;
+        let known = known_kdf(self.known.as_ref(), |known| known.user_id == self.user_id);
+        check_kdf_change(known, kdf, &self.salt, kdf_change)?;
+        let master_key = MasterKey::derive(password, &self.salt, &kdf)?;
+        let user_key = decrypt_user_key(&master_key, &self.wrapped_user_key)?;
+        ReadyLogin::unlock(UnlockedLogin {
+            session: self.session.clone(),
+            bytes: self.sync_bytes.clone(),
+            sync: parse_sync(&self.sync_bytes)?,
+            kdf_record: self.kdf_record,
+            kdf,
+            salt: self.salt.clone(),
+            wrapped_user_key: self.wrapped_user_key.clone(),
+            kdf_change,
+            prelogin_email: None,
+            user_key,
+            api_key: Some(self.key.clone()),
+        })
     }
 }
 
@@ -1446,13 +1489,292 @@ impl fmt::Debug for ApiKeyLogin {
     }
 }
 
-/// How a login got its session, and what it already derived.
-enum Login {
-    /// The password grant: the master key, KDF and salt from prelogin, and the warnings
-    /// about them.
-    Password { master_key: MasterKey, kdf: Kdf, salt: String, warnings: Vec<AccountWarning> },
-    /// The API key grant, which sends no hash; the KDF comes from the sync.
-    ApiKey { kdf_change: KdfChange },
+/// What the device held when a login started, to check the server's answers against.
+#[derive(Clone)]
+struct KnownAccount {
+    user_id: String,
+    email: String,
+    /// The cached KDF and salt, when they validate.
+    kdf: Option<(Kdf, String)>,
+}
+
+/// The cached KDF and salt of `known`, when `matches` says it is the account logging in.
+fn known_kdf(
+    known: Option<&KnownAccount>,
+    matches: impl Fn(&KnownAccount) -> bool,
+) -> Option<(Kdf, String)> {
+    known.filter(|known| matches(known)).and_then(|known| known.kdf.clone())
+}
+
+/// Refuses an API key login of `user_id` (`email`) on a device that holds another
+/// account: a logout comes first.
+fn check_api_key_account(
+    known: Option<&KnownAccount>,
+    user_id: &str,
+    email: &str,
+) -> Result<(), AccountError> {
+    match known {
+        Some(known) if known.user_id != user_id => Err(AccountError::Inconsistent {
+            what: "API key account",
+            expected: format!("{}, the account on this device; log out first", known.email),
+            received: email.to_owned(),
+        }),
+        _ => Ok(()),
+    }
+}
+
+/// What a login needs from the account, taken by [`Account::start_login`]. Its methods
+/// make the network calls and derive the keys without the account.
+///
+/// It holds the remember token of an earlier login, if any, wiped when it is dropped.
+pub struct LoginTicket<T> {
+    client: Arc<ApiClient<T>>,
+    /// The clock when the ticket was taken; a new session expires counting from it.
+    now: u64,
+    known: Option<KnownAccount>,
+    remembered: Option<Zeroizing<String>>,
+    /// The account's logout generation when the ticket was taken.
+    logout_generation: u64,
+}
+
+impl<T> fmt::Debug for LoginTicket<T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("LoginTicket").field("client", &self.client).finish_non_exhaustive()
+    }
+}
+
+impl<T: HttpTransport> LoginTicket<T> {
+    /// Prelogin, refused when it offers less than the minimum or, against what the device
+    /// held for the same email, a downgrade. Returns the KDF and the salt.
+    fn checked_prelogin(
+        &self,
+        email: &str,
+        kdf_change: KdfChange,
+    ) -> Result<(Kdf, String), AccountError> {
+        let prelogin = self.client.prelogin(email)?;
+        let salt = prelogin.salt.unwrap_or_else(|| email.to_owned());
+        let known = known_kdf(self.known.as_ref(), |known| same_email(&known.email, email));
+        check_kdf_change(known, prelogin.kdf, &salt, kdf_change)?;
+        // The prelogin KDF is the one that protects the hash on the wire.
+        Ok((prelogin.kdf, salt))
+    }
+
+    /// Asks the server to email a two-factor code, as [`Account::send_two_factor_email`]
+    /// does, without the account.
+    ///
+    /// # Errors
+    /// As [`Account::send_two_factor_email`].
+    pub fn send_two_factor_email(
+        &self,
+        email: &str,
+        password: &str,
+        kdf_change: KdfChange,
+    ) -> Result<(), AccountError> {
+        let (kdf, salt) = self.checked_prelogin(email, kdf_change)?;
+        let master_key = MasterKey::derive(password, &salt, &kdf)?;
+        let hash = master_key.server_password_hash(password);
+        Ok(self.client.send_email_login_code(email, &hash)?)
+    }
+
+    /// The network half of [`Account::login_with_password`]: prelogin and its checks, the
+    /// key derivation, the token grant and the download, then the unlock of what came
+    /// down. Nothing on the device changes; hand the result to [`Account::finish_login`],
+    /// which reports what went wrong.
+    #[must_use]
+    pub fn login_with_password(
+        self,
+        email: &str,
+        password: &str,
+        second_factor: Option<SecondFactor>,
+        kdf_change: KdfChange,
+    ) -> FetchedLogin {
+        let mut remember = RememberUpdate::Keep;
+        let outcome =
+            self.fetch_password_login(email, password, second_factor, kdf_change, &mut remember);
+        FetchedLogin::of(self.logout_generation, remember, outcome)
+    }
+
+    /// [`LoginTicket::login_with_password`], with what the token store should do with the
+    /// remember token set in `remember` whatever the outcome.
+    fn fetch_password_login(
+        &self,
+        email: &str,
+        password: &str,
+        second_factor: Option<SecondFactor>,
+        kdf_change: KdfChange,
+        remember: &mut RememberUpdate,
+    ) -> Result<ReadyLogin, AccountError> {
+        let (prelogin_kdf, prelogin_salt) = self.checked_prelogin(email, kdf_change)?;
+        let master_key = MasterKey::derive(password, &prelogin_salt, &prelogin_kdf)?;
+        let hash = master_key.server_password_hash(password);
+
+        let remembered = self.remembered.clone().filter(|_| second_factor.is_none());
+        let factor = second_factor.or_else(|| remembered.clone().map(SecondFactor::RememberToken));
+        let tokens = match self.client.login_with_password(email, &hash, factor.as_ref()) {
+            Err(error @ ApiError::TwoFactorRequired { .. }) => {
+                if let Some(refused) = remembered {
+                    *remember = RememberUpdate::Forget(refused);
+                }
+                return Err(error.into());
+            }
+            result => result?,
+        };
+        if let Some(token) = &tokens.remember_token {
+            *remember = RememberUpdate::Store(token.clone());
+        }
+        let session = Session::new(tokens, self.now);
+        let bytes = self.client.sync(&session.access_token)?;
+        let sync = parse_sync(&bytes)?;
+        let (kdf_record, salt, wrapped_user_key) = match sync.master_password_unlock() {
+            Some(unlock) => unlock,
+            None => (KdfRecord::from_kdf(prelogin_kdf), prelogin_salt.clone(), profile_key(&sync)?),
+        };
+        let kdf = kdf_record.to_kdf()?;
+        // The hash already went out under the prelogin KDF. A sync that names another one
+        // means the server told two stories; re-deriving with the second would hide that.
+        if prelogin_kdf != kdf || !same_salt(&prelogin_salt, &salt) {
+            let salt_note = if same_salt(&prelogin_salt, &salt) { "" } else { ", another salt" };
+            return Err(AccountError::Inconsistent {
+                what: "sync KDF",
+                expected: format!("the KDF and salt prelogin offered ({prelogin_kdf})"),
+                received: format!("{kdf}{salt_note}; the server gave two different answers"),
+            });
+        }
+        let user_key = decrypt_user_key(&master_key, &wrapped_user_key)?;
+        ReadyLogin::unlock(UnlockedLogin {
+            session,
+            bytes,
+            sync,
+            kdf_record,
+            kdf,
+            salt,
+            wrapped_user_key,
+            kdf_change,
+            prelogin_email: Some(email.to_owned()),
+            user_key,
+            api_key: None,
+        })
+    }
+
+    /// The first half of a login with a personal API key, as
+    /// [`Account::start_api_key_login`] does, without the account.
+    ///
+    /// # Errors
+    /// As [`Account::start_api_key_login`]; [`AccountError::Inconsistent`] for a sync that
+    /// carries no wrapped user key.
+    pub fn start_api_key_login(self, key: ApiKey) -> Result<ApiKeyLogin, AccountError> {
+        let tokens = self.client.login_with_api_key(&key)?;
+        let session = Session::new(tokens, self.now);
+        let sync_bytes = self.client.sync(&session.access_token)?;
+        let sync = parse_sync(&sync_bytes)?;
+        let (kdf_record, salt, wrapped_user_key) = match sync.master_password_unlock() {
+            Some(unlock) => unlock,
+            // An older server's sync names no KDF; prelogin does. Asked now, the master
+            // password needs no network.
+            None => {
+                let wrapped = profile_key(&sync)?;
+                let answer = self.client.prelogin(&sync.profile.email)?;
+                let salt = answer.salt.unwrap_or_else(|| sync.profile.email.clone());
+                (KdfRecord::from_kdf(answer.kdf), salt, wrapped)
+            }
+        };
+        let profile = sync.profile;
+        Ok(ApiKeyLogin {
+            key,
+            session,
+            sync_bytes,
+            email: profile.email,
+            user_id: profile.id,
+            kdf_record,
+            salt,
+            wrapped_user_key,
+            known: self.known,
+            logout_generation: self.logout_generation,
+        })
+    }
+}
+
+/// The master-key-wrapped user key of a sync whose `userDecryption` names none.
+fn profile_key(sync: &SyncResponse) -> Result<String, AccountError> {
+    sync.profile.key.clone().ok_or_else(|| AccountError::Inconsistent {
+        what: "sync profile key",
+        expected: "the master-key-wrapped user key".into(),
+        received: "none".into(),
+    })
+}
+
+/// What [`Account::finish_login`] does with the two-factor remember token.
+enum RememberUpdate {
+    Keep,
+    /// The server refused this one: delete it, if it is still the stored one.
+    Forget(Zeroizing<String>),
+    /// The server issued this one.
+    Store(Zeroizing<String>),
+}
+
+/// A login back from the network and unlocked, for [`Account::finish_login`]. From
+/// [`LoginTicket::login_with_password`] or [`ApiKeyLogin::unlock`].
+///
+/// It holds the session's tokens, the remember token, the API key and the unlocked keys,
+/// all wiped when it is dropped. `Debug` shows only whether it got that far.
+pub struct FetchedLogin {
+    /// The account's logout generation when the login started.
+    logout_generation: u64,
+    remember: RememberUpdate,
+    outcome: Result<Box<ReadyLogin>, AccountError>,
+}
+
+impl FetchedLogin {
+    fn of(
+        logout_generation: u64,
+        remember: RememberUpdate,
+        outcome: Result<ReadyLogin, AccountError>,
+    ) -> Self {
+        Self { logout_generation, remember, outcome: outcome.map(Box::new) }
+    }
+}
+
+impl fmt::Debug for FetchedLogin {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("FetchedLogin").field("ready", &self.outcome.is_ok()).finish_non_exhaustive()
+    }
+}
+
+/// A login's download and the user key the master password opened.
+struct UnlockedLogin {
+    session: Session,
+    /// The sync as received, for the cache, and its parse.
+    bytes: Zeroizing<Vec<u8>>,
+    sync: SyncResponse,
+    kdf_record: KdfRecord,
+    kdf: Kdf,
+    salt: String,
+    wrapped_user_key: String,
+    kdf_change: KdfChange,
+    /// The email a password login sent to prelogin, which the cached KDF is looked up by;
+    /// an API key login looks it up by the sync's user id.
+    prelogin_email: Option<String>,
+    /// Kept to open the keys a locked device cached, for their security state.
+    user_key: SymmetricKey,
+    api_key: Option<ApiKey>,
+}
+
+/// A login with everything done but the checks against what the device holds.
+struct ReadyLogin {
+    login: UnlockedLogin,
+    account: UnlockedAccount,
+}
+
+impl ReadyLogin {
+    /// Opens the account keys of the sync with the user key, the slow part of an unlock
+    /// that needs nothing from the device.
+    fn unlock(login: UnlockedLogin) -> Result<Self, AccountError> {
+        let account = unlock_with_user_key(
+            login.user_key.duplicate(),
+            &login.sync.profile.account_key_record().as_wrapped(),
+        )?;
+        Ok(Self { login, account })
+    }
 }
 
 /// Salts compare as the KDF uses them: trimmed and lowercased.

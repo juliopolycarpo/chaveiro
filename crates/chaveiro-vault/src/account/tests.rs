@@ -1520,3 +1520,253 @@ fn a_session_ended_during_a_split_sync_ends_it_at_finish() {
     assert_eq!(harness.store.get(SESSION).unwrap(), None);
     harness.server.assert_done();
 }
+
+#[test]
+fn login_tickets_and_their_results_are_send() {
+    fn assert_send<T: Send>() {}
+    assert_send::<LoginTicket<Arc<ScriptedServer>>>();
+    assert_send::<LoginTicket<crate::api::UreqTransport>>();
+    assert_send::<FetchedLogin>();
+    assert_send::<ApiKeyLogin>();
+}
+
+/// The cached index as it is on disk.
+fn cached_index(harness: &Harness) -> CacheIndex {
+    CacheDir::open(&harness.dir.0).unwrap().load().unwrap().0
+}
+
+#[test]
+fn a_split_login_runs_without_the_account_and_applies_like_login() {
+    let harness = Harness::new("split-login");
+    let mut account = harness.logged_in();
+    account.lock();
+    let cache_before = cached_sync_record(&harness);
+    harness.clock.advance(60);
+    harness.script_password_login("access-2");
+
+    let ticket = account.start_login().unwrap();
+    let fetched = ticket.login_with_password(EMAIL, PASSWORD, None, KdfChange::RefuseWeaker);
+    let fetched_debug = format!("{fetched:?}");
+    assert!(
+        !fetched_debug.contains("access-2") && !fetched_debug.contains("refresh-1"),
+        "(FetchedLogin debug): expected no token | received: {fetched_debug}"
+    );
+    // Nothing changed on the device, and the account is free for anything meanwhile.
+    assert_eq!(account.status(), locked(false), "the network half must leave the account");
+    assert_eq!(stored_access_token(&harness).as_deref(), Some("access-1"));
+    assert_eq!(cached_sync_record(&harness), cache_before, "the network half must leave the cache");
+    assert_eq!(account.ssh_keys().len(), 1);
+    account.lock();
+
+    let report = account.finish_login(fetched).unwrap();
+    assert_eq!(report.warnings, [AccountWarning::KdfBelowRecommended { iterations: 5000 }]);
+    assert_eq!(account.status(), unlocked(false));
+    assert_eq!(account.login_method(), Some(LoginMethod::Password));
+    assert_eq!(stored_access_token(&harness).as_deref(), Some("access-2"));
+    assert_ne!(cached_sync_record(&harness), cache_before, "the cache holds the new login");
+    harness.server.assert_done();
+}
+
+/// A login is applied as if it ran when it finishes: the cached KDF it is checked against
+/// is the one cached then, not the one cached when it started.
+#[test]
+fn a_login_that_finishes_after_another_cached_a_stronger_kdf_is_refused() {
+    let harness = Harness::new("split-login-kdf");
+    let mut account = harness.open();
+    harness.script_password_login("access-1");
+    let slow = account.start_login().unwrap().login_with_password(
+        EMAIL,
+        PASSWORD,
+        None,
+        KdfChange::RefuseWeaker,
+    );
+
+    // Meanwhile another login takes the account's stronger settings.
+    harness.remote.borrow_mut().set_iterations(600_000);
+    harness.script_password_login("access-2");
+    account.login_with_password(EMAIL, PASSWORD, None, KdfChange::RefuseWeaker).unwrap();
+
+    let error = account.finish_login(slow).unwrap_err();
+    assert_eq!(
+        error,
+        AccountError::KdfDowngrade {
+            known: Kdf::Pbkdf2 { iterations: 600_000 },
+            offered: Kdf::Pbkdf2 { iterations: 5000 },
+            salt_changed: false,
+            in_sync: false,
+        },
+        "(late login with the older KDF): expected a downgrade refused | received: {error}"
+    );
+    assert_eq!(cached_index(&harness).kdf.iterations, 600_000, "the cache keeps the stronger KDF");
+    assert_eq!(stored_access_token(&harness).as_deref(), Some("access-2"));
+}
+
+#[test]
+fn an_api_key_login_that_finishes_after_another_account_logged_in_is_refused() {
+    let harness = Harness::new("split-login-api-key-other");
+    let mut account = harness.open();
+    harness.script_api_key_login("access-1", None);
+    let pending = account.start_api_key_login(api_key()).unwrap();
+    // Unlocked on the logged-out device it started on, before anything else happened.
+    let unlocked_early = pending.unlock(PASSWORD, KdfChange::RefuseWeaker);
+
+    // Meanwhile a password login brings another account to the device.
+    harness.remote.borrow_mut().user_id = "user-2".into();
+    harness.remote.borrow_mut().profile_email = "bob@example.com".into();
+    harness.script_password_login("access-2");
+    account.login_with_password(EMAIL, PASSWORD, None, KdfChange::RefuseWeaker).unwrap();
+
+    let expected = "(API key account): expected bob@example.com, the account on this device; \
+                    log out first | received: alice@example.com";
+    assert_eq!(account.finish_login(unlocked_early).unwrap_err().to_string(), expected);
+    // So is a later try: the device holds bob now.
+    let error =
+        account.finish_api_key_login(&pending, PASSWORD, KdfChange::RefuseWeaker).unwrap_err();
+    assert_eq!(error.to_string(), expected);
+    assert_eq!(cached_index(&harness).user_id, "user-2", "the cache keeps the account it had");
+    assert_eq!(account.login_method(), Some(LoginMethod::Password));
+    assert!(harness.stored_api_key().is_none(), "(refused key login): expected no key stored");
+}
+
+/// A logout while a login is on the network wins: it is the user's later action, and the
+/// login must not bring back the session and cache it just removed.
+#[test]
+fn a_login_that_finishes_after_a_logout_is_refused_and_stores_nothing() {
+    let harness = Harness::new("split-login-after-logout");
+    let mut account = harness.logged_in();
+    let with_remember = json!({"access_token": "access-2", "expires_in": 3600, "refresh_token": "r", "TwoFactorToken": "remember-me"}).to_string();
+    harness
+        .server
+        .expect(Method::Post, PRELOGIN, 200, &harness.remote().prelogin())
+        .expect(Method::Post, TOKEN, 200, &with_remember)
+        .expect(Method::Get, SYNC, 200, &harness.remote().sync());
+    let fetched = account.start_login().unwrap().login_with_password(
+        EMAIL,
+        PASSWORD,
+        None,
+        KdfChange::RefuseWeaker,
+    );
+
+    account.logout().unwrap();
+    let error = account.finish_login(fetched).unwrap_err();
+
+    assert_eq!(
+        error.to_string(),
+        "(login): expected the device as the login found it | received: logged out since the \
+         login started; log in again"
+    );
+    assert_eq!(account.status(), AccountStatus::LoggedOut { reason: None });
+    assert!(
+        harness.store.names().is_empty(),
+        "(refused login): expected no token stored | received: {:?}",
+        harness.store.names()
+    );
+    assert!(CacheDir::open(&harness.dir.0).unwrap().load().is_err(), "expected no cache");
+    harness.server.assert_done();
+}
+
+#[test]
+fn an_api_key_login_started_before_a_logout_is_refused_and_stores_nothing() {
+    let harness = Harness::new("split-login-api-key-after-logout");
+    let mut account = harness.logged_in();
+    harness.script_api_key_login("access-2", None);
+    let pending = account.start_api_key_login(api_key()).unwrap();
+
+    account.logout().unwrap();
+    assert_eq!(
+        account.finish_api_key_login(&pending, PASSWORD, KdfChange::RefuseWeaker).unwrap_err(),
+        AccountError::LoggedOutDuringLogin
+    );
+    assert_eq!(account.status(), AccountStatus::LoggedOut { reason: None });
+    assert!(harness.store.names().is_empty(), "(refused key login): expected no token stored");
+}
+
+/// Only a logout refuses a late login: the token a sync renewed meanwhile does not.
+#[test]
+fn a_login_that_finishes_after_a_sync_renewed_the_session_applies() {
+    let harness = Harness::new("split-login-after-sync");
+    let mut account = harness.logged_in();
+    harness.script_password_login("access-3");
+    let fetched = account.start_login().unwrap().login_with_password(
+        EMAIL,
+        PASSWORD,
+        None,
+        KdfChange::RefuseWeaker,
+    );
+    harness.clock.advance(3600);
+    harness.server.expect(Method::Post, TOKEN, 200, &tokens("access-2", Some("refresh-2"))).expect(
+        Method::Get,
+        SYNC,
+        200,
+        &harness.remote().sync(),
+    );
+    account.sync().unwrap();
+
+    account.finish_login(fetched).unwrap();
+    assert_eq!(stored_access_token(&harness).as_deref(), Some("access-3"));
+    harness.server.assert_done();
+}
+
+#[test]
+fn a_refused_remember_token_is_deleted_only_while_it_is_still_the_stored_one() {
+    let harness = Harness::new("split-login-remember");
+    let mut account = harness.open();
+    harness.store.set(REMEMBER, b"remember-me").unwrap();
+    let two_factor = r#"{"error":"invalid_grant","error_description":"Two factor required.","TwoFactorProviders":["0"]}"#;
+    harness
+        .server
+        .expect(Method::Post, PRELOGIN, 200, &harness.remote().prelogin())
+        .expect(Method::Post, TOKEN, 400, two_factor)
+        .expect(Method::Post, PRELOGIN, 200, &harness.remote().prelogin())
+        .expect(Method::Post, TOKEN, 400, two_factor);
+
+    let refused = account.start_login().unwrap().login_with_password(
+        EMAIL,
+        PASSWORD,
+        None,
+        KdfChange::RefuseWeaker,
+    );
+    // Meanwhile another login stored a newer token.
+    harness.store.set(REMEMBER, b"newer").unwrap();
+    let error = account.finish_login(refused).unwrap_err();
+    assert!(matches!(error, AccountError::Api(ApiError::TwoFactorRequired { .. })), "{error}");
+    assert_eq!(
+        harness.store.get(REMEMBER).unwrap().as_deref().map(Vec::as_slice),
+        Some(b"newer".as_slice()),
+        "(remember token stored since): expected it kept"
+    );
+
+    let refused = account.start_login().unwrap().login_with_password(
+        EMAIL,
+        PASSWORD,
+        None,
+        KdfChange::RefuseWeaker,
+    );
+    account.finish_login(refused).unwrap_err();
+    assert_eq!(harness.store.get(REMEMBER).unwrap(), None, "a refused token is dropped");
+    harness.server.assert_done();
+}
+
+#[test]
+fn a_known_account_gives_its_kdf_only_to_a_login_of_the_same_account() {
+    let known = KnownAccount {
+        user_id: "user-1".into(),
+        email: EMAIL.into(),
+        kdf: Some((Kdf::Pbkdf2 { iterations: 600_000 }, EMAIL.into())),
+    };
+    let same_user = |known: &KnownAccount| known.user_id == "user-1";
+    assert_eq!(
+        known_kdf(Some(&known), same_user),
+        Some((Kdf::Pbkdf2 { iterations: 600_000 }, EMAIL.into()))
+    );
+    assert_eq!(known_kdf(Some(&known), |known| known.user_id == "user-2"), None);
+    assert_eq!(known_kdf(None, same_user), None);
+
+    check_api_key_account(None, "user-2", "bob@example.com").unwrap();
+    check_api_key_account(Some(&known), "user-1", EMAIL).unwrap();
+    assert_eq!(
+        check_api_key_account(Some(&known), "user-2", "bob@example.com").unwrap_err().to_string(),
+        "(API key account): expected alice@example.com, the account on this device; log out \
+         first | received: bob@example.com"
+    );
+}

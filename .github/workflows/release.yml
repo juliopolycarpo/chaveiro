@@ -108,6 +108,12 @@ jobs:
             os: ubuntu-22.04
           - target: aarch64-unknown-linux-gnu
             os: ubuntu-22.04-arm
+          # macos-13, the last Intel runner image, is retired. Both macOS targets build on
+          # the arm64 runner; the x86-64 one is cross-compiled with the SDK's own linker.
+          - target: aarch64-apple-darwin
+            os: macos-latest
+          - target: x86_64-apple-darwin
+            os: macos-latest
     runs-on: ${{ matrix.os }}
     permissions:
       contents: read
@@ -128,6 +134,10 @@ jobs:
           persist-credentials: false
       # rust-toolchain.toml pins the version and components; rustup installs them on first use.
       - run: rustup show active-toolchain || rustup toolchain install
+      # The pinned toolchain ships only the host's standard library; the other macOS
+      # architecture needs its own.
+      - if: runner.os == 'macOS'
+        run: rustup target add "$TARGET"
       # The dialog's toolkit links fontconfig; X11, Wayland and xkbcommon load at run time.
       - if: runner.os == 'Linux'
         run: .github/scripts/apt-install.sh libfontconfig1-dev
@@ -175,8 +185,15 @@ jobs:
           else
             chmod 0755 "$staging"/chaveiro*
             chmod 0644 "$staging/LICENSE" "$staging/README.md" "$staging/THIRD-PARTY-LICENSES.txt"
+            # macOS's own tar is bsdtar, which cannot sort members; GNU tar (gtar) can, and
+            # leaves out the AppleDouble `._` files bsdtar adds.
+            tar=tar
+            if [[ "$RUNNER_OS" == macOS ]]; then
+              command -v gtar > /dev/null || brew install gnu-tar
+              tar=gtar
+            fi
             # Fixed order, owner and times, so the archive depends only on its files.
-            tar --sort=name --owner=0 --group=0 --numeric-owner \
+            "$tar" --sort=name --owner=0 --group=0 --numeric-owner \
               --mtime="@$(git log -1 --format=%ct)" \
               -C "$RUNNER_TEMP/package" -czf "dist/$NAME.tar.gz" "$NAME"
           fi
@@ -194,8 +211,9 @@ jobs:
           fi
           expected="LICENSE README.md THIRD-PARTY-LICENSES.txt"
           for binary in $BINARIES; do expected="$expected $binary$EXE"; done
-          expected=$(tr ' ' '\n' <<< "$expected" | sort | paste -s -d ' ')
-          received=$(ls -A "$smoke/$NAME" | sort | paste -s -d ' ')
+          # BSD paste (macOS) wants the "-" for standard input that GNU paste implies.
+          expected=$(tr ' ' '\n' <<< "$expected" | sort | paste -s -d ' ' -)
+          received=$(ls -A "$smoke/$NAME" | sort | paste -s -d ' ' -)
           if [[ "$received" != "$expected" ]]; then
             echo "::error::(archive contents): expected $expected | received: $received"
             exit 1
@@ -207,6 +225,23 @@ jobs:
               if [[ -n "$missing" ]]; then
                 echo "::error::($binary): expected every shared library found | received: $missing"
                 exit 1
+              fi
+            fi
+            if [[ "$TARGET" == *apple-darwin ]]; then
+              # A Mach-O of the wrong architecture would still be packaged under this name.
+              # lipo names the architecture arm64 where the target triple says aarch64.
+              expected_arch=${TARGET%%-*}
+              [[ "$expected_arch" == aarch64 ]] && expected_arch=arm64
+              architectures=$(lipo -archs "$program")
+              if [[ "$architectures" != "$expected_arch" ]]; then
+                echo "::error::($binary architecture): expected $expected_arch | received: $architectures"
+                exit 1
+              fi
+              # The x86-64 build is cross-compiled; the arm64 runner runs it only when
+              # Rosetta is installed. Otherwise the architecture check above is all there is.
+              if [[ "$expected_arch" == x86_64 ]] && ! arch -x86_64 /usr/bin/true 2> /dev/null; then
+                echo "::notice::($binary --version): skipped, no Rosetta to run x86_64 on this runner"
+                continue
               fi
             fi
             # chaveiro-wsl names its role after the version: "(listener)" or "(relay)".

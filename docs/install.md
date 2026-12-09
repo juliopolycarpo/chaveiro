@@ -10,11 +10,15 @@ build from source instead, see [Development](../README.md#development).
 | Windows, ARM64 | `chaveiro-<version>-aarch64-pc-windows-msvc.zip` |
 | Linux, x86-64 | `chaveiro-<version>-x86_64-unknown-linux-gnu.tar.gz` |
 | Linux, ARM64 | `chaveiro-<version>-aarch64-unknown-linux-gnu.tar.gz` |
+| macOS, Apple silicon | `chaveiro-<version>-aarch64-apple-darwin.tar.gz` |
+| macOS, Intel | `chaveiro-<version>-x86_64-apple-darwin.tar.gz` |
 
-There is no macOS archive yet. The code builds and its tests pass on macOS in CI, but it is
-not packaged, bundled, signed or notarized, and start at login and locking on screen lock
-are not implemented there. To try it, build from source with `cargo build --release` and run
-`chaveiro-agent` yourself.
+The macOS archives are experimental. The code builds and its tests pass on macOS in CI, and
+the archives hold the same five programs, but they are plain binaries: not bundled, not
+signed or notarized (see [macOS: Gatekeeper](#macos-gatekeeper)), and start at login and
+locking on screen lock are not implemented there. The window and the dialog have not been
+run under a real macOS login session. The Intel build is cross-compiled and its programs
+are not run in CI. If anything misbehaves, build from source with `cargo build --release`.
 
 Each archive holds one directory with the five programs, `LICENSE`, `README.md` and
 `THIRD-PARTY-LICENSES.txt`, the licences of the libraries built into them:
@@ -62,6 +66,23 @@ do not inherit it:
 Unblock-File chaveiro-0.1.0-x86_64-pc-windows-msvc.zip
 ```
 
+### macOS: Gatekeeper
+
+The programs are not signed or notarized, so Gatekeeper blocks a downloaded one on its
+first start. A browser marks its downloads with the `com.apple.quarantine` attribute; `gh
+release download` does not, and an archive fetched that way needs none of this. After the
+checks above, either clear the mark on the archive before unpacking it, so the programs do
+not inherit it:
+
+```sh
+xattr -d com.apple.quarantine chaveiro-0.1.0-aarch64-apple-darwin.tar.gz
+```
+
+or clear it on the unpacked programs with `xattr -dr com.apple.quarantine <directory>`.
+The alternative is to try to open each program once, then choose Open Anyway in System
+Settings, Privacy & Security; for a program with a window, right-click it in Finder and
+choose Open.
+
 ## Put the programs in place
 
 Keep the five programs together in one directory: the agent starts the dialog and the
@@ -74,6 +95,9 @@ On Linux, `~/.local/bin` is on the `PATH` of most distributions:
 tar -xzf chaveiro-0.1.0-x86_64-unknown-linux-gnu.tar.gz
 install -m 0755 chaveiro-0.1.0-x86_64-unknown-linux-gnu/chaveiro* ~/.local/bin/
 ```
+
+On macOS, the same with the macOS archive, in a directory on your `PATH` such as
+`~/.local/bin` (create it first if needed).
 
 On Windows, a directory of your own such as `%LOCALAPPDATA%\Programs\chaveiro`, added to
 your user `PATH`:

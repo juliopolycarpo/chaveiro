@@ -600,15 +600,12 @@ mod tests {
 
     /// The access list and integrity label of the object behind `handle`, as SDDL.
     fn access_and_label_of(handle: &OwnedHandle) -> String {
-        use windows_sys::Win32::Security::Authorization::{
-            ConvertSecurityDescriptorToStringSecurityDescriptorW, GetSecurityInfo, SDDL_REVISION_1,
-            SE_KERNEL_OBJECT,
-        };
+        use windows_sys::Win32::Security::Authorization::{GetSecurityInfo, SE_KERNEL_OBJECT};
         use windows_sys::Win32::Security::{
             DACL_SECURITY_INFORMATION, LABEL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR,
         };
 
-        use crate::win32::{LocalAllocation, from_wide_nul};
+        use crate::win32::LocalAllocation;
 
         let parts = DACL_SECURITY_INFORMATION | LABEL_SECURITY_INFORMATION;
         let mut descriptor: PSECURITY_DESCRIPTOR = ptr::null_mut();
@@ -627,6 +624,23 @@ mod tests {
         };
         assert_eq!(status, 0, "(GetSecurityInfo): expected success | received: {status}");
         let _descriptor = LocalAllocation(descriptor);
+        access_and_label_sddl(descriptor)
+    }
+
+    /// The access list and integrity label of `descriptor`, as SDDL. Windows writes
+    /// well-known SIDs as aliases here (the built-in Administrator is `LA`), so an expected
+    /// value has to go through this same conversion to compare.
+    fn access_and_label_sddl(
+        descriptor: windows_sys::Win32::Security::PSECURITY_DESCRIPTOR,
+    ) -> String {
+        use windows_sys::Win32::Security::Authorization::{
+            ConvertSecurityDescriptorToStringSecurityDescriptorW, SDDL_REVISION_1,
+        };
+        use windows_sys::Win32::Security::{DACL_SECURITY_INFORMATION, LABEL_SECURITY_INFORMATION};
+
+        use crate::win32::{LocalAllocation, from_wide_nul};
+
+        let parts = DACL_SECURITY_INFORMATION | LABEL_SECURITY_INFORMATION;
         let mut text: *mut u16 = ptr::null_mut();
         // SAFETY: the descriptor is valid and `text` is a writable slot.
         let ok = unsafe {
@@ -651,11 +665,29 @@ mod tests {
     fn a_named_mutex_admits_the_user_at_medium_integrity_and_nobody_else() {
         let mutex = NamedMutex::open_for_user(&unique_mutex_name("access")).unwrap();
         let sid = CurrentUser::query().unwrap().sid_string().unwrap();
+        // 0x1f0001 is MUTEX_ALL_ACCESS; the system marks the label auto-inherited (AI).
+        let expected =
+            SecurityDescriptor::from_sddl(&format!("D:P(A;;0x1f0001;;;{sid})S:AI(ML;;NW;;;ME)"))
+                .unwrap();
         assert_eq!(
             access_and_label_of(&mutex.handle),
-            // 0x1f0001 is MUTEX_ALL_ACCESS; the system marks the label auto-inherited (AI).
-            format!("D:P(A;;0x1f0001;;;{sid})S:AI(ML;;NW;;;ME)")
+            access_and_label_sddl(expected.as_raw()),
+            "(mutex descriptor): expected full access for {sid} only, at medium integrity"
         );
+    }
+
+    /// The comparison above must hold for a user Windows writes as an alias, as on CI,
+    /// where the tests run as the built-in Administrator.
+    #[test]
+    fn a_descriptor_naming_an_aliased_sid_reads_back_as_its_alias() {
+        // `LA` is RID 500 in the machine's own domain: the current user's SID with its
+        // last part replaced (the tests run as a local account).
+        let sid = CurrentUser::query().unwrap().sid_string().unwrap();
+        let (domain, _) = sid.rsplit_once('-').unwrap();
+        let administrator = format!("{domain}-500");
+        let descriptor =
+            SecurityDescriptor::from_sddl(&format!("D:P(A;;0x1f0001;;;{administrator})")).unwrap();
+        assert_eq!(access_and_label_sddl(descriptor.as_raw()), "D:P(A;;0x1f0001;;;LA)");
     }
 
     #[test]

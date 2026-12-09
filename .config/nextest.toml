@@ -12,6 +12,13 @@ credential-manager = { max-threads = 1 }
 filter = 'package(chaveiro-platform) & test(/credential_manager|default_store/)'
 test-group = 'credential-manager'
 
+# Each test here starts a daemon with the real vault client, which keeps its tokens in
+# Credential Manager on Windows: run in parallel, a lost write reads back as a lost
+# session or API key (issue #39).
+[[profile.default.overrides]]
+filter = 'package(chaveiro-agent) & binary(vaultwarden)'
+test-group = 'credential-manager'
+
 # The official-client test starts a container per CLI call and takes over a minute.
 [[profile.default.overrides]]
 filter = 'test(the_official_client_and_chaveiro_read_each_others_items)'

@@ -7,9 +7,9 @@ version = "0.1.0"
 edition = "2024"
 rust-version = "1.100"
 repository = "https://github.com/juliopolycarpo/chaveiro"
-# The app is GPL. The four reusable crates (chaveiro-peercred, chaveiro-prompt-proto,
-# chaveiro-session, chaveiro-ssh-parse) override this with "MIT OR Apache-2.0";
-# deny.toml enforces the boundary.
+# The app is GPL. The five reusable crates (chaveiro-passgen, chaveiro-peercred,
+# chaveiro-prompt-proto, chaveiro-session, chaveiro-ssh-parse) override this with
+# "MIT OR Apache-2.0"; deny.toml enforces the boundary.
 license = "GPL-3.0-or-later"
 
 [workspace.lints.rust]
@@ -35,7 +35,8 @@ multiple_unsafe_ops_per_block = "warn"
 [workspace.dependencies]
 # Workspace crates.
 chaveiro-core = { path = "crates/chaveiro-core", version = "0.1.0" }
-chaveiro-peercred = { path = "crates/chaveiro-peercred", version = "0.1.0" }
+chaveiro-passgen = { path = "crates/chaveiro-passgen", version = "0.1.0" }
+chaveiro-peercred ={ path = "crates/chaveiro-peercred", version = "0.1.0" }
 chaveiro-platform = { path = "crates/chaveiro-platform", version = "0.1.0" }
 chaveiro-prompt-proto = { path = "crates/chaveiro-prompt-proto", version = "0.1.0" }
 chaveiro-proto = { path = "crates/chaveiro-proto", version = "0.1.0" }

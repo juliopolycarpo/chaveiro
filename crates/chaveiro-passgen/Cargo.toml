@@ -1,0 +1,18 @@
+[package]
+name = "chaveiro-passgen"
+description = "Uniform random passwords from character classes, compatible with Bitwarden's password rules"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+license = "MIT OR Apache-2.0"
+readme = "README.md"
+keywords = ["password", "generator", "bitwarden", "random"]
+categories = ["cryptography", "authentication"]
+
+[dependencies]
+rand_core = { workspace = true }
+zeroize = { workspace = true }
+
+[lints]
+workspace = true

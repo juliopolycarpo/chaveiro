@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: MIT OR Apache-2.0
 
 //! Random passwords from character classes.
 //!
@@ -14,7 +14,40 @@
 //! the same rules there.
 //!
 //! There is no passphrase mode: the word list Bitwarden uses (EFF's long list) is not in
-//! the dependency tree, and its CC BY 3.0 licence does not sit well inside a GPL crate.
+//! the dependency tree, and its CC BY 3.0 licence would add attribution terms to
+//! every program that links this crate.
+//!
+//! The crate depends only on `rand_core` and `zeroize`: the caller brings the RNG, which
+//! should be the operating system's.
+//!
+//! ```
+//! use chaveiro_passgen::{PasswordRules, generate_password};
+//! # struct Counter(u32);
+//! # impl rand_core::TryRng for Counter {
+//! #     type Error = core::convert::Infallible;
+//! #     fn try_next_u32(&mut self) -> Result<u32, Self::Error> {
+//! #         self.0 = self.0.wrapping_mul(2_654_435_761).wrapping_add(1);
+//! #         Ok(self.0)
+//! #     }
+//! #     fn try_next_u64(&mut self) -> Result<u64, Self::Error> {
+//! #         Ok(u64::from(self.try_next_u32()?))
+//! #     }
+//! #     fn try_fill_bytes(&mut self, bytes: &mut [u8]) -> Result<(), Self::Error> {
+//! #         bytes.iter_mut().for_each(|byte| *byte = 0);
+//! #         Ok(())
+//! #     }
+//! # }
+//! # impl rand_core::TryCryptoRng for Counter {}
+//! # let mut rng = Counter(1);
+//! // `rng` is the operating system's RNG, e.g. `rand_core::UnwrapErr(getrandom::SysRng)`.
+//! let rules = PasswordRules { length: 24, ..PasswordRules::default() };
+//! let password = generate_password(&rules, &mut rng)?;
+//! assert_eq!(password.len(), 24);
+//! # Ok::<(), chaveiro_passgen::GeneratorError>(())
+//! ```
+
+#[cfg(test)]
+mod test_rng;
 
 use std::fmt;
 
@@ -154,7 +187,7 @@ pub(crate) fn uniform_below(bound: u32, rng: &mut impl CryptoRng) -> u32 {
 }
 
 /// A random password that follows `rules`, from `rng`, which should be the operating
-/// system's ([`crate::account::system_rng`]).
+/// system's.
 ///
 /// # Errors
 /// [`GeneratorError`] for rules no password can meet.
@@ -185,7 +218,7 @@ pub fn generate_password(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::crypto::test_rng::{HashRng, ScriptedRng};
+    use crate::test_rng::{ScriptedRng, SeededRng};
 
     fn rules(length: usize) -> PasswordRules {
         PasswordRules { length, ..PasswordRules::default() }
@@ -193,7 +226,7 @@ mod tests {
 
     #[test]
     fn passwords_have_the_length_and_every_chosen_class() {
-        let mut rng = HashRng::new(1);
+        let mut rng = SeededRng::new(1);
         for length in [4, 5, 20, MAX_PASSWORD_LENGTH] {
             for _ in 0..50 {
                 let password = generate_password(&rules(length), &mut rng).unwrap();
@@ -211,7 +244,7 @@ mod tests {
 
     #[test]
     fn unchosen_and_ambiguous_characters_are_left_out() {
-        let mut rng = HashRng::new(2);
+        let mut rng = SeededRng::new(2);
         let digits_only = PasswordRules {
             length: 30,
             lowercase: false,
@@ -235,7 +268,7 @@ mod tests {
 
     #[test]
     fn impossible_rules_are_refused_with_the_value() {
-        let mut rng = HashRng::new(3);
+        let mut rng = SeededRng::new(3);
         let none = PasswordRules {
             lowercase: false,
             uppercase: false,
@@ -270,7 +303,7 @@ mod tests {
         let mut script = limit.to_le_bytes().to_vec();
         script.extend_from_slice(&(limit - 1).to_le_bytes());
         assert_eq!(uniform_below(10, &mut ScriptedRng::new(&script)), (limit - 1) % 10);
-        assert_eq!(uniform_below(1, &mut HashRng::new(4)), 0);
+        assert_eq!(uniform_below(1, &mut SeededRng::new(4)), 0);
     }
 
     /// Deterministic chi-square check: 20 000 lowercase characters from a seeded RNG
@@ -279,7 +312,7 @@ mod tests {
     /// fixed, so the test cannot flake.
     #[test]
     fn characters_are_spread_uniformly() {
-        let mut rng = HashRng::new(5);
+        let mut rng = SeededRng::new(5);
         let lowercase = PasswordRules {
             length: 100,
             uppercase: false,

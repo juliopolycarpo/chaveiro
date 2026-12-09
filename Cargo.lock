@@ -884,6 +884,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "chaveiro-passgen"
+version = "0.1.0"
+dependencies = [
+ "rand_core",
+ "zeroize",
+]
+
+[[package]]
 name = "chaveiro-peercred"
 version = "0.1.0"
 dependencies = [
@@ -968,6 +976,7 @@ dependencies = [
  "base64",
  "cbc",
  "chaveiro-core",
+ "chaveiro-passgen",
  "getrandom 0.4.4",
  "hkdf",
  "hmac",

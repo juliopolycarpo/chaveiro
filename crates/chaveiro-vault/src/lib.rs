@@ -13,12 +13,14 @@
 
 //! - [`account`]: login, offline unlock, sync and logout of one account, with an offline
 //!   cache and a token store.
-//! - [`generator`]: random passwords from character classes.
+//! - [`generator`]: random passwords from character classes, re-exported from
+//!   `chaveiro-passgen` so a client that only generates passwords can skip this crate.
 
 #![forbid(unsafe_code)]
 
 pub mod account;
 pub mod api;
 pub mod crypto;
-pub mod generator;
 pub mod model;
+
+pub use chaveiro_passgen as generator;

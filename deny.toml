@@ -20,7 +20,7 @@ ignore = []
 version = 2
 confidence-threshold = 0.93
 # Permissive licences any crate in the graph may carry. Copyleft is not in this list on
-# purpose: it enters only through the named exceptions below, so one of the four reusable
+# purpose: it enters only through the named exceptions below, so one of the five reusable
 # crates can never pick up a GPL licence or a GPL-only dependency by accident.
 allow = [
     "MIT",

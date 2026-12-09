@@ -498,7 +498,12 @@ component UnlockedVault inherits VerticalLayout {
 
         search := LineEdit {
             horizontal-stretch: 1;
-            placeholder-text: App.item-count == 1 ? "Search 1 item   Ctrl+F" : "Search \{App.item-count} items   Ctrl+F";
+            // The shortcut hint shows only where the box has room for it whole: a cut
+            // "Ctrl+" reads as a mistake. The shortcut is in the docs either way. The
+            // test is on the list's width, which the window sets: the box's own width
+            // follows its placeholder, and reading it here is a binding loop.
+            property <string> items: App.item-count == 1 ? "Search 1 item" : "Search \{App.item-count} items";
+            placeholder-text: root.list-width >= 300px ? self.items + "   Ctrl+F" : self.items;
             accessible-label: "Search the vault";
             edited(text) => {
                 Actions.search(text);

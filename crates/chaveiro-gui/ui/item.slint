@@ -16,7 +16,8 @@ import { Theme } from "@chaveiro/theme.slint";
 import { Actions, App, ItemField } from "globals.slint";
 import { EditorCheck, Setting } from "policy.slint";
 import { FlatButton, Icons } from "widgets.slint";
-import { FormFooter, FormLine, SecretLine } from "login.slint";
+import { FormFooter, SecretLine } from "login.slint";
+import { CustomFields, FormLine } from "form.slint";
 
 // One field: a heading when it opens a group, its label, its input, and the hint of its
 // check.
@@ -185,6 +186,10 @@ export component ItemForm inherits Rectangle {
 
                     for field in App.item-fields: ItemFieldLine {
                         field: field;
+                        enabled: root.open-for-edits;
+                    }
+
+                    CustomFields {
                         enabled: root.open-for-edits;
                     }
                 }

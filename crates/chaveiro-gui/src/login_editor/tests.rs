@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-use chaveiro_proto::VaultFieldSummary;
+use chaveiro_proto::{VaultFieldKind, VaultFieldSummary};
 
 use super::*;
 
@@ -44,10 +44,10 @@ fn a_new_login_saves_what_was_typed_and_drops_empty_values() {
         LoginEdit::Uri(0, "https://code.example".into()),
         LoginEdit::AddUri,
         LoginEdit::Secret(SecretSlot::Password, "pw".into()),
-        LoginEdit::AddCustom,
-        LoginEdit::CustomName(0, "PIN".into()),
-        LoginEdit::CustomValue(0, "4321".into()),
-        LoginEdit::CustomKind(0, 1),
+        LoginEdit::Custom(CustomEdit::Add),
+        LoginEdit::Custom(CustomEdit::Name(0, "PIN".into())),
+        LoginEdit::Custom(CustomEdit::Value(0, "4321".into())),
+        LoginEdit::Custom(CustomEdit::Kind(0, 1)),
         LoginEdit::Favorite(true),
     ] {
         editor.apply(edit);
@@ -91,7 +91,7 @@ fn an_edit_sends_only_what_changed() {
     let mut editor = edited();
     editor.apply(LoginEdit::Name("GitHub personal".into()));
     editor.apply(LoginEdit::Secret(SecretSlot::Password, "new".into()));
-    editor.apply(LoginEdit::CustomValue(0, "9999".into()));
+    editor.apply(LoginEdit::Custom(CustomEdit::Value(0, "9999".into())));
     assert_eq!(editor.view().summary, "Save changes to: name, password and PIN.");
     let changes = changes_of(&mut editor);
     assert_eq!(changes.name.as_deref(), Some("GitHub personal"));
@@ -144,9 +144,9 @@ fn an_edit_shows_every_listed_field_with_its_kind_and_keeps_a_linked_one_read_on
     assert_eq!(states, [("Unchanged", true), ("On", false), ("Off", false)]);
 
     // Nothing typed into a linked field counts, and the checkbox is sent only once set.
-    editor.apply(LoginEdit::CustomValue(3, "x".into()));
+    editor.apply(LoginEdit::Custom(CustomEdit::Value(3, "x".into())));
     assert!(!editor.view().can_save, "(linked field typed into): expected nothing to save");
-    editor.apply(LoginEdit::CustomCheck(2, 2));
+    editor.apply(LoginEdit::Custom(CustomEdit::Check(2, 2)));
     let changes = changes_of(&mut editor);
     let sent: Vec<(&str, &str, Option<bool>)> = changes
         .fields
@@ -159,10 +159,10 @@ fn an_edit_shows_every_listed_field_with_its_kind_and_keeps_a_linked_one_read_on
 #[test]
 fn a_linked_field_cannot_be_removed_and_the_rest_of_the_draft_still_saves() {
     let mut editor = LoginEditor::edit(&github_with_kinds()).expect("(GitHub): a login");
-    editor.apply(LoginEdit::RemoveCustom(3));
+    editor.apply(LoginEdit::Custom(CustomEdit::Remove(3)));
     let names: Vec<String> = editor.view().custom.iter().map(|field| field.name.clone()).collect();
     assert_eq!(names, ["PIN", "Note", "2FA on", "Alias"], "(Remove on Alias): expected it kept");
-    editor.apply(LoginEdit::RemoveCustom(1));
+    editor.apply(LoginEdit::Custom(CustomEdit::Remove(1)));
     let changes = changes_of(&mut editor);
     assert_eq!(changes.remove_fields, ["Note"], "(Remove on Note): expected only Note removed");
 }
@@ -178,8 +178,8 @@ fn an_item_with_two_fields_of_one_name_can_be_edited_but_a_new_field_needs_its_o
     let view = editor.view();
     assert!(view.problems.is_empty() && view.can_save, "(two Note fields held): {view:?}");
 
-    editor.apply(LoginEdit::AddCustom);
-    editor.apply(LoginEdit::CustomName(5, "PIN".into()));
+    editor.apply(LoginEdit::Custom(CustomEdit::Add));
+    editor.apply(LoginEdit::Custom(CustomEdit::Name(5, "PIN".into())));
     let problems = editor.view().problems;
     assert!(
         problems.contains("(custom field 6): expected a name of its own | received: \"PIN\""),
@@ -190,20 +190,20 @@ fn an_item_with_two_fields_of_one_name_can_be_edited_but_a_new_field_needs_its_o
 #[test]
 fn a_new_checkbox_is_offered_only_by_an_agent_that_takes_kinds_and_sent_as_one() {
     let mut older = LoginEditor::new_login();
-    older.apply(LoginEdit::AddCustom);
+    older.apply(LoginEdit::Custom(CustomEdit::Add));
     let labels = |editor: &LoginEditor| -> Vec<String> {
         editor.view().custom[0].kinds.iter().map(|kind| kind.label.clone()).collect()
     };
     assert_eq!(labels(&older), ["Text", "Hidden"], "(older agent): expected no checkbox");
-    older.apply(LoginEdit::CustomKind(0, 2));
+    older.apply(LoginEdit::Custom(CustomEdit::Kind(0, 2)));
     assert!(!older.view().custom[0].checkbox, "(older agent): a third kind is not there");
 
     let mut editor = LoginEditor::new_login().taking_kinds(true);
     for edit in [
         LoginEdit::Name("Mail".into()),
-        LoginEdit::AddCustom,
-        LoginEdit::CustomName(0, "Recovery set".into()),
-        LoginEdit::CustomKind(0, 2),
+        LoginEdit::Custom(CustomEdit::Add),
+        LoginEdit::Custom(CustomEdit::Name(0, "Recovery set".into())),
+        LoginEdit::Custom(CustomEdit::Kind(0, 2)),
     ] {
         editor.apply(edit);
     }
@@ -213,7 +213,7 @@ fn a_new_checkbox_is_offered_only_by_an_agent_that_takes_kinds_and_sent_as_one()
         field.states.iter().map(|s| (s.label.as_str(), s.selected)).collect();
     assert!(field.checkbox && field.kinds[2].selected);
     assert_eq!(states, [("Off", true), ("On", false)], "(new checkbox): expected it to start off");
-    editor.apply(LoginEdit::CustomCheck(0, 1));
+    editor.apply(LoginEdit::Custom(CustomEdit::Check(0, 1)));
     let Some(ItemWrite::Create(login)) = editor.save(1) else {
         panic!("(save): expected a new login");
     };
@@ -244,7 +244,7 @@ fn typing_then_erasing_a_secret_keeps_it_and_remove_clears_it() {
 fn removing_websites_and_custom_fields_is_a_change() {
     let mut editor = edited();
     editor.apply(LoginEdit::RemoveUri(0));
-    editor.apply(LoginEdit::RemoveCustom(0));
+    editor.apply(LoginEdit::Custom(CustomEdit::Remove(0)));
     assert_eq!(editor.view().uris, [String::new()], "(websites): expected one empty input left");
     let changes = changes_of(&mut editor);
     assert_eq!(changes.uris, Some(Vec::new()));
@@ -260,12 +260,12 @@ fn problems_name_the_field_and_block_save() {
 
     let mut editor = LoginEditor::new_login();
     editor.apply(LoginEdit::Name("Mail".into()));
-    editor.apply(LoginEdit::AddCustom);
-    editor.apply(LoginEdit::CustomValue(0, "v".into()));
-    editor.apply(LoginEdit::AddCustom);
-    editor.apply(LoginEdit::CustomName(1, "PIN".into()));
-    editor.apply(LoginEdit::AddCustom);
-    editor.apply(LoginEdit::CustomName(2, "PIN".into()));
+    editor.apply(LoginEdit::Custom(CustomEdit::Add));
+    editor.apply(LoginEdit::Custom(CustomEdit::Value(0, "v".into())));
+    editor.apply(LoginEdit::Custom(CustomEdit::Add));
+    editor.apply(LoginEdit::Custom(CustomEdit::Name(1, "PIN".into())));
+    editor.apply(LoginEdit::Custom(CustomEdit::Add));
+    editor.apply(LoginEdit::Custom(CustomEdit::Name(2, "PIN".into())));
     let problems = editor.view().problems;
     assert!(problems.contains("(custom field 1): expected a name"), "{problems}");
     assert!(problems.contains("(custom field 3): expected a name of its own"), "{problems}");
@@ -350,7 +350,7 @@ const NARROW_WIDE_ROW: usize = 31;
 #[test]
 fn every_placeholder_fits_its_input_at_the_narrowest_window() {
     let mut new = LoginEditor::new_login();
-    new.apply(LoginEdit::AddCustom);
+    new.apply(LoginEdit::Custom(CustomEdit::Add));
     let mut cleared = edited();
     cleared.apply(LoginEdit::ClearSecret(SecretSlot::Password));
     let kinds = LoginEditor::edit(&github_with_kinds()).expect("(GitHub): a login");
@@ -394,12 +394,13 @@ fn the_windows_callback_names_read_as_edits() {
     );
     assert_eq!(LoginEdit::toggled("show-password", 0, true), Some(LoginEdit::ShowPassword(true)));
     assert_eq!(LoginEdit::toggled("colour", 0, true), None);
-    assert_eq!(LoginEdit::chosen("custom-kind", 1, 2), Some(LoginEdit::CustomKind(1, 2)));
-    assert_eq!(LoginEdit::chosen("custom-check", 0, 1), Some(LoginEdit::CustomCheck(0, 1)));
-    assert_eq!(LoginEdit::chosen("custom-kind", -1, 0), None, "(negative index)");
-    assert_eq!(LoginEdit::chosen("colour", 0, 0), None);
+    assert_eq!(
+        LoginEdit::typed("custom-value", 1, "x".into()),
+        Some(LoginEdit::Custom(CustomEdit::Value(1, "x".into())))
+    );
     assert_eq!(LoginEdit::row("uri", None), Some(LoginEdit::AddUri));
-    assert_eq!(LoginEdit::row("custom", Some(1)), Some(LoginEdit::RemoveCustom(1)));
-    assert_eq!(LoginEdit::row("custom", Some(-1)), None, "(negative index): expected none");
+    assert_eq!(LoginEdit::row("uri", Some(1)), Some(LoginEdit::RemoveUri(1)));
+    assert_eq!(LoginEdit::row("uri", Some(-1)), None, "(negative index): expected none");
+    assert_eq!(LoginEdit::row("custom", None), None, "(custom): the model routes it");
     assert_eq!(SecretSlot::named("notes"), Some(SecretSlot::Notes));
 }

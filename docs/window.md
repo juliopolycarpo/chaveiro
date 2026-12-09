@@ -186,6 +186,11 @@ choose another. An agent older than these lists carries none of them: with it, o
 brand shows (from "Visa, \*1234"), and the rest read "Unchanged" and are kept unless you
 type a new value.
 
+Under the fields of its kind, each form has the login form's **Custom fields**, which work
+the same way: **Add a field**, a name, a kind and a value for a new one, a value or On and
+Off over "Unchanged" for one the item has, and the **×** to remove one. A linked field,
+which another client can put on a card or an identity, is listed only.
+
 An agent that does not list a kind's requests leaves it out of the menu; one older than all
 of them leaves Login alone, and edits and trashes only logins and SSH keys.
 

@@ -21,6 +21,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use chaveiro_gui::activity::ActivityFilter;
 use chaveiro_gui::arguments::{self, Invocation, Scheme, TrayRequest};
 use chaveiro_gui::clipboard::SystemClipboard;
+use chaveiro_gui::custom_fields::CustomFieldView;
 use chaveiro_gui::daemon::{ControlDaemon, Daemon, Withdrawal};
 use chaveiro_gui::fields::FieldLook;
 #[cfg(feature = "fixtures")]
@@ -307,11 +308,16 @@ fn connect_login_actions(actions: &Actions<'_>) {
             })
         });
     });
+    // The custom fields are in both forms: the model sends these to the open one.
     actions.on_form_choose(move |what, index, choice| {
-        edit(LoginEdit::chosen(&what, index, choice));
+        with_shell(|shell| shell.update(|model, _| model.form_choose(&what, index, choice)));
     });
-    actions.on_form_add(move |what| edit(LoginEdit::row(&what, None)));
-    actions.on_form_remove(move |what, index| edit(LoginEdit::row(&what, Some(index))));
+    actions.on_form_add(move |what| {
+        with_shell(|shell| shell.update(|model, _| model.form_row(&what, None)));
+    });
+    actions.on_form_remove(move |what, index| {
+        with_shell(|shell| shell.update(|model, _| model.form_row(&what, Some(index))));
+    });
     actions.on_form_clear(move |what| edit(SecretSlot::named(&what).map(LoginEdit::ClearSecret)));
     actions.on_generator_length(move |length| {
         edit(u32::try_from(length).ok().map(LoginEdit::GeneratorLength));
@@ -586,6 +592,8 @@ struct Shell {
     login_form: LoginFormRows,
     /// The list of the item form, kept for the same reason.
     item_form: ItemFormRows,
+    /// The custom fields of whichever form is open, kept for the same reason.
+    custom_fields: CustomFieldRows,
     /// The list of the new key's form, kept for the same reason.
     new_key: NewKeyRows,
     /// The window was closed; the process waits for the clipboard to be cleared.
@@ -627,6 +635,7 @@ impl Shell {
             editor: EditorRows::default(),
             login_form: LoginFormRows::default(),
             item_form: ItemFormRows::default(),
+            custom_fields: CustomFieldRows::default(),
             new_key: NewKeyRows::default(),
             closing: Cell::new(false),
             presence: Cell::new(TrayPresence::Off),
@@ -707,6 +716,7 @@ impl Shell {
         self.editor.attach(&app);
         self.login_form.attach(&app);
         self.item_form.attach(&app);
+        self.custom_fields.attach(&app);
         self.new_key.attach(&app);
     }
 
@@ -981,6 +991,9 @@ impl Shell {
         // form, when it is the one open, says otherwise after it.
         self.login_form.show(&app, vault.editor.as_ref());
         self.item_form.show(&app, vault.item_editor.as_ref());
+        let login_fields = vault.editor.as_ref().map(|form| form.custom.as_slice());
+        let item_fields = vault.item_editor.as_ref().map(|form| form.custom.as_slice());
+        self.custom_fields.show(login_fields.or(item_fields).unwrap_or_default());
         app.set_form_open(vault.editor.is_some() || vault.item_editor.is_some());
 
         let keys = &view.keys;
@@ -1257,11 +1270,6 @@ impl EditorRows {
 #[derive(Default)]
 struct LoginFormRows {
     uris: Rc<VecModel<SharedString>>,
-    custom: Rc<VecModel<ui::CustomRow>>,
-    /// The kinds and the checkbox states of each custom field, by row. The same lists
-    /// stay from one frame to the next, changed in place, so a row whose choice changed
-    /// keeps its segments, and the one with the keyboard keeps it.
-    custom_choices: RefCell<Vec<(ChoiceRows, ChoiceRows)>>,
     classes: Rc<VecModel<ui::Choice>>,
     /// The form was on screen at the last refresh: its properties are to be emptied once
     /// it closes.
@@ -1355,6 +1363,58 @@ impl ItemFormRows {
 
 type ChoiceRows = Rc<VecModel<ui::Choice>>;
 
+/// The custom fields of the open form, the login form's or the item form's: one list,
+/// since one form is open at a time.
+#[derive(Default)]
+struct CustomFieldRows {
+    rows: Rc<VecModel<ui::CustomRow>>,
+    /// The kinds and the checkbox states of each field, by row. The same lists stay from
+    /// one frame to the next, changed in place, so a row whose choice changed keeps its
+    /// segments, and the one with the keyboard keeps it.
+    choices: RefCell<Vec<(ChoiceRows, ChoiceRows)>>,
+}
+
+impl CustomFieldRows {
+    fn attach(&self, app: &App<'_>) {
+        app.set_form_custom(ModelRc::from(
+            Rc::clone(&self.rows) as Rc<dyn Model<Data = ui::CustomRow>>
+        ));
+    }
+
+    /// Shows `fields`; none once the form closes, so no typed value stays behind.
+    fn show(&self, fields: &[CustomFieldView]) {
+        let rows = {
+            let mut lists = self.choices.borrow_mut();
+            lists.resize_with(fields.len(), Default::default);
+            fields
+                .iter()
+                .zip(lists.iter())
+                .map(|(field, (kinds, states))| {
+                    sync_rows(kinds, field.kinds.iter().map(choice).collect());
+                    sync_rows(states, field.states.iter().map(choice).collect());
+                    ui::CustomRow {
+                        name: field.name.as_str().into(),
+                        value: field.value.as_str().into(),
+                        placeholder: field.placeholder.as_str().into(),
+                        existing: field.existing,
+                        hidden: field.hidden,
+                        kind_label: field.kind_label.as_str().into(),
+                        kinds: ModelRc::from(
+                            Rc::clone(kinds) as Rc<dyn Model<Data = ui::Choice>>
+                        ),
+                        checkbox: field.checkbox,
+                        states: ModelRc::from(
+                            Rc::clone(states) as Rc<dyn Model<Data = ui::Choice>>
+                        ),
+                        read_only: field.read_only,
+                    }
+                })
+                .collect()
+        };
+        sync_rows(&self.rows, rows);
+    }
+}
+
 /// The list of the new key's form.
 #[derive(Default)]
 struct NewKeyRows {
@@ -1420,9 +1480,6 @@ impl LoginFormRows {
         app.set_form_uris(ModelRc::from(
             Rc::clone(&self.uris) as Rc<dyn Model<Data = SharedString>>
         ));
-        app.set_form_custom(ModelRc::from(
-            Rc::clone(&self.custom) as Rc<dyn Model<Data = ui::CustomRow>>
-        ));
         app.set_generator_classes(ModelRc::from(
             Rc::clone(&self.classes) as Rc<dyn Model<Data = ui::Choice>>
         ));
@@ -1439,7 +1496,6 @@ impl LoginFormRows {
                 app.set_form_name(SharedString::new());
                 app.set_form_username(SharedString::new());
                 sync_rows(&self.uris, Vec::new());
-                sync_rows(&self.custom, Vec::new());
             }
             app.set_form_waiting(false);
             return;
@@ -1460,35 +1516,6 @@ impl LoginFormRows {
         write_back(app.get_form_totp(), totp, &|text| app.set_form_totp(text));
         write_back(app.get_form_notes(), notes, &|text| app.set_form_notes(text));
         sync_rows(&self.uris, form.uris.iter().map(|uri| uri.as_str().into()).collect());
-        let rows = {
-            let mut lists = self.custom_choices.borrow_mut();
-            lists.resize_with(form.custom.len(), Default::default);
-            form.custom
-                .iter()
-                .zip(lists.iter())
-                .map(|(field, (kinds, states))| {
-                    sync_rows(kinds, field.kinds.iter().map(choice).collect());
-                    sync_rows(states, field.states.iter().map(choice).collect());
-                    ui::CustomRow {
-                        name: field.name.as_str().into(),
-                        value: field.value.as_str().into(),
-                        placeholder: field.placeholder.as_str().into(),
-                        existing: field.existing,
-                        hidden: field.hidden,
-                        kind_label: field.kind_label.as_str().into(),
-                        kinds: ModelRc::from(
-                            Rc::clone(kinds) as Rc<dyn Model<Data = ui::Choice>>
-                        ),
-                        checkbox: field.checkbox,
-                        states: ModelRc::from(
-                            Rc::clone(states) as Rc<dyn Model<Data = ui::Choice>>
-                        ),
-                        read_only: field.read_only,
-                    }
-                })
-                .collect()
-        };
-        sync_rows(&self.custom, rows);
         sync_rows(&self.classes, form.generator_classes.iter().map(choice).collect());
         let [password, totp, notes] = &form.secret_placeholders;
         app.set_form_password_placeholder(password.as_str().into());

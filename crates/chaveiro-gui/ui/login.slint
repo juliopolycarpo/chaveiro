@@ -11,27 +11,12 @@
 // a one-line input saves, Escape cancels (or withdraws while the dialog is up), Ctrl+G
 // opens the generator, and Space toggles a check or presses a button.
 
-import { LineEdit, Spinner, SpinBox, ScrollView, TextEdit } from "std-widgets.slint";
+import { Spinner, SpinBox, ScrollView, TextEdit } from "std-widgets.slint";
 import { Theme } from "@chaveiro/theme.slint";
-import { Actions, App, CustomRow, Tone } from "globals.slint";
-import { EditorCheck, Segment, Setting } from "policy.slint";
+import { Actions, App, Tone } from "globals.slint";
+import { EditorCheck, Setting } from "policy.slint";
 import { FlatButton, Icons, Tones } from "widgets.slint";
-
-// A one-line input of the form: Enter saves, and the keyboard's arrival scrolls it into
-// sight.
-export component FormLine inherits LineEdit {
-    horizontal-stretch: 1;
-    // Below the stock minimum, so two inputs and a button fit one row at 800 px.
-    min-width: 64px;
-    accepted => {
-        Actions.form-save();
-    }
-    changed has-focus => {
-        if (self.has-focus) {
-            self.ensure-visible(ScrollBehavior.instant);
-        }
-    }
-}
+import { CustomFields, FormLine } from "form.slint";
 
 // A secret's input, with Remove when the item holds one.
 export component SecretLine inherits HorizontalLayout {
@@ -144,95 +129,6 @@ component GeneratorPanel inherits Rectangle {
             color: Theme.danger;
             font-size: Theme.caption;
             wrap: word-wrap;
-        }
-    }
-}
-
-// One custom field: its name, its value (or a checkbox's state), its kind, and Remove. A
-// field of the item says its kind under it; a new one offers the kinds the agent takes.
-component CustomLine inherits VerticalLayout {
-    in property <CustomRow> field;
-    in property <int> index;
-    in property <bool> enabled;
-    spacing: Theme.gap-tight;
-
-    HorizontalLayout {
-        spacing: Theme.gap-tight;
-
-        FormLine {
-            horizontal-stretch: 1;
-            text: root.field.name;
-            // The name of a field the item has stays: the agent finds the field by it.
-            enabled: root.enabled && !root.field.existing;
-            placeholder-text: "Name";
-            accessible-label: "Name of custom field \{root.index + 1}";
-            edited(text) => {
-                Actions.form-text("custom-name", root.index, text);
-            }
-        }
-
-        if !root.field.checkbox: FormLine {
-            horizontal-stretch: 2;
-            text: root.field.value;
-            // A linked field shows another one and holds nothing to type.
-            enabled: root.enabled && !root.field.read-only;
-            placeholder-text: root.field.placeholder;
-            input-type: root.field.hidden ? InputType.password : InputType.text;
-            accessible-label: root.field.name == "" ? "Value of custom field \{root.index + 1}" : "Value of \{root.field.name}";
-            edited(text) => {
-                Actions.form-text("custom-value", root.index, text);
-            }
-        }
-
-        FlatButton {
-            icon: Icons.close;
-            label: "Remove";
-            show-label: false;
-            spoken: root.field.name == "" ? "Remove custom field \{root.index + 1}" : "Remove \{root.field.name}";
-            // A linked field is listed only: the agent would refuse to remove it.
-            enabled: root.enabled && !root.field.read-only;
-            clicked => {
-                Actions.form-remove("custom", root.index);
-            }
-        }
-    }
-
-    // A checkbox's value: on, off, or, for one of the item, as it is. On a line of its own,
-    // so the name keeps the width of the line above.
-    if root.field.checkbox: HorizontalLayout {
-        spacing: Theme.gap-tight;
-        accessible-role: groupbox;
-        accessible-label: root.field.name == "" ? "Custom field \{root.index + 1}" : root.field.name;
-        for state[choice] in root.field.states: Segment {
-            choice: state;
-            picked => {
-                Actions.form-choose("custom-check", root.index, choice);
-            }
-        }
-    }
-
-    if root.field.kind-label != "": Text {
-        text: root.field.read-only ? "\{root.field.kind-label} field: listed only; change it in the web vault." : "\{root.field.kind-label} field";
-        color: Theme.faint;
-        font-size: Theme.caption;
-        wrap: word-wrap;
-    }
-
-    if !root.field.existing: HorizontalLayout {
-        spacing: Theme.gap-tight;
-
-        Text {
-            text: "Kind";
-            color: Theme.muted;
-            font-size: Theme.caption;
-            vertical-alignment: center;
-        }
-
-        for kind[choice] in root.field.kinds: Segment {
-            choice: kind;
-            picked => {
-                Actions.form-choose("custom-kind", root.index, choice);
-            }
         }
     }
 }
@@ -565,27 +461,8 @@ export component LoginForm inherits Rectangle {
                         }
                     }
 
-                    Setting {
-                        title: "CUSTOM FIELDS";
-                        note: App.form-editing ? "A field the item has keeps its name and kind; type a value, or pick On or Off, to replace it." : "";
-
-                        for field[index] in App.form-custom: CustomLine {
-                            field: field;
-                            index: index;
-                            enabled: root.open-for-edits;
-                        }
-
-                        HorizontalLayout {
-                            alignment: start;
-                            FlatButton {
-                                icon: Icons.plus;
-                                label: "Add a field";
-                                enabled: root.open-for-edits;
-                                clicked => {
-                                    Actions.form-add("custom");
-                                }
-                            }
-                        }
+                    CustomFields {
+                        enabled: root.open-for-edits;
                     }
                 }
             }

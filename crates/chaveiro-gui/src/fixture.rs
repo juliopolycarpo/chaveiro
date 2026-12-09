@@ -366,6 +366,20 @@ fn filled_fields_of(item: &VaultItem, secrets: Option<&HashMap<String, String>>)
         .collect()
 }
 
+/// The fields of `item` that hold a value in `held`: those of its type, then the custom
+/// fields it lists.
+fn filled_with_custom(item: &VaultItem, held: &HashMap<String, String>) -> Vec<String> {
+    let mut filled = filled_fields_of(item, Some(held));
+    filled.extend(
+        item.custom_fields
+            .iter()
+            .flatten()
+            .filter(|field| held.contains_key(&field.name))
+            .map(|field| field.name.clone()),
+    );
+    filled
+}
+
 impl FixtureDaemon {
     /// Reads the scenario in `directory`.
     ///
@@ -441,19 +455,13 @@ impl FixtureDaemon {
                             })
                             .collect()
                     });
-                    if item.filled_fields.is_none() {
-                        let mut filled = filled_fields_of(item, Some(held));
-                        filled.extend(
-                            custom
-                                .iter()
-                                .filter(|field| held.contains_key(&field.name))
-                                .map(|field| field.name.clone()),
-                        );
-                        item.filled_fields = Some(filled);
-                    }
                     item.custom_fields = Some(custom);
-                } else if item.filled_fields.is_none() {
-                    item.filled_fields = Some(filled_fields_of(item, Some(held)));
+                } else {
+                    // Another kind lists the fields `items.json` gives it, and no others.
+                    item.custom_fields.get_or_insert_with(Vec::new);
+                }
+                if item.filled_fields.is_none() {
+                    item.filled_fields = Some(filled_with_custom(item, held));
                 }
             }
         }
@@ -1142,6 +1150,10 @@ struct TypedWrite {
     /// The values written, by the names the fixture keeps them under: a secret by its
     /// `vault-get` name, any other field by its name in the request. An empty one clears.
     values: Vec<(String, String)>,
+    /// The custom fields written, in the request's order.
+    fields: Vec<VaultCustomField>,
+    /// The custom fields an edit removes, by name.
+    remove_fields: Vec<String>,
     /// What changes, as the request's `touched` names it.
     touched: Vec<String>,
 }
@@ -1176,6 +1188,8 @@ impl TypedWrite {
             name: Some(note.name.clone()),
             favorite: Some(note.favorite),
             values: Self::values([("notes", note.notes.as_ref().map(SecretText::expose))]),
+            fields: note.fields.clone(),
+            remove_fields: Vec::new(),
             touched: Vec::new(),
         }
     }
@@ -1186,6 +1200,8 @@ impl TypedWrite {
             name: changes.name.clone(),
             favorite: changes.favorite,
             values: Self::values([("notes", changes.notes.as_ref().map(SecretText::expose))]),
+            fields: changes.fields.clone(),
+            remove_fields: changes.remove_fields.clone(),
             touched: changes.touched(),
         }
     }
@@ -1219,6 +1235,8 @@ impl TypedWrite {
                 card.code.as_ref().map(SecretText::expose),
                 card.notes.as_ref().map(SecretText::expose),
             ]),
+            fields: card.fields.clone(),
+            remove_fields: Vec::new(),
             touched: Vec::new(),
         }
     }
@@ -1237,6 +1255,8 @@ impl TypedWrite {
                 changes.code.as_ref().map(SecretText::expose),
                 changes.notes.as_ref().map(SecretText::expose),
             ]),
+            fields: changes.fields.clone(),
+            remove_fields: changes.remove_fields.clone(),
             touched: changes.touched(),
         }
     }
@@ -1257,6 +1277,8 @@ impl TypedWrite {
             name: Some(identity.name.clone()),
             favorite: Some(identity.favorite),
             values: Self::identity_values(&identity.identity, identity.notes.as_ref()),
+            fields: identity.fields.clone(),
+            remove_fields: Vec::new(),
             touched: Vec::new(),
         }
     }
@@ -1267,7 +1289,30 @@ impl TypedWrite {
             name: changes.name.clone(),
             favorite: changes.favorite,
             values: Self::identity_values(&changes.identity, changes.notes.as_ref()),
+            fields: changes.fields.clone(),
+            remove_fields: changes.remove_fields.clone(),
             touched: changes.touched(),
+        }
+    }
+}
+
+/// Keeps the custom fields an edit writes and removes: their values in `secrets`, and their
+/// names and kinds in `listed`. A field of the item keeps its kind; a new one takes the
+/// asked one, after the others.
+fn write_custom_fields(
+    listed: &mut Vec<VaultFieldSummary>,
+    secrets: &mut HashMap<String, String>,
+    fields: &[VaultCustomField],
+    remove_fields: &[String],
+) {
+    for name in remove_fields {
+        secrets.remove(name);
+    }
+    listed.retain(|field| !remove_fields.contains(&field.name));
+    for field in fields {
+        secrets.insert(field.name.clone(), field.value.expose().to_owned());
+        if !listed.iter().any(|held| held.name == field.name) {
+            listed.push(VaultFieldSummary { name: field.name.clone(), kind: written_kind(field) });
         }
     }
 }
@@ -1483,12 +1528,10 @@ fn check_checkboxes(
     let fields = match wanted {
         FixtureWrite::Create(login) => &login.fields,
         FixtureWrite::Edit { changes, .. } => &changes.fields,
-        // The window sends notes, cards and identities without custom fields.
-        FixtureWrite::Trash { .. }
-        | FixtureWrite::Restore { .. }
-        | FixtureWrite::NewKey(_)
-        | FixtureWrite::CreateTyped(_)
-        | FixtureWrite::EditTyped { .. } => return Ok(()),
+        FixtureWrite::CreateTyped(write) | FixtureWrite::EditTyped { write, .. } => &write.fields,
+        FixtureWrite::Trash { .. } | FixtureWrite::Restore { .. } | FixtureWrite::NewKey(_) => {
+            return Ok(());
+        }
     };
     let listed = item.and_then(|item| item.custom_fields.as_ref());
     for field in fields {
@@ -1874,12 +1917,6 @@ impl FixtureDaemon {
                     set_secret("password", changes.password.as_ref());
                     set_secret("totp", changes.totp.as_ref());
                     set_secret("notes", changes.notes.as_ref());
-                    for name in &changes.remove_fields {
-                        secrets.remove(name);
-                    }
-                    for field in &changes.fields {
-                        secrets.insert(field.name.clone(), field.value.expose().to_owned());
-                    }
                     let mut name = found.name.clone();
                     if let Some(held) = state.items.iter_mut().find(|held| held.id == id) {
                         if let Some(new) = &changes.name {
@@ -1895,17 +1932,12 @@ impl FixtureDaemon {
                         if let Some(favorite) = changes.favorite {
                             held.favorite = favorite;
                         }
-                        // A field of the item keeps its kind; a new one takes the asked one.
-                        let custom = held.custom_fields.get_or_insert_with(Vec::new);
-                        custom.retain(|field| !changes.remove_fields.contains(&field.name));
-                        for field in &changes.fields {
-                            if !custom.iter().any(|held| held.name == field.name) {
-                                custom.push(VaultFieldSummary {
-                                    name: field.name.clone(),
-                                    kind: written_kind(field),
-                                });
-                            }
-                        }
+                        write_custom_fields(
+                            held.custom_fields.get_or_insert_with(Vec::new),
+                            &mut secrets,
+                            &changes.fields,
+                            &changes.remove_fields,
+                        );
                         held.filled_fields = Some(listed_fields(held, &secrets));
                         name.clone_from(&held.name);
                     }
@@ -1933,12 +1965,14 @@ impl FixtureDaemon {
                         "c0ffee{:02x}-0000-4000-8000-{:012x}",
                         state.created, state.created
                     );
-                    let values: HashMap<String, String> = write
+                    let mut values: HashMap<String, String> = write
                         .values
                         .iter()
                         .filter(|(_, value)| !value.is_empty())
                         .cloned()
                         .collect();
+                    let mut custom = Vec::new();
+                    write_custom_fields(&mut custom, &mut values, &write.fields, &[]);
                     let mut item = VaultItem {
                         id: id.clone(),
                         name: name.clone(),
@@ -1948,13 +1982,13 @@ impl FixtureDaemon {
                         favorite: write.favorite.unwrap_or(false),
                         folder: None,
                         filled_fields: None,
-                        custom_fields: None,
+                        custom_fields: Some(custom),
                         edit_refusal: None,
                         trash_refusal: None,
                         card: None,
                         identity: None,
                     };
-                    item.filled_fields = Some(filled_fields_of(&item, Some(&values)));
+                    item.filled_fields = Some(filled_with_custom(&item, &values));
                     list_plain_fields(&mut item, &values);
                     state.secrets.insert(id.clone(), values);
                     state.items.push(item);
@@ -1983,7 +2017,13 @@ impl FixtureDaemon {
                         if let Some(subtitle) = typed_subtitle(held.item_type, &values) {
                             held.subtitle = Some(subtitle);
                         }
-                        held.filled_fields = Some(filled_fields_of(held, Some(&values)));
+                        write_custom_fields(
+                            held.custom_fields.get_or_insert_with(Vec::new),
+                            &mut values,
+                            &write.fields,
+                            &write.remove_fields,
+                        );
+                        held.filled_fields = Some(filled_with_custom(held, &values));
                         list_plain_fields(held, &values);
                         name.clone_from(&held.name);
                     }

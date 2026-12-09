@@ -1,0 +1,149 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+use chaveiro_proto::{VaultFieldSummary, VaultItemType};
+
+use super::*;
+
+/// A card as an agent that lists kinds names it: a hidden field, a checkbox, and a field
+/// linked to the card's number, which only another client could have made.
+fn visa() -> VaultItem {
+    VaultItem {
+        id: "5d02e7a1".into(),
+        name: "Visa".into(),
+        item_type: VaultItemType::Card,
+        subtitle: Some("Visa, *4242".into()),
+        uris: Vec::new(),
+        favorite: false,
+        folder: None,
+        filled_fields: Some(["card-number", "PIN", "contactless"].map(str::to_owned).to_vec()),
+        custom_fields: Some(vec![
+            VaultFieldSummary { name: "PIN".into(), kind: VaultFieldKind::Hidden },
+            VaultFieldSummary { name: "contactless".into(), kind: VaultFieldKind::Boolean },
+            VaultFieldSummary { name: "number again".into(), kind: VaultFieldKind::Linked },
+        ]),
+        edit_refusal: None,
+        trash_refusal: None,
+        card: None,
+        identity: None,
+    }
+}
+
+fn names(fields: &CustomFields) -> Vec<String> {
+    fields.views(false).into_iter().map(|field| field.name).collect()
+}
+
+#[test]
+fn the_fields_of_a_card_are_listed_with_their_kinds_and_a_linked_one_stays_read_only() {
+    let mut fields = CustomFields::listed(&visa());
+    let views = fields.views(false);
+
+    let kinds: Vec<_> = views.iter().map(|field| field.kind_label.as_str()).collect();
+    assert_eq!(kinds, ["Hidden", "Checkbox", "Linked"], "(card fields): kinds in list order");
+    assert!(views[0].hidden && views[1].checkbox && views[2].read_only, "{views:?}");
+    assert_eq!(views[2].placeholder, "Linked field");
+
+    fields.apply(CustomEdit::Value(2, "typed".into()));
+    fields.apply(CustomEdit::Remove(2));
+    assert!(fields.written().is_empty(), "(linked field): expected nothing written");
+    assert!(fields.removed().is_empty(), "(linked field): expected it kept");
+}
+
+#[test]
+fn an_older_agent_lists_the_filled_fields_of_any_kind_less_its_named_ones() {
+    let identity = VaultItem {
+        item_type: VaultItemType::Identity,
+        filled_fields: Some(["ssn", "notes", "member id"].map(str::to_owned).to_vec()),
+        custom_fields: None,
+        ..visa()
+    };
+
+    let fields = CustomFields::listed(&identity);
+
+    assert_eq!(names(&fields), ["member id"], "(identity): the ssn and notes are its own");
+    assert_eq!(fields.views(false)[0].kind_label, "", "(older agent): expected no kind");
+}
+
+#[test]
+fn edits_of_a_card_field_write_only_what_changed_without_a_kind() {
+    let mut fields = CustomFields::listed(&visa()).taking_kinds(true);
+    fields.apply(CustomEdit::Value(0, "9876".into()));
+    fields.apply(CustomEdit::Check(1, 2));
+    fields.apply(CustomEdit::Add);
+    fields.apply(CustomEdit::Name(3, "bank".into()));
+    fields.apply(CustomEdit::Value(3, "Example".into()));
+
+    let written = fields.written();
+
+    let summary: Vec<_> = written
+        .iter()
+        .map(|field| (field.name.as_str(), field.value.expose(), field.kind))
+        .collect();
+    assert_eq!(
+        summary,
+        [
+            ("PIN", "9876", None),
+            ("contactless", "false", None),
+            ("bank", "Example", Some(VaultFieldKind::Text)),
+        ],
+        "(card edit): expected the typed PIN, the checkbox turned off, and the new field"
+    );
+}
+
+#[test]
+fn a_removed_field_is_named_once_and_a_new_one_is_forgotten() {
+    let mut fields = CustomFields::listed(&visa());
+    fields.apply(CustomEdit::Add);
+    fields.apply(CustomEdit::Remove(3));
+    fields.apply(CustomEdit::Remove(0));
+
+    assert_eq!(fields.removed(), ["PIN"]);
+    assert_eq!(names(&fields), ["contactless", "number again"]);
+}
+
+#[test]
+fn a_new_field_needs_a_name_of_its_own() {
+    let mut fields = CustomFields::listed(&visa());
+    fields.apply(CustomEdit::Add);
+    fields.apply(CustomEdit::Name(3, "PIN".into()));
+    fields.apply(CustomEdit::Add);
+    fields.apply(CustomEdit::Value(4, "v".into()));
+
+    assert_eq!(
+        fields.problems(),
+        [
+            "(custom field 4): expected a name of its own | received: \"PIN\", already used",
+            "(custom field 5): expected a name | received: an empty one",
+        ]
+    );
+}
+
+#[test]
+fn the_windows_callback_names_read_as_custom_edits() {
+    assert_eq!(
+        CustomEdit::typed("custom-name", 1, "a".into()),
+        Some(CustomEdit::Name(1, "a".into()))
+    );
+    assert_eq!(
+        CustomEdit::typed("custom-value", 0, "b".into()),
+        Some(CustomEdit::Value(0, "b".into()))
+    );
+    assert_eq!(CustomEdit::typed("name", 0, "c".into()), None);
+    assert_eq!(CustomEdit::typed("custom-name", -1, "d".into()), None);
+    assert_eq!(CustomEdit::chosen("custom-kind", 1, 2), Some(CustomEdit::Kind(1, 2)));
+    assert_eq!(CustomEdit::chosen("custom-check", 0, 1), Some(CustomEdit::Check(0, 1)));
+    assert_eq!(CustomEdit::chosen("brand", 0, 1), None);
+    assert_eq!(CustomEdit::row("custom", None), Some(CustomEdit::Add));
+    assert_eq!(CustomEdit::row("custom", Some(2)), Some(CustomEdit::Remove(2)));
+    assert_eq!(CustomEdit::row("uri", None), None);
+}
+
+#[test]
+fn debug_names_an_edit_and_a_field_but_never_a_typed_value() {
+    let mut fields = CustomFields::listed(&visa());
+    fields.apply(CustomEdit::Value(0, "9876".into()));
+
+    let printed = format!("{:?} {:?}", CustomEdit::Value(0, "9876".into()), fields.views(false));
+
+    assert!(!printed.contains("9876"), "(debug): expected no value | received: {printed}");
+    assert!(printed.contains("PIN"), "(debug): expected the field's name | received: {printed}");
+}

@@ -429,3 +429,93 @@ fn a_listed_choice_the_form_does_not_offer_is_shown_last_and_kept() {
     };
     assert_eq!(changes.touched(), ["name"]);
 }
+
+#[test]
+fn a_new_note_card_or_identity_saves_its_custom_fields_with_their_kinds() {
+    for kind in ItemKind::ALL {
+        let mut editor = ItemEditor::new_item(kind).taking_kinds(true);
+        editor.apply(ItemEdit::Name("With fields".into()));
+        for edit in [
+            CustomEdit::Add,
+            CustomEdit::Name(0, "member id".into()),
+            CustomEdit::Kind(0, 1),
+            CustomEdit::Value(0, "Q7X-41".into()),
+            CustomEdit::Add,
+            CustomEdit::Name(1, "badge".into()),
+            CustomEdit::Kind(1, 2),
+            CustomEdit::Check(1, 1),
+        ] {
+            editor.apply(ItemEdit::Custom(edit));
+        }
+
+        let Some(ItemWrite::CreateTyped(item)) = editor.save(1) else {
+            panic!("({kind:?} save): expected a create");
+        };
+
+        let fields = match *item {
+            TypedItem::Note(note) => note.fields,
+            TypedItem::Card(card) => card.fields,
+            TypedItem::Identity(identity) => identity.fields,
+        };
+        let summary: Vec<_> = fields
+            .iter()
+            .map(|field| (field.name.as_str(), field.value.expose(), field.kind))
+            .collect();
+        assert_eq!(
+            summary,
+            [
+                ("member id", "Q7X-41", Some(chaveiro_proto::VaultFieldKind::Hidden)),
+                ("badge", "true", Some(chaveiro_proto::VaultFieldKind::Boolean)),
+            ],
+            "({kind:?}): expected a hidden field then a checkbox, in the order added"
+        );
+    }
+}
+
+#[test]
+fn a_card_edit_sends_its_custom_field_changes_and_names_them_in_the_summary() {
+    let item = VaultItem {
+        custom_fields: Some(vec![chaveiro_proto::VaultFieldSummary {
+            name: "PIN".into(),
+            kind: chaveiro_proto::VaultFieldKind::Hidden,
+        }]),
+        filled_fields: Some(["card-number", "PIN"].map(str::to_owned).to_vec()),
+        ..listed_visa()
+    };
+    let mut editor = ItemEditor::edit(&item).unwrap();
+    let view = editor.view();
+    assert_eq!(view.custom.len(), 1, "(card fields): expected PIN listed | received: {view:?}");
+    assert_eq!(view.custom[0].placeholder, "Unchanged");
+
+    editor.apply(ItemEdit::Custom(CustomEdit::Remove(0)));
+    editor.apply(ItemEdit::Custom(CustomEdit::Add));
+    editor.apply(ItemEdit::Custom(CustomEdit::Name(0, "bank".into())));
+    editor.apply(ItemEdit::Custom(CustomEdit::Value(0, "Example".into())));
+    let summary = editor.view().summary;
+    let Some(ItemWrite::EditTyped { changes, .. }) = editor.save(1) else {
+        panic!("(save): expected an edit");
+    };
+    let TypedChanges::Card(changes) = *changes else { panic!("(save): expected card changes") };
+
+    assert_eq!(changes.remove_fields, ["PIN"]);
+    assert_eq!(changes.fields.len(), 1);
+    assert_eq!(changes.fields[0].name, "bank");
+    assert!(
+        summary.contains("PIN") && summary.contains("bank"),
+        "(summary): expected both fields named | received: {summary}"
+    );
+}
+
+#[test]
+fn a_custom_field_without_a_name_blocks_the_save_of_an_identity() {
+    let mut editor = ItemEditor::new_item(ItemKind::Identity);
+    editor.apply(ItemEdit::Name("Ana".into()));
+    editor.apply(ItemEdit::Custom(CustomEdit::Add));
+    editor.apply(ItemEdit::Custom(CustomEdit::Value(0, "v".into())));
+
+    let view = editor.view();
+
+    assert!(!view.can_save, "(nameless field): expected Save off");
+    assert_eq!(view.problems, "(custom field 1): expected a name | received: an empty one");
+    assert!(editor.save(1).is_none());
+}

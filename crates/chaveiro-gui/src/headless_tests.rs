@@ -84,26 +84,36 @@ fn no_form(app: &App<'_>) -> bool {
     !app.get_form_open()
 }
 
+/// The visible row of the item `name`, or the first row of `kind`.
+fn row_named(app: &App<'_>, kind: ui::Kind, name: &str) -> i32 {
+    let rows = app.get_rows();
+    rows.iter().position(|row| row.name == name).map_or_else(|| first_of(app, kind), count)
+}
+
 /// The steps that create and then edit an item of `kind`; `word` is what `new-item`
-/// takes, and `screen` names the steps.
+/// takes, `item` the vault fixture's item of that kind with custom fields, and `screen`
+/// names the steps. The new item's form gets one custom field, so both forms show some.
 macro_rules! item_form_steps {
-    ($word:literal, $kind:expr, $new:literal, $edit:literal) => {
+    ($word:literal, $kind:expr, $item:literal, $new:literal, $edit:literal) => {
         [
             step(
                 $new,
-                |actions, _| actions.invoke_new_item($word.into()),
-                |app| item_form_on(app, $kind, false),
+                |actions, _| {
+                    actions.invoke_new_item($word.into());
+                    actions.invoke_form_add("custom".into());
+                },
+                |app| item_form_on(app, $kind, false) && app.get_form_custom().row_count() == 1,
             ),
             close("closing the item form", |actions, _| actions.invoke_form_cancel(), no_form),
             close(
                 "selecting the item to edit",
-                |actions, app| actions.invoke_select_row(first_of(app, $kind)),
+                |actions, app| actions.invoke_select_row(row_named(app, $kind, $item)),
                 |app| app.get_has_detail() && app.get_can_edit(),
             ),
             step(
                 $edit,
                 |actions, _| actions.invoke_edit_item(),
-                |app| item_form_on(app, $kind, true),
+                |app| item_form_on(app, $kind, true) && app.get_form_custom().row_count() > 0,
             ),
             close("closing the item form", |actions, _| actions.invoke_form_cancel(), no_form),
         ]
@@ -113,10 +123,22 @@ macro_rules! item_form_steps {
 /// The forms of notes, cards and identities, new and edited, then the trash and a
 /// restore from it.
 const ITEM_TYPES_WALK: &[Step] = &{
-    let note = item_form_steps!("note", ui::Kind::Note, "new note form", "edit note form");
-    let card = item_form_steps!("card", ui::Kind::Card, "new card form", "edit card form");
-    let identity =
-        item_form_steps!("identity", ui::Kind::Identity, "new identity form", "edit identity form");
+    let note = item_form_steps!(
+        "note",
+        ui::Kind::Note,
+        "Wi-Fi at home",
+        "new note form",
+        "edit note form"
+    );
+    let card =
+        item_form_steps!("card", ui::Kind::Card, "Itaú Visa", "new card form", "edit card form");
+    let identity = item_form_steps!(
+        "identity",
+        ui::Kind::Identity,
+        "Ana Souza",
+        "new identity form",
+        "edit identity form"
+    );
     let trash = [
         step(
             "trash",

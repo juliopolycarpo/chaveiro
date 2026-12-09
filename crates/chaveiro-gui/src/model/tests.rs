@@ -8,6 +8,7 @@ use chaveiro_proto::{ControlError, ErrorCode, PasswordRules, Request, VaultItemT
 
 use super::*;
 use crate::clipboard::{ClipboardMark, FakeClipboard, Holding};
+use crate::custom_fields::CustomEdit;
 use crate::daemon::Daemon;
 use crate::fixture::{FixtureDaemon, Scenario};
 use crate::login_editor::LoginEdit;
@@ -1970,10 +1971,10 @@ fn a_checkbox_field_is_shown_with_its_kind_and_a_new_one_is_written_as_one() {
         ]
     );
     for edit in [
-        LoginEdit::AddCustom,
-        LoginEdit::CustomName(4, "Billing alerts".into()),
-        LoginEdit::CustomKind(4, 2),
-        LoginEdit::CustomCheck(4, 1),
+        LoginEdit::Custom(CustomEdit::Add),
+        LoginEdit::Custom(CustomEdit::Name(4, "Billing alerts".into())),
+        LoginEdit::Custom(CustomEdit::Kind(4, 2)),
+        LoginEdit::Custom(CustomEdit::Check(4, 1)),
     ] {
         model.edit_login(edit);
     }
@@ -2305,6 +2306,54 @@ fn editing_a_card_opens_its_own_form_with_the_listed_brand_and_secrets_unchanged
     assert_eq!(changes.touched(), ["name"]);
     settle(&mut model, &daemon, effects, now);
     assert_eq!(selected_name(&model, now), "Itaú Visa Platinum");
+}
+
+#[test]
+fn the_custom_fields_of_a_card_are_edited_through_the_forms_callbacks_and_saved() {
+    let daemon = fixture_with(|_| {});
+    let (mut model, now) = writing_model(&daemon);
+    select_named(&mut model, "itaú visa");
+    model.open_edit();
+    let listed: Vec<(String, String)> = item_form(&model, now)
+        .custom
+        .into_iter()
+        .map(|field| (field.name, field.kind_label))
+        .collect();
+    assert_eq!(
+        listed,
+        [
+            ("PIN".to_owned(), "Hidden".to_owned()),
+            ("Contactless".to_owned(), "Checkbox".to_owned()),
+            ("Number again".to_owned(), "Linked".to_owned()),
+        ],
+        "(Itaú Visa): expected its fields with their kinds"
+    );
+
+    // The callbacks the window calls, with the item form open.
+    model.form_text("custom-value", 0, "1357".into());
+    model.form_choose("custom-check", 1, 2);
+    model.form_row("custom", None);
+    model.form_text("custom-name", 3, "Bank".into());
+    model.form_text("custom-value", 3, "Itaú".into());
+    model.form_row("custom", Some(2));
+    assert_eq!(item_form(&model, now).custom.len(), 4, "(linked field): expected it kept");
+
+    let effects = model.save_form();
+    let Job::WriteItem { what, .. } = the_job(&effects) else { panic!("expected a write") };
+    let Request::VaultEditCard { changes, .. } = what.request() else {
+        panic!("(card edit): expected vault-edit-card | received: {:?}", what.request().name());
+    };
+    let written: Vec<(&str, &str)> =
+        changes.fields.iter().map(|field| (field.name.as_str(), field.value.expose())).collect();
+    assert_eq!(written, [("PIN", "1357"), ("Contactless", "false"), ("Bank", "Itaú")]);
+    assert!(changes.remove_fields.is_empty(), "(linked field): expected no removal");
+    settle(&mut model, &daemon, effects, now);
+
+    select_named(&mut model, "itaú visa");
+    model.open_edit();
+    let names: Vec<String> =
+        item_form(&model, now).custom.into_iter().map(|field| field.name).collect();
+    assert_eq!(names, ["PIN", "Contactless", "Number again", "Bank"], "(after save)");
 }
 
 #[test]

@@ -27,11 +27,13 @@
 //! - [`policy_editor`]: the editor of a key's policy.
 //! - [`login_editor`]: the form that creates and edits a login.
 //! - [`item_editor`]: the form that creates and edits a secure note, a card or an identity.
+//! - [`custom_fields`]: the custom fields both forms edit.
 
 pub mod activity;
 pub mod arguments;
 pub mod catalog;
 pub mod clipboard;
+pub mod custom_fields;
 pub mod daemon;
 pub mod fields;
 #[cfg(feature = "fixtures")]

@@ -16,6 +16,9 @@
 //! agent does not list, is empty and reads "Unchanged"; typing replaces its value. A
 //! secret the list names as filled offers Remove, which empties it on save.
 //!
+//! Custom fields follow the fields of the type, edited as in the login form by
+//! [`crate::custom_fields`].
+//!
 //! Every value typed here is held in a [`Zeroizing`] buffer and wiped when the form goes.
 
 use std::fmt;
@@ -26,6 +29,7 @@ use chaveiro_proto::{
 };
 use zeroize::Zeroizing;
 
+use crate::custom_fields::{CustomEdit, CustomFieldView, CustomFields};
 use crate::login_editor::{Phase, Secret, changes_words};
 use crate::view::Tone;
 use crate::worker::{ItemWrite, TypedChanges, TypedItem};
@@ -310,6 +314,8 @@ pub enum ItemEdit {
     Choose(usize, usize),
     /// Empties a secret the item holds.
     Clear(usize),
+    /// A change to the custom fields.
+    Custom(CustomEdit),
 }
 
 impl fmt::Debug for ItemEdit {
@@ -321,6 +327,7 @@ impl fmt::Debug for ItemEdit {
             Self::Text(index, _) => write!(f, "Text({index}, <typed>)"),
             Self::Choose(index, choice) => write!(f, "Choose({index}, {choice})"),
             Self::Clear(index) => write!(f, "Clear({index})"),
+            Self::Custom(edit) => write!(f, "Custom({edit:?})"),
         }
     }
 }
@@ -419,6 +426,8 @@ pub struct ItemEditorView {
     pub favorite: bool,
     /// The type's fields, in order.
     pub fields: Vec<ItemFieldView>,
+    /// The custom fields.
+    pub custom: Vec<CustomFieldView>,
     /// What is wrong with the draft, one problem per line; empty when nothing is.
     pub problems: String,
     /// What Save would do, in words.
@@ -455,6 +464,7 @@ pub struct ItemEditor {
     favorite: bool,
     /// One per field of [`ItemKind::fields`].
     values: Vec<Value>,
+    custom: CustomFields,
     phase: Phase,
 }
 
@@ -517,8 +527,17 @@ impl ItemEditor {
             name_touched: false,
             favorite: false,
             values: kind.fields().iter().map(|_| known("")).collect(),
+            custom: CustomFields::default(),
             phase: Phase::Editing,
         }
+    }
+
+    /// The same form, offering a checkbox for a new custom field when `taken`: the agent
+    /// takes a kind for a written field. An older agent would write a checkbox as text.
+    #[must_use]
+    pub fn taking_kinds(mut self, taken: bool) -> Self {
+        self.custom = std::mem::take(&mut self.custom).taking_kinds(taken);
+        self
     }
 
     /// The form of an edit of `item`, filled with what the list says of it, or `None` for
@@ -554,6 +573,7 @@ impl ItemEditor {
             name_touched: true,
             favorite: item.favorite,
             values,
+            custom: CustomFields::listed(item),
             phase: Phase::Editing,
         })
     }
@@ -641,6 +661,7 @@ impl ItemEditor {
                     *value = Value::Blind(Secret::Cleared);
                 }
             }
+            ItemEdit::Custom(edit) => self.custom.apply(edit),
         }
     }
 
@@ -653,6 +674,7 @@ impl ItemEditor {
                 self.kind.noun()
             ));
         }
+        problems.extend(self.custom.problems());
         problems
     }
 
@@ -698,10 +720,9 @@ impl ItemEditor {
         let name = self.name.trim().to_owned();
         let favorite = self.favorite;
         let notes = self.value_of("notes");
+        let fields = self.custom.written();
         match self.kind {
-            ItemKind::Note => {
-                TypedItem::Note(VaultNote { name, notes, fields: Vec::new(), favorite })
-            }
+            ItemKind::Note => TypedItem::Note(VaultNote { name, notes, fields, favorite }),
             ItemKind::Card => TypedItem::Card(VaultCard {
                 name,
                 cardholder_name: self.text_of("cardholder_name"),
@@ -711,14 +732,14 @@ impl ItemEditor {
                 exp_year: self.text_of("exp_year"),
                 code: self.value_of("code"),
                 notes,
-                fields: Vec::new(),
+                fields,
                 favorite,
             }),
             ItemKind::Identity => TypedItem::Identity(VaultIdentity {
                 name,
                 identity: self.identity_fields(),
                 notes,
-                fields: Vec::new(),
+                fields,
                 favorite,
             }),
         }
@@ -730,10 +751,14 @@ impl ItemEditor {
         let name = (name != original.name).then(|| name.to_owned());
         let favorite = (self.favorite != original.favorite).then_some(self.favorite);
         let notes = self.value_of("notes");
+        let fields = self.custom.written();
+        let remove_fields = self.custom.removed();
         match self.kind {
             ItemKind::Note => TypedChanges::Note(VaultNoteChanges {
                 name,
                 notes,
+                fields,
+                remove_fields,
                 favorite,
                 ..VaultNoteChanges::default()
             }),
@@ -746,6 +771,8 @@ impl ItemEditor {
                 exp_year: self.text_of("exp_year"),
                 code: self.value_of("code"),
                 notes,
+                fields,
+                remove_fields,
                 favorite,
                 ..VaultCardChanges::default()
             }),
@@ -753,6 +780,8 @@ impl ItemEditor {
                 name,
                 identity: self.identity_fields(),
                 notes,
+                fields,
+                remove_fields,
                 favorite,
                 ..VaultIdentityChanges::default()
             }),
@@ -875,6 +904,7 @@ impl ItemEditor {
                 .zip(&self.values)
                 .map(|(spec, value)| self.field_view(spec, value))
                 .collect(),
+            custom: self.custom.views(waiting),
             problems: self.problems().join("\n"),
             summary,
             can_save: write.is_some() && !waiting,

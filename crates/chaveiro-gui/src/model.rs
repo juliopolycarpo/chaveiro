@@ -24,6 +24,7 @@ use chaveiro_proto::{
 use crate::activity::{ActivityFilter, ActivityLog};
 use crate::catalog::{Catalog, FolderFilter};
 use crate::clipboard::{CLEAR_AFTER, ClearOutcome, ClipboardWatch, SecretClipboard};
+use crate::custom_fields::CustomEdit;
 use crate::daemon::DaemonError;
 use crate::fields::{FieldLook, FieldSource, FieldSpec, fields_of, item_type_words};
 use crate::item_editor::{ItemEdit, ItemEditor, ItemKind};
@@ -1226,7 +1227,7 @@ impl AppModel {
     /// agent creates that kind.
     pub fn open_new_item(&mut self, kind: ItemKind) {
         if self.can_open_new() && self.creates(kind) {
-            self.item_editor = Some(ItemEditor::new_item(kind));
+            self.item_editor = Some(ItemEditor::new_item(kind).taking_kinds(self.takes_kinds()));
         }
     }
 
@@ -1240,12 +1241,13 @@ impl AppModel {
         if self.write_block(Some(item), false).is_some() {
             return;
         }
+        let taking_kinds = self.takes_kinds();
         if item.item_type == VaultItemType::Login {
-            let taking_kinds = self.takes_kinds();
             self.login_editor =
                 LoginEditor::edit(item).map(|editor| editor.taking_kinds(taking_kinds));
         } else {
-            self.item_editor = ItemEditor::edit(item);
+            self.item_editor =
+                ItemEditor::edit(item).map(|editor| editor.taking_kinds(taking_kinds));
         }
     }
 
@@ -1256,16 +1258,46 @@ impl AppModel {
         }
     }
 
-    /// The window's `form-text(what, index, text)`: the name goes to whichever form is
-    /// open, anything else to the login form.
+    /// The window's `form-text(what, index, text)`: the name and the custom fields go to
+    /// whichever form is open, anything else to the login form.
     pub fn form_text(&mut self, what: &str, index: i32, text: String) -> Vec<Effect> {
         if self.item_editor.is_some() {
-            if what == "name" {
-                self.edit_item(ItemEdit::Name(text));
+            let edit = if what == "name" {
+                Some(ItemEdit::Name(text))
+            } else {
+                CustomEdit::typed(what, index, text).map(ItemEdit::Custom)
+            };
+            if let Some(edit) = edit {
+                self.edit_item(edit);
             }
             return Vec::new();
         }
         LoginEdit::typed(what, index, text).map(|edit| self.edit_login(edit)).unwrap_or_default()
+    }
+
+    /// The window's `form-choose(what, index, choice)`: the kind of a new custom field or
+    /// the state of a checkbox, in whichever form is open.
+    pub fn form_choose(&mut self, what: &str, index: i32, choice: i32) -> Vec<Effect> {
+        self.edit_custom(CustomEdit::chosen(what, index, choice))
+    }
+
+    /// The window's `form-add(what)` (`index` `None`) and `form-remove(what, index)`: a
+    /// website of the login form, or a custom field of whichever form is open.
+    pub fn form_row(&mut self, what: &str, index: Option<i32>) -> Vec<Effect> {
+        if what == "custom" {
+            return self.edit_custom(CustomEdit::row(what, index));
+        }
+        LoginEdit::row(what, index).map(|edit| self.edit_login(edit)).unwrap_or_default()
+    }
+
+    /// A change to the custom fields of whichever form is open.
+    fn edit_custom(&mut self, edit: Option<CustomEdit>) -> Vec<Effect> {
+        let Some(edit) = edit else { return Vec::new() };
+        if self.item_editor.is_some() {
+            self.edit_item(ItemEdit::Custom(edit));
+            return Vec::new();
+        }
+        self.edit_login(LoginEdit::Custom(edit))
     }
 
     /// The window's `form-toggle(what, index, on)`: the favorite goes to whichever form is

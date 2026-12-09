@@ -2124,9 +2124,7 @@ mod tests {
         fn a_key_the_agent_serves_from_a_file_is_refused_as_a_duplicate() {
             let running = Running::start("ssh-dup-file", "", unlocked_account(), &[]);
             // The key behind the file key "work", decrypted as `chaveiro ssh import` does.
-            let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-                .join("../chaveiro-ssh/tests/fixtures/id_ed25519");
-            let decrypted = chaveiro_ssh::new_key::KeyFile::read(&path)
+            let decrypted = chaveiro_ssh::new_key::KeyFile::read(&running.sandbox.key_file())
                 .unwrap()
                 .into_new_key(Some("correct horse battery staple"))
                 .unwrap();

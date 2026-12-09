@@ -1030,6 +1030,14 @@ pub(crate) mod tests {
             Self { directory, options: Options { paths, config_file, home } }
         }
 
+        /// The sandbox's copy of the fixture key, readable by its owner only, which the
+        /// configuration serves as the file key `work`. Tests read this rather than the
+        /// fixture itself, whose mode depends on the checkout (0777 on a Windows drive
+        /// under WSL).
+        pub(crate) fn key_file(&self) -> PathBuf {
+            self.directory.join("home").join("id_ed25519")
+        }
+
         /// Replaces the configuration file, as an editor would.
         pub(crate) fn write_config(&self, config: &str) {
             let prompter = scripted_prompter().display().to_string().replace('\\', "/");

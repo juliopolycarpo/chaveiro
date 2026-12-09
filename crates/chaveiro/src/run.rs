@@ -1688,12 +1688,31 @@ mod tests {
     /// The passphrase of the encrypted fixture keys.
     const FIXTURE_PASSPHRASE: &str = "correct horse battery staple";
 
+    /// A private copy of a fixture key, readable by its owner only. The checkout's own mode
+    /// is not to be relied on: a tree on a Windows drive under WSL shows every file as 0777,
+    /// which `ssh import` rightly refuses. One directory per process and thread keeps the
+    /// path the same within a test and the copies of parallel tests apart. A name with no
+    /// fixture behind it stays missing in the copy too.
     fn fixture_path(name: &str) -> String {
-        Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../chaveiro-ssh/tests/fixtures")
-            .join(name)
-            .display()
-            .to_string()
+        let fixture =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../chaveiro-ssh/tests/fixtures").join(name);
+        let directory = std::env::temp_dir().join(format!(
+            "chaveiro-cli-fixtures-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        std::fs::create_dir_all(&directory).unwrap();
+        let copy = directory.join(name);
+        if !fixture.exists() {
+            return copy.display().to_string();
+        }
+        std::fs::copy(fixture, &copy).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&copy, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        copy.display().to_string()
     }
 
     fn key_created(item: &str, sync_problem: Option<&str>) -> Response {

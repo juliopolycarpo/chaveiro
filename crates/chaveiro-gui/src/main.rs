@@ -61,6 +61,11 @@ mod ui {
 
 use ui::{Actions, App, AppWindow};
 
+#[cfg(test)]
+mod headless_display;
+#[cfg(test)]
+mod headless_tests;
+
 const EXIT_USAGE: u8 = 2;
 
 fn main() -> ExitCode {
@@ -107,13 +112,6 @@ fn open(fixture: Option<&Path>, scheme: Option<Scheme>, tray: TrayRequest) -> Re
         }
     };
 
-    let window = AppWindow::new()
-        .map_err(|error| format!("(window): expected it to open | received: {error}"))?;
-    if let Some(scheme) = scheme {
-        window.invoke_use_scheme(scheme == Scheme::Dark);
-    }
-    window.on_starts_search(|typed| model::starts_search(&typed));
-
     // Results of the workers come back on the window's thread.
     let sink: EventSink = Arc::new(|event: Event| {
         let _ = slint::invoke_from_event_loop(move || with_shell(|shell| shell.apply(event)));
@@ -123,14 +121,12 @@ fn open(fixture: Option<&Path>, scheme: Option<Scheme>, tray: TrayRequest) -> Re
     if start_hidden {
         model.hide_to_tray();
     }
-    let poller = Poller::start(Arc::clone(&daemon), Arc::clone(&sink), model.poll_cadence())?;
-    let watcher = Watcher::start(Arc::clone(&daemon), Arc::clone(&sink))?;
-    let shell = Rc::new(Shell::new(window.as_weak(), model, daemon, sink, (poller, watcher)));
+    let (window, shell) = assemble(daemon, sink, model)?;
+    if let Some(scheme) = scheme {
+        window.invoke_use_scheme(scheme == Scheme::Dark);
+    }
     shell.presence.set(TrayPresence::at_start(tray != TrayRequest::None));
     shell.never_shown.set(start_hidden);
-    shell.install_models(&window);
-    SHELL.with(|cell| cell.replace(Some(Rc::clone(&shell))));
-    connect_actions(&window);
     if tray != TrayRequest::None {
         probe_tray_host()?;
     }
@@ -161,6 +157,27 @@ fn open(fixture: Option<&Path>, scheme: Option<Scheme>, tray: TrayRequest) -> Re
     // The tray icon goes with the shell, before the process ends.
     SHELL.with(|cell| cell.replace(None));
     Ok(())
+}
+
+/// Builds the window over `model`, starts polling and watching `daemon`, and connects every
+/// callback of the window to the shell, which becomes this thread's. The workers report
+/// through `sink`. The headless tests build the window here too, with a sink of their own,
+/// so they reach each screen through the same callbacks as a user.
+fn assemble(
+    daemon: Arc<dyn Daemon>,
+    sink: EventSink,
+    model: AppModel,
+) -> Result<(AppWindow, Rc<Shell>), String> {
+    let window = AppWindow::new()
+        .map_err(|error| format!("(window): expected it to open | received: {error}"))?;
+    window.on_starts_search(|typed| model::starts_search(&typed));
+    let poller = Poller::start(Arc::clone(&daemon), Arc::clone(&sink), model.poll_cadence())?;
+    let watcher = Watcher::start(Arc::clone(&daemon), Arc::clone(&sink))?;
+    let shell = Rc::new(Shell::new(window.as_weak(), model, daemon, sink, (poller, watcher)));
+    shell.install_models(&window);
+    SHELL.with(|cell| cell.replace(Some(Rc::clone(&shell))));
+    connect_actions(&window);
+    Ok((window, shell))
 }
 
 /// Asks, off the window's thread, whether the desktop can show a tray icon; the answer

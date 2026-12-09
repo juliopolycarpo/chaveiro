@@ -603,19 +603,36 @@ mod tests {
 
     /// A [`TokenReader`] that returns what a test sets: `None` is a read that fails.
     struct FakeTokens {
-        peer: Option<AuditToken>,
+        /// What each `LOCAL_PEERTOKEN` read returns, in order; the last one repeats.
+        peer_reads: Vec<Option<AuditToken>>,
+        peer_reads_taken: Cell<usize>,
         live: Cell<Option<AuditToken>>,
     }
 
     impl FakeTokens {
         fn new(peer: Option<AuditToken>, live: Option<AuditToken>) -> FakeTokens {
-            FakeTokens { peer, live: Cell::new(live) }
+            FakeTokens::with_peer_reads(vec![peer], live)
+        }
+
+        /// Reads of the peer token that change between calls, as when the pid changes hands.
+        fn with_peer_reads(
+            peer_reads: Vec<Option<AuditToken>>,
+            live: Option<AuditToken>,
+        ) -> FakeTokens {
+            FakeTokens { peer_reads, peer_reads_taken: Cell::new(0), live: Cell::new(live) }
         }
     }
 
     impl TokenReader for FakeTokens {
         fn peer_token(&self, _socket: BorrowedFd<'_>) -> io::Result<AuditToken> {
-            self.peer.ok_or_else(|| io::Error::other("fake: no peer token"))
+            let taken = self.peer_reads_taken.get();
+            self.peer_reads_taken.set(taken + 1);
+            self.peer_reads
+                .get(taken)
+                .or(self.peer_reads.last())
+                .copied()
+                .flatten()
+                .ok_or_else(|| io::Error::other("fake: no peer token"))
         }
 
         fn live_token(&self, _process_id: u32) -> io::Result<AuditToken> {
@@ -867,6 +884,51 @@ mod tests {
         // The start time still pins: a live token is not consulted, and the peer is alive.
         still_pinned(&tokens, &peer.pin, process_id).unwrap();
         assert!(peer.is_alive());
+    }
+
+    /// Peer P passes the cross-check, exits, and another process takes its PID before the
+    /// start time is read; the name port is refused across users. The fallback must not
+    /// pin that process: the second read of `LOCAL_PEERTOKEN` shows another PID version.
+    #[test]
+    fn a_pid_that_changes_hands_before_the_start_time_fallback_is_not_pinned() {
+        let (server_end, _client_end, process_id, user_id) = pair_and_ids();
+        let first = token_of(process_id, user_id, 40);
+        let reused = token_of(process_id, 0, 41);
+        let tokens = FakeTokens::with_peer_reads(vec![Some(first), Some(reused)], None);
+        let peer = identify(server_end.as_fd(), &tokens).unwrap();
+        assert_eq!(
+            peer.pin.start_time,
+            None,
+            "(start time): expected none, the PID was reused at pid-version 41 | received: the \
+             start time of the process that holds PID {process_id}; pin: {}",
+            fallback_reason(&peer.pin)
+        );
+        assert_eq!(peer.pin.version, VersionPin::Pinned(40));
+        assert!(!peer.is_alive());
+        let error = peer.process().unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::NotFound, "{error}");
+    }
+
+    #[test]
+    fn a_pid_whose_token_cannot_be_read_again_is_a_peer_that_is_gone() {
+        let (server_end, _client_end, process_id, user_id) = pair_and_ids();
+        let first = token_of(process_id, user_id, 40);
+        let tokens = FakeTokens::with_peer_reads(vec![Some(first), None], None);
+        let peer = identify(server_end.as_fd(), &tokens).unwrap();
+        assert_eq!(peer.pin.start_time, None, "pin: {}", fallback_reason(&peer.pin));
+        assert_eq!(peer.pin.version, VersionPin::Pinned(40));
+        assert!(!peer.is_alive());
+    }
+
+    #[test]
+    fn a_second_token_for_another_pid_is_a_peer_that_is_gone() {
+        let (server_end, _client_end, process_id, user_id) = pair_and_ids();
+        let first = token_of(process_id, user_id, 40);
+        let other_pid = token_of(process_id + 1, user_id, 40);
+        let tokens = FakeTokens::with_peer_reads(vec![Some(first), Some(other_pid)], None);
+        let peer = identify(server_end.as_fd(), &tokens).unwrap();
+        assert_eq!(peer.pin.start_time, None, "pin: {}", fallback_reason(&peer.pin));
+        assert!(!peer.is_alive());
     }
 
     #[test]

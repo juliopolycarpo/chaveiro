@@ -15,7 +15,10 @@ inherited a recycled PID.
   from `proc_pidinfo`; where the kernel refuses the task name port the start time alone pins.
   macOS has no pidfd, and the kernel reads the token when the option is called, not at
   `connect`: a PID reused by another process of the same user before that read is not
-  caught, and a peer that executes another program afterwards is refused.
+  caught (another user's process fails the UID check), and a peer that executes another
+  program before it is identified is accepted as the new image; one that executes after is
+  refused. `Peer::pin_strength` says whether the token pin or only the start time was taken,
+  with the reason.
 - `Peer::of_named_pipe` (Windows): PID from `GetNamedPipeClientProcessId`, pinned with a
   process handle opened right away.
 - `Peer::process` returns a `ProcessInfo` (name, executable, arguments, parent, start time,

@@ -18,12 +18,15 @@
 //!   There is no pidfd, so the pin is the token's PID version, compared at accept time and on
 //!   every later read with the live token of that PID (`task_name_for_pid`, then
 //!   `task_info`), plus the start time from `proc_pidinfo`. Where the kernel refuses the
-//!   task name port, the start time alone pins, as before. The kernel reads the token of
+//!   task name port, the start time alone pins, as before, once `LOCAL_PEERTOKEN` read again
+//!   shows the same process still holds the PID; otherwise the peer is reported as exited.
+//!   [`Peer::pin_strength`] says which pin was taken. The kernel reads the token of
 //!   whichever process holds the PID when the option is read, not at `connect`, so a peer
-//!   that exited and whose PID went to another process of the same user before that read is
-//!   still taken for the new one, and a peer that executes another program after it is
-//!   identified is refused. Two processes that share the descriptor are told apart only by
-//!   which used it last.
+//!   that exited and whose PID went to another process of the same user before that first
+//!   read is still taken for the new one (another user's process fails the UID check), and
+//!   a peer that executes another program before that read is accepted as the new image.
+//!   One that executes after it is identified is refused. Two processes that share the
+//!   descriptor are told apart only by which used it last.
 //! - Windows: `GetNamedPipeClientProcessId`, then a process handle opened immediately.
 //!   Windows does not reuse a PID while a handle to its process is open.
 //!

@@ -181,13 +181,15 @@ Some copies remain out of reach:
   by the token's pid-version, which every fork and exec advances, and compares it with the
   live token of that process (`task_name_for_pid`, `task_info`) on every later read, besides
   the start time from `proc_pidinfo`. That closes a process id reused after the agent
-  identified the peer, and a peer that runs another program after it connected (it is
+  identified the peer, and a peer that runs another program after it is identified (it is
   refused). Where the kernel refuses the task name port, the start time alone pins, as on
-  Linux before 6.5. Still open: the kernel does not record the token at `connect`; it reads
-  the token of whichever process holds the id the socket last used, so a peer that exited
-  and whose id went to another process of the same user before the agent's first read is
-  taken for that process, and when a descriptor is shared (fork, `SCM_RIGHTS`) the token
-  names the holder that used it last. `ptrace(PT_DENY_ATTACH)` keeps debuggers from
+  Linux before 6.5, but only when the token read again shows the same process still holds
+  the id; otherwise the peer counts as exited. Still open: the kernel does not record the
+  token at `connect`; it reads the token of whichever process holds the id the socket last
+  used, so a peer that exited and whose id went to another process of the same user before
+  the agent's first read is taken for that process, a peer that ran another program between
+  `connect` and that read is accepted as the new image, and when a descriptor is shared
+  (fork, `SCM_RIGHTS`) the token names the holder that used it last. `ptrace(PT_DENY_ATTACH)` keeps debuggers from
   attaching with `ptrace`, the
   core size is zero, and secrets are pinned with `mlock`. Reading the agent's memory through
   its Mach task port is governed by code signing (the hardened runtime, no

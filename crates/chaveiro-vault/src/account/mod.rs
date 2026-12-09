@@ -44,7 +44,8 @@ pub use token_store::{
     Clock, ManualClock, MemoryTokenStore, SystemClock, TokenStore, TokenStoreError,
 };
 pub use write::{
-    FetchedWrite, VaultWrite, WriteOutcome, WriteTicket, check_editable, check_trashable,
+    FetchedWrite, VaultWrite, WriteOutcome, WriteTicket, check_editable, check_restorable,
+    check_trashable,
 };
 
 use crate::api::{

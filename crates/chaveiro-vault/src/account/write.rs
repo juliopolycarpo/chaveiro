@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-//! Writes to the vault: create, update and move to the trash for personal login items,
-//! secure notes, cards and identities; create and move to the trash for personal SSH key
-//! items.
+//! Writes to the vault: create, update, move to the trash and restore from it for personal
+//! login items, secure notes, cards and identities; the same, less the update, for
+//! personal SSH key items.
 //!
 //! A write splits like a sync. [`Account::start_write`] encrypts the request under the
 //! unlocked keys and takes a sync ticket; [`WriteTicket::send`] sends the write and then
@@ -17,8 +17,13 @@
 //!
 //! - create is `POST /api/ciphers`, update `PUT /api/ciphers/{id}`, and delete the soft
 //!   delete the clients' Delete button sends, `PUT /api/ciphers/{id}/delete`, which moves
-//!   the item to the trash; `DELETE /api/ciphers/{id}` would erase it for good and is not
-//!   used;
+//!   the item to the trash; `DELETE /api/ciphers/{id}` and `POST /api/ciphers/{id}/delete`
+//!   would erase it for good, and this client sends neither: it has no permanent delete;
+//! - restore is `PUT /api/ciphers/{id}/restore` with no body, as Vaultwarden routes it
+//!   (`restore_cipher_put`, which clears `deleted_at`), as the official server does
+//!   (`CiphersController.cs`, `[HttpPut("{id}/restore")]`) and as the SDK sends it
+//!   (`bitwarden-api-api` `ciphers_api.rs`, `put_restore`). Neither server has a POST
+//!   route for it;
 //! - every create and update carries `encryptedFor`, the user id; Vaultwarden answers 422
 //!   without it;
 //! - an update carries `lastKnownRevisionDate`, the item's revision date from the last
@@ -130,6 +135,13 @@ pub enum VaultWrite<'a> {
     /// Move item `id` to the trash, as the official clients' Delete does; the web vault
     /// can restore it. Only the item types this client writes go: see [`check_trashable`].
     Trash {
+        /// The item.
+        id: &'a str,
+    },
+    /// Bring item `id` back from the trash: `PUT /api/ciphers/{id}/restore`, the route
+    /// both servers and the SDK's `put_restore` use. Only a personal item of a type this
+    /// client writes, and only one in the trash: see [`check_restorable`].
+    Restore {
         /// The item.
         id: &'a str,
     },
@@ -478,7 +490,7 @@ fn prepare(
             prepare_update(vault, user_id, id, Content::Identity(item), now, rng)
         }
         VaultWrite::Trash { id } => {
-            personal_item(vault, id, TRASHABLE)?;
+            personal_item(vault, id, TRASHABLE, Trashed::No)?;
             // PUT, never POST: on Vaultwarden `POST /api/ciphers/{id}/delete` erases the
             // item for good.
             Ok(PreparedWrite {
@@ -488,7 +500,26 @@ fn prepare(
                 item_id: Some(id.to_owned()),
             })
         }
+        VaultWrite::Restore { id } => {
+            personal_item(vault, id, TRASHABLE, Trashed::Yes)?;
+            // Both servers take PUT with no body, and answer with the item.
+            Ok(PreparedWrite {
+                method: Method::Put,
+                path: format!("/api/ciphers/{id}/restore"),
+                body: Zeroizing::new(Vec::new()),
+                item_id: Some(id.to_owned()),
+            })
+        }
     }
+}
+
+/// Whether a write wants its item in the trash.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Trashed {
+    /// Outside it: every write but a restore.
+    No,
+    /// In it: a restore.
+    Yes,
 }
 
 /// The request that creates `new`, whose parts `encrypt` encrypts under a fresh item key.
@@ -669,7 +700,17 @@ fn prepare_update(
 /// fail with.
 pub fn check_trashable(vault: &Vault, id: &str) -> Result<(), AccountError> {
     check_format(vault)?;
-    personal_item(vault, id, TRASHABLE).map(drop)
+    personal_item(vault, id, TRASHABLE, Trashed::No).map(drop)
+}
+
+/// As [`check_trashable`], for bringing item `id` back from the trash: refused unless it
+/// is a personal item of a type this client writes, and in the trash.
+///
+/// # Errors
+/// As [`check_trashable`].
+pub fn check_restorable(vault: &Vault, id: &str) -> Result<(), AccountError> {
+    check_format(vault)?;
+    personal_item(vault, id, TRASHABLE, Trashed::Yes).map(drop)
 }
 
 /// The item types this client moves to the trash: the ones it writes. An SSH key item
@@ -701,18 +742,20 @@ fn editable_item<'a>(
     item_type: Option<ItemType>,
 ) -> Result<(StoredItem<'a>, &'a CipherWire), AccountError> {
     let types = item_type.as_ref().map_or(EDITABLE, std::slice::from_ref);
-    let (stored, wire) = personal_item(vault, id, types)?;
+    let (stored, wire) = personal_item(vault, id, types, Trashed::No)?;
     if wire.sealed_blob().is_some() {
         return Err(refused("an item stored field by field", "a sealed-blob item"));
     }
     Ok((stored, wire))
 }
 
-/// Item `id`, refused unless it is a readable personal item of one of `types`.
+/// Item `id`, refused unless it is a readable personal item of one of `types`, in the
+/// trash or outside it as `trashed` says.
 fn personal_item<'a>(
     vault: &'a Vault,
     id: &str,
     types: &[ItemType],
+    trashed: Trashed,
 ) -> Result<(StoredItem<'a>, &'a CipherWire), AccountError> {
     check_id(id)?;
     let stored =
@@ -729,12 +772,19 @@ fn personal_item<'a>(
         ));
     }
     // An edit would bring a trashed item back to life without the user restoring it, and
-    // trashing it again changes nothing.
-    if let Some(deleted) = &wire.deleted_date {
-        return Err(refused(
-            "an item outside the trash",
-            format!("an item moved to the trash on {deleted}; restore it first"),
-        ));
+    // trashing it again changes nothing; restoring an item outside the trash, nothing
+    // either.
+    match (&wire.deleted_date, trashed) {
+        (Some(deleted), Trashed::No) => {
+            return Err(refused(
+                "an item outside the trash",
+                format!("an item moved to the trash on {deleted}; restore it first"),
+            ));
+        }
+        (None, Trashed::Yes) => {
+            return Err(refused("an item in the trash", "an item outside it"));
+        }
+        _ => {}
     }
     if !types.contains(&stored.summary.item_type) {
         return Err(refused(

@@ -826,6 +826,53 @@ fn a_card_update_starts_from_the_stored_card() {
     assert!(card.get("passwordRevisionDate").is_none(), "{card}");
 }
 
+#[test]
+fn restore_is_a_put_without_a_body_and_brings_the_item_back() {
+    let harness = Harness::new("write-restore");
+    let (mut trashed, _) = stored_login(&mut harness.remote.borrow_mut(), None);
+    trashed["deletedDate"] = json!("2026-12-05T09:00:00Z");
+    let mut account = logged_in_with(&harness, std::slice::from_ref(&trashed));
+    assert!(check_restorable(account.vault().unwrap(), LOGIN_ID).is_ok());
+    let mut restored = trashed.clone();
+    restored["deletedDate"] = Value::Null;
+    harness
+        .server
+        .expect(Method::Put, &format!("{CIPHERS}/{LOGIN_ID}/restore"), 200, &restored.to_string())
+        .expect(Method::Get, SYNC, 200, &sync_with(&harness.remote(), &[restored]));
+
+    let outcome = account.write(VaultWrite::Restore { id: LOGIN_ID }).unwrap();
+
+    assert_eq!(outcome.item_id, LOGIN_ID);
+    let request = harness.server.requests()[3].clone();
+    assert_eq!(
+        (request.method, request.path.as_str(), request.body.is_empty()),
+        (Method::Put, "/api/ciphers/0a1b2c3d-login-0001/restore", true)
+    );
+    assert!(!account.vault().unwrap().item(LOGIN_ID).unwrap().deleted);
+}
+
+#[test]
+fn restore_wants_a_personal_item_in_the_trash() {
+    let harness = Harness::new("write-restore-refused");
+    let (active, _) = stored_login(&mut harness.remote.borrow_mut(), None);
+    let (mut organization, _) = stored_login(&mut harness.remote.borrow_mut(), Some("org-1"));
+    organization["id"] = json!("org-item-1");
+    organization["deletedDate"] = json!("2026-12-05T09:00:00Z");
+    let mut account = logged_in_with(&harness, &[active, organization]);
+    let cases = [
+        (LOGIN_ID, "expected an item in the trash | received: an item outside it"),
+        ("org-item-1", "expected a personal item | received: an item of organization org-1"),
+        ("ssh-1", "expected an item in the trash | received: an item outside it"),
+    ];
+    for (id, expected) in cases {
+        let checked = check_restorable(account.vault().unwrap(), id).unwrap_err().to_string();
+        assert!(checked.contains(expected), "({id}): expected {expected:?} | received: {checked}");
+        let error = account.write(VaultWrite::Restore { id }).unwrap_err().to_string();
+        assert!(error.contains(expected), "({id}): expected {expected:?} | received: {error}");
+    }
+    assert_eq!(harness.server.requests().len(), 3, "nothing sent after the login");
+}
+
 const IDENTITY_ID: &str = "0a1b2c3d-identity-0001";
 
 #[test]

@@ -26,6 +26,11 @@ export global Icons {
     out property <image> activity: @image-url("@chaveiro/icons/activity.svg");
     out property <image> close: @image-url("@chaveiro/icons/close.svg");
     out property <image> login: @image-url("@chaveiro/icons/login.svg");
+    // The window's own: the approval dialog has no use for them.
+    out property <image> plus: @image-url("icons/plus.svg");
+    out property <image> pencil: @image-url("icons/pencil.svg");
+    out property <image> trash: @image-url("icons/trash.svg");
+    out property <image> dice: @image-url("icons/dice.svg");
 
     // The icon of an item kind.
     public pure function of-kind(kind: Kind) -> image {

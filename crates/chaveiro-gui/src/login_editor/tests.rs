@@ -69,7 +69,7 @@ fn an_edit_starts_from_the_list_and_never_from_a_secret() {
         ("GitHub", "ana", ["https://github.com".to_owned()].as_slice(), true)
     );
     assert!(view.secrets.iter().all(|secret| secret.is_empty()), "(secrets): expected none filled");
-    assert_eq!(view.secret_placeholders[0], "Unchanged · type to replace");
+    assert_eq!(view.secret_placeholders[0], "Unchanged");
     assert_eq!(view.secret_placeholders[1], "Not set", "(totp): the item holds none");
     assert_eq!(view.can_clear, [true, false, false]);
     assert_eq!(view.custom.len(), 1, "(custom fields): expected PIN from the filled fields");
@@ -100,7 +100,7 @@ fn typing_then_erasing_a_secret_keeps_it_and_remove_clears_it() {
     editor.apply(LoginEdit::Secret(SecretSlot::Password, String::new()));
     assert!(!editor.view().can_save, "(erased input): expected the password unchanged");
     editor.apply(LoginEdit::ClearSecret(SecretSlot::Password));
-    assert_eq!(editor.view().secret_placeholders[0], "Removed when you save");
+    assert_eq!(editor.view().secret_placeholders[0], "Removed on save");
     let changes = changes_of(&mut editor);
     assert_eq!(changes.password.as_ref().map(SecretText::expose), Some(""));
     // A secret the item does not hold has nothing to remove.
@@ -208,4 +208,59 @@ fn changed_fields_read_as_a_list() {
         changes_words(&["username".to_owned(), "totp".to_owned(), "notes".to_owned()]),
         "user name, one-time code and notes"
     );
+}
+
+/// The longest placeholder, in characters, that fits each input at the window's minimum
+/// width of 800 px, measured on the screenshots: the password and a custom value share
+/// their row with buttons, the one-time code and notes have the pane's width.
+const NARROW_PASSWORD_ROW: usize = 16;
+const NARROW_WIDE_ROW: usize = 31;
+
+#[test]
+fn every_placeholder_fits_its_input_at_the_narrowest_window() {
+    let mut new = LoginEditor::new_login();
+    new.apply(LoginEdit::AddCustom);
+    let mut cleared = edited();
+    cleared.apply(LoginEdit::ClearSecret(SecretSlot::Password));
+    for (case, view) in
+        [("new", new.view()), ("edit", edited().view()), ("cleared", cleared.view())]
+    {
+        let [password, totp, notes] = &view.secret_placeholders;
+        let narrow =
+            std::iter::once(password).chain(view.custom.iter().map(|field| &field.placeholder));
+        for text in narrow {
+            assert!(
+                text.chars().count() <= NARROW_PASSWORD_ROW,
+                "({case} form, password or custom value): expected at most {NARROW_PASSWORD_ROW} characters | received: {text:?}"
+            );
+        }
+        for text in [totp, notes] {
+            assert!(
+                text.chars().count() <= NARROW_WIDE_ROW,
+                "({case} form, one-time code or notes): expected at most {NARROW_WIDE_ROW} characters | received: {text:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn the_windows_callback_names_read_as_edits() {
+    assert_eq!(LoginEdit::typed("name", -1, "A".into()), Some(LoginEdit::Name("A".into())));
+    assert_eq!(LoginEdit::typed("uri", 2, "x".into()), Some(LoginEdit::Uri(2, "x".into())));
+    assert_eq!(
+        LoginEdit::typed("totp", -1, "x".into()),
+        Some(LoginEdit::Secret(SecretSlot::Totp, "x".into()))
+    );
+    assert_eq!(LoginEdit::typed("uri", -1, "x".into()), None, "(uri): expected an index");
+    assert_eq!(LoginEdit::typed("colour", 0, "x".into()), None);
+    assert_eq!(
+        LoginEdit::toggled("generator-class", 4, true),
+        Some(LoginEdit::GeneratorClass(4, true))
+    );
+    assert_eq!(LoginEdit::toggled("show-password", 0, true), Some(LoginEdit::ShowPassword(true)));
+    assert_eq!(LoginEdit::toggled("colour", 0, true), None);
+    assert_eq!(LoginEdit::row("uri", None), Some(LoginEdit::AddUri));
+    assert_eq!(LoginEdit::row("custom", Some(1)), Some(LoginEdit::RemoveCustom(1)));
+    assert_eq!(LoginEdit::row("custom", Some(-1)), None, "(negative index): expected none");
+    assert_eq!(SecretSlot::named("notes"), Some(SecretSlot::Notes));
 }

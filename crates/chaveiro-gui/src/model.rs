@@ -889,9 +889,13 @@ impl AppModel {
         if item.name.is_empty() {
             return Some("This item could not be read; change it in the web vault.".to_owned());
         }
-        self.write_refusals
-            .get(&item.id)
-            .map(|reason| format!("The agent cannot change this item: {reason}"))
+        self.write_refusals.get(&item.id).map(|message| {
+            format!(
+                // The agent's reason ends by naming the web vault.
+                "The agent will not change this item here: {}",
+                words::agent_reason(message)
+            )
+        })
     }
 
     /// A write waits for the daemon's dialog: the form's save or a trash.

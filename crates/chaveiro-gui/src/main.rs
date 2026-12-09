@@ -24,6 +24,7 @@ use chaveiro_gui::clipboard::SystemClipboard;
 use chaveiro_gui::daemon::{ControlDaemon, Daemon, Withdrawal};
 use chaveiro_gui::fields::FieldLook;
 use chaveiro_gui::fixture::FixtureDaemon;
+use chaveiro_gui::login_editor::{LoginEdit, LoginEditorView, SecretSlot};
 use chaveiro_gui::model::{self, AppModel, Effect, Section};
 use chaveiro_gui::policy_editor::{ChoiceView, PolicyEdit, PolicyEditorView};
 use chaveiro_gui::rows::FilteredRows;
@@ -196,6 +197,49 @@ fn with_shell(action: impl FnOnce(&Shell)) {
     }
 }
 
+/// The vault's writes and the login form.
+fn connect_login_actions(actions: &Actions<'_>) {
+    let edit = |edit: Option<LoginEdit>| {
+        if let Some(edit) = edit {
+            with_shell(|shell| shell.update(|model, _| model.edit_login(edit)));
+        }
+    };
+    actions.on_new_login(|| {
+        with_shell(|shell| {
+            shell.update(|model, _| {
+                model.open_new_login();
+                Vec::new()
+            })
+        })
+    });
+    actions.on_edit_login(|| {
+        with_shell(|shell| {
+            shell.update(|model, _| {
+                model.open_edit_login();
+                Vec::new()
+            })
+        })
+    });
+    actions.on_trash_login(|| with_shell(|shell| shell.update(|model, _| model.trash_selected())));
+    actions
+        .on_withdraw_write(|| with_shell(|shell| shell.update(|model, _| model.withdraw_write())));
+    actions.on_form_text(move |what, index, text| {
+        edit(LoginEdit::typed(&what, index, text.to_string()));
+    });
+    actions.on_form_toggle(move |what, index, on| edit(LoginEdit::toggled(&what, index, on)));
+    actions.on_form_add(move |what| edit(LoginEdit::row(&what, None)));
+    actions.on_form_remove(move |what, index| edit(LoginEdit::row(&what, Some(index))));
+    actions.on_form_clear(move |what| edit(SecretSlot::named(&what).map(LoginEdit::ClearSecret)));
+    actions.on_generator_length(move |length| {
+        edit(u32::try_from(length).ok().map(LoginEdit::GeneratorLength));
+    });
+    actions.on_regenerate(move || edit(Some(LoginEdit::Regenerate)));
+    actions.on_form_save(|| with_shell(|shell| shell.update(|model, _| model.save_login())));
+    actions.on_form_cancel(|| {
+        with_shell(|shell| shell.update(|model, _| model.close_login_editor()));
+    });
+}
+
 fn connect_actions(window: &AppWindow) {
     let actions = window.global::<Actions>();
     actions.on_search(|text| with_shell(|shell| shell.search(&text)));
@@ -324,6 +368,7 @@ fn connect_actions(window: &AppWindow) {
             })
         })
     });
+    connect_login_actions(&actions);
     actions.on_activity_search(|text| {
         with_shell(|shell| {
             shell.update(|model, _| {
@@ -419,6 +464,8 @@ struct Shell {
     /// The lists of the policy editor, kept from one frame to the next so that the
     /// control with the keyboard keeps it.
     editor: EditorRows,
+    /// The lists of the login form, kept for the same reason.
+    login_form: LoginFormRows,
     /// The window was closed; the process waits for the clipboard to be cleared.
     closing: Cell<bool>,
     /// Whether the window has a tray icon, and so whether closing hides it there.
@@ -456,6 +503,7 @@ impl Shell {
             activity_built: Cell::new((u64::MAX, 0)),
             activity_facts: Rc::new(VecModel::default()),
             editor: EditorRows::default(),
+            login_form: LoginFormRows::default(),
             closing: Cell::new(false),
             presence: Cell::new(TrayPresence::Off),
             tray: RefCell::new(None),
@@ -533,6 +581,7 @@ impl Shell {
             Rc::clone(&self.activity_facts) as Rc<dyn Model<Data = ui::ActivityFact>>
         ));
         self.editor.attach(&app);
+        self.login_form.attach(&app);
     }
 
     /// Runs `change` on the model, carries out what it asks for, and shows the result.
@@ -787,6 +836,14 @@ impl Shell {
         } else {
             sync_rows(&self.fields, Vec::new());
         }
+        let writes = &vault.writes;
+        app.set_can_create(writes.can_create);
+        app.set_can_edit(writes.can_edit);
+        app.set_can_trash(writes.can_trash);
+        app.set_write_blocked(writes.blocked.as_str().into());
+        app.set_write_waiting(writes.waiting);
+        app.set_write_wait_text(writes.wait_text.as_str().into());
+        self.login_form.show(&app, vault.editor.as_ref());
 
         let keys = &view.keys;
         sync_rows(&self.keys, keys.rows.iter().map(key_row).collect());
@@ -1045,5 +1102,97 @@ impl EditorRows {
         app.set_editor_can_save(view.can_save);
         app.set_editor_waiting(view.waiting);
         app.set_editor_failure(view.failure.as_str().into());
+    }
+}
+
+/// The lists of the login form.
+#[derive(Default)]
+struct LoginFormRows {
+    uris: Rc<VecModel<SharedString>>,
+    custom: Rc<VecModel<ui::CustomRow>>,
+    classes: Rc<VecModel<ui::Choice>>,
+}
+
+impl LoginFormRows {
+    fn attach(&self, app: &App<'_>) {
+        app.set_form_uris(ModelRc::from(
+            Rc::clone(&self.uris) as Rc<dyn Model<Data = SharedString>>
+        ));
+        app.set_form_custom(ModelRc::from(
+            Rc::clone(&self.custom) as Rc<dyn Model<Data = ui::CustomRow>>
+        ));
+        app.set_generator_classes(ModelRc::from(
+            Rc::clone(&self.classes) as Rc<dyn Model<Data = ui::Choice>>
+        ));
+    }
+
+    /// Shows `form`, or none: a closed form leaves no typed secret in the window's
+    /// properties.
+    fn show(&self, app: &App<'_>, form: Option<&LoginEditorView>) {
+        let Some(form) = form else {
+            if app.get_form_open() {
+                app.set_form_open(false);
+                app.set_form_password(SharedString::new());
+                app.set_form_totp(SharedString::new());
+                app.set_form_notes(SharedString::new());
+                app.set_form_name(SharedString::new());
+                app.set_form_username(SharedString::new());
+                sync_rows(&self.uris, Vec::new());
+                sync_rows(&self.custom, Vec::new());
+            }
+            app.set_form_waiting(false);
+            return;
+        };
+        app.set_form_open(true);
+        app.set_form_title(form.title.as_str().into());
+        app.set_form_editing(form.editing);
+        // Typed text is written back only when it differs, so the caret stays put.
+        let write_back = |shown: SharedString, wanted: &str, set: &dyn Fn(SharedString)| {
+            if shown != wanted {
+                set(wanted.into());
+            }
+        };
+        let [password, totp, notes] = &form.secrets;
+        write_back(app.get_form_name(), &form.name, &|text| app.set_form_name(text));
+        write_back(app.get_form_username(), &form.username, &|text| app.set_form_username(text));
+        write_back(app.get_form_password(), password, &|text| app.set_form_password(text));
+        write_back(app.get_form_totp(), totp, &|text| app.set_form_totp(text));
+        write_back(app.get_form_notes(), notes, &|text| app.set_form_notes(text));
+        sync_rows(&self.uris, form.uris.iter().map(|uri| uri.as_str().into()).collect());
+        sync_rows(
+            &self.custom,
+            form.custom
+                .iter()
+                .map(|field| ui::CustomRow {
+                    name: field.name.as_str().into(),
+                    value: field.value.as_str().into(),
+                    placeholder: field.placeholder.as_str().into(),
+                    existing: field.existing,
+                    hidden: field.hidden,
+                })
+                .collect(),
+        );
+        sync_rows(&self.classes, form.generator_classes.iter().map(choice).collect());
+        let [password, totp, notes] = &form.secret_placeholders;
+        app.set_form_password_placeholder(password.as_str().into());
+        app.set_form_totp_placeholder(totp.as_str().into());
+        app.set_form_notes_placeholder(notes.as_str().into());
+        let [password, totp, notes] = form.can_clear;
+        app.set_form_can_clear_password(password);
+        app.set_form_can_clear_totp(totp);
+        app.set_form_can_clear_notes(notes);
+        app.set_form_favorite(form.favorite);
+        app.set_form_password_shown(form.password_shown);
+        app.set_generator_open(form.generator_open);
+        app.set_generator_length(i32::try_from(form.generator_length).unwrap_or(i32::MAX));
+        app.set_generating(form.generating);
+        app.set_generator_problem(form.generator_problem.as_str().into());
+        app.set_form_problems(form.problems.as_str().into());
+        app.set_form_summary(form.summary.as_str().into());
+        app.set_form_can_save(form.can_save);
+        app.set_form_waiting(form.waiting);
+        let (outcome_tone, outcome) = form.outcome.clone().unwrap_or_default();
+        app.set_form_outcome(outcome.into());
+        app.set_form_outcome_tone(tone(outcome_tone));
     }
 }

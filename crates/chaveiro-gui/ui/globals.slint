@@ -75,6 +75,18 @@ export struct ChangeLine {
     loosens: bool,
 }
 
+// One custom field of the login form.
+export struct CustomRow {
+    name: string,
+    // What was typed for it here; never the item's value.
+    value: string,
+    placeholder: string,
+    // The item has it: its name stays, and its kind too.
+    existing: bool,
+    // A new field that is hidden text.
+    hidden: bool,
+}
+
 export struct ActivityRow {
     title: string,
     // The outcome in a word when it was not a plain success; empty otherwise.
@@ -146,6 +158,49 @@ export global App {
     in property <string> detail-kind-words;
     in property <string> detail-subtitle;
     in property <[FieldRow]> fields;
+
+    // The buttons that write to the vault.
+    in property <bool> can-create;
+    in property <bool> can-edit;
+    in property <bool> can-trash;
+    // Why the selected item, or anything, cannot be changed here; empty when it can.
+    in property <string> write-blocked;
+    // A write waits for the agent's dialog, and what to do meanwhile.
+    in property <bool> write-waiting;
+    in property <string> write-wait-text;
+
+    // The login form, in the detail's place while it is open.
+    in property <bool> form-open;
+    in property <string> form-title;
+    in property <bool> form-editing;
+    // Typed text is two-way: the fields write what the user types, the host what it keeps.
+    in-out property <string> form-name;
+    in-out property <string> form-username;
+    in property <[string]> form-uris;
+    in property <bool> form-favorite;
+    // The secrets typed or generated in the form; the host clears them when it closes.
+    in-out property <string> form-password;
+    in-out property <string> form-totp;
+    in-out property <string> form-notes;
+    in property <string> form-password-placeholder;
+    in property <string> form-totp-placeholder;
+    in property <string> form-notes-placeholder;
+    in property <bool> form-can-clear-password;
+    in property <bool> form-can-clear-totp;
+    in property <bool> form-can-clear-notes;
+    in property <bool> form-password-shown;
+    in property <[CustomRow]> form-custom;
+    in property <bool> generator-open;
+    in property <int> generator-length;
+    in property <[Choice]> generator-classes;
+    in property <bool> generating;
+    in property <string> generator-problem;
+    in property <string> form-problems;
+    in property <string> form-summary;
+    in property <bool> form-can-save;
+    in property <bool> form-waiting;
+    in property <string> form-outcome;
+    in property <Tone> form-outcome-tone;
 
     in property <[KeyRow]> keys;
     in property <string> keys-notice;
@@ -233,6 +288,29 @@ export global Actions {
     callback editor-add-origin();
     callback editor-save();
     callback editor-cancel();
+
+    // The vault's writes: open the form on a new login or on the selected one, move the
+    // selected one to the trash, withdraw the write whose dialog is up.
+    callback new-login();
+    callback edit-login();
+    callback trash-login();
+    callback withdraw-write();
+    // Typed text of the form: "name", "username", "uri" (with its index), "password",
+    // "totp", "notes", "custom-name" and "custom-value" (with theirs).
+    callback form-text(string, int, string);
+    // A toggle: "favorite", "show-password", "custom-hidden" (with its index), "generator",
+    // "generator-class" (with its index).
+    callback form-toggle(string, int, bool);
+    // One more "uri" or "custom" row, or one less at an index.
+    callback form-add(string);
+    callback form-remove(string, int);
+    // Empties a secret the item holds: "password", "totp" or "notes".
+    callback form-clear(string);
+    callback generator-length(int);
+    callback regenerate();
+    callback form-save();
+    // Closes the form, or withdraws its save while the dialog is up.
+    callback form-cancel();
 
     callback activity-search(string);
     // Show only the refused records (true) or all of them (false).

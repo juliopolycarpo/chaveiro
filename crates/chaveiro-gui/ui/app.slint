@@ -414,6 +414,26 @@ export component AppWindow inherits Window {
         }
 
         // The copy shortcuts act on the item on screen, so only in the vault section.
+        // The vault's writes. Trash has no window-wide key: Delete trashes only from the
+        // detail pane, so a key typed in the search never moves an item.
+        KeyBinding {
+            keys: @keys(Control + N);
+            activated => {
+                if (App.section == Section.vault && App.can-create) {
+                    Actions.new-login();
+                }
+            }
+        }
+
+        KeyBinding {
+            keys: @keys(Control + E);
+            activated => {
+                if (App.section == Section.vault && App.can-edit) {
+                    Actions.edit-login();
+                }
+            }
+        }
+
         KeyBinding {
             keys: @keys(Control + U);
             activated => {

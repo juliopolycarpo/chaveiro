@@ -7,6 +7,7 @@ import { Button, ComboBox, LineEdit, ListView, ScrollView, Spinner } from "std-w
 import { Theme } from "@chaveiro/theme.slint";
 import { Actions, App, FieldRow, ItemRow, Look, Screen, Tone } from "globals.slint";
 import { Badge, FlatButton, Icons, StatePanel, Tones } from "widgets.slint";
+import { LoginForm } from "login.slint";
 
 // State the window's parts share without the host: requests to put the keyboard in the
 // search field, with text typed elsewhere to add to it.
@@ -284,7 +285,8 @@ component FieldLine inherits Rectangle {
 }
 
 // The selected item: its kind, name and fields. With the keyboard, arrows move between
-// fields, Enter copies, Space shows or hides, and Escape goes back to the search.
+// fields, Enter copies, Space shows or hides, Delete moves a login to the trash, and
+// Escape goes back to the search.
 component DetailPane inherits Rectangle {
     callback back();
     in-out property <int> active-field;
@@ -314,6 +316,11 @@ component DetailPane inherits Rectangle {
             }
             if (event.text == Key.Escape) {
                 root.back();
+                return accept;
+            }
+            // The agent's dialog asks before anything moves.
+            if (event.text == Key.Delete && App.can-trash) {
+                Actions.trash-login();
                 return accept;
             }
             reject
@@ -355,6 +362,69 @@ component DetailPane inherits Rectangle {
                             overflow: elide;
                         }
                     }
+
+                    // Edit and Trash. The agent's dialog confirms a trash: no second question here.
+                    VerticalLayout {
+                        alignment: center;
+                        HorizontalLayout {
+                            spacing: Theme.gap-tight;
+                            FlatButton {
+                                icon: Icons.pencil;
+                                label: "Edit";
+                                hint: "Ctrl+E";
+                                enabled: App.can-edit;
+                                spoken: "Edit \{App.detail-name}";
+                                clicked => {
+                                    Actions.edit-login();
+                                }
+                            }
+                            FlatButton {
+                                icon: Icons.trash;
+                                label: "Trash";
+                                show-label: root.width > 560px;
+                                hint: "Del";
+                                enabled: App.can-trash;
+                                spoken: "Move \{App.detail-name} to the trash";
+                                clicked => {
+                                    Actions.trash-login();
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Why the item cannot be changed here, or the trash waiting for the dialog.
+                if App.write-waiting && !App.form-open: HorizontalLayout {
+                    spacing: Theme.gap;
+                    Spinner {
+                        width: 14px;
+                        height: 14px;
+                        indeterminate: true;
+                    }
+                    Text {
+                        horizontal-stretch: 1;
+                        text: App.write-wait-text;
+                        color: Theme.text;
+                        font-size: Theme.secondary;
+                        vertical-alignment: center;
+                        wrap: word-wrap;
+                    }
+                    FlatButton {
+                        icon: Icons.close;
+                        label: "Withdraw";
+                        spoken: "Withdraw the request and close the dialog";
+                        clicked => {
+                            Actions.withdraw-write();
+                        }
+                    }
+                }
+
+                if !App.write-waiting && App.write-blocked != "": Text {
+                    text: App.write-blocked;
+                    color: Theme.muted;
+                    font-size: Theme.caption;
+                    wrap: word-wrap;
+                    accessible-role: text;
                 }
 
                 Rectangle {
@@ -387,6 +457,14 @@ component UnlockedVault inherits VerticalLayout {
     in property <length> list-width;
     property <int> search-requests: UiState.search-requests;
     property <int> selected-row: App.selected-row;
+    property <bool> form-open: App.form-open;
+
+    // The keyboard goes back to the search when the form closes.
+    changed form-open => {
+        if (!root.form-open) {
+            search.focus();
+        }
+    }
 
     changed search-requests => {
         if (UiState.pending-text != "") {
@@ -462,6 +540,23 @@ component UnlockedVault inherits VerticalLayout {
             accessible-label: "Folder";
             selected => {
                 Actions.choose-folder(self.current-index);
+            }
+        }
+
+        VerticalLayout {
+            alignment: center;
+            FlatButton {
+                icon: Icons.plus;
+                label: "New login";
+                // At the window's narrowest, the icon alone leaves Lock in sight.
+                // The list's width follows the window's, and is no layout's output.
+                show-label: root.list-width > 260px;
+                spoken: "New login";
+                hint: "Ctrl+N";
+                enabled: App.can-create;
+                clicked => {
+                    Actions.new-login();
+                }
             }
         }
 
@@ -567,11 +662,23 @@ component UnlockedVault inherits VerticalLayout {
             background: Theme.hairline;
         }
 
-        detail := DetailPane {
+        // The detail and the form share the place: the form covers the detail while open.
+        Rectangle {
             horizontal-stretch: 1;
-            visible: App.has-detail;
-            back => {
-                search.focus();
+
+            // Sized to the place: outside a layout they would take their preferred width.
+            detail := DetailPane {
+                width: parent.width;
+                height: parent.height;
+                visible: App.has-detail && !App.form-open;
+                back => {
+                    search.focus();
+                }
+            }
+
+            if App.form-open: LoginForm {
+                width: parent.width;
+                height: parent.height;
             }
         }
     }

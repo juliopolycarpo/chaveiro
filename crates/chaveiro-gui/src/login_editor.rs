@@ -113,6 +113,62 @@ impl fmt::Debug for LoginEdit {
     }
 }
 
+impl SecretSlot {
+    /// The slot the window names `name`: "password", "totp" or "notes".
+    #[must_use]
+    pub fn named(name: &str) -> Option<Self> {
+        SLOTS.into_iter().find(|slot| slot.field() == name)
+    }
+}
+
+impl LoginEdit {
+    /// The edit of the window's `form-text(what, index, text)`; `None` for a name it does
+    /// not know or a negative index.
+    #[must_use]
+    pub fn typed(what: &str, index: i32, text: String) -> Option<Self> {
+        let index = usize::try_from(index).ok();
+        Some(match what {
+            "name" => Self::Name(text),
+            "username" => Self::Username(text),
+            "uri" => Self::Uri(index?, text),
+            "custom-name" => Self::CustomName(index?, text),
+            "custom-value" => Self::CustomValue(index?, text),
+            other => Self::Secret(SecretSlot::named(other)?, text),
+        })
+    }
+
+    /// The edit of the window's `form-toggle(what, index, on)`.
+    #[must_use]
+    pub fn toggled(what: &str, index: i32, on: bool) -> Option<Self> {
+        let index = usize::try_from(index).ok();
+        Some(match what {
+            "favorite" => Self::Favorite(on),
+            "show-password" => Self::ShowPassword(on),
+            "custom-hidden" => Self::CustomHidden(index?, on),
+            "generator" => Self::Generator(on),
+            "generator-class" => Self::GeneratorClass(index?, on),
+            _ => return None,
+        })
+    }
+
+    /// The edit of the window's `form-add(what)` or `form-remove(what, index)`: a row
+    /// more when `index` is `None`, the row at `index` less otherwise.
+    #[must_use]
+    pub fn row(what: &str, index: Option<i32>) -> Option<Self> {
+        let removed = match index {
+            Some(index) => Some(usize::try_from(index).ok()?),
+            None => None,
+        };
+        Some(match (what, removed) {
+            ("uri", None) => Self::AddUri,
+            ("uri", Some(index)) => Self::RemoveUri(index),
+            ("custom", None) => Self::AddCustom,
+            ("custom", Some(index)) => Self::RemoveCustom(index),
+            _ => return None,
+        })
+    }
+}
+
 const fn edit_name(edit: &LoginEdit) -> &'static str {
     match edit {
         LoginEdit::Name(_) => "Name",
@@ -712,13 +768,13 @@ impl LoginEditor {
         };
         let placeholder = |slot: SecretSlot| -> String {
             match (self.secret(slot), &self.original) {
-                (Secret::Cleared, _) => "Removed when you save".to_owned(),
-                (_, Some(_)) if self.holds(slot.field()) => {
-                    "Unchanged · type to replace".to_owned()
-                }
+                // Short enough for the password row at the window's narrowest; the form
+                // says once, under its title, that typing replaces an unchanged secret.
+                (Secret::Cleared, _) => "Removed on save".to_owned(),
+                (_, Some(_)) if self.holds(slot.field()) => "Unchanged".to_owned(),
                 (_, Some(_)) => "Not set".to_owned(),
                 (_, None) => match slot {
-                    SecretSlot::Password => "Type one, or Generate".to_owned(),
+                    SecretSlot::Password => "Type or generate".to_owned(),
                     SecretSlot::Totp => "Base32 secret or otpauth:// URI".to_owned(),
                     SecretSlot::Notes => "Optional".to_owned(),
                 },
@@ -751,7 +807,7 @@ impl LoginEditor {
                     name: field.name.clone(),
                     value: field.value.shown(),
                     placeholder: if field.existing {
-                        "Unchanged · type to replace".to_owned()
+                        "Unchanged".to_owned()
                     } else {
                         "Value".to_owned()
                     },

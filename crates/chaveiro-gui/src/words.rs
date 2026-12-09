@@ -343,6 +343,16 @@ pub fn purpose_words(purpose: Option<&str>, host: Option<&str>) -> Option<String
     }
 }
 
+/// The agent's reason in a refusal `message`, without the operation it opens with, such
+/// as `(vault edit "GitHub"): `: the window shows it beside the item already.
+#[must_use]
+pub fn agent_reason(message: &str) -> &str {
+    message
+        .strip_prefix("(vault ")
+        .and_then(|rest| rest.split_once("): "))
+        .map_or(message, |(_, reason)| reason)
+}
+
 /// Which write a failure is about, for its words.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WriteKind {
@@ -444,6 +454,15 @@ mod tests {
             Some(reason) => error.with_reason(reason),
             None => error,
         })
+    }
+
+    #[test]
+    fn an_agent_reason_drops_the_operation_it_opens_with() {
+        assert_eq!(
+            agent_reason("(vault edit \"Acme (shared)\"): (vault write): expected a personal item"),
+            "(vault write): expected a personal item"
+        );
+        assert_eq!(agent_reason("no operation here"), "no operation here");
     }
 
     #[test]

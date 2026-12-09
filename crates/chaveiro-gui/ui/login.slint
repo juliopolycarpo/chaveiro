@@ -1,0 +1,561 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+// The login form, in the detail's place: a new login, or the changes to the selected one.
+// Every word comes from the host. Save sends the form to the agent, which asks in its own
+// dialog; the footer says so while it waits, and Cancel then withdraws the request.
+//
+// An edit never shows the item's secrets: their inputs say "Unchanged" until something
+// is typed, and Remove empties one on save.
+//
+// With the keyboard: Tab moves through the inputs and ends on Cancel and Save, Enter in
+// a one-line input saves, Escape cancels (or withdraws while the dialog is up), Ctrl+G
+// opens the generator, and Space toggles a check or presses a button.
+
+import { LineEdit, Spinner, SpinBox, ScrollView, TextEdit } from "std-widgets.slint";
+import { Theme } from "@chaveiro/theme.slint";
+import { Actions, App, CustomRow, Tone } from "globals.slint";
+import { EditorCheck, Setting } from "policy.slint";
+import { FlatButton, Icons, Tones } from "widgets.slint";
+
+// A one-line input of the form: Enter saves, and the keyboard's arrival scrolls it into
+// sight.
+component FormLine inherits LineEdit {
+    horizontal-stretch: 1;
+    // Below the stock minimum, so two inputs and a button fit one row at 800 px.
+    min-width: 64px;
+    accepted => {
+        Actions.form-save();
+    }
+    changed has-focus => {
+        if (self.has-focus) {
+            self.ensure-visible(ScrollBehavior.instant);
+        }
+    }
+}
+
+// A secret's input, with Remove when the item holds one.
+component SecretLine inherits HorizontalLayout {
+    in-out property <string> text;
+    in property <string> placeholder;
+    in property <string> label;
+    in property <bool> hidden: true;
+    in property <bool> can-clear;
+    in property <bool> enabled: true;
+    callback edited(string);
+    callback clear();
+    spacing: Theme.gap-tight;
+
+    FormLine {
+        text <=> root.text;
+        placeholder-text: root.placeholder;
+        input-type: root.hidden ? InputType.password : InputType.text;
+        enabled: root.enabled;
+        accessible-label: root.label;
+        edited(text) => {
+            root.edited(text);
+        }
+    }
+
+    @children
+
+    // An icon only, so the input keeps its room at the window's narrowest.
+    if root.can-clear: FlatButton {
+        icon: Icons.close;
+        label: "Remove";
+        show-label: false;
+        spoken: "Remove the \{root.label}";
+        enabled: root.enabled;
+        clicked => {
+            root.clear();
+        }
+    }
+}
+
+// The generator, under the password: a length and the classes of characters. Each change
+// asks the agent for a new password.
+component GeneratorPanel inherits Rectangle {
+    in property <bool> enabled;
+    border-radius: 6px;
+    background: Theme.track;
+
+    VerticalLayout {
+        padding: Theme.gap;
+        spacing: Theme.gap;
+
+        HorizontalLayout {
+            spacing: Theme.gap;
+
+            Text {
+                text: "Length";
+                color: Theme.muted;
+                font-size: Theme.caption;
+                vertical-alignment: center;
+            }
+
+            SpinBox {
+                width: 96px;
+                minimum: 4;
+                maximum: 128;
+                value: App.generator-length;
+                enabled: root.enabled;
+                accessible-label: "Password length";
+                edited(value) => {
+                    Actions.generator-length(value);
+                }
+            }
+
+            Rectangle {
+                horizontal-stretch: 1;
+            }
+
+            if App.generating: Spinner {
+                width: 14px;
+                height: 14px;
+                indeterminate: true;
+            }
+
+            FlatButton {
+                icon: Icons.dice;
+                label: "Again";
+                spoken: "Generate another password";
+                enabled: root.enabled && !App.generating;
+                clicked => {
+                    Actions.regenerate();
+                }
+            }
+        }
+
+        // The classes on two lines, so they fit the pane at the window's narrowest.
+        for line in [[0, 1, 2], [3, 4]]: HorizontalLayout {
+            spacing: Theme.gap-medium;
+            alignment: start;
+            for class in line: EditorCheck {
+                text: App.generator-classes[class].label;
+                checked: App.generator-classes[class].selected;
+                enabled: root.enabled && App.generator-classes[class].enabled;
+                toggled(on) => {
+                    Actions.form-toggle("generator-class", class, on);
+                }
+            }
+        }
+
+        if App.generator-problem != "": Text {
+            text: App.generator-problem;
+            color: Theme.danger;
+            font-size: Theme.caption;
+            wrap: word-wrap;
+        }
+    }
+}
+
+// One custom field: its name, its value, whether a new one is hidden, and Remove.
+component CustomLine inherits VerticalLayout {
+    in property <CustomRow> field;
+    in property <int> index;
+    in property <bool> enabled;
+    spacing: Theme.gap-tight;
+
+    HorizontalLayout {
+        spacing: Theme.gap-tight;
+
+        FormLine {
+            horizontal-stretch: 1;
+            text: root.field.name;
+            // The name of a field the item has stays: the agent finds the field by it.
+            enabled: root.enabled && !root.field.existing;
+            placeholder-text: "Name";
+            accessible-label: "Name of custom field \{root.index + 1}";
+            edited(text) => {
+                Actions.form-text("custom-name", root.index, text);
+            }
+        }
+
+        FormLine {
+            horizontal-stretch: 2;
+            text: root.field.value;
+            enabled: root.enabled;
+            placeholder-text: root.field.placeholder;
+            input-type: root.field.hidden ? InputType.password : InputType.text;
+            accessible-label: root.field.name == "" ? "Value of custom field \{root.index + 1}" : "Value of \{root.field.name}";
+            edited(text) => {
+                Actions.form-text("custom-value", root.index, text);
+            }
+        }
+
+        FlatButton {
+            icon: Icons.close;
+            label: "Remove";
+            show-label: false;
+            spoken: root.field.name == "" ? "Remove custom field \{root.index + 1}" : "Remove \{root.field.name}";
+            enabled: root.enabled;
+            clicked => {
+                Actions.form-remove("custom", root.index);
+            }
+        }
+    }
+
+    if !root.field.existing: EditorCheck {
+        text: "Hidden, like a password";
+        checked: root.field.hidden;
+        enabled: root.enabled;
+        toggled(on) => {
+            Actions.form-toggle("custom-hidden", root.index, on);
+        }
+    }
+}
+
+// What Save would do, the wait for the dialog, and the buttons; pinned under the form.
+component LoginFormFooter inherits Rectangle {
+    background: Theme.surface;
+
+    Rectangle {
+        y: 0px;
+        height: 1px;
+        background: Theme.hairline;
+    }
+
+    VerticalLayout {
+        padding-left: Theme.gap-large;
+        padding-right: Theme.gap-large;
+        padding-top: Theme.gap-medium;
+        padding-bottom: Theme.gap;
+        spacing: Theme.gap;
+
+        Rectangle {
+            min-height: 44px;
+            border-radius: 6px;
+            background: App.form-problems != "" || (App.form-outcome != "" && App.form-outcome-tone == Tone.danger) ? Theme.danger-wash : App.form-outcome != "" && App.form-outcome-tone == Tone.caution ? Theme.caution-wash : Theme.track;
+
+            VerticalLayout {
+                padding: Theme.gap;
+                spacing: 2px;
+                alignment: start;
+
+                Text {
+                    text: App.form-problems != "" ? App.form-problems : App.form-summary;
+                    color: App.form-problems != "" ? Theme.danger : Theme.text;
+                    font-size: Theme.secondary;
+                    wrap: word-wrap;
+                }
+
+                if App.form-waiting: Text {
+                    text: App.write-wait-text;
+                    color: Theme.brass;
+                    font-size: Theme.caption;
+                    wrap: word-wrap;
+                    accessible-role: text;
+                }
+
+                if App.form-outcome != "": Text {
+                    text: App.form-outcome;
+                    color: Tones.color(App.form-outcome-tone);
+                    font-size: Theme.caption;
+                    wrap: word-wrap;
+                    accessible-role: text;
+                }
+            }
+        }
+
+        HorizontalLayout {
+            spacing: Theme.gap;
+            height: 30px;
+
+            if App.form-waiting: Spinner {
+                width: 14px;
+                height: 14px;
+                indeterminate: true;
+            }
+
+            Text {
+                horizontal-stretch: 1;
+                // While waiting the box above says what to answer, and Withdraw shows Esc:
+                // the spinner alone says the form waits.
+                text: App.form-waiting ? "" : "Enter saves · Escape cancels";
+                color: App.form-waiting ? Theme.text : Theme.faint;
+                font-size: Theme.caption;
+                vertical-alignment: center;
+                overflow: elide;
+            }
+
+            FlatButton {
+                icon: Icons.close;
+                label: App.form-waiting ? "Withdraw" : "Cancel";
+                hint: "Esc";
+                spoken: App.form-waiting ? "Withdraw the request and close the dialog" : "Cancel";
+                clicked => {
+                    Actions.form-cancel();
+                }
+            }
+
+            FlatButton {
+                icon: Icons.key;
+                label: "Save";
+                emphasized: true;
+                enabled: App.form-can-save;
+                clicked => {
+                    Actions.form-save();
+                }
+            }
+        }
+    }
+}
+
+export component LoginForm inherits Rectangle {
+    // Nothing changes while the dialog is up: the draft is what the agent was sent.
+    property <bool> open-for-edits: !App.form-waiting;
+
+    init => {
+        name.focus();
+        // Past the end: Slint clamps the offsets, so the caret lands after the name.
+        name.set-selection-offsets(1000000, 1000000);
+    }
+
+    // Escape, Ctrl+G and the paging keys of the whole form, whichever input has the keyboard.
+    scope := FocusScope {
+        key-pressed(event) => {
+            if (event.text == Key.Escape) {
+                Actions.form-cancel();
+                return accept;
+            }
+            if (event.modifiers.control && (event.text == "g" || event.text == "G")) {
+                if (root.open-for-edits) {
+                    Actions.form-toggle("generator", 0, !App.generator-open);
+                }
+                return accept;
+            }
+            reject
+        }
+
+        VerticalLayout {
+            ScrollView {
+                vertical-stretch: 1;
+
+                VerticalLayout {
+                    width: parent.width;
+                    padding: Theme.gap-large;
+                    spacing: Theme.gap-wide;
+                    alignment: start;
+
+                    HorizontalLayout {
+                        spacing: Theme.gap-medium;
+
+                        Text {
+                            horizontal-stretch: 1;
+                            text: App.form-title;
+                            color: Theme.text;
+                            font-size: Theme.heading;
+                            font-weight: 600;
+                            overflow: elide;
+                            accessible-role: text;
+                        }
+
+                        EditorCheck {
+                            text: "Favorite";
+                            checked: App.form-favorite;
+                            enabled: root.open-for-edits;
+                            toggled(on) => {
+                                Actions.form-toggle("favorite", 0, on);
+                            }
+                        }
+                    }
+
+                    // Said once here, so each secret's placeholder can be one word.
+                    if App.form-editing: Text {
+                        text: "Secrets show as Unchanged: type to replace one, or × to empty it.";
+                        color: Theme.muted;
+                        font-size: Theme.caption;
+                        wrap: word-wrap;
+                    }
+
+                    Setting {
+                        title: "NAME";
+                        name := FormLine {
+                            text <=> App.form-name;
+                            enabled: root.open-for-edits;
+                            placeholder-text: "Shown in the list";
+                            accessible-label: "Name";
+                            edited(text) => {
+                                Actions.form-text("name", -1, text);
+                            }
+                        }
+                    }
+
+                    Setting {
+                        title: "USER NAME";
+                        FormLine {
+                            text <=> App.form-username;
+                            enabled: root.open-for-edits;
+                            placeholder-text: "Optional";
+                            accessible-label: "User name";
+                            edited(text) => {
+                                Actions.form-text("username", -1, text);
+                            }
+                        }
+                    }
+
+                    Setting {
+                        title: "PASSWORD";
+
+                        SecretLine {
+                            text <=> App.form-password;
+                            placeholder: App.form-password-placeholder;
+                            label: "password";
+                            hidden: !App.form-password-shown;
+                            can-clear: App.form-can-clear-password;
+                            enabled: root.open-for-edits;
+                            edited(text) => {
+                                Actions.form-text("password", -1, text);
+                            }
+                            clear => {
+                                Actions.form-clear("password");
+                            }
+
+                            FlatButton {
+                                icon: App.form-password-shown ? Icons.eye-off : Icons.eye;
+                                label: App.form-password-shown ? "Hide" : "Show";
+                                show-label: false;
+                                spoken: App.form-password-shown ? "Hide the password" : "Show the password";
+                                clicked => {
+                                    Actions.form-toggle("show-password", 0, !App.form-password-shown);
+                                }
+                            }
+
+                            FlatButton {
+                                icon: Icons.dice;
+                                label: "Generate";
+                                hint: "Ctrl+G";
+                                enabled: root.open-for-edits;
+                                clicked => {
+                                    Actions.form-toggle("generator", 0, !App.generator-open);
+                                }
+                            }
+                        }
+
+                        if App.generator-open: GeneratorPanel {
+                            enabled: root.open-for-edits;
+                        }
+                    }
+
+                    Setting {
+                        title: "ONE-TIME CODE (TOTP)";
+                        SecretLine {
+                            text <=> App.form-totp;
+                            placeholder: App.form-totp-placeholder;
+                            label: "TOTP secret";
+                            can-clear: App.form-can-clear-totp;
+                            enabled: root.open-for-edits;
+                            edited(text) => {
+                                Actions.form-text("totp", -1, text);
+                            }
+                            clear => {
+                                Actions.form-clear("totp");
+                            }
+                        }
+                    }
+
+                    Setting {
+                        title: "WEBSITES";
+
+                        for uri[index] in App.form-uris: HorizontalLayout {
+                            spacing: Theme.gap-tight;
+                            FormLine {
+                                text: uri;
+                                enabled: root.open-for-edits;
+                                placeholder-text: "https://example.com";
+                                accessible-label: "Website \{index + 1}";
+                                edited(text) => {
+                                    Actions.form-text("uri", index, text);
+                                }
+                            }
+                            FlatButton {
+                                icon: Icons.close;
+                                label: "Remove";
+                                show-label: false;
+                                spoken: "Remove website \{index + 1}";
+                                enabled: root.open-for-edits;
+                                clicked => {
+                                    Actions.form-remove("uri", index);
+                                }
+                            }
+                        }
+
+                        HorizontalLayout {
+                            alignment: start;
+                            FlatButton {
+                                icon: Icons.plus;
+                                label: "Add a website";
+                                enabled: root.open-for-edits;
+                                clicked => {
+                                    Actions.form-add("uri");
+                                }
+                            }
+                        }
+                    }
+
+                    Setting {
+                        title: "NOTES";
+
+                        HorizontalLayout {
+                            spacing: Theme.gap-tight;
+                            TextEdit {
+                                horizontal-stretch: 1;
+                                height: 72px;
+                                text <=> App.form-notes;
+                                enabled: root.open-for-edits;
+                                placeholder-text: App.form-notes-placeholder;
+                                wrap: word-wrap;
+                                accessible-label: "Notes";
+                                edited(text) => {
+                                    Actions.form-text("notes", -1, text);
+                                }
+                                changed has-focus => {
+                                    if (self.has-focus) {
+                                        self.ensure-visible(ScrollBehavior.instant);
+                                    }
+                                }
+                            }
+                            if App.form-can-clear-notes: VerticalLayout {
+                                alignment: start;
+                                FlatButton {
+                                    icon: Icons.close;
+                                    label: "Remove";
+                                    show-label: false;
+                                    spoken: "Remove the notes";
+                                    enabled: root.open-for-edits;
+                                    clicked => {
+                                        Actions.form-clear("notes");
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    Setting {
+                        title: "CUSTOM FIELDS";
+                        note: App.form-editing ? "A field the item has keeps its name and kind; type a value to replace it." : "";
+
+                        for field[index] in App.form-custom: CustomLine {
+                            field: field;
+                            index: index;
+                            enabled: root.open-for-edits;
+                        }
+
+                        HorizontalLayout {
+                            alignment: start;
+                            FlatButton {
+                                icon: Icons.plus;
+                                label: "Add a field";
+                                enabled: root.open-for-edits;
+                                clicked => {
+                                    Actions.form-add("custom");
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            LoginFormFooter { }
+        }
+    }
+}

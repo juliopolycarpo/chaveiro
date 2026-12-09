@@ -44,7 +44,7 @@ Commands:
                       master password still is
   vault logout        Remove the account, its session and API key from this device
   gui                 Open the agent's password manager window, or bring it forward
-  log              The latest entries of the audit log
+  log                 The latest entries of the audit log
   reload              Read the configuration and the keys again
   stop                Lock every key and stop the agent
   stop --force        The same, and end the agent's process if it does not answer
@@ -96,7 +96,7 @@ Options:
                       settings than this device knows (vault login)
       --api-key       Log in with a personal API key instead of the email (vault login)
       --force         End the agent's process if it does not stop when asked (stop)
-  -V, --version      Print the version
+  -V, --version       Print the version
   -h, --help          Print this help
 ";
 
@@ -1204,6 +1204,127 @@ mod tests {
         {
             assert!(USAGE.contains(word), "usage lacks {word}");
         }
+    }
+
+    /// The column where every description in the Commands and Options blocks starts.
+    const DESCRIPTION_COLUMN: usize = 22;
+
+    /// The lines of the usage block that starts with `heading` and ends at a blank line.
+    fn usage_block(heading: &str) -> Vec<&'static str> {
+        USAGE
+            .lines()
+            .skip_while(|line| *line != heading)
+            .skip(1)
+            .take_while(|line| !line.is_empty())
+            .collect()
+    }
+
+    /// What is wrong with the layout of `lines`, one message per bad line.
+    ///
+    /// A line is a name (indented 2, or 6 for an option without a short form) or a
+    /// continuation of the description above (indented to [`DESCRIPTION_COLUMN`]). A
+    /// name's description starts at that column, after two spaces at least; a name too
+    /// long for that leaves its description to the next line.
+    fn usage_layout_problems(lines: &[&str]) -> Vec<String> {
+        let mut problems = Vec::new();
+        // Whether the line above leaves a description to come on the next line.
+        let mut description_due = false;
+        for (index, line) in lines.iter().enumerate() {
+            let indent = line.len() - line.trim_start().len();
+            if indent == DESCRIPTION_COLUMN {
+                if index == 0 {
+                    problems.push(format!(
+                        "({line:?}): expected a name first | received: a continuation"
+                    ));
+                }
+                description_due = false;
+                continue;
+            }
+            if indent != 2 && indent != 6 {
+                problems.push(format!(
+                    "({line:?}): expected indent 2 or 6 for a name, {DESCRIPTION_COLUMN} for a \
+                     continuation | received: {indent}"
+                ));
+                // Most likely a continuation set off by a few spaces: it is reported, and the
+                // name above does not get a second report.
+                description_due = false;
+                continue;
+            }
+            if description_due && index > 0 && !lines[index - 1].trim_end().ends_with(',') {
+                problems.push(format!(
+                    "({:?}): expected its description on the next line | received: none",
+                    lines[index - 1]
+                ));
+            }
+            // The description starts after the first gap of two spaces or more.
+            match line[indent..].find("  ") {
+                Some(gap) => {
+                    let column = line.len() - line[indent + gap..].trim_start().len();
+                    if column != DESCRIPTION_COLUMN {
+                        problems.push(format!(
+                            "({line:?}): expected the description at column \
+                             {DESCRIPTION_COLUMN} | received: column {column}"
+                        ));
+                    }
+                    description_due = false;
+                }
+                None => {
+                    let name_end = line.len();
+                    if name_end + 2 <= DESCRIPTION_COLUMN {
+                        problems.push(format!(
+                            "({line:?}): expected the description on the same line, at column \
+                             {DESCRIPTION_COLUMN}, as the name fits | received: none"
+                        ));
+                    }
+                    description_due = true;
+                }
+            }
+        }
+        if description_due {
+            problems.push(format!(
+                "({:?}): expected a description on the next line | received: the end of the block",
+                lines.last().copied().unwrap_or_default()
+            ));
+        }
+        problems
+    }
+
+    #[test]
+    fn usage_descriptions_line_up_at_one_column() {
+        for heading in ["Commands:", "Options:"] {
+            let lines = usage_block(heading);
+            assert!(
+                lines.len() > 10,
+                "({heading}): expected a block of lines | received: {lines:?}"
+            );
+            let problems = usage_layout_problems(&lines);
+            assert!(problems.is_empty(), "({heading}) layout:\n{}", problems.join("\n"));
+        }
+    }
+
+    #[test]
+    fn usage_layout_check_names_each_misplaced_description() {
+        let problems = usage_layout_problems(&[
+            "  log              The latest entries",
+            "  -V, --version      Print the version",
+            "  vault list [<search>]",
+            "                      The items",
+            "  short",
+            "                    off by two",
+        ]);
+        assert_eq!(
+            problems,
+            [
+                "(\"  log              The latest entries\"): expected the description at column \
+                 22 | received: column 19",
+                "(\"  -V, --version      Print the version\"): expected the description at column \
+                 22 | received: column 21",
+                "(\"  short\"): expected the description on the same line, at column 22, as the \
+                 name fits | received: none",
+                "(\"                    off by two\"): expected indent 2 or 6 for a name, 22 for \
+                 a continuation | received: 20",
+            ]
+        );
     }
 
     fn secret(text: &str) -> SecretText {

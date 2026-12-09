@@ -1517,17 +1517,19 @@ fn check_type(item: &VaultItem, wanted: &Wanted<'_>) -> Result<(), Refusal> {
 }
 
 /// Why an edit or a trash of `item` would be refused before the dialog, as [`check_type`]
-/// refuses it, for the item listing; `None` when it would not be. The edit is a login's: the
-/// window's editor edits logins, and reads no refusal as leave to open an item in it.
+/// refuses it, for the item listing; `None` when it would not be. The edit is the one of the
+/// item's own type: a note's edit for a note, a card's for a card. A type the daemon does not
+/// edit, such as an SSH key, gets the refusal of a login's edit, the request a client of an
+/// older daemon would try.
 pub(super) fn listed_refusals(item: &VaultItem) -> (Option<String>, Option<String>) {
     let message = |checked: Result<(), Refusal>| checked.err().map(|refusal| refusal.error.message);
+    let edited = if EDITED_TYPES.contains(&item.item_type) {
+        std::slice::from_ref(&item.item_type)
+    } else {
+        &[ItemType::Login]
+    };
     (
-        message(refusal_of(
-            item,
-            Wanted::EDIT_OPERATION,
-            &[ItemType::Login],
-            item.edit_refusal.as_deref(),
-        )),
+        message(refusal_of(item, Wanted::EDIT_OPERATION, edited, item.edit_refusal.as_deref())),
         message(refusal_of(
             item,
             Wanted::TRASH_OPERATION,
@@ -3397,6 +3399,39 @@ mod tests {
                 }
             }
             assert!(running.dialog.shown().is_empty(), "(refused writes): expected no dialog");
+        }
+
+        #[test]
+        fn the_listed_edit_refusal_of_a_card_is_the_card_edit_s() {
+            let team_card = VaultItem {
+                item_type: ItemType::Card,
+                subtitle: Some("Visa, *1111".into()),
+                username: None,
+                organization_id: Some("org-1".into()),
+                edit_refusal: Some("(vault write): expected a personal item".into()),
+                ..login_item("team-card", "Team card")
+            };
+            let account = account_with_other_types().with_item_of(team_card, &[]);
+            let running = Running::start("write-listed-card-refusals", "", account, &[]);
+            let renew =
+                VaultCardChanges { exp_year: Some("2035".into()), ..VaultCardChanges::default() };
+
+            // A card the account writes: its own edit is refused nothing, though a login's
+            // would be.
+            let personal = listed(&running, "card-1");
+            assert_eq!(personal.edit_refusal, None, "(card-1): expected an edit allowed");
+            // A card of an organization: the listed reason is the card edit's message.
+            let edit_error = refused(
+                running.call(&Request::VaultEditCard { item: "team-card".into(), changes: renew }),
+                ErrorCode::Failed,
+                "refused",
+            );
+            assert_eq!(
+                listed(&running, "team-card").edit_refusal.as_deref(),
+                Some(edit_error.message.as_str()),
+                "(team-card)"
+            );
+            assert!(running.dialog.shown().is_empty(), "(refused edit): expected no dialog");
         }
 
         #[test]

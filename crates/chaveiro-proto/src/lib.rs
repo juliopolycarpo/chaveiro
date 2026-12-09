@@ -869,9 +869,12 @@ pub struct VaultItem {
     /// never its value. `None` from a daemon older than the field.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub custom_fields: Option<Vec<VaultFieldSummary>>,
-    /// Why [`Request::VaultEditLogin`] would refuse the item, in the words of that
-    /// refusal; `None` when it would not, and from a daemon older than the field, which
-    /// says nothing either way.
+    /// Why the edit of the item's type ([`Request::VaultEditLogin`], `VaultEditNote`,
+    /// `VaultEditCard` or `VaultEditIdentity`) would refuse the item, in the words of that
+    /// refusal; for a type no request edits, the login edit's refusal. `None` when it would
+    /// not refuse, and from a daemon older than the field, which says nothing either way.
+    /// A daemon from before the note, card and identity edits gave the login edit's
+    /// refusal for every type.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub edit_refusal: Option<String>,
     /// Why [`Request::VaultTrash`] would refuse the item; `None` as for `edit_refusal`.

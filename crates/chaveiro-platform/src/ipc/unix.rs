@@ -297,7 +297,9 @@ fn connect_within(path: &Path, wait: Duration) -> io::Result<UnixStream> {
     let socket = new_stream_socket()?;
     let wait_value = libc::timeval {
         tv_sec: libc::time_t::try_from(wait.as_secs()).unwrap_or(libc::time_t::MAX),
-        tv_usec: libc::suseconds_t::from(wait.subsec_micros()),
+        // Under a million, so it fits `suseconds_t` whether that is 32 bits (macOS) or 64
+        // (Linux); a lossless `from` exists on only one of them.
+        tv_usec: wait.subsec_micros() as libc::suseconds_t,
     };
     // SAFETY: the descriptor is open, and the option value is a timeval of the size given.
     let set = unsafe {

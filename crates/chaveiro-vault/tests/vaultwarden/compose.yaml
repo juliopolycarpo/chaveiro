@@ -18,6 +18,10 @@ services:
       LOGIN_RATELIMIT_MAX_BURST: "1000"
       LOGIN_RATELIMIT_SECONDS: "1"
       ADMIN_RATELIMIT_MAX_BURST: "1000"
+      # Prelogin and registration share this budget (default 50 per minute): both test
+      # suites together, or a second run within the minute, spend it.
+      UNAUTHENTICATED_RATELIMIT_MAX_BURST: "1000"
+      UNAUTHENTICATED_RATELIMIT_SECONDS: "1"
     healthcheck:
       test: ["CMD", "curl", "-fsS", "-o", "/dev/null", "http://localhost:80/alive"]
       interval: 2s

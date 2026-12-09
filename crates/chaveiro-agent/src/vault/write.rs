@@ -59,12 +59,15 @@ enum Wanted<'a> {
 }
 
 impl Wanted<'_> {
+    const EDIT_OPERATION: &'static str = "vault edit";
+    const TRASH_OPERATION: &'static str = "vault rm";
+
     /// The command line's name for it, which error messages start with.
     const fn operation(&self) -> &'static str {
         match self {
             Self::Create(_) => "vault add",
-            Self::Edit { .. } => "vault edit",
-            Self::Trash { .. } => "vault rm",
+            Self::Edit { .. } => Self::EDIT_OPERATION,
+            Self::Trash { .. } => Self::TRASH_OPERATION,
         }
     }
 
@@ -719,8 +722,22 @@ fn check_field_names(fields: &[VaultCustomField]) -> Result<(), Refusal> {
 /// item going to the trash, and one the account would refuse to write: an organization's
 /// item, an account or item format this client does not write.
 fn check_login(item: &VaultItem, wanted: &Wanted<'_>) -> Result<(), Refusal> {
-    let operation = wanted.operation();
-    let trashed_key = item.item_type == ItemType::SshKey && matches!(wanted, Wanted::Trash { .. });
+    refusal_of(item, wanted.operation(), matches!(wanted, Wanted::Trash { .. }))
+}
+
+/// Why an edit (`trash` false) or a trash of `item` would be refused before the dialog, as
+/// [`check_login`] refuses it, for the item listing; `None` when it would not be.
+pub(super) fn listed_refusals(item: &VaultItem) -> (Option<String>, Option<String>) {
+    let message = |checked: Result<(), Refusal>| checked.err().map(|refusal| refusal.error.message);
+    (
+        message(refusal_of(item, Wanted::EDIT_OPERATION, false)),
+        message(refusal_of(item, Wanted::TRASH_OPERATION, true)),
+    )
+}
+
+/// The checks of [`check_login`] for `operation`, a trash when `trash` is set.
+fn refusal_of(item: &VaultItem, operation: &str, trash: bool) -> Result<(), Refusal> {
+    let trashed_key = item.item_type == ItemType::SshKey && trash;
     if item.item_type != ItemType::Login && !trashed_key {
         return Err(Refusal::new(
             "not-a-login",
@@ -732,10 +749,7 @@ fn check_login(item: &VaultItem, wanted: &Wanted<'_>) -> Result<(), Refusal> {
             ),
         ));
     }
-    let refusal = match wanted {
-        Wanted::Trash { .. } => &item.trash_refusal,
-        Wanted::Edit { .. } | Wanted::Create(_) => &item.edit_refusal,
-    };
+    let refusal = if trash { &item.trash_refusal } else { &item.edit_refusal };
     match refusal {
         Some(refusal) => Err(Refusal::new(
             "refused",
@@ -1778,6 +1792,70 @@ mod tests {
                     "(audit): expected a refused record of team-1 | received: {line}"
                 );
             }
+        }
+
+        /// The listed item of `id`, as `vault-items` gives it.
+        fn listed(running: &Running, id: &str) -> chaveiro_proto::VaultItem {
+            let Response::VaultItems { items } =
+                running.call(&Request::VaultItems { search: None, prompt: false })
+            else {
+                panic!("(vault-items): expected the items");
+            };
+            items.into_iter().find(|item| item.id == id).unwrap_or_else(|| {
+                panic!("(vault-items): expected an item of id {id:?} | received: none")
+            })
+        }
+
+        #[test]
+        fn the_listing_says_up_front_what_an_edit_or_a_trash_would_refuse() {
+            let organization = VaultItem {
+                organization_id: Some("org-1".into()),
+                edit_refusal: Some("(vault write): expected a personal item".into()),
+                trash_refusal: Some("(vault write): expected a personal item".into()),
+                ..login_item("team-1", "Team login")
+            };
+            let account = unlocked_account().with_item_of(organization, &[]);
+            let running = Running::start("write-listed-refusals", "", account, &[]);
+
+            // A login the account writes is refused nothing.
+            let writable = listed(&running, "login-1");
+            assert_eq!((writable.edit_refusal, writable.trash_refusal), (None, None));
+            // An item the account refuses, and an SSH key item, which only goes to the
+            // trash: each listed reason is the message of the write it stands for.
+            for (id, edit, trash) in [
+                ("team-1", change_password("team-1"), Some("refused")),
+                ("item-1", change_password("item-1"), None),
+            ] {
+                let item = listed(&running, id);
+                let edit_error = refused(
+                    running.call(&edit),
+                    ErrorCode::Failed,
+                    if id == "item-1" { "not-a-login" } else { "refused" },
+                );
+                assert_eq!(
+                    item.edit_refusal.as_deref(),
+                    Some(edit_error.message.as_str()),
+                    "({id})"
+                );
+                match trash {
+                    Some(reason) => {
+                        let trash_error = refused(
+                            running.call(&Request::VaultTrash { item: id.into() }),
+                            ErrorCode::Failed,
+                            reason,
+                        );
+                        assert_eq!(
+                            item.trash_refusal.as_deref(),
+                            Some(trash_error.message.as_str()),
+                            "({id})"
+                        );
+                    }
+                    None => {
+                        assert_eq!(item.trash_refusal, None, "({id}): expected a trash allowed")
+                    }
+                }
+            }
+            assert!(running.dialog.shown().is_empty(), "(refused writes): expected no dialog");
         }
 
         #[test]

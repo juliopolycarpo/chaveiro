@@ -622,6 +622,8 @@ fn filled_fields(item: &VaultItem) -> Vec<String> {
 /// An item as the control channel lists it.
 fn listed(item: VaultItem) -> chaveiro_proto::VaultItem {
     let filled_fields = Some(filled_fields(&item));
+    // The same checks a write makes before its dialog, so the listing and the refusal agree.
+    let (edit_refusal, trash_refusal) = super::write::listed_refusals(&item);
     chaveiro_proto::VaultItem {
         id: item.id,
         name: item.name,
@@ -631,6 +633,8 @@ fn listed(item: VaultItem) -> chaveiro_proto::VaultItem {
         favorite: item.favorite,
         folder: item.folder,
         filled_fields,
+        edit_refusal,
+        trash_refusal,
     }
 }
 
@@ -875,6 +879,8 @@ mod tests {
                 favorite: true,
                 folder: Some("Work".into()),
                 filled_fields: Some(vec!["username".into(), "uri".into(), "password".into()]),
+                edit_refusal: None,
+                trash_refusal: None,
             }
         );
         let kinds = [

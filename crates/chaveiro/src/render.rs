@@ -879,6 +879,8 @@ mod tests {
                 favorite: true,
                 folder: Some("Work".into()),
                 filled_fields: None,
+                edit_refusal: None,
+                trash_refusal: None,
             },
             VaultItem {
                 id: "7f1e2d3c-0000-4000-8000-000000000001".into(),
@@ -889,6 +891,8 @@ mod tests {
                 favorite: false,
                 folder: None,
                 filled_fields: None,
+                edit_refusal: None,
+                trash_refusal: None,
             },
         ];
         assert_eq!(

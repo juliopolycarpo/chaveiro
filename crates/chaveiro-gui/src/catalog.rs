@@ -173,6 +173,8 @@ mod tests {
             favorite: false,
             folder: None,
             filled_fields: None,
+            edit_refusal: None,
+            trash_refusal: None,
         }
     }
 

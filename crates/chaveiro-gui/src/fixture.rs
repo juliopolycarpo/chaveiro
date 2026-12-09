@@ -221,6 +221,8 @@ fn generated_items(count: usize) -> Vec<VaultItem> {
                 favorite: false,
                 folder: None,
                 filled_fields: None,
+                edit_refusal: None,
+                trash_refusal: None,
             }
         })
         .collect()
@@ -1286,6 +1288,8 @@ impl FixtureDaemon {
                         favorite: login.favorite,
                         folder: None,
                         filled_fields: None,
+                        edit_refusal: None,
+                        trash_refusal: None,
                     };
                     let mut secrets = HashMap::new();
                     for (field, value) in [

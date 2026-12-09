@@ -764,6 +764,14 @@ pub struct VaultItem {
     /// from a daemon older than the field: it says nothing about which fields are set.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub filled_fields: Option<Vec<String>>,
+    /// Why [`Request::VaultEditLogin`] would refuse the item, in the words of that
+    /// refusal; `None` when it would not, and from a daemon older than the field, which
+    /// says nothing either way.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub edit_refusal: Option<String>,
+    /// Why [`Request::VaultTrash`] would refuse the item; `None` as for `edit_refusal`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trash_refusal: Option<String>,
 }
 
 /// The kinds of vault items.
@@ -2214,7 +2222,32 @@ mod tests {
             favorite: false,
             folder: None,
             filled_fields: None,
+            edit_refusal: None,
+            trash_refusal: None,
         }
+    }
+
+    #[test]
+    fn an_item_says_why_a_write_would_be_refused_and_an_older_listing_says_nothing() {
+        let refused = VaultItem {
+            edit_refusal: Some("(vault edit \"GitHub\"): expected a personal item".into()),
+            trash_refusal: Some("(vault rm \"GitHub\"): expected a personal item".into()),
+            ..sample_item()
+        };
+        let json = serde_json::to_string(&refused).unwrap();
+        assert!(
+            json.ends_with(
+                r#""edit_refusal":"(vault edit \"GitHub\"): expected a personal item","trash_refusal":"(vault rm \"GitHub\"): expected a personal item"}"#
+            ),
+            "received: {json}"
+        );
+        assert_eq!(serde_json::from_str::<VaultItem>(&json).unwrap(), refused);
+        // A writable item, and the listing of a daemon older than the fields, carry neither.
+        let writable = serde_json::to_string(&sample_item()).unwrap();
+        assert!(!writable.contains("refusal"), "received: {writable}");
+        let older = r#"{"id":"1","name":"GitHub","type":"login"}"#;
+        let read = serde_json::from_str::<VaultItem>(older).unwrap();
+        assert_eq!((read.edit_refusal, read.trash_refusal), (None, None));
     }
 
     #[test]

@@ -314,6 +314,9 @@ fn the_items_of_the_vault_are_listed_and_read_one_field_at_a_time() {
                     .map(String::from)
                     .to_vec()
             ),
+            // A personal login of an account at the security version this client writes.
+            edit_refusal: None,
+            trash_refusal: None,
         }]
     );
 

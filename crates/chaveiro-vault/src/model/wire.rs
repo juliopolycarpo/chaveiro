@@ -406,6 +406,9 @@ impl<S> Default for TypeFields<S> {
 #[serde(bound(deserialize = "S: Deserialize<'de>"))]
 pub(crate) struct UriFields<S> {
     pub(crate) uri: Option<S>,
+    /// How a client matches the URI; `None` for the user's default.
+    #[serde(rename = "match", default, deserialize_with = "lenient_int")]
+    pub(crate) match_type: Option<i64>,
 }
 
 /// A custom field.
@@ -416,6 +419,9 @@ pub(crate) struct FieldWire<S> {
     pub(crate) kind: Option<i64>,
     pub(crate) name: Option<S>,
     pub(crate) value: Option<S>,
+    /// The item field a linked field (type 3) shows, e.g. 100 for the username.
+    #[serde(default, deserialize_with = "lenient_int")]
+    pub(crate) linked_id: Option<i64>,
 }
 
 /// The content of a sealed blob (`CipherBlobV1`).

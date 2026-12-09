@@ -11,6 +11,7 @@ use serde_json::Value;
 use zeroize::Zeroizing;
 
 use super::VaultError;
+use super::login::{CustomField, CustomValue, LoginItem, LoginUri, UriMatch};
 use super::policy::{no_looser_than_default, policy_from_fields, policy_setting};
 use super::ssh::{check_fingerprint, check_public_key_line};
 use super::summary::{
@@ -265,6 +266,42 @@ impl Vault {
         })
     }
 
+    /// The content of login item `id` as [`crate::account::VaultWrite::UpdateLogin`] takes
+    /// it, for an edit to start from: every field this client models, the secrets in
+    /// zeroizing strings. Linked custom fields are left out, as an update keeps them by
+    /// itself.
+    ///
+    /// # Errors
+    /// [`VaultError::ItemNotFound`]; [`VaultError::Unreadable`] when the item is not a
+    /// login, does not decrypt in full, or holds what an update could not write back: a
+    /// custom field or URI match type this client does not know.
+    pub fn login_item(&self, id: &str) -> Result<LoginItem, VaultError> {
+        let item = self
+            .items
+            .iter()
+            .find(|item| item.summary.id == id)
+            .ok_or_else(|| VaultError::ItemNotFound { id: id.to_owned() })?;
+        let unreadable = |reason: String| VaultError::Unreadable { id: id.to_owned(), reason };
+        let wire =
+            item.wire.as_ref().ok_or_else(|| unreadable(unsupported_reason(&item.summary)))?;
+        if item.summary.item_type != ItemType::Login {
+            return Err(unreadable(format!(
+                "(item type): expected a login (1) | received: type {}",
+                item.summary.item_type.wire_number()
+            )));
+        }
+        let key = self.item_key(wire).map_err(|error| unreadable(error.to_string()))?;
+        let content = open_content(wire, &key).map_err(|error| unreadable(error.to_string()))?;
+        let mut login = match content {
+            Content::FieldLevel(view) => login_from_view(&view, &key),
+            Content::SealedBlob(blob) => login_from_view(&blob.view(), &key),
+        }
+        .map_err(unreadable)?;
+        login.favorite = wire.favorite;
+        login.folder_id.clone_from(&wire.folder_id);
+        Ok(login)
+    }
+
     /// Item `id` as stored, for a write.
     pub(crate) fn stored_item(&self, id: &str) -> Option<StoredItem<'_>> {
         self.items.iter().find(|item| item.summary.id == id).map(|item| StoredItem {
@@ -443,6 +480,88 @@ fn select<'a, S>(view: &View<'a, S>, field: SecretField) -> Option<&'a S> {
         SecretField::AccountNumber => pick(|data| data.account_number.as_ref()),
         SecretField::Pin => pick(|data| data.pin.as_ref()),
     }
+}
+
+/// The login content of `view`, decrypted under `key`, without the favorite flag and the
+/// folder, which are not encrypted. Fails, naming the field, on anything that does not
+/// decrypt or that an update could not write back as it is.
+fn login_from_view<S: FieldText>(
+    view: &View<'_, S>,
+    key: &SymmetricKey,
+) -> Result<LoginItem, String> {
+    let text = |label: &str, value: Option<&S>| -> Result<Option<Zeroizing<String>>, String> {
+        value.map(|value| value.text(key)).transpose().map_err(|error| format!("{label}: {error}"))
+    };
+    let plain = |text: Zeroizing<String>| String::from(text.as_str());
+    let empty = TypeFields::default();
+    let data = view.data.unwrap_or(&empty);
+
+    let mut uris = Vec::with_capacity(data.uris.len());
+    // Nulls stay `None` and every entry stays in its place: an update writes back what it
+    // read, so whatever it does not change is stored as before.
+    for (index, uri) in data.uris.iter().enumerate() {
+        let text = text(&format!("uri {index}"), uri.uri.as_ref())?;
+        let match_type = match uri.match_type {
+            None => None,
+            Some(number) => Some(UriMatch::from_wire(number).ok_or_else(|| {
+                format!("(uri {index} match): expected 0 to 5 | received: {number}")
+            })?),
+        };
+        uris.push(LoginUri { uri: text.map(plain), match_type });
+    }
+    let mut fields = Vec::with_capacity(view.fields.len());
+    for (index, field) in view.fields.iter().enumerate() {
+        let kind = FieldKind::from_wire(field.kind.unwrap_or(0));
+        let name = text(&format!("field {index} name"), field.name.as_ref())?.map(plain);
+        let value = match kind {
+            // A linked field shows another field of the item and carries no value.
+            FieldKind::Linked => CustomValue::Linked(match field.linked_id {
+                None => None,
+                Some(id) => Some(u32::try_from(id).map_err(|_| {
+                    format!("(field {index} linked id): expected 0 or more | received: {id}")
+                })?),
+            }),
+            FieldKind::Text => CustomValue::Text(
+                text(&format!("field {index} value"), field.value.as_ref())?.map(plain),
+            ),
+            FieldKind::Hidden => {
+                CustomValue::Hidden(text(&format!("field {index} value"), field.value.as_ref())?)
+            }
+            FieldKind::Boolean => {
+                let value = text(&format!("field {index} value"), field.value.as_ref())?;
+                CustomValue::Boolean(match value.as_deref().map(String::as_str) {
+                    None => None,
+                    Some("true") => Some(true),
+                    Some("false") => Some(false),
+                    // Another text would be written back as "false" or "true".
+                    Some(other) => {
+                        return Err(format!(
+                            "(field {index} value): expected true or false for a checkbox | \
+                             received: {other:?}"
+                        ));
+                    }
+                })
+            }
+            FieldKind::Unknown(_) => {
+                return Err(format!(
+                    "(field {index} type): expected 0 to 3 | received: {}",
+                    field.kind.unwrap_or(0)
+                ));
+            }
+        };
+        fields.push(CustomField { name, value });
+    }
+    Ok(LoginItem {
+        name: text("name", view.name)?.map(plain).unwrap_or_default(),
+        notes: text("notes", view.notes)?,
+        username: text("username", data.username.as_ref())?.map(plain),
+        password: text("password", data.password.as_ref())?,
+        totp: text("totp", data.totp.as_ref())?,
+        uris,
+        fields,
+        favorite: false,
+        folder_id: None,
+    })
 }
 
 /// Decrypts the non-secret text of an item into `summary`. Fields that do not decrypt are

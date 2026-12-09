@@ -69,9 +69,11 @@ const SEALED_BLOB_SECURITY_VERSION: u64 = 2;
 pub enum VaultWrite<'a> {
     /// Create a personal login item.
     CreateLogin(&'a LoginItem),
-    /// Replace the content of login item `id` with `item`. Passkeys, linked custom fields
-    /// and login settings this client does not model are kept; a changed password or
-    /// hidden field goes to the password history, as the official clients record it.
+    /// Replace the content of login item `id` with `item`, linked custom fields included:
+    /// start from [`Vault::login_item`] to keep them. Passkeys and login settings this
+    /// client does not model are kept; a changed password or hidden field goes to the
+    /// password history, as the official clients record it. An item in the trash is
+    /// refused.
     UpdateLogin {
         /// The item.
         id: &'a str,
@@ -436,26 +438,11 @@ fn prepare_update(
     rng: &mut impl rand_core::CryptoRng,
 ) -> Result<PreparedWrite, AccountError> {
     check_content(vault, item)?;
-    let (stored, wire) = personal_item(vault, id)?;
-    if wire.sealed_blob().is_some() {
-        return Err(refused("an item stored field by field", "a sealed-blob item"));
-    }
+    let (stored, wire) = editable_item(vault, id)?;
     let key = vault.item_key(wire)?;
     let mut body = encrypt_login(item, &key, rng)?;
     common_fields(&mut body, item, user_id);
     let raw = stored.raw;
-    // Linked fields point at the item's own fields and carry no value; keep them as they
-    // are, after the caller's fields.
-    if let Some(Value::Array(fields)) = body.get_mut("fields")
-        && let Some(stored_fields) = raw.get("fields").and_then(Value::as_array)
-    {
-        fields.extend(
-            stored_fields
-                .iter()
-                .filter(|field| field.get("type").and_then(Value::as_i64) == Some(3))
-                .cloned(),
-        );
-    }
     // `login` starts from the stored one, so passkeys, `httpAuthenticationEnabled` and
     // anything clients add later survive; only the fields this client models change.
     let mut login = raw.get("login").and_then(Value::as_object).cloned().unwrap_or_default();
@@ -487,6 +474,42 @@ fn prepare_update(
     })
 }
 
+/// Why [`Account::start_write`] would refuse to move item `id` of `vault` to the trash,
+/// checked without the account: the account's format, an organization item, an item in the
+/// trash already, another type. For a client that asks the user before writing, so that
+/// what is refused anyway is refused before the question.
+///
+/// # Errors
+/// The [`AccountError::WriteRefused`] or [`VaultError::ItemNotFound`] the write would
+/// fail with.
+pub fn check_trashable(vault: &Vault, id: &str) -> Result<(), AccountError> {
+    check_format(vault)?;
+    personal_item(vault, id).map(drop)
+}
+
+/// As [`check_trashable`], for replacing the content of item `id`, which also refuses an
+/// item stored as a sealed blob. Whether the content reads back is
+/// [`Vault::login_item`]'s to say.
+///
+/// # Errors
+/// As [`check_trashable`].
+pub fn check_editable(vault: &Vault, id: &str) -> Result<(), AccountError> {
+    check_format(vault)?;
+    editable_item(vault, id).map(drop)
+}
+
+/// Item `id`, refused unless it is a readable personal item stored field by field.
+fn editable_item<'a>(
+    vault: &'a Vault,
+    id: &str,
+) -> Result<(StoredItem<'a>, &'a CipherWire), AccountError> {
+    let (stored, wire) = personal_item(vault, id)?;
+    if wire.sealed_blob().is_some() {
+        return Err(refused("an item stored field by field", "a sealed-blob item"));
+    }
+    Ok((stored, wire))
+}
+
 /// Item `id`, refused unless it is a readable personal item.
 fn personal_item<'a>(
     vault: &'a Vault,
@@ -504,6 +527,14 @@ fn personal_item<'a>(
             format!(
                 "an item of organization {organization}; organization writes are not supported"
             ),
+        ));
+    }
+    // An edit would bring a trashed item back to life without the user restoring it, and
+    // trashing it again changes nothing.
+    if let Some(deleted) = &wire.deleted_date {
+        return Err(refused(
+            "an item outside the trash",
+            format!("an item moved to the trash on {deleted}; restore it in the web vault first"),
         ));
     }
     // Trashing an SSH key item takes a key away from the agent; that needs its own
@@ -567,8 +598,8 @@ fn password_history(
             continue;
         };
         let kept = item.fields.iter().any(|new| {
-            new.name == name.as_str()
-                && matches!(&new.value, CustomValue::Hidden(value) if value.as_str() == old.as_str())
+            new.is_named(&name)
+                && matches!(&new.value, CustomValue::Hidden(Some(value)) if value.as_str() == old.as_str())
         });
         if !kept {
             let mut entry = Zeroizing::new(String::with_capacity(name.len() + 2 + old.len()));

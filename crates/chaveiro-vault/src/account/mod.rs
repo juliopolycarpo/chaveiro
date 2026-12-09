@@ -43,7 +43,9 @@ use cache::{CacheDir, CacheIndex, CacheProblem, CachedSshKey, FORMAT, uuid_v4};
 pub use token_store::{
     Clock, ManualClock, MemoryTokenStore, SystemClock, TokenStore, TokenStoreError,
 };
-pub use write::{FetchedWrite, VaultWrite, WriteOutcome, WriteTicket};
+pub use write::{
+    FetchedWrite, VaultWrite, WriteOutcome, WriteTicket, check_editable, check_trashable,
+};
 
 use crate::api::{
     ApiClient, ApiError, ApiKey, Device, DeviceType, HttpTransport, SecondFactor, ServerUrl, Tokens,

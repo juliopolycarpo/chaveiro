@@ -52,34 +52,64 @@ impl UriMatch {
             Self::Never => 5,
         }
     }
+
+    /// The match type with wire number `number`; `None` for a number this client does not
+    /// know.
+    #[must_use]
+    pub fn from_wire(number: i64) -> Option<Self> {
+        match number {
+            0 => Some(Self::Domain),
+            1 => Some(Self::Host),
+            2 => Some(Self::StartsWith),
+            3 => Some(Self::Exact),
+            4 => Some(Self::RegularExpression),
+            5 => Some(Self::Never),
+            _ => None,
+        }
+    }
 }
 
 /// One URI of a login.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LoginUri {
-    /// The URI.
-    pub uri: String,
+    /// The URI; `None` for an entry stored without one, which an edit keeps as it is.
+    pub uri: Option<String>,
     /// How to match it; `None` for the user's default.
     pub match_type: Option<UriMatch>,
 }
 
-/// The value of a custom field, which also sets its type.
+impl LoginUri {
+    /// `uri`, matched as the user's default.
+    #[must_use]
+    pub fn new(uri: impl Into<String>) -> Self {
+        Self { uri: Some(uri.into()), match_type: None }
+    }
+}
+
+/// The value of a custom field, which also sets its type. A `None` value is stored as
+/// `null`, which clients show as an empty field; it is kept apart from an empty text so
+/// an edit writes back what it read.
 #[derive(Clone, PartialEq, Eq)]
 pub enum CustomValue {
     /// Type 0: shown text.
-    Text(String),
+    Text(Option<String>),
     /// Type 1: hidden text.
-    Hidden(Zeroizing<String>),
+    Hidden(Option<Zeroizing<String>>),
     /// Type 2: a checkbox, stored as `"true"` or `"false"`.
-    Boolean(bool),
+    Boolean(Option<bool>),
+    /// Type 3: a field that shows another field of the item, by its `linkedId` (100 is a
+    /// login's username, 101 its password). It holds no value of its own.
+    Linked(Option<u32>),
 }
 
 impl fmt::Debug for CustomValue {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Text(text) => f.debug_tuple("Text").field(text).finish(),
-            Self::Hidden(_) => f.write_str("Hidden(<redacted>)"),
+            Self::Hidden(None) => f.write_str("Hidden(None)"),
+            Self::Hidden(Some(_)) => f.write_str("Hidden(<redacted>)"),
             Self::Boolean(flag) => f.debug_tuple("Boolean").field(flag).finish(),
+            Self::Linked(id) => f.debug_tuple("Linked").field(id).finish(),
         }
     }
 }
@@ -87,10 +117,36 @@ impl fmt::Debug for CustomValue {
 /// A custom field of an item.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CustomField {
-    /// The field's name.
-    pub name: String,
+    /// The field's name; `None` for a field stored without one.
+    pub name: Option<String>,
     /// Its value and type.
     pub value: CustomValue,
+}
+
+impl CustomField {
+    /// A shown text field.
+    #[must_use]
+    pub fn text(name: impl Into<String>, value: impl Into<String>) -> Self {
+        Self { name: Some(name.into()), value: CustomValue::Text(Some(value.into())) }
+    }
+
+    /// A hidden text field.
+    #[must_use]
+    pub fn hidden(name: impl Into<String>, value: Zeroizing<String>) -> Self {
+        Self { name: Some(name.into()), value: CustomValue::Hidden(Some(value)) }
+    }
+
+    /// A checkbox.
+    #[must_use]
+    pub fn boolean(name: impl Into<String>, value: bool) -> Self {
+        Self { name: Some(name.into()), value: CustomValue::Boolean(Some(value)) }
+    }
+
+    /// Whether the field is named `name`.
+    #[must_use]
+    pub fn is_named(&self, name: &str) -> bool {
+        self.name.as_deref() == Some(name)
+    }
 }
 
 /// The content of a login item to create, or to replace an existing one's with.
@@ -155,24 +211,29 @@ pub(crate) fn encrypt_login(
     let totp = optional(item.totp.as_deref().map(String::as_str))?;
     let mut uris = Vec::with_capacity(item.uris.len());
     for uri in &item.uris {
-        let checksum = b64_encode(&Sha256::digest(uri.uri.as_bytes()));
+        // No URI, no checksum: there is nothing for a client to check.
+        let checksum = uri.uri.as_ref().map(|text| b64_encode(&Sha256::digest(text.as_bytes())));
         uris.push(json!({
-            "uri": optional(Some(&uri.uri))?,
-            "uriChecksum": optional(Some(&checksum))?,
+            "uri": optional(uri.uri.as_deref())?,
+            "uriChecksum": optional(checksum.as_deref())?,
             "match": uri.match_type.map(UriMatch::wire_number),
         }));
     }
     let mut fields = Vec::with_capacity(item.fields.len());
     for field in &item.fields {
-        let (kind, value) = match &field.value {
-            CustomValue::Text(text) => (0, optional(Some(text))?),
-            CustomValue::Hidden(text) => (1, optional(Some(text))?),
+        let (kind, value, linked) = match &field.value {
+            CustomValue::Text(text) => (0, optional(text.as_deref())?, None),
+            CustomValue::Hidden(text) => (1, optional(text.as_deref().map(String::as_str))?, None),
             CustomValue::Boolean(flag) => {
-                (2, optional(Some(if *flag { "true" } else { "false" }))?)
+                (2, optional(flag.map(|flag| if flag { "true" } else { "false" }))?, None)
             }
+            CustomValue::Linked(id) => (3, Value::Null, *id),
         };
         fields.push(json!({
-            "type": kind, "name": optional(Some(&field.name))?, "value": value, "linkedId": null,
+            "type": kind,
+            "name": optional(field.name.as_deref())?,
+            "value": value,
+            "linkedId": linked,
         }));
     }
     let mut body = Map::new();
@@ -200,16 +261,13 @@ pub(crate) mod tests {
             password: Some(Zeroizing::new("hunter2-secret".into())),
             totp: Some(Zeroizing::new("JBSWY3DPEHPK3PXP".into())),
             uris: vec![LoginUri {
-                uri: "https://mail.example".into(),
+                uri: Some("https://mail.example".into()),
                 match_type: Some(UriMatch::Host),
             }],
             fields: vec![
-                CustomField {
-                    name: "pin".into(),
-                    value: CustomValue::Hidden(Zeroizing::new("pin-43210987".into())),
-                },
-                CustomField { name: "region-name".into(), value: CustomValue::Text("eu".into()) },
-                CustomField { name: "admin".into(), value: CustomValue::Boolean(true) },
+                CustomField::hidden("pin", Zeroizing::new("pin-43210987".into())),
+                CustomField::text("region-name", "eu"),
+                CustomField::boolean("admin", true),
             ],
             favorite: true,
             folder_id: None,
@@ -280,5 +338,47 @@ pub(crate) mod tests {
             "{debug}"
         );
         assert_eq!(UriMatch::Never.wire_number(), 5);
+    }
+
+    #[test]
+    fn null_uris_names_and_values_stay_null_and_linked_fields_keep_their_link() {
+        let mut rng = HashRng::new(13);
+        let key = SymmetricKey::generate_aes256_cbc_hmac(&mut rng);
+        let item = LoginItem {
+            name: "Odd".into(),
+            uris: vec![LoginUri { uri: None, match_type: Some(UriMatch::Never) }],
+            fields: vec![
+                CustomField { name: None, value: CustomValue::Text(Some("v".into())) },
+                CustomField { name: Some("blank".into()), value: CustomValue::Hidden(None) },
+                CustomField { name: Some("unset".into()), value: CustomValue::Boolean(None) },
+                CustomField { name: Some("user".into()), value: CustomValue::Linked(Some(100)) },
+            ],
+            ..LoginItem::default()
+        };
+        let body = Value::Object(encrypt_login(&item, &key, &mut rng).unwrap());
+        let uri = &body["login"]["uris"][0];
+        assert!(uri["uri"].is_null() && uri["uriChecksum"].is_null(), "{uri}");
+        assert_eq!(uri["match"], 5);
+        let fields = &body["fields"];
+        assert!(fields[0]["name"].is_null(), "{}", fields[0]);
+        assert_eq!(text(&key, &fields[0]["value"]), "v");
+        assert!(fields[1]["value"].is_null() && fields[2]["value"].is_null(), "{fields}");
+        assert_eq!(fields[3]["type"], 3);
+        assert_eq!(fields[3]["linkedId"], 100);
+        assert!(fields[3]["value"].is_null(), "{}", fields[3]);
+        assert_eq!(text(&key, &fields[3]["name"]), "user");
+        assert_eq!(format!("{:?}", CustomValue::Hidden(None)), "Hidden(None)");
+        assert!(item.fields[3].is_named("user") && !item.fields[0].is_named(""));
+        assert_eq!(LoginUri::new("https://a.example").uri.as_deref(), Some("https://a.example"));
+    }
+
+    #[test]
+    fn match_types_read_back_from_their_wire_numbers() {
+        for number in 0..=5 {
+            let read = UriMatch::from_wire(number).map(UriMatch::wire_number);
+            assert_eq!(read, u8::try_from(number).ok(), "(match {number}): expected a round trip");
+        }
+        assert_eq!(UriMatch::from_wire(6), None, "(match 6): expected an unknown type");
+        assert_eq!(UriMatch::from_wire(-1), None, "(match -1): expected an unknown type");
     }
 }

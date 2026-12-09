@@ -154,12 +154,13 @@ fn update_keeps_the_item_key_and_what_it_does_not_model() {
         .server
         .expect(Method::Put, &format!("{CIPHERS}/{LOGIN_ID}"), 200, &stored.to_string())
         .expect(Method::Get, SYNC, 200, &after);
-    let item = LoginItem {
-        name: "New name".into(),
-        password: Some(Zeroizing::new("new-password".into())),
-        fields: vec![CustomField { name: "flag".into(), value: CustomValue::Boolean(false) }],
-        ..LoginItem::default()
-    };
+    // An edit starts from the item as read back: the linked field comes with it.
+    let mut item = account.vault().unwrap().login_item(LOGIN_ID).unwrap();
+    item.name = "New name".into();
+    item.username = None;
+    item.password = Some(Zeroizing::new("new-password".into()));
+    item.fields.retain(|field| matches!(field.value, CustomValue::Linked(_)));
+    item.fields.insert(0, CustomField::boolean("flag", false));
 
     let outcome = account.write(VaultWrite::UpdateLogin { id: LOGIN_ID, item: &item }).unwrap();
     assert_eq!(outcome.item_id, LOGIN_ID);
@@ -200,7 +201,51 @@ fn update_keeps_the_item_key_and_what_it_does_not_model() {
         (fields[0]["type"].as_i64(), text(&item_key, &fields[0]["value"])),
         (Some(2), "false".into())
     );
-    assert_eq!(fields[1], stored["fields"][1]);
+    assert_eq!((fields[1]["type"].as_i64(), fields[1]["linkedId"].as_i64()), (Some(3), Some(100)));
+    assert_eq!(text(&item_key, &fields[1]["name"]), "linked");
+    assert!(fields[1]["value"].is_null(), "{}", fields[1]);
+}
+
+#[test]
+fn an_edit_that_changes_nothing_writes_back_nulls_and_links_where_they_were() {
+    let harness = Harness::new("write-nulls");
+    let (mut stored, item_key) = stored_login(&mut harness.remote.borrow_mut(), None);
+    let encrypt =
+        |text: &str| encrypt_field(&item_key, text, &mut harness.remote.borrow_mut().rng).unwrap();
+    stored["fields"] = json!([
+        {"type": 3, "name": encrypt("linked"), "value": null, "linkedId": 101},
+        {"type": 0, "name": null, "value": encrypt("unnamed"), "linkedId": null},
+        {"type": 1, "name": encrypt("empty"), "value": null, "linkedId": null},
+    ]);
+    stored["login"]["uris"] = json!([{"uri": null, "uriChecksum": null, "match": 5}]);
+    let mut account = logged_in_with(&harness, std::slice::from_ref(&stored));
+    let after = sync_with(&harness.remote(), std::slice::from_ref(&stored));
+    harness
+        .server
+        .expect(Method::Put, &format!("{CIPHERS}/{LOGIN_ID}"), 200, &stored.to_string())
+        .expect(Method::Get, SYNC, 200, &after);
+    let item = account.vault().unwrap().login_item(LOGIN_ID).unwrap();
+
+    account.write(VaultWrite::UpdateLogin { id: LOGIN_ID, item: &item }).unwrap();
+
+    let body = harness.server.requests()[3].json();
+    let fields = body["fields"].as_array().unwrap();
+    assert_eq!(fields.len(), 3, "{fields:?}");
+    assert_eq!((fields[0]["type"].as_i64(), fields[0]["linkedId"].as_i64()), (Some(3), Some(101)));
+    assert!(
+        fields[1]["name"].is_null(),
+        "(unnamed field): expected a null name | received: {}",
+        fields[1]
+    );
+    assert_eq!(text(&item_key, &fields[1]["value"]), "unnamed");
+    assert!(
+        fields[2]["value"].is_null(),
+        "(empty field): expected a null value | received: {}",
+        fields[2]
+    );
+    let uri = &body["login"]["uris"][0];
+    assert!(uri["uri"].is_null() && uri["uriChecksum"].is_null(), "{uri}");
+    assert_eq!(uri["match"], 5);
 }
 
 #[test]
@@ -273,10 +318,7 @@ fn history_grows_only_on_a_change_and_keeps_the_five_newest() {
     let same = LoginItem {
         name: "Same".into(),
         password: Some(Zeroizing::new(STORED_PASSWORD.into())),
-        fields: vec![CustomField {
-            name: "pin".into(),
-            value: CustomValue::Hidden(Zeroizing::new(STORED_PIN.into())),
-        }],
+        fields: vec![CustomField::hidden("pin", Zeroizing::new(STORED_PIN.into()))],
         ..LoginItem::default()
     };
     account.write(VaultWrite::UpdateLogin { id: LOGIN_ID, item: &same }).unwrap();
@@ -399,12 +441,24 @@ fn accounts_that_write_sealed_blobs_are_refused() {
 fn writes_this_client_cannot_make_are_refused_before_sending() {
     let harness = Harness::new("write-refused");
     let (organization_item, _) = stored_login(&mut harness.remote.borrow_mut(), Some("org-1"));
+    let (mut trashed, _) = stored_login(&mut harness.remote.borrow_mut(), None);
+    trashed["id"] = json!("trashed-1");
+    trashed["deletedDate"] = json!("2026-12-05T09:00:00Z");
     let mut account =
-        logged_in_with(&harness, &[organization_item, harness.remote().ssh_item.clone()]);
+        logged_in_with(&harness, &[organization_item, trashed, harness.remote().ssh_item.clone()]);
     let named = LoginItem { name: "Named".into(), ..LoginItem::default() };
     let in_folder = LoginItem { folder_id: Some("folder-9".into()), ..named.clone() };
     let unnamed = LoginItem { name: "  ".into(), ..LoginItem::default() };
-    let cases: [(VaultWrite<'_>, &str); 7] = [
+    let cases: [(VaultWrite<'_>, &str); 9] = [
+        (
+            VaultWrite::UpdateLogin { id: "trashed-1", item: &named },
+            "expected an item outside the trash | received: an item moved to the trash on \
+             2026-12-05T09:00:00Z; restore it in the web vault first",
+        ),
+        (
+            VaultWrite::Trash { id: "trashed-1" },
+            "expected an item outside the trash | received: an item moved to the trash",
+        ),
         (
             VaultWrite::Trash { id: "ssh-1" },
             "expected a login item (type 1) | received: a type 5 item",
@@ -440,6 +494,46 @@ fn writes_this_client_cannot_make_are_refused_before_sending() {
         AccountError::Vault(VaultError::ItemNotFound { .. })
     ));
     assert_eq!(harness.server.requests().len(), 3, "nothing sent after the login");
+}
+
+#[test]
+fn writability_is_checked_without_writing_as_the_write_would_refuse() {
+    let harness = Harness::new("write-checks");
+    let (organization_item, _) = stored_login(&mut harness.remote.borrow_mut(), Some("org-1"));
+    let (mut personal, _) = stored_login(&mut harness.remote.borrow_mut(), None);
+    personal["id"] = json!("personal-1");
+    let mut sealed = personal.clone();
+    sealed["id"] = json!("sealed-1");
+    sealed["data"] = json!(r#"{"format_version":1}"#);
+    let account = logged_in_with(&harness, &[organization_item, personal, sealed]);
+    let vault = account.vault().unwrap();
+
+    assert!(
+        check_editable(vault, "personal-1").is_ok() && check_trashable(vault, "personal-1").is_ok()
+    );
+    let organization = check_editable(vault, LOGIN_ID).unwrap_err().to_string();
+    assert!(
+        organization.contains("expected a personal item | received: an item of organization org-1"),
+        "(organization item): expected a refusal naming it | received: {organization}"
+    );
+    assert!(check_trashable(vault, LOGIN_ID).is_err());
+    // A sealed blob can go to the trash; its content is not rewritten field by field.
+    assert!(check_trashable(vault, "sealed-1").is_ok());
+    let sealed = check_editable(vault, "sealed-1").unwrap_err().to_string();
+    assert!(sealed.ends_with("| received: a sealed-blob item"), "{sealed}");
+    assert!(matches!(
+        check_trashable(vault, "missing-1"),
+        Err(AccountError::Vault(VaultError::ItemNotFound { .. }))
+    ));
+    assert_eq!(harness.server.requests().len(), 3, "nothing sent after the login");
+}
+
+#[test]
+fn writability_checks_refuse_sealed_blob_accounts() {
+    let harness = Harness::new_v2("write-checks-v2");
+    let account = logged_in_with(&harness, &[]);
+    let error = check_trashable(account.vault().unwrap(), "any-1").unwrap_err().to_string();
+    assert!(error.ends_with("| received: security version 2"), "{error}");
 }
 
 #[test]

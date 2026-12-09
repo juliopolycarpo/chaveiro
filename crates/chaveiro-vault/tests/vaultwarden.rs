@@ -357,16 +357,13 @@ fn written_login(folder: &str) -> LoginItem {
         password: Some(Zeroizing::new("written-password".into())),
         totp: Some(Zeroizing::new(TOTP_SEED.into())),
         uris: vec![LoginUri {
-            uri: "https://written.example".into(),
+            uri: Some("https://written.example".into()),
             match_type: Some(UriMatch::Host),
         }],
         fields: vec![
-            CustomField {
-                name: "pin".into(),
-                value: CustomValue::Hidden(Zeroizing::new("9876".into())),
-            },
-            CustomField { name: "note".into(), value: CustomValue::Text("plain".into()) },
-            CustomField { name: "admin".into(), value: CustomValue::Boolean(true) },
+            CustomField::hidden("pin", Zeroizing::new("9876".into())),
+            CustomField::text("note", "plain"),
+            CustomField::boolean("admin", true),
         ],
         favorite: true,
         folder_id: Some(folder.to_owned()),
@@ -679,19 +676,16 @@ fn cross_client_login() -> LoginItem {
         password: Some(Zeroizing::new("first-password".into())),
         totp: Some(Zeroizing::new(TOTP_SEED.into())),
         uris: vec![
-            LoginUri { uri: "https://one.example".into(), match_type: Some(UriMatch::Host) },
+            LoginUri { uri: Some("https://one.example".into()), match_type: Some(UriMatch::Host) },
             LoginUri {
-                uri: "https://two.example/login?next=/".into(),
+                uri: Some("https://two.example/login?next=/".into()),
                 match_type: Some(UriMatch::StartsWith),
             },
         ],
         fields: vec![
-            CustomField { name: "region".into(), value: CustomValue::Text("eu-west".into()) },
-            CustomField {
-                name: "pin".into(),
-                value: CustomValue::Hidden(Zeroizing::new("2468".into())),
-            },
-            CustomField { name: "admin".into(), value: CustomValue::Boolean(true) },
+            CustomField::text("region", "eu-west"),
+            CustomField::hidden("pin", Zeroizing::new("2468".into())),
+            CustomField::boolean("admin", true),
         ],
         favorite: true,
         folder_id: None,
@@ -738,7 +732,7 @@ fn chaveiro_writes_read_by_the_official_client(account: &mut LiveAccount, cli: &
     std::thread::sleep(Duration::from_millis(1100));
     let mut changed = cross_client_login();
     changed.password = Some(Zeroizing::new("second-password".into()));
-    changed.fields[1].value = CustomValue::Hidden(Zeroizing::new("1357".into()));
+    changed.fields[1].value = CustomValue::Hidden(Some(Zeroizing::new("1357".into())));
     account.write(VaultWrite::UpdateLogin { id: &id, item: &changed }).unwrap().synced.unwrap();
     cli.sync();
     let read = cli.item(&id);
@@ -860,16 +854,16 @@ fn official_writes_read_by_chaveiro(seeded: &Seeded, account: &mut LiveAccount, 
         password: Some(Zeroizing::new("chaveiro-password".into())),
         totp: Some(Zeroizing::new(TOTP_SEED.into())),
         uris: vec![
-            LoginUri { uri: "https://bw-one.example".into(), match_type: Some(UriMatch::Exact) },
-            LoginUri { uri: "https://bw-two.example".into(), match_type: None },
+            LoginUri {
+                uri: Some("https://bw-one.example".into()),
+                match_type: Some(UriMatch::Exact),
+            },
+            LoginUri { uri: Some("https://bw-two.example".into()), match_type: None },
         ],
         fields: vec![
-            CustomField { name: "color".into(), value: CustomValue::Text("blue".into()) },
-            CustomField {
-                name: "secret-word".into(),
-                value: CustomValue::Hidden(Zeroizing::new("swordfish".into())),
-            },
-            CustomField { name: "enabled".into(), value: CustomValue::Boolean(false) },
+            CustomField::text("color", "blue"),
+            CustomField::hidden("secret-word", Zeroizing::new("swordfish".into())),
+            CustomField::boolean("enabled", false),
         ],
         favorite: true,
         folder_id: None,

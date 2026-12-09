@@ -685,3 +685,122 @@ fn debug_output_holds_counts_not_content() {
         "Vault { version: V1, organizations: 1, items: 1, folders: 1, collections: 2, warnings: 0 }"
     );
 }
+
+/// A field-level login with every field an edit starts from, and a linked field.
+fn editable_login(match_type: Value) -> Value {
+    json!({
+        "name": "Mail",
+        "notes": "note text",
+        "login": {
+            "username": "ana",
+            "password": "pw-1",
+            "totp": TOTP_SECRET,
+            "uris": [
+                {"uri": "https://mail.example", "match": match_type},
+                {"uri": "https://webmail.example", "match": null},
+            ],
+        },
+        "fields": [
+            {"name": "region", "value": "eu", "type": 0},
+            {"name": "pin", "value": "4321", "type": 1},
+            {"name": "admin", "value": "true", "type": 2},
+            {"name": "linked", "value": null, "type": 3, "linkedId": 100},
+        ],
+    })
+}
+
+#[test]
+fn a_login_reads_back_as_the_content_an_edit_starts_from() {
+    let mut fixture = Fixture::new(false);
+    let mut login = fixture.field_item("login", 1, editable_login(json!(1)), true);
+    login["favorite"] = json!(true);
+    login["folderId"] = json!("folder-1");
+    let note = fixture.field_item("note", 2, json!({"name": "Note"}), false);
+    let odd_match = fixture.field_item("odd", 1, editable_login(json!(9)), false);
+    let vault = fixture.vault(vec![login, note, odd_match]);
+
+    let item = vault.login_item("login").unwrap();
+
+    let expected = LoginItem {
+        name: "Mail".into(),
+        notes: Some(Zeroizing::new("note text".into())),
+        username: Some("ana".into()),
+        password: Some(Zeroizing::new("pw-1".into())),
+        totp: Some(Zeroizing::new(TOTP_SECRET.into())),
+        uris: vec![
+            LoginUri { uri: Some("https://mail.example".into()), match_type: Some(UriMatch::Host) },
+            LoginUri::new("https://webmail.example"),
+        ],
+        // The linked field stays in its place, with its link.
+        fields: vec![
+            CustomField::text("region", "eu"),
+            CustomField::hidden("pin", Zeroizing::new("4321".into())),
+            CustomField::boolean("admin", true),
+            CustomField { name: Some("linked".into()), value: CustomValue::Linked(Some(100)) },
+        ],
+        favorite: true,
+        folder_id: Some("folder-1".into()),
+    };
+    assert_eq!(item, expected, "(login item): expected every modelled field");
+
+    let refused = |id: &str| match vault.login_item(id) {
+        Err(VaultError::Unreadable { reason, .. }) => reason,
+        other => panic!("(login_item {id}): expected Unreadable | received: {other:?}"),
+    };
+    assert_eq!(refused("note"), "(item type): expected a login (1) | received: type 2");
+    assert_eq!(refused("odd"), "(uri 0 match): expected 0 to 5 | received: 9");
+    assert!(
+        matches!(vault.login_item("gone"), Err(VaultError::ItemNotFound { .. })),
+        "(unknown id): expected ItemNotFound"
+    );
+}
+
+#[test]
+fn a_login_reads_back_its_nulls_as_nulls_and_keeps_linked_fields_in_place() {
+    let mut fixture = Fixture::new(false);
+    let sparse = json!({
+        "name": "Sparse",
+        "login": {"uris": [{"uri": null, "match": 3}, {"uri": "https://a.example"}]},
+        "fields": [
+            {"name": "shown-as", "value": null, "type": 3, "linkedId": 101},
+            {"name": null, "value": "unnamed", "type": 0},
+            {"name": "empty", "value": null, "type": 1},
+            {"name": "unset", "value": null, "type": 2},
+            {"name": "blank", "value": "", "type": 0},
+        ],
+    });
+    let odd_flag = json!({
+        "name": "Odd flag",
+        "fields": [{"name": "admin", "value": "yes", "type": 2}],
+    });
+    let sparse = fixture.field_item("sparse", 1, sparse, false);
+    let odd_flag = fixture.field_item("odd-flag", 1, odd_flag, false);
+    let vault = fixture.vault(vec![sparse, odd_flag]);
+
+    let item = vault.login_item("sparse").unwrap();
+
+    assert_eq!(
+        item.uris,
+        [
+            LoginUri { uri: None, match_type: Some(UriMatch::Exact) },
+            LoginUri::new("https://a.example"),
+        ]
+    );
+    assert_eq!(
+        item.fields,
+        [
+            CustomField { name: Some("shown-as".into()), value: CustomValue::Linked(Some(101)) },
+            CustomField { name: None, value: CustomValue::Text(Some("unnamed".into())) },
+            CustomField { name: Some("empty".into()), value: CustomValue::Hidden(None) },
+            CustomField { name: Some("unset".into()), value: CustomValue::Boolean(None) },
+            CustomField::text("blank", ""),
+        ]
+    );
+    match vault.login_item("odd-flag") {
+        Err(VaultError::Unreadable { reason, .. }) => assert_eq!(
+            reason,
+            "(field 0 value): expected true or false for a checkbox | received: \"yes\""
+        ),
+        other => panic!("(odd checkbox): expected Unreadable | received: {other:?}"),
+    }
+}

@@ -61,7 +61,10 @@ chaveiro autostart disable   Stop starting it at login (a running agent keeps ru
 `--json` prints machine-readable output for `status`, `ssh keys`, `ssh new`, `ssh import`,
 `vault`, `vault list`, `vault get`, `vault add`, `vault edit`, `vault rm` and `log`. Colour is used on a terminal only, and never when `NO_COLOR` is set.
 A command the running agent does not know yet says so: the agent is older than `chaveiro`,
-and restarting it fixes that.
+and restarting it fixes that. `status --json` lists what the agent knows under
+`capabilities`: the names of the requests it answers, and features such as
+`vault-field-kind` (custom field kinds in `vault list --json` and on new fields). An agent
+older than that list leaves it out.
 
 ```console
 $ chaveiro status

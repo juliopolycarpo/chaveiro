@@ -443,7 +443,9 @@ dialog is open, the relay drops its connection to the agent and the dialog close
   (or, for the trash, an SSH key item), an item the agent would not write (an organization's, one stored as a sealed blob, any
   item of an account at security version 2 or more), a login that does not read back as
   stored, or an edit that changes nothing is refused before any dialog. An edit keeps
-  what it does not change as it was stored, the kind of a custom field included. Every
+  what it does not change as it was stored, the kind of a custom field included; a field
+  the edit gives another kind is named in the dialog with its new kind, and a hidden one
+  turning shown is marked with caution. Every
   write that gets that far is in the audit log as `write`,
   allowed, denied or failed, with the item's name, its id, and `create`, `trash` or
   `edit` and the names of the fields it changed; never a value. The password and other
@@ -472,6 +474,20 @@ dialog is open, the relay drops its connection to the agent and the dialog close
   what a sync or reload brought meanwhile. The answer says whether the agent serves the
   key, and why not when it does not. The audit log records `create ssh-key` with the
   fingerprint, never key material.
+- The window's **New key** sends the same request, with the same dialog. To import, the
+  window reads the key file on a worker thread, with the agent's own checks (a regular
+  file, at most 64 KiB, on Unix readable by its owner only), and does not decrypt it: it
+  sends the file as read and the passphrase typed into its password field to the agent,
+  over the control channel, in one request that both processes wipe once done. That is no
+  more exposure than sending the decrypted key, which `chaveiro ssh import` does: whoever
+  could read the line would get the key either way. The window does it to stay free of
+  the key parsers and ciphers the agent already holds; the command line keeps decrypting
+  locally and never sends a passphrase. The agent decrypts the file before its dialog, so
+  the dialog shows the key's real fingerprint, and a wrong or missing passphrase opens no
+  dialog: it answers `wrong-passphrase`, and the window asks again. The passphrase is
+  wiped from the window's memory and emptied from its field once sent, and when the form
+  closes. The text the window's toolkit holds for a password field is its own copy, which
+  the window cannot wipe; emptying the field drops it.
 - A configuration entry whose `item = "<name>"` matches several items, however that came
   about, names none of them, and its restrictions apply to each of them: the key it meant
   is never served more loosely than the entry says.

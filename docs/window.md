@@ -104,15 +104,19 @@ classes of characters, with "Avoid look-alikes" off by default. The agent makes 
 **Again** asks for another with the same rules.
 
 **Edit** opens the same form on the selected login, filled with what the list already
-shows: name, user name, websites, favorite, and the names of its custom fields. Secrets are
+shows: name, user name, websites, favorite, and its custom fields with their kinds (text,
+hidden, checkbox, linked). Secrets are
 never fetched for it. The password, the code, the notes and each custom field's value say
 "Unchanged" when the item holds one, and keep the item's value unless you
 type a new one; the **×** beside one (Remove, to a screen reader) empties it on save. The box at the bottom names what
 Save would change ("Save changes to: user name and password."), and Save stays off until
 something changed. Save sends only those fields: the agent edits the item and leaves
 everything else as it was, attachments, history and fields the window does not show
-included. A custom field the item already has keeps its name and its kind; a new one is
-text, or hidden text with "Hidden, like a password".
+included. A custom field the item already has keeps its name and its kind: a checkbox
+offers Unchanged, On and Off instead of a value, and a linked field is listed only, to be
+changed or removed in the web vault. Two fields of one name the item already has stay as
+they are; a new field needs a name no other field has. A new field is Text, Hidden or Checkbox; an agent older than
+field kinds offers only Text and Hidden.
 
 Save hands the form to the agent, which asks in its dialog, as `chaveiro vault add` and
 `chaveiro vault edit` do: a click, or the master password, as `cli_gate` has it. While the
@@ -134,18 +138,55 @@ When a change does not go through, the form stays open with what you typed and s
 - gone from the vault meanwhile: the list reads the items again;
 - the vault locked or logged out meanwhile: unlock, then save again.
 
-Some logins the agent will not change, such as one an organization owns or one with a linked
-field. The list does not say which, so the window learns it from the first refusal: Edit and
-the trash button then stay off on that login, with the agent's reason under its name. Only
-logins can be changed here; other kinds say so. An agent older than these requests does not
-offer them: the window asks it once per connection, with a throwaway generated password,
-and an older agent leaves New login, Edit and the trash button off with "This agent is older
-than the window and cannot change the vault. Restart it with the new version to create and
-edit logins here."
+Some logins the agent will not change, such as one an organization owns. The list says
+which, so Edit and the trash button are off on that login from the start, with the agent's
+reason under its name; when only one of them is refused, the other stays on and the line
+says which is off. An agent older than that list says nothing up front: the window learns
+from the first refusal instead. Only logins can be changed here; other kinds say so.
+
+The agent's status lists the requests it understands. An agent that does not list the
+writes leaves New login, Edit and the trash button off with "This agent is older than the
+window and cannot change the vault. Restart it with the new version to create and edit
+logins here." An agent older than that list is asked once per connection, with a
+throwaway generated password, and one that does not know it turns them off the same way.
+A write that still comes back unknown turns them off too.
+
+The trash button also moves SSH key items to the trash when the agent lists them as
+trashable; Edit stays for logins. With an agent older than that list, only logins.
 
 The form keeps typed secrets in memory that is wiped when it closes, and clears them from
 the window's fields then. Closing the form, locking the vault and hiding the window in the
 tray all close it, unless its dialog is up.
+
+## New SSH keys
+
+**New key** (`N`) in SSH keys opens a form in the list's place, as `chaveiro ssh new` and
+`chaveiro ssh import` do on the command line:
+
+- **Generate a new key**: the agent makes an Ed25519 key in the vault. Type its name.
+- **Import a key file**: the full path of an OpenSSH private key file, and its passphrase
+  if it has one. The name is optional; without one, the key's comment names it, else the
+  file's name. The window has no file picker.
+- **Policy**: the policy editor's controls, starting from the vault default (a click per
+  use, kept unlocked for the session, from this machine). A setting looser than the default
+  is marked in amber. Create sends only what differs.
+
+Create sends the request to the agent, which asks in its dialog, as the command line does.
+While it is up the form says "Approve the new key in the chaveiro dialog…", and `Escape` or
+**Withdraw** hangs the request up. A denied dialog, a name already taken, a locked vault or
+a file that cannot be read leave the form open and say why. Once made, the form shows the
+key's fingerprint and its `authorized_keys` line with **Copy** (`Enter`), and whether the
+agent serves it now or why not, such as a name the configuration already uses. **Close**
+(`Escape`) goes back to the list, which shows the key.
+
+The window reads the key file, with the checks the agent makes of its own key files, and
+sends it with the passphrase to the agent over its control channel; the agent decrypts
+it before its dialog, which then shows the key's fingerprint (see
+[security](security.md)). A wrong passphrase opens no dialog: the form says so and asks
+for it again. The passphrase is wiped from memory and from the form's field once sent,
+and when the form closes. New key is off with the reason under the toolbar while the
+vault is locked or logged out, and with an agent older than this request; Import is off
+with an agent older than key files sent whole.
 
 ## Editing a key's policy
 
@@ -310,6 +351,7 @@ fingerprints are not secrets and stay.
 | `Space` on a key | Unlock it |
 | `Delete` on a key | Lock it |
 | `E` on a key | Edit its policy; in the editor, `Enter` saves and `Esc` cancels |
+| `N` in SSH keys | New key; in its form, `Enter` creates (copies the line once made) and `Esc` cancels or withdraws |
 | `Ctrl+Shift+L` | Lock every key |
 | `↑` `↓`, `Page Up` `Page Down` in Activity | Move between records |
 | `Enter` in Activity | Open the selected record |

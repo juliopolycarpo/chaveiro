@@ -171,7 +171,9 @@ fn accept_loop(
 pub(super) struct Listener {
     shared: Arc<Shared>,
     accepted: Mutex<Receiver<io::Result<OwnedHandle>>>,
-    acceptors: Vec<JoinHandle<()>>,
+    /// Behind a lock so that [`Listener::close`] can join them through a shared reference
+    /// while another thread is blocked in [`Listener::accept`].
+    acceptors: Mutex<Vec<JoinHandle<()>>>,
     path: String,
 }
 
@@ -204,7 +206,30 @@ impl Listener {
                     .spawn(move || accept_loop(&shared, first, &sender))
             })
             .collect::<io::Result<Vec<_>>>()?;
-        Ok(Self { shared, accepted: Mutex::new(receiver), acceptors, path })
+        Ok(Self { shared, accepted: Mutex::new(receiver), acceptors: Mutex::new(acceptors), path })
+    }
+
+    /// Closes every instance still waiting for a client, which frees the name for the
+    /// next `bind` once the connections already accepted are closed too: the pipe exists,
+    /// and FILE_FLAG_FIRST_PIPE_INSTANCE refuses the name, while any instance is open.
+    ///
+    /// Each acceptor ends with its sender, so once all have, `accept` returns what they
+    /// had queued and then fails with [`io::ErrorKind::BrokenPipe`].
+    pub(super) fn close(&self) {
+        self.shared.closing.store(true, Ordering::Release);
+        let mut acceptors = self.acceptors.lock().unwrap_or_else(PoisonError::into_inner);
+        // Each acceptor is blocked in ConnectNamedPipe, which only a client ends. Connect
+        // and hang up until all of them have woken, seen the flag and closed their
+        // instance. A connection an acceptor already took before the flag was set wakes
+        // nobody, hence the loop rather than one connection per acceptor.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while acceptors.iter().any(|acceptor| !acceptor.is_finished()) && Instant::now() < deadline
+        {
+            drop(OpenOptions::new().read(true).write(true).open(&self.path));
+            thread::yield_now();
+        }
+        // One still running after the deadline is left behind rather than joined forever.
+        acceptors.retain(|acceptor| !acceptor.is_finished());
     }
 
     pub(super) fn accept(&self) -> io::Result<Stream> {
@@ -218,21 +243,7 @@ impl Listener {
 
 impl Drop for Listener {
     fn drop(&mut self) {
-        self.shared.closing.store(true, Ordering::Release);
-        // Each acceptor is blocked waiting for a client. Connect and hang up until all of
-        // them have woken, seen the flag and closed their instance, which frees the name.
-        let deadline = Instant::now() + Duration::from_secs(2);
-        while self.acceptors.iter().any(|acceptor| !acceptor.is_finished())
-            && Instant::now() < deadline
-        {
-            drop(OpenOptions::new().read(true).write(true).open(&self.path));
-            thread::yield_now();
-        }
-        for acceptor in self.acceptors.drain(..) {
-            if acceptor.is_finished() {
-                let _ = acceptor.join();
-            }
-        }
+        self.close();
     }
 }
 
@@ -470,6 +481,26 @@ mod tests {
         let client = Stream::connect(&endpoint, CONNECT_WAIT).unwrap();
         ensure_owned_by_current_user(&client.pipe).unwrap();
         drop(listener.accept().unwrap());
+    }
+
+    #[test]
+    fn closing_a_listener_frees_the_name_and_ends_a_pending_accept() {
+        let endpoint = unique_endpoint("close");
+        let listener = Arc::new(Listener::bind(&endpoint).unwrap());
+        let waiting = Arc::clone(&listener);
+        let pending = thread::spawn(move || waiting.accept().map(drop));
+
+        listener.close();
+
+        let ended = pending.join().unwrap();
+        assert_eq!(
+            ended.as_ref().err().map(io::Error::kind),
+            Some(io::ErrorKind::BrokenPipe),
+            "(accept after close): expected a broken pipe | received: {ended:?}"
+        );
+        // The first listener is still alive, only closed: the name is free all the same.
+        let next = Listener::bind(&endpoint);
+        assert!(next.is_ok(), "(bind after close): expected the name free | received: {next:?}");
     }
 
     #[test]

@@ -41,6 +41,8 @@ pub(super) struct Listener {
     // Device and inode of the socket this listener created, so dropping it never removes
     // a socket a newer listener bound at the same path.
     identity: (u64, u64),
+    /// Set by [`Listener::close`]; every `accept` from then on fails.
+    closed: AtomicBool,
 }
 
 impl Listener {
@@ -95,21 +97,55 @@ impl Listener {
         // inspects the socket itself.
         fs::set_permissions(path, Permissions::from_mode(0o600))?;
         let metadata = fs::symlink_metadata(path)?;
-        Ok(Self { listener, path: path.to_owned(), identity: (metadata.dev(), metadata.ino()) })
+        Ok(Self {
+            listener,
+            path: path.to_owned(),
+            identity: (metadata.dev(), metadata.ino()),
+            closed: AtomicBool::new(false),
+        })
     }
 
     pub(super) fn accept(&self) -> io::Result<Stream> {
-        self.listener.accept().map(|(stream, _address)| Stream::new(stream))
+        let closed =
+            || io::Error::new(io::ErrorKind::BrokenPipe, "the socket listener has stopped");
+        if self.closed.load(Ordering::SeqCst) {
+            return Err(closed());
+        }
+        let accepted = self.listener.accept();
+        // The connection that woke this call may be the one `close` made.
+        if self.closed.load(Ordering::SeqCst) {
+            return Err(closed());
+        }
+        accepted.map(|(stream, _address)| Stream::new(stream))
     }
-}
 
-impl Drop for Listener {
-    fn drop(&mut self) {
+    /// Removes the socket and makes `accept`, pending or later, fail with
+    /// [`io::ErrorKind::BrokenPipe`].
+    pub(super) fn close(&self) {
+        if self.closed.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        // A blocked `accept` returns only when a client arrives: be that client, before
+        // the path that reaches the socket is gone. Bounded: a plain connect waits without
+        // limit while the queue is full, and close must never hang a stopping daemon.
+        drop(connect_within(&self.path, Duration::from_millis(500)));
+        self.remove_socket_if_ours();
+    }
+
+    /// Removes the socket file, unless a newer listener bound one at the same path.
+    fn remove_socket_if_ours(&self) {
         let still_ours = fs::symlink_metadata(&self.path)
             .is_ok_and(|metadata| (metadata.dev(), metadata.ino()) == self.identity);
         if still_ours {
             let _ = fs::remove_file(&self.path);
         }
+    }
+}
+
+impl Drop for Listener {
+    fn drop(&mut self) {
+        // Nobody can be blocked in `accept` any more: removing the file is all there is.
+        self.remove_socket_if_ours();
     }
 }
 
@@ -442,6 +478,27 @@ mod tests {
         assert!(path_of(&endpoint).exists());
         drop(listener);
         assert!(!path_of(&endpoint).exists());
+        remove(&endpoint);
+    }
+
+    #[test]
+    fn closing_a_listener_frees_the_path_and_ends_a_pending_accept() {
+        let endpoint = unique_endpoint("close");
+        let listener = Arc::new(Listener::bind(&endpoint).unwrap());
+        let waiting = Arc::clone(&listener);
+        let pending = std::thread::spawn(move || waiting.accept().map(drop));
+
+        listener.close();
+
+        let ended = pending.join().unwrap();
+        assert_eq!(
+            ended.as_ref().err().map(io::Error::kind),
+            Some(io::ErrorKind::BrokenPipe),
+            "(accept after close): expected a broken pipe | received: {ended:?}"
+        );
+        assert!(!path_of(&endpoint).exists(), "(socket after close): expected it removed");
+        let next = Listener::bind(&endpoint);
+        assert!(next.is_ok(), "(bind after close): expected the path free | received: {next:?}");
         remove(&endpoint);
     }
 

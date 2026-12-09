@@ -550,8 +550,18 @@ impl fmt::Debug for Stopper {
 pub struct Daemon {
     state: Arc<DaemonState>,
     stopped: mpsc::Receiver<StopReason>,
+    /// Each endpoint's listener and the thread serving it, closed and joined by
+    /// [`Daemon::wait`].
+    listeners: Vec<ServedListener>,
     // Dropping the monitor stops the session events, so it lives as long as the daemon.
     _session_monitor: Option<SessionMonitor>,
+}
+
+/// A listener and the thread that accepts on it.
+struct ServedListener {
+    name: &'static str,
+    listener: Arc<Listener>,
+    thread: thread::JoinHandle<()>,
 }
 
 impl fmt::Debug for Daemon {
@@ -614,22 +624,58 @@ fn listen(endpoint: &Endpoint) -> Result<Listener, StartError> {
     })
 }
 
-/// Runs `serve` on a thread of its own. A listener that gives up ends the daemon: a
-/// daemon that looks alive and accepts nothing is worse than one that is restarted.
+/// Runs `serve` on `listener` on a thread of its own. A listener that gives up ends the
+/// daemon: a daemon that looks alive and accepts nothing is worse than one that is
+/// restarted. Closing the listener ends the thread the same way; the stop it requests
+/// then is ignored, since the daemon is stopping already.
 fn spawn_listener(
     name: &'static str,
     state: &Arc<DaemonState>,
-    serve: impl FnOnce(&Arc<DaemonState>) -> io::Error + Send + 'static,
-) -> Result<(), StartError> {
+    listener: Listener,
+    serve: impl FnOnce(&Listener, &Arc<DaemonState>) -> io::Error + Send + 'static,
+) -> Result<ServedListener, StartError> {
     let state = Arc::clone(state);
-    thread::Builder::new()
+    let listener = Arc::new(listener);
+    let served = Arc::clone(&listener);
+    let thread = thread::Builder::new()
         .name(name.to_owned())
         .spawn(move || {
-            let error = serve(&state);
+            let error = serve(&served, &state);
             state.request_stop(StopReason::ListenerFailed { listener: name, error });
         })
-        .map(drop)
-        .map_err(StartError::Thread)
+        .map_err(StartError::Thread)?;
+    Ok(ServedListener { name, listener, thread })
+}
+
+/// How long [`Daemon::wait`] waits for its endpoints to close. The process usually ends
+/// right after, so a listener that does not close in time must not hang a stop: it is
+/// left behind and goes with the process. Above the 1 s that `accept_each` gives open
+/// connections, with room for the close itself (up to 2 s for a Windows acceptor that
+/// is slow to wake).
+const LISTENER_CLOSE_BUDGET: Duration = Duration::from_secs(3);
+
+/// Joins each named thread that ends within `budget`, all sharing that one deadline.
+/// Returns the names of those still running at the deadline; their handles are dropped,
+/// which detaches them.
+fn join_within(
+    threads: Vec<(&'static str, thread::JoinHandle<()>)>,
+    budget: Duration,
+) -> Vec<&'static str> {
+    let deadline = Instant::now() + budget;
+    let mut running = threads;
+    loop {
+        let (finished, still): (Vec<_>, Vec<_>) =
+            running.into_iter().partition(|(_, thread)| thread.is_finished());
+        for (_, thread) in finished {
+            // A panic in a listener thread changes nothing for a stop.
+            let _ = thread.join();
+        }
+        running = still;
+        if running.is_empty() || Instant::now() >= deadline {
+            return running.into_iter().map(|(name, _)| name).collect();
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
 }
 
 impl Daemon {
@@ -776,17 +822,21 @@ impl Daemon {
                 .map_err(StartError::Thread)?;
         }
 
-        spawn_listener("agent-listener", &state, move |state| {
-            serve(&agent_listener, Transport::Local, &state.agent)
-        })?;
+        let mut listeners =
+            vec![spawn_listener("agent-listener", &state, agent_listener, |listener, state| {
+                serve(listener, Transport::Local, &state.agent)
+            })?];
         if let Some(listener) = wsl_listener {
-            spawn_listener("wsl-listener", &state, move |state| {
-                serve(&listener, Transport::Wsl, &state.agent)
-            })?;
+            listeners.push(spawn_listener("wsl-listener", &state, listener, |listener, state| {
+                serve(listener, Transport::Wsl, &state.agent)
+            })?);
         }
-        spawn_listener("control-listener", &state, move |state| {
-            serve_control(&control_listener, state)
-        })?;
+        listeners.push(spawn_listener(
+            "control-listener",
+            &state,
+            control_listener,
+            serve_control,
+        )?);
 
         let sweeper = Arc::clone(&agent);
         thread::Builder::new()
@@ -801,7 +851,7 @@ impl Daemon {
             .map_err(StartError::Thread)?;
 
         let session_monitor = start_session_monitor(&state);
-        Ok(Self { state, stopped, _session_monitor: session_monitor })
+        Ok(Self { state, stopped, listeners, _session_monitor: session_monitor })
     }
 
     /// The agent.
@@ -830,10 +880,11 @@ impl Daemon {
     }
 
     /// Blocks while the daemon serves. When it is asked to stop or can no longer serve,
-    /// wipes every unlocked key, removes its sockets and returns why.
+    /// wipes every unlocked key, closes its endpoints and returns why.
     ///
-    /// The listener threads are still blocked in `accept` then; the caller ends the
-    /// process.
+    /// Once it returns, another daemon can bind the same endpoints in this process or
+    /// another, unless a client is still connected: on Windows such a connection keeps
+    /// the pipe name taken until the client leaves.
     #[must_use]
     pub fn wait(self) -> StopReason {
         let reason = self.stopped.recv().unwrap_or(StopReason::Requested);
@@ -853,13 +904,26 @@ impl Daemon {
                 "stopping: {unwritten} watcher(s) did not read the event in {STOPPING_FLUSH:?}"
             ));
         }
-        let paths = &self.state.options.paths;
-        for endpoint in [Some(&paths.agent), Some(&paths.control), paths.wsl.as_ref()] {
-            // The listeners are alive, so these are this daemon's own sockets. A named
-            // pipe needs nothing: it goes with the process.
-            if let Some(Endpoint::UnixSocket(path)) = endpoint {
-                let _ = fs::remove_file(path);
-            }
+        // A named pipe would otherwise stay taken until the process ends, and a test or
+        // anything else that starts a daemon again in the same process would find it
+        // "already running". Closing removes a socket; on Windows it closes the waiting
+        // pipe instances. Each close runs on a thread of its own, so a slow one neither
+        // delays the others nor escapes the budget below: a listener whose close hangs
+        // shows up as a serving thread that has not ended.
+        let mut threads = Vec::new();
+        for served in self.listeners {
+            let listener = Arc::clone(&served.listener);
+            let _ = thread::Builder::new()
+                .name(format!("{}-close", served.name))
+                .spawn(move || listener.close());
+            threads.push((served.name, served.thread));
+        }
+        let left_behind = join_within(threads, LISTENER_CLOSE_BUDGET);
+        if !left_behind.is_empty() {
+            diagnostics::warning(format_args!(
+                "stopping: ({}) expected to close within {LISTENER_CLOSE_BUDGET:?} | received: still running, left behind",
+                left_behind.join(", ")
+            ));
         }
         reason
     }
@@ -1534,6 +1598,53 @@ pub(crate) mod tests {
                 assert!(!path.exists(), "(socket {}): expected it removed", path.display());
             }
         }
+    }
+
+    #[test]
+    fn a_stopped_daemon_frees_its_endpoints_for_the_next_one_in_the_same_process() {
+        let sandbox = Sandbox::new("restart", &config_with_key("work"));
+        let daemon = Daemon::start_with(&sandbox.options, scripted(PASSPHRASE_SCRIPT)).unwrap();
+        // Both endpoints served a client before the stop, as in a real session.
+        assert_eq!(sandbox.sign_a_file()[0], 14, "(first daemon): expected a signature");
+        drop(sandbox.control().call(&chaveiro_proto::Request::Status).unwrap());
+
+        daemon.stopper().stop(StopReason::Requested);
+        let reason = daemon.wait();
+        assert!(matches!(reason, StopReason::Requested), "received: {reason}");
+
+        let restarted = Daemon::start_with(&sandbox.options, scripted(PASSPHRASE_SCRIPT));
+        assert!(
+            restarted.is_ok(),
+            "(second daemon): expected to bind the endpoints the first one freed | received: {:?}",
+            restarted.err()
+        );
+        assert_eq!(sandbox.sign_a_file()[0], 14, "(second daemon): expected a signature");
+    }
+
+    /// A listener thread whose accept never wakes: it runs until the test releases it.
+    fn never_ending_listener_thread() -> (thread::JoinHandle<()>, mpsc::Sender<()>) {
+        let (release, released) = mpsc::channel::<()>();
+        // Ends with an error once the sender is dropped; nothing is ever sent.
+        (thread::spawn(move || while released.recv().is_ok() {}), release)
+    }
+
+    #[test]
+    fn a_listener_thread_that_never_ends_does_not_hold_the_stop_past_the_budget() {
+        let (stuck, release) = never_ending_listener_thread();
+        let quick = thread::spawn(|| {});
+        let budget = Duration::from_millis(200);
+
+        let started = Instant::now();
+        let left_behind =
+            join_within(vec![("stuck-listener", stuck), ("quick-listener", quick)], budget);
+        let waited = started.elapsed();
+
+        assert_eq!(left_behind, ["stuck-listener"], "(left behind): expected the stuck one only");
+        assert!(
+            waited >= budget && waited < Duration::from_secs(5),
+            "(join): expected to give up after {budget:?} | received: after {waited:?}"
+        );
+        drop(release);
     }
 
     #[test]

@@ -48,6 +48,14 @@ impl Listener {
     pub fn accept(&self) -> io::Result<Stream> {
         self.inner.accept().map(|inner| Stream { inner })
     }
+
+    /// Stops listening while the listener is still shared: frees the endpoint for the
+    /// next [`Listener::bind`] and makes [`Listener::accept`], pending or later, fail with
+    /// [`io::ErrorKind::BrokenPipe`]. Connections already accepted stay open; on Windows
+    /// the name is only free once they are closed too.
+    pub fn close(&self) {
+        self.inner.close();
+    }
 }
 
 /// How long [`Stream::connect`] waits for a listener that takes no connection: one that

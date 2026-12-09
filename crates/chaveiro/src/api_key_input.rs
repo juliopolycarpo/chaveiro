@@ -55,8 +55,9 @@ pub fn read_api_key_lines(source: &mut impl BufRead) -> Result<ApiKeyInput, Stri
 }
 
 /// One line of `source`, read a byte at a time into a buffer that never grows past
-/// [`MAX_LINE_LENGTH`] and is wiped: a buffer that grew would leave copies behind.
-fn read_secret_line(
+/// [`MAX_LINE_LENGTH`] and is wiped: a buffer that grew would leave copies behind. Errors
+/// name `field` and `which` line it was expected on.
+pub(crate) fn read_secret_line(
     source: &mut impl BufRead,
     field: &str,
     which: &str,

@@ -12,6 +12,11 @@ publish = false
 chaveiro-core = { workspace = true }
 chaveiro-platform = { workspace = true }
 chaveiro-proto = { workspace = true }
+# The password generator and the OS RNG it draws from, for `vault generate` without an
+# agent. Not chaveiro-vault, which would link the whole vault client.
+chaveiro-passgen = { workspace = true }
+getrandom = { workspace = true, features = ["sys_rng"] }
+rand_core = { workspace = true }
 lexopt = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }

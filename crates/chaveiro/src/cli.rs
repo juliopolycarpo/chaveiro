@@ -5,7 +5,9 @@
 use std::ffi::OsString;
 
 use chaveiro_core::policy::Retention;
+use chaveiro_proto::{PasswordRules, SecretText, VaultCustomField, VaultLogin, VaultLoginChanges};
 use lexopt::prelude::*;
+use zeroize::Zeroizing;
 
 /// The usage text.
 pub const USAGE: &str = "\
@@ -28,6 +30,12 @@ Commands:
                       The items of the vault, without their secrets
   vault get <item> [<field>]
                       Print one field of an item: password unless named
+  vault add <name>    Save a new login; the agent asks you to approve it. The password
+                      is typed here without echo, unless given by --password-stdin or
+                      --generate
+  vault edit <item>   Change the fields given and keep the rest; asks as vault add
+  vault rm <item>     Move an item to the trash, from where the web vault restores it
+  vault generate      Print a new random password; needs no agent
   vault login [<email>]
                       Log in on this device; the agent asks for the master password
   vault login --api-key
@@ -50,7 +58,35 @@ instead, for a passphrase, the master password or a login code.
 
 Options:
       --json          Print machine-readable JSON (status, ssh keys, vault, vault list,
-                      vault get, log)
+                      vault get, vault add, vault edit, vault rm, log)
+      --username <name>, --uri <uri>, --notes <text>
+                      Fields of the login (vault add, vault edit). --uri repeats; in
+                      an edit it replaces the list, and an empty value clears a field
+      --totp[=<secret>]
+                      The TOTP secret, base32 or an otpauth:// URI, typed here without
+                      echo unless given (vault add, vault edit)
+      --field <name=value>, --hidden-field <name[=value]>
+                      A custom field, shown or hidden; repeats (vault add, vault edit).
+                      A hidden field named alone is typed here without echo; in an
+                      edit a field keeps its kind. Values given as options show in the
+                      process list
+      --remove-field <name>
+                      Remove a custom field (vault edit)
+      --name <name>   Rename the item (vault edit)
+      --favorite, --no-favorite
+                      Mark the item as a favorite, or not (vault add, vault edit)
+      --password      Type a new password (vault edit; vault add asks unless told
+                      otherwise)
+      --password-stdin
+                      Read the password from the first line of standard input
+                      (vault add, vault edit)
+      --generate[=<rules>]
+                      Make the password, to rules such as 32,no-symbols,avoid-ambiguous
+                      (vault add, vault edit)
+      --length <n>, --no-lowercase, --no-uppercase, --no-digits, --no-symbols,
+      --avoid-ambiguous
+                      Password rules (vault generate, --generate); by default 20
+                      characters of all four classes
       --public        Print the public keys as authorized_keys lines (ssh keys)
   -n, --lines <n>     How many log entries to show (log; default 20)
       --for <time>    Keep the key unlocked this long at most: 15m, 8h, session
@@ -144,6 +180,42 @@ pub enum Command {
         /// Print JSON: the value with the item and, for a TOTP code, how long it lasts.
         json: bool,
     },
+    /// `chaveiro vault add <name>`.
+    VaultAdd {
+        /// The new login, without its password.
+        login: VaultLogin,
+        /// Where the password comes from.
+        password: PasswordSource,
+        /// The other secrets to type when the command runs.
+        asked: Vec<AskedSecret>,
+        /// Print JSON.
+        json: bool,
+    },
+    /// `chaveiro vault edit <item>`.
+    VaultEdit {
+        /// The item's id or name.
+        item: String,
+        /// What changes, without the password.
+        changes: VaultLoginChanges,
+        /// Where a new password comes from; `None` keeps the password.
+        password: Option<PasswordSource>,
+        /// The other secrets to type when the command runs.
+        asked: Vec<AskedSecret>,
+        /// Print JSON.
+        json: bool,
+    },
+    /// `chaveiro vault rm <item>`.
+    VaultRm {
+        /// The item's id or name.
+        item: String,
+        /// Print JSON.
+        json: bool,
+    },
+    /// `chaveiro vault generate`.
+    VaultGenerate {
+        /// What the password is made of.
+        rules: PasswordRules,
+    },
     /// `chaveiro gui`.
     Gui,
     /// `chaveiro log`.
@@ -174,6 +246,34 @@ pub enum AutostartAction {
     Disable,
 }
 
+/// Where the password of a login written to the vault comes from. Never an argument:
+/// other users can read those in the process list, and the shell keeps them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PasswordSource {
+    /// Typed at the terminal without echo.
+    Prompt,
+    /// The first line of standard input.
+    Stdin,
+    /// Made here, to these rules.
+    Generate(PasswordRules),
+}
+
+/// A secret option given without its value, typed without echo when the command runs, so
+/// that it stays out of the process list and the shell's history.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AskedSecret {
+    /// `--totp`: the TOTP secret.
+    Totp,
+    /// `--hidden-field <name>`: the value of the custom field at `index` of the fields
+    /// the command sets, which waits with an empty value.
+    HiddenField {
+        /// The field's name.
+        name: String,
+        /// Its place among the fields.
+        index: usize,
+    },
+}
+
 /// How `chaveiro ssh keys` prints.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum KeysFormat {
@@ -188,11 +288,422 @@ pub enum KeysFormat {
 /// Every command, for the error that answers an unknown one.
 const COMMANDS: &str = "status | ssh keys | ssh lock [<key>] | ssh unlock <key> | ssh setup | \
                         vault [unlock | lock | sync | list [<search>] | get <item> [<field>] | \
+                        add <name> | edit <item> | rm <item> | generate | \
                         login [<email>] | logout] | gui | log | reload | stop | \
                         autostart [enable | disable]";
 
 fn option_misplaced(option: &str, belongs_to: &str, words: &[String]) -> String {
-    format!("({option}): expected it with {belongs_to} | received: it with \"{}\"", words.join(" "))
+    let (command, _) = command_words(words);
+    let command = if command.is_empty() { "an unknown command" } else { command.as_str() };
+    format!("({option}): expected it with {belongs_to} | received: it with {command}")
+}
+
+/// The words of `words` that name a command, joined, and how many words follow them.
+/// Errors name a command by these and count the rest, never quote them: the rest may be
+/// a secret given where an option's value was meant to go.
+fn command_words(words: &[String]) -> (String, usize) {
+    let subcommands: &[&str] = match words.first().map(String::as_str) {
+        Some("ssh") => &["keys", "status", "lock", "unlock", "setup"],
+        Some("vault") => &[
+            "status", "unlock", "lock", "sync", "list", "get", "add", "edit", "rm", "generate",
+            "login", "logout",
+        ],
+        Some("autostart") => &["enable", "disable"],
+        Some("status" | "gui" | "log" | "reload" | "stop" | "help") => &[],
+        _ => return (String::new(), words.len()),
+    };
+    let named =
+        if words.get(1).is_some_and(|word| subcommands.contains(&word.as_str())) { 2 } else { 1 };
+    (words.get(..named).unwrap_or_default().join(" "), words.len().saturating_sub(named))
+}
+
+/// What command `words` names expects after its name, for the error about the rest; `None`
+/// for nothing.
+fn arguments_expected(command: &str) -> Option<&'static str> {
+    match command {
+        "ssh lock" => Some("at most one key"),
+        "ssh unlock" => Some("one key"),
+        "vault list" => Some("at most one search"),
+        "vault get" => Some("one item and at most one field"),
+        "vault add" => Some("one name"),
+        "vault edit" | "vault rm" => Some("one item"),
+        "vault login" => Some("at most one email"),
+        _ => None,
+    }
+}
+
+/// The error for `words`, which name no command in the shape it takes. `bare_totp` when
+/// `--totp` came without `=`: the word after it was then most likely its value.
+fn command_error(words: &[String], bare_totp: bool) -> String {
+    let (command, rest) = command_words(words);
+    if command.is_empty() {
+        return format!(
+            "(command): expected {COMMANDS} | received: an unknown command{}",
+            if words.is_empty() { String::new() } else { format!(" of {} words", words.len()) }
+        );
+    }
+    let expected = arguments_expected(&command);
+    // A group name alone, or followed by a word that is not one of its commands.
+    if expected.is_none() && rest > 0 && !command.contains(' ') {
+        return format!(
+            "({command}): expected {COMMANDS} | received: {rest} more {} no command",
+            if rest == 1 { "word that names" } else { "words that name" }
+        );
+    }
+    if rest == 0 {
+        return format!(
+            "({command}): expected {} | received: none",
+            expected.unwrap_or("a command after it")
+        );
+    }
+    let hint = if bare_totp {
+        "; a TOTP secret goes as --totp=<secret>, or --totp alone asks for it"
+    } else {
+        "; options that carry a value take it as --option=value"
+    };
+    format!(
+        "({command}): expected {} | received: {rest} more argument{}{hint}",
+        expected.unwrap_or("nothing after it"),
+        if rest == 1 { "" } else { "s" },
+    )
+}
+
+/// The options of `vault add`, `vault edit` and `vault generate`, as given.
+#[derive(Default)]
+struct WriteOptions {
+    /// Each option given, by name, to say which one a command does not take.
+    given: Vec<&'static str>,
+    name: Option<String>,
+    username: Option<String>,
+    uris: Option<Vec<String>>,
+    notes: Option<SecretText>,
+    totp: Option<SecretText>,
+    fields: Vec<VaultCustomField>,
+    /// The secrets given without a value, to type later.
+    asked: Vec<AskedSecret>,
+    remove_fields: Vec<String>,
+    favorite: Option<bool>,
+    password_prompt: bool,
+    password_stdin: bool,
+    /// `--generate`, with its rules when it has some.
+    generate: Option<Option<String>>,
+    /// The rules flags, applied in order over the rules of `--generate` or the default.
+    rule_flags: Vec<RuleFlag>,
+}
+
+/// One flag that changes the password rules.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RuleFlag {
+    Length(u32),
+    NoLowercase,
+    NoUppercase,
+    NoDigits,
+    NoSymbols,
+    AvoidAmbiguous,
+}
+
+impl RuleFlag {
+    fn apply(self, rules: &mut PasswordRules) {
+        match self {
+            Self::Length(length) => rules.length = length,
+            Self::NoLowercase => rules.lowercase = false,
+            Self::NoUppercase => rules.uppercase = false,
+            Self::NoDigits => rules.digits = false,
+            Self::NoSymbols => rules.symbols = false,
+            Self::AvoidAmbiguous => rules.avoid_ambiguous = true,
+        }
+    }
+
+    /// The flag a word of `--generate=<rules>` names: a length, or a flag's name without
+    /// its dashes.
+    fn from_rule(word: &str) -> Result<Self, String> {
+        match word {
+            "no-lowercase" => Ok(Self::NoLowercase),
+            "no-uppercase" => Ok(Self::NoUppercase),
+            "no-digits" => Ok(Self::NoDigits),
+            "no-symbols" => Ok(Self::NoSymbols),
+            "avoid-ambiguous" => Ok(Self::AvoidAmbiguous),
+            length => length.parse().map(Self::Length).map_err(|_| {
+                format!(
+                    "(--generate rule): expected a length or no-lowercase | no-uppercase | \
+                     no-digits | no-symbols | avoid-ambiguous | received: {length:?}"
+                )
+            }),
+        }
+    }
+}
+
+/// The value after `option`.
+fn option_value(parser: &mut lexopt::Parser, option: &str, what: &str) -> Result<String, String> {
+    let value = parser
+        .value()
+        .map_err(|_| format!("({option}): expected {what} after it | received: nothing"))?;
+    value.into_string().map_err(|value| {
+        format!("({option}): expected text | received: {value:?}, which is not UTF-8")
+    })
+}
+
+/// A custom field given as `name=value`.
+fn custom_field(
+    option: &str,
+    text: &str,
+    hidden: Option<bool>,
+) -> Result<VaultCustomField, String> {
+    match text.split_once('=') {
+        Some((name, value)) if !name.trim().is_empty() => Ok(VaultCustomField {
+            name: name.to_owned(),
+            value: SecretText::new(value.to_owned()),
+            hidden,
+        }),
+        // The value is left out: it may be a secret.
+        _ => Err(format!(
+            "({option}): expected name=value, with a name | received: {}",
+            if text.contains('=') { "an empty name" } else { "no =" }
+        )),
+    }
+}
+
+impl WriteOptions {
+    /// The option `--<long>` among these, as it is named in errors.
+    fn named(long: &str) -> Option<&'static str> {
+        LOGIN_OPTIONS
+            .iter()
+            .chain(&EDIT_ONLY_OPTIONS)
+            .chain(&RULE_OPTIONS)
+            .find(|option| option.strip_prefix("--") == Some(long))
+            .copied()
+    }
+
+    /// Takes option `name`, one of [`WriteOptions::named`], and its value from `parser`.
+    fn take(&mut self, name: &'static str, parser: &mut lexopt::Parser) -> Result<(), String> {
+        self.given.push(name);
+        match name {
+            "--name" => self.name = Some(option_value(parser, name, "a name")?),
+            "--username" => self.username = Some(option_value(parser, name, "a user name")?),
+            "--uri" => self.uris.get_or_insert_default().push(option_value(parser, name, "a URI")?),
+            "--notes" => self.notes = Some(SecretText::new(option_value(parser, name, "text")?)),
+            // Only `--totp=<secret>` carries its value: a bare `--totp` asks for it, so
+            // the word after it is never taken for a secret.
+            "--totp" => match parser.optional_value() {
+                Some(value) => {
+                    let value = value.into_string().map_err(|_| {
+                        "(--totp): expected text | received: a value that is not UTF-8".to_owned()
+                    })?;
+                    self.totp = Some(SecretText::new(value));
+                }
+                None if !self.asked.contains(&AskedSecret::Totp) => {
+                    self.asked.push(AskedSecret::Totp);
+                }
+                None => {}
+            },
+            "--field" => {
+                let text = Zeroizing::new(option_value(parser, name, "name=value")?);
+                self.fields.push(custom_field(name, &text, None)?);
+            }
+            "--hidden-field" => {
+                let text = Zeroizing::new(option_value(parser, name, "a name or name=value")?);
+                // A name alone asks for the value.
+                if text.contains('=') {
+                    self.fields.push(custom_field(name, &text, Some(true))?);
+                } else if text.trim().is_empty() {
+                    return Err(
+                        "(--hidden-field): expected a name or name=value | received: an empty \
+                         name"
+                            .to_owned(),
+                    );
+                } else {
+                    self.asked.push(AskedSecret::HiddenField {
+                        name: text.to_string(),
+                        index: self.fields.len(),
+                    });
+                    self.fields.push(VaultCustomField {
+                        name: text.to_string(),
+                        value: SecretText::new(String::new()),
+                        hidden: Some(true),
+                    });
+                }
+            }
+            "--remove-field" => self.remove_fields.push(option_value(parser, name, "a name")?),
+            "--favorite" => self.favorite = Some(true),
+            "--no-favorite" => self.favorite = Some(false),
+            "--password" => self.password_prompt = true,
+            "--password-stdin" => self.password_stdin = true,
+            "--generate" => {
+                let rules =
+                    parser.optional_value().map(|rules| rules.to_string_lossy().into_owned());
+                self.generate = Some(rules);
+            }
+            "--length" => {
+                let text = option_value(parser, name, "a number")?;
+                let length = text.parse().map_err(|_| {
+                    format!("(--length): expected a number of characters | received: {text:?}")
+                })?;
+                self.rule_flags.push(RuleFlag::Length(length));
+            }
+            "--no-lowercase" => self.rule_flags.push(RuleFlag::NoLowercase),
+            "--no-uppercase" => self.rule_flags.push(RuleFlag::NoUppercase),
+            "--no-digits" => self.rule_flags.push(RuleFlag::NoDigits),
+            "--no-symbols" => self.rule_flags.push(RuleFlag::NoSymbols),
+            _ => self.rule_flags.push(RuleFlag::AvoidAmbiguous),
+        }
+        Ok(())
+    }
+
+    /// The rules of `--generate` and the rules flags, over the default ones.
+    fn rules(&self) -> Result<PasswordRules, String> {
+        let mut rules = PasswordRules::default();
+        let spec = self.generate.clone().flatten().unwrap_or_default();
+        for word in spec.split(',').map(str::trim).filter(|word| !word.is_empty()) {
+            RuleFlag::from_rule(word)?.apply(&mut rules);
+        }
+        for flag in &self.rule_flags {
+            flag.apply(&mut rules);
+        }
+        Ok(rules)
+    }
+
+    /// Where the password comes from: one of `--password`, `--password-stdin` and
+    /// `--generate`, or none.
+    fn password(&self) -> Result<Option<PasswordSource>, String> {
+        let given: Vec<&str> = [
+            ("--password", self.password_prompt),
+            ("--password-stdin", self.password_stdin),
+            ("--generate", self.generate.is_some()),
+        ]
+        .iter()
+        .filter(|(_, given)| *given)
+        .map(|(name, _)| *name)
+        .collect();
+        match given.as_slice() {
+            [] => Ok(None),
+            ["--password"] => Ok(Some(PasswordSource::Prompt)),
+            ["--password-stdin"] => Ok(Some(PasswordSource::Stdin)),
+            ["--generate"] => Ok(Some(PasswordSource::Generate(self.rules()?))),
+            several => Err(format!(
+                "({}): expected one source of the password | received: {}",
+                several.join(", "),
+                several.len()
+            )),
+        }
+    }
+
+    /// Refuses the first option given that is not in `takes`, naming the commands that
+    /// take it.
+    fn refuse_others(&self, takes: &[&str], words: &[String]) -> Result<(), String> {
+        match self.given.iter().find(|option| !takes.contains(option)) {
+            Some(option) => Err(option_misplaced(option, write_option_commands(option), words)),
+            None => Ok(()),
+        }
+    }
+}
+
+/// The options `vault add` and `vault edit` both take.
+const LOGIN_OPTIONS: [&str; 10] = [
+    "--username",
+    "--uri",
+    "--notes",
+    "--totp",
+    "--field",
+    "--hidden-field",
+    "--favorite",
+    "--password",
+    "--password-stdin",
+    "--generate",
+];
+
+/// The options only `vault edit` takes.
+const EDIT_ONLY_OPTIONS: [&str; 3] = ["--name", "--remove-field", "--no-favorite"];
+
+/// The rules flags.
+const RULE_OPTIONS: [&str; 6] = [
+    "--length",
+    "--no-lowercase",
+    "--no-uppercase",
+    "--no-digits",
+    "--no-symbols",
+    "--avoid-ambiguous",
+];
+
+/// `vault add`, `vault edit` or `vault generate`, from `words` and `options`. `all_words`
+/// are the words as typed, for errors.
+fn write_command(
+    options: WriteOptions,
+    words: &[&str],
+    json: bool,
+    all_words: &[String],
+) -> Result<Command, String> {
+    let with_rules = |extra: &[&'static str]| -> Vec<&'static str> {
+        let mut takes: Vec<&'static str> = LOGIN_OPTIONS.iter().chain(extra).copied().collect();
+        // The rules belong to a password that is generated.
+        if options.generate.is_some() {
+            takes.extend(RULE_OPTIONS);
+        }
+        takes
+    };
+    match words {
+        ["vault", "add", name] => {
+            options.refuse_others(&with_rules(&[]), all_words)?;
+            let password = options.password()?.unwrap_or(PasswordSource::Prompt);
+            let login = VaultLogin {
+                name: (*name).to_owned(),
+                username: options.username,
+                password: None,
+                totp: options.totp,
+                uris: options.uris.unwrap_or_default(),
+                notes: options.notes,
+                fields: options.fields,
+                favorite: options.favorite.unwrap_or(false),
+            };
+            Ok(Command::VaultAdd { login, password, asked: options.asked, json })
+        }
+        ["vault", "edit", item] => {
+            options.refuse_others(&with_rules(&EDIT_ONLY_OPTIONS), all_words)?;
+            let password = options.password()?;
+            let changes = VaultLoginChanges {
+                name: options.name,
+                username: options.username,
+                password: None,
+                totp: options.totp,
+                notes: options.notes,
+                uris: options.uris,
+                fields: options.fields,
+                remove_fields: options.remove_fields,
+                favorite: options.favorite,
+            };
+            let nothing = changes == VaultLoginChanges::default()
+                && password.is_none()
+                && options.asked.is_empty();
+            if nothing {
+                return Err(format!(
+                    "(vault edit {item}): expected a field to change, such as --username or \
+                     --password | received: none"
+                ));
+            }
+            Ok(Command::VaultEdit {
+                item: (*item).to_owned(),
+                changes,
+                password,
+                asked: options.asked,
+                json,
+            })
+        }
+        // `vault generate`, which takes the rules only.
+        _ => {
+            options.refuse_others(&RULE_OPTIONS, all_words)?;
+            Ok(Command::VaultGenerate { rules: options.rules()? })
+        }
+    }
+}
+
+/// The commands that take write option `option`.
+fn write_option_commands(option: &str) -> &'static str {
+    if RULE_OPTIONS.contains(&option) {
+        "vault generate, or --generate"
+    } else if EDIT_ONLY_OPTIONS.contains(&option) {
+        "vault edit"
+    } else {
+        "vault add or vault edit"
+    }
 }
 
 /// Parses the arguments after the program name.
@@ -207,8 +718,26 @@ pub fn parse(arguments: impl IntoIterator<Item = OsString>) -> Result<Command, S
     let mut force = false;
     let mut lines: Option<u32> = None;
     let mut keep_for: Option<String> = None;
+    let mut write = WriteOptions::default();
 
+    // Set right after a bare `--totp`: a word there is most likely the secret, meant as
+    // its value, and is refused without being shown.
+    let mut after_bare_totp = false;
     while let Some(argument) = parser.next().map_err(|error| error.to_string())? {
+        if after_bare_totp && matches!(argument, Value(_)) {
+            return Err("(--totp): expected --totp=<secret>, or --totp alone to type it | \
+                        received: a word right after it, not shown here"
+                .to_owned());
+        }
+        after_bare_totp = false;
+        if let Long(long) = argument
+            && let Some(name) = WriteOptions::named(long)
+        {
+            let asked_before = write.asked.len();
+            write.take(name, &mut parser)?;
+            after_bare_totp = name == "--totp" && write.asked.len() > asked_before;
+            continue;
+        }
         match argument {
             Short('h') | Long("help") => return Ok(Command::Help),
             Short('V') | Long("version") => return Ok(Command::Version),
@@ -235,7 +764,7 @@ pub fn parse(arguments: impl IntoIterator<Item = OsString>) -> Result<Command, S
             Value(word) => words.push(word.to_string_lossy().into_owned()),
             Short(_) | Long(_) => {
                 return Err(format!(
-                    "(option): expected --json | --public | --lines <n> | --for <time> | --accept-kdf-change | --api-key | --force | --version | --help | received: {}",
+                    "(option): expected --json | --public | --lines <n> | --for <time> | --accept-kdf-change | --api-key | --force | --version | --help, or one of vault add, edit and generate (see --help) | received: {}",
                     argument.unexpected()
                 ));
             }
@@ -292,6 +821,10 @@ pub fn parse(arguments: impl IntoIterator<Item = OsString>) -> Result<Command, S
         ["vault", "get", item, field] => {
             Command::VaultGet { item: (*item).to_owned(), field: (*field).to_owned(), json }
         }
+        ["vault", "add" | "edit", _] | ["vault", "generate"] => {
+            write_command(std::mem::take(&mut write), &words_borrowed, json, &words)?
+        }
+        ["vault", "rm", item] => Command::VaultRm { item: (*item).to_owned(), json },
         ["gui"] => Command::Gui,
         ["log"] => Command::Log { lines: lines.unwrap_or(DEFAULT_LOG_LINES), json },
         ["reload"] => Command::Reload,
@@ -301,10 +834,7 @@ pub fn parse(arguments: impl IntoIterator<Item = OsString>) -> Result<Command, S
         ["autostart", "enable"] => Command::Autostart(AutostartAction::Enable),
         ["autostart", "disable"] => Command::Autostart(AutostartAction::Disable),
         _ => {
-            return Err(format!(
-                "(command): expected {COMMANDS} | received: \"{}\"",
-                words.join(" ")
-            ));
+            return Err(command_error(&words, write.asked.contains(&AskedSecret::Totp)));
         }
     };
 
@@ -316,15 +846,21 @@ pub fn parse(arguments: impl IntoIterator<Item = OsString>) -> Result<Command, S
             | Command::VaultStatus { .. }
             | Command::VaultList { .. }
             | Command::VaultGet { .. }
+            | Command::VaultAdd { .. }
+            | Command::VaultEdit { .. }
+            | Command::VaultRm { .. }
             | Command::Log { .. }
     );
     if json && !takes_json {
         return Err(option_misplaced(
             "--json",
-            "status, ssh keys, vault, vault list, vault get or log",
+            "status, ssh keys, vault, vault list, vault get, vault add, vault edit, vault rm \
+             or log",
             &words,
         ));
     }
+    // Taken by the write commands above; left here, they were given to another one.
+    write.refuse_others(&[], &words)?;
     if public && !matches!(command, Command::SshKeys { .. }) {
         return Err(option_misplaced("--public", "ssh keys", &words));
     }
@@ -448,7 +984,7 @@ mod tests {
         );
         assert_eq!(
             parse_all(&["vault", "unlock", "--api-key"]).unwrap_err(),
-            "(--api-key): expected it with vault login | received: it with \"vault unlock\""
+            "(--api-key): expected it with vault login | received: it with vault unlock"
         );
         // A key given as a value is not an option the parser knows how to take.
         assert!(parse_all(&["vault", "login", "--api-key=user.1"]).is_err());
@@ -484,23 +1020,72 @@ mod tests {
     fn unknown_command_names_the_known_ones() {
         assert_eq!(
             parse_all(&["ssh", "unlock"]).unwrap_err(),
-            "(command): expected status | ssh keys | ssh lock [<key>] | ssh unlock <key> | ssh setup | vault [unlock | lock | sync | list [<search>] | get <item> [<field>] | login [<email>] | logout] | gui | log | reload | stop | autostart [enable | disable] | received: \"ssh unlock\""
+            "(ssh unlock): expected one key | received: none"
         );
-        assert!(parse_all(&["vault", "open"]).unwrap_err().contains("received: \"vault open\""));
+        assert_eq!(
+            parse_all(&["vault", "open"]).unwrap_err(),
+            format!("(vault): expected {COMMANDS} | received: 1 more word that names no command")
+        );
+        assert_eq!(
+            parse_all(&["stauts", "now"]).unwrap_err(),
+            format!("(command): expected {COMMANDS} | received: an unknown command of 2 words")
+        );
         // An item is required, and one field at a time.
-        assert!(parse_all(&["vault", "get"]).unwrap_err().contains("received: \"vault get\""));
-        assert!(
-            parse_all(&["vault", "get", "a", "b", "c"])
-                .unwrap_err()
-                .contains("received: \"vault get a b c\"")
+        assert_eq!(
+            parse_all(&["vault", "get"]).unwrap_err(),
+            "(vault get): expected one item and at most one field | received: none"
         );
-        assert!(
-            parse_all(&["autostart", "now"]).unwrap_err().contains("received: \"autostart now\"")
+        assert_eq!(
+            parse_all(&["vault", "get", "a", "b", "c"]).unwrap_err(),
+            "(vault get): expected one item and at most one field | received: 3 more arguments; \
+             options that carry a value take it as --option=value"
         );
+        assert!(parse_all(&["autostart", "now"]).unwrap_err().starts_with("(autostart): expected"));
+        assert_eq!(
+            parse_all(&["vault", "logout", "x"]).unwrap_err(),
+            "(vault logout): expected nothing after it | received: 1 more argument; options that \
+             carry a value take it as --option=value"
+        );
+    }
+
+    /// A secret given where an option's value was meant to go never reaches an error, in
+    /// any command.
+    #[test]
+    fn an_extra_argument_is_counted_never_shown() {
+        const SECRET: &str = "JBSWY3DPEHPK3PXP-s3cr3t";
+        let cases: [&[&str]; 9] = [
+            &["vault", "add", "Mail", "--totp", SECRET],
+            &["vault", "add", "Mail", SECRET],
+            &["vault", "edit", "Mail", SECRET, "--username", "ana"],
+            &["vault", "rm", "Mail", SECRET],
+            &["vault", "get", "Mail", "password", SECRET],
+            &["ssh", "unlock", "work", SECRET],
+            &["status", SECRET],
+            &[SECRET],
+            &["vault", "unlock", SECRET, "--json"],
+        ];
+        for arguments in cases {
+            let error = parse_all(arguments).unwrap_err();
+            assert!(
+                !error.contains(SECRET) && !error.contains("s3cr3t"),
+                "({arguments:?}): expected an error without the extra argument | received: {error}"
+            );
+        }
+        assert_eq!(
+            parse_all(&["vault", "add", "Mail", "--totp", SECRET]).unwrap_err(),
+            "(--totp): expected --totp=<secret>, or --totp alone to type it | received: a word \
+             right after it, not shown here"
+        );
+        assert_eq!(
+            parse_all(&["vault", "add", "Mail", SECRET]).unwrap_err(),
+            "(vault add): expected one name | received: 2 more arguments; options that carry a \
+             value take it as --option=value"
+        );
+        // After a bare --totp and another option, the hint points at --totp=.
         assert!(
-            parse_all(&["ssh", "lock", "a", "b"])
+            parse_all(&["vault", "add", "--totp", "--favorite", "Mail", SECRET])
                 .unwrap_err()
-                .contains("received: \"ssh lock a b\"")
+                .ends_with("a TOTP secret goes as --totp=<secret>, or --totp alone asks for it")
         );
     }
 
@@ -539,23 +1124,23 @@ mod tests {
     fn option_on_a_command_that_ignores_it_is_refused() {
         assert_eq!(
             parse_all(&["stop", "--json"]).unwrap_err(),
-            "(--json): expected it with status, ssh keys, vault, vault list, vault get or log | received: it with \"stop\""
+            "(--json): expected it with status, ssh keys, vault, vault list, vault get, vault add, vault edit, vault rm or log | received: it with stop"
         );
         assert_eq!(
             parse_all(&["vault", "unlock", "--json"]).unwrap_err(),
-            "(--json): expected it with status, ssh keys, vault, vault list, vault get or log | received: it with \"vault unlock\""
+            "(--json): expected it with status, ssh keys, vault, vault list, vault get, vault add, vault edit, vault rm or log | received: it with vault unlock"
         );
         assert_eq!(
             parse_all(&["status", "--public"]).unwrap_err(),
-            "(--public): expected it with ssh keys | received: it with \"status\""
+            "(--public): expected it with ssh keys | received: it with status"
         );
         assert_eq!(
             parse_all(&["ssh", "lock", "-n", "3"]).unwrap_err(),
-            "(--lines): expected it with log | received: it with \"ssh lock\""
+            "(--lines): expected it with log | received: it with ssh lock"
         );
         assert_eq!(
             parse_all(&["vault", "unlock", "--accept-kdf-change"]).unwrap_err(),
-            "(--accept-kdf-change): expected it with vault login | received: it with \"vault unlock\""
+            "(--accept-kdf-change): expected it with vault login | received: it with vault unlock"
         );
         assert_eq!(
             parse_all(&["ssh", "keys", "--json", "--public"]).unwrap_err(),
@@ -563,11 +1148,11 @@ mod tests {
         );
         assert_eq!(
             parse_all(&["vault", "unlock", "--for", "1h"]).unwrap_err(),
-            "(--for): expected it with ssh unlock | received: it with \"vault unlock\""
+            "(--for): expected it with ssh unlock | received: it with vault unlock"
         );
         assert_eq!(
             parse_all(&["ssh", "lock", "--force"]).unwrap_err(),
-            "(--force): expected it with stop | received: it with \"ssh lock\""
+            "(--force): expected it with stop | received: it with ssh lock"
         );
         // `stop` has no JSON output, forced or not.
         assert!(parse_all(&["stop", "--force", "--json"]).unwrap_err().starts_with("(--json)"));
@@ -591,6 +1176,10 @@ mod tests {
             "vault login [<email>]",
             "vault login --api-key",
             "vault logout",
+            "vault add <name>",
+            "vault edit <item>",
+            "vault rm <item>",
+            "vault generate",
             "--accept-kdf-change",
             "--api-key",
             "gui",
@@ -607,8 +1196,257 @@ mod tests {
             "--lines",
             "--version",
             "--help",
-        ] {
+        ]
+        .into_iter()
+        .chain(LOGIN_OPTIONS)
+        .chain(EDIT_ONLY_OPTIONS)
+        .chain(RULE_OPTIONS)
+        {
             assert!(USAGE.contains(word), "usage lacks {word}");
         }
+    }
+
+    fn secret(text: &str) -> SecretText {
+        SecretText::new(text.to_owned())
+    }
+
+    #[test]
+    fn vault_add_takes_the_login_and_asks_for_the_password_by_default() {
+        let added = parse_all(&[
+            "vault",
+            "add",
+            "Mail",
+            "--username",
+            "ana",
+            "--uri",
+            "https://mail.example.com",
+            "--uri=https://webmail.example.com",
+            "--notes",
+            "recovery codes in the safe",
+            "--totp=JBSWY3DPEHPK3PXP",
+            "--field",
+            "account=42",
+            "--hidden-field",
+            "pin=1=2",
+            "--favorite",
+            "--json",
+        ]);
+        let login = VaultLogin {
+            name: "Mail".into(),
+            username: Some("ana".into()),
+            password: None,
+            totp: Some(secret("JBSWY3DPEHPK3PXP")),
+            uris: vec!["https://mail.example.com".into(), "https://webmail.example.com".into()],
+            notes: Some(secret("recovery codes in the safe")),
+            fields: vec![
+                VaultCustomField { name: "account".into(), value: secret("42"), hidden: None },
+                // Split at the first `=`: a value may hold one.
+                VaultCustomField { name: "pin".into(), value: secret("1=2"), hidden: Some(true) },
+            ],
+            favorite: true,
+        };
+        assert_eq!(
+            added,
+            Ok(Command::VaultAdd {
+                login,
+                password: PasswordSource::Prompt,
+                asked: Vec::new(),
+                json: true
+            })
+        );
+        let stdin = parse_all(&["vault", "add", "Mail", "--password-stdin"]).unwrap();
+        assert!(
+            matches!(stdin, Command::VaultAdd { password: PasswordSource::Stdin, .. }),
+            "received: {stdin:?}"
+        );
+    }
+
+    #[test]
+    fn vault_edit_changes_only_what_is_given() {
+        let edited = parse_all(&[
+            "vault",
+            "edit",
+            "GitHub",
+            "--name",
+            "GitHub (work)",
+            "--username",
+            "",
+            "--remove-field",
+            "pin",
+            "--no-favorite",
+            "--password",
+        ]);
+        let changes = VaultLoginChanges {
+            name: Some("GitHub (work)".into()),
+            username: Some(String::new()),
+            remove_fields: vec!["pin".into()],
+            favorite: Some(false),
+            ..VaultLoginChanges::default()
+        };
+        assert_eq!(
+            edited,
+            Ok(Command::VaultEdit {
+                item: "GitHub".into(),
+                changes,
+                password: Some(PasswordSource::Prompt),
+                asked: Vec::new(),
+                json: false,
+            })
+        );
+        assert_eq!(
+            parse_all(&["vault", "edit", "GitHub"]).unwrap_err(),
+            "(vault edit GitHub): expected a field to change, such as --username or --password \
+             | received: none"
+        );
+    }
+
+    #[test]
+    fn secret_options_without_a_value_are_typed_when_the_command_runs() {
+        let added = parse_all(&[
+            "vault",
+            "add",
+            "Mail",
+            "--field",
+            "team=infra",
+            "--hidden-field",
+            "pin",
+            "--totp",
+            "--username",
+            "ana",
+        ])
+        .unwrap();
+        let Command::VaultAdd { login, asked, .. } = added else {
+            panic!("(vault add): expected the add command | received: {added:?}");
+        };
+        assert_eq!(
+            asked,
+            [AskedSecret::HiddenField { name: "pin".into(), index: 1 }, AskedSecret::Totp]
+        );
+        // The bare --totp did not take the next option as its value.
+        assert_eq!((login.totp, login.username.as_deref()), (None, Some("ana")));
+        assert_eq!(
+            login.fields[1],
+            VaultCustomField { name: "pin".into(), value: secret(""), hidden: Some(true) }
+        );
+
+        // An edit with only a secret to type changes something.
+        let edited = parse_all(&["vault", "edit", "GitHub", "--totp"]).unwrap();
+        assert!(
+            matches!(&edited, Command::VaultEdit { asked, .. } if asked == &[AskedSecret::Totp]),
+            "(vault edit --totp): expected the TOTP asked for | received: {edited:?}"
+        );
+        assert_eq!(
+            parse_all(&["vault", "add", "Mail", "--hidden-field", " "]).unwrap_err(),
+            "(--hidden-field): expected a name or name=value | received: an empty name"
+        );
+        // --field has no secret to type: its value is still required.
+        assert_eq!(
+            parse_all(&["vault", "add", "Mail", "--field", "team"]).unwrap_err(),
+            "(--field): expected name=value, with a name | received: no ="
+        );
+    }
+
+    #[test]
+    fn vault_rm_and_generate_are_recognized() {
+        assert_eq!(
+            parse_all(&["vault", "rm", "GitHub"]),
+            Ok(Command::VaultRm { item: "GitHub".into(), json: false })
+        );
+        assert_eq!(
+            parse_all(&["vault", "generate"]),
+            Ok(Command::VaultGenerate { rules: PasswordRules::default() })
+        );
+    }
+
+    #[test]
+    fn password_rules_come_from_generate_then_the_flags() {
+        let rules = |arguments: &[&str]| match parse_all(arguments) {
+            Ok(Command::VaultGenerate { rules }) => rules,
+            Ok(Command::VaultAdd { password: PasswordSource::Generate(rules), .. }) => rules,
+            other => panic!("({arguments:?}): expected password rules | received: {other:?}"),
+        };
+        let expected = PasswordRules {
+            length: 32,
+            symbols: false,
+            avoid_ambiguous: true,
+            ..PasswordRules::default()
+        };
+        assert_eq!(
+            rules(&["vault", "generate", "--length", "32", "--no-symbols", "--avoid-ambiguous"]),
+            expected
+        );
+        assert_eq!(
+            rules(&["vault", "add", "Mail", "--generate=32,no-symbols,avoid-ambiguous"]),
+            expected
+        );
+        // A flag after the rules wins.
+        assert_eq!(
+            rules(&[
+                "vault",
+                "add",
+                "Mail",
+                "--generate=16,no-symbols",
+                "--length",
+                "32",
+                "--avoid-ambiguous"
+            ]),
+            expected
+        );
+        assert_eq!(
+            rules(&["vault", "add", "Mail", "--generate"]),
+            PasswordRules::default(),
+            "(--generate without rules): expected the default"
+        );
+        assert_eq!(
+            parse_all(&["vault", "add", "Mail", "--generate=32,short"]).unwrap_err(),
+            "(--generate rule): expected a length or no-lowercase | no-uppercase | no-digits | \
+             no-symbols | avoid-ambiguous | received: \"short\""
+        );
+        assert_eq!(
+            parse_all(&["vault", "generate", "--length", "many"]).unwrap_err(),
+            "(--length): expected a number of characters | received: \"many\""
+        );
+    }
+
+    #[test]
+    fn write_options_belong_to_the_commands_that_take_them() {
+        assert_eq!(
+            parse_all(&["vault", "add", "Mail", "--password-stdin", "--generate"]).unwrap_err(),
+            "(--password-stdin, --generate): expected one source of the password | received: 2"
+        );
+        assert_eq!(
+            parse_all(&["vault", "add", "Mail", "--remove-field", "pin"]).unwrap_err(),
+            "(--remove-field): expected it with vault edit | received: it with vault add"
+        );
+        assert_eq!(
+            parse_all(&["vault", "add", "Mail", "--length", "32"]).unwrap_err(),
+            "(--length): expected it with vault generate, or --generate | received: it with \
+             vault add"
+        );
+        assert_eq!(
+            parse_all(&["vault", "generate", "--username", "ana"]).unwrap_err(),
+            "(--username): expected it with vault add or vault edit | received: it with \
+             vault generate"
+        );
+        assert_eq!(
+            parse_all(&["vault", "get", "Mail", "--favorite"]).unwrap_err(),
+            "(--favorite): expected it with vault add or vault edit | received: it with \
+             vault get"
+        );
+        assert!(parse_all(&["vault", "generate", "--json"]).unwrap_err().starts_with("(--json)"));
+        // The value of a custom field may be a secret: an error leaves it out.
+        let error = parse_all(&["vault", "add", "Mail", "--hidden-field", "=hunter2"]).unwrap_err();
+        assert_eq!(
+            error,
+            "(--hidden-field): expected name=value, with a name | received: an empty name"
+        );
+        assert_eq!(
+            parse_all(&["vault", "add", "Mail", "--field", "hunter2"]).unwrap_err(),
+            "(--field): expected name=value, with a name | received: no ="
+        );
+        assert_eq!(
+            parse_all(&["vault", "add", "Mail", "--username"]).unwrap_err(),
+            "(--username): expected a user name after it | received: nothing"
+        );
     }
 }

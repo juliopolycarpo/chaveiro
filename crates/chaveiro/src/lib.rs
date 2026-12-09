@@ -6,6 +6,8 @@
 //! - [`autostart`]: starting the agent at login, which needs no daemon.
 //! - [`cli`]: the command line.
 //! - [`force_stop`]: `stop --force`, which ends an agent that does not answer.
+//! - [`password_input`]: reading the password of a login to write, never from the command
+//!   line.
 //! - [`run`]: carrying out a command against the daemon.
 //! - [`render`]: the daemon's answers as text.
 //! - [`terminal_prompt`]: answering the agent's questions in the terminal.
@@ -16,6 +18,7 @@ pub mod api_key_input;
 pub mod autostart;
 pub mod cli;
 pub mod force_stop;
+pub mod password_input;
 pub mod render;
 pub mod run;
 pub mod terminal_prompt;

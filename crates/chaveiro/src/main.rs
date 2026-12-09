@@ -8,7 +8,8 @@ use std::io::{self, IsTerminal, Write};
 use std::process::ExitCode;
 
 use chaveiro::api_key_input::{ApiKeyInput, read_api_key_from_terminal, read_api_key_lines};
-use chaveiro::cli::{self, Command};
+use chaveiro::cli::{self, Command, PasswordSource};
+use chaveiro::password_input::{read_hidden_value, read_new_password, read_password_line};
 use chaveiro::render::{self, Style};
 use chaveiro::terminal_prompt::TerminalPrompter;
 use chaveiro::{autostart, force_stop, run};
@@ -16,7 +17,9 @@ use chaveiro_platform::ipc::Stream;
 use chaveiro_platform::paths::Paths;
 use chaveiro_platform::terminal::{self, ControllingTerminal};
 use chaveiro_platform::termination::on_termination;
-use chaveiro_proto::{AnswerDeadline, Client, DaemonGaveUp, TerminalAnswer, TerminalAsk};
+use chaveiro_proto::{
+    AnswerDeadline, Client, DaemonGaveUp, SecretText, TerminalAnswer, TerminalAsk,
+};
 
 /// Exit status for a command line that was not understood.
 const EXIT_USAGE: u8 = 2;
@@ -55,6 +58,33 @@ fn read_api_key() -> Result<ApiKeyInput, String> {
     read_api_key_from_terminal(&mut device)
 }
 
+/// The password of a login to write, for `item`: the first line of standard input, or
+/// typed twice without echo at the controlling terminal.
+fn read_password(source: PasswordSource, item: &str) -> Result<SecretText, String> {
+    if source == PasswordSource::Stdin {
+        return read_password_line(&mut io::stdin().lock());
+    }
+    let mut device = ControllingTerminal::open().map_err(|error| {
+        format!(
+            "(terminal): expected one to type the password in | received: {error}; give it \
+             with --password-stdin, or make one with --generate"
+        )
+    })?;
+    read_new_password(&mut device, item)
+}
+
+/// A secret option given without its value, typed once without echo at the controlling
+/// terminal after `prompt`.
+fn read_hidden(prompt: &str, what: &str) -> Result<SecretText, String> {
+    let mut device = ControllingTerminal::open().map_err(|error| {
+        format!(
+            "(terminal): expected one to type the {what} in | received: {error}; give it as \
+             name=value, or --totp=<secret>"
+        )
+    })?;
+    read_hidden_value(&mut device, prompt, what)
+}
+
 /// Colors when a person is reading: a terminal, and no `NO_COLOR` (<https://no-color.org>).
 /// The classic Windows console shows escape sequences as text unless a program switches
 /// it over, so there colors wait for a terminal that announces itself.
@@ -90,6 +120,16 @@ fn main() -> ExitCode {
     match command {
         Command::Help => return print(cli::USAGE),
         Command::Version => return print(&format!("chaveiro {}\n", env!("CARGO_PKG_VERSION"))),
+        // Made here: no agent is needed, and the password crosses no channel.
+        Command::VaultGenerate { rules } => {
+            return match run::generate_password(&rules) {
+                Ok(password) => print(&run::secret_line(&password)),
+                Err(failure) => {
+                    eprintln!("chaveiro: {failure}");
+                    ExitCode::FAILURE
+                }
+            };
+        }
         _ => {}
     }
 
@@ -198,6 +238,16 @@ fn main() -> ExitCode {
             &mut notice,
             terminal,
         ),
+        Command::VaultAdd { .. } | Command::VaultEdit { .. } | Command::VaultRm { .. } => {
+            run::write_to_vault(
+                &command,
+                &mut client,
+                &mut read_password,
+                &mut read_hidden,
+                &mut notice,
+                terminal,
+            )
+        }
         _ => run::execute(&command, &mut client, style, &mut notice, terminal),
     };
     match outcome {

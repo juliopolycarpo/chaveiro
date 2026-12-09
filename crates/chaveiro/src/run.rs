@@ -5,14 +5,16 @@
 use std::fmt;
 use std::io::{Read, Write};
 
+use chaveiro_passgen as generator;
 use chaveiro_proto::{
-    CallError, Client, ControlError, DaemonGaveUp, ErrorCode, InputPending, Request, Response,
-    SshKeyState, TerminalAnswer, TerminalAsk, VaultFieldValue, VaultState,
+    CallError, Client, ControlError, DaemonGaveUp, ErrorCode, InputPending, PasswordRules, Request,
+    Response, SecretText, SshKeyState, TerminalAnswer, TerminalAsk, VaultCustomField,
+    VaultFieldValue, VaultLogin, VaultState,
 };
 use zeroize::Zeroizing;
 
 use crate::api_key_input::ApiKeyInput;
-use crate::cli::{Command, KeysFormat};
+use crate::cli::{AskedSecret, Command, KeysFormat, PasswordSource};
 use crate::render::{self, Style};
 
 /// Why a command produced nothing to print.
@@ -29,11 +31,16 @@ pub enum Failure {
         /// The request that was sent.
         request: &'static str,
     },
-    /// The command is not one [`execute`] carries out: a local one, or
-    /// `vault login --api-key`, which [`login_with_api_key`] does.
+    /// The command is not one [`execute`] carries out: a local one, `vault login
+    /// --api-key`, which [`login_with_api_key`] does, or a write, which
+    /// [`write_to_vault`] does.
     NotForTheDaemon,
     /// The API key could not be read; the message names the half and why.
     ApiKeyInput(String),
+    /// The password of a login to write could not be read or made; nothing was sent.
+    PasswordInput(String),
+    /// A write needs an unlocked vault; the message says how to get one.
+    VaultNotReady(String),
 }
 
 impl fmt::Display for Failure {
@@ -58,7 +65,9 @@ impl fmt::Display for Failure {
             Self::NotForTheDaemon => {
                 f.write_str("(command): expected one the agent carries out | received: a local one")
             }
-            Self::ApiKeyInput(message) => f.write_str(message),
+            Self::ApiKeyInput(message)
+            | Self::PasswordInput(message)
+            | Self::VaultNotReady(message) => f.write_str(message),
         }
     }
 }
@@ -107,6 +116,9 @@ pub const fn may_ask_for_a_secret(command: &Command) -> bool {
             | Command::VaultLoginApiKey { .. }
             | Command::VaultList { .. }
             | Command::VaultGet { .. }
+            | Command::VaultAdd { .. }
+            | Command::VaultEdit { .. }
+            | Command::VaultRm { .. }
     )
 }
 
@@ -168,11 +180,7 @@ fn announce_a_locked_key<S: Read + Write>(
 /// The value of a field and a newline, in a buffer that is wiped and never grows: a copy
 /// a reallocation left behind would not be wiped.
 fn value_line(field: &VaultFieldValue) -> Zeroizing<String> {
-    let value = field.value.expose();
-    let mut line = Zeroizing::new(String::with_capacity(value.len() + 1));
-    line.push_str(value);
-    line.push('\n');
-    line
+    secret_line(field.value.expose())
 }
 
 /// Sends `request`, answering the agent's questions in `terminal` when there is one, and
@@ -228,6 +236,160 @@ pub fn login_with_api_key<S: Read + Write + Sync>(
     let request = Request::VaultLoginApiKey { client_id, client_secret, accept_kdf_change };
     match send(client, &request, terminal)? {
         Response::Vault(vault) => Ok(Zeroizing::new(render::vault_logged_in(&vault, true))),
+        _ => Err(Failure::UnexpectedAnswer { request: request.name() }),
+    }
+}
+
+/// What `chaveiro vault add`, `edit` and `rm` say while the agent's dialog is open.
+pub const WRITE_NOTICE: &str = "Approve the change in the chaveiro dialog.";
+
+/// A new random password made to `rules`, here: `vault generate` needs no agent.
+///
+/// # Errors
+/// [`Failure::PasswordInput`] for rules no password can meet, saying which.
+pub fn generate_password(rules: &PasswordRules) -> Result<Zeroizing<String>, Failure> {
+    let rules = generator::PasswordRules {
+        // Past `usize` on no platform this runs on; the generator refuses it anyway.
+        length: usize::try_from(rules.length).unwrap_or(usize::MAX),
+        lowercase: rules.lowercase,
+        uppercase: rules.uppercase,
+        digits: rules.digits,
+        symbols: rules.symbols,
+        avoid_ambiguous: rules.avoid_ambiguous,
+    };
+    generator::generate_password(&rules, &mut rand_core::UnwrapErr(getrandom::SysRng))
+        .map_err(|error| Failure::PasswordInput(error.to_string()))
+}
+
+/// `password` and a newline, in a buffer that is wiped and never grows.
+#[must_use]
+pub fn secret_line(password: &str) -> Zeroizing<String> {
+    let mut line = Zeroizing::new(String::with_capacity(password.len() + 1));
+    line.push_str(password);
+    line.push('\n');
+    line
+}
+
+/// The password a write sends: made here, or read by `read_password` for the item named
+/// `item`. Returns it, and whether it was generated.
+fn password_from(
+    source: PasswordSource,
+    item: &str,
+    read_password: &mut dyn FnMut(PasswordSource, &str) -> Result<SecretText, String>,
+) -> Result<(SecretText, bool), Failure> {
+    match source {
+        PasswordSource::Generate(rules) => {
+            let password = generate_password(&rules)?;
+            Ok((SecretText::new(String::from(password.as_str())), true))
+        }
+        PasswordSource::Prompt | PasswordSource::Stdin => {
+            let password = read_password(source, item).map_err(Failure::PasswordInput)?;
+            Ok((password, false))
+        }
+    }
+}
+
+/// Reads one secret without echo: given the prompt, and what it is for error messages.
+pub type ReadHiddenValue<'a> = &'a mut dyn FnMut(&str, &str) -> Result<SecretText, String>;
+
+/// The secrets of `asked` for the login `item`, typed with `read_hidden`, set in `totp`
+/// and `fields`.
+fn read_asked(
+    asked: &[AskedSecret],
+    item: &str,
+    totp: &mut Option<SecretText>,
+    fields: &mut [VaultCustomField],
+    read_hidden: ReadHiddenValue<'_>,
+) -> Result<(), Failure> {
+    for secret in asked {
+        match secret {
+            AskedSecret::Totp => {
+                let typed = read_hidden(&format!("TOTP secret for {item}: "), "TOTP secret")
+                    .map_err(Failure::PasswordInput)?;
+                *totp = Some(typed);
+            }
+            AskedSecret::HiddenField { name, index } => {
+                let typed = read_hidden(
+                    &format!("Value of hidden field {name} for {item}: "),
+                    &format!("hidden field {name}"),
+                )
+                .map_err(Failure::PasswordInput)?;
+                if let Some(field) = fields.get_mut(*index) {
+                    field.value = typed;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Carries out `chaveiro vault add`, `edit` or `rm`. Checks first that the vault is
+/// unlocked, so that no secret is typed for nothing, then reads or makes the password
+/// with `read_password`, reads the other secrets given without a value with
+/// `read_hidden`, and sends the write. The answer and the rest work as in [`execute`].
+///
+/// # Errors
+/// [`Failure::VaultNotReady`] for a vault that is not unlocked;
+/// [`Failure::PasswordInput`] when a secret could not be had; otherwise as [`execute`].
+pub fn write_to_vault<S: Read + Write + Sync>(
+    command: &Command,
+    client: &mut Client<S>,
+    read_password: &mut dyn FnMut(PasswordSource, &str) -> Result<SecretText, String>,
+    read_hidden: ReadHiddenValue<'_>,
+    notice: &mut dyn FnMut(&str),
+    terminal: Option<TerminalAnswerer<'_, S>>,
+) -> Result<Zeroizing<String>, Failure> {
+    let (operation, json) = match command {
+        Command::VaultAdd { json, .. } => ("vault add", *json),
+        Command::VaultEdit { json, .. } => ("vault edit", *json),
+        Command::VaultRm { json, .. } => ("vault rm", *json),
+        _ => return Err(Failure::NotForTheDaemon),
+    };
+    let Response::Vault(vault) = client.call(&Request::VaultStatus)? else {
+        return Err(Failure::UnexpectedAnswer { request: "vault-status" });
+    };
+    let received = match vault.state {
+        VaultState::Unlocked => None,
+        VaultState::Locked => Some("locked; `chaveiro vault unlock` first"),
+        VaultState::LoggedOut => Some("logged out; `chaveiro vault login` first"),
+    };
+    if let Some(received) = received {
+        return Err(Failure::VaultNotReady(format!(
+            "({operation}): expected an unlocked vault | received: {received}"
+        )));
+    }
+    let mut generated = false;
+    let (request, written) = match command {
+        Command::VaultAdd { login, password, asked, .. } => {
+            let (password, made) = password_from(*password, &login.name, read_password)?;
+            generated = made;
+            let mut login = VaultLogin { password: Some(password), ..login.clone() };
+            read_asked(asked, &login.name, &mut login.totp, &mut login.fields, read_hidden)?;
+            (Request::VaultCreateLogin { login }, render::Written::Created)
+        }
+        Command::VaultEdit { item, changes, password, asked, .. } => {
+            let mut changes = changes.clone();
+            if let Some(source) = password {
+                let (password, made) = password_from(*source, item, read_password)?;
+                generated = made;
+                changes.password = Some(password);
+            }
+            read_asked(asked, item, &mut changes.totp, &mut changes.fields, read_hidden)?;
+            (Request::VaultEditLogin { item: item.clone(), changes }, render::Written::Edited)
+        }
+        Command::VaultRm { item, .. } => {
+            (Request::VaultTrash { item: item.clone() }, render::Written::Trashed)
+        }
+        _ => return Err(Failure::NotForTheDaemon),
+    };
+    if the_dialog_asks(client, terminal.is_some())? {
+        notice(WRITE_NOTICE);
+    }
+    match send(client, &request, terminal)? {
+        Response::VaultWritten(answer) if json => Ok(Zeroizing::new(pretty_json(&answer))),
+        Response::VaultWritten(answer) => {
+            Ok(Zeroizing::new(render::vault_written(written, &answer, generated)))
+        }
         _ => Err(Failure::UnexpectedAnswer { request: request.name() }),
     }
 }
@@ -318,7 +480,11 @@ pub fn execute<S: Read + Write + Sync>(
         | Command::SshSetup
         | Command::Autostart(_)
         | Command::ForceStop
-        | Command::VaultLoginApiKey { .. } => {
+        | Command::VaultLoginApiKey { .. }
+        | Command::VaultAdd { .. }
+        | Command::VaultEdit { .. }
+        | Command::VaultRm { .. }
+        | Command::VaultGenerate { .. } => {
             return Err(Failure::NotForTheDaemon);
         }
     };
@@ -392,7 +558,7 @@ mod tests {
     use chaveiro_proto::{
         ControlError, DaemonStatus, ErrorCode, Problem, SecretText, SshKey, SshKeyPolicy,
         SshKeySource, TerminalAction, TerminalSecret, TerminalSubject, VaultItem, VaultItemType,
-        VaultStatus, write_response, write_terminal_ask,
+        VaultLoginChanges, VaultStatus, VaultWritten, write_response, write_terminal_ask,
     };
 
     use super::*;
@@ -1177,6 +1343,7 @@ mod tests {
             Command::SshSetup,
             Command::Autostart(AutostartAction::Enable),
             Command::ForceStop,
+            Command::VaultGenerate { rules: PasswordRules::default() },
         ] {
             let mut client = ScriptedDaemon::answering(&Response::Stopping);
             let failure =
@@ -1184,5 +1351,241 @@ mod tests {
             assert!(matches!(failure, Failure::NotForTheDaemon), "received: {failure}");
             assert!(client.into_inner().received.is_empty());
         }
+    }
+
+    /// The passwords a user was asked for: where from, and for which item.
+    type PasswordsRead = Vec<(PasswordSource, String)>;
+
+    /// A user who types `typed` whenever a password is read, and the reads it was asked
+    /// for.
+    struct TypesAPassword {
+        typed: &'static str,
+        asked: PasswordsRead,
+    }
+
+    impl TypesAPassword {
+        fn read(&mut self, source: PasswordSource, item: &str) -> Result<SecretText, String> {
+            self.asked.push((source, item.to_owned()));
+            Ok(SecretText::new(self.typed.to_owned()))
+        }
+    }
+
+    /// Runs write `command` against a daemon that gives `responses`, with a user who types
+    /// `correct horse`. Returns the result, what the daemon was sent, what the user was
+    /// told, and the passwords read.
+    fn converse_write(
+        command: &Command,
+        responses: &[Response],
+    ) -> (Result<String, Failure>, String, Vec<String>, PasswordsRead) {
+        let mut client = ScriptedDaemon::answering_each(responses);
+        let mut notices = Vec::new();
+        let mut user = TypesAPassword { typed: "correct horse", asked: Vec::new() };
+        let result = write_to_vault(
+            command,
+            &mut client,
+            &mut |source, item| user.read(source, item),
+            &mut |prompt, _| {
+                Err(format!("(test): expected no hidden value read | received: {prompt}"))
+            },
+            &mut |text| notices.push(text.to_owned()),
+            None,
+        )
+        .map(|text| String::clone(&text));
+        (result, String::from_utf8(client.into_inner().received).unwrap(), notices, user.asked)
+    }
+
+    #[test]
+    fn secrets_given_without_a_value_are_typed_once_each_and_sent_in_place() {
+        let unlocked = Response::Vault(sample_vault(VaultState::Unlocked));
+        let mut client = ScriptedDaemon::answering_each(&[unlocked, written("Mail", None)]);
+        let pending = VaultCustomField {
+            name: "pin".into(),
+            value: SecretText::new(String::new()),
+            hidden: Some(true),
+        };
+        let command = Command::VaultAdd {
+            login: VaultLogin {
+                name: "Mail".into(),
+                fields: vec![
+                    VaultCustomField {
+                        name: "team".into(),
+                        value: SecretText::new("infra".into()),
+                        hidden: None,
+                    },
+                    pending,
+                ],
+                ..VaultLogin::default()
+            },
+            password: PasswordSource::Generate(PasswordRules::default()),
+            asked: vec![
+                AskedSecret::HiddenField { name: "pin".into(), index: 1 },
+                AskedSecret::Totp,
+            ],
+            json: false,
+        };
+        let mut prompts = Vec::new();
+        let mut typed = ["4321", "JBSWY3DPEHPK3PXP"].into_iter();
+
+        write_to_vault(
+            &command,
+            &mut client,
+            &mut |_, _| Err("(test): expected no password read".to_owned()),
+            &mut |prompt, what| {
+                prompts.push((prompt.to_owned(), what.to_owned()));
+                Ok(SecretText::new(typed.next().unwrap_or_default().to_owned()))
+            },
+            &mut |_| {},
+            None,
+        )
+        .unwrap();
+
+        assert_eq!(
+            prompts,
+            [
+                ("Value of hidden field pin for Mail: ".to_owned(), "hidden field pin".to_owned()),
+                ("TOTP secret for Mail: ".to_owned(), "TOTP secret".to_owned()),
+            ]
+        );
+        let sent = String::from_utf8(client.into_inner().received).unwrap();
+        assert!(
+            sent.contains(r#""totp":"JBSWY3DPEHPK3PXP""#)
+                && sent.contains(r#"{"name":"pin","value":"4321","hidden":true}"#)
+                && sent.contains(r#"{"name":"team","value":"infra"}"#),
+            "(request): expected the typed values in place | received: {sent}"
+        );
+    }
+
+    fn written(item: &str, sync_problem: Option<&str>) -> Response {
+        Response::VaultWritten(VaultWritten {
+            item: item.into(),
+            item_id: "3f1c2a9e-77aa-4c3e-9b0e-1d2c3b4a5f60".into(),
+            sync_problem: sync_problem.map(str::to_owned),
+        })
+    }
+
+    fn add_mail(password: PasswordSource) -> Command {
+        Command::VaultAdd {
+            login: VaultLogin { name: "Mail".into(), ..VaultLogin::default() },
+            password,
+            asked: Vec::new(),
+            json: false,
+        }
+    }
+
+    #[test]
+    fn vault_add_reads_the_password_then_says_where_to_approve_and_what_was_saved() {
+        let unlocked = Response::Vault(sample_vault(VaultState::Unlocked));
+
+        let (result, sent, notices, asked) =
+            converse_write(&add_mail(PasswordSource::Prompt), &[unlocked, written("Mail", None)]);
+
+        assert_eq!(result.unwrap(), "Saved the new login Mail (3f1c2a9e).\n");
+        assert_eq!(asked, [(PasswordSource::Prompt, "Mail".to_owned())]);
+        assert_eq!(notices, [WRITE_NOTICE]);
+        assert!(sent.contains(r#""request":"vault-create-login""#), "received: {sent}");
+        assert!(sent.contains(r#""password":"correct horse""#), "received: {sent}");
+    }
+
+    #[test]
+    fn a_vault_that_is_not_unlocked_is_written_to_by_nobody_and_no_password_is_typed() {
+        for (state, advice) in [
+            (VaultState::Locked, "`chaveiro vault unlock` first"),
+            (VaultState::LoggedOut, "`chaveiro vault login` first"),
+        ] {
+            let vault = Response::Vault(sample_vault(state));
+            let (result, sent, _, asked) =
+                converse_write(&add_mail(PasswordSource::Prompt), &[vault]);
+            let failure = result.unwrap_err();
+            assert!(matches!(failure, Failure::VaultNotReady(_)), "received: {failure:?}");
+            assert_eq!(
+                failure.to_string(),
+                format!(
+                    "(vault add): expected an unlocked vault | received: {}; {advice}",
+                    if state == VaultState::Locked { "locked" } else { "logged out" }
+                )
+            );
+            assert!(asked.is_empty(), "({state:?}): expected no password read");
+            assert!(!sent.contains("vault-create-login"), "received: {sent}");
+        }
+    }
+
+    #[test]
+    fn a_generated_password_is_sent_and_never_printed() {
+        let unlocked = Response::Vault(sample_vault(VaultState::Unlocked));
+        let edit = Command::VaultEdit {
+            item: "GitHub".into(),
+            changes: VaultLoginChanges::default(),
+            password: Some(PasswordSource::Generate(PasswordRules {
+                length: 24,
+                ..PasswordRules::default()
+            })),
+            asked: Vec::new(),
+            json: false,
+        };
+
+        let (result, sent, _, asked) = converse_write(&edit, &[unlocked, written("GitHub", None)]);
+
+        let text = result.unwrap();
+        assert_eq!(
+            text,
+            "Saved the changes to GitHub (3f1c2a9e). Its password was generated: `chaveiro \
+             vault get 3f1c2a9e` prints it.\n"
+        );
+        assert!(asked.is_empty(), "(generated): expected no password read");
+        let line = sent.lines().find(|line| line.contains("vault-edit-login")).unwrap();
+        let request: serde_json::Value = serde_json::from_str(line).unwrap();
+        let password = request["changes"]["password"].as_str().unwrap_or_default();
+        assert_eq!(password.len(), 24, "(generated password): expected 24 characters");
+        assert!(!text.contains(password));
+    }
+
+    #[test]
+    fn vault_rm_says_where_the_item_went_and_a_sync_that_lagged() {
+        let unlocked = Response::Vault(sample_vault(VaultState::Unlocked));
+        let rm = Command::VaultRm { item: "GitHub".into(), json: false };
+
+        let (result, sent, _, asked) =
+            converse_write(&rm, &[unlocked.clone(), written("GitHub", Some("(sync): offline"))]);
+
+        assert_eq!(
+            result.unwrap(),
+            "Moved GitHub (3f1c2a9e) to the trash; the web vault can restore it.\nThe server has \
+             it, but this device does not show it yet: (sync): offline. `chaveiro vault sync` \
+             brings it.\n"
+        );
+        assert!(asked.is_empty());
+        assert!(sent.contains(r#""request":"vault-trash","item":"GitHub""#), "received: {sent}");
+
+        let json = Command::VaultRm { item: "GitHub".into(), json: true };
+        let (result, _, _, _) = converse_write(&json, &[unlocked, written("GitHub", None)]);
+        let printed: serde_json::Value = serde_json::from_str(&result.unwrap()).unwrap();
+        assert_eq!(printed["item_id"], "3f1c2a9e-77aa-4c3e-9b0e-1d2c3b4a5f60");
+    }
+
+    #[test]
+    fn a_write_an_older_agent_does_not_know_says_to_restart_it() {
+        let unlocked = Response::Vault(sample_vault(VaultState::Unlocked));
+        let unknown = Response::Error(ControlError::new(
+            ErrorCode::UnknownRequest,
+            "(request): expected a request this daemon knows | received: \"vault-trash\"",
+        ));
+        let rm = Command::VaultRm { item: "GitHub".into(), json: false };
+        let (result, _, _, _) = converse_write(&rm, &[unlocked, unknown]);
+        assert!(matches!(result, Err(Failure::OlderAgent(_))), "received: {result:?}");
+    }
+
+    #[test]
+    fn generated_passwords_follow_the_rules_and_impossible_rules_say_why() {
+        let rules = PasswordRules { length: 32, symbols: false, ..PasswordRules::default() };
+        let password = generate_password(&rules).unwrap();
+        assert_eq!(password.len(), 32);
+        assert!(password.chars().all(|c| c.is_ascii_alphanumeric()), "(no symbols)");
+        let short = PasswordRules { length: 2, ..PasswordRules::default() };
+        assert_eq!(
+            generate_password(&short).unwrap_err().to_string(),
+            "(password length): expected 4 to 128, one character per chosen class at least | \
+             received: 2"
+        );
+        assert_eq!(&*secret_line("abc"), "abc\n");
     }
 }

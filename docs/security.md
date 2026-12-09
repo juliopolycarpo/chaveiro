@@ -138,8 +138,9 @@ could also stop the agent outright.
 
 ## The control channel
 
-Master passwords and passphrases typed in a terminal, the halves of a personal API key, and
-the fields `vault get` releases cross the control channel as JSON lines. On both ends:
+Master passwords and passphrases typed in a terminal, the halves of a personal API key, the
+fields `vault get` releases, the secrets of a login `vault add` or `vault edit` writes, and
+a generated password cross the control channel as JSON lines. On both ends:
 
 - Each line is read through a buffer that wipes the bytes it hands on, and the line is
   collected in a buffer that is wiped when dropped. When a line outgrows that buffer, the
@@ -430,8 +431,26 @@ dialog is open, the relay drops its connection to the agent and the dialog close
   have a second factor.
 - The private key of an SSH key item never leaves the agent: reading it would go around
   the gate of the key.
-- The vault library can create, edit and trash personal login items; nothing in the agent
-  or the command line calls it yet. A new item gets its own random key, sealed with your
+- `chaveiro vault add`, `edit` and `rm` create, edit and trash personal login items
+  through the agent. Each write needs an unlocked vault and asks first, naming the item
+  and the action ("Save the changes to login “GitHub”?" or "Move “GitHub” to the
+  trash?"). A save lists what it writes: the new name, the user name and each URI added
+  or removed by value, secrets (password, TOTP, notes, hidden fields) by name only. It
+  asks at least as strictly as `vault get`: one click with `cli_gate` at `confirm` and
+  also at `none`, since a value released without a question is no permission to replace
+  it, and the master password with `master` or in a terminal. The window gets no
+  exemption. A locked vault, an unknown or ambiguous item, an item that is not a login,
+  an item the agent would not write (an organization's, one stored as a sealed blob, any
+  item of an account at security version 2 or more), a login that does not read back as
+  stored, or an edit that changes nothing is refused before any dialog. An edit keeps
+  what it does not change as it was stored, the kind of a custom field included. Every
+  write that gets that far is in the audit log as `write`,
+  allowed, denied or failed, with the item's name, its id, and `create`, `trash` or
+  `edit` and the names of the fields it changed; never a value. The password and other
+  secrets of the item cross the control channel as described
+  [above](#the-control-channel). The command line takes a password from a prompt
+  without echo, from standard input, or from the generator, never from an argument.
+- The vault library writes as follows. A new item gets its own random key, sealed with your
   account key, and every field (name, notes, username, password, TOTP secret, URIs and
   their checksums, custom fields) is encrypted under that item key before it leaves the
   process, as the official clients do. An edit keeps the item's key and carries over what

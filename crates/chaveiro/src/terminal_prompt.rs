@@ -15,8 +15,8 @@ use std::time::Duration;
 
 use chaveiro_platform::terminal::{Echo, TerminalDevice, is_read_cancelled, read_line};
 use chaveiro_proto::{
-    DaemonGaveUp, SecretText, TerminalAnswer, TerminalAsk, TerminalCodeSource, TerminalSecret,
-    TerminalSubject,
+    DaemonGaveUp, SecretText, TerminalAction, TerminalAnswer, TerminalAsk, TerminalCodeSource,
+    TerminalSecret, TerminalSubject,
 };
 use zeroize::Zeroizing;
 
@@ -124,6 +124,11 @@ fn prompt_for(ask: &TerminalAsk) -> Option<String> {
         (TerminalSecret::MasterPassword, TerminalSubject::VaultField { item, field }) => {
             format!("Master password, to read the {field} of {item}: ")
         }
+        (TerminalSecret::MasterPassword, TerminalSubject::VaultItem { item }) => match ask.action {
+            TerminalAction::Save => format!("Master password, to save login {item}: "),
+            TerminalAction::Trash => format!("Master password, to move {item} to the trash: "),
+            _ => format!("Master password, for {item}: "),
+        },
         (TerminalSecret::MasterPassword, _) => "Master password: ".to_owned(),
         (TerminalSecret::Code, _) => match &ask.code_source {
             Some(TerminalCodeSource::Authenticator) => {
@@ -270,7 +275,7 @@ mod tests {
     fn ask(secret: TerminalSecret, subject: TerminalSubject) -> TerminalAsk {
         TerminalAsk {
             ask: secret,
-            action: chaveiro_proto::TerminalAction::Unlock,
+            action: TerminalAction::Unlock,
             subject,
             code_source: None,
             rejected: None,
@@ -375,6 +380,26 @@ mod tests {
             (
                 ask(TerminalSecret::MasterPassword, field),
                 "Master password, to read the password of GitHub: ",
+            ),
+            (
+                TerminalAsk {
+                    action: TerminalAction::Save,
+                    ..ask(
+                        TerminalSecret::MasterPassword,
+                        TerminalSubject::VaultItem { item: "GitHub".into() },
+                    )
+                },
+                "Master password, to save login GitHub: ",
+            ),
+            (
+                TerminalAsk {
+                    action: TerminalAction::Trash,
+                    ..ask(
+                        TerminalSecret::MasterPassword,
+                        TerminalSubject::VaultItem { item: "GitHub".into() },
+                    )
+                },
+                "Master password, to move GitHub to the trash: ",
             ),
             (ask(TerminalSecret::MasterPassword, TerminalSubject::Other), "Master password: "),
             (ask(TerminalSecret::Passphrase, TerminalSubject::Other), "Passphrase: "),

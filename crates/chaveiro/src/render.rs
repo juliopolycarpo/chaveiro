@@ -14,7 +14,7 @@ use chaveiro_platform::local_time::UtcOffsets;
 use chaveiro_platform::paths::Endpoint;
 use chaveiro_proto::{
     AuditAction, AuditOutcome, AuditRecord, DaemonStatus, Problem, SHORT_ITEM_ID_LENGTH, SshKey,
-    SshKeyState, VaultItem, VaultItemType, VaultLoginMethod, VaultState, VaultStatus,
+    SshKeyState, VaultItem, VaultItemType, VaultLoginMethod, VaultState, VaultStatus, VaultWritten,
     local_time_words, parse_rfc3339_utc, utc_time_words,
 };
 
@@ -247,6 +247,51 @@ pub fn vault_logged_in(vault: &VaultStatus, now: bool) -> String {
 #[must_use]
 pub fn vault_synced(vault: &VaultStatus) -> String {
     format!("Vault synced: {} at hand.\n", ssh_keys_of_the_vault(vault.ssh_keys))
+}
+
+/// What a write did, for [`vault_written`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Written {
+    /// `vault add`.
+    Created,
+    /// `vault edit`.
+    Edited,
+    /// `vault rm`.
+    Trashed,
+}
+
+/// `chaveiro vault add`, `edit` and `rm`. `generated` when the password was made here: it
+/// is not printed, and `vault get` reads it back.
+#[must_use]
+pub fn vault_written(written: Written, answer: &VaultWritten, generated: bool) -> String {
+    let short_id: String = answer.item_id.chars().take(SHORT_ITEM_ID_LENGTH).collect();
+    let item = &answer.item;
+    let mut text = match written {
+        Written::Created => format!("Saved the new login {item} ({short_id})."),
+        Written::Edited => format!("Saved the changes to {item} ({short_id})."),
+        Written::Trashed => {
+            format!("Moved {item} ({short_id}) to the trash; the web vault can restore it.")
+        }
+    };
+    match (generated, &answer.sync_problem) {
+        (true, None) => text.push_str(&format!(
+            " Its password was generated: `chaveiro vault get {short_id}` prints it."
+        )),
+        // `vault get` reads this device's copy, which does not hold the password yet.
+        (true, Some(_)) => text.push_str(&format!(
+            " Its password was generated: run `chaveiro vault sync`, then `chaveiro vault get \
+             {short_id}` prints it."
+        )),
+        (false, _) => {}
+    }
+    text.push('\n');
+    if let Some(problem) = &answer.sync_problem {
+        text.push_str(&format!(
+            "The server has it, but this device does not show it yet: {problem}. \
+             `chaveiro vault sync` brings it.\n"
+        ));
+    }
+    text
 }
 
 /// `chaveiro vault logout`.
@@ -1315,6 +1360,31 @@ mod tests {
                 "    git config --global gpg.ssh.program C:/Windows/System32/OpenSSH/ssh-keygen.exe\n"
             ),
             "expected the gpg.ssh.program setting | received:\n{text}"
+        );
+    }
+
+    #[test]
+    fn a_generated_password_whose_sync_failed_says_to_sync_before_reading_it() {
+        let answer = |sync_problem: Option<&str>| VaultWritten {
+            item: "Mail".into(),
+            item_id: "3f1c2a9e-77aa-4c3e-9b0e-1d2c3b4a5f60".into(),
+            sync_problem: sync_problem.map(str::to_owned),
+        };
+        assert_eq!(
+            vault_written(Written::Created, &answer(None), true),
+            "Saved the new login Mail (3f1c2a9e). Its password was generated: `chaveiro vault \
+             get 3f1c2a9e` prints it.\n"
+        );
+        assert_eq!(
+            vault_written(Written::Edited, &answer(Some("(sync): offline")), true),
+            "Saved the changes to Mail (3f1c2a9e). Its password was generated: run `chaveiro \
+             vault sync`, then `chaveiro vault get 3f1c2a9e` prints it.\nThe server has it, but \
+             this device does not show it yet: (sync): offline. `chaveiro vault sync` brings \
+             it.\n"
+        );
+        assert_eq!(
+            vault_written(Written::Trashed, &answer(None), false),
+            "Moved Mail (3f1c2a9e) to the trash; the web vault can restore it.\n"
         );
     }
 }

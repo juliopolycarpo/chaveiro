@@ -827,9 +827,12 @@ name = "chaveiro"
 version = "0.1.0"
 dependencies = [
  "chaveiro-core",
+ "chaveiro-passgen",
  "chaveiro-platform",
  "chaveiro-proto",
+ "getrandom 0.4.4",
  "lexopt",
+ "rand_core",
  "serde",
  "serde_json",
  "zeroize",

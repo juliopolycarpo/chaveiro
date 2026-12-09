@@ -45,6 +45,8 @@ use crate::api::{
 };
 use crate::crypto::CryptoError;
 use crate::crypto::kdf::{Kdf, KdfComparison, KdfShortfall, MasterKey};
+use crate::crypto::keys::SymmetricKey;
+use crate::crypto::signing::SecurityState;
 use crate::crypto::unlock::{decrypt_user_key, unlock_with_user_key};
 use crate::model::wire::{KdfRecord, SyncResponse};
 use crate::model::{Vault, VaultError, parse_sync};
@@ -667,6 +669,28 @@ where
         }
     }
 
+    /// The security state this device last verified for `user_id`: the unlocked vault's,
+    /// or, when locked, the cached one, verified again with `user_key`. None when the
+    /// device holds another account, or cached keys `user_key` does not open (the account
+    /// key was rotated), as there is then nothing trustworthy to compare with.
+    fn known_security_state(
+        &self,
+        user_id: &str,
+        user_key: &SymmetricKey,
+    ) -> Option<SecurityState> {
+        match &self.state {
+            State::Unlocked { index, vault, .. } if index.user_id == user_id => {
+                vault.account().security_state()
+            }
+            State::Locked { index, .. } if index.user_id == user_id => {
+                unlock_with_user_key(user_key.duplicate(), &index.account_keys.as_wrapped())
+                    .ok()
+                    .and_then(|cached| cached.security_state())
+            }
+            _ => None,
+        }
+    }
+
     /// Logs in with email and master password, syncs, unlocks and replaces the cache.
     ///
     /// Without `second_factor`, a remember token from an earlier login is sent when there
@@ -683,7 +707,8 @@ where
     /// [`ApiError::WrongCredentials`], [`ApiError::TwoFactorRequired`] and the other
     /// server errors; [`AccountError::KdfBelowMinimum`], [`AccountError::KdfDowngrade`] and
     /// [`AccountError::KdfAlgorithmChanged`] for a refused KDF; [`AccountError::Inconsistent`] when the sync names another KDF
-    /// than prelogin did; [`CryptoError::WrongPassword`] if the server accepts the password
+    /// than prelogin did, or a security state older than the one the device holds for the
+    /// account; [`CryptoError::WrongPassword`] if the server accepts the password
     /// but the user key does not decrypt; cache and token store failures.
     pub fn login_with_password(
         &mut self,
@@ -872,8 +897,8 @@ where
     /// # Errors
     /// [`AccountError::LoginRequired`] when the session cannot be renewed or the server
     /// ended it; [`AccountError::WrongState`] unless unlocked; [`AccountError::Inconsistent`]
-    /// when the sync names another user id, or another email under the same security
-    /// stamp; [`AccountError::KdfDowngrade`] for a weaker KDF or another salt, and
+    /// when the sync names another user id, another email under the same security
+    /// stamp, or a security state older than the unlocked one; [`AccountError::KdfDowngrade`] for a weaker KDF or another salt, and
     /// [`AccountError::KdfAlgorithmChanged`] for another algorithm, both of which also
     /// mark the account as needing a login; server, cache and token store failures. All of these
     /// leave the cache as it was.
@@ -991,6 +1016,7 @@ where
             return Err(self.wrong_state("sync", "unlocked"));
         };
         let user_key = vault.account().user_key().duplicate();
+        let known_security_state = vault.account().security_state();
         let old = index.clone();
         if sync.profile.id != old.user_id {
             return Err(AccountError::Inconsistent {
@@ -1053,6 +1079,7 @@ where
                     return Err(error.into());
                 }
             };
+        check_security_state(known_security_state, account.security_state())?;
         let mut new_index = index_from_sync(
             self.client.server(),
             &sync,
@@ -1147,8 +1174,10 @@ where
             }
         };
         let user_key = decrypt_user_key(&master_key, &wrapped_user_key)?;
+        let known_security_state = self.known_security_state(&sync.profile.id, &user_key);
         let account =
             unlock_with_user_key(user_key, &sync.profile.account_key_record().as_wrapped())?;
+        check_security_state(known_security_state, account.security_state())?;
         let mut index = index_from_sync(
             self.client.server(),
             &sync,
@@ -1473,6 +1502,33 @@ fn kdf_warnings(kdf: Kdf, changed: bool) -> Vec<AccountWarning> {
         warnings.push(AccountWarning::KdfChanged);
     }
     warnings
+}
+
+/// Refuses a security state older than `known`, the last one this device verified for
+/// the account, and none at all where one was verified. The server could otherwise hand
+/// back an older state the account did sign, and what the newer version turned on would
+/// quietly turn off. No `known` state, nothing to compare: any state passes.
+fn check_security_state(
+    known: Option<SecurityState>,
+    received: Option<SecurityState>,
+) -> Result<(), AccountError> {
+    let Some(known) = known else {
+        return Ok(());
+    };
+    match received {
+        Some(received) if received.version() >= known.version() => Ok(()),
+        received => Err(AccountError::Inconsistent {
+            what: "security state",
+            expected: format!(
+                "version {} or later, the last one verified on this device",
+                known.version()
+            ),
+            received: received.map_or_else(
+                || "none: an account without signatures".to_owned(),
+                |received| format!("version {}", received.version()),
+            ),
+        }),
+    }
 }
 
 fn index_from_sync(

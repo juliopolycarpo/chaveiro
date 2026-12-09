@@ -414,8 +414,11 @@ dialog is open, the relay drops its connection to the agent and the dialog close
   that key, and checks that the claimed public key belongs to the account's private key.
   If either fails, the account does not open, the error names the object, and nothing is
   cached. A server, or anyone who can edit the cleartext index, cannot swap in another
-  public key or a security state the account did not sign. Replaying an older state the
-  account did sign is not detected.
+  public key or a security state the account did not sign. An older state the account did
+  sign is refused too: a sync or login must bring a version at least as new as the last
+  one the device verified, the unlocked vault's or, when locked, the cached one. After a
+  logout, or once the account key changed, the device has nothing to compare with and
+  takes any state that verifies.
 - A field of an item leaves the agent through `chaveiro vault get` only, one at a time, as
   `cli_gate` allows: one click by default, the master password if you ask for it. A list
   of the items carries no secret. Each read is in the audit log, without its value.

@@ -623,6 +623,12 @@ impl SecurityState {
     pub fn version(self) -> u64 {
         self.version
     }
+
+    /// A state of `version` that was never signed, for tests of code that compares states.
+    #[cfg(test)]
+    pub(crate) fn with_version(version: u64) -> Self {
+        Self { version }
+    }
 }
 
 #[cfg(test)]

@@ -740,6 +740,91 @@ fn a_v2_sync_whose_signed_public_key_does_not_verify_locks_and_keeps_the_cache()
     assert_eq!(index.account_keys, cached, "the cache keeps the verified keys");
 }
 
+/// A security state of `version`, signed by the V2 test account's own key.
+fn genuine_security_state(version: i64) -> String {
+    TestSigningKey::new(TEST_ACCOUNT_SIGNING_KEY).sign_security_state(version)
+}
+
+/// Regression (#30): a server could hand back an older security state the account did
+/// sign, and the sync accepted it.
+#[test]
+fn a_v2_sync_that_brings_back_an_older_security_state_is_refused_and_keeps_the_cache() {
+    let harness = Harness::new_v2("v2-state-rollback-sync");
+    harness.remote.borrow_mut().keys.security_state = Some(genuine_security_state(3));
+    let mut account = harness.logged_in();
+    let cached = CacheDir::open(&harness.dir.0).unwrap().load().unwrap().0.account_keys;
+
+    harness.remote.borrow_mut().keys.security_state = Some(genuine_security_state(2));
+    harness.server.expect(Method::Get, SYNC, 200, &harness.remote().sync());
+    assert_eq!(
+        account.sync().unwrap_err().to_string(),
+        "(security state): expected version 3 or later, the last one verified on this device | received: version 2"
+    );
+    assert_eq!(security_version(&account), Some(3), "the unlocked vault keeps version 3");
+    let index = CacheDir::open(&harness.dir.0).unwrap().load().unwrap().0;
+    assert_eq!(index.account_keys, cached, "the cache keeps the verified keys");
+
+    harness.remote.borrow_mut().keys.security_state = Some(genuine_security_state(4));
+    harness.server.expect(Method::Get, SYNC, 200, &harness.remote().sync());
+    account.sync().unwrap();
+    assert_eq!(security_version(&account), Some(4), "a newer state is taken");
+}
+
+/// Regression (#30): the same rollback through a login, checked against the state the
+/// locked device cached.
+#[test]
+fn a_login_that_brings_back_an_older_security_state_than_the_cache_is_refused() {
+    let harness = Harness::new_v2("v2-state-rollback-login");
+    harness.remote.borrow_mut().keys.security_state = Some(genuine_security_state(3));
+    let mut account = harness.logged_in();
+    account.lock();
+    let cached = CacheDir::open(&harness.dir.0).unwrap().load().unwrap().0.account_keys;
+
+    harness.remote.borrow_mut().keys.security_state = Some(genuine_security_state(2));
+    harness.script_password_login("access-2");
+    assert_eq!(
+        account
+            .login_with_password(EMAIL, PASSWORD, None, KdfChange::RefuseWeaker)
+            .unwrap_err()
+            .to_string(),
+        "(security state): expected version 3 or later, the last one verified on this device | received: version 2"
+    );
+    assert_eq!(account.status(), locked(false));
+    let index = CacheDir::open(&harness.dir.0).unwrap().load().unwrap().0;
+    assert_eq!(index.account_keys, cached, "the cache keeps the verified keys");
+}
+
+/// After a logout the device keeps nothing to compare with, so any verified state is taken.
+#[test]
+fn a_login_after_a_logout_takes_any_verified_security_state() {
+    let harness = Harness::new_v2("v2-state-after-logout");
+    harness.remote.borrow_mut().keys.security_state = Some(genuine_security_state(3));
+    let mut account = harness.logged_in();
+    account.logout().unwrap();
+
+    harness.remote.borrow_mut().keys.security_state = Some(genuine_security_state(2));
+    harness.script_password_login("access-2");
+    account.login_with_password(EMAIL, PASSWORD, None, KdfChange::RefuseWeaker).unwrap();
+    assert_eq!(security_version(&account), Some(2));
+}
+
+#[test]
+fn check_security_state_refuses_an_older_state_and_none_once_one_was_verified() {
+    let state = SecurityState::with_version;
+    check_security_state(None, None).unwrap();
+    check_security_state(None, Some(state(1))).unwrap();
+    check_security_state(Some(state(2)), Some(state(2))).unwrap();
+    check_security_state(Some(state(2)), Some(state(5))).unwrap();
+    assert_eq!(
+        check_security_state(Some(state(2)), Some(state(1))).unwrap_err().to_string(),
+        "(security state): expected version 2 or later, the last one verified on this device | received: version 1"
+    );
+    assert_eq!(
+        check_security_state(Some(state(2)), None).unwrap_err().to_string(),
+        "(security state): expected version 2 or later, the last one verified on this device | received: none: an account without signatures"
+    );
+}
+
 /// Regression: Argon2id counted as stronger than any PBKDF2, so a server could move a
 /// strong PBKDF2 account to the cheapest Argon2id at login without consent.
 #[test]

@@ -1,0 +1,34 @@
+# ssh logins against a local sshd
+
+`crates/chaveiro-agent/tests/sshd.rs` has OpenSSH's own `ssh` log in to a real `sshd`
+through the daemon, once per algorithm the agent signs with: `ssh-ed25519`,
+`rsa-sha2-256`, `rsa-sha2-512`, `ecdsa-sha2-nistp256`, `-nistp384` and `-nistp521`. Two
+more logins must fail: one with a key whose `origins` leave out this machine, and one
+whose dialog the user denies. Each test checks the audit log through `audit-tail`.
+
+The logins run only when `CHAVEIRO_TEST_SSHD` is set; without it they print a note and
+pass. With it set, a missing `ssh`, `sshd` or `ssh-keygen` fails them. `sshd` is looked
+up on `PATH`, then in `/usr/sbin`, `/usr/local/sbin`, `/sbin` and `/opt/homebrew/sbin`.
+
+```sh
+sudo apt-get install openssh-client openssh-server   # Debian and Ubuntu
+CHAVEIRO_TEST_SSHD=1 cargo nextest run -p chaveiro-agent --test sshd
+```
+
+The package starts a system `sshd` on port 22, which the tests don't need:
+`sudo systemctl disable --now ssh.socket ssh.service` stops it.
+
+Each test runs its own `sshd -D -e` as you, on a free `127.0.0.1` port, with a host key
+from `ssh-keygen` and a configuration in a temporary directory. That `sshd` accepts one
+signature algorithm, so a signature of the wrong kind fails the login. Running as a
+normal user, `sshd` lets only that same user in, so the tests log in as you. A failed
+login reports the output of `ssh -v` and the log of `sshd`.
+
+The tests are written for Linux and macOS; CI runs them on Linux.
+
+## Windows
+
+They don't run on Windows. Win32-OpenSSH's `sshd` has a path for a non-SYSTEM server
+that lets in the user it runs as, but Windows ships without `sshd`: installing the
+OpenSSH Server feature takes an administrator, and the CI runner is one, so a run there
+wouldn't show how `sshd` behaves unprivileged.

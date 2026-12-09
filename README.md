@@ -145,6 +145,10 @@ cargo deny check
 git cliff --unreleased            # preview the next changelog section
 ```
 
+Two suites need a server and skip without one: logins through the agent to a local
+`sshd` ([how to run them](crates/chaveiro-agent/tests/sshd/README.md)) and the vault
+against Vaultwarden ([how to run them](crates/chaveiro-vault/tests/vaultwarden/README.md)).
+
 | Crate | What it holds |
 | --- | --- |
 | `chaveiro-agent` | The daemon: connections, prompter, audit log, control channel. |

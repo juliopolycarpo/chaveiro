@@ -1,0 +1,892 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+//! OpenSSH's own `ssh` logs in to a real `sshd` through the daemon, once for every key
+//! algorithm the agent serves, and is turned away when the policy or the user says no.
+//!
+//! Each login test starts the daemon with one key fixture and an `sshd` of its own,
+//! unprivileged, on a free loopback port, that accepts that one signature algorithm.
+//! Running as a normal user, `sshd` lets only that same user in, so the tests log in as
+//! the current user.
+//!
+//! The logins run only when `CHAVEIRO_TEST_SSHD` is set (see `sshd/README.md` beside this
+//! file) and print a note otherwise; with it set, a missing `ssh`, `sshd` or `ssh-keygen`
+//! fails the test. The helpers' own tests below run either way.
+//!
+//! Unix only. Win32-OpenSSH's `sshd` has a same-user path when it is not SYSTEM, but
+//! Windows has no `sshd` unless an administrator installs it; the README says more.
+
+#![cfg(unix)]
+// The helpers are test code outside `#[test]` functions, where the workspace's in-test
+// allowances do not reach.
+#![allow(
+    clippy::unwrap_used,
+    clippy::panic,
+    clippy::indexing_slicing,
+    reason = "test setup: a failure should stop the test with its message"
+)]
+
+use std::ffi::{OsStr, OsString};
+use std::fs;
+use std::net::TcpListener;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use chaveiro_agent::daemon::{Daemon, Options};
+use chaveiro_core::audit::{AuditAction, AuditEvent, AuditOutcome, AuditRecord};
+use chaveiro_core::engine::Prompter;
+use chaveiro_platform::ipc::Stream;
+use chaveiro_platform::paths::{Endpoint, Paths, System};
+use chaveiro_prompt_proto as prompt;
+use chaveiro_proto::{Client, Request, Response};
+use chaveiro_ssh::agent::{Approver, AskOutcome};
+use chaveiro_ssh::key::PublicKeyInfo;
+
+/// The variable that turns the logins on.
+const GATE_VARIABLE: &str = "CHAVEIRO_TEST_SSHD";
+
+/// The passphrase of every encrypted key fixture.
+const PASSPHRASE: &str = "correct horse battery staple";
+
+/// Where `sshd` lives when it is not on a normal user's `PATH`: Debian and Ubuntu put it
+/// in `/usr/sbin`, Homebrew in its own `sbin`.
+const SBIN_DIRECTORIES: [&str; 4] = ["/usr/sbin", "/usr/local/sbin", "/sbin", "/opt/homebrew/sbin"];
+
+/// The longest a login, a key generation or a lookup may take before it is killed.
+const COMMAND_DEADLINE: Duration = Duration::from_secs(60);
+
+// --- The OpenSSH programs ---------------------------------------------------------------
+
+/// Absolute paths of the OpenSSH programs the tests run.
+struct OpenSsh {
+    ssh: PathBuf,
+    /// Absolute: `sshd` refuses to start otherwise, since it re-executes itself.
+    sshd: PathBuf,
+    keygen: PathBuf,
+}
+
+impl OpenSsh {
+    /// The programs, when [`GATE_VARIABLE`] asks for the logins. `None` with a note when it
+    /// does not; a panic naming the program when it does and one is missing.
+    fn requested() -> Option<Self> {
+        if !logins_requested(std::env::var_os(GATE_VARIABLE).as_deref()) {
+            eprintln!(
+                "skipped: set {GATE_VARIABLE}=1 to log in to a local sshd (see crates/chaveiro-agent/tests/sshd/README.md)"
+            );
+            return None;
+        }
+        let directories = search_directories(std::env::var_os("PATH").as_deref());
+        let find = |name: &str| {
+            find_program(name, &directories).unwrap_or_else(|| {
+                panic!(
+                    "({GATE_VARIABLE} is set): expected the program `{name}` in one of {directories:?} | received: not found. Install openssh-client and openssh-server, or unset {GATE_VARIABLE}"
+                )
+            })
+        };
+        Some(Self { ssh: find("ssh"), sshd: find("sshd"), keygen: find("ssh-keygen") })
+    }
+}
+
+/// Whether the value of [`GATE_VARIABLE`] asks for the logins: set, not empty, not `0`.
+fn logins_requested(value: Option<&OsStr>) -> bool {
+    value.is_some_and(|value| !value.is_empty() && value != "0")
+}
+
+/// The absolute directories of `path` (the `PATH` variable), then [`SBIN_DIRECTORIES`].
+fn search_directories(path: Option<&OsStr>) -> Vec<PathBuf> {
+    let mut directories: Vec<PathBuf> = path
+        .map(|path| std::env::split_paths(path).filter(|entry| entry.is_absolute()).collect())
+        .unwrap_or_default();
+    directories.extend(SBIN_DIRECTORIES.iter().map(PathBuf::from));
+    directories
+}
+
+/// The first file called `name` in `directories` that someone may execute.
+fn find_program(name: &str, directories: &[PathBuf]) -> Option<PathBuf> {
+    directories.iter().map(|directory| directory.join(name)).find(|candidate| {
+        fs::metadata(candidate)
+            .is_ok_and(|metadata| metadata.is_file() && metadata.permissions().mode() & 0o111 != 0)
+    })
+}
+
+// --- Running programs ---------------------------------------------------------------------
+
+/// How a program run by [`run_with_deadline`] ended.
+struct Finished {
+    /// `None` when it ran past the deadline and was killed.
+    status: Option<ExitStatus>,
+    stdout: String,
+    stderr: String,
+}
+
+impl Finished {
+    fn succeeded(&self) -> bool {
+        self.status.is_some_and(|status| status.success())
+    }
+}
+
+/// Runs `command` with no input, its output in files `<label>.out` and `<label>.err` of
+/// `directory`, and kills it after `deadline`. Files rather than pipes: nothing has to
+/// drain them while the program runs, and they stay behind to read.
+fn run_with_deadline(
+    command: &mut Command,
+    directory: &Path,
+    label: &str,
+    deadline: Duration,
+) -> Finished {
+    let stdout_path = directory.join(format!("{label}.out"));
+    let stderr_path = directory.join(format!("{label}.err"));
+    let mut child = command
+        .stdin(Stdio::null())
+        .stdout(fs::File::create(&stdout_path).unwrap())
+        .stderr(fs::File::create(&stderr_path).unwrap())
+        .spawn()
+        .unwrap_or_else(|error| panic!("({label}): expected it to start | received: {error}"));
+    let started = Instant::now();
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break Some(status);
+        }
+        if started.elapsed() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            break None;
+        }
+        thread::sleep(Duration::from_millis(20));
+    };
+    let read = |path: &Path| fs::read_to_string(path).unwrap_or_default();
+    Finished { status, stdout: read(&stdout_path), stderr: read(&stderr_path) }
+}
+
+/// The name of the user running the tests, the only one an unprivileged `sshd` lets in.
+fn current_user(directory: &Path) -> String {
+    let finished =
+        run_with_deadline(Command::new("id").arg("-un"), directory, "id", COMMAND_DEADLINE);
+    let user = finished.stdout.trim().to_owned();
+    assert!(
+        finished.succeeded() && !user.is_empty(),
+        "(id -un): expected the current user name | received: {:?}, stdout {:?}, stderr {:?}",
+        finished.status,
+        finished.stdout,
+        finished.stderr
+    );
+    user
+}
+
+// --- sshd ---------------------------------------------------------------------------------
+
+/// What an `sshd` of the tests serves.
+struct SshdSettings<'a> {
+    host_key: &'a Path,
+    authorized_keys: &'a Path,
+    /// The only user let in.
+    user: &'a str,
+    /// The only signature algorithm accepted for a public key login.
+    algorithm: &'a str,
+}
+
+/// The configuration of an unprivileged `sshd` on `127.0.0.1:port`: public key logins
+/// only, with the one algorithm of `settings`, from an `authorized_keys` outside any home.
+fn sshd_config(port: u16, settings: &SshdSettings<'_>) -> String {
+    format!(
+        "ListenAddress 127.0.0.1:{port}\n\
+         HostKey {host_key}\n\
+         # Not root: no PID file in /run, no PAM, no ownership checks on the temp dir.\n\
+         PidFile none\n\
+         UsePAM no\n\
+         StrictModes no\n\
+         AuthorizedKeysFile {authorized_keys}\n\
+         AllowUsers {user}\n\
+         AuthenticationMethods publickey\n\
+         PubkeyAuthentication yes\n\
+         PubkeyAcceptedAlgorithms {algorithm}\n\
+         PasswordAuthentication no\n\
+         KbdInteractiveAuthentication no\n\
+         UseDNS no\n\
+         # VERBOSE names the key of each accepted login.\n\
+         LogLevel VERBOSE\n",
+        host_key = settings.host_key.display(),
+        authorized_keys = settings.authorized_keys.display(),
+        user = settings.user,
+        algorithm = settings.algorithm,
+    )
+}
+
+/// An `sshd -D -e` running in the background, killed on drop.
+struct Sshd {
+    child: Child,
+    port: u16,
+    log: PathBuf,
+}
+
+impl Sshd {
+    /// Generates a host key in `directory` and starts `sshd` there, letting `user` in
+    /// with `authorized_key` signing as `algorithm`.
+    fn start(
+        openssh: &OpenSsh,
+        directory: &Path,
+        user: &str,
+        algorithm: &str,
+        authorized_key: &str,
+    ) -> Self {
+        let host_key = directory.join("ssh_host_ed25519_key");
+        let generated = run_with_deadline(
+            Command::new(&openssh.keygen)
+                .args(["-q", "-t", "ed25519", "-N", "", "-C", "chaveiro-test-host", "-f"])
+                .arg(&host_key),
+            directory,
+            "ssh-keygen",
+            COMMAND_DEADLINE,
+        );
+        assert!(
+            generated.succeeded(),
+            "(ssh-keygen): expected a host key at {} | received: {:?}, {}",
+            host_key.display(),
+            generated.status,
+            generated.stderr
+        );
+        let authorized_keys = directory.join("authorized_keys");
+        fs::write(&authorized_keys, format!("{}\n", authorized_key.trim())).unwrap();
+        let settings = SshdSettings {
+            host_key: &host_key,
+            authorized_keys: &authorized_keys,
+            user,
+            algorithm,
+        };
+
+        // The port is free when picked and may be taken before sshd binds it: then sshd
+        // exits, and another port is tried.
+        let mut failures = Vec::new();
+        for attempt in 0..5 {
+            let port = free_port();
+            let config = directory.join(format!("sshd_config.{attempt}"));
+            fs::write(&config, sshd_config(port, &settings)).unwrap();
+            let log = directory.join(format!("sshd.{attempt}.log"));
+            let child = Command::new(&openssh.sshd)
+                .arg("-D")
+                .arg("-e")
+                .arg("-f")
+                .arg(&config)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(fs::File::create(&log).unwrap())
+                .spawn()
+                .unwrap_or_else(|error| {
+                    panic!("({}): expected it to start | received: {error}", openssh.sshd.display())
+                });
+            let mut sshd = Self { child, port, log };
+            match sshd.wait_until_ready() {
+                Ok(()) => return sshd,
+                Err(problem) => failures.push(format!("port {port}: {problem}\n{}", sshd.log())),
+            }
+        }
+        panic!("(sshd): expected it to listen on a free port | received:\n{}", failures.join("\n"))
+    }
+
+    /// Waits until `sshd` logs that it listens on its port. Fails when it exits first, or
+    /// says nothing for 10 s.
+    ///
+    /// The log rather than a probe connection: from 9.8 on, `sshd` penalises an address
+    /// that connects without trying to log in, and could turn the real login away.
+    fn wait_until_ready(&mut self) -> Result<(), String> {
+        let started = Instant::now();
+        while started.elapsed() < Duration::from_secs(10) {
+            if let Some(status) = self.child.try_wait().unwrap() {
+                return Err(format!("exited with {status}"));
+            }
+            if reports_listening(&self.log(), self.port) {
+                return Ok(());
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        Err("no `Server listening` line within 10 s".to_owned())
+    }
+
+    /// What `sshd` wrote to its stderr so far.
+    fn log(&self) -> String {
+        fs::read_to_string(&self.log).unwrap_or_default()
+    }
+}
+
+impl Drop for Sshd {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+/// Whether the `sshd` log `log` says it listens on `127.0.0.1:port`. It writes that line
+/// right after `listen()`, so connections are accepted from then on.
+fn reports_listening(log: &str, port: u16) -> bool {
+    let line = format!("Server listening on 127.0.0.1 port {port}.");
+    log.lines().any(|written| written.trim() == line)
+}
+
+/// A loopback port nothing listened on a moment ago.
+fn free_port() -> u16 {
+    TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
+}
+
+// --- The daemon ---------------------------------------------------------------------------
+
+/// A user who approves every dialog and types the fixtures' passphrase when asked for it.
+struct ApprovesWithThePassphrase;
+
+impl Approver for ApprovesWithThePassphrase {
+    fn available(&self) -> Prompter {
+        Prompter::Graphical
+    }
+
+    fn ask(
+        &self,
+        request: &prompt::PromptRequest,
+        _cancelled: &dyn Fn() -> bool,
+        respond: &mut dyn FnMut(prompt::PromptResponse) -> prompt::Verdict,
+    ) -> AskOutcome {
+        let response = prompt::PromptResponse {
+            id: request.id.clone(),
+            decision: prompt::Decision::Approve,
+            secret: request.ask.needs_secret().then(|| prompt::Secret::new(PASSPHRASE.to_owned())),
+            retention: None,
+            burst: false,
+        };
+        match respond(response) {
+            prompt::Verdict::Accepted => AskOutcome::Answered,
+            prompt::Verdict::Cancelled => AskOutcome::Cancelled,
+            prompt::Verdict::Rejected { .. } => {
+                AskOutcome::Failed("the fixture passphrase was rejected".to_owned())
+            }
+        }
+    }
+}
+
+/// A user who refuses every dialog, and counts them.
+struct DeniesEveryDialog {
+    asked: Arc<AtomicUsize>,
+}
+
+impl Approver for DeniesEveryDialog {
+    fn available(&self) -> Prompter {
+        Prompter::Graphical
+    }
+
+    fn ask(
+        &self,
+        request: &prompt::PromptRequest,
+        _cancelled: &dyn Fn() -> bool,
+        respond: &mut dyn FnMut(prompt::PromptResponse) -> prompt::Verdict,
+    ) -> AskOutcome {
+        self.asked.fetch_add(1, Ordering::SeqCst);
+        let response = prompt::PromptResponse {
+            id: request.id.clone(),
+            decision: prompt::Decision::Deny,
+            secret: None,
+            retention: None,
+            burst: false,
+        };
+        match respond(response) {
+            prompt::Verdict::Accepted => AskOutcome::Answered,
+            prompt::Verdict::Cancelled | prompt::Verdict::Rejected { .. } => AskOutcome::Cancelled,
+        }
+    }
+}
+
+/// A daemon's directories under the system temp dir, with one copy of a key fixture as
+/// the key `name`, removed on drop.
+struct AgentSandbox {
+    directory: PathBuf,
+    options: Options,
+    name: String,
+    public_key: String,
+    public_key_file: PathBuf,
+}
+
+impl AgentSandbox {
+    /// Serves the fixture `fixture` (encrypted with [`PASSPHRASE`]) as the key `name` with
+    /// `policy`, lines of a `[keys.<name>]` table.
+    fn new(label: &str, name: &str, fixture: &str, policy: &str) -> Self {
+        let unique = format!("chaveiro-sshd-{label}-{}", std::process::id());
+        let directory = std::env::temp_dir().join(&unique);
+        let _ = fs::remove_dir_all(&directory);
+        let home = directory.join("home");
+        fs::create_dir_all(&home).unwrap();
+
+        // Copies, readable by their owner only: the agent refuses a key file others can
+        // read, and a checkout under WSL's /mnt/c shows every file as 0777.
+        let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("../chaveiro-ssh/tests/fixtures");
+        let private_key = home.join(fixture);
+        fs::copy(fixtures.join(fixture), &private_key).unwrap();
+        fs::set_permissions(&private_key, fs::Permissions::from_mode(0o600)).unwrap();
+        let public_key_file = home.join(format!("{fixture}.pub"));
+        fs::copy(fixtures.join(format!("{fixture}.pub")), &public_key_file).unwrap();
+        fs::set_permissions(&public_key_file, fs::Permissions::from_mode(0o644)).unwrap();
+        let public_key = fs::read_to_string(&public_key_file).unwrap().trim().to_owned();
+
+        let text = |path: &Path| path.display().to_string();
+        let environment = [
+            ("CHAVEIRO_CONFIG_DIR", text(&directory.join("config"))),
+            ("CHAVEIRO_CACHE_DIR", text(&directory.join("cache"))),
+            ("CHAVEIRO_STATE_DIR", text(&directory.join("state"))),
+            ("CHAVEIRO_RUNTIME_DIR", text(&directory.join("run"))),
+            ("CHAVEIRO_PIPE_PREFIX", unique),
+        ];
+        let paths = Paths::resolve(
+            System::current(),
+            &|name| environment.iter().find(|(key, _)| *key == name).map(|(_, value)| value.into()),
+            "test",
+        )
+        .unwrap();
+        let config_file = paths.config_file();
+        fs::create_dir_all(config_file.parent().unwrap()).unwrap();
+        fs::write(&config_file, format!("[keys.\"{name}\"]\npath = \"~/{fixture}\"\n{policy}"))
+            .unwrap();
+        Self {
+            directory,
+            options: Options { paths, config_file, home },
+            name: name.to_owned(),
+            public_key,
+            public_key_file,
+        }
+    }
+
+    fn start(&self, approver: impl Approver + 'static) -> Daemon {
+        Daemon::start_with(&self.options, Some(Box::new(approver)))
+            .unwrap_or_else(|error| panic!("(daemon): expected it to start | received: {error}"))
+    }
+
+    fn agent_socket(&self) -> &Path {
+        match &self.options.paths.agent {
+            Endpoint::UnixSocket(path) => path,
+            other => panic!("(agent endpoint): expected a Unix socket | received: {other:?}"),
+        }
+    }
+
+    fn fingerprint(&self) -> String {
+        PublicKeyInfo::from_openssh_line(&self.public_key).unwrap().fingerprint
+    }
+
+    /// The newest audit records, read over the control channel as `chaveiro log` does.
+    fn audit_tail(&self) -> Vec<AuditRecord> {
+        let mut control = Client::new(Stream::connect(&self.options.paths.control).unwrap());
+        match control.call(&Request::AuditTail { limit: 100 }) {
+            Ok(Response::AuditTail { records }) => records,
+            other => panic!("(audit-tail): expected the records | received: {other:?}"),
+        }
+    }
+
+    /// The signature record of this sandbox's key, waiting for it up to 3 s.
+    fn signature_record(&self) -> AuditEvent {
+        let started = Instant::now();
+        loop {
+            let records = self.audit_tail();
+            if let Some(event) = last_signature_with(&records, &self.name) {
+                return event.clone();
+            }
+            assert!(
+                started.elapsed() < Duration::from_secs(3),
+                "(audit): expected a sign record for key {:?} | received: {records:?}",
+                self.name
+            );
+            thread::sleep(Duration::from_millis(50));
+        }
+    }
+}
+
+impl Drop for AgentSandbox {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.directory);
+    }
+}
+
+/// The newest record of a signature with the key `name` in `records`.
+fn last_signature_with<'a>(records: &'a [AuditRecord], name: &str) -> Option<&'a AuditEvent> {
+    records
+        .iter()
+        .rev()
+        .map(|record| &record.event)
+        .find(|event| event.action == AuditAction::Sign && event.subject.as_deref() == Some(name))
+}
+
+// --- ssh ----------------------------------------------------------------------------------
+
+/// Runs `ssh -v` as `user` to the `sshd` on `port`, with only the key of `sandbox` from
+/// its agent and only `algorithm`, and has the server run `echo ok-<algorithm>`.
+fn log_in(
+    openssh: &OpenSsh,
+    sandbox: &AgentSandbox,
+    user: &str,
+    port: u16,
+    algorithm: &str,
+) -> Finished {
+    // `-o Name=value`, with a value that may be a path.
+    let option = |name: &str, value: &OsStr| {
+        let mut text = OsString::from(format!("{name}="));
+        text.push(value);
+        text
+    };
+    let mut command = Command::new(&openssh.ssh);
+    command
+        .args(["-F", "none", "-v"])
+        .arg("-o")
+        .arg(option("IdentityAgent", sandbox.agent_socket().as_os_str()))
+        .args(["-o", "IdentitiesOnly=yes", "-i"])
+        .arg(&sandbox.public_key_file)
+        .args([
+            "-o",
+            "StrictHostKeyChecking=no",
+            "-o",
+            "UserKnownHostsFile=/dev/null",
+            "-o",
+            "GlobalKnownHostsFile=/dev/null",
+            // Never a passphrase or password prompt: a refused key must fail the login.
+            "-o",
+            "BatchMode=yes",
+            "-o",
+            "PreferredAuthentications=publickey",
+            "-o",
+            "ConnectTimeout=10",
+        ])
+        .arg("-o")
+        .arg(option("PubkeyAcceptedAlgorithms", OsStr::new(algorithm)))
+        .arg("-p")
+        .arg(port.to_string())
+        .arg(format!("{user}@127.0.0.1"))
+        .arg(format!("echo ok-{algorithm}"))
+        // IdentityAgent wins over it anyway; removed so no other agent is ever in play.
+        .env_remove("SSH_AUTH_SOCK");
+    run_with_deadline(
+        &mut command,
+        &sandbox.directory,
+        &format!("ssh-{algorithm}"),
+        COMMAND_DEADLINE,
+    )
+}
+
+/// The failure message of a login, with what tells why: ssh's `-v` output and sshd's log.
+fn login_report(what: &str, login: &Finished, sshd: &Sshd) -> String {
+    format!(
+        "({what})\n--- ssh status: {:?}\n--- ssh stdout:\n{}\n--- ssh -v stderr:\n{}\n--- sshd log:\n{}",
+        login.status,
+        login.stdout,
+        login.stderr,
+        sshd.log()
+    )
+}
+
+// --- The logins ---------------------------------------------------------------------------
+
+/// Logs in with the fixture `fixture` offered as `algorithm`, and checks the output, the
+/// agent's audit record and sshd's record of the accepted key.
+fn logs_in_through_the_agent(algorithm: &str, fixture: &str) {
+    let Some(openssh) = OpenSsh::requested() else { return };
+    let sandbox = AgentSandbox::new(algorithm, fixture, fixture, "gate = \"none\"\n");
+    let _daemon = sandbox.start(ApprovesWithThePassphrase);
+    let user = current_user(&sandbox.directory);
+    let sshd = Sshd::start(&openssh, &sandbox.directory, &user, algorithm, &sandbox.public_key);
+
+    let login = log_in(&openssh, &sandbox, &user, sshd.port, algorithm);
+    let expected = format!("ok-{algorithm}");
+    assert!(
+        login.succeeded() && login.stdout.trim() == expected,
+        "{}",
+        login_report(
+            &format!("login with {algorithm}: expected exit 0 and {expected:?}"),
+            &login,
+            &sshd
+        )
+    );
+
+    let fingerprint = sandbox.fingerprint();
+    let signed = sandbox.signature_record();
+    let purpose = format!("login {user}");
+    assert_eq!(
+        (
+            signed.outcome,
+            signed.subject_id.as_deref(),
+            signed.purpose.as_deref(),
+            signed.origin.as_deref(),
+            signed.approval.as_deref(),
+        ),
+        (
+            AuditOutcome::Allowed,
+            Some(fingerprint.as_str()),
+            Some(purpose.as_str()),
+            Some("local"),
+            Some("passphrase"),
+        ),
+        "(audit for {algorithm}): expected an allowed login signature | received: {signed:?}"
+    );
+    // sshd checked the signature against the one algorithm it accepts.
+    let accepted = format!("Accepted publickey for {user} from 127.0.0.1");
+    let log = sshd.log();
+    assert!(
+        log.lines().any(|line| line.contains(&accepted) && line.contains(&fingerprint)),
+        "(sshd log for {algorithm}): expected {accepted:?} with {fingerprint} | received:\n{log}"
+    );
+}
+
+#[test]
+fn ssh_logs_in_with_an_ed25519_key_from_the_agent() {
+    logs_in_through_the_agent("ssh-ed25519", "id_ed25519");
+}
+
+#[test]
+fn ssh_logs_in_with_an_rsa_key_signing_rsa_sha2_256() {
+    logs_in_through_the_agent("rsa-sha2-256", "id_rsa");
+}
+
+#[test]
+fn ssh_logs_in_with_an_rsa_key_signing_rsa_sha2_512() {
+    logs_in_through_the_agent("rsa-sha2-512", "id_rsa");
+}
+
+#[test]
+fn ssh_logs_in_with_an_ecdsa_p256_key_from_the_agent() {
+    logs_in_through_the_agent("ecdsa-sha2-nistp256", "id_ecdsa_p256");
+}
+
+#[test]
+fn ssh_logs_in_with_an_ecdsa_p384_key_from_the_agent() {
+    logs_in_through_the_agent("ecdsa-sha2-nistp384", "id_ecdsa_p384");
+}
+
+#[test]
+fn ssh_logs_in_with_an_ecdsa_p521_key_from_the_agent() {
+    logs_in_through_the_agent("ecdsa-sha2-nistp521", "id_ecdsa_p521");
+}
+
+/// Tries to log in with a key the agent will not sign with, and checks that the login
+/// failed. Returns the audit record of the refusal and how many dialogs opened, or `None`
+/// when the logins are not requested.
+fn refused_login(label: &str, policy: &str) -> Option<(AuditEvent, usize)> {
+    let openssh = OpenSsh::requested()?;
+    let algorithm = "ssh-ed25519";
+    let sandbox = AgentSandbox::new(label, "refused", "id_ed25519", policy);
+    let asked = Arc::new(AtomicUsize::new(0));
+    let _daemon = sandbox.start(DeniesEveryDialog { asked: Arc::clone(&asked) });
+    let user = current_user(&sandbox.directory);
+    let sshd = Sshd::start(&openssh, &sandbox.directory, &user, algorithm, &sandbox.public_key);
+
+    let login = log_in(&openssh, &sandbox, &user, sshd.port, algorithm);
+    assert!(
+        login.status.is_some()
+            && !login.succeeded()
+            && login.stderr.contains("Permission denied")
+            && !login.stdout.contains("ok-"),
+        "{}",
+        login_report(
+            "refused key: expected the login to fail with Permission denied",
+            &login,
+            &sshd
+        )
+    );
+    Some((sandbox.signature_record(), asked.load(Ordering::SeqCst)))
+}
+
+#[test]
+fn a_key_whose_origins_leave_out_this_machine_is_refused_without_a_dialog() {
+    let policy = "gate = \"none\"\norigins = [\"forwarded:elsewhere.example.com\"]\n";
+    let Some((refused, dialogs)) = refused_login("origins", policy) else { return };
+    assert_eq!(
+        (refused.outcome, refused.reason.as_deref(), refused.origin.as_deref(), dialogs),
+        (AuditOutcome::Refused, Some("origin-not-allowed"), Some("local"), 0),
+        "(audit): expected a refusal by origin and no dialog | received: {refused:?}, {dialogs} dialogs"
+    );
+}
+
+#[test]
+fn a_denied_dialog_fails_the_login() {
+    let Some((denied, dialogs)) = refused_login("denied", "gate = \"confirm\"\n") else { return };
+    assert_eq!(
+        (denied.outcome, denied.reason.as_deref(), dialogs),
+        (AuditOutcome::Denied, Some("user-denied"), 1),
+        "(audit): expected one dialog, denied | received: {denied:?}, {dialogs} dialogs"
+    );
+}
+
+// --- The helpers' own tests, which need no OpenSSH ----------------------------------------
+
+/// A directory of its own under the temp dir for a helper test, removed on drop.
+struct ScratchDirectory(PathBuf);
+
+impl ScratchDirectory {
+    fn new(label: &str) -> Self {
+        let path = std::env::temp_dir()
+            .join(format!("chaveiro-sshd-helper-{label}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&path);
+        fs::create_dir_all(&path).unwrap();
+        Self(path)
+    }
+}
+
+impl Drop for ScratchDirectory {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+#[test]
+fn the_logins_run_only_when_the_variable_is_set_to_something_other_than_zero() {
+    for (value, expected) in
+        [(None, false), (Some(""), false), (Some("0"), false), (Some("1"), true)]
+    {
+        assert_eq!(
+            logins_requested(value.map(OsStr::new)),
+            expected,
+            "({GATE_VARIABLE}={value:?}): expected requested = {expected}"
+        );
+    }
+}
+
+#[test]
+fn programs_are_searched_on_the_path_then_in_the_sbin_directories() {
+    let directories = search_directories(Some(OsStr::new("/opt/a:relative:/opt/b")));
+    let expected: Vec<PathBuf> =
+        ["/opt/a", "/opt/b"].into_iter().chain(SBIN_DIRECTORIES).map(PathBuf::from).collect();
+    assert_eq!(
+        directories, expected,
+        "(PATH /opt/a:relative:/opt/b): expected relative entries dropped"
+    );
+    assert_eq!(search_directories(None), SBIN_DIRECTORIES.map(PathBuf::from).to_vec());
+}
+
+#[test]
+fn a_program_is_found_only_as_an_executable_file() {
+    let scratch = ScratchDirectory::new("find");
+    let empty = scratch.0.join("empty");
+    let tools = scratch.0.join("tools");
+    fs::create_dir_all(&empty).unwrap();
+    fs::create_dir_all(tools.join("a-directory")).unwrap();
+    for (name, mode) in [("fake-sshd", 0o755), ("not-executable", 0o644)] {
+        fs::write(tools.join(name), "#!/bin/sh\n").unwrap();
+        fs::set_permissions(tools.join(name), fs::Permissions::from_mode(mode)).unwrap();
+    }
+    let directories = [empty, tools.clone()];
+
+    assert_eq!(find_program("fake-sshd", &directories), Some(tools.join("fake-sshd")));
+    for name in ["not-executable", "a-directory", "missing"] {
+        assert_eq!(find_program(name, &directories), None, "({name}): expected not found");
+    }
+}
+
+#[test]
+fn a_command_run_with_a_deadline_reports_its_output_and_status() {
+    let scratch = ScratchDirectory::new("run");
+    let finished = run_with_deadline(
+        Command::new("sh").args(["-c", "echo out; echo err >&2; exit 3"]),
+        &scratch.0,
+        "three",
+        COMMAND_DEADLINE,
+    );
+    assert_eq!(
+        (
+            finished.status.and_then(|status| status.code()),
+            finished.stdout.as_str(),
+            finished.stderr.as_str()
+        ),
+        (Some(3), "out\n", "err\n")
+    );
+    assert!(!finished.succeeded(), "(exit 3): expected a failure");
+}
+
+#[test]
+fn a_command_past_its_deadline_is_killed() {
+    let scratch = ScratchDirectory::new("deadline");
+    let started = Instant::now();
+    let finished = run_with_deadline(
+        Command::new("sleep").arg("30"),
+        &scratch.0,
+        "sleep",
+        Duration::from_millis(200),
+    );
+    assert!(
+        finished.status.is_none(),
+        "(sleep 30): expected it killed | received: {:?}",
+        finished.status
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(10),
+        "(sleep 30): expected the kill at the deadline | received: {:?}",
+        started.elapsed()
+    );
+}
+
+#[test]
+fn the_current_user_is_the_one_id_names() {
+    let scratch = ScratchDirectory::new("user");
+    let user = current_user(&scratch.0);
+    assert!(
+        !user.contains(char::is_whitespace),
+        "(id -un): expected one name | received: {user:?}"
+    );
+}
+
+#[test]
+fn the_sshd_configuration_accepts_one_user_and_one_algorithm() {
+    let settings = SshdSettings {
+        host_key: Path::new("/tmp/x/ssh_host_ed25519_key"),
+        authorized_keys: Path::new("/tmp/x/authorized_keys"),
+        user: "ana",
+        algorithm: "rsa-sha2-512",
+    };
+    let config = sshd_config(2222, &settings);
+    for line in [
+        "ListenAddress 127.0.0.1:2222",
+        "HostKey /tmp/x/ssh_host_ed25519_key",
+        "AuthorizedKeysFile /tmp/x/authorized_keys",
+        "AllowUsers ana",
+        "PubkeyAcceptedAlgorithms rsa-sha2-512",
+        "AuthenticationMethods publickey",
+        "PasswordAuthentication no",
+        "StrictModes no",
+        "UsePAM no",
+        "PidFile none",
+    ] {
+        assert!(
+            config.lines().any(|written| written == line),
+            "(sshd_config): expected the line {line:?} | received:\n{config}"
+        );
+    }
+}
+
+#[test]
+fn sshd_is_ready_once_it_logs_the_port_it_listens_on() {
+    let log = "Server listening on 127.0.0.1 port 2222.\nServer listening on :: port 22.\n";
+    assert!(reports_listening(log, 2222), "(port 2222): expected ready | received:\n{log}");
+    for port in [22, 222, 22222] {
+        assert!(
+            !reports_listening(log, port),
+            "(port {port}): expected not ready | received:\n{log}"
+        );
+    }
+    assert!(!reports_listening("", 2222), "(empty log): expected not ready");
+}
+
+#[test]
+fn a_free_port_can_be_bound_on_loopback() {
+    let port = free_port();
+    assert_ne!(port, 0);
+    let bound = TcpListener::bind(("127.0.0.1", port));
+    assert!(bound.is_ok(), "(port {port}): expected it free | received: {bound:?}");
+}
+
+#[test]
+fn the_newest_signature_of_a_key_is_the_one_read() {
+    let record = |action, outcome, subject: &str| AuditRecord {
+        time: "2026-12-09T00:00:00.000Z".to_owned(),
+        event: AuditEvent { subject: Some(subject.to_owned()), ..AuditEvent::new(action, outcome) },
+    };
+    let records = [
+        record(AuditAction::Sign, AuditOutcome::Denied, "deploy"),
+        record(AuditAction::Sign, AuditOutcome::Allowed, "deploy"),
+        record(AuditAction::Unlock, AuditOutcome::Allowed, "deploy"),
+        record(AuditAction::Sign, AuditOutcome::Refused, "other"),
+    ];
+    let found = last_signature_with(&records, "deploy").map(|event| event.outcome);
+    assert_eq!(found, Some(AuditOutcome::Allowed));
+    assert!(last_signature_with(&records, "missing").is_none());
+}

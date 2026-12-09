@@ -107,7 +107,7 @@ classes of characters, with "Avoid look-alikes" off by default. The agent makes 
 shows: name, user name, websites, favorite, and the names of its custom fields. Secrets are
 never fetched for it. The password, the code, the notes and each custom field's value say
 "Unchanged" when the item holds one, and keep the item's value unless you
-type a new one; **Remove** beside one empties it on save. The box at the bottom names what
+type a new one; the **×** beside one (Remove, to a screen reader) empties it on save. The box at the bottom names what
 Save would change ("Save changes to: user name and password."), and Save stays off until
 something changed. Save sends only those fields: the agent edits the item and leaves
 everything else as it was, attachments, history and fields the window does not show

@@ -18,6 +18,7 @@ use std::ptr;
 use chaveiro_core::secret::SecretBytes;
 use zeroize::Zeroize;
 
+use super::migrating::MigrationTarget;
 use super::{CredentialStore, MAX_SECRET_LENGTH, validate_name, validate_secret_length};
 
 /// The `kSecAttrService` of every item the application makes.
@@ -326,6 +327,34 @@ impl KeychainStore {
         // references when they drop at the end of this function.
         cf_dictionary(&entries)
     }
+
+    /// `SecItemAdd` of a new item holding `data`: the status, `errSecDuplicateItem` when
+    /// there already is one. Never overwrites.
+    fn add_item(&self, name: &str, data: &SecretData) -> io::Result<OSStatus> {
+        // SAFETY: constants, see `dictionary_for`.
+        let attributes = self.dictionary_for(name, &unsafe {
+            [
+                (kSecValueData, data.as_object()),
+                (kSecAttrAccessible, kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly),
+                (kSecAttrSynchronizable, kCFBooleanFalse),
+            ]
+        })?;
+        // SAFETY: `attributes` is valid; a null result slot asks for nothing back.
+        Ok(unsafe { SecItemAdd(attributes.0, ptr::null_mut()) })
+    }
+}
+
+impl MigrationTarget for KeychainStore {
+    fn add_if_absent(&self, name: &str, secret: &[u8]) -> io::Result<bool> {
+        validate_name(name)?;
+        validate_secret_length(secret)?;
+        let data = SecretData::new(secret)?;
+        match self.add_item(name, &data)? {
+            errSecSuccess => Ok(true),
+            errSecDuplicateItem => Ok(false),
+            status => Err(status_error("SecItemAdd", &self.entry(name), status)),
+        }
+    }
 }
 
 impl Default for KeychainStore {
@@ -386,18 +415,7 @@ impl CredentialStore for KeychainStore {
         let mut status = unsafe { SecItemUpdate(find.0, new_value.0) };
         for _ in 0..2 {
             match status {
-                errSecItemNotFound => {
-                    // SAFETY: constants, see `dictionary_for`.
-                    let attributes = self.dictionary_for(name, &unsafe {
-                        [
-                            (kSecValueData, data.as_object()),
-                            (kSecAttrAccessible, kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly),
-                            (kSecAttrSynchronizable, kCFBooleanFalse),
-                        ]
-                    })?;
-                    // SAFETY: `attributes` is valid; a null result slot asks for nothing back.
-                    status = unsafe { SecItemAdd(attributes.0, ptr::null_mut()) };
-                }
+                errSecItemNotFound => status = self.add_item(name, &data)?,
                 // Another process added the item between the update and the add.
                 errSecDuplicateItem => {
                     // SAFETY: both dictionaries are valid for the call.
@@ -448,6 +466,27 @@ mod tests {
     #[test]
     fn keychain_refuses_invalid_names() {
         check_invalid_names_are_refused(&unique_store("names"));
+    }
+
+    #[test]
+    fn add_if_absent_never_overwrites_an_item() {
+        let store = unique_store("add-only");
+        let _cleanup = DeleteOnDrop { store: &store, name: "api-key" };
+        assert!(store.add_if_absent("api-key", b"first").unwrap(), "(first add): expected true");
+        assert!(
+            !store.add_if_absent("api-key", b"second").unwrap(),
+            "(add over an item): expected false"
+        );
+        assert_eq!(
+            store.get("api-key").unwrap().unwrap().expose(),
+            b"first",
+            "(item after a refused add): expected the first value"
+        );
+        // An invalid name or an oversized secret is refused before the Keychain is called.
+        let error = store.add_if_absent("Upper", b"x").unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput, "received: {error}");
+        let error = store.add_if_absent("api-key", &[0; MAX_SECRET_LENGTH + 1]).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput, "received: {error}");
     }
 
     #[test]

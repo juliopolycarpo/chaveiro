@@ -4,43 +4,73 @@
 
 use std::collections::HashSet;
 use std::io;
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use chaveiro_core::secret::SecretBytes;
 
 use super::CredentialStore;
 
+/// A store a migration can move entries into without overwriting one that is there.
+pub(super) trait MigrationTarget: CredentialStore {
+    /// Stores `secret` under `name` unless an entry already exists. Returns false, and
+    /// changes nothing, when there is one: another writer got there first, and its value is
+    /// the newer one.
+    ///
+    /// # Errors
+    ///
+    /// As [`CredentialStore::set`].
+    fn add_if_absent(&self, name: &str, secret: &[u8]) -> io::Result<bool>;
+}
+
 /// A `current` store backed by a `legacy` one: macOS kept its secrets as files before the
 /// Keychain, and a token a user logged in with must survive the upgrade.
 ///
-/// An entry moves on its first `get` that finds nothing in `current`: it is written to
-/// `current`, read back and compared, and only then removed from `legacy`. Any step that
-/// fails leaves the legacy entry in place and returns an error naming the entry, so the
-/// secret is never held by neither store. A read that finds the entry in `current` already
-/// tries once per process to remove a legacy entry a failed migration left behind. `set`
-/// and `delete` clear the legacy entry too, or a deleted token would come back from the
-/// old file; `delete` removes the legacy entry first, for the same reason.
+/// An entry moves on its first `get` that finds nothing in `current`: it is added to
+/// `current` without overwriting, read back and compared, and only then removed from
+/// `legacy`. Any step that fails leaves the legacy entry in place and returns an error
+/// naming the entry, so the secret is never held by neither store. A read that finds the
+/// entry in `current` already tries once per process to remove a legacy entry a failed
+/// migration left behind. `set` and `delete` clear the legacy entry too, or a deleted token
+/// would come back from the old file; `delete` removes the legacy entry first, for the
+/// same reason.
+///
+/// One lock is held for the whole of each `get`, `set` and `delete`, so within this
+/// process a migration cannot interleave with a write or a delete: a `get` that read the
+/// old file before a `delete` would otherwise write it back afterwards. Between processes
+/// only the add-only write protects a newer token; the agent is the one writer of
+/// credentials, so two processes do not normally race.
 #[derive(Debug)]
 pub(super) struct MigratingStore<Current, Legacy> {
     current: Current,
     legacy: Legacy,
     /// Names whose legacy entry this process has already dealt with, so a read removes
-    /// a leftover file once and not on every call.
+    /// a leftover file once and not on every call. The lock around it is the one that
+    /// serializes the operations.
     swept: Mutex<HashSet<String>>,
 }
 
-impl<Current: CredentialStore, Legacy: CredentialStore> MigratingStore<Current, Legacy> {
+impl<Current: MigrationTarget, Legacy: CredentialStore> MigratingStore<Current, Legacy> {
     pub(super) fn new(current: Current, legacy: Legacy) -> Self {
         Self { current, legacy, swept: Mutex::default() }
     }
 
-    /// Moves `secret`, the legacy entry `name`, into `current`.
-    fn migrate(&self, name: &str, secret: &SecretBytes) -> io::Result<()> {
-        self.current
-            .set(name, secret.expose())
+    /// Takes the lock that serializes operations. A panic while it was held cannot leave
+    /// the names inconsistent, so a poisoned lock is still usable.
+    fn serialize(&self) -> MutexGuard<'_, HashSet<String>> {
+        self.swept.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Moves `secret`, the legacy entry `name`, into `current` and returns what `current`
+    /// holds afterwards: `secret`, or a newer value another writer stored first.
+    fn migrate(&self, name: &str, secret: &SecretBytes) -> io::Result<SecretBytes> {
+        let added = self
+            .current
+            .add_if_absent(name, secret.expose())
             .map_err(|error| migration_error(name, "write", &error))?;
-        match self.current.get(name).map_err(|error| migration_error(name, "read back", &error))? {
-            Some(stored) if stored.expose() == secret.expose() => {}
+        let stored =
+            self.current.get(name).map_err(|error| migration_error(name, "read back", &error))?;
+        let stored = match stored {
+            Some(stored) if !added || stored.expose() == secret.expose() => stored,
             Some(stored) => {
                 return Err(io::Error::other(format!(
                     "(credential migration of {name}): expected the {} bytes written to read \
@@ -56,11 +86,11 @@ impl<Current: CredentialStore, Legacy: CredentialStore> MigratingStore<Current, 
                     secret.len()
                 )));
             }
-        }
+        };
         self.legacy
             .delete(name)
-            .map(|_| ())
-            .map_err(|error| migration_error(name, "remove the old entry", &error))
+            .map_err(|error| migration_error(name, "remove the old entry", &error))?;
+        Ok(stored)
     }
 }
 
@@ -75,35 +105,37 @@ fn migration_error(name: &str, step: &str, cause: &io::Error) -> io::Error {
     )
 }
 
-impl<Current: CredentialStore, Legacy: CredentialStore> CredentialStore
+impl<Current: MigrationTarget, Legacy: CredentialStore> CredentialStore
     for MigratingStore<Current, Legacy>
 {
     fn get(&self, name: &str) -> io::Result<Option<SecretBytes>> {
+        let mut swept = self.serialize();
         if let Some(secret) = self.current.get(name)? {
             // A migration whose last step, removing the file, failed leaves this read
             // serving the Keychain copy next to a plaintext one. The first read of a name
             // in this process tries once more to remove it.
-            if self.swept.lock().unwrap_or_else(PoisonError::into_inner).insert(name.to_owned()) {
+            if swept.insert(name.to_owned()) {
                 self.legacy
                     .delete(name)
                     .map_err(|error| migration_error(name, "remove the old entry", &error))?;
             }
             return Ok(Some(secret));
         }
-        let Some(secret) = self
+        let Some(old) = self
             .legacy
             .get(name)
             .map_err(|error| migration_error(name, "read the old entry", &error))?
         else {
             return Ok(None);
         };
-        self.migrate(name, &secret)?;
+        let stored = self.migrate(name, &old)?;
         // The file is gone: nothing left to sweep for this name.
-        self.swept.lock().unwrap_or_else(PoisonError::into_inner).insert(name.to_owned());
-        Ok(Some(secret))
+        swept.insert(name.to_owned());
+        Ok(Some(stored))
     }
 
     fn set(&self, name: &str, secret: &[u8]) -> io::Result<()> {
+        let _serialized = self.serialize();
         self.current.set(name, secret)?;
         // The new secret is stored. An old file left behind would hold a stale token.
         self.legacy.delete(name).map(|_| ()).map_err(|error| {
@@ -118,6 +150,7 @@ impl<Current: CredentialStore, Legacy: CredentialStore> CredentialStore
     }
 
     fn delete(&self, name: &str) -> io::Result<bool> {
+        let _serialized = self.serialize();
         // The old file first: were the Keychain item gone and the file left, the next `get`
         // would migrate the file back and the deleted secret would be live again.
         let removed_legacy = self.legacy.delete(name)?;
@@ -137,7 +170,7 @@ mod tests {
     use crate::credentials::file::tests::ScratchDirectory;
     use crate::credentials::tests::{check_invalid_names_are_refused, check_store_contract};
 
-    #[derive(Default, Debug)]
+    #[derive(Default)]
     struct MemoryState {
         entries: Mutex<HashMap<String, Vec<u8>>>,
         /// `set` reports success and stores nothing.
@@ -146,6 +179,15 @@ mod tests {
         corrupt_writes: AtomicBool,
         fail_writes: AtomicBool,
         fail_deletes: AtomicBool,
+        /// Runs once, in the next `get` that finds an entry, after the value was read and
+        /// before `get` returns it: what another writer does in that window.
+        after_get: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    }
+
+    impl std::fmt::Debug for MemoryState {
+        fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str("MemoryState")
+        }
     }
 
     /// An in-memory store whose state the test keeps a handle to.
@@ -158,24 +200,49 @@ mod tests {
         }
     }
 
-    impl CredentialStore for MemoryStore {
-        fn get(&self, name: &str) -> io::Result<Option<SecretBytes>> {
-            crate::credentials::validate_name(name)?;
-            Ok(self.0.entries.lock().unwrap().get(name).cloned().map(SecretBytes::new))
-        }
-
-        fn set(&self, name: &str, secret: &[u8]) -> io::Result<()> {
+    impl MemoryStore {
+        /// A write that replaces an entry when `replace`, and otherwise leaves an existing
+        /// one alone and returns false.
+        fn store(&self, name: &str, secret: &[u8], replace: bool) -> io::Result<bool> {
             crate::credentials::validate_name(name)?;
             crate::credentials::validate_secret_length(secret)?;
             if self.0.fail_writes.load(Ordering::Relaxed) {
                 return Err(io::Error::other("(fake store): injected write failure"));
             }
-            if self.0.corrupt_writes.load(Ordering::Relaxed) {
-                self.0.entries.lock().unwrap().insert(name.to_owned(), b"other".to_vec());
-            } else if !self.0.forget_writes.load(Ordering::Relaxed) {
-                self.0.entries.lock().unwrap().insert(name.to_owned(), secret.to_vec());
+            let mut entries = self.0.entries.lock().unwrap();
+            if !replace && entries.contains_key(name) {
+                return Ok(false);
             }
-            Ok(())
+            if self.0.corrupt_writes.load(Ordering::Relaxed) {
+                entries.insert(name.to_owned(), b"other".to_vec());
+            } else if !self.0.forget_writes.load(Ordering::Relaxed) {
+                entries.insert(name.to_owned(), secret.to_vec());
+            }
+            Ok(true)
+        }
+    }
+
+    impl MigrationTarget for MemoryStore {
+        fn add_if_absent(&self, name: &str, secret: &[u8]) -> io::Result<bool> {
+            self.store(name, secret, false)
+        }
+    }
+
+    impl CredentialStore for MemoryStore {
+        fn get(&self, name: &str) -> io::Result<Option<SecretBytes>> {
+            crate::credentials::validate_name(name)?;
+            let value = self.0.entries.lock().unwrap().get(name).cloned();
+            if value.is_some() {
+                let hook = self.0.after_get.lock().unwrap().take();
+                if let Some(hook) = hook {
+                    hook();
+                }
+            }
+            Ok(value.map(SecretBytes::new))
+        }
+
+        fn set(&self, name: &str, secret: &[u8]) -> io::Result<()> {
+            self.store(name, secret, true).map(|_| ())
         }
 
         fn delete(&self, name: &str) -> io::Result<bool> {
@@ -393,6 +460,65 @@ mod tests {
             Some(&b"in the keychain"[..]),
             "(get after a failed delete): expected the Keychain item, not the old file's value"
         );
+    }
+
+    /// Another process (or thread) sets a new token between this `get` reading the old file
+    /// and writing the Keychain: the migration must not overwrite the newer token.
+    #[test]
+    fn a_migration_does_not_overwrite_a_token_written_meanwhile() {
+        let (current, legacy, store) = pair();
+        legacy.set("api-key", b"old file").unwrap();
+        let (writer_current, writer_legacy) = (current.clone(), legacy.clone());
+        *legacy.0.after_get.lock().unwrap() = Some(Box::new(move || {
+            // What `set("api-key", "newer")` does in the other writer.
+            writer_current.set("api-key", b"newer").unwrap();
+            writer_legacy.delete("api-key").unwrap();
+        }));
+        let got = store.get("api-key").unwrap().map(|secret| secret.expose().to_vec());
+        assert_eq!(
+            got.as_deref(),
+            Some(&b"newer"[..]),
+            "(get during a concurrent set): expected the newer token"
+        );
+        assert_eq!(
+            current.get("api-key").unwrap().unwrap().expose(),
+            b"newer",
+            "(Keychain after the race): expected the newer token, not the old file's"
+        );
+    }
+
+    /// A `delete` on another thread lands while `get` holds the old file's value: the
+    /// migration must not write that value back after the delete.
+    #[test]
+    fn a_delete_during_a_migration_is_not_undone() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let (current, legacy, store) = pair();
+        legacy.set("api-key", b"old file").unwrap();
+        let (started, start_signal) = mpsc::channel::<()>();
+        let (finished, finish_signal) = mpsc::channel::<()>();
+        // The reader waits this long for the deleter. With the store serialized, the
+        // deleter cannot finish until the reader does, so the wait always runs out.
+        *legacy.0.after_get.lock().unwrap() = Some(Box::new(move || {
+            started.send(()).unwrap();
+            let _ = finish_signal.recv_timeout(Duration::from_millis(300));
+        }));
+        std::thread::scope(|scope| {
+            let deleter_store = &store;
+            scope.spawn(move || {
+                start_signal.recv().unwrap();
+                deleter_store.delete("api-key").unwrap();
+                let _ = finished.send(());
+            });
+            // May be the old file's value or None, depending on the order; either is fine.
+            let _ = store.get("api-key").unwrap();
+        });
+        assert!(
+            store.get("api-key").unwrap().is_none(),
+            "(get after delete): expected None, the deleted token came back"
+        );
+        assert!(!current.holds("api-key") && !legacy.holds("api-key"));
     }
 
     #[test]

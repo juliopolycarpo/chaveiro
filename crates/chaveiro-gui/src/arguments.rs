@@ -6,8 +6,15 @@
 use std::ffi::OsString;
 use std::path::PathBuf;
 
-/// The usage text.
-pub const USAGE: &str = "\
+/// Whether this build has the fixture mode, the `fixtures` feature.
+pub const FIXTURES_BUILT: bool = cfg!(feature = "fixtures");
+
+/// The refusal of `--fixture` by a build without the fixture mode.
+pub const FIXTURES_MISSING: &str = "(--fixture): expected a build with the fixtures feature | received: a build without it; build with --features fixtures";
+
+/// The usage text, up to the `--fixture` option, which reads differently in a build without
+/// the fixture mode.
+const USAGE_HEAD: &str = "\
 chaveiro-gui: the password manager window of chaveiro
 
 Shows the vault's items and the SSH keys of the running chaveiro-agent. Passwords are
@@ -16,8 +23,19 @@ typed in the agent's own dialog, never in this window.
 Usage: chaveiro-gui [--fixture <dir>] [--scheme light|dark] [--tray [--hidden]]
 
 Options:
+";
+
+const FIXTURE_OPTION_BUILT: &str = "\
   --fixture <dir>        Show canned data from a fixture directory instead of the agent;
                          see crates/chaveiro-gui/fixtures
+";
+
+const FIXTURE_OPTION_MISSING: &str = "\
+  --fixture <dir>        Not in this build: build with --features fixtures to show
+                         canned data from crates/chaveiro-gui/fixtures
+";
+
+const USAGE_TAIL: &str = "\
   --scheme light|dark    Use this color scheme instead of the system's
   --tray                 Put an icon in the tray; closing the window hides it there.
                          The agent passes it to the window it starts
@@ -25,6 +43,18 @@ Options:
   -V, --version          Print the version
   -h, --help             Print this help
 ";
+
+/// The usage text of this build.
+#[must_use]
+pub fn usage() -> String {
+    usage_for(FIXTURES_BUILT)
+}
+
+/// The usage text of a build with or without the fixture mode.
+fn usage_for(fixtures_built: bool) -> String {
+    let fixture_option = if fixtures_built { FIXTURE_OPTION_BUILT } else { FIXTURE_OPTION_MISSING };
+    format!("{USAGE_HEAD}{fixture_option}{USAGE_TAIL}")
+}
 
 /// A color scheme forced from the command line.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -82,8 +112,18 @@ fn value_of(
 ///
 /// # Errors
 ///
-/// A message naming the argument that was not understood.
+/// A message naming the argument that was not understood, or [`FIXTURES_MISSING`] for
+/// `--fixture` in a build without the fixture mode.
 pub fn parse(arguments: impl IntoIterator<Item = OsString>) -> Result<Invocation, String> {
+    parse_for(arguments, FIXTURES_BUILT)
+}
+
+/// [`parse`] for a build with or without the fixture mode. The tests always have it, so they
+/// pass `false` here to see the refusal.
+fn parse_for(
+    arguments: impl IntoIterator<Item = OsString>,
+    fixtures_built: bool,
+) -> Result<Invocation, String> {
     let mut fixture = None;
     let mut scheme = None;
     let (mut tray, mut hidden) = (false, false);
@@ -97,6 +137,7 @@ pub fn parse(arguments: impl IntoIterator<Item = OsString>) -> Result<Invocation
         match option.as_str() {
             "-h" | "--help" => return Ok(Invocation::Help),
             "-V" | "--version" => return Ok(Invocation::Version),
+            "--fixture" if !fixtures_built => return Err(FIXTURES_MISSING.to_owned()),
             "--fixture" => {
                 fixture = Some(PathBuf::from(value_of("--fixture", inline, &mut arguments)?))
             }
@@ -214,8 +255,58 @@ mod tests {
 
     #[test]
     fn usage_mentions_every_option() {
-        for option in ["--fixture", "--scheme", "--tray", "--hidden", "--version", "--help"] {
-            assert!(USAGE.contains(option), "option {option}");
+        for fixtures_built in [true, false] {
+            let usage = usage_for(fixtures_built);
+            for option in ["--fixture", "--scheme", "--tray", "--hidden", "--version", "--help"] {
+                assert!(
+                    usage.contains(option),
+                    "(usage, fixtures built: {fixtures_built}): expected {option} | received:\n{usage}"
+                );
+            }
         }
+    }
+
+    #[test]
+    fn the_tests_are_built_with_the_fixture_mode() {
+        // The self dev-dependency in Cargo.toml turns the feature on for every test build;
+        // without it this fails to compile.
+        const {
+            assert!(
+                FIXTURES_BUILT,
+                "(FIXTURES_BUILT): expected true in a test build | received: false"
+            );
+        }
+        assert_eq!(usage(), usage_for(true));
+    }
+
+    #[test]
+    fn usage_says_how_to_get_the_fixture_mode_when_it_is_missing() {
+        let usage = usage_for(false);
+        assert!(
+            usage.contains("build with --features fixtures"),
+            "(usage, fixtures missing): expected the feature to build with | received:\n{usage}"
+        );
+        assert!(
+            !usage_for(true).contains("Not in this build"),
+            "(usage, fixtures built): expected no mention of a missing fixture mode"
+        );
+    }
+
+    #[test]
+    fn a_build_without_the_fixture_mode_refuses_fixture() {
+        let parse_without =
+            |arguments: &[&str]| parse_for(arguments.iter().map(OsString::from), false);
+        let refusal = "(--fixture): expected a build with the fixtures feature | received: a build without it; build with --features fixtures";
+        assert_eq!(parse_without(&["--fixture", "fixtures/vault"]).unwrap_err(), refusal);
+        assert_eq!(parse_without(&["--fixture=fixtures/vault"]).unwrap_err(), refusal);
+        // Everything else parses as in a build with it.
+        assert_eq!(
+            parse_without(&["--scheme", "dark", "--tray"]),
+            Ok(Invocation::Open {
+                fixture: None,
+                scheme: Some(Scheme::Dark),
+                tray: TrayRequest::Shown
+            })
+        );
     }
 }

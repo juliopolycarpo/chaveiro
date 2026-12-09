@@ -3,8 +3,8 @@
 //! The daemon as the window sees it: something that answers control requests.
 //!
 //! [`ControlDaemon`] is the real one, over the control endpoint. The fixture mode puts
-//! [`crate::fixture::FixtureDaemon`] in its place, so every screen can be shown without an
-//! agent or a server.
+//! `fixture::FixtureDaemon` in its place, so every screen can be shown without an agent or
+//! a server. That one exists only with the `fixtures` feature.
 
 use std::fmt;
 use std::io;

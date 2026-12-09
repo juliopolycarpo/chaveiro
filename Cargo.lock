@@ -876,6 +876,7 @@ version = "0.1.0"
 dependencies = [
  "arboard",
  "chaveiro-core",
+ "chaveiro-gui",
  "chaveiro-passgen",
  "chaveiro-platform",
  "chaveiro-proto",

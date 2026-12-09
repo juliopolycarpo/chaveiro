@@ -23,6 +23,7 @@ use chaveiro_gui::arguments::{self, Invocation, Scheme, TrayRequest};
 use chaveiro_gui::clipboard::SystemClipboard;
 use chaveiro_gui::daemon::{ControlDaemon, Daemon, Withdrawal};
 use chaveiro_gui::fields::FieldLook;
+#[cfg(feature = "fixtures")]
 use chaveiro_gui::fixture::FixtureDaemon;
 use chaveiro_gui::item_editor::{ItemEdit, ItemEditorView, ItemKind};
 use chaveiro_gui::key_creator::{KeyCreatorView, NewKeyEdit};
@@ -72,7 +73,7 @@ const EXIT_USAGE: u8 = 2;
 fn main() -> ExitCode {
     match arguments::parse(std::env::args_os().skip(1)) {
         Ok(Invocation::Help) => {
-            print!("{}", arguments::USAGE);
+            print!("{}", arguments::usage());
             ExitCode::SUCCESS
         }
         Ok(Invocation::Version) => {
@@ -89,7 +90,7 @@ fn main() -> ExitCode {
             }
         }
         Err(message) => {
-            eprintln!("chaveiro-gui: {message}\n\n{}", arguments::USAGE);
+            eprintln!("chaveiro-gui: {message}\n\n{}", arguments::usage());
             ExitCode::from(EXIT_USAGE)
         }
     }
@@ -104,7 +105,11 @@ fn open(fixture: Option<&Path>, scheme: Option<Scheme>, tray: TrayRequest) -> Re
     let _hardening = harden_process(HardeningScope::Leaf);
 
     let daemon: Arc<dyn Daemon> = match fixture {
+        #[cfg(feature = "fixtures")]
         Some(directory) => Arc::new(FixtureDaemon::open(directory)?),
+        // `arguments::parse` already refuses `--fixture` in this build.
+        #[cfg(not(feature = "fixtures"))]
+        Some(_) => return Err(arguments::FIXTURES_MISSING.to_owned()),
         None => {
             let paths = Paths::from_process_environment().map_err(|error| {
                 format!("(paths): expected the agent's paths | received: {error}")

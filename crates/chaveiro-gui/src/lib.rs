@@ -13,7 +13,8 @@
 //!
 //! - [`arguments`]: the command line.
 //! - [`daemon`]: the daemon as a trait, and the real one over the control endpoint.
-//! - [`fixture`]: a daemon made of JSON files, for `--fixture`, screenshots and tests.
+//! - `fixture`: a daemon made of JSON files, for `--fixture`, screenshots and tests. Only
+//!   with the `fixtures` feature, which the tests turn on.
 //! - [`worker`]: polling and running requests off the window's thread.
 //! - [`model`]: the window's state and what each event, click and key does to it.
 //! - [`view`]: what the window shows, as plain data.
@@ -33,6 +34,7 @@ pub mod catalog;
 pub mod clipboard;
 pub mod daemon;
 pub mod fields;
+#[cfg(feature = "fixtures")]
 pub mod fixture;
 pub mod item_editor;
 pub mod key_creator;

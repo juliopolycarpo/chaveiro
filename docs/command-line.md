@@ -36,12 +36,16 @@ chaveiro vault unlock        Unlock the vault; the agent asks for the master pas
 chaveiro vault lock          Lock the vault and every key it holds
 chaveiro vault sync          Bring the vault from the server now
 chaveiro vault list [<search>]
-                             The items of the vault, without their secrets
+                             The items of the vault, without their secrets; --trash
+                             lists the trash
 chaveiro vault get <item> [<field>]
                              Print one field of an item: password unless named
-chaveiro vault add <name>    Save a new login; the agent asks you to approve it
+chaveiro vault add <name>    Save a new login, or with --type a note, card or identity;
+                             the agent asks you to approve it
 chaveiro vault edit <item>   Change the fields given and keep the rest
 chaveiro vault rm <item>     Move an item to the trash
+chaveiro vault restore <item>
+                             Bring an item back from the trash
 chaveiro vault generate      Print a new random password; needs no agent
 chaveiro vault login [<email>]
                              Log in on this device; the agent asks for the master password
@@ -59,7 +63,8 @@ chaveiro autostart disable   Stop starting it at login (a running agent keeps ru
 ```
 
 `--json` prints machine-readable output for `status`, `ssh keys`, `ssh new`, `ssh import`,
-`vault`, `vault list`, `vault get`, `vault add`, `vault edit`, `vault rm` and `log`. Colour is used on a terminal only, and never when `NO_COLOR` is set.
+`vault`, `vault list`, `vault get`, `vault add`, `vault edit`, `vault rm`, `vault restore`
+and `log`. Colour is used on a terminal only, and never when `NO_COLOR` is set.
 A command the running agent does not know yet says so: the agent is older than `chaveiro`,
 and restarting it fixes that. `status --json` lists what the agent knows under
 `capabilities`: the names of the requests it answers, and features such as
@@ -351,6 +356,7 @@ vault is next locked. A logout clears both.
 `chaveiro vault list` shows the items of the vault, without the ones in the trash and
 without any secret. A word after it keeps the items whose name, subtitle or one of whose
 URIs contains it, in any case. A locked vault is unlocked first, as `vault unlock` does.
+`vault list --trash` shows the items in the trash instead, the ones `vault restore` takes.
 
 ```console
 $ chaveiro vault list git
@@ -402,14 +408,16 @@ key's own gate. `private-key` is refused before any dialog opens. Each `vault ge
 entry of the audit log, printed or not, and one that printed counts as a use of the vault
 for [`lock_after`](configuration.md#vault).
 
-#### Writing logins
+#### Writing items
 
-`chaveiro vault add`, `edit` and `rm` change the vault through the agent, then sync. They
-need an unlocked vault (`vault unlock` first) and work on personal login items only;
-`rm` also moves an SSH key item to the trash, and the agent stops serving its key. The
-agent asks before each one, in its dialog, naming the item and what changes: one click
-with `cli_gate` at `confirm` or `none`, the master password with `master` or in a
-terminal ([why](security.md#the-vault)).
+`chaveiro vault add`, `edit`, `rm` and `restore` change the vault through the agent, then
+sync. They need an unlocked vault (`vault unlock` first) and work on personal items:
+logins by default, secure notes, cards and identities with `--type`. `rm` also moves an
+SSH key item to the trash, and the agent stops serving its key; `restore` brings any of
+them back, and a restored SSH key is served again. The agent asks before each one, in
+its dialog, naming the item and what changes: one click with `cli_gate` at `confirm` or
+`none`, the master password with `master` or in a terminal
+([why](security.md#the-vault)).
 
 ```console
 $ chaveiro vault add Mail --username ana --uri https://mail.example.com
@@ -424,7 +432,11 @@ Saved the changes to GitHub (0b9c1a6e). Its password was generated: `chaveiro va
 
 $ chaveiro vault rm 0b9c1a6e
 Approve the change in the chaveiro dialog.
-Moved GitHub (0b9c1a6e) to the trash; the web vault can restore it.
+Moved GitHub (0b9c1a6e) to the trash; `chaveiro vault restore 0b9c1a6e` brings it back.
+
+$ chaveiro vault restore 0b9c1a6e
+Approve the change in the chaveiro dialog.
+Brought GitHub (0b9c1a6e) back from the trash.
 ```
 
 The password is never an option's value. `vault add` asks for it twice without echo,
@@ -443,17 +455,55 @@ password history, as in the official clients.
 | `--name <name>` | Rename the item (edit). |
 | `--favorite`, `--no-favorite` | Mark the item as a favorite, or not. |
 
+`--type note`, `--type card` and `--type identity` write the other kinds. `--notes`,
+`--field`, `--hidden-field`, `--remove-field`, `--name` and the favorite flags go with
+every kind; the login's options go with logins only, and each kind has its own:
+
+| Option | For |
+| --- | --- |
+| `--cardholder <name>`, `--brand <brand>`, `--exp-month <month>`, `--exp-year <year>` | The card's fields, saved as given, as the web vault does. |
+| `--number[=<number>]`, `--code[=<code>]` | The card number and security code. Without `=<value>` they are typed without echo. |
+| `--identity <field=value>` | A field of the identity; repeats. The fields are `title`, `first-name`, `middle-name`, `last-name`, `address1`, `address2`, `address3`, `city`, `state`, `postal-code`, `country`, `company`, `email`, `phone`, `ssn`, `username`, `passport-number` and `license-number`. `ssn`, `passport-number` and `license-number` given alone are typed without echo. |
+
+An edit names the kind of the item too: `vault edit Visa --type card --exp-year 2031`.
+An option of another kind is refused, naming the kind that takes it, and so is an edit
+whose `--type` is not the item's.
+
+```console
+$ chaveiro vault add Visa --type card --brand Visa --number --code --exp-month 3 --exp-year 2031
+Card number for Visa:
+Security code for Visa:
+Approve the change in the chaveiro dialog.
+Saved the new card Visa (5d02e7a1).
+
+$ chaveiro vault add Ana --type identity --identity first-name=Ana --identity email=ana@example.com
+Approve the change in the chaveiro dialog.
+Saved the new identity Ana (91c4be20).
+```
+
 Values given as options show in the process list and the shell's history. For the
-secrets there is a way around that: `--totp` and `--hidden-field <name>` without a value
-ask for it at the terminal, once each, and the password is never an option's value.
+secrets there is a way around that: `--totp`, `--number`, `--code`, `--hidden-field
+<name>` and `--identity` with a secret field's name alone ask for the value at the
+terminal, once each, and the password is never an option's value. So does `--notes`
+with nothing after it or another option right after it, since a secure note's text is
+its secret; `--notes <text>` and `--notes=<text>` still take the text. A word right
+after any of these given bare is refused without being shown, since it is most likely
+the secret. Without a terminal, the error names the form that gives the value instead,
+such as `--identity ssn=<value>`.
 
 The dialog shows what a save writes: the new name, the user name and each URI added or
-removed, and the secrets by name only. An item the agent would not write is refused
-before the dialog: an organization's item, one in a format this client does not write,
-or a login whose content does not read back as stored.
+removed; for a card its brand, the last four digits of its number and its expiry; for an
+identity its name and email. The other secrets, such as the security code or the social
+security number, are named only. Restoring an SSH key shows the key and the policy the
+agent serves it with again, marked where it is looser than the default, as a new key
+does; a key named as a live one, or the same key under another item or in a key file, is
+not restored. An item the agent would not write is refused before the
+dialog: an organization's item, one in a format this client does not write, one of
+another kind than the `--type` given, or one whose content does not read back as stored.
 
-The item of `edit` and `rm` is named as for `vault get`: id, start of the id, or name,
-with a name several items share refused. A write the server refuses says why and what to
+The item of `edit`, `rm` and `restore` is named as for `vault get`: id, start of the id,
+or name, with a name several items share refused. `restore` looks among the items in the
+trash only. chaveiro does not delete an item for good; the web vault's trash does that. A write the server refuses says why and what to
 run: an item changed elsewhere since the last sync is not overwritten, and `chaveiro vault
 sync` then brings the newer one to edit. A write the server took whose sync did not go
 through says so; `chaveiro vault sync` shows it.
@@ -565,7 +615,7 @@ start when it cannot write the log.
 
 | Field | Values |
 | --- | --- |
-| `action` | `sign`, `unlock`, `lock`, `login`, `logout`, `reveal` (a `vault get`), `write` (a `vault add`, `edit` or `rm`), `mutate` (an `ssh-add` that tried to change the agent; always refused), `policy` (an edit of a key's policy from the window, or a `reload` that loosens: its `subject` names the loosened keys, and `settings` for loosened settings, and its `purpose` starts with `reload: `) |
+| `action` | `sign`, `unlock`, `lock`, `login`, `logout`, `reveal` (a `vault get`), `write` (a `vault add`, `edit`, `rm` or `restore`), `mutate` (an `ssh-add` that tried to change the agent; always refused), `policy` (an edit of a key's policy from the window, or a `reload` that loosens: its `subject` names the loosened keys, and `settings` for loosened settings, and its `purpose` starts with `reload: `) |
 | `outcome` | `allowed`, `denied` (you said no or did not answer), `refused` (a rule said no before you were asked), `failed` |
 | `reason` | Why, for anything but a plain success: `origin-not-allowed`, `user-denied`, `recently-denied` (refused without a dialog because you said no to the same request from the same process a few seconds before; a loop of retries leaves one such record per refusal), `timeout`, `wrong-secret`, `sha1-refused`, `agent-is-read-only`, `ssh-private-key`, `unknown-item`, `ambiguous-item`, `unknown-field`, `field-absent`, `not-asked` (a client read a field on its own, such as the window's next TOTP code, and the gate or a locked vault would have opened a dialog), `config-changed` (a policy edit found the configuration file edited since the agent loaded it), `beyond-item` (a policy edit would loosen what the vault item allows), `invalid-policy`, ... A `lock` always says why: `user` (`chaveiro ssh lock`, `vault lock`, the window's Lock), `expired` (the time to stay unlocked ran out), `idle` (the vault went unused), `screen-lock`, `suspend`, `logout`, `agent-stopped`. One lock is one record: it names the key when it locked one, and no key when it locked several. A lock that found nothing unlocked is not recorded. |
 | `approval` | `none`, `confirm`, `passphrase`, `master-password`, `master-password+code` (a login with a second step), `burst`, `window` (a field read in the agent's own window, where the click was the confirmation) |
@@ -575,9 +625,11 @@ A `reveal` entry names the item in `subject`, its id in `subject_id` and the fie
 `purpose`; the value is never written.
 
 A `write` entry names the item in `subject` and its id in `subject_id`, when known;
-`purpose` is `create`, `trash`, or `edit` and the names of the fields it changes:
+`purpose` is `create` (a login), `create note`, `create card`, `create identity`,
+`trash`, `restore`, or `edit` and the names of the fields it changes:
 `edit username, password`. Reasons of its own are `vault-locked`, `logged-out`,
-`not-a-login`, `nothing-to-change`, `invalid-item`, `conflict`, `item-missing`, `refused`
+`not-a-login`, `wrong-type` (an edit for another kind than the item's),
+`nothing-to-change`, `invalid-item`, `conflict`, `item-missing`, `refused`
 and `login-required`. No value is written.
 
 A `policy` entry names the key in `subject` and its fingerprint in `subject_id`; `purpose`

@@ -139,7 +139,7 @@ could also stop the agent outright.
 ## The control channel
 
 Master passwords and passphrases typed in a terminal, the halves of a personal API key, the
-fields `vault get` releases, the secrets of a login `vault add` or `vault edit` writes, and
+fields `vault get` releases, the secrets of an item `vault add` or `vault edit` writes, and
 a generated password cross the control channel as JSON lines. On both ends:
 
 - Each line is read through a buffer that wipes the bytes it hands on, and the line is
@@ -431,24 +431,31 @@ dialog is open, the relay drops its connection to the agent and the dialog close
   have a second factor.
 - The private key of an SSH key item never leaves the agent: reading it would go around
   the gate of the key.
-- `chaveiro vault add`, `edit` and `rm` create, edit and trash personal login items
-  through the agent. Each write needs an unlocked vault and asks first, naming the item
-  and the action ("Save the changes to login “GitHub”?" or "Move “GitHub” to the
-  trash?"). A save lists what it writes: the new name, the user name and each URI added
-  or removed by value, secrets (password, TOTP, notes, hidden fields) by name only. It
-  asks at least as strictly as `vault get`: one click with `cli_gate` at `confirm` and
-  also at `none`, since a value released without a question is no permission to replace
-  it, and the master password with `master` or in a terminal. The window gets no
-  exemption. A locked vault, an unknown or ambiguous item, an item that is not a login
-  (or, for the trash, an SSH key item), an item the agent would not write (an organization's, one stored as a sealed blob, any
-  item of an account at security version 2 or more), a login that does not read back as
-  stored, or an edit that changes nothing is refused before any dialog. An edit keeps
+- `chaveiro vault add`, `edit`, `rm` and `restore` create, edit, trash and restore
+  personal logins, secure notes, cards and identities through the agent. Each write
+  needs an unlocked vault and asks first, naming the item and the action ("Save the
+  changes to login “GitHub”?", "Save the new card “Visa”?", "Move “GitHub” to the
+  trash?" or "Restore “GitHub” from the trash?"). A save lists what it writes: the new
+  name, a login's user name and each URI added or removed, a card's brand, the last four
+  digits of its number and its expiry, an identity's name and email. Every other secret
+  (password, TOTP, notes, hidden fields, the security code, the social security,
+  passport and licence numbers, and a card number too short to show four digits of
+  without showing most of it) is named only. It asks at least as strictly as `vault
+  get`: one click with `cli_gate` at `confirm` and also at `none`, since a value
+  released without a question is no permission to replace it, and the master password
+  with `master` or in a terminal. The window gets no exemption. A locked vault, an
+  unknown or ambiguous item, an item of another kind than the write is for (or, for the
+  trash and the restore, an SSH key item is also taken), an item outside the trash for a
+  restore, an item the agent would not write (an organization's, one stored as a sealed
+  blob, any item of an account at security version 2 or more), content that does not
+  read back as stored, or an edit that changes nothing is refused before any dialog. An edit keeps
   what it does not change as it was stored, the kind of a custom field included; a field
   the edit gives another kind is named in the dialog with its new kind, and a hidden one
   turning shown is marked with caution. Every
   write that gets that far is in the audit log as `write`,
-  allowed, denied or failed, with the item's name, its id, and `create`, `trash` or
-  `edit` and the names of the fields it changed; never a value. The password and other
+  allowed, denied or failed, with the item's name, its id, and `create` (with the kind
+  for a note, card or identity), `trash`, `restore` or `edit` and the names of the fields
+  it changed; never a value. The password and other
   secrets of the item cross the control channel as described
   [above](#the-control-channel). The command line takes a password from a prompt
   without echo, from standard input, or from the generator, never from an argument.
@@ -505,11 +512,23 @@ dialog is open, the relay drops its connection to the agent and the dialog close
   names your user id (`encryptedFor`), so the server can refuse one encrypted for someone
   else, and an edit names the revision it started from: if the item changed on the
   server since (by more than the servers' one second of slack), the edit is refused and
-  nothing is overwritten. Delete moves the item to the trash, where the web vault can
-  restore it. chaveiro refuses to edit anything but personal login items, and to create
-  or trash anything but those and personal SSH key items. A trashed SSH key stops being
-  served at once: when the sync after the trash fails, the agent keeps the item out of
-  its key list anyway, until a sync that goes through says what the server holds. It
+  nothing is overwritten. Each write starts from the item as the server sent it, so a key
+  chaveiro does not know survives. Delete moves the item to the trash
+  (`PUT /api/ciphers/{id}/delete`), and restore brings it back
+  (`PUT /api/ciphers/{id}/restore`); chaveiro never deletes an item for good. It refuses
+  to edit anything but personal logins, secure notes, cards and identities, and to
+  create, trash or restore anything but those and personal SSH key items. A trashed SSH
+  key stops being served at once: when the sync after the trash fails, the agent keeps
+  the item out of its key list anyway, until a sync that goes through says what the
+  server holds. A restored one is served again after the restore's sync, under the
+  policy it carries, so its restore asks as a new key's save does: "Restore the SSH key
+  “deploy” from the trash and serve it again?", with the key type, the fingerprint and
+  every setting of the policy it will be served with (an entry of the configuration that
+  names it tightens it first). Settings looser than a vault key's default are marked and
+  the dialog starts on Deny; a terminal prints the key and the policy on their own lines.
+  A restore that would bring back an SSH key item named as a live one, or a key another
+  item or a key file already holds, is refused before the dialog and again after the
+  approval. It
   refuses accounts at security version 2 or later, whose clients expect items in a format chaveiro does not write yet. After a write the vault syncs, and the copy on the device
   is replaced only if the vault was not locked or logged out in the meantime.
 

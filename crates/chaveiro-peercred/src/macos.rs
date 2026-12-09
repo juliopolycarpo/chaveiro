@@ -86,7 +86,9 @@ unsafe extern "C" {
     /// `<mach/mach_traps.h>`: a send right to the task name port of `pid`, written to `name`.
     /// The kernel grants it to root, to a process with the same real and effective UID, and
     /// to one with `com.apple.system-task-ports.name.safe`, and a MAC policy may refuse it;
-    /// every refusal, and a PID nobody holds, is `KERN_FAILURE` (`bsd/kern/kern_proc.c`).
+    /// every refusal, and a PID nobody holds, is `KERN_FAILURE` (`bsd/kern/kern_proc.c`). A
+    /// process that exists but has no task gets `KERN_SUCCESS` and `MACH_PORT_NULL`, with no
+    /// right made.
     fn task_name_for_pid(
         target_tport: libc::mach_port_t,
         pid: c_int,
@@ -543,6 +545,39 @@ fn own_task() -> libc::mach_port_t {
     unsafe { mach_task_self_ }
 }
 
+/// Whether what `task_name_for_pid` returned for `process_id` is a usable name port.
+///
+/// The kernel can return `KERN_SUCCESS` with `MACH_PORT_NULL`: the process exists and may be
+/// named but `proc_task` is null (`bsd/kern/kern_proc.c`). No right was made then, and `status`
+/// alone would read as success.
+fn check_name_port_reply(
+    process_id: u32,
+    status: libc::kern_return_t,
+    port: libc::mach_port_t,
+) -> io::Result<()> {
+    if status != KERN_SUCCESS {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "(task_name_for_pid of PID {process_id}): expected a task name port | received: \
+                 {} (the kernel returns it for a PID nobody holds and for a refused caller \
+                 alike)",
+                kern_return_name(status)
+            ),
+        ));
+    }
+    if port == MACH_PORT_NULL {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!(
+                "(task_name_for_pid of PID {process_id}): expected a task name port | received: \
+                 KERN_SUCCESS with MACH_PORT_NULL (the process has no task)"
+            ),
+        ));
+    }
+    Ok(())
+}
+
 /// A send right to a process's task name port, released when dropped.
 ///
 /// The name port is the least privileged of a task's ports: it names the task for
@@ -562,17 +597,7 @@ impl NamePort {
         // there; `NamePort` owns that right from here on. On failure it writes
         // MACH_PORT_NULL and no right was made.
         let status = unsafe { task_name_for_pid(own_task, pid, &raw mut port) };
-        if status != KERN_SUCCESS || port == MACH_PORT_NULL {
-            return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                format!(
-                    "(task_name_for_pid of PID {process_id}): expected a task name port | \
-                     received: {} (the kernel returns it for a PID nobody holds and for a \
-                     refused caller alike)",
-                    kern_return_name(status)
-                ),
-            ));
-        }
+        check_name_port_reply(process_id, status, port)?;
         Ok(NamePort(port))
     }
 
@@ -1016,6 +1041,27 @@ mod tests {
                  kern_return_t 5 (KERN_FAILURE)"
             ),
             "received: {error}"
+        );
+    }
+
+    #[test]
+    fn a_name_port_reply_is_judged_by_the_status_and_the_port() {
+        check_name_port_reply(77, KERN_SUCCESS, 4099).unwrap();
+
+        let refused = check_name_port_reply(77, 5, MACH_PORT_NULL).unwrap_err();
+        assert_eq!(refused.kind(), io::ErrorKind::PermissionDenied);
+        assert!(
+            refused.to_string().contains("received: kern_return_t 5 (KERN_FAILURE)"),
+            "received: {refused}"
+        );
+
+        // Success with no port must not read as "kern_return_t 0 (KERN_SUCCESS)" refused.
+        let no_task = check_name_port_reply(77, KERN_SUCCESS, MACH_PORT_NULL).unwrap_err();
+        assert_eq!(no_task.kind(), io::ErrorKind::NotFound);
+        assert_eq!(
+            no_task.to_string(),
+            "(task_name_for_pid of PID 77): expected a task name port | received: KERN_SUCCESS \
+             with MACH_PORT_NULL (the process has no task)"
         );
     }
 

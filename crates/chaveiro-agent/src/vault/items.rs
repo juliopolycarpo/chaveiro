@@ -677,6 +677,8 @@ fn listed(item: VaultItem) -> chaveiro_proto::VaultItem {
         custom_fields,
         edit_refusal,
         trash_refusal,
+        card: item.card,
+        identity: item.identity,
     }
 }
 
@@ -934,6 +936,8 @@ mod tests {
                 custom_fields: Some(Vec::new()),
                 edit_refusal: None,
                 trash_refusal: None,
+                card: None,
+                identity: None,
             }
         );
         let kinds = [

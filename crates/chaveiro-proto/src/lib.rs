@@ -880,6 +880,105 @@ pub struct VaultItem {
     /// Why [`Request::VaultTrash`] would refuse the item; `None` as for `edit_refusal`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub trash_refusal: Option<String>,
+    /// A card's fields that are not secrets, for a form to start from. `None` for
+    /// another kind, and from a daemon older than the field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub card: Option<VaultListedCard>,
+    /// An identity's fields that are not secrets, as `card` is for a card.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub identity: Option<VaultListedIdentity>,
+}
+
+/// The fields of a card a listing carries: never the number or the code.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VaultListedCard {
+    /// The cardholder's name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cardholder_name: Option<String>,
+    /// The brand, as stored: `Visa`, `Mastercard`, `Amex` and so on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub brand: Option<String>,
+    /// The expiry month, as stored.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exp_month: Option<String>,
+    /// The expiry year, as stored.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exp_year: Option<String>,
+}
+
+/// The fields of an identity a listing carries, by the names of
+/// [`VaultIdentityFields`]: never the social security, passport or licence numbers.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VaultListedIdentity {
+    /// Title.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    /// First name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_name: Option<String>,
+    /// Middle name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub middle_name: Option<String>,
+    /// Last name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_name: Option<String>,
+    /// User name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub username: Option<String>,
+    /// Company.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub company: Option<String>,
+    /// Email address.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub email: Option<String>,
+    /// Phone number.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub phone: Option<String>,
+    /// First address line.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub address1: Option<String>,
+    /// Second address line.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub address2: Option<String>,
+    /// Third address line.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub address3: Option<String>,
+    /// City or town.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub city: Option<String>,
+    /// State or province.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state: Option<String>,
+    /// Postal code.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub postal_code: Option<String>,
+    /// Country.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub country: Option<String>,
+}
+
+impl VaultListedIdentity {
+    /// Each field by its name in [`VaultIdentityFields::named`], with its value when set.
+    #[must_use]
+    pub fn named(&self) -> [(&'static str, Option<&str>); 15] {
+        [
+            ("title", self.title.as_deref()),
+            ("first_name", self.first_name.as_deref()),
+            ("middle_name", self.middle_name.as_deref()),
+            ("last_name", self.last_name.as_deref()),
+            ("username", self.username.as_deref()),
+            ("company", self.company.as_deref()),
+            ("email", self.email.as_deref()),
+            ("phone", self.phone.as_deref()),
+            ("address1", self.address1.as_deref()),
+            ("address2", self.address2.as_deref()),
+            ("address3", self.address3.as_deref()),
+            ("city", self.city.as_deref()),
+            ("state", self.state.as_deref()),
+            ("postal_code", self.postal_code.as_deref()),
+            ("country", self.country.as_deref()),
+        ]
+    }
 }
 
 /// One custom field of a listed item: what it is called and what kind it is.
@@ -2736,7 +2835,95 @@ mod tests {
             custom_fields: None,
             edit_refusal: None,
             trash_refusal: None,
+            card: None,
+            identity: None,
         }
+    }
+
+    #[test]
+    fn a_card_and_an_identity_list_their_plain_fields_and_an_older_listing_lists_none() {
+        let card = VaultItem {
+            item_type: VaultItemType::Card,
+            card: Some(VaultListedCard {
+                cardholder_name: Some("Ana Souza".into()),
+                brand: Some("Visa".into()),
+                exp_month: Some("7".into()),
+                exp_year: Some("2031".into()),
+            }),
+            ..sample_item()
+        };
+        let json = serde_json::to_string(&card).unwrap();
+        assert!(
+            json.ends_with(
+                r#""card":{"cardholder_name":"Ana Souza","brand":"Visa","exp_month":"7","exp_year":"2031"}}"#
+            ),
+            "received: {json}"
+        );
+        assert_eq!(serde_json::from_str::<VaultItem>(&json).unwrap(), card);
+
+        let identity = VaultItem {
+            item_type: VaultItemType::Identity,
+            identity: Some(VaultListedIdentity {
+                first_name: Some("Ana".into()),
+                city: Some("Recife".into()),
+                ..VaultListedIdentity::default()
+            }),
+            ..sample_item()
+        };
+        let json = serde_json::to_string(&identity).unwrap();
+        assert!(json.ends_with(r#""identity":{"first_name":"Ana","city":"Recife"}}"#), "{json}");
+        assert_eq!(serde_json::from_str::<VaultItem>(&json).unwrap(), identity);
+
+        // An older daemon lists neither; an older client skips what it does not know.
+        let older = serde_json::from_str::<VaultItem>(r#"{"id":"1","name":"V","type":"card"}"#);
+        assert_eq!(older.map(|item| (item.card, item.identity)).ok(), Some((None, None)));
+        let mut newer: serde_json::Value = serde_json::to_value(&card).unwrap();
+        newer["a_field_from_the_future"] = serde_json::json!(1);
+        assert!(serde_json::from_value::<VaultItem>(newer).is_ok());
+    }
+
+    #[test]
+    fn the_listed_identity_fields_are_the_identity_fields_less_its_three_numbers() {
+        let listed: Vec<&str> =
+            VaultListedIdentity::default().named().iter().map(|(name, _)| *name).collect();
+        let secrets = ["ssn", "passport_number", "license_number"];
+        let written: Vec<&str> = VaultIdentityFields::default()
+            .named()
+            .iter()
+            .map(|(name, _)| *name)
+            .filter(|name| !secrets.contains(name))
+            .collect();
+        let (mut listed_sorted, mut written_sorted) = (listed.clone(), written);
+        listed_sorted.sort_unstable();
+        written_sorted.sort_unstable();
+        assert_eq!(listed_sorted, written_sorted);
+        // No name of a secret can reach the listing's wire form.
+        let full = VaultListedIdentity {
+            title: Some("x".into()),
+            first_name: Some("x".into()),
+            middle_name: Some("x".into()),
+            last_name: Some("x".into()),
+            username: Some("x".into()),
+            company: Some("x".into()),
+            email: Some("x".into()),
+            phone: Some("x".into()),
+            address1: Some("x".into()),
+            address2: Some("x".into()),
+            address3: Some("x".into()),
+            city: Some("x".into()),
+            state: Some("x".into()),
+            postal_code: Some("x".into()),
+            country: Some("x".into()),
+        };
+        let json = serde_json::to_string(&full).unwrap();
+        for secret in secrets.iter().chain(&["number", "code"]) {
+            assert!(
+                !json.contains(&format!("\"{secret}\"")),
+                "(listed identity): expected no field {secret} | received: {json}"
+            );
+        }
+        let card = serde_json::to_string(&VaultListedCard::default()).unwrap();
+        assert_eq!(card, "{}");
     }
 
     #[test]

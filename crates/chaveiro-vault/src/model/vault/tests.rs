@@ -131,13 +131,13 @@ fn every_type() -> Vec<(&'static str, i64, &'static str, Value)> {
             "card",
             3,
             "card",
-            json!({"cardholderName": "Alice", "brand": "Visa", "number": "4111 1111 1111 1234", "code": "123"}),
+            json!({"cardholderName": "Alice", "brand": "Visa", "number": "4111 1111 1111 1234", "expMonth": "7", "expYear": "2031", "code": "123"}),
         ),
         (
             "identity",
             4,
             "identity",
-            json!({"firstName": "Alice", "lastName": "Doe", "ssn": "123-45-6789", "passportNumber": "P1", "licenseNumber": "L1"}),
+            json!({"firstName": "Alice", "lastName": "Doe", "city": "Lisbon", "email": "alice@example.com", "ssn": "123-45-6789", "passportNumber": "P1", "licenseNumber": "L1"}),
         ),
         (
             "ssh",
@@ -255,10 +255,35 @@ fn assert_every_type(vault: &Vault, format: ItemFormat) {
     let card = vault.item("card").unwrap();
     assert_eq!(
         card.card,
-        Some(CardSummary { brand: Some("Visa".into()), last_four: Some("1234".into()) })
+        Some(CardSummary {
+            brand: Some("Visa".into()),
+            last_four: Some("1234".into()),
+            cardholder_name: Some("Alice".into()),
+            exp_month: Some("7".into()),
+            exp_year: Some("2031".into()),
+        })
     );
     assert_eq!(card.subtitle.as_deref(), Some("Visa, *1234"));
-    assert_eq!(vault.item("identity").unwrap().subtitle.as_deref(), Some("Alice Doe"));
+    let identity = vault.item("identity").unwrap();
+    assert_eq!(identity.subtitle.as_deref(), Some("Alice Doe"));
+    assert_eq!(
+        identity.identity,
+        Some(IdentitySummary {
+            first_name: Some("Alice".into()),
+            last_name: Some("Doe".into()),
+            city: Some("Lisbon".into()),
+            email: Some("alice@example.com".into()),
+            ..IdentitySummary::default()
+        })
+    );
+    // The identity's numbers are secrets: no summary carries them.
+    let summarized = format!("{identity:?}");
+    for secret in ["123-45-6789", "\"P1\"", "\"L1\""] {
+        assert!(
+            !summarized.contains(secret),
+            "(identity summary): expected no secret number | received: {secret} in it"
+        );
+    }
     assert_eq!(vault.item("licence").unwrap().subtitle.as_deref(), Some("Alice Doe"));
     assert_eq!(vault.item("passport").unwrap().subtitle.as_deref(), Some("Alice Doe"));
     assert_eq!(vault.item("bank").unwrap().subtitle.as_deref(), Some("Bank"));

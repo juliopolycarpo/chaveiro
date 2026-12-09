@@ -1041,6 +1041,8 @@ mod tests {
             custom_fields: None,
             edit_refusal: None,
             trash_refusal: None,
+            card: None,
+            identity: None,
         }]
     }
 

@@ -135,6 +135,48 @@ pub struct CardSummary {
     pub brand: Option<String>,
     /// The last four digits of the number.
     pub last_four: Option<String>,
+    /// The cardholder's name.
+    pub cardholder_name: Option<String>,
+    /// The expiry month, as stored: `1` to `12` from the official clients.
+    pub exp_month: Option<String>,
+    /// The expiry year, as stored.
+    pub exp_year: Option<String>,
+}
+
+/// The non-secret parts of an identity: every field but the social security, passport
+/// and licence numbers, which have no place here.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct IdentitySummary {
+    /// Title: Mr, Mrs, Ms, Mx or Dr from the official clients.
+    pub title: Option<String>,
+    /// First name.
+    pub first_name: Option<String>,
+    /// Middle name.
+    pub middle_name: Option<String>,
+    /// Last name.
+    pub last_name: Option<String>,
+    /// User name.
+    pub username: Option<String>,
+    /// Company.
+    pub company: Option<String>,
+    /// Email address.
+    pub email: Option<String>,
+    /// Phone number.
+    pub phone: Option<String>,
+    /// First address line.
+    pub address1: Option<String>,
+    /// Second address line.
+    pub address2: Option<String>,
+    /// Third address line.
+    pub address3: Option<String>,
+    /// City or town.
+    pub city: Option<String>,
+    /// State or province.
+    pub state: Option<String>,
+    /// Postal code.
+    pub postal_code: Option<String>,
+    /// Country.
+    pub country: Option<String>,
 }
 
 /// The non-secret parts of an SSH key item, and its policy.
@@ -201,6 +243,8 @@ pub struct ItemSummary {
     pub stored_secrets: Vec<SecretField>,
     /// Card details, for cards.
     pub card: Option<CardSummary>,
+    /// The non-secret fields, for identities.
+    pub identity: Option<IdentitySummary>,
     /// Key details and policy, for SSH keys.
     pub ssh_key: Option<SshKeySummary>,
     /// Custom fields, in order; [`SecretField::CustomField`] takes the index.

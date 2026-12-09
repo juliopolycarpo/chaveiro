@@ -18,8 +18,8 @@ use super::note::NoteItem;
 use super::policy::{no_looser_than_default, policy_from_fields, policy_setting};
 use super::ssh::{check_fingerprint, check_public_key_line};
 use super::summary::{
-    CardSummary, Collection, FieldKind, FieldSummary, Folder, ItemFormat, ItemSummary, ItemType,
-    Readability, SecretField, SshKeySummary, TotpCode,
+    CardSummary, Collection, FieldKind, FieldSummary, Folder, IdentitySummary, ItemFormat,
+    ItemSummary, ItemType, Readability, SecretField, SshKeySummary, TotpCode,
 };
 use super::wire::{BlobCipher, CipherWire, FieldText, FieldWire, SyncResponse, TypeFields};
 use crate::api::camel_case_keys;
@@ -455,6 +455,7 @@ fn skeleton(id: &str, wire: Option<&CipherWire>) -> ItemSummary {
         has_totp: false,
         stored_secrets: Vec::new(),
         card: None,
+        identity: None,
         ssh_key: None,
         fields: Vec::new(),
         format: if wire.is_some_and(|wire| wire.sealed_blob().is_some()) {
@@ -808,9 +809,37 @@ fn fill<S: FieldText>(summary: &mut ItemSummary, view: &View<'_, S>, key: &Symme
                 (Some(brand), None) => Some(brand.clone()),
                 (None, None) => None,
             };
-            summary.card = Some(CardSummary { brand, last_four });
+            summary.card = Some(CardSummary {
+                brand,
+                last_four,
+                cardholder_name: read("cardholder name", data.cardholder_name.as_ref()),
+                exp_month: read("expiry month", data.exp_month.as_ref()),
+                exp_year: read("expiry year", data.exp_year.as_ref()),
+            });
         }
-        ItemType::Identity | ItemType::DriversLicense => {
+        ItemType::Identity => {
+            // The three numbers stay out: they are secrets, read only through `reveal`.
+            let identity = IdentitySummary {
+                title: read("title", data.title.as_ref()),
+                first_name: read("first name", data.first_name.as_ref()),
+                middle_name: read("middle name", data.middle_name.as_ref()),
+                last_name: read("last name", data.last_name.as_ref()),
+                username: read("identity username", data.username.as_ref()),
+                company: read("company", data.company.as_ref()),
+                email: read("email", data.email.as_ref()),
+                phone: read("phone", data.phone.as_ref()),
+                address1: read("address 1", data.address1.as_ref()),
+                address2: read("address 2", data.address2.as_ref()),
+                address3: read("address 3", data.address3.as_ref()),
+                city: read("city", data.city.as_ref()),
+                state: read("state", data.state.as_ref()),
+                postal_code: read("postal code", data.postal_code.as_ref()),
+                country: read("country", data.country.as_ref()),
+            };
+            summary.subtitle = join(identity.first_name.clone(), identity.last_name.clone());
+            summary.identity = Some(identity);
+        }
+        ItemType::DriversLicense => {
             summary.subtitle = join(
                 read("first name", data.first_name.as_ref()),
                 read("last name", data.last_name.as_ref()),

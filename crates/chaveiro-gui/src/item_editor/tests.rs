@@ -21,6 +21,8 @@ fn listed(
         custom_fields: Some(Vec::new()),
         edit_refusal: None,
         trash_refusal: None,
+        card: None,
+        identity: None,
     }
 }
 

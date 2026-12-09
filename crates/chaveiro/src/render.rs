@@ -905,6 +905,8 @@ mod tests {
                 custom_fields: None,
                 edit_refusal: None,
                 trash_refusal: None,
+                card: None,
+                identity: None,
             },
             VaultItem {
                 id: "7f1e2d3c-0000-4000-8000-000000000001".into(),
@@ -918,6 +920,8 @@ mod tests {
                 custom_fields: None,
                 edit_refusal: None,
                 trash_refusal: None,
+                card: None,
+                identity: None,
             },
         ];
         assert_eq!(
@@ -1469,6 +1473,8 @@ mod tests {
             custom_fields: None,
             edit_refusal: None,
             trash_refusal: None,
+            card: None,
+            identity: None,
         };
         let items = [item];
         assert_eq!(

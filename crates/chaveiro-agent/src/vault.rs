@@ -146,6 +146,10 @@ pub struct VaultItem {
     /// Why the account would refuse to bring the item back from the trash; `None` when it
     /// would not. Every item outside the trash has one.
     pub restore_refusal: Option<String>,
+    /// A card's fields that are not secrets; `None` for another kind.
+    pub card: Option<chaveiro_proto::VaultListedCard>,
+    /// An identity's fields that are not secrets; `None` for another kind.
+    pub identity: Option<chaveiro_proto::VaultListedIdentity>,
 }
 
 /// The content of an item of a type the daemon edits, secrets included: what a create
@@ -1700,6 +1704,8 @@ pub(crate) mod tests {
                     "(vault write): expected an item in the trash | received: an item outside it"
                         .to_owned()
                 }),
+                card: None,
+                identity: None,
             }
         }
     }
@@ -1763,6 +1769,8 @@ pub(crate) mod tests {
             edit_refusal: None,
             trash_refusal: None,
             restore_refusal: None,
+            card: None,
+            identity: None,
         }
     }
 
@@ -1969,6 +1977,8 @@ pub(crate) mod tests {
                 edit_refusal: None,
                 trash_refusal: None,
                 restore_refusal: None,
+                card: None,
+                identity: None,
             },
             secrets,
             content: None,

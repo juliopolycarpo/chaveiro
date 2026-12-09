@@ -44,8 +44,8 @@ pub use ssh::SshKeyItem;
 pub(crate) use vault::{StoredItem, parse_sync};
 
 pub use summary::{
-    CardSummary, Collection, FieldKind, FieldSummary, Folder, ItemFormat, ItemSummary, ItemType,
-    Readability, SecretField, SshKeySummary, TotpCode,
+    CardSummary, Collection, FieldKind, FieldSummary, Folder, IdentitySummary, ItemFormat,
+    ItemSummary, ItemType, Readability, SecretField, SshKeySummary, TotpCode,
 };
 pub use vault::Vault;
 

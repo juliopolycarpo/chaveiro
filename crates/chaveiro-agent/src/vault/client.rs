@@ -17,7 +17,8 @@ use chaveiro_vault::api::{
 };
 use chaveiro_vault::crypto::CryptoError;
 use chaveiro_vault::model::{
-    Folder, ItemSummary, ItemType, SecretField, Vault, VaultError as ModelError,
+    CardSummary, Folder, IdentitySummary, ItemSummary, ItemType, SecretField, Vault,
+    VaultError as ModelError,
 };
 use zeroize::Zeroizing;
 
@@ -230,6 +231,40 @@ fn vault_item(vault: &Vault, summary: &ItemSummary, folders: &[Folder]) -> Vault
         edit_refusal: refusal(check_editable(vault, &summary.id)),
         trash_refusal: refusal(check_trashable(vault, &summary.id)),
         restore_refusal: refusal(check_restorable(vault, &summary.id)),
+        card: summary.card.as_ref().map(listed_card),
+        identity: summary.identity.as_ref().map(listed_identity),
+    }
+}
+
+/// What a listing says of a card: its plain fields, never the number or the code. The
+/// last four digits stay in the subtitle.
+fn listed_card(card: &CardSummary) -> chaveiro_proto::VaultListedCard {
+    chaveiro_proto::VaultListedCard {
+        cardholder_name: card.cardholder_name.clone(),
+        brand: card.brand.clone(),
+        exp_month: card.exp_month.clone(),
+        exp_year: card.exp_year.clone(),
+    }
+}
+
+/// What a listing says of an identity: its plain fields. The summary holds no number.
+fn listed_identity(identity: &IdentitySummary) -> chaveiro_proto::VaultListedIdentity {
+    chaveiro_proto::VaultListedIdentity {
+        title: identity.title.clone(),
+        first_name: identity.first_name.clone(),
+        middle_name: identity.middle_name.clone(),
+        last_name: identity.last_name.clone(),
+        username: identity.username.clone(),
+        company: identity.company.clone(),
+        email: identity.email.clone(),
+        phone: identity.phone.clone(),
+        address1: identity.address1.clone(),
+        address2: identity.address2.clone(),
+        address3: identity.address3.clone(),
+        city: identity.city.clone(),
+        state: identity.state.clone(),
+        postal_code: identity.postal_code.clone(),
+        country: identity.country.clone(),
     }
 }
 
@@ -615,6 +650,39 @@ mod tests {
     use chaveiro_platform::credentials::FileCredentialStore;
 
     use super::*;
+
+    #[test]
+    fn a_listing_carries_the_plain_fields_of_a_card_and_an_identity_as_read() {
+        let card = CardSummary {
+            brand: Some("Visa".into()),
+            last_four: Some("1234".into()),
+            cardholder_name: Some("Ana Souza".into()),
+            exp_month: Some("7".into()),
+            exp_year: Some("2031".into()),
+        };
+        assert_eq!(
+            listed_card(&card),
+            chaveiro_proto::VaultListedCard {
+                cardholder_name: Some("Ana Souza".into()),
+                brand: Some("Visa".into()),
+                exp_month: Some("7".into()),
+                exp_year: Some("2031".into()),
+            }
+        );
+        let identity = IdentitySummary {
+            title: Some("Dr".into()),
+            address3: Some("Bloco B".into()),
+            country: Some("BR".into()),
+            ..IdentitySummary::default()
+        };
+        let listed = listed_identity(&identity);
+        let set: Vec<(&str, &str)> = listed
+            .named()
+            .into_iter()
+            .filter_map(|(name, value)| value.map(|value| (name, value)))
+            .collect();
+        assert_eq!(set, [("title", "Dr"), ("address3", "Bloco B"), ("country", "BR")]);
+    }
 
     /// A private directory for one test, removed on drop.
     struct Scratch(PathBuf);

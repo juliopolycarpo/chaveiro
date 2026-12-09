@@ -250,6 +250,8 @@ fn generated_items(count: usize) -> Vec<VaultItem> {
                 custom_fields: None,
                 edit_refusal: None,
                 trash_refusal: None,
+                card: None,
+                identity: None,
             }
         })
         .collect()
@@ -1766,6 +1768,8 @@ impl FixtureDaemon {
                         ),
                         edit_refusal: None,
                         trash_refusal: None,
+                        card: None,
+                        identity: None,
                     };
                     let mut secrets = HashMap::new();
                     for (field, value) in [
@@ -1877,6 +1881,8 @@ impl FixtureDaemon {
                         custom_fields: None,
                         edit_refusal: None,
                         trash_refusal: None,
+                        card: None,
+                        identity: None,
                     };
                     item.filled_fields = Some(filled_fields_of(&item, Some(&values)));
                     state.secrets.insert(id.clone(), values);
@@ -2072,6 +2078,8 @@ impl FixtureDaemon {
                 custom_fields: None,
                 edit_refusal: None,
                 trash_refusal: None,
+                card: None,
+                identity: None,
             });
             let mut held = HashMap::new();
             held.insert("public-key".to_owned(), made.public_key().to_owned());

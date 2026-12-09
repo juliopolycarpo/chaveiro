@@ -28,9 +28,9 @@ use chaveiro_prompt_proto as prompt;
 use chaveiro_proto::{
     CallError, Client, ErrorCode, Request, Response, SecretText, SshKeyMaterial, VaultCard,
     VaultCardChanges, VaultCustomField, VaultFieldKind, VaultFieldSummary, VaultIdentity,
-    VaultIdentityChanges, VaultIdentityFields, VaultItem, VaultItemType, VaultLogin,
-    VaultLoginChanges, VaultLoginMethod, VaultNewSshKey, VaultNote, VaultSshKeyPolicy, VaultState,
-    VaultStatus,
+    VaultIdentityChanges, VaultIdentityFields, VaultItem, VaultItemType, VaultListedCard,
+    VaultListedIdentity, VaultLogin, VaultLoginChanges, VaultLoginMethod, VaultNewSshKey,
+    VaultNote, VaultSshKeyPolicy, VaultState, VaultStatus,
 };
 use chaveiro_ssh::agent::{Approver, AskOutcome};
 use chaveiro_ssh::key::PublicKeyInfo;
@@ -323,6 +323,8 @@ fn the_items_of_the_vault_are_listed_and_read_one_field_at_a_time() {
             // A personal login of an account at the security version this client writes.
             edit_refusal: None,
             trash_refusal: None,
+            card: None,
+            identity: None,
         }]
     );
 
@@ -569,6 +571,48 @@ fn notes_cards_and_identities_are_written_and_a_restored_key_is_served_again() {
     let on_identity = seed::field(&stored, "identity");
     assert_eq!(stored_text(&seeded, &stored, seed::field(on_identity, "city")), "Lisbon");
     assert_eq!(stored_text(&seeded, &stored, seed::field(on_identity, "ssn")), "123-45-6789");
+
+    // The listing carries their plain fields, edits included, and none of their secrets.
+    let mut control = sandbox.control();
+    let Response::VaultItems { items } =
+        control.call(&Request::VaultItems { search: None, prompt: true }).unwrap()
+    else {
+        panic!("expected the items");
+    };
+    let listed = |id: &str| {
+        items
+            .iter()
+            .find(|item| item.id == id)
+            .unwrap_or_else(|| panic!("(vault-items): expected item {id} listed"))
+    };
+    assert_eq!(
+        listed(&card.item_id).card,
+        Some(VaultListedCard {
+            brand: Some("Visa".into()),
+            exp_month: Some("3".into()),
+            exp_year: Some("2035".into()),
+            ..VaultListedCard::default()
+        })
+    );
+    assert_eq!(
+        listed(&identity.item_id).identity,
+        Some(VaultListedIdentity {
+            first_name: Some("Ana".into()),
+            city: Some("Lisbon".into()),
+            ..VaultListedIdentity::default()
+        })
+    );
+    assert_eq!(
+        (listed(&note.item_id).card.as_ref(), listed(&note.item_id).identity.as_ref()),
+        (None, None)
+    );
+    let wire = serde_json::to_string(&items).unwrap();
+    for secret in ["4111111111111111", "Q7Z", "123-45-6789", "X1234567", "correct horse"] {
+        assert!(
+            !wire.contains(secret),
+            "(vault-items): expected no secret | received: {secret} in the listing"
+        );
+    }
 
     // The key goes to the trash, is listed there, and comes back served.
     written(&Request::VaultTrash { item: key_id.clone() });

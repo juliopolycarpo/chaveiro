@@ -200,12 +200,19 @@ Some copies remain out of reach:
   lock the agent on macOS yet.
 - On macOS the few named secrets kept across restarts (the API key and the refresh token)
   are generic passwords in your login Keychain, service `chaveiro`, and no longer files.
-  They are `AfterFirstUnlockThisDeviceOnly` and never synchronized with iCloud. Files that
-  an earlier version wrote move into the Keychain when each is first read: the entry is
-  written, read back and compared, and only then is the file deleted; if any step fails
-  the file stays and the error names the entry. The Keychain's own access control applies:
-  the items are bound to the program that created them, so a rebuilt, unsigned binary may
-  be asked by the system for permission to read an item it did not make.
+  Each item asks for `AfterFirstUnlockThisDeviceOnly` and is marked not synchronizable,
+  but the login keychain ignores the accessibility class: only the data protection
+  keychain honours it, and that needs a signed binary with a keychain access group
+  entitlement, which waits for Developer ID signing (#48). So the class states intent and
+  protects nothing today. Login keychain items are encrypted with your login password;
+  they are included in Time Machine backups and move to another Mac with Migration
+  Assistant. Files that an earlier version wrote move into the Keychain when each is
+  first read: the entry is added without overwriting one that is there, read back and
+  compared, and only then is the file deleted; if any step fails the file stays, the
+  error names the entry, and the next read of that entry in a new process tries to remove
+  the file again. The Keychain's own access control applies: the items are bound to the
+  program that created them, so a rebuilt, unsigned binary may be asked by the system for
+  permission to read an item it did not make.
 - On Windows that access list lets your other programs query the agent's basic state,
   wait for it and end it, nothing more. `Stop-Process` and `taskkill /F` ask for more
   than the right to end a process, so without elevation they fail with "access denied"

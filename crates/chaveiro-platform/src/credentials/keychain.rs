@@ -278,14 +278,15 @@ fn status_error(call: &str, entry: &str, status: OSStatus) -> io::Error {
 /// Secrets as generic passwords in the user's login Keychain: service `chaveiro` and the
 /// entry name as the account.
 ///
-/// Items are `kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly` and never synchronizable.
-/// The agent starts at login and may read a token while the screen is locked, which
-/// `WhenUnlocked` would refuse; `ThisDeviceOnly` keeps the token out of backups and
-/// migrations to another Mac. Each Keychain call is atomic on its item, so unlike
-/// Credential Manager a write needs no cross-process lock, and `set` does not read back
-/// what it wrote: the call's status is the answer. (The attribute is documented for the
-/// data protection keychain and the login keychain may ignore it; it states the intent and
-/// costs nothing.)
+/// Items ask for `kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly` and are marked not
+/// synchronizable. The accessibility class states intent only: the login keychain ignores
+/// it, and only the data protection keychain (`kSecUseDataProtectionKeychain`) honours it,
+/// which needs a signed binary with a keychain access group entitlement and so waits for
+/// Developer ID signing (#48). Login keychain items are included in Time Machine backups
+/// and move with Migration Assistant, encrypted with the login password; this store does
+/// not prevent that. Each Keychain call is atomic on its item, so unlike Credential
+/// Manager a write needs no cross-process lock, and `set` does not read back what it wrote:
+/// the call's status is the answer.
 #[derive(Debug)]
 pub struct KeychainStore {
     service: String,

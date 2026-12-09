@@ -80,8 +80,10 @@ item holds nothing in says "Not set" and has no buttons: the agent lists which f
 value, never the values. An agent too old to list them leaves every field its buttons, and
 says "Not set" when asked.
 
-**New login** (`Ctrl+N`) in the toolbar, and **Edit** (`Ctrl+E`) and the trash button
-beside a selected login, change the vault; see [Changing logins](#changing-logins).
+**New login** (`Ctrl+N`) in the toolbar, with the arrow beside it for the other kinds, and
+**Edit** (`Ctrl+E`) and the trash button beside a selected item, change the vault; see
+[Changing items](#changing-items). The folder filter ends with **Trash**, which lists what
+was moved there; see [The trash](#the-trash).
 
 **SSH keys.** Every key the agent serves: its name, type and fingerprint, whether it lives in
 a key file or the vault, whether it is unlocked and for how long, what each use requires,
@@ -93,7 +95,7 @@ key stays unlocked. A key whose gate asks for its secret at every use, one whose
 is `never`, a file without a passphrase (`allow_unencrypted`, nothing to unlock), and a
 vault key (which unlocks with the vault) have none.
 
-## Changing logins
+## Changing items
 
 **New login** opens a form in the item's place: name, user name, password, one-time code
 (TOTP, as a Base32 secret or an `otpauth://` URI), websites, notes, custom fields and
@@ -142,7 +144,8 @@ Some logins the agent will not change, such as one an organization owns. The lis
 which, so Edit and the trash button are off on that login from the start, with the agent's
 reason under its name; when only one of them is refused, the other stays on and the line
 says which is off. An agent older than that list says nothing up front: the window learns
-from the first refusal instead. Only logins can be changed here; other kinds say so.
+from the first refusal instead. Logins, secure notes, cards and identities can be changed
+here; other kinds say so.
 
 The agent's status lists the requests it understands. An agent that does not list the
 writes leaves New login, Edit and the trash button off with "This agent is older than the
@@ -152,11 +155,47 @@ throwaway generated password, and one that does not know it turns them off the s
 A write that still comes back unknown turns them off too.
 
 The trash button also moves SSH key items to the trash when the agent lists them as
-trashable; Edit stays for logins. With an agent older than that list, only logins.
+trashable; Edit stays for the kinds above. With an agent older than that list, only logins.
 
 The form keeps typed secrets in memory that is wiped when it closes, and clears them from
 the window's fields then. Closing the form, locking the vault and hiding the window in the
 tray all close it, unless its dialog is up.
+
+### Notes, cards and identities
+
+The arrow beside **New login** (`Ctrl+Shift+N`) opens a menu: Login, Secure note, Card and
+Identity. The arrow keys move through it, `Enter` chooses, and `Escape` closes it and puts
+the keyboard back on the arrow. Each opens its form in the item's place, with the name,
+favorite, Save and Withdraw of the login form, and the same dialog:
+
+- **Secure note**: its text, on several lines.
+- **Card**: cardholder, brand (the list the official clients offer), number, expiry month
+  and year, security code and notes. The window checks what you type without stopping
+  Save: a number of digits only, and whether it passes the Luhn check most card numbers
+  pass; a month from 1 to 12; a year of four digits.
+- **Identity**: title, first, middle and last name, user name and company; email and phone;
+  three address lines, city, state, postal code and country; social security, passport and
+  licence numbers; notes.
+
+The card number and code, the three identity numbers and the notes are secrets: they hide
+what you type, and on Edit say "Unchanged" with the **×** to empty them, as a login's
+password does. **Edit** opens the form of the item's own kind. The list carries a card's
+brand (from "Visa, \*1234") but none of the other plain fields of a card or an identity, so
+those start empty on Edit and are kept unless you type a new value.
+
+An agent that does not list a kind's requests leaves it out of the menu; one older than all
+of them leaves Login alone, and edits and trashes only logins and SSH keys.
+
+## The trash
+
+**Trash**, last in the folder filter (`Ctrl+Shift+T` shows it and goes back), lists the
+items in the vault's trash, read from the agent when it opens. Search works in it as in the
+vault. An item there shows its name and kind, with **Restore** (`Ctrl+Shift+R`, or `Enter`
+in its details) in place of Edit and the trash button. Restore goes through the agent's
+dialog, as any write does, and waits with **Withdraw**. Once restored, the window goes back
+to the vault's items and selects the item. SSH key items come back the same way; the window
+asks nothing of its own. New items and edits are off while the trash is shown. An agent
+that does not list `vault-trashed` and `vault-restore` leaves Trash out of the filter.
 
 ## New SSH keys
 
@@ -338,8 +377,11 @@ fingerprints are not secrets and stay.
 | `Enter` / `Space` on a field | Copy it / show or hide it |
 | `Esc` | Back to the search; clear it |
 | `Ctrl+U`, `Ctrl+P`, `Ctrl+T` | Copy the user name, password, one-time code |
-| `Ctrl+N` / `Ctrl+E` | New login / edit the selected login |
-| `Delete` in the fields | Move the login to the trash, after the agent's dialog |
+| `Ctrl+N` / `Ctrl+E` | New login / edit the selected item in the form of its kind |
+| `Ctrl+Shift+N` | Open the New menu: Login, Secure note, Card, Identity |
+| `Delete` in the fields | Move the item to the trash, after the agent's dialog |
+| `Ctrl+Shift+T` | Show the trash, or go back to the vault's items |
+| `Ctrl+Shift+R`, `Enter` in a trashed item's details | Restore the selected item, after the agent's dialog |
 | `Enter` / `Esc` in the login form | Save / cancel; while the dialog is up, `Esc` withdraws |
 | `Ctrl+G` in the login form | Open or close the password generator |
 | `Ctrl+R` | Sync; in Activity, read the log again |
@@ -402,7 +444,8 @@ state:
 
 | Fixture | What it shows |
 | --- | --- |
-| `vault` | An unlocked vault of 43 items of every kind, in folders, six SSH keys, and an audit log of 43 records over four days. Writes work; "Acme shared admin" is refused and "Hetzner Cloud" conflicts |
+| `vault` | An unlocked vault of 43 items of every kind, in folders, six SSH keys, and an audit log of 43 records over four days. Writes of every kind the window writes work; "Acme shared admin" is refused and "Hetzner Cloud" conflicts. The trash holds four items, an SSH key among them |
+| `old-item-types` | The `vault` fixture on an agent older than notes, cards, identities and the trash: logins only |
 | `locked`, `logged-out` | The vault locked; no account on the device and no email configured |
 | `sync-problem` | A sync that fails, and a key file the agent cannot read |
 | `absent` | No agent |

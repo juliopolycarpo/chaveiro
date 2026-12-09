@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-//! Writes to the vault: create, update and move to the trash for personal login items and
-//! secure notes; create and move to the trash for personal SSH key items.
+//! Writes to the vault: create, update and move to the trash for personal login items,
+//! secure notes and cards; create and move to the trash for personal SSH key items.
 //!
 //! A write splits like a sync. [`Account::start_write`] encrypts the request under the
 //! unlocked keys and takes a sync ticket; [`WriteTicket::send`] sends the write and then
@@ -61,13 +61,14 @@ use crate::api::{ApiClient, ApiError, ApiKey, Method};
 use crate::crypto::CryptoError;
 use crate::crypto::cipher::{decrypt_field, encrypt_field};
 use crate::crypto::keys::SymmetricKey;
+use crate::model::card::encrypt_card;
 use crate::model::login::encrypt_login;
 use crate::model::note::encrypt_note;
 use crate::model::ssh::{check_ssh_key_item, encrypt_ssh_key};
 use crate::model::wire::CipherWire;
 use crate::model::{
-    CustomField, CustomValue, ItemType, LoginItem, NoteItem, SshKeyItem, StoredItem, Vault,
-    VaultError,
+    CardItem, CustomField, CustomValue, ItemType, LoginItem, NoteItem, SshKeyItem, StoredItem,
+    Vault, VaultError,
 };
 
 /// The lowest security state version whose accounts write items as sealed blobs.
@@ -99,6 +100,17 @@ pub enum VaultWrite<'a> {
         id: &'a str,
         /// Its new content.
         item: &'a NoteItem,
+    },
+    /// Create a personal card.
+    CreateCard(&'a CardItem),
+    /// Replace the content of card `id` with `item`, as [`VaultWrite::UpdateLogin`] does
+    /// for a login: start from [`Vault::card_item`]. Keys of `card` this client does not
+    /// model are kept.
+    UpdateCard {
+        /// The item.
+        id: &'a str,
+        /// Its new content.
+        item: &'a CardItem,
     },
     /// Create a personal SSH key item, its private key encrypted under a new item key.
     CreateSshKey(&'a SshKeyItem),
@@ -425,6 +437,9 @@ fn prepare(
         VaultWrite::CreateNote(item) => {
             prepare_create_content(vault, user_id, Content::Note(item), rng)
         }
+        VaultWrite::CreateCard(item) => {
+            prepare_create_content(vault, user_id, Content::Card(item), rng)
+        }
         VaultWrite::CreateSshKey(item) => {
             check_content(vault, &item.name, None)?;
             check_ssh_key_item(item).map_err(|reason| {
@@ -439,6 +454,9 @@ fn prepare(
         }
         VaultWrite::UpdateNote { id, item } => {
             prepare_update(vault, user_id, id, Content::Note(item), now, rng)
+        }
+        VaultWrite::UpdateCard { id, item } => {
+            prepare_update(vault, user_id, id, Content::Card(item), now, rng)
         }
         VaultWrite::Trash { id } => {
             personal_item(vault, id, TRASHABLE)?;
@@ -483,6 +501,7 @@ fn prepare_create<R: rand_core::CryptoRng>(
 enum Content<'a> {
     Login(&'a LoginItem),
     Note(&'a NoteItem),
+    Card(&'a CardItem),
 }
 
 impl<'a> Content<'a> {
@@ -490,6 +509,7 @@ impl<'a> Content<'a> {
         match self {
             Self::Login(_) => ItemType::Login,
             Self::Note(_) => ItemType::SecureNote,
+            Self::Card(_) => ItemType::Card,
         }
     }
 
@@ -498,6 +518,7 @@ impl<'a> Content<'a> {
         match self {
             Self::Login(_) => "login",
             Self::Note(_) => "secureNote",
+            Self::Card(_) => "card",
         }
     }
 
@@ -505,6 +526,7 @@ impl<'a> Content<'a> {
         match self {
             Self::Login(item) => &item.name,
             Self::Note(item) => &item.name,
+            Self::Card(item) => &item.name,
         }
     }
 
@@ -512,6 +534,7 @@ impl<'a> Content<'a> {
         let (folder_id, favorite) = match self {
             Self::Login(item) => (item.folder_id.as_deref(), item.favorite),
             Self::Note(item) => (item.folder_id.as_deref(), item.favorite),
+            Self::Card(item) => (item.folder_id.as_deref(), item.favorite),
         };
         NewItem { item_type: self.item_type(), folder_id, favorite }
     }
@@ -520,6 +543,7 @@ impl<'a> Content<'a> {
         match self {
             Self::Login(item) => &item.fields,
             Self::Note(item) => &item.fields,
+            Self::Card(item) => &item.fields,
         }
     }
 
@@ -532,6 +556,7 @@ impl<'a> Content<'a> {
         match self {
             Self::Login(item) => encrypt_login(item, key, rng),
             Self::Note(item) => encrypt_note(item, key, rng),
+            Self::Card(item) => encrypt_card(item, key, rng),
         }
     }
 }
@@ -582,7 +607,7 @@ fn prepare_update(
     }
     let new_password = match content {
         Content::Login(item) => Some(item.password.as_deref().map(String::as_str)),
-        Content::Note(_) => None,
+        Content::Note(_) | Content::Card(_) => None,
     };
     let now = timestamp(now);
     let (history, password_changed) =
@@ -624,10 +649,11 @@ pub fn check_trashable(vault: &Vault, id: &str) -> Result<(), AccountError> {
 /// The item types this client moves to the trash: the ones it writes. An SSH key item
 /// goes like a login: the trash is a soft delete the web vault undoes, and the sync after
 /// it takes the key out of the agent's list, as any change made elsewhere would.
-const TRASHABLE: &[ItemType] = &[ItemType::Login, ItemType::SecureNote, ItemType::SshKey];
+const TRASHABLE: &[ItemType] =
+    &[ItemType::Login, ItemType::SecureNote, ItemType::Card, ItemType::SshKey];
 
 /// The item types whose content this client rewrites.
-const EDITABLE: &[ItemType] = &[ItemType::Login, ItemType::SecureNote];
+const EDITABLE: &[ItemType] = &[ItemType::Login, ItemType::SecureNote, ItemType::Card];
 
 /// As [`check_trashable`], for replacing the content of item `id`, which also refuses an
 /// item stored as a sealed blob. Whether the content reads back is for

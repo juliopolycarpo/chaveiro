@@ -11,6 +11,7 @@ use serde_json::Value;
 use zeroize::Zeroizing;
 
 use super::VaultError;
+use super::card::CardItem;
 use super::login::{CustomField, CustomValue, LoginItem, LoginUri, UriMatch};
 use super::note::NoteItem;
 use super::policy::{no_looser_than_default, policy_from_fields, policy_setting};
@@ -289,6 +290,16 @@ impl Vault {
         self.editable_content(id)
     }
 
+    /// The content of card `id` as [`crate::account::VaultWrite::UpdateCard`] takes it,
+    /// read back as [`Vault::login_item`] reads a login, the number and code in zeroizing
+    /// strings.
+    ///
+    /// # Errors
+    /// As [`Vault::login_item`], for a card.
+    pub fn card_item(&self, id: &str) -> Result<CardItem, VaultError> {
+        self.editable_content(id)
+    }
+
     /// The content of item `id`, of the type `T` is, as an update takes it.
     fn editable_content<T: EditableContent>(&self, id: &str) -> Result<T, VaultError> {
         let item = self
@@ -556,6 +567,45 @@ impl EditableContent for NoteItem {
         self.favorite = favorite;
         self.folder_id = folder_id;
     }
+}
+
+impl EditableContent for CardItem {
+    const ITEM_TYPE: ItemType = ItemType::Card;
+    const WORDS: &'static str = "a card";
+
+    fn from_view<S: FieldText>(view: &View<'_, S>, key: &SymmetricKey) -> Result<Self, String> {
+        let common = common_from_view(view, key)?;
+        let empty = TypeFields::default();
+        let data = view.data.unwrap_or(&empty);
+        let plain = |label: &str, value: Option<&S>| read_back_plain(key, label, value);
+        Ok(Self {
+            name: common.name,
+            notes: common.notes,
+            cardholder_name: plain("cardholder name", data.cardholder_name.as_ref())?,
+            brand: plain("card brand", data.brand.as_ref())?,
+            number: read_back(key, "card number", data.number.as_ref())?,
+            exp_month: plain("expiry month", data.exp_month.as_ref())?,
+            exp_year: plain("expiry year", data.exp_year.as_ref())?,
+            code: read_back(key, "card code", data.code.as_ref())?,
+            fields: common.fields,
+            favorite: false,
+            folder_id: None,
+        })
+    }
+
+    fn place(&mut self, favorite: bool, folder_id: Option<String>) {
+        self.favorite = favorite;
+        self.folder_id = folder_id;
+    }
+}
+
+/// As [`read_back`], for a text that is no secret.
+fn read_back_plain<S: FieldText>(
+    key: &SymmetricKey,
+    label: &str,
+    value: Option<&S>,
+) -> Result<Option<String>, String> {
+    Ok(read_back(key, label, value)?.map(|text| String::from(text.as_str())))
 }
 
 /// The parts every item type has, read back.

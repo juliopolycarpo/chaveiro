@@ -188,7 +188,7 @@ fn an_ssh_key_item_goes_to_the_trash_but_is_not_edited() {
     let edit = check_editable(vault, "ssh-1").unwrap_err().to_string();
     assert!(
         edit.ends_with(
-            "expected a login or secure note item (type 1 or 2) | received: a type 5 item"
+            "expected a login, secure note or card item (type 1, 2 or 3) | received: a type 5 item"
         ),
         "{edit}"
     );
@@ -742,6 +742,87 @@ fn an_update_of_one_type_is_refused_on_an_item_of_another() {
     let read = account.vault().unwrap().note_item(LOGIN_ID).unwrap_err().to_string();
     assert!(read.ends_with("expected a secure note (2) | received: type 1"), "{read}");
     assert_eq!(harness.server.requests().len(), 3, "nothing sent after the login");
+}
+
+const CARD_ID: &str = "0a1b2c3d-card-0001";
+const STORED_CARD_NUMBER: &str = "5555444433331111";
+
+/// A personal card with its own item key and a key in `card` this client does not know.
+fn stored_card(remote: &mut ServerAccount) -> (Value, SymmetricKey) {
+    let item_key = SymmetricKey::generate_aes256_cbc_hmac(&mut remote.rng);
+    let wrapped = item_key.wrap_with(&remote.user_key, &mut remote.rng).unwrap().to_string();
+    let mut encrypt = |text: &str| encrypt_field(&item_key, text, &mut remote.rng).unwrap();
+    let item = json!({
+        "id": CARD_ID, "type": 3, "organizationId": null, "folderId": null,
+        "key": wrapped, "name": encrypt("Work card"), "notes": null,
+        "favorite": false, "reprompt": 1, "revisionDate": REVISION, "deletedDate": null,
+        "passwordHistory": null, "fields": [],
+        "card": {
+            "cardholderName": encrypt("Ana Silva"), "brand": encrypt("Mastercard"),
+            "number": encrypt(STORED_CARD_NUMBER), "expMonth": encrypt("12"),
+            "expYear": encrypt("2029"), "code": null, "aFieldFromTheFuture": [1, 2],
+        },
+    });
+    (item, item_key)
+}
+
+#[test]
+fn a_card_is_created_with_every_field_encrypted() {
+    let harness = Harness::new("write-create-card");
+    let mut account = logged_in_with(&harness, &[]);
+    harness.server.expect(Method::Post, CIPHERS, 200, r#"{"id":"new-card-1"}"#).expect(
+        Method::Get,
+        SYNC,
+        200,
+        &sync_with(&harness.remote(), &[]),
+    );
+    let item = crate::model::card::tests::sample_card();
+
+    account.write(VaultWrite::CreateCard(&item)).unwrap();
+
+    let request = harness.server.requests()[3].clone();
+    let number = crate::model::card::tests::CARD_NUMBER;
+    assert_no_plaintext(&request.body, &[number, "Ana Silva", "2031", "call the bank"]);
+    let body = request.json();
+    assert_eq!(body["type"], 3, "(item type): expected a card");
+    let user_key = harness.remote().user_key.duplicate();
+    let item_key = crate::crypto::cipher::item_key(&user_key, body["key"].as_str()).unwrap();
+    assert_eq!(text(&item_key, &body["card"]["number"]), number);
+    assert_eq!(text(&item_key, &body["card"]["expMonth"]), "3");
+    assert_eq!(text(&item_key, &body["card"]["brand"]), "Visa");
+}
+
+#[test]
+fn a_card_update_starts_from_the_stored_card() {
+    let harness = Harness::new("write-update-card");
+    let (stored, item_key) = stored_card(&mut harness.remote.borrow_mut());
+    let mut account = logged_in_with(&harness, std::slice::from_ref(&stored));
+    let after = sync_with(&harness.remote(), std::slice::from_ref(&stored));
+    harness.server.expect(Method::Put, &format!("{CIPHERS}/{CARD_ID}"), 200, "{}").expect(
+        Method::Get,
+        SYNC,
+        200,
+        &after,
+    );
+    let mut item = account.vault().unwrap().card_item(CARD_ID).unwrap();
+    assert_eq!(item.number.as_deref().map(String::as_str), Some(STORED_CARD_NUMBER));
+    assert_eq!((item.brand.as_deref(), item.code.as_ref()), (Some("Mastercard"), None));
+    item.code = Some(Zeroizing::new("123".into()));
+    item.exp_year = Some("2030".into());
+
+    account.write(VaultWrite::UpdateCard { id: CARD_ID, item: &item }).unwrap();
+
+    let request = harness.server.requests()[3].clone();
+    assert_no_plaintext(&request.body, &[STORED_CARD_NUMBER, "Ana Silva", "2030"]);
+    let body = request.json();
+    let card = &body["card"];
+    assert_eq!(card["aFieldFromTheFuture"], json!([1, 2]), "(card): expected the unknown key");
+    assert_eq!(text(&item_key, &card["code"]), "123");
+    assert_eq!(text(&item_key, &card["expYear"]), "2030");
+    assert_eq!(text(&item_key, &card["number"]), STORED_CARD_NUMBER);
+    assert_eq!(body["reprompt"], 1);
+    assert!(body["passwordHistory"].is_null(), "(history): expected none | {body}");
+    assert!(card.get("passwordRevisionDate").is_none(), "{card}");
 }
 
 #[test]

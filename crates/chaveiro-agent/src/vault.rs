@@ -2282,9 +2282,13 @@ pub(crate) mod tests {
                         "(vault write): expected a login item | received: {id}"
                     )));
                 }
-                VaultWrite::CreateNote(_) | VaultWrite::UpdateNote { .. } => {
+                VaultWrite::CreateNote(_)
+                | VaultWrite::UpdateNote { .. }
+                | VaultWrite::CreateCard(_)
+                | VaultWrite::UpdateCard { .. } => {
                     return Err(WriteError::Refused(
-                        "(vault write): expected a login or SSH key write | received: a note"
+                        "(vault write): expected a login or SSH key write | received: another \
+                         type"
                             .into(),
                     ));
                 }

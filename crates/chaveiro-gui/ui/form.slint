@@ -201,10 +201,16 @@ export component CustomFields inherits VerticalLayout {
         title: "CUSTOM FIELDS";
         note: App.form-editing ? "A field the item has keeps its name and kind; type a value, or pick On or Off, to replace it." : "";
 
-        for field[index] in App.form-custom: CustomLine {
-            field: field;
-            index: index;
-            enabled: root.enabled;
+        // Wider apart than the lines of one field, so a caption reads as its own field's
+        // and not as a label of the next.
+        VerticalLayout {
+            spacing: Theme.gap-medium;
+
+            for field[index] in App.form-custom: CustomLine {
+                field: field;
+                index: index;
+                enabled: root.enabled;
+            }
         }
 
         HorizontalLayout {

@@ -24,6 +24,7 @@ use chaveiro_gui::clipboard::SystemClipboard;
 use chaveiro_gui::daemon::{ControlDaemon, Daemon, Withdrawal};
 use chaveiro_gui::fields::FieldLook;
 use chaveiro_gui::fixture::FixtureDaemon;
+use chaveiro_gui::key_creator::{KeyCreatorView, NewKeyEdit};
 use chaveiro_gui::login_editor::{LoginEdit, LoginEditorView, SecretSlot};
 use chaveiro_gui::model::{self, AppModel, Effect, Section};
 use chaveiro_gui::policy_editor::{ChoiceView, PolicyEdit, PolicyEditorView};
@@ -227,6 +228,9 @@ fn connect_login_actions(actions: &Actions<'_>) {
         edit(LoginEdit::typed(&what, index, text.to_string()));
     });
     actions.on_form_toggle(move |what, index, on| edit(LoginEdit::toggled(&what, index, on)));
+    actions.on_form_choose(move |what, index, choice| {
+        edit(LoginEdit::chosen(&what, index, choice));
+    });
     actions.on_form_add(move |what| edit(LoginEdit::row(&what, None)));
     actions.on_form_remove(move |what, index| edit(LoginEdit::row(&what, Some(index))));
     actions.on_form_clear(move |what| edit(SecretSlot::named(&what).map(LoginEdit::ClearSecret)));
@@ -237,6 +241,43 @@ fn connect_login_actions(actions: &Actions<'_>) {
     actions.on_form_save(|| with_shell(|shell| shell.update(|model, _| model.save_login())));
     actions.on_form_cancel(|| {
         with_shell(|shell| shell.update(|model, _| model.close_login_editor()));
+    });
+}
+
+/// The form of a new SSH key. Its policy goes through the policy editor's callbacks.
+fn connect_new_key_actions(actions: &Actions<'_>) {
+    let edit = |edit: Option<NewKeyEdit>| {
+        if let Some(edit) = edit {
+            with_shell(|shell| {
+                shell.update(|model, _| {
+                    model.edit_new_key(edit);
+                    Vec::new()
+                })
+            });
+        }
+    };
+    actions.on_new_key(|| {
+        with_shell(|shell| {
+            shell.update(|model, _| {
+                model.open_key_creator();
+                Vec::new()
+            })
+        })
+    });
+    actions
+        .on_newkey_choose(move |index| edit(usize::try_from(index).ok().map(NewKeyEdit::Source)));
+    actions.on_newkey_text(move |what, text| edit(NewKeyEdit::typed(&what, text.to_string())));
+    actions.on_newkey_save(|| with_shell(|shell| shell.update(|model, _| model.save_new_key())));
+    actions.on_newkey_cancel(|| {
+        with_shell(|shell| shell.update(|model, _| model.close_key_creator()));
+    });
+    actions.on_newkey_copy(|| {
+        with_shell(|shell| {
+            shell.update(|model, now| {
+                model.copy_created_key(now);
+                Vec::new()
+            })
+        })
     });
 }
 
@@ -369,6 +410,7 @@ fn connect_actions(window: &AppWindow) {
         })
     });
     connect_login_actions(&actions);
+    connect_new_key_actions(&actions);
     actions.on_activity_search(|text| {
         with_shell(|shell| {
             shell.update(|model, _| {
@@ -466,6 +508,8 @@ struct Shell {
     editor: EditorRows,
     /// The lists of the login form, kept for the same reason.
     login_form: LoginFormRows,
+    /// The list of the new key's form, kept for the same reason.
+    new_key: NewKeyRows,
     /// The window was closed; the process waits for the clipboard to be cleared.
     closing: Cell<bool>,
     /// Whether the window has a tray icon, and so whether closing hides it there.
@@ -504,6 +548,7 @@ impl Shell {
             activity_facts: Rc::new(VecModel::default()),
             editor: EditorRows::default(),
             login_form: LoginFormRows::default(),
+            new_key: NewKeyRows::default(),
             closing: Cell::new(false),
             presence: Cell::new(TrayPresence::Off),
             tray: RefCell::new(None),
@@ -582,6 +627,7 @@ impl Shell {
         ));
         self.editor.attach(&app);
         self.login_form.attach(&app);
+        self.new_key.attach(&app);
     }
 
     /// Runs `change` on the model, carries out what it asks for, and shows the result.
@@ -853,7 +899,16 @@ impl Shell {
         app.set_any_key_unlocked(keys.any_unlocked);
         app.set_any_key_unlocking(keys.any_unlocking);
         app.set_any_key_can_unlock(keys.any_can_unlock);
-        self.editor.show(&app, keys.editor.as_ref());
+        // The new key's policy shows in the same controls, on no key's card.
+        let editor = match (&keys.editor, &keys.creator) {
+            (Some((index, view)), _) => Some((count(*index), view)),
+            (None, Some(creator)) => Some((-1, &creator.policy)),
+            (None, None) => None,
+        };
+        self.editor.show(&app, editor);
+        app.set_newkey_can_open(keys.can_create);
+        app.set_newkey_blocked(keys.create_blocked.as_str().into());
+        self.new_key.show(&app, keys.creator.as_ref());
 
         let activity = &view.activity;
         app.set_activity_screen(match activity.screen {
@@ -1046,8 +1101,9 @@ impl EditorRows {
         ));
     }
 
-    /// Shows `editor`, open on the key at its index, or no editor.
-    fn show(&self, app: &App<'_>, editor: Option<&(usize, PolicyEditorView)>) {
+    /// Shows `editor`, open on the key at its index (-1 for the new key's policy), or no
+    /// editor.
+    fn show(&self, app: &App<'_>, editor: Option<(i32, &PolicyEditorView)>) {
         let Some((index, view)) = editor else {
             app.set_editor_key(-1);
             // The cards read these: a closed editor waits for nothing.
@@ -1055,7 +1111,7 @@ impl EditorRows {
             app.set_editor_can_save(false);
             return;
         };
-        app.set_editor_key(count(*index));
+        app.set_editor_key(index);
         let choices = |choices: &[ChoiceView]| choices.iter().map(choice).collect();
         sync_rows(&self.gates, choices(&view.gates));
         app.set_editor_gate_note(
@@ -1110,7 +1166,73 @@ impl EditorRows {
 struct LoginFormRows {
     uris: Rc<VecModel<SharedString>>,
     custom: Rc<VecModel<ui::CustomRow>>,
+    /// The kinds and the checkbox states of each custom field, by row. The same lists
+    /// stay from one frame to the next, changed in place, so a row whose choice changed
+    /// keeps its segments, and the one with the keyboard keeps it.
+    custom_choices: RefCell<Vec<(ChoiceRows, ChoiceRows)>>,
     classes: Rc<VecModel<ui::Choice>>,
+}
+
+type ChoiceRows = Rc<VecModel<ui::Choice>>;
+
+/// The list of the new key's form.
+#[derive(Default)]
+struct NewKeyRows {
+    sources: Rc<VecModel<ui::Choice>>,
+}
+
+impl NewKeyRows {
+    fn attach(&self, app: &App<'_>) {
+        app.set_newkey_sources(ModelRc::from(
+            Rc::clone(&self.sources) as Rc<dyn Model<Data = ui::Choice>>
+        ));
+    }
+
+    /// Shows `form`, or none. The passphrase property is emptied as soon as the model
+    /// lets go of it: once sent, and when the form closes.
+    fn show(&self, app: &App<'_>, form: Option<&KeyCreatorView>) {
+        let Some(form) = form else {
+            if app.get_newkey_open() {
+                app.set_newkey_open(false);
+                app.set_newkey_passphrase(SharedString::new());
+                app.set_newkey_name(SharedString::new());
+                app.set_newkey_path(SharedString::new());
+                app.set_newkey_created(false);
+            }
+            app.set_newkey_waiting(false);
+            return;
+        };
+        app.set_newkey_open(true);
+        sync_rows(&self.sources, form.sources.iter().map(choice).collect());
+        app.set_newkey_import(form.import);
+        // Typed text is written back only when it differs, so the caret stays put.
+        if app.get_newkey_name() != form.name.as_str() {
+            app.set_newkey_name(form.name.as_str().into());
+        }
+        if app.get_newkey_path() != form.path.as_str() {
+            app.set_newkey_path(form.path.as_str().into());
+        }
+        if app.get_newkey_passphrase() != form.passphrase.as_str() {
+            app.set_newkey_passphrase(form.passphrase.as_str().into());
+        }
+        app.set_newkey_name_placeholder(form.name_placeholder.as_str().into());
+        app.set_newkey_path_placeholder(form.path_placeholder.as_str().into());
+        app.set_newkey_problems(form.problems.as_str().into());
+        app.set_newkey_summary(form.summary.as_str().into());
+        app.set_newkey_can_save(form.can_save);
+        app.set_newkey_waiting(form.waiting);
+        let (outcome_tone, outcome) = form.outcome.clone().unwrap_or_default();
+        app.set_newkey_outcome(outcome.into());
+        app.set_newkey_outcome_tone(tone(outcome_tone));
+        app.set_newkey_created(form.created.is_some());
+        if let Some(created) = &form.created {
+            app.set_newkey_created_title(created.title.as_str().into());
+            app.set_newkey_authorized_key(created.authorized_key.as_str().into());
+            app.set_newkey_fingerprint(created.fingerprint.as_str().into());
+            app.set_newkey_served(created.served.as_str().into());
+            app.set_newkey_served_tone(tone(created.served_tone));
+        }
+    }
 }
 
 impl LoginFormRows {
@@ -1159,19 +1281,35 @@ impl LoginFormRows {
         write_back(app.get_form_totp(), totp, &|text| app.set_form_totp(text));
         write_back(app.get_form_notes(), notes, &|text| app.set_form_notes(text));
         sync_rows(&self.uris, form.uris.iter().map(|uri| uri.as_str().into()).collect());
-        sync_rows(
-            &self.custom,
+        let rows = {
+            let mut lists = self.custom_choices.borrow_mut();
+            lists.resize_with(form.custom.len(), Default::default);
             form.custom
                 .iter()
-                .map(|field| ui::CustomRow {
-                    name: field.name.as_str().into(),
-                    value: field.value.as_str().into(),
-                    placeholder: field.placeholder.as_str().into(),
-                    existing: field.existing,
-                    hidden: field.hidden,
+                .zip(lists.iter())
+                .map(|(field, (kinds, states))| {
+                    sync_rows(kinds, field.kinds.iter().map(choice).collect());
+                    sync_rows(states, field.states.iter().map(choice).collect());
+                    ui::CustomRow {
+                        name: field.name.as_str().into(),
+                        value: field.value.as_str().into(),
+                        placeholder: field.placeholder.as_str().into(),
+                        existing: field.existing,
+                        hidden: field.hidden,
+                        kind_label: field.kind_label.as_str().into(),
+                        kinds: ModelRc::from(
+                            Rc::clone(kinds) as Rc<dyn Model<Data = ui::Choice>>
+                        ),
+                        checkbox: field.checkbox,
+                        states: ModelRc::from(
+                            Rc::clone(states) as Rc<dyn Model<Data = ui::Choice>>
+                        ),
+                        read_only: field.read_only,
+                    }
                 })
-                .collect(),
-        );
+                .collect()
+        };
+        sync_rows(&self.custom, rows);
         sync_rows(&self.classes, form.generator_classes.iter().map(choice).collect());
         let [password, totp, notes] = &form.secret_placeholders;
         app.set_form_password_placeholder(password.as_str().into());

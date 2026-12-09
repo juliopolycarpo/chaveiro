@@ -360,6 +360,8 @@ pub enum WriteKind {
     Save,
     /// A move to the trash.
     Trash,
+    /// A new SSH key, generated or imported.
+    NewKey,
 }
 
 /// What a write that did not go through means, and what to do: the tone to show it in and
@@ -369,15 +371,18 @@ pub fn write_failure_words(kind: WriteKind, error: &DaemonError) -> (Tone, Strin
     let not_done = match kind {
         WriteKind::Save => "Not saved",
         WriteKind::Trash => "Not moved to the trash",
+        WriteKind::NewKey => "Not created",
     };
     let again = match kind {
         WriteKind::Save => "save again",
         WriteKind::Trash => "try again",
+        WriteKind::NewKey => "create it again",
     };
     let DaemonError::Refused(refusal) = error else {
         let doing = match kind {
             WriteKind::Save => "save",
             WriteKind::Trash => "move it to the trash",
+            WriteKind::NewKey => "create the key",
         };
         return (Tone::Danger, refusal_words(doing, error));
     };
@@ -527,6 +532,18 @@ mod tests {
                 DaemonError::NotRunning { endpoint: "e".into() },
                 Tone::Danger,
                 "agent is not running",
+            ),
+            (
+                WriteKind::NewKey,
+                refused(ErrorCode::NotApproved, Some("user-denied")),
+                Tone::Neutral,
+                "Not created: denied in the dialog.",
+            ),
+            (
+                WriteKind::NewKey,
+                DaemonError::Failed("(key file k): no such file".into()),
+                Tone::Danger,
+                "Could not create the key: (key file k): no such file",
             ),
         ];
         for (kind, error, tone, words) in cases {

@@ -24,9 +24,14 @@ export global EditorKeys {
 }
 
 // One segment of a segmented choice. It takes the keyboard: Space picks it.
-component Segment inherits Rectangle {
+export component Segment inherits Rectangle {
     in property <Choice> choice;
     callback picked();
+
+    // Gives it the keyboard, for a form that opens on it.
+    public function take-focus() {
+        focus.focus();
+    }
 
     height: 28px;
     min-width: 56px;
@@ -224,6 +229,9 @@ export component EditorCheck inherits Rectangle {
 }
 
 export component PolicyEditor inherits Rectangle {
+    // Opened on its own under a key's card: it takes the keyboard and brings itself into
+    // sight. Inside the form of a new key, the form does both.
+    in property <bool> standalone: true;
     border-radius: Theme.radius;
     background: Theme.surface;
     border-width: 1px;
@@ -237,7 +245,7 @@ export component PolicyEditor inherits Rectangle {
 
     // The view scrolls to the editor once it has its size: its first line to the top of the
     // view when it is taller than the view, the whole of it when it fits.
-    property <bool> revealed;
+    property <bool> revealed: !root.standalone;
     changed height => {
         if (!root.revealed && root.height > 0px) {
             root.revealed = true;
@@ -248,7 +256,9 @@ export component PolicyEditor inherits Rectangle {
 
     init => {
         EditorKeys.typing = false;
-        scope.focus();
+        if (root.standalone) {
+            scope.focus();
+        }
     }
 
     // Takes the keyboard when the editor opens. It handles no key itself: the keys pane

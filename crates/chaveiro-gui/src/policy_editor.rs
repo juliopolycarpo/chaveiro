@@ -13,7 +13,7 @@ use std::str::FromStr;
 
 use chaveiro_core::policy::{Gate, KeyPolicy, OriginRule, Retention};
 use chaveiro_core::policy_change::{PolicyChange, PolicySetting, PolicyText, policy_changes};
-use chaveiro_proto::{SshKey, SshKeyPolicy, SshKeySource};
+use chaveiro_proto::{SshKey, SshKeyPolicy, SshKeySource, VaultSshKeyPolicy};
 
 /// The retention presets, in the order the editor offers them; one more choice is a
 /// duration the user types.
@@ -179,9 +179,78 @@ pub struct PolicyEditor {
     gui_only: bool,
     burst: bool,
     phase: EditorPhase,
+    /// The policy of a key not made yet: it starts from the vault default, and keeping
+    /// that default is a choice like any other.
+    new_key: bool,
+}
+
+/// A policy as the control channel writes it: values in configuration syntax.
+fn wire_policy(policy: &KeyPolicy) -> SshKeyPolicy {
+    SshKeyPolicy {
+        gate: policy.gate.to_string(),
+        retain: policy.retain.to_string(),
+        max_retain: policy.max_retain.to_string(),
+        relock_on: policy.relock_on.iter().map(ToString::to_string).collect(),
+        origins: policy.origins.iter().map(ToString::to_string).collect(),
+        gui_only: gui_only(policy),
+        burst: policy.burst,
+    }
 }
 
 impl PolicyEditor {
+    /// An editor for the policy of a new vault key, with the vault default chosen: what
+    /// the agent gives a key item that names no setting.
+    #[must_use]
+    pub fn for_new_key() -> Self {
+        let original = KeyPolicy::vault_default();
+        let policy = wire_policy(&original);
+        Self {
+            key: String::new(),
+            vault: true,
+            original,
+            ceiling: None,
+            gate: policy.gate,
+            retain: Duration::of(&policy.retain),
+            max_retain: Duration::of(&policy.max_retain),
+            relock: policy.relock_on,
+            origins: policy.origins,
+            origin_text: String::new(),
+            gui_only: policy.gui_only,
+            burst: policy.burst,
+            phase: EditorPhase::Editing,
+            new_key: true,
+        }
+    }
+
+    /// The settings of a new key's policy that differ from the vault default, as the
+    /// request carries them, or what is wrong with the draft.
+    ///
+    /// # Errors
+    ///
+    /// The draft's problems, one per line, as the editor shows them.
+    pub fn new_key_policy(&self) -> Result<VaultSshKeyPolicy, Vec<String>> {
+        self.checked()?;
+        let default = wire_policy(&KeyPolicy::vault_default());
+        let draft = self.draft();
+        let differs = |draft: &str, default: &str| (draft != default).then(|| draft.to_owned());
+        Ok(VaultSshKeyPolicy {
+            gate: differs(&draft.gate, &default.gate),
+            retain: differs(&draft.retain, &default.retain),
+            max_retain: differs(&draft.max_retain, &default.max_retain),
+            relock_on: (draft.relock_on != default.relock_on).then_some(draft.relock_on),
+            origins: (draft.origins != default.origins).then_some(draft.origins),
+            prompt: (draft.gui_only != default.gui_only)
+                .then(|| if draft.gui_only { "gui-only" } else { "any" }.to_owned()),
+            burst: (draft.burst != default.burst).then_some(draft.burst),
+        })
+    }
+
+    /// Holds the draft while the new key it belongs to waits for the agent's dialog, or
+    /// lets it be edited again.
+    pub fn hold(&mut self, waiting: bool) {
+        self.phase = if waiting { EditorPhase::Waiting } else { EditorPhase::Editing };
+    }
+
     /// An editor for `key`, or `None` when its agent cannot edit policies or the key's
     /// policy is blocked, such as a vault key while the vault is locked.
     #[must_use]
@@ -207,6 +276,7 @@ impl PolicyEditor {
             gui_only: policy.gui_only,
             burst: policy.burst,
             phase: EditorPhase::Editing,
+            new_key: false,
         })
     }
 
@@ -454,7 +524,8 @@ impl PolicyEditor {
         let (summary, problems, can_save) = match self.checked() {
             Ok(changes) => {
                 let lines: Vec<SummaryLine> = changes.iter().map(summary_line).collect();
-                let can_save = !lines.is_empty();
+                // A new key may keep the vault default: no change is still a policy.
+                let can_save = !lines.is_empty() || self.new_key;
                 (lines, String::new(), can_save)
             }
             Err(problems) => (Vec::new(), problems.join("\n"), false),

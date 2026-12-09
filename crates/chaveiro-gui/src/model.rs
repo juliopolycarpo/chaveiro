@@ -18,7 +18,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use chaveiro_proto::{
     DaemonStatus, ErrorCode, Event as DaemonEvent, PasswordRules, Response, SecretText, SshKey,
     SshKeySource, SshKeyState, VaultChange, VaultFieldValue, VaultItem, VaultItemType, VaultState,
-    VaultStatus, VaultWritten,
+    VaultStatus, VaultWritten, capability,
 };
 
 use crate::activity::{ActivityFilter, ActivityLog};
@@ -26,6 +26,7 @@ use crate::catalog::{Catalog, FolderFilter};
 use crate::clipboard::{CLEAR_AFTER, ClearOutcome, ClipboardWatch, SecretClipboard};
 use crate::daemon::DaemonError;
 use crate::fields::{FieldLook, FieldSource, FieldSpec, fields_of, item_type_words};
+use crate::key_creator::{KeyCreator, NewKeyEdit};
 use crate::login_editor::{LoginEdit, LoginEditor};
 use crate::policy_editor::{EditorPhase, PolicyEdit, PolicyEditor};
 use crate::view::{
@@ -183,14 +184,15 @@ struct FieldRequest {
     purpose: FieldPurpose,
 }
 
-/// Whether the agent can write to the vault. The window asks once per connection with a
-/// password generated and thrown away, the one write request that needs no dialog: an
-/// agent older than writes does not know it.
+/// Whether the agent can write to the vault. Its status lists what it supports; an agent
+/// older than that list says nothing, and the buttons stay on until a write comes back
+/// as a request it does not know.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Writes {
-    /// Not asked yet.
+    /// Not said: an agent older than the list of what it supports.
     Unknown,
-    /// Asked; the answer is on its way. The buttons stay on meanwhile.
+    /// Not said, and the window asked: a throwaway generated password tells whether the
+    /// agent knows the requests that came with writes.
     Checking,
     /// It writes.
     Supported,
@@ -211,6 +213,35 @@ struct Trashing {
 /// What the window says of an agent older than writes.
 const WRITES_UNSUPPORTED: &str = "This agent is older than the window and cannot change the \
      vault. Restart it with the new version to create and edit logins here.";
+
+/// Why a write is off.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum WriteBlock {
+    /// The agent is older than writes.
+    Unsupported,
+    /// An older agent is being asked whether it writes; the answer comes at once.
+    Checking,
+    /// The window changes logins only.
+    NotALogin,
+    /// The item did not decrypt.
+    Unreadable,
+    /// The agent refuses it, for this reason.
+    Refused(String),
+}
+
+impl WriteBlock {
+    /// The words of a block that is not the agent's own reason.
+    const fn words(&self) -> &'static str {
+        match self {
+            Self::Unsupported => WRITES_UNSUPPORTED,
+            Self::NotALogin => {
+                "Only logins can be changed here; change other kinds in the web vault."
+            }
+            Self::Unreadable => "This item could not be read; change it in the web vault.",
+            Self::Refused(_) | Self::Checking => "",
+        }
+    }
+}
 
 /// The window's state. See the [module documentation](self).
 pub struct AppModel {
@@ -252,6 +283,12 @@ pub struct AppModel {
     key_unlocking: Option<String>,
     /// The policy editor, open on one key.
     policy_editor: Option<PolicyEditor>,
+
+    /// The form of a new SSH key. It and the policy editor share the window's editor
+    /// controls, so one closes when the other opens.
+    key_creator: Option<KeyCreator>,
+    /// The agent is older than new SSH keys: a Create came back unknown.
+    key_creation_unsupported: bool,
 
     /// The login form, open on a new login or on one item.
     login_editor: Option<LoginEditor>,
@@ -305,6 +342,8 @@ impl AppModel {
             keys_notice: None,
             key_unlocking: None,
             policy_editor: None,
+            key_creator: None,
+            key_creation_unsupported: false,
             login_editor: None,
             writes: Writes::Unknown,
             write_refusals: HashMap::new(),
@@ -401,6 +440,7 @@ impl AppModel {
                     self.connection = Connection::Down(error);
                     // The agent that comes back may be another version.
                     self.writes = Writes::Unknown;
+                    self.key_creation_unsupported = false;
                     self.forget_vault();
                     self.keys.clear();
                     self.close_editor_of_a_key_gone();
@@ -477,6 +517,12 @@ impl AppModel {
             self.close_editor_of_a_key_gone();
         }
         let vault = status.vault.clone();
+        // What the agent lists settles whether it writes; without a list, what a write
+        // learned stays.
+        if let Some(listed) = &status.capabilities {
+            let writes = listed.iter().any(|name| name == "vault-create-login");
+            self.writes = if writes { Writes::Supported } else { Writes::Unsupported };
+        }
         self.status = Some(status);
         if let Some(vault) = vault.as_ref().filter(|vault| vault.state == VaultState::LoggedOut)
             && reports_settings(vault)
@@ -489,6 +535,7 @@ impl AppModel {
             return Vec::new();
         };
         self.ask_email = false;
+        let mut effects = self.check_writes_if_due();
         // Fetch the items once per unlock, and again after a sync the daemon did by itself:
         // the copy on the device is younger than the one the items came from.
         let resynced = match (vault.synced_seconds_ago, self.items_synced_seconds_ago) {
@@ -501,12 +548,31 @@ impl AppModel {
             self.items_loading = true;
             self.items_stale = false;
             self.items_synced_seconds_ago = vault.synced_seconds_ago;
-            return vec![Effect::Run(Job::FetchItems)];
+            effects.push(Effect::Run(Job::FetchItems));
+            return effects;
         }
         if let Some(seconds) = vault.synced_seconds_ago {
             self.items_synced_seconds_ago = Some(seconds);
         }
-        Vec::new()
+        effects
+    }
+
+    /// An agent older than the list of what it supports is asked once per connection, with
+    /// a throwaway generated password, whether it knows the requests that came with writes:
+    /// the window then never offers a write that fails only after a form is filled in.
+    fn check_writes_if_due(&mut self) -> Vec<Effect> {
+        if self.writes != Writes::Unknown || self.capable("vault-create-login").is_some() {
+            return Vec::new();
+        }
+        self.writes = Writes::Checking;
+        vec![Effect::Run(Job::GeneratePassword { rules: PasswordRules::default(), asked: 0 })]
+    }
+
+    /// Whether the items list why the agent would refuse to write each one. An agent that
+    /// lists what it supports came after those reasons; for an older one, a refusal
+    /// teaches them.
+    fn lists_refusals(&self) -> bool {
+        self.capable("vault-create-login").is_some()
     }
 
     /// The vault is out of reach: every item and every shown secret goes.
@@ -522,6 +588,7 @@ impl AppModel {
         self.fields.clear();
         self.totp_refreshing_since = None;
         self.close_idle_login_editor();
+        self.close_idle_key_creator();
         self.select_after_fetch = None;
     }
 
@@ -551,8 +618,7 @@ impl AppModel {
                         self.items_problem = Some(words::refusal_words("list the items", &error))
                     }
                 }
-                // Once the items show, the window learns whether it may offer writes.
-                self.check_writes_if_due()
+                Vec::new()
             }
             Job::Login { .. } | Job::Unlock | Job::Lock | Job::Sync => {
                 self.vault_finished(&job, outcome, now)
@@ -594,6 +660,7 @@ impl AppModel {
                 Vec::new()
             }
             Job::WriteLogin { write, what } => self.write_finished(write, &what, outcome, now),
+            Job::CreateSshKey { write, .. } => self.key_created(write, outcome, now),
         }
     }
 
@@ -720,10 +787,13 @@ impl AppModel {
     /// Opens the policy editor on the key at `index`, closing any other one that is not
     /// waiting for the dialog. Nothing opens for a key whose agent cannot edit policies.
     pub fn open_policy_editor(&mut self, index: usize) {
-        if self.policy_saving() {
+        if self.policy_saving() || self.key_creator_waiting() {
             return;
         }
         self.policy_editor = self.keys.get(index).and_then(PolicyEditor::open);
+        if self.policy_editor.is_some() {
+            self.key_creator = None;
+        }
     }
 
     /// The editor's save waits for the daemon's dialog.
@@ -731,9 +801,12 @@ impl AppModel {
         self.policy_editor.as_ref().is_some_and(|editor| editor.phase() == &EditorPhase::Waiting)
     }
 
-    /// Takes in a change the user made in the policy editor.
+    /// Takes in a change the user made in the policy editor, or in the policy of the new
+    /// key: both use the same controls.
     pub fn edit_policy(&mut self, edit: PolicyEdit) {
-        if let Some(editor) = &mut self.policy_editor {
+        if let Some(creator) = &mut self.key_creator {
+            creator.apply(NewKeyEdit::Policy(edit));
+        } else if let Some(editor) = &mut self.policy_editor {
             editor.apply(edit);
         }
     }
@@ -749,6 +822,10 @@ impl AppModel {
     /// Sends the editor's draft to the daemon, which asks in its own dialog and writes the
     /// configuration. The window waits as long as the dialog is up, with no timer of its own.
     pub fn save_policy(&mut self) -> Vec<Effect> {
+        // Enter in a policy field of the new key's form creates the key.
+        if self.key_creator.is_some() {
+            return self.save_new_key();
+        }
         let Some(editor) = &mut self.policy_editor else { return Vec::new() };
         let Some(policy) = editor.save() else { return Vec::new() };
         self.keys_notice = None;
@@ -813,6 +890,117 @@ impl AppModel {
         }
     }
 
+    // New SSH keys.
+
+    /// Why a new key cannot be made from the window now; `None` when it can.
+    fn key_creation_block(&self) -> Option<&'static str> {
+        if self.key_creation_unsupported
+            || self.writes == Writes::Unsupported
+            || self.capable("vault-create-ssh-key") == Some(false)
+        {
+            return Some(
+                "This agent is older than the window and cannot create SSH keys. Restart it \
+                 with the new version to create or import one here.",
+            );
+        }
+        match self.vault().map(|vault| vault.state) {
+            Some(VaultState::Unlocked) => None,
+            Some(_) => Some("Unlock the vault to create or import an SSH key."),
+            None => Some("New keys go to the vault, and the agent has none configured."),
+        }
+    }
+
+    /// Opens the form of a new key, closing the policy editor unless its save waits for
+    /// the dialog.
+    pub fn open_key_creator(&mut self) {
+        if self.key_creator.is_some() || self.policy_saving() || self.key_creation_block().is_some()
+        {
+            return;
+        }
+        self.policy_editor = None;
+        // An agent that does not list it would refuse the key file as malformed.
+        let imports_files = self.capable(capability::IMPORT_KEY_FILE) == Some(true);
+        self.key_creator = Some(KeyCreator::new().importing_files(imports_files));
+    }
+
+    /// The new key's Create waits for the daemon's dialog.
+    fn key_creator_waiting(&self) -> bool {
+        self.key_creator.as_ref().is_some_and(|creator| creator.waiting_write().is_some())
+    }
+
+    /// Takes in a change the user made in the form of a new key.
+    pub fn edit_new_key(&mut self, edit: NewKeyEdit) {
+        if let Some(creator) = &mut self.key_creator {
+            creator.apply(edit);
+        }
+    }
+
+    /// Sends the new key to the agent, which asks in its dialog; the form waits as long as
+    /// it does, and can withdraw the request meanwhile.
+    pub fn save_new_key(&mut self) -> Vec<Effect> {
+        let write = self.requests_made + 1;
+        let Some(key) = self.key_creator.as_mut().and_then(|creator| creator.save(write)) else {
+            return Vec::new();
+        };
+        self.requests_made = write;
+        self.keys_notice = None;
+        vec![Effect::Run(Job::CreateSshKey { write, key: Box::new(key) })]
+    }
+
+    /// Escape or Cancel in the form of a new key: closes it and wipes the draft, or, while
+    /// the dialog is up, withdraws the request and keeps the form.
+    pub fn close_key_creator(&mut self) -> Vec<Effect> {
+        if let Some(creator) = &mut self.key_creator
+            && let Some(write) = creator.waiting_write()
+        {
+            creator.withdrawn();
+            return vec![Effect::Withdraw(write)];
+        }
+        self.key_creator = None;
+        Vec::new()
+    }
+
+    /// Closes the form of a new key unless its Create waits for the dialog, whose answer
+    /// decides.
+    fn close_idle_key_creator(&mut self) {
+        if !self.key_creator_waiting() {
+            self.key_creator = None;
+        }
+    }
+
+    fn key_created(
+        &mut self,
+        write: u64,
+        outcome: Result<Response, DaemonError>,
+        now: Instant,
+    ) -> Vec<Effect> {
+        if matches!(
+            &outcome,
+            Err(DaemonError::Refused(refusal)) if refusal.code == ErrorCode::UnknownRequest
+        ) {
+            self.key_creation_unsupported = true;
+        }
+        let created = match outcome {
+            Ok(Response::VaultSshKeyCreated(created)) => {
+                // Said here too: a Create withdrawn a moment after its approval still made
+                // the key, and its form no longer waits for it.
+                let text = format!("Created {}.", created.item);
+                self.keys_notice = Some(Notice::passing(Tone::Good, text, now));
+                Ok(created)
+            }
+            Ok(_) => Err(DaemonError::Failed("the agent answered with something else".to_owned())),
+            Err(error) => Err(error),
+        };
+        if let Some(creator) =
+            self.key_creator.as_mut().filter(|creator| creator.waiting_write() == Some(write))
+        {
+            creator.finished(created);
+        }
+        // The key list and the vault's items change.
+        self.items_stale = true;
+        vec![Effect::PollNow]
+    }
+
     /// Unlocks the key at `index` of the key list. The daemon asks for its secret in its
     /// dialog; the window waits without a timer of its own.
     pub fn unlock_key(&mut self, index: usize) -> Vec<Effect> {
@@ -828,14 +1016,11 @@ impl AppModel {
 
     // Writes to the vault.
 
-    /// Asks once per connection, once the items of an unlocked vault came, whether the
-    /// agent writes.
-    fn check_writes_if_due(&mut self) -> Vec<Effect> {
-        if self.writes != Writes::Unknown || !self.unlocked() {
-            return Vec::new();
-        }
-        self.writes = Writes::Checking;
-        vec![Effect::Run(Job::GeneratePassword { rules: PasswordRules::default(), asked: 0 })]
+    /// Whether the agent lists `name`, a request or a [`capability`], among what it
+    /// supports; `None` from an agent older than that list.
+    fn capable(&self, name: &str) -> Option<bool> {
+        let listed = self.status.as_ref()?.capabilities.as_ref()?;
+        Some(listed.iter().any(|held| held == name))
     }
 
     const fn next_request(&mut self) -> u64 {
@@ -843,19 +1028,22 @@ impl AppModel {
         self.requests_made
     }
 
-    /// The answer to a generator request: the check of writes, or the form's password.
+    /// The answer to a generator request: the form's password.
     fn generated(&mut self, asked: u64, outcome: Result<Response, DaemonError>) {
         let unsupported = matches!(
             &outcome,
             Err(DaemonError::Refused(refusal)) if refusal.code == ErrorCode::UnknownRequest
         );
-        if asked == 0 {
-            // Another failure says nothing of writes: a save will say what it is.
-            self.writes = if unsupported { Writes::Unsupported } else { Writes::Supported };
-            return;
-        }
         if unsupported {
             self.writes = Writes::Unsupported;
+        }
+        // The check of an older agent: asked 0, which no form's generator uses.
+        if asked == 0 {
+            if self.writes == Writes::Checking {
+                // Any other failure says nothing of writes: they stay offered.
+                self.writes = Writes::Supported;
+            }
+            return;
         }
         let Some(editor) = &mut self.login_editor else { return };
         match outcome {
@@ -874,28 +1062,62 @@ impl AppModel {
         }
     }
 
-    /// Why `item` cannot be changed from this window, or nothing at all when `item` is
-    /// `None`; `None` when it can.
-    fn write_block(&self, item: Option<&VaultItem>) -> Option<String> {
-        if self.writes == Writes::Unsupported {
-            return Some(WRITES_UNSUPPORTED.to_owned());
+    /// Why `item` cannot be edited (or, with `trash`, moved to the trash) from this window,
+    /// or nothing at all when `item` is `None`; `None` when it can.
+    fn write_block(&self, item: Option<&VaultItem>, trash: bool) -> Option<WriteBlock> {
+        match self.writes {
+            Writes::Unsupported => return Some(WriteBlock::Unsupported),
+            Writes::Checking => return Some(WriteBlock::Checking),
+            Writes::Unknown | Writes::Supported => {}
         }
         let item = item?;
-        if item.item_type != VaultItemType::Login {
-            return Some(
-                "Only logins can be changed here; change other kinds in the web vault.".to_owned(),
-            );
+        let lists_refusals = self.lists_refusals();
+        // The window edits logins only. What it may trash, the listing says: the agent
+        // trashes SSH key items too. An older agent's listing does not, so logins only.
+        if item.item_type != VaultItemType::Login && !(trash && lists_refusals) {
+            return Some(WriteBlock::NotALogin);
         }
         if item.name.is_empty() {
-            return Some("This item could not be read; change it in the web vault.".to_owned());
+            return Some(WriteBlock::Unreadable);
         }
-        self.write_refusals.get(&item.id).map(|message| {
-            format!(
-                // The agent's reason ends by naming the web vault.
-                "The agent will not change this item here: {}",
-                words::agent_reason(message)
-            )
-        })
+        let listed = if trash { &item.trash_refusal } else { &item.edit_refusal };
+        if lists_refusals {
+            return listed
+                .as_ref()
+                .map(|message| WriteBlock::Refused(words::agent_reason(message).to_owned()));
+        }
+        // An older agent lists nothing: what a refusal taught stands in.
+        self.write_refusals
+            .get(&item.id)
+            .map(|message| WriteBlock::Refused(words::agent_reason(message).to_owned()))
+    }
+
+    /// Why the selected item, or anything, cannot be changed, in words; empty when it can.
+    fn write_block_words(edit: Option<&WriteBlock>, trash: Option<&WriteBlock>) -> String {
+        let refused = |reason: &str, doing: &str| {
+            // The agent's reason ends by naming the web vault.
+            format!("The agent will not {doing} here: {reason}")
+        };
+        match (edit, trash) {
+            (None, None) => String::new(),
+            (Some(WriteBlock::Refused(edit)), Some(WriteBlock::Refused(trash)))
+                if edit != trash =>
+            {
+                format!(
+                    "{}\n{}",
+                    refused(edit, "change this item"),
+                    refused(trash, "move this item to the trash")
+                )
+            }
+            (Some(WriteBlock::Refused(reason)), Some(_)) => {
+                refused(reason, "change or trash this item")
+            }
+            (Some(WriteBlock::Refused(reason)), None) => refused(reason, "change this item"),
+            (None, Some(WriteBlock::Refused(reason))) => {
+                refused(reason, "move this item to the trash")
+            }
+            (Some(block), _) | (None, Some(block)) => block.words().to_owned(),
+        }
     }
 
     /// A write waits for the daemon's dialog: the form's save or a trash.
@@ -909,11 +1131,16 @@ impl AppModel {
     pub fn open_new_login(&mut self) {
         if self.login_editor.is_none()
             && self.unlocked()
-            && self.write_block(None).is_none()
+            && self.write_block(None, false).is_none()
             && !self.write_waiting()
         {
-            self.login_editor = Some(LoginEditor::new_login());
+            self.login_editor = Some(LoginEditor::new_login().taking_kinds(self.takes_kinds()));
         }
+    }
+
+    /// The agent takes a kind for a written custom field, a checkbox included.
+    fn takes_kinds(&self) -> bool {
+        self.capable(capability::FIELD_KIND) == Some(true)
     }
 
     /// Opens the form on the selected login, filled with what the list says of it.
@@ -922,8 +1149,10 @@ impl AppModel {
             return;
         }
         let Some(item) = self.selected_item() else { return };
-        if self.write_block(Some(item)).is_none() {
-            self.login_editor = LoginEditor::edit(item);
+        if self.write_block(Some(item), false).is_none() {
+            let taking_kinds = self.takes_kinds();
+            self.login_editor =
+                LoginEditor::edit(item).map(|editor| editor.taking_kinds(taking_kinds));
         }
     }
 
@@ -994,7 +1223,7 @@ impl AppModel {
             return Vec::new();
         }
         let Some(item) = self.selected_item() else { return Vec::new() };
-        if self.write_block(Some(item)).is_some() {
+        if self.write_block(Some(item), true).is_some() {
             return Vec::new();
         }
         let item_id = item.id.clone();
@@ -1161,15 +1390,16 @@ impl AppModel {
     fn writes_view(&self) -> WritesView {
         let unlocked = self.unlocked();
         let item = self.selected_item();
-        let blocked = self.write_block(item);
+        let edit_block = self.write_block(item, false);
+        let trash_block = self.write_block(item, true);
         let waiting = self.write_waiting();
         let free = unlocked && !waiting && self.login_editor.is_none();
-        let item_free = free && item.is_some() && blocked.is_none();
+        let item_free = free && item.is_some();
         WritesView {
-            can_create: free && self.write_block(None).is_none(),
-            can_edit: item_free,
-            can_trash: item_free,
-            blocked: blocked.unwrap_or_default(),
+            can_create: free && self.write_block(None, false).is_none(),
+            can_edit: item_free && edit_block.is_none(),
+            can_trash: item_free && trash_block.is_none(),
+            blocked: Self::write_block_words(edit_block.as_ref(), trash_block.as_ref()),
             waiting,
             wait_text: if waiting { self.write_wait_words() } else { String::new() },
         }
@@ -1178,6 +1408,11 @@ impl AppModel {
     fn items_arrived(&mut self, items: Vec<VaultItem>) {
         self.catalog = Catalog::new(items);
         self.catalog_generation += 1;
+        // A listing that says why each item is refused replaces what refusals taught: a
+        // one-off refusal does not outlive the next fetch.
+        if self.lists_refusals() {
+            self.write_refusals.clear();
+        }
         self.items_problem = None;
         // A folder emptied or renamed by the sync is not a filter to keep.
         if !self.folder_choices().contains(&self.folder) {
@@ -1461,6 +1696,7 @@ impl AppModel {
         self.hide_all();
         // A hidden window holds no typed secret either.
         self.close_idle_login_editor();
+        self.close_idle_key_creator();
         self.totp_refreshing_since = None;
         for state in &mut self.fields {
             if matches!(state, FieldState::Waiting { purpose: FieldPurpose::Reveal, .. }) {
@@ -1712,6 +1948,15 @@ impl AppModel {
             (key.public_key.clone(), "public key")
         };
         self.copy_text(&text, label, false, now);
+    }
+
+    /// Copies the `authorized_keys` line of the key just made.
+    pub fn copy_created_key(&mut self, now: Instant) {
+        let Some(line) = self.key_creator.as_ref().and_then(KeyCreator::created_line) else {
+            return;
+        };
+        let line = line.to_owned();
+        self.copy_text(&line, "authorized_keys line", false, now);
     }
 
     // Time.
@@ -1972,7 +2217,7 @@ impl AppModel {
         };
         let empty_text = if self.items_problem.is_some() {
             self.items_problem.clone().unwrap_or_default()
-        } else if self.catalog.is_empty() && self.write_block(None).is_none() {
+        } else if self.catalog.is_empty() && self.write_block(None, false).is_none() {
             "The vault has no items. New login (Ctrl+N) adds one.".to_owned()
         } else if self.catalog.is_empty() {
             "The vault has no items. Add some in the web vault; they show up after the next sync."
@@ -2091,11 +2336,20 @@ impl AppModel {
                 let index = self.keys.iter().position(|key| key.name == editor.key())?;
                 Some((index, editor.view()))
             }),
+            creator: self.key_creator.as_ref().map(KeyCreator::view),
+            can_create: self.key_creator.is_none()
+                && !self.policy_saving()
+                && self.key_creation_block().is_none(),
+            create_blocked: self.key_creation_block().unwrap_or_default().to_owned(),
             // While a dialog is up, the line says where the user is expected.
             notice: match (&self.key_unlocking, &self.policy_editor) {
                 (Some(name), _) => {
                     Some((Tone::Neutral, format!("Answer the chaveiro dialog to unlock {name}.")))
                 }
+                (None, _) if self.key_creator_waiting() => Some((
+                    Tone::Neutral,
+                    "Answer the chaveiro dialog to create the key.".to_owned(),
+                )),
                 (None, Some(editor)) if editor.phase() == &EditorPhase::Waiting => Some((
                     Tone::Neutral,
                     format!("Answer the chaveiro dialog to save the policy of {}.", editor.key()),

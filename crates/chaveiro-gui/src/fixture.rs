@@ -42,10 +42,11 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use chaveiro_proto::{
     AuditAction, AuditEvent, AuditOutcome, AuditProcess, AuditRecord, ControlError, DaemonStatus,
-    ErrorCode, Event, PasswordRules, Request, Response, SecretText, SshKey, SshKeyPolicy,
-    SshKeyPolicyEdit, SshKeySource, SshKeyState, VaultChange, VaultFieldValue, VaultItem,
-    VaultItemType, VaultLogin, VaultLoginChanges, VaultLoginMethod, VaultState, VaultStatus,
-    VaultWritten, parse_rfc3339_utc, rfc3339_utc,
+    ErrorCode, Event, PasswordRules, Request, Response, SecretText, SshKey, SshKeyMaterial,
+    SshKeyPolicy, SshKeyPolicyEdit, SshKeySource, SshKeyState, VaultChange, VaultCustomField,
+    VaultFieldKind, VaultFieldSummary, VaultFieldValue, VaultItem, VaultItemType, VaultLogin,
+    VaultLoginChanges, VaultLoginMethod, VaultNewSshKey, VaultSshKeyCreated, VaultSshKeyPolicy,
+    VaultState, VaultStatus, VaultWritten, parse_rfc3339_utc, rfc3339_utc,
 };
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
@@ -382,9 +383,38 @@ impl FixtureDaemon {
         let mut items = items;
         // Made-up items say nothing of their fields, as a daemon older than the list.
         if scenario.generated_items.is_none() && !scenario.without_events {
+            let none = HashMap::new();
             for item in &mut items {
-                if item.filled_fields.is_none() {
-                    item.filled_fields = Some(filled_fields_of(item, secrets.get(&item.id)));
+                let held = secrets.get(&item.id).unwrap_or(&none);
+                if item.item_type == VaultItemType::Login {
+                    // A custom field `items.json` gives no kind is text.
+                    let custom = item.custom_fields.clone().unwrap_or_else(|| {
+                        let mut names: Vec<&String> = held
+                            .keys()
+                            .filter(|name| !LOGIN_FIELDS.contains(&name.as_str()))
+                            .collect();
+                        names.sort();
+                        names
+                            .into_iter()
+                            .map(|name| VaultFieldSummary {
+                                name: name.clone(),
+                                kind: VaultFieldKind::Text,
+                            })
+                            .collect()
+                    });
+                    if item.filled_fields.is_none() {
+                        let mut filled = filled_fields_of(item, Some(held));
+                        filled.extend(
+                            custom
+                                .iter()
+                                .filter(|field| held.contains_key(&field.name))
+                                .map(|field| field.name.clone()),
+                        );
+                        item.filled_fields = Some(filled);
+                    }
+                    item.custom_fields = Some(custom);
+                } else if item.filled_fields.is_none() {
+                    item.filled_fields = Some(filled_fields_of(item, Some(held)));
                 }
             }
         }
@@ -829,6 +859,18 @@ impl FixtureDaemon {
         items.sort_by(|one, other| {
             (one.name.to_lowercase(), &one.id).cmp(&(other.name.to_lowercase(), &other.id))
         });
+        // An agent older than events is older than the refusals it lists too.
+        if !self.scenario.without_events {
+            let refusals = &self.scenario.write_refusals;
+            for item in &mut items {
+                let listed = |operation, trash| {
+                    listed_refusal(item, operation, trash, refusals).map(|(_, message)| message)
+                };
+                let (edit, trash) = (listed("vault edit", false), listed("vault rm", true));
+                item.edit_refusal = edit;
+                item.trash_refusal = trash;
+            }
+        }
         Ok(Response::VaultItems { items })
     }
 
@@ -964,6 +1006,13 @@ impl FixtureDaemon {
         )
         .unwrap_or(u32::MAX);
         status.vault = vault;
+        // What this version supports, unless `status.json` says; an agent older than
+        // events is older than the list too.
+        if self.scenario.without_events {
+            status.capabilities = None;
+        } else if status.capabilities.is_none() {
+            status.capabilities = Some(chaveiro_proto::capabilities());
+        }
         Response::Status(Box::new(status))
     }
 }
@@ -1009,6 +1058,7 @@ enum FixtureWrite<'a> {
     Create(&'a VaultLogin),
     Edit { item: &'a str, changes: &'a VaultLoginChanges },
     Trash { item: &'a str },
+    NewKey(&'a VaultNewSshKey),
 }
 
 impl FixtureWrite<'_> {
@@ -1018,6 +1068,10 @@ impl FixtureWrite<'_> {
             Self::Create(_) => "vault add",
             Self::Edit { .. } => "vault edit",
             Self::Trash { .. } => "vault rm",
+            Self::NewKey(VaultNewSshKey { material: SshKeyMaterial::Generate { .. }, .. }) => {
+                "ssh new"
+            }
+            Self::NewKey(_) => "ssh import",
         }
     }
 
@@ -1027,7 +1081,88 @@ impl FixtureWrite<'_> {
             Self::Create(_) => "create".to_owned(),
             Self::Edit { changes, .. } => format!("edit {}", changes.touched().join(", ")),
             Self::Trash { .. } => "trash".to_owned(),
+            Self::NewKey(_) => "create ssh-key".to_owned(),
         }
+    }
+}
+
+/// Why the agent would refuse `operation` on `item` before its dialog, as it lists it and
+/// as a write of it says: only logins change, though an SSH key item may go to the trash,
+/// and the scenario names the items the account cannot write. `None` when it would not.
+fn listed_refusal(
+    item: &VaultItem,
+    operation: &str,
+    trash: bool,
+    refusals: &HashMap<String, String>,
+) -> Option<(&'static str, String)> {
+    let trashed_key = trash && item.item_type == VaultItemType::SshKey;
+    if item.item_type != VaultItemType::Login && !trashed_key {
+        return Some((
+            "not-a-login",
+            format!(
+                "({operation} {:?}): expected a login item | received: another kind; edit other kinds in the web vault",
+                item.name
+            ),
+        ));
+    }
+    refusals.get(&item.id).map(|reason| {
+        ("refused", format!("({operation} {:?}): {reason}; change it in the web vault", item.name))
+    })
+}
+
+/// The policy a new vault key gets: the vault default, with the settings the request
+/// gives in its place.
+fn new_key_policy(asked: &VaultSshKeyPolicy) -> SshKeyPolicy {
+    SshKeyPolicy {
+        gate: asked.gate.clone().unwrap_or_else(|| "confirm".to_owned()),
+        retain: asked.retain.clone().unwrap_or_else(|| "session".to_owned()),
+        max_retain: asked.max_retain.clone().unwrap_or_else(|| "session".to_owned()),
+        relock_on: asked.relock_on.clone().unwrap_or_default(),
+        origins: asked.origins.clone().unwrap_or_else(|| vec!["local".to_owned()]),
+        gui_only: asked.prompt.as_deref() == Some("gui-only"),
+        burst: asked.burst.unwrap_or(true),
+    }
+}
+
+/// Refuses, as the agent does before its dialog, a checkbox given a value other than
+/// `true` or `false`: a new field asked as one, or a field of `item` that is one. The
+/// value is not named back.
+fn check_checkboxes(
+    wanted: &FixtureWrite<'_>,
+    item: Option<&VaultItem>,
+) -> Result<(), DaemonError> {
+    let fields = match wanted {
+        FixtureWrite::Create(login) => &login.fields,
+        FixtureWrite::Edit { changes, .. } => &changes.fields,
+        FixtureWrite::Trash { .. } | FixtureWrite::NewKey(_) => return Ok(()),
+    };
+    let listed = item.and_then(|item| item.custom_fields.as_ref());
+    for field in fields {
+        let held = listed
+            .and_then(|listed| listed.iter().find(|held| held.name == field.name))
+            .map(|held| held.kind);
+        let checkbox = held.or(field.kind) == Some(VaultFieldKind::Boolean);
+        if checkbox && !matches!(field.value.expose(), "true" | "false") {
+            return Err(refusal_for(
+                ErrorCode::Failed,
+                "invalid-item",
+                format!(
+                    "(field {:?}): expected true or false for a checkbox | received: another value",
+                    field.name
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// The custom fields a login holds, by the kinds its fields were written with: what the
+/// list says of them. A field the scenario's secrets hold and no write named is text.
+fn written_kind(field: &VaultCustomField) -> VaultFieldKind {
+    match (field.kind, field.hidden) {
+        (Some(kind), _) => kind,
+        (None, Some(true)) => VaultFieldKind::Hidden,
+        (None, _) => VaultFieldKind::Text,
     }
 }
 
@@ -1096,15 +1231,11 @@ impl FixtureDaemon {
         wanted: &FixtureWrite<'_>,
     ) -> Result<(), DaemonError> {
         let operation = wanted.operation();
-        if item.item_type != VaultItemType::Login {
-            return Err(refusal_for(
-                ErrorCode::Failed,
-                "not-a-login",
-                format!(
-                    "({operation} {:?}): expected a login item | received: another kind; edit other kinds in the web vault",
-                    item.name
-                ),
-            ));
+        let trash = matches!(wanted, FixtureWrite::Trash { .. });
+        // What the list says is what a write refuses; a kind is refused before the name.
+        let listed = listed_refusal(item, operation, trash, &self.scenario.write_refusals);
+        if let Some(("not-a-login", message)) = &listed {
+            return Err(refusal_for(ErrorCode::Failed, "not-a-login", message.clone()));
         }
         if item.name.is_empty() {
             return Err(refusal_for(
@@ -1116,12 +1247,8 @@ impl FixtureDaemon {
                 ),
             ));
         }
-        if let Some(reason) = self.scenario.write_refusals.get(&item.id) {
-            return Err(refusal_for(
-                ErrorCode::Failed,
-                "refused",
-                format!("({operation} {:?}): {reason}; change it in the web vault", item.name),
-            ));
+        if let Some((reason, message)) = listed {
+            return Err(refusal_for(ErrorCode::Failed, reason, message));
         }
         if let FixtureWrite::Edit { changes, .. } = wanted {
             if changes.touched().is_empty() {
@@ -1245,7 +1372,9 @@ impl FixtureDaemon {
                 self.check_written(&found, wanted)?;
                 Some(found)
             }
+            FixtureWrite::NewKey(key) => return self.create_key(key, withdrawal),
         };
+        check_checkboxes(wanted, found.as_ref())?;
         let name = match (wanted, &found) {
             (FixtureWrite::Create(login), _) => login.name.clone(),
             (_, Some(item)) => item.name.clone(),
@@ -1289,7 +1418,16 @@ impl FixtureDaemon {
                         favorite: login.favorite,
                         folder: None,
                         filled_fields: None,
-                        custom_fields: None,
+                        custom_fields: Some(
+                            login
+                                .fields
+                                .iter()
+                                .map(|field| VaultFieldSummary {
+                                    name: field.name.clone(),
+                                    kind: written_kind(field),
+                                })
+                                .collect(),
+                        ),
                         edit_refusal: None,
                         trash_refusal: None,
                     };
@@ -1347,6 +1485,17 @@ impl FixtureDaemon {
                         if let Some(favorite) = changes.favorite {
                             held.favorite = favorite;
                         }
+                        // A field of the item keeps its kind; a new one takes the asked one.
+                        let custom = held.custom_fields.get_or_insert_with(Vec::new);
+                        custom.retain(|field| !changes.remove_fields.contains(&field.name));
+                        for field in &changes.fields {
+                            if !custom.iter().any(|held| held.name == field.name) {
+                                custom.push(VaultFieldSummary {
+                                    name: field.name.clone(),
+                                    kind: written_kind(field),
+                                });
+                            }
+                        }
                         held.filled_fields = Some(listed_fields(held, &secrets));
                         name.clone_from(&held.name);
                     }
@@ -1358,7 +1507,8 @@ impl FixtureDaemon {
                     state.secrets.remove(&found.id);
                     (found.name, found.id)
                 }
-                (_, None) => (name.clone(), String::new()),
+                // Not reached: a new key returned above, and an edit or a trash found its item.
+                _ => (name.clone(), String::new()),
             }
         };
         self.publish_vault(VaultChange::Replaced);
@@ -1373,6 +1523,194 @@ impl FixtureDaemon {
             item: item_name,
             item_id,
             sync_problem: self.scenario.sync_problem.clone(),
+        }))
+    }
+}
+
+/// The passphrase of the encrypted key fixtures of `chaveiro-ssh`, which the fixture takes
+/// for any key file it is sent.
+const FIXTURE_PASSPHRASE: &str = "correct horse battery staple";
+
+/// A key the fixture stands in with: the window holds no key parser, and the fixture needs
+/// none, only a public key line and a fingerprint that stay the same for the same input.
+struct FakeKey {
+    public_key: String,
+    fingerprint: String,
+}
+
+impl FakeKey {
+    /// The key of `seed`, shaped as an Ed25519 public key line.
+    fn of_seed(seed: u64) -> Self {
+        Self {
+            public_key: format!("ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI{seed:043x}"),
+            fingerprint: format!("SHA256:fixture{seed:016x}"),
+        }
+    }
+
+    /// The key of a private key text: the same text gives the same key.
+    fn of_text(text: &str) -> Self {
+        use std::hash::{Hash as _, Hasher as _};
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        text.hash(&mut hasher);
+        Self::of_seed(hasher.finish())
+    }
+
+    /// The `count`th key the fixture generates.
+    fn generated(count: usize) -> Self {
+        Self::of_seed(u64::try_from(count).unwrap_or(u64::MAX).wrapping_add(1))
+    }
+
+    fn public_key(&self) -> &str {
+        &self.public_key
+    }
+
+    fn fingerprint(&self) -> &str {
+        &self.fingerprint
+    }
+
+    #[expect(clippy::unused_self, reason = "read as the agent's key is")]
+    const fn algorithm(&self) -> &'static str {
+        "ED25519"
+    }
+}
+
+impl FixtureDaemon {
+    /// Makes a new vault SSH key as the agent does: refusals first, then the dialog, then
+    /// the item and the key the agent serves. A generated key is made only once approved;
+    /// a key file sent whole is "decrypted" before the dialog, so a wrong passphrase opens
+    /// none.
+    fn create_key(
+        &self,
+        key: &VaultNewSshKey,
+        withdrawal: Option<&Withdrawal>,
+    ) -> Result<Response, DaemonError> {
+        let wanted = FixtureWrite::NewKey(key);
+        let operation = wanted.operation();
+        let failed =
+            |reason: &str, message: String| refusal_for(ErrorCode::Failed, reason, message);
+        // A key file sent whole names itself after its file; the fixture reads no comment.
+        let name = match &key.material {
+            SshKeyMaterial::ImportFile { file_name: Some(file_name), .. }
+                if key.name.trim().is_empty() =>
+            {
+                file_name.clone()
+            }
+            _ => key.name.clone(),
+        };
+        if name.trim().is_empty() {
+            return Err(failed(
+                "invalid-item",
+                format!("({operation}): expected a name for the new key | received: an empty one"),
+            ));
+        }
+        if self.state().keys.iter().any(|held| held.name == name) {
+            return Err(failed(
+                "name-taken",
+                format!(
+                    "({operation} {name:?}): expected a name no other key has | received: one a \
+                     served key has"
+                ),
+            ));
+        }
+        let imported = match &key.material {
+            SshKeyMaterial::Import { private_key } => Some(FakeKey::of_text(private_key.expose())),
+            SshKeyMaterial::ImportFile { contents, passphrase, .. } => {
+                // Decrypted before the dialog, as the agent does: a wrong passphrase opens
+                // none. The fixture takes the passphrase of the `chaveiro-ssh` key fixtures.
+                if passphrase.as_ref().is_some_and(|typed| typed.expose() != FIXTURE_PASSPHRASE) {
+                    return Err(refusal_for(
+                        ErrorCode::WrongPassphrase,
+                        "wrong-passphrase",
+                        format!(
+                            "({operation}): expected the passphrase of the key file | received: \
+                             one that does not decrypt it; nothing was saved"
+                        ),
+                    ));
+                }
+                Some(FakeKey::of_text(contents.expose()))
+            }
+            SshKeyMaterial::Generate { algorithm } if algorithm == "ed25519" => None,
+            SshKeyMaterial::Generate { algorithm } => {
+                return Err(failed(
+                    "invalid-key",
+                    format!(
+                        "({operation}): expected the algorithm ed25519 | received: {algorithm:?}"
+                    ),
+                ));
+            }
+        };
+        self.ask_about_write(&wanted, &name, withdrawal)?;
+        let made = imported.unwrap_or_else(|| FakeKey::generated(self.state().created));
+        // The same key served from a file stays the one served, as the agent decides.
+        let key_body = |line: &str| line.split_whitespace().nth(1).map(str::to_owned);
+        let same = {
+            let state = self.state();
+            state
+                .keys
+                .iter()
+                .find(|held| key_body(&held.public_key) == key_body(made.public_key()))
+                .map(|held| held.name.clone())
+        };
+        let item_id = {
+            let mut state = self.state();
+            state.created += 1;
+            let id = format!("c0ffee{:02x}-0000-4000-8000-{:012x}", state.created, state.created);
+            state.items.push(VaultItem {
+                id: id.clone(),
+                name: name.clone(),
+                item_type: VaultItemType::SshKey,
+                subtitle: Some(made.fingerprint().to_owned()),
+                uris: Vec::new(),
+                favorite: key.favorite,
+                folder: None,
+                filled_fields: Some(vec!["public-key".to_owned()]),
+                custom_fields: None,
+                edit_refusal: None,
+                trash_refusal: None,
+            });
+            let mut held = HashMap::new();
+            held.insert("public-key".to_owned(), made.public_key().to_owned());
+            state.secrets.insert(id.clone(), held);
+            // Served once on this device: after a sync that went through.
+            if same.is_none() && self.scenario.sync_problem.is_none() {
+                let policy = new_key_policy(&key.policy);
+                state.carried.insert(name.clone(), policy.clone());
+                state.keys.push(SshKey {
+                    name: name.clone(),
+                    fingerprint: made.fingerprint().to_owned(),
+                    algorithm: made.algorithm().to_owned(),
+                    public_key: made.public_key().to_owned(),
+                    source: SshKeySource::Vault,
+                    state: SshKeyState::Locked,
+                    passphrase: Some(false),
+                    policy,
+                    policy_edit: None,
+                });
+            }
+            id
+        };
+        self.publish_vault(VaultChange::Replaced);
+        self.publish(&Event::SshKeys);
+        self.record_audit(AuditEvent {
+            subject: Some(name.clone()),
+            subject_id: Some(item_id.clone()),
+            purpose: Some(format!("create ssh-key {}", made.fingerprint())),
+            approval: Some("confirm".to_owned()),
+            ..AuditEvent::new(AuditAction::Write, AuditOutcome::Allowed)
+        });
+        Ok(Response::VaultSshKeyCreated(VaultSshKeyCreated {
+            item: name.clone(),
+            item_id,
+            public_key: made.public_key().to_owned(),
+            fingerprint: made.fingerprint().to_owned(),
+            algorithm: made.algorithm().to_owned(),
+            sync_problem: self.scenario.sync_problem.clone(),
+            served: same.is_none() && self.scenario.sync_problem.is_none(),
+            not_served: match (&same, &self.scenario.sync_problem) {
+                (Some(name), _) => Some(format!("the same key as key {name:?}, which is served")),
+                (None, Some(_)) => Some("the sync after the write did not go through".to_owned()),
+                (None, None) => None,
+            },
         }))
     }
 }
@@ -1514,6 +1852,7 @@ impl FixtureDaemon {
             | Request::VaultEditLogin { .. }
             | Request::VaultTrash { .. }
             | Request::VaultGeneratePassword { .. }
+            | Request::VaultCreateSshKey { .. }
                 if self.scenario.without_events =>
             {
                 Err(refusal(
@@ -1532,15 +1871,9 @@ impl FixtureDaemon {
                 self.write(&FixtureWrite::Edit { item, changes }, withdrawal)
             }
             Request::VaultTrash { item } => self.write(&FixtureWrite::Trash { item }, withdrawal),
-            // The window does not create SSH keys yet: every fixture answers as an agent
-            // older than the request.
-            Request::VaultCreateSshKey { .. } => Err(refusal(
-                ErrorCode::UnknownRequest,
-                format!(
-                    "(request): expected a request this daemon knows | received: {:?}",
-                    request.name()
-                ),
-            )),
+            Request::VaultCreateSshKey { key } => {
+                self.write(&FixtureWrite::NewKey(key), withdrawal)
+            }
         }
     }
 }
@@ -2358,7 +2691,7 @@ mod tests {
             username: Some("ana".into()),
             password: Some(SecretText::new("s3cret-Value".into())),
             uris: vec!["https://code.example".into(), String::new()],
-            fields: vec![chaveiro_proto::VaultCustomField {
+            fields: vec![VaultCustomField {
                 name: "PIN".into(),
                 value: SecretText::new("4321".into()),
                 hidden: Some(true),

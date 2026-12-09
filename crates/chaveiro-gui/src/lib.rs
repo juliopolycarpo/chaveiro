@@ -32,6 +32,7 @@ pub mod clipboard;
 pub mod daemon;
 pub mod fields;
 pub mod fixture;
+pub mod key_creator;
 pub mod login_editor;
 pub mod model;
 pub mod policy_editor;

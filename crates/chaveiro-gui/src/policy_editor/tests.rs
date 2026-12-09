@@ -258,3 +258,45 @@ fn every_label_has_words() {
     assert_eq!(retention_label("15m"), "15 min");
     assert_eq!(retention_label("90m"), "90m");
 }
+
+#[test]
+fn a_new_key_starts_from_the_vault_default_and_sends_only_what_differs() {
+    let mut editor = PolicyEditor::for_new_key();
+    let view = editor.view();
+    let gates: Vec<(&str, bool)> =
+        view.gates.iter().map(|gate| (gate.label.as_str(), gate.selected)).collect();
+    assert_eq!(
+        gates,
+        [("No approval", false), ("Confirm", true), ("Master password", false)],
+        "(new vault key): expected the vault's gates with Confirm chosen"
+    );
+    assert!(view.can_save && view.summary.is_empty(), "(defaults kept): expected Save on");
+    assert_eq!(view.ceiling, "", "(new key): expected no ceiling");
+    assert_eq!(editor.new_key_policy(), Ok(VaultSshKeyPolicy::default()));
+
+    editor.apply(PolicyEdit::Gate(0));
+    editor.apply(PolicyEdit::OriginText("wsl".into()));
+    editor.apply(PolicyEdit::AddOrigin);
+    editor.apply(PolicyEdit::GuiOnly(true));
+    let sent = editor.new_key_policy().expect("(changed policy): expected it valid");
+    assert_eq!(
+        sent,
+        VaultSshKeyPolicy {
+            gate: Some("none".into()),
+            origins: Some(vec!["local".into(), "wsl".into()]),
+            prompt: Some("gui-only".into()),
+            ..VaultSshKeyPolicy::default()
+        }
+    );
+
+    editor.apply(PolicyEdit::Retain(RETENTION_PRESETS.len()));
+    editor.apply(PolicyEdit::RetainText("soon".into()));
+    let problems = editor.new_key_policy().expect_err("(retain \"soon\"): expected a problem");
+    assert!(problems.iter().any(|problem| problem.contains("soon")), "{problems:?}");
+
+    editor.hold(true);
+    editor.apply(PolicyEdit::Gate(1));
+    assert!(editor.view().waiting, "(held): expected the draft kept as it was");
+    editor.hold(false);
+    assert!(!editor.view().waiting);
+}

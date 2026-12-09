@@ -4,7 +4,7 @@
   {"id": "1f0c2a01-7b3e-4c51-9a2d-0e6f5b8c4d01", "name": "GitLab", "type": "login", "subtitle": "ana.souza", "uris": ["https://gitlab.com"]},
   {"id": "1f0c2a02-7b3e-4c51-9a2d-0e6f5b8c4d02", "name": "Google", "type": "login", "subtitle": "ana.souza@gmail.com", "uris": ["https://accounts.google.com"], "favorite": true, "folder": "Personal"},
   {"id": "1f0c2a03-7b3e-4c51-9a2d-0e6f5b8c4d03", "name": "Microsoft account", "type": "login", "subtitle": "ana.souza@outlook.com", "uris": ["https://login.live.com"], "folder": "Personal"},
-  {"id": "1f0c2a04-7b3e-4c51-9a2d-0e6f5b8c4d04", "name": "AWS Console", "type": "login", "subtitle": "ana-admin", "uris": ["https://123456789012.signin.aws.amazon.com/console"], "folder": "Work"},
+  {"id": "1f0c2a04-7b3e-4c51-9a2d-0e6f5b8c4d04", "name": "AWS Console", "type": "login", "subtitle": "ana-admin", "uris": ["https://123456789012.signin.aws.amazon.com/console"], "folder": "Work", "custom_fields": [{"name": "Account ID", "kind": "text"}, {"name": "Recovery PIN", "kind": "hidden"}, {"name": "Root MFA on", "kind": "boolean"}, {"name": "Sign-in alias", "kind": "linked"}]},
   {"id": "1f0c2a05-7b3e-4c51-9a2d-0e6f5b8c4d05", "name": "DigitalOcean", "type": "login", "subtitle": "ops@work.example", "uris": ["https://cloud.digitalocean.com"], "folder": "Work"},
   {"id": "1f0c2a06-7b3e-4c51-9a2d-0e6f5b8c4d06", "name": "Cloudflare", "type": "login", "subtitle": "ana@work.example", "uris": ["https://dash.cloudflare.com"], "folder": "Work"},
   {"id": "1f0c2a07-7b3e-4c51-9a2d-0e6f5b8c4d07", "name": "Fastmail", "type": "login", "subtitle": "ana@fastmail.example", "uris": ["https://app.fastmail.com"], "folder": "Personal"},

@@ -14,7 +14,7 @@
 import { LineEdit, Spinner, SpinBox, ScrollView, TextEdit } from "std-widgets.slint";
 import { Theme } from "@chaveiro/theme.slint";
 import { Actions, App, CustomRow, Tone } from "globals.slint";
-import { EditorCheck, Setting } from "policy.slint";
+import { EditorCheck, Segment, Setting } from "policy.slint";
 import { FlatButton, Icons, Tones } from "widgets.slint";
 
 // A one-line input of the form: Enter saves, and the keyboard's arrival scrolls it into
@@ -148,7 +148,8 @@ component GeneratorPanel inherits Rectangle {
     }
 }
 
-// One custom field: its name, its value, whether a new one is hidden, and Remove.
+// One custom field: its name, its value (or a checkbox's state), its kind, and Remove. A
+// field of the item says its kind under it; a new one offers the kinds the agent takes.
 component CustomLine inherits VerticalLayout {
     in property <CustomRow> field;
     in property <int> index;
@@ -170,10 +171,11 @@ component CustomLine inherits VerticalLayout {
             }
         }
 
-        FormLine {
+        if !root.field.checkbox: FormLine {
             horizontal-stretch: 2;
             text: root.field.value;
-            enabled: root.enabled;
+            // A linked field shows another one and holds nothing to type.
+            enabled: root.enabled && !root.field.read-only;
             placeholder-text: root.field.placeholder;
             input-type: root.field.hidden ? InputType.password : InputType.text;
             accessible-label: root.field.name == "" ? "Value of custom field \{root.index + 1}" : "Value of \{root.field.name}";
@@ -187,19 +189,50 @@ component CustomLine inherits VerticalLayout {
             label: "Remove";
             show-label: false;
             spoken: root.field.name == "" ? "Remove custom field \{root.index + 1}" : "Remove \{root.field.name}";
-            enabled: root.enabled;
+            // A linked field is listed only: the agent would refuse to remove it.
+            enabled: root.enabled && !root.field.read-only;
             clicked => {
                 Actions.form-remove("custom", root.index);
             }
         }
     }
 
-    if !root.field.existing: EditorCheck {
-        text: "Hidden, like a password";
-        checked: root.field.hidden;
-        enabled: root.enabled;
-        toggled(on) => {
-            Actions.form-toggle("custom-hidden", root.index, on);
+    // A checkbox's value: on, off, or, for one of the item, as it is. On a line of its own,
+    // so the name keeps the width of the line above.
+    if root.field.checkbox: HorizontalLayout {
+        spacing: Theme.gap-tight;
+        accessible-role: groupbox;
+        accessible-label: root.field.name == "" ? "Custom field \{root.index + 1}" : root.field.name;
+        for state[choice] in root.field.states: Segment {
+            choice: state;
+            picked => {
+                Actions.form-choose("custom-check", root.index, choice);
+            }
+        }
+    }
+
+    if root.field.kind-label != "": Text {
+        text: root.field.read-only ? "\{root.field.kind-label} field: listed only; change it in the web vault." : "\{root.field.kind-label} field";
+        color: Theme.faint;
+        font-size: Theme.caption;
+        wrap: word-wrap;
+    }
+
+    if !root.field.existing: HorizontalLayout {
+        spacing: Theme.gap-tight;
+
+        Text {
+            text: "Kind";
+            color: Theme.muted;
+            font-size: Theme.caption;
+            vertical-alignment: center;
+        }
+
+        for kind[choice] in root.field.kinds: Segment {
+            choice: kind;
+            picked => {
+                Actions.form-choose("custom-kind", root.index, choice);
+            }
         }
     }
 }
@@ -532,7 +565,7 @@ export component LoginForm inherits Rectangle {
 
                     Setting {
                         title: "CUSTOM FIELDS";
-                        note: App.form-editing ? "A field the item has keeps its name and kind; type a value to replace it." : "";
+                        note: App.form-editing ? "A field the item has keeps its name and kind; type a value, or pick On or Off, to replace it." : "";
 
                         for field[index] in App.form-custom: CustomLine {
                             field: field;

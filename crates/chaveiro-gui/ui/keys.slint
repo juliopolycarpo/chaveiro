@@ -7,6 +7,7 @@ import { Theme } from "@chaveiro/theme.slint";
 import { Actions, App, KeyRow, Tone } from "globals.slint";
 import { Badge, FlatButton, Icons, Pill, Tones } from "widgets.slint";
 import { EditorKeys, PolicyEditor, PolicyEditorFooter } from "policy.slint";
+import { NewKeyFooter, NewKeyForm } from "newkey.slint";
 
 component KeyCard inherits Rectangle {
     in property <KeyRow> key;
@@ -186,13 +187,15 @@ component KeyCard inherits Rectangle {
 }
 
 // With the keyboard: arrows move between keys, Enter copies the public key, Shift+Enter
-// the fingerprint, Space unlocks the key, Delete locks it. Page Up, Page Down, Home and
-// End scroll the list.
+// the fingerprint, Space unlocks the key, Delete locks it, E edits its policy and N opens
+// the form of a new key. Page Up, Page Down, Home and End scroll the list.
 //
 // While a policy editor is open the pane reads the editor's keys instead, wherever its
 // focus is, in the settings or in the footer: Enter saves and Escape cancels (a button
 // that has the keyboard takes its own Enter, and the field that adds an origin takes it
-// to add one), and the keys that move between keys or act on one do nothing.
+// to add one), and the keys that move between keys or act on one do nothing. The form of
+// a new key reads the same way: Enter creates (or, once made, copies the key's line) and
+// Escape cancels, withdraws or closes.
 export component KeysPane inherits Rectangle {
     in-out property <int> active-key;
 
@@ -210,6 +213,24 @@ export component KeysPane inherits Rectangle {
     property <length> scroll-without-editor;
     changed open-editor => {
         if (root.open-editor == -1) {
+            scope.focus();
+            list.content-y = clamp(root.scroll-without-editor, min(0px, list.visible-height - list.content-height), 0px);
+        }
+    }
+    // The form of a new key starts at the top, and gives the keyboard back as it closes.
+    // The made key's form drops the input that had the keyboard: the pane takes it, so
+    // Enter copies the line and Escape closes.
+    property <bool> new-key-created: App.newkey-created;
+    changed new-key-created => {
+        if (root.new-key-created) {
+            scope.focus();
+        }
+    }
+    property <bool> new-key-open: App.newkey-open;
+    changed new-key-open => {
+        if (root.new-key-open) {
+            list.content-y = 0px;
+        } else {
             scope.focus();
             list.content-y = clamp(root.scroll-without-editor, min(0px, list.visible-height - list.content-height), 0px);
         }
@@ -239,6 +260,25 @@ export component KeysPane inherits Rectangle {
                     list.content-y = min(0px, list.visible-height - list.content-height);
                     return accept;
                 }
+            }
+            if (App.newkey-open) {
+                if (event.text == Key.Return) {
+                    if (App.newkey-created) {
+                        Actions.newkey-copy();
+                    } else {
+                        Actions.newkey-save();
+                    }
+                    return accept;
+                }
+                if (event.text == Key.Escape) {
+                    Actions.newkey-cancel();
+                    return accept;
+                }
+                // The key list's own keys stay out of the form.
+                if (event.text == Key.UpArrow || event.text == Key.DownArrow || event.text == Key.Delete || event.text == " " || event.text == "e" || event.text == "E" || event.text == "n" || event.text == "N") {
+                    return accept;
+                }
+                return reject;
             }
             if (App.editor-key >= 0) {
                 if (event.text == Key.Return) {
@@ -290,6 +330,10 @@ export component KeysPane inherits Rectangle {
                 Actions.edit-policy(root.active-key);
                 return accept;
             }
+            if (event.text == "n" || event.text == "N") {
+                Actions.new-key();
+                return accept;
+            }
             reject
         }
 
@@ -324,6 +368,20 @@ export component KeysPane inherits Rectangle {
                 VerticalLayout {
                     alignment: center;
                     FlatButton {
+                        icon: Icons.plus;
+                        label: "New key";
+                        hint: "N";
+                        spoken: "New SSH key: generate one or import a key file";
+                        enabled: App.newkey-can-open;
+                        clicked => {
+                            Actions.new-key();
+                        }
+                    }
+                }
+
+                VerticalLayout {
+                    alignment: center;
+                    FlatButton {
                         icon: Icons.vault;
                         label: "Lock all";
                         hint: "Ctrl+Shift+L";
@@ -335,6 +393,19 @@ export component KeysPane inherits Rectangle {
                 }
             }
 
+            // Why "New key" is off, when the agent is up and it is.
+            if App.newkey-blocked != "" && !App.newkey-open: HorizontalLayout {
+                padding-left: Theme.gap-large;
+                padding-right: Theme.gap-large;
+                padding-bottom: Theme.gap;
+                Text {
+                    text: App.newkey-blocked;
+                    color: Theme.faint;
+                    font-size: Theme.caption;
+                    wrap: word-wrap;
+                }
+            }
+
             // The list is always there, so the paging keys can name it; with no key, its
             // words sit over it.
             Rectangle {
@@ -343,31 +414,37 @@ export component KeysPane inherits Rectangle {
                 list := ScrollView {
                     content-height: cards.preferred-height;
                     changed content-y => {
-                        if (App.editor-key == -1) {
+                        if (App.editor-key == -1 && !App.newkey-open) {
                             root.scroll-without-editor = self.content-y;
                         }
                     }
 
                     cards := VerticalLayout {
-                        // Spelled out: `list` alone is the scroll view above.
-                        accessible-role: AccessibleRole.list;
-                        accessible-label: "SSH keys";
                         width: parent.width;
                         padding-left: Theme.gap-large;
                         padding-right: Theme.gap-large;
                         padding-bottom: Theme.gap-large;
-                        spacing: Theme.gap-medium;
                         alignment: start;
 
-                        for key[index] in App.keys: KeyCard {
-                            key: key;
-                            index: index;
-                            active: scope.has-focus && index == root.active-key;
+                        // In the list's place, so the paging keys scroll it as they do the list.
+                        if App.newkey-open: NewKeyForm { }
+
+                        if !App.newkey-open: VerticalLayout {
+                            // Spelled out: `list` alone is the scroll view above.
+                            accessible-role: AccessibleRole.list;
+                            accessible-label: "SSH keys";
+                            spacing: Theme.gap-medium;
+
+                            for key[index] in App.keys: KeyCard {
+                                key: key;
+                                index: index;
+                                active: scope.has-focus && index == root.active-key;
+                            }
                         }
                     }
                 }
 
-                if App.keys.length == 0: VerticalLayout {
+                if App.keys.length == 0 && !App.newkey-open: VerticalLayout {
                     alignment: center;
                     padding: Theme.gap-large;
 
@@ -385,14 +462,16 @@ export component KeysPane inherits Rectangle {
             // settings above are scrolled.
             if App.editor-key >= 0: PolicyEditorFooter { }
 
-            HorizontalLayout {
+            if App.newkey-open: NewKeyFooter { }
+
+            if !App.newkey-open: HorizontalLayout {
                 padding-left: Theme.gap-large;
                 padding-right: Theme.gap-large;
                 height: 32px;
 
                 Text {
                     text: "↑ ↓ choose a key · Enter copies its public key · Shift+Enter its fingerprint"
-                        + (App.any-key-can-unlock ? " · Space unlocks it" : "") + " · Delete locks it · E edits its policy";
+                        + (App.any-key-can-unlock ? " · Space unlocks it" : "") + " · Delete locks it · E edits its policy · N new key";
                     color: Theme.faint;
                     font-size: Theme.caption;
                     vertical-alignment: center;

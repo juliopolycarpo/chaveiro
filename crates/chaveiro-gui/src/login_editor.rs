@@ -15,8 +15,8 @@
 use std::fmt;
 
 use chaveiro_proto::{
-    PasswordRules, SecretText, VaultCustomField, VaultItem, VaultItemType, VaultLogin,
-    VaultLoginChanges,
+    PasswordRules, SecretText, VaultCustomField, VaultFieldKind, VaultItem, VaultItemType,
+    VaultLogin, VaultLoginChanges,
 };
 use zeroize::Zeroizing;
 
@@ -85,8 +85,12 @@ pub enum LoginEdit {
     CustomName(usize, String),
     /// The value of the custom field at this index.
     CustomValue(usize, String),
-    /// Whether the new custom field at this index is hidden.
-    CustomHidden(usize, bool),
+    /// The kind of the new custom field at this index, by its place in
+    /// [`CustomFieldView::kinds`].
+    CustomKind(usize, usize),
+    /// The state of the checkbox at this index, by its place in
+    /// [`CustomFieldView::states`].
+    CustomCheck(usize, usize),
     /// One more custom field.
     AddCustom,
     /// Removes the custom field at this index.
@@ -144,11 +148,23 @@ impl LoginEdit {
         Some(match what {
             "favorite" => Self::Favorite(on),
             "show-password" => Self::ShowPassword(on),
-            "custom-hidden" => Self::CustomHidden(index?, on),
             "generator" => Self::Generator(on),
             "generator-class" => Self::GeneratorClass(index?, on),
             _ => return None,
         })
+    }
+
+    /// The edit of the window's `form-choose(what, index, choice)`: the kind of the new
+    /// custom field at `index`, or the state of the checkbox there.
+    #[must_use]
+    pub fn chosen(what: &str, index: i32, choice: i32) -> Option<Self> {
+        let index = usize::try_from(index).ok()?;
+        let choice = usize::try_from(choice).ok()?;
+        match what {
+            "custom-kind" => Some(Self::CustomKind(index, choice)),
+            "custom-check" => Some(Self::CustomCheck(index, choice)),
+            _ => None,
+        }
     }
 
     /// The edit of the window's `form-add(what)` or `form-remove(what, index)`: a row
@@ -182,7 +198,8 @@ const fn edit_name(edit: &LoginEdit) -> &'static str {
         LoginEdit::ShowPassword(_) => "ShowPassword",
         LoginEdit::CustomName(..) => "CustomName",
         LoginEdit::CustomValue(..) => "CustomValue",
-        LoginEdit::CustomHidden(..) => "CustomHidden",
+        LoginEdit::CustomKind(..) => "CustomKind",
+        LoginEdit::CustomCheck(..) => "CustomCheck",
         LoginEdit::AddCustom => "AddCustom",
         LoginEdit::RemoveCustom(_) => "RemoveCustom",
         LoginEdit::Generator(_) => "Generator",
@@ -233,15 +250,89 @@ impl Secret {
     }
 }
 
+/// The kind of a custom field, as the form knows it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DraftKind {
+    Text,
+    Hidden,
+    Checkbox,
+    /// A field of the item the agent did not say the kind of: an agent older than the
+    /// kinds. Its value is typed as text, and the agent keeps its kind.
+    Unlisted,
+    /// Linked to another field, or of a kind this window does not know: listed only.
+    ReadOnly(VaultFieldKind),
+}
+
+impl DraftKind {
+    const fn listed(kind: VaultFieldKind) -> Self {
+        match kind {
+            VaultFieldKind::Text => Self::Text,
+            VaultFieldKind::Hidden => Self::Hidden,
+            VaultFieldKind::Boolean => Self::Checkbox,
+            other => Self::ReadOnly(other),
+        }
+    }
+
+    /// The word the form shows beside a field of the item.
+    const fn label(self) -> &'static str {
+        match self {
+            Self::Text => "Text",
+            Self::Hidden => "Hidden",
+            Self::Checkbox => "Checkbox",
+            Self::Unlisted => "",
+            Self::ReadOnly(VaultFieldKind::Linked) => "Linked",
+            Self::ReadOnly(_) => "Unknown kind",
+        }
+    }
+}
+
+/// The kinds a new custom field may take, in the order the form offers them; the last
+/// only from an agent that takes a kind ([`chaveiro_proto::capability::FIELD_KIND`]).
+const NEW_FIELD_KINDS: [(DraftKind, &str); 3] =
+    [(DraftKind::Text, "Text"), (DraftKind::Hidden, "Hidden"), (DraftKind::Checkbox, "Checkbox")];
+
 /// One custom field of the form.
 #[derive(Clone, PartialEq, Eq)]
 struct CustomDraft {
     name: String,
     /// The item has it: its name and kind stay, and only a typed value changes it.
     existing: bool,
-    /// A new field is hidden text rather than shown text.
-    hidden: bool,
+    /// The item's field holds a value, as the list says.
+    filled: bool,
+    kind: DraftKind,
+    /// What was typed, for a field of text.
     value: Secret,
+    /// The checkbox's state: `None` keeps the item's, which the list does not carry.
+    checked: Option<bool>,
+}
+
+impl CustomDraft {
+    /// The states a checkbox offers: a field of the item may stay as it is.
+    fn states(&self) -> &'static [(Option<bool>, &'static str)] {
+        if self.existing {
+            &[(None, "Unchanged"), (Some(true), "On"), (Some(false), "Off")]
+        } else {
+            &[(Some(false), "Off"), (Some(true), "On")]
+        }
+    }
+
+    /// Whether a save writes the field: a new one always, an existing one once changed.
+    fn changed(&self) -> bool {
+        !self.existing
+            || match self.kind {
+                DraftKind::Checkbox => self.checked.is_some(),
+                DraftKind::ReadOnly(_) => false,
+                _ => !matches!(self.value, Secret::Unchanged),
+            }
+    }
+
+    /// The value a save writes.
+    fn written_value(&self) -> SecretText {
+        match self.kind {
+            DraftKind::Checkbox => SecretText::new(self.checked.unwrap_or(false).to_string()),
+            _ => self.value.changed().unwrap_or_else(|| SecretText::new(String::new())),
+        }
+    }
 }
 
 /// What the form started from, for an edit.
@@ -289,8 +380,19 @@ pub struct CustomFieldView {
     pub placeholder: String,
     /// The item has it: the name cannot change here.
     pub existing: bool,
-    /// Hidden text, for a new field.
+    /// Its value is typed blind, as a password.
     pub hidden: bool,
+    /// The kind of a field of the item, in a word; empty for a new field and from an agent
+    /// that does not say.
+    pub kind_label: String,
+    /// The kinds a new field may take; none for a field of the item.
+    pub kinds: Vec<ChoiceView>,
+    /// A checkbox: [`Self::states`] stand for the value input.
+    pub checkbox: bool,
+    /// The states of a checkbox.
+    pub states: Vec<ChoiceView>,
+    /// Listed only: the value cannot be typed here.
+    pub read_only: bool,
 }
 
 /// The form as the window shows it. Secrets are in [`Zeroizing`] buffers, and `Debug`
@@ -369,6 +471,8 @@ pub struct LoginEditor {
     custom: Vec<CustomDraft>,
     /// Custom fields of the item the user removed.
     removed_custom: Vec<String>,
+    /// The agent takes a kind for a written field: a new one may be a checkbox.
+    kinds_taken: bool,
     generator: Option<Generator>,
     phase: Phase,
 }
@@ -422,9 +526,17 @@ impl LoginEditor {
             password_shown: false,
             custom: Vec::new(),
             removed_custom: Vec::new(),
+            kinds_taken: false,
             generator: None,
             phase: Phase::Editing,
         }
+    }
+
+    /// The same form, offering a checkbox for a new field when `taken`: the agent takes
+    /// a kind for a written field. An older agent would write a checkbox as text.
+    #[must_use]
+    pub fn taking_kinds(self, taken: bool) -> Self {
+        Self { kinds_taken: taken, ..self }
     }
 
     /// The form of an edit of `item`, filled with what the list says of it, or `None` for
@@ -435,18 +547,38 @@ impl LoginEditor {
             return None;
         }
         let username = item.subtitle.clone().unwrap_or_default();
-        let custom = item
-            .filled_fields
-            .iter()
-            .flatten()
-            .filter(|name| !STANDARD_FIELDS.contains(&name.as_str()))
-            .map(|name| CustomDraft {
-                name: name.clone(),
-                existing: true,
-                hidden: false,
-                value: Secret::Unchanged,
-            })
-            .collect();
+        let filled = |name: &str| {
+            item.filled_fields.as_ref().is_none_or(|filled| filled.iter().any(|held| held == name))
+        };
+        let custom = match &item.custom_fields {
+            // Every field with its kind, filled or not.
+            Some(listed) => listed
+                .iter()
+                .map(|field| CustomDraft {
+                    name: field.name.clone(),
+                    existing: true,
+                    filled: filled(&field.name),
+                    kind: DraftKind::listed(field.kind),
+                    value: Secret::Unchanged,
+                    checked: None,
+                })
+                .collect(),
+            // An older agent names only the filled ones, and not their kinds.
+            None => item
+                .filled_fields
+                .iter()
+                .flatten()
+                .filter(|name| !STANDARD_FIELDS.contains(&name.as_str()))
+                .map(|name| CustomDraft {
+                    name: name.clone(),
+                    existing: true,
+                    filled: true,
+                    kind: DraftKind::Unlisted,
+                    value: Secret::Unchanged,
+                    checked: None,
+                })
+                .collect(),
+        };
         let mut uris = item.uris.clone();
         if uris.is_empty() {
             uris.push(String::new());
@@ -535,7 +667,10 @@ impl LoginEditor {
                 }
             }
             LoginEdit::CustomValue(index, text) => {
-                if let Some(field) = self.custom.get_mut(index) {
+                let typed = self.custom.get_mut(index).filter(|field| {
+                    !matches!(field.kind, DraftKind::Checkbox | DraftKind::ReadOnly(_))
+                });
+                if let Some(field) = typed {
                     field.value = if text.is_empty() && field.existing {
                         Secret::Unchanged
                     } else {
@@ -543,19 +678,38 @@ impl LoginEditor {
                     };
                 }
             }
-            LoginEdit::CustomHidden(index, hidden) => {
-                if let Some(field) = self.custom.get_mut(index).filter(|field| !field.existing) {
-                    field.hidden = hidden;
+            LoginEdit::CustomKind(index, choice) => {
+                let offered = self.offered_kinds();
+                let field = self.custom.get_mut(index).filter(|field| !field.existing);
+                if let (Some(field), Some((kind, _))) = (field, offered.get(choice)) {
+                    field.kind = *kind;
+                    // A checkbox starts off; text typed before stays for a switch back.
+                    field.checked = (*kind == DraftKind::Checkbox).then_some(false);
+                }
+            }
+            LoginEdit::CustomCheck(index, choice) => {
+                let field = self.custom.get_mut(index).filter(|f| f.kind == DraftKind::Checkbox);
+                if let Some(field) = field
+                    && let Some((state, _)) = field.states().get(choice)
+                {
+                    field.checked = *state;
                 }
             }
             LoginEdit::AddCustom => self.custom.push(CustomDraft {
                 name: String::new(),
                 existing: false,
-                hidden: false,
+                filled: false,
+                kind: DraftKind::Text,
                 value: Secret::Unchanged,
+                checked: None,
             }),
             LoginEdit::RemoveCustom(index) => {
-                if index < self.custom.len() {
+                // A linked field cannot be removed through the agent: it is listed only.
+                let removable = self
+                    .custom
+                    .get(index)
+                    .is_some_and(|field| !matches!(field.kind, DraftKind::ReadOnly(_)));
+                if removable {
                     let field = self.custom.remove(index);
                     if field.existing {
                         self.removed_custom.push(field.name);
@@ -653,8 +807,13 @@ impl LoginEditor {
                     "(custom field {}): expected a name | received: an empty one",
                     index + 1
                 ));
-            } else if !name.is_empty()
-                && self.custom.iter().take(index).any(|earlier| earlier.name.trim() == name)
+            // Only a new field must have a name of its own: an item may already hold two
+            // fields of one name, which the form keeps and the edit leaves alone.
+            } else if !field.existing
+                && !name.is_empty()
+                && self.custom.iter().enumerate().any(|(other, field)| {
+                    field.name.trim() == name && (field.existing || other < index)
+                })
             {
                 problems.push(format!(
                     "(custom field {}): expected a name of its own | received: {name:?}, already used",
@@ -665,23 +824,35 @@ impl LoginEditor {
         problems
     }
 
+    /// The kinds a new field may take with this agent.
+    fn offered_kinds(&self) -> &'static [(DraftKind, &'static str)] {
+        if self.kinds_taken { &NEW_FIELD_KINDS } else { &NEW_FIELD_KINDS[..2] }
+    }
+
     /// The custom fields a save writes: new ones with a name, and existing ones given a
-    /// new value. An existing field keeps its kind.
+    /// new value. An existing field keeps its kind, so it is sent without one.
     fn written_fields(&self) -> Vec<VaultCustomField> {
         self.custom
             .iter()
-            .filter(|field| !field.name.trim().is_empty())
-            .filter_map(|field| {
-                let value = match (&field.value, field.existing) {
-                    (Secret::Unchanged, true) => return None,
-                    (value, _) => value.changed().unwrap_or_else(|| SecretText::new(String::new())),
+            .filter(|field| !field.name.trim().is_empty() && field.changed())
+            .map(|field| {
+                let name = field.name.trim().to_owned();
+                let value = field.written_value();
+                if field.existing {
+                    return VaultCustomField { name, value, hidden: None, kind: None };
+                }
+                let kind = match field.kind {
+                    DraftKind::Hidden => VaultFieldKind::Hidden,
+                    DraftKind::Checkbox => VaultFieldKind::Boolean,
+                    _ => VaultFieldKind::Text,
                 };
-                Some(VaultCustomField {
-                    name: field.name.trim().to_owned(),
-                    value,
-                    hidden: (!field.existing).then_some(field.hidden),
-                    kind: None,
-                })
+                if self.kinds_taken {
+                    VaultCustomField::of_kind(name, value, kind)
+                } else {
+                    // An older agent reads only `hidden`.
+                    let hidden = Some(kind == VaultFieldKind::Hidden);
+                    VaultCustomField { name, value, hidden, kind: None }
+                }
             })
             .collect()
     }
@@ -754,6 +925,51 @@ impl LoginEditor {
         self.phase = Phase::Outcome { tone, text };
     }
 
+    /// One custom field as the window shows it.
+    fn custom_view(&self, field: &CustomDraft, waiting: bool) -> CustomFieldView {
+        let choice = |label: &str, selected: bool| ChoiceView {
+            label: label.to_owned(),
+            explanation: String::new(),
+            selected,
+            enabled: !waiting,
+        };
+        let checkbox = field.kind == DraftKind::Checkbox;
+        CustomFieldView {
+            name: field.name.clone(),
+            value: field.value.shown(),
+            placeholder: match field.kind {
+                // Short enough for the row at the window's narrowest, as the secrets'.
+                DraftKind::ReadOnly(VaultFieldKind::Linked) => "Linked field".to_owned(),
+                DraftKind::ReadOnly(_) => "Web vault only".to_owned(),
+                _ if !field.existing => "Value".to_owned(),
+                _ if field.filled => "Unchanged".to_owned(),
+                _ => "Not set".to_owned(),
+            },
+            existing: field.existing,
+            hidden: field.kind == DraftKind::Hidden,
+            kind_label: if field.existing { field.kind.label().to_owned() } else { String::new() },
+            kinds: if field.existing {
+                Vec::new()
+            } else {
+                self.offered_kinds()
+                    .iter()
+                    .map(|(kind, label)| choice(label, *kind == field.kind))
+                    .collect()
+            },
+            checkbox,
+            states: if checkbox {
+                field
+                    .states()
+                    .iter()
+                    .map(|(state, label)| choice(label, *state == field.checked))
+                    .collect()
+            } else {
+                Vec::new()
+            },
+            read_only: matches!(field.kind, DraftKind::ReadOnly(_)),
+        }
+    }
+
     /// The form as the window shows it.
     #[must_use]
     pub fn view(&self) -> LoginEditorView {
@@ -801,21 +1017,7 @@ impl LoginEditor {
             can_clear: SLOTS
                 .map(|slot| self.holds(slot.field()) && *self.secret(slot) != Secret::Cleared),
             password_shown: self.password_shown,
-            custom: self
-                .custom
-                .iter()
-                .map(|field| CustomFieldView {
-                    name: field.name.clone(),
-                    value: field.value.shown(),
-                    placeholder: if field.existing {
-                        "Unchanged".to_owned()
-                    } else {
-                        "Value".to_owned()
-                    },
-                    existing: field.existing,
-                    hidden: field.hidden,
-                })
-                .collect(),
+            custom: self.custom.iter().map(|field| self.custom_view(field, waiting)).collect(),
             generator_open: generator.is_some(),
             generator_length: rules.length,
             generator_classes: GENERATOR_CLASSES

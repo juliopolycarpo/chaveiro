@@ -4,7 +4,7 @@ use std::cell::RefCell;
 use std::path::Path;
 use std::rc::Rc;
 
-use chaveiro_proto::{ControlError, ErrorCode, Request, VaultItemType};
+use chaveiro_proto::{ControlError, ErrorCode, PasswordRules, Request, VaultItemType};
 
 use super::*;
 use crate::clipboard::{ClipboardMark, FakeClipboard, Holding};
@@ -1317,7 +1317,7 @@ fn finish_activity_fetch(
     daemon: &FixtureDaemon,
     now: Instant,
 ) -> Vec<Effect> {
-    let outcome = daemon.call(&Job::FetchActivity.request());
+    let outcome = Job::FetchActivity.request().and_then(|request| daemon.call(&request));
     model.apply(Event::Finished { job: Job::FetchActivity, outcome }, now)
 }
 
@@ -1551,7 +1551,7 @@ fn finish_policy_save(
     now: Instant,
 ) -> Vec<Effect> {
     let job = the_job(effects);
-    let outcome = daemon.call(&job.request());
+    let outcome = job.request().and_then(|request| daemon.call(&request));
     model.apply(Event::Finished { job, outcome }, now)
 }
 
@@ -1639,7 +1639,7 @@ fn settle(
         let Some(effect) = pending.pop() else { return withdrawn };
         match effect {
             Effect::Run(job) => {
-                let outcome = daemon.call(&job.request());
+                let outcome = job.request().and_then(|request| daemon.call(&request));
                 pending.extend(model.apply(Event::Finished { job, outcome }, now));
             }
             Effect::PollNow => pending.extend(model.apply(poll_once(daemon), now)),
@@ -1671,24 +1671,127 @@ fn selected_name(model: &AppModel, now: Instant) -> String {
 }
 
 #[test]
-fn the_window_asks_once_whether_the_agent_writes_and_an_older_one_disables_writing() {
+fn the_status_says_whether_the_agent_writes_and_the_window_sends_nothing_to_find_out() {
     let daemon = fixture_with(|_| {});
-    let (mut model, now) = writing_model(&daemon);
+    let (mut model, _, now) = new_model();
+    let effects = model.apply(poll_once(&daemon), now);
+    assert_eq!(effects, [Effect::Run(Job::FetchItems)], "(first poll): expected only the items");
+    settle(&mut model, &daemon, effects, now);
     let view = writes(&model, now);
     assert!(view.can_create && view.can_edit && view.can_trash, "(agent that writes): {view:?}");
-    // Polled again, it asks nothing more.
-    assert!(
-        !model
-            .apply(poll_once(&daemon), now)
-            .iter()
-            .any(|effect| matches!(effect, Effect::Run(Job::GeneratePassword { .. })))
-    );
 
+    // An agent whose list leaves writes out offers none, at once.
+    let Event::Polled { mut status, keys } = poll_once(&daemon) else {
+        panic!("(poll): expected the fixture to answer");
+    };
+    status.capabilities = Some(vec!["status".into(), "vault-items".into()]);
+    model.apply(Event::Polled { status, keys }, now);
+    let view = writes(&model, now);
+    assert!(!view.can_create && !view.can_edit, "(list without writes): {view:?}");
+    assert!(view.blocked.contains("older than the window"), "{}", view.blocked);
+}
+
+/// A poll of `daemon` as an agent older than the list of what it supports answers it.
+fn poll_without_list(daemon: &FixtureDaemon) -> Event {
+    let Event::Polled { mut status, keys } = poll_once(daemon) else {
+        panic!("(poll): expected the fixture to answer");
+    };
+    status.capabilities = None;
+    Event::Polled { status, keys }
+}
+
+/// A model over `daemon` answering as an agent older than the list, with the check of
+/// writes and the items answered.
+fn model_without_list(daemon: &FixtureDaemon) -> (AppModel, Instant) {
+    let (mut model, _, now) = new_model();
+    let effects = model.apply(poll_without_list(daemon), now);
+    settle(&mut model, daemon, effects, now);
+    (model, now)
+}
+
+#[test]
+fn an_agent_older_than_the_list_is_asked_once_and_one_older_than_writes_offers_none() {
     let old = fixture("old-agent");
-    let (model, now) = writing_model(&old);
+    let (mut model, _, now) = new_model();
+    let effects = model.apply(poll_once(&old), now);
+    assert!(
+        effects.contains(&Effect::Run(Job::GeneratePassword {
+            rules: chaveiro_proto::PasswordRules::default(),
+            asked: 0
+        })),
+        "(no list): expected the one-shot check | received: {effects:?}"
+    );
+    assert!(!writes(&model, now).can_create, "(checking): expected nothing offered yet");
+    settle(&mut model, &old, effects, now);
     let view = writes(&model, now);
     assert!(!view.can_create && !view.can_edit && !view.can_trash, "(old agent): {view:?}");
     assert!(view.blocked.contains("older than the window"), "(old agent): {}", view.blocked);
+    // Polled again, it asks nothing more.
+    let again = model.apply(poll_once(&old), now);
+    assert!(
+        !again.iter().any(|effect| matches!(effect, Effect::Run(Job::GeneratePassword { .. })))
+    );
+}
+
+#[test]
+fn an_agent_older_than_the_list_that_passes_the_check_loses_writes_when_one_comes_back_unknown() {
+    let daemon = fixture_with(|_| {});
+    let (mut model, now) = model_without_list(&daemon);
+    let view = writes(&model, now);
+    assert!(view.can_create && view.can_edit, "(check passed): expected writes on: {view:?}");
+    model.open_new_login();
+    model.edit_login(LoginEdit::Name("Mail".into()));
+    let effects = model.save_login();
+    let job = the_job(&effects);
+    let unknown = Err(DaemonError::Refused(ControlError::new(
+        ErrorCode::UnknownRequest,
+        "(request): expected a request this agent knows | received: vault-create-login",
+    )));
+    model.apply(Event::Finished { job, outcome: unknown }, now);
+    model.close_login_editor();
+    let view = writes(&model, now);
+    assert!(!view.can_create && !view.can_edit && !view.can_trash, "(unknown write): {view:?}");
+    assert!(view.blocked.contains("older than the window"), "{}", view.blocked);
+}
+
+#[test]
+fn an_agent_that_lists_refusals_is_trusted_and_a_one_off_refusal_does_not_stick() {
+    let daemon = fixture_with(|_| {});
+    let (mut model, now) = writing_model(&daemon);
+    select_named(&mut model, "gitlab");
+    model.open_edit_login();
+    model.edit_login(LoginEdit::Favorite(true));
+    let effects = model.save_login();
+    let job = the_job(&effects);
+    let refused = Err(DaemonError::Refused(
+        ControlError::new(
+            ErrorCode::NotApproved,
+            "(vault write): expected a personal item | received: one of another account",
+        )
+        .with_reason("refused"),
+    ));
+    model.apply(Event::Finished { job, outcome: refused }, now);
+    model.close_login_editor();
+    let view = writes(&model, now);
+    assert!(
+        view.can_edit && view.can_trash,
+        "(listing says nothing): expected writes on: {view:?}"
+    );
+}
+
+#[test]
+fn an_ssh_key_item_may_be_trashed_when_the_listing_says_so_but_not_edited() {
+    let daemon = fixture_with(|_| {});
+    let (mut model, now) = writing_model(&daemon);
+    select_named(&mut model, "backup host");
+    let view = writes(&model, now);
+    assert!(view.can_trash && !view.can_edit, "(ssh key item, listed): {view:?}");
+    assert!(view.blocked.contains("Only logins can be changed here"), "{}", view.blocked);
+
+    let (mut model, now) = model_without_list(&daemon);
+    select_named(&mut model, "backup host");
+    let view = writes(&model, now);
+    assert!(!view.can_trash && !view.can_edit, "(ssh key item, older agent): {view:?}");
 }
 
 #[test]
@@ -1756,22 +1859,19 @@ fn a_denied_save_keeps_the_form_and_says_so_calmly() {
 }
 
 #[test]
-fn a_refused_item_disables_its_buttons_with_the_reason_and_a_conflict_says_to_sync() {
+fn a_refused_item_has_its_buttons_off_up_front_and_a_conflict_says_to_sync() {
     let daemon = fixture_with(|_| {});
     let (mut model, now) = writing_model(&daemon);
     select_named(&mut model, "acme");
-    assert!(writes(&model, now).can_edit, "(acme): the list does not say it is refused");
-    model.open_edit_login();
-    model.edit_login(LoginEdit::Favorite(true));
-    let effects = model.save_login();
-    settle(&mut model, &daemon, effects, now);
-    let (tone, text) = editor(&model, now).outcome.unwrap_or_default();
-    assert_eq!(tone, Tone::Caution);
-    assert!(text.contains("expected a personal item"), "(refused edit): {text}");
-    model.close_login_editor();
     let view = writes(&model, now);
-    assert!(!view.can_edit && !view.can_trash, "(refused item): expected its buttons off");
-    assert!(view.blocked.contains("organization Acme"), "(refused item): {}", view.blocked);
+    assert!(!view.can_edit && !view.can_trash, "(listed refusal): expected both buttons off");
+    assert_eq!(
+        view.blocked,
+        "The agent will not change or trash this item here: (vault write): expected a personal \
+         item | received: one of the organization Acme; change it in the web vault"
+    );
+    model.open_edit_login();
+    assert_eq!(model.view(now).vault.editor, None, "(refused item): expected no form");
 
     select_named(&mut model, "hetzner");
     model.open_edit_login();
@@ -1781,6 +1881,110 @@ fn a_refused_item_disables_its_buttons_with_the_reason_and_a_conflict_says_to_sy
     let (tone, text) = editor(&model, now).outcome.unwrap_or_default();
     assert_eq!(tone, Tone::Caution);
     assert!(text.contains("Sync (Ctrl+R)"), "(conflict): {text}");
+}
+
+#[test]
+fn an_older_listing_says_nothing_and_a_refused_write_teaches_the_buttons() {
+    let daemon = fixture_with(|_| {});
+    let (mut model, now) = model_without_list(&daemon);
+    // The same list from an agent older than the refusals it lists.
+    let Ok(Response::VaultItems { mut items }) =
+        daemon.call(&Request::VaultItems { search: None, prompt: false })
+    else {
+        panic!("(vault-items): expected items");
+    };
+    for item in &mut items {
+        item.edit_refusal = None;
+        item.trash_refusal = None;
+    }
+    model.apply(
+        Event::Finished { job: Job::FetchItems, outcome: Ok(Response::VaultItems { items }) },
+        now,
+    );
+    select_named(&mut model, "acme");
+    assert!(writes(&model, now).can_edit, "(acme, older list): nothing says it is refused");
+    model.open_edit_login();
+    model.edit_login(LoginEdit::Favorite(true));
+    // Answered here, not settled: a poll would bring the fixture's list back.
+    let job = the_job(&model.save_login());
+    let outcome = job.request().and_then(|request| daemon.call(&request));
+    model.apply(Event::Finished { job, outcome }, now);
+    let (tone, text) = editor(&model, now).outcome.unwrap_or_default();
+    assert_eq!(tone, Tone::Caution);
+    assert!(text.contains("expected a personal item"), "(refused edit): {text}");
+    model.close_login_editor();
+    let view = writes(&model, now);
+    assert!(!view.can_edit && !view.can_trash, "(refused item): expected its buttons off");
+    assert!(view.blocked.contains("organization Acme"), "(refused item): {}", view.blocked);
+}
+
+#[test]
+fn a_listed_trash_refusal_alone_leaves_edit_on_and_says_which_write_is_off() {
+    let daemon = fixture_with(|_| {});
+    let (mut model, now) = writing_model(&daemon);
+    let Ok(Response::VaultItems { mut items }) =
+        daemon.call(&Request::VaultItems { search: None, prompt: false })
+    else {
+        panic!("(vault-items): expected items");
+    };
+    for item in items.iter_mut().filter(|item| item.name == "GitLab") {
+        item.trash_refusal = Some("(vault rm \"GitLab\"): kept by a policy".into());
+    }
+    model.apply(
+        Event::Finished { job: Job::FetchItems, outcome: Ok(Response::VaultItems { items }) },
+        now,
+    );
+    select_named(&mut model, "gitlab");
+    let view = writes(&model, now);
+    assert!(view.can_edit && !view.can_trash, "(trash refused): {view:?}");
+    assert_eq!(
+        view.blocked,
+        "The agent will not move this item to the trash here: kept by a policy"
+    );
+    assert!(model.trash_selected().is_empty(), "(trash refused): expected nothing sent");
+}
+
+#[test]
+fn a_checkbox_field_is_shown_with_its_kind_and_a_new_one_is_written_as_one() {
+    let daemon = fixture_with(|_| {});
+    let (mut model, now) = writing_model(&daemon);
+    select_named(&mut model, "aws");
+    model.open_edit_login();
+    let form = editor(&model, now);
+    let kinds: Vec<(&str, &str)> =
+        form.custom.iter().map(|field| (field.name.as_str(), field.kind_label.as_str())).collect();
+    assert_eq!(
+        kinds,
+        [
+            ("Account ID", "Text"),
+            ("Recovery PIN", "Hidden"),
+            ("Root MFA on", "Checkbox"),
+            ("Sign-in alias", "Linked")
+        ]
+    );
+    for edit in [
+        LoginEdit::AddCustom,
+        LoginEdit::CustomName(4, "Billing alerts".into()),
+        LoginEdit::CustomKind(4, 2),
+        LoginEdit::CustomCheck(4, 1),
+    ] {
+        model.edit_login(edit);
+    }
+    let effects = model.save_login();
+    let Job::WriteLogin { what: LoginWrite::Edit { changes, .. }, .. } = the_job(&effects) else {
+        panic!("(save): expected an edit");
+    };
+    let field = &changes.fields[0];
+    assert_eq!(
+        (field.name.as_str(), field.value.expose(), field.kind),
+        ("Billing alerts", "true", Some(chaveiro_proto::VaultFieldKind::Boolean))
+    );
+    settle(&mut model, &daemon, effects, now);
+    select_named(&mut model, "aws");
+    model.open_edit_login();
+    let listed =
+        editor(&model, now).custom.into_iter().find(|field| field.name == "Billing alerts");
+    assert_eq!(listed.map(|field| field.kind_label), Some("Checkbox".to_owned()));
 }
 
 #[test]
@@ -1869,4 +2073,156 @@ fn a_vault_that_locks_or_a_window_that_hides_closes_an_idle_form() {
     daemon.call(&Request::VaultLock).unwrap();
     model.apply(poll_once(&daemon), now);
     assert_eq!(model.view(now).vault.editor, None, "(locked): expected the form gone");
+}
+
+// New SSH keys.
+
+fn creator(model: &AppModel, now: Instant) -> crate::key_creator::KeyCreatorView {
+    model.view(now).keys.creator.unwrap_or_else(|| panic!("(new key form): expected it open"))
+}
+
+#[test]
+fn a_new_key_is_generated_by_the_agent_and_its_line_shown_with_whether_it_is_served() {
+    let daemon = fixture_with(|_| {});
+    let (mut model, clipboard, now) = new_model();
+    let effects = model.apply(poll_once(&daemon), now);
+    settle(&mut model, &daemon, effects, now);
+    let count = model.keys().len();
+    assert!(model.view(now).keys.can_create, "(unlocked vault): expected New key on");
+    model.open_key_creator();
+    assert!(!model.view(now).keys.can_create, "(form open): expected New key off");
+    let form = creator(&model, now);
+    assert!(form.policy.gates[1].selected, "(new key): expected the vault default, Confirm");
+    model.edit_new_key(NewKeyEdit::Name("laptop".into()));
+    model.edit_policy(PolicyEdit::Gate(0));
+    let effects = model.save_new_key();
+    let Job::CreateSshKey { key, .. } = the_job(&effects) else {
+        panic!("(create): expected a new key job | received: {effects:?}");
+    };
+    assert_eq!(key.policy.gate.as_deref(), Some("none"));
+    assert!(creator(&model, now).waiting);
+    assert_eq!(
+        model.view(now).keys.notice,
+        Some((Tone::Neutral, "Answer the chaveiro dialog to create the key.".to_owned()))
+    );
+
+    settle(&mut model, &daemon, effects, now);
+    let shown = creator(&model, now).created.unwrap_or_else(|| panic!("(created): expected it"));
+    assert_eq!(shown.title, "Created laptop");
+    assert!(shown.authorized_key.starts_with("ssh-ed25519 "), "{}", shown.authorized_key);
+    assert_eq!(shown.served, "The agent serves it now.");
+    assert_eq!(model.keys().len(), count + 1, "(created): expected the key in the list");
+    model.copy_created_key(now);
+    assert_eq!(clipboard.text(), Some(shown.authorized_key), "(Copy): expected the key line");
+    assert!(!clipboard.sensitive(), "(public key): expected it copied as not secret");
+    assert!(model.close_key_creator().is_empty());
+    assert_eq!(model.view(now).keys.creator, None);
+}
+
+#[test]
+fn an_import_sends_the_file_to_the_agent_and_a_wrong_passphrase_keeps_the_form() {
+    let daemon = fixture_with(|_| {});
+    let (mut model, now) = writing_model(&daemon);
+    let keys = crate::key_creator::owner_only_keys::OwnerOnlyKeys::new("model-import");
+    let path = keys.fixture("id_ed25519");
+    model.open_key_creator();
+    for edit in [
+        NewKeyEdit::Source(1),
+        NewKeyEdit::Path(path),
+        NewKeyEdit::Passphrase("not the passphrase".into()),
+    ] {
+        model.edit_new_key(edit);
+    }
+    let effects = model.save_new_key();
+    assert!(creator(&model, now).passphrase.is_empty(), "(sent): expected the passphrase gone");
+    settle(&mut model, &daemon, effects, now);
+    let (tone, text) = creator(&model, now).outcome.unwrap_or_default();
+    assert_eq!(tone, Tone::Caution);
+    assert!(text.contains("does not decrypt the key file. Type it again"), "{text}");
+
+    model.edit_new_key(NewKeyEdit::Passphrase("correct horse battery staple".into()));
+    let effects = model.save_new_key();
+    settle(&mut model, &daemon, effects, now);
+    let shown = creator(&model, now).created.unwrap_or_else(|| panic!("(imported): expected it"));
+    // The fixture reads no comment: with no name typed, the file names the key.
+    assert_eq!(shown.title, "Created id_ed25519", "(no name typed): expected the file's name");
+}
+
+#[test]
+fn an_agent_that_does_not_list_key_files_offers_generate_only() {
+    let daemon = fixture_with(|_| {});
+    let (mut model, _, now) = new_model();
+    let Event::Polled { mut status, keys } = poll_once(&daemon) else {
+        panic!("(poll): expected the fixture to answer");
+    };
+    if let Some(listed) = &mut status.capabilities {
+        listed.retain(|name| name != capability::IMPORT_KEY_FILE);
+    }
+    model.apply(Event::Polled { status, keys }, now);
+    model.open_key_creator();
+    model.edit_new_key(NewKeyEdit::Source(1));
+    let form = creator(&model, now);
+    assert!(!form.import && !form.sources[1].enabled, "(no import-file): {form:?}");
+}
+
+#[test]
+fn a_denied_or_withdrawn_new_key_keeps_the_form_and_an_older_agent_offers_none() {
+    let daemon = fixture_with(|scenario| scenario.write_answers = vec!["deny".into()]);
+    let (mut model, now) = writing_model(&daemon);
+    model.open_key_creator();
+    model.edit_new_key(NewKeyEdit::Name("laptop".into()));
+    let effects = model.save_new_key();
+    settle(&mut model, &daemon, effects, now);
+    let form = creator(&model, now);
+    assert_eq!(form.outcome, Some((Tone::Neutral, "Not created: denied in the dialog.".into())));
+    assert!(form.can_save);
+
+    let effects = model.save_new_key();
+    let write = the_job(&effects).write_number().unwrap_or_default();
+    assert_eq!(model.close_key_creator(), [Effect::Withdraw(write)], "(Escape while waiting)");
+    assert!(creator(&model, now).outcome.is_some_and(|(_, text)| text.starts_with("Withdrawn")));
+
+    // An agent older than writes fails the one-shot check: no New key at all.
+    let old = fixture("old-agent");
+    let (model, now) = writing_model(&old);
+    let keys = model.view(now).keys;
+    assert!(!keys.can_create && keys.create_blocked.contains("older than the window"), "{keys:?}");
+
+    // One that writes logins but lists nothing: the Create's answer says it is too old.
+    let (mut model, now) = model_without_list(&daemon);
+    assert!(model.view(now).keys.can_create, "(no list): expected New key on until told");
+    model.open_key_creator();
+    model.edit_new_key(NewKeyEdit::Name("laptop".into()));
+    let job = the_job(&model.save_new_key());
+    let unknown = Err(DaemonError::Refused(ControlError::new(
+        ErrorCode::UnknownRequest,
+        "(request): expected a request this agent knows | received: vault-create-ssh-key",
+    )));
+    model.apply(Event::Finished { job, outcome: unknown }, now);
+    let (tone, text) = creator(&model, now).outcome.unwrap_or_default();
+    assert!(tone == Tone::Caution && text.contains("older than this window"), "{text}");
+    model.close_key_creator();
+    let keys = model.view(now).keys;
+    assert!(!keys.can_create && keys.create_blocked.contains("older than the window"));
+    model.open_key_creator();
+    assert_eq!(model.view(now).keys.creator, None);
+}
+
+#[test]
+fn a_locked_vault_offers_no_new_key_and_one_editor_opens_at_a_time() {
+    let daemon = fixture_with(|_| {});
+    let (mut model, now) = writing_model(&daemon);
+    model.open_key_creator();
+    model.open_policy_editor(key_index(&model, "infra"));
+    let keys = model.view(now).keys;
+    assert!(keys.editor.is_some() && keys.creator.is_none(), "(policy editor): expected it alone");
+    model.open_key_creator();
+    let keys = model.view(now).keys;
+    assert!(keys.editor.is_none() && keys.creator.is_some(), "(new key): expected it alone");
+
+    daemon.call(&Request::VaultLock).unwrap();
+    model.apply(poll_once(&daemon), now);
+    let keys = model.view(now).keys;
+    assert_eq!(keys.creator, None, "(locked): expected the form gone with its passphrase");
+    assert_eq!(keys.create_blocked, "Unlock the vault to create or import an SSH key.");
 }

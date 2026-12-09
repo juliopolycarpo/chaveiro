@@ -83,8 +83,17 @@ export struct CustomRow {
     placeholder: string,
     // The item has it: its name stays, and its kind too.
     existing: bool,
-    // A new field that is hidden text.
+    // Its value is typed blind, as a password.
     hidden: bool,
+    // The kind of a field of the item, in a word; empty for a new one.
+    kind-label: string,
+    // The kinds a new field may take; none for a field of the item.
+    kinds: [Choice],
+    // A checkbox: `states` stand for the value input.
+    checkbox: bool,
+    states: [Choice],
+    // Listed only: a linked field, or a kind the window does not know.
+    read-only: bool,
 }
 
 export struct ActivityRow {
@@ -234,6 +243,35 @@ export global App {
     in property <bool> editor-waiting;
     in property <string> editor-failure;
 
+    // The form of a new SSH key, above the key list. Its policy uses the editor's
+    // properties above, while `editor-key` stays -1.
+    in property <bool> newkey-can-open;
+    // Why "New key" is off; empty when it is on.
+    in property <string> newkey-blocked;
+    in property <bool> newkey-open;
+    in property <[Choice]> newkey-sources;
+    in property <bool> newkey-import;
+    // Typed text is two-way, as in the login form.
+    in-out property <string> newkey-name;
+    in property <string> newkey-name-placeholder;
+    in-out property <string> newkey-path;
+    in property <string> newkey-path-placeholder;
+    // The key file's passphrase; the host clears it once sent and when the form closes.
+    in-out property <string> newkey-passphrase;
+    in property <string> newkey-problems;
+    in property <string> newkey-summary;
+    in property <bool> newkey-can-save;
+    in property <bool> newkey-waiting;
+    in property <string> newkey-outcome;
+    in property <Tone> newkey-outcome-tone;
+    // The key made, once it is.
+    in property <bool> newkey-created;
+    in property <string> newkey-created-title;
+    in property <string> newkey-authorized-key;
+    in property <string> newkey-fingerprint;
+    in property <string> newkey-served;
+    in property <Tone> newkey-served-tone;
+
     in property <ActivityScreen> activity-screen;
     in property <string> activity-problem;
     in property <[ActivityRow]> activity-rows;
@@ -289,6 +327,16 @@ export global Actions {
     callback editor-save();
     callback editor-cancel();
 
+    // The form of a new SSH key: open it, pick the source at an index, type "name",
+    // "path" or "passphrase", create, close (or withdraw while the dialog is up), and copy
+    // the made key's `authorized_keys` line. Its policy goes through the editor's callbacks.
+    callback new-key();
+    callback newkey-choose(int);
+    callback newkey-text(string, string);
+    callback newkey-save();
+    callback newkey-cancel();
+    callback newkey-copy();
+
     // The vault's writes: open the form on a new login or on the selected one, move the
     // selected one to the trash, withdraw the write whose dialog is up.
     callback new-login();
@@ -298,9 +346,12 @@ export global Actions {
     // Typed text of the form: "name", "username", "uri" (with its index), "password",
     // "totp", "notes", "custom-name" and "custom-value" (with theirs).
     callback form-text(string, int, string);
-    // A toggle: "favorite", "show-password", "custom-hidden" (with its index), "generator",
-    // "generator-class" (with its index).
+    // A toggle: "favorite", "show-password", "generator", "generator-class" (with its
+    // index).
     callback form-toggle(string, int, bool);
+    // A segment of a custom field at an index: "custom-kind" for a new field's kind,
+    // "custom-check" for a checkbox's state, and the segment's index.
+    callback form-choose(string, int, int);
     // One more "uri" or "custom" row, or one less at an index.
     callback form-add(string);
     callback form-remove(string, int);

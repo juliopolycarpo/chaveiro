@@ -1,0 +1,293 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+// The form of a new SSH key, in the key list's place while it is open: a key the agent
+// generates, or a key file this window reads. Every word comes from the host. Create sends
+// it to the agent, which asks in its own dialog; the footer says so while it waits, and
+// Cancel then withdraws the request. The policy uses the policy editor's own controls.
+//
+// With the keyboard: Tab moves through the inputs, the policy and the footer's buttons;
+// Enter in a one-line input creates the key, Escape cancels (or withdraws while the dialog
+// is up), and Space picks a segment or toggles a check. The keys pane reads Enter and
+// Escape wherever the keyboard is in the form.
+
+import { LineEdit, Spinner } from "std-widgets.slint";
+import { Theme } from "@chaveiro/theme.slint";
+import { Actions, App, Tone } from "globals.slint";
+import { EditorKeys, PolicyEditor, Segment, Setting } from "policy.slint";
+import { FlatButton, Icons, Tones } from "widgets.slint";
+
+// A one-line input of the form: Enter creates the key. The keys pane leaves Page Up,
+// Page Down, Home and End to it while it has the keyboard.
+component KeyLine inherits LineEdit {
+    horizontal-stretch: 1;
+    min-width: 64px;
+    accepted => {
+        Actions.newkey-save();
+    }
+    changed has-focus => {
+        EditorKeys.typing = self.has-focus;
+        if (self.has-focus) {
+            self.ensure-visible(ScrollBehavior.instant);
+        }
+    }
+}
+
+// What the form says once the key is made: its line for `authorized_keys`, with Copy,
+// and whether the agent serves it.
+component CreatedKey inherits Rectangle {
+    border-radius: Theme.radius;
+    background: Theme.surface;
+    border-width: 1px;
+    border-color: Theme.good;
+
+    VerticalLayout {
+        padding: Theme.gap-medium;
+        spacing: Theme.gap;
+
+        Text {
+            text: App.newkey-created-title;
+            color: Theme.good;
+            font-size: Theme.body;
+            font-weight: 600;
+            wrap: word-wrap;
+            accessible-role: text;
+        }
+
+        Text {
+            text: App.newkey-fingerprint;
+            color: Theme.muted;
+            font-family: Theme.mono;
+            font-size: Theme.secondary;
+            wrap: char-wrap;
+        }
+
+        Setting {
+            title: "AUTHORIZED_KEYS LINE";
+
+            Rectangle {
+                border-radius: 6px;
+                background: Theme.track;
+
+                VerticalLayout {
+                    padding: Theme.gap;
+                    // The whole line, broken anywhere: a key cut off is no use to copy by eye.
+                    Text {
+                        text: App.newkey-authorized-key;
+                        color: Theme.text;
+                        font-family: Theme.mono;
+                        font-size: Theme.secondary;
+                        wrap: char-wrap;
+                        accessible-role: text;
+                    }
+                }
+            }
+        }
+
+        HorizontalLayout {
+            spacing: Theme.gap;
+            alignment: start;
+
+            FlatButton {
+                icon: Icons.copy;
+                label: "Copy";
+                hint: "Enter";
+                emphasized: true;
+                spoken: "Copy the authorized_keys line";
+                clicked => {
+                    Actions.newkey-copy();
+                }
+            }
+        }
+
+        Text {
+            text: App.newkey-served;
+            color: Tones.color(App.newkey-served-tone);
+            font-size: Theme.secondary;
+            wrap: word-wrap;
+            accessible-role: text;
+        }
+    }
+}
+
+export component NewKeyForm inherits VerticalLayout {
+    property <bool> open-for-edits: !App.newkey-waiting;
+    spacing: Theme.gap-wide;
+    alignment: start;
+
+    if App.newkey-created: CreatedKey { }
+
+    if !App.newkey-created: Setting {
+        title: "NEW SSH KEY";
+        note: "The key goes to the vault and the agent serves it from there.";
+
+        HorizontalLayout {
+            spacing: Theme.gap-tight;
+            for source[index] in App.newkey-sources: Segment {
+                choice: source;
+                init => {
+                    // The keyboard starts on the chosen source.
+                    if (source.selected) {
+                        self.take-focus();
+                    }
+                }
+                picked => {
+                    Actions.newkey-choose(index);
+                }
+            }
+        }
+    }
+
+    if !App.newkey-created && App.newkey-import: Setting {
+        title: "KEY FILE";
+        note: "Its full path. The window reads it and the agent decrypts it.";
+        KeyLine {
+            text <=> App.newkey-path;
+            enabled: root.open-for-edits;
+            placeholder-text: App.newkey-path-placeholder;
+            accessible-label: "Path of the key file";
+            edited(text) => {
+                Actions.newkey-text("path", text);
+            }
+        }
+    }
+
+    if !App.newkey-created && App.newkey-import: Setting {
+        title: "PASSPHRASE";
+        note: "Only if the file has one. It goes to the agent with the file, never to the vault.";
+        KeyLine {
+            text <=> App.newkey-passphrase;
+            enabled: root.open-for-edits;
+            input-type: InputType.password;
+            placeholder-text: "None";
+            accessible-label: "Passphrase of the key file";
+            edited(text) => {
+                Actions.newkey-text("passphrase", text);
+            }
+        }
+    }
+
+    if !App.newkey-created: Setting {
+        title: "NAME";
+        KeyLine {
+            text <=> App.newkey-name;
+            enabled: root.open-for-edits;
+            placeholder-text: App.newkey-name-placeholder;
+            accessible-label: "Name of the new key";
+            edited(text) => {
+                Actions.newkey-text("name", text);
+            }
+        }
+    }
+
+    if !App.newkey-created: Setting {
+        title: "POLICY";
+        note: "The vault default is chosen; change what this key needs.";
+        PolicyEditor {
+            standalone: false;
+        }
+    }
+}
+
+// What Create would do, the wait for the dialog, and the buttons; pinned under the form.
+export component NewKeyFooter inherits Rectangle {
+    background: Theme.surface;
+
+    Rectangle {
+        y: 0px;
+        height: 1px;
+        background: App.editor-loosens && !App.newkey-created ? Theme.caution : Theme.hairline;
+    }
+
+    VerticalLayout {
+        padding-left: Theme.gap-large;
+        padding-right: Theme.gap-large;
+        padding-top: Theme.gap-medium;
+        padding-bottom: Theme.gap;
+        spacing: Theme.gap;
+
+        if !App.newkey-created: Rectangle {
+            min-height: 44px;
+            border-radius: 6px;
+            background: App.newkey-problems != "" || (App.newkey-outcome != "" && App.newkey-outcome-tone == Tone.danger) ? Theme.danger-wash : App.newkey-outcome != "" && App.newkey-outcome-tone == Tone.caution ? Theme.caution-wash : Theme.track;
+
+            VerticalLayout {
+                padding: Theme.gap;
+                spacing: 2px;
+                alignment: start;
+
+                Text {
+                    text: App.newkey-problems != "" ? App.newkey-problems : App.newkey-summary;
+                    color: App.newkey-problems != "" ? Theme.danger : Theme.text;
+                    font-size: Theme.secondary;
+                    wrap: word-wrap;
+                }
+
+                if App.newkey-problems == "": VerticalLayout {
+                    spacing: 2px;
+                    for line in App.editor-summary: Text {
+                        text: line.loosens ? "▲ " + line.text + " (looser than the default)" : "▼ " + line.text;
+                        color: line.loosens ? Theme.caution : Theme.text;
+                        font-size: Theme.caption;
+                        wrap: word-wrap;
+                    }
+                }
+
+                if App.newkey-waiting: Text {
+                    text: "Approve the new key in the chaveiro dialog…";
+                    color: Theme.brass;
+                    font-size: Theme.caption;
+                    wrap: word-wrap;
+                    accessible-role: text;
+                }
+
+                if App.newkey-outcome != "": Text {
+                    text: App.newkey-outcome;
+                    color: Tones.color(App.newkey-outcome-tone);
+                    font-size: Theme.caption;
+                    wrap: word-wrap;
+                    accessible-role: text;
+                }
+            }
+        }
+
+        HorizontalLayout {
+            spacing: Theme.gap;
+            height: 30px;
+
+            if App.newkey-waiting: Spinner {
+                width: 14px;
+                height: 14px;
+                indeterminate: true;
+            }
+
+            Text {
+                horizontal-stretch: 1;
+                text: App.newkey-waiting ? "" : App.newkey-created ? "Escape closes" : "Enter creates · Escape cancels";
+                color: Theme.faint;
+                font-size: Theme.caption;
+                vertical-alignment: center;
+                overflow: elide;
+            }
+
+            FlatButton {
+                icon: Icons.close;
+                label: App.newkey-waiting ? "Withdraw" : App.newkey-created ? "Close" : "Cancel";
+                hint: "Esc";
+                spoken: App.newkey-waiting ? "Withdraw the request and close the dialog" : App.newkey-created ? "Close" : "Cancel";
+                clicked => {
+                    Actions.newkey-cancel();
+                }
+            }
+
+            if !App.newkey-created: FlatButton {
+                icon: Icons.key;
+                label: "Create";
+                emphasized: true;
+                enabled: App.newkey-can-save;
+                clicked => {
+                    Actions.newkey-save();
+                }
+            }
+        }
+    }
+}

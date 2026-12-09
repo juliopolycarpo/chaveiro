@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+use chaveiro_proto::VaultFieldSummary;
+
 use super::*;
 
 fn github() -> VaultItem {
@@ -43,7 +45,7 @@ fn a_new_login_saves_what_was_typed_and_drops_empty_values() {
         LoginEdit::AddCustom,
         LoginEdit::CustomName(0, "PIN".into()),
         LoginEdit::CustomValue(0, "4321".into()),
-        LoginEdit::CustomHidden(0, true),
+        LoginEdit::CustomKind(0, 1),
         LoginEdit::Favorite(true),
     ] {
         editor.apply(edit);
@@ -58,7 +60,8 @@ fn a_new_login_saves_what_was_typed_and_drops_empty_values() {
     assert_eq!(login.password.as_ref().map(SecretText::expose), Some("pw"));
     assert_eq!(login.totp, None);
     assert_eq!(login.fields.len(), 1);
-    assert_eq!(login.fields[0].hidden, Some(true));
+    // An agent not known to take a kind is sent only `hidden`.
+    assert_eq!((login.fields[0].hidden, login.fields[0].kind), (Some(true), None));
     assert!(login.favorite);
     assert_eq!(editor.waiting_write(), Some(4));
     assert!(editor.view().waiting && !editor.view().can_save);
@@ -94,6 +97,129 @@ fn an_edit_sends_only_what_changed() {
     assert_eq!((changes.username, changes.uris, changes.favorite), (None, None, None));
     assert_eq!(changes.fields.len(), 1);
     assert_eq!(changes.fields[0].hidden, None, "(existing field): expected its kind kept");
+}
+
+/// GitHub as an agent that lists kinds lists it: a PIN, an empty note, a checkbox and a
+/// linked field.
+fn github_with_kinds() -> VaultItem {
+    let summary = |name: &str, kind| VaultFieldSummary { name: name.into(), kind };
+    VaultItem {
+        filled_fields: Some(
+            ["username", "password", "uri", "PIN", "2FA on"].map(str::to_owned).to_vec(),
+        ),
+        custom_fields: Some(vec![
+            summary("PIN", VaultFieldKind::Hidden),
+            summary("Note", VaultFieldKind::Text),
+            summary("2FA on", VaultFieldKind::Boolean),
+            summary("Alias", VaultFieldKind::Linked),
+        ]),
+        ..github()
+    }
+}
+
+#[test]
+fn an_edit_shows_every_listed_field_with_its_kind_and_keeps_a_linked_one_read_only() {
+    let mut editor = LoginEditor::edit(&github_with_kinds()).expect("(GitHub): a login");
+    let view = editor.view();
+    let kinds: Vec<(&str, &str, &str)> = view
+        .custom
+        .iter()
+        .map(|field| (field.name.as_str(), field.kind_label.as_str(), field.placeholder.as_str()))
+        .collect();
+    assert_eq!(
+        kinds,
+        [
+            ("PIN", "Hidden", "Unchanged"),
+            ("Note", "Text", "Not set"),
+            ("2FA on", "Checkbox", "Unchanged"),
+            ("Alias", "Linked", "Linked field"),
+        ]
+    );
+    assert!(view.custom[0].hidden && !view.custom[1].hidden, "(PIN): expected typed blind");
+    assert!(view.custom[3].read_only && view.custom.iter().all(|field| field.kinds.is_empty()));
+    let states: Vec<(&str, bool)> =
+        view.custom[2].states.iter().map(|s| (s.label.as_str(), s.selected)).collect();
+    assert_eq!(states, [("Unchanged", true), ("On", false), ("Off", false)]);
+
+    // Nothing typed into a linked field counts, and the checkbox is sent only once set.
+    editor.apply(LoginEdit::CustomValue(3, "x".into()));
+    assert!(!editor.view().can_save, "(linked field typed into): expected nothing to save");
+    editor.apply(LoginEdit::CustomCheck(2, 2));
+    let changes = changes_of(&mut editor);
+    let sent: Vec<(&str, &str, Option<bool>)> = changes
+        .fields
+        .iter()
+        .map(|field| (field.name.as_str(), field.value.expose(), field.hidden))
+        .collect();
+    assert_eq!(sent, [("2FA on", "false", None)], "(checkbox turned off): expected its kind kept");
+}
+
+#[test]
+fn a_linked_field_cannot_be_removed_and_the_rest_of_the_draft_still_saves() {
+    let mut editor = LoginEditor::edit(&github_with_kinds()).expect("(GitHub): a login");
+    editor.apply(LoginEdit::RemoveCustom(3));
+    let names: Vec<String> = editor.view().custom.iter().map(|field| field.name.clone()).collect();
+    assert_eq!(names, ["PIN", "Note", "2FA on", "Alias"], "(Remove on Alias): expected it kept");
+    editor.apply(LoginEdit::RemoveCustom(1));
+    let changes = changes_of(&mut editor);
+    assert_eq!(changes.remove_fields, ["Note"], "(Remove on Note): expected only Note removed");
+}
+
+#[test]
+fn an_item_with_two_fields_of_one_name_can_be_edited_but_a_new_field_needs_its_own_name() {
+    let mut item = github_with_kinds();
+    if let Some(fields) = &mut item.custom_fields {
+        fields.push(VaultFieldSummary { name: "Note".into(), kind: VaultFieldKind::Text });
+    }
+    let mut editor = LoginEditor::edit(&item).expect("(GitHub): a login");
+    editor.apply(LoginEdit::Username("ana.work".into()));
+    let view = editor.view();
+    assert!(view.problems.is_empty() && view.can_save, "(two Note fields held): {view:?}");
+
+    editor.apply(LoginEdit::AddCustom);
+    editor.apply(LoginEdit::CustomName(5, "PIN".into()));
+    let problems = editor.view().problems;
+    assert!(
+        problems.contains("(custom field 6): expected a name of its own | received: \"PIN\""),
+        "(new field named as a held one): {problems}"
+    );
+}
+
+#[test]
+fn a_new_checkbox_is_offered_only_by_an_agent_that_takes_kinds_and_sent_as_one() {
+    let mut older = LoginEditor::new_login();
+    older.apply(LoginEdit::AddCustom);
+    let labels = |editor: &LoginEditor| -> Vec<String> {
+        editor.view().custom[0].kinds.iter().map(|kind| kind.label.clone()).collect()
+    };
+    assert_eq!(labels(&older), ["Text", "Hidden"], "(older agent): expected no checkbox");
+    older.apply(LoginEdit::CustomKind(0, 2));
+    assert!(!older.view().custom[0].checkbox, "(older agent): a third kind is not there");
+
+    let mut editor = LoginEditor::new_login().taking_kinds(true);
+    for edit in [
+        LoginEdit::Name("Mail".into()),
+        LoginEdit::AddCustom,
+        LoginEdit::CustomName(0, "Recovery set".into()),
+        LoginEdit::CustomKind(0, 2),
+    ] {
+        editor.apply(edit);
+    }
+    assert_eq!(labels(&editor), ["Text", "Hidden", "Checkbox"]);
+    let field = &editor.view().custom[0];
+    let states: Vec<(&str, bool)> =
+        field.states.iter().map(|s| (s.label.as_str(), s.selected)).collect();
+    assert!(field.checkbox && field.kinds[2].selected);
+    assert_eq!(states, [("Off", true), ("On", false)], "(new checkbox): expected it to start off");
+    editor.apply(LoginEdit::CustomCheck(0, 1));
+    let Some(LoginWrite::Create(login)) = editor.save(1) else {
+        panic!("(save): expected a new login");
+    };
+    let field = &login.fields[0];
+    assert_eq!(
+        (field.value.expose(), field.kind, field.hidden),
+        ("true", Some(VaultFieldKind::Boolean), Some(false))
+    );
 }
 
 #[test]
@@ -225,9 +351,13 @@ fn every_placeholder_fits_its_input_at_the_narrowest_window() {
     new.apply(LoginEdit::AddCustom);
     let mut cleared = edited();
     cleared.apply(LoginEdit::ClearSecret(SecretSlot::Password));
-    for (case, view) in
-        [("new", new.view()), ("edit", edited().view()), ("cleared", cleared.view())]
-    {
+    let kinds = LoginEditor::edit(&github_with_kinds()).expect("(GitHub): a login");
+    for (case, view) in [
+        ("new", new.view()),
+        ("edit", edited().view()),
+        ("cleared", cleared.view()),
+        ("kinds", kinds.view()),
+    ] {
         let [password, totp, notes] = &view.secret_placeholders;
         let narrow =
             std::iter::once(password).chain(view.custom.iter().map(|field| &field.placeholder));
@@ -262,6 +392,10 @@ fn the_windows_callback_names_read_as_edits() {
     );
     assert_eq!(LoginEdit::toggled("show-password", 0, true), Some(LoginEdit::ShowPassword(true)));
     assert_eq!(LoginEdit::toggled("colour", 0, true), None);
+    assert_eq!(LoginEdit::chosen("custom-kind", 1, 2), Some(LoginEdit::CustomKind(1, 2)));
+    assert_eq!(LoginEdit::chosen("custom-check", 0, 1), Some(LoginEdit::CustomCheck(0, 1)));
+    assert_eq!(LoginEdit::chosen("custom-kind", -1, 0), None, "(negative index)");
+    assert_eq!(LoginEdit::chosen("colour", 0, 0), None);
     assert_eq!(LoginEdit::row("uri", None), Some(LoginEdit::AddUri));
     assert_eq!(LoginEdit::row("custom", Some(1)), Some(LoginEdit::RemoveCustom(1)));
     assert_eq!(LoginEdit::row("custom", Some(-1)), None, "(negative index): expected none");

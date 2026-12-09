@@ -13,10 +13,12 @@
 
 //! - [`account`]: login, offline unlock, sync and logout of one account, with an offline
 //!   cache and a token store.
+//! - [`generator`]: random passwords from character classes.
 
 #![forbid(unsafe_code)]
 
 pub mod account;
 pub mod api;
 pub mod crypto;
+pub mod generator;
 pub mod model;

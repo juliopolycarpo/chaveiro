@@ -1332,6 +1332,33 @@ pub(crate) mod tests {
         assert!(last_audit_record().contains(r#""reason":"suspend""#));
     }
 
+    /// Regression (review of #33): a screen lock while a login was on the network found
+    /// the vault locked and did nothing; the login then unlocked it behind the lock.
+    #[test]
+    fn a_screen_lock_during_a_login_leaves_the_vault_locked_once_it_comes_back() {
+        let config =
+            format!("{VAULT_SECTION}lock_after = \"never\"\nrelock_on = [\"screen-lock\"]\n");
+        let sandbox = Sandbox::new("vault-session-lock-login", &config);
+        let account = FakeVaultAccount::locked().with_login_required();
+        let server = account.server();
+        let daemon = start_with_vault(&sandbox, "deny", account);
+        let vault = daemon.state.vault.as_ref().unwrap();
+
+        crate::vault::tests::login_with_meanwhile(&vault.service, &server, || {
+            on_session_event(&daemon.state, SessionEvent::Locked);
+        })
+        .unwrap();
+
+        assert_eq!(
+            vault.service.state(),
+            crate::vault::VaultState::Locked {
+                email: "ana@example.com".into(),
+                login_required: false
+            },
+            "(screen lock during the login): expected the login applied and the vault locked"
+        );
+    }
+
     #[test]
     fn a_sync_is_due_when_asked_for_or_when_the_interval_passed() {
         let (ask, wake) = mpsc::channel();

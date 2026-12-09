@@ -19,9 +19,9 @@ use chaveiro_vault::model::{Folder, ItemSummary, ItemType, SecretField, VaultErr
 use zeroize::Zeroizing;
 
 use super::{
-    CodeRequest, FetchedVault, LoginCode, LoginError, PendingApiKeyLogin, RevealedSecret,
-    SyncError, VaultAccount, VaultError, VaultFetch, VaultItem, VaultSshKey, VaultState,
-    VaultWarning,
+    ApiKeyUnlock, CodeRequest, FetchedLogin, FetchedVault, LoginCode, LoginError, LoginStep,
+    PendingApiKeyLogin, RevealedSecret, SyncError, VaultAccount, VaultError, VaultFetch, VaultItem,
+    VaultSshKey, VaultState, VaultWarning,
 };
 
 /// Most parts one token is stored in: 40 KiB, several times the largest session a server
@@ -343,60 +343,68 @@ impl VaultAccount for ClientAccount {
         }
     }
 
-    fn login(
-        &mut self,
+    fn start_login(
+        &self,
         email: &str,
         password: &str,
         code: Option<&LoginCode>,
         accept_kdf_change: bool,
-    ) -> Result<Vec<VaultWarning>, LoginError> {
-        self.account
-            .login_with_password(
-                email,
-                password,
-                code.map(second_factor),
+    ) -> Result<LoginStep<FetchedLogin>, LoginError> {
+        let ticket = self.account.start_login().map_err(|error| login_error(&error))?;
+        let (email, password) = (email.to_owned(), Zeroizing::new(password.to_owned()));
+        let factor = code.map(second_factor);
+        Ok(Box::new(move || {
+            let fetched = ticket.login_with_password(
+                &email,
+                &password,
+                factor,
                 kdf_change(accept_kdf_change),
-            )
-            .map(vault_warnings)
-            .map_err(|error| login_error(&error))
+            );
+            FetchedLogin::new(ClientLogin { by_api_key: false, fetched })
+        }))
     }
 
-    fn send_login_email(
+    fn finish_login(&mut self, fetched: FetchedLogin) -> Result<Vec<VaultWarning>, LoginError> {
+        let ClientLogin { by_api_key, fetched } = fetched.into_inner().ok_or_else(|| {
+            LoginError::Unavailable(
+                "(login result): expected what this account's own login fetched | received: \
+                 something else"
+                    .to_owned(),
+            )
+        })?;
+        self.account.finish_login(fetched).map(vault_warnings).map_err(|error| match error {
+            // The key was taken already: what is wrong now is the master password.
+            AccountError::Crypto(CryptoError::WrongPassword) if by_api_key => {
+                LoginError::WrongCredentials
+            }
+            other => login_error(&other),
+        })
+    }
+
+    fn start_login_email(
         &self,
         email: &str,
         password: &str,
         accept_kdf_change: bool,
-    ) -> Result<(), LoginError> {
-        self.account
-            .send_two_factor_email(email, password, kdf_change(accept_kdf_change))
-            .map_err(|error| login_error(&error))
+    ) -> Result<LoginStep<Result<(), LoginError>>, LoginError> {
+        let ticket = self.account.start_login().map_err(|error| login_error(&error))?;
+        let (email, password) = (email.to_owned(), Zeroizing::new(password.to_owned()));
+        Ok(Box::new(move || {
+            ticket
+                .send_two_factor_email(&email, &password, kdf_change(accept_kdf_change))
+                .map_err(|error| login_error(&error))
+        }))
     }
 
-    fn start_api_key_login(&self, key: ApiKey) -> Result<PendingApiKeyLogin, LoginError> {
-        let login = self.account.start_api_key_login(key).map_err(|error| login_error(&error))?;
-        Ok(PendingApiKeyLogin::new(login.email().to_owned(), login))
-    }
-
-    fn finish_api_key_login(
-        &mut self,
-        pending: &PendingApiKeyLogin,
-        password: &str,
-        accept_kdf_change: bool,
-    ) -> Result<Vec<VaultWarning>, LoginError> {
-        let login = pending.inner::<ApiKeyLogin>().ok_or_else(|| {
-            LoginError::Unavailable(
-                "(API key login): expected one this account started | received: something else"
-                    .to_owned(),
-            )
-        })?;
-        self.account
-            .finish_api_key_login(login, password, kdf_change(accept_kdf_change))
-            .map(vault_warnings)
-            .map_err(|error| match error {
-                // The key was taken already: what is wrong now is the master password.
-                AccountError::Crypto(CryptoError::WrongPassword) => LoginError::WrongCredentials,
-                other => login_error(&other),
-            })
+    fn start_api_key_login(
+        &self,
+        key: ApiKey,
+    ) -> Result<LoginStep<Result<PendingApiKeyLogin, LoginError>>, LoginError> {
+        let ticket = self.account.start_login().map_err(|error| login_error(&error))?;
+        Ok(Box::new(move || {
+            let login = ticket.start_api_key_login(key).map_err(|error| login_error(&error))?;
+            Ok(PendingApiKeyLogin::new(login.email().to_owned(), login))
+        }))
     }
 
     fn login_method(&self) -> Option<LoginMethod> {
@@ -425,6 +433,21 @@ impl VaultAccount for ClientAccount {
             )
         })?;
         self.account.finish_sync(fetched).map(vault_warnings).map_err(|error| sync_error(&error))
+    }
+}
+
+/// What a [`ClientAccount`] login brings back from the network, for its `finish_login`.
+struct ClientLogin {
+    /// An API key login: the key was taken already, so a wrong password is the user's
+    /// credential that is wrong.
+    by_api_key: bool,
+    fetched: chaveiro_vault::account::FetchedLogin,
+}
+
+impl ApiKeyUnlock for ApiKeyLogin {
+    fn unlock_vault(&self, password: &str, accept_kdf_change: bool) -> FetchedLogin {
+        let fetched = self.unlock(password, kdf_change(accept_kdf_change));
+        FetchedLogin::new(ClientLogin { by_api_key: true, fetched })
     }
 }
 
@@ -879,11 +902,11 @@ mod tests {
         assert_eq!(account.state(), VaultState::LoggedOut { reason: None });
         assert!(format!("{account:?}").starts_with("ClientAccount { state: LoggedOut"));
         assert_eq!(account.login_method(), None);
-        let foreign = PendingApiKeyLogin::new("ana@example.com".into(), "not a login");
         assert_eq!(
-            account.finish_api_key_login(&foreign, "anything", false),
+            account.finish_login(FetchedLogin::new("not a login")),
             Err(LoginError::Unavailable(
-                "(API key login): expected one this account started | received: something else"
+                "(login result): expected what this account's own login fetched | received: \
+                 something else"
                     .into()
             ))
         );

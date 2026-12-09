@@ -11,6 +11,7 @@
 use std::any::Any;
 use std::collections::BTreeMap;
 use std::fmt;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, mpsc};
 use std::time::Instant;
 
@@ -174,7 +175,7 @@ impl std::error::Error for VaultError {}
 pub enum CodeRequest {
     /// From an authenticator app.
     Authenticator,
-    /// From an email that [`VaultAccount::send_login_email`] asks the server to send.
+    /// From an email that [`VaultService::send_login_email`] asks the server to send.
     Email {
         /// Where it goes, as far as the server reveals it: `j***@example.com`.
         address: Option<String>,
@@ -278,18 +279,55 @@ impl fmt::Debug for FetchedVault {
     }
 }
 
+/// What the network half of a login brought back, unlocked with the master password but
+/// not applied. Only the account that started the login knows what is inside.
+pub struct FetchedLogin(Box<dyn Any + Send>);
+
+impl FetchedLogin {
+    /// Wraps what an account's own login returned.
+    #[must_use]
+    pub fn new<T: Any + Send>(fetched: T) -> Self {
+        Self(Box::new(fetched))
+    }
+
+    /// What is inside, when it is a `T`.
+    #[must_use]
+    pub fn into_inner<T: Any>(self) -> Option<T> {
+        self.0.downcast().ok().map(|fetched| *fetched)
+    }
+}
+
+impl fmt::Debug for FetchedLogin {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("FetchedLogin").finish_non_exhaustive()
+    }
+}
+
+/// The part of a login that runs without the account: the network calls and the key
+/// derivation. From the `start_` methods of [`VaultAccount`].
+pub type LoginStep<T> = Box<dyn FnOnce() -> T + Send>;
+
+/// How an API key login, halfway, unlocks what it downloaded: without the account and
+/// without the network. Implemented by what each account's own start hands over.
+pub trait ApiKeyUnlock: Send {
+    /// Derives the master key from `password` and opens the download with it, for
+    /// [`VaultAccount::finish_login`]. `accept_kdf_change` goes past
+    /// [`LoginError::KdfChanged`].
+    fn unlock_vault(&self, password: &str, accept_kdf_change: bool) -> FetchedLogin;
+}
+
 /// An API key login halfway, from [`VaultAccount::start_api_key_login`]: the server took
-/// the key; the master password has yet to open the vault. Only the account that started
-/// it knows what is inside, which holds the key and is wiped when dropped.
+/// the key; the master password has yet to open the vault. What is inside holds the key
+/// and is wiped when dropped.
 pub struct PendingApiKeyLogin {
     email: String,
-    inner: Box<dyn Any + Send>,
+    inner: Box<dyn ApiKeyUnlock>,
 }
 
 impl PendingApiKeyLogin {
     /// Wraps what an account's own start returned, for the account of `email`.
     #[must_use]
-    pub fn new<T: Any + Send>(email: String, inner: T) -> Self {
+    pub fn new(email: String, inner: impl ApiKeyUnlock + 'static) -> Self {
         Self { email, inner: Box::new(inner) }
     }
 
@@ -299,10 +337,11 @@ impl PendingApiKeyLogin {
         &self.email
     }
 
-    /// What is inside, when it is a `T`.
+    /// Unlocks the download with the master password, as [`ApiKeyUnlock::unlock_vault`].
+    /// It can be tried again with another password.
     #[must_use]
-    pub fn inner<T: Any>(&self) -> Option<&T> {
-        self.inner.downcast_ref()
+    pub fn unlock(&self, password: &str, accept_kdf_change: bool) -> FetchedLogin {
+        self.inner.unlock_vault(password, accept_kdf_change)
     }
 }
 
@@ -378,40 +417,43 @@ pub trait VaultAccount: Send {
         unix_seconds: u64,
     ) -> Result<Option<RevealedSecret>, VaultError>;
 
-    /// Logs in to the server, downloads the vault and unlocks it, replacing what this
-    /// device held. `code` answers an earlier [`LoginError::CodeRequired`].
-    /// `accept_kdf_change` goes past [`LoginError::KdfChanged`]. Returns warnings as
-    /// [`VaultAccount::unlock`] does.
-    fn login(
-        &mut self,
+    /// Starts a login with email and master password and returns its network half, which
+    /// logs in to the server, downloads the vault and unlocks it. Run that without the
+    /// account, then hand what it returns to [`VaultAccount::finish_login`]. `code`
+    /// answers an earlier [`LoginError::CodeRequired`]. `accept_kdf_change` goes past
+    /// [`LoginError::KdfChanged`].
+    fn start_login(
+        &self,
         email: &str,
         password: &str,
         code: Option<&LoginCode>,
         accept_kdf_change: bool,
-    ) -> Result<Vec<VaultWarning>, LoginError>;
+    ) -> Result<LoginStep<FetchedLogin>, LoginError>;
 
-    /// Asks the server to email the code for [`CodeRequest::Email`].
-    fn send_login_email(
+    /// Applies a login back from the network, replacing what this device held, checked
+    /// again against what it holds now. Returns warnings as [`VaultAccount::unlock`]
+    /// does. For an API key login, [`LoginError::WrongCredentials`] means a wrong master
+    /// password; its [`PendingApiKeyLogin`] can be unlocked again.
+    fn finish_login(&mut self, fetched: FetchedLogin) -> Result<Vec<VaultWarning>, LoginError>;
+
+    /// Starts asking the server to email the code for [`CodeRequest::Email`]; the step it
+    /// returns does it, without the account.
+    fn start_login_email(
         &self,
         email: &str,
         password: &str,
         accept_kdf_change: bool,
-    ) -> Result<(), LoginError>;
+    ) -> Result<LoginStep<Result<(), LoginError>>, LoginError>;
 
-    /// Sends a personal API key and downloads the encrypted vault. Nothing on the device
-    /// changes. [`LoginError::WrongCredentials`] means the server refused the key.
-    fn start_api_key_login(&self, key: ApiKey) -> Result<PendingApiKeyLogin, LoginError>;
-
-    /// Unlocks what `pending` downloaded with the master password, replacing what this
-    /// device held, and keeps the key to renew the session with.
-    /// [`LoginError::WrongCredentials`] means a wrong master password; `pending` can be
-    /// finished again. Returns warnings as [`VaultAccount::unlock`] does.
-    fn finish_api_key_login(
-        &mut self,
-        pending: &PendingApiKeyLogin,
-        password: &str,
-        accept_kdf_change: bool,
-    ) -> Result<Vec<VaultWarning>, LoginError>;
+    /// Starts an API key login; the step it returns sends the key and downloads the
+    /// encrypted vault, without the account. Nothing on the device changes.
+    /// [`LoginError::WrongCredentials`] means the server refused the key. The master
+    /// password then goes to [`PendingApiKeyLogin::unlock`], and what that returns to
+    /// [`VaultAccount::finish_login`], which keeps the key to renew the session with.
+    fn start_api_key_login(
+        &self,
+        key: ApiKey,
+    ) -> Result<LoginStep<Result<PendingApiKeyLogin, LoginError>>, LoginError>;
 
     /// How the account on this device logged in, when it is known.
     fn login_method(&self) -> Option<LoginMethod>;
@@ -469,6 +511,10 @@ impl KeptWarnings {
 }
 
 /// The account, shared by the control channel and the keys the agent serves.
+///
+/// Lock order: `login_turn` or `sync_turn` first, then `account`, then the small locks
+/// (`warnings`, `sync_problem`, `last_used`). A turn is never taken while the account is
+/// held, and the two turns are never held together.
 pub struct VaultService {
     account: Mutex<Box<dyn VaultAccount>>,
     /// Told after every change of state. Whoever listens rebuilds the key list, which
@@ -476,6 +522,13 @@ pub struct VaultService {
     changed: mpsc::Sender<VaultChange>,
     /// Held for a whole sync: a second one would fetch what the first is about to store.
     sync_turn: Mutex<()>,
+    /// Held for each login step that reaches the network, start to finish: a login checks
+    /// the server's KDF against what the device holds before it sends a hash, and another
+    /// login finishing meanwhile could cache stronger settings than the ones it saw.
+    login_turn: Mutex<()>,
+    /// Counts the requests to lock, whatever state they found. Changed and read under the
+    /// account: a login that comes back after one locks the vault it applies.
+    lock_requests: AtomicU64,
     /// Why the latest sync brought nothing. A sync that works, a login and a logout
     /// clear it.
     sync_problem: Mutex<Option<String>>,
@@ -501,6 +554,8 @@ impl VaultService {
             account: Mutex::new(account),
             changed,
             sync_turn: Mutex::new(()),
+            login_turn: Mutex::new(()),
+            lock_requests: AtomicU64::new(0),
             sync_problem: Mutex::new(None),
             warnings: Mutex::new(KeptWarnings::default()),
             last_used: Mutex::new(Instant::now()),
@@ -630,9 +685,13 @@ impl VaultService {
     }
 
     /// Locks the vault. Returns whether it was unlocked.
+    ///
+    /// The request counts even when the vault is not unlocked: a login on the network
+    /// then locks the vault it comes back with, as it would have had it held the account.
     pub fn lock(&self) -> bool {
         let was_unlocked = {
             let mut account = self.account();
+            self.lock_requests.fetch_add(1, Ordering::Relaxed);
             let was_unlocked = account.state().is_unlocked();
             account.lock();
             self.kept_warnings().locked();
@@ -644,8 +703,20 @@ impl VaultService {
         was_unlocked
     }
 
-    /// Logs in, as [`VaultAccount::login`]. The account stays locked for everyone else
-    /// while the server answers.
+    fn login_turn(&self) -> MutexGuard<'_, ()> {
+        self.login_turn.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The lock requests so far. Read under the account, as [`VaultService::lock`] counts
+    /// them under it.
+    fn lock_requests(&self) -> u64 {
+        self.lock_requests.load(Ordering::Relaxed)
+    }
+
+    /// Logs in, as [`VaultAccount::start_login`] and [`VaultAccount::finish_login`]. The
+    /// account is held only to start and to finish: the key list, the status and
+    /// signatures go on while the server answers and the master key is derived. One
+    /// login runs at a time; another waits for it.
     pub fn login(
         &self,
         email: &str,
@@ -653,50 +724,92 @@ impl VaultService {
         code: Option<&LoginCode>,
         accept_kdf_change: bool,
     ) -> Result<(), LoginError> {
-        let result = self.account().login(email, password, code, accept_kdf_change);
-        self.logged_in(result)
+        let _turn = self.login_turn();
+        let (step, lock_requests) = {
+            let account = self.account();
+            let step = account.start_login(email, password, code, accept_kdf_change);
+            (step, self.lock_requests())
+        };
+        self.logged_in(step.map(|step| step()), lock_requests)
     }
 
-    /// What a login that ended with `result` leaves behind, password or API key.
-    fn logged_in(&self, result: Result<Vec<VaultWarning>, LoginError>) -> Result<(), LoginError> {
-        let result = result.map(|reported| {
-            self.set_sync_problem(None);
+    /// Applies a login back from the network, password or API key, and what it leaves
+    /// behind. A lock asked for since `lock_requests` were counted wins: the login is
+    /// applied, then the vault locked before anyone sees it unlocked.
+    fn logged_in(
+        &self,
+        fetched: Result<FetchedLogin, LoginError>,
+        lock_requests: u64,
+    ) -> Result<(), LoginError> {
+        let mut locked_since = false;
+        let result = fetched.and_then(|fetched| {
+            let mut account = self.account();
+            let reported = account.finish_login(fetched)?;
             // Another account, or the same one anew: nothing kept from before applies.
             let mut kept = KeptWarnings::default();
             kept.take(reported);
+            // Kept under the account, as `lock` clears the change notice: a lock coming
+            // in between would otherwise be undone by this login's report.
             *self.kept_warnings() = kept;
-            self.mark_used();
+            if self.lock_requests() != lock_requests {
+                account.lock();
+                self.kept_warnings().locked();
+                locked_since = true;
+            }
+            drop(account);
+            Ok(())
         });
+        if result.is_ok() {
+            self.set_sync_problem(None);
+            self.mark_used();
+        }
         // A login that fails late may still have changed what the device holds.
         self.announce(VaultChange::Replaced);
+        if locked_since {
+            self.announce(VaultChange::Locked);
+        }
         result
     }
 
-    /// Asks the server to email a login code, as [`VaultAccount::send_login_email`].
+    /// Asks the server to email a login code, as [`VaultAccount::start_login_email`],
+    /// without holding the account while the server answers. It waits for a login under
+    /// way, whose KDF the hash it sends must be checked against.
     pub fn send_login_email(
         &self,
         email: &str,
         password: &str,
         accept_kdf_change: bool,
     ) -> Result<(), LoginError> {
-        self.account().send_login_email(email, password, accept_kdf_change)
+        let _turn = self.login_turn();
+        let send = self.account().start_login_email(email, password, accept_kdf_change)?;
+        send()
     }
 
-    /// Sends an API key, as [`VaultAccount::start_api_key_login`]. The account stays
-    /// locked for everyone else while the server answers.
+    /// Sends an API key, as [`VaultAccount::start_api_key_login`], without holding the
+    /// account while the server answers.
     pub fn start_api_key_login(&self, key: ApiKey) -> Result<PendingApiKeyLogin, LoginError> {
-        self.account().start_api_key_login(key)
+        let _turn = self.login_turn();
+        let start = self.account().start_api_key_login(key)?;
+        start()
     }
 
-    /// Finishes an API key login, as [`VaultAccount::finish_api_key_login`].
+    /// Finishes an API key login: unlocks what `pending` downloaded with the master
+    /// password without the account, then applies it as [`VaultAccount::finish_login`].
+    /// After [`LoginError::WrongCredentials`], a wrong master password, `pending` can be
+    /// finished again. A lock asked for while the key is derived wins, as for
+    /// [`VaultService::login`].
     pub fn finish_api_key_login(
         &self,
         pending: &PendingApiKeyLogin,
         password: &str,
         accept_kdf_change: bool,
     ) -> Result<(), LoginError> {
-        let result = self.account().finish_api_key_login(pending, password, accept_kdf_change);
-        self.logged_in(result)
+        let _turn = self.login_turn();
+        let lock_requests = {
+            let _account = self.account();
+            self.lock_requests()
+        };
+        self.logged_in(Ok(pending.unlock(password, accept_kdf_change)), lock_requests)
     }
 
     /// How the account logged in, as [`VaultAccount::login_method`].
@@ -1007,12 +1120,88 @@ pub(crate) mod tests {
     /// The TOTP code [`FakeVaultAccount`] gives for any item with a TOTP seed, at any time.
     pub(crate) const FAKE_TOTP_CODE: &str = "135790";
 
+    /// What [`FakeVaultAccount`] refuses a login with after a logout since it started, in
+    /// the real account's words.
+    const LOGGED_OUT_DURING_LOGIN: &str = "(login): expected the device as the login found \
+                                           it | received: logged out since the login started; \
+                                           log in again";
+
     /// The personal API key [`FakeVaultAccount`]'s server accepts.
     pub(crate) const FAKE_API_CLIENT_ID: &str = "user.6f2b1c0e-3d4a-4b5c-8d9e-0a1b2c3d4e5f";
     pub(crate) const FAKE_API_CLIENT_SECRET: &str = "fakeApiKeySecret0123456789abcd";
 
-    /// What [`FakeVaultAccount::start_api_key_login`] hands over: nothing but its type.
-    struct FakePendingLogin;
+    /// What [`FakeVaultAccount`]'s server knows of the account, which its login steps take
+    /// along to answer without the account.
+    #[derive(Clone)]
+    struct FakeCredentials {
+        email: String,
+        /// The code the server wants after the password, if any.
+        second_step: Option<CodeRequest>,
+        /// The server offers other key derivation settings than the device knows.
+        kdf_changed: bool,
+        /// How many logouts the account had when the login started.
+        logouts: u32,
+    }
+
+    impl FakeCredentials {
+        /// What the server makes of the email, the password and its key derivation.
+        fn check(
+            &self,
+            email: &str,
+            password: &str,
+            accept_kdf_change: bool,
+        ) -> Result<(), LoginError> {
+            if self.kdf_changed && !accept_kdf_change {
+                return Err(LoginError::KdfChanged(
+                    "(server KDF): expected the cached settings or stronger | received: weaker ones"
+                        .into(),
+                ));
+            }
+            if email != self.email || password != MASTER_PASSWORD {
+                return Err(LoginError::WrongCredentials);
+            }
+            Ok(())
+        }
+
+        /// What the server makes of the code of the second step, or of its absence.
+        fn check_code(&self, code: Option<&LoginCode>) -> Result<(), LoginError> {
+            match (&self.second_step, code) {
+                (Some(request), None) => Err(LoginError::CodeRequired(request.clone())),
+                (Some(request), Some(code))
+                    if code.request != *request || code.code != LOGIN_CODE =>
+                {
+                    Err(LoginError::WrongCode)
+                }
+                _ => Ok(()),
+            }
+        }
+    }
+
+    /// What [`FakeVaultAccount::start_api_key_login`] hands over: the account the key
+    /// belongs to and what the server knows of it.
+    struct FakePendingLogin {
+        email: String,
+        credentials: FakeCredentials,
+    }
+
+    impl ApiKeyUnlock for FakePendingLogin {
+        fn unlock_vault(&self, password: &str, accept_kdf_change: bool) -> FetchedLogin {
+            let outcome = self.credentials.check(&self.email, password, accept_kdf_change);
+            FetchedLogin::new(FakeFetchedLogin {
+                method: LoginMethod::ApiKey,
+                logouts: self.credentials.logouts,
+                outcome,
+            })
+        }
+    }
+
+    /// What the network half of the fake's login brings back.
+    struct FakeFetchedLogin {
+        method: LoginMethod,
+        /// The account's logouts when the login started; another count refuses it.
+        logouts: u32,
+        outcome: Result<(), LoginError>,
+    }
 
     /// A vault account in memory: a fixed set of items behind one password, on a server
     /// that knows one email.
@@ -1041,6 +1230,8 @@ pub(crate) mod tests {
         /// Counts what happened to the vault on the device: a sync started before the
         /// latest of them comes too late.
         generation: u32,
+        /// Counts logouts: a login started before the latest one is refused.
+        logouts: u32,
         server: Arc<FakeVaultServer>,
     }
 
@@ -1086,7 +1277,9 @@ pub(crate) mod tests {
         failure: Mutex<Option<SyncError>>,
         started: AtomicU32,
         fetches: AtomicU32,
-        /// Held by a test to keep a sync on the network.
+        /// How many logins, login emails and API key grants reached the network.
+        logins_started: AtomicU32,
+        /// Held by a test to keep a sync or a login on the network.
         network: Mutex<()>,
         /// The next sync finds new key derivation settings and takes them.
         kdf_change_at_sync: AtomicBool,
@@ -1129,9 +1322,21 @@ pub(crate) mod tests {
             self.kdf_change_at_sync.store(true, Ordering::Relaxed);
         }
 
-        /// Keeps every sync on the network until the guard is dropped.
+        /// Keeps every sync and login on the network until the guard is dropped.
         pub(crate) fn hold_the_network(&self) -> MutexGuard<'_, ()> {
             self.network.lock().unwrap()
+        }
+
+        /// How many logins, login emails and API key grants reached the network.
+        pub(crate) fn logins_started(&self) -> u32 {
+            self.logins_started.load(Ordering::Relaxed)
+        }
+
+        /// What a login's network calls take: counted, then held while a test holds the
+        /// network.
+        fn answer_login(&self) {
+            self.logins_started.fetch_add(1, Ordering::Relaxed);
+            drop(self.network.lock().unwrap());
         }
     }
 
@@ -1165,6 +1370,7 @@ pub(crate) mod tests {
                 login_method: Some(LoginMethod::Password),
                 api_key_account: None,
                 generation: 0,
+                logouts: 0,
                 server: Arc::new(FakeVaultServer::default()),
             }
         }
@@ -1229,23 +1435,14 @@ pub(crate) mod tests {
             Arc::clone(&self.emails_sent)
         }
 
-        /// What the server makes of the email, the password and its key derivation.
-        fn check_credentials(
-            &self,
-            email: &str,
-            password: &str,
-            accept_kdf_change: bool,
-        ) -> Result<(), LoginError> {
-            if self.kdf_changed && !accept_kdf_change {
-                return Err(LoginError::KdfChanged(
-                    "(server KDF): expected the cached settings or stronger | received: weaker ones"
-                        .into(),
-                ));
+        /// What the server knows of the account, for a login step to take along.
+        fn credentials(&self) -> FakeCredentials {
+            FakeCredentials {
+                email: self.email.clone(),
+                second_step: self.second_step.clone(),
+                kdf_changed: self.kdf_changed,
+                logouts: self.logouts,
             }
-            if email != self.email || password != MASTER_PASSWORD {
-                return Err(LoginError::WrongCredentials);
-            }
-            Ok(())
         }
 
         /// Adds an SSH key item holding the unencrypted fixture key, with `policy`.
@@ -1420,77 +1617,87 @@ pub(crate) mod tests {
             }))
         }
 
-        fn login(
-            &mut self,
+        fn start_login(
+            &self,
             email: &str,
             password: &str,
             code: Option<&LoginCode>,
             accept_kdf_change: bool,
-        ) -> Result<Vec<VaultWarning>, LoginError> {
-            self.check_credentials(email, password, accept_kdf_change)?;
-            match (&self.second_step, code) {
-                (Some(request), None) => return Err(LoginError::CodeRequired(request.clone())),
-                (Some(request), Some(code))
-                    if code.request != *request || code.code != LOGIN_CODE =>
-                {
-                    return Err(LoginError::WrongCode);
-                }
-                _ => {}
+        ) -> Result<LoginStep<FetchedLogin>, LoginError> {
+            let (server, credentials) = (Arc::clone(&self.server), self.credentials());
+            let (email, password, code) = (email.to_owned(), password.to_owned(), code.cloned());
+            Ok(Box::new(move || {
+                server.answer_login();
+                let outcome = credentials
+                    .check(&email, &password, accept_kdf_change)
+                    .and_then(|()| credentials.check_code(code.as_ref()));
+                FetchedLogin::new(FakeFetchedLogin {
+                    method: LoginMethod::Password,
+                    logouts: credentials.logouts,
+                    outcome,
+                })
+            }))
+        }
+
+        fn finish_login(&mut self, fetched: FetchedLogin) -> Result<Vec<VaultWarning>, LoginError> {
+            let fetched: FakeFetchedLogin = fetched.into_inner().expect("the fake's own login");
+            // As the real account does: a logout since the login started wins.
+            if fetched.logouts != self.logouts {
+                return Err(LoginError::Unavailable(LOGGED_OUT_DURING_LOGIN.to_owned()));
             }
+            fetched.outcome?;
             self.logged_in = true;
             self.unlocked = true;
             self.login_required = false;
-            self.login_method = Some(LoginMethod::Password);
+            self.login_method = Some(fetched.method);
             self.generation += 1;
             // Past the check, a change the server offered was accepted and taken.
             Ok(self.warnings(self.kdf_changed))
         }
 
-        fn start_api_key_login(&self, key: ApiKey) -> Result<PendingApiKeyLogin, LoginError> {
-            if key.client_id() != FAKE_API_CLIENT_ID
-                || key.client_secret() != FAKE_API_CLIENT_SECRET
-            {
-                return Err(LoginError::WrongCredentials);
-            }
+        fn start_api_key_login(
+            &self,
+            key: ApiKey,
+        ) -> Result<LoginStep<Result<PendingApiKeyLogin, LoginError>>, LoginError> {
+            let (server, credentials) = (Arc::clone(&self.server), self.credentials());
             let email = self.api_key_account.clone().unwrap_or_else(|| self.email.clone());
-            Ok(PendingApiKeyLogin::new(email, FakePendingLogin))
-        }
-
-        fn finish_api_key_login(
-            &mut self,
-            pending: &PendingApiKeyLogin,
-            password: &str,
-            accept_kdf_change: bool,
-        ) -> Result<Vec<VaultWarning>, LoginError> {
-            assert!(pending.inner::<FakePendingLogin>().is_some(), "the fake's own start");
-            self.check_credentials(pending.email(), password, accept_kdf_change)?;
-            self.logged_in = true;
-            self.unlocked = true;
-            self.login_required = false;
-            self.login_method = Some(LoginMethod::ApiKey);
-            self.generation += 1;
-            Ok(self.warnings(self.kdf_changed))
+            Ok(Box::new(move || {
+                server.answer_login();
+                if key.client_id() != FAKE_API_CLIENT_ID
+                    || key.client_secret() != FAKE_API_CLIENT_SECRET
+                {
+                    return Err(LoginError::WrongCredentials);
+                }
+                Ok(PendingApiKeyLogin::new(email.clone(), FakePendingLogin { email, credentials }))
+            }))
         }
 
         fn login_method(&self) -> Option<LoginMethod> {
             self.login_method.filter(|_| self.logged_in)
         }
 
-        fn send_login_email(
+        fn start_login_email(
             &self,
             email: &str,
             password: &str,
             accept_kdf_change: bool,
-        ) -> Result<(), LoginError> {
-            self.check_credentials(email, password, accept_kdf_change)?;
-            self.emails_sent.fetch_add(1, Ordering::Relaxed);
-            Ok(())
+        ) -> Result<LoginStep<Result<(), LoginError>>, LoginError> {
+            let (server, credentials) = (Arc::clone(&self.server), self.credentials());
+            let emails_sent = Arc::clone(&self.emails_sent);
+            let (email, password) = (email.to_owned(), password.to_owned());
+            Ok(Box::new(move || {
+                server.answer_login();
+                credentials.check(&email, &password, accept_kdf_change)?;
+                emails_sent.fetch_add(1, Ordering::Relaxed);
+                Ok(())
+            }))
         }
 
         fn logout(&mut self) -> Result<(), VaultError> {
             self.logged_in = false;
             self.unlocked = false;
             self.generation += 1;
+            self.logouts += 1;
             Ok(())
         }
 
@@ -1709,6 +1916,222 @@ pub(crate) mod tests {
         assert_eq!(service.sync_problem(), None);
         assert_eq!(changes.try_recv(), Ok(VaultChange::Locked));
         assert!(changes.try_recv().is_err(), "(late sync): expected no change announced");
+    }
+
+    /// How long a test waits for something another thread should do at once.
+    const PROMPTLY: std::time::Duration = std::time::Duration::from_secs(2);
+
+    /// Waits up to [`PROMPTLY`] for `server` to count more than `before` logins on the
+    /// network. Returns whether it did.
+    fn wait_for_a_login_on_the_network(server: &FakeVaultServer, before: u32) -> bool {
+        let deadline = Instant::now() + PROMPTLY;
+        while server.logins_started() == before && Instant::now() < deadline {
+            std::thread::yield_now();
+        }
+        server.logins_started() > before
+    }
+
+    /// Runs `network_step` on its own thread while `server` holds the network, and checks
+    /// from a third thread that the account answers meanwhile. A step that kept the
+    /// account fails the check after [`PROMPTLY`] instead of hanging the test.
+    fn assert_account_free_during<R: Send + 'static>(
+        what: &str,
+        service: &Arc<VaultService>,
+        server: &FakeVaultServer,
+        network_step: impl FnOnce(&VaultService) -> R + Send + 'static,
+    ) -> R {
+        let network = server.hold_the_network();
+        let before = server.logins_started();
+        let stepping = {
+            let service = Arc::clone(service);
+            std::thread::spawn(move || network_step(&service))
+        };
+        let reached = wait_for_a_login_on_the_network(server, before);
+        let (answered, answer) = mpsc::channel();
+        {
+            let service = Arc::clone(service);
+            // Both read the account: the key list an `ssh` request asks for, and the
+            // state `vault status` and the window show.
+            std::thread::spawn(move || answered.send((service.state(), service.ssh_keys())));
+        }
+        let answer = answer.recv_timeout(PROMPTLY);
+        // Let the step finish whatever the outcome, so a failure does not leave it hanging.
+        drop(network);
+        let result = stepping.join().unwrap();
+        assert!(reached, "({what}): expected it to reach the network | received: it never did");
+        assert!(
+            answer.is_ok(),
+            "(account during {what}): expected free | received: held for {}s",
+            PROMPTLY.as_secs()
+        );
+        result
+    }
+
+    /// Regression (#33): a login held the account through its network calls, so the key
+    /// list for an `ssh` request, `vault status` and the window waited for the server.
+    #[test]
+    fn the_account_is_free_while_a_login_is_on_the_network() {
+        let account = FakeVaultAccount::locked()
+            .with_login_required()
+            .with_key("item-1", "deploy", strict_policy())
+            .asking_for(CodeRequest::Email { address: None });
+        let server = account.server();
+        let (service, _changes) = service(account);
+
+        let asked = assert_account_free_during("password login", &service, &server, |service| {
+            service.login("ana@example.com", MASTER_PASSWORD, None, false)
+        });
+        assert_eq!(asked, Err(LoginError::CodeRequired(CodeRequest::Email { address: None })));
+        assert_account_free_during("login email", &service, &server, |service| {
+            service.send_login_email("ana@example.com", MASTER_PASSWORD, false)
+        })
+        .unwrap();
+        let code = LoginCode {
+            request: CodeRequest::Email { address: None },
+            code: LOGIN_CODE.to_owned(),
+        };
+        assert_account_free_during("login with a code", &service, &server, move |service| {
+            service.login("ana@example.com", MASTER_PASSWORD, Some(&code), false)
+        })
+        .unwrap();
+        assert!(service.state().is_unlocked());
+    }
+
+    /// Regression (#33): the API key grant and the download held the account too.
+    #[test]
+    fn the_account_is_free_while_an_api_key_login_is_on_the_network() {
+        let account = FakeVaultAccount::logged_out();
+        let server = account.server();
+        let (service, _changes) = service(account);
+        let key = ApiKey::new(FAKE_API_CLIENT_ID, FAKE_API_CLIENT_SECRET).unwrap();
+
+        let pending = assert_account_free_during("API key login", &service, &server, |service| {
+            service.start_api_key_login(key)
+        })
+        .unwrap();
+        assert_eq!(
+            service.finish_api_key_login(&pending, "wrong", false),
+            Err(LoginError::WrongCredentials)
+        );
+        assert!(!service.state().is_unlocked(), "(wrong password): expected nothing applied");
+        service.finish_api_key_login(&pending, MASTER_PASSWORD, false).unwrap();
+        assert!(service.state().is_unlocked());
+        assert_eq!(service.login_method(), Some(LoginMethod::ApiKey));
+    }
+
+    /// Runs a password login on its own thread, held on the network until `meanwhile` has
+    /// run on this one, and returns how it ended.
+    pub(crate) fn login_with_meanwhile(
+        service: &Arc<VaultService>,
+        server: &FakeVaultServer,
+        meanwhile: impl FnOnce(),
+    ) -> Result<(), LoginError> {
+        let network = server.hold_the_network();
+        let before = server.logins_started();
+        let logging_in = {
+            let service = Arc::clone(service);
+            std::thread::spawn(move || {
+                service.login("ana@example.com", MASTER_PASSWORD, None, true)
+            })
+        };
+        let reached = wait_for_a_login_on_the_network(server, before);
+        if reached {
+            meanwhile();
+        }
+        drop(network);
+        let login = logging_in.join().unwrap();
+        assert!(reached, "(login): expected it to reach the network | received: it never did");
+        login
+    }
+
+    /// Regression (review of #33): a lock while a login was on the network found the vault
+    /// locked, did nothing, and the login then unlocked it behind a locked screen. The
+    /// lock now wins: the login is applied, and the vault locked.
+    #[test]
+    fn a_login_that_comes_back_after_a_lock_is_applied_locked() {
+        let account = FakeVaultAccount::locked().with_login_required().with_changed_kdf();
+        let server = account.server();
+        let (service, changes) = service(account);
+
+        let login = login_with_meanwhile(&service, &server, || {
+            assert!(!service.lock(), "(lock during the login): expected the vault locked already");
+        });
+
+        login.unwrap();
+        assert_eq!(
+            service.state(),
+            VaultState::Locked { email: "ana@example.com".into(), login_required: false },
+            "(after the login): expected its session applied and the vault locked"
+        );
+        assert_eq!(service.login_method(), Some(LoginMethod::Password));
+        assert_eq!(service.warnings(), [], "(locked): expected the change notice seen");
+        assert_eq!(
+            changes.try_iter().collect::<Vec<_>>(),
+            [VaultChange::Replaced, VaultChange::Locked],
+            "(the login, then the lock it owed): expected both announced"
+        );
+        // A later login, with no lock in between, leaves the vault unlocked.
+        login_with_meanwhile(&service, &server, || {}).unwrap();
+        assert!(service.state().is_unlocked());
+    }
+
+    #[test]
+    fn a_second_login_waits_for_the_first_to_finish() {
+        let account = FakeVaultAccount::locked().with_login_required();
+        let server = account.server();
+        let (service, _changes) = service(account);
+
+        let login = login_with_meanwhile(&service, &server, || {
+            let second = {
+                let service = Arc::clone(&service);
+                std::thread::spawn(move || {
+                    service.send_login_email("ana@example.com", MASTER_PASSWORD, false)
+                })
+            };
+            // Started, the second would reach the network at once: it never does while
+            // the first holds its turn.
+            assert!(
+                !wait_for_a_login_on_the_network(&server, 1),
+                "(second login while the first is on the network): expected it to wait | \
+                 received: it reached the network"
+            );
+            // Joined on its own thread: it runs once the first finishes, after this returns.
+            std::thread::spawn(move || second.join().unwrap().unwrap());
+        });
+
+        login.unwrap();
+        let deadline = Instant::now() + PROMPTLY;
+        while server.logins_started() < 2 && Instant::now() < deadline {
+            std::thread::yield_now();
+        }
+        assert_eq!(server.logins_started(), 2, "(second login): expected it to run after");
+    }
+
+    /// A logout while a login is on the network wins: it is the user's later action, and
+    /// the login must not bring back what it removed.
+    #[test]
+    fn a_login_that_comes_back_after_a_logout_is_refused_and_still_announced() {
+        let account = FakeVaultAccount::locked().with_login_required();
+        let server = account.server();
+        let (service, changes) = service(account);
+
+        let login = login_with_meanwhile(&service, &server, || service.logout().unwrap());
+
+        assert_eq!(login, Err(LoginError::Unavailable(LOGGED_OUT_DURING_LOGIN.to_owned())));
+        assert_eq!(service.state(), VaultState::LoggedOut { reason: None });
+        assert_eq!(service.warnings(), [], "(refused login): expected nothing kept");
+        assert_eq!(
+            changes.try_iter().collect::<Vec<_>>(),
+            [VaultChange::Replaced, VaultChange::Replaced],
+            "(logout, then the refused login): expected both announced"
+        );
+    }
+
+    #[test]
+    fn what_a_login_brought_back_opens_only_as_what_it_is() {
+        assert_eq!(FetchedLogin::new(7_u32).into_inner::<u32>(), Some(7));
+        assert_eq!(FetchedLogin::new(7_u32).into_inner::<String>(), None);
+        assert_eq!(format!("{:?}", FetchedLogin::new("secret")), "FetchedLogin { .. }");
     }
 
     /// The sync after an unlock runs on its own thread: a lock can land between its look

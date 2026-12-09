@@ -329,10 +329,12 @@ pub(crate) fn logout(
 
 /// Locks `vault` because the user asked. Returns whether it was unlocked.
 pub(crate) fn lock_on_request(state: &DaemonState, vault: &OpenVault, caller: &Caller<'_>) -> bool {
-    let VaultState::Unlocked { email, .. } = vault.service.state() else { return false };
+    // Asked whatever the state: a login on the network counts the request and locks what
+    // it comes back with.
     if !vault.service.lock() {
         return false;
     }
+    let email = locked_account(vault);
     state.audit.record(AuditEvent {
         reason: Some("user".to_owned()),
         ..vault_event(AuditAction::Lock, AuditOutcome::Allowed, &email, caller)
@@ -345,17 +347,26 @@ pub(crate) fn lock_on_request(state: &DaemonState, vault: &OpenVault, caller: &C
 /// changed. `reason` goes to the audit log. Returns whether the vault was unlocked. The
 /// key list follows as after any change of the vault.
 pub(crate) fn lock_unattended(state: &DaemonState, vault: &OpenVault, reason: &str) -> bool {
-    let VaultState::Unlocked { email, .. } = vault.service.state() else { return false };
+    // Asked whatever the state, as `lock_on_request` is.
     if !vault.service.lock() {
         return false;
     }
     state.audit.record(AuditEvent {
-        subject: Some(email),
+        subject: Some(locked_account(vault)),
         reason: Some(reason.to_owned()),
         ..AuditEvent::new(AuditAction::Lock, AuditOutcome::Allowed)
     });
     diagnostics::info(format_args!("vault {}: locked ({reason})", vault.server));
     true
+}
+
+/// The email of the account `vault` holds, for the audit record of a lock that just
+/// happened; empty if a logout came in between.
+fn locked_account(vault: &OpenVault) -> String {
+    match vault.service.state() {
+        VaultState::Locked { email, .. } | VaultState::Unlocked { email, .. } => email,
+        VaultState::LoggedOut { .. } => String::new(),
+    }
 }
 
 #[cfg(test)]

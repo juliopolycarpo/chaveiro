@@ -190,8 +190,24 @@ mod tests {
 
     #[test]
     fn pinning_an_unmapped_address_fails_instead_of_faulting() {
-        // Page zero is never mapped in a user process.
-        let error = pin_pages(0, page_size()).unwrap_err();
+        // A page that was mapped and released is unmapped on every system; page zero is
+        // not, since macOS maps it with no access and `mlock` accepts that.
+        let length = page_size();
+        // SAFETY: an anonymous private mapping of one page; the result is checked below.
+        let mapped = unsafe {
+            libc::mmap(
+                ptr::null_mut(),
+                length,
+                libc::PROT_NONE,
+                libc::MAP_ANON | libc::MAP_PRIVATE,
+                -1,
+                0,
+            )
+        };
+        assert_ne!(mapped, libc::MAP_FAILED, "(mmap): expected a page | received: MAP_FAILED");
+        // SAFETY: `mapped` and `length` are what `mmap` returned and were asked for.
+        assert_eq!(unsafe { libc::munmap(mapped, length) }, 0, "(munmap): expected success");
+        let error = pin_pages(mapped.expose_provenance(), length).unwrap_err();
         assert!(error.to_string().starts_with("(mlock)"), "received: {error}");
     }
 }

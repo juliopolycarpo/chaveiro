@@ -147,13 +147,23 @@ pub fn disable() -> io::Result<bool> {
 
 #[cfg(any(not(any(target_os = "linux", windows)), test))]
 fn unsupported() -> io::Error {
-    io::Error::new(
-        io::ErrorKind::Unsupported,
+    io::Error::new(io::ErrorKind::Unsupported, unsupported_message())
+}
+
+/// macOS is named as not supported yet: a LaunchAgent registered through `SMAppService` is
+/// planned. Other systems get the usual expected/received shape.
+#[cfg(any(not(any(target_os = "linux", windows)), test))]
+fn unsupported_message() -> String {
+    if cfg!(target_os = "macos") {
+        "(start at login): not supported on macOS yet | received: no LaunchAgent registration \
+         is implemented"
+            .to_owned()
+    } else {
         format!(
             "(start at login): expected Linux with systemd or Windows | received: {}",
             std::env::consts::OS
-        ),
-    )
+        )
+    }
 }
 
 #[cfg(test)]
@@ -168,13 +178,20 @@ mod tests {
     }
 
     #[test]
-    fn unsupported_names_the_system() {
+    fn unsupported_names_the_system_or_says_macos_is_not_supported_yet() {
         let error = unsupported();
         assert_eq!(error.kind(), io::ErrorKind::Unsupported);
-        assert!(
-            error.to_string().ends_with(&format!("received: {}", std::env::consts::OS)),
-            "(unsupported error): expected the system name at the end | received: {error}"
-        );
+        if cfg!(target_os = "macos") {
+            assert!(
+                error.to_string().starts_with("(start at login): not supported on macOS yet"),
+                "(unsupported error): expected the feature named | received: {error}"
+            );
+        } else {
+            assert!(
+                error.to_string().ends_with(&format!("received: {}", std::env::consts::OS)),
+                "(unsupported error): expected the system name at the end | received: {error}"
+            );
+        }
     }
 
     /// The real registration of this machine is read, never changed.

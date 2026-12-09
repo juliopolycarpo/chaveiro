@@ -25,8 +25,8 @@ use chaveiro_ssh::key::{KeySource, PublicKeyInfo, UnlockError, private_key_from_
 pub use chaveiro_vault::account::LoginMethod;
 pub use chaveiro_vault::account::VaultWrite;
 pub use chaveiro_vault::api::ApiKey;
-pub use chaveiro_vault::model::LoginItem;
 use chaveiro_vault::model::{FieldSummary, ItemType, SecretField};
+pub use chaveiro_vault::model::{LoginItem, SshKeyItem};
 use zeroize::Zeroizing;
 
 use crate::keys::{KeyProblem, LoadedKeys};
@@ -453,6 +453,8 @@ pub enum PlannedWrite<'a> {
         /// The change, applied to the item's content.
         change: &'a dyn Fn(LoginItem) -> Result<LoginItem, WriteError>,
     },
+    /// Create this SSH key item.
+    CreateSshKey(&'a SshKeyItem),
     /// Move item `id` to the trash.
     Trash {
         /// The item.
@@ -685,6 +687,10 @@ pub struct VaultService {
     /// password check, a private key to sign with. An unlocked vault nobody used for
     /// long enough is locked.
     last_used: Mutex<Instant>,
+    /// Items the server moved to the trash whose sync did not come back, by id. The copy on
+    /// the device still holds them; their keys are not served until a sync applies and
+    /// says what the server holds.
+    trashed: Mutex<std::collections::BTreeSet<String>>,
 }
 
 impl fmt::Debug for VaultService {
@@ -706,7 +712,12 @@ impl VaultService {
             sync_problem: Mutex::new(None),
             warnings: Mutex::new(KeptWarnings::default()),
             last_used: Mutex::new(Instant::now()),
+            trashed: Mutex::new(std::collections::BTreeSet::new()),
         })
+    }
+
+    fn trashed(&self) -> MutexGuard<'_, std::collections::BTreeSet<String>> {
+        self.trashed.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     fn kept_warnings(&self) -> MutexGuard<'_, KeptWarnings> {
@@ -762,6 +773,8 @@ impl VaultService {
         let result = self.sync_once();
         match &result {
             Ok(()) => {
+                // The copy is the server's now, trash included.
+                self.trashed().clear();
                 self.set_sync_problem(None);
                 self.announce(VaultChange::Replaced);
             }
@@ -826,6 +839,9 @@ impl VaultService {
             }
             match plan {
                 PlannedWrite::Create(item) => account.start_write(VaultWrite::CreateLogin(item))?,
+                PlannedWrite::CreateSshKey(item) => {
+                    account.start_write(VaultWrite::CreateSshKey(item))?
+                }
                 PlannedWrite::Edit { id, change } => {
                     let current = account.login_item(id).map_err(|error| match error {
                         VaultError::WrongPassword => WriteError::Unavailable(error.to_string()),
@@ -860,8 +876,16 @@ impl VaultService {
             Err(error) => return Err(error),
         };
         self.mark_used();
+        // The server took the trash; until a sync says so, the device still lists the item.
+        // Set before the announcement below, which rebuilds the key list.
+        if let PlannedWrite::Trash { id } = plan
+            && done.synced.is_err()
+        {
+            self.trashed().insert((*id).to_owned());
+        }
         let sync_problem = match done.synced {
             Ok(_) => {
+                self.trashed().clear();
                 self.set_sync_problem(None);
                 self.announce(VaultChange::Replaced);
                 None
@@ -885,10 +909,13 @@ impl VaultService {
         self.account().state()
     }
 
-    /// The SSH key items.
+    /// The SSH key items, less the ones moved to the trash since the latest sync.
     #[must_use]
     pub fn ssh_keys(&self) -> Vec<VaultSshKey> {
-        self.account().ssh_keys()
+        let mut keys = self.account().ssh_keys();
+        let trashed = self.trashed();
+        keys.retain(|key| !trashed.contains(&key.id));
+        keys
     }
 
     /// Proves the master password: unlocks a locked vault, and checks the password against
@@ -1160,8 +1187,10 @@ fn not_unlocked_for_write(state: &VaultState) -> String {
     format!("(vault write): expected the account unlocked | received: {received}")
 }
 
-fn effective_policy(carried: Option<KeyPolicy>, tighten: &PolicyOverride) -> KeyPolicy {
-    carried.unwrap_or_else(KeyPolicy::vault_default).tightened_by(tighten)
+fn effective_policy(carried: Option<KeyPolicy>, tighten: &[PolicyOverride]) -> KeyPolicy {
+    tighten.iter().fold(carried.unwrap_or_else(KeyPolicy::vault_default), |policy, entry| {
+        policy.tightened_by(entry)
+    })
 }
 
 /// The private key of one vault item.
@@ -1170,8 +1199,9 @@ pub struct VaultKeySource {
     service: Arc<VaultService>,
     item_id: String,
     public_blob: Vec<u8>,
-    /// What the local entry for this item restricts; nothing without an entry.
-    tighten: PolicyOverride,
+    /// What the local entries naming this item restrict, each in turn: the one entry that
+    /// claims it, or every entry that names it among others. None without an entry.
+    tighten: Vec<PolicyOverride>,
 }
 
 impl KeySource for VaultKeySource {
@@ -1187,10 +1217,19 @@ impl KeySource for VaultKeySource {
             .map(|carried| effective_policy(Some(carried), &self.tighten))
     }
 
-    /// The `origins` of the local entry for this item. Without an entry, or with one that
-    /// leaves `origins` to the item, none: a locked vault cannot say what the item allows.
+    /// The `origins` the local entries for this item name, all of them: an origin one
+    /// entry leaves out is not named. Without an entry, or with one that leaves `origins`
+    /// to the item, none: a locked vault cannot say what the item allows.
     fn origins_named_locally(&self) -> Vec<OriginRule> {
-        self.tighten.origins.clone().unwrap_or_default()
+        let mut named: Option<Vec<OriginRule>> = None;
+        for entry in &self.tighten {
+            let Some(origins) = &entry.origins else { return Vec::new() };
+            named = Some(match named {
+                None => origins.clone(),
+                Some(so_far) => so_far.into_iter().filter(|rule| origins.contains(rule)).collect(),
+            });
+        }
+        named.unwrap_or_default()
     }
 
     fn ready(&self) -> Option<SecretBytes> {
@@ -1243,9 +1282,13 @@ pub fn load_vault_keys(
     let mut loaded = LoadedKeys::default();
     // Which entry of the configuration claims each item, by item id.
     let mut claimed: BTreeMap<String, &chaveiro_core::config::KeyConfig> = BTreeMap::new();
+    // The entries that name an item among others, by item id. Such an entry claims none
+    // of them, but its restrictions hold for each: an item that takes another's name,
+    // say through `ssh new deploy`, must not free the key the entry meant from them.
+    let mut named_among_others: BTreeMap<String, Vec<PolicyOverride>> = BTreeMap::new();
 
     for key in &config.keys {
-        let ConfiguredSource::Vault { selector, .. } = &key.source else { continue };
+        let ConfiguredSource::Vault { selector, tighten } = &key.source else { continue };
         let problem = |message: String| KeyProblem { name: key.name.clone(), message };
         let matches: Vec<&VaultSshKey> =
             items.iter().filter(|item| selects(selector, item)).collect();
@@ -1253,7 +1296,11 @@ pub fn load_vault_keys(
             [] => loaded.problems.push(problem(format!(
                 "(vault item): expected {} | received: {}",
                 describe_selector(selector),
-                if items.is_empty() { "no SSH key in the vault, or no vault on this device" } else { "no such SSH key in the vault" },
+                if items.is_empty() {
+                    "no SSH key in the vault, or no vault on this device"
+                } else {
+                    "no such SSH key in the vault"
+                },
             ))),
             [item] => {
                 if let Some(earlier) = claimed.insert(item.id.clone(), key) {
@@ -1264,11 +1311,17 @@ pub fn load_vault_keys(
                     claimed.insert(item.id.clone(), earlier);
                 }
             }
-            several => loaded.problems.push(problem(format!(
-                "(vault item): expected {} to name one SSH key | received: {} of them; use item_id or fingerprint",
-                describe_selector(selector),
-                several.len()
-            ))),
+            several => {
+                for item in several {
+                    named_among_others.entry(item.id.clone()).or_default().push(tighten.clone());
+                }
+                loaded.problems.push(problem(format!(
+                    "(vault item): expected {} to name one SSH key | received: {} of them, each \
+                     served under this entry's restrictions; use item_id or fingerprint",
+                    describe_selector(selector),
+                    several.len()
+                )));
+            }
         }
     }
 
@@ -1303,10 +1356,11 @@ pub fn load_vault_keys(
             continue;
         }
 
-        let tighten = match entry.map(|entry| &entry.source) {
-            Some(ConfiguredSource::Vault { tighten, .. }) => tighten.clone(),
-            _ => PolicyOverride::default(),
+        let mut tighten = match entry.map(|entry| &entry.source) {
+            Some(ConfiguredSource::Vault { tighten, .. }) => vec![tighten.clone()],
+            _ => Vec::new(),
         };
+        tighten.extend(named_among_others.get(&item.id).cloned().unwrap_or_default());
         let policy = effective_policy(item.policy.clone(), &tighten);
         let taken = |candidate: &str| {
             served.iter().chain(&loaded.entries).any(|other| other.name == candidate)
@@ -1558,6 +1612,8 @@ pub(crate) mod tests {
         /// The contents of the logins the server took, by id, secrets included, so a test
         /// can see what was sent.
         written_logins: Mutex<BTreeMap<String, LoginItem>>,
+        /// The SSH key items the server took, by id, private keys included.
+        written_ssh_keys: Mutex<BTreeMap<String, SshKeyItem>>,
     }
 
     impl FakeVaultServer {
@@ -1646,6 +1702,11 @@ pub(crate) mod tests {
             self.written_logins.lock().unwrap().get(id).cloned()
         }
 
+        /// The SSH key item `id` as the latest write sent it.
+        pub(crate) fn written_ssh_key(&self, id: &str) -> Option<SshKeyItem> {
+            self.written_ssh_keys.lock().unwrap().get(id).cloned()
+        }
+
         /// What a login's network calls take: counted, then held while a test holds the
         /// network.
         fn answer_login(&self) {
@@ -1664,6 +1725,7 @@ pub(crate) mod tests {
     /// A write the fake's server is asked for.
     enum FakeWriteRequest {
         Save { id: Option<String>, item: LoginItem },
+        SaveSshKey { item: SshKeyItem },
         Trash { id: String },
     }
 
@@ -1763,7 +1825,7 @@ pub(crate) mod tests {
         }
     }
 
-    fn fixture(name: &str) -> String {
+    pub(crate) fn fixture(name: &str) -> String {
         let path =
             Path::new(env!("CARGO_MANIFEST_DIR")).join("../chaveiro-ssh/tests/fixtures").join(name);
         std::fs::read_to_string(path).unwrap()
@@ -2200,25 +2262,24 @@ pub(crate) mod tests {
                     .iter()
                     .any(|kept| kept.item.id == id && kept.item.item_type == ItemType::Login)
             };
+            // As the real account does, an SSH key item goes to the trash but is not edited.
+            let trashable = |id: &str| known(id) || self.items.iter().any(|kept| kept.key.id == id);
             let request = match write {
                 VaultWrite::CreateLogin(item) => {
                     FakeWriteRequest::Save { id: None, item: item.clone() }
                 }
+                VaultWrite::CreateSshKey(item) => {
+                    FakeWriteRequest::SaveSshKey { item: item.clone() }
+                }
                 VaultWrite::UpdateLogin { id, item } if known(id) => {
                     FakeWriteRequest::Save { id: Some(id.to_owned()), item: item.clone() }
                 }
-                VaultWrite::Trash { id } if known(id) => {
+                VaultWrite::Trash { id } if trashable(id) => {
                     FakeWriteRequest::Trash { id: id.to_owned() }
                 }
                 VaultWrite::UpdateLogin { id, .. } | VaultWrite::Trash { id } => {
                     return Err(WriteError::Refused(format!(
                         "(vault write): expected a login item | received: {id}"
-                    )));
-                }
-                VaultWrite::CreateSshKey(item) => {
-                    return Err(WriteError::Refused(format!(
-                        "(vault write): expected a login item | received: SSH key {:?}",
-                        item.name
                     )));
                 }
             };
@@ -2244,14 +2305,28 @@ pub(crate) mod tests {
                         writes.push(format!("create {}", item.name));
                         format!("new-login-{}", writes.len())
                     }
+                    FakeWriteRequest::SaveSshKey { item } => {
+                        writes.push(format!("create ssh key {}", item.name));
+                        format!("new-ssh-key-{}", writes.len())
+                    }
                     FakeWriteRequest::Trash { id } => {
                         writes.push(format!("trash {id}"));
                         id.clone()
                     }
                 };
                 drop(writes);
-                if let FakeWriteRequest::Save { item, .. } = &request {
-                    server.written_logins.lock().unwrap().insert(item_id.clone(), item.clone());
+                match &request {
+                    FakeWriteRequest::Save { item, .. } => {
+                        server.written_logins.lock().unwrap().insert(item_id.clone(), item.clone());
+                    }
+                    FakeWriteRequest::SaveSshKey { item } => {
+                        server
+                            .written_ssh_keys
+                            .lock()
+                            .unwrap()
+                            .insert(item_id.clone(), item.clone());
+                    }
+                    FakeWriteRequest::Trash { .. } => {}
                 }
                 server.fetches.fetch_add(1, Ordering::Relaxed);
                 let outcome = match server.failure.lock().unwrap().clone() {
@@ -2286,8 +2361,32 @@ pub(crate) mod tests {
                             None => self.other_items.push(kept),
                         }
                     }
+                    // The policy comes from the item's fields, read as a sync reads them.
+                    FakeWriteRequest::SaveSshKey { item } => {
+                        let fields: Vec<(String, String)> = item
+                            .fields
+                            .iter()
+                            .filter_map(|field| match &field.value {
+                                CustomValue::Text(Some(value)) => {
+                                    Some((field.name.clone().unwrap_or_default(), value.clone()))
+                                }
+                                _ => None,
+                            })
+                            .collect();
+                        let (policy, _) = chaveiro_vault::model::ssh_key_policy(&fields);
+                        self.items.push(FakeItem {
+                            key: VaultSshKey {
+                                id: item_id.clone(),
+                                name: item.name.clone(),
+                                public_key: Some(item.public_key.clone()),
+                                policy: Some(policy),
+                            },
+                            private_key: item.private_key.to_string(),
+                        });
+                    }
                     FakeWriteRequest::Trash { id } => {
                         self.other_items.retain(|other| other.item.id != id);
+                        self.items.retain(|kept| kept.key.id != id);
                     }
                 }
             }
@@ -3071,13 +3170,50 @@ pub(crate) mod tests {
                 ),
                 (
                     "twice",
-                    "(vault item): expected an SSH key item named \"deploy\" to name one SSH key | received: 2 of them; use item_id or fingerprint"
+                    "(vault item): expected an SSH key item named \"deploy\" to name one SSH key | received: 2 of them, each served under this entry's restrictions; use item_id or fingerprint"
                 ),
             ]
         );
         // Both items are still served, under their own names made distinct.
         let names: Vec<&str> = loaded.entries.iter().map(|entry| entry.name.as_str()).collect();
         assert_eq!(names, ["deploy", "deploy (vault)"]);
+    }
+
+    #[test]
+    fn an_item_that_takes_a_configured_name_frees_neither_key_from_the_entry() {
+        // The configured key asks for the master password; a second item named alike,
+        // as `ssh new deploy` would have made, carries no policy at all.
+        let (service, _changes) = service(
+            FakeVaultAccount::locked()
+                .with_key("item-1", "deploy", KeyPolicy::vault_default())
+                .with_item(
+                    VaultSshKey {
+                        id: "item-2".into(),
+                        name: "deploy".into(),
+                        public_key: Some(fixture("id_rsa.pub")),
+                        policy: Some(KeyPolicy { gate: Gate::None, ..KeyPolicy::vault_default() }),
+                    },
+                    "",
+                ),
+        );
+        let config = config(&format!(
+            "{SERVER}[keys.deploy]\nsource = \"vault\"\nitem = \"deploy\"\ngate = \"master\"\norigins = [\"local\"]\n"
+        ));
+        service.prove_password(MASTER_PASSWORD).unwrap();
+
+        let loaded = load_vault_keys(&service, &config, &[]);
+
+        assert_eq!(loaded.problems.len(), 1, "received: {:?}", loaded.problems);
+        for entry in &loaded.entries {
+            assert_eq!(
+                (entry.policy.gate, entry.source.policy_now().map(|policy| policy.gate)),
+                (Gate::Master, Some(Gate::Master)),
+                "({}): expected the entry's gate on each candidate",
+                entry.name
+            );
+            assert_eq!(entry.source.origins_named_locally(), [OriginRule::Local]);
+        }
+        assert_eq!(loaded.entries.len(), 2);
     }
 
     #[test]

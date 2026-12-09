@@ -1,7 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-//! Writes to the vault over the control channel: create a login, edit one, move one to the
-//! trash, and generate a password.
+//! Writes to the vault over the control channel: create a login, edit one, create an SSH
+//! key item, move a login or an SSH key item to the trash, and generate a password.
+//!
+//! A new SSH key is generated here only after the user approves; an imported one arrives
+//! decrypted from the client, which read the key file. Either way the item holds the
+//! private key as an unencrypted OpenSSH PEM, encrypted under the item key by the vault.
 //!
 //! A write is asked about at least as strictly as a reveal. The dialog asks whatever
 //! `[vault].cli_gate` says, and one click when it says `none`: a value released to a
@@ -19,24 +23,31 @@
 //! or failed, naming the item and what the write touched. Never a value.
 
 use chaveiro_core::audit::{AuditAction, AuditEvent, AuditOutcome, AuditSink};
+use chaveiro_core::config::{Config, KeySource as ConfiguredSource, VaultKeySelector};
 use chaveiro_core::engine::Prompter;
-use chaveiro_core::policy::Gate;
+use chaveiro_core::policy::{Gate, KeyPolicy};
+use chaveiro_core::policy_change::{PolicySetting as CorePolicySetting, policy_changes};
 use chaveiro_prompt_proto as prompt;
 use chaveiro_proto::{
-    ControlError, ErrorCode, PasswordRules, SecretText, VaultCustomField, VaultLogin,
-    VaultLoginChanges, VaultWritten,
+    ControlError, ErrorCode, PasswordRules, SecretText, SshKeyMaterial, VaultCustomField,
+    VaultLogin, VaultLoginChanges, VaultNewSshKey, VaultSshKeyCreated, VaultSshKeyPolicy,
+    VaultWritten,
 };
 use chaveiro_ssh::agent::{Judgement, Question, QuestionOutcome};
+use chaveiro_ssh::key::PublicKeyInfo;
+use chaveiro_ssh::new_key::{NewKey, NewKeyAlgorithm};
 use chaveiro_vault::account::system_rng;
 use chaveiro_vault::generator::{self, generate_password};
-use chaveiro_vault::model::{CustomField, CustomValue, FieldKind, ItemType, LoginItem, LoginUri};
+use chaveiro_vault::model::{
+    CustomField, CustomValue, FieldKind, ItemType, LoginItem, LoginUri, SshKeyItem, ssh_key_policy,
+};
 use zeroize::Zeroizing;
 
 use super::commands::{
     audit_outcome_of, judge_master_password, logged_out, not_answered, open_vault, vault_event,
 };
 use super::items::{Refusal, find_item, shown_name};
-use super::{PlannedWrite, VaultItem, VaultState, WriteError};
+use super::{PlannedWrite, VaultItem, VaultSshKey, VaultState, WriteError};
 use crate::control::Caller;
 use crate::daemon::{DaemonState, OpenVault};
 
@@ -225,6 +236,313 @@ pub(crate) fn generate(rules: &PasswordRules) -> Result<SecretText, ControlError
     Ok(SecretText::new(String::from(password.as_str())))
 }
 
+/// Answers `vault-create-ssh-key`: saves a new SSH key item, generated here once the user
+/// approves or imported from the request, with its policy in `chaveiro.*` fields, and
+/// serves the key at once.
+///
+/// What can be refused without the user is refused before the dialog: a vault that is not
+/// unlocked, an empty name, a policy setting that would not read back as given, an
+/// algorithm this agent does not generate, an imported key it cannot read or does not sign
+/// with, and a key the vault already holds. The audit records the fingerprint, never key
+/// material.
+pub(crate) fn create_ssh_key(
+    state: &DaemonState,
+    caller: &Caller<'_>,
+    new: &VaultNewSshKey,
+) -> Result<VaultSshKeyCreated, ControlError> {
+    let operation = match new.material {
+        SshKeyMaterial::Generate { .. } => "ssh new",
+        SshKeyMaterial::Import { .. } => "ssh import",
+    };
+    let vault = open_vault(state)?;
+    let refuse = |target: &Target, refusal: Refusal| {
+        state.audit.record(AuditEvent {
+            reason: Some(refusal.reason.to_owned()),
+            ..write_event(caller, AuditOutcome::Refused, target)
+        });
+        refusal.error.with_reason(refusal.reason)
+    };
+    let mut target =
+        Target { name: new.name.clone(), id: None, purpose: "create ssh-key".to_owned() };
+    check_unlocked(vault).map_err(|refusal| refuse(&target, refusal))?;
+    let fields = policy_fields(&new.policy);
+    let (policy, prepared) =
+        check_new_ssh_key(operation, new, &fields).map_err(|refusal| refuse(&target, refusal))?;
+    check_name_free(operation, &new.name, &vault.service.ssh_keys(), &state.config_in_effect())
+        .map_err(|refusal| refuse(&target, refusal))?;
+    if let Prepared::Imported(key) = &prepared {
+        target.purpose = format!("create ssh-key {}", key.fingerprint());
+        check_key_new(operation, state, vault, key).map_err(|refusal| refuse(&target, refusal))?;
+    }
+    let action = prompt::Action::SaveSshKey {
+        algorithm: prepared.algorithm().to_owned(),
+        fingerprint: match &prepared {
+            Prepared::Imported(key) => Some(key.fingerprint().to_owned()),
+            Prepared::Generate(_) => None,
+        },
+        policy: dialog_policy(&policy),
+    };
+    let approval = approve(state, vault, caller, operation, action, &target)?;
+
+    // Made only now, so a denied request makes no key.
+    let key = match prepared {
+        Prepared::Imported(key) => key,
+        Prepared::Generate(algorithm) => {
+            NewKey::generate(algorithm, &mut system_rng()).map_err(|error| {
+                ControlError::new(ErrorCode::Failed, format!("({operation}): {error}"))
+            })?
+        }
+    };
+    target.purpose = format!("create ssh-key {}", key.fingerprint());
+    // Checked again: a sync, a reload or another write may have come while the dialog was
+    // open, bringing an item of that name or a key that is this one.
+    let refuse_approved = |refusal: Refusal| {
+        state.audit.record(AuditEvent {
+            reason: Some(refusal.reason.to_owned()),
+            approval: Some(approval.to_owned()),
+            ..write_event(caller, AuditOutcome::Refused, &target)
+        });
+        refusal.error.with_reason(refusal.reason)
+    };
+    check_name_free(operation, &new.name, &vault.service.ssh_keys(), &state.config_in_effect())
+        .map_err(refuse_approved)?;
+    check_key_new(operation, state, vault, &key).map_err(refuse_approved)?;
+    let (public_key, fingerprint) = (key.public_key().to_owned(), key.fingerprint().to_owned());
+    let algorithm = key.algorithm().to_owned();
+    // Wiped when dropped, once the write is sent.
+    let item = SshKeyItem {
+        name: new.name.clone(),
+        private_key: key.into_private_key(),
+        public_key: public_key.clone(),
+        fingerprint: fingerprint.clone(),
+        notes: new.notes.as_ref().and_then(secret),
+        fields: fields.iter().map(|(name, value)| CustomField::text(name, value)).collect(),
+        favorite: new.favorite,
+    };
+    let written = vault.service.write(&PlannedWrite::CreateSshKey(&item));
+    drop(item);
+    let written = match written {
+        Ok(written) => written,
+        Err(error) => {
+            let (reason, failure) = write_failure(operation, &vault.server, &error);
+            state.audit.record(AuditEvent {
+                reason: Some(reason.to_owned()),
+                approval: Some(approval.to_owned()),
+                ..write_event(caller, AuditOutcome::Failed, &target)
+            });
+            return Err(failure.with_reason(reason));
+        }
+    };
+    // The sync after the write brought the item: serve its key now.
+    state.rebuild_keys();
+    target.id = Some(written.item_id.clone());
+    state.audit.record(AuditEvent {
+        approval: Some(approval.to_owned()),
+        ..write_event(caller, AuditOutcome::Allowed, &target)
+    });
+    let not_served = why_not_served(state, &public_key, written.sync_problem.as_deref());
+    Ok(VaultSshKeyCreated {
+        item: target.name,
+        item_id: written.item_id,
+        public_key,
+        fingerprint,
+        algorithm,
+        sync_problem: written.sync_problem,
+        served: not_served.is_none(),
+        not_served,
+    })
+}
+
+/// Why the agent does not serve the new key `public_key`, by the key list as it stands;
+/// `None` when it serves it from the vault.
+fn why_not_served(
+    state: &DaemonState,
+    public_key: &str,
+    sync_problem: Option<&str>,
+) -> Option<String> {
+    let blob = PublicKeyInfo::from_openssh_line(public_key).ok()?.blob;
+    let statuses = state.agent.statuses();
+    let served_from_vault =
+        statuses.iter().any(|key| key.kind == prompt::KeySource::Vault && key.public.blob == blob);
+    if served_from_vault {
+        return None;
+    }
+    if let Some(problem) = sync_problem {
+        return Some(format!("the sync after the write did not go through: {problem}"));
+    }
+    if let Some(other) = statuses.iter().find(|key| key.public.blob == blob) {
+        return Some(format!(
+            "it is the key of \"{}\", which the agent serves instead",
+            other.name
+        ));
+    }
+    Some("the agent left it out; `chaveiro status` says why".to_owned())
+}
+
+/// The key of a new SSH key item, before the dialog.
+enum Prepared {
+    /// To generate once the user approves.
+    Generate(NewKeyAlgorithm),
+    /// Read from the request.
+    Imported(NewKey),
+}
+
+impl Prepared {
+    /// The key type in words, as the key list shows it.
+    fn algorithm(&self) -> &str {
+        match self {
+            Self::Generate(NewKeyAlgorithm::Ed25519) => "ED25519",
+            Self::Imported(key) => key.algorithm(),
+        }
+    }
+}
+
+/// The `chaveiro.*` custom fields that carry `policy`, as (name, value).
+fn policy_fields(policy: &VaultSshKeyPolicy) -> Vec<(String, String)> {
+    policy
+        .settings()
+        .into_iter()
+        .map(|(setting, value)| (format!("chaveiro.{setting}"), value))
+        .collect()
+}
+
+/// Refuses a new SSH key no client should save: no name, a policy field that would not
+/// read back as given, a key type this agent does not generate, an imported key it cannot
+/// read or does not sign with. Returns the policy the item will carry and its key.
+fn check_new_ssh_key(
+    operation: &str,
+    new: &VaultNewSshKey,
+    fields: &[(String, String)],
+) -> Result<(KeyPolicy, Prepared), Refusal> {
+    if new.name.trim().is_empty() {
+        return Err(Refusal::new(
+            "invalid-item",
+            format!("({operation}): expected a name for the new key | received: an empty one"),
+        ));
+    }
+    // Checked by the reader a sync uses: what it warns about would not say what was asked.
+    let (policy, warnings) = ssh_key_policy(fields);
+    if let Some(warning) = warnings.first() {
+        return Err(Refusal::new(
+            "invalid-policy",
+            format!("({operation}) {warning}; nothing was saved"),
+        ));
+    }
+    let prepared = match &new.material {
+        SshKeyMaterial::Generate { algorithm } => {
+            Prepared::Generate(algorithm.parse().map_err(|error| {
+                Refusal::new("unsupported-algorithm", format!("({operation}) {error}"))
+            })?)
+        }
+        SshKeyMaterial::Import { private_key } => Prepared::Imported(
+            NewKey::from_openssh_text(private_key.expose())
+                .map_err(|error| Refusal::new("invalid-key", format!("({operation}) {error}")))?,
+        ),
+    };
+    Ok((policy, prepared))
+}
+
+/// Refuses a name an SSH key item has, or an `item = "<name>"` entry of the configuration
+/// names. A second item of that name would make such an entry name two items, and the
+/// key it means could no longer be told apart. Matched as [`crate::vault::load_vault_keys`]
+/// matches an entry: exactly.
+fn check_name_free(
+    operation: &str,
+    name: &str,
+    vault_keys: &[VaultSshKey],
+    config: &Config,
+) -> Result<(), Refusal> {
+    let choose = "; choose another name (for ssh import, with --name)";
+    if let Some(existing) = vault_keys.iter().find(|key| key.name == name) {
+        return Err(Refusal::new(
+            "name-taken",
+            format!(
+                "({operation}): expected a name no SSH key item has | received: {name:?}, the \
+                 name of item {} ({}){choose}",
+                existing.name, existing.id
+            ),
+        ));
+    }
+    let entry = config.keys.iter().find(|key| {
+        matches!(&key.source, ConfiguredSource::Vault {
+            selector: VaultKeySelector::ItemName(named), ..
+        } if named == name)
+    });
+    if let Some(entry) = entry {
+        return Err(Refusal::new(
+            "name-taken",
+            format!(
+                "({operation}): expected a name no configured key names | received: {name:?}, \
+                 which [keys.{}] names with item = {name:?}{choose}",
+                entry.name
+            ),
+        ));
+    }
+    Ok(())
+}
+
+/// Refuses `key` when the vault or the agent holds it already, naming who holds it: an
+/// SSH key item, compared by its public key, or by fingerprint when that does not parse,
+/// or a key the agent serves from a file.
+fn check_key_new(
+    operation: &str,
+    state: &DaemonState,
+    vault: &OpenVault,
+    key: &NewKey,
+) -> Result<(), Refusal> {
+    let public = PublicKeyInfo::from_openssh_line(key.public_key())
+        .map_err(|error| Refusal::new("invalid-key", format!("({operation}) {error}")))?;
+    let items =
+        vault.service.items().map_err(|error| Refusal::new("unavailable", error.to_string()))?;
+    let duplicate = |holder: String, expected: &str| {
+        Err(Refusal::new(
+            "duplicate-key",
+            format!(
+                "({operation}): expected {expected} | received: {}, the key of {holder}",
+                public.fingerprint
+            ),
+        ))
+    };
+    for held in vault.service.ssh_keys() {
+        let same = match held.public_key.as_deref().map(PublicKeyInfo::from_openssh_line) {
+            Some(Ok(other)) => other.blob == public.blob,
+            // An item whose public key does not parse still says its fingerprint.
+            _ => items.iter().any(|item| {
+                item.id == held.id && item.fingerprint.as_deref() == Some(&public.fingerprint)
+            }),
+        };
+        if same {
+            return duplicate(format!("{:?}", held.name), "a key the vault does not hold");
+        }
+    }
+    let from_file =
+        state.agent.statuses().into_iter().find(|served| {
+            served.kind == prompt::KeySource::File && served.public.blob == public.blob
+        });
+    if let Some(served) = from_file {
+        return duplicate(
+            format!("file key {:?}", served.name),
+            "a key the agent does not serve already",
+        );
+    }
+    Ok(())
+}
+
+/// The policy the dialog shows: every setting of `policy`, the key's effective policy,
+/// defaults included, each marked for caution when it asks for less or answers more places
+/// than a vault key does by default, as a policy edit from that default would be judged.
+fn dialog_policy(policy: &KeyPolicy) -> Vec<prompt::PolicySetting> {
+    let looser = policy_changes(&KeyPolicy::vault_default(), policy);
+    CorePolicySetting::ALL
+        .into_iter()
+        .map(|setting| prompt::PolicySetting {
+            setting: setting.as_str().to_owned(),
+            value: setting.value_in(policy),
+            caution: looser.iter().any(|change| change.setting == setting && change.loosens),
+        })
+        .collect()
+}
+
 /// The rules of the wire as the generator takes them.
 fn generator_rules(rules: &PasswordRules) -> generator::PasswordRules {
     generator::PasswordRules {
@@ -305,7 +623,7 @@ fn carry_out(
         }
     };
 
-    let approval = approve(state, vault, caller, wanted, action, &target)?;
+    let approval = approve(state, vault, caller, wanted.operation(), action, &target)?;
 
     let id = target.id.as_deref().unwrap_or_default();
     let written = match wanted {
@@ -397,12 +715,13 @@ fn check_field_names(fields: &[VaultCustomField]) -> Result<(), Refusal> {
     }
 }
 
-/// Refuses an item that is not a login, since this client writes logins only, and one the
-/// account would refuse to write: an organization's item, an account or item format this
-/// client does not write.
+/// Refuses an item this client does not write: one that is not a login, except an SSH key
+/// item going to the trash, and one the account would refuse to write: an organization's
+/// item, an account or item format this client does not write.
 fn check_login(item: &VaultItem, wanted: &Wanted<'_>) -> Result<(), Refusal> {
     let operation = wanted.operation();
-    if item.item_type != ItemType::Login {
+    let trashed_key = item.item_type == ItemType::SshKey && matches!(wanted, Wanted::Trash { .. });
+    if item.item_type != ItemType::Login && !trashed_key {
         return Err(Refusal::new(
             "not-a-login",
             format!(
@@ -524,14 +843,14 @@ const fn write_question(gate: Gate) -> (prompt::Ask, &'static str) {
     }
 }
 
-/// Asks the user about `wanted`, on `target`, as `action` describes it. Returns the
+/// Asks the user about `operation`, on `target`, as `action` describes it. Returns the
 /// approval for the audit log, or the error the client gets, after recording a refusal
 /// worth recording.
 fn approve(
     state: &DaemonState,
     vault: &OpenVault,
     caller: &Caller<'_>,
-    wanted: &Wanted<'_>,
+    operation: &str,
     action: prompt::Action,
     target: &Target,
 ) -> Result<&'static str, ControlError> {
@@ -570,7 +889,7 @@ fn approve(
     let wanted_answer =
         if ask == prompt::Ask::Confirm { "an approval" } else { "the master password" };
     let asker = state.agent.prompter_with(caller.terminal);
-    Err(not_answered(wanted.operation(), wanted_answer, outcome, asker))
+    Err(not_answered(operation, wanted_answer, outcome, asker))
 }
 
 /// The audit reason and the client's error for a write the server or the client refused.
@@ -1112,9 +1431,11 @@ mod tests {
     mod through_the_daemon {
         use std::sync::Arc;
 
+        use crate::vault::SyncError;
         use chaveiro_core::policy::KeyPolicy;
         use chaveiro_proto::{Request, Response};
         use chaveiro_ssh::agent::Requester;
+        use chaveiro_ssh::key::PublicKeyInfo;
         use chaveiro_vault::model::SecretField;
 
         use super::*;
@@ -1375,12 +1696,7 @@ mod tests {
                     ErrorCode::Failed,
                     "unknown-item",
                 ),
-                (
-                    "ssh key",
-                    Request::VaultTrash { item: "deploy".into() },
-                    ErrorCode::Failed,
-                    "not-a-login",
-                ),
+                ("ssh key", change_password("deploy"), ErrorCode::Failed, "not-a-login"),
                 (
                     "no change",
                     Request::VaultEditLogin {
@@ -1490,6 +1806,409 @@ mod tests {
             let audit = running.writes_audited();
             assert!(audit[0].contains(r#""outcome":"failed""#), "received: {}", audit[0]);
             assert!(audit[0].contains(r#""reason":"conflict""#), "received: {}", audit[0]);
+        }
+
+        fn new_ssh_key(name: &str, material: SshKeyMaterial) -> Request {
+            Request::VaultCreateSshKey {
+                key: VaultNewSshKey {
+                    name: name.into(),
+                    material,
+                    notes: None,
+                    favorite: false,
+                    policy: VaultSshKeyPolicy {
+                        gate: Some("none".into()),
+                        origins: Some(vec!["local".into(), "wsl".into()]),
+                        ..VaultSshKeyPolicy::default()
+                    },
+                },
+            }
+        }
+
+        fn generate_ed25519() -> SshKeyMaterial {
+            SshKeyMaterial::Generate { algorithm: "ed25519".into() }
+        }
+
+        fn import(fixture_name: &str) -> SshKeyMaterial {
+            SshKeyMaterial::Import {
+                private_key: SecretText::new(crate::vault::tests::fixture(fixture_name)),
+            }
+        }
+
+        fn created(response: Response) -> VaultSshKeyCreated {
+            match response {
+                Response::VaultSshKeyCreated(created) => created,
+                other => panic!("(response): expected vault-ssh-key-created | received: {other:?}"),
+            }
+        }
+
+        /// The policy the agent serves `name` with, when it serves it.
+        fn served_policy(running: &Running, name: &str) -> Option<KeyPolicy> {
+            let statuses = running.daemon.state().agent.statuses();
+            statuses.into_iter().find(|key| key.name == name).map(|key| key.policy)
+        }
+
+        #[test]
+        fn a_generated_key_is_made_after_the_approval_saved_and_served_with_its_policy() {
+            let running =
+                Running::start("ssh-new", "", unlocked_account(), &[DialogAnswer::Approve]);
+
+            let created = created(running.call(&new_ssh_key("laptop", generate_ed25519())));
+
+            let shown = running.dialog.shown();
+            assert_eq!(shown.len(), 1);
+            assert_eq!(shown[0].subject, prompt::Subject::VaultItem { item: "laptop".into() });
+            let prompt::Action::SaveSshKey { algorithm, fingerprint, policy } = &shown[0].action
+            else {
+                panic!("(dialog): expected a new SSH key | received: {:?}", shown[0].action);
+            };
+            assert_eq!((algorithm.as_str(), fingerprint), ("ED25519", &None));
+            // Every setting, defaults included; the two the request loosens are marked.
+            let shown_policy: Vec<(&str, &str, bool)> = policy
+                .iter()
+                .map(|setting| (setting.setting.as_str(), setting.value.as_str(), setting.caution))
+                .collect();
+            let default = KeyPolicy::vault_default();
+            let retain = default.retain.to_string();
+            let max_retain = default.max_retain.to_string();
+            let prompt_mode = default.prompt.to_string();
+            let burst = default.burst.to_string();
+            assert_eq!(
+                shown_policy,
+                [
+                    ("gate", "none", true),
+                    ("retain", retain.as_str(), false),
+                    ("max_retain", max_retain.as_str(), false),
+                    ("relock_on", "[]", false),
+                    ("origins", "[local, wsl]", true),
+                    ("prompt", prompt_mode.as_str(), false),
+                    ("burst", burst.as_str(), false),
+                ]
+            );
+            assert!(created.served && created.not_served.is_none(), "received: {created:?}");
+            let sent = running.server.written_ssh_key(&created.item_id).unwrap();
+            assert!(sent.private_key.starts_with("-----BEGIN OPENSSH PRIVATE KEY-----\n"));
+            assert_eq!(
+                (sent.public_key.as_str(), sent.fingerprint.as_str()),
+                (created.public_key.as_str(), created.fingerprint.as_str())
+            );
+            assert_eq!(
+                sent.fields,
+                [
+                    CustomField::text("chaveiro.gate", "none"),
+                    CustomField::text("chaveiro.origins", "local,wsl")
+                ]
+            );
+            assert!(
+                created.public_key.starts_with("ssh-ed25519 ") && created.algorithm == "ED25519"
+            );
+            // Served at once, under the item's policy.
+            let served = served_policy(&running, "laptop").unwrap_or_else(|| {
+                panic!("(served keys): expected laptop | received: {:?}", running.served_keys())
+            });
+            assert_eq!(served.gate, Gate::None);
+            assert_eq!(
+                served.origins,
+                [chaveiro_core::policy::OriginRule::Local, chaveiro_core::policy::OriginRule::Wsl]
+            );
+            let audit = running.writes_audited();
+            assert_eq!(audit.len(), 1, "received: {audit:?}");
+            let purpose = format!(r#""purpose":"create ssh-key {}""#, created.fingerprint);
+            for part in [r#""outcome":"allowed""#, r#""subject":"laptop""#, purpose.as_str()] {
+                assert!(
+                    audit[0].contains(part),
+                    "(audit): expected {part} | received: {}",
+                    audit[0]
+                );
+            }
+            assert!(!audit[0].contains("PRIVATE"), "(audit): expected no key | {}", audit[0]);
+        }
+
+        #[test]
+        fn a_denied_generation_makes_and_writes_nothing() {
+            let running =
+                Running::start("ssh-new-denied", "", unlocked_account(), &[DialogAnswer::Deny]);
+
+            refused(
+                running.call(&new_ssh_key("laptop", generate_ed25519())),
+                ErrorCode::NotApproved,
+                "user-denied",
+            );
+
+            assert_eq!(running.server.writes(), Vec::<String>::new());
+            let audit = running.writes_audited();
+            assert!(
+                audit.len() == 1 && audit[0].contains(r#""purpose":"create ssh-key""#),
+                "(audit): expected one denied record without a fingerprint | received: {audit:?}"
+            );
+        }
+
+        #[test]
+        fn an_imported_key_shows_its_fingerprint_and_keeps_its_comment() {
+            let running =
+                Running::start("ssh-import", "", unlocked_account(), &[DialogAnswer::Approve]);
+
+            let created =
+                created(running.call(&new_ssh_key("second", import("id_ed25519_plain_second"))));
+
+            let fingerprint = PublicKeyInfo::from_openssh_line(&crate::vault::tests::fixture(
+                "id_ed25519_plain_second.pub",
+            ))
+            .unwrap()
+            .fingerprint;
+            assert_eq!(created.fingerprint, fingerprint);
+            let prompt::Action::SaveSshKey { fingerprint: shown, .. } =
+                &running.dialog.shown()[0].action
+            else {
+                panic!("(dialog): expected a new SSH key");
+            };
+            assert_eq!(shown.as_deref(), Some(fingerprint.as_str()));
+            assert!(served_policy(&running, "second").is_some(), "{:?}", running.served_keys());
+        }
+
+        #[test]
+        fn what_a_new_ssh_key_can_be_refused_for_never_opens_the_dialog() {
+            let invalid_policy = Request::VaultCreateSshKey {
+                key: VaultNewSshKey {
+                    policy: VaultSshKeyPolicy {
+                        gate: Some("mastr".into()),
+                        ..VaultSshKeyPolicy::default()
+                    },
+                    ..match new_ssh_key("x", generate_ed25519()) {
+                        Request::VaultCreateSshKey { key } => key,
+                        _ => unreachable!(),
+                    }
+                },
+            };
+            let garbage = SshKeyMaterial::Import {
+                private_key: SecretText::new("-----BEGIN RSA PRIVATE KEY-----\nc2VjcmV0\n".into()),
+            };
+            let cases: [(&str, Request, &str, &str); 5] = [
+                (
+                    "no name",
+                    new_ssh_key(" ", generate_ed25519()),
+                    "invalid-item",
+                    "expected a name",
+                ),
+                (
+                    "rsa generation",
+                    new_ssh_key("x", SshKeyMaterial::Generate { algorithm: "rsa".into() }),
+                    "unsupported-algorithm",
+                    "(ssh new) (key type): expected ed25519",
+                ),
+                ("bad policy", invalid_policy, "invalid-policy", "(chaveiro.gate): expected none"),
+                (
+                    "pem key",
+                    new_ssh_key("x", garbage),
+                    "invalid-key",
+                    "a RSA PRIVATE KEY PEM file; `ssh-keygen -p -f <file>`",
+                ),
+                (
+                    "duplicate",
+                    new_ssh_key("again", import("id_ed25519_plain")),
+                    "duplicate-key",
+                    "expected a key the vault does not hold | received: SHA256:",
+                ),
+            ];
+            for (label, request, reason, words) in cases {
+                let running = Running::start(
+                    &format!("ssh-refused-{}", label.replace(' ', "-")),
+                    "",
+                    unlocked_account(),
+                    &[DialogAnswer::Approve],
+                );
+                let error = refused(running.call(&request), ErrorCode::Failed, reason);
+                assert!(
+                    error.message.contains(words) && !error.message.contains("c2VjcmV0"),
+                    "({label}): expected {words:?} and no key material | received: {}",
+                    error.message
+                );
+                assert!(running.dialog.shown().is_empty(), "({label}): expected no dialog");
+                assert_eq!(running.server.writes(), Vec::<String>::new(), "({label})");
+            }
+            let duplicate = Running::start("ssh-refused-dup-name", "", unlocked_account(), &[]);
+            let error = refused(
+                duplicate.call(&new_ssh_key("again", import("id_ed25519_plain"))),
+                ErrorCode::Failed,
+                "duplicate-key",
+            );
+            assert!(
+                error.message.ends_with("the key of \"deploy\""),
+                "received: {}",
+                error.message
+            );
+
+            let locked = Running::start("ssh-refused-locked", "", FakeVaultAccount::locked(), &[]);
+            refused(
+                locked.call(&new_ssh_key("x", generate_ed25519())),
+                ErrorCode::VaultLocked,
+                "vault-locked",
+            );
+        }
+
+        #[test]
+        fn a_name_an_item_or_a_configured_entry_uses_is_refused_before_the_dialog() {
+            // The configured entry would name two items once a second "infra" existed, and
+            // its restrictions would no longer single out the key it means.
+            let entry = "[keys.infra]\nsource = \"vault\"\nitem = \"infra\"\ngate = \"master\"\n";
+            for (label, name, words) in [
+                (
+                    "item",
+                    "deploy",
+                    "(ssh new): expected a name no SSH key item has | received: \"deploy\", the \
+                     name of item deploy (item-1); choose another name (for ssh import, with \
+                     --name)",
+                ),
+                (
+                    "entry",
+                    "infra",
+                    "(ssh new): expected a name no configured key names | received: \"infra\", \
+                     which [keys.infra] names with item = \"infra\"; choose another name (for \
+                     ssh import, with --name)",
+                ),
+            ] {
+                let running = Running::start(
+                    &format!("ssh-name-taken-{label}"),
+                    entry,
+                    unlocked_account(),
+                    &[DialogAnswer::Approve],
+                );
+                let error = refused(
+                    running.call(&new_ssh_key(name, generate_ed25519())),
+                    ErrorCode::Failed,
+                    "name-taken",
+                );
+                assert_eq!(error.message, words, "({label})");
+                assert!(running.dialog.shown().is_empty(), "({label}): expected no dialog");
+                assert_eq!(running.server.writes(), Vec::<String>::new(), "({label})");
+            }
+        }
+
+        #[test]
+        fn a_name_taken_while_the_dialog_is_open_is_refused_after_the_approval() {
+            let running = Running::start(
+                "ssh-name-taken-late",
+                "",
+                unlocked_account(),
+                &[DialogAnswer::Approve],
+            );
+            let server = Arc::clone(&running.server);
+            let service = Arc::clone(&running.daemon.state().vault.as_ref().unwrap().service);
+            // A sync while the dialog is open brings an item of the same name.
+            running.dialog.while_open(move || {
+                server.hold_only_the_rsa_key("item-9", "laptop", KeyPolicy::vault_default());
+                service.sync().unwrap();
+            });
+
+            let error = refused(
+                running.call(&new_ssh_key("laptop", generate_ed25519())),
+                ErrorCode::Failed,
+                "name-taken",
+            );
+
+            assert!(
+                error.message.contains("the name of item laptop (item-9)"),
+                "{}",
+                error.message
+            );
+            assert_eq!(running.server.writes(), Vec::<String>::new());
+            let audit = running.writes_audited();
+            assert!(
+                audit.len() == 1
+                    && audit[0].contains(r#""outcome":"refused""#)
+                    && audit[0].contains(r#""approval":"#),
+                "(audit): expected one refusal that records the approval | received: {audit:?}"
+            );
+        }
+
+        #[test]
+        fn a_key_the_agent_serves_from_a_file_is_refused_as_a_duplicate() {
+            let running = Running::start("ssh-dup-file", "", unlocked_account(), &[]);
+            // The key behind the file key "work", decrypted as `chaveiro ssh import` does.
+            let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../chaveiro-ssh/tests/fixtures/id_ed25519");
+            let decrypted = chaveiro_ssh::new_key::KeyFile::read(&path)
+                .unwrap()
+                .into_new_key(Some("correct horse battery staple"))
+                .unwrap();
+            let import = SshKeyMaterial::Import {
+                private_key: SecretText::new(decrypted.private_key().to_owned()),
+            };
+
+            let error = refused(
+                running.call(&new_ssh_key("copy", import)),
+                ErrorCode::Failed,
+                "duplicate-key",
+            );
+
+            assert!(
+                error.message.starts_with(
+                    "(ssh import): expected a key the agent does not serve already | received: \
+                     SHA256:"
+                ) && error.message.ends_with("the key of file key \"work\""),
+                "received: {}",
+                error.message
+            );
+            assert!(running.dialog.shown().is_empty());
+        }
+
+        #[test]
+        fn a_key_whose_sync_failed_is_saved_but_said_not_served() {
+            let running =
+                Running::start("ssh-not-served", "", unlocked_account(), &[DialogAnswer::Approve]);
+            running.server.fail_syncs_with(Some(SyncError::Unavailable("(sync): offline".into())));
+
+            let created = created(running.call(&new_ssh_key("laptop", generate_ed25519())));
+
+            assert!(!created.served, "received: {created:?}");
+            assert_eq!(
+                created.not_served.as_deref(),
+                Some("the sync after the write did not go through: (sync): offline")
+            );
+            assert!(!running.served_keys().contains(&"laptop".to_owned()));
+        }
+
+        #[test]
+        fn a_trash_whose_sync_failed_stops_serving_the_key_until_a_sync_agrees() {
+            let running = Running::start(
+                "ssh-trash-offline",
+                "",
+                unlocked_account(),
+                &[DialogAnswer::Approve],
+            );
+            assert!(running.served_keys().contains(&"deploy".to_owned()));
+            running.server.fail_syncs_with(Some(SyncError::Unavailable("(sync): offline".into())));
+
+            let written = written(running.call(&Request::VaultTrash { item: "deploy".into() }));
+
+            assert!(written.sync_problem.is_some(), "received: {written:?}");
+            assert!(
+                !running.served_keys().contains(&"deploy".to_owned()),
+                "(served keys): expected deploy gone at once | received: {:?}",
+                running.served_keys()
+            );
+            // A sync that applies says what the server holds: here, the item restored.
+            running.server.fail_syncs_with(None);
+            running.server.hold_only_the_rsa_key("item-1", "deploy", KeyPolicy::vault_default());
+            running.daemon.state().vault.as_ref().unwrap().service.sync().unwrap();
+            running.daemon.state().rebuild_keys();
+            assert!(running.served_keys().contains(&"deploy".to_owned()));
+        }
+
+        #[test]
+        fn an_ssh_key_item_goes_to_the_trash_and_out_of_the_served_keys() {
+            let running =
+                Running::start("ssh-trash", "", unlocked_account(), &[DialogAnswer::Approve]);
+            assert!(running.served_keys().contains(&"deploy".to_owned()));
+
+            let written = written(running.call(&Request::VaultTrash { item: "deploy".into() }));
+
+            assert_eq!(written.item_id, "item-1");
+            assert_eq!(running.server.writes(), ["trash item-1"]);
+            assert!(
+                !running.served_keys().contains(&"deploy".to_owned()),
+                "(served keys): expected deploy gone | received: {:?}",
+                running.served_keys()
+            );
         }
 
         #[test]

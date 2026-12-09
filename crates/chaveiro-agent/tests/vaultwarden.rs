@@ -2,7 +2,8 @@
 
 //! The daemon against a real Vaultwarden, through the vault client it ships with: a
 //! login, a signature with a vault key, a sync, a lock and a logout, the items read one
-//! field at a time, and a login created, edited and trashed. It runs only when
+//! field at a time, a login created, edited and trashed, and an SSH key made, served and
+//! trashed. It runs only when
 //! `CHAVEIRO_TEST_VAULTWARDEN_URL` is set (see
 //! `crates/chaveiro-vault/tests/vaultwarden/README.md`) and prints a note otherwise.
 
@@ -25,8 +26,9 @@ use chaveiro_platform::ipc::Stream;
 use chaveiro_platform::paths::{Paths, System};
 use chaveiro_prompt_proto as prompt;
 use chaveiro_proto::{
-    CallError, Client, ErrorCode, Request, Response, SecretText, VaultCustomField, VaultItem,
-    VaultItemType, VaultLogin, VaultLoginChanges, VaultLoginMethod, VaultState, VaultStatus,
+    CallError, Client, ErrorCode, Request, Response, SecretText, SshKeyMaterial, VaultCustomField,
+    VaultItem, VaultItemType, VaultLogin, VaultLoginChanges, VaultLoginMethod, VaultNewSshKey,
+    VaultSshKeyPolicy, VaultState, VaultStatus,
 };
 use chaveiro_ssh::agent::{Approver, AskOutcome};
 use chaveiro_ssh::key::PublicKeyInfo;
@@ -407,6 +409,66 @@ fn a_login_created_over_the_control_channel_reads_back_and_goes_to_the_trash() {
     for secret in ["correct horse", "4729", seeded.password.as_str()] {
         assert!(!audit.contains(secret), "(audit): expected no secret | received: {audit}");
     }
+}
+
+#[test]
+fn an_ssh_key_made_over_the_control_channel_is_served_with_its_policy_and_trashed() {
+    let Some(url) = seed::server_url() else { return };
+    let seeded = seed::register(&url);
+    let config = format!("[vault]\nserver = \"{url}\"\nemail = \"{}\"\n", seeded.email);
+    let sandbox = Sandbox::new(&config);
+    let user = TypesTheMasterPassword(seeded.password.clone());
+    let replacements = Replacements { approver: Some(Box::new(user)), ..Replacements::default() };
+    let _daemon = Daemon::start_replacing(&sandbox.options, replacements).unwrap();
+    let mut control = sandbox.control();
+    vault_of(control.call(&Request::VaultLogin { email: None, accept_kdf_change: false }));
+    let new_key = |name: &str, material: SshKeyMaterial| Request::VaultCreateSshKey {
+        key: VaultNewSshKey {
+            name: name.into(),
+            material,
+            notes: None,
+            favorite: false,
+            policy: VaultSshKeyPolicy { gate: Some("none".into()), ..VaultSshKeyPolicy::default() },
+        },
+    };
+
+    let generate = SshKeyMaterial::Generate { algorithm: "ed25519".into() };
+    let created = match control.call(&new_key("laptop", generate)) {
+        Ok(Response::VaultSshKeyCreated(created)) => created,
+        other => panic!("(vault-create-ssh-key): expected the new key | received: {other:?}"),
+    };
+    assert_eq!(created.sync_problem, None);
+    let public = PublicKeyInfo::from_openssh_line(&created.public_key).unwrap();
+    assert_eq!(public.fingerprint, created.fingerprint);
+
+    // Served at once, with gate none read back from the item's field: no dialog to sign.
+    let identities = sandbox.identities();
+    assert_eq!(names(&identities), ["laptop"]);
+    assert_eq!(identities[0].0, public.blob);
+    assert_eq!(sandbox.sign_a_file_with(&identities[0].0), 14, "(gate none): expected a signature");
+
+    // An imported key is saved once; the same key again is refused, naming its item.
+    let import =
+        || SshKeyMaterial::Import { private_key: SecretText::new(fixture("id_ed25519_plain")) };
+    let first = control.call(&new_key("deploy", import()));
+    assert!(matches!(first, Ok(Response::VaultSshKeyCreated(_))), "received: {first:?}");
+    match control.call(&new_key("again", import())) {
+        Err(CallError::Refused(refusal)) => {
+            assert_eq!(refusal.reason.as_deref(), Some("duplicate-key"));
+            assert!(refusal.message.ends_with("the key of \"deploy\""), "{}", refusal.message);
+        }
+        other => panic!("(duplicate import): expected a refusal | received: {other:?}"),
+    }
+
+    let trashed = match control.call(&Request::VaultTrash { item: created.item_id.clone() }) {
+        Ok(Response::VaultWritten(written)) => written,
+        other => panic!("(vault-trash): expected vault-written | received: {other:?}"),
+    };
+    assert_eq!(trashed.item, "laptop");
+    assert_eq!(names(&sandbox.identities()), ["deploy"]);
+    let audit = sandbox.audit();
+    assert!(audit.contains(&created.fingerprint), "(audit): expected the fingerprint | {audit}");
+    assert!(!audit.contains("PRIVATE KEY"), "(audit): expected no key material | {audit}");
 }
 
 /// The credentials the daemon of `sandbox` stored for its vault, by name. On Linux and

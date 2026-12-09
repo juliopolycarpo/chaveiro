@@ -76,9 +76,10 @@ pub struct IdentityItem {
 }
 
 impl IdentityItem {
-    /// Each field of `identity`, by its key on the wire, in the clients' order; the
-    /// secrets as zeroizing strings.
-    fn wire_fields(&self) -> [(&'static str, Option<&str>); 18] {
+    /// Each field of `identity`, by its key on the wire, in the clients' order. The values
+    /// borrow from `self`, the secrets among them.
+    #[must_use]
+    pub fn wire_fields(&self) -> [(&'static str, Option<&str>); 18] {
         fn plain(value: &Option<String>) -> Option<&str> {
             value.as_deref()
         }

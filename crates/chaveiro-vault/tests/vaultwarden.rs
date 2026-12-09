@@ -32,8 +32,8 @@ use chaveiro_vault::crypto::cipher::decrypt_field;
 use chaveiro_vault::crypto::keys::SymmetricKey;
 use chaveiro_vault::crypto::totp::Totp;
 use chaveiro_vault::model::{
-    CustomField, CustomValue, FieldKind, ItemFormat, ItemType, LoginItem, LoginUri, Readability,
-    SecretField, SshKeyItem, UriMatch,
+    CardItem, CustomField, CustomValue, FieldKind, IdentityItem, ItemFormat, ItemType, LoginItem,
+    LoginUri, NoteItem, Readability, SecretField, SshKeyItem, UriMatch,
 };
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -560,6 +560,175 @@ fn ssh_key_items_written_by_chaveiro_round_trip_through_the_server() {
     assert!(account.vault().unwrap().item(&id).unwrap().deleted);
 }
 
+fn written_note() -> NoteItem {
+    NoteItem {
+        name: "Written note".into(),
+        notes: Some(Zeroizing::new("the note's text\nover two lines".into())),
+        fields: vec![CustomField::hidden("door code", Zeroizing::new("4455".into()))],
+        favorite: true,
+        folder_id: None,
+    }
+}
+
+fn written_card() -> CardItem {
+    CardItem {
+        name: "Written card".into(),
+        notes: Some(Zeroizing::new("card notes".into())),
+        cardholder_name: Some("Ana Silva".into()),
+        brand: Some("Visa".into()),
+        number: Some(Zeroizing::new("4111111111111111".into())),
+        exp_month: Some("3".into()),
+        exp_year: Some("2031".into()),
+        code: Some(Zeroizing::new("737".into())),
+        fields: vec![CustomField::text("bank", "Example Bank")],
+        favorite: false,
+        folder_id: None,
+    }
+}
+
+/// An identity with all 18 fields set, each to a different value.
+fn written_identity() -> IdentityItem {
+    let some = |value: &str| Some(value.to_owned());
+    let secret = |value: &str| Some(Zeroizing::new(value.to_owned()));
+    IdentityItem {
+        name: "Written identity".into(),
+        notes: Some(Zeroizing::new("identity notes".into())),
+        title: some("Dr"),
+        first_name: some("Ana"),
+        middle_name: some("Maria"),
+        last_name: some("Silva"),
+        address1: some("1 Main Street"),
+        address2: some("Flat 2"),
+        address3: some("Back door"),
+        city: some("Lisbon"),
+        state: some("Lisboa"),
+        postal_code: some("1000-001"),
+        country: some("PT"),
+        company: some("Acme"),
+        email: some("ana@example.com"),
+        phone: some("+351 210 000 000"),
+        ssn: secret("123-45-6789"),
+        username: some("ana.silva"),
+        passport_number: secret("P9876543"),
+        license_number: secret("D1234-5678"),
+        fields: Vec::new(),
+        favorite: false,
+        folder_id: None,
+    }
+}
+
+/// The item key of item `id` on the server, unwrapped with the user key.
+fn server_item_key(seeded: &Seeded, stored: &Value) -> SymmetricKey {
+    let wrapped = field(stored, "key").as_str().unwrap().parse().unwrap();
+    SymmetricKey::unwrap_with(&seeded.user_key, &wrapped).unwrap()
+}
+
+#[test]
+fn notes_cards_and_identities_written_by_chaveiro_round_trip_through_the_server() {
+    let Some(url) = server_url() else { return };
+    let seeded = register(&url);
+    let dir = TempDir::new();
+    let mut account = fresh_login(&seeded, &dir);
+    let note = written_note();
+    let card = written_card();
+    let identity = written_identity();
+    let note_id = account.write(VaultWrite::CreateNote(&note)).unwrap().item_id;
+    let card_id = account.write(VaultWrite::CreateCard(&card)).unwrap().item_id;
+    let identity_id = account.write(VaultWrite::CreateIdentity(&identity)).unwrap().item_id;
+
+    // The server's copies: the type, a wrapped item key, every text an EncString under it.
+    let stored_note = seeded.cipher(&note_id);
+    assert_eq!(field(&stored_note, "type"), 2);
+    assert_eq!(field(field(&stored_note, "secureNote"), "type"), 0);
+    let stored_card = seeded.cipher(&card_id);
+    assert_eq!(field(&stored_card, "type"), 3);
+    let card_key = server_item_key(&seeded, &stored_card);
+    let on_card = field(&stored_card, "card");
+    for (key, expected) in [
+        ("cardholderName", "Ana Silva"),
+        ("brand", "Visa"),
+        ("number", "4111111111111111"),
+        ("expMonth", "3"),
+        ("expYear", "2031"),
+        ("code", "737"),
+    ] {
+        assert_eq!(open_text(&card_key, field(on_card, key)), expected, "(card.{key})");
+    }
+    let stored_identity = seeded.cipher(&identity_id);
+    assert_eq!(field(&stored_identity, "type"), 4);
+    let identity_key = server_item_key(&seeded, &stored_identity);
+    for (key, expected) in identity.wire_fields() {
+        let on_server = field(field(&stored_identity, "identity"), key);
+        assert_eq!(
+            Some(open_text(&identity_key, on_server).as_str()),
+            expected,
+            "(identity.{key})"
+        );
+    }
+
+    // Another device reads each back as written.
+    let other = fresh_login(&seeded, &TempDir::new());
+    let vault = other.vault().unwrap();
+    assert_eq!(vault.note_item(&note_id).unwrap(), note, "(note read back)");
+    assert_eq!(vault.card_item(&card_id).unwrap(), card, "(card read back)");
+    assert_eq!(vault.identity_item(&identity_id).unwrap(), identity, "(identity read back)");
+    assert_eq!(vault.item(&card_id).unwrap().readability, Readability::Full);
+
+    // Update the card: the item key stays and the server takes the new revision.
+    std::thread::sleep(Duration::from_millis(1100));
+    let mut renewed = account.vault().unwrap().card_item(&card_id).unwrap();
+    renewed.exp_year = Some("2035".into());
+    renewed.code = Some(Zeroizing::new("912".into()));
+    account.write(VaultWrite::UpdateCard { id: &card_id, item: &renewed }).unwrap().synced.unwrap();
+    let after = seeded.cipher(&card_id);
+    assert_eq!(field(&after, "key"), field(&stored_card, "key"));
+    assert_eq!(open_text(&card_key, field(field(&after, "card"), "expYear")), "2035");
+    assert_eq!(open_text(&card_key, field(field(&after, "card"), "number")), "4111111111111111");
+    assert_eq!(
+        fresh_login(&seeded, &TempDir::new()).vault().unwrap().card_item(&card_id).unwrap(),
+        renewed
+    );
+
+    // Update the note and the identity.
+    let mut moved = account.vault().unwrap().identity_item(&identity_id).unwrap();
+    moved.city = Some("Porto".into());
+    moved.ssn = None;
+    account.write(VaultWrite::UpdateIdentity { id: &identity_id, item: &moved }).unwrap();
+    let mut renamed = account.vault().unwrap().note_item(&note_id).unwrap();
+    renamed.name = "Written note, renamed".into();
+    account.write(VaultWrite::UpdateNote { id: &note_id, item: &renamed }).unwrap();
+    let reread = fresh_login(&seeded, &TempDir::new());
+    assert_eq!(reread.vault().unwrap().identity_item(&identity_id).unwrap(), moved);
+    assert_eq!(reread.vault().unwrap().note_item(&note_id).unwrap(), renamed);
+}
+
+#[test]
+fn a_trashed_item_is_restored_through_the_server() {
+    let Some(url) = server_url() else { return };
+    let seeded = register(&url);
+    let dir = TempDir::new();
+    let mut account = fresh_login(&seeded, &dir);
+    let id = account.write(VaultWrite::CreateCard(&written_card())).unwrap().item_id;
+    account.write(VaultWrite::Trash { id: &id }).unwrap().synced.unwrap();
+    assert!(!field(&seeded.cipher(&id), "deletedDate").is_null());
+
+    // An item outside the trash is refused before anything is sent.
+    let active = account.write(VaultWrite::CreateNote(&written_note())).unwrap().item_id;
+    let refused = account.write(VaultWrite::Restore { id: &active }).unwrap_err().to_string();
+    assert!(
+        refused.contains("expected an item in the trash"),
+        "(restore of an active item): expected a refusal | received: {refused}"
+    );
+
+    let restored = account.write(VaultWrite::Restore { id: &id }).unwrap();
+    restored.synced.as_ref().unwrap();
+    assert!(field(&seeded.cipher(&id), "deletedDate").is_null(), "(deletedDate): expected null");
+    assert!(!account.vault().unwrap().item(&id).unwrap().deleted);
+    let other = fresh_login(&seeded, &TempDir::new());
+    assert!(!other.vault().unwrap().item(&id).unwrap().deleted);
+    assert_eq!(other.vault().unwrap().card_item(&id).unwrap(), written_card());
+}
+
 /// The command that runs the official Bitwarden CLI (`tests/vaultwarden/bw.sh`), or `None`
 /// with a note when `CHAVEIRO_TEST_BW` is unset.
 fn official_cli_command() -> Option<String> {
@@ -995,6 +1164,175 @@ fn chaveiro_ssh_key_read_by_the_official_client(account: &mut LiveAccount, cli: 
     );
 }
 
+/// chaveiro creates a note, a card and an identity; the official client reads every field.
+/// Then chaveiro trashes and restores the card, and the official client sees it active.
+fn chaveiro_item_types_read_by_the_official_client(account: &mut LiveAccount, cli: &OfficialCli) {
+    let note = written_note();
+    let card = written_card();
+    let identity = written_identity();
+    let note_id = account.write(VaultWrite::CreateNote(&note)).unwrap().item_id;
+    let card_id = account.write(VaultWrite::CreateCard(&card)).unwrap().item_id;
+    let identity_id = account.write(VaultWrite::CreateIdentity(&identity)).unwrap().item_id;
+    cli.sync();
+
+    let read = cli.item(&note_id);
+    assert_eq!(read["type"], 2, "(bw item /type): expected a secure note");
+    assert_eq!(read["secureNote"]["type"], 0, "(bw item /secureNote/type): expected 0");
+    assert_eq!(bw_text(&read, "/name"), "Written note");
+    assert_eq!(bw_text(&read, "/notes"), "the note's text\nover two lines");
+    assert_eq!(bw_fields(&read), owned(&[("door code", Some("4455"), 1)]));
+
+    let read = cli.item(&card_id);
+    assert_eq!(read["type"], 3, "(bw item /type): expected a card");
+    for (pointer, expected) in [
+        ("/name", "Written card"),
+        ("/notes", "card notes"),
+        ("/card/cardholderName", "Ana Silva"),
+        ("/card/brand", "Visa"),
+        ("/card/number", "4111111111111111"),
+        ("/card/expMonth", "3"),
+        ("/card/expYear", "2031"),
+        ("/card/code", "737"),
+    ] {
+        assert_eq!(bw_text(&read, pointer), expected, "(bw item {pointer})");
+    }
+    assert_eq!(bw_fields(&read), owned(&[("bank", Some("Example Bank"), 0)]));
+
+    let read = cli.item(&identity_id);
+    assert_eq!(read["type"], 4, "(bw item /type): expected an identity");
+    for (key, expected) in identity.wire_fields() {
+        let pointer = format!("/identity/{key}");
+        assert_eq!(Some(bw_text(&read, &pointer)), expected, "(bw item {pointer})");
+    }
+
+    // Trash and restore: the official client sees the card back among the active items.
+    account.write(VaultWrite::Trash { id: &card_id }).unwrap().synced.unwrap();
+    account.write(VaultWrite::Restore { id: &card_id }).unwrap().synced.unwrap();
+    cli.sync();
+    let active = cli.json(&["list", "items"]);
+    assert!(
+        active
+            .as_array()
+            .is_some_and(|items| items.iter().any(|entry| entry["id"] == card_id.as_str())),
+        "(bw list items): expected restored item {card_id} | received: {active}"
+    );
+    let trash = cli.json(&["list", "items", "--trash"]);
+    assert!(
+        !trash.as_array().unwrap().iter().any(|entry| entry["id"] == card_id.as_str()),
+        "(bw list items --trash): expected {card_id} out of the trash | received: {trash}"
+    );
+    assert!(cli.item(&card_id)["deletedDate"].is_null(), "(bw item /deletedDate): expected null");
+}
+
+/// Creates an item from the official client's template with `parts` set, and returns its id.
+fn bw_create(cli: &OfficialCli, parts: Vec<(&str, Value)>) -> String {
+    let mut template = cli.json(&["get", "template", "item"]);
+    for (name, value) in parts {
+        template[name] = value;
+    }
+    let encoded = STANDARD.encode(template.to_string());
+    let created: Value = serde_json::from_str(&cli.run(&["create", "item", &encoded], None, None))
+        .unwrap_or_else(|error| {
+            panic!("(bw create item): expected the item as JSON | received: {error}")
+        });
+    bw_text(&created, "/id").to_owned()
+}
+
+/// The official client creates a card and an identity; chaveiro reads every field, then
+/// edits the card, and the official client still has everything it wrote.
+fn official_item_types_read_by_chaveiro(account: &mut LiveAccount, cli: &OfficialCli) {
+    let card_id = bw_create(
+        cli,
+        vec![
+            ("type", json!(3)),
+            ("name", json!("Card from bw")),
+            ("notes", json!("bw card notes")),
+            ("reprompt", json!(1)),
+            (
+                "card",
+                json!({
+                    "cardholderName": "Rui Costa", "brand": "Mastercard", "number": "5555555555554444",
+                    "expMonth": "12", "expYear": "2029", "code": "321",
+                }),
+            ),
+            ("fields", json!([{"name": "limit", "value": "1000", "type": 0}])),
+        ],
+    );
+    let identity_wire = json!({
+        "title": "Mr", "firstName": "Rui", "middleName": "Pedro", "lastName": "Costa",
+        "address1": "2 Side Road", "address2": "Floor 3", "address3": "Rear",
+        "city": "Porto", "state": "Porto district", "postalCode": "4000-001", "country": "PT",
+        "company": "Example Lda", "email": "rui@example.com", "phone": "+351 220 000 000",
+        "ssn": "987-65-4321", "username": "rui.costa", "passportNumber": "X1234567",
+        "licenseNumber": "P-555-666",
+    });
+    let identity_id = bw_create(
+        cli,
+        vec![
+            ("type", json!(4)),
+            ("name", json!("Identity from bw")),
+            ("identity", identity_wire.clone()),
+        ],
+    );
+
+    account.sync().unwrap();
+    let vault = account.vault().unwrap();
+    let card = vault.card_item(&card_id).unwrap();
+    let text = |value: &Option<String>| value.clone().unwrap_or_default();
+    let secret = |value: &Option<Zeroizing<String>>| {
+        value.as_ref().map(|value| value.as_str().to_owned()).unwrap_or_default()
+    };
+    assert_eq!(
+        (
+            card.name.as_str(),
+            text(&card.cardholder_name),
+            text(&card.brand),
+            secret(&card.number),
+            text(&card.exp_month),
+            text(&card.exp_year),
+            secret(&card.code),
+            secret(&card.notes),
+        ),
+        (
+            "Card from bw",
+            "Rui Costa".to_owned(),
+            "Mastercard".to_owned(),
+            "5555555555554444".to_owned(),
+            "12".to_owned(),
+            "2029".to_owned(),
+            "321".to_owned(),
+            "bw card notes".to_owned(),
+        ),
+        "(card written by bw, read by chaveiro)"
+    );
+    let identity = vault.identity_item(&identity_id).unwrap();
+    for (key, read) in identity.wire_fields() {
+        assert_eq!(read, identity_wire[key].as_str(), "(identity.{key} written by bw)");
+    }
+
+    // chaveiro changes the code; bw keeps the rest, its reprompt and field included.
+    std::thread::sleep(Duration::from_millis(1100));
+    let mut edited = card;
+    edited.code = Some(Zeroizing::new("654".into()));
+    account.write(VaultWrite::UpdateCard { id: &card_id, item: &edited }).unwrap().synced.unwrap();
+    cli.sync();
+    let read = cli.item(&card_id);
+    for (pointer, expected) in [
+        ("/name", "Card from bw"),
+        ("/notes", "bw card notes"),
+        ("/card/cardholderName", "Rui Costa"),
+        ("/card/brand", "Mastercard"),
+        ("/card/number", "5555555555554444"),
+        ("/card/expMonth", "12"),
+        ("/card/expYear", "2029"),
+        ("/card/code", "654"),
+    ] {
+        assert_eq!(bw_text(&read, pointer), expected, "(bw item {pointer} after chaveiro's edit)");
+    }
+    assert_eq!(read["reprompt"], 1, "(bw item /reprompt): expected bw's 1 kept by chaveiro");
+    assert_eq!(bw_fields(&read), owned(&[("limit", Some("1000"), 0)]));
+}
+
 #[test]
 fn the_official_client_and_chaveiro_read_each_others_items() {
     let Some(url) = server_url() else { return };
@@ -1010,4 +1348,6 @@ fn the_official_client_and_chaveiro_read_each_others_items() {
     chaveiro_ssh_key_read_by_the_official_client(&mut account, &cli);
     official_writes_read_by_chaveiro(&seeded, &mut account, &cli);
     seeded_ssh_key_read_by_the_official_client(&seeded, &cli);
+    chaveiro_item_types_read_by_the_official_client(&mut account, &cli);
+    official_item_types_read_by_chaveiro(&mut account, &cli);
 }

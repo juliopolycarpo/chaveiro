@@ -326,6 +326,17 @@ vault https://vault.example.com
   sync      failed: (server connection): expected an answer in time | received: a timeout
 ```
 
+`chaveiro vault` also warns about the account's key derivation. PBKDF2 with fewer
+iterations than recommended gets a `warning` line after each unlock, login and sync, until
+you raise the iterations in the web vault's security settings. When a login or sync takes
+new key derivation settings from the server, a second `warning` line says so until the
+vault is next locked. A logout clears both.
+
+```console
+  warning   the master password is stretched with PBKDF2 at 5000 iterations, fewer than recommended; raise them in the web vault's security settings
+  warning   the server's key derivation settings changed, and this device now uses them
+```
+
 #### Items
 
 `chaveiro vault list` shows the items of the vault, without the ones in the trash and

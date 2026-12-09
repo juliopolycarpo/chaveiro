@@ -207,6 +207,9 @@ pub fn vault_status(style: Style, vault: &VaultStatus) -> String {
         // The copy on the device stays usable, so this is a warning and not an error.
         rows.push(("sync", style.paint(Tone::Warning, &format!("failed: {problem}"))));
     }
+    for warning in &vault.warnings {
+        rows.push(("warning", style.paint(Tone::Warning, &warning.to_string())));
+    }
     let mut out = format!("{} {}\n", style.paint(Tone::Strong, "vault"), vault.server);
     for (label, value) in rows {
         let _ = writeln!(out, "  {}  {value}", style.paint(Tone::Dim, &format!("{label:<8}")));
@@ -585,7 +588,7 @@ pub fn ssh_setup(style: Style, agent: &Endpoint) -> String {
 mod tests {
     use std::path::PathBuf;
 
-    use chaveiro_proto::{AuditEvent, AuditProcess, SshKeyPolicy, SshKeySource};
+    use chaveiro_proto::{AuditEvent, AuditProcess, SshKeyPolicy, SshKeySource, VaultWarning};
 
     use super::*;
 
@@ -647,6 +650,28 @@ mod tests {
             login_method: None,
             warnings: Vec::new(),
         }
+    }
+
+    #[test]
+    fn vault_status_shows_each_warning_on_a_line_of_its_own() {
+        let warned = VaultStatus {
+            warnings: vec![
+                VaultWarning::KdfBelowRecommended { iterations: 5000 },
+                VaultWarning::KdfChanged,
+            ],
+            ..sample_vault(VaultState::Unlocked)
+        };
+        assert_eq!(
+            vault_status(Style::PLAIN, &warned),
+            "vault https://vault.example.com\n\
+             \x20 state     unlocked\n\
+             \x20 account   ana@example.com\n\
+             \x20 ssh keys  2 SSH keys served\n\
+             \x20 warning   the master password is stretched with PBKDF2 at 5000 iterations, \
+             fewer than recommended; raise them in the web vault's security settings\n\
+             \x20 warning   the server's key derivation settings changed, and this device now \
+             uses them\n"
+        );
     }
 
     #[test]

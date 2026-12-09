@@ -1482,6 +1482,9 @@ impl AppModel {
                 } else if let Some(problem) = &vault.sync_problem {
                     problems.push(("sync".to_owned(), problem.clone()));
                 }
+                problems.extend(
+                    vault.warnings.iter().map(|warning| ("kdf".to_owned(), sentence(warning))),
+                );
             }
             problems.extend(
                 status
@@ -1752,6 +1755,16 @@ fn can_unlock(key: &SshKey) -> bool {
 /// gate, and the window learns of a missing email only from a refused login.
 const fn reports_settings(vault: &VaultStatus) -> bool {
     vault.cli_gate.is_some()
+}
+
+/// `words`, which read as part of a line, as a sentence of their own: capital first, full
+/// stop last.
+fn sentence(words: &impl std::fmt::Display) -> String {
+    let words = words.to_string();
+    let mut letters = words.chars();
+    letters
+        .next()
+        .map_or_else(String::new, |first| format!("{}{}.", first.to_uppercase(), letters.as_str()))
 }
 
 fn vault_footer(vault: &VaultStatus) -> FooterLine {

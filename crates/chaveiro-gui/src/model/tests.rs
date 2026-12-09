@@ -764,6 +764,42 @@ fn the_footer_lists_what_the_daemon_reports_as_not_working() {
 }
 
 #[test]
+fn the_footer_lists_each_vault_warning_as_a_sentence() {
+    let (mut model, _, now) = new_model();
+    let Event::Polled { mut status, keys } = poll_once(&fixture("vault")) else {
+        panic!("expected a poll")
+    };
+    if let Some(vault) = &mut status.vault {
+        vault.warnings = vec![
+            chaveiro_proto::VaultWarning::KdfBelowRecommended { iterations: 5000 },
+            chaveiro_proto::VaultWarning::KdfChanged,
+        ];
+    }
+    model.apply(Event::Polled { status, keys }, now);
+    let footer = model.view(now).footer;
+    let kdf: Vec<&str> = footer
+        .problems
+        .iter()
+        .filter(|(subject, _)| subject == "kdf")
+        .map(|(_, text)| text.as_str())
+        .collect();
+    assert_eq!(
+        kdf,
+        [
+            "The master password is stretched with PBKDF2 at 5000 iterations, fewer than \
+             recommended; raise them in the web vault's security settings.",
+            "The server's key derivation settings changed, and this device now uses them.",
+        ]
+    );
+}
+
+#[test]
+fn a_sentence_starts_with_a_capital_and_ends_with_a_full_stop() {
+    assert_eq!(sentence(&"the vault is locked"), "The vault is locked.");
+    assert_eq!(sentence(&""), "");
+}
+
+#[test]
 fn keys_are_listed_with_their_policy_and_lock_one_by_one_or_all() {
     let (mut model, clipboard, now) = unlocked_model();
     let keys = model.view(now).keys;

@@ -56,7 +56,8 @@ tray on a fixture.
 A sidebar holds the three sections and, at its foot, how things are: whether the agent runs,
 whether the vault is unlocked and when it last synced, and a **problems** line when the
 agent reports something not working (a sync that failed, a key file it cannot read, no way
-to show its dialog). Clicking that line lists them.
+to show its dialog). Clicking that line lists them. The list also carries the vault's key
+derivation warnings, under `kdf`, as `chaveiro vault` shows them.
 
 **Vault.** Depending on the vault, one of:
 

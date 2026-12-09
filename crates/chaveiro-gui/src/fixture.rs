@@ -18,6 +18,7 @@
 //! | `ssh-keys.json` | the answer to `ssh-keys` |
 //! | `items.json` | the answer to `vault-items` |
 //! | `secrets.json` | made-up field values by item id: `{"<id>": {"password": "..."}}` |
+//! | `trash.json` | the answer to `vault-trashed`: the items in the trash; none when absent |
 //! | `audit.json` | the answer to `audit-tail`: records, oldest first; none when absent |
 //!
 //! The secrets are invented for the fixtures and protect nothing. The records of
@@ -27,10 +28,11 @@
 //! unlocked or locked, a field released or denied) is added to the log, and announced with
 //! the `audit` event.
 //!
-//! Writes go to the vault held in memory: a login created, edited or trashed after its
-//! dialog shows in the next `vault-items`, and passwords come from `chaveiro-passgen`, the
-//! agent's generator. The scenario names the items the account would not write and the
-//! edits the server takes for a conflict, so those answers can be seen.
+//! Writes go to the vault held in memory: a login, note, card or identity created, edited,
+//! trashed or restored after its dialog shows in the next `vault-items` and
+//! `vault-trashed`, and passwords come from `chaveiro-passgen`, the agent's generator. The
+//! scenario names the items the account would not write and the edits the server takes for
+//! a conflict, so those answers can be seen.
 
 use std::collections::HashMap;
 use std::fs;
@@ -43,10 +45,12 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use chaveiro_proto::{
     AuditAction, AuditEvent, AuditOutcome, AuditProcess, AuditRecord, ControlError, DaemonStatus,
     ErrorCode, Event, PasswordRules, Request, Response, SecretText, SshKey, SshKeyMaterial,
-    SshKeyPolicy, SshKeyPolicyEdit, SshKeySource, SshKeyState, VaultChange, VaultCustomField,
-    VaultFieldKind, VaultFieldSummary, VaultFieldValue, VaultItem, VaultItemType, VaultLogin,
-    VaultLoginChanges, VaultLoginMethod, VaultNewSshKey, VaultSshKeyCreated, VaultSshKeyPolicy,
-    VaultState, VaultStatus, VaultWritten, parse_rfc3339_utc, rfc3339_utc,
+    SshKeyPolicy, SshKeyPolicyEdit, SshKeySource, SshKeyState, VaultCard, VaultCardChanges,
+    VaultChange, VaultCustomField, VaultFieldKind, VaultFieldSummary, VaultFieldValue,
+    VaultIdentity, VaultIdentityChanges, VaultIdentityFields, VaultItem, VaultItemType, VaultLogin,
+    VaultLoginChanges, VaultLoginMethod, VaultNewSshKey, VaultNote, VaultNoteChanges,
+    VaultSshKeyCreated, VaultSshKeyPolicy, VaultState, VaultStatus, VaultWritten,
+    parse_rfc3339_utc, rfc3339_utc,
 };
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
@@ -103,7 +107,23 @@ pub struct Scenario {
     /// Items whose edit the server refuses after the dialog, as when another device
     /// changed them since the last sync.
     pub write_conflicts: Vec<String>,
+    /// Behave as an agent older than the writes of notes, cards and identities and than
+    /// the trash: its status lists none of their requests, it answers them as unknown,
+    /// and it edits and trashes logins and SSH keys only.
+    pub without_item_types: bool,
 }
+
+/// The requests an agent of [`Scenario::without_item_types`] does not know.
+const ITEM_TYPE_REQUESTS: [&str; 8] = [
+    "vault-create-note",
+    "vault-edit-note",
+    "vault-create-card",
+    "vault-edit-card",
+    "vault-create-identity",
+    "vault-edit-identity",
+    "vault-restore",
+    "vault-trashed",
+];
 
 /// The canned data and what the session changed in it.
 #[derive(Debug)]
@@ -119,6 +139,11 @@ struct FixtureState {
     /// How many items the session created, for their made-up ids.
     created: usize,
     items: Vec<VaultItem>,
+    /// The items in the trash, which keep their secrets for a restore.
+    trash: Vec<VaultItem>,
+    /// Every item's made-up values by id, the trash's included. Besides the secrets by
+    /// their `vault-get` names, a note, card or identity written in the session keeps its
+    /// other fields here, by the names of its request, for its subtitle.
     secrets: HashMap<String, HashMap<String, String>>,
     /// The audit log, oldest first.
     audit: Vec<AuditRecord>,
@@ -381,10 +406,14 @@ impl FixtureDaemon {
             (None, None) => Vec::new(),
         };
         let mut items = items;
+        let mut trash: Vec<VaultItem> = match find_file(&directories, "trash.json") {
+            Some(path) => read_json(&path, "a list of vault items")?,
+            None => Vec::new(),
+        };
         // Made-up items say nothing of their fields, as a daemon older than the list.
         if scenario.generated_items.is_none() && !scenario.without_events {
             let none = HashMap::new();
-            for item in &mut items {
+            for item in items.iter_mut().chain(&mut trash) {
                 let held = secrets.get(&item.id).unwrap_or(&none);
                 if item.item_type == VaultItemType::Login {
                     // A custom field `items.json` gives no kind is text.
@@ -451,6 +480,7 @@ impl FixtureDaemon {
                 created: 0,
                 keys,
                 items,
+                trash,
                 secrets,
                 audit,
                 synced_at,
@@ -839,12 +869,14 @@ impl FixtureDaemon {
         Ok(Response::SshPolicySet { key: Box::new(saved), changes: lines })
     }
 
-    fn items(&self, search: Option<&str>) -> Result<Response, DaemonError> {
+    /// The answer to `vault-items`, or with `trashed` to `vault-trashed`: the items that
+    /// match `search`, sorted by name.
+    fn items(&self, search: Option<&str>, trashed: bool) -> Result<Response, DaemonError> {
         self.require_state(VaultState::Unlocked, "list its items")?;
         let state = self.state();
         let search = search.map(str::to_lowercase).filter(|search| !search.is_empty());
-        let mut items: Vec<VaultItem> = state
-            .items
+        let listed = if trashed { &state.trash } else { &state.items };
+        let mut items: Vec<VaultItem> = listed
             .iter()
             .filter(|item| {
                 search.as_ref().is_none_or(|search| {
@@ -859,12 +891,15 @@ impl FixtureDaemon {
         items.sort_by(|one, other| {
             (one.name.to_lowercase(), &one.id).cmp(&(other.name.to_lowercase(), &other.id))
         });
-        // An agent older than events is older than the refusals it lists too.
-        if !self.scenario.without_events {
+        // An agent older than events is older than the refusals it lists too. The trash's
+        // items come back with a restore, which the listing says nothing of.
+        if !self.scenario.without_events && !trashed {
             let refusals = &self.scenario.write_refusals;
+            let typed = !self.scenario.without_item_types;
             for item in &mut items {
                 let listed = |operation, trash| {
-                    listed_refusal(item, operation, trash, refusals).map(|(_, message)| message)
+                    listed_refusal(item, operation, trash, refusals, typed)
+                        .map(|(_, message)| message)
                 };
                 let (edit, trash) = (listed("vault edit", false), listed("vault rm", true));
                 item.edit_refusal = edit;
@@ -1011,7 +1046,11 @@ impl FixtureDaemon {
         if self.scenario.without_events {
             status.capabilities = None;
         } else if status.capabilities.is_none() {
-            status.capabilities = Some(chaveiro_proto::capabilities());
+            let mut listed = chaveiro_proto::capabilities();
+            if self.scenario.without_item_types {
+                listed.retain(|name| !ITEM_TYPE_REQUESTS.contains(&name.as_str()));
+            }
+            status.capabilities = Some(listed);
         }
         Response::Status(Box::new(status))
     }
@@ -1056,18 +1095,214 @@ const LOGIN_FIELDS: [&str; 5] = ["username", "uri", "password", "totp", "notes"]
 /// A write the fixture was asked for.
 enum FixtureWrite<'a> {
     Create(&'a VaultLogin),
-    Edit { item: &'a str, changes: &'a VaultLoginChanges },
-    Trash { item: &'a str },
+    Edit {
+        item: &'a str,
+        changes: &'a VaultLoginChanges,
+    },
+    Trash {
+        item: &'a str,
+    },
+    Restore {
+        item: &'a str,
+    },
     NewKey(&'a VaultNewSshKey),
+    /// A new note, card or identity.
+    CreateTyped(TypedWrite),
+    /// Changes to a note, card or identity.
+    EditTyped {
+        item: &'a str,
+        write: TypedWrite,
+    },
+}
+
+/// A note, card or identity that a write creates or changes, as the fixture keeps it.
+struct TypedWrite {
+    item_type: VaultItemType,
+    /// A new item's name, or an edit's new one.
+    name: Option<String>,
+    favorite: Option<bool>,
+    /// The values written, by the names the fixture keeps them under: a secret by its
+    /// `vault-get` name, any other field by its name in the request. An empty one clears.
+    values: Vec<(String, String)>,
+    /// What changes, as the request's `touched` names it.
+    touched: Vec<String>,
+}
+
+/// The `vault-get` name of an identity's or a card's secret, by its name in the request;
+/// any other field keeps its name.
+fn kept_name(field: &str) -> String {
+    match field {
+        "number" => "card-number",
+        "code" => "card-code",
+        "passport_number" => "passport-number",
+        "license_number" => "license-number",
+        other => other,
+    }
+    .to_owned()
+}
+
+impl TypedWrite {
+    /// The values of `named`, set ones only.
+    fn values<'v>(
+        named: impl IntoIterator<Item = (&'static str, Option<&'v str>)>,
+    ) -> Vec<(String, String)> {
+        named
+            .into_iter()
+            .filter_map(|(name, value)| value.map(|value| (kept_name(name), value.to_owned())))
+            .collect()
+    }
+
+    fn of_note(note: &VaultNote) -> Self {
+        Self {
+            item_type: VaultItemType::SecureNote,
+            name: Some(note.name.clone()),
+            favorite: Some(note.favorite),
+            values: Self::values([("notes", note.notes.as_ref().map(SecretText::expose))]),
+            touched: Vec::new(),
+        }
+    }
+
+    fn of_note_changes(changes: &VaultNoteChanges) -> Self {
+        Self {
+            item_type: VaultItemType::SecureNote,
+            name: changes.name.clone(),
+            favorite: changes.favorite,
+            values: Self::values([("notes", changes.notes.as_ref().map(SecretText::expose))]),
+            touched: changes.touched(),
+        }
+    }
+
+    /// The fields of a card, created or changed.
+    fn card_values(
+        [cardholder, brand, number, month, year, code, notes]: [Option<&str>; 7],
+    ) -> Vec<(String, String)> {
+        Self::values([
+            ("cardholder_name", cardholder),
+            ("brand", brand),
+            ("number", number),
+            ("exp_month", month),
+            ("exp_year", year),
+            ("code", code),
+            ("notes", notes),
+        ])
+    }
+
+    fn of_card(card: &VaultCard) -> Self {
+        Self {
+            item_type: VaultItemType::Card,
+            name: Some(card.name.clone()),
+            favorite: Some(card.favorite),
+            values: Self::card_values([
+                card.cardholder_name.as_deref(),
+                card.brand.as_deref(),
+                card.number.as_ref().map(SecretText::expose),
+                card.exp_month.as_deref(),
+                card.exp_year.as_deref(),
+                card.code.as_ref().map(SecretText::expose),
+                card.notes.as_ref().map(SecretText::expose),
+            ]),
+            touched: Vec::new(),
+        }
+    }
+
+    fn of_card_changes(changes: &VaultCardChanges) -> Self {
+        Self {
+            item_type: VaultItemType::Card,
+            name: changes.name.clone(),
+            favorite: changes.favorite,
+            values: Self::card_values([
+                changes.cardholder_name.as_deref(),
+                changes.brand.as_deref(),
+                changes.number.as_ref().map(SecretText::expose),
+                changes.exp_month.as_deref(),
+                changes.exp_year.as_deref(),
+                changes.code.as_ref().map(SecretText::expose),
+                changes.notes.as_ref().map(SecretText::expose),
+            ]),
+            touched: changes.touched(),
+        }
+    }
+
+    /// The fields of an identity, then its notes.
+    fn identity_values(
+        fields: &VaultIdentityFields,
+        notes: Option<&SecretText>,
+    ) -> Vec<(String, String)> {
+        let mut values = Self::values(fields.named());
+        values.extend(Self::values([("notes", notes.map(SecretText::expose))]));
+        values
+    }
+
+    fn of_identity(identity: &VaultIdentity) -> Self {
+        Self {
+            item_type: VaultItemType::Identity,
+            name: Some(identity.name.clone()),
+            favorite: Some(identity.favorite),
+            values: Self::identity_values(&identity.identity, identity.notes.as_ref()),
+            touched: Vec::new(),
+        }
+    }
+
+    fn of_identity_changes(changes: &VaultIdentityChanges) -> Self {
+        Self {
+            item_type: VaultItemType::Identity,
+            name: changes.name.clone(),
+            favorite: changes.favorite,
+            values: Self::identity_values(&changes.identity, changes.notes.as_ref()),
+            touched: changes.touched(),
+        }
+    }
+}
+
+/// The kind of an item in the words of the agent's refusals: "a card".
+const fn kind_words(item_type: VaultItemType) -> &'static str {
+    match item_type {
+        VaultItemType::Login => "a login",
+        VaultItemType::SecureNote => "a secure note",
+        VaultItemType::Card => "a card",
+        VaultItemType::Identity => "an identity",
+        VaultItemType::SshKey => "an SSH key",
+        _ => "another kind",
+    }
+}
+
+/// The subtitle the agent lists a note, card or identity by, from the values the fixture
+/// keeps: a card's brand and last digits, an identity's first and last names.
+fn typed_subtitle(item_type: VaultItemType, values: &HashMap<String, String>) -> Option<String> {
+    let value = |name: &str| values.get(name).map(String::as_str).filter(|text| !text.is_empty());
+    match item_type {
+        VaultItemType::Card => {
+            let digits: Vec<char> = value("card-number")
+                .map(|number| number.chars().filter(char::is_ascii_digit).collect())
+                .unwrap_or_default();
+            let last = digits
+                .len()
+                .checked_sub(4)
+                .and_then(|start| digits.get(start..))
+                .map(|tail| format!("*{}", tail.iter().collect::<String>()));
+            match (value("brand"), last) {
+                (Some(brand), Some(last)) => Some(format!("{brand}, {last}")),
+                (Some(brand), None) => Some(brand.to_owned()),
+                (None, last) => last,
+            }
+        }
+        VaultItemType::Identity => {
+            let names: Vec<&str> =
+                [value("first_name"), value("last_name")].into_iter().flatten().collect();
+            (!names.is_empty()).then(|| names.join(" "))
+        }
+        _ => None,
+    }
 }
 
 impl FixtureWrite<'_> {
     /// The agent's name for it, which its messages start with.
     const fn operation(&self) -> &'static str {
         match self {
-            Self::Create(_) => "vault add",
-            Self::Edit { .. } => "vault edit",
+            Self::Create(_) | Self::CreateTyped(_) => "vault add",
+            Self::Edit { .. } | Self::EditTyped { .. } => "vault edit",
             Self::Trash { .. } => "vault rm",
+            Self::Restore { .. } => "vault restore",
             Self::NewKey(VaultNewSshKey { material: SshKeyMaterial::Generate { .. }, .. }) => {
                 "ssh new"
             }
@@ -1079,24 +1314,66 @@ impl FixtureWrite<'_> {
     fn purpose(&self) -> String {
         match self {
             Self::Create(_) => "create".to_owned(),
+            Self::CreateTyped(write) => match write.item_type {
+                VaultItemType::SecureNote => "create note".to_owned(),
+                VaultItemType::Card => "create card".to_owned(),
+                _ => "create identity".to_owned(),
+            },
             Self::Edit { changes, .. } => format!("edit {}", changes.touched().join(", ")),
+            Self::EditTyped { write, .. } => format!("edit {}", write.touched.join(", ")),
             Self::Trash { .. } => "trash".to_owned(),
+            Self::Restore { .. } => "restore".to_owned(),
             Self::NewKey(_) => "create ssh-key".to_owned(),
+        }
+    }
+
+    /// The type of item an edit is for; `None` for any other write.
+    const fn edited_type(&self) -> Option<VaultItemType> {
+        match self {
+            Self::Edit { .. } => Some(VaultItemType::Login),
+            Self::EditTyped { write, .. } => Some(write.item_type),
+            _ => None,
         }
     }
 }
 
+/// Whether an agent that writes notes, cards and identities (`typed`) edits an item of
+/// `item_type`.
+const fn edited(item_type: VaultItemType, typed: bool) -> bool {
+    match item_type {
+        VaultItemType::Login => true,
+        VaultItemType::SecureNote | VaultItemType::Card | VaultItemType::Identity => typed,
+        _ => false,
+    }
+}
+
 /// Why the agent would refuse `operation` on `item` before its dialog, as it lists it and
-/// as a write of it says: only logins change, though an SSH key item may go to the trash,
-/// and the scenario names the items the account cannot write. `None` when it would not.
+/// as a write of it says. An agent that writes notes, cards and identities (`typed`) edits
+/// those and logins, each by its own request, and trashes them and SSH keys; an older one
+/// changes logins only, though an SSH key item may go to the trash. The scenario names the
+/// items the account cannot write. `None` when it would not.
 fn listed_refusal(
     item: &VaultItem,
     operation: &str,
     trash: bool,
     refusals: &HashMap<String, String>,
+    typed: bool,
 ) -> Option<(&'static str, String)> {
-    let trashed_key = trash && item.item_type == VaultItemType::SshKey;
-    if item.item_type != VaultItemType::Login && !trashed_key {
+    let trashed =
+        trash && (item.item_type == VaultItemType::SshKey || edited(item.item_type, typed));
+    if !edited(item.item_type, typed) && !trashed {
+        // As the agent: a trash names every kind it writes; an edit of a kind it does not
+        // edit keeps the refusal a login edit always gave.
+        if typed && trash {
+            return Some((
+                "wrong-type",
+                format!(
+                    "({operation} {:?}): expected a login, secure note, card, identity or SSH key item | received: {}; change other kinds in the web vault",
+                    item.name,
+                    kind_words(item.item_type)
+                ),
+            ));
+        }
         return Some((
             "not-a-login",
             format!(
@@ -1134,7 +1411,12 @@ fn check_checkboxes(
     let fields = match wanted {
         FixtureWrite::Create(login) => &login.fields,
         FixtureWrite::Edit { changes, .. } => &changes.fields,
-        FixtureWrite::Trash { .. } | FixtureWrite::NewKey(_) => return Ok(()),
+        // The window sends notes, cards and identities without custom fields.
+        FixtureWrite::Trash { .. }
+        | FixtureWrite::Restore { .. }
+        | FixtureWrite::NewKey(_)
+        | FixtureWrite::CreateTyped(_)
+        | FixtureWrite::EditTyped { .. } => return Ok(()),
     };
     let listed = item.and_then(|item| item.custom_fields.as_ref());
     for field in fields {
@@ -1195,12 +1477,18 @@ impl FixtureDaemon {
             .map_err(|error| refusal(ErrorCode::Failed, error.to_string()))
     }
 
-    /// The item a write names, by id or by name in any case, as the agent finds it.
-    fn find_written(&self, asked: &str, operation: &str) -> Result<VaultItem, DaemonError> {
+    /// The item a write names, by id or by name in any case, as the agent finds it: in the
+    /// trash for a restore, among the vault's items for any other write.
+    fn find_written(
+        &self,
+        asked: &str,
+        operation: &str,
+        in_trash: bool,
+    ) -> Result<VaultItem, DaemonError> {
         let state = self.state();
         let lowered = asked.to_lowercase();
-        let found: Vec<&VaultItem> = state
-            .items
+        let searched = if in_trash { &state.trash } else { &state.items };
+        let found: Vec<&VaultItem> = searched
             .iter()
             .filter(|item| item.id == asked || item.name.to_lowercase() == lowered)
             .collect();
@@ -1231,11 +1519,31 @@ impl FixtureDaemon {
         wanted: &FixtureWrite<'_>,
     ) -> Result<(), DaemonError> {
         let operation = wanted.operation();
-        let trash = matches!(wanted, FixtureWrite::Trash { .. });
+        // A restore brings back whatever went to the trash; only the account refuses it.
+        let trash = matches!(wanted, FixtureWrite::Trash { .. } | FixtureWrite::Restore { .. });
+        let typed = !self.scenario.without_item_types;
+        // An edit by the request of another kind than the item's is refused as the agent
+        // refuses it, pointing at the request of the item's own kind.
+        if let Some(asked) = wanted.edited_type()
+            && asked != item.item_type
+            && edited(item.item_type, typed)
+        {
+            let reason = if asked == VaultItemType::Login { "not-a-login" } else { "wrong-type" };
+            return Err(refusal_for(
+                ErrorCode::Failed,
+                reason,
+                format!(
+                    "({operation} {:?}): expected {} item | received: {}; edit it with the options of its type",
+                    item.name,
+                    kind_words(asked),
+                    kind_words(item.item_type)
+                ),
+            ));
+        }
         // What the list says is what a write refuses; a kind is refused before the name.
-        let listed = listed_refusal(item, operation, trash, &self.scenario.write_refusals);
-        if let Some(("not-a-login", message)) = &listed {
-            return Err(refusal_for(ErrorCode::Failed, "not-a-login", message.clone()));
+        let listed = listed_refusal(item, operation, trash, &self.scenario.write_refusals, typed);
+        if let Some((reason @ ("not-a-login" | "wrong-type"), message)) = &listed {
+            return Err(refusal_for(ErrorCode::Failed, reason, message.clone()));
         }
         if item.name.is_empty() {
             return Err(refusal_for(
@@ -1250,8 +1558,17 @@ impl FixtureDaemon {
         if let Some((reason, message)) = listed {
             return Err(refusal_for(ErrorCode::Failed, reason, message));
         }
-        if let FixtureWrite::Edit { changes, .. } = wanted {
-            if changes.touched().is_empty() {
+        let edit = match wanted {
+            FixtureWrite::Edit { changes, .. } => {
+                Some((changes.touched(), changes.name.as_deref()))
+            }
+            FixtureWrite::EditTyped { write, .. } => {
+                Some((write.touched.clone(), write.name.as_deref()))
+            }
+            _ => None,
+        };
+        if let Some((touched, new_name)) = edit {
+            if touched.is_empty() {
                 return Err(refusal_for(
                     ErrorCode::Failed,
                     "nothing-to-change",
@@ -1261,7 +1578,7 @@ impl FixtureDaemon {
                     ),
                 ));
             }
-            if changes.name.as_deref().is_some_and(|name| name.trim().is_empty()) {
+            if new_name.is_some_and(|name| name.trim().is_empty()) {
                 return Err(refusal_for(
                     ErrorCode::Failed,
                     "invalid-item",
@@ -1356,32 +1673,51 @@ impl FixtureDaemon {
                 ));
             }
         }
+        let new_name = match wanted {
+            FixtureWrite::Create(login) => Some((login.name.as_str(), VaultItemType::Login)),
+            FixtureWrite::CreateTyped(write) => {
+                Some((write.name.as_deref().unwrap_or_default(), write.item_type))
+            }
+            _ => None,
+        };
         let found = match wanted {
-            FixtureWrite::Create(login) => {
-                if login.name.trim().is_empty() {
+            FixtureWrite::Create(_) | FixtureWrite::CreateTyped(_) => {
+                if let Some((name, item_type)) = new_name
+                    && name.trim().is_empty()
+                {
                     return Err(refusal_for(
                         ErrorCode::Failed,
                         "invalid-item",
-                        "(item name): expected a name for the new login | received: an empty one",
+                        format!(
+                            "(item name): expected a name for the new {} | received: an empty one",
+                            kind_words(item_type)
+                                .trim_start_matches("an ")
+                                .trim_start_matches("a ")
+                        ),
                     ));
                 }
                 None
             }
-            FixtureWrite::Edit { item, .. } | FixtureWrite::Trash { item } => {
-                let found = self.find_written(item, operation)?;
+            FixtureWrite::Edit { item, .. }
+            | FixtureWrite::EditTyped { item, .. }
+            | FixtureWrite::Trash { item }
+            | FixtureWrite::Restore { item } => {
+                let in_trash = matches!(wanted, FixtureWrite::Restore { .. });
+                let found = self.find_written(item, operation, in_trash)?;
                 self.check_written(&found, wanted)?;
                 Some(found)
             }
             FixtureWrite::NewKey(key) => return self.create_key(key, withdrawal),
         };
         check_checkboxes(wanted, found.as_ref())?;
-        let name = match (wanted, &found) {
-            (FixtureWrite::Create(login), _) => login.name.clone(),
-            (_, Some(item)) => item.name.clone(),
-            (_, None) => String::new(),
+        let name = match (new_name, &found) {
+            (Some((name, _)), _) => name.to_owned(),
+            (None, Some(item)) => item.name.clone(),
+            (None, None) => String::new(),
         };
         self.ask_about_write(wanted, &name, withdrawal)?;
-        if let (FixtureWrite::Edit { .. }, Some(item)) = (wanted, &found)
+        if let (FixtureWrite::Edit { .. } | FixtureWrite::EditTyped { .. }, Some(item)) =
+            (wanted, &found)
             && self.scenario.write_conflicts.contains(&item.id)
         {
             self.record_audit(AuditEvent {
@@ -1502,10 +1838,79 @@ impl FixtureDaemon {
                     state.secrets.insert(id.clone(), secrets);
                     (name, id)
                 }
+                // The trash keeps the item and its values, for a restore.
                 (FixtureWrite::Trash { .. }, Some(found)) => {
-                    state.items.retain(|held| held.id != found.id);
-                    state.secrets.remove(&found.id);
+                    if let Some(at) = state.items.iter().position(|held| held.id == found.id) {
+                        let trashed = state.items.remove(at);
+                        state.trash.push(trashed);
+                    }
                     (found.name, found.id)
+                }
+                (FixtureWrite::Restore { .. }, Some(found)) => {
+                    if let Some(at) = state.trash.iter().position(|held| held.id == found.id) {
+                        let restored = state.trash.remove(at);
+                        state.items.push(restored);
+                    }
+                    (found.name, found.id)
+                }
+                (FixtureWrite::CreateTyped(write), _) => {
+                    state.created += 1;
+                    let id = format!(
+                        "c0ffee{:02x}-0000-4000-8000-{:012x}",
+                        state.created, state.created
+                    );
+                    let values: HashMap<String, String> = write
+                        .values
+                        .iter()
+                        .filter(|(_, value)| !value.is_empty())
+                        .cloned()
+                        .collect();
+                    let mut item = VaultItem {
+                        id: id.clone(),
+                        name: name.clone(),
+                        item_type: write.item_type,
+                        subtitle: typed_subtitle(write.item_type, &values),
+                        uris: Vec::new(),
+                        favorite: write.favorite.unwrap_or(false),
+                        folder: None,
+                        filled_fields: None,
+                        custom_fields: None,
+                        edit_refusal: None,
+                        trash_refusal: None,
+                    };
+                    item.filled_fields = Some(filled_fields_of(&item, Some(&values)));
+                    state.secrets.insert(id.clone(), values);
+                    state.items.push(item);
+                    (name.clone(), id)
+                }
+                (FixtureWrite::EditTyped { write, .. }, Some(found)) => {
+                    let id = found.id.clone();
+                    let mut values = state.secrets.remove(&id).unwrap_or_default();
+                    for (field, value) in &write.values {
+                        if value.is_empty() {
+                            values.remove(field);
+                        } else {
+                            values.insert(field.clone(), value.clone());
+                        }
+                    }
+                    let mut name = found.name.clone();
+                    if let Some(held) = state.items.iter_mut().find(|held| held.id == id) {
+                        if let Some(new) = &write.name {
+                            held.name.clone_from(new);
+                        }
+                        if let Some(favorite) = write.favorite {
+                            held.favorite = favorite;
+                        }
+                        // Items of `items.json` keep their subtitle until a write gives
+                        // what it is made of: the fixture holds no brand or names for them.
+                        if let Some(subtitle) = typed_subtitle(held.item_type, &values) {
+                            held.subtitle = Some(subtitle);
+                        }
+                        held.filled_fields = Some(filled_fields_of(held, Some(&values)));
+                        name.clone_from(&held.name);
+                    }
+                    state.secrets.insert(id.clone(), values);
+                    (name, id)
                 }
                 // Not reached: a new key returned above, and an edit or a trash found its item.
                 _ => (name.clone(), String::new()),
@@ -1822,7 +2227,7 @@ impl FixtureDaemon {
                 self.vault_status().map(Response::Vault)
             }
             Request::VaultSync => self.sync(),
-            Request::VaultItems { search, .. } => self.items(search.as_deref()),
+            Request::VaultItems { search, .. } => self.items(search.as_deref(), false),
             Request::VaultGet { item, field, prompt } => self.field(item, field, *prompt),
             Request::Stop => {
                 // The daemon says it ends, then its connections close.
@@ -1874,8 +2279,7 @@ impl FixtureDaemon {
             Request::VaultCreateSshKey { key } => {
                 self.write(&FixtureWrite::NewKey(key), withdrawal)
             }
-            // The window does not send these yet; the fixture answers as a daemon older
-            // than them would.
+            // An agent older than them does not know the writes of the other kinds.
             Request::VaultCreateNote { .. }
             | Request::VaultEditNote { .. }
             | Request::VaultCreateCard { .. }
@@ -1883,13 +2287,41 @@ impl FixtureDaemon {
             | Request::VaultCreateIdentity { .. }
             | Request::VaultEditIdentity { .. }
             | Request::VaultRestore { .. }
-            | Request::VaultTrashed { .. } => Err(refusal(
-                ErrorCode::UnknownRequest,
-                format!(
-                    "(request): expected a request this daemon knows | received: {:?}",
-                    request.name()
-                ),
-            )),
+            | Request::VaultTrashed { .. }
+                if self.scenario.without_events || self.scenario.without_item_types =>
+            {
+                Err(refusal(
+                    ErrorCode::UnknownRequest,
+                    format!(
+                        "(request): expected a request this daemon knows | received: {:?}",
+                        request.name()
+                    ),
+                ))
+            }
+            Request::VaultTrashed { search, .. } => self.items(search.as_deref(), true),
+            Request::VaultRestore { item } => {
+                self.write(&FixtureWrite::Restore { item }, withdrawal)
+            }
+            Request::VaultCreateNote { note } => {
+                self.write(&FixtureWrite::CreateTyped(TypedWrite::of_note(note)), withdrawal)
+            }
+            Request::VaultEditNote { item, changes } => self.write(
+                &FixtureWrite::EditTyped { item, write: TypedWrite::of_note_changes(changes) },
+                withdrawal,
+            ),
+            Request::VaultCreateCard { card } => {
+                self.write(&FixtureWrite::CreateTyped(TypedWrite::of_card(card)), withdrawal)
+            }
+            Request::VaultEditCard { item, changes } => self.write(
+                &FixtureWrite::EditTyped { item, write: TypedWrite::of_card_changes(changes) },
+                withdrawal,
+            ),
+            Request::VaultCreateIdentity { identity } => self
+                .write(&FixtureWrite::CreateTyped(TypedWrite::of_identity(identity)), withdrawal),
+            Request::VaultEditIdentity { item, changes } => self.write(
+                &FixtureWrite::EditTyped { item, write: TypedWrite::of_identity_changes(changes) },
+                withdrawal,
+            ),
         }
     }
 }
@@ -2805,8 +3237,18 @@ mod tests {
                 "nothing-to-change",
             ),
             (Request::VaultTrash { item: "nowhere".into() }, ErrorCode::Failed, "unknown-item"),
+            // A bank account is of no kind the agent writes.
             (
-                Request::VaultTrash { item: "2a7c3b01-4d5e-4f60-8a71-9b82c3d4e501".into() },
+                Request::VaultTrash { item: "6eb07f01-8192-43a4-ce15-df2607180901".into() },
+                ErrorCode::Failed,
+                "wrong-type",
+            ),
+            // A note is edited by its own request.
+            (
+                Request::VaultEditLogin {
+                    item: "2a7c3b01-4d5e-4f60-8a71-9b82c3d4e501".into(),
+                    changes: rename("x"),
+                },
                 ErrorCode::Failed,
                 "not-a-login",
             ),
@@ -2861,5 +3303,150 @@ mod tests {
         };
         let refusal = refusal_of(FixtureDaemon::generate(&none));
         assert!(refusal.message.contains("expected at least one of"), "{}", refusal.message);
+    }
+
+    fn trashed(daemon: &FixtureDaemon) -> Vec<VaultItem> {
+        match daemon.call(&Request::VaultTrashed { search: None, prompt: false }) {
+            Ok(Response::VaultItems { items }) => items,
+            other => panic!("(vault-trashed): expected items | received: {other:?}"),
+        }
+    }
+
+    fn secret(text: &str) -> Option<SecretText> {
+        Some(SecretText::new(text.to_owned()))
+    }
+
+    #[test]
+    fn a_created_card_lists_its_brand_last_digits_and_secrets_and_an_edit_changes_them() {
+        let daemon = writable(&[]);
+        let card = VaultCard {
+            name: "Inter Visa".into(),
+            brand: Some("Visa".into()),
+            number: secret("4111 1111 1111 1234"),
+            code: secret("321"),
+            ..VaultCard::default()
+        };
+        let made = written(daemon.call(&Request::VaultCreateCard { card }));
+        let item = listed(&daemon).into_iter().find(|item| item.id == made.item_id);
+        let item = item.unwrap_or_else(|| panic!("(created card): expected it listed"));
+        assert_eq!(item.item_type, VaultItemType::Card);
+        assert_eq!(item.subtitle.as_deref(), Some("Visa, *1234"));
+        assert_eq!(
+            item.filled_fields.as_deref(),
+            Some(&["card-number".to_owned(), "card-code".to_owned()][..])
+        );
+
+        let changes = VaultCardChanges {
+            brand: Some("Mastercard".into()),
+            code: secret(""),
+            ..VaultCardChanges::default()
+        };
+        written(daemon.call(&Request::VaultEditCard { item: made.item_id.clone(), changes }));
+        let item = listed(&daemon).into_iter().find(|item| item.id == made.item_id);
+        let item = item.unwrap_or_else(|| panic!("(edited card): expected it listed"));
+        assert_eq!(item.subtitle.as_deref(), Some("Mastercard, *1234"));
+        assert_eq!(item.filled_fields.as_deref(), Some(&["card-number".to_owned()][..]));
+    }
+
+    #[test]
+    fn notes_and_identities_are_created_and_edited_by_their_own_requests() {
+        let daemon = writable(&[]);
+        let note =
+            VaultNote { name: "Alarm".into(), notes: secret("1234"), ..VaultNote::default() };
+        let made = written(daemon.call(&Request::VaultCreateNote { note }));
+        let changes = VaultNoteChanges { favorite: Some(true), ..VaultNoteChanges::default() };
+        written(daemon.call(&Request::VaultEditNote { item: made.item_id.clone(), changes }));
+        let listed_note = listed(&daemon).into_iter().find(|item| item.id == made.item_id);
+        assert!(
+            listed_note.is_some_and(|item| item.favorite
+                && item.item_type == VaultItemType::SecureNote
+                && item.filled_fields.as_deref() == Some(&["notes".to_owned()][..])),
+            "(edited note): expected a favorite note with its notes filled"
+        );
+
+        let identity = VaultIdentity {
+            name: "Carla".into(),
+            identity: VaultIdentityFields {
+                first_name: Some("Carla".into()),
+                last_name: Some("Lima".into()),
+                ssn: secret("123-45-6789"),
+                ..VaultIdentityFields::default()
+            },
+            ..VaultIdentity::default()
+        };
+        let made = written(daemon.call(&Request::VaultCreateIdentity { identity }));
+        let item = listed(&daemon).into_iter().find(|item| item.id == made.item_id);
+        let item = item.unwrap_or_else(|| panic!("(created identity): expected it listed"));
+        assert_eq!(item.subtitle.as_deref(), Some("Carla Lima"));
+        assert_eq!(item.filled_fields.as_deref(), Some(&["ssn".to_owned()][..]));
+
+        // A note's request on an identity is refused, naming the kind it expected.
+        let changes = VaultNoteChanges { name: Some("x".into()), ..VaultNoteChanges::default() };
+        let refusal =
+            refusal_of(daemon.call(&Request::VaultEditNote { item: made.item_id, changes }));
+        assert_eq!(refusal.reason.as_deref(), Some("wrong-type"), "{}", refusal.message);
+        assert!(refusal.message.contains("expected a secure note item"), "{}", refusal.message);
+    }
+
+    #[test]
+    fn a_trashed_item_moves_to_the_trash_with_its_secrets_and_a_restore_brings_it_back() {
+        let daemon = writable(&[]);
+        assert_eq!(trashed(&daemon).len(), 4, "(standard trash): expected four items");
+        written(daemon.call(&Request::VaultTrash { item: GITHUB.into() }));
+        assert!(listed(&daemon).iter().all(|item| item.id != GITHUB));
+        assert!(trashed(&daemon).iter().any(|item| item.id == GITHUB));
+
+        // Only the trash is searched for a restore.
+        let refusal = refusal_of(daemon.call(&Request::VaultRestore { item: ACME.into() }));
+        assert_eq!(refusal.reason.as_deref(), Some("unknown-item"), "{}", refusal.message);
+
+        let back = written(daemon.call(&Request::VaultRestore { item: GITHUB.into() }));
+        assert_eq!(back.item_id, GITHUB);
+        assert!(trashed(&daemon).iter().all(|item| item.id != GITHUB));
+        let Ok(Response::VaultField(field)) = daemon.call(&Request::VaultGet {
+            item: GITHUB.into(),
+            field: "password".into(),
+            prompt: true,
+        }) else {
+            panic!("(restored GitHub): expected its password readable");
+        };
+        assert!(
+            !field.value.expose().is_empty(),
+            "(restored GitHub): expected its password kept | received: an empty one"
+        );
+    }
+
+    #[test]
+    fn an_agent_older_than_item_types_lists_none_of_their_requests_and_knows_none() {
+        let old = open("old-item-types");
+        let Response::Status(status) = old.status() else { panic!("expected a status") };
+        let listed_requests = status.capabilities.unwrap_or_default();
+        for name in ITEM_TYPE_REQUESTS {
+            assert!(
+                !listed_requests.iter().any(|listed| listed == name),
+                "(old-item-types): expected {name} unlisted | received: {listed_requests:?}"
+            );
+        }
+        assert!(listed_requests.iter().any(|listed| listed == "vault-create-login"));
+        let refusal = refusal_of(old.call(&Request::VaultTrashed { search: None, prompt: false }));
+        assert_eq!(refusal.code, ErrorCode::UnknownRequest);
+        let card = listed(&old).into_iter().find(|item| item.item_type == VaultItemType::Card);
+        assert!(
+            card.is_some_and(|card| card.edit_refusal.is_some() && card.trash_refusal.is_some()),
+            "(old-item-types): expected a card listed as neither edited nor trashed"
+        );
+    }
+
+    #[test]
+    fn typed_values_keep_the_get_names_of_their_secrets_and_make_the_subtitle() {
+        assert_eq!(kept_name("number"), "card-number");
+        assert_eq!(kept_name("passport_number"), "passport-number");
+        assert_eq!(kept_name("city"), "city");
+        let values: HashMap<String, String> =
+            [("brand", "Amex"), ("card-number", "37")].map(|(k, v)| (k.into(), v.into())).into();
+        assert_eq!(typed_subtitle(VaultItemType::Card, &values).as_deref(), Some("Amex"));
+        assert_eq!(typed_subtitle(VaultItemType::SecureNote, &values), None);
+        assert_eq!(kind_words(VaultItemType::Identity), "an identity");
+        assert!(edited(VaultItemType::Card, true) && !edited(VaultItemType::Card, false));
     }
 }

@@ -1,0 +1,6 @@
+[
+  {"id": "a1f4b301-c5d6-47e8-9a01-b2c3d4e5f601", "name": "Old router admin", "type": "login", "subtitle": "admin", "uris": ["http://192.168.0.1"], "folder": "Home"},
+  {"id": "a1f4b302-c5d6-47e8-9a01-b2c3d4e5f602", "name": "Expired Santander card", "type": "card", "subtitle": "Mastercard, *7730", "folder": "Finance"},
+  {"id": "a1f4b303-c5d6-47e8-9a01-b2c3d4e5f603", "name": "Gym locker code", "type": "secure-note"},
+  {"id": "a1f4b304-c5d6-47e8-9a01-b2c3d4e5f604", "name": "laptop-2019", "type": "ssh-key", "subtitle": "SHA256:Zt4kP9wQ2mX7vB1nC6yR3uL8oJ5hG0fD2sA7eW4qT9i"}
+]

@@ -1,0 +1,4 @@
+{
+  "base": "../vault",
+  "without_item_types": true
+}

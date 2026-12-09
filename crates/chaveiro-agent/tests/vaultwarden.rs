@@ -21,7 +21,9 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
 use chaveiro_agent::daemon::{Daemon, Options, Replacements, StopReason};
+use chaveiro_agent::vault::client::CredentialTokenStore;
 use chaveiro_core::engine::Prompter;
+use chaveiro_platform::credentials;
 use chaveiro_platform::ipc::Stream;
 use chaveiro_platform::paths::{Paths, System};
 use chaveiro_prompt_proto as prompt;
@@ -35,6 +37,7 @@ use chaveiro_proto::{
 use chaveiro_ssh::agent::{Approver, AskOutcome};
 use chaveiro_ssh::key::PublicKeyInfo;
 use chaveiro_ssh_parse::wire::{Reader, Writer};
+use chaveiro_vault::account::TokenStore;
 use chaveiro_vault::api::Method;
 use serde_json::{Value, json};
 
@@ -158,8 +161,31 @@ impl Sandbox {
     }
 }
 
+/// The names the vault client keeps its tokens under, as `chaveiro_vault::account` picks
+/// them.
+const VAULT_TOKEN_NAMES: [&str; 3] = ["session", "api-key", "remember-device"];
+
+impl Sandbox {
+    /// The store the daemon of this sandbox keeps its vault tokens in: Credential Manager
+    /// on Windows, files under the state directory elsewhere, under names derived from
+    /// this sandbox's cache directory.
+    fn vault_tokens(&self) -> CredentialTokenStore {
+        CredentialTokenStore::new(
+            credentials::default_store(&self.options.paths.state_dir),
+            &self.options.paths.cache_dir.join("vault"),
+        )
+    }
+}
+
 impl Drop for Sandbox {
     fn drop(&mut self) {
+        // On Windows the tokens live in the user's Credential Manager, outside the
+        // directory: delete this sandbox's own names, passed or failed, so no run leaves
+        // `chaveiro/vault.*` entries behind.
+        let tokens = self.vault_tokens();
+        for name in VAULT_TOKEN_NAMES {
+            let _ = tokens.delete(name);
+        }
         let _ = fs::remove_dir_all(&self.directory);
     }
 }
@@ -683,18 +709,12 @@ fn assert_no_secret_in_audit(audit: &str, secrets: &[&str]) {
     }
 }
 
-/// The credentials the daemon of `sandbox` stored for its vault, by name. On Linux and
-/// macOS they are files under the state directory; on Windows, Credential Manager entries
-/// this test cannot list, so it says nothing there.
-fn stored_vault_credentials(sandbox: &Sandbox) -> Vec<String> {
-    let directory = sandbox.options.paths.state_dir.join("credentials");
-    let Ok(entries) = fs::read_dir(directory) else { return Vec::new() };
-    let mut names: Vec<String> = entries
-        .filter_map(|entry| entry.ok()?.file_name().into_string().ok())
-        .filter(|name| name.starts_with("vault."))
-        .collect();
-    names.sort();
-    names
+/// The vault tokens the daemon of `sandbox` holds, read through the store it uses
+/// ([`Sandbox::vault_tokens`]). Reading the files alone would find nothing on Windows
+/// whatever is left behind.
+fn stored_vault_tokens(sandbox: &Sandbox) -> Vec<&'static str> {
+    let store = sandbox.vault_tokens();
+    VAULT_TOKEN_NAMES.into_iter().filter(|name| store.get(name).unwrap().is_some()).collect()
 }
 
 #[test]
@@ -751,13 +771,11 @@ fn an_api_key_login_survives_a_restart_and_a_logout_wipes_the_key() {
     for secret in [client_id.as_str(), client_secret.as_str(), seeded.password.as_str()] {
         assert!(!audit.contains(secret), "(audit): expected no secret | received: {audit}");
     }
-    if cfg!(unix) {
-        let stored = stored_vault_credentials(&sandbox);
-        assert!(
-            stored.iter().any(|name| name.contains(".api-key.")),
-            "(credential store): expected the key stored | received: {stored:?}"
-        );
-    }
+    let stored = stored_vault_tokens(&sandbox);
+    assert!(
+        stored.contains(&"api-key"),
+        "(credential store): expected the key stored | received: {stored:?}"
+    );
     drop(control);
     // As at the end of a process: the keys are wiped and the sockets removed.
     daemon.stopper().stop(StopReason::Requested);
@@ -780,8 +798,8 @@ fn an_api_key_login_survives_a_restart_and_a_logout_wipes_the_key() {
     let logged_out = vault_of(control.call(&Request::VaultLogout));
     assert_eq!((logged_out.state, logged_out.login_method), (VaultState::LoggedOut, None));
     assert_eq!(
-        stored_vault_credentials(&sandbox),
-        Vec::<String>::new(),
+        stored_vault_tokens(&sandbox),
+        Vec::<&str>::new(),
         "(logout): expected no vault credential left"
     );
 }

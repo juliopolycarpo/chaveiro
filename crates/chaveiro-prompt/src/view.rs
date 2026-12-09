@@ -6,8 +6,8 @@
 //! that decides wording, so the text can be read and tested without opening a window.
 
 use chaveiro_prompt_proto::{
-    Action, Ask, CodeSource, KeyPolicyChanges, KeySource, Origin, PolicyChange, Process,
-    PromptRequest, Subject,
+    Action, Ask, CodeSource, KeyPolicyChanges, KeySource, LoginChange, Origin, PolicyChange,
+    Process, PromptRequest, Subject,
 };
 
 /// The picture next to the headline.
@@ -203,6 +203,7 @@ pub fn describe(request: &PromptRequest) -> PromptView {
             }))
             .chain(settings.iter().map(policy_change_fact))
             .collect(),
+        Action::SaveLogin { changes, .. } => login_change_facts(changes),
         _ => Vec::new(),
     };
     facts.push(origin_fact(&request.origin));
@@ -232,6 +233,8 @@ pub fn describe(request: &PromptRequest) -> PromptView {
             Action::Reveal => "Reveal",
             Action::ChangePolicy { .. } => "Save",
             Action::ReloadConfiguration { .. } => "Load",
+            Action::SaveLogin { .. } => "Save",
+            Action::TrashItem => "Move to trash",
             _ => "Allow",
         },
         decline_label: decline_label(&request.action),
@@ -263,23 +266,51 @@ fn headline(action: &Action, subject: &Subject) -> String {
             Subject::VaultField { item, field } => {
                 format!("Reveal the {field} of \u{201c}{item}\u{201d}?")
             }
+            Subject::VaultItem { item } => format!("Reveal \u{201c}{item}\u{201d}?"),
             Subject::Vault { .. } | Subject::Configuration { .. } => "Reveal the vault?".into(),
         },
         Action::Unlock => match subject {
             Subject::SshKey { name, .. } => format!("Unlock the key {name}?"),
-            Subject::VaultField { item, .. } => format!("Unlock {item}?"),
+            Subject::VaultField { item, .. } | Subject::VaultItem { item } => {
+                format!("Unlock {item}?")
+            }
             Subject::Vault { .. } | Subject::Configuration { .. } => "Unlock the vault?".into(),
         },
         Action::Login => match subject {
             Subject::Vault { server, .. } => format!("Log in to {server}?"),
-            Subject::SshKey { .. } | Subject::VaultField { .. } | Subject::Configuration { .. } => {
-                "Log in?".into()
-            }
+            Subject::SshKey { .. }
+            | Subject::VaultField { .. }
+            | Subject::VaultItem { .. }
+            | Subject::Configuration { .. } => "Log in?".into(),
         },
         Action::ChangePolicy { .. } => match subject {
             Subject::SshKey { name, .. } => format!("Change the policy of {name}?"),
-            Subject::VaultField { .. } | Subject::Vault { .. } | Subject::Configuration { .. } => {
-                "Change a policy?".into()
+            Subject::VaultField { .. }
+            | Subject::VaultItem { .. }
+            | Subject::Vault { .. }
+            | Subject::Configuration { .. } => "Change a policy?".into(),
+        },
+        Action::SaveLogin { new, .. } => {
+            let item = match subject {
+                Subject::VaultItem { item } | Subject::VaultField { item, .. } => {
+                    format!(" \u{201c}{item}\u{201d}")
+                }
+                Subject::SshKey { .. } | Subject::Vault { .. } | Subject::Configuration { .. } => {
+                    String::new()
+                }
+            };
+            if *new {
+                format!("Save the new login{item}?")
+            } else {
+                format!("Save the changes to login{item}?")
+            }
+        }
+        Action::TrashItem => match subject {
+            Subject::VaultItem { item } | Subject::VaultField { item, .. } => {
+                format!("Move \u{201c}{item}\u{201d} to the trash?")
+            }
+            Subject::SshKey { .. } | Subject::Vault { .. } | Subject::Configuration { .. } => {
+                "Move an item to the trash?".into()
             }
         },
         Action::ReloadConfiguration { keys, settings, .. } => {
@@ -306,6 +337,67 @@ fn decline_label(action: &Action) -> &'static str {
 }
 
 /// The line that opens the changes of one key of a reload: its name and where it lives.
+/// The most lines a save shows for its values; the rest is counted on one more line.
+const MAX_CHANGE_LINES: usize = 6;
+/// The most characters of a URI shown; a longer one loses its middle.
+const MAX_URI_CHARS: usize = 60;
+
+/// What a save writes: one line per non-secret value (the new name, the user name, each
+/// URI added or removed), then one line naming the rest. Past [`MAX_CHANGE_LINES`] value
+/// lines, the others are counted, not shown, so the buttons stay in reach.
+fn login_change_facts(changes: &[LoginChange]) -> Vec<Fact> {
+    let fact = |label, value| Fact { label, value, caution: false };
+    let mut lines = Vec::new();
+    let mut named = Vec::new();
+    for change in changes {
+        match change {
+            LoginChange::Rename { name } => lines.push(fact("Name", quoted(name))),
+            LoginChange::Username { username: Some(username) } => {
+                lines.push(fact("User name", quoted(username)));
+            }
+            LoginChange::Username { username: None } => {
+                lines.push(fact("User name", "removed".into()));
+            }
+            LoginChange::UriAdded { uri } => {
+                lines.push(fact("Add URI", elide_middle(uri, MAX_URI_CHARS)));
+            }
+            LoginChange::UriRemoved { uri } => {
+                lines.push(fact("Remove URI", elide_middle(uri, MAX_URI_CHARS)));
+            }
+            LoginChange::Named { what } => named.push(what.as_str()),
+        }
+    }
+    let hidden = lines.len().saturating_sub(MAX_CHANGE_LINES);
+    lines.truncate(MAX_CHANGE_LINES);
+    if hidden > 0 {
+        lines.push(fact("", format!("and {hidden} more")));
+    }
+    if !named.is_empty() {
+        lines.push(fact("Also", named.join(", ")));
+    }
+    lines
+}
+
+/// `text` between curly quotes.
+fn quoted(text: &str) -> String {
+    format!("\u{201c}{text}\u{201d}")
+}
+
+/// `text` cut to `max` characters by replacing its middle with an ellipsis: both the host
+/// at the start and the page at the end of a URI stay readable.
+fn elide_middle(text: &str, max: usize) -> String {
+    let count = text.chars().count();
+    if count <= max {
+        return text.to_owned();
+    }
+    let kept = max.saturating_sub(1);
+    let head = kept.div_ceil(2);
+    let tail = kept - head;
+    let start: String = text.chars().take(head).collect();
+    let end: String = text.chars().skip(count - tail).collect();
+    format!("{start}\u{2026}{end}")
+}
+
 fn reloaded_key_fact(key: &KeyPolicyChanges) -> Fact {
     let place = match key.source {
         KeySource::File => "key file",
@@ -405,6 +497,7 @@ fn subject_line(subject: &Subject) -> String {
             format!("{name} \u{b7} {algorithm} \u{b7} {place}")
         }
         Subject::VaultField { item, field } => format!("{item} \u{b7} {field}"),
+        Subject::VaultItem { item } => format!("{item} \u{b7} vault"),
         Subject::Vault { account, server } => format!("{account} \u{b7} {server}"),
         Subject::Configuration { path } => path.clone(),
     }
@@ -499,9 +592,10 @@ fn secret_label(request: &PromptRequest) -> Option<String> {
         }),
         Ask::MasterPassword => Some(match &request.subject {
             Subject::Vault { account, .. } => format!("Master password for {account}"),
-            Subject::SshKey { .. } | Subject::VaultField { .. } | Subject::Configuration { .. } => {
-                "Master password".to_owned()
-            }
+            Subject::SshKey { .. }
+            | Subject::VaultField { .. }
+            | Subject::VaultItem { .. }
+            | Subject::Configuration { .. } => "Master password".to_owned(),
         }),
         Ask::Code => Some(match &request.code_source {
             Some(CodeSource::Authenticator) => "Code from your authenticator app".to_owned(),
@@ -898,6 +992,113 @@ mod tests {
         assert_eq!(view.emblem, Emblem::Vault);
         assert_eq!(view.secret_label, None);
         assert_eq!((view.approve_label, view.decline_label), ("Reveal", "Deny"));
+    }
+
+    fn vault_write_request(ask: Ask, action: Action) -> PromptRequest {
+        PromptRequest {
+            ask,
+            action,
+            subject: Subject::VaultItem { item: "GitHub".into() },
+            retention: None,
+            burst_seconds: None,
+            ..login_request()
+        }
+    }
+
+    /// The facts of `view` before who asked, as (label, value) pairs.
+    fn change_lines(view: &PromptView) -> Vec<(&'static str, &str)> {
+        view.facts
+            .iter()
+            .take_while(|fact| fact.label != "From")
+            .map(|fact| (fact.label, fact.value.as_str()))
+            .collect()
+    }
+
+    #[test]
+    fn saving_a_login_shows_the_values_it_writes_and_names_the_secrets() {
+        let new = Action::SaveLogin {
+            new: true,
+            changes: vec![
+                LoginChange::Username { username: Some("ana".into()) },
+                LoginChange::UriAdded { uri: "https://github.com".into() },
+                LoginChange::Named { what: "password".into() },
+                LoginChange::Named { what: "hidden field pin".into() },
+            ],
+        };
+        let view = describe(&vault_write_request(Ask::Confirm, new));
+        assert_eq!(view.headline, "Save the new login “GitHub”?");
+        assert_eq!(view.subject, "GitHub · vault");
+        assert_eq!(view.emblem, Emblem::Vault);
+        assert_eq!(view.secret_label, None);
+        assert_eq!((view.approve_label, view.decline_label), ("Save", "Deny"));
+        assert_eq!(
+            change_lines(&view),
+            [
+                ("User name", "“ana”"),
+                ("Add URI", "https://github.com"),
+                ("Also", "password, hidden field pin"),
+            ]
+        );
+
+        let edit = Action::SaveLogin {
+            new: false,
+            changes: vec![
+                LoginChange::Rename { name: "GitHub work".into() },
+                LoginChange::Username { username: None },
+                LoginChange::UriRemoved { uri: "https://gist.github.com".into() },
+                LoginChange::Named { what: "TOTP".into() },
+                LoginChange::Named { what: "notes".into() },
+            ],
+        };
+        let view = describe(&vault_write_request(Ask::MasterPassword, edit));
+        assert_eq!(view.headline, "Save the changes to login “GitHub”?");
+        assert_eq!(
+            change_lines(&view),
+            [
+                ("Name", "“GitHub work”"),
+                ("User name", "removed"),
+                ("Remove URI", "https://gist.github.com"),
+                ("Also", "TOTP, notes"),
+            ]
+        );
+        assert_eq!(view.secret_label.as_deref(), Some("Master password"));
+        assert_eq!(view.approve_label, "Save");
+    }
+
+    #[test]
+    fn a_save_with_many_values_elides_long_uris_and_counts_the_rest() {
+        let long = format!("https://login.example.com/{}/sign-in", "a".repeat(80));
+        let mut changes = vec![LoginChange::UriAdded { uri: long.clone() }];
+        changes.extend(
+            (1..=8).map(|n| LoginChange::UriAdded { uri: format!("https://site{n}.example") }),
+        );
+        changes.push(LoginChange::Named { what: "password".into() });
+        let view =
+            describe(&vault_write_request(Ask::Confirm, Action::SaveLogin { new: true, changes }));
+        let lines = change_lines(&view);
+
+        assert_eq!(lines.len(), MAX_CHANGE_LINES + 2, "{lines:?}");
+        let shown = lines[0].1;
+        assert_eq!(shown.chars().count(), MAX_URI_CHARS, "(long URI): received {shown}");
+        assert!(
+            shown.starts_with("https://login.example.com/") && shown.ends_with("aaa/sign-in"),
+            "(long URI): expected its start and end kept | received: {shown}"
+        );
+        assert!(shown.contains('\u{2026}'), "(long URI): expected an ellipsis | received: {shown}");
+        assert_eq!(lines[MAX_CHANGE_LINES], ("", "and 3 more"));
+        assert_eq!(lines[MAX_CHANGE_LINES + 1], ("Also", "password"));
+        assert_eq!(elide_middle("short", 60), "short");
+        assert_eq!(elide_middle("abcdefghij", 5), "ab\u{2026}ij");
+    }
+
+    #[test]
+    fn trashing_an_item_names_it_and_the_trash() {
+        let view = describe(&vault_write_request(Ask::Confirm, Action::TrashItem));
+        assert_eq!(view.headline, "Move “GitHub” to the trash?");
+        assert_eq!(view.subject, "GitHub · vault");
+        assert_eq!((view.approve_label, view.decline_label), ("Move to trash", "Deny"));
+        // Who asked is shown as for any request.
+        assert!(view.facts.iter().any(|fact| fact.label == "From"), "received: {:?}", view.facts);
     }
 
     #[test]

@@ -198,6 +198,8 @@ fn terminal_ask(request: &prompt::PromptRequest) -> Option<TerminalAsk> {
         prompt::Action::Unlock => TerminalAction::Unlock,
         prompt::Action::Login => TerminalAction::Login,
         prompt::Action::Reveal => TerminalAction::Reveal,
+        prompt::Action::SaveLogin { .. } => TerminalAction::Save,
+        prompt::Action::TrashItem => TerminalAction::Trash,
         prompt::Action::SshLogin { .. }
         | prompt::Action::SshSignature { .. }
         | prompt::Action::SshUnrecognized => TerminalAction::Other,
@@ -221,6 +223,7 @@ fn terminal_ask(request: &prompt::PromptRequest) -> Option<TerminalAsk> {
         prompt::Subject::VaultField { item, field } => {
             TerminalSubject::VaultField { item: item.clone(), field: field.clone() }
         }
+        prompt::Subject::VaultItem { item } => TerminalSubject::VaultItem { item: item.clone() },
     };
     let code_source = request.code_source.as_ref().map(|source| match source {
         prompt::CodeSource::Authenticator => TerminalCodeSource::Authenticator,
@@ -579,6 +582,39 @@ mod tests {
             ask.subject,
             TerminalSubject::VaultField { item: "mail".to_owned(), field: "password".to_owned() }
         );
+    }
+
+    #[test]
+    fn a_vault_write_asks_the_terminal_for_the_master_password_naming_the_item() {
+        let item = prompt::Subject::VaultItem { item: "GitHub".to_owned() };
+        for (action, expected) in [
+            (prompt::Action::SaveLogin { new: true, changes: Vec::new() }, TerminalAction::Save),
+            (prompt::Action::TrashItem, TerminalAction::Trash),
+        ] {
+            let request = prompt::PromptRequest {
+                ask: prompt::Ask::MasterPassword,
+                action,
+                subject: item.clone(),
+                ..passphrase_request(10_000)
+            };
+            let ask = terminal_ask(&request).unwrap();
+            assert_eq!(
+                (ask.ask, ask.action, ask.subject),
+                (
+                    TerminalSecret::MasterPassword,
+                    expected,
+                    TerminalSubject::VaultItem { item: "GitHub".to_owned() }
+                )
+            );
+        }
+        // A yes or no is never put to a terminal.
+        let confirm = prompt::PromptRequest {
+            ask: prompt::Ask::Confirm,
+            action: prompt::Action::TrashItem,
+            subject: item,
+            ..passphrase_request(10_000)
+        };
+        assert_eq!(terminal_ask(&confirm), None);
     }
 
     #[test]

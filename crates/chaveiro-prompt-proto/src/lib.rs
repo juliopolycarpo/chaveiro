@@ -143,6 +143,14 @@ pub enum Subject {
         /// Where the file is, as the daemon names it.
         path: String,
     },
+    /// A vault item as a whole, for an [`Action::SaveLogin`] or an [`Action::TrashItem`].
+    ///
+    /// Added in version 1 of the contract without a change of number: a prompter older
+    /// than this subject fails to read the request, which counts as a denial.
+    VaultItem {
+        /// Item name.
+        item: String,
+    },
 }
 
 /// Where an SSH key is stored.
@@ -218,6 +226,59 @@ pub enum Action {
         /// asked for: one of `keys`.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         passphrase_of: Option<String>,
+    },
+    /// Save the login item in the subject to the vault: a new item, or changes to one.
+    ///
+    /// Added in version 1 of the contract without a change of number: a prompter older
+    /// than this action fails to read the request, which counts as a denial.
+    SaveLogin {
+        /// True for a new item.
+        #[serde(default, skip_serializing_if = "is_false")]
+        new: bool,
+        /// What a new item holds, or what changes in an existing one, in order. Values
+        /// only where they are not secret.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        changes: Vec<LoginChange>,
+    },
+    /// Move the item in the subject to the vault's trash, from where the web vault can
+    /// restore it.
+    ///
+    /// Added in version 1 of the contract without a change of number: a prompter older
+    /// than this action fails to read the request, which counts as a denial.
+    TrashItem,
+}
+
+/// One thing an [`Action::SaveLogin`] writes. The non-secret values come with it, so the
+/// user approves what is written rather than which fields; a secret is named only.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "change", rename_all = "kebab-case", deny_unknown_fields)]
+pub enum LoginChange {
+    /// The item gets this name.
+    Rename {
+        /// The new name.
+        name: String,
+    },
+    /// The user name becomes this; `None` removes it.
+    Username {
+        /// The new user name.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        username: Option<String>,
+    },
+    /// The item gains this URI.
+    UriAdded {
+        /// The URI.
+        uri: String,
+    },
+    /// The item loses this URI.
+    UriRemoved {
+        /// The URI.
+        uri: String,
+    },
+    /// Something whose value the dialog does not show, in words: `password`, `TOTP`,
+    /// `notes`, `hidden field pin`, `field team`, `favorite`.
+    Named {
+        /// What it is.
+        what: String,
     },
 }
 
@@ -790,6 +851,50 @@ mod tests {
             })
         );
         assert_eq!(serde_json::from_value::<PromptRequest>(json).unwrap(), request);
+    }
+
+    #[test]
+    fn vault_writes_have_a_stable_wire_form() {
+        let save = PromptRequest {
+            ask: Ask::Confirm,
+            subject: Subject::VaultItem { item: "GitHub".into() },
+            action: Action::SaveLogin {
+                new: false,
+                changes: vec![
+                    LoginChange::Rename { name: "GitHub work".into() },
+                    LoginChange::Username { username: None },
+                    LoginChange::UriAdded { uri: "https://github.com".into() },
+                    LoginChange::UriRemoved { uri: "https://gist.github.com".into() },
+                    LoginChange::Named { what: "password".into() },
+                ],
+            },
+            retention: None,
+            burst_seconds: None,
+            ..login_request()
+        };
+        let json = serde_json::to_value(&save).unwrap();
+        assert_eq!(json["subject"], serde_json::json!({ "type": "vault-item", "item": "GitHub" }));
+        assert_eq!(
+            json["action"],
+            serde_json::json!({ "type": "save-login", "changes": [
+                { "change": "rename", "name": "GitHub work" },
+                { "change": "username" },
+                { "change": "uri-added", "uri": "https://github.com" },
+                { "change": "uri-removed", "uri": "https://gist.github.com" },
+                { "change": "named", "what": "password" },
+            ] })
+        );
+        assert_eq!(serde_json::from_value::<PromptRequest>(json).unwrap(), save);
+
+        let created = Action::SaveLogin { new: true, changes: Vec::new() };
+        assert_eq!(
+            serde_json::to_value(&created).unwrap(),
+            serde_json::json!({ "type": "save-login", "new": true })
+        );
+        assert_eq!(
+            serde_json::to_value(Action::TrashItem).unwrap(),
+            serde_json::json!({ "type": "trash-item" })
+        );
     }
 
     /// What lets a new action fail closed in an older prompter: a request whose action or

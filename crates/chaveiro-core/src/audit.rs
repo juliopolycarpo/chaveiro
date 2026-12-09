@@ -25,6 +25,9 @@ pub enum AuditAction {
     Mutate,
     /// An edit of a key's policy, written into the configuration file.
     Policy,
+    /// A write to the vault: a login item created, edited or moved to the trash. The
+    /// purpose says which: `create`, `edit <fields>`, `trash`.
+    Write,
     /// An action a newer agent wrote and this reader does not know. It is read so that
     /// the rest of the log stays readable; written back, it says `unknown`.
     #[serde(other)]
@@ -44,6 +47,7 @@ impl AuditAction {
             Self::Logout => "logout",
             Self::Mutate => "mutate",
             Self::Policy => "policy",
+            Self::Write => "write",
             Self::Unknown => "unknown",
         }
     }
@@ -117,7 +121,8 @@ pub struct AuditEvent {
     pub subject_id: Option<String>,
     /// What the secret was used for: `login root`, `signature git`, `unrecognized`, or
     /// the name of a revealed field. For a policy edit, what it changes:
-    /// `gate confirm → none; retain 8h → session`.
+    /// `gate confirm → none; retain 8h → session`. For a vault write, `create`, `trash`,
+    /// or `edit` and the fields it touches by name: `edit username, password`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub purpose: Option<String>,
     /// The host being logged in to, by name or fingerprint.
@@ -215,6 +220,7 @@ mod tests {
             AuditAction::Logout,
             AuditAction::Mutate,
             AuditAction::Policy,
+            AuditAction::Write,
             AuditAction::Unknown,
         ] {
             assert_eq!(

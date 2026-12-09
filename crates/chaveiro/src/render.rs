@@ -1216,6 +1216,7 @@ mod tests {
             (AuditAction::Logout, "logout"),
             (AuditAction::Mutate, "mutate"),
             (AuditAction::Policy, "policy"),
+            (AuditAction::Write, "write"),
             (AuditAction::Unknown, "unknown"),
         ];
         for (action, word) in actions {

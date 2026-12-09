@@ -319,6 +319,12 @@ pub fn activity_title(event: &AuditEvent) -> String {
         }
         (AuditAction::Policy, Some(key)) => format!("Edit the policy of {key}"),
         (AuditAction::Policy, None) => "Edit a key's policy".to_owned(),
+        (AuditAction::Write, Some(item)) => match event.purpose.as_deref() {
+            Some("create") => format!("Create {item}"),
+            Some("trash") => format!("Move {item} to the trash"),
+            _ => format!("Edit {item}"),
+        },
+        (AuditAction::Write, None) => "Change the vault".to_owned(),
         // Written by a newer agent: what it did has no words here.
         (AuditAction::Unknown, Some(subject)) => format!("Something newer with {subject}"),
         (AuditAction::Unknown, None) => "Something this window does not know".to_owned(),
@@ -679,6 +685,18 @@ mod tests {
             ..event_of(AuditAction::Policy, AuditOutcome::Refused)
         };
         assert_eq!(how_words(&stale), "The configuration changed on disk meanwhile");
+        let write = |purpose: &str| AuditEvent {
+            subject: Some("GitHub".into()),
+            purpose: Some(purpose.into()),
+            ..event_of(AuditAction::Write, AuditOutcome::Allowed)
+        };
+        assert_eq!(activity_title(&write("create")), "Create GitHub");
+        assert_eq!(activity_title(&write("edit username, password")), "Edit GitHub");
+        assert_eq!(activity_title(&write("trash")), "Move GitHub to the trash");
+        assert_eq!(
+            activity_title(&event_of(AuditAction::Write, AuditOutcome::Refused)),
+            "Change the vault"
+        );
         assert_eq!(
             purpose_words(Some("login ana"), Some("web1.example.com")).as_deref(),
             Some("login ana at web1.example.com")

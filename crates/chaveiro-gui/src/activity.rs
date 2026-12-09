@@ -126,7 +126,8 @@ const fn outcome_tone(outcome: AuditOutcome) -> Tone {
 const fn kind_of(action: AuditAction) -> ActivityKind {
     match action {
         AuditAction::Sign => ActivityKind::Sign,
-        AuditAction::Reveal => ActivityKind::Reveal,
+        // A vault item read or written.
+        AuditAction::Reveal | AuditAction::Write => ActivityKind::Reveal,
         AuditAction::Unlock | AuditAction::Lock | AuditAction::Policy => ActivityKind::Lock,
         AuditAction::Login | AuditAction::Logout => ActivityKind::Account,
         AuditAction::Mutate | AuditAction::Unknown => ActivityKind::Caution,

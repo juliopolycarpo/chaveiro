@@ -47,10 +47,10 @@ use chaveiro_proto::{
     ErrorCode, Event, PasswordRules, Request, Response, SecretText, SshKey, SshKeyMaterial,
     SshKeyPolicy, SshKeyPolicyEdit, SshKeySource, SshKeyState, VaultCard, VaultCardChanges,
     VaultChange, VaultCustomField, VaultFieldKind, VaultFieldSummary, VaultFieldValue,
-    VaultIdentity, VaultIdentityChanges, VaultIdentityFields, VaultItem, VaultItemType, VaultLogin,
-    VaultLoginChanges, VaultLoginMethod, VaultNewSshKey, VaultNote, VaultNoteChanges,
-    VaultSshKeyCreated, VaultSshKeyPolicy, VaultState, VaultStatus, VaultWritten,
-    parse_rfc3339_utc, rfc3339_utc,
+    VaultIdentity, VaultIdentityChanges, VaultIdentityFields, VaultItem, VaultItemType,
+    VaultListedCard, VaultListedIdentity, VaultLogin, VaultLoginChanges, VaultLoginMethod,
+    VaultNewSshKey, VaultNote, VaultNoteChanges, VaultSshKeyCreated, VaultSshKeyPolicy, VaultState,
+    VaultStatus, VaultWritten, parse_rfc3339_utc, rfc3339_utc,
 };
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
@@ -394,7 +394,7 @@ impl FixtureDaemon {
             Some(count) => generated_items(count),
             None => read_json(&required("items.json")?, "a list of vault items")?,
         };
-        let secrets: HashMap<String, HashMap<String, String>> =
+        let mut secrets: HashMap<String, HashMap<String, String>> =
             match find_file(&directories, "secrets.json") {
                 Some(path) => read_json(&path, "field values by item id")?,
                 None => HashMap::new(),
@@ -412,6 +412,14 @@ impl FixtureDaemon {
             Some(path) => read_json(&path, "a list of vault items")?,
             None => Vec::new(),
         };
+        // The plain fields a card or an identity lists are kept with its other values, so
+        // an edit of one of them changes what the next listing says.
+        for item in items.iter().chain(&trash) {
+            let plain = listed_plain_values(item);
+            if !plain.is_empty() {
+                secrets.entry(item.id.clone()).or_default().extend(plain);
+            }
+        }
         // Made-up items say nothing of their fields, as a daemon older than the list.
         if scenario.generated_items.is_none() && !scenario.without_events {
             let none = HashMap::new();
@@ -908,6 +916,14 @@ impl FixtureDaemon {
                 item.trash_refusal = trash;
             }
         }
+        // An agent older than the writes of cards and identities lists none of their plain
+        // fields either.
+        if self.scenario.without_events || self.scenario.without_item_types {
+            for item in &mut items {
+                item.card = None;
+                item.identity = None;
+            }
+        }
         Ok(Response::VaultItems { items })
     }
 
@@ -1266,6 +1282,60 @@ const fn kind_words(item_type: VaultItemType) -> &'static str {
         VaultItemType::SshKey => "an SSH key",
         _ => "another kind",
     }
+}
+
+/// Sets the plain fields `item` lists, from the values the fixture keeps for it, as the
+/// agent lists those of a card or an identity. Secrets stay out: the listed types have no
+/// field for them.
+fn list_plain_fields(item: &mut VaultItem, values: &HashMap<String, String>) {
+    let value = |name: &str| values.get(name).filter(|text| !text.is_empty()).cloned();
+    match item.item_type {
+        VaultItemType::Card => {
+            item.card = Some(VaultListedCard {
+                cardholder_name: value("cardholder_name"),
+                brand: value("brand"),
+                exp_month: value("exp_month"),
+                exp_year: value("exp_year"),
+            });
+        }
+        VaultItemType::Identity => {
+            item.identity = Some(VaultListedIdentity {
+                title: value("title"),
+                first_name: value("first_name"),
+                middle_name: value("middle_name"),
+                last_name: value("last_name"),
+                username: value("username"),
+                company: value("company"),
+                email: value("email"),
+                phone: value("phone"),
+                address1: value("address1"),
+                address2: value("address2"),
+                address3: value("address3"),
+                city: value("city"),
+                state: value("state"),
+                postal_code: value("postal_code"),
+                country: value("country"),
+            });
+        }
+        _ => {}
+    }
+}
+
+/// The plain fields `item` lists, by the names the fixture keeps them under, to seed its
+/// kept values from `items.json`.
+fn listed_plain_values(item: &VaultItem) -> Vec<(String, String)> {
+    let card = item.card.iter().flat_map(|card| {
+        [
+            ("cardholder_name", card.cardholder_name.as_deref()),
+            ("brand", card.brand.as_deref()),
+            ("exp_month", card.exp_month.as_deref()),
+            ("exp_year", card.exp_year.as_deref()),
+        ]
+    });
+    let identity = item.identity.iter().flat_map(|identity| identity.named());
+    card.chain(identity)
+        .filter_map(|(name, value)| value.map(|value| (name.to_owned(), value.to_owned())))
+        .collect()
 }
 
 /// The subtitle the agent lists a note, card or identity by, from the values the fixture
@@ -1885,6 +1955,7 @@ impl FixtureDaemon {
                         identity: None,
                     };
                     item.filled_fields = Some(filled_fields_of(&item, Some(&values)));
+                    list_plain_fields(&mut item, &values);
                     state.secrets.insert(id.clone(), values);
                     state.items.push(item);
                     (name.clone(), id)
@@ -1913,6 +1984,7 @@ impl FixtureDaemon {
                             held.subtitle = Some(subtitle);
                         }
                         held.filled_fields = Some(filled_fields_of(held, Some(&values)));
+                        list_plain_fields(held, &values);
                         name.clone_from(&held.name);
                     }
                     state.secrets.insert(id.clone(), values);
@@ -3354,6 +3426,26 @@ mod tests {
         let item = item.unwrap_or_else(|| panic!("(edited card): expected it listed"));
         assert_eq!(item.subtitle.as_deref(), Some("Mastercard, *1234"));
         assert_eq!(item.filled_fields.as_deref(), Some(&["card-number".to_owned()][..]));
+        // The plain fields are listed, as the agent lists them; the number never is.
+        assert_eq!(
+            item.card,
+            Some(VaultListedCard {
+                brand: Some("Mastercard".into()),
+                ..VaultListedCard::default()
+            })
+        );
+
+        // A card of `items.json` lists its plain fields, and an edit changes them.
+        let itau = "3b8d4c02-5e6f-4071-9b82-ac93d4e5f602";
+        let changes =
+            VaultCardChanges { exp_year: Some("2033".into()), ..VaultCardChanges::default() };
+        written(daemon.call(&Request::VaultEditCard { item: itau.into(), changes }));
+        let item = listed(&daemon).into_iter().find(|item| item.id == itau);
+        let card = item.and_then(|item| item.card);
+        assert_eq!(
+            card.map(|card| (card.cardholder_name, card.exp_month, card.exp_year)),
+            Some((Some("ANA P SOUZA".into()), Some("3".into()), Some("2033".into())))
+        );
     }
 
     #[test]
@@ -3440,8 +3532,11 @@ mod tests {
         assert_eq!(refusal.code, ErrorCode::UnknownRequest);
         let card = listed(&old).into_iter().find(|item| item.item_type == VaultItemType::Card);
         assert!(
-            card.is_some_and(|card| card.edit_refusal.is_some() && card.trash_refusal.is_some()),
-            "(old-item-types): expected a card listed as neither edited nor trashed"
+            card.is_some_and(|card| card.edit_refusal.is_some()
+                && card.trash_refusal.is_some()
+                && card.card.is_none()),
+            "(old-item-types): expected a card listed as neither edited nor trashed, \
+             and without its plain fields"
         );
     }
 

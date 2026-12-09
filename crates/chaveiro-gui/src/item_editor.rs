@@ -10,10 +10,11 @@
 //!
 //! As with a login, the window never writes the vault: Save sends the item, or only what
 //! changed, to the agent, which asks in its own dialog. An edit starts from what the item
-//! list carries, which is the name, the favorite mark, the subtitle and the names of the
-//! filled secrets, and never fetches a value. A field whose value the list does not carry
-//! is empty and reads "Unchanged"; typing replaces its value. A secret the list names as
-//! filled offers Remove, which empties it on save.
+//! list carries, which is the name, the favorite mark, the plain fields of a card or an
+//! identity and the names of the filled secrets, and never fetches a value. A plain field
+//! starts with its value, and emptying it clears it. A secret, and a plain field an older
+//! agent does not list, is empty and reads "Unchanged"; typing replaces its value. A
+//! secret the list names as filled offers Remove, which empties it on save.
 //!
 //! Every value typed here is held in a [`Zeroizing`] buffer and wiped when the form goes.
 
@@ -473,6 +474,29 @@ fn known(original: &str) -> Value {
     Value::Known { original: original.to_owned(), text: Zeroizing::new(original.to_owned()) }
 }
 
+/// Whether `value` is a value the item holds that none of `offered` stores.
+fn unoffered(offered: &[(&str, &str)], value: &str) -> bool {
+    !value.is_empty() && offered.iter().all(|(stored, _)| *stored != value)
+}
+
+/// The value of the plain field `key` of `item` as the list carries it: `Some` of the value,
+/// or of an empty one for a field that holds none, when the list carries the item's plain
+/// fields; `None` when it does not, as from an agent older than them.
+fn listed_value<'item>(item: &'item VaultItem, key: &str) -> Option<&'item str> {
+    let value = match (&item.card, &item.identity) {
+        (Some(card), _) => match key {
+            "cardholder_name" => card.cardholder_name.as_deref(),
+            "brand" => card.brand.as_deref(),
+            "exp_month" => card.exp_month.as_deref(),
+            "exp_year" => card.exp_year.as_deref(),
+            _ => return None,
+        },
+        (None, Some(identity)) => identity.named().into_iter().find(|(name, _)| *name == key)?.1,
+        (None, None) => return None,
+    };
+    Some(value.unwrap_or_default())
+}
+
 /// The brand a card's subtitle starts with ("Visa, *1234"), as stored; `None` for none the
 /// form offers.
 fn listed_brand(subtitle: Option<&str>) -> Option<&'static str> {
@@ -506,10 +530,16 @@ impl ItemEditor {
         let values = kind
             .fields()
             .iter()
-            .map(|spec| match (spec.key, brand) {
-                // The one value besides the name the list carries.
-                ("brand", Some(brand)) => known(brand),
-                _ => Value::Blind(Secret::Unchanged),
+            .map(|spec| {
+                if spec.secret {
+                    return Value::Blind(Secret::Unchanged);
+                }
+                match (listed_value(item, spec.key), spec.key, brand) {
+                    (Some(value), _, _) => known(value),
+                    // An agent older than the plain fields: the brand is in the subtitle.
+                    (None, "brand", Some(brand)) => known(brand),
+                    (None, _, _) => Value::Blind(Secret::Unchanged),
+                }
             })
             .collect();
         Some(Self {
@@ -588,7 +618,15 @@ impl ItemEditor {
                     None => String::new(),
                     Some(at) => match choices.get(at) {
                         Some((stored, _)) => (*stored).to_owned(),
-                        None => return,
+                        // Past them, the item's own value, when the list offers it not.
+                        None => match self.values.get(index) {
+                            Some(Value::Known { original, .. })
+                                if at == choices.len() && unoffered(choices, original) =>
+                            {
+                                original.clone()
+                            }
+                            _ => return,
+                        },
                     },
                 };
                 if let Some(value) = self.values.get_mut(index) {
@@ -776,9 +814,19 @@ impl ItemEditor {
                 };
                 let mut labels = vec![first.to_owned()];
                 labels.extend(offered.iter().map(|(_, label)| (*label).to_owned()));
+                // A value the item holds that the list does not offer, typed in another
+                // client: shown last, as stored, so that keeping it is a choice too.
+                if let Value::Known { original, .. } = value
+                    && unoffered(offered, original)
+                {
+                    labels.push(original.clone());
+                }
                 let typed = value.typed().unwrap_or_default();
                 let chosen = offered.iter().position(|(stored, _)| *stored == typed);
-                (labels, chosen.map_or(0, |at| at + 1))
+                let kept = (labels.len() > offered.len() + 1
+                    && labels.last().is_some_and(|last| last == typed))
+                .then_some(offered.len() + 1);
+                (labels, chosen.map(|at| at + 1).or(kept).unwrap_or(0))
             }
             _ => (Vec::new(), 0),
         };

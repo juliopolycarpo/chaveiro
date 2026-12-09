@@ -179,9 +179,12 @@ favorite, Save and Withdraw of the login form, and the same dialog:
 
 The card number and code, the three identity numbers and the notes are secrets: they hide
 what you type, and on Edit say "Unchanged" with the **×** to empty them, as a login's
-password does. **Edit** opens the form of the item's own kind. The list carries a card's
-brand (from "Visa, \*1234") but none of the other plain fields of a card or an identity, so
-those start empty on Edit and are kept unless you type a new value.
+password does. **Edit** opens the form of the item's own kind, with its other fields filled
+in from the list: emptying one, or choosing None, clears it on save. A title or brand typed
+in another client, which the form does not offer, is the last choice and is kept unless you
+choose another. An agent older than these lists carries none of them: with it, only the
+brand shows (from "Visa, \*1234"), and the rest read "Unchanged" and are kept unless you
+type a new value.
 
 An agent that does not list a kind's requests leaves it out of the menu; one older than all
 of them leaves Login alone, and edits and trashes only logins and SSH keys.

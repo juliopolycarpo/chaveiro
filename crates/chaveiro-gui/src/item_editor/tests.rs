@@ -349,3 +349,83 @@ fn a_type_this_form_does_not_write_opens_no_form() {
         Some("Visa-id".into())
     );
 }
+
+/// A card listed with its plain fields, as an agent that lists them gives it.
+fn listed_visa() -> VaultItem {
+    VaultItem {
+        card: Some(chaveiro_proto::VaultListedCard {
+            cardholder_name: Some("ANA SOUZA".into()),
+            brand: Some("Visa".into()),
+            exp_month: Some("3".into()),
+            exp_year: None,
+        }),
+        ..visa()
+    }
+}
+
+#[test]
+fn an_edit_shows_the_listed_plain_fields_and_keeps_unchanged_for_the_secrets() {
+    let editor = ItemEditor::edit(&listed_visa()).unwrap();
+    let view = editor.view();
+    assert_eq!(field(&view, "cardholder_name").value.as_str(), "ANA SOUZA");
+    assert_eq!(field(&view, "exp_month").value.as_str(), "3");
+    // A plain field the item does not hold is known to be empty, not unknown.
+    assert_eq!(field(&view, "exp_year").placeholder, "Not set");
+    let brand = field(&view, "brand");
+    assert_eq!(brand.choices.get(brand.choice).map(String::as_str), Some("Visa"));
+    assert_eq!(brand.choices.first().map(String::as_str), Some("None"));
+    for secret in ["number", "code"] {
+        let shown = field(&view, secret);
+        assert!(
+            shown.value.is_empty() && shown.placeholder == "Unchanged",
+            "({secret}): expected an empty secret reading Unchanged | received: {shown:?}"
+        );
+    }
+    // An agent older than the plain fields lists none: they stay Unchanged.
+    let older = ItemEditor::edit(&visa()).unwrap().view();
+    assert_eq!(field(&older, "cardholder_name").placeholder, "Unchanged");
+}
+
+#[test]
+fn emptying_a_listed_plain_field_clears_it_and_an_untouched_one_is_not_sent() {
+    let mut editor = ItemEditor::edit(&listed_visa()).unwrap();
+    typed(&mut editor, "cardholder_name", "");
+    editor.apply(ItemEdit::Choose(at(ItemKind::Card, "brand"), 0));
+    let Some(ItemWrite::EditTyped { changes, .. }) = editor.save(1) else {
+        panic!("(save): expected an edit");
+    };
+    let TypedChanges::Card(changes) = *changes else { panic!("(save): expected card changes") };
+    assert_eq!(changes.touched(), ["cardholder_name", "brand"]);
+    assert_eq!(changes.cardholder_name.as_deref(), Some(""));
+    assert_eq!(changes.brand.as_deref(), Some(""));
+    assert_eq!(changes.exp_month, None, "(month untouched): expected it kept");
+}
+
+#[test]
+fn a_listed_choice_the_form_does_not_offer_is_shown_last_and_kept() {
+    let item = VaultItem {
+        item_type: VaultItemType::Identity,
+        identity: Some(chaveiro_proto::VaultListedIdentity {
+            title: Some("Prof".into()),
+            city: Some("Recife".into()),
+            ..chaveiro_proto::VaultListedIdentity::default()
+        }),
+        ..listed(VaultItemType::Identity, "Ana", Some("Ana"), &[])
+    };
+    let mut editor = ItemEditor::edit(&item).unwrap();
+    let view = editor.view();
+    let title = field(&view, "title");
+    assert_eq!(title.choices.last().map(String::as_str), Some("Prof"));
+    assert_eq!(title.choice, title.choices.len() - 1, "(title Prof): expected it chosen");
+    assert_eq!(field(&view, "city").value.as_str(), "Recife");
+    // Choosing another title, then the item's own again, sends nothing.
+    let title_at = at(ItemKind::Identity, "title");
+    let last = title.choices.len() - 1;
+    editor.apply(ItemEdit::Choose(title_at, 1));
+    editor.apply(ItemEdit::Choose(title_at, last));
+    editor.apply(ItemEdit::Name("Ana P".into()));
+    let Some(ItemWrite::EditTyped { changes, .. }) = editor.save(1) else {
+        panic!("(save): expected an edit");
+    };
+    assert_eq!(changes.touched(), ["name"]);
+}

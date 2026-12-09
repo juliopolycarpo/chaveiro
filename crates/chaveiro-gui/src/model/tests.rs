@@ -2287,6 +2287,9 @@ fn editing_a_card_opens_its_own_form_with_the_listed_brand_and_secrets_unchanged
         Some(Some("Visa".to_owned())),
         "(card listed as \"Visa, *0187\"): expected the brand Visa chosen"
     );
+    // The plain fields come from the listing; only the secrets stay unknown.
+    let cardholder = form.fields.iter().find(|field| field.key == "cardholder_name");
+    assert_eq!(cardholder.map(|field| field.value.as_str()), Some("ANA P SOUZA"));
     let number = form.fields.iter().find(|field| field.key == "number");
     assert!(
         number.is_some_and(|field| field.secret && field.value.is_empty() && field.can_clear),

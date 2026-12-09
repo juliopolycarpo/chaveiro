@@ -1164,6 +1164,48 @@ fn the_key_gets_a_new_session_when_the_old_one_is_gone_and_after_a_restart() {
 }
 
 #[test]
+fn a_key_the_store_fails_to_read_at_open_is_not_taken_for_a_password_login() {
+    let harness = Harness::new("apikey-unreadable-at-open");
+    drop(harness.logged_in_with_api_key());
+    // The restart: the session reads back, the key's read fails once (issue #39).
+    let store = FailingTokenStore::new(&harness.store, &[API_KEY]);
+    let account = Account::open(
+        Arc::clone(&harness.server),
+        ServerUrl::parse(BASE).unwrap(),
+        &harness.dir.0,
+        &store,
+        &harness.clock,
+        HashRng::new(7),
+    )
+    .unwrap();
+    let mut account = account;
+    assert_ne!(
+        account.login_method(),
+        Some(LoginMethod::Password),
+        "(login method, API key unreadable): expected not a password login | received: \
+         password while the key is still stored"
+    );
+    assert_eq!(account.login_method(), None, "(login method, store failed): expected unknown");
+    assert_eq!(account.status(), locked(false), "(unreadable key): expected no login due");
+    assert_eq!(
+        account.token_store_problem(),
+        Some(
+            "(token store, api-key): expected the stored login to read back | received: \
+             injected read failure of api-key"
+        )
+    );
+
+    // The store answers again: the next sync finds the key and the problem is gone.
+    store.heal();
+    account.unlock(PASSWORD).unwrap();
+    harness.server.expect(Method::Get, SYNC, 200, &harness.remote().sync());
+    account.sync().unwrap();
+    assert_eq!(account.login_method(), Some(LoginMethod::ApiKey));
+    assert_eq!(account.token_store_problem(), None, "(after a sync): expected no problem");
+    harness.server.assert_done();
+}
+
+#[test]
 fn a_key_the_server_no_longer_takes_ends_the_session_and_says_so() {
     let harness = Harness::new("apikey-revoked");
     let mut account = harness.logged_in_with_api_key();

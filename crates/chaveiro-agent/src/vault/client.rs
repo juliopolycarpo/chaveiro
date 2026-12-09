@@ -490,6 +490,10 @@ impl VaultAccount for ClientAccount {
         self.account.login_method()
     }
 
+    fn token_store_problem(&self) -> Option<String> {
+        self.account.token_store_problem().map(str::to_owned)
+    }
+
     fn logout(&mut self) -> Result<(), VaultError> {
         self.account.logout().map_err(|error| vault_error(&error))
     }

@@ -642,6 +642,12 @@ pub trait VaultAccount: Send {
     /// How the account on this device logged in, when it is known.
     fn login_method(&self) -> Option<LoginMethod>;
 
+    /// Why the token store could not say, at open, how the account logged in; reported
+    /// as the sync problem until a sync reads the store again.
+    fn token_store_problem(&self) -> Option<String> {
+        None
+    }
+
     /// Removes the account from this device: its offline copy and its session. The
     /// account is logged out afterwards even when something could not be removed.
     fn logout(&mut self) -> Result<(), VaultError>;
@@ -770,13 +776,15 @@ impl VaultService {
     /// Wraps `account`. What changed is sent on `changed` after each change of state.
     #[must_use]
     pub fn new(account: Box<dyn VaultAccount>, changed: mpsc::Sender<VaultChange>) -> Arc<Self> {
+        // A store that failed at open is the first thing a sync would run into.
+        let sync_problem = account.token_store_problem();
         Arc::new(Self {
             account: Mutex::new(account),
             changed,
             sync_turn: Mutex::new(()),
             login_turn: Mutex::new(()),
             lock_requests: Mutex::new(LockRequests::default()),
-            sync_problem: Mutex::new(None),
+            sync_problem: Mutex::new(sync_problem),
             warnings: Mutex::new(KeptWarnings::default()),
             last_used: Mutex::new(Instant::now()),
             trashed: Mutex::new(std::collections::BTreeSet::new()),
@@ -1658,6 +1666,8 @@ pub(crate) mod tests {
         login_method: Option<LoginMethod>,
         /// The account the server's API key belongs to; `None` is this account.
         api_key_account: Option<String>,
+        /// What the token store said at open when it failed to answer.
+        token_store_problem: Option<String>,
         /// Counts what happened to the vault on the device: a sync started before the
         /// latest of them comes too late.
         generation: u32,
@@ -2081,6 +2091,7 @@ pub(crate) mod tests {
                 login_required: false,
                 login_method: Some(LoginMethod::Password),
                 api_key_account: None,
+                token_store_problem: None,
                 generation: 0,
                 logouts: 0,
                 server: Arc::new(FakeVaultServer::default()),
@@ -2100,6 +2111,14 @@ pub(crate) mod tests {
         /// The same account, whose session the server ended.
         pub(crate) fn with_login_required(mut self) -> Self {
             self.login_required = true;
+            self
+        }
+
+        /// The same account, opened while its token store failed to answer: the method
+        /// is unknown and `problem` is what the store said.
+        pub(crate) fn with_token_store_problem(mut self, problem: &str) -> Self {
+            self.login_method = None;
+            self.token_store_problem = Some(problem.to_owned());
             self
         }
 
@@ -2406,6 +2425,10 @@ pub(crate) mod tests {
 
         fn login_method(&self) -> Option<LoginMethod> {
             self.login_method.filter(|_| self.logged_in)
+        }
+
+        fn token_store_problem(&self) -> Option<String> {
+            self.token_store_problem.clone()
         }
 
         fn start_login_email(
@@ -2841,6 +2864,25 @@ pub(crate) mod tests {
         assert_eq!(changes.try_recv(), Ok(VaultChange::Replaced));
         assert_eq!(service.sync_problem(), None);
         assert_eq!(service.last_sync(), before.map(|time| time + 60));
+    }
+
+    #[test]
+    fn a_token_store_that_failed_at_open_is_the_sync_problem_until_a_sync_succeeds() {
+        let problem = "(token store, api-key): expected the stored login to read back | \
+                       received: busy";
+        let account = FakeVaultAccount::locked()
+            .with_key("item-1", "deploy", strict_policy())
+            .with_token_store_problem(problem);
+        let (service, _changes) = service(account);
+        assert_eq!(
+            service.sync_problem().as_deref(),
+            Some(problem),
+            "(sync problem at start): expected the store's error"
+        );
+        assert_eq!(service.login_method(), None, "(login method): expected unknown, not a guess");
+        service.prove_password(MASTER_PASSWORD).unwrap();
+        service.sync().unwrap();
+        assert_eq!(service.sync_problem(), None, "(after a sync): expected no problem");
     }
 
     #[test]

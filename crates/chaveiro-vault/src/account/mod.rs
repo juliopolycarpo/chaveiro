@@ -41,7 +41,8 @@ mod write;
 
 use cache::{CacheDir, CacheIndex, CacheProblem, CachedSshKey, FORMAT, uuid_v4};
 pub use token_store::{
-    Clock, ManualClock, MemoryTokenStore, SystemClock, TokenStore, TokenStoreError,
+    Clock, FailingTokenStore, ManualClock, MemoryTokenStore, SystemClock, TokenStore,
+    TokenStoreError,
 };
 pub use write::{
     FetchedWrite, VaultWrite, WriteOutcome, WriteTicket, check_editable, check_restorable,
@@ -463,6 +464,27 @@ impl StoredApiKey {
     }
 }
 
+/// How the tokens in `tokens` say the account logged in: a well-formed API key, else a
+/// session, else nothing to log in with.
+///
+/// # Errors
+/// The entry the store failed to read and what it said.
+fn stored_login_method(tokens: &impl TokenStore) -> Result<Option<LoginMethod>, String> {
+    let read = |name: &str| {
+        tokens.get(name).map_err(|error| {
+            format!(
+                "(token store, {name}): expected the stored login to read back | received: {}",
+                error.detail
+            )
+        })
+    };
+    let api_key = read(API_KEY)?.and_then(|bytes| StoredApiKey::from_json(&bytes));
+    if api_key.is_some() {
+        return Ok(Some(LoginMethod::ApiKey));
+    }
+    Ok(read(SESSION)?.map(|_| LoginMethod::Password))
+}
+
 enum State {
     LoggedOut { reason: Option<String> },
     Locked { index: CacheIndex, login_required: bool },
@@ -495,6 +517,9 @@ pub struct Account<T, S, C, R> {
     /// How the account logged in, when the token store still says: an API key is there,
     /// or only a session.
     login_method: Option<LoginMethod>,
+    /// Why the token store could not say how the account logged in when it was opened.
+    /// Cleared once a sync, login or logout has the store answer.
+    token_store_problem: Option<String>,
     /// Changes at each logout, and nothing else: a login started before one is refused.
     /// The session generation would not do, as a sync that renews the token changes it.
     logout_generation: u64,
@@ -552,6 +577,7 @@ where
             uuid_v4(bytes)
         })?;
         let mut login_method = None;
+        let mut token_store_problem = None;
         let state = match cache.load() {
             Err(CacheProblem::Empty) => State::LoggedOut { reason: None },
             Err(CacheProblem::Unusable(reason)) => State::LoggedOut { reason: Some(reason) },
@@ -562,22 +588,21 @@ where
                     index.server
                 )),
             },
-            Ok((index, _)) => {
-                // A store that cannot be read counts as empty: the next sync says why.
-                let has_session = matches!(tokens.get(SESSION), Ok(Some(_)));
-                let api_key = tokens.get(API_KEY).ok().flatten();
-                login_method =
-                    if api_key.and_then(|bytes| StoredApiKey::from_json(&bytes)).is_some() {
-                        Some(LoginMethod::ApiKey)
-                    } else if has_session {
-                        Some(LoginMethod::Password)
-                    } else {
-                        None
-                    };
-                // The API key gets a new session by itself.
-                let login_required = login_method.is_none();
-                State::Locked { index, login_required }
-            }
+            Ok((index, _)) => match stored_login_method(&tokens) {
+                Ok(method) => {
+                    login_method = method;
+                    // The API key gets a new session by itself.
+                    State::Locked { index, login_required: method.is_none() }
+                }
+                // A store that fails to answer says nothing about how the account logged
+                // in: taking it as empty would call an API key login a password one and
+                // ask for a login that may not be due (issue #39). The method stays
+                // unknown and the error is reported until a sync reads the store again.
+                Err(problem) => {
+                    token_store_problem = Some(problem);
+                    State::Locked { index, login_required: false }
+                }
+            },
         };
         let device =
             Device { identifier, name: DEVICE_NAME.to_owned(), device_type: DeviceType::current() };
@@ -589,6 +614,7 @@ where
             cache,
             state,
             login_method,
+            token_store_problem,
             logout_generation: next_generation(),
             generation: next_generation(),
             session_generation: next_generation(),
@@ -619,6 +645,14 @@ where
             State::LoggedOut { .. } => None,
             State::Locked { .. } | State::Unlocked { .. } => self.login_method,
         }
+    }
+
+    /// Why the token store could not say, when the account was opened, how it logged in;
+    /// [`Account::login_method`] is `None` meanwhile. Reported until the next sync, login
+    /// or logout reads or rewrites the store.
+    #[must_use]
+    pub fn token_store_problem(&self) -> Option<&str> {
+        self.token_store_problem.as_deref()
     }
 
     /// When the offline copy last came from the server, in Unix seconds: the login or the
@@ -988,6 +1022,14 @@ where
             None => None,
         };
         let api_key = self.tokens.get(API_KEY)?.and_then(|bytes| StoredApiKey::from_json(&bytes));
+        // The store answered: what it could not say at open is known now.
+        if self.token_store_problem.take().is_some() {
+            self.login_method = match (&api_key, &session) {
+                (Some(_), _) => Some(LoginMethod::ApiKey),
+                (None, Some(_)) => Some(LoginMethod::Password),
+                (None, None) => None,
+            };
+        }
         let session = match (session, &api_key) {
             (Some(session), _) => session,
             (None, Some(_)) => Session::expired(),
@@ -1168,6 +1210,7 @@ where
         self.session_generation = next_generation();
         self.logout_generation = next_generation();
         self.login_method = None;
+        self.token_store_problem = None;
         let results = [
             self.tokens.delete(SESSION).map_err(AccountError::from),
             self.tokens.delete(API_KEY).map_err(AccountError::from),
@@ -1230,6 +1273,7 @@ where
         }
         self.login_method =
             Some(if api_key.is_some() { LoginMethod::ApiKey } else { LoginMethod::Password });
+        self.token_store_problem = None;
         self.set_state(State::Unlocked { index, vault: Box::new(vault), login_required: false });
         Ok(Report { warnings: kdf_warnings(kdf, changed) })
     }

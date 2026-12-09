@@ -99,6 +99,48 @@ impl TokenStore for MemoryTokenStore {
     }
 }
 
+/// A [`TokenStore`] over `inner` whose reads of chosen names fail, as Credential Manager
+/// or a keyring can when the system is busy. Writes and deletes go through. For tests.
+#[derive(Debug)]
+pub struct FailingTokenStore<S> {
+    inner: S,
+    failing_reads: Mutex<Vec<String>>,
+}
+
+impl<S: TokenStore> FailingTokenStore<S> {
+    /// `inner`, with every read of a name in `failing_reads` failing until
+    /// [`FailingTokenStore::heal`].
+    #[must_use]
+    pub fn new(inner: S, failing_reads: &[&str]) -> Self {
+        let names = failing_reads.iter().map(|&name| name.to_owned()).collect();
+        Self { inner, failing_reads: Mutex::new(names) }
+    }
+
+    /// Lets every read through from now on.
+    pub fn heal(&self) {
+        self.failing_reads.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clear();
+    }
+}
+
+impl<S: TokenStore> TokenStore for FailingTokenStore<S> {
+    fn get(&self, name: &str) -> Result<Option<Zeroizing<Vec<u8>>>, TokenStoreError> {
+        let failing = self.failing_reads.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if failing.iter().any(|failing| failing == name) {
+            return Err(TokenStoreError { detail: format!("injected read failure of {name}") });
+        }
+        drop(failing);
+        self.inner.get(name)
+    }
+
+    fn set(&self, name: &str, value: &[u8]) -> Result<(), TokenStoreError> {
+        self.inner.set(name, value)
+    }
+
+    fn delete(&self, name: &str) -> Result<(), TokenStoreError> {
+        self.inner.delete(name)
+    }
+}
+
 impl<T: TokenStore + ?Sized> TokenStore for &T {
     fn get(&self, name: &str) -> Result<Option<Zeroizing<Vec<u8>>>, TokenStoreError> {
         (**self).get(name)
@@ -177,6 +219,23 @@ mod tests {
             TokenStoreError { detail: "locked".into() }.to_string(),
             "(token store): expected the store to answer | received: locked"
         );
+    }
+
+    #[test]
+    fn failing_store_fails_the_chosen_reads_until_healed() {
+        let store = FailingTokenStore::new(MemoryTokenStore::new(), &["api-key"]);
+        store.set("api-key", b"key").unwrap();
+        store.set("session", b"session").unwrap();
+        assert_eq!(
+            store.get("api-key").unwrap_err().detail,
+            "injected read failure of api-key",
+            "(read of a failing name): expected the injected error"
+        );
+        assert_eq!(store.get("session").unwrap().unwrap().as_slice(), b"session");
+        store.heal();
+        assert_eq!(store.get("api-key").unwrap().unwrap().as_slice(), b"key");
+        store.delete("api-key").unwrap();
+        assert_eq!(store.get("api-key").unwrap(), None);
     }
 
     #[test]

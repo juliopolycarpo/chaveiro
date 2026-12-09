@@ -565,6 +565,60 @@ fn panic_text(payload: &(dyn std::any::Any + Send)) -> String {
         .unwrap_or_else(|| "a panic without a message".to_owned())
 }
 
+/// The widths of the name and the value input of a custom field's row, `row_width` wide.
+fn custom_input_widths(row_width: u32, field: ui::CustomRow) -> Result<(f32, f32), String> {
+    let line = ui::CustomLineProbe::new().map_err(|error| format!("(custom row): {error}"))?;
+    line.set_field(field);
+    line.window().set_size(slint::PhysicalSize::new(row_width, 120));
+    slint::platform::update_timers_and_animations();
+    Ok((line.get_name_width(), line.get_value_width()))
+}
+
+/// The inputs of a custom field's row keep their shares of it whatever they hold: a
+/// placeholder, a short word or a long one. A row that took its width from its content
+/// moved under the user's hands as they typed.
+#[test]
+fn custom_field_inputs_keep_their_widths_whatever_they_hold() {
+    HeadlessDisplay::install().unwrap_or_else(|error| panic!("{error}"));
+    let long = "a long value that wants more room than its share of the row ".repeat(3);
+    // The shapes a row takes: an item's field with arrows, a new field with none, and a
+    // field of the item whose name cannot change.
+    for (shape, movable, existing) in
+        [("movable", true, false), ("not movable", false, false), ("existing", true, true)]
+    {
+        for row_width in [560_u32, 760, 1000] {
+            let row = |name: &str, value: &str, placeholder: &str| ui::CustomRow {
+                name: name.into(),
+                value: value.into(),
+                placeholder: placeholder.into(),
+                movable,
+                existing,
+                ..ui::CustomRow::default()
+            };
+            let empty = custom_input_widths(row_width, row("", "", "Value"))
+                .unwrap_or_else(|error| panic!("{error}"));
+            for (what, held) in [
+                ("a placeholder", row("", "", "Unchanged")),
+                ("short text", row("PIN", "1234", "Unchanged")),
+                ("long text", row(&long, &long, "Unchanged")),
+            ] {
+                let widths =
+                    custom_input_widths(row_width, held).unwrap_or_else(|error| panic!("{error}"));
+                assert_eq!(
+                    widths, empty,
+                    "(custom row, {shape}, {row_width} px, {what}): expected the input widths \
+                     (name, value) of an empty row | received: {widths:?}"
+                );
+            }
+            assert!(
+                empty.0 > 0.0 && empty.1 > 0.0,
+                "(custom row, {shape}, {row_width} px): expected both inputs to have a width \
+                 | received: {empty:?}"
+            );
+        }
+    }
+}
+
 /// One test for every fixture: Slint's platform is set once per thread, and one walk
 /// keeps the whole run to a few seconds.
 #[test]

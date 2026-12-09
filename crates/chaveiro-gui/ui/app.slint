@@ -12,8 +12,10 @@ import { UiState, VaultPane } from "vault.slint";
 import { KeysPane } from "keys.slint";
 import { ActivityPane } from "activity.slint";
 import { TrayIcon } from "tray.slint";
+import { CustomLineProbe } from "form.slint";
 
-export { Actions, App, UiState, TrayIcon }
+// `CustomLineProbe` is exported for the tests that measure a custom field's row on its own.
+export { Actions, App, UiState, TrayIcon, CustomLineProbe }
 
 component NavItem inherits Rectangle {
     in property <image> icon;

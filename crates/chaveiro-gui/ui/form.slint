@@ -34,6 +34,12 @@ export component FormLine inherits LineEdit {
 component CustomInput inherits FormLine {
     in property <string> held;
     text: root.held;
+    // A LineEdit prefers a width that follows its text (a placeholder, then typed text), and
+    // a layout hands out the space left after the preferred widths by stretch: the two
+    // inputs would trade width as the user types. With the same preferred width, nothing
+    // of the content enters, and the stretch factors alone set the shares of the row.
+    // (A constant: binding it to the input's own width would be a binding loop.)
+    preferred-width: 0px;
 
     changed held => {
         if (self.text != root.held) {
@@ -100,12 +106,16 @@ component CustomLine inherits VerticalLayout {
     in property <CustomRow> field;
     in property <int> index;
     in property <bool> enabled;
+    // The widths the two inputs have, for the tests: a row must not resize as it is typed in.
+    out property <length> name-width: name-input.width;
+    // (The value input comes and goes with a checkbox, so it reports its own width.)
+    out property <length> value-width;
     spacing: Theme.gap-tight;
 
     HorizontalLayout {
         spacing: Theme.gap-tight;
 
-        CustomInput {
+        name-input := CustomInput {
             horizontal-stretch: 1;
             held: root.field.name;
             // The name of a field the item has stays: the agent finds the field by it.
@@ -118,6 +128,9 @@ component CustomLine inherits VerticalLayout {
         }
 
         if !root.field.checkbox: CustomInput {
+            changed width => {
+                root.value-width = self.width;
+            }
             // With the arrows beside it, an even share keeps a name readable at 800 px.
             horizontal-stretch: root.field.movable ? 1 : 2;
             held: root.field.value;
@@ -132,6 +145,8 @@ component CustomLine inherits VerticalLayout {
         }
 
         if root.field.movable: MoveButtons {
+            // Two icon-only buttons and the gap between them.
+            width: 60px + Theme.gap-tight;
             field: root.field;
             spoken-name: root.field.name == "" ? "custom field \{root.index + 1}" : root.field.name;
             enabled: root.enabled;
@@ -141,6 +156,8 @@ component CustomLine inherits VerticalLayout {
         }
 
         FlatButton {
+            // The width of an icon-only button, set here so nothing else changes it.
+            width: 30px;
             icon: Icons.close;
             label: "Remove";
             show-label: false;
@@ -190,6 +207,19 @@ component CustomLine inherits VerticalLayout {
                 Actions.form-choose("custom-kind", root.index, choice);
             }
         }
+    }
+}
+
+// One custom field's row alone in a window, for the tests that measure it: the window is
+// the width of the form's column.
+export component CustomLineProbe inherits Window {
+    in property <CustomRow> field;
+    out property <length> name-width: line.name-width;
+    out property <length> value-width: line.value-width;
+
+    line := CustomLine {
+        field: root.field;
+        enabled: true;
     }
 }
 

@@ -186,7 +186,12 @@ fn an_ssh_key_item_goes_to_the_trash_but_is_not_edited() {
     let vault = account.vault().unwrap();
     assert!(check_trashable(vault, "ssh-1").is_ok(), "(SSH key item): expected it trashable");
     let edit = check_editable(vault, "ssh-1").unwrap_err().to_string();
-    assert!(edit.ends_with("expected a login item (type 1) | received: a type 5 item"), "{edit}");
+    assert!(
+        edit.ends_with(
+            "expected a login or secure note item (type 1 or 2) | received: a type 5 item"
+        ),
+        "{edit}"
+    );
     let mut trashed = ssh_item;
     trashed["deletedDate"] = json!("2026-12-09T00:00:00Z");
     let mut after: Value = serde_json::from_str(&harness.remote().sync()).unwrap();
@@ -517,7 +522,7 @@ fn writes_this_client_cannot_make_are_refused_before_sending() {
         (
             VaultWrite::UpdateLogin { id: "trashed-1", item: &named },
             "expected an item outside the trash | received: an item moved to the trash on \
-             2026-12-05T09:00:00Z; restore it in the web vault first",
+             2026-12-05T09:00:00Z; restore it first",
         ),
         (
             VaultWrite::Trash { id: "trashed-1" },
@@ -621,6 +626,122 @@ fn an_expired_session_is_renewed_before_the_write_and_kept() {
     assert_eq!(requests[3].form_field("grant_type").as_deref(), Some("refresh_token"));
     assert_eq!(requests[4].header("Authorization"), Some("Bearer access-2"));
     assert_eq!(requests[5].header("Authorization"), Some("Bearer access-2"));
+}
+
+const NOTE_ID: &str = "0a1b2c3d-note-0001";
+/// The stored note's hidden field `door`.
+const STORED_DOOR_CODE: &str = "old-door-code-5150";
+
+/// A personal secure note with its own item key, a hidden field and a key in `secureNote`
+/// this client does not know, as a newer client might store one.
+fn stored_note(remote: &mut ServerAccount) -> (Value, SymmetricKey) {
+    let item_key = SymmetricKey::generate_aes256_cbc_hmac(&mut remote.rng);
+    let wrapped = item_key.wrap_with(&remote.user_key, &mut remote.rng).unwrap().to_string();
+    let mut encrypt = |text: &str| encrypt_field(&item_key, text, &mut remote.rng).unwrap();
+    let item = json!({
+        "id": NOTE_ID, "type": 2, "organizationId": null, "folderId": "folder-1",
+        "key": wrapped, "name": encrypt("House"), "notes": encrypt("alarm is in the hall"),
+        "favorite": true, "reprompt": 0, "revisionDate": REVISION, "deletedDate": null,
+        "passwordHistory": null,
+        "fields": [
+            {"type": 1, "name": encrypt("door"), "value": encrypt(STORED_DOOR_CODE), "linkedId": null},
+            {"type": 0, "name": encrypt("floor"), "value": null, "linkedId": null},
+        ],
+        "secureNote": {"type": 0, "aFieldFromTheFuture": 7},
+    });
+    (item, item_key)
+}
+
+#[test]
+fn a_note_is_created_as_type_2_with_its_type_in_plain() {
+    let harness = Harness::new("write-create-note");
+    let mut account = logged_in_with(&harness, &[]);
+    harness.server.expect(Method::Post, CIPHERS, 200, r#"{"id":"new-note-1"}"#).expect(
+        Method::Get,
+        SYNC,
+        200,
+        &sync_with(&harness.remote(), &[]),
+    );
+    let item = crate::model::note::tests::sample_note();
+
+    let outcome = account.write(VaultWrite::CreateNote(&item)).unwrap();
+
+    assert_eq!(outcome.item_id, "new-note-1");
+    let request = harness.server.requests()[3].clone();
+    assert_no_plaintext(&request.body, &["Wifi at home", "network passphrase", "pin-90817"]);
+    let body = request.json();
+    assert_eq!(body["type"], 2, "(item type): expected a secure note");
+    assert_eq!(body["secureNote"], json!({"type": 0}));
+    assert!(body.get("login").is_none(), "(body): expected no login object | received: {body}");
+    assert!(body["lastKnownRevisionDate"].is_null() && body["passwordHistory"].is_null());
+    let user_key = harness.remote().user_key.duplicate();
+    let item_key = crate::crypto::cipher::item_key(&user_key, body["key"].as_str()).unwrap();
+    assert_eq!(text(&item_key, &body["notes"]), "network passphrase lives here");
+}
+
+#[test]
+fn a_note_update_keeps_what_it_does_not_model_and_records_a_changed_hidden_field() {
+    let harness = Harness::new("write-update-note");
+    let (stored, item_key) = stored_note(&mut harness.remote.borrow_mut());
+    let mut account = logged_in_with(&harness, std::slice::from_ref(&stored));
+    let after = sync_with(&harness.remote(), std::slice::from_ref(&stored));
+    harness.server.expect(Method::Put, &format!("{CIPHERS}/{NOTE_ID}"), 200, "{}").expect(
+        Method::Get,
+        SYNC,
+        200,
+        &after,
+    );
+    let mut item = account.vault().unwrap().note_item(NOTE_ID).unwrap();
+    // Read back as stored: the null value stays a null, the folder and the flag come too.
+    assert_eq!(item.name, "House");
+    assert_eq!(item.notes.as_deref().map(String::as_str), Some("alarm is in the hall"));
+    assert_eq!(item.fields[1].value, CustomValue::Text(None));
+    assert_eq!((item.favorite, item.folder_id.as_deref()), (true, Some("folder-1")));
+    item.notes = Some(Zeroizing::new("alarm moved to the garage".into()));
+    item.fields[0].value = CustomValue::Hidden(Some(Zeroizing::new("new-door-code".into())));
+
+    account.write(VaultWrite::UpdateNote { id: NOTE_ID, item: &item }).unwrap();
+
+    let request = harness.server.requests()[3].clone();
+    assert_no_plaintext(&request.body, &["alarm", "new-door-code", STORED_DOOR_CODE]);
+    let body = request.json();
+    assert_eq!(body["type"], 2);
+    assert_eq!(body["lastKnownRevisionDate"], REVISION);
+    assert_eq!(body["key"], stored["key"], "the item key is kept");
+    assert_eq!(body["secureNote"], json!({"type": 0, "aFieldFromTheFuture": 7}));
+    assert!(body.get("login").is_none(), "(body): expected no login object | received: {body}");
+    let history = body["passwordHistory"].as_array().unwrap();
+    assert_eq!(history.len(), 1, "(history): expected the changed hidden field | {history:?}");
+    assert_eq!(text(&item_key, &history[0]["password"]), format!("door: {STORED_DOOR_CODE}"));
+    assert_eq!(text(&item_key, &body["notes"]), "alarm moved to the garage");
+    assert!(body["fields"][1]["value"].is_null(), "{}", body["fields"][1]);
+}
+
+#[test]
+fn an_update_of_one_type_is_refused_on_an_item_of_another() {
+    let harness = Harness::new("write-type-mismatch");
+    let (note, _) = stored_note(&mut harness.remote.borrow_mut());
+    let (login, _) = stored_login(&mut harness.remote.borrow_mut(), None);
+    let mut account = logged_in_with(&harness, &[note, login]);
+    let as_note = crate::model::note::tests::sample_note();
+    let as_login = sample_login();
+    let cases = [
+        (
+            VaultWrite::UpdateNote { id: LOGIN_ID, item: &as_note },
+            "expected a secure note item (type 2) | received: a type 1 item",
+        ),
+        (
+            VaultWrite::UpdateLogin { id: NOTE_ID, item: &as_login },
+            "expected a login item (type 1) | received: a type 2 item",
+        ),
+    ];
+    for (write, expected) in cases {
+        let error = account.write(write).unwrap_err().to_string();
+        assert!(error.ends_with(expected), "(refusal): expected {expected:?} | received: {error}");
+    }
+    let read = account.vault().unwrap().note_item(LOGIN_ID).unwrap_err().to_string();
+    assert!(read.ends_with("expected a secure note (2) | received: type 1"), "{read}");
+    assert_eq!(harness.server.requests().len(), 3, "nothing sent after the login");
 }
 
 #[test]

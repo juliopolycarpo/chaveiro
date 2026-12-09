@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-//! Writes to the vault: create, update and move to the trash for personal login items;
-//! create and move to the trash for personal SSH key items.
+//! Writes to the vault: create, update and move to the trash for personal login items and
+//! secure notes; create and move to the trash for personal SSH key items.
 //!
 //! A write splits like a sync. [`Account::start_write`] encrypts the request under the
 //! unlocked keys and takes a sync ticket; [`WriteTicket::send`] sends the write and then
@@ -28,10 +28,12 @@
 //!   out and back in." Both become [`AccountError::WriteConflict`];
 //! - an item deleted elsewhere answers 404 on the official server, which becomes
 //!   [`AccountError::WriteItemMissing`];
-//! - the server replaces `login` and `passwordHistory` with what the request holds, so an
-//!   update starts `login` from the item as last synced and overwrites only the fields
-//!   this client models: passkeys, `httpAuthenticationEnabled` and fields added later
-//!   survive;
+//! - the server replaces `passwordHistory` and the object of the item's type (`login`,
+//!   `secureNote`) with what the request holds: Vaultwarden stores that object as sent
+//!   (`set_cipher_content`), the official server copies the fields it knows
+//!   (`CipherRequestModel.cs`). So an update starts that object from the item as last
+//!   synced and overwrites only the fields this client models: passkeys,
+//!   `httpAuthenticationEnabled` and fields added later survive;
 //! - an update records the password history as the clients do (`cipher.service.ts`
 //!   `updatePasswordHistory`, SDK `login.rs` `detect_password_change`): a changed or
 //!   removed non-empty password, and each changed or removed non-empty hidden field as
@@ -60,9 +62,13 @@ use crate::crypto::CryptoError;
 use crate::crypto::cipher::{decrypt_field, encrypt_field};
 use crate::crypto::keys::SymmetricKey;
 use crate::model::login::encrypt_login;
+use crate::model::note::encrypt_note;
 use crate::model::ssh::{check_ssh_key_item, encrypt_ssh_key};
 use crate::model::wire::CipherWire;
-use crate::model::{CustomValue, ItemType, LoginItem, SshKeyItem, StoredItem, Vault, VaultError};
+use crate::model::{
+    CustomField, CustomValue, ItemType, LoginItem, NoteItem, SshKeyItem, StoredItem, Vault,
+    VaultError,
+};
 
 /// The lowest security state version whose accounts write items as sealed blobs.
 const SEALED_BLOB_SECURITY_VERSION: u64 = 2;
@@ -83,10 +89,21 @@ pub enum VaultWrite<'a> {
         /// Its new content.
         item: &'a LoginItem,
     },
+    /// Create a personal secure note.
+    CreateNote(&'a NoteItem),
+    /// Replace the content of secure note `id` with `item`, as [`VaultWrite::UpdateLogin`]
+    /// does for a login: start from [`Vault::note_item`]. What `secureNote` holds besides
+    /// its type is kept, and a changed hidden field goes to the password history.
+    UpdateNote {
+        /// The item.
+        id: &'a str,
+        /// Its new content.
+        item: &'a NoteItem,
+    },
     /// Create a personal SSH key item, its private key encrypted under a new item key.
     CreateSshKey(&'a SshKeyItem),
-    /// Move login or SSH key item `id` to the trash, as the official clients' Delete does;
-    /// the web vault can restore it. Other item types are refused.
+    /// Move item `id` to the trash, as the official clients' Delete does; the web vault
+    /// can restore it. Only the item types this client writes go: see [`check_trashable`].
     Trash {
         /// The item.
         id: &'a str,
@@ -403,13 +420,10 @@ fn prepare(
     check_format(vault)?;
     match write {
         VaultWrite::CreateLogin(item) => {
-            check_content(vault, &item.name, item.folder_id.as_deref())?;
-            let new = NewItem {
-                item_type: ItemType::Login,
-                folder_id: item.folder_id.as_deref(),
-                favorite: item.favorite,
-            };
-            prepare_create(vault, user_id, &new, rng, |key, rng| encrypt_login(item, key, rng))
+            prepare_create_content(vault, user_id, Content::Login(item), rng)
+        }
+        VaultWrite::CreateNote(item) => {
+            prepare_create_content(vault, user_id, Content::Note(item), rng)
         }
         VaultWrite::CreateSshKey(item) => {
             check_content(vault, &item.name, None)?;
@@ -420,7 +434,12 @@ fn prepare(
                 NewItem { item_type: ItemType::SshKey, folder_id: None, favorite: item.favorite };
             prepare_create(vault, user_id, &new, rng, |key, rng| encrypt_ssh_key(item, key, rng))
         }
-        VaultWrite::UpdateLogin { id, item } => prepare_update(vault, user_id, id, item, now, rng),
+        VaultWrite::UpdateLogin { id, item } => {
+            prepare_update(vault, user_id, id, Content::Login(item), now, rng)
+        }
+        VaultWrite::UpdateNote { id, item } => {
+            prepare_update(vault, user_id, id, Content::Note(item), now, rng)
+        }
         VaultWrite::Trash { id } => {
             personal_item(vault, id, TRASHABLE)?;
             // PUT, never POST: on Vaultwarden `POST /api/ciphers/{id}/delete` erases the
@@ -459,39 +478,119 @@ fn prepare_create<R: rand_core::CryptoRng>(
     })
 }
 
+/// The content of an item to write, of any type this client edits.
+#[derive(Clone, Copy)]
+enum Content<'a> {
+    Login(&'a LoginItem),
+    Note(&'a NoteItem),
+}
+
+impl<'a> Content<'a> {
+    fn item_type(self) -> ItemType {
+        match self {
+            Self::Login(_) => ItemType::Login,
+            Self::Note(_) => ItemType::SecureNote,
+        }
+    }
+
+    /// The key of the object that holds the type's own fields.
+    fn type_key(self) -> &'static str {
+        match self {
+            Self::Login(_) => "login",
+            Self::Note(_) => "secureNote",
+        }
+    }
+
+    fn name(self) -> &'a str {
+        match self {
+            Self::Login(item) => &item.name,
+            Self::Note(item) => &item.name,
+        }
+    }
+
+    fn new_item(self) -> NewItem<'a> {
+        let (folder_id, favorite) = match self {
+            Self::Login(item) => (item.folder_id.as_deref(), item.favorite),
+            Self::Note(item) => (item.folder_id.as_deref(), item.favorite),
+        };
+        NewItem { item_type: self.item_type(), folder_id, favorite }
+    }
+
+    fn fields(self) -> &'a [CustomField] {
+        match self {
+            Self::Login(item) => &item.fields,
+            Self::Note(item) => &item.fields,
+        }
+    }
+
+    /// The encrypted parts of the request, under `key`.
+    fn encrypt(
+        self,
+        key: &SymmetricKey,
+        rng: &mut impl rand_core::CryptoRng,
+    ) -> Result<Map<String, Value>, CryptoError> {
+        match self {
+            Self::Login(item) => encrypt_login(item, key, rng),
+            Self::Note(item) => encrypt_note(item, key, rng),
+        }
+    }
+}
+
+/// The request that creates `content`, after the checks every new item gets.
+fn prepare_create_content(
+    vault: &Vault,
+    user_id: &str,
+    content: Content<'_>,
+    rng: &mut impl rand_core::CryptoRng,
+) -> Result<PreparedWrite, AccountError> {
+    let new = content.new_item();
+    check_content(vault, content.name(), new.folder_id)?;
+    prepare_create(vault, user_id, &new, rng, |key, rng| content.encrypt(key, rng))
+}
+
 fn prepare_update(
     vault: &Vault,
     user_id: &str,
     id: &str,
-    item: &LoginItem,
+    content: Content<'_>,
     now: u64,
     rng: &mut impl rand_core::CryptoRng,
 ) -> Result<PreparedWrite, AccountError> {
-    check_content(vault, &item.name, item.folder_id.as_deref())?;
-    let (stored, wire) = editable_item(vault, id)?;
+    let new = content.new_item();
+    check_content(vault, content.name(), new.folder_id)?;
+    let (stored, wire) = editable_item(vault, id, Some(content.item_type()))?;
     let key = vault.item_key(wire)?;
-    let mut body = encrypt_login(item, &key, rng)?;
-    let new = NewItem {
-        item_type: ItemType::Login,
-        folder_id: item.folder_id.as_deref(),
-        favorite: item.favorite,
-    };
+    let mut body = content.encrypt(&key, rng)?;
     common_fields(&mut body, &new, user_id);
     let raw = stored.raw;
-    // `login` starts from the stored one, so passkeys, `httpAuthenticationEnabled` and
-    // anything clients add later survive; only the fields this client models change.
-    let mut login = raw.get("login").and_then(Value::as_object).cloned().unwrap_or_default();
-    if let Some(Value::Object(modelled)) = body.remove("login") {
-        login.extend(modelled);
+    let type_key = content.type_key();
+    // The type's object starts from the stored one, so passkeys,
+    // `httpAuthenticationEnabled` and anything clients add later survive; only the
+    // fields this client models change.
+    let mut data = raw.get(type_key).and_then(Value::as_object).cloned().unwrap_or_default();
+    if let Some(Value::Object(modelled)) = body.remove(type_key) {
+        data.extend(modelled);
     }
-    // Older servers mirror the first URI in a flat `uri`; keep it in step when present.
-    if login.contains_key("uri") {
-        let first = login.get("uris").and_then(|uris| uris.get(0)).and_then(|uri| uri.get("uri"));
+    // Older servers mirror the first URI of a login in a flat `uri`; keep it in step when
+    // present.
+    if let Content::Login(_) = content
+        && data.contains_key("uri")
+    {
+        let first = data.get("uris").and_then(|uris| uris.get(0)).and_then(|uri| uri.get("uri"));
         let first = first.cloned().unwrap_or(Value::Null);
-        login.insert("uri".into(), first);
+        data.insert("uri".into(), first);
     }
-    let history = password_history(raw, item, &key, &timestamp(now), &mut login, rng)?;
-    body.insert("login".into(), Value::Object(login));
+    let new_password = match content {
+        Content::Login(item) => Some(item.password.as_deref().map(String::as_str)),
+        Content::Note(_) => None,
+    };
+    let now = timestamp(now);
+    let (history, password_changed) =
+        password_history(raw, new_password, content.fields(), &key, &now, rng)?;
+    if password_changed {
+        data.insert("passwordRevisionDate".into(), Value::String(now));
+    }
+    body.insert(type_key.into(), Value::Object(data));
     let carried = |name: &str| raw.get(name).cloned().unwrap_or(Value::Null);
     body.insert("key".into(), wire.key.clone().map_or(Value::Null, Value::String));
     body.insert("reprompt".into(), raw.get("reprompt").cloned().unwrap_or(json!(0)));
@@ -522,31 +621,34 @@ pub fn check_trashable(vault: &Vault, id: &str) -> Result<(), AccountError> {
     personal_item(vault, id, TRASHABLE).map(drop)
 }
 
-/// The item types this client moves to the trash. An SSH key item goes like a login: the
-/// trash is a soft delete the web vault undoes, and the sync after it takes the key out
-/// of the agent's list, as any change made elsewhere would.
-const TRASHABLE: &[ItemType] = &[ItemType::Login, ItemType::SshKey];
+/// The item types this client moves to the trash: the ones it writes. An SSH key item
+/// goes like a login: the trash is a soft delete the web vault undoes, and the sync after
+/// it takes the key out of the agent's list, as any change made elsewhere would.
+const TRASHABLE: &[ItemType] = &[ItemType::Login, ItemType::SecureNote, ItemType::SshKey];
 
 /// The item types whose content this client rewrites.
-const EDITABLE: &[ItemType] = &[ItemType::Login];
+const EDITABLE: &[ItemType] = &[ItemType::Login, ItemType::SecureNote];
 
 /// As [`check_trashable`], for replacing the content of item `id`, which also refuses an
-/// item stored as a sealed blob. Whether the content reads back is
-/// [`Vault::login_item`]'s to say.
+/// item stored as a sealed blob. Whether the content reads back is for
+/// [`Vault::login_item`] and its kin to say.
 ///
 /// # Errors
 /// As [`check_trashable`].
 pub fn check_editable(vault: &Vault, id: &str) -> Result<(), AccountError> {
     check_format(vault)?;
-    editable_item(vault, id).map(drop)
+    editable_item(vault, id, None).map(drop)
 }
 
-/// Item `id`, refused unless it is a readable personal item stored field by field.
+/// Item `id`, refused unless it is a readable personal item stored field by field, of
+/// type `item_type` when one is given, else of one this client edits.
 fn editable_item<'a>(
     vault: &'a Vault,
     id: &str,
+    item_type: Option<ItemType>,
 ) -> Result<(StoredItem<'a>, &'a CipherWire), AccountError> {
-    let (stored, wire) = personal_item(vault, id, EDITABLE)?;
+    let types = item_type.as_ref().map_or(EDITABLE, std::slice::from_ref);
+    let (stored, wire) = personal_item(vault, id, types)?;
     if wire.sealed_blob().is_some() {
         return Err(refused("an item stored field by field", "a sealed-blob item"));
     }
@@ -578,21 +680,47 @@ fn personal_item<'a>(
     if let Some(deleted) = &wire.deleted_date {
         return Err(refused(
             "an item outside the trash",
-            format!("an item moved to the trash on {deleted}; restore it in the web vault first"),
+            format!("an item moved to the trash on {deleted}; restore it first"),
         ));
     }
     if !types.contains(&stored.summary.item_type) {
-        let expected = if types == EDITABLE {
-            "a login item (type 1)"
-        } else {
-            "a login or SSH key item (type 1 or 5)"
-        };
         return Err(refused(
-            expected,
+            expected_types(types),
             format!("a type {} item", stored.summary.item_type.wire_number()),
         ));
     }
     Ok((stored, wire))
+}
+
+/// `types` in words, as a refusal expects them: `a login item (type 1)`, `a login, secure
+/// note or SSH key item (type 1, 2 or 5)`.
+fn expected_types(types: &[ItemType]) -> String {
+    let word = |item_type: &ItemType| match item_type {
+        ItemType::Login => "login",
+        ItemType::SecureNote => "secure note",
+        ItemType::Card => "card",
+        ItemType::Identity => "identity",
+        ItemType::SshKey => "SSH key",
+        ItemType::BankAccount => "bank account",
+        ItemType::DriversLicense => "driver's licence",
+        ItemType::Passport => "passport",
+        ItemType::Unknown(_) => "unknown",
+    };
+    let words: Vec<String> = types.iter().map(|item_type| word(item_type).to_owned()).collect();
+    let numbers: Vec<String> =
+        types.iter().map(|item_type| item_type.wire_number().to_string()).collect();
+    let article =
+        if words.first().is_some_and(|first| first.starts_with('i')) { "an" } else { "a" };
+    format!("{article} {} item (type {})", join_or(&words), join_or(&numbers))
+}
+
+/// `items` joined as a list in words: `a`, `a or b`, `a, b or c`.
+fn join_or(items: &[String]) -> String {
+    match items {
+        [] => String::new(),
+        [only] => only.clone(),
+        [rest @ .., last] => format!("{} or {last}", rest.join(", ")),
+    }
 }
 
 /// The most entries a password history keeps, as the clients cap it.
@@ -600,17 +728,20 @@ const PASSWORD_HISTORY_LIMIT: usize = 5;
 
 /// The password history of an update, newest first, as the clients keep it: a changed or
 /// removed non-empty password, then each changed or removed non-empty hidden field as
-/// `name: value`, each put at the front, the 5 newest kept. A changed password also sets
-/// `login.passwordRevisionDate` to `now`. Old values are decrypted under `key` into
-/// zeroizing strings, and every new entry is encrypted under it.
+/// `name: value`, each put at the front, the 5 newest kept. The clients record hidden
+/// fields for every item type and the password for logins only (`cipher.service.ts`
+/// `updateModelfromExistingCipher`): `new_password` is `None` for another type, and
+/// `Some` of the login's new password. Also returns whether the password changed, which
+/// sets `login.passwordRevisionDate`. Old values are decrypted under `key` into zeroizing
+/// strings, and every new entry is encrypted under it.
 fn password_history(
     raw: &Value,
-    item: &LoginItem,
+    new_password: Option<Option<&str>>,
+    new_fields: &[CustomField],
     key: &SymmetricKey,
     now: &str,
-    login: &mut Map<String, Value>,
     rng: &mut impl rand_core::CryptoRng,
-) -> Result<Value, AccountError> {
+) -> Result<(Value, bool), AccountError> {
     let mut history: Vec<Value> =
         raw.get("passwordHistory").and_then(Value::as_array).cloned().unwrap_or_default();
     let mut push = |text: &str, history: &mut Vec<Value>| -> Result<(), AccountError> {
@@ -625,13 +756,15 @@ fn password_history(
         }
     };
 
-    let stored_login = raw.get("login");
-    let old_password = decrypt(stored_login.and_then(|login| login.get("password")))?;
-    if let Some(old) = old_password.filter(|old| !old.is_empty()) {
-        let new = item.password.as_deref().map(String::as_str);
-        if new != Some(old.as_str()) {
+    let mut password_changed = false;
+    if let Some(new) = new_password {
+        let stored_login = raw.get("login");
+        let old_password = decrypt(stored_login.and_then(|login| login.get("password")))?;
+        if let Some(old) = old_password.filter(|old| !old.is_empty())
+            && new != Some(old.as_str())
+        {
             push(&old, &mut history)?;
-            login.insert("passwordRevisionDate".into(), Value::String(now.to_owned()));
+            password_changed = true;
         }
     }
 
@@ -644,7 +777,7 @@ fn password_history(
         else {
             continue;
         };
-        let kept = item.fields.iter().any(|new| {
+        let kept = new_fields.iter().any(|new| {
             new.is_named(&name)
                 && matches!(&new.value, CustomValue::Hidden(Some(value)) if value.as_str() == old.as_str())
         });
@@ -657,7 +790,8 @@ fn password_history(
         }
     }
     history.truncate(PASSWORD_HISTORY_LIMIT);
-    Ok(if history.is_empty() { Value::Null } else { Value::Array(history) })
+    let history = if history.is_empty() { Value::Null } else { Value::Array(history) };
+    Ok((history, password_changed))
 }
 
 /// `unix_seconds` as the servers write dates, e.g. `2026-12-09T10:20:30.000Z`.
@@ -722,6 +856,17 @@ mod tests {
         for (unix, expected) in cases {
             assert_eq!(timestamp(unix), expected, "(timestamp of {unix}): expected {expected}");
         }
+    }
+
+    #[test]
+    fn expected_types_read_as_a_list_in_words() {
+        assert_eq!(expected_types(&[ItemType::Login]), "a login item (type 1)");
+        assert_eq!(expected_types(&[ItemType::Identity]), "an identity item (type 4)");
+        assert_eq!(
+            expected_types(&[ItemType::Login, ItemType::SecureNote, ItemType::SshKey]),
+            "a login, secure note or SSH key item (type 1, 2 or 5)"
+        );
+        assert_eq!(join_or(&[]), "");
     }
 
     #[test]

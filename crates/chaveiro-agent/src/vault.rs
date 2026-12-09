@@ -2282,6 +2282,12 @@ pub(crate) mod tests {
                         "(vault write): expected a login item | received: {id}"
                     )));
                 }
+                VaultWrite::CreateNote(_) | VaultWrite::UpdateNote { .. } => {
+                    return Err(WriteError::Refused(
+                        "(vault write): expected a login or SSH key write | received: a note"
+                            .into(),
+                    ));
+                }
             };
             let generation = self.generation;
             let server = Arc::clone(&self.server);

@@ -12,6 +12,7 @@ use zeroize::Zeroizing;
 
 use super::VaultError;
 use super::login::{CustomField, CustomValue, LoginItem, LoginUri, UriMatch};
+use super::note::NoteItem;
 use super::policy::{no_looser_than_default, policy_from_fields, policy_setting};
 use super::ssh::{check_fingerprint, check_public_key_line};
 use super::summary::{
@@ -276,6 +277,20 @@ impl Vault {
     /// login, does not decrypt in full, or holds what an update could not write back: a
     /// custom field or URI match type this client does not know.
     pub fn login_item(&self, id: &str) -> Result<LoginItem, VaultError> {
+        self.editable_content(id)
+    }
+
+    /// The content of secure note `id` as [`crate::account::VaultWrite::UpdateNote`] takes
+    /// it, read back as [`Vault::login_item`] reads a login.
+    ///
+    /// # Errors
+    /// As [`Vault::login_item`], for a secure note.
+    pub fn note_item(&self, id: &str) -> Result<NoteItem, VaultError> {
+        self.editable_content(id)
+    }
+
+    /// The content of item `id`, of the type `T` is, as an update takes it.
+    fn editable_content<T: EditableContent>(&self, id: &str) -> Result<T, VaultError> {
         let item = self
             .items
             .iter()
@@ -284,22 +299,23 @@ impl Vault {
         let unreadable = |reason: String| VaultError::Unreadable { id: id.to_owned(), reason };
         let wire =
             item.wire.as_ref().ok_or_else(|| unreadable(unsupported_reason(&item.summary)))?;
-        if item.summary.item_type != ItemType::Login {
+        if item.summary.item_type != T::ITEM_TYPE {
             return Err(unreadable(format!(
-                "(item type): expected a login (1) | received: type {}",
+                "(item type): expected {} ({}) | received: type {}",
+                T::WORDS,
+                T::ITEM_TYPE.wire_number(),
                 item.summary.item_type.wire_number()
             )));
         }
         let key = self.item_key(wire).map_err(|error| unreadable(error.to_string()))?;
         let content = open_content(wire, &key).map_err(|error| unreadable(error.to_string()))?;
-        let mut login = match content {
-            Content::FieldLevel(view) => login_from_view(&view, &key),
-            Content::SealedBlob(blob) => login_from_view(&blob.view(), &key),
+        let mut read = match content {
+            Content::FieldLevel(view) => T::from_view(&view, &key),
+            Content::SealedBlob(blob) => T::from_view(&blob.view(), &key),
         }
         .map_err(unreadable)?;
-        login.favorite = wire.favorite;
-        login.folder_id.clone_from(&wire.folder_id);
-        Ok(login)
+        read.place(wire.favorite, wire.folder_id.clone());
+        Ok(read)
     }
 
     /// Item `id` as stored, for a write.
@@ -482,16 +498,79 @@ fn select<'a, S>(view: &View<'a, S>, field: SecretField) -> Option<&'a S> {
     }
 }
 
-/// The login content of `view`, decrypted under `key`, without the favorite flag and the
-/// folder, which are not encrypted. Fails, naming the field, on anything that does not
-/// decrypt or that an update could not write back as it is.
+/// The content of one item type as an update takes it, read back from a stored item.
+trait EditableContent: Sized {
+    /// The type of item it is read from.
+    const ITEM_TYPE: ItemType;
+    /// The type in words, for the refusal of an item of another type.
+    const WORDS: &'static str;
+
+    /// The content of `view`, decrypted under `key`, without the favorite flag and the
+    /// folder, which are not encrypted. Fails, naming the field, on anything that does not
+    /// decrypt or that an update could not write back as it is.
+    fn from_view<S: FieldText>(view: &View<'_, S>, key: &SymmetricKey) -> Result<Self, String>;
+
+    /// Sets the parts stored outside the encrypted content.
+    fn place(&mut self, favorite: bool, folder_id: Option<String>);
+}
+
+/// The text `value` decrypts to under `key`; the error names the field by `label`.
+fn read_back<S: FieldText>(
+    key: &SymmetricKey,
+    label: &str,
+    value: Option<&S>,
+) -> Result<Option<Zeroizing<String>>, String> {
+    value.map(|value| value.text(key)).transpose().map_err(|error| format!("{label}: {error}"))
+}
+
+impl EditableContent for LoginItem {
+    const ITEM_TYPE: ItemType = ItemType::Login;
+    const WORDS: &'static str = "a login";
+
+    fn from_view<S: FieldText>(view: &View<'_, S>, key: &SymmetricKey) -> Result<Self, String> {
+        login_from_view(view, key)
+    }
+
+    fn place(&mut self, favorite: bool, folder_id: Option<String>) {
+        self.favorite = favorite;
+        self.folder_id = folder_id;
+    }
+}
+
+impl EditableContent for NoteItem {
+    const ITEM_TYPE: ItemType = ItemType::SecureNote;
+    const WORDS: &'static str = "a secure note";
+
+    fn from_view<S: FieldText>(view: &View<'_, S>, key: &SymmetricKey) -> Result<Self, String> {
+        let common = common_from_view(view, key)?;
+        Ok(Self {
+            name: common.name,
+            notes: common.notes,
+            fields: common.fields,
+            favorite: false,
+            folder_id: None,
+        })
+    }
+
+    fn place(&mut self, favorite: bool, folder_id: Option<String>) {
+        self.favorite = favorite;
+        self.folder_id = folder_id;
+    }
+}
+
+/// The parts every item type has, read back.
+struct CommonContent {
+    name: String,
+    notes: Option<Zeroizing<String>>,
+    fields: Vec<CustomField>,
+}
+
+/// The login content of `view`, as [`EditableContent::from_view`] reads it.
 fn login_from_view<S: FieldText>(
     view: &View<'_, S>,
     key: &SymmetricKey,
 ) -> Result<LoginItem, String> {
-    let text = |label: &str, value: Option<&S>| -> Result<Option<Zeroizing<String>>, String> {
-        value.map(|value| value.text(key)).transpose().map_err(|error| format!("{label}: {error}"))
-    };
+    let text = |label: &str, value: Option<&S>| read_back(key, label, value);
     let plain = |text: Zeroizing<String>| String::from(text.as_str());
     let empty = TypeFields::default();
     let data = view.data.unwrap_or(&empty);
@@ -509,6 +588,28 @@ fn login_from_view<S: FieldText>(
         };
         uris.push(LoginUri { uri: text.map(plain), match_type });
     }
+    let common = common_from_view(view, key)?;
+    Ok(LoginItem {
+        name: common.name,
+        notes: common.notes,
+        username: text("username", data.username.as_ref())?.map(plain),
+        password: text("password", data.password.as_ref())?,
+        totp: text("totp", data.totp.as_ref())?,
+        uris,
+        fields: common.fields,
+        favorite: false,
+        folder_id: None,
+    })
+}
+
+/// The name, notes and custom fields of `view`, read back; nulls stay `None` and linked
+/// fields keep their place.
+fn common_from_view<S: FieldText>(
+    view: &View<'_, S>,
+    key: &SymmetricKey,
+) -> Result<CommonContent, String> {
+    let text = |label: &str, value: Option<&S>| read_back(key, label, value);
+    let plain = |text: Zeroizing<String>| String::from(text.as_str());
     let mut fields = Vec::with_capacity(view.fields.len());
     for (index, field) in view.fields.iter().enumerate() {
         let kind = FieldKind::from_wire(field.kind.unwrap_or(0));
@@ -551,16 +652,10 @@ fn login_from_view<S: FieldText>(
         };
         fields.push(CustomField { name, value });
     }
-    Ok(LoginItem {
+    Ok(CommonContent {
         name: text("name", view.name)?.map(plain).unwrap_or_default(),
         notes: text("notes", view.notes)?,
-        username: text("username", data.username.as_ref())?.map(plain),
-        password: text("password", data.password.as_ref())?,
-        totp: text("totp", data.totp.as_ref())?,
-        uris,
         fields,
-        favorite: false,
-        folder_id: None,
     })
 }
 

@@ -26,6 +26,7 @@
 use std::fmt;
 
 pub(crate) mod login;
+pub(crate) mod note;
 mod policy;
 pub(crate) mod ssh;
 mod summary;
@@ -33,6 +34,7 @@ mod vault;
 pub(crate) mod wire;
 
 pub use login::{CustomField, CustomValue, LoginItem, LoginUri, UriMatch};
+pub use note::NoteItem;
 pub use policy::ssh_key_policy;
 pub use ssh::SshKeyItem;
 pub(crate) use vault::{StoredItem, parse_sync};

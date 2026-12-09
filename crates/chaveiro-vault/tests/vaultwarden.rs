@@ -845,29 +845,13 @@ fn official_writes_read_by_chaveiro(seeded: &Seeded, account: &mut LiveAccount, 
         .collect();
     assert_eq!(matches, [json!(3), Value::Null]);
 
-    // chaveiro updates the bw item: a new name and password, the rest as bw wrote it.
+    // chaveiro updates the bw item: a new name and password, the rest as bw wrote it. An
+    // edit starts from the item as read back, as the agent's edits do, so what chaveiro
+    // does not change (the linked field among them) is written back as it came.
     std::thread::sleep(Duration::from_millis(1100));
-    let update = LoginItem {
-        name: "Cross-client from bw, edited".into(),
-        notes: Some(Zeroizing::new("bw notes".into())),
-        username: Some("bw-user".into()),
-        password: Some(Zeroizing::new("chaveiro-password".into())),
-        totp: Some(Zeroizing::new(TOTP_SEED.into())),
-        uris: vec![
-            LoginUri {
-                uri: Some("https://bw-one.example".into()),
-                match_type: Some(UriMatch::Exact),
-            },
-            LoginUri { uri: Some("https://bw-two.example".into()), match_type: None },
-        ],
-        fields: vec![
-            CustomField::text("color", "blue"),
-            CustomField::hidden("secret-word", Zeroizing::new("swordfish".into())),
-            CustomField::boolean("enabled", false),
-        ],
-        favorite: true,
-        folder_id: None,
-    };
+    let mut update = account.vault().unwrap().login_item(&id).unwrap();
+    update.name = "Cross-client from bw, edited".into();
+    update.password = Some(Zeroizing::new("chaveiro-password".into()));
     account.write(VaultWrite::UpdateLogin { id: &id, item: &update }).unwrap().synced.unwrap();
     cli.sync();
     let read = cli.item(&id);

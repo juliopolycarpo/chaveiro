@@ -12,6 +12,11 @@ credential-manager = { max-threads = 1 }
 filter = 'package(chaveiro-platform) & test(/credential_manager|default_store/)'
 test-group = 'credential-manager'
 
+# The official-client test starts a container per CLI call and takes over a minute.
+[[profile.default.overrides]]
+filter = 'test(the_official_client_and_chaveiro_read_each_others_items)'
+slow-timeout = { period = "60s", terminate-after = 5 }
+
 [profile.ci]
 fail-fast = false
 retries = 0

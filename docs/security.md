@@ -176,10 +176,19 @@ Some copies remain out of reach:
   of crash reports. These slow a same-user attacker down; they do not stop one with
   administrator rights.
 - macOS (built and tested in CI, not packaged): the agent identifies its peer with
-  `getpeereid`, `LOCAL_PEERPID` and the start time from `proc_pidinfo`. macOS has no pidfd,
-  so a process id reused between the peer's `connect` and the agent reading that start time
-  is not caught; the peer's audit token (`LOCAL_PEERTOKEN`) could close that window and is
-  not used yet. `ptrace(PT_DENY_ATTACH)` keeps debuggers from attaching with `ptrace`, the
+  `getpeereid`, `LOCAL_PEERPID` and the peer's audit token (`LOCAL_PEERTOKEN`), and refuses
+  a peer whose token names another process id or user than the other two. It pins the peer
+  by the token's pid-version, which every fork and exec advances, and compares it with the
+  live token of that process (`task_name_for_pid`, `task_info`) on every later read, besides
+  the start time from `proc_pidinfo`. That closes a process id reused after the agent
+  identified the peer, and a peer that runs another program after it connected (it is
+  refused). Where the kernel refuses the task name port, the start time alone pins, as on
+  Linux before 6.5. Still open: the kernel does not record the token at `connect`; it reads
+  the token of whichever process holds the id the socket last used, so a peer that exited
+  and whose id went to another process of the same user before the agent's first read is
+  taken for that process, and when a descriptor is shared (fork, `SCM_RIGHTS`) the token
+  names the holder that used it last. `ptrace(PT_DENY_ATTACH)` keeps debuggers from
+  attaching with `ptrace`, the
   core size is zero, and secrets are pinned with `mlock`. Reading the agent's memory through
   its Mach task port is governed by code signing (the hardened runtime, no
   `get-task-allow`), which builds from source and these unpackaged binaries do not have: a

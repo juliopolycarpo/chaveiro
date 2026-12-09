@@ -9,8 +9,13 @@ inherited a recycled PID.
   from `SO_PEERPIDFD` on Linux 6.5 and later, or with the start time from
   `/proc/<pid>/stat` on older kernels.
 - `Peer::of_unix_stream` (macOS): UID and GID from `getpeereid`, PID from `LOCAL_PEERPID`,
-  pinned with the start time from `proc_pidinfo`. macOS has no pidfd; a PID reused between
-  the peer's `connect` and the accept-time read is not caught.
+  and the audit token from `LOCAL_PEERTOKEN`, which must agree with both or the peer is
+  refused. The pin is the token's PID version, compared at accept time and on every later
+  read with the live token of the PID (`task_name_for_pid`, `task_info`), plus the start time
+  from `proc_pidinfo`; where the kernel refuses the task name port the start time alone pins.
+  macOS has no pidfd, and the kernel reads the token when the option is called, not at
+  `connect`: a PID reused by another process of the same user before that read is not
+  caught, and a peer that executes another program afterwards is refused.
 - `Peer::of_named_pipe` (Windows): PID from `GetNamedPipeClientProcessId`, pinned with a
   process handle opened right away.
 - `Peer::process` returns a `ProcessInfo` (name, executable, arguments, parent, start time,

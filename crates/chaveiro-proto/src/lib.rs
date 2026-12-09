@@ -601,6 +601,45 @@ pub struct VaultStatus {
     /// daemon no longer knows, and from a daemon older than the field.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub login_method: Option<VaultLoginMethod>,
+    /// What the user should know about the account's key derivation. Empty when there is
+    /// nothing, and from a daemon older than the field.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<VaultWarning>,
+}
+
+/// Something about the vault's account the user should know, though nothing failed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "warning", rename_all = "kebab-case")]
+pub enum VaultWarning {
+    /// The account derives its key with PBKDF2 and fewer iterations than recommended.
+    /// It holds until the iterations are raised in the web vault.
+    KdfBelowRecommended {
+        /// The account's iteration count.
+        iterations: u32,
+    },
+    /// The server's key derivation settings changed and this device took them. Reported
+    /// until the vault is next locked or logged out.
+    KdfChanged,
+    /// A warning from a newer daemon.
+    #[serde(other)]
+    Other,
+}
+
+/// The warning in plain words, the same in the command line and the window.
+impl fmt::Display for VaultWarning {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::KdfBelowRecommended { iterations } => write!(
+                f,
+                "the master password is stretched with PBKDF2 at {iterations} iterations, fewer \
+                 than recommended; raise them in the web vault's security settings"
+            ),
+            Self::KdfChanged => f.write_str(
+                "the server's key derivation settings changed, and this device now uses them",
+            ),
+            Self::Other => f.write_str("a warning this version of chaveiro does not know"),
+        }
+    }
 }
 
 /// How the vault's account logged in on this device.
@@ -1967,7 +2006,56 @@ mod tests {
             cli_gate: None,
             clipboard_clear_seconds: None,
             login_method: None,
+            warnings: Vec::new(),
         }
+    }
+
+    #[test]
+    fn a_vault_status_carries_warnings_only_when_there_are_some() {
+        let warned = VaultStatus {
+            warnings: vec![
+                VaultWarning::KdfBelowRecommended { iterations: 5000 },
+                VaultWarning::KdfChanged,
+            ],
+            ..sample_vault()
+        };
+        let line = serde_json::to_string(&warned).unwrap();
+        assert!(
+            line.ends_with(
+                "\"ssh_keys\":2,\"warnings\":[{\"warning\":\"kdf-below-recommended\",\
+                 \"iterations\":5000},{\"warning\":\"kdf-changed\"}]}"
+            ),
+            "received: {line}"
+        );
+        assert_eq!(serde_json::from_str::<VaultStatus>(&line).unwrap(), warned);
+        assert!(!serde_json::to_string(&sample_vault()).unwrap().contains("warnings"));
+
+        // An older daemon says none; a newer one may say one this client does not know.
+        let old = "{\"server\":\"https://vault.example.com\",\"state\":\"locked\",\"ssh_keys\":2}";
+        assert_eq!(serde_json::from_str::<VaultStatus>(old).unwrap().warnings, []);
+        let newer = "{\"server\":\"https://vault.example.com\",\"state\":\"locked\",\"ssh_keys\":2,\
+                     \"warnings\":[{\"warning\":\"something-new\",\"detail\":1}]}";
+        assert_eq!(
+            serde_json::from_str::<VaultStatus>(newer).unwrap().warnings,
+            [VaultWarning::Other]
+        );
+    }
+
+    #[test]
+    fn a_vault_warning_reads_as_plain_words() {
+        assert_eq!(
+            VaultWarning::KdfBelowRecommended { iterations: 5000 }.to_string(),
+            "the master password is stretched with PBKDF2 at 5000 iterations, fewer than \
+             recommended; raise them in the web vault's security settings"
+        );
+        assert_eq!(
+            VaultWarning::KdfChanged.to_string(),
+            "the server's key derivation settings changed, and this device now uses them"
+        );
+        assert_eq!(
+            VaultWarning::Other.to_string(),
+            "a warning this version of chaveiro does not know"
+        );
     }
 
     #[test]

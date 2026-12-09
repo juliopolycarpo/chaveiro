@@ -8,8 +8,8 @@ use std::path::Path;
 use chaveiro_core::secret::SecretBytes;
 use chaveiro_platform::credentials::{CredentialStore, MAX_SECRET_LENGTH};
 use chaveiro_vault::account::{
-    Account, AccountError, AccountStatus, ApiKeyLogin, FetchedSync, KdfChange, LoginMethod,
-    SystemClock, SystemRng, TokenStore, TokenStoreError, system_rng,
+    Account, AccountError, AccountStatus, AccountWarning, ApiKeyLogin, FetchedSync, KdfChange,
+    LoginMethod, Report, SystemClock, SystemRng, TokenStore, TokenStoreError, system_rng,
 };
 use chaveiro_vault::api::{
     ApiError, ApiKey, SecondFactor, ServerUrl, TwoFactorProvider, UreqTransport,
@@ -21,6 +21,7 @@ use zeroize::Zeroizing;
 use super::{
     CodeRequest, FetchedVault, LoginCode, LoginError, PendingApiKeyLogin, RevealedSecret,
     SyncError, VaultAccount, VaultError, VaultFetch, VaultItem, VaultSshKey, VaultState,
+    VaultWarning,
 };
 
 /// Most parts one token is stored in: 40 KiB, several times the largest session a server
@@ -160,6 +161,22 @@ fn vault_state(status: AccountStatus) -> VaultState {
     }
 }
 
+/// The warnings of a client's report, in the daemon's terms. One the daemon does not know
+/// yet is left out rather than shown as something vague.
+fn vault_warnings(report: Report) -> Vec<VaultWarning> {
+    report
+        .warnings
+        .into_iter()
+        .filter_map(|warning| match warning {
+            AccountWarning::KdfBelowRecommended { iterations } => {
+                Some(VaultWarning::KdfBelowRecommended { iterations })
+            }
+            AccountWarning::KdfChanged => Some(VaultWarning::KdfChanged),
+            _ => None,
+        })
+        .collect()
+}
+
 /// A client error, in the daemon's terms. The client's errors never carry a secret, so
 /// their text can be shown and logged.
 fn vault_error(error: &AccountError) -> VaultError {
@@ -268,8 +285,8 @@ impl VaultAccount for ClientAccount {
             .collect()
     }
 
-    fn unlock(&mut self, password: &str) -> Result<(), VaultError> {
-        self.account.unlock(password).map(drop).map_err(|error| vault_error(&error))
+    fn unlock(&mut self, password: &str) -> Result<Vec<VaultWarning>, VaultError> {
+        self.account.unlock(password).map(vault_warnings).map_err(|error| vault_error(&error))
     }
 
     fn verify_password(&self, password: &str) -> Result<(), VaultError> {
@@ -332,7 +349,7 @@ impl VaultAccount for ClientAccount {
         password: &str,
         code: Option<&LoginCode>,
         accept_kdf_change: bool,
-    ) -> Result<(), LoginError> {
+    ) -> Result<Vec<VaultWarning>, LoginError> {
         self.account
             .login_with_password(
                 email,
@@ -340,7 +357,7 @@ impl VaultAccount for ClientAccount {
                 code.map(second_factor),
                 kdf_change(accept_kdf_change),
             )
-            .map(drop)
+            .map(vault_warnings)
             .map_err(|error| login_error(&error))
     }
 
@@ -365,7 +382,7 @@ impl VaultAccount for ClientAccount {
         pending: &PendingApiKeyLogin,
         password: &str,
         accept_kdf_change: bool,
-    ) -> Result<(), LoginError> {
+    ) -> Result<Vec<VaultWarning>, LoginError> {
         let login = pending.inner::<ApiKeyLogin>().ok_or_else(|| {
             LoginError::Unavailable(
                 "(API key login): expected one this account started | received: something else"
@@ -374,7 +391,7 @@ impl VaultAccount for ClientAccount {
         })?;
         self.account
             .finish_api_key_login(login, password, kdf_change(accept_kdf_change))
-            .map(drop)
+            .map(vault_warnings)
             .map_err(|error| match error {
                 // The key was taken already: what is wrong now is the master password.
                 AccountError::Crypto(CryptoError::WrongPassword) => LoginError::WrongCredentials,
@@ -399,7 +416,7 @@ impl VaultAccount for ClientAccount {
         Ok(Box::new(move || FetchedVault::new(ticket.fetch())))
     }
 
-    fn finish_sync(&mut self, fetched: FetchedVault) -> Result<(), SyncError> {
+    fn finish_sync(&mut self, fetched: FetchedVault) -> Result<Vec<VaultWarning>, SyncError> {
         let fetched: FetchedSync = fetched.into_inner().ok_or_else(|| {
             SyncError::Unavailable(
                 "(sync result): expected what this account's own sync fetched | received: \
@@ -407,7 +424,7 @@ impl VaultAccount for ClientAccount {
                     .to_owned(),
             )
         })?;
-        self.account.finish_sync(fetched).map(drop).map_err(|error| sync_error(&error))
+        self.account.finish_sync(fetched).map(vault_warnings).map_err(|error| sync_error(&error))
     }
 }
 
@@ -684,6 +701,21 @@ mod tests {
             matches!(&other, VaultError::Unavailable(reason) if reason.contains("the cache is gone")),
             "received: {other:?}"
         );
+    }
+
+    #[test]
+    fn client_warnings_keep_their_meaning() {
+        let report = Report {
+            warnings: vec![
+                AccountWarning::KdfBelowRecommended { iterations: 5000 },
+                AccountWarning::KdfChanged,
+            ],
+        };
+        assert_eq!(
+            vault_warnings(report),
+            [VaultWarning::KdfBelowRecommended { iterations: 5000 }, VaultWarning::KdfChanged]
+        );
+        assert_eq!(vault_warnings(Report::default()), []);
     }
 
     #[test]

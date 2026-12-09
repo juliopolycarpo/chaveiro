@@ -62,6 +62,7 @@ pub(crate) fn status_of(daemon: &DaemonState, vault: &OpenVault) -> VaultStatus 
             LoginMethod::Password => VaultLoginMethod::Password,
             LoginMethod::ApiKey => VaultLoginMethod::ApiKey,
         }),
+        warnings: vault.service.warnings(),
     }
 }
 

@@ -817,6 +817,7 @@ mod tests {
             cli_gate: None,
             clipboard_clear_seconds: None,
             login_method: None,
+            warnings: Vec::new(),
         }
     }
 

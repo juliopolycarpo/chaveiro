@@ -117,6 +117,10 @@ impl Job {
 
 /// What the workers report.
 #[derive(Debug)]
+#[expect(
+    clippy::large_enum_variant,
+    reason = "one event per poll or job, moved once: boxing saves nothing that matters"
+)]
 pub enum Event {
     /// The daemon answered a poll. `keys` is `None` when the key list could not be read.
     Polled {

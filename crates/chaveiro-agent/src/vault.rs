@@ -19,6 +19,7 @@ use chaveiro_core::engine::Protection;
 use chaveiro_core::policy::{KeyPolicy, OriginRule, PolicyOverride};
 use chaveiro_core::secret::SecretBytes;
 use chaveiro_prompt_proto as proto;
+pub use chaveiro_proto::VaultWarning;
 use chaveiro_ssh::agent::KeyEntry;
 use chaveiro_ssh::key::{KeySource, PublicKeyInfo, UnlockError, private_key_from_openssh_text};
 pub use chaveiro_vault::account::LoginMethod;
@@ -350,8 +351,9 @@ pub trait VaultAccount: Send {
     /// The SSH key items, empty when logged out.
     fn ssh_keys(&self) -> Vec<VaultSshKey>;
 
-    /// Unlocks a locked vault with the master password, without the network.
-    fn unlock(&mut self, password: &str) -> Result<(), VaultError>;
+    /// Unlocks a locked vault with the master password, without the network. Returns
+    /// what the account's key derivation warrants a warning for.
+    fn unlock(&mut self, password: &str) -> Result<Vec<VaultWarning>, VaultError>;
 
     /// Checks the master password against an unlocked vault and changes nothing.
     fn verify_password(&self, password: &str) -> Result<(), VaultError>;
@@ -378,14 +380,15 @@ pub trait VaultAccount: Send {
 
     /// Logs in to the server, downloads the vault and unlocks it, replacing what this
     /// device held. `code` answers an earlier [`LoginError::CodeRequired`].
-    /// `accept_kdf_change` goes past [`LoginError::KdfChanged`].
+    /// `accept_kdf_change` goes past [`LoginError::KdfChanged`]. Returns warnings as
+    /// [`VaultAccount::unlock`] does.
     fn login(
         &mut self,
         email: &str,
         password: &str,
         code: Option<&LoginCode>,
         accept_kdf_change: bool,
-    ) -> Result<(), LoginError>;
+    ) -> Result<Vec<VaultWarning>, LoginError>;
 
     /// Asks the server to email the code for [`CodeRequest::Email`].
     fn send_login_email(
@@ -402,13 +405,13 @@ pub trait VaultAccount: Send {
     /// Unlocks what `pending` downloaded with the master password, replacing what this
     /// device held, and keeps the key to renew the session with.
     /// [`LoginError::WrongCredentials`] means a wrong master password; `pending` can be
-    /// finished again.
+    /// finished again. Returns warnings as [`VaultAccount::unlock`] does.
     fn finish_api_key_login(
         &mut self,
         pending: &PendingApiKeyLogin,
         password: &str,
         accept_kdf_change: bool,
-    ) -> Result<(), LoginError>;
+    ) -> Result<Vec<VaultWarning>, LoginError>;
 
     /// How the account on this device logged in, when it is known.
     fn login_method(&self) -> Option<LoginMethod>;
@@ -426,7 +429,43 @@ pub trait VaultAccount: Send {
     fn start_sync(&mut self) -> Result<VaultFetch, SyncError>;
 
     /// Checks what the network half of a sync brought back and makes it the vault.
-    fn finish_sync(&mut self, fetched: FetchedVault) -> Result<(), SyncError>;
+    /// Returns warnings as [`VaultAccount::unlock`] does.
+    fn finish_sync(&mut self, fetched: FetchedVault) -> Result<Vec<VaultWarning>, SyncError>;
+}
+
+/// The warnings that hold for the account, out of what its logins, unlocks and syncs
+/// reported. A weak key derivation is reported by each of them, so the latest report is
+/// the truth about it. A change of key derivation is reported once, by the sync or login
+/// that took it, so it is kept until the vault is next locked: by then the user has had
+/// the unlocked session to see it.
+#[derive(Debug, Default)]
+struct KeptWarnings {
+    below_recommended: Option<VaultWarning>,
+    kdf_changed: bool,
+}
+
+impl KeptWarnings {
+    /// Takes in what one login, unlock or sync reported.
+    fn take(&mut self, reported: Vec<VaultWarning>) {
+        self.below_recommended = None;
+        for warning in reported {
+            match warning {
+                VaultWarning::KdfChanged => self.kdf_changed = true,
+                other => self.below_recommended = Some(other),
+            }
+        }
+    }
+
+    /// Drops what has been seen: the change notice. A weak key derivation still holds.
+    const fn locked(&mut self) {
+        self.kdf_changed = false;
+    }
+
+    /// The warnings, the one that lasts first.
+    fn list(&self) -> Vec<VaultWarning> {
+        let changed = self.kdf_changed.then_some(VaultWarning::KdfChanged);
+        self.below_recommended.iter().cloned().chain(changed).collect()
+    }
 }
 
 /// The account, shared by the control channel and the keys the agent serves.
@@ -440,6 +479,8 @@ pub struct VaultService {
     /// Why the latest sync brought nothing. A sync that works, a login and a logout
     /// clear it.
     sync_problem: Mutex<Option<String>>,
+    /// What the account's key derivation warrants a warning for. A logout clears it.
+    warnings: Mutex<KeptWarnings>,
     /// When the vault's secrets were last asked for with success: an unlock, a login, a
     /// password check, a private key to sign with. An unlocked vault nobody used for
     /// long enough is locked.
@@ -461,8 +502,19 @@ impl VaultService {
             changed,
             sync_turn: Mutex::new(()),
             sync_problem: Mutex::new(None),
+            warnings: Mutex::new(KeptWarnings::default()),
             last_used: Mutex::new(Instant::now()),
         })
+    }
+
+    fn kept_warnings(&self) -> MutexGuard<'_, KeptWarnings> {
+        self.warnings.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// What the user should know about the account's key derivation.
+    #[must_use]
+    pub fn warnings(&self) -> Vec<VaultWarning> {
+        self.kept_warnings().list()
     }
 
     fn mark_used(&self) {
@@ -535,7 +587,13 @@ impl VaultService {
             account.start_sync()?
         };
         let fetched = fetch();
-        self.account().finish_sync(fetched)
+        let mut account = self.account();
+        let reported = account.finish_sync(fetched)?;
+        // Kept under the account, as `lock` clears the change notice: a lock coming in
+        // between would otherwise be undone by this sync's report.
+        self.kept_warnings().take(reported);
+        drop(account);
+        Ok(())
     }
 
     /// The state the account is in.
@@ -559,7 +617,8 @@ impl VaultService {
                 account.verify_password(password)?;
                 false
             } else {
-                account.unlock(password)?;
+                let reported = account.unlock(password)?;
+                self.kept_warnings().take(reported);
                 true
             }
         };
@@ -576,6 +635,7 @@ impl VaultService {
             let mut account = self.account();
             let was_unlocked = account.state().is_unlocked();
             account.lock();
+            self.kept_warnings().locked();
             was_unlocked
         };
         if was_unlocked {
@@ -594,10 +654,19 @@ impl VaultService {
         accept_kdf_change: bool,
     ) -> Result<(), LoginError> {
         let result = self.account().login(email, password, code, accept_kdf_change);
-        if result.is_ok() {
+        self.logged_in(result)
+    }
+
+    /// What a login that ended with `result` leaves behind, password or API key.
+    fn logged_in(&self, result: Result<Vec<VaultWarning>, LoginError>) -> Result<(), LoginError> {
+        let result = result.map(|reported| {
             self.set_sync_problem(None);
+            // Another account, or the same one anew: nothing kept from before applies.
+            let mut kept = KeptWarnings::default();
+            kept.take(reported);
+            *self.kept_warnings() = kept;
             self.mark_used();
-        }
+        });
         // A login that fails late may still have changed what the device holds.
         self.announce(VaultChange::Replaced);
         result
@@ -627,13 +696,7 @@ impl VaultService {
         accept_kdf_change: bool,
     ) -> Result<(), LoginError> {
         let result = self.account().finish_api_key_login(pending, password, accept_kdf_change);
-        if result.is_ok() {
-            self.set_sync_problem(None);
-            self.mark_used();
-        }
-        // As for a password login: one that fails late may have changed the device.
-        self.announce(VaultChange::Replaced);
-        result
+        self.logged_in(result)
     }
 
     /// How the account logged in, as [`VaultAccount::login_method`].
@@ -646,6 +709,7 @@ impl VaultService {
     pub fn logout(&self) -> Result<(), VaultError> {
         let result = self.account().logout();
         self.set_sync_problem(None);
+        *self.kept_warnings() = KeptWarnings::default();
         self.announce(VaultChange::Replaced);
         result
     }
@@ -928,7 +992,7 @@ fn unique_name(name: &str, item_id: &str, taken: impl Fn(&str) -> bool) -> Strin
 #[cfg(test)]
 pub(crate) mod tests {
     use std::path::Path;
-    use std::sync::atomic::{AtomicU32, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
     use chaveiro_core::policy::{Gate, OriginRule, Retention};
 
@@ -963,6 +1027,9 @@ pub(crate) mod tests {
         second_step: Option<CodeRequest>,
         /// The server offers other key derivation settings than the device knows.
         kdf_changed: bool,
+        /// The account's PBKDF2 iterations, when below the recommended count: every
+        /// unlock, login and sync then warns of it.
+        weak_kdf: Option<u32>,
         /// How many login emails the server was asked for.
         emails_sent: Arc<AtomicU32>,
         /// The session with the server ended.
@@ -1021,6 +1088,8 @@ pub(crate) mod tests {
         fetches: AtomicU32,
         /// Held by a test to keep a sync on the network.
         network: Mutex<()>,
+        /// The next sync finds new key derivation settings and takes them.
+        kdf_change_at_sync: AtomicBool,
     }
 
     impl FakeVaultServer {
@@ -1054,6 +1123,12 @@ pub(crate) mod tests {
             self.fetches.load(Ordering::Relaxed)
         }
 
+        /// Makes the next sync take new key derivation settings, as a change made in the
+        /// web vault would.
+        pub(crate) fn change_kdf_at_next_sync(&self) {
+            self.kdf_change_at_sync.store(true, Ordering::Relaxed);
+        }
+
         /// Keeps every sync on the network until the guard is dropped.
         pub(crate) fn hold_the_network(&self) -> MutexGuard<'_, ()> {
             self.network.lock().unwrap()
@@ -1064,6 +1139,7 @@ pub(crate) mod tests {
     struct FakeFetched {
         generation: u32,
         outcome: Result<Option<Vec<FakeItem>>, SyncError>,
+        kdf_changed: bool,
     }
 
     fn fixture(name: &str) -> String {
@@ -1083,6 +1159,7 @@ pub(crate) mod tests {
                 other_items: Vec::new(),
                 second_step: None,
                 kdf_changed: false,
+                weak_kdf: None,
                 emails_sent: Arc::new(AtomicU32::new(0)),
                 login_required: false,
                 login_method: Some(LoginMethod::Password),
@@ -1130,6 +1207,20 @@ pub(crate) mod tests {
         pub(crate) fn with_changed_kdf(mut self) -> Self {
             self.kdf_changed = true;
             self
+        }
+
+        /// Makes the account derive its key with PBKDF2 and `iterations`, fewer than
+        /// recommended.
+        pub(crate) fn with_weak_kdf(mut self, iterations: u32) -> Self {
+            self.weak_kdf = Some(iterations);
+            self
+        }
+
+        /// What an unlock, login or sync warns of, `kdf_changed` when it took new settings.
+        fn warnings(&self, kdf_changed: bool) -> Vec<VaultWarning> {
+            let weak =
+                self.weak_kdf.map(|iterations| VaultWarning::KdfBelowRecommended { iterations });
+            weak.into_iter().chain(kdf_changed.then_some(VaultWarning::KdfChanged)).collect()
         }
 
         /// A counter of the login emails the server was asked for, to read after the
@@ -1225,7 +1316,7 @@ pub(crate) mod tests {
                 .collect()
         }
 
-        fn unlock(&mut self, password: &str) -> Result<(), VaultError> {
+        fn unlock(&mut self, password: &str) -> Result<Vec<VaultWarning>, VaultError> {
             if !self.logged_in {
                 return Err(VaultError::Unavailable(
                     "(unlock): expected a locked vault | received: logged out".into(),
@@ -1234,7 +1325,7 @@ pub(crate) mod tests {
             self.verify_password(password)?;
             self.unlocked = true;
             self.generation += 1;
-            Ok(())
+            Ok(self.warnings(false))
         }
 
         fn verify_password(&self, password: &str) -> Result<(), VaultError> {
@@ -1335,7 +1426,7 @@ pub(crate) mod tests {
             password: &str,
             code: Option<&LoginCode>,
             accept_kdf_change: bool,
-        ) -> Result<(), LoginError> {
+        ) -> Result<Vec<VaultWarning>, LoginError> {
             self.check_credentials(email, password, accept_kdf_change)?;
             match (&self.second_step, code) {
                 (Some(request), None) => return Err(LoginError::CodeRequired(request.clone())),
@@ -1351,7 +1442,8 @@ pub(crate) mod tests {
             self.login_required = false;
             self.login_method = Some(LoginMethod::Password);
             self.generation += 1;
-            Ok(())
+            // Past the check, a change the server offered was accepted and taken.
+            Ok(self.warnings(self.kdf_changed))
         }
 
         fn start_api_key_login(&self, key: ApiKey) -> Result<PendingApiKeyLogin, LoginError> {
@@ -1369,7 +1461,7 @@ pub(crate) mod tests {
             pending: &PendingApiKeyLogin,
             password: &str,
             accept_kdf_change: bool,
-        ) -> Result<(), LoginError> {
+        ) -> Result<Vec<VaultWarning>, LoginError> {
             assert!(pending.inner::<FakePendingLogin>().is_some(), "the fake's own start");
             self.check_credentials(pending.email(), password, accept_kdf_change)?;
             self.logged_in = true;
@@ -1377,7 +1469,7 @@ pub(crate) mod tests {
             self.login_required = false;
             self.login_method = Some(LoginMethod::ApiKey);
             self.generation += 1;
-            Ok(())
+            Ok(self.warnings(self.kdf_changed))
         }
 
         fn login_method(&self) -> Option<LoginMethod> {
@@ -1427,11 +1519,12 @@ pub(crate) mod tests {
                         Ok(server.items.lock().unwrap().clone())
                     }
                 };
-                FetchedVault::new(FakeFetched { generation, outcome })
+                let kdf_changed = server.kdf_change_at_sync.swap(false, Ordering::Relaxed);
+                FetchedVault::new(FakeFetched { generation, outcome, kdf_changed })
             }))
         }
 
-        fn finish_sync(&mut self, fetched: FetchedVault) -> Result<(), SyncError> {
+        fn finish_sync(&mut self, fetched: FetchedVault) -> Result<Vec<VaultWarning>, SyncError> {
             let fetched: FakeFetched = fetched.into_inner().expect("the fake's own fetch");
             if fetched.generation != self.generation {
                 return Err(SyncError::Superseded(
@@ -1446,7 +1539,7 @@ pub(crate) mod tests {
                         self.items = items;
                     }
                     self.generation += 1;
-                    Ok(())
+                    Ok(self.warnings(fetched.kdf_changed))
                 }
                 Err(failure) => {
                     self.login_required = matches!(failure, SyncError::LoginRequired(_));
@@ -1687,6 +1780,71 @@ pub(crate) mod tests {
         server.fail_syncs_with(None);
         service.sync().unwrap();
         assert_eq!(service.sync_problem(), None);
+    }
+
+    #[test]
+    fn kept_warnings_follow_the_latest_report_and_keep_a_change_until_a_lock() {
+        let weak = VaultWarning::KdfBelowRecommended { iterations: 5000 };
+        let mut kept = KeptWarnings::default();
+        assert_eq!(kept.list(), []);
+
+        kept.take(vec![weak.clone(), VaultWarning::KdfChanged]);
+        assert_eq!(kept.list(), [weak.clone(), VaultWarning::KdfChanged]);
+        // The next report no longer finds the KDF weak; the change notice stays.
+        kept.take(Vec::new());
+        assert_eq!(kept.list(), [VaultWarning::KdfChanged]);
+
+        kept.take(vec![weak.clone()]);
+        kept.locked();
+        assert_eq!(kept.list(), [weak], "(after a lock): expected the weak KDF only");
+    }
+
+    #[test]
+    fn a_weak_kdf_is_reported_while_it_holds_and_a_logout_clears_it() {
+        let (service, _changes) = service(FakeVaultAccount::locked().with_weak_kdf(5000));
+        assert_eq!(service.warnings(), [], "(locked, never unlocked): expected no warning");
+
+        service.prove_password(MASTER_PASSWORD).unwrap();
+        let weak = [VaultWarning::KdfBelowRecommended { iterations: 5000 }];
+        assert_eq!(service.warnings(), weak);
+        service.sync().unwrap();
+        assert!(service.lock());
+        assert_eq!(service.warnings(), weak, "(locked): expected the weak KDF still reported");
+
+        service.logout().unwrap();
+        assert_eq!(service.warnings(), [], "(logged out): expected no warning");
+    }
+
+    #[test]
+    fn a_kdf_change_a_sync_took_is_reported_until_the_vault_is_locked() {
+        let account = FakeVaultAccount::locked();
+        let server = account.server();
+        let (service, _changes) = service(account);
+        service.prove_password(MASTER_PASSWORD).unwrap();
+
+        server.change_kdf_at_next_sync();
+        service.sync().unwrap();
+        assert_eq!(service.warnings(), [VaultWarning::KdfChanged]);
+        // A later sync without a change does not take the notice back.
+        service.sync().unwrap();
+        assert_eq!(service.warnings(), [VaultWarning::KdfChanged]);
+
+        assert!(service.lock());
+        assert_eq!(service.warnings(), [], "(after a lock): expected the notice gone");
+    }
+
+    #[test]
+    fn a_login_that_accepts_a_kdf_change_reports_it() {
+        let (service, _changes) = service(FakeVaultAccount::logged_out().with_changed_kdf());
+        service.login("ana@example.com", MASTER_PASSWORD, None, true).unwrap();
+        assert_eq!(service.warnings(), [VaultWarning::KdfChanged]);
+
+        // A failed login leaves what was kept alone.
+        assert_eq!(
+            service.login("ana@example.com", "wrong", None, true),
+            Err(LoginError::WrongCredentials)
+        );
+        assert_eq!(service.warnings(), [VaultWarning::KdfChanged]);
     }
 
     #[test]

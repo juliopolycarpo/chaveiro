@@ -969,6 +969,19 @@ mod tests {
     }
 
     #[test]
+    fn a_weak_kdf_reaches_the_client_once_the_vault_unlocks_and_stays_after_a_lock() {
+        let sandbox = Sandbox::new("control-vault-weak-kdf", &vault_config());
+        let script = format!("secret:{MASTER_PASSWORD}");
+        let _daemon = start_with_vault(&sandbox, &script, account_with_a_key().with_weak_kdf(5000));
+        let mut control = sandbox.control();
+        let weak = [chaveiro_proto::VaultWarning::KdfBelowRecommended { iterations: 5000 }];
+
+        assert_eq!(vault_of(control.call(&Request::VaultStatus)).warnings, []);
+        assert_eq!(vault_of(control.call(&Request::VaultUnlock)).warnings, weak);
+        assert_eq!(vault_of(control.call(&Request::VaultLock)).warnings, weak);
+    }
+
+    #[test]
     fn the_vault_unlocks_through_the_dialog_and_locks_on_request() {
         let sandbox = Sandbox::new("control-vault", &vault_config());
         let script = format!("secret:wrong,secret:{MASTER_PASSWORD}");
@@ -999,6 +1012,7 @@ mod tests {
                 cli_gate: Some("confirm".into()),
                 clipboard_clear_seconds: Some(30),
                 login_method: Some(VaultLoginMethod::Password),
+                warnings: Vec::new(),
             }
         );
         assert_eq!(vault_key_gate(&mut control), (SshKeyState::Locked, "confirm".to_owned()));

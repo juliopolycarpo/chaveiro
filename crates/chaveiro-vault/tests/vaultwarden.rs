@@ -42,7 +42,10 @@ use zeroize::Zeroizing;
 #[path = "vaultwarden/seed.rs"]
 mod seed;
 
-use seed::{ITERATIONS, Seeded, call_ok, field, hidden, random_hex, register, server_url, text};
+use seed::{
+    ITERATIONS, Seeded, call_ok, field, hidden, random_hex, register, register_with_iterations,
+    server_url, text,
+};
 
 const TOTP_SEED: &str = "JBSWY3DPEHPK3PXP";
 // A made-up Ed25519 public key with the real blob layout; the server stores it as text.
@@ -486,4 +489,449 @@ fn login_items_written_by_chaveiro_round_trip_through_the_server() {
     account.lock();
     account.unlock(&seeded.password).unwrap();
     assert!(account.vault().unwrap().item(&id).unwrap().deleted);
+}
+
+/// The command that runs the official Bitwarden CLI (`tests/vaultwarden/bw.sh`), or `None`
+/// with a note when `CHAVEIRO_TEST_BW` is unset.
+fn official_cli_command() -> Option<String> {
+    match std::env::var("CHAVEIRO_TEST_BW") {
+        Ok(command) if !command.trim().is_empty() => Some(command.trim().to_owned()),
+        _ => {
+            eprintln!(
+                "skipped: set CHAVEIRO_TEST_BW to run the official client (see crates/chaveiro-vault/tests/vaultwarden/README.md)"
+            );
+            None
+        }
+    }
+}
+
+/// The lowest PBKDF2 iteration count the official clients accept without changing it
+/// (`PBKDF2KdfConfig.ITERATIONS.min`).
+const OFFICIAL_MINIMUM_ITERATIONS: u32 = 600_000;
+
+/// The official CLI logged in to one account, with its own state directory.
+struct OfficialCli {
+    command: String,
+    /// `BITWARDENCLI_APPDATA_DIR`: the CLI's profile, removed on drop.
+    profile: TempDir,
+    session: Option<Zeroizing<String>>,
+}
+
+impl OfficialCli {
+    /// Points a fresh CLI profile at the server of `seeded` and logs in with the password.
+    fn login(command: String, seeded: &Seeded) -> Self {
+        let mut cli = Self { command, profile: TempDir::new(), session: None };
+        // The CLI refuses plain HTTP, so it reaches the server through bw.sh's HTTPS front
+        // unless the test server itself is HTTPS.
+        let server = match std::env::var("CHAVEIRO_TEST_BW_SERVER_URL") {
+            Ok(url) if !url.trim().is_empty() => url.trim().to_owned(),
+            _ if seeded.url.starts_with("https://") => seeded.url.clone(),
+            _ => "https://localhost:8225".to_owned(),
+        };
+        cli.run(&["config", "server", &server], None, None);
+        // Vaultwarden asks no new-device code without mail set up, so the password is
+        // enough. It goes through BW_PASSWORD, never the command line.
+        let session = cli.run(
+            &["login", &seeded.email, "--passwordenv", "BW_PASSWORD", "--raw"],
+            None,
+            Some(&seeded.password),
+        );
+        let session = session.trim();
+        // A login that fails after the token exchange still exits 0, printing "undefined".
+        assert!(
+            !session.is_empty() && session != "undefined",
+            "(bw login --raw): expected a session key | received: {session:?}"
+        );
+        cli.session = Some(Zeroizing::new(session.to_owned()));
+        let status = cli.json(&["status"]);
+        assert_eq!(
+            status["status"], "unlocked",
+            "(bw status): expected an unlocked vault after login | received: {status}"
+        );
+        cli
+    }
+
+    /// Runs `bw args...` with `stdin` and `BW_PASSWORD`, and returns its stdout. A failure
+    /// stops the test with the command's stderr.
+    fn run(&self, args: &[&str], stdin: Option<&str>, password: Option<&str>) -> String {
+        use std::io::Write as _;
+        use std::process::{Command, Stdio};
+
+        let mut command = Command::new(&self.command);
+        command
+            .args(args)
+            .arg("--nointeraction")
+            .env("BITWARDENCLI_APPDATA_DIR", &self.profile.0)
+            .env_remove("BW_SESSION")
+            .env_remove("BW_PASSWORD")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        if let Some(session) = &self.session {
+            command.env("BW_SESSION", session.as_str());
+        }
+        if let Some(password) = password {
+            command.env("BW_PASSWORD", password);
+        }
+        let mut child = command.spawn().unwrap_or_else(|error| {
+            panic!(
+                "(CHAVEIRO_TEST_BW): expected a runnable command | received: {:?}: {error}",
+                self.command
+            )
+        });
+        let mut input = child.stdin.take().unwrap();
+        input.write_all(stdin.unwrap_or_default().as_bytes()).unwrap();
+        drop(input);
+        let output = child.wait_with_output().unwrap();
+        let shown = if args.first() == Some(&"create") { "create item <base64>" } else { "" };
+        assert!(
+            output.status.success(),
+            "(bw {}): expected exit 0 | received: {} with stderr {}",
+            if shown.is_empty() { args.join(" ") } else { shown.to_owned() },
+            output.status,
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout).unwrap()
+    }
+
+    /// Runs a command that prints JSON, and parses it.
+    fn json(&self, args: &[&str]) -> Value {
+        let printed = self.run(args, None, None);
+        serde_json::from_str(&printed).unwrap_or_else(|error| {
+            panic!("(bw {}): expected JSON | received: {error}: {printed}", args.join(" "))
+        })
+    }
+
+    fn sync(&self) {
+        self.run(&["sync"], None, None);
+    }
+
+    fn item(&self, id: &str) -> Value {
+        self.json(&["get", "item", id])
+    }
+}
+
+/// The string at JSON `pointer` of an item the official client printed.
+fn bw_text<'a>(item: &'a Value, pointer: &str) -> &'a str {
+    item.pointer(pointer).and_then(Value::as_str).unwrap_or_else(|| {
+        panic!("(bw item {pointer}): expected a string | received: {:?}", item.pointer(pointer))
+    })
+}
+
+/// `(name, value, type)` of each custom field of an item the official client printed;
+/// a linked field has no value.
+fn bw_fields(item: &Value) -> Vec<(String, Option<String>, i64)> {
+    let fields = item["fields"].as_array().unwrap_or_else(|| {
+        panic!("(bw item /fields): expected an array | received: {}", item["fields"])
+    });
+    fields
+        .iter()
+        .map(|field| {
+            (
+                bw_text(field, "/name").to_owned(),
+                field["value"].as_str().map(str::to_owned),
+                field["type"].as_i64().unwrap(),
+            )
+        })
+        .collect()
+}
+
+/// `(uri, match)` of each URI of a login the official client printed.
+fn bw_uris(item: &Value) -> Vec<(String, Option<i64>)> {
+    let uris = item.pointer("/login/uris").and_then(Value::as_array).unwrap_or_else(|| {
+        panic!("(bw item /login/uris): expected an array | received: {}", item["login"])
+    });
+    uris.iter().map(|uri| (bw_text(uri, "/uri").to_owned(), uri["match"].as_i64())).collect()
+}
+
+/// The passwords of the history of an item the official client printed, newest first.
+fn bw_history(item: &Value) -> Vec<String> {
+    let history = item["passwordHistory"].as_array().unwrap_or_else(|| {
+        panic!(
+            "(bw item /passwordHistory): expected an array | received: {}",
+            item["passwordHistory"]
+        )
+    });
+    history
+        .iter()
+        .map(|entry| {
+            assert!(
+                entry["lastUsedDate"].is_string(),
+                "(bw history entry): expected a lastUsedDate | received: {entry}"
+            );
+            bw_text(entry, "/password").to_owned()
+        })
+        .collect()
+}
+
+fn owned(pairs: &[(&str, Option<&str>, i64)]) -> Vec<(String, Option<String>, i64)> {
+    pairs
+        .iter()
+        .map(|(name, value, kind)| ((*name).to_owned(), value.map(str::to_owned), *kind))
+        .collect()
+}
+
+fn cross_client_login() -> LoginItem {
+    LoginItem {
+        name: "Cross-client from chaveiro".into(),
+        notes: Some(Zeroizing::new("notes\nover two lines".into())),
+        username: Some("cross-user".into()),
+        password: Some(Zeroizing::new("first-password".into())),
+        totp: Some(Zeroizing::new(TOTP_SEED.into())),
+        uris: vec![
+            LoginUri { uri: "https://one.example".into(), match_type: Some(UriMatch::Host) },
+            LoginUri {
+                uri: "https://two.example/login?next=/".into(),
+                match_type: Some(UriMatch::StartsWith),
+            },
+        ],
+        fields: vec![
+            CustomField { name: "region".into(), value: CustomValue::Text("eu-west".into()) },
+            CustomField {
+                name: "pin".into(),
+                value: CustomValue::Hidden(Zeroizing::new("2468".into())),
+            },
+            CustomField { name: "admin".into(), value: CustomValue::Boolean(true) },
+        ],
+        favorite: true,
+        folder_id: None,
+    }
+}
+
+/// chaveiro creates, updates and trashes a login; the official client reads each step.
+fn chaveiro_writes_read_by_the_official_client(account: &mut LiveAccount, cli: &OfficialCli) {
+    let item = cross_client_login();
+    let id = account.write(VaultWrite::CreateLogin(&item)).unwrap().item_id;
+    cli.sync();
+    let read = cli.item(&id);
+    assert_eq!(read["type"], 1, "(bw item /type): expected a login");
+    assert_eq!(bw_text(&read, "/name"), "Cross-client from chaveiro");
+    assert_eq!(bw_text(&read, "/notes"), "notes\nover two lines");
+    assert_eq!(read["favorite"], true, "(bw item /favorite): expected true");
+    assert_eq!(bw_text(&read, "/login/username"), "cross-user");
+    assert_eq!(bw_text(&read, "/login/password"), "first-password");
+    assert_eq!(bw_text(&read, "/login/totp"), TOTP_SEED);
+    // The official client drops a URI whose checksum does not match: both must be here.
+    assert_eq!(
+        bw_uris(&read),
+        [
+            ("https://one.example".to_owned(), Some(1)),
+            ("https://two.example/login?next=/".to_owned(), Some(2))
+        ],
+        "(bw item /login/uris): expected both URIs with their match types"
+    );
+    assert_eq!(
+        bw_fields(&read),
+        owned(&[
+            ("region", Some("eu-west"), 0),
+            ("pin", Some("2468"), 1),
+            ("admin", Some("true"), 2)
+        ])
+    );
+    let listed = cli.json(&["list", "items", "--search", "Cross-client from chaveiro"]);
+    assert!(
+        listed.as_array().is_some_and(|items| items.iter().any(|entry| entry["id"] == id.as_str())),
+        "(bw list items): expected item {id} | received: {listed}"
+    );
+
+    // Update: a new password and a new hidden value. Both old values go to the history.
+    std::thread::sleep(Duration::from_millis(1100));
+    let mut changed = cross_client_login();
+    changed.password = Some(Zeroizing::new("second-password".into()));
+    changed.fields[1].value = CustomValue::Hidden(Zeroizing::new("1357".into()));
+    account.write(VaultWrite::UpdateLogin { id: &id, item: &changed }).unwrap().synced.unwrap();
+    cli.sync();
+    let read = cli.item(&id);
+    assert_eq!(bw_text(&read, "/login/password"), "second-password");
+    assert_eq!(bw_fields(&read)[1], ("pin".to_owned(), Some("1357".to_owned()), 1));
+    assert_eq!(
+        bw_history(&read),
+        ["pin: 2468", "first-password"],
+        "(bw item /passwordHistory): expected the hidden field, then the password, newest first"
+    );
+    assert!(
+        read.pointer("/login/passwordRevisionDate").is_some_and(Value::is_string),
+        "(bw item /login/passwordRevisionDate): expected a date | received: {}",
+        read["login"]
+    );
+    assert_eq!(bw_uris(&read).len(), 2, "(bw item /login/uris): expected both after the update");
+
+    // Trash.
+    account.write(VaultWrite::Trash { id: &id }).unwrap().synced.unwrap();
+    cli.sync();
+    let trash = cli.json(&["list", "items", "--trash"]);
+    assert!(
+        trash.as_array().is_some_and(|items| items.iter().any(|entry| entry["id"] == id.as_str())),
+        "(bw list items --trash): expected item {id} | received: {trash}"
+    );
+    let active = cli.json(&["list", "items"]);
+    assert!(
+        !active.as_array().unwrap().iter().any(|entry| entry["id"] == id.as_str()),
+        "(bw list items): expected item {id} out of the active list | received: {active}"
+    );
+}
+
+/// The official client creates a login; chaveiro reads it, updates it, and the official
+/// client still sees what chaveiro does not model.
+fn official_writes_read_by_chaveiro(seeded: &Seeded, account: &mut LiveAccount, cli: &OfficialCli) {
+    let mut template = cli.json(&["get", "template", "item"]);
+    let login = json!({
+        "username": "bw-user",
+        "password": "bw-password",
+        "totp": TOTP_SEED,
+        "uris": [
+            {"uri": "https://bw-one.example", "match": 3},
+            {"uri": "https://bw-two.example", "match": null},
+        ],
+    });
+    for (name, value) in [
+        ("type", json!(1)),
+        ("name", json!("Cross-client from bw")),
+        ("notes", json!("bw notes")),
+        ("favorite", json!(true)),
+        ("reprompt", json!(1)),
+        ("login", login),
+        (
+            "fields",
+            json!([
+                {"name": "color", "value": "blue", "type": 0},
+                {"name": "secret-word", "value": "swordfish", "type": 1},
+                {"name": "enabled", "value": "false", "type": 2},
+                // Linked: shows the login's username (100). chaveiro does not write these.
+                {"name": "user link", "value": null, "type": 3, "linkedId": 100},
+            ]),
+        ),
+    ] {
+        template[name] = value;
+    }
+    let encoded = STANDARD.encode(template.to_string());
+    let created: Value = serde_json::from_str(&cli.run(&["create", "item", &encoded], None, None))
+        .unwrap_or_else(|error| {
+            panic!("(bw create item): expected the item as JSON | received: {error}")
+        });
+    let id = bw_text(&created, "/id").to_owned();
+
+    account.sync().unwrap();
+    let vault = account.vault().unwrap();
+    let summary = vault.item(&id).unwrap_or_else(|| {
+        panic!("(chaveiro vault): expected the item bw created, {id} | received: none")
+    });
+    assert_eq!(summary.readability, Readability::Full, "(bw item read by chaveiro)");
+    assert_eq!(
+        (summary.name.as_str(), summary.subtitle.as_deref()),
+        ("Cross-client from bw", Some("bw-user"))
+    );
+    assert_eq!(summary.uris, ["https://bw-one.example", "https://bw-two.example"]);
+    assert!(summary.favorite && summary.has_password && summary.has_totp);
+    let kinds: Vec<(&str, FieldKind)> =
+        summary.fields.iter().map(|f| (f.name.as_str(), f.kind)).collect();
+    assert_eq!(
+        kinds,
+        [
+            ("color", FieldKind::Text),
+            ("secret-word", FieldKind::Hidden),
+            ("enabled", FieldKind::Boolean),
+            ("user link", FieldKind::Linked)
+        ]
+    );
+    let reveal = |field: SecretField| vault.reveal(&id, field).unwrap().as_str().to_owned();
+    assert_eq!(reveal(SecretField::Password), "bw-password");
+    assert_eq!(reveal(SecretField::Notes), "bw notes");
+    assert_eq!(reveal(SecretField::Totp), TOTP_SEED);
+    assert_eq!(reveal(SecretField::CustomField(0)), "blue");
+    assert_eq!(reveal(SecretField::CustomField(1)), "swordfish");
+    assert_eq!(reveal(SecretField::CustomField(2)), "false");
+    // chaveiro's summary has no match types; the server copy has the ones bw wrote.
+    let stored = seeded.cipher(&id);
+    let matches: Vec<Value> = field(field(&stored, "login"), "uris")
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|u| field(u, "match").clone())
+        .collect();
+    assert_eq!(matches, [json!(3), Value::Null]);
+
+    // chaveiro updates the bw item: a new name and password, the rest as bw wrote it.
+    std::thread::sleep(Duration::from_millis(1100));
+    let update = LoginItem {
+        name: "Cross-client from bw, edited".into(),
+        notes: Some(Zeroizing::new("bw notes".into())),
+        username: Some("bw-user".into()),
+        password: Some(Zeroizing::new("chaveiro-password".into())),
+        totp: Some(Zeroizing::new(TOTP_SEED.into())),
+        uris: vec![
+            LoginUri { uri: "https://bw-one.example".into(), match_type: Some(UriMatch::Exact) },
+            LoginUri { uri: "https://bw-two.example".into(), match_type: None },
+        ],
+        fields: vec![
+            CustomField { name: "color".into(), value: CustomValue::Text("blue".into()) },
+            CustomField {
+                name: "secret-word".into(),
+                value: CustomValue::Hidden(Zeroizing::new("swordfish".into())),
+            },
+            CustomField { name: "enabled".into(), value: CustomValue::Boolean(false) },
+        ],
+        favorite: true,
+        folder_id: None,
+    };
+    account.write(VaultWrite::UpdateLogin { id: &id, item: &update }).unwrap().synced.unwrap();
+    cli.sync();
+    let read = cli.item(&id);
+    assert_eq!(bw_text(&read, "/name"), "Cross-client from bw, edited");
+    assert_eq!(bw_text(&read, "/login/password"), "chaveiro-password");
+    assert_eq!(bw_text(&read, "/login/username"), "bw-user");
+    assert_eq!(bw_text(&read, "/login/totp"), TOTP_SEED);
+    assert_eq!(bw_text(&read, "/notes"), "bw notes");
+    assert_eq!(read["favorite"], true, "(bw item /favorite): expected true after the update");
+    assert_eq!(read["reprompt"], 1, "(bw item /reprompt): expected bw's 1 kept by chaveiro");
+    assert_eq!(
+        bw_uris(&read),
+        [
+            ("https://bw-one.example".to_owned(), Some(3)),
+            ("https://bw-two.example".to_owned(), None)
+        ]
+    );
+    assert_eq!(
+        bw_fields(&read),
+        owned(&[
+            ("color", Some("blue"), 0),
+            ("secret-word", Some("swordfish"), 1),
+            ("enabled", Some("false"), 2),
+            ("user link", None, 3)
+        ]),
+        "(bw item /fields): expected bw's fields, the linked one included"
+    );
+    let linked = &read["fields"][3]["linkedId"];
+    assert_eq!(linked, 100, "(bw item linked field): expected linkedId 100 | received: {linked}");
+    assert_eq!(bw_history(&read), ["bw-password"]);
+}
+
+/// The official client reads an SSH key item written the way `seed.rs` writes them.
+fn seeded_ssh_key_read_by_the_official_client(seeded: &Seeded, cli: &OfficialCli) {
+    let id = seeded.create_item(5, &json!({
+        "name": "Cross-client key",
+        "sshKey": {"privateKey": SSH_PRIVATE_KEY, "publicKey": SSH_PUBLIC_KEY, "keyFingerprint": SSH_FINGERPRINT},
+    }));
+    cli.sync();
+    let read = cli.item(&id);
+    assert_eq!(read["type"], 5, "(bw item /type): expected an SSH key");
+    assert_eq!(bw_text(&read, "/sshKey/privateKey"), SSH_PRIVATE_KEY);
+    assert_eq!(bw_text(&read, "/sshKey/publicKey"), SSH_PUBLIC_KEY);
+    assert_eq!(bw_text(&read, "/sshKey/keyFingerprint"), SSH_FINGERPRINT);
+}
+
+#[test]
+fn the_official_client_and_chaveiro_read_each_others_items() {
+    let Some(url) = server_url() else { return };
+    let Some(command) = official_cli_command() else { return };
+    // The CLI raises PBKDF2 below its minimum to 600,000 on login (its
+    // MinimumKdfMigration). That change revokes every other session of the account, the
+    // seeding one included, so the account starts at the minimum.
+    let seeded = register_with_iterations(&url, OFFICIAL_MINIMUM_ITERATIONS);
+    let cli = OfficialCli::login(command, &seeded);
+    let dir = TempDir::new();
+    let mut account = fresh_login(&seeded, &dir);
+    chaveiro_writes_read_by_the_official_client(&mut account, &cli);
+    official_writes_read_by_chaveiro(&seeded, &mut account, &cli);
+    seeded_ssh_key_read_by_the_official_client(&seeded, &cli);
 }

@@ -150,9 +150,14 @@ pub(crate) fn test_device() -> Device {
 
 /// Registers a random account with PBKDF2 at [`ITERATIONS`] and logs it in for seeding.
 pub(crate) fn register(url: &str) -> Seeded {
+    register_with_iterations(url, ITERATIONS)
+}
+
+/// Registers a random account with PBKDF2 at `iterations` and logs it in for seeding.
+pub(crate) fn register_with_iterations(url: &str, iterations: u32) -> Seeded {
     let email = format!("chaveiro-{}@example.com", random_hex(6));
     let password = format!("pw-{}", random_hex(12));
-    let kdf = Kdf::Pbkdf2 { iterations: ITERATIONS };
+    let kdf = Kdf::Pbkdf2 { iterations };
     let master_key = MasterKey::derive(&password, &email, &kdf).unwrap();
     let password_hash = master_key.server_password_hash(&password);
     let mut rng = system_rng();
@@ -176,7 +181,7 @@ pub(crate) fn register(url: &str) -> Seeded {
         "(send-verification-email): expected 2xx | received: {status} {token}"
     );
     let kdf_json =
-        json!({"kdfType": 0, "iterations": ITERATIONS, "memory": null, "parallelism": null});
+        json!({"kdfType": 0, "iterations": iterations, "memory": null, "parallelism": null});
     let keys = json!({"publicKey": public_b64, "encryptedPrivateKey": encrypted_private_key});
     // The current registration shape. Mixing in the older flat fields makes Vaultwarden
     // answer 422, as some of them are aliases of each other.

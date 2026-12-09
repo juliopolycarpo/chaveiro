@@ -74,7 +74,8 @@ impl fmt::Display for MeasureOutcome {
 #[derive(Debug)]
 pub struct Hardening {
     /// Linux `prctl(PR_SET_DUMPABLE, 0)`: no core dump, and processes of the same user can
-    /// no longer attach with ptrace or read `/proc/<pid>/mem`.
+    /// no longer attach with ptrace or read `/proc/<pid>/mem`. macOS
+    /// `ptrace(PT_DENY_ATTACH)`: debuggers cannot attach and `task_for_pid` fails.
     pub not_dumpable: MeasureOutcome,
     /// Unix `setrlimit(RLIMIT_CORE, 0)`, soft and hard: no core file even if the process
     /// becomes dumpable again.

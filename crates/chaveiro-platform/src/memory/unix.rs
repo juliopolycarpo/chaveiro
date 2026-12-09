@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-//! Unix: `mlock` for pages, `prctl` and `setrlimit` for the process.
+//! Unix: `mlock` for pages, `prctl` (Linux) or `ptrace` (macOS) and `setrlimit` for the
+//! process.
 
 #![allow(unsafe_code)]
 
@@ -102,7 +103,19 @@ fn clear_dumpable() -> MeasureOutcome {
     outcome(result == 0, "prctl(PR_SET_DUMPABLE, 0)")
 }
 
-#[cfg(not(target_os = "linux"))]
+/// macOS has no dumpable flag; `PT_DENY_ATTACH` is its closest measure. It stops a debugger
+/// from attaching and makes `task_for_pid` on this process fail, which is what a same-user
+/// program needs to read the secrets out of it. It does not stop a root process or one with
+/// the debugger entitlement, and a debugger already attached makes the process exit.
+#[cfg(target_os = "macos")]
+fn clear_dumpable() -> MeasureOutcome {
+    // SAFETY: PT_DENY_ATTACH ignores the pid, address and data arguments, and touches no
+    // memory of the caller.
+    let result = unsafe { libc::ptrace(libc::PT_DENY_ATTACH, 0, ptr::null_mut(), 0) };
+    outcome(result == 0, "ptrace(PT_DENY_ATTACH)")
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 fn clear_dumpable() -> MeasureOutcome {
     MeasureOutcome::Unsupported
 }
@@ -160,6 +173,12 @@ mod tests {
             let dumpable = unsafe { libc::prctl(libc::PR_GET_DUMPABLE) };
             assert_eq!(dumpable, 0, "(PR_GET_DUMPABLE): expected 0 | received: {dumpable}");
         }
+        #[cfg(target_os = "macos")]
+        assert!(
+            hardening.not_dumpable.is_applied(),
+            "(not_dumpable, ptrace PT_DENY_ATTACH): expected applied | received: {}",
+            hardening.not_dumpable
+        );
         assert!(!hardening.working_set_raised.is_applied());
     }
 

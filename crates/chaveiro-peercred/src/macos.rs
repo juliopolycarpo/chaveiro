@@ -1,16 +1,42 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! macOS: `getpeereid`, `LOCAL_PEERPID` and `proc_pidinfo`.
+//! macOS: `getpeereid`, `LOCAL_PEERPID`, `LOCAL_PEERTOKEN`, `proc_pidinfo` and the Mach task
+//! name port.
 //!
-//! macOS has no pidfd, so a [`Peer`] is pinned by the start time of its process, read when it
-//! is identified, and every later read must find the same start time. The kernel also offers
-//! the peer's audit token (`LOCAL_PEERTOKEN`), whose pid-version changes when a PID is
-//! reused; compared with the live token of that PID (`task_name_for_pid`, then
-//! `task_info(TASK_AUDIT_TOKEN)`), it would close the window below. It is not used yet.
+//! macOS has no pidfd, so a [`Peer`] is pinned by what the kernel keeps apart for each
+//! process, read when it is identified, and every later read must find the same:
 //!
-//! What stays open: a peer that exits and whose PID is reused between its `connect` and the
-//! first read here is pinned as the new process. The window is the time a connection waits
-//! in the listener's queue; the same window exists on Linux before 6.5.
+//! 1. The audit token of the peer (`LOCAL_PEERTOKEN`) gives its PID, effective UID and PID
+//!    version. The UID must equal the one `getpeereid` recorded at connect, and the PID must
+//!    equal `LOCAL_PEERPID`; otherwise the peer is refused. The PID version comes from a
+//!    counter that every fork and exec advances, so a reused PID, and a process that
+//!    executed another program, carry another one.
+//! 2. The live token of that PID is read through the task name port (`task_name_for_pid`,
+//!    then `task_info(TASK_AUDIT_TOKEN)`), when pinning and on every later read, and must
+//!    carry the same PID version. The kernel allows the name port to the same user (real and
+//!    effective UID both) without an entitlement, unless a security policy refuses it.
+//! 3. The start time from `proc_pidinfo` is kept as a second pin. It comes from another
+//!    kernel structure than the token, and it is the only pin left where the name port is
+//!    refused: `Pin::version` then holds the refusal (the `kern_return_t`), and the peer
+//!    is pinned by start time alone, as before this check existed.
+//!
+//! What `LOCAL_PEERTOKEN` does not give, from xnu's `bsd/kern/uipc_usrreq.c`: it is not
+//! recorded at `connect`. The kernel takes the PID the peer socket last used
+//! (`peerso->last_pid`, the same field `LOCAL_PEERPID` returns), finds the process that holds
+//! that PID now, and returns its task's token. `getpeereid` (`LOCAL_PEERCRED`) is the one
+//! value recorded at connect.
+//!
+//! What stays open:
+//!
+//! - A peer that exits and whose PID is reused before this module first reads the token is
+//!   pinned as the new process, when that process runs as the same user (a different user
+//!   fails the UID cross-check). The window is the time a connection waits in the
+//!   listener's queue; the same window exists on Linux before 6.5.
+//! - `last_pid` is the last process that used the socket, not the one that connected. When
+//!   the descriptor is shared (fork, `SCM_RIGHTS`) the token names whichever of the holders
+//!   used it last, and the UID cross-check only catches a holder of another user.
+//! - A peer that executes another program after it is identified is refused from then on,
+//!   because the exec advances its PID version; Linux's pidfd keeps accepting it.
 
 #![allow(unsafe_code)]
 
@@ -21,6 +47,7 @@ use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::ptr;
 
+use crate::audit_token::{AUDIT_TOKEN_BYTES, AUDIT_TOKEN_WORDS, AuditToken, kern_return_name};
 use crate::{Peer, ProcessInfo, proc_args};
 
 /// What ties a [`Peer`] to one process rather than to a PID.
@@ -29,21 +56,147 @@ pub(crate) struct Pin {
     /// Start time of the peer in microseconds since the epoch, read while it was known to be
     /// the peer. `None` means the peer had exited by the time it was identified.
     start_time: Option<u64>,
+    /// The audit token pin, or why there is none.
+    version: VersionPin,
 }
+
+/// The PID version part of a [`Pin`].
+#[derive(Debug, PartialEq, Eq)]
+enum VersionPin {
+    /// Every read must find the live token of the PID at this PID version.
+    Pinned(u32),
+    /// The pin fell back to the start time alone; this says what failed, for the log of a
+    /// caller that wants it and for the tests.
+    Unavailable(String),
+}
+
+/// `TASK_AUDIT_TOKEN` of `osfmk/mach/task_info.h`; the `libc` crate does not export it.
+const TASK_AUDIT_TOKEN: libc::task_flavor_t = 15;
+const KERN_SUCCESS: libc::kern_return_t = 0;
+const MACH_PORT_NULL: libc::mach_port_t = 0;
+
+// All of these are in libSystem, which every macOS binary links. The `libc` crate declares none
+// of the two functions, and deprecates its `mach_task_self` in favor of a crate this one does
+// not depend on.
+unsafe extern "C" {
+    /// The port name of this task, which `mach_task_self()` of `<mach/mach_init.h>` reads. It
+    /// is a name the task always holds, so it is never released.
+    static mach_task_self_: libc::mach_port_t;
+
+    /// `<mach/mach_traps.h>`: a send right to the task name port of `pid`, written to `name`.
+    /// The kernel grants it to root, to a process with the same real and effective UID, and
+    /// to one with `com.apple.system-task-ports.name.safe`, and a MAC policy may refuse it;
+    /// every refusal, and a PID nobody holds, is `KERN_FAILURE` (`bsd/kern/kern_proc.c`).
+    fn task_name_for_pid(
+        target_tport: libc::mach_port_t,
+        pid: c_int,
+        name: *mut libc::mach_port_t,
+    ) -> libc::kern_return_t;
+
+    /// `<mach/mach_port.h>`: drops one user reference on `name` in the task `task`.
+    fn mach_port_deallocate(
+        task: libc::mach_port_t,
+        name: libc::mach_port_t,
+    ) -> libc::kern_return_t;
+}
+
+/// Where the audit tokens come from. The kernel is one implementation; tests use a named
+/// fake to put a token the kernel would never produce at the seam.
+trait TokenReader {
+    /// The token `LOCAL_PEERTOKEN` returns for `socket`.
+    fn peer_token(&self, socket: BorrowedFd<'_>) -> io::Result<AuditToken>;
+    /// The token of the process that holds `process_id` now.
+    fn live_token(&self, process_id: u32) -> io::Result<AuditToken>;
+}
+
+/// [`TokenReader`] over the real system calls.
+struct KernelTokens;
 
 pub(crate) fn peer_of_unix_stream(stream: &UnixStream) -> io::Result<Peer> {
-    let (user_id, group_id) = peer_ids(stream.as_fd())?;
-    let process_id = peer_process_id(stream.as_fd())?;
-    Ok(Peer {
-        process_id,
-        user_id: Some(user_id),
-        group_id: Some(group_id),
-        pin: pin_peer(process_id),
-    })
+    identify(stream.as_fd(), &KernelTokens)
 }
 
-fn pin_peer(process_id: u32) -> Pin {
-    Pin { start_time: read_bsd_info(process_id).ok().and_then(running_start_time) }
+/// Identifies the peer of `socket`, with the tokens read through `tokens`.
+///
+/// A peer whose token cannot be read at all (`LOCAL_PEERTOKEN` is `EINVAL` for a peer that has
+/// already exited, and fails on a kernel without the option) is still identified, pinned by
+/// start time.
+/// A token that contradicts `getpeereid` or `LOCAL_PEERPID` is an error: the process holding
+/// the PID is not the one that connected, so nothing about it is trusted.
+fn identify(socket: BorrowedFd<'_>, tokens: &impl TokenReader) -> io::Result<Peer> {
+    let (user_id, group_id) = peer_ids(socket)?;
+    let process_id = peer_process_id(socket)?;
+    let pin = match tokens.peer_token(socket) {
+        Ok(token) => {
+            cross_check(&token, user_id, process_id)?;
+            pin_with_token(tokens, process_id, &token)
+        }
+        Err(error) => pin_by_start_time(process_id, format!("no peer token: {error}")),
+    };
+    Ok(Peer { process_id, user_id: Some(user_id), group_id: Some(group_id), pin })
+}
+
+/// Requires the token to agree with the two values read apart from it.
+///
+/// On a mismatch the peer is refused rather than one side trusted. `getpeereid` is the only
+/// value recorded at connect, so it is the better witness, but the token (and
+/// `LOCAL_PEERPID`, which reads the same `last_pid` field) is the one that names the process
+/// that every later check pins; with the two in conflict the process behind the socket is not
+/// the one that connected, or its PID changed hands between the reads, and neither can be
+/// told apart from the other here.
+fn cross_check(token: &AuditToken, user_id: u32, process_id: u32) -> io::Result<()> {
+    if token.process_id() != process_id {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "(LOCAL_PEERTOKEN): expected a token for PID {process_id}, as LOCAL_PEERPID \
+                 reports | received: a token for PID {}",
+                token.process_id()
+            ),
+        ));
+    }
+    if token.effective_user_id() != user_id {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "(LOCAL_PEERTOKEN): expected a token for effective UID {user_id}, as getpeereid \
+                 reports | received: a token for UID {} (PID {process_id})",
+                token.effective_user_id()
+            ),
+        ));
+    }
+    Ok(())
+}
+
+/// Pins `process_id` by the PID version of `token`, confirmed by the live token.
+fn pin_with_token(tokens: &impl TokenReader, process_id: u32, token: &AuditToken) -> Pin {
+    // Read before the live token: a PID that changes hands between the two reads shows in
+    // the live token, never as the new process's start time next to the old one's version.
+    let start_time = read_bsd_info(process_id).ok().and_then(running_start_time);
+    match tokens.live_token(process_id) {
+        Ok(live) if same_process(&live, token) => {
+            Pin { start_time, version: VersionPin::Pinned(token.process_id_version()) }
+        }
+        // The peer is gone and its PID belongs to another process. The version is pinned
+        // all the same, and the missing start time reports the peer as exited.
+        Ok(_) => Pin { start_time: None, version: VersionPin::Pinned(token.process_id_version()) },
+        Err(error) => {
+            Pin { start_time, version: VersionPin::Unavailable(format!("no live token: {error}")) }
+        }
+    }
+}
+
+fn same_process(live: &AuditToken, token: &AuditToken) -> bool {
+    live.process_id() == token.process_id()
+        && live.process_id_version() == token.process_id_version()
+}
+
+/// The start-time pin alone; `reason` records why there is no token pin.
+fn pin_by_start_time(process_id: u32, reason: String) -> Pin {
+    Pin {
+        start_time: read_bsd_info(process_id).ok().and_then(running_start_time),
+        version: VersionPin::Unavailable(reason),
+    }
 }
 
 /// The start time of a process that is running; a zombie has no identity worth pinning.
@@ -56,20 +209,55 @@ fn start_time_of(info: &libc::proc_bsdinfo) -> u64 {
 }
 
 pub(crate) fn is_alive(pin: &Pin, process_id: u32) -> bool {
+    still_pinned(&KernelTokens, pin, process_id).is_ok()
+}
+
+/// Whether `process_id` is still the process `pin` was taken from: running, at the pinned
+/// start time, and at the pinned PID version when there is one.
+fn still_pinned(tokens: &impl TokenReader, pin: &Pin, process_id: u32) -> io::Result<()> {
     let Some(start_time) = pin.start_time else {
-        return false;
+        return Err(peer_exited(process_id));
     };
-    read_bsd_info(process_id).ok().and_then(running_start_time) == Some(start_time)
+    if read_bsd_info(process_id).ok().and_then(running_start_time) != Some(start_time) {
+        return Err(peer_exited(process_id));
+    }
+    let VersionPin::Pinned(expected) = pin.version else {
+        return Ok(());
+    };
+    let received = match tokens.live_token(process_id) {
+        Ok(live) if live.process_id() == process_id && live.process_id_version() == expected => {
+            return Ok(());
+        }
+        Ok(live) => format!(
+            "a token for PID {} at pid-version {} (the PID was reused, or the peer executed \
+             another program)",
+            live.process_id(),
+            live.process_id_version()
+        ),
+        Err(error) => format!("no live token ({error})"),
+    };
+    Err(io::Error::new(
+        io::ErrorKind::NotFound,
+        format!(
+            "(peer process): expected PID {process_id} to keep pid-version {expected} | \
+             received: {received}"
+        ),
+    ))
 }
 
 pub(crate) fn describe_pinned(pin: &Pin, process_id: u32) -> io::Result<ProcessInfo> {
-    let Some(expected_start) = pin.start_time else {
-        return Err(peer_exited(process_id));
-    };
-    if !is_alive(pin, process_id) {
-        return Err(peer_exited(process_id));
-    }
+    describe_pinned_with(&KernelTokens, pin, process_id)
+}
+
+fn describe_pinned_with(
+    tokens: &impl TokenReader,
+    pin: &Pin,
+    process_id: u32,
+) -> io::Result<ProcessInfo> {
+    still_pinned(tokens, pin, process_id)?;
     let info = describe(process_id)?;
+    // `still_pinned` fails for a missing start time, so there is one here.
+    let expected_start = pin.start_time.unwrap_or_default();
     if info.start_time != Some(expected_start) {
         return Err(io::Error::new(
             io::ErrorKind::NotFound,
@@ -80,11 +268,9 @@ pub(crate) fn describe_pinned(pin: &Pin, process_id: u32) -> io::Result<ProcessI
             ),
         ));
     }
-    // Without a pidfd the start time is read again: a PID that changed hands during the
-    // reads above shows as another start time.
-    if !is_alive(pin, process_id) {
-        return Err(peer_exited(process_id));
-    }
+    // Without a pidfd the pin is read again: a PID that changed hands during the reads above
+    // shows as another start time or PID version.
+    still_pinned(tokens, pin, process_id)?;
     Ok(info)
 }
 
@@ -293,12 +479,166 @@ fn peer_process_id(socket: BorrowedFd<'_>) -> io::Result<u32> {
     })
 }
 
+impl TokenReader for KernelTokens {
+    /// `getsockopt(SOL_LOCAL, LOCAL_PEERTOKEN)`: the kernel finds the process that holds the
+    /// PID the peer socket last used and returns that task's audit token.
+    fn peer_token(&self, socket: BorrowedFd<'_>) -> io::Result<AuditToken> {
+        let mut buffer = [0u8; AUDIT_TOKEN_BYTES];
+        let mut length = libc::socklen_t::try_from(buffer.len()).unwrap_or(32);
+        // SAFETY: `buffer` is writable for `length` bytes, which is what LOCAL_PEERTOKEN
+        // fills (an `audit_token_t`), and `length` is updated to the bytes written; the fd is
+        // borrowed for the call.
+        let result = unsafe {
+            libc::getsockopt(
+                socket.as_raw_fd(),
+                libc::SOL_LOCAL,
+                libc::LOCAL_PEERTOKEN,
+                buffer.as_mut_ptr().cast(),
+                &raw mut length,
+            )
+        };
+        if result != 0 {
+            let error = io::Error::last_os_error();
+            return Err(io::Error::new(
+                error.kind(),
+                format!(
+                    "(LOCAL_PEERTOKEN): expected the audit token of a connected peer | \
+                     received: {error}"
+                ),
+            ));
+        }
+        let written = usize::try_from(length).ok().and_then(|length| buffer.get(..length));
+        AuditToken::from_bytes(written.unwrap_or_default())
+    }
+
+    fn live_token(&self, process_id: u32) -> io::Result<AuditToken> {
+        NamePort::of_process(process_id)?.audit_token(process_id)
+    }
+}
+
+/// The port name of this task. It is a name the task always holds and nothing is released
+/// for it.
+fn own_task() -> libc::mach_port_t {
+    // SAFETY: `mach_task_self_` is set by libSystem before `main` and never changes.
+    unsafe { mach_task_self_ }
+}
+
+/// A send right to a process's task name port, released when dropped.
+///
+/// The name port is the least privileged of a task's ports: it names the task for
+/// `task_info` and grants nothing else, which is why the kernel hands it to the same user
+/// without an entitlement. It is a reference to the task, not to the PID, so reading the
+/// token through it never describes a process that took over the PID later: once the task
+/// ends, `task_info` fails.
+struct NamePort(libc::mach_port_t);
+
+impl NamePort {
+    fn of_process(process_id: u32) -> io::Result<NamePort> {
+        let pid = pid_of(process_id)?;
+        let mut port: libc::mach_port_t = MACH_PORT_NULL;
+        let own_task = own_task();
+        // SAFETY: `port` is writable for one port name and lives for the call. On success
+        // the kernel adds a send right to this task's port namespace and writes its name
+        // there; `NamePort` owns that right from here on. On failure it writes
+        // MACH_PORT_NULL and no right was made.
+        let status = unsafe { task_name_for_pid(own_task, pid, &raw mut port) };
+        if status != KERN_SUCCESS || port == MACH_PORT_NULL {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!(
+                    "(task_name_for_pid of PID {process_id}): expected a task name port | \
+                     received: {} (the kernel returns it for a PID nobody holds and for a \
+                     refused caller alike)",
+                    kern_return_name(status)
+                ),
+            ));
+        }
+        Ok(NamePort(port))
+    }
+
+    /// `task_info(TASK_AUDIT_TOKEN)` on the name port: the token of the task as it is now.
+    fn audit_token(&self, process_id: u32) -> io::Result<AuditToken> {
+        let mut words = [0u32; AUDIT_TOKEN_WORDS];
+        // TASK_AUDIT_TOKEN_COUNT: the words of an `audit_token_t`.
+        let mut count = libc::mach_msg_type_number_t::try_from(AUDIT_TOKEN_WORDS).unwrap_or(8);
+        // SAFETY: `words` is writable for `count` natural_t (u32) values, which is what
+        // TASK_AUDIT_TOKEN fills, and `count` is updated to the values written. The name port
+        // is a right this struct owns for the call; `task_info` keeps no reference to it or
+        // to `words`. `integer_t` is a signed int of the same size as `u32`.
+        let status = unsafe {
+            libc::task_info(self.0, TASK_AUDIT_TOKEN, words.as_mut_ptr().cast(), &raw mut count)
+        };
+        if status != KERN_SUCCESS || usize::try_from(count) != Ok(AUDIT_TOKEN_WORDS) {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                format!(
+                    "(task_info TASK_AUDIT_TOKEN of PID {process_id}): expected \
+                     {AUDIT_TOKEN_WORDS} words | received: {} with {count} words (the task \
+                     has ended if it is KERN_INVALID_ARGUMENT)",
+                    kern_return_name(status)
+                ),
+            ));
+        }
+        Ok(AuditToken::from_words(words))
+    }
+}
+
+impl Drop for NamePort {
+    fn drop(&mut self) {
+        let own_task = own_task();
+        // SAFETY: the name is a send right this struct got from `task_name_for_pid` and has
+        // not released; this drops that one user reference, once. A failure has nothing to
+        // recover (the name was already invalid), so the status is not used.
+        let _status = unsafe { mach_port_deallocate(own_task, self.0) };
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::test_support::{self, ConnectedChild};
+    use std::cell::Cell;
     use std::fs;
     use std::os::unix::net::UnixListener;
+
+    /// A [`TokenReader`] that returns what a test sets: `None` is a read that fails.
+    struct FakeTokens {
+        peer: Option<AuditToken>,
+        live: Cell<Option<AuditToken>>,
+    }
+
+    impl FakeTokens {
+        fn new(peer: Option<AuditToken>, live: Option<AuditToken>) -> FakeTokens {
+            FakeTokens { peer, live: Cell::new(live) }
+        }
+    }
+
+    impl TokenReader for FakeTokens {
+        fn peer_token(&self, _socket: BorrowedFd<'_>) -> io::Result<AuditToken> {
+            self.peer.ok_or_else(|| io::Error::other("fake: no peer token"))
+        }
+
+        fn live_token(&self, _process_id: u32) -> io::Result<AuditToken> {
+            self.live.get().ok_or_else(|| io::Error::other("fake: no live token"))
+        }
+    }
+
+    fn token_of(process_id: u32, user_id: u32, version: u32) -> AuditToken {
+        AuditToken::from_words([0, user_id, 0, user_id, 0, process_id, 0, version])
+    }
+
+    fn this_user() -> u32 {
+        // SAFETY: geteuid has no preconditions and cannot fail.
+        unsafe { libc::geteuid() }
+    }
+
+    /// Why the live-token path was not taken, for the assertion that it was.
+    fn fallback_reason(pin: &Pin) -> String {
+        match &pin.version {
+            VersionPin::Pinned(version) => format!("pinned at pid-version {version}"),
+            VersionPin::Unavailable(reason) => format!("fell back to the start time: {reason}"),
+        }
+    }
 
     #[test]
     fn socket_pair_peer_is_this_process() {
@@ -310,6 +650,13 @@ mod tests {
         // SAFETY: getegid has no preconditions and cannot fail.
         assert_eq!(peer.group_id(), Some(unsafe { libc::getegid() }));
         assert!(peer.pin.start_time.is_some(), "expected a pinned start time | received: none");
+        let own_version = KernelTokens.live_token(std::process::id()).unwrap().process_id_version();
+        assert_eq!(
+            peer.pin.version,
+            VersionPin::Pinned(own_version),
+            "(pin): expected the live-token path | received: {}",
+            fallback_reason(&peer.pin)
+        );
         assert!(peer.is_alive());
 
         let info = peer.process().unwrap();
@@ -340,6 +687,18 @@ mod tests {
 
         let peer = Peer::of_unix_stream(&server_end).unwrap();
         assert_eq!(peer.process_id(), child.id());
+        let child_version = KernelTokens.live_token(child.id()).unwrap().process_id_version();
+        assert_eq!(
+            peer.pin.version,
+            VersionPin::Pinned(child_version),
+            "(pin): expected the live-token path | received: {}",
+            fallback_reason(&peer.pin)
+        );
+        assert_ne!(
+            child_version,
+            KernelTokens.live_token(std::process::id()).unwrap().process_id_version(),
+            "(pid version): expected the child to differ from its parent"
+        );
         assert!(peer.is_alive());
 
         let info = peer.process().unwrap();
@@ -358,12 +717,15 @@ mod tests {
     #[test]
     fn a_pin_with_another_start_time_is_a_reused_pid() {
         let process_id = std::process::id();
-        let pin = pin_peer(process_id);
+        let pin = pin_by_start_time(process_id, "test".to_owned());
         let start_time = pin.start_time.unwrap();
         assert!(is_alive(&pin, process_id));
         assert_eq!(describe_pinned(&pin, process_id).unwrap().process_id, process_id);
 
-        let other_process = Pin { start_time: Some(start_time + 1) };
+        let other_process = Pin {
+            start_time: Some(start_time + 1),
+            version: VersionPin::Unavailable(String::new()),
+        };
         assert!(!is_alive(&other_process, process_id));
         let error = describe_pinned(&other_process, process_id).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::NotFound);
@@ -375,16 +737,244 @@ mod tests {
 
     #[test]
     fn a_peer_that_was_gone_when_identified_is_dead_and_undescribed() {
-        let pin = Pin { start_time: None };
+        let pin = Pin { start_time: None, version: VersionPin::Unavailable(String::new()) };
         assert!(!is_alive(&pin, std::process::id()));
         let error = describe_pinned(&pin, std::process::id()).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::NotFound);
     }
 
     #[test]
-    fn the_pin_of_a_pid_nobody_holds_is_empty() {
+    fn the_pin_of_a_pid_nobody_holds_is_empty_and_says_why() {
         // Above the kernel's PID limit (99999), so no process has it.
-        assert!(pin_peer(2_000_000_000).start_time.is_none());
+        let pin = pin_by_start_time(2_000_000_000, "no peer token: why".to_owned());
+        assert!(pin.start_time.is_none());
+        assert_eq!(pin.version, VersionPin::Unavailable("no peer token: why".to_owned()));
+    }
+
+    /// A connected pair in this process, and the PID and user the kernel reports for it.
+    fn pair_and_ids() -> (UnixStream, UnixStream, u32, u32) {
+        let (server_end, client_end) = UnixStream::pair().unwrap();
+        (server_end, client_end, std::process::id(), this_user())
+    }
+
+    #[test]
+    fn a_token_for_another_pid_than_local_peerpid_is_refused() {
+        let (server_end, _client_end, process_id, user_id) = pair_and_ids();
+        let tokens = FakeTokens::new(Some(token_of(process_id + 1, user_id, 7)), None);
+        let error = identify(server_end.as_fd(), &tokens).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "(LOCAL_PEERTOKEN): expected a token for PID {process_id}, as LOCAL_PEERPID \
+                 reports | received: a token for PID {}",
+                process_id + 1
+            )
+        );
+    }
+
+    #[test]
+    fn a_token_for_another_uid_than_getpeereid_is_refused() {
+        let (server_end, _client_end, process_id, user_id) = pair_and_ids();
+        let tokens = FakeTokens::new(Some(token_of(process_id, user_id + 1, 7)), None);
+        let error = identify(server_end.as_fd(), &tokens).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "(LOCAL_PEERTOKEN): expected a token for effective UID {user_id}, as getpeereid \
+                 reports | received: a token for UID {} (PID {process_id})",
+                user_id + 1
+            )
+        );
+    }
+
+    #[test]
+    fn cross_check_accepts_a_token_that_agrees() {
+        assert!(cross_check(&token_of(10, 501, 3), 501, 10).is_ok());
+        assert!(cross_check(&token_of(10, 501, 3), 502, 10).is_err());
+        assert!(cross_check(&token_of(10, 501, 3), 501, 11).is_err());
+    }
+
+    #[test]
+    fn a_matching_token_pins_the_version_and_a_later_version_is_refused() {
+        let (server_end, _client_end, process_id, user_id) = pair_and_ids();
+        let token = token_of(process_id, user_id, 40);
+        let tokens = FakeTokens::new(Some(token), Some(token));
+        let peer = identify(server_end.as_fd(), &tokens).unwrap();
+        assert_eq!(peer.pin.version, VersionPin::Pinned(40));
+        assert!(peer.pin.start_time.is_some());
+        still_pinned(&tokens, &peer.pin, process_id).unwrap();
+        assert_eq!(
+            describe_pinned_with(&tokens, &peer.pin, process_id).unwrap().process_id,
+            process_id
+        );
+
+        // The same PID at the next version: a reused PID, or the peer executed a program.
+        tokens.live.set(Some(token_of(process_id, user_id, 41)));
+        let error = still_pinned(&tokens, &peer.pin, process_id).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::NotFound);
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "(peer process): expected PID {process_id} to keep pid-version 40 | received: a \
+                 token for PID {process_id} at pid-version 41 (the PID was reused, or the peer \
+                 executed another program)"
+            )
+        );
+        let error = describe_pinned_with(&tokens, &peer.pin, process_id).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::NotFound);
+
+        // Another PID in the live token, at the pinned version.
+        tokens.live.set(Some(token_of(process_id + 1, user_id, 40)));
+        assert!(still_pinned(&tokens, &peer.pin, process_id).is_err());
+
+        // A task that ended: the name port or `task_info` fails.
+        tokens.live.set(None);
+        let error = still_pinned(&tokens, &peer.pin, process_id).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "(peer process): expected PID {process_id} to keep pid-version 40 | received: no \
+                 live token (fake: no live token)"
+            )
+        );
+    }
+
+    #[test]
+    fn a_live_token_of_another_version_at_pinning_is_a_peer_that_is_gone() {
+        let (server_end, _client_end, process_id, user_id) = pair_and_ids();
+        let tokens = FakeTokens::new(
+            Some(token_of(process_id, user_id, 40)),
+            Some(token_of(process_id, user_id, 41)),
+        );
+        let peer = identify(server_end.as_fd(), &tokens).unwrap();
+        assert_eq!(peer.pin.version, VersionPin::Pinned(40));
+        assert!(peer.pin.start_time.is_none(), "(start time): expected none | received: some");
+        assert!(!is_alive(&peer.pin, process_id));
+    }
+
+    #[test]
+    fn a_name_port_that_is_refused_falls_back_to_the_start_time() {
+        let (server_end, _client_end, process_id, user_id) = pair_and_ids();
+        let tokens = FakeTokens::new(Some(token_of(process_id, user_id, 40)), None);
+        let peer = identify(server_end.as_fd(), &tokens).unwrap();
+        assert_eq!(
+            peer.pin.version,
+            VersionPin::Unavailable("no live token: fake: no live token".to_owned())
+        );
+        assert!(peer.pin.start_time.is_some());
+        // The start time still pins: a live token is not consulted, and the peer is alive.
+        still_pinned(&tokens, &peer.pin, process_id).unwrap();
+        assert!(peer.is_alive());
+    }
+
+    #[test]
+    fn a_peer_token_that_cannot_be_read_falls_back_to_the_start_time() {
+        let (server_end, _client_end, _process_id, _user_id) = pair_and_ids();
+        let tokens = FakeTokens::new(None, None);
+        let peer = identify(server_end.as_fd(), &tokens).unwrap();
+        assert_eq!(
+            peer.pin.version,
+            VersionPin::Unavailable("no peer token: fake: no peer token".to_owned())
+        );
+        assert!(peer.pin.start_time.is_some());
+        assert!(peer.is_alive());
+    }
+
+    #[test]
+    fn the_kernel_token_of_a_socket_pair_is_this_process_and_equals_its_live_token() {
+        let (server_end, _client_end, process_id, user_id) = pair_and_ids();
+        let peer_token = KernelTokens.peer_token(server_end.as_fd()).unwrap();
+        let live_token = KernelTokens.live_token(process_id).unwrap();
+        assert_eq!(peer_token.process_id(), process_id);
+        assert_eq!(peer_token.effective_user_id(), user_id);
+        assert_eq!(live_token, peer_token, "(token): expected LOCAL_PEERTOKEN to equal task_info");
+    }
+
+    #[test]
+    fn a_listener_accepting_this_process_pins_the_live_token() {
+        let socket_path = std::env::temp_dir().join(test_support::unique_name("sock"));
+        let listener = UnixListener::bind(&socket_path).unwrap();
+        let _client = UnixStream::connect(&socket_path).unwrap();
+        let (server_end, _) = listener.accept().unwrap();
+        fs::remove_file(&socket_path).unwrap();
+
+        let peer = Peer::of_unix_stream(&server_end).unwrap();
+        assert_eq!(peer.process_id(), std::process::id());
+        assert!(
+            matches!(peer.pin.version, VersionPin::Pinned(_)),
+            "(pin): expected the live-token path | received: {}",
+            fallback_reason(&peer.pin)
+        );
+        assert!(peer.is_alive());
+    }
+
+    #[test]
+    fn a_listening_socket_has_no_peer_token_and_the_error_names_the_option() {
+        let socket_path = std::env::temp_dir().join(test_support::unique_name("sock"));
+        let listener = UnixListener::bind(&socket_path).unwrap();
+        fs::remove_file(&socket_path).unwrap();
+        let error = KernelTokens.peer_token(listener.as_fd()).unwrap_err();
+        assert!(
+            error.to_string().starts_with(
+                "(LOCAL_PEERTOKEN): expected the audit token of a connected peer | received: "
+            ),
+            "received: {error}"
+        );
+    }
+
+    #[test]
+    fn the_live_token_of_a_pid_nobody_holds_names_the_kern_return() {
+        let error = KernelTokens.live_token(2_000_000_000).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+        assert!(
+            error.to_string().starts_with(
+                "(task_name_for_pid of PID 2000000000): expected a task name port | received: \
+                 kern_return_t 5 (KERN_FAILURE)"
+            ),
+            "received: {error}"
+        );
+    }
+
+    #[test]
+    fn the_live_token_of_a_pid_a_pid_t_cannot_hold_is_refused_by_name() {
+        let error = KernelTokens.live_token(u32::MAX).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        assert!(error.to_string().contains(&u32::MAX.to_string()), "received: {error}");
+    }
+
+    #[test]
+    fn the_live_token_of_an_exited_child_is_an_error() {
+        let mut child = std::process::Command::new("/usr/bin/true").spawn().unwrap();
+        let process_id = child.id();
+        child.wait().unwrap();
+        let error = KernelTokens.live_token(process_id).unwrap_err();
+        assert!(error.to_string().contains(&format!("PID {process_id}")), "received: {error}");
+    }
+
+    #[test]
+    fn this_tasks_own_port_is_a_name_and_names_this_process() {
+        assert_ne!(own_task(), MACH_PORT_NULL);
+        // `task_info` on the own port is the audit token of this process.
+        let mut words = [0u32; AUDIT_TOKEN_WORDS];
+        let mut count = 8;
+        // SAFETY: `words` is writable for the 8 values TASK_AUDIT_TOKEN fills, and `count`
+        // says so; the own port is valid for the process's life.
+        let status = unsafe {
+            libc::task_info(own_task(), TASK_AUDIT_TOKEN, words.as_mut_ptr().cast(), &raw mut count)
+        };
+        assert_eq!(status, KERN_SUCCESS, "(task_info): {}", kern_return_name(status));
+        assert_eq!(AuditToken::from_words(words).process_id(), std::process::id());
+    }
+
+    #[test]
+    fn a_name_port_is_released_each_time_so_many_reads_succeed() {
+        // Every read adds a user reference to this task's own name port, and a task holds at
+        // most 65 535; a read that did not release its reference would stop working here.
+        for _ in 0..70_000 {
+            KernelTokens.live_token(std::process::id()).unwrap();
+        }
     }
 
     #[test]

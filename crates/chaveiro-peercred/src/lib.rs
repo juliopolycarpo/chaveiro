@@ -13,9 +13,17 @@
 //! - Linux: `SO_PEERCRED` for the PID, UID and GID, and a pidfd from `SO_PEERPIDFD`
 //!   (kernel 6.5 or later). On older kernels the start time read from `/proc/<pid>/stat`
 //!   at accept time stands in for the pidfd.
-//! - macOS: `getpeereid` for the UID and GID and `LOCAL_PEERPID` for the PID. There is no
-//!   pidfd, so the start time from `proc_pidinfo` read at accept time is the pin; the
-//!   window between `connect` and that read is the part it does not cover.
+//! - macOS: `getpeereid` for the UID and GID, `LOCAL_PEERPID` for the PID, and the peer's
+//!   audit token (`LOCAL_PEERTOKEN`), which must agree with both or the peer is refused.
+//!   There is no pidfd, so the pin is the token's PID version, compared at accept time and on
+//!   every later read with the live token of that PID (`task_name_for_pid`, then
+//!   `task_info`), plus the start time from `proc_pidinfo`. Where the kernel refuses the
+//!   task name port, the start time alone pins, as before. The kernel reads the token of
+//!   whichever process holds the PID when the option is read, not at `connect`, so a peer
+//!   that exited and whose PID went to another process of the same user before that read is
+//!   still taken for the new one, and a peer that executes another program after it is
+//!   identified is refused. Two processes that share the descriptor are told apart only by
+//!   which used it last.
 //! - Windows: `GetNamedPipeClientProcessId`, then a process handle opened immediately.
 //!   Windows does not reuse a PID while a handle to its process is open.
 //!
@@ -53,6 +61,8 @@ mod linux;
 mod macos;
 // Parsers of what the system returns are built on every host in tests, so their layout is
 // checked without a machine of the kind that produces it.
+#[cfg(any(target_os = "macos", test))]
+mod audit_token;
 #[cfg(any(target_os = "macos", test))]
 mod proc_args;
 #[cfg(any(target_os = "linux", test))]
@@ -97,8 +107,9 @@ impl Peer {
     /// # Errors
     ///
     /// Fails if the socket has no peer credentials, if the peer's PID is not visible in this
-    /// PID namespace, and with [`io::ErrorKind::Unsupported`] on Unixes other than Linux and
-    /// macOS.
+    /// PID namespace, on macOS with [`io::ErrorKind::InvalidData`] if the peer's audit token
+    /// names another PID or user than `LOCAL_PEERPID` and `getpeereid` do, and with
+    /// [`io::ErrorKind::Unsupported`] on Unixes other than Linux and macOS.
     #[cfg(unix)]
     pub fn of_unix_stream(stream: &std::os::unix::net::UnixStream) -> io::Result<Peer> {
         sys::peer_of_unix_stream(stream)

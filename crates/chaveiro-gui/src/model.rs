@@ -1241,13 +1241,13 @@ impl AppModel {
         if self.write_block(Some(item), false).is_some() {
             return;
         }
-        let taking_kinds = self.takes_kinds();
+        let (kinds, order) = (self.takes_kinds(), self.takes_order());
         if item.item_type == VaultItemType::Login {
-            self.login_editor =
-                LoginEditor::edit(item).map(|editor| editor.taking_kinds(taking_kinds));
+            self.login_editor = LoginEditor::edit(item)
+                .map(|editor| editor.taking_kinds(kinds).taking_order(order));
         } else {
             self.item_editor =
-                ItemEditor::edit(item).map(|editor| editor.taking_kinds(taking_kinds));
+                ItemEditor::edit(item).map(|editor| editor.taking_kinds(kinds).taking_order(order));
         }
     }
 
@@ -1290,6 +1290,12 @@ impl AppModel {
         LoginEdit::row(what, index).map(|edit| self.edit_login(edit)).unwrap_or_default()
     }
 
+    /// The window's `form-move(what, index, down)`: a custom field of whichever form is
+    /// open, one place down or up.
+    pub fn form_move(&mut self, what: &str, index: i32, down: bool) -> Vec<Effect> {
+        self.edit_custom(CustomEdit::moved(what, index, down))
+    }
+
     /// A change to the custom fields of whichever form is open.
     fn edit_custom(&mut self, edit: Option<CustomEdit>) -> Vec<Effect> {
         let Some(edit) = edit else { return Vec::new() };
@@ -1321,6 +1327,11 @@ impl AppModel {
     /// The agent takes a kind for a written custom field, a checkbox included.
     fn takes_kinds(&self) -> bool {
         self.capable(capability::FIELD_KIND) == Some(true)
+    }
+
+    /// The agent takes a new order of an item's custom fields.
+    fn takes_order(&self) -> bool {
+        self.capable(capability::FIELD_ORDER) == Some(true)
     }
 
     /// Takes in a change the user made in the form; one that asks for a generated

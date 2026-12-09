@@ -26,8 +26,60 @@ export component FormLine inherits LineEdit {
     }
 }
 
-// One custom field: its name, its value (or a checkbox's state), its kind, and Remove. A
-// field of the item says its kind under it; a new one offers the kinds the agent takes.
+// Up and down for one custom field. The rows stay where they are as the fields move
+// through them, so after a move the keyboard would sit on the button of the field that
+// took the old place; the row the field moved to takes it back instead, on the button
+// that moved it, or on the other one once that has nowhere left to go.
+component MoveButtons inherits HorizontalLayout {
+    in property <CustomRow> field;
+    in property <string> spoken-name;
+    in property <bool> enabled;
+    property <int> moved: root.field.moved;
+    callback move(bool);
+    spacing: Theme.gap-tight;
+
+    changed moved => {
+        if (root.moved > 0) {
+            if (root.field.moved-down) {
+                if (root.field.can-move-down) {
+                    down.focus();
+                } else {
+                    up.focus();
+                }
+            } else if (root.field.can-move-up) {
+                up.focus();
+            } else {
+                down.focus();
+            }
+        }
+    }
+
+    up := FlatButton {
+        icon: Icons.arrow-up;
+        label: "Move up";
+        show-label: false;
+        spoken: "Move \{root.spoken-name} up";
+        enabled: root.enabled && root.field.can-move-up;
+        clicked => {
+            root.move(false);
+        }
+    }
+
+    down := FlatButton {
+        icon: Icons.arrow-down;
+        label: "Move down";
+        show-label: false;
+        spoken: "Move \{root.spoken-name} down";
+        enabled: root.enabled && root.field.can-move-down;
+        clicked => {
+            root.move(true);
+        }
+    }
+}
+
+// One custom field: its name, its value (or a checkbox's state), its kind, up and down,
+// and Remove. A field of the item says its kind under it; a new one offers the kinds the
+// agent takes.
 component CustomLine inherits VerticalLayout {
     in property <CustomRow> field;
     in property <int> index;
@@ -50,7 +102,8 @@ component CustomLine inherits VerticalLayout {
         }
 
         if !root.field.checkbox: FormLine {
-            horizontal-stretch: 2;
+            // With the arrows beside it, an even share keeps a name readable at 800 px.
+            horizontal-stretch: root.field.movable ? 1 : 2;
             text: root.field.value;
             // A linked field shows another one and holds nothing to type.
             enabled: root.enabled && !root.field.read-only;
@@ -59,6 +112,15 @@ component CustomLine inherits VerticalLayout {
             accessible-label: root.field.name == "" ? "Value of custom field \{root.index + 1}" : "Value of \{root.field.name}";
             edited(text) => {
                 Actions.form-text("custom-value", root.index, text);
+            }
+        }
+
+        if root.field.movable: MoveButtons {
+            field: root.field;
+            spoken-name: root.field.name == "" ? "custom field \{root.index + 1}" : root.field.name;
+            enabled: root.enabled;
+            move(down) => {
+                Actions.form-move("custom", root.index, down);
             }
         }
 

@@ -1154,6 +1154,8 @@ struct TypedWrite {
     fields: Vec<VaultCustomField>,
     /// The custom fields an edit removes, by name.
     remove_fields: Vec<String>,
+    /// The order an edit puts the custom fields in, by name.
+    field_order: Option<Vec<String>>,
     /// What changes, as the request's `touched` names it.
     touched: Vec<String>,
 }
@@ -1190,6 +1192,7 @@ impl TypedWrite {
             values: Self::values([("notes", note.notes.as_ref().map(SecretText::expose))]),
             fields: note.fields.clone(),
             remove_fields: Vec::new(),
+            field_order: None,
             touched: Vec::new(),
         }
     }
@@ -1202,6 +1205,7 @@ impl TypedWrite {
             values: Self::values([("notes", changes.notes.as_ref().map(SecretText::expose))]),
             fields: changes.fields.clone(),
             remove_fields: changes.remove_fields.clone(),
+            field_order: changes.field_order.clone(),
             touched: changes.touched(),
         }
     }
@@ -1237,6 +1241,7 @@ impl TypedWrite {
             ]),
             fields: card.fields.clone(),
             remove_fields: Vec::new(),
+            field_order: None,
             touched: Vec::new(),
         }
     }
@@ -1257,6 +1262,7 @@ impl TypedWrite {
             ]),
             fields: changes.fields.clone(),
             remove_fields: changes.remove_fields.clone(),
+            field_order: changes.field_order.clone(),
             touched: changes.touched(),
         }
     }
@@ -1279,6 +1285,7 @@ impl TypedWrite {
             values: Self::identity_values(&identity.identity, identity.notes.as_ref()),
             fields: identity.fields.clone(),
             remove_fields: Vec::new(),
+            field_order: None,
             touched: Vec::new(),
         }
     }
@@ -1291,28 +1298,119 @@ impl TypedWrite {
             values: Self::identity_values(&changes.identity, changes.notes.as_ref()),
             fields: changes.fields.clone(),
             remove_fields: changes.remove_fields.clone(),
+            field_order: changes.field_order.clone(),
             touched: changes.touched(),
         }
     }
 }
 
-/// Keeps the custom fields an edit writes and removes: their values in `secrets`, and their
-/// names and kinds in `listed`. A field of the item keeps its kind; a new one takes the
-/// asked one, after the others.
+/// What a write asks of the custom fields: those it sets, those it removes, and their new
+/// order.
+struct CustomChanges<'w> {
+    fields: &'w [VaultCustomField],
+    remove_fields: &'w [String],
+    order: Option<&'w [String]>,
+}
+
+impl<'w> CustomChanges<'w> {
+    /// What `wanted` asks of the custom fields; `None` for a write that has none.
+    fn of(wanted: &'w FixtureWrite<'_>) -> Option<Self> {
+        match wanted {
+            FixtureWrite::Create(login) => {
+                Some(Self { fields: &login.fields, remove_fields: &[], order: None })
+            }
+            FixtureWrite::Edit { changes, .. } => Some(Self {
+                fields: &changes.fields,
+                remove_fields: &changes.remove_fields,
+                order: changes.field_order.as_deref(),
+            }),
+            FixtureWrite::CreateTyped(write) | FixtureWrite::EditTyped { write, .. } => {
+                Some(Self {
+                    fields: &write.fields,
+                    remove_fields: &write.remove_fields,
+                    order: write.field_order.as_deref(),
+                })
+            }
+            FixtureWrite::Trash { .. } | FixtureWrite::Restore { .. } | FixtureWrite::NewKey(_) => {
+                None
+            }
+        }
+    }
+
+    /// The names of `listed` once the fields are set and removed, before any new order: a
+    /// field of the item keeps its place, and a new one goes after the others.
+    fn names_after(&self, listed: &[VaultFieldSummary]) -> Vec<String> {
+        let mut names: Vec<String> = listed
+            .iter()
+            .filter(|field| {
+                field.kind == VaultFieldKind::Linked || !self.remove_fields.contains(&field.name)
+            })
+            .map(|field| field.name.clone())
+            .collect();
+        for field in self.fields {
+            if !names.contains(&field.name) {
+                names.push(field.name.clone());
+            }
+        }
+        names
+    }
+}
+
+/// Refuses, as the agent does before its dialog, an order that does not name each custom
+/// field of `item` once the edit is made.
+fn check_field_order(
+    wanted: &FixtureWrite<'_>,
+    item: Option<&VaultItem>,
+) -> Result<(), DaemonError> {
+    let Some(changes) = CustomChanges::of(wanted) else { return Ok(()) };
+    let Some(order) = changes.order else { return Ok(()) };
+    let listed = item.and_then(|item| item.custom_fields.as_deref()).unwrap_or_default();
+    let mut after = changes.names_after(listed);
+    let mut asked = order.to_vec();
+    after.sort_unstable();
+    asked.sort_unstable();
+    if after == asked {
+        return Ok(());
+    }
+    Err(refusal_for(
+        ErrorCode::Failed,
+        "invalid-item",
+        format!(
+            "(custom field order): expected the names of the custom fields after the edit, each once, in their new order: {after:?} | received: {order:?}"
+        ),
+    ))
+}
+
+/// Keeps the custom fields a write sets and removes: their values in `secrets`, and their
+/// names and kinds in `listed`, in the asked order. A field of the item keeps its kind; a
+/// new one takes the asked one, after the others. [`check_field_order`] has checked the
+/// order.
 fn write_custom_fields(
     listed: &mut Vec<VaultFieldSummary>,
     secrets: &mut HashMap<String, String>,
-    fields: &[VaultCustomField],
-    remove_fields: &[String],
+    changes: &CustomChanges<'_>,
 ) {
-    for name in remove_fields {
+    for name in changes.remove_fields {
         secrets.remove(name);
     }
-    listed.retain(|field| !remove_fields.contains(&field.name));
-    for field in fields {
+    listed.retain(|field| {
+        field.kind == VaultFieldKind::Linked || !changes.remove_fields.contains(&field.name)
+    });
+    for field in changes.fields {
         secrets.insert(field.name.clone(), field.value.expose().to_owned());
         if !listed.iter().any(|held| held.name == field.name) {
             listed.push(VaultFieldSummary { name: field.name.clone(), kind: written_kind(field) });
+        }
+    }
+    if let Some(order) = changes.order {
+        // For each name in turn, the first field of that name not placed yet.
+        let mut left: Vec<Option<VaultFieldSummary>> = listed.drain(..).map(Some).collect();
+        for name in order {
+            let found =
+                left.iter_mut().find(|field| field.as_ref().is_some_and(|f| f.name == *name));
+            if let Some(field) = found.and_then(Option::take) {
+                listed.push(field);
+            }
         }
     }
 }
@@ -1525,14 +1623,7 @@ fn check_checkboxes(
     wanted: &FixtureWrite<'_>,
     item: Option<&VaultItem>,
 ) -> Result<(), DaemonError> {
-    let fields = match wanted {
-        FixtureWrite::Create(login) => &login.fields,
-        FixtureWrite::Edit { changes, .. } => &changes.fields,
-        FixtureWrite::CreateTyped(write) | FixtureWrite::EditTyped { write, .. } => &write.fields,
-        FixtureWrite::Trash { .. } | FixtureWrite::Restore { .. } | FixtureWrite::NewKey(_) => {
-            return Ok(());
-        }
-    };
+    let Some(CustomChanges { fields, .. }) = CustomChanges::of(wanted) else { return Ok(()) };
     let listed = item.and_then(|item| item.custom_fields.as_ref());
     for field in fields {
         let held = listed
@@ -1825,6 +1916,7 @@ impl FixtureDaemon {
             FixtureWrite::NewKey(key) => return self.create_key(key, withdrawal),
         };
         check_checkboxes(wanted, found.as_ref())?;
+        check_field_order(wanted, found.as_ref())?;
         let name = match (new_name, &found) {
             (Some((name, _)), _) => name.to_owned(),
             (None, Some(item)) => item.name.clone(),
@@ -1932,12 +2024,13 @@ impl FixtureDaemon {
                         if let Some(favorite) = changes.favorite {
                             held.favorite = favorite;
                         }
-                        write_custom_fields(
-                            held.custom_fields.get_or_insert_with(Vec::new),
-                            &mut secrets,
-                            &changes.fields,
-                            &changes.remove_fields,
-                        );
+                        if let Some(custom) = CustomChanges::of(wanted) {
+                            write_custom_fields(
+                                held.custom_fields.get_or_insert_with(Vec::new),
+                                &mut secrets,
+                                &custom,
+                            );
+                        }
                         held.filled_fields = Some(listed_fields(held, &secrets));
                         name.clone_from(&held.name);
                     }
@@ -1972,7 +2065,9 @@ impl FixtureDaemon {
                         .cloned()
                         .collect();
                     let mut custom = Vec::new();
-                    write_custom_fields(&mut custom, &mut values, &write.fields, &[]);
+                    if let Some(changes) = CustomChanges::of(wanted) {
+                        write_custom_fields(&mut custom, &mut values, &changes);
+                    }
                     let mut item = VaultItem {
                         id: id.clone(),
                         name: name.clone(),
@@ -2017,12 +2112,13 @@ impl FixtureDaemon {
                         if let Some(subtitle) = typed_subtitle(held.item_type, &values) {
                             held.subtitle = Some(subtitle);
                         }
-                        write_custom_fields(
-                            held.custom_fields.get_or_insert_with(Vec::new),
-                            &mut values,
-                            &write.fields,
-                            &write.remove_fields,
-                        );
+                        if let Some(custom) = CustomChanges::of(wanted) {
+                            write_custom_fields(
+                                held.custom_fields.get_or_insert_with(Vec::new),
+                                &mut values,
+                                &custom,
+                            );
+                        }
                         held.filled_fields = Some(filled_with_custom(held, &values));
                         list_plain_fields(held, &values);
                         name.clone_from(&held.name);
@@ -3526,6 +3622,73 @@ mod tests {
             refusal_of(daemon.call(&Request::VaultEditNote { item: made.item_id, changes }));
         assert_eq!(refusal.reason.as_deref(), Some("wrong-type"), "{}", refusal.message);
         assert!(refusal.message.contains("expected a secure note item"), "{}", refusal.message);
+    }
+
+    #[test]
+    fn a_notes_custom_fields_are_kept_reordered_and_a_misfit_order_refused() {
+        let daemon = writable(&[]);
+        let note = VaultNote {
+            name: "Alarm".into(),
+            fields: vec![
+                VaultCustomField::of_kind(
+                    "zone".into(),
+                    SecretText::new("3".into()),
+                    VaultFieldKind::Text,
+                ),
+                VaultCustomField::of_kind(
+                    "code".into(),
+                    SecretText::new("1234".into()),
+                    VaultFieldKind::Hidden,
+                ),
+            ],
+            ..VaultNote::default()
+        };
+        let made = written(daemon.call(&Request::VaultCreateNote { note }));
+        let names_of = |daemon: &FixtureDaemon| -> Vec<(String, VaultFieldKind)> {
+            let item = listed(daemon).into_iter().find(|item| item.id == made.item_id);
+            item.and_then(|item| item.custom_fields)
+                .unwrap_or_default()
+                .into_iter()
+                .map(|field| (field.name, field.kind))
+                .collect()
+        };
+        assert_eq!(
+            names_of(&daemon),
+            [
+                ("zone".to_owned(), VaultFieldKind::Text),
+                ("code".to_owned(), VaultFieldKind::Hidden)
+            ]
+        );
+
+        let changes = VaultNoteChanges {
+            remove_fields: vec!["zone".into()],
+            fields: vec![VaultCustomField::of_kind(
+                "panel".into(),
+                SecretText::new("hall".into()),
+                VaultFieldKind::Text,
+            )],
+            field_order: Some(vec!["panel".into(), "code".into()]),
+            ..VaultNoteChanges::default()
+        };
+        written(daemon.call(&Request::VaultEditNote { item: made.item_id.clone(), changes }));
+        let names: Vec<String> = names_of(&daemon).into_iter().map(|(name, _)| name).collect();
+        assert_eq!(names, ["panel", "code"], "(edited note): expected the asked order");
+
+        let misfit = VaultNoteChanges {
+            field_order: Some(vec!["code".into()]),
+            ..VaultNoteChanges::default()
+        };
+        let refusal = refusal_of(
+            daemon.call(&Request::VaultEditNote { item: made.item_id.clone(), changes: misfit }),
+        );
+        assert_eq!(refusal.reason.as_deref(), Some("invalid-item"), "{}", refusal.message);
+        assert!(
+            refusal.message.contains("expected the names of the custom fields"),
+            "{}",
+            refusal.message
+        );
+        let names: Vec<String> = names_of(&daemon).into_iter().map(|(name, _)| name).collect();
+        assert_eq!(names, ["panel", "code"], "(refused order): expected nothing changed");
     }
 
     #[test]

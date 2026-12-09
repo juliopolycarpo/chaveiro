@@ -390,6 +390,14 @@ impl LoginEditor {
         self
     }
 
+    /// The same form, letting the custom fields of an edit move when `taken`: the agent
+    /// takes a new order of them.
+    #[must_use]
+    pub fn taking_order(mut self, taken: bool) -> Self {
+        self.custom = std::mem::take(&mut self.custom).taking_order(taken);
+        self
+    }
+
     /// The form of an edit of `item`, filled with what the list says of it, or `None` for
     /// an item that is not a login.
     #[must_use]
@@ -584,7 +592,7 @@ impl LoginEditor {
             uris: (uris != original.uris).then_some(uris),
             fields: self.custom.written(),
             remove_fields: self.custom.removed(),
-            field_order: None,
+            field_order: self.custom.order(),
             favorite: (self.favorite != original.favorite).then_some(self.favorite),
         }
     }
@@ -755,6 +763,7 @@ pub(crate) fn changes_words(touched: &[String]) -> String {
             "address1" => "address line 1".to_owned(),
             "address2" => "address line 2".to_owned(),
             "address3" => "address line 3".to_owned(),
+            "field_order" => "custom field order".to_owned(),
             // first_name, passport_number and the like read as words with spaces.
             other => other.replace('_', " "),
         })

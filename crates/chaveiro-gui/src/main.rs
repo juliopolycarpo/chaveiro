@@ -318,6 +318,9 @@ fn connect_login_actions(actions: &Actions<'_>) {
     actions.on_form_remove(move |what, index| {
         with_shell(|shell| shell.update(|model, _| model.form_row(&what, Some(index))));
     });
+    actions.on_form_move(move |what, index, down| {
+        with_shell(|shell| shell.update(|model, _| model.form_move(&what, index, down)));
+    });
     actions.on_form_clear(move |what| edit(SecretSlot::named(&what).map(LoginEdit::ClearSecret)));
     actions.on_generator_length(move |length| {
         edit(u32::try_from(length).ok().map(LoginEdit::GeneratorLength));
@@ -1407,6 +1410,11 @@ impl CustomFieldRows {
                             Rc::clone(states) as Rc<dyn Model<Data = ui::Choice>>
                         ),
                         read_only: field.read_only,
+                        movable: field.movable,
+                        can_move_up: field.can_move_up,
+                        can_move_down: field.can_move_down,
+                        moved: i32::try_from(field.moved).unwrap_or(i32::MAX),
+                        moved_down: field.moved_down,
                     }
                 })
                 .collect()

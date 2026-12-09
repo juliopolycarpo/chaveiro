@@ -9,6 +9,11 @@
 //! kind (Text, Hidden, or Checkbox from an agent that takes kinds) and a value. A linked
 //! field, or one of a kind the window does not know, is listed only.
 //!
+//! The fields can be moved up and down. A new item is written in the order shown. An edit
+//! sends the order only when it differs from the one the agent would make, and only to an
+//! agent that lists [`chaveiro_proto::capability::FIELD_ORDER`]: an older one would save
+//! the rest and drop the order, so with it the fields do not move.
+//!
 //! What is typed is held in [`Zeroizing`] buffers and wiped when the form goes.
 
 use std::fmt;
@@ -37,6 +42,10 @@ pub enum CustomEdit {
     Add,
     /// Removes the field at this index.
     Remove(usize),
+    /// Moves the field at this index one place up.
+    Up(usize),
+    /// Moves the field at this index one place down.
+    Down(usize),
 }
 
 impl fmt::Debug for CustomEdit {
@@ -49,6 +58,8 @@ impl fmt::Debug for CustomEdit {
             Self::Check(index, choice) => write!(f, "Check({index}, {choice})"),
             Self::Add => f.write_str("Add"),
             Self::Remove(index) => write!(f, "Remove({index})"),
+            Self::Up(index) => write!(f, "Up({index})"),
+            Self::Down(index) => write!(f, "Down({index})"),
         }
     }
 }
@@ -90,6 +101,13 @@ impl CustomEdit {
             None => Some(Self::Add),
             Some(index) => usize::try_from(index).ok().map(Self::Remove),
         }
+    }
+
+    /// The edit of the window's `form-move("custom", index, down)`.
+    #[must_use]
+    pub fn moved(what: &str, index: i32, down: bool) -> Option<Self> {
+        let index = usize::try_from(index).ok().filter(|_| what == "custom")?;
+        Some(if down { Self::Down(index) } else { Self::Up(index) })
     }
 }
 
@@ -207,6 +225,17 @@ pub struct CustomFieldView {
     pub states: Vec<ChoiceView>,
     /// Listed only: the value cannot be typed here.
     pub read_only: bool,
+    /// The fields can be moved: the form offers the buttons.
+    pub movable: bool,
+    /// It can go up: it is not the first.
+    pub can_move_up: bool,
+    /// It can go down: it is not the last.
+    pub can_move_down: bool,
+    /// The number of the move that put it here, when the last change moved it; 0 otherwise.
+    /// A new number tells the window to give the keyboard back to the button that moved it.
+    pub moved: u32,
+    /// That move took it down.
+    pub moved_down: bool,
 }
 
 impl fmt::Debug for CustomFieldView {
@@ -216,6 +245,7 @@ impl fmt::Debug for CustomFieldView {
             .field("name", &self.name)
             .field("kind_label", &self.kind_label)
             .field("read_only", &self.read_only)
+            .field("moved", &self.moved)
             .finish_non_exhaustive()
     }
 }
@@ -226,8 +256,18 @@ pub(crate) struct CustomFields {
     drafts: Vec<CustomDraft>,
     /// Fields of the item the user removed, by name.
     removed: Vec<String>,
+    /// For an edit, the item's fields as listed, by name, each marked when it is linked;
+    /// `None` for a new item.
+    listed: Option<Vec<(String, bool)>>,
     /// The agent takes a kind for a written field: a new one may be a checkbox.
     kinds_taken: bool,
+    /// The agent takes a new order of an item's fields.
+    order_taken: bool,
+    /// How many moves the form has made, to number the next one.
+    moves: u32,
+    /// The index the last change moved a field to, and whether down; `None` once another
+    /// change follows.
+    last_move: Option<(usize, bool)>,
 }
 
 impl CustomFields {
@@ -237,7 +277,7 @@ impl CustomFields {
         let filled = |name: &str| {
             item.filled_fields.as_ref().is_none_or(|filled| filled.iter().any(|held| held == name))
         };
-        let drafts = match &item.custom_fields {
+        let drafts: Vec<CustomDraft> = match &item.custom_fields {
             // Every field with its kind, filled or not.
             Some(listed) => listed
                 .iter()
@@ -260,13 +300,39 @@ impl CustomFields {
                     .collect()
             }
         };
-        Self { drafts, ..Self::default() }
+        let listed = drafts
+            .iter()
+            .map(|field| {
+                (field.name.clone(), field.kind == DraftKind::ReadOnly(VaultFieldKind::Linked))
+            })
+            .collect();
+        Self { drafts, listed: Some(listed), ..Self::default() }
     }
 
     /// The same fields, offering a checkbox for a new field when the agent takes kinds.
     /// An older agent would write a checkbox as text.
     pub(crate) fn taking_kinds(self, taken: bool) -> Self {
         Self { kinds_taken: taken, ..self }
+    }
+
+    /// The same fields, movable in an edit when the agent takes a new order.
+    pub(crate) fn taking_order(self, taken: bool) -> Self {
+        Self { order_taken: taken, ..self }
+    }
+
+    /// The fields can be moved: always for a new item, whose fields are written in the
+    /// order shown, and in an edit when the agent takes the order.
+    fn movable(&self) -> bool {
+        self.listed.is_none() || self.order_taken
+    }
+
+    /// Swaps the fields at `from` and `to`, when both are there and they can move.
+    fn swap(&mut self, from: usize, to: usize) {
+        if self.movable() && from < self.drafts.len() && to < self.drafts.len() {
+            self.drafts.swap(from, to);
+            self.moves += 1;
+            self.last_move = Some((to, to > from));
+        }
     }
 
     /// The kinds a new field may take with this agent.
@@ -276,7 +342,16 @@ impl CustomFields {
 
     /// Takes in what the user changed.
     pub(crate) fn apply(&mut self, edit: CustomEdit) {
+        // Only the move just made hands the keyboard back: after any other change, the rows
+        // that shift under a removal must not take it.
+        self.last_move = None;
         match edit {
+            CustomEdit::Up(index) => {
+                if let Some(above) = index.checked_sub(1) {
+                    self.swap(index, above);
+                }
+            }
+            CustomEdit::Down(index) => self.swap(index, index + 1),
             CustomEdit::Name(index, name) => {
                 if let Some(field) = self.drafts.get_mut(index).filter(|field| !field.existing) {
                     field.name = name;
@@ -395,8 +470,53 @@ impl CustomFields {
         self.removed.clone()
     }
 
-    /// One field as the window shows it.
-    fn view(&self, field: &CustomDraft, waiting: bool) -> CustomFieldView {
+    /// The order an edit sends: the names of the item's fields once the edit is made, as
+    /// the form shows them. `None` for a new item, and when the agent would make that order
+    /// itself.
+    pub(crate) fn order(&self) -> Option<Vec<String>> {
+        let listed = self.listed.as_ref()?;
+        let written = self.written();
+        // The fields after the edit as the agent makes them: a removed name takes every
+        // field of that name but a linked one, and a written name no field of the item
+        // has goes at the end.
+        let mut natural: Vec<(&str, bool)> = listed
+            .iter()
+            .filter(|(name, linked)| *linked || !self.removed.contains(name))
+            .map(|(name, linked)| (name.as_str(), *linked))
+            .collect();
+        for field in &written {
+            if !natural.iter().any(|(name, linked)| !linked && *name == field.name) {
+                natural.push((&field.name, false));
+            }
+        }
+        let natural: Vec<&str> = natural.into_iter().map(|(name, _)| name).collect();
+        let shown: Vec<&str> = self
+            .drafts
+            .iter()
+            .filter(|field| {
+                if field.existing {
+                    // A field that shares a removed name goes with it.
+                    let linked = field.kind == DraftKind::ReadOnly(VaultFieldKind::Linked);
+                    linked || !self.removed.contains(&field.name)
+                } else {
+                    !field.name.trim().is_empty()
+                }
+            })
+            .map(|field| if field.existing { field.name.as_str() } else { field.name.trim() })
+            .collect();
+        if shown == natural {
+            return None;
+        }
+        let mut sorted_shown = shown.clone();
+        let mut sorted_natural = natural;
+        sorted_shown.sort_unstable();
+        sorted_natural.sort_unstable();
+        // Not the same fields: the agent would refuse the order, so the edit goes without.
+        (sorted_shown == sorted_natural).then(|| shown.into_iter().map(str::to_owned).collect())
+    }
+
+    /// One field as the window shows it, at `index`.
+    fn view(&self, index: usize, field: &CustomDraft, waiting: bool) -> CustomFieldView {
         let choice = |label: &str, selected: bool| ChoiceView {
             label: label.to_owned(),
             explanation: String::new(),
@@ -437,12 +557,24 @@ impl CustomFields {
                 Vec::new()
             },
             read_only: matches!(field.kind, DraftKind::ReadOnly(_)),
+            movable: self.movable(),
+            can_move_up: self.movable() && index > 0,
+            can_move_down: self.movable() && index + 1 < self.drafts.len(),
+            moved: match self.last_move {
+                Some((to, _)) if to == index => self.moves,
+                _ => 0,
+            },
+            moved_down: self.last_move.is_some_and(|(_, down)| down),
         }
     }
 
     /// The fields as the window shows them; nothing can be chosen while `waiting`.
     pub(crate) fn views(&self, waiting: bool) -> Vec<CustomFieldView> {
-        self.drafts.iter().map(|field| self.view(field, waiting)).collect()
+        self.drafts
+            .iter()
+            .enumerate()
+            .map(|(index, field)| self.view(index, field, waiting))
+            .collect()
     }
 }
 

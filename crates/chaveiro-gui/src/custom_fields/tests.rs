@@ -135,6 +135,120 @@ fn the_windows_callback_names_read_as_custom_edits() {
     assert_eq!(CustomEdit::row("custom", None), Some(CustomEdit::Add));
     assert_eq!(CustomEdit::row("custom", Some(2)), Some(CustomEdit::Remove(2)));
     assert_eq!(CustomEdit::row("uri", None), None);
+    assert_eq!(CustomEdit::moved("custom", 2, true), Some(CustomEdit::Down(2)));
+    assert_eq!(CustomEdit::moved("custom", 0, false), Some(CustomEdit::Up(0)));
+    assert_eq!(CustomEdit::moved("custom", -1, false), None);
+    assert_eq!(CustomEdit::moved("uri", 1, true), None);
+}
+
+/// Whether each field shows as movable, up then down.
+fn move_buttons(fields: &CustomFields) -> Vec<(bool, bool)> {
+    fields.views(false).iter().map(|field| (field.can_move_up, field.can_move_down)).collect()
+}
+
+#[test]
+fn fields_move_one_place_at_a_time_within_the_list() {
+    let mut fields = CustomFields::listed(&visa()).taking_order(true);
+    assert_eq!(move_buttons(&fields), [(false, true), (true, true), (true, false)]);
+
+    fields.apply(CustomEdit::Up(0));
+    fields.apply(CustomEdit::Down(2));
+    assert_eq!(names(&fields), ["PIN", "contactless", "number again"], "(past the ends)");
+
+    fields.apply(CustomEdit::Down(0));
+    fields.apply(CustomEdit::Up(2));
+
+    assert_eq!(names(&fields), ["contactless", "number again", "PIN"]);
+}
+
+#[test]
+fn an_edit_moves_fields_only_with_an_agent_that_takes_the_order() {
+    let mut older = CustomFields::listed(&visa()).taking_order(false);
+    older.apply(CustomEdit::Down(0));
+
+    assert_eq!(names(&older), ["PIN", "contactless", "number again"], "(older agent)");
+    assert!(older.views(false).iter().all(|field| !field.movable), "(older agent): no buttons");
+    // A new item is written in the order shown, whatever the agent.
+    let mut new = CustomFields::default();
+    new.apply(CustomEdit::Add);
+    new.apply(CustomEdit::Add);
+    assert!(new.views(false)[0].can_move_down, "(new item): expected the fields movable");
+}
+
+#[test]
+fn the_moved_field_is_marked_for_the_keyboard_until_the_next_change() {
+    let mut fields = CustomFields::listed(&visa()).taking_order(true);
+    fields.apply(CustomEdit::Down(0));
+    let first: Vec<(u32, bool)> =
+        fields.views(false).iter().map(|field| (field.moved, field.moved_down)).collect();
+    assert_eq!(first, [(0, true), (1, true), (0, true)], "(PIN moved to 1)");
+
+    fields.apply(CustomEdit::Up(1));
+    let second: Vec<u32> = fields.views(false).iter().map(|field| field.moved).collect();
+    assert_eq!(second, [2, 0, 0], "(PIN moved back): expected a new number on row 0");
+
+    fields.apply(CustomEdit::Value(0, "1".into()));
+    assert!(fields.views(false).iter().all(|field| field.moved == 0), "(typed): mark cleared");
+}
+
+#[test]
+fn an_edit_sends_an_order_only_when_it_differs_from_the_agents_own() {
+    let mut fields = CustomFields::listed(&visa()).taking_order(true);
+    fields.apply(CustomEdit::Add);
+    fields.apply(CustomEdit::Name(3, "bank".into()));
+    assert_eq!(fields.order(), None, "(new field last): the agent puts it there itself");
+
+    fields.apply(CustomEdit::Up(3));
+    fields.apply(CustomEdit::Up(2));
+    fields.apply(CustomEdit::Remove(0));
+
+    assert_eq!(fields.removed(), ["PIN"]);
+    assert_eq!(
+        fields.order(),
+        Some(["bank", "contactless", "number again"].map(str::to_owned).to_vec()),
+        "(bank moved up, PIN removed): expected the names after the edit"
+    );
+    // Moved back where the agent puts it, there is no order to send.
+    fields.apply(CustomEdit::Down(0));
+    fields.apply(CustomEdit::Down(1));
+    assert_eq!(fields.order(), None);
+}
+
+#[test]
+fn a_new_item_and_a_nameless_new_field_add_nothing_to_the_order() {
+    let mut new = CustomFields::default();
+    new.apply(CustomEdit::Add);
+    new.apply(CustomEdit::Name(0, "b".into()));
+    new.apply(CustomEdit::Add);
+    new.apply(CustomEdit::Name(1, "a".into()));
+    new.apply(CustomEdit::Up(1));
+    assert_eq!(new.order(), None, "(new item): written in the order shown");
+    let written: Vec<String> = new.written().into_iter().map(|field| field.name).collect();
+    assert_eq!(written, ["a", "b"]);
+
+    let mut edit = CustomFields::listed(&visa()).taking_order(true);
+    edit.apply(CustomEdit::Add);
+    edit.apply(CustomEdit::Up(3));
+    assert_eq!(edit.order(), None, "(nameless field): expected it left out, so no order");
+}
+
+#[test]
+fn two_fields_of_one_name_keep_their_order_and_go_together_when_one_is_removed() {
+    let item = VaultItem {
+        custom_fields: Some(vec![
+            VaultFieldSummary { name: "code".into(), kind: VaultFieldKind::Text },
+            VaultFieldSummary { name: "PIN".into(), kind: VaultFieldKind::Hidden },
+            VaultFieldSummary { name: "code".into(), kind: VaultFieldKind::Text },
+        ]),
+        ..visa()
+    };
+    let mut fields = CustomFields::listed(&item).taking_order(true);
+    fields.apply(CustomEdit::Up(1));
+    assert_eq!(fields.order(), Some(["PIN", "code", "code"].map(str::to_owned).to_vec()));
+
+    // The agent removes every field of a removed name: the other "code" goes too.
+    fields.apply(CustomEdit::Remove(1));
+    assert_eq!(fields.order(), None, "(only PIN left): nothing to order");
 }
 
 #[test]

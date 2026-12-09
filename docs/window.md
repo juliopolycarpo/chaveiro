@@ -120,6 +120,13 @@ changed or removed in the web vault. Two fields of one name the item already has
 they are; a new field needs a name no other field has. A new field is Text, Hidden or Checkbox; an agent older than
 field kinds offers only Text and Hidden.
 
+The arrows beside a custom field (Move up and Move down, to a screen reader, with the
+field's name) move it one place; after a move the keyboard stays on the arrow, beside the
+field that moved. A new item is saved with its fields in the order shown, and an edit
+sends the new order with the rest, named "custom field order" in the summary and in the
+dialog. A linked field moves too. An agent older than `vault-field-order` would save the
+edit and keep the old order, so with it an edit shows no arrows.
+
 Save hands the form to the agent, which asks in its dialog, as `chaveiro vault add` and
 `chaveiro vault edit` do: a click, or the master password, as `cli_gate` has it. While the
 dialog is up the form keeps what you typed, takes no change, and says "Approve in the
@@ -188,7 +195,8 @@ type a new value.
 
 Under the fields of its kind, each form has the login form's **Custom fields**, which work
 the same way: **Add a field**, a name, a kind and a value for a new one, a value or On and
-Off over "Unchanged" for one the item has, and the **×** to remove one. A linked field,
+Off over "Unchanged" for one the item has, the arrows to move one, and the **×** to remove
+one. A linked field,
 which another client can put on a card or an identity, is listed only.
 
 An agent that does not list a kind's requests leaves it out of the menu; one older than all

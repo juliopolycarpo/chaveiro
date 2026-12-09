@@ -2357,6 +2357,42 @@ fn the_custom_fields_of_a_card_are_edited_through_the_forms_callbacks_and_saved(
 }
 
 #[test]
+fn moving_an_identitys_custom_field_saves_the_new_order() {
+    let daemon = fixture_with(|_| {});
+    let (mut model, now) = writing_model(&daemon);
+    select_named(&mut model, "ana souza");
+    model.open_edit();
+    let form = item_form(&model, now);
+    assert!(
+        form.custom.iter().all(|field| field.movable),
+        "(agent lists vault-field-order): expected movable fields | received: {:?}",
+        form.custom
+    );
+
+    model.form_move("custom", 1, false);
+    let form = item_form(&model, now);
+    assert_eq!(form.summary, "Save changes to: custom field order.");
+
+    let effects = model.save_form();
+    let Job::WriteItem { what, .. } = the_job(&effects) else { panic!("expected a write") };
+    let Request::VaultEditIdentity { changes, .. } = what.request() else {
+        panic!(
+            "(identity edit): expected vault-edit-identity | received: {:?}",
+            what.request().name()
+        );
+    };
+    assert_eq!(changes.touched(), ["field_order"]);
+    assert_eq!(changes.field_order, Some(vec!["Blood type".to_owned(), "CPF".to_owned()]));
+    settle(&mut model, &daemon, effects, now);
+
+    select_named(&mut model, "ana souza");
+    model.open_edit();
+    let names: Vec<String> =
+        item_form(&model, now).custom.into_iter().map(|field| field.name).collect();
+    assert_eq!(names, ["Blood type", "CPF"], "(after save): expected the new order listed");
+}
+
+#[test]
 fn the_new_menu_offers_only_the_kinds_the_agent_creates() {
     let daemon = fixture_with(|_| {});
     let (model, now) = writing_model(&daemon);

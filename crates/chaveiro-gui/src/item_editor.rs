@@ -540,6 +540,14 @@ impl ItemEditor {
         self
     }
 
+    /// The same form, letting the custom fields of an edit move when `taken`: the agent
+    /// takes a new order of them.
+    #[must_use]
+    pub fn taking_order(mut self, taken: bool) -> Self {
+        self.custom = std::mem::take(&mut self.custom).taking_order(taken);
+        self
+    }
+
     /// The form of an edit of `item`, filled with what the list says of it, or `None` for
     /// an item of a type this form does not write.
     #[must_use]
@@ -753,14 +761,15 @@ impl ItemEditor {
         let notes = self.value_of("notes");
         let fields = self.custom.written();
         let remove_fields = self.custom.removed();
+        let field_order = self.custom.order();
         match self.kind {
             ItemKind::Note => TypedChanges::Note(VaultNoteChanges {
                 name,
                 notes,
                 fields,
                 remove_fields,
+                field_order,
                 favorite,
-                ..VaultNoteChanges::default()
             }),
             ItemKind::Card => TypedChanges::Card(VaultCardChanges {
                 name,
@@ -773,8 +782,8 @@ impl ItemEditor {
                 notes,
                 fields,
                 remove_fields,
+                field_order,
                 favorite,
-                ..VaultCardChanges::default()
             }),
             ItemKind::Identity => TypedChanges::Identity(VaultIdentityChanges {
                 name,
@@ -782,8 +791,8 @@ impl ItemEditor {
                 notes,
                 fields,
                 remove_fields,
+                field_order,
                 favorite,
-                ..VaultIdentityChanges::default()
             }),
         }
     }

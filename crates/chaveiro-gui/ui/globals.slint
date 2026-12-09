@@ -75,7 +75,7 @@ export struct ChangeLine {
     loosens: bool,
 }
 
-// One custom field of the login form.
+// One custom field of the open form: the login form or the item form.
 export struct CustomRow {
     name: string,
     // What was typed for it here; never the item's value.
@@ -94,6 +94,14 @@ export struct CustomRow {
     states: [Choice],
     // Listed only: a linked field, or a kind the window does not know.
     read-only: bool,
+    // The fields can be moved, and this one up or down.
+    movable: bool,
+    can-move-up: bool,
+    can-move-down: bool,
+    // The number of the move that just put it here; 0 for any other row. A new number
+    // gives the keyboard back to the button that moved it.
+    moved: int,
+    moved-down: bool,
 }
 
 // One field of the form of a note, a card or an identity.
@@ -408,6 +416,8 @@ export global Actions {
     // One more "uri" or "custom" row, or one less at an index.
     callback form-add(string);
     callback form-remove(string, int);
+    // Moves the "custom" row at an index one place down (true) or up (false).
+    callback form-move(string, int, bool);
     // Empties a secret the item holds: "password", "totp" or "notes".
     callback form-clear(string);
     callback generator-length(int);

@@ -252,7 +252,12 @@ impl Stream {
     }
 
     pub(super) fn peer_has_hung_up(&self) -> bool {
-        let mut poll = libc::pollfd { fd: self.stream.as_raw_fd(), events: 0, revents: 0 };
+        // Linux reports POLLHUP for a fully closed socket whatever is asked for. macOS's
+        // poll reports nothing for an empty request, and sets POLLHUP only on the
+        // direction asked about; the write direction is the one that ends when the peer
+        // closes, while a peer that only shut down its writing side leaves it open.
+        let events = if cfg!(target_os = "macos") { libc::POLLOUT } else { 0 };
+        let mut poll = libc::pollfd { fd: self.stream.as_raw_fd(), events, revents: 0 };
         // SAFETY: `poll` points to one valid pollfd for the duration of the call, and a
         // zero timeout returns at once.
         let ready = unsafe { libc::poll(&raw mut poll, 1, 0) };
@@ -516,7 +521,11 @@ mod tests {
         remove(&endpoint);
     }
 
+    // macOS does not make a connect to a full queue wait: with `listen(fd, 0)` it keeps
+    // accepting connections, and a connect past the limit is refused at once, so there is
+    // no wait for the timeout to bound. Linux's blocking connect is what these two cover.
     #[test]
+    #[cfg(not(target_os = "macos"))]
     fn a_listener_whose_queue_stays_full_times_out_after_the_wait() {
         let endpoint = unique_endpoint("full-queue");
         let listener = Listener::bind(&endpoint).unwrap();
@@ -549,6 +558,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(not(target_os = "macos"))]
     fn a_plain_socket_connect_gives_up_on_a_full_queue_and_names_the_socket() {
         let endpoint = unique_endpoint("plain-full-queue");
         let listener = Listener::bind(&endpoint).unwrap();

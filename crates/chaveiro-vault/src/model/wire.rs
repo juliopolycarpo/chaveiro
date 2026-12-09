@@ -70,6 +70,10 @@ pub(crate) struct Profile {
     pub(crate) organizations: Vec<OrganizationWire>,
 }
 
+/// The account keys of the sync profile. The server also sends the public key and the
+/// verifying key in plain, unsigned fields (`publicKey`, `verifyingKey`). They are not
+/// read on purpose: the client trusts only the signed public key and the verifying key it
+/// derives from the signing key, both checked at unlock, and has no use for the copies.
 #[derive(Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct AccountKeys {

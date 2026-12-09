@@ -74,7 +74,8 @@ chaveiro vault list git
 chaveiro vault get GitHub totp
 ```
 
-or in a window, with search as you type and the SSH keys beside them:
+or in a window, with search as you type, new and edited logins, and the SSH keys beside
+them:
 
 ```sh
 chaveiro-gui

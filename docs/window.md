@@ -80,6 +80,9 @@ item holds nothing in says "Not set" and has no buttons: the agent lists which f
 value, never the values. An agent too old to list them leaves every field its buttons, and
 says "Not set" when asked.
 
+**New login** (`Ctrl+N`) in the toolbar, and **Edit** (`Ctrl+E`) and the trash button
+beside a selected login, change the vault; see [Changing logins](#changing-logins).
+
 **SSH keys.** Every key the agent serves: its name, type and fingerprint, whether it lives in
 a key file or the vault, whether it is unlocked and for how long, what each use requires,
 and where requests may come from. Each key has buttons to copy its public key or
@@ -89,6 +92,60 @@ dialog, the window waits without a timeout of its own, and the card then shows h
 key stays unlocked. A key whose gate asks for its secret at every use, one whose `max_retain`
 is `never`, a file without a passphrase (`allow_unencrypted`, nothing to unlock), and a
 vault key (which unlocks with the vault) have none.
+
+## Changing logins
+
+**New login** opens a form in the item's place: name, user name, password, one-time code
+(TOTP, as a Base32 secret or an `otpauth://` URI), websites, notes, custom fields and
+favorite. Only the name is required. The password field hides what you type; the eye shows
+it. **Generate** (`Ctrl+G`) opens the generator under it: a length from 4 to 128 and the
+classes of characters, with "Avoid look-alikes" off by default. The agent makes the password
+(as `chaveiro vault generate` does), and each change of the rules asks it for a new one;
+**Again** asks for another with the same rules.
+
+**Edit** opens the same form on the selected login, filled with what the list already
+shows: name, user name, websites, favorite, and the names of its custom fields. Secrets are
+never fetched for it. The password, the code, the notes and each custom field's value say
+"Unchanged" when the item holds one, and keep the item's value unless you
+type a new one; **Remove** beside one empties it on save. The box at the bottom names what
+Save would change ("Save changes to: user name and password."), and Save stays off until
+something changed. Save sends only those fields: the agent edits the item and leaves
+everything else as it was, attachments, history and fields the window does not show
+included. A custom field the item already has keeps its name and its kind; a new one is
+text, or hidden text with "Hidden, like a password".
+
+Save hands the form to the agent, which asks in its dialog, as `chaveiro vault add` and
+`chaveiro vault edit` do: a click, or the master password, as `cli_gate` has it. While the
+dialog is up the form keeps what you typed, takes no change, and says "Approve in the
+chaveiro dialog to save…". `Escape` or **Withdraw** then hangs up the request, which closes
+the dialog; an approval given a moment before still stands, and the list shows it. Once
+saved, the form closes, the list reads the items again, and the new or edited login is
+selected.
+
+The trash button (`Delete` in an item's fields) moves the selected login to the trash; the
+web vault can restore it. The agent's dialog is the only confirmation. While it is up the
+item's place says what it waits for, with **Withdraw**. After the move the next item in the
+list is selected, or the one before it at the end of the list.
+
+When a change does not go through, the form stays open with what you typed and says why:
+
+- denied or dismissed in the dialog: "Not saved: denied in the dialog.";
+- changed on another device since the last sync: sync (`Ctrl+R`), then make the change again;
+- gone from the vault meanwhile: the list reads the items again;
+- the vault locked or logged out meanwhile: unlock, then save again.
+
+Some logins the agent will not change, such as one an organization owns or one with a linked
+field. The list does not say which, so the window learns it from the first refusal: Edit and
+the trash button then stay off on that login, with the agent's reason under its name. Only
+logins can be changed here; other kinds say so. An agent older than these requests does not
+offer them: the window asks it once per connection, with a throwaway generated password,
+and an older agent leaves New login, Edit and the trash button off with "This agent is older
+than the window and cannot change the vault. Restart it with the new version to create and
+edit logins here."
+
+The form keeps typed secrets in memory that is wiped when it closes, and clears them from
+the window's fields then. Closing the form, locking the vault and hiding the window in the
+tray all close it, unless its dialog is up.
 
 ## Editing a key's policy
 
@@ -240,6 +297,10 @@ fingerprints are not secrets and stay.
 | `Enter` / `Space` on a field | Copy it / show or hide it |
 | `Esc` | Back to the search; clear it |
 | `Ctrl+U`, `Ctrl+P`, `Ctrl+T` | Copy the user name, password, one-time code |
+| `Ctrl+N` / `Ctrl+E` | New login / edit the selected login |
+| `Delete` in the fields | Move the login to the trash, after the agent's dialog |
+| `Enter` / `Esc` in the login form | Save / cancel; while the dialog is up, `Esc` withdraws |
+| `Ctrl+G` in the login form | Open or close the password generator |
 | `Ctrl+R` | Sync; in Activity, read the log again |
 | `Ctrl+L` | Lock the vault |
 | `Ctrl+1`, `Ctrl+2`, `Ctrl+3` | Vault, SSH keys, Activity |
@@ -299,7 +360,7 @@ state:
 
 | Fixture | What it shows |
 | --- | --- |
-| `vault` | An unlocked vault of 42 items of every kind, in folders, six SSH keys, and an audit log of 43 records over four days |
+| `vault` | An unlocked vault of 43 items of every kind, in folders, six SSH keys, and an audit log of 43 records over four days. Writes work; "Acme shared admin" is refused and "Hetzner Cloud" conflicts |
 | `locked`, `logged-out` | The vault locked; no account on the device and no email configured |
 | `sync-problem` | A sync that fails, and a key file the agent cannot read |
 | `absent` | No agent |
@@ -307,6 +368,7 @@ state:
 | `no-vault` | An agent without a vault or keys, and without a way to show its dialog; its audit log is empty |
 | `large` | 5,000 items and 5,000 audit records |
 | `policy-denied` | The `vault` fixture whose policy dialog is denied |
+| `write-denied` | The `vault` fixture whose first write dialog is denied |
 
 The fixture plays the agent's part, dialogs included: an unlock or a field behind a
 confirmation takes a moment, as a click in the dialog would. Its audit log is moved in time

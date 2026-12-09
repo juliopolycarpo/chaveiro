@@ -638,10 +638,11 @@ fn every_screen_renders_on_every_fixture() {
             let window = FixtureWindow::open(&display, &directory)?;
             let mut found = window.walk(&steps)?;
             if name == "vault" {
-                // Before the New menu: once it has been open, keys typed here no longer
-                // reach a form this window opens.
-                found.extend(window.typed_value_moves_with_its_field()?);
+                // The typing check follows the New menu on purpose: keys must reach a form
+                // this window opens after the menu has been opened and closed, as they do
+                // in the real window (checked by hand on the vault fixture).
                 found.extend(window.new_menu_by_keyboard()?);
+                found.extend(window.typed_value_moves_with_its_field()?);
             }
             Ok::<_, String>(found)
         }));

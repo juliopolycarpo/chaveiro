@@ -232,8 +232,10 @@ fn a_new_item_and_a_nameless_new_field_add_nothing_to_the_order() {
     assert_eq!(edit.order(), None, "(nameless field): expected it left out, so no order");
 }
 
+/// The agent addresses fields by name: it refuses to set or remove a name two fields
+/// share, and places fields of one name in the order they have among themselves.
 #[test]
-fn two_fields_of_one_name_keep_their_order_and_go_together_when_one_is_removed() {
+fn two_fields_of_one_name_keep_their_order_and_are_not_edited_apart() {
     let item = VaultItem {
         custom_fields: Some(vec![
             VaultFieldSummary { name: "code".into(), kind: VaultFieldKind::Text },
@@ -245,10 +247,23 @@ fn two_fields_of_one_name_keep_their_order_and_go_together_when_one_is_removed()
     let mut fields = CustomFields::listed(&item).taking_order(true);
     fields.apply(CustomEdit::Up(1));
     assert_eq!(fields.order(), Some(["PIN", "code", "code"].map(str::to_owned).to_vec()));
+    // Side by side, the two cannot swap: the agent would keep them as they are.
+    assert_eq!(move_buttons(&fields), [(false, true), (true, false), (false, false)]);
+    fields.apply(CustomEdit::Down(1));
+    assert_eq!(names(&fields), ["PIN", "code", "code"], "(code past code)");
+    assert!(fields.problems().is_empty(), "(moved): {:?}", fields.problems());
 
-    // The agent removes every field of a removed name: the other "code" goes too.
-    fields.apply(CustomEdit::Remove(1));
-    assert_eq!(fields.order(), None, "(only PIN left): nothing to order");
+    fields.apply(CustomEdit::Value(1, "x".into()));
+    fields.apply(CustomEdit::Remove(2));
+    assert_eq!(
+        fields.problems(),
+        [
+            "(custom field 2): expected a name one custom field has | received: 2 fields \
+             named \"code\"; change them in the web vault",
+            "(removed custom field \"code\"): expected a name one custom field has | received: \
+             2 fields named \"code\"; change them in the web vault",
+        ]
+    );
 }
 
 #[test]

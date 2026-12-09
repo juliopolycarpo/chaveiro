@@ -478,6 +478,11 @@ names one the item does not have, is refused before the dialog with the list of 
 fields. An agent older than the option would save the rest of the edit and keep the old
 order, so the command refuses to send it there; restart the agent.
 
+`--field`, `--hidden-field` and `--remove-field` name a field by its name, so a name two
+fields of the item share does not say which one: such an edit is refused before the
+dialog, with the name and how many fields have it. Change those fields in the web vault.
+`--field-order` still places them, in the order they have among themselves.
+
 ```console
 $ chaveiro vault edit Visa --type card --field bank=Example --field-order bank --field-order PIN
 Approve the change in the chaveiro dialog.

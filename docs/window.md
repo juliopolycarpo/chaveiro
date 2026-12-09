@@ -116,8 +116,10 @@ something changed. Save sends only those fields: the agent edits the item and le
 everything else as it was, attachments, history and fields the window does not show
 included. A custom field the item already has keeps its name and its kind: a checkbox
 offers Unchanged, On and Off instead of a value, and a linked field is listed only, to be
-changed or removed in the web vault. Two fields of one name the item already has stay as
-they are; a new field needs a name no other field has. A new field is Text, Hidden or Checkbox; an agent older than
+changed or removed in the web vault. The agent finds a field by its name, so two fields
+of one name the item already has are changed or removed in the web vault too: a change
+to one shows as a problem and keeps Save off, and a move keeps the two in their order. A new
+field needs a name no other field has. A new field is Text, Hidden or Checkbox; an agent older than
 field kinds offers only Text and Hidden.
 
 The arrows beside a custom field (Move up and Move down, to a screen reader, with the

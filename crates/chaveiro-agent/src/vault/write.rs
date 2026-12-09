@@ -1772,6 +1772,21 @@ fn check_changes(item: &VaultItem, changes: Changes<'_>) -> Result<(), Refusal> 
             ),
         ));
     }
+    // An edit names a field, so a name two fields that hold a value share does not say
+    // which one: a removal would take both and a value go to the first.
+    let asked = fields.iter().map(|field| &field.name).chain(remove_fields);
+    for asked in asked {
+        let count = known.iter().filter(|known| **known == asked.as_str()).count();
+        if count > 1 {
+            return Err(Refusal::new(
+                "invalid-item",
+                format!(
+                    "(vault edit {name:?} field {asked:?}): expected a name one custom field \
+                     has | received: {count} fields named {asked:?}; change them in the web vault"
+                ),
+            ));
+        }
+    }
     if let Some(order) = changes.field_order() {
         let after = names_after_edit(&item.custom_fields, fields, remove_fields);
         let Some(ordered) = in_named_order(after.clone(), order, String::as_str) else {
@@ -3048,6 +3063,51 @@ mod tests {
             matches!(refusal(linked), Err(("invalid-item", ref message)) if message.contains("a linked field")),
             "(linked field on a note): expected the login's refusal"
         );
+    }
+
+    /// Fields are addressed by name, so a name two fields share does not say which one to
+    /// change: removing it took both, and setting it the first. Such an edit is refused
+    /// before the dialog; an order still places fields of one name among themselves.
+    #[test]
+    fn an_edit_of_a_name_two_custom_fields_share_is_refused_before_asking() {
+        let mut item = crate::vault::tests::login_item("login-1", "Bank");
+        item.custom_fields = vec![
+            summary("PIN", FieldKind::Hidden),
+            summary("site", FieldKind::Text),
+            summary("PIN", FieldKind::Hidden),
+            summary("user", FieldKind::Text),
+            summary("user", FieldKind::Linked),
+        ];
+        let refusal = |changes: VaultLoginChanges| {
+            check_changes(&item, Changes::Login(&changes))
+                .map_err(|refusal| (refusal.reason, refusal.error.message))
+        };
+        let shared = Err((
+            "invalid-item",
+            "(vault edit \"Bank\" field \"PIN\"): expected a name one custom field has | \
+             received: 2 fields named \"PIN\"; change them in the web vault"
+                .to_owned(),
+        ));
+
+        let removed =
+            VaultLoginChanges { remove_fields: names(&["PIN"]), ..VaultLoginChanges::default() };
+        assert_eq!(refusal(removed), shared, "(removal of a shared name)");
+        let set = VaultLoginChanges {
+            fields: vec![field("PIN", "4321", None)],
+            ..VaultLoginChanges::default()
+        };
+        assert_eq!(refusal(set), shared, "(value of a shared name)");
+        // A linked field holds no value, so it shares no name with the one that does.
+        let unique = VaultLoginChanges {
+            fields: vec![field("user", "ana", None)],
+            ..VaultLoginChanges::default()
+        };
+        assert_eq!(refusal(unique), Ok(()), "(name one field with a value has)");
+        let ordered = VaultLoginChanges {
+            field_order: Some(names(&["site", "PIN", "PIN", "user", "user"])),
+            ..VaultLoginChanges::default()
+        };
+        assert_eq!(refusal(ordered), Ok(()), "(order of fields that share a name)");
     }
 
     #[test]

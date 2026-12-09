@@ -326,9 +326,19 @@ impl CustomFields {
         self.listed.is_none() || self.order_taken
     }
 
+    /// Whether the fields at `one` and `other` can trade places: both are there, and they
+    /// are not two fields of the item with one name. The agent places fields of one name
+    /// in the order they have among themselves, so it would not swap those.
+    fn swappable(&self, one: usize, other: usize) -> bool {
+        match (self.drafts.get(one), self.drafts.get(other)) {
+            (Some(one), Some(other)) => !(one.existing && other.existing && one.name == other.name),
+            _ => false,
+        }
+    }
+
     /// Swaps the fields at `from` and `to`, when both are there and they can move.
     fn swap(&mut self, from: usize, to: usize) {
-        if self.movable() && from < self.drafts.len() && to < self.drafts.len() {
+        if self.movable() && self.swappable(from, to) {
             self.drafts.swap(from, to);
             self.moves += 1;
             self.last_move = Some((to, to > from));
@@ -432,9 +442,32 @@ impl CustomFields {
                     "(custom field {}): expected a name of its own | received: {name:?}, already used",
                     index + 1
                 ));
+            } else if field.existing && field.changed() {
+                problems.extend(self.shared(&format!("custom field {}", index + 1), &field.name));
             }
         }
+        for name in &self.removed {
+            problems.extend(self.shared(&format!("removed custom field {name:?}"), name));
+        }
         problems
+    }
+
+    /// The problem with changing the field of the item named `name`, called `subject`,
+    /// when other fields of the item that hold a value share that name. The agent names a
+    /// field to change by its name, so it refuses one that does not say which field.
+    fn shared(&self, subject: &str, name: &str) -> Option<String> {
+        let count = self
+            .listed
+            .iter()
+            .flatten()
+            .filter(|(listed, linked)| !linked && listed == name)
+            .count();
+        (count > 1).then(|| {
+            format!(
+                "({subject}): expected a name one custom field has | received: {count} fields \
+                 named {name:?}; change them in the web vault"
+            )
+        })
     }
 
     /// The fields a save writes: new ones with a name, and existing ones given a new value.
@@ -558,8 +591,9 @@ impl CustomFields {
             },
             read_only: matches!(field.kind, DraftKind::ReadOnly(_)),
             movable: self.movable(),
-            can_move_up: self.movable() && index > 0,
-            can_move_down: self.movable() && index + 1 < self.drafts.len(),
+            can_move_up: self.movable()
+                && index.checked_sub(1).is_some_and(|above| self.swappable(index, above)),
+            can_move_down: self.movable() && self.swappable(index, index + 1),
             moved: match self.last_move {
                 Some((to, _)) if to == index => self.moves,
                 _ => 0,

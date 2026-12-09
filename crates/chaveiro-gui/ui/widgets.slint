@@ -31,6 +31,8 @@ export global Icons {
     out property <image> pencil: @image-url("icons/pencil.svg");
     out property <image> trash: @image-url("icons/trash.svg");
     out property <image> dice: @image-url("icons/dice.svg");
+    out property <image> chevron-down: @image-url("icons/chevron-down.svg");
+    out property <image> restore: @image-url("icons/restore.svg");
 
     // The icon of an item kind.
     public pure function of-kind(kind: Kind) -> image {
@@ -86,6 +88,8 @@ export component FlatButton inherits Rectangle {
     callback clicked();
 
     height: 30px;
+    // So the keyboard can be handed back to the button, as a menu it opened closes.
+    forward-focus: key-focus;
     border-radius: 6px;
     border-width: key-focus.has-focus ? 2px : 0px;
     border-color: Theme.focus-ring;

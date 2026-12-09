@@ -8,12 +8,14 @@ import { Theme } from "@chaveiro/theme.slint";
 import { Actions, App, FieldRow, ItemRow, Look, Screen, Tone } from "globals.slint";
 import { Badge, FlatButton, Icons, StatePanel, Tones } from "widgets.slint";
 import { LoginForm } from "login.slint";
+import { ItemForm } from "item.slint";
 
 // State the window's parts share without the host: requests to put the keyboard in the
-// search field, with text typed elsewhere to add to it.
+// search field, with text typed elsewhere to add to it, and to open the New menu.
 export global UiState {
     in-out property <int> search-requests;
     in-out property <string> pending-text;
+    in-out property <int> new-menu-requests;
 }
 
 component ItemListRow inherits Rectangle {
@@ -285,8 +287,8 @@ component FieldLine inherits Rectangle {
 }
 
 // The selected item: its kind, name and fields. With the keyboard, arrows move between
-// fields, Enter copies, Space shows or hides, Delete moves a login to the trash, and
-// Escape goes back to the search.
+// fields, Enter copies, Space shows or hides, Delete moves the item to the trash, and
+// Escape goes back to the search. In the trash, Enter restores the item.
 component DetailPane inherits Rectangle {
     callback back();
     in-out property <int> active-field;
@@ -306,7 +308,7 @@ component DetailPane inherits Rectangle {
                 root.active-field = min(App.fields.length - 1, root.active-field + 1);
                 return accept;
             }
-            if (event.text == Key.Return) {
+            if (event.text == Key.Return && !App.trash-shown) {
                 Actions.field(root.active-field, false);
                 return accept;
             }
@@ -320,7 +322,13 @@ component DetailPane inherits Rectangle {
             }
             // The agent's dialog asks before anything moves.
             if (event.text == Key.Delete && App.can-trash) {
-                Actions.trash-login();
+                Actions.trash-item();
+                return accept;
+            }
+            // In the trash, the item has no fields: Enter brings it back, and the dialog
+            // asks first.
+            if (event.text == Key.Return && App.can-restore) {
+                Actions.restore-item();
                 return accept;
             }
             reject
@@ -363,8 +371,25 @@ component DetailPane inherits Rectangle {
                         }
                     }
 
+                    // In the trash, Restore. The agent's dialog confirms it, and shows an SSH
+                    // key's policy: no second question here.
+                    if App.trash-shown: VerticalLayout {
+                        alignment: center;
+                        FlatButton {
+                            icon: Icons.restore;
+                            label: "Restore";
+                            hint: "Ctrl+Shift+R";
+                            show-label: true;
+                            enabled: App.can-restore;
+                            spoken: "Restore \{App.detail-name} from the trash";
+                            clicked => {
+                                Actions.restore-item();
+                            }
+                        }
+                    }
+
                     // Edit and Trash. The agent's dialog confirms a trash: no second question here.
-                    VerticalLayout {
+                    if !App.trash-shown: VerticalLayout {
                         alignment: center;
                         HorizontalLayout {
                             spacing: Theme.gap-tight;
@@ -375,7 +400,7 @@ component DetailPane inherits Rectangle {
                                 enabled: App.can-edit;
                                 spoken: "Edit \{App.detail-name}";
                                 clicked => {
-                                    Actions.edit-login();
+                                    Actions.edit-item();
                                 }
                             }
                             FlatButton {
@@ -386,7 +411,7 @@ component DetailPane inherits Rectangle {
                                 enabled: App.can-trash;
                                 spoken: "Move \{App.detail-name} to the trash";
                                 clicked => {
-                                    Actions.trash-login();
+                                    Actions.trash-item();
                                 }
                             }
                         }
@@ -427,7 +452,8 @@ component DetailPane inherits Rectangle {
                     accessible-role: text;
                 }
 
-                Rectangle {
+                // A trashed item lists no fields: the agent reads none from the trash.
+                if App.fields.length > 0: Rectangle {
                     border-radius: Theme.radius;
                     background: Theme.raised;
                     border-width: 1px;
@@ -456,6 +482,7 @@ component DetailPane inherits Rectangle {
 component UnlockedVault inherits VerticalLayout {
     in property <length> list-width;
     property <int> search-requests: UiState.search-requests;
+    property <int> new-menu-requests: UiState.new-menu-requests;
     property <int> selected-row: App.selected-row;
     property <bool> form-open: App.form-open;
 
@@ -478,6 +505,51 @@ component UnlockedVault inherits VerticalLayout {
             search.focus();
             search.select-all();
         }
+    }
+    // Ctrl+Shift+N, from the window's keys: the menu opens under its button.
+    changed new-menu-requests => {        if (App.can-create) {
+            new-menu.show();
+        }
+    }
+
+    // The entries of the New menu, in order: Login, Secure note, Card, Identity.
+    property <[{label: string, hint: string, enabled: bool}]> new-entries: [
+        { label: "Login", hint: "Ctrl+N", enabled: App.can-create },
+        { label: "Secure note", hint: "", enabled: App.can-create-note },
+        { label: "Card", hint: "", enabled: App.can-create-card },
+        { label: "Identity", hint: "", enabled: App.can-create-identity },
+    ];
+
+    pure function new-entry-enabled(index: int) -> bool {
+        return index == 0 ? App.can-create : index == 1 ? App.can-create-note : index == 2 ? App.can-create-card : index == 3 && App.can-create-identity;
+    }
+
+    // The enabled entry `step` (1 or -1) away from `from`, wrapping; `from` itself when no
+    // other is enabled. Slint has no loops, and the menu has four entries.
+    pure function new-entry-after(from: int, step: int) -> int {
+        let first = Math.mod(from + step + 4, 4);
+        let second = Math.mod(from + 2 * step + 8, 4);
+        let third = Math.mod(from + 3 * step + 12, 4);
+        return root.new-entry-enabled(first) ? first : root.new-entry-enabled(second) ? second : root.new-entry-enabled(third) ? third : from;
+    }
+
+    // Opens the form of entry `index`, when it is enabled, and closes the menu.
+    function choose-new-entry(index: int) {
+        if (!root.new-entry-enabled(index)) {
+            return;
+        }
+        new-menu.close();
+        if (index == 0) {
+            Actions.new-login();
+        } else {
+            Actions.new-item(index == 1 ? "note" : index == 2 ? "card" : "identity");
+        }
+    }
+
+    // Closes the menu without a choice, and gives the keyboard back to its button.
+    function dismiss-new-menu() {
+        new-menu.close();
+        more.focus();
     }
     changed selected-row => {
         if (root.selected-row >= 0) {
@@ -548,19 +620,143 @@ component UnlockedVault inherits VerticalLayout {
             }
         }
 
+        // New: a login at a click or Ctrl+N, and the other kinds from the menu beside it,
+        // which Ctrl+Shift+N opens too. Arrows and Enter choose in the menu.
         VerticalLayout {
             alignment: center;
-            FlatButton {
-                icon: Icons.plus;
-                label: "New login";
-                // At the window's narrowest, the icon alone leaves Lock in sight.
-                // The list's width follows the window's, and is no layout's output.
-                show-label: root.list-width > 260px;
-                spoken: "New login";
-                hint: "Ctrl+N";
-                enabled: App.can-create;
-                clicked => {
-                    Actions.new-login();
+            HorizontalLayout {
+                spacing: 0;
+
+                FlatButton {
+                    icon: Icons.plus;
+                    label: "New login";
+                    // At the window's narrowest, the icon alone leaves Lock in sight.
+                    // The list's width follows the window's, and is no layout's output.
+                    show-label: root.list-width > 260px;
+                    spoken: "New login";
+                    hint: "Ctrl+N";
+                    enabled: App.can-create;
+                    clicked => {
+                        Actions.new-login();
+                    }
+                }
+
+                // The arrow, and the menu it opens: drawn in the window's own colors, where
+                // a native menu would keep the system's.
+                Rectangle {
+                    more := FlatButton {
+                        icon: Icons.chevron-down;
+                        label: "More new items";
+                        show-label: false;
+                        spoken: "New: login, secure note, card or identity";
+                        enabled: App.can-create;
+                        clicked => {
+                            new-menu.show();
+                        }
+                    }
+
+                    new-menu := PopupWindow {
+                        // Under the arrow, its right edge on the arrow's: the arrow sits near
+                        // the window's right edge.
+                        x: more.width - self.width;
+                        y: more.height + 4px;
+                        width: 220px;
+                        close-policy: close-on-click-outside;
+
+                        Rectangle {
+                            border-radius: Theme.radius;
+                            background: Theme.raised;
+                            border-width: 1px;
+                            border-color: Theme.hairline;
+                            drop-shadow-blur: 16px;
+                            drop-shadow-color: #00000040;
+                        }
+
+                        // The keys of the menu: it takes the keyboard as it opens.
+                        menu-keys := FocusScope {
+                            // The highlighted entry; the first enabled one as the menu opens.
+                            property <int> current: root.new-entry-enabled(0) ? 0 : root.new-entry-after(0, 1);
+                            init => {
+                                self.focus();                            }
+                            key-pressed(event) => {                                if (event.text == Key.DownArrow) {
+                                    self.current = root.new-entry-after(self.current, 1);
+                                    return accept;
+                                }
+                                if (event.text == Key.UpArrow) {
+                                    self.current = root.new-entry-after(self.current, -1);
+                                    return accept;
+                                }
+                                if (event.text == Key.Home) {
+                                    self.current = root.new-entry-enabled(0) ? 0 : root.new-entry-after(0, 1);
+                                    return accept;
+                                }
+                                if (event.text == Key.End) {
+                                    self.current = root.new-entry-enabled(3) ? 3 : root.new-entry-after(3, -1);
+                                    return accept;
+                                }
+                                if (event.text == Key.Return || event.text == " ") {
+                                    root.choose-new-entry(self.current);
+                                    return accept;
+                                }
+                                if (event.text == Key.Escape || event.text == Key.Tab || event.text == Key.Backtab) {
+                                    root.dismiss-new-menu();
+                                    return accept;
+                                }
+                                // Nothing else reaches the window while the menu is open.
+                                accept
+                            }
+
+                            VerticalLayout {
+                                padding: 4px;
+                                spacing: 2px;
+                                // Qualified: `list` is also the item list's id here.
+                                accessible-role: AccessibleRole.list;
+                                accessible-label: "New item";
+
+                                for entry[index] in root.new-entries: Rectangle {
+                                    height: 30px;
+                                    border-radius: 4px;
+                                    background: !entry.enabled ? transparent : index == menu-keys.current || entry-touch.has-hover ? Theme.hover : transparent;
+                                    accessible-role: list-item;
+                                    accessible-label: entry.label;
+                                    accessible-enabled: entry.enabled;
+                                    accessible-item-selected: index == menu-keys.current;
+                                    accessible-action-default => {
+                                        root.choose-new-entry(index);
+                                    }
+
+                                    HorizontalLayout {
+                                        padding-left: 10px;
+                                        padding-right: 10px;
+                                        spacing: Theme.gap;
+
+                                        Text {
+                                            horizontal-stretch: 1;
+                                            text: entry.label;
+                                            color: entry.enabled ? Theme.text : Theme.faint;
+                                            font-size: Theme.secondary;
+                                            vertical-alignment: center;
+                                        }
+
+                                        if entry.hint != "": Text {
+                                            text: entry.hint;
+                                            color: Theme.faint;
+                                            font-size: Theme.caption;
+                                            vertical-alignment: center;
+                                        }
+                                    }
+
+                                    entry-touch := TouchArea {
+                                        enabled: entry.enabled;
+                                        mouse-cursor: entry.enabled ? pointer : default;
+                                        clicked => {
+                                            root.choose-new-entry(index);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -570,7 +766,8 @@ component UnlockedVault inherits VerticalLayout {
             FlatButton {
                 icon: Icons.sync;
                 label: App.syncing ? "Syncing" : "Sync";
-                hint: "Ctrl+R";
+                // At the window's narrowest the New menu's arrow takes the hints' room.
+                hint: root.list-width > 260px ? "Ctrl+R" : "";
                 enabled: !App.busy;
                 clicked => {
                     Actions.sync();
@@ -583,7 +780,7 @@ component UnlockedVault inherits VerticalLayout {
             FlatButton {
                 icon: Icons.vault;
                 label: "Lock";
-                hint: "Ctrl+L";
+                hint: root.list-width > 260px ? "Ctrl+L" : "";
                 enabled: !App.busy;
                 clicked => {
                     Actions.lock();
@@ -601,7 +798,7 @@ component UnlockedVault inherits VerticalLayout {
         height: 26px;
 
         Text {
-            text: (App.visible-count == App.item-count ? "\{App.item-count} items" : "\{App.visible-count} of \{App.item-count} items") + (App.sync-words == "" ? "" : " · \{App.sync-words}");
+            text: App.trash-shown ? (App.visible-count == App.item-count ? "\{App.item-count} in the trash" : "\{App.visible-count} of \{App.item-count} in the trash") : (App.visible-count == App.item-count ? "\{App.item-count} items" : "\{App.visible-count} of \{App.item-count} items") + (App.sync-words == "" ? "" : " · \{App.sync-words}");
             color: Theme.faint;
             font-size: Theme.caption;
             vertical-alignment: center;
@@ -681,7 +878,12 @@ component UnlockedVault inherits VerticalLayout {
                 }
             }
 
-            if App.form-open: LoginForm {
+            if App.form-open && !App.item-form-open: LoginForm {
+                width: parent.width;
+                height: parent.height;
+            }
+
+            if App.item-form-open: ItemForm {
                 width: parent.width;
                 height: parent.height;
             }

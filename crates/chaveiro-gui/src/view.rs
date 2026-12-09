@@ -10,6 +10,7 @@ use zeroize::Zeroize;
 
 use crate::activity::ActivityFilter;
 use crate::fields::FieldLook;
+use crate::item_editor::ItemEditorView;
 use crate::login_editor::LoginEditorView;
 use crate::model::{Section, VaultAction};
 
@@ -187,25 +188,34 @@ pub struct VaultView {
     pub notice: Option<(Tone, String)>,
     /// "synced 5m ago".
     pub sync_words: String,
-    /// How many items the vault has.
+    /// How many items the list holds: the vault's, or the trash's while it is shown.
     pub item_count: usize,
+    /// How many items the vault has, the trash aside, for the sidebar.
+    pub vault_item_count: usize,
     /// How many match the search.
     pub visible_count: usize,
     /// The selected row.
     pub selected_position: Option<usize>,
     /// The line shown where the list is empty.
     pub empty_text: String,
-    /// The choices of the folder filter, "All items" first; empty when the vault has no
-    /// folders and the filter is not shown.
+    /// The choices of the list's filter: "All items", each folder, then "Trash" when the
+    /// agent lists the trash; empty when there is nothing to choose and the filter is not
+    /// shown.
     pub folder_choices: Vec<String>,
     /// The chosen one, as an index of `folder_choices`.
     pub folder_choice: usize,
+    /// The list shows the trash in place of the vault's items.
+    pub trash_shown: bool,
+    /// The agent lists the trash and restores from it: the filter offers "Trash".
+    pub trash_offered: bool,
     /// The selected item.
     pub detail: Option<DetailView>,
     /// What the vault's write buttons offer.
     pub writes: WritesView,
     /// The login form, when it is open: it takes the detail's place.
     pub editor: Option<LoginEditorView>,
+    /// The form of a note, a card or an identity, when it is open, in the same place.
+    pub item_editor: Option<ItemEditorView>,
 }
 
 /// The buttons that write to the vault, and why one is off.
@@ -213,10 +223,15 @@ pub struct VaultView {
 pub struct WritesView {
     /// "New login" may open the form.
     pub can_create: bool,
+    /// The New menu may open the form of each [`crate::item_editor::ItemKind::ALL`], in
+    /// its order: the agent creates that kind.
+    pub can_create_kinds: [bool; 3],
     /// The selected item may be edited.
     pub can_edit: bool,
     /// The selected item may go to the trash.
     pub can_trash: bool,
+    /// The selected item of the trash may be restored.
+    pub can_restore: bool,
     /// Why the selected item cannot be changed here, or why nothing can; empty when it
     /// can. The detail shows it beside the disabled buttons.
     pub blocked: String,

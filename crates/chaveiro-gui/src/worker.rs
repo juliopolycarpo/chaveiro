@@ -17,8 +17,9 @@ use std::time::Duration;
 
 use chaveiro_proto::{
     DaemonStatus, ErrorCode, Event as DaemonEvent, PasswordRules, QUICK_ANSWER_WAIT, Request,
-    Response, SecretText, SshKey, SshKeyMaterial, SshKeyPolicy, VaultLogin, VaultLoginChanges,
-    VaultNewSshKey, VaultSshKeyPolicy,
+    Response, SecretText, SshKey, SshKeyMaterial, SshKeyPolicy, VaultCard, VaultCardChanges,
+    VaultIdentity, VaultIdentityChanges, VaultLogin, VaultLoginChanges, VaultNewSshKey, VaultNote,
+    VaultNoteChanges, VaultSshKeyPolicy,
 };
 
 use crate::activity::REQUESTED_RECORDS;
@@ -41,6 +42,8 @@ pub enum FieldPurpose {
 pub enum Job {
     /// The items of the vault.
     FetchItems,
+    /// The items in the vault's trash.
+    FetchTrash,
     /// A login; the daemon asks for the master password in its dialog.
     Login {
         /// The account; `None` takes the configured one.
@@ -95,15 +98,15 @@ pub enum Job {
         asked: u64,
     },
     /// A write to the vault; the daemon asks in its dialog first.
-    WriteLogin {
+    WriteItem {
         /// Which write of the window this is, to withdraw it and to match its answer.
         write: u64,
         /// What it writes.
-        what: LoginWrite,
+        what: ItemWrite,
     },
     /// A new SSH key item; the daemon asks in its dialog first.
     CreateSshKey {
-        /// Which write of the window this is, as for [`Job::WriteLogin`].
+        /// Which write of the window this is, as for [`Job::WriteItem`].
         write: u64,
         /// The key, boxed to keep every job small.
         key: Box<NewKeyJob>,
@@ -137,10 +140,10 @@ pub enum NewKeySource {
     },
 }
 
-/// What a [`Job::WriteLogin`] writes. The secrets of a new login or of an edit travel in
+/// What a [`Job::WriteItem`] writes. The secrets of a new login or of an edit travel in
 /// [`chaveiro_proto::SecretText`], wiped when the job goes.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum LoginWrite {
+pub enum ItemWrite {
     /// A new login.
     Create(Box<VaultLogin>),
     /// Changes to the login of this id.
@@ -150,11 +153,114 @@ pub enum LoginWrite {
         /// What changes.
         changes: Box<VaultLoginChanges>,
     },
-    /// Moves the login of this id to the trash.
+    /// A new note, card or identity.
+    CreateTyped(Box<TypedItem>),
+    /// Changes to the note, card or identity of this id.
+    EditTyped {
+        /// The item's full id.
+        item_id: String,
+        /// What changes.
+        changes: Box<TypedChanges>,
+    },
+    /// Moves the item of this id to the trash.
     Trash {
         /// The item's full id.
         item_id: String,
     },
+    /// Brings the trashed item of this id back.
+    Restore {
+        /// The item's full id.
+        item_id: String,
+    },
+}
+
+/// A new item of a type other than a login, as [`ItemWrite::CreateTyped`] sends it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[expect(
+    clippy::large_enum_variant,
+    reason = "ItemWrite boxes it whole, so the identity's size costs one allocation"
+)]
+pub enum TypedItem {
+    /// A secure note.
+    Note(VaultNote),
+    /// A payment card.
+    Card(VaultCard),
+    /// An identity.
+    Identity(VaultIdentity),
+}
+
+/// The changes of [`ItemWrite::EditTyped`], by the item's type.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[expect(
+    clippy::large_enum_variant,
+    reason = "ItemWrite boxes it whole, so the identity's size costs one allocation"
+)]
+pub enum TypedChanges {
+    /// To a secure note.
+    Note(VaultNoteChanges),
+    /// To a card.
+    Card(VaultCardChanges),
+    /// To an identity.
+    Identity(VaultIdentityChanges),
+}
+
+impl TypedChanges {
+    /// What the changes touch, as each type's `touched` names it; empty when nothing.
+    #[must_use]
+    pub fn touched(&self) -> Vec<String> {
+        match self {
+            Self::Note(changes) => changes.touched(),
+            Self::Card(changes) => changes.touched(),
+            Self::Identity(changes) => changes.touched(),
+        }
+    }
+}
+
+impl ItemWrite {
+    /// The request that carries the write out.
+    pub(crate) fn request(&self) -> Request {
+        match self {
+            Self::Create(login) => Request::VaultCreateLogin { login: (**login).clone() },
+            Self::Edit { item_id, changes } => {
+                Request::VaultEditLogin { item: item_id.clone(), changes: (**changes).clone() }
+            }
+            Self::CreateTyped(new) => match &**new {
+                TypedItem::Note(note) => Request::VaultCreateNote { note: note.clone() },
+                TypedItem::Card(card) => Request::VaultCreateCard { card: card.clone() },
+                TypedItem::Identity(identity) => {
+                    Request::VaultCreateIdentity { identity: identity.clone() }
+                }
+            },
+            Self::EditTyped { item_id, changes } => {
+                let item = item_id.clone();
+                match &**changes {
+                    TypedChanges::Note(changes) => {
+                        Request::VaultEditNote { item, changes: changes.clone() }
+                    }
+                    TypedChanges::Card(changes) => {
+                        Request::VaultEditCard { item, changes: changes.clone() }
+                    }
+                    TypedChanges::Identity(changes) => {
+                        Request::VaultEditIdentity { item, changes: changes.clone() }
+                    }
+                }
+            }
+            Self::Trash { item_id } => Request::VaultTrash { item: item_id.clone() },
+            Self::Restore { item_id } => Request::VaultRestore { item: item_id.clone() },
+        }
+    }
+
+    /// The id of the item the write is about; `None` for a create.
+    #[must_use]
+    pub fn item_id(&self) -> Option<&str> {
+        match self {
+            Self::Create(_) | Self::CreateTyped(_) => None,
+            Self::Edit { item_id, .. }
+            | Self::EditTyped { item_id, .. }
+            | Self::Trash { item_id }
+            | Self::Restore { item_id } => Some(item_id),
+        }
+    }
 }
 
 impl Job {
@@ -197,13 +303,8 @@ impl Job {
             Self::GeneratePassword { rules, .. } => {
                 Request::VaultGeneratePassword { rules: *rules }
             }
-            Self::WriteLogin { what, .. } => match what {
-                LoginWrite::Create(login) => Request::VaultCreateLogin { login: (**login).clone() },
-                LoginWrite::Edit { item_id, changes } => {
-                    Request::VaultEditLogin { item: item_id.clone(), changes: (**changes).clone() }
-                }
-                LoginWrite::Trash { item_id } => Request::VaultTrash { item: item_id.clone() },
-            },
+            Self::WriteItem { what, .. } => what.request(),
+            Self::FetchTrash => Request::VaultTrashed { search: None, prompt: false },
             // Not reached: `request` reads an import first.
             Self::CreateSshKey { key, .. } => generated_key_request(key),
         }
@@ -213,7 +314,7 @@ impl Job {
     #[must_use]
     pub const fn write_number(&self) -> Option<u64> {
         match self {
-            Self::WriteLogin { write, .. } | Self::CreateSshKey { write, .. } => Some(*write),
+            Self::WriteItem { write, .. } | Self::CreateSshKey { write, .. } => Some(*write),
             _ => None,
         }
     }
@@ -767,9 +868,9 @@ mod tests {
         let daemon: Arc<dyn Daemon> = Arc::clone(&fixture) as Arc<dyn Daemon>;
         let (sink, events) = channel_sink();
         let withdrawal = Withdrawal::default();
-        let job = Job::WriteLogin {
+        let job = Job::WriteItem {
             write: 7,
-            what: LoginWrite::Trash { item_id: "0b9c1a6e-5f43-4d0a-9c1e-2a7f3b8d4e10".into() },
+            what: ItemWrite::Trash { item_id: "0b9c1a6e-5f43-4d0a-9c1e-2a7f3b8d4e10".into() },
         };
         start_withdrawable_job(&daemon, job, withdrawal.clone(), &sink);
         thread::sleep(Duration::from_millis(100));
@@ -950,6 +1051,21 @@ mod tests {
     }
 
     #[test]
+    fn a_typed_write_names_its_item_and_what_it_touches() {
+        let card = TypedChanges::Card(VaultCardChanges {
+            exp_year: Some("2031".into()),
+            ..VaultCardChanges::default()
+        });
+        assert_eq!(card.touched(), ["exp_year"]);
+        assert!(TypedChanges::Note(VaultNoteChanges::default()).touched().is_empty());
+        let edit = ItemWrite::EditTyped { item_id: "card-1".into(), changes: Box::new(card) };
+        assert_eq!(edit.item_id(), Some("card-1"));
+        assert_eq!(ItemWrite::Restore { item_id: "note-1".into() }.item_id(), Some("note-1"));
+        let created = ItemWrite::CreateTyped(Box::new(TypedItem::Note(VaultNote::default())));
+        assert_eq!(created.item_id(), None, "(create): expected no item id yet");
+    }
+
+    #[test]
     fn each_job_sends_its_request() {
         let cases = [
             (Job::FetchItems, "vault-items"),
@@ -989,9 +1105,9 @@ mod tests {
                 "vault-generate-password",
             ),
             (
-                Job::WriteLogin {
+                Job::WriteItem {
                     write: 1,
-                    what: LoginWrite::Create(Box::new(VaultLogin {
+                    what: ItemWrite::Create(Box::new(VaultLogin {
                         name: "Mail".into(),
                         ..VaultLogin::default()
                     })),
@@ -999,9 +1115,9 @@ mod tests {
                 "vault-create-login",
             ),
             (
-                Job::WriteLogin {
+                Job::WriteItem {
                     write: 2,
-                    what: LoginWrite::Edit {
+                    what: ItemWrite::Edit {
                         item_id: "1".into(),
                         changes: Box::new(VaultLoginChanges::default()),
                     },
@@ -1009,14 +1125,37 @@ mod tests {
                 "vault-edit-login",
             ),
             (
-                Job::WriteLogin { write: 3, what: LoginWrite::Trash { item_id: "1".into() } },
+                Job::WriteItem { write: 3, what: ItemWrite::Trash { item_id: "1".into() } },
                 "vault-trash",
             ),
             (
                 Job::CreateSshKey { write: 4, key: Box::new(generated("deploy")) },
                 "vault-create-ssh-key",
             ),
+            (Job::FetchTrash, "vault-trashed"),
+            (
+                Job::WriteItem { write: 5, what: ItemWrite::Restore { item_id: "1".into() } },
+                "vault-restore",
+            ),
         ];
+        let typed = [
+            (TypedItem::Note(VaultNote::default()), "vault-create-note"),
+            (TypedItem::Card(VaultCard::default()), "vault-create-card"),
+            (TypedItem::Identity(VaultIdentity::default()), "vault-create-identity"),
+        ]
+        .map(|(new, name)| {
+            (Job::WriteItem { write: 6, what: ItemWrite::CreateTyped(Box::new(new)) }, name)
+        });
+        let edited = [
+            (TypedChanges::Note(VaultNoteChanges::default()), "vault-edit-note"),
+            (TypedChanges::Card(VaultCardChanges::default()), "vault-edit-card"),
+            (TypedChanges::Identity(VaultIdentityChanges::default()), "vault-edit-identity"),
+        ]
+        .map(|(changes, name)| {
+            let what = ItemWrite::EditTyped { item_id: "1".into(), changes: Box::new(changes) };
+            (Job::WriteItem { write: 7, what }, name)
+        });
+        let cases = cases.into_iter().chain(typed).chain(edited);
         for (job, name) in cases {
             let request = job.request().unwrap_or_else(|error| panic!("(job {job:?}): {error}"));
             assert_eq!(request.name(), name, "job {job:?}");
@@ -1024,7 +1163,8 @@ mod tests {
                 job.write_number().is_some(),
                 name.starts_with("vault-create")
                     || name.starts_with("vault-edit")
-                    || name == "vault-trash",
+                    || name == "vault-trash"
+                    || name == "vault-restore",
                 "(job {name}): expected only writes to be withdrawable"
             );
         }

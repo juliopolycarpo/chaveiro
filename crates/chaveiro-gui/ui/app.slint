@@ -144,7 +144,7 @@ component Sidebar inherits Rectangle {
         NavItem {
             icon: Icons.vault;
             label: "Vault";
-            count: App.screen == Screen.unlocked ? "\{App.item-count}" : "";
+            count: App.screen == Screen.unlocked ? "\{App.vault-item-count}" : "";
             hint: "Ctrl+1";
             selected: App.section == Section.vault;
             clicked => {
@@ -425,11 +425,40 @@ export component AppWindow inherits Window {
             }
         }
 
+        // The New menu: a secure note, a card or an identity besides a login.
+        KeyBinding {
+            keys: @keys(Control + Shift + N);
+            activated => {
+                if (App.section == Section.vault && App.screen == Screen.unlocked && App.can-create) {
+                    UiState.new-menu-requests += 1;
+                }
+            }
+        }
+
         KeyBinding {
             keys: @keys(Control + E);
             activated => {
                 if (App.section == Section.vault && App.can-edit) {
-                    Actions.edit-login();
+                    Actions.edit-item();
+                }
+            }
+        }
+
+        // The trash, in the list's place, and back.
+        KeyBinding {
+            keys: @keys(Control + Shift + T);
+            activated => {
+                if (App.section == Section.vault && App.screen == Screen.unlocked && App.trash-offered) {
+                    Actions.show-trash(!App.trash-shown);
+                }
+            }
+        }
+
+        KeyBinding {
+            keys: @keys(Control + Shift + R);
+            activated => {
+                if (App.section == Section.vault && App.can-restore) {
+                    Actions.restore-item();
                 }
             }
         }

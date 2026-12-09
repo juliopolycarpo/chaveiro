@@ -1,0 +1,914 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+//! The form of a secure note, a card or an identity: a new one, or the changes to one the
+//! vault holds.
+//!
+//! One form serves the three types. Each type is a list of [`FieldSpec`]s (the field's
+//! name on the wire, its label, its group, its input and whether it is a secret), and the
+//! form holds one `Value` per field. The name and the favorite mark sit above the list, as
+//! in the login form, whose secret handling, phases and words this form shares.
+//!
+//! As with a login, the window never writes the vault: Save sends the item, or only what
+//! changed, to the agent, which asks in its own dialog. An edit starts from what the item
+//! list carries, which is the name, the favorite mark, the subtitle and the names of the
+//! filled secrets, and never fetches a value. A field whose value the list does not carry
+//! is empty and reads "Unchanged"; typing replaces its value. A secret the list names as
+//! filled offers Remove, which empties it on save.
+//!
+//! Every value typed here is held in a [`Zeroizing`] buffer and wiped when the form goes.
+
+use std::fmt;
+
+use chaveiro_proto::{
+    SecretText, VaultCard, VaultCardChanges, VaultIdentity, VaultIdentityChanges,
+    VaultIdentityFields, VaultItem, VaultItemType, VaultNote, VaultNoteChanges,
+};
+use zeroize::Zeroizing;
+
+use crate::login_editor::{Phase, Secret, changes_words};
+use crate::view::Tone;
+use crate::worker::{ItemWrite, TypedChanges, TypedItem};
+
+/// The item types this form writes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ItemKind {
+    /// A secure note.
+    Note,
+    /// A payment card.
+    Card,
+    /// An identity.
+    Identity,
+}
+
+impl ItemKind {
+    /// Every kind, in the order the New menu offers them after a login.
+    pub const ALL: [Self; 3] = [Self::Note, Self::Card, Self::Identity];
+
+    /// The kind of a listed item; `None` for a login or a type this form does not write.
+    #[must_use]
+    pub const fn of(item_type: VaultItemType) -> Option<Self> {
+        match item_type {
+            VaultItemType::SecureNote => Some(Self::Note),
+            VaultItemType::Card => Some(Self::Card),
+            VaultItemType::Identity => Some(Self::Identity),
+            _ => None,
+        }
+    }
+
+    /// The kind the window names `name`: "note", "card" or "identity".
+    #[must_use]
+    pub fn named(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|kind| kind.word() == name)
+    }
+
+    /// The word the window's callbacks name it by.
+    #[must_use]
+    pub const fn word(self) -> &'static str {
+        match self {
+            Self::Note => "note",
+            Self::Card => "card",
+            Self::Identity => "identity",
+        }
+    }
+
+    /// What it is called in a sentence.
+    #[must_use]
+    pub const fn noun(self) -> &'static str {
+        match self {
+            Self::Note => "secure note",
+            Self::Card => "card",
+            Self::Identity => "identity",
+        }
+    }
+
+    /// The request that creates one, as the agent's capabilities list it.
+    #[must_use]
+    pub const fn create_request(self) -> &'static str {
+        match self {
+            Self::Note => "vault-create-note",
+            Self::Card => "vault-create-card",
+            Self::Identity => "vault-create-identity",
+        }
+    }
+
+    /// The request that edits one.
+    #[must_use]
+    pub const fn edit_request(self) -> &'static str {
+        match self {
+            Self::Note => "vault-edit-note",
+            Self::Card => "vault-edit-card",
+            Self::Identity => "vault-edit-identity",
+        }
+    }
+
+    /// Its fields, in the order and the groups the official clients show them.
+    #[must_use]
+    pub const fn fields(self) -> &'static [FieldSpec] {
+        match self {
+            Self::Note => &NOTE_FIELDS,
+            Self::Card => &CARD_FIELDS,
+            Self::Identity => &IDENTITY_FIELDS,
+        }
+    }
+}
+
+/// How a field is typed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Input {
+    /// One line.
+    Line,
+    /// Several lines.
+    Lines,
+    /// One of these, each as `(stored value, label)`; none is a choice too.
+    Choice(&'static [(&'static str, &'static str)]),
+}
+
+/// The light check a field's value gets: a hint under the input, never a reason to refuse
+/// the save.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Check {
+    /// None.
+    None,
+    /// Digits only, and a Luhn check digit that matches.
+    CardNumber,
+    /// A month, 1 to 12.
+    Month,
+    /// A year of four digits.
+    Year,
+}
+
+/// One field of a type.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FieldSpec {
+    /// Its name in the type's changes, which `touched` returns: `exp_month`, `ssn`.
+    pub key: &'static str,
+    /// The name `vault-items` lists it by among the filled fields, for a secret; `None`
+    /// for a field the list says nothing of.
+    pub listed: Option<&'static str>,
+    /// Its label.
+    pub label: &'static str,
+    /// The group it heads, for the first field of a group; empty otherwise.
+    pub group: &'static str,
+    /// How it is typed.
+    pub input: Input,
+    /// Typed blind and sent as a [`SecretText`].
+    pub secret: bool,
+    /// What its empty input says on a new item.
+    pub placeholder: &'static str,
+    /// The check its value gets.
+    pub check: Check,
+}
+
+const fn field(key: &'static str, label: &'static str) -> FieldSpec {
+    FieldSpec {
+        key,
+        listed: None,
+        label,
+        group: "",
+        input: Input::Line,
+        secret: false,
+        placeholder: "Optional",
+        check: Check::None,
+    }
+}
+
+const fn heading(spec: FieldSpec, group: &'static str) -> FieldSpec {
+    FieldSpec { group, ..spec }
+}
+
+const fn secret(spec: FieldSpec, listed: &'static str) -> FieldSpec {
+    FieldSpec { secret: true, listed: Some(listed), ..spec }
+}
+
+const fn hinted(spec: FieldSpec, placeholder: &'static str, check: Check) -> FieldSpec {
+    FieldSpec { placeholder, check, ..spec }
+}
+
+/// The notes every type carries, which the agent guards as a secret.
+const NOTES: FieldSpec =
+    secret(FieldSpec { input: Input::Lines, ..field("notes", "Notes") }, "notes");
+
+/// The card brands the official clients offer, as they store them.
+pub const CARD_BRANDS: [(&str, &str); 10] = [
+    ("Visa", "Visa"),
+    ("Mastercard", "Mastercard"),
+    ("Amex", "American Express"),
+    ("Discover", "Discover"),
+    ("Diners Club", "Diners Club"),
+    ("JCB", "JCB"),
+    ("Maestro", "Maestro"),
+    ("UnionPay", "UnionPay"),
+    ("RuPay", "RuPay"),
+    ("Other", "Other"),
+];
+
+/// The titles the official clients offer an identity.
+pub const IDENTITY_TITLES: [(&str, &str); 5] =
+    [("Mr", "Mr"), ("Mrs", "Mrs"), ("Ms", "Ms"), ("Mx", "Mx"), ("Dr", "Dr")];
+
+const NOTE_FIELDS: [FieldSpec; 1] = [FieldSpec { placeholder: "The note's text", ..NOTES }];
+
+const CARD_FIELDS: [FieldSpec; 7] = [
+    heading(field("cardholder_name", "Cardholder name"), "Card"),
+    FieldSpec { input: Input::Choice(&CARD_BRANDS), ..field("brand", "Brand") },
+    hinted(secret(field("number", "Number"), "card-number"), "Digits only", Check::CardNumber),
+    hinted(field("exp_month", "Expiry month"), "1 to 12", Check::Month),
+    hinted(field("exp_year", "Expiry year"), "Four digits, as 2031", Check::Year),
+    secret(field("code", "Security code"), "card-code"),
+    heading(NOTES, "Notes"),
+];
+
+const IDENTITY_FIELDS: [FieldSpec; 19] = [
+    heading(
+        FieldSpec { input: Input::Choice(&IDENTITY_TITLES), ..field("title", "Title") },
+        "Name",
+    ),
+    field("first_name", "First name"),
+    field("middle_name", "Middle name"),
+    field("last_name", "Last name"),
+    field("username", "User name"),
+    field("company", "Company"),
+    heading(field("email", "Email"), "Contact"),
+    field("phone", "Phone"),
+    heading(field("address1", "Address line 1"), "Address"),
+    field("address2", "Address line 2"),
+    field("address3", "Address line 3"),
+    field("city", "City or town"),
+    field("state", "State or province"),
+    field("postal_code", "Postal code"),
+    field("country", "Country"),
+    heading(secret(field("ssn", "Social security number"), "ssn"), "IDs"),
+    secret(field("passport_number", "Passport number"), "passport-number"),
+    secret(field("license_number", "Licence number"), "license-number"),
+    heading(NOTES, "Notes"),
+];
+
+/// A field's value as the form holds it.
+#[derive(Clone, PartialEq, Eq)]
+enum Value {
+    /// The form knows the item's value, empty for a new item: `text` is what the input
+    /// holds, and a save sends it when it differs.
+    Known { original: String, text: Zeroizing<String> },
+    /// The list does not carry the value: the input starts empty, and only what is typed,
+    /// or Remove, changes it.
+    Blind(Secret),
+}
+
+impl Value {
+    /// What the input shows.
+    fn shown(&self) -> Zeroizing<String> {
+        match self {
+            Self::Known { text, .. } => text.clone(),
+            Self::Blind(secret) => secret.shown(),
+        }
+    }
+
+    /// The value a new item gets: what was typed, unless empty.
+    fn created(&self) -> Option<SecretText> {
+        match self {
+            Self::Known { text, .. } => {
+                let trimmed = text.trim();
+                (!trimmed.is_empty()).then(|| SecretText::new(trimmed.to_owned()))
+            }
+            Self::Blind(secret) => secret.created(),
+        }
+    }
+
+    /// The value an edit sends: none to keep, an empty one to clear.
+    fn changed(&self) -> Option<SecretText> {
+        match self {
+            Self::Known { original, text } => {
+                let trimmed = text.trim();
+                (trimmed != original).then(|| SecretText::new(trimmed.to_owned()))
+            }
+            Self::Blind(secret) => secret.changed(),
+        }
+    }
+
+    /// The text a check reads: what was typed, if anything.
+    fn typed(&self) -> Option<&str> {
+        match self {
+            Self::Known { text, .. } => Some(text.as_str()),
+            Self::Blind(Secret::Typed(text)) => Some(text.as_str()),
+            Self::Blind(_) => None,
+        }
+    }
+}
+
+/// What the user changes in the form.
+#[derive(Clone, PartialEq, Eq)]
+pub enum ItemEdit {
+    /// The item's name.
+    Name(String),
+    /// Favorite or not.
+    Favorite(bool),
+    /// What is typed in the field at this index of [`ItemKind::fields`].
+    Text(usize, String),
+    /// The choice at this index of the field's choices, as [`ItemFieldView::choices`]
+    /// lists them.
+    Choose(usize, usize),
+    /// Empties a secret the item holds.
+    Clear(usize),
+}
+
+impl fmt::Debug for ItemEdit {
+    /// Names the edit, never what was typed into a field.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Name(name) => write!(f, "Name({name:?})"),
+            Self::Favorite(on) => write!(f, "Favorite({on})"),
+            Self::Text(index, _) => write!(f, "Text({index}, <typed>)"),
+            Self::Choose(index, choice) => write!(f, "Choose({index}, {choice})"),
+            Self::Clear(index) => write!(f, "Clear({index})"),
+        }
+    }
+}
+
+impl ItemEdit {
+    /// The edit of the window's `item-text(key, text)` for a form of `kind`: "name", or
+    /// the key of one of its fields. `None` for a key the kind does not have.
+    #[must_use]
+    pub fn typed(kind: ItemKind, key: &str, text: String) -> Option<Self> {
+        if key == "name" {
+            return Some(Self::Name(text));
+        }
+        Some(Self::Text(field_index(kind, key)?, text))
+    }
+
+    /// The edit of the window's `item-choose(key, choice)`.
+    #[must_use]
+    pub fn chosen(kind: ItemKind, key: &str, choice: i32) -> Option<Self> {
+        Some(Self::Choose(field_index(kind, key)?, usize::try_from(choice).ok()?))
+    }
+
+    /// The edit of the window's `item-clear(key)`.
+    #[must_use]
+    pub fn cleared(kind: ItemKind, key: &str) -> Option<Self> {
+        Some(Self::Clear(field_index(kind, key)?))
+    }
+}
+
+/// The index of the field `key` among the fields of `kind`.
+fn field_index(kind: ItemKind, key: &str) -> Option<usize> {
+    kind.fields().iter().position(|spec| spec.key == key)
+}
+
+/// What an edit starts from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Original {
+    item_id: String,
+    name: String,
+    favorite: bool,
+    /// The fields that hold a value, as `vault-items` names them; `None` from an agent
+    /// that does not say.
+    filled: Option<Vec<String>>,
+}
+
+/// One field as the window shows it.
+#[derive(Clone, PartialEq, Eq)]
+pub struct ItemFieldView {
+    /// Its key, which the window's callbacks name it by.
+    pub key: String,
+    /// The group it heads; empty for a field inside a group.
+    pub group: String,
+    /// Its label.
+    pub label: String,
+    /// What was typed for it here, or the item's value the list carries; never a secret
+    /// of the item.
+    pub value: Zeroizing<String>,
+    /// What the empty input says.
+    pub placeholder: String,
+    /// Typed blind.
+    pub secret: bool,
+    /// Several lines.
+    pub multiline: bool,
+    /// The labels of a choice, its first one "None" or "Unchanged"; empty for typed text.
+    pub choices: Vec<String>,
+    /// The index of the chosen label.
+    pub choice: usize,
+    /// It offers Remove: a secret the item holds.
+    pub can_clear: bool,
+    /// What the check says of the value; empty when nothing.
+    pub hint: String,
+}
+
+impl fmt::Debug for ItemFieldView {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ItemFieldView")
+            .field("key", &self.key)
+            .field("placeholder", &self.placeholder)
+            .field("hint", &self.hint)
+            .finish_non_exhaustive()
+    }
+}
+
+/// The form as the window shows it. Typed values are in [`Zeroizing`] buffers, and `Debug`
+/// leaves them out.
+#[derive(Clone, PartialEq, Eq)]
+pub struct ItemEditorView {
+    /// The type.
+    pub kind: ItemKind,
+    /// "New card", or "Edit" and the item's name.
+    pub title: String,
+    /// It edits an item of the vault, rather than creating one.
+    pub editing: bool,
+    /// The name typed.
+    pub name: String,
+    /// Favorite.
+    pub favorite: bool,
+    /// The type's fields, in order.
+    pub fields: Vec<ItemFieldView>,
+    /// What is wrong with the draft, one problem per line; empty when nothing is.
+    pub problems: String,
+    /// What Save would do, in words.
+    pub summary: String,
+    /// Save does something and is allowed.
+    pub can_save: bool,
+    /// The agent's dialog is up.
+    pub waiting: bool,
+    /// How the last Save ended, when it did not save.
+    pub outcome: Option<(Tone, String)>,
+}
+
+impl fmt::Debug for ItemEditorView {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ItemEditorView")
+            .field("kind", &self.kind)
+            .field("title", &self.title)
+            .field("can_save", &self.can_save)
+            .field("waiting", &self.waiting)
+            .field("problems", &self.problems)
+            .field("outcome", &self.outcome)
+            .finish_non_exhaustive()
+    }
+}
+
+/// The form of one note, card or identity. See the [module documentation](self).
+#[derive(Clone, PartialEq, Eq)]
+pub struct ItemEditor {
+    kind: ItemKind,
+    original: Option<Original>,
+    name: String,
+    /// The name was typed in: an empty one is then a problem worth showing.
+    name_touched: bool,
+    favorite: bool,
+    /// One per field of [`ItemKind::fields`].
+    values: Vec<Value>,
+    phase: Phase,
+}
+
+impl fmt::Debug for ItemEditor {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ItemEditor")
+            .field("kind", &self.kind)
+            .field("item", &self.original.as_ref().map(|original| &original.item_id))
+            .field("name", &self.name)
+            .field("phase", &self.phase)
+            .finish_non_exhaustive()
+    }
+}
+
+/// An empty value the form knows.
+fn known(original: &str) -> Value {
+    Value::Known { original: original.to_owned(), text: Zeroizing::new(original.to_owned()) }
+}
+
+/// The brand a card's subtitle starts with ("Visa, *1234"), as stored; `None` for none the
+/// form offers.
+fn listed_brand(subtitle: Option<&str>) -> Option<&'static str> {
+    let subtitle = subtitle?;
+    // The last digits follow the brand; a card without a brand lists them alone.
+    let brand = subtitle.split(", *").next().filter(|brand| !brand.starts_with('*'))?;
+    CARD_BRANDS.iter().map(|(stored, _)| *stored).find(|stored| *stored == brand)
+}
+
+impl ItemEditor {
+    /// An empty form for a new item of `kind`.
+    #[must_use]
+    pub fn new_item(kind: ItemKind) -> Self {
+        Self {
+            kind,
+            original: None,
+            name: String::new(),
+            name_touched: false,
+            favorite: false,
+            values: kind.fields().iter().map(|_| known("")).collect(),
+            phase: Phase::Editing,
+        }
+    }
+
+    /// The form of an edit of `item`, filled with what the list says of it, or `None` for
+    /// an item of a type this form does not write.
+    #[must_use]
+    pub fn edit(item: &VaultItem) -> Option<Self> {
+        let kind = ItemKind::of(item.item_type)?;
+        let brand = listed_brand(item.subtitle.as_deref());
+        let values = kind
+            .fields()
+            .iter()
+            .map(|spec| match (spec.key, brand) {
+                // The one value besides the name the list carries.
+                ("brand", Some(brand)) => known(brand),
+                _ => Value::Blind(Secret::Unchanged),
+            })
+            .collect();
+        Some(Self {
+            kind,
+            original: Some(Original {
+                item_id: item.id.clone(),
+                name: item.name.clone(),
+                favorite: item.favorite,
+                filled: item.filled_fields.clone(),
+            }),
+            name: item.name.clone(),
+            name_touched: true,
+            favorite: item.favorite,
+            values,
+            phase: Phase::Editing,
+        })
+    }
+
+    /// The type.
+    #[must_use]
+    pub const fn kind(&self) -> ItemKind {
+        self.kind
+    }
+
+    /// The id of the edited item; `None` for a new one.
+    #[must_use]
+    pub fn item_id(&self) -> Option<&str> {
+        self.original.as_ref().map(|original| original.item_id.as_str())
+    }
+
+    /// The write whose dialog the form waits for.
+    #[must_use]
+    pub const fn waiting_write(&self) -> Option<u64> {
+        match self.phase {
+            Phase::Waiting { write } => Some(write),
+            _ => None,
+        }
+    }
+
+    /// Whether the item holds the secret `spec`, as the list says. A list that names no
+    /// fields says nothing, and every secret may hold a value.
+    fn holds(&self, spec: &FieldSpec) -> bool {
+        let (Some(original), Some(listed)) = (&self.original, spec.listed) else { return false };
+        original.filled.as_ref().is_none_or(|filled| filled.iter().any(|held| held == listed))
+    }
+
+    /// Takes in what the user changed. Nothing changes while the dialog is up.
+    pub fn apply(&mut self, edit: ItemEdit) {
+        if self.waiting_write().is_some() {
+            return;
+        }
+        if matches!(self.phase, Phase::Outcome { .. }) {
+            self.phase = Phase::Editing;
+        }
+        let specs = self.kind.fields();
+        match edit {
+            ItemEdit::Name(name) => {
+                self.name = name;
+                self.name_touched = true;
+            }
+            ItemEdit::Favorite(on) => self.favorite = on,
+            ItemEdit::Text(index, typed) => {
+                if specs.get(index).is_some_and(|spec| matches!(spec.input, Input::Choice(_))) {
+                    return;
+                }
+                if let Some(value) = self.values.get_mut(index) {
+                    set_text(value, typed);
+                }
+            }
+            ItemEdit::Choose(index, choice) => {
+                let Some(Input::Choice(choices)) = specs.get(index).map(|spec| spec.input) else {
+                    return;
+                };
+                // The first label is "None" or "Unchanged", then the choices in order.
+                let stored = match choice.checked_sub(1) {
+                    None => String::new(),
+                    Some(at) => match choices.get(at) {
+                        Some((stored, _)) => (*stored).to_owned(),
+                        None => return,
+                    },
+                };
+                if let Some(value) = self.values.get_mut(index) {
+                    set_text(value, stored);
+                }
+            }
+            ItemEdit::Clear(index) => {
+                let Some(spec) = specs.get(index) else { return };
+                if self.holds(spec)
+                    && let Some(value @ Value::Blind(_)) = self.values.get_mut(index)
+                {
+                    *value = Value::Blind(Secret::Cleared);
+                }
+            }
+        }
+    }
+
+    /// What is wrong with the draft, one line each.
+    fn problems(&self) -> Vec<String> {
+        let mut problems = Vec::new();
+        if self.name_touched && self.name.trim().is_empty() {
+            problems.push(format!(
+                "(name): expected a name for the {} | received: an empty one",
+                self.kind.noun()
+            ));
+        }
+        problems
+    }
+
+    /// The value of the field `key` for the write: what a new item gets, or what an edit
+    /// changes.
+    fn value_of(&self, key: &str) -> Option<SecretText> {
+        let index = field_index(self.kind, key)?;
+        let value = self.values.get(index)?;
+        if self.original.is_some() { value.changed() } else { value.created() }
+    }
+
+    /// The same, as plain text, for a field that is not a secret.
+    fn text_of(&self, key: &str) -> Option<String> {
+        self.value_of(key).map(|value| value.expose().to_owned())
+    }
+
+    /// The identity's own fields, as a create or an edit sends them.
+    fn identity_fields(&self) -> VaultIdentityFields {
+        VaultIdentityFields {
+            title: self.text_of("title"),
+            first_name: self.text_of("first_name"),
+            middle_name: self.text_of("middle_name"),
+            last_name: self.text_of("last_name"),
+            address1: self.text_of("address1"),
+            address2: self.text_of("address2"),
+            address3: self.text_of("address3"),
+            city: self.text_of("city"),
+            state: self.text_of("state"),
+            postal_code: self.text_of("postal_code"),
+            country: self.text_of("country"),
+            company: self.text_of("company"),
+            email: self.text_of("email"),
+            phone: self.text_of("phone"),
+            ssn: self.value_of("ssn"),
+            username: self.text_of("username"),
+            passport_number: self.value_of("passport_number"),
+            license_number: self.value_of("license_number"),
+        }
+    }
+
+    /// The new item a save creates.
+    fn created(&self) -> TypedItem {
+        let name = self.name.trim().to_owned();
+        let favorite = self.favorite;
+        let notes = self.value_of("notes");
+        match self.kind {
+            ItemKind::Note => {
+                TypedItem::Note(VaultNote { name, notes, fields: Vec::new(), favorite })
+            }
+            ItemKind::Card => TypedItem::Card(VaultCard {
+                name,
+                cardholder_name: self.text_of("cardholder_name"),
+                brand: self.text_of("brand"),
+                number: self.value_of("number"),
+                exp_month: self.text_of("exp_month"),
+                exp_year: self.text_of("exp_year"),
+                code: self.value_of("code"),
+                notes,
+                fields: Vec::new(),
+                favorite,
+            }),
+            ItemKind::Identity => TypedItem::Identity(VaultIdentity {
+                name,
+                identity: self.identity_fields(),
+                notes,
+                fields: Vec::new(),
+                favorite,
+            }),
+        }
+    }
+
+    /// What an edit changes, compared with what the form started from.
+    fn changes(&self, original: &Original) -> TypedChanges {
+        let name = self.name.trim();
+        let name = (name != original.name).then(|| name.to_owned());
+        let favorite = (self.favorite != original.favorite).then_some(self.favorite);
+        let notes = self.value_of("notes");
+        match self.kind {
+            ItemKind::Note => TypedChanges::Note(VaultNoteChanges {
+                name,
+                notes,
+                favorite,
+                ..VaultNoteChanges::default()
+            }),
+            ItemKind::Card => TypedChanges::Card(VaultCardChanges {
+                name,
+                cardholder_name: self.text_of("cardholder_name"),
+                brand: self.text_of("brand"),
+                number: self.value_of("number"),
+                exp_month: self.text_of("exp_month"),
+                exp_year: self.text_of("exp_year"),
+                code: self.value_of("code"),
+                notes,
+                favorite,
+                ..VaultCardChanges::default()
+            }),
+            ItemKind::Identity => TypedChanges::Identity(VaultIdentityChanges {
+                name,
+                identity: self.identity_fields(),
+                notes,
+                favorite,
+                ..VaultIdentityChanges::default()
+            }),
+        }
+    }
+
+    /// What Save would write, or `None` when it would write nothing or the draft has a
+    /// problem.
+    fn write(&self) -> Option<ItemWrite> {
+        if self.name.trim().is_empty() || !self.problems().is_empty() {
+            return None;
+        }
+        match &self.original {
+            None => Some(ItemWrite::CreateTyped(Box::new(self.created()))),
+            Some(original) => {
+                let changes = self.changes(original);
+                (!changes.touched().is_empty()).then(|| ItemWrite::EditTyped {
+                    item_id: original.item_id.clone(),
+                    changes: Box::new(changes),
+                })
+            }
+        }
+    }
+
+    /// Starts a save as write number `write`: what to send, or `None` when Save has nothing
+    /// to do.
+    pub fn save(&mut self, write: u64) -> Option<ItemWrite> {
+        if self.waiting_write().is_some() {
+            return None;
+        }
+        let what = self.write()?;
+        self.phase = Phase::Waiting { write };
+        Some(what)
+    }
+
+    /// The agent did not save the draft: `text` says why, in `tone`.
+    pub fn failed(&mut self, tone: Tone, text: String) {
+        self.phase = Phase::Outcome { tone, text };
+    }
+
+    /// One field as the window shows it.
+    fn field_view(&self, spec: &FieldSpec, value: &Value) -> ItemFieldView {
+        let blind = |unchanged: &str| match value {
+            Value::Blind(Secret::Cleared) => "Removed on save".to_owned(),
+            _ => unchanged.to_owned(),
+        };
+        let placeholder = match (value, &self.original) {
+            (Value::Known { .. }, None) => spec.placeholder.to_owned(),
+            (Value::Known { .. }, Some(_)) => "Not set".to_owned(),
+            // A secret the list names as empty; any other field the list does not carry.
+            (Value::Blind(_), _) if spec.listed.is_some() && !self.holds(spec) => blind("Not set"),
+            (Value::Blind(_), _) => blind("Unchanged"),
+        };
+        let (choices, choice) = match spec.input {
+            Input::Choice(offered) => {
+                let first = match value {
+                    Value::Blind(_) => "Unchanged",
+                    Value::Known { .. } => "None",
+                };
+                let mut labels = vec![first.to_owned()];
+                labels.extend(offered.iter().map(|(_, label)| (*label).to_owned()));
+                let typed = value.typed().unwrap_or_default();
+                let chosen = offered.iter().position(|(stored, _)| *stored == typed);
+                (labels, chosen.map_or(0, |at| at + 1))
+            }
+            _ => (Vec::new(), 0),
+        };
+        ItemFieldView {
+            key: spec.key.to_owned(),
+            group: spec.group.to_owned(),
+            label: spec.label.to_owned(),
+            value: value.shown(),
+            placeholder,
+            secret: spec.secret && spec.input == Input::Line,
+            multiline: spec.input == Input::Lines,
+            choices,
+            choice,
+            can_clear: self.holds(spec) && !matches!(value, Value::Blind(Secret::Cleared)),
+            hint: value.typed().and_then(|typed| check_hint(spec, typed)).unwrap_or_default(),
+        }
+    }
+
+    /// The form as the window shows it.
+    #[must_use]
+    pub fn view(&self) -> ItemEditorView {
+        let write = self.write();
+        let noun = self.kind.noun();
+        let summary = match (&write, &self.original) {
+            (Some(ItemWrite::EditTyped { changes, .. }), _) => {
+                format!("Save changes to: {}.", changes_words(&changes.touched()))
+            }
+            (Some(_), _) => format!("Save adds this {noun} to the vault."),
+            (None, Some(_)) => "Nothing changed yet.".to_owned(),
+            (None, None) => format!("Give the {noun} a name to save it."),
+        };
+        let waiting = self.waiting_write().is_some();
+        ItemEditorView {
+            kind: self.kind,
+            title: match &self.original {
+                Some(original) => format!("Edit {}", original.name),
+                None => format!("New {noun}"),
+            },
+            editing: self.original.is_some(),
+            name: self.name.clone(),
+            favorite: self.favorite,
+            fields: self
+                .kind
+                .fields()
+                .iter()
+                .zip(&self.values)
+                .map(|(spec, value)| self.field_view(spec, value))
+                .collect(),
+            problems: self.problems().join("\n"),
+            summary,
+            can_save: write.is_some() && !waiting,
+            waiting,
+            outcome: match &self.phase {
+                Phase::Outcome { tone, text } => Some((*tone, text.clone())),
+                _ => None,
+            },
+        }
+    }
+}
+
+/// Puts `typed` in `value`. An empty input of a value the list does not carry goes back to
+/// "unchanged".
+fn set_text(value: &mut Value, typed: String) {
+    match value {
+        Value::Known { text, .. } => *text = Zeroizing::new(typed),
+        Value::Blind(secret) => {
+            *secret = if typed.is_empty() {
+                Secret::Unchanged
+            } else {
+                Secret::Typed(Zeroizing::new(typed))
+            };
+        }
+    }
+}
+
+/// What the check of `spec` says of `typed`; `None` when nothing, or for an empty value.
+/// Never repeats a secret.
+fn check_hint(spec: &FieldSpec, typed: &str) -> Option<String> {
+    let typed = typed.trim();
+    if typed.is_empty() {
+        return None;
+    }
+    match spec.check {
+        Check::None => None,
+        Check::CardNumber => {
+            if !typed.bytes().all(|byte| byte.is_ascii_digit()) {
+                Some("(card number): expected digits only | received: other characters".to_owned())
+            } else if typed.len() >= 12 && !luhn_valid(typed) {
+                Some(
+                    "(card number): expected a matching check digit | received: one that does \
+                     not match; look for a typo"
+                        .to_owned(),
+                )
+            } else {
+                None
+            }
+        }
+        Check::Month => match typed.parse::<u8>() {
+            Ok(1..=12) => None,
+            _ => Some(format!("(expiry month): expected 1 to 12 | received: {typed:?}")),
+        },
+        Check::Year => {
+            let four_digits = typed.len() == 4 && typed.bytes().all(|byte| byte.is_ascii_digit());
+            (!four_digits).then(|| {
+                format!("(expiry year): expected four digits, as 2031 | received: {typed:?}")
+            })
+        }
+    }
+}
+
+/// Whether `digits`, ASCII digits only, end in a Luhn check digit that matches.
+fn luhn_valid(digits: &str) -> bool {
+    let sum: u32 = digits
+        .bytes()
+        .rev()
+        .enumerate()
+        .map(|(position, byte)| {
+            let digit = u32::from(byte - b'0');
+            // Every second digit from the right is doubled, and a two-digit result adds
+            // its digits.
+            if position % 2 == 1 {
+                let doubled = digit * 2;
+                if doubled > 9 { doubled - 9 } else { doubled }
+            } else {
+                digit
+            }
+        })
+        .sum();
+    sum.is_multiple_of(10)
+}
+
+#[cfg(test)]
+mod tests;

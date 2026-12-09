@@ -19,7 +19,7 @@ import { FlatButton, Icons, Tones } from "widgets.slint";
 
 // A one-line input of the form: Enter saves, and the keyboard's arrival scrolls it into
 // sight.
-component FormLine inherits LineEdit {
+export component FormLine inherits LineEdit {
     horizontal-stretch: 1;
     // Below the stock minimum, so two inputs and a button fit one row at 800 px.
     min-width: 64px;
@@ -34,7 +34,7 @@ component FormLine inherits LineEdit {
 }
 
 // A secret's input, with Remove when the item holds one.
-component SecretLine inherits HorizontalLayout {
+export component SecretLine inherits HorizontalLayout {
     in-out property <string> text;
     in property <string> placeholder;
     in property <string> label;
@@ -237,8 +237,9 @@ component CustomLine inherits VerticalLayout {
     }
 }
 
-// What Save would do, the wait for the dialog, and the buttons; pinned under the form.
-component LoginFormFooter inherits Rectangle {
+// What Save would do, the wait for the dialog, and the buttons; pinned under the form. The
+// item form of notes, cards and identities shows the same footer.
+export component FormFooter inherits Rectangle {
     background: Theme.surface;
 
     Rectangle {
@@ -303,7 +304,7 @@ component LoginFormFooter inherits Rectangle {
                 horizontal-stretch: 1;
                 // While waiting the box above says what to answer, and Withdraw shows Esc:
                 // the spinner alone says the form waits.
-                text: App.form-waiting ? "" : "Enter saves · Escape cancels";
+                text: App.form-waiting ? "" : "Enter saves · Esc cancels";
                 color: App.form-waiting ? Theme.text : Theme.faint;
                 font-size: Theme.caption;
                 vertical-alignment: center;
@@ -313,7 +314,8 @@ component LoginFormFooter inherits Rectangle {
             FlatButton {
                 icon: Icons.close;
                 label: App.form-waiting ? "Withdraw" : "Cancel";
-                hint: "Esc";
+                // The line beside it names Esc, except while the form waits.
+                hint: App.form-waiting ? "Esc" : "";
                 spoken: App.form-waiting ? "Withdraw the request and close the dialog" : "Cancel";
                 clicked => {
                     Actions.form-cancel();
@@ -588,7 +590,7 @@ export component LoginForm inherits Rectangle {
                 }
             }
 
-            LoginFormFooter { }
+            FormFooter { }
         }
     }
 }

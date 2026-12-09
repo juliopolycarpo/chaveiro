@@ -360,6 +360,8 @@ pub enum WriteKind {
     Save,
     /// A move to the trash.
     Trash,
+    /// A trashed item brought back.
+    Restore,
     /// A new SSH key, generated or imported.
     NewKey,
 }
@@ -371,17 +373,19 @@ pub fn write_failure_words(kind: WriteKind, error: &DaemonError) -> (Tone, Strin
     let not_done = match kind {
         WriteKind::Save => "Not saved",
         WriteKind::Trash => "Not moved to the trash",
+        WriteKind::Restore => "Not restored",
         WriteKind::NewKey => "Not created",
     };
     let again = match kind {
         WriteKind::Save => "save again",
-        WriteKind::Trash => "try again",
+        WriteKind::Trash | WriteKind::Restore => "try again",
         WriteKind::NewKey => "create it again",
     };
     let DaemonError::Refused(refusal) = error else {
         let doing = match kind {
             WriteKind::Save => "save",
             WriteKind::Trash => "move it to the trash",
+            WriteKind::Restore => "restore it",
             WriteKind::NewKey => "create the key",
         };
         return (Tone::Danger, refusal_words(doing, error));
@@ -532,6 +536,18 @@ mod tests {
                 DaemonError::NotRunning { endpoint: "e".into() },
                 Tone::Danger,
                 "agent is not running",
+            ),
+            (
+                WriteKind::Restore,
+                refused(ErrorCode::NotApproved, Some("user-denied")),
+                Tone::Neutral,
+                "Not restored: denied in the dialog.",
+            ),
+            (
+                WriteKind::Restore,
+                DaemonError::Failed("(socket): broken pipe".into()),
+                Tone::Danger,
+                "restore it",
             ),
             (
                 WriteKind::NewKey,

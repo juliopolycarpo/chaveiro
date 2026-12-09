@@ -96,6 +96,30 @@ export struct CustomRow {
     read-only: bool,
 }
 
+// One field of the form of a note, a card or an identity.
+export struct ItemField {
+    // The name the callbacks give it.
+    key: string,
+    // The group it heads; empty inside a group.
+    group: string,
+    label: string,
+    // The label as the form's small capitals show it.
+    title: string,
+    // What was typed for it here, or a value the list carries; never a secret of the item.
+    value: string,
+    placeholder: string,
+    // Typed blind.
+    secret: bool,
+    multiline: bool,
+    // The labels of a choice; empty for typed text.
+    choices: [string],
+    choice: int,
+    // Offers Remove: a secret the item holds.
+    can-clear: bool,
+    // What a light check says of the value; it does not stop a save.
+    hint: string,
+}
+
 export struct ActivityRow {
     title: string,
     // The outcome in a word when it was not a plain success; empty otherwise.
@@ -152,14 +176,21 @@ export global App {
     in property <Tone> notice-tone;
     in property <string> sync-words;
     in property <int> item-count;
+    // The vault's own count for the sidebar: item-count is the trash's while it is shown.
+    in property <int> vault-item-count;
     in property <int> visible-count;
     in property <int> selected-row: -1;
     in property <string> empty-text;
     in property <[ItemRow]> rows;
-    // "All items", then each folder; empty for a vault without folders.
+    // "All items", then each folder, then "Trash" when the agent lists it; empty when
+    // there is nothing to choose.
     in property <[string]> folder-choices;
     // Two-way: the combo box writes the user's choice, the host the choice it keeps.
     in-out property <int> folder-choice;
+    // The list shows the trash in place of the vault's items.
+    in property <bool> trash-shown;
+    // The agent lists the trash: Ctrl+Shift+T may show it.
+    in property <bool> trash-offered;
 
     in property <bool> has-detail;
     in property <string> detail-name;
@@ -170,16 +201,27 @@ export global App {
 
     // The buttons that write to the vault.
     in property <bool> can-create;
+    // The New menu's other entries.
+    in property <bool> can-create-note;
+    in property <bool> can-create-card;
+    in property <bool> can-create-identity;
     in property <bool> can-edit;
     in property <bool> can-trash;
+    in property <bool> can-restore;
     // Why the selected item, or anything, cannot be changed here; empty when it can.
     in property <string> write-blocked;
     // A write waits for the agent's dialog, and what to do meanwhile.
     in property <bool> write-waiting;
     in property <string> write-wait-text;
 
-    // The login form, in the detail's place while it is open.
+    // The login form, in the detail's place while it is open. The form of a note, a card or
+    // an identity shares `form-open` and the properties of the title, the name, the
+    // favorite and the footer with it.
     in property <bool> form-open;
+    // The form open is the item form, for this kind.
+    in property <bool> item-form-open;
+    in property <Kind> item-form-kind;
+    in property <[ItemField]> item-fields;
     in property <string> form-title;
     in property <bool> form-editing;
     // Typed text is two-way: the fields write what the user types, the host what it keeps.
@@ -337,12 +379,23 @@ export global Actions {
     callback newkey-cancel();
     callback newkey-copy();
 
-    // The vault's writes: open the form on a new login or on the selected one, move the
-    // selected one to the trash, withdraw the write whose dialog is up.
+    // The vault's writes: open the form on a new login, or on a new "note", "card" or
+    // "identity", or on the selected item, move the selected item to the trash, bring the
+    // selected one of the trash back, withdraw the write whose dialog is up.
     callback new-login();
-    callback edit-login();
-    callback trash-login();
+    callback new-item(string);
+    callback edit-item();
+    callback trash-item();
+    callback restore-item();
     callback withdraw-write();
+    // Lists the trash (true) or the vault's items (false).
+    callback show-trash(bool);
+    // The item form: typed text of the field of a key, the choice at an index of its
+    // choices, and Remove of a secret. The name, the favorite, Save and Cancel go
+    // through the login form's callbacks.
+    callback item-text(string, string);
+    callback item-choose(string, int);
+    callback item-clear(string);
     // Typed text of the form: "name", "username", "uri" (with its index), "password",
     // "totp", "notes", "custom-name" and "custom-value" (with theirs).
     callback form-text(string, int, string);

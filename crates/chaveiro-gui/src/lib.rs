@@ -4,8 +4,9 @@
 //!
 //! `chaveiro-gui` is a client of the daemon's control channel, like the `chaveiro`
 //! command: it lists the vault's items and the SSH keys, copies and reveals fields one at
-//! a time, locks, unlocks and syncs, and creates, edits and trashes logins, each write
-//! approved in the daemon's dialog. It also lists the agent's audit log, newest first.
+//! a time, locks, unlocks and syncs, creates and edits logins, secure notes, cards and
+//! identities, and moves items to the trash and back, each write approved in the daemon's
+//! dialog. It also lists the agent's audit log, newest first.
 //! It never sees the master password: the daemon asks for it in its own dialog. Everything
 //! that can be decided without a window lives in this library and is tested without a
 //! display; the executable only draws it.
@@ -24,6 +25,7 @@
 //! - [`words`]: how times, keys, policies and refusals read.
 //! - [`policy_editor`]: the editor of a key's policy.
 //! - [`login_editor`]: the form that creates and edits a login.
+//! - [`item_editor`]: the form that creates and edits a secure note, a card or an identity.
 
 pub mod activity;
 pub mod arguments;
@@ -32,6 +34,7 @@ pub mod clipboard;
 pub mod daemon;
 pub mod fields;
 pub mod fixture;
+pub mod item_editor;
 pub mod key_creator;
 pub mod login_editor;
 pub mod model;

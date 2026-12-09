@@ -12,7 +12,7 @@ use crate::daemon::Daemon;
 use crate::fixture::{FixtureDaemon, Scenario};
 use crate::login_editor::LoginEdit;
 use crate::view::{ActivityScreen, WritesView};
-use crate::worker::LoginWrite;
+use crate::worker::ItemWrite;
 use crate::worker::poll_once;
 
 /// A fake clipboard the test keeps a handle on while the model owns it.
@@ -921,8 +921,8 @@ fn favorites_lead_the_list_and_a_folder_choice_narrows_it() {
     let view = model.view(now).vault;
     assert_eq!(
         view.folder_choices,
-        ["All items", "Finance", "Home", "Personal", "Work", "No folder"],
-        "(standard fixture): expected its folders sorted, between all and none"
+        ["All items", "Finance", "Home", "Personal", "Work", "No folder", "Trash"],
+        "(standard fixture): expected its folders sorted, between all and none, then the trash"
     );
     assert_eq!(view.folder_choice, 0);
     let first = model.visible().first().and_then(|index| model.catalog().get(*index));
@@ -1741,14 +1741,14 @@ fn an_agent_older_than_the_list_that_passes_the_check_loses_writes_when_one_come
     assert!(view.can_create && view.can_edit, "(check passed): expected writes on: {view:?}");
     model.open_new_login();
     model.edit_login(LoginEdit::Name("Mail".into()));
-    let effects = model.save_login();
+    let effects = model.save_form();
     let job = the_job(&effects);
     let unknown = Err(DaemonError::Refused(ControlError::new(
         ErrorCode::UnknownRequest,
         "(request): expected a request this agent knows | received: vault-create-login",
     )));
     model.apply(Event::Finished { job, outcome: unknown }, now);
-    model.close_login_editor();
+    model.close_form();
     let view = writes(&model, now);
     assert!(!view.can_create && !view.can_edit && !view.can_trash, "(unknown write): {view:?}");
     assert!(view.blocked.contains("older than the window"), "{}", view.blocked);
@@ -1759,9 +1759,9 @@ fn an_agent_that_lists_refusals_is_trusted_and_a_one_off_refusal_does_not_stick(
     let daemon = fixture_with(|_| {});
     let (mut model, now) = writing_model(&daemon);
     select_named(&mut model, "gitlab");
-    model.open_edit_login();
+    model.open_edit();
     model.edit_login(LoginEdit::Favorite(true));
-    let effects = model.save_login();
+    let effects = model.save_form();
     let job = the_job(&effects);
     let refused = Err(DaemonError::Refused(
         ControlError::new(
@@ -1771,7 +1771,7 @@ fn an_agent_that_lists_refusals_is_trusted_and_a_one_off_refusal_does_not_stick(
         .with_reason("refused"),
     ));
     model.apply(Event::Finished { job, outcome: refused }, now);
-    model.close_login_editor();
+    model.close_form();
     let view = writes(&model, now);
     assert!(
         view.can_edit && view.can_trash,
@@ -1786,7 +1786,12 @@ fn an_ssh_key_item_may_be_trashed_when_the_listing_says_so_but_not_edited() {
     select_named(&mut model, "backup host");
     let view = writes(&model, now);
     assert!(view.can_trash && !view.can_edit, "(ssh key item, listed): {view:?}");
-    assert!(view.blocked.contains("Only logins can be changed here"), "{}", view.blocked);
+    assert!(
+        view.blocked
+            .contains("Only logins, secure notes, cards and identities can be changed here"),
+        "{}",
+        view.blocked
+    );
 
     let (mut model, now) = model_without_list(&daemon);
     select_named(&mut model, "backup host");
@@ -1808,8 +1813,8 @@ fn a_new_login_is_saved_after_the_dialog_and_selected_in_the_list() {
     ] {
         assert!(model.edit_login(edit).is_empty());
     }
-    let effects = model.save_login();
-    let Job::WriteLogin { what: LoginWrite::Create(login), .. } = the_job(&effects) else {
+    let effects = model.save_form();
+    let Job::WriteItem { what: ItemWrite::Create(login), .. } = the_job(&effects) else {
         panic!("(save): expected a create | received: {effects:?}");
     };
     assert_eq!(login.name, "Forgejo");
@@ -1830,14 +1835,14 @@ fn an_edit_starts_from_the_listed_values_and_sends_only_the_change() {
     let daemon = fixture_with(|_| {});
     let (mut model, now) = writing_model(&daemon);
     select_named(&mut model, "gitlab");
-    model.open_edit_login();
+    model.open_edit();
     let form = editor(&model, now);
     assert_eq!((form.name.as_str(), form.username.as_str()), ("GitLab", "ana.souza"));
     assert!(form.secrets.iter().all(|secret| secret.is_empty()), "(edit): expected no secret");
     assert!(!form.can_save, "(untouched edit): expected Save off");
     model.edit_login(LoginEdit::Username("ana".into()));
-    let effects = model.save_login();
-    let Job::WriteLogin { what: LoginWrite::Edit { changes, .. }, .. } = the_job(&effects) else {
+    let effects = model.save_form();
+    let Job::WriteItem { what: ItemWrite::Edit { changes, .. }, .. } = the_job(&effects) else {
         panic!("(save): expected an edit");
     };
     assert_eq!(changes.touched(), ["username"], "(edit): expected only the user name sent");
@@ -1851,7 +1856,7 @@ fn a_denied_save_keeps_the_form_and_says_so_calmly() {
     let (mut model, now) = writing_model(&daemon);
     model.open_new_login();
     model.edit_login(LoginEdit::Name("Mail".into()));
-    let effects = model.save_login();
+    let effects = model.save_form();
     settle(&mut model, &daemon, effects, now);
     let form = editor(&model, now);
     assert_eq!(form.outcome, Some((Tone::Neutral, "Not saved: denied in the dialog.".into())));
@@ -1870,13 +1875,13 @@ fn a_refused_item_has_its_buttons_off_up_front_and_a_conflict_says_to_sync() {
         "The agent will not change or trash this item here: (vault write): expected a personal \
          item | received: one of the organization Acme; change it in the web vault"
     );
-    model.open_edit_login();
+    model.open_edit();
     assert_eq!(model.view(now).vault.editor, None, "(refused item): expected no form");
 
     select_named(&mut model, "hetzner");
-    model.open_edit_login();
+    model.open_edit();
     model.edit_login(LoginEdit::Favorite(true));
-    let effects = model.save_login();
+    let effects = model.save_form();
     settle(&mut model, &daemon, effects, now);
     let (tone, text) = editor(&model, now).outcome.unwrap_or_default();
     assert_eq!(tone, Tone::Caution);
@@ -1903,16 +1908,16 @@ fn an_older_listing_says_nothing_and_a_refused_write_teaches_the_buttons() {
     );
     select_named(&mut model, "acme");
     assert!(writes(&model, now).can_edit, "(acme, older list): nothing says it is refused");
-    model.open_edit_login();
+    model.open_edit();
     model.edit_login(LoginEdit::Favorite(true));
     // Answered here, not settled: a poll would bring the fixture's list back.
-    let job = the_job(&model.save_login());
+    let job = the_job(&model.save_form());
     let outcome = job.request().and_then(|request| daemon.call(&request));
     model.apply(Event::Finished { job, outcome }, now);
     let (tone, text) = editor(&model, now).outcome.unwrap_or_default();
     assert_eq!(tone, Tone::Caution);
     assert!(text.contains("expected a personal item"), "(refused edit): {text}");
-    model.close_login_editor();
+    model.close_form();
     let view = writes(&model, now);
     assert!(!view.can_edit && !view.can_trash, "(refused item): expected its buttons off");
     assert!(view.blocked.contains("organization Acme"), "(refused item): {}", view.blocked);
@@ -1949,7 +1954,7 @@ fn a_checkbox_field_is_shown_with_its_kind_and_a_new_one_is_written_as_one() {
     let daemon = fixture_with(|_| {});
     let (mut model, now) = writing_model(&daemon);
     select_named(&mut model, "aws");
-    model.open_edit_login();
+    model.open_edit();
     let form = editor(&model, now);
     let kinds: Vec<(&str, &str)> =
         form.custom.iter().map(|field| (field.name.as_str(), field.kind_label.as_str())).collect();
@@ -1970,8 +1975,8 @@ fn a_checkbox_field_is_shown_with_its_kind_and_a_new_one_is_written_as_one() {
     ] {
         model.edit_login(edit);
     }
-    let effects = model.save_login();
-    let Job::WriteLogin { what: LoginWrite::Edit { changes, .. }, .. } = the_job(&effects) else {
+    let effects = model.save_form();
+    let Job::WriteItem { what: ItemWrite::Edit { changes, .. }, .. } = the_job(&effects) else {
         panic!("(save): expected an edit");
     };
     let field = &changes.fields[0];
@@ -1981,19 +1986,22 @@ fn a_checkbox_field_is_shown_with_its_kind_and_a_new_one_is_written_as_one() {
     );
     settle(&mut model, &daemon, effects, now);
     select_named(&mut model, "aws");
-    model.open_edit_login();
+    model.open_edit();
     let listed =
         editor(&model, now).custom.into_iter().find(|field| field.name == "Billing alerts");
     assert_eq!(listed.map(|field| field.kind_label), Some("Checkbox".to_owned()));
 }
 
 #[test]
-fn only_logins_can_be_changed_and_a_trash_moves_the_selection_to_the_next_item() {
+fn only_written_kinds_can_be_changed_and_a_trash_moves_the_selection_to_the_next_item() {
     let daemon = fixture_with(|_| {});
     let (mut model, now) = writing_model(&daemon);
-    select_named(&mut model, "wi-fi");
+    select_named(&mut model, "nubank conta");
     let view = writes(&model, now);
-    assert!(!view.can_edit && view.blocked.starts_with("Only logins"), "(note): {view:?}");
+    assert!(
+        !view.can_edit && !view.can_trash && view.blocked.starts_with("Only logins"),
+        "(bank account): {view:?}"
+    );
     assert!(model.trash_selected().is_empty());
 
     model.set_query("git");
@@ -2029,10 +2037,10 @@ fn a_save_withdrawn_while_the_dialog_is_up_keeps_the_form_and_ignores_the_late_a
     let (mut model, now) = writing_model(&daemon);
     model.open_new_login();
     model.edit_login(LoginEdit::Name("Mail".into()));
-    let effects = model.save_login();
+    let effects = model.save_form();
     let job = the_job(&effects);
     let write = job.write_number().unwrap_or_default();
-    assert_eq!(model.close_login_editor(), [Effect::Withdraw(write)], "(Escape while waiting)");
+    assert_eq!(model.close_form(), [Effect::Withdraw(write)], "(Escape while waiting)");
     let withdrawn = editor(&model, now).outcome.unwrap_or_default().1;
     assert!(withdrawn.starts_with("Withdrawn"), "{withdrawn}");
     // The answer of the hung-up call comes late, and changes nothing on screen.
@@ -2040,7 +2048,7 @@ fn a_save_withdrawn_while_the_dialog_is_up_keeps_the_form_and_ignores_the_late_a
     model.apply(Event::Finished { job, outcome: late }, now);
     assert_eq!(editor(&model, now).outcome.unwrap_or_default().1, withdrawn);
     // Escape again closes it.
-    assert!(model.close_login_editor().is_empty());
+    assert!(model.close_form().is_empty());
     assert_eq!(model.view(now).vault.editor, None);
 }
 
@@ -2225,4 +2233,154 @@ fn a_locked_vault_offers_no_new_key_and_one_editor_opens_at_a_time() {
     let keys = model.view(now).keys;
     assert_eq!(keys.creator, None, "(locked): expected the form gone with its passphrase");
     assert_eq!(keys.create_blocked, "Unlock the vault to create or import an SSH key.");
+}
+
+fn item_form(model: &AppModel, now: Instant) -> crate::item_editor::ItemEditorView {
+    model.view(now).vault.item_editor.unwrap_or_else(|| panic!("(item form): expected it open"))
+}
+
+/// Types `text` into the field `key` of the open item form.
+fn type_into(model: &mut AppModel, kind: ItemKind, key: &str, text: &str) {
+    let edit = ItemEdit::typed(kind, key, text.to_owned())
+        .unwrap_or_else(|| panic!("({kind:?} form): expected a field {key}"));
+    model.edit_item(edit);
+}
+
+#[test]
+fn a_new_card_is_written_by_its_own_request_and_selected_once_listed() {
+    let daemon = fixture_with(|_| {});
+    let (mut model, now) = writing_model(&daemon);
+    model.open_new_item(ItemKind::Card);
+    assert!(model.view(now).vault.editor.is_none(), "(new card): expected no login form");
+    let form = item_form(&model, now);
+    assert_eq!((form.kind, form.editing), (ItemKind::Card, false));
+    model.edit_item(ItemEdit::Name("Inter Visa".into()));
+    type_into(&mut model, ItemKind::Card, "number", "4111 1111 1111 1111");
+    type_into(&mut model, ItemKind::Card, "exp_month", "7");
+    let effects = model.save_form();
+    let Job::WriteItem { what, .. } = the_job(&effects) else {
+        panic!("(save): expected a write | received: {effects:?}");
+    };
+    assert!(
+        matches!(what.request(), Request::VaultCreateCard { .. }),
+        "(new card): expected vault-create-card | received: {:?}",
+        what.request().name()
+    );
+    settle(&mut model, &daemon, effects, now);
+    assert!(model.view(now).vault.item_editor.is_none(), "(saved): expected the form closed");
+    assert_eq!(selected_name(&model, now), "Inter Visa");
+}
+
+#[test]
+fn editing_a_card_opens_its_own_form_with_the_listed_brand_and_secrets_unchanged() {
+    let daemon = fixture_with(|_| {});
+    let (mut model, now) = writing_model(&daemon);
+    select_named(&mut model, "itaú visa");
+    model.open_edit();
+    let form = item_form(&model, now);
+    assert_eq!((form.kind, form.editing, form.name.as_str()), (ItemKind::Card, true, "Itaú Visa"));
+    let brand = form.fields.iter().find(|field| field.key == "brand");
+    assert_eq!(
+        brand.map(|field| field.choices.get(field.choice).cloned()),
+        Some(Some("Visa".to_owned())),
+        "(card listed as \"Visa, *0187\"): expected the brand Visa chosen"
+    );
+    let number = form.fields.iter().find(|field| field.key == "number");
+    assert!(
+        number.is_some_and(|field| field.secret && field.value.is_empty() && field.can_clear),
+        "(number on file): expected an empty secret that can be cleared | received: {number:?}"
+    );
+    // Only a changed name is sent; the secrets stay as they are.
+    model.edit_item(ItemEdit::Name("Itaú Visa Platinum".into()));
+    let effects = model.save_form();
+    let Job::WriteItem { what, .. } = the_job(&effects) else { panic!("expected a write") };
+    let Request::VaultEditCard { changes, .. } = what.request() else {
+        panic!("(card edit): expected vault-edit-card | received: {:?}", what.request().name());
+    };
+    assert_eq!(changes.touched(), ["name"]);
+    settle(&mut model, &daemon, effects, now);
+    assert_eq!(selected_name(&model, now), "Itaú Visa Platinum");
+}
+
+#[test]
+fn the_new_menu_offers_only_the_kinds_the_agent_creates() {
+    let daemon = fixture_with(|_| {});
+    let (model, now) = writing_model(&daemon);
+    assert_eq!(writes(&model, now).can_create_kinds, [true, true, true]);
+    assert!(model.view(now).vault.trash_offered);
+
+    let old = fixture_with(|scenario| scenario.without_item_types = true);
+    let (mut model, now) = writing_model(&old);
+    let view = writes(&model, now);
+    assert_eq!(view.can_create_kinds, [false, false, false], "(older agent): {view:?}");
+    assert!(!view.can_restore && view.can_create, "(older agent): {view:?}");
+    assert!(!model.view(now).vault.trash_offered);
+    model.open_new_item(ItemKind::Note);
+    assert!(model.view(now).vault.item_editor.is_none(), "(older agent): expected no note form");
+    assert!(model.show_trash(true).is_empty(), "(older agent): expected no trash fetched");
+    select_named(&mut model, "itaú visa");
+    let view = writes(&model, now);
+    assert!(!view.can_edit && !view.can_trash, "(older agent, card): {view:?}");
+}
+
+#[test]
+fn the_trash_lists_its_items_and_a_restore_brings_one_back_selected() {
+    let daemon = fixture_with(|_| {});
+    let (mut model, now) = writing_model(&daemon);
+    let in_vault = model.view(now).vault.item_count;
+    let effects = model.show_trash(true);
+    assert_eq!(effects, [Effect::Run(Job::FetchTrash)]);
+    settle(&mut model, &daemon, effects, now);
+    let view = model.view(now).vault;
+    assert!(view.trash_shown, "(trash): expected it shown");
+    assert_eq!(view.item_count, 4, "(standard trash): expected its four items");
+    assert_eq!(
+        view.vault_item_count, in_vault,
+        "(trash shown): expected the sidebar to keep the vault's own count"
+    );
+    assert!(
+        view.detail.as_ref().is_some_and(|detail| detail.fields.is_empty()),
+        "(trash): expected no fields offered"
+    );
+    model.open_new_item(ItemKind::Note);
+    assert!(model.view(now).vault.item_editor.is_none(), "(trash): expected no new item");
+
+    // An SSH key comes back the same way as any other item.
+    select_named(&mut model, "laptop-2019");
+    let effects = model.restore_selected();
+    assert!(writes(&model, now).wait_text.contains("to restore laptop-2019"));
+    settle(&mut model, &daemon, effects, now);
+    let view = model.view(now).vault;
+    assert!(!view.trash_shown, "(restored): expected the vault's items back");
+    assert_eq!(selected_name(&model, now), "laptop-2019");
+    assert!(
+        view.notice.as_ref().is_some_and(|(_, text)| text.contains("Restored laptop-2019.")),
+        "(restored): expected the notice to say so | received: {:?}",
+        view.notice
+    );
+
+    // Leaving the trash puts the vault's list back as it was.
+    let fetched = model.show_trash(true);
+    settle(&mut model, &daemon, fetched, now);
+    assert_eq!(model.view(now).vault.item_count, 3);
+    assert!(model.show_trash(false).is_empty());
+    assert!(!model.view(now).vault.trash_shown);
+}
+
+#[test]
+fn a_trashed_note_can_be_restored_from_the_folder_choice() {
+    let daemon = fixture_with(|_| {});
+    let (mut model, now) = writing_model(&daemon);
+    select_named(&mut model, "wi-fi");
+    assert!(writes(&model, now).can_trash);
+    let trashed = model.trash_selected();
+    settle(&mut model, &daemon, trashed, now);
+    model.set_query("");
+    let trash_choice = model.view(now).vault.folder_choices.len() - 1;
+    let fetched = model.choose_folder(trash_choice);
+    settle(&mut model, &daemon, fetched, now);
+    select_named(&mut model, "wi-fi");
+    let restored = model.restore_selected();
+    settle(&mut model, &daemon, restored, now);
+    assert_eq!(selected_name(&model, now), "Wi-Fi at home");
 }

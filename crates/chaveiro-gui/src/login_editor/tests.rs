@@ -26,7 +26,7 @@ fn edited() -> LoginEditor {
 
 fn changes_of(editor: &mut LoginEditor) -> VaultLoginChanges {
     match editor.save(1) {
-        Some(LoginWrite::Edit { changes, .. }) => *changes,
+        Some(ItemWrite::Edit { changes, .. }) => *changes,
         other => panic!("(save): expected an edit | received: {other:?}"),
     }
 }
@@ -52,7 +52,7 @@ fn a_new_login_saves_what_was_typed_and_drops_empty_values() {
     }
     let view = editor.view();
     assert!(view.can_save, "(filled form): expected Save on | received: {view:?}");
-    let Some(LoginWrite::Create(login)) = editor.save(4) else {
+    let Some(ItemWrite::Create(login)) = editor.save(4) else {
         panic!("(save): expected a new login");
     };
     assert_eq!(login.name, "Forgejo");
@@ -212,7 +212,7 @@ fn a_new_checkbox_is_offered_only_by_an_agent_that_takes_kinds_and_sent_as_one()
     assert!(field.checkbox && field.kinds[2].selected);
     assert_eq!(states, [("Off", true), ("On", false)], "(new checkbox): expected it to start off");
     editor.apply(LoginEdit::CustomCheck(0, 1));
-    let Some(LoginWrite::Create(login)) = editor.save(1) else {
+    let Some(ItemWrite::Create(login)) = editor.save(1) else {
         panic!("(save): expected a new login");
     };
     let field = &login.fields[0];

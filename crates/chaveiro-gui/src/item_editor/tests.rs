@@ -1,0 +1,349 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+use super::*;
+
+/// A listed item of `item_type`, as `vault-items` gives it.
+fn listed(
+    item_type: VaultItemType,
+    name: &str,
+    subtitle: Option<&str>,
+    filled: &[&str],
+) -> VaultItem {
+    VaultItem {
+        id: format!("{name}-id"),
+        name: name.into(),
+        item_type,
+        subtitle: subtitle.map(str::to_owned),
+        uris: Vec::new(),
+        favorite: false,
+        folder: None,
+        filled_fields: Some(filled.iter().map(|name| (*name).to_owned()).collect()),
+        custom_fields: Some(Vec::new()),
+        edit_refusal: None,
+        trash_refusal: None,
+    }
+}
+
+fn visa() -> VaultItem {
+    listed(VaultItemType::Card, "Visa", Some("Visa, *1111"), &["card-number", "card-code"])
+}
+
+/// The index of `key` among the fields of `kind`, or a failed test.
+fn at(kind: ItemKind, key: &str) -> usize {
+    field_index(kind, key)
+        .unwrap_or_else(|| panic!("({kind:?}): expected a field {key:?} | received: none"))
+}
+
+fn field<'view>(view: &'view ItemEditorView, key: &str) -> &'view ItemFieldView {
+    view.fields
+        .iter()
+        .find(|field| field.key == key)
+        .unwrap_or_else(|| panic!("(view): expected a field {key:?} | received: none"))
+}
+
+fn typed(editor: &mut ItemEditor, key: &str, text: &str) {
+    let edit = ItemEdit::typed(editor.kind(), key, text.into())
+        .unwrap_or_else(|| panic!("({:?}): expected {key:?} to be typed", editor.kind()));
+    editor.apply(edit);
+}
+
+#[test]
+fn each_kind_lists_its_fields_with_the_secrets_marked() {
+    let keys =
+        |kind: ItemKind| -> Vec<&str> { kind.fields().iter().map(|spec| spec.key).collect() };
+    assert_eq!(keys(ItemKind::Note), ["notes"]);
+    assert_eq!(
+        keys(ItemKind::Card),
+        ["cardholder_name", "brand", "number", "exp_month", "exp_year", "code", "notes"]
+    );
+    // The 18 fields of an identity, in the order of the agent's own list, then the notes.
+    let identity_names: Vec<&str> =
+        VaultIdentityFields::default().named().iter().map(|(name, _)| *name).collect();
+    let mut identity = keys(ItemKind::Identity);
+    assert_eq!(identity.pop(), Some("notes"));
+    identity.sort_unstable();
+    let mut expected = identity_names;
+    expected.sort_unstable();
+    assert_eq!(identity, expected, "(identity): expected all 18 fields");
+    let secrets: Vec<&str> = ItemKind::ALL
+        .iter()
+        .flat_map(|kind| kind.fields())
+        .filter(|spec| spec.secret)
+        .map(|spec| spec.key)
+        .collect();
+    assert_eq!(
+        secrets,
+        ["notes", "number", "code", "notes", "ssn", "passport_number", "license_number", "notes"]
+    );
+    let groups: Vec<&str> = ItemKind::Identity
+        .fields()
+        .iter()
+        .map(|spec| spec.group)
+        .filter(|group| !group.is_empty())
+        .collect();
+    assert_eq!(groups, ["Name", "Contact", "Address", "IDs", "Notes"]);
+}
+
+#[test]
+fn a_kind_is_found_by_type_and_by_word_and_names_its_requests() {
+    assert_eq!(ItemKind::of(VaultItemType::Card), Some(ItemKind::Card));
+    assert_eq!(ItemKind::of(VaultItemType::Login), None, "(login): its own form");
+    assert_eq!(ItemKind::of(VaultItemType::SshKey), None);
+    for kind in ItemKind::ALL {
+        assert_eq!(ItemKind::named(kind.word()), Some(kind));
+        assert!(kind.create_request().starts_with("vault-create-"), "({kind:?})");
+        assert!(kind.edit_request().starts_with("vault-edit-"), "({kind:?})");
+    }
+    assert_eq!(ItemKind::named("login"), None);
+}
+
+#[test]
+fn a_new_note_saves_its_name_and_text() {
+    let mut editor = ItemEditor::new_item(ItemKind::Note);
+    assert!(!editor.view().can_save, "(empty note): expected Save off");
+    assert_eq!(editor.view().summary, "Give the secure note a name to save it.");
+    editor.apply(ItemEdit::Name(" Wifi ".into()));
+    typed(&mut editor, "notes", "ssid: home\npassword: hunter2");
+    editor.apply(ItemEdit::Favorite(true));
+    assert_eq!(editor.view().title, "New secure note");
+    let Some(ItemWrite::CreateTyped(new)) = editor.save(3) else {
+        panic!("(save): expected a new note");
+    };
+    let TypedItem::Note(note) = *new else { panic!("(save): expected a note") };
+    assert_eq!(note.name, "Wifi");
+    assert_eq!(note.notes.as_ref().map(SecretText::expose), Some("ssid: home\npassword: hunter2"));
+    assert!(note.favorite);
+    assert_eq!(editor.waiting_write(), Some(3));
+}
+
+#[test]
+fn a_new_card_sends_the_chosen_brand_and_leaves_empty_fields_out() {
+    let mut editor = ItemEditor::new_item(ItemKind::Card);
+    editor.apply(ItemEdit::Name("Visa".into()));
+    let brand = at(ItemKind::Card, "brand");
+    // "None", then the brands: 3 is American Express, stored as Amex.
+    editor.apply(ItemEdit::Choose(brand, 3));
+    assert_eq!(field(&editor.view(), "brand").choices[3], "American Express");
+    assert_eq!(field(&editor.view(), "brand").choice, 3);
+    typed(&mut editor, "number", "4111111111111111");
+    typed(&mut editor, "exp_month", "3");
+    typed(&mut editor, "exp_year", "2031");
+    let Some(ItemWrite::CreateTyped(new)) = editor.save(1) else {
+        panic!("(save): expected a new card");
+    };
+    let TypedItem::Card(card) = *new else { panic!("(save): expected a card") };
+    assert_eq!(card.brand.as_deref(), Some("Amex"));
+    assert_eq!(card.number.as_ref().map(SecretText::expose), Some("4111111111111111"));
+    assert_eq!((card.exp_month.as_deref(), card.exp_year.as_deref()), (Some("3"), Some("2031")));
+    assert_eq!((card.cardholder_name, card.code), (None, None), "(empty): expected left out");
+}
+
+#[test]
+fn a_card_edit_shows_secrets_as_unchanged_and_sends_only_what_changed() {
+    let mut editor = ItemEditor::edit(&visa()).expect("(Visa): expected a form for a card");
+    let view = editor.view();
+    assert_eq!(view.title, "Edit Visa");
+    assert_eq!(field(&view, "number").placeholder, "Unchanged");
+    assert!(field(&view, "number").value.is_empty(), "(number): expected never shown");
+    assert!(field(&view, "number").can_clear, "(number): the list says it is filled");
+    assert!(!field(&view, "notes").can_clear, "(notes): the list says it is empty");
+    assert_eq!(field(&view, "notes").placeholder, "Not set");
+    assert_eq!(field(&view, "cardholder_name").placeholder, "Unchanged");
+    // The brand comes from the subtitle.
+    assert_eq!(field(&view, "brand").choices[field(&view, "brand").choice], "Visa");
+    assert_eq!(view.summary, "Nothing changed yet.");
+    assert!(!view.can_save);
+
+    typed(&mut editor, "exp_year", "2035");
+    editor.apply(ItemEdit::Clear(at(ItemKind::Card, "code")));
+    assert_eq!(field(&editor.view(), "code").placeholder, "Removed on save");
+    assert_eq!(editor.view().summary, "Save changes to: expiry year and security code.");
+    let Some(ItemWrite::EditTyped { item_id, changes }) = editor.save(2) else {
+        panic!("(save): expected an edit");
+    };
+    assert_eq!(item_id, "Visa-id");
+    let TypedChanges::Card(changes) = *changes else { panic!("(save): expected card changes") };
+    assert_eq!(changes.exp_year.as_deref(), Some("2035"));
+    assert_eq!(changes.code.as_ref().map(SecretText::expose), Some(""), "(code): emptied");
+    assert_eq!((changes.number, changes.brand, changes.name), (None, None, None));
+}
+
+#[test]
+fn an_unlisted_brand_starts_unchanged_and_none_clears_a_listed_one() {
+    let unknown =
+        listed(VaultItemType::Card, "Store card", Some("Acme Store, *9999"), &["card-number"]);
+    let editor = ItemEditor::edit(&unknown).expect("(Store card): expected a form");
+    let view = editor.view();
+    assert_eq!(field(&view, "brand").choices[0], "Unchanged");
+    assert_eq!(field(&view, "brand").choice, 0);
+
+    let mut editor = ItemEditor::edit(&visa()).expect("(Visa): expected a form");
+    editor.apply(ItemEdit::Choose(at(ItemKind::Card, "brand"), 0));
+    let Some(ItemWrite::EditTyped { changes, .. }) = editor.save(1) else {
+        panic!("(save): expected an edit");
+    };
+    assert_eq!(changes.touched(), ["brand"]);
+}
+
+#[test]
+fn an_identity_groups_its_fields_and_writes_them_nested() {
+    let mut editor = ItemEditor::new_item(ItemKind::Identity);
+    editor.apply(ItemEdit::Name("Ana".into()));
+    editor.apply(ItemEdit::Choose(at(ItemKind::Identity, "title"), 3));
+    typed(&mut editor, "first_name", "Ana");
+    typed(&mut editor, "city", "Recife");
+    typed(&mut editor, "ssn", "123-45-6789");
+    let view = editor.view();
+    assert!(field(&view, "ssn").secret, "(ssn): expected typed blind");
+    assert!(!field(&view, "city").secret);
+    let Some(ItemWrite::CreateTyped(new)) = editor.save(1) else {
+        panic!("(save): expected a new identity");
+    };
+    let TypedItem::Identity(identity) = *new else { panic!("(save): expected an identity") };
+    assert_eq!(identity.identity.title.as_deref(), Some("Ms"));
+    assert_eq!(identity.identity.first_name.as_deref(), Some("Ana"));
+    assert_eq!(identity.identity.city.as_deref(), Some("Recife"));
+    assert_eq!(identity.identity.ssn.as_ref().map(SecretText::expose), Some("123-45-6789"));
+    assert_eq!(identity.identity.phone, None);
+}
+
+#[test]
+fn an_identity_edit_sends_a_typed_field_and_names_it_in_the_summary() {
+    let item = listed(VaultItemType::Identity, "Ana", Some("Ana Souza"), &["passport-number"]);
+    let mut editor = ItemEditor::edit(&item).expect("(Ana): expected a form for an identity");
+    assert!(field(&editor.view(), "passport_number").can_clear);
+    assert!(!field(&editor.view(), "ssn").can_clear);
+    typed(&mut editor, "postal_code", "50000-000");
+    typed(&mut editor, "first_name", "Ana");
+    // An input emptied again is unchanged.
+    typed(&mut editor, "first_name", "");
+    assert_eq!(editor.view().summary, "Save changes to: postal code.");
+    let Some(ItemWrite::EditTyped { changes, .. }) = editor.save(1) else {
+        panic!("(save): expected an edit");
+    };
+    assert_eq!(changes.touched(), ["postal_code"]);
+}
+
+#[test]
+fn a_note_edit_never_fetches_the_text_and_the_name_must_stay() {
+    let item = listed(VaultItemType::SecureNote, "Wifi", None, &["notes"]);
+    let mut editor = ItemEditor::edit(&item).expect("(Wifi): expected a form for a note");
+    assert_eq!(field(&editor.view(), "notes").placeholder, "Unchanged");
+    assert!(field(&editor.view(), "notes").multiline);
+    editor.apply(ItemEdit::Name("  ".into()));
+    let view = editor.view();
+    assert_eq!(
+        view.problems,
+        "(name): expected a name for the secure note | received: an empty one"
+    );
+    assert!(!view.can_save);
+    assert_eq!(editor.save(1), None);
+}
+
+#[test]
+fn a_form_waits_for_the_dialog_takes_no_edit_then_keeps_the_draft_on_a_failure() {
+    let mut editor = ItemEditor::new_item(ItemKind::Note);
+    editor.apply(ItemEdit::Name("Wifi".into()));
+    assert!(editor.save(7).is_some());
+    assert!(editor.view().waiting);
+    assert_eq!(editor.save(8), None, "(second save): expected none while waiting");
+    editor.apply(ItemEdit::Name("Other".into()));
+    assert_eq!(editor.view().name, "Wifi", "(waiting): expected no edit taken");
+    editor.failed(Tone::Neutral, "Not saved: denied in the dialog.".into());
+    let view = editor.view();
+    assert_eq!(view.outcome, Some((Tone::Neutral, "Not saved: denied in the dialog.".into())));
+    assert!(view.can_save, "(after a denial): expected Save on again");
+    editor.apply(ItemEdit::Favorite(true));
+    assert_eq!(editor.view().outcome, None, "(edit after the outcome): expected it cleared");
+}
+
+#[test]
+fn card_checks_hint_without_blocking_and_never_repeat_the_number() {
+    let mut editor = ItemEditor::new_item(ItemKind::Card);
+    editor.apply(ItemEdit::Name("Card".into()));
+    typed(&mut editor, "number", "4111 1111");
+    let hint = field(&editor.view(), "number").hint.clone();
+    assert_eq!(hint, "(card number): expected digits only | received: other characters");
+    typed(&mut editor, "number", "4111111111111112");
+    let hint = field(&editor.view(), "number").hint.clone();
+    assert!(hint.contains("check digit"), "received: {hint:?}");
+    assert!(!hint.contains("4111"), "(hint): expected no digits of the number");
+    typed(&mut editor, "number", "4111111111111111");
+    assert_eq!(field(&editor.view(), "number").hint, "");
+    typed(&mut editor, "exp_month", "13");
+    assert_eq!(
+        field(&editor.view(), "exp_month").hint,
+        "(expiry month): expected 1 to 12 | received: \"13\""
+    );
+    typed(&mut editor, "exp_year", "31");
+    assert_eq!(
+        field(&editor.view(), "exp_year").hint,
+        "(expiry year): expected four digits, as 2031 | received: \"31\""
+    );
+    // Hints only: Save stays on.
+    assert!(editor.view().can_save, "(hints): expected Save still on");
+}
+
+#[test]
+fn luhn_accepts_known_test_numbers_and_refuses_a_changed_digit() {
+    for number in ["4111111111111111", "5555555555554444", "378282246310005", "79927398713"] {
+        assert!(luhn_valid(number), "({number}): expected a valid check digit");
+    }
+    for number in ["4111111111111112", "79927398710"] {
+        assert!(!luhn_valid(number), "({number}): expected an invalid check digit");
+    }
+}
+
+#[test]
+fn edits_name_the_field_and_hide_what_was_typed() {
+    assert_eq!(
+        ItemEdit::typed(ItemKind::Card, "number", "4111".into()),
+        Some(ItemEdit::Text(2, "4111".into()))
+    );
+    assert_eq!(
+        ItemEdit::typed(ItemKind::Card, "name", "Visa".into()),
+        Some(ItemEdit::Name("Visa".into()))
+    );
+    assert_eq!(ItemEdit::typed(ItemKind::Note, "number", "1".into()), None, "(note): no number");
+    assert_eq!(ItemEdit::chosen(ItemKind::Card, "brand", 2), Some(ItemEdit::Choose(1, 2)));
+    assert_eq!(ItemEdit::chosen(ItemKind::Card, "brand", -1), None);
+    assert_eq!(ItemEdit::cleared(ItemKind::Identity, "ssn"), Some(ItemEdit::Clear(15)));
+    let debug = format!("{:?}", ItemEdit::Text(2, "4111111111111111".into()));
+    assert!(
+        !debug.contains("4111"),
+        "(debug): expected the typed text left out | received: {debug}"
+    );
+    let mut editor = ItemEditor::new_item(ItemKind::Card);
+    typed(&mut editor, "code", "Q3Z");
+    let debug = format!("{:?} {:?}", editor, editor.view());
+    assert!(!debug.contains("Q3Z"), "(debug): expected no typed value | received: {debug}");
+}
+
+#[test]
+fn a_choice_ignores_typed_text_and_a_clear_of_an_empty_secret_does_nothing() {
+    let mut editor = ItemEditor::edit(&visa()).expect("(Visa): expected a form");
+    editor.apply(ItemEdit::Text(at(ItemKind::Card, "brand"), "Bogus".into()));
+    editor.apply(ItemEdit::Choose(at(ItemKind::Card, "brand"), 99));
+    editor.apply(ItemEdit::Clear(at(ItemKind::Card, "notes")));
+    assert_eq!(editor.view().summary, "Nothing changed yet.");
+}
+
+#[test]
+fn a_listed_brand_is_read_from_the_subtitle_only_when_offered() {
+    assert_eq!(listed_brand(Some("Visa, *1234")), Some("Visa"));
+    assert_eq!(listed_brand(Some("Amex")), Some("Amex"));
+    assert_eq!(listed_brand(Some("*1234")), None, "(no brand): the digits alone");
+    assert_eq!(listed_brand(Some("Acme, *1234")), None);
+    assert_eq!(listed_brand(None), None);
+}
+
+#[test]
+fn a_type_this_form_does_not_write_opens_no_form() {
+    let login = listed(VaultItemType::Login, "GitHub", Some("ana"), &["password"]);
+    assert!(ItemEditor::edit(&login).is_none());
+    assert_eq!(ItemEditor::new_item(ItemKind::Card).item_id(), None);
+    assert_eq!(
+        ItemEditor::edit(&visa()).and_then(|e| e.item_id().map(str::to_owned)),
+        Some("Visa-id".into())
+    );
+}

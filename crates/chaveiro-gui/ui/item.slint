@@ -1,0 +1,196 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+// The form of a secure note, a card or an identity, in the detail's place: a new item, or
+// the changes to the selected one. The host lists the type's fields, in their groups; the
+// title, the name, the favorite and the footer are the login form's.
+//
+// An edit shows no value the item list does not carry: those inputs say "Unchanged" until
+// something is typed, and Remove empties a secret on save.
+//
+// With the keyboard: Tab moves through the inputs and ends on Cancel and Save, Enter in a
+// one-line input saves, Escape cancels (or withdraws while the dialog is up), and arrows
+// pick in a list of choices.
+
+import { ComboBox, ScrollView, TextEdit } from "std-widgets.slint";
+import { Theme } from "@chaveiro/theme.slint";
+import { Actions, App, ItemField } from "globals.slint";
+import { EditorCheck, Setting } from "policy.slint";
+import { FlatButton, Icons } from "widgets.slint";
+import { FormFooter, FormLine, SecretLine } from "login.slint";
+
+// One field: a heading when it opens a group, its label, its input, and the hint of its
+// check.
+component ItemFieldLine inherits VerticalLayout {
+    in property <ItemField> field;
+    in property <bool> enabled;
+    spacing: 4px;
+
+    if root.field.group != "": Text {
+        // Room above a group, so the groups read apart.
+        height: self.preferred-height + Theme.gap;
+        vertical-alignment: bottom;
+        text: root.field.group;
+        color: Theme.text;
+        font-size: Theme.body;
+        font-weight: 600;
+        accessible-role: text;
+    }
+
+    Setting {
+        title: root.field.title;
+
+        if root.field.choices.length > 0: ComboBox {
+            model: root.field.choices;
+            current-index: root.field.choice;
+            enabled: root.enabled;
+            accessible-label: root.field.label;
+            selected => {
+                Actions.item-choose(root.field.key, self.current-index);
+            }
+        }
+
+        if root.field.multiline: HorizontalLayout {
+            spacing: Theme.gap-tight;
+            TextEdit {
+                horizontal-stretch: 1;
+                height: 96px;
+                text: root.field.value;
+                enabled: root.enabled;
+                placeholder-text: root.field.placeholder;
+                wrap: word-wrap;
+                accessible-label: root.field.label;
+                edited(text) => {
+                    Actions.item-text(root.field.key, text);
+                }
+                changed has-focus => {
+                    if (self.has-focus) {
+                        self.ensure-visible(ScrollBehavior.instant);
+                    }
+                }
+            }
+
+            if root.field.can-clear: VerticalLayout {
+                alignment: start;
+                FlatButton {
+                    icon: Icons.close;
+                    label: "Remove";
+                    show-label: false;
+                    spoken: "Remove the \{root.field.label}";
+                    enabled: root.enabled;
+                    clicked => {
+                        Actions.item-clear(root.field.key);
+                    }
+                }
+            }
+        }
+
+        if root.field.choices.length == 0 && !root.field.multiline: SecretLine {
+            text: root.field.value;
+            placeholder: root.field.placeholder;
+            label: root.field.label;
+            hidden: root.field.secret;
+            can-clear: root.field.can-clear;
+            enabled: root.enabled;
+            edited(text) => {
+                Actions.item-text(root.field.key, text);
+            }
+            clear => {
+                Actions.item-clear(root.field.key);
+            }
+        }
+
+        if root.field.hint != "": Text {
+            text: root.field.hint;
+            color: Theme.caution;
+            font-size: Theme.caption;
+            wrap: word-wrap;
+            accessible-role: text;
+        }
+    }
+}
+
+export component ItemForm inherits Rectangle {
+    // Nothing changes while the dialog is up: the draft is what the agent was sent.
+    property <bool> open-for-edits: !App.form-waiting;
+
+    init => {
+        name.focus();
+        // Past the end: Slint clamps the offsets, so the caret lands after the name.
+        name.set-selection-offsets(1000000, 1000000);
+    }
+
+    // Escape of the whole form, whichever input has the keyboard.
+    FocusScope {
+        key-pressed(event) => {
+            if (event.text == Key.Escape) {
+                Actions.form-cancel();
+                return accept;
+            }
+            reject
+        }
+
+        VerticalLayout {
+            ScrollView {
+                vertical-stretch: 1;
+
+                VerticalLayout {
+                    width: parent.width;
+                    padding: Theme.gap-large;
+                    spacing: Theme.gap-wide;
+                    alignment: start;
+
+                    HorizontalLayout {
+                        spacing: Theme.gap-medium;
+
+                        Text {
+                            horizontal-stretch: 1;
+                            text: App.form-title;
+                            color: Theme.text;
+                            font-size: Theme.heading;
+                            font-weight: 600;
+                            overflow: elide;
+                            accessible-role: text;
+                        }
+
+                        EditorCheck {
+                            text: "Favorite";
+                            checked: App.form-favorite;
+                            enabled: root.open-for-edits;
+                            toggled(on) => {
+                                Actions.form-toggle("favorite", 0, on);
+                            }
+                        }
+                    }
+
+                    // Said once here, so each placeholder can be one word.
+                    if App.form-editing: Text {
+                        text: "Values the list does not show read Unchanged: type to replace one, or × to empty a secret.";
+                        color: Theme.muted;
+                        font-size: Theme.caption;
+                        wrap: word-wrap;
+                    }
+
+                    Setting {
+                        title: "NAME";
+                        name := FormLine {
+                            text <=> App.form-name;
+                            enabled: root.open-for-edits;
+                            placeholder-text: "Shown in the list";
+                            accessible-label: "Name";
+                            edited(text) => {
+                                Actions.form-text("name", -1, text);
+                            }
+                        }
+                    }
+
+                    for field in App.item-fields: ItemFieldLine {
+                        field: field;
+                        enabled: root.open-for-edits;
+                    }
+                }
+            }
+
+            FormFooter { }
+        }
+    }
+}

@@ -24,6 +24,7 @@ use chaveiro_gui::clipboard::SystemClipboard;
 use chaveiro_gui::daemon::{ControlDaemon, Daemon, Withdrawal};
 use chaveiro_gui::fields::FieldLook;
 use chaveiro_gui::fixture::FixtureDaemon;
+use chaveiro_gui::item_editor::{ItemEdit, ItemEditorView, ItemKind};
 use chaveiro_gui::key_creator::{KeyCreatorView, NewKeyEdit};
 use chaveiro_gui::login_editor::{LoginEdit, LoginEditorView, SecretSlot};
 use chaveiro_gui::model::{self, AppModel, Effect, Section};
@@ -215,7 +216,7 @@ fn with_shell(action: impl FnOnce(&Shell)) {
     }
 }
 
-/// The vault's writes and the login form.
+/// The vault's writes, the login form and the item form.
 fn connect_login_actions(actions: &Actions<'_>) {
     let edit = |edit: Option<LoginEdit>| {
         if let Some(edit) = edit {
@@ -230,21 +231,77 @@ fn connect_login_actions(actions: &Actions<'_>) {
             })
         })
     });
-    actions.on_edit_login(|| {
+    actions.on_new_item(|kind| {
         with_shell(|shell| {
             shell.update(|model, _| {
-                model.open_edit_login();
+                if let Some(kind) = ItemKind::named(&kind) {
+                    model.open_new_item(kind);
+                }
                 Vec::new()
             })
         })
     });
-    actions.on_trash_login(|| with_shell(|shell| shell.update(|model, _| model.trash_selected())));
+    actions.on_edit_item(|| {
+        with_shell(|shell| {
+            shell.update(|model, _| {
+                model.open_edit();
+                Vec::new()
+            })
+        })
+    });
+    actions.on_trash_item(|| with_shell(|shell| shell.update(|model, _| model.trash_selected())));
+    actions
+        .on_restore_item(|| with_shell(|shell| shell.update(|model, _| model.restore_selected())));
+    actions.on_show_trash(|shown| {
+        with_shell(|shell| shell.update(|model, _| model.show_trash(shown)))
+    });
     actions
         .on_withdraw_write(|| with_shell(|shell| shell.update(|model, _| model.withdraw_write())));
+    // The name and the favorite belong to whichever form is open.
     actions.on_form_text(move |what, index, text| {
-        edit(LoginEdit::typed(&what, index, text.to_string()));
+        let text = text.to_string();
+        with_shell(|shell| shell.update(|model, _| model.form_text(&what, index, text)));
     });
-    actions.on_form_toggle(move |what, index, on| edit(LoginEdit::toggled(&what, index, on)));
+    actions.on_form_toggle(move |what, index, on| {
+        with_shell(|shell| shell.update(|model, _| model.form_toggle(&what, index, on)));
+    });
+    actions.on_item_text(move |key, text| {
+        let text = text.to_string();
+        with_shell(|shell| {
+            shell.update(|model, _| {
+                if let Some(edit) =
+                    model.item_form_kind().and_then(|kind| ItemEdit::typed(kind, &key, text))
+                {
+                    model.edit_item(edit);
+                }
+                Vec::new()
+            })
+        });
+    });
+    actions.on_item_choose(move |key, choice| {
+        with_shell(|shell| {
+            shell.update(|model, _| {
+                if let Some(edit) =
+                    model.item_form_kind().and_then(|kind| ItemEdit::chosen(kind, &key, choice))
+                {
+                    model.edit_item(edit);
+                }
+                Vec::new()
+            })
+        });
+    });
+    actions.on_item_clear(move |key| {
+        with_shell(|shell| {
+            shell.update(|model, _| {
+                if let Some(edit) =
+                    model.item_form_kind().and_then(|kind| ItemEdit::cleared(kind, &key))
+                {
+                    model.edit_item(edit);
+                }
+                Vec::new()
+            })
+        });
+    });
     actions.on_form_choose(move |what, index, choice| {
         edit(LoginEdit::chosen(&what, index, choice));
     });
@@ -255,9 +312,9 @@ fn connect_login_actions(actions: &Actions<'_>) {
         edit(u32::try_from(length).ok().map(LoginEdit::GeneratorLength));
     });
     actions.on_regenerate(move || edit(Some(LoginEdit::Regenerate)));
-    actions.on_form_save(|| with_shell(|shell| shell.update(|model, _| model.save_login())));
+    actions.on_form_save(|| with_shell(|shell| shell.update(|model, _| model.save_form())));
     actions.on_form_cancel(|| {
-        with_shell(|shell| shell.update(|model, _| model.close_login_editor()));
+        with_shell(|shell| shell.update(|model, _| model.close_form()));
     });
 }
 
@@ -304,10 +361,7 @@ fn connect_actions(window: &AppWindow) {
     actions.on_choose_folder(|index| {
         with_shell(|shell| {
             shell.update(|model, _| {
-                if let Ok(index) = usize::try_from(index) {
-                    model.choose_folder(index);
-                }
-                Vec::new()
+                usize::try_from(index).map(|index| model.choose_folder(index)).unwrap_or_default()
             })
         })
     });
@@ -525,6 +579,8 @@ struct Shell {
     editor: EditorRows,
     /// The lists of the login form, kept for the same reason.
     login_form: LoginFormRows,
+    /// The list of the item form, kept for the same reason.
+    item_form: ItemFormRows,
     /// The list of the new key's form, kept for the same reason.
     new_key: NewKeyRows,
     /// The window was closed; the process waits for the clipboard to be cleared.
@@ -565,6 +621,7 @@ impl Shell {
             activity_facts: Rc::new(VecModel::default()),
             editor: EditorRows::default(),
             login_form: LoginFormRows::default(),
+            item_form: ItemFormRows::default(),
             new_key: NewKeyRows::default(),
             closing: Cell::new(false),
             presence: Cell::new(TrayPresence::Off),
@@ -644,6 +701,7 @@ impl Shell {
         ));
         self.editor.attach(&app);
         self.login_form.attach(&app);
+        self.item_form.attach(&app);
         self.new_key.attach(&app);
     }
 
@@ -879,6 +937,7 @@ impl Shell {
         app.set_notice_tone(tone(notice_tone));
         app.set_sync_words(vault.sync_words.as_str().into());
         app.set_item_count(count(vault.item_count));
+        app.set_vault_item_count(count(vault.vault_item_count));
         app.set_visible_count(count(vault.visible_count));
         app.set_selected_row(vault.selected_position.map_or(-1, count));
         app.set_empty_text(vault.empty_text.as_str().into());
@@ -901,12 +960,23 @@ impl Shell {
         }
         let writes = &vault.writes;
         app.set_can_create(writes.can_create);
+        let [note, card, identity] = writes.can_create_kinds;
+        app.set_can_create_note(note);
+        app.set_can_create_card(card);
+        app.set_can_create_identity(identity);
         app.set_can_edit(writes.can_edit);
         app.set_can_trash(writes.can_trash);
+        app.set_can_restore(writes.can_restore);
+        app.set_trash_shown(vault.trash_shown);
+        app.set_trash_offered(vault.trash_offered);
         app.set_write_blocked(writes.blocked.as_str().into());
         app.set_write_waiting(writes.waiting);
         app.set_write_wait_text(writes.wait_text.as_str().into());
+        // The login form first: closed, it says the form waits for nothing, and the item
+        // form, when it is the one open, says otherwise after it.
         self.login_form.show(&app, vault.editor.as_ref());
+        self.item_form.show(&app, vault.item_editor.as_ref());
+        app.set_form_open(vault.editor.is_some() || vault.item_editor.is_some());
 
         let keys = &view.keys;
         sync_rows(&self.keys, keys.rows.iter().map(key_row).collect());
@@ -1188,6 +1258,94 @@ struct LoginFormRows {
     /// keeps its segments, and the one with the keyboard keeps it.
     custom_choices: RefCell<Vec<(ChoiceRows, ChoiceRows)>>,
     classes: Rc<VecModel<ui::Choice>>,
+    /// The form was on screen at the last refresh: its properties are to be emptied once
+    /// it closes.
+    shown: Cell<bool>,
+}
+
+/// The list of the item form.
+#[derive(Default)]
+struct ItemFormRows {
+    fields: Rc<VecModel<ui::ItemField>>,
+    /// The labels of each field's choices, by row, kept from one frame to the next as the
+    /// login form keeps its segments, so a combo box keeps the keyboard.
+    choices: RefCell<Vec<Rc<VecModel<SharedString>>>>,
+    /// The form was on screen at the last refresh.
+    shown: Cell<bool>,
+}
+
+impl ItemFormRows {
+    fn attach(&self, app: &App<'_>) {
+        app.set_item_fields(ModelRc::from(
+            Rc::clone(&self.fields) as Rc<dyn Model<Data = ui::ItemField>>
+        ));
+    }
+
+    /// Shows `form`, or none: a closed form leaves no typed value in the window's
+    /// properties. The title, the name, the favorite and the footer are the login form's
+    /// properties, written here while this form is the one open.
+    fn show(&self, app: &App<'_>, form: Option<&ItemEditorView>) {
+        let Some(form) = form else {
+            if self.shown.replace(false) {
+                app.set_item_form_open(false);
+                app.set_form_name(SharedString::new());
+                sync_rows(&self.fields, Vec::new());
+            }
+            return;
+        };
+        self.shown.set(true);
+        app.set_item_form_open(true);
+        app.set_item_form_kind(kind(match form.kind {
+            ItemKind::Note => VaultItemType::SecureNote,
+            ItemKind::Card => VaultItemType::Card,
+            ItemKind::Identity => VaultItemType::Identity,
+        }));
+        app.set_form_title(form.title.as_str().into());
+        app.set_form_editing(form.editing);
+        // Typed text is written back only when it differs, so the caret stays put.
+        if app.get_form_name() != form.name.as_str() {
+            app.set_form_name(form.name.as_str().into());
+        }
+        let rows = {
+            let mut lists = self.choices.borrow_mut();
+            lists.resize_with(form.fields.len(), Default::default);
+            form.fields
+                .iter()
+                .zip(lists.iter())
+                .map(|(field, choices)| {
+                    sync_rows(
+                        choices,
+                        field.choices.iter().map(|label| label.as_str().into()).collect(),
+                    );
+                    ui::ItemField {
+                        key: field.key.as_str().into(),
+                        group: field.group.as_str().into(),
+                        label: field.label.as_str().into(),
+                        title: field.label.to_uppercase().into(),
+                        value: field.value.as_str().into(),
+                        placeholder: field.placeholder.as_str().into(),
+                        secret: field.secret,
+                        multiline: field.multiline,
+                        choices: ModelRc::from(
+                            Rc::clone(choices) as Rc<dyn Model<Data = SharedString>>
+                        ),
+                        choice: count(field.choice),
+                        can_clear: field.can_clear,
+                        hint: field.hint.as_str().into(),
+                    }
+                })
+                .collect()
+        };
+        sync_rows(&self.fields, rows);
+        app.set_form_favorite(form.favorite);
+        app.set_form_problems(form.problems.as_str().into());
+        app.set_form_summary(form.summary.as_str().into());
+        app.set_form_can_save(form.can_save);
+        app.set_form_waiting(form.waiting);
+        let (outcome_tone, outcome) = form.outcome.clone().unwrap_or_default();
+        app.set_form_outcome(outcome.into());
+        app.set_form_outcome_tone(tone(outcome_tone));
+    }
 }
 
 type ChoiceRows = Rc<VecModel<ui::Choice>>;
@@ -1269,8 +1427,7 @@ impl LoginFormRows {
     /// properties.
     fn show(&self, app: &App<'_>, form: Option<&LoginEditorView>) {
         let Some(form) = form else {
-            if app.get_form_open() {
-                app.set_form_open(false);
+            if self.shown.replace(false) {
                 app.set_form_password(SharedString::new());
                 app.set_form_totp(SharedString::new());
                 app.set_form_notes(SharedString::new());
@@ -1282,7 +1439,7 @@ impl LoginFormRows {
             app.set_form_waiting(false);
             return;
         };
-        app.set_form_open(true);
+        self.shown.set(true);
         app.set_form_title(form.title.as_str().into());
         app.set_form_editing(form.editing);
         // Typed text is written back only when it differs, so the caret stays put.

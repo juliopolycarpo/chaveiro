@@ -26,6 +26,7 @@ use crate::catalog::{Catalog, FolderFilter};
 use crate::clipboard::{CLEAR_AFTER, ClearOutcome, ClipboardWatch, SecretClipboard};
 use crate::daemon::DaemonError;
 use crate::fields::{FieldLook, FieldSource, FieldSpec, fields_of, item_type_words};
+use crate::item_editor::{ItemEdit, ItemEditor, ItemKind};
 use crate::key_creator::{KeyCreator, NewKeyEdit};
 use crate::login_editor::{LoginEdit, LoginEditor};
 use crate::policy_editor::{EditorPhase, PolicyEdit, PolicyEditor};
@@ -34,7 +35,7 @@ use crate::view::{
     KeysView, Tone, TrayView, VaultScreen, VaultView, View, WritesView,
 };
 use crate::words::{self, WriteKind};
-use crate::worker::{Event, FieldPurpose, Job, LoginWrite};
+use crate::worker::{Event, FieldPurpose, ItemWrite, Job};
 
 /// How long a revealed secret stays visible.
 pub const REVEAL_FOR: Duration = Duration::from_secs(20);
@@ -200,14 +201,30 @@ enum Writes {
     Unsupported,
 }
 
-/// A trash whose dialog is up.
+/// A move to the trash, or out of it, whose dialog is up.
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct Trashing {
+struct Moving {
     write: u64,
     item_id: String,
     /// The item the selection moves to once it is gone: the next one in the list, or the
-    /// one before it at the end.
+    /// one before it at the end. Only for a trash: a restored item is selected itself.
     then_select: Option<String>,
+    /// A restore out of the trash, rather than a move into it.
+    restore: bool,
+}
+
+/// The trash, while the list shows it in place of the vault's items.
+#[derive(Debug)]
+struct TrashListing {
+    /// The vault's items, kept for the way back; items read meanwhile land here.
+    vault: Catalog,
+    /// The selection and the folder of the vault's list, for the way back.
+    vault_selected: Option<String>,
+    vault_folder: FolderFilter,
+    /// The trash is being read.
+    loading: bool,
+    /// Why the last read failed.
+    problem: Option<String>,
 }
 
 /// What the window says of an agent older than writes.
@@ -221,8 +238,13 @@ enum WriteBlock {
     Unsupported,
     /// An older agent is being asked whether it writes; the answer comes at once.
     Checking,
-    /// The window changes logins only.
+    /// The window changes logins only: the agent edits no other type.
     NotALogin,
+    /// The agent edits logins, notes, cards and identities, and the item is of another
+    /// type.
+    OtherKind,
+    /// The item is in the trash: restore it first.
+    Trashed,
     /// The item did not decrypt.
     Unreadable,
     /// The agent refuses it, for this reason.
@@ -237,6 +259,11 @@ impl WriteBlock {
             Self::NotALogin => {
                 "Only logins can be changed here; change other kinds in the web vault."
             }
+            Self::OtherKind => {
+                "Only logins, secure notes, cards and identities can be changed here; change \
+                 other kinds in the web vault."
+            }
+            Self::Trashed => "This item is in the trash: restore it to change it.",
             Self::Unreadable => "This item could not be read; change it in the web vault.",
             Self::Refused(_) | Self::Checking => "",
         }
@@ -292,6 +319,11 @@ pub struct AppModel {
 
     /// The login form, open on a new login or on one item.
     login_editor: Option<LoginEditor>,
+    /// The form of a note, a card or an identity. It and the login form share the place
+    /// beside the list: one at a time.
+    item_editor: Option<ItemEditor>,
+    /// The trash, while the list shows it.
+    trash: Option<TrashListing>,
     /// Whether the agent writes to the vault.
     writes: Writes,
     /// Why the agent refused to change an item, by item id, from its answers: the list
@@ -300,7 +332,7 @@ pub struct AppModel {
     /// The number of the last write or generator request, to match answers to requests.
     requests_made: u64,
     /// The trash whose dialog is up.
-    trashing: Option<Trashing>,
+    moving: Option<Moving>,
     /// The item to select once the list is read again: the one just saved.
     select_after_fetch: Option<String>,
 
@@ -345,10 +377,12 @@ impl AppModel {
             key_creator: None,
             key_creation_unsupported: false,
             login_editor: None,
+            item_editor: None,
+            trash: None,
             writes: Writes::Unknown,
             write_refusals: HashMap::new(),
             requests_made: 0,
-            trashing: None,
+            moving: None,
             select_after_fetch: None,
             activity: ActivityLog::default(),
             clipboard,
@@ -421,6 +455,10 @@ impl AppModel {
     }
 
     fn selected_fields(&self) -> &'static [FieldSpec] {
+        // A trashed item's fields cannot be read: the agent looks only outside the trash.
+        if self.trash.is_some() {
+            return &[];
+        }
         self.selected_item().map_or(&[], |item| fields_of(item.item_type))
     }
 
@@ -587,16 +625,22 @@ impl AppModel {
         self.selected = None;
         self.fields.clear();
         self.totp_refreshing_since = None;
+        if let Some(trash) = self.trash.take() {
+            self.folder = trash.vault_folder;
+        }
         self.close_idle_login_editor();
         self.close_idle_key_creator();
         self.select_after_fetch = None;
     }
 
-    /// Closes the login form, wiping its draft, unless its save waits for the dialog,
-    /// whose answer decides.
+    /// Closes the login form or the item form, wiping its draft, unless its save waits for
+    /// the dialog, whose answer decides.
     fn close_idle_login_editor(&mut self) {
         if self.login_editor.as_ref().is_some_and(|editor| editor.waiting_write().is_none()) {
             self.login_editor = None;
+        }
+        if self.item_editor.as_ref().is_some_and(|editor| editor.waiting_write().is_none()) {
+            self.item_editor = None;
         }
     }
 
@@ -618,6 +662,10 @@ impl AppModel {
                         self.items_problem = Some(words::refusal_words("list the items", &error))
                     }
                 }
+                Vec::new()
+            }
+            Job::FetchTrash => {
+                self.trash_arrived(outcome);
                 Vec::new()
             }
             Job::Login { .. } | Job::Unlock | Job::Lock | Job::Sync => {
@@ -659,7 +707,7 @@ impl AppModel {
                 self.generated(asked, outcome);
                 Vec::new()
             }
-            Job::WriteLogin { write, what } => self.write_finished(write, &what, outcome, now),
+            Job::WriteItem { write, what } => self.write_finished(write, &what, outcome, now),
             Job::CreateSshKey { write, .. } => self.key_created(write, outcome, now),
         }
     }
@@ -1071,11 +1119,21 @@ impl AppModel {
             Writes::Unknown | Writes::Supported => {}
         }
         let item = item?;
+        // The trash's items come back with Restore, and change only once back.
+        if self.trash.is_some() {
+            return Some(WriteBlock::Trashed);
+        }
         let lists_refusals = self.lists_refusals();
-        // The window edits logins only. What it may trash, the listing says: the agent
-        // trashes SSH key items too. An older agent's listing does not, so logins only.
-        if item.item_type != VaultItemType::Login && !(trash && lists_refusals) {
-            return Some(WriteBlock::NotALogin);
+        // The window edits logins, and notes, cards and identities when the agent does.
+        // What it may trash, the listing says: the agent trashes SSH key items too. An
+        // older agent's listing does not, so logins only.
+        let edited = item.item_type == VaultItemType::Login
+            || ItemKind::of(item.item_type).is_some_and(|kind| self.edits(kind));
+        let blocked =
+            if trash { item.item_type != VaultItemType::Login && !lists_refusals } else { !edited };
+        if blocked {
+            let other_kinds = ItemKind::ALL.into_iter().any(|kind| self.edits(kind));
+            return Some(if other_kinds { WriteBlock::OtherKind } else { WriteBlock::NotALogin });
         }
         if item.name.is_empty() {
             return Some(WriteBlock::Unreadable);
@@ -1120,40 +1178,117 @@ impl AppModel {
         }
     }
 
-    /// A write waits for the daemon's dialog: the form's save or a trash.
+    /// A write waits for the daemon's dialog: a form's save, a trash or a restore.
     fn write_waiting(&self) -> bool {
-        self.trashing.is_some()
-            || self.login_editor.as_ref().is_some_and(|editor| editor.waiting_write().is_some())
+        self.moving.is_some() || self.form_waiting_write().is_some()
     }
 
-    /// Opens the form on a new login. Nothing happens while another form is open, the
-    /// vault is out of reach, or the agent does not write.
-    pub fn open_new_login(&mut self) {
-        if self.login_editor.is_none()
+    /// The write whose dialog the open form waits for.
+    fn form_waiting_write(&self) -> Option<u64> {
+        let login = self.login_editor.as_ref().and_then(LoginEditor::waiting_write);
+        login.or_else(|| self.item_editor.as_ref().and_then(ItemEditor::waiting_write))
+    }
+
+    /// A form is open: the login form or the item form.
+    const fn form_open(&self) -> bool {
+        self.login_editor.is_some() || self.item_editor.is_some()
+    }
+
+    /// Whether a new item may be created now: the vault is open on its own items, no form
+    /// is, and nothing waits for the dialog.
+    fn can_open_new(&self) -> bool {
+        !self.form_open()
+            && self.trash.is_none()
             && self.unlocked()
             && self.write_block(None, false).is_none()
             && !self.write_waiting()
-        {
+    }
+
+    /// Whether the agent creates items of `kind`, as the list of what it supports says.
+    fn creates(&self, kind: ItemKind) -> bool {
+        self.capable(kind.create_request()) == Some(true)
+    }
+
+    /// Whether the agent edits items of `kind`.
+    fn edits(&self, kind: ItemKind) -> bool {
+        self.capable(kind.edit_request()) == Some(true)
+    }
+
+    /// Opens the form on a new login. Nothing happens while another form is open, the
+    /// vault is out of reach, the trash is listed, or the agent does not write.
+    pub fn open_new_login(&mut self) {
+        if self.can_open_new() {
             self.login_editor = Some(LoginEditor::new_login().taking_kinds(self.takes_kinds()));
         }
+    }
+
+    /// Opens the form on a new item of `kind`, as [`Self::open_new_login`] does, when the
+    /// agent creates that kind.
+    pub fn open_new_item(&mut self, kind: ItemKind) {
+        if self.can_open_new() && self.creates(kind) {
+            self.item_editor = Some(ItemEditor::new_item(kind));
+        }
+    }
+
+    /// Opens the form of the selected item's type on it: the login form for a login, the
+    /// item form for a note, a card or an identity.
+    pub fn open_edit(&mut self) {
+        if self.form_open() || !self.unlocked() || self.write_waiting() {
+            return;
+        }
+        let Some(item) = self.selected_item() else { return };
+        if self.write_block(Some(item), false).is_some() {
+            return;
+        }
+        if item.item_type == VaultItemType::Login {
+            let taking_kinds = self.takes_kinds();
+            self.login_editor =
+                LoginEditor::edit(item).map(|editor| editor.taking_kinds(taking_kinds));
+        } else {
+            self.item_editor = ItemEditor::edit(item);
+        }
+    }
+
+    /// Takes in a change the user made in the item form.
+    pub fn edit_item(&mut self, edit: ItemEdit) {
+        if let Some(editor) = &mut self.item_editor {
+            editor.apply(edit);
+        }
+    }
+
+    /// The window's `form-text(what, index, text)`: the name goes to whichever form is
+    /// open, anything else to the login form.
+    pub fn form_text(&mut self, what: &str, index: i32, text: String) -> Vec<Effect> {
+        if self.item_editor.is_some() {
+            if what == "name" {
+                self.edit_item(ItemEdit::Name(text));
+            }
+            return Vec::new();
+        }
+        LoginEdit::typed(what, index, text).map(|edit| self.edit_login(edit)).unwrap_or_default()
+    }
+
+    /// The window's `form-toggle(what, index, on)`: the favorite goes to whichever form is
+    /// open, anything else to the login form.
+    pub fn form_toggle(&mut self, what: &str, index: i32, on: bool) -> Vec<Effect> {
+        if self.item_editor.is_some() {
+            if what == "favorite" {
+                self.edit_item(ItemEdit::Favorite(on));
+            }
+            return Vec::new();
+        }
+        LoginEdit::toggled(what, index, on).map(|edit| self.edit_login(edit)).unwrap_or_default()
+    }
+
+    /// The kind of the open item form; `None` when none is open.
+    #[must_use]
+    pub fn item_form_kind(&self) -> Option<ItemKind> {
+        self.item_editor.as_ref().map(ItemEditor::kind)
     }
 
     /// The agent takes a kind for a written custom field, a checkbox included.
     fn takes_kinds(&self) -> bool {
         self.capable(capability::FIELD_KIND) == Some(true)
-    }
-
-    /// Opens the form on the selected login, filled with what the list says of it.
-    pub fn open_edit_login(&mut self) {
-        if self.login_editor.is_some() || !self.unlocked() || self.write_waiting() {
-            return;
-        }
-        let Some(item) = self.selected_item() else { return };
-        if self.write_block(Some(item), false).is_none() {
-            let taking_kinds = self.takes_kinds();
-            self.login_editor =
-                LoginEditor::edit(item).map(|editor| editor.taking_kinds(taking_kinds));
-        }
     }
 
     /// Takes in a change the user made in the form; one that asks for a generated
@@ -1171,36 +1306,47 @@ impl AppModel {
 
     /// Sends the form to the agent, which asks in its dialog; the form waits as long as it
     /// does, and can withdraw the request meanwhile.
-    pub fn save_login(&mut self) -> Vec<Effect> {
-        if self.trashing.is_some() || !self.unlocked() {
+    pub fn save_form(&mut self) -> Vec<Effect> {
+        if self.moving.is_some() || !self.unlocked() {
             return Vec::new();
         }
         let write = self.requests_made + 1;
-        let Some(what) = self.login_editor.as_mut().and_then(|editor| editor.save(write)) else {
-            return Vec::new();
+        let what = match (&mut self.login_editor, &mut self.item_editor) {
+            (Some(editor), _) => editor.save(write),
+            (None, Some(editor)) => editor.save(write),
+            (None, None) => None,
         };
+        let Some(what) = what else { return Vec::new() };
         self.requests_made = write;
         self.vault_notice = None;
-        vec![Effect::Run(Job::WriteLogin { write, what })]
+        vec![Effect::Run(Job::WriteItem { write, what })]
     }
 
     /// Escape or Cancel in the form: closes it and wipes the draft, or, while its dialog is
     /// up, withdraws the request and keeps the form.
-    pub fn close_login_editor(&mut self) -> Vec<Effect> {
-        if self.login_editor.as_ref().is_some_and(|editor| editor.waiting_write().is_some()) {
+    pub fn close_form(&mut self) -> Vec<Effect> {
+        if self.form_waiting_write().is_some() {
             return self.withdraw_write();
         }
         self.login_editor = None;
+        self.item_editor = None;
         Vec::new()
+    }
+
+    /// The open form did not save: `text` says why, in `tone`.
+    fn form_failed(&mut self, tone: Tone, text: String) {
+        if let Some(editor) = &mut self.login_editor {
+            editor.failed(tone, text);
+        } else if let Some(editor) = &mut self.item_editor {
+            editor.failed(tone, text);
+        }
     }
 
     /// Withdraws the write whose dialog is up: the daemon closes its dialog when the
     /// window hangs up. An approval given a moment before still stands; the list shows it.
     pub fn withdraw_write(&mut self) -> Vec<Effect> {
-        if let Some(editor) = &mut self.login_editor
-            && let Some(write) = editor.waiting_write()
-        {
-            editor.failed(
+        if let Some(write) = self.form_waiting_write() {
+            self.form_failed(
                 Tone::Neutral,
                 "Withdrawn: the dialog closes and nothing is saved. If it was approved a moment \
                  before, the change went through and the list shows it."
@@ -1208,18 +1354,108 @@ impl AppModel {
             );
             return vec![Effect::Withdraw(write)];
         }
-        if let Some(trashing) = self.trashing.take() {
-            self.vault_notice =
-                Some(Notice::lasting(Tone::Neutral, "Withdrawn: nothing moved to the trash."));
-            return vec![Effect::Withdraw(trashing.write)];
+        if let Some(moving) = self.moving.take() {
+            let text = if moving.restore {
+                "Withdrawn: nothing restored."
+            } else {
+                "Withdrawn: nothing moved to the trash."
+            };
+            self.vault_notice = Some(Notice::lasting(Tone::Neutral, text));
+            return vec![Effect::Withdraw(moving.write)];
         }
         Vec::new()
     }
 
-    /// Moves the selected login to the trash. The daemon's dialog is the confirmation: the
+    /// Whether the agent lists the trash and restores from it.
+    fn restores(&self) -> bool {
+        self.capable("vault-trashed") == Some(true) && self.capable("vault-restore") == Some(true)
+    }
+
+    /// Lists the trash in place of the vault's items, or the vault's items again. The
+    /// trash is read each time it is shown. It does not show while a form is open or a
+    /// write waits, or when the agent does not restore; the way back is always open.
+    pub fn show_trash(&mut self, shown: bool) -> Vec<Effect> {
+        if shown == self.trash.is_some() {
+            return Vec::new();
+        }
+        if shown {
+            if self.form_open() || self.write_waiting() || !self.unlocked() || !self.restores() {
+                return Vec::new();
+            }
+            let vault = std::mem::take(&mut self.catalog);
+            let vault_selected = self.selected.take();
+            self.trash = Some(TrashListing {
+                vault,
+                vault_selected,
+                vault_folder: std::mem::replace(&mut self.folder, FolderFilter::All),
+                loading: true,
+                problem: None,
+            });
+            self.fields.clear();
+            self.totp_refreshing_since = None;
+            self.catalog_generation += 1;
+            self.refilter();
+            return vec![Effect::Run(Job::FetchTrash)];
+        }
+        self.leave_trash();
+        Vec::new()
+    }
+
+    /// Lists the vault's items again, with the selection and the folder they had.
+    fn leave_trash(&mut self) {
+        let Some(trash) = self.trash.take() else { return };
+        self.catalog = trash.vault;
+        self.catalog_generation += 1;
+        self.folder = trash.vault_folder;
+        self.selected = None;
+        self.select_id(trash.vault_selected);
+        self.refilter();
+        // The item just restored, now that its list is back.
+        if let Some(id) = self.select_after_fetch.take() {
+            if self.catalog.position_of(&id).is_some_and(|index| self.visible.contains(&index)) {
+                self.select_id(Some(id));
+            } else {
+                // Not read yet: the fetch on its way selects it.
+                self.select_after_fetch = Some(id);
+            }
+        }
+    }
+
+    /// The answer to the read of the trash.
+    fn trash_arrived(&mut self, outcome: Result<Response, DaemonError>) {
+        let Some(trash) = &mut self.trash else { return };
+        trash.loading = false;
+        match outcome {
+            Ok(Response::VaultItems { items }) => {
+                trash.problem = None;
+                self.catalog = Catalog::new(items);
+                self.catalog_generation += 1;
+                self.refilter();
+            }
+            Ok(_) => trash.problem = Some("The agent answered with something else.".to_owned()),
+            Err(error) => trash.problem = Some(words::refusal_words("list the trash", &error)),
+        }
+    }
+
+    /// Brings the selected trashed item back. The daemon's dialog is the confirmation, and
+    /// shows an SSH key's policy: the window asks nothing of its own.
+    pub fn restore_selected(&mut self) -> Vec<Effect> {
+        if self.trash.is_none() || self.write_waiting() || !self.unlocked() {
+            return Vec::new();
+        }
+        let Some(item) = self.selected_item() else { return Vec::new() };
+        let item_id = item.id.clone();
+        let write = self.next_request();
+        self.moving =
+            Some(Moving { write, item_id: item_id.clone(), then_select: None, restore: true });
+        self.vault_notice = None;
+        vec![Effect::Run(Job::WriteItem { write, what: ItemWrite::Restore { item_id } })]
+    }
+
+    /// Moves the selected item to the trash. The daemon's dialog is the confirmation: the
     /// window asks nothing of its own.
     pub fn trash_selected(&mut self) -> Vec<Effect> {
-        if self.write_waiting() || self.login_editor.is_some() || !self.unlocked() {
+        if self.write_waiting() || self.form_open() || !self.unlocked() {
             return Vec::new();
         }
         let Some(item) = self.selected_item() else { return Vec::new() };
@@ -1233,9 +1469,9 @@ impl AppModel {
             next.or(before).and_then(|index| self.catalog.get(*index)).map(|item| item.id.clone())
         });
         let write = self.next_request();
-        self.trashing = Some(Trashing { write, item_id: item_id.clone(), then_select });
+        self.moving = Some(Moving { write, item_id: item_id.clone(), then_select, restore: false });
         self.vault_notice = None;
-        vec![Effect::Run(Job::WriteLogin { write, what: LoginWrite::Trash { item_id } })]
+        vec![Effect::Run(Job::WriteItem { write, what: ItemWrite::Trash { item_id } })]
     }
 
     /// Reads the items again, now or right after the fetch on its way.
@@ -1254,6 +1490,13 @@ impl AppModel {
             return;
         }
         let kept = self.catalog.items().filter(|item| item.id != id).cloned().collect();
+        if self.trash.is_some() {
+            // The trash's own list: the vault's items stay as they are.
+            self.catalog = Catalog::new(kept);
+            self.catalog_generation += 1;
+            self.refilter();
+            return;
+        }
         let after = self.select_after_fetch.take();
         self.items_arrived(kept);
         self.select_after_fetch = after;
@@ -1262,25 +1505,24 @@ impl AppModel {
     fn write_finished(
         &mut self,
         write: u64,
-        what: &LoginWrite,
+        what: &ItemWrite,
         outcome: Result<Response, DaemonError>,
         now: Instant,
     ) -> Vec<Effect> {
-        let trash = matches!(what, LoginWrite::Trash { .. });
-        let item_id = match what {
-            LoginWrite::Edit { item_id, .. } | LoginWrite::Trash { item_id } => {
-                Some(item_id.as_str())
-            }
-            LoginWrite::Create(_) => None,
+        let kind = match what {
+            ItemWrite::Trash { .. } => WriteKind::Trash,
+            ItemWrite::Restore { .. } => WriteKind::Restore,
+            _ => WriteKind::Save,
         };
+        let item_id = what.item_id();
         // A write withdrawn meanwhile is no longer the one on screen.
-        let ours = if trash {
-            self.trashing.as_ref().is_some_and(|trashing| trashing.write == write)
+        let ours = if kind == WriteKind::Save {
+            self.form_waiting_write() == Some(write)
         } else {
-            self.login_editor.as_ref().and_then(LoginEditor::waiting_write) == Some(write)
+            self.moving.as_ref().is_some_and(|moving| moving.write == write)
         };
-        let then_select = if trash && ours {
-            self.trashing.take().and_then(|trashing| trashing.then_select)
+        let then_select = if kind != WriteKind::Save && ours {
+            self.moving.take().and_then(|moving| moving.then_select)
         } else {
             None
         };
@@ -1288,22 +1530,35 @@ impl AppModel {
         match outcome {
             Ok(Response::VaultWritten(written)) => {
                 effects.extend(self.fetch_items_now());
-                self.vault_notice = Some(Self::written_notice(trash, &written, now));
-                if trash {
-                    self.drop_listed(&written.item_id);
-                    if then_select.is_some() {
-                        self.select_id(then_select);
-                        self.refilter();
+                self.vault_notice = Some(self.written_notice(kind, &written, now));
+                match kind {
+                    WriteKind::Trash => {
+                        self.drop_listed(&written.item_id);
+                        if then_select.is_some() {
+                            self.select_id(then_select);
+                            self.refilter();
+                        }
                     }
-                } else {
-                    if ours {
-                        self.login_editor = None;
+                    WriteKind::Restore => {
+                        // Back in the vault's list, selected there once it is read again.
+                        self.select_after_fetch = Some(written.item_id.clone());
+                        if ours {
+                            self.leave_trash();
+                        } else {
+                            self.drop_listed(&written.item_id);
+                        }
                     }
-                    self.select_after_fetch = Some(written.item_id);
+                    _ => {
+                        if ours {
+                            self.login_editor = None;
+                            self.item_editor = None;
+                        }
+                        self.select_after_fetch = Some(written.item_id);
+                    }
                 }
             }
             Ok(_) => self.write_failed(
-                trash,
+                kind,
                 ours,
                 Tone::Danger,
                 "The agent answered with something else.".to_owned(),
@@ -1316,7 +1571,11 @@ impl AppModel {
                         }
                         // The list does not say which items the account cannot write: the
                         // buttons learn it from the refusal.
-                        Some("refused" | "not-a-login") => {
+                        // A restore is not learned: the trash view lists no refusals, and
+                        // the item is still in the trash to try again.
+                        Some("refused" | "not-a-login" | "wrong-type")
+                            if kind != WriteKind::Restore =>
+                        {
                             if let Some(id) = item_id {
                                 self.write_refusals.insert(id.to_owned(), refusal.message.clone());
                             }
@@ -1327,42 +1586,44 @@ impl AppModel {
                         _ => {}
                     }
                 }
-                let kind = if trash { WriteKind::Trash } else { WriteKind::Save };
                 let (tone, text) = words::write_failure_words(kind, &error);
-                self.write_failed(trash, ours, tone, text);
+                self.write_failed(kind, ours, tone, text);
             }
         }
         effects
     }
 
-    /// What the vault line says after a write went through.
-    fn written_notice(trash: bool, written: &VaultWritten, now: Instant) -> Notice {
+    /// What the vault line says after a write of `kind` went through.
+    fn written_notice(&self, kind: WriteKind, written: &VaultWritten, now: Instant) -> Notice {
         let name = &written.item;
-        match (&written.sync_problem, trash) {
-            (Some(problem), _) => Notice::lasting(
+        if let Some(problem) = &written.sync_problem {
+            return Notice::lasting(
                 Tone::Caution,
                 format!(
                     "The server took the change to {name}, but this device shows it only after \
                      the next sync: {problem}"
                 ),
-            ),
-            (None, true) => Notice::passing(
-                Tone::Good,
-                format!("Moved {name} to the trash; the web vault can restore it."),
-                now,
-            ),
-            (None, false) => Notice::passing(Tone::Good, format!("Saved {name}."), now),
+            );
         }
+        let text = match kind {
+            WriteKind::Trash if self.restores() => {
+                format!("Moved {name} to the trash; Trash in the list's filter can restore it.")
+            }
+            WriteKind::Trash => format!("Moved {name} to the trash; the web vault can restore it."),
+            WriteKind::Restore => format!("Restored {name}."),
+            _ => format!("Saved {name}."),
+        };
+        Notice::passing(Tone::Good, text, now)
     }
 
-    fn write_failed(&mut self, trash: bool, ours: bool, tone: Tone, text: String) {
+    fn write_failed(&mut self, kind: WriteKind, ours: bool, tone: Tone, text: String) {
         if !ours {
             return;
         }
-        if trash {
+        if kind == WriteKind::Save {
+            self.form_failed(tone, text);
+        } else {
             self.vault_notice = Some(Notice::lasting(tone, text));
-        } else if let Some(editor) = &mut self.login_editor {
-            editor.failed(tone, text);
         }
     }
 
@@ -1374,14 +1635,18 @@ impl AppModel {
         } else {
             "Approve in the chaveiro dialog"
         };
-        match &self.trashing {
-            Some(trashing) => {
+        match &self.moving {
+            Some(moving) => {
                 let name = self
                     .catalog
-                    .position_of(&trashing.item_id)
+                    .position_of(&moving.item_id)
                     .and_then(|index| self.catalog.get(index))
                     .map_or_else(|| "the item".to_owned(), display_name);
-                format!("{answer} to move {name} to the trash…")
+                if moving.restore {
+                    format!("{answer} to restore {name}…")
+                } else {
+                    format!("{answer} to move {name} to the trash…")
+                }
             }
             None => format!("{answer} to save…"),
         }
@@ -1393,12 +1658,15 @@ impl AppModel {
         let edit_block = self.write_block(item, false);
         let trash_block = self.write_block(item, true);
         let waiting = self.write_waiting();
-        let free = unlocked && !waiting && self.login_editor.is_none();
+        let free = unlocked && !waiting && !self.form_open();
         let item_free = free && item.is_some();
+        let can_create = self.can_open_new();
         WritesView {
-            can_create: free && self.write_block(None, false).is_none(),
+            can_create,
+            can_create_kinds: ItemKind::ALL.map(|kind| can_create && self.creates(kind)),
             can_edit: item_free && edit_block.is_none(),
             can_trash: item_free && trash_block.is_none(),
+            can_restore: item_free && self.trash.is_some(),
             blocked: Self::write_block_words(edit_block.as_ref(), trash_block.as_ref()),
             waiting,
             wait_text: if waiting { self.write_wait_words() } else { String::new() },
@@ -1406,6 +1674,18 @@ impl AppModel {
     }
 
     fn items_arrived(&mut self, items: Vec<VaultItem>) {
+        // While the trash is listed, the vault's items wait for the way back.
+        if self.trash.is_some() {
+            let lists_refusals = self.lists_refusals();
+            if let Some(trash) = &mut self.trash {
+                trash.vault = Catalog::new(items);
+            }
+            if lists_refusals {
+                self.write_refusals.clear();
+            }
+            self.items_problem = None;
+            return;
+        }
         self.catalog = Catalog::new(items);
         self.catalog_generation += 1;
         // A listing that says why each item is refused replaces what refusals taught: a
@@ -1428,9 +1708,11 @@ impl AppModel {
     }
 
     /// The filters the folder choice offers, in order: every item, each folder, and the
-    /// items in none. Empty for a vault without folders.
+    /// items in none. Empty for a vault without folders. The vault's folders, also while
+    /// the trash is listed.
     fn folder_choices(&self) -> Vec<FolderFilter> {
-        let (names, unfiled) = self.catalog.folders();
+        let vault = self.trash.as_ref().map_or(&self.catalog, |trash| &trash.vault);
+        let (names, unfiled) = vault.folders();
         if names.is_empty() {
             return Vec::new();
         }
@@ -1442,13 +1724,30 @@ impl AppModel {
         choices
     }
 
-    /// Lists only the items of the folder choice at `index`.
-    pub fn choose_folder(&mut self, index: usize) {
-        let Some(choice) = self.folder_choices().into_iter().nth(index) else { return };
+    /// The folder choices the filter offers before "Trash": every item at least, when the
+    /// agent lists the trash, so that the filter shows for a vault without folders too.
+    fn listed_folder_choices(&self) -> Vec<FolderFilter> {
+        let mut choices = self.folder_choices();
+        if choices.is_empty() && self.restores() {
+            choices.push(FolderFilter::All);
+        }
+        choices
+    }
+
+    /// Lists only the items of the filter's choice at `index`: a folder, or the trash,
+    /// which comes after the folders.
+    pub fn choose_folder(&mut self, index: usize) -> Vec<Effect> {
+        let choices = self.listed_folder_choices();
+        if index == choices.len() && self.restores() {
+            return self.show_trash(true);
+        }
+        let Some(choice) = choices.into_iter().nth(index) else { return Vec::new() };
+        self.leave_trash();
         if self.folder != choice {
             self.folder = choice;
             self.refilter();
         }
+        Vec::new()
     }
 
     fn vault_finished(
@@ -2215,7 +2514,17 @@ impl AppModel {
             Some(VaultAction::Lock) => "Locking…",
             None => "",
         };
-        let empty_text = if self.items_problem.is_some() {
+        let empty_text = if let Some(trash) = &self.trash {
+            match (&trash.problem, trash.loading) {
+                (Some(problem), _) => problem.clone(),
+                (None, true) => "Reading the trash…".to_owned(),
+                (None, false) if self.catalog.is_empty() => "The trash is empty.".to_owned(),
+                (None, false) if self.visible.is_empty() => {
+                    format!("Nothing in the trash matches “{}”.", self.query.trim())
+                }
+                (None, false) => String::new(),
+            }
+        } else if self.items_problem.is_some() {
             self.items_problem.clone().unwrap_or_default()
         } else if self.catalog.is_empty() && self.write_block(None, false).is_none() {
             "The vault has no items. New login (Ctrl+N) adds one.".to_owned()
@@ -2235,10 +2544,14 @@ impl AppModel {
         } else {
             String::new()
         };
-        let choices = self.folder_choices();
-        let folder_choice =
-            choices.iter().position(|choice| *choice == self.folder).unwrap_or_default();
-        let folder_choices = choices
+        let choices = self.listed_folder_choices();
+        // The trash comes after the folders.
+        let folder_choice = if self.trash.is_some() {
+            choices.len()
+        } else {
+            choices.iter().position(|choice| *choice == self.folder).unwrap_or_default()
+        };
+        let mut folder_choices: Vec<String> = choices
             .into_iter()
             .map(|choice| match choice {
                 FolderFilter::All => "All items".to_owned(),
@@ -2246,6 +2559,9 @@ impl AppModel {
                 FolderFilter::Unfiled => "No folder".to_owned(),
             })
             .collect();
+        if self.restores() {
+            folder_choices.push("Trash".to_owned());
+        }
         VaultView {
             screen,
             heading,
@@ -2268,14 +2584,22 @@ impl AppModel {
                 .map(words::synced_words)
                 .unwrap_or_default(),
             item_count: self.catalog.len(),
+            // While the trash is shown, the vault's items wait in it.
+            vault_item_count: self
+                .trash
+                .as_ref()
+                .map_or(self.catalog.len(), |trash| trash.vault.len()),
             visible_count: self.visible.len(),
             selected_position: self.selected_position(),
             empty_text,
             folder_choices,
             folder_choice,
+            trash_shown: self.trash.is_some(),
+            trash_offered: self.restores(),
             detail: self.detail_view(now),
             writes: self.writes_view(),
             editor: self.login_editor.as_ref().map(LoginEditor::view),
+            item_editor: self.item_editor.as_ref().map(ItemEditor::view),
         }
     }
 

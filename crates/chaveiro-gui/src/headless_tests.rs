@@ -60,11 +60,97 @@ const fn close(
 
 fn nothing(_: &Actions<'_>, _: &App<'_>) {}
 
+/// The visible row of the first item of `kind`, or the first row.
+fn first_of(app: &App<'_>, kind: ui::Kind) -> i32 {
+    let rows = app.get_rows();
+    count(rows.iter().position(|row| row.kind == kind).unwrap_or(0))
+}
+
 /// The visible row of the first login, or the first row.
 fn first_login(app: &App<'_>) -> i32 {
-    let rows = app.get_rows();
-    let position = rows.iter().position(|row| row.kind == ui::Kind::Login).unwrap_or(0);
-    count(position)
+    first_of(app, ui::Kind::Login)
+}
+
+/// Whether the item form is open on a `kind`, for a new item or an edit (`editing`).
+fn item_form_on(app: &App<'_>, kind: ui::Kind, editing: bool) -> bool {
+    app.get_form_open()
+        && app.get_item_form_open()
+        && app.get_item_form_kind() == kind
+        && app.get_form_editing() == editing
+}
+
+/// Whether no form is open.
+fn no_form(app: &App<'_>) -> bool {
+    !app.get_form_open()
+}
+
+/// The steps that create and then edit an item of `kind`; `word` is what `new-item`
+/// takes, and `screen` names the steps.
+macro_rules! item_form_steps {
+    ($word:literal, $kind:expr, $new:literal, $edit:literal) => {
+        [
+            step(
+                $new,
+                |actions, _| actions.invoke_new_item($word.into()),
+                |app| item_form_on(app, $kind, false),
+            ),
+            close("closing the item form", |actions, _| actions.invoke_form_cancel(), no_form),
+            close(
+                "selecting the item to edit",
+                |actions, app| actions.invoke_select_row(first_of(app, $kind)),
+                |app| app.get_has_detail() && app.get_can_edit(),
+            ),
+            step(
+                $edit,
+                |actions, _| actions.invoke_edit_item(),
+                |app| item_form_on(app, $kind, true),
+            ),
+            close("closing the item form", |actions, _| actions.invoke_form_cancel(), no_form),
+        ]
+    };
+}
+
+/// The forms of notes, cards and identities, new and edited, then the trash and a
+/// restore from it.
+const ITEM_TYPES_WALK: &[Step] = &{
+    let note = item_form_steps!("note", ui::Kind::Note, "new note form", "edit note form");
+    let card = item_form_steps!("card", ui::Kind::Card, "new card form", "edit card form");
+    let identity =
+        item_form_steps!("identity", ui::Kind::Identity, "new identity form", "edit identity form");
+    let trash = [
+        step(
+            "trash",
+            |actions, _| actions.invoke_show_trash(true),
+            |app| app.get_trash_shown() && app.get_item_count() > 0,
+        ),
+        step(
+            "trash detail",
+            |actions, app| actions.invoke_select_row(first_of(app, ui::Kind::Card)),
+            |app| app.get_has_detail() && app.get_can_restore(),
+        ),
+        step(
+            "restored",
+            |actions, _| actions.invoke_restore_item(),
+            |app| !app.get_trash_shown() && app.get_has_detail() && !app.get_write_waiting(),
+        ),
+    ];
+    let mut steps = [note[0]; 18];
+    let mut at = 0;
+    while at < 5 {
+        steps[at] = note[at];
+        steps[5 + at] = card[at];
+        steps[10 + at] = identity[at];
+        at += 1;
+    }
+    steps[15] = trash[0];
+    steps[16] = trash[1];
+    steps[17] = trash[2];
+    steps
+};
+
+/// The unlocked walk, then the screens of notes, cards, identities and the trash.
+fn typed_walk() -> Vec<Step> {
+    UNLOCKED_WALK.iter().chain(ITEM_TYPES_WALK).copied().collect()
 }
 
 /// Every screen of an unlocked vault, in an order that a user could click through.
@@ -94,7 +180,7 @@ const UNLOCKED_WALK: &[Step] = &[
     ),
     step(
         "edit login form",
-        |actions, _| actions.invoke_edit_login(),
+        |actions, _| actions.invoke_edit_item(),
         |app| app.get_form_open() && app.get_form_editing(),
     ),
     close(
@@ -175,7 +261,9 @@ fn closed_walk(screen: &'static str, landing: fn(&App<'_>) -> bool) -> Vec<Step>
 /// The walk for the fixture named `name`, or `None` for one this test does not know yet.
 fn walk_for(name: &str) -> Option<Vec<Step>> {
     match name {
-        "vault" | "large" | "policy-denied" | "sync-problem" | "write-denied" => {
+        "vault" => Some(typed_walk()),
+        // The forms of the other kinds are not offered; the login ones are.
+        "large" | "policy-denied" | "sync-problem" | "write-denied" | "old-item-types" => {
             Some(UNLOCKED_WALK.to_vec())
         }
         "old-agent" => Some(old_agent_walk()),
@@ -274,6 +362,54 @@ impl<'display> FixtureWindow<'display> {
         failures
     }
 
+    /// Presses and releases `key` in the window, as the keyboard would.
+    fn press(&self, key: slint::platform::Key) {
+        let text: SharedString = key.into();
+        let window = self.window.window();
+        window.dispatch_event(slint::platform::WindowEvent::KeyPressed { text: text.clone() });
+        window.dispatch_event(slint::platform::WindowEvent::KeyReleased { text });
+        slint::platform::update_timers_and_animations();
+    }
+
+    /// The New menu, opened as Ctrl+Shift+N opens it: drawn at each width, closed by
+    /// Escape without a choice and with the keyboard back on its arrow, and driven by the
+    /// arrows and Enter to a form.
+    fn new_menu_by_keyboard(&self) -> Result<Vec<String>, String> {
+        use slint::platform::Key;
+        let open_menu = || {
+            let state = self.window.global::<ui::UiState>();
+            state.set_new_menu_requests(state.get_new_menu_requests() + 1);
+            slint::platform::update_timers_and_animations();
+        };
+        let actions = self.window.global::<Actions>();
+        actions.invoke_show_section(ui::Section::Vault);
+        self.settle("vault list", |app| app.get_section() == ui::Section::Vault)?;
+        // The section's parts come to be as it is drawn, and watch the request from then
+        // on: a request sent before would go unseen.
+        let mut failures = self.render_widths("vault list before the new menu");
+
+        open_menu();
+        failures.extend(self.render_widths("new menu open"));
+        // Escape closes it; Return then reaches the arrow, which opens it again.
+        self.press(Key::Escape);
+        self.press(Key::Return);
+        if self.window.global::<App>().get_form_open() {
+            failures.push(format!(
+                "(fixture {}, new menu): expected Escape to close it without a choice \
+                 | received: a form open",
+                self.fixture
+            ));
+        }
+        // Login, then Secure note, then Card.
+        self.press(Key::DownArrow);
+        self.press(Key::DownArrow);
+        self.press(Key::Return);
+        self.settle("card form from the new menu", |app| item_form_on(app, ui::Kind::Card, false))?;
+        actions.invoke_form_cancel();
+        self.settle("closing the item form", no_form)?;
+        Ok(failures)
+    }
+
     fn walk(&self, steps: &[Step]) -> Result<Vec<String>, String> {
         let mut failures = Vec::new();
         for step in steps {
@@ -332,7 +468,12 @@ fn every_screen_renders_on_every_fixture() {
         };
         enter(format!("(fixture {name}, opening)"));
         let outcome = catch_unwind(AssertUnwindSafe(|| {
-            FixtureWindow::open(&display, &directory)?.walk(&steps)
+            let window = FixtureWindow::open(&display, &directory)?;
+            let mut found = window.walk(&steps)?;
+            if name == "vault" {
+                found.extend(window.new_menu_by_keyboard()?);
+            }
+            Ok::<_, String>(found)
         }));
         match outcome {
             Ok(Ok(found)) => failures.extend(found),

@@ -22,7 +22,7 @@ use zeroize::Zeroizing;
 
 use crate::policy_editor::ChoiceView;
 use crate::view::Tone;
-use crate::worker::LoginWrite;
+use crate::worker::ItemWrite;
 
 /// The fields of a login `vault-items` names by these names; any other filled field is a
 /// custom one.
@@ -209,9 +209,10 @@ const fn edit_name(edit: &LoginEdit) -> &'static str {
     }
 }
 
-/// A secret as the form holds it.
+/// A secret as the form holds it; the other item forms hold every value the list does not
+/// carry this way too.
 #[derive(Clone, PartialEq, Eq, Default)]
-enum Secret {
+pub(crate) enum Secret {
     /// Nothing typed: an edit keeps the item's value, a new login has none.
     #[default]
     Unchanged,
@@ -223,7 +224,7 @@ enum Secret {
 
 impl Secret {
     /// What the input shows: only what was typed here.
-    fn shown(&self) -> Zeroizing<String> {
+    pub(crate) fn shown(&self) -> Zeroizing<String> {
         match self {
             Self::Typed(text) => text.clone(),
             Self::Unchanged | Self::Cleared => Zeroizing::new(String::new()),
@@ -231,7 +232,7 @@ impl Secret {
     }
 
     /// The value a new login gets.
-    fn created(&self) -> Option<SecretText> {
+    pub(crate) fn created(&self) -> Option<SecretText> {
         match self {
             Self::Typed(text) if !text.is_empty() => {
                 Some(SecretText::new(text.as_str().to_owned()))
@@ -241,7 +242,7 @@ impl Secret {
     }
 
     /// The value an edit sends: none to keep, an empty one to clear.
-    fn changed(&self) -> Option<SecretText> {
+    pub(crate) fn changed(&self) -> Option<SecretText> {
         match self {
             Self::Unchanged => None,
             Self::Typed(text) => Some(SecretText::new(text.as_str().to_owned())),
@@ -348,9 +349,9 @@ struct Original {
     filled: Option<Vec<String>>,
 }
 
-/// Where the form stands.
+/// Where a form stands: this one, and the form of the other item types.
 #[derive(Debug, Clone, PartialEq, Eq)]
-enum Phase {
+pub(crate) enum Phase {
     /// The user is editing.
     Editing,
     /// Saved; the agent's dialog is up, and the form waits as long as it does.
@@ -893,15 +894,15 @@ impl LoginEditor {
 
     /// What Save would write, or `None` when it would write nothing or the draft has a
     /// problem.
-    fn write(&self) -> Option<LoginWrite> {
+    fn write(&self) -> Option<ItemWrite> {
         if self.name.trim().is_empty() || !self.problems().is_empty() {
             return None;
         }
         match &self.original {
-            None => Some(LoginWrite::Create(Box::new(self.created()))),
+            None => Some(ItemWrite::Create(Box::new(self.created()))),
             Some(original) => {
                 let changes = self.changes(original);
-                (!changes.touched().is_empty()).then(|| LoginWrite::Edit {
+                (!changes.touched().is_empty()).then(|| ItemWrite::Edit {
                     item_id: original.item_id.clone(),
                     changes: Box::new(changes),
                 })
@@ -911,7 +912,7 @@ impl LoginEditor {
 
     /// Starts a save as write number `write`: what to send, or `None` when Save has nothing
     /// to do.
-    pub fn save(&mut self, write: u64) -> Option<LoginWrite> {
+    pub fn save(&mut self, write: u64) -> Option<ItemWrite> {
         if self.waiting_write().is_some() {
             return None;
         }
@@ -976,7 +977,7 @@ impl LoginEditor {
         let problems = self.problems();
         let write = self.write();
         let summary = match (&write, &self.original) {
-            (Some(LoginWrite::Edit { changes, .. }), _) => {
+            (Some(ItemWrite::Edit { changes, .. }), _) => {
                 format!("Save changes to: {}.", changes_words(&changes.touched()))
             }
             (Some(_), _) => "Save adds this login to the vault.".to_owned(),
@@ -1068,15 +1069,27 @@ fn rules_to_generate(generator: &mut Generator) -> Option<PasswordRules> {
     Some(generator.rules)
 }
 
-/// The touched fields of an edit in words: `name, password and PIN`.
-fn changes_words(touched: &[String]) -> String {
+/// The touched fields of an edit in words: `name, password and PIN`. The names are those
+/// of the changes' `touched`, for a login or any other type.
+pub(crate) fn changes_words(touched: &[String]) -> String {
     let words: Vec<String> = touched
         .iter()
         .map(|name| match name.as_str() {
             "username" => "user name".to_owned(),
             "uri" => "websites".to_owned(),
             "totp" => "one-time code".to_owned(),
-            other => other.to_owned(),
+            "notes" => "notes".to_owned(),
+            "cardholder_name" => "cardholder".to_owned(),
+            "number" => "card number".to_owned(),
+            "exp_month" => "expiry month".to_owned(),
+            "exp_year" => "expiry year".to_owned(),
+            "code" => "security code".to_owned(),
+            "ssn" => "social security number".to_owned(),
+            "address1" => "address line 1".to_owned(),
+            "address2" => "address line 2".to_owned(),
+            "address3" => "address line 3".to_owned(),
+            // first_name, passport_number and the like read as words with spaces.
+            other => other.replace('_', " "),
         })
         .collect();
     match words.as_slice() {

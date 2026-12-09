@@ -873,6 +873,7 @@ impl LoginEditor {
             uris: (uris != original.uris).then_some(uris),
             fields: self.written_fields(),
             remove_fields: self.removed_custom.clone(),
+            field_order: None,
             favorite: (self.favorite != original.favorite).then_some(self.favorite),
         }
     }

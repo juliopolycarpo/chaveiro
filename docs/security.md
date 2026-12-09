@@ -452,7 +452,8 @@ dialog is open, the relay drops its connection to the agent and the dialog close
   read back as stored, or an edit that changes nothing is refused before any dialog. An edit keeps
   what it does not change as it was stored, the kind of a custom field included; a field
   the edit gives another kind is named in the dialog with its new kind, and a hidden one
-  turning shown is marked with caution. Every
+  turning shown is marked with caution, on every kind of item alike. A new order of the
+  custom fields is named too. Every
   write that gets that far is in the audit log as `write`,
   allowed, denied or failed, with the item's name, its id, and `create` (with the kind
   for a note, card or identity), `trash`, `restore` or `edit` and the names of the fields

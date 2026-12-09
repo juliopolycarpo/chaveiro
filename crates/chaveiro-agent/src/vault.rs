@@ -1999,16 +1999,36 @@ pub(crate) mod tests {
     /// An item the fake keeps: a login as [`fake_login`] keeps it, any other type with its
     /// content as written and its name, notes and favorite for the list.
     fn fake_item(id: &str, item: &EditableItem) -> FakeSecretItem {
-        let (name, notes, favorite, subtitle) = match item {
+        let (name, notes, favorite, subtitle, fields) = match item {
             EditableItem::Login(login) => return fake_login(id, login),
-            EditableItem::Note(note) => (&note.name, &note.notes, note.favorite, None),
+            EditableItem::Note(note) => {
+                (&note.name, &note.notes, note.favorite, None, &note.fields)
+            }
             EditableItem::Card(card) => {
-                (&card.name, &card.notes, card.favorite, card.brand.clone())
+                (&card.name, &card.notes, card.favorite, card.brand.clone(), &card.fields)
             }
-            EditableItem::Identity(identity) => {
-                (&identity.name, &identity.notes, identity.favorite, identity.email.clone())
-            }
+            EditableItem::Identity(identity) => (
+                &identity.name,
+                &identity.notes,
+                identity.favorite,
+                identity.email.clone(),
+                &identity.fields,
+            ),
         };
+        // Listed as the vault lists them, by name and kind; an edit reads the values from
+        // the content.
+        let custom_fields = fields
+            .iter()
+            .map(|field| FieldSummary {
+                name: field.name.clone().unwrap_or_default(),
+                kind: match field.value {
+                    CustomValue::Text(_) => FieldKind::Text,
+                    CustomValue::Hidden(_) => FieldKind::Hidden,
+                    CustomValue::Boolean(_) => FieldKind::Boolean,
+                    CustomValue::Linked(_) => FieldKind::Linked,
+                },
+            })
+            .collect();
         let secrets = notes
             .as_ref()
             .map(|notes| (SecretField::Notes, String::from(notes.as_str())))
@@ -2021,6 +2041,7 @@ pub(crate) mod tests {
                 subtitle,
                 username: None,
                 uris: Vec::new(),
+                custom_fields,
                 favorite,
                 ..login_item(id, name)
             },

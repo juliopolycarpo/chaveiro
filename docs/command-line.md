@@ -68,8 +68,8 @@ and `log`. Colour is used on a terminal only, and never when `NO_COLOR` is set.
 A command the running agent does not know yet says so: the agent is older than `chaveiro`,
 and restarting it fixes that. `status --json` lists what the agent knows under
 `capabilities`: the names of the requests it answers, and features such as
-`vault-field-kind` (custom field kinds in `vault list --json` and on new fields). An agent
-older than that list leaves it out.
+`vault-field-kind` (custom field kinds in `vault list --json` and on new fields) and
+`vault-field-order` (`--field-order`). An agent older than that list leaves it out.
 
 ```console
 $ chaveiro status
@@ -452,12 +452,14 @@ password history, as in the official clients.
 | `--uri <uri>` | A URI; repeats. In an edit the URIs given replace the list, and a URI the item had keeps how it is matched. |
 | `--field <name=value>`, `--hidden-field <name[=value]>` | A custom field, shown or hidden; repeats. A hidden field given by name alone is typed without echo. In an edit a field of that name takes the value in its place and keeps its kind: a hidden field stays hidden, and a checkbox takes `true` or `false`. |
 | `--remove-field <name>` | Remove a custom field (edit). |
+| `--field-order <name>` | The custom fields in their new order, one option per field (edit). |
 | `--name <name>` | Rename the item (edit). |
 | `--favorite`, `--no-favorite` | Mark the item as a favorite, or not. |
 
 `--type note`, `--type card` and `--type identity` write the other kinds. `--notes`,
-`--field`, `--hidden-field`, `--remove-field`, `--name` and the favorite flags go with
-every kind; the login's options go with logins only, and each kind has its own:
+`--field`, `--hidden-field`, `--remove-field`, `--field-order`, `--name` and the favorite
+flags go with every kind; the login's options go with logins only, and each kind has its
+own:
 
 | Option | For |
 | --- | --- |
@@ -468,6 +470,19 @@ every kind; the login's options go with logins only, and each kind has its own:
 An edit names the kind of the item too: `vault edit Visa --type card --exp-year 2031`.
 An option of another kind is refused, naming the kind that takes it, and so is an edit
 whose `--type` is not the item's.
+
+Custom fields work the same on every kind. `--field-order` puts them in a new order: it
+names each field the item has once the edit is made, the new ones and linked ones
+included, and two fields of one name take two options. An order that leaves one out, or
+names one the item does not have, is refused before the dialog with the list of the
+fields. An agent older than the option would save the rest of the edit and keep the old
+order, so the command refuses to send it there; restart the agent.
+
+```console
+$ chaveiro vault edit Visa --type card --field bank=Example --field-order bank --field-order PIN
+Approve the change in the chaveiro dialog.
+Saved the changes to Visa (5d02e7a1).
+```
 
 ```console
 $ chaveiro vault add Visa --type card --brand Visa --number --code --exp-month 3 --exp-year 2031
@@ -494,7 +509,8 @@ such as `--identity ssn=<value>`.
 The dialog shows what a save writes: the new name, the user name and each URI added or
 removed; for a card its brand, the last four digits of its number and its expiry; for an
 identity its name and email. The other secrets, such as the security code or the social
-security number, are named only. Restoring an SSH key shows the key and the policy the
+security number, are named only, and so is each custom field, with its kind and a caution
+when a hidden one turns shown, and a new order of them. Restoring an SSH key shows the key and the policy the
 agent serves it with again, marked where it is looser than the default, as a new key
 does; a key named as a live one, or the same key under another item or in a key file, is
 not restored. An item the agent would not write is refused before the
@@ -627,7 +643,8 @@ A `reveal` entry names the item in `subject`, its id in `subject_id` and the fie
 A `write` entry names the item in `subject` and its id in `subject_id`, when known;
 `purpose` is `create` (a login), `create note`, `create card`, `create identity`,
 `trash`, `restore`, or `edit` and the names of the fields it changes:
-`edit username, password`. Reasons of its own are `vault-locked`, `logged-out`,
+`edit username, password`, with `field_order` for a new order of the custom fields.
+Reasons of its own are `vault-locked`, `logged-out`,
 `not-a-login`, `wrong-type` (an edit for another kind than the item's),
 `nothing-to-change`, `invalid-item`, `conflict`, `item-missing`, `refused`
 and `login-required`. No value is written.

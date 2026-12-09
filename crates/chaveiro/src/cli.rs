@@ -104,13 +104,16 @@ Options:
                       process list
       --remove-field <name>
                       Remove a custom field (vault edit)
+      --field-order <name>
+                      The custom fields in their new order, one option per field,
+                      each once, new ones included (vault edit)
       --name <name>   Rename the item (vault edit), or name the new key (ssh import;
                       default: the key's comment, else the file name)
       --favorite, --no-favorite
                       Mark the item as a favorite, or not (vault add, vault edit;
                       --favorite also ssh new, ssh import)
-                      --field, --hidden-field, --remove-field, --name and the
-                      favorite flags go with every type
+                      --field, --hidden-field, --remove-field, --field-order, --name
+                      and the favorite flags go with every type
       --password      Type a new password (vault edit; vault add asks unless told
                       otherwise)
       --password-stdin
@@ -460,6 +463,18 @@ pub enum ItemChanges {
     Identity(Box<VaultIdentityChanges>),
 }
 
+impl ItemChanges {
+    /// The new order of the custom fields, if `--field-order` gave one.
+    #[must_use]
+    pub fn field_order(&self) -> Option<&[String]> {
+        match self {
+            Self::Note(changes) => changes.field_order.as_deref(),
+            Self::Card(changes) => changes.field_order.as_deref(),
+            Self::Identity(changes) => changes.field_order.as_deref(),
+        }
+    }
+}
+
 /// The fields of an identity that are secrets: typed without echo when named alone.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum IdentitySecret {
@@ -748,6 +763,8 @@ struct WriteOptions {
     /// The secrets given without a value, to type later.
     asked: Vec<AskedSecret>,
     remove_fields: Vec<String>,
+    /// `--field-order`, each name in turn.
+    field_order: Option<Vec<String>>,
     favorite: Option<bool>,
     password_prompt: bool,
     password_stdin: bool,
@@ -982,6 +999,11 @@ impl WriteOptions {
                 }
             }
             "--remove-field" => self.remove_fields.push(option_value(parser, name, "a name")?),
+            "--field-order" => self.field_order.get_or_insert_default().push(option_value(
+                parser,
+                name,
+                "the name of a custom field",
+            )?),
             "--favorite" => self.favorite = Some(true),
             "--no-favorite" => self.favorite = Some(false),
             "--password" => self.password_prompt = true,
@@ -1070,7 +1092,7 @@ const CARD_OPTIONS: [&str; 6] =
 const IDENTITY_OPTIONS: [&str; 1] = ["--identity"];
 
 /// The options only `vault edit` takes.
-const EDIT_ONLY_OPTIONS: [&str; 3] = ["--name", "--remove-field", "--no-favorite"];
+const EDIT_ONLY_OPTIONS: [&str; 4] = ["--name", "--remove-field", "--field-order", "--no-favorite"];
 
 /// The rules flags.
 const RULE_OPTIONS: [&str; 6] = [
@@ -1146,6 +1168,7 @@ fn write_command(
                 uris: options.uris,
                 fields: options.fields,
                 remove_fields: options.remove_fields,
+                field_order: options.field_order,
                 favorite: options.favorite,
             };
             let nothing = changes == VaultLoginChanges::default()
@@ -1225,8 +1248,13 @@ fn other_item_command(
                 .copied()
                 .collect();
             options.refuse_others(&takes, all_words)?;
-            let (name, notes, fields, remove_fields) =
-                (options.name, options.notes, options.fields, options.remove_fields);
+            let (name, notes, fields, remove_fields, field_order) = (
+                options.name,
+                options.notes,
+                options.fields,
+                options.remove_fields,
+                options.field_order,
+            );
             let (changes, nothing, example) = match kind {
                 ItemKind::Card => {
                     let changes = VaultCardChanges {
@@ -1240,6 +1268,7 @@ fn other_item_command(
                         notes,
                         fields,
                         remove_fields,
+                        field_order,
                         favorite,
                     };
                     let nothing = changes == VaultCardChanges::default();
@@ -1252,13 +1281,21 @@ fn other_item_command(
                         notes,
                         fields,
                         remove_fields,
+                        field_order,
                         favorite,
                     };
                     let nothing = changes == VaultIdentityChanges::default();
                     (ItemChanges::Identity(Box::new(changes)), nothing, "--identity email=<email>")
                 }
                 ItemKind::Note | ItemKind::Login => {
-                    let changes = VaultNoteChanges { name, notes, fields, remove_fields, favorite };
+                    let changes = VaultNoteChanges {
+                        name,
+                        notes,
+                        fields,
+                        remove_fields,
+                        field_order,
+                        favorite,
+                    };
                     let nothing = changes == VaultNoteChanges::default();
                     (ItemChanges::Note(changes), nothing, "--notes or --name")
                 }
@@ -2613,6 +2650,66 @@ mod tests {
             parse_all(&["vault", "edit", "Visa", "--type", "card"]).unwrap_err(),
             "(vault edit Visa --type card): expected a field to change, such as --exp-year or \
              --code | received: none"
+        );
+    }
+
+    #[test]
+    fn field_order_lists_the_custom_fields_in_turn_on_every_kind_of_edit() {
+        let order = || Some(vec!["PIN".to_owned(), "bank".to_owned()]);
+        assert_eq!(
+            parse_all(&[
+                "vault",
+                "edit",
+                "Visa",
+                "--type",
+                "card",
+                "--field",
+                "bank=Example",
+                "--field-order",
+                "PIN",
+                "--field-order=bank",
+            ]),
+            Ok(Command::VaultEditItem {
+                item: "Visa".into(),
+                changes: ItemChanges::Card(VaultCardChanges {
+                    fields: vec![VaultCustomField {
+                        name: "bank".into(),
+                        value: SecretText::new("Example".into()),
+                        hidden: None,
+                        kind: None,
+                    }],
+                    field_order: order(),
+                    ..VaultCardChanges::default()
+                }),
+                asked: Vec::new(),
+                json: false,
+            })
+        );
+        // An order alone is a change.
+        let Ok(Command::VaultEdit { changes, .. }) = parse_all(&[
+            "vault",
+            "edit",
+            "GitHub",
+            "--field-order",
+            "PIN",
+            "--field-order",
+            "bank",
+        ]) else {
+            panic!("(vault edit --field-order): expected a login edit");
+        };
+        assert_eq!(changes.field_order, order());
+        for kind in ["note", "identity"] {
+            let parsed = parse_all(&["vault", "edit", "X", "--type", kind, "--field-order", "a"]);
+            assert!(parsed.is_ok(), "(--type {kind} --field-order): received {parsed:?}");
+        }
+        assert_eq!(
+            parse_all(&["vault", "add", "Wifi", "--type", "note", "--field-order", "a"])
+                .unwrap_err(),
+            "(--field-order): expected it with vault edit | received: it with vault add"
+        );
+        assert_eq!(
+            parse_all(&["vault", "edit", "GitHub", "--field-order"]).unwrap_err(),
+            "(--field-order): expected the name of a custom field after it | received: nothing"
         );
     }
 

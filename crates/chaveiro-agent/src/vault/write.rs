@@ -33,10 +33,10 @@ use chaveiro_core::policy::{Gate, KeyPolicy};
 use chaveiro_core::policy_change::{PolicySetting as CorePolicySetting, policy_changes};
 use chaveiro_prompt_proto as prompt;
 use chaveiro_proto::{
-    ControlError, ErrorCode, PasswordRules, SecretText, SshKeyMaterial, VaultCard,
-    VaultCardChanges, VaultCustomField, VaultFieldKind, VaultIdentity, VaultIdentityChanges,
-    VaultIdentityFields, VaultLogin, VaultLoginChanges, VaultNewSshKey, VaultNote,
-    VaultNoteChanges, VaultSshKeyCreated, VaultSshKeyPolicy, VaultWritten,
+    ControlError, ErrorCode, FIELD_ORDER_TOUCHED, PasswordRules, SecretText, SshKeyMaterial,
+    VaultCard, VaultCardChanges, VaultCustomField, VaultFieldKind, VaultIdentity,
+    VaultIdentityChanges, VaultIdentityFields, VaultLogin, VaultLoginChanges, VaultNewSshKey,
+    VaultNote, VaultNoteChanges, VaultSshKeyCreated, VaultSshKeyPolicy, VaultWritten,
 };
 use chaveiro_ssh::agent::{Judgement, Question, QuestionOutcome};
 use chaveiro_ssh::key::{PublicKeyInfo, UnlockError};
@@ -44,8 +44,8 @@ use chaveiro_ssh::new_key::{KeyFile, NewKey, NewKeyAlgorithm};
 use chaveiro_vault::account::system_rng;
 use chaveiro_vault::generator::{self, generate_password};
 use chaveiro_vault::model::{
-    CardItem, CustomField, CustomValue, FieldKind, IdentityItem, ItemType, LoginItem, LoginUri,
-    NoteItem, SshKeyItem, ssh_key_policy,
+    CardItem, CustomField, CustomValue, FieldKind, FieldSummary, IdentityItem, ItemType, LoginItem,
+    LoginUri, NoteItem, SshKeyItem, ssh_key_policy,
 };
 use zeroize::Zeroizing;
 
@@ -216,6 +216,36 @@ impl Changes<'_> {
         }
     }
 
+    /// The new order of the custom fields, if the changes give one.
+    fn field_order(&self) -> Option<&[String]> {
+        match self {
+            Self::Login(changes) => changes.field_order.as_deref(),
+            Self::Note(changes) => changes.field_order.as_deref(),
+            Self::Card(changes) => changes.field_order.as_deref(),
+            Self::Identity(changes) => changes.field_order.as_deref(),
+        }
+    }
+
+    /// What every item type changes alike.
+    fn common(&self) -> CommonChanges<'_> {
+        let (name, notes, favorite) = match self {
+            Self::Login(changes) => {
+                (changes.name.as_ref(), changes.notes.as_ref(), changes.favorite)
+            }
+            Self::Note(changes) => {
+                (changes.name.as_ref(), changes.notes.as_ref(), changes.favorite)
+            }
+            Self::Card(changes) => {
+                (changes.name.as_ref(), changes.notes.as_ref(), changes.favorite)
+            }
+            Self::Identity(changes) => {
+                (changes.name.as_ref(), changes.notes.as_ref(), changes.favorite)
+            }
+        };
+        let (fields, remove_fields) = self.fields();
+        CommonChanges { name, notes, favorite, fields, remove_fields, order: self.field_order() }
+    }
+
     const fn item_type(&self) -> ItemType {
         match self {
             Self::Login(_) => ItemType::Login,
@@ -282,7 +312,7 @@ impl Changes<'_> {
             Self::Identity(changes) => changes.favorite,
             Self::Login(_) => None,
         };
-        field_changes(&mut shown, fields, remove_fields, found);
+        field_changes(&mut shown, fields, remove_fields, self.field_order(), found);
         favorite_change(&mut shown, favorite);
         save_item(kind, false, shown)
     }
@@ -539,11 +569,13 @@ fn identity_edit_changes(
     name_changed(shown, "notes", changes.notes.is_some());
 }
 
-/// The dialog's lines for custom fields set and removed on `found`, as for a login.
+/// The dialog's lines for custom fields set, removed and put in another `order` on
+/// `found`, the same for every item type.
 fn field_changes(
     shown: &mut Vec<prompt::LoginChange>,
     fields: &[VaultCustomField],
     remove_fields: &[String],
+    order: Option<&[String]>,
     found: Option<&VaultItem>,
 ) {
     let kind_of = |name: &str| {
@@ -561,6 +593,74 @@ fn field_changes(
     for name in remove_fields {
         shown.push(named(&format!("removal of field {name}")));
     }
+    // An order that leaves every field where the rest of the edit puts it changes nothing,
+    // and one that does not fit the fields is refused before the dialog.
+    if let (Some(order), Some(item)) = (order, found) {
+        let after = names_after_edit(&item.custom_fields, fields, remove_fields);
+        if in_named_order(after.clone(), order, String::as_str).is_some_and(|new| new != after) {
+            shown.push(named("custom field order"));
+        }
+    }
+}
+
+/// The names of the custom fields `listed` holds once `fields` are set and `remove_fields`
+/// removed, in order, as [`apply_common`] makes those changes: a removed name takes every
+/// field of that name but a linked one, a set name the first field of it that holds a
+/// value, and a name no such field has goes at the end.
+fn names_after_edit(
+    listed: &[FieldSummary],
+    fields: &[VaultCustomField],
+    remove_fields: &[String],
+) -> Vec<String> {
+    let mut after: Vec<(&str, bool)> = listed
+        .iter()
+        .map(|field| (field.name.as_str(), field.kind == FieldKind::Linked))
+        .filter(|(name, linked)| *linked || !remove_fields.iter().any(|removed| removed == name))
+        .collect();
+    for field in fields {
+        if !after.iter().any(|(name, linked)| !linked && *name == field.name) {
+            after.push((&field.name, false));
+        }
+    }
+    after.into_iter().map(|(name, _)| name.to_owned()).collect()
+}
+
+/// `fields` in the order `order` names them, each name by `name_of`: for each name in
+/// `order`, the first field of that name not placed yet, so fields that share a name keep
+/// their order among themselves. `None` unless `order` names every field exactly once.
+fn in_named_order<T>(
+    fields: Vec<T>,
+    order: &[String],
+    name_of: impl Fn(&T) -> &str,
+) -> Option<Vec<T>> {
+    if order.len() != fields.len() {
+        return None;
+    }
+    let mut left: Vec<Option<T>> = fields.into_iter().map(Some).collect();
+    let mut ordered = Vec::with_capacity(left.len());
+    for name in order {
+        let slot =
+            left.iter_mut().find(|slot| slot.as_ref().is_some_and(|f| name_of(f) == name))?;
+        ordered.extend(slot.take());
+    }
+    Some(ordered)
+}
+
+/// The refusal of an `order` that does not name each of the fields `expected` holds once.
+/// Field names are no secret: the item list carries them.
+fn field_order_problem(subject: &str, expected: &[String], order: &[String]) -> String {
+    let quoted = |names: &[String]| -> String {
+        if names.is_empty() {
+            return "none".to_owned();
+        }
+        names.iter().map(|name| format!("{name:?}")).collect::<Vec<_>>().join(", ")
+    };
+    format!(
+        "({subject}): expected the names of the custom fields after the edit, each once, in \
+         their new order: {} | received: {}",
+        quoted(expected),
+        quoted(order)
+    )
 }
 
 /// The dialog's line for a change of favorite.
@@ -640,7 +740,13 @@ fn edit_changes(
             shown.push(named(what));
         }
     }
-    field_changes(&mut shown, &changes.fields, &changes.remove_fields, found);
+    field_changes(
+        &mut shown,
+        &changes.fields,
+        &changes.remove_fields,
+        changes.field_order.as_deref(),
+        found,
+    );
     favorite_change(&mut shown, changes.favorite);
     shown
 }
@@ -1600,8 +1706,9 @@ fn item_kind(item_type: ItemType) -> String {
     }
 }
 
-/// Refuses an edit that changes nothing, that empties the name, or that removes a custom
-/// field the item does not have.
+/// Refuses an edit that changes nothing, that empties the name, that removes a custom
+/// field the item does not have, or whose order of the custom fields does not name each
+/// of them once.
 fn check_changes(item: &VaultItem, changes: Changes<'_>) -> Result<(), Refusal> {
     let name = shown_name(item);
     let (fields, remove_fields) = changes.fields();
@@ -1664,6 +1771,25 @@ fn check_changes(item: &VaultItem, changes: Changes<'_>) -> Result<(), Refusal> 
                 if known.is_empty() { "none".to_owned() } else { known.join(" | ") }
             ),
         ));
+    }
+    if let Some(order) = changes.field_order() {
+        let after = names_after_edit(&item.custom_fields, fields, remove_fields);
+        let Some(ordered) = in_named_order(after.clone(), order, String::as_str) else {
+            return Err(Refusal::new(
+                "invalid-item",
+                field_order_problem(&format!("vault edit {name:?}"), &after, order),
+            ));
+        };
+        // An order the fields already have, with nothing else to do, is an edit of nothing.
+        if ordered == after && changes.touched() == [FIELD_ORDER_TOUCHED] {
+            return Err(Refusal::new(
+                "nothing-to-change",
+                format!(
+                    "(vault edit {name:?}): expected at least one field to change | received: \
+                     the custom fields in the order they have"
+                ),
+            ));
+        }
     }
     Ok(())
 }
@@ -1859,7 +1985,7 @@ fn login_of(login: &VaultLogin) -> Result<LoginItem, WriteError> {
 /// `item` with `changes` made: what is set replaces, an empty text clears, the rest stays
 /// as read, nulls and linked fields included. A custom field set by a name the item has
 /// takes the new value in that field's place, and keeps its kind unless the change asks
-/// for another; another goes at the end.
+/// for another; another goes at the end. A field order given then puts the fields in it.
 fn apply_changes(
     mut item: LoginItem,
     changes: &VaultLoginChanges,
@@ -1871,13 +1997,7 @@ fn apply_changes(
             favorite: &mut item.favorite,
             fields: &mut item.fields,
         },
-        CommonChanges {
-            name: changes.name.as_ref(),
-            notes: changes.notes.as_ref(),
-            favorite: changes.favorite,
-            fields: &changes.fields,
-            remove_fields: &changes.remove_fields,
-        },
+        Changes::Login(changes).common(),
     )?;
     if let Some(username) = &changes.username {
         item.username = text(username);
@@ -1909,6 +2029,8 @@ struct CommonChanges<'a> {
     favorite: Option<bool>,
     fields: &'a [VaultCustomField],
     remove_fields: &'a [String],
+    /// The new order of the custom fields.
+    order: Option<&'a [String]>,
 }
 
 /// Makes `changes` to `item`, as [`apply_changes`] describes for a login.
@@ -1940,7 +2062,23 @@ fn apply_common(item: Common<'_>, changes: CommonChanges<'_>) -> Result<(), Writ
             None => item.fields.push(custom_field(field)?),
         }
     }
+    if let Some(order) = changes.order {
+        // Checked against the listed item before the dialog; the stored one differs only
+        // when a sync changed its fields meanwhile.
+        let expected: Vec<String> =
+            item.fields.iter().map(|field| field_name(field).to_owned()).collect();
+        let fields = std::mem::take(item.fields);
+        *item.fields = in_named_order(fields, order, field_name).ok_or_else(|| {
+            WriteError::Refused(field_order_problem("custom field order", &expected, order))
+        })?;
+    }
     Ok(())
+}
+
+/// The name a field order gives `field` by: its own, or an empty one, as the item list
+/// names a field without one.
+fn field_name(field: &CustomField) -> &str {
+    field.name.as_deref().unwrap_or_default()
 }
 
 /// New custom fields of the wire, as the vault stores them.
@@ -1960,13 +2098,7 @@ fn apply_note_changes(
             favorite: &mut item.favorite,
             fields: &mut item.fields,
         },
-        CommonChanges {
-            name: changes.name.as_ref(),
-            notes: changes.notes.as_ref(),
-            favorite: changes.favorite,
-            fields: &changes.fields,
-            remove_fields: &changes.remove_fields,
-        },
+        Changes::Note(changes).common(),
     )?;
     Ok(item)
 }
@@ -1983,13 +2115,7 @@ fn apply_card_changes(
             favorite: &mut item.favorite,
             fields: &mut item.fields,
         },
-        CommonChanges {
-            name: changes.name.as_ref(),
-            notes: changes.notes.as_ref(),
-            favorite: changes.favorite,
-            fields: &changes.fields,
-            remove_fields: &changes.remove_fields,
-        },
+        Changes::Card(changes).common(),
     )?;
     let set = |slot: &mut Option<String>, new: &Option<String>| {
         if let Some(new) = new {
@@ -2021,13 +2147,7 @@ fn apply_identity_changes(
             favorite: &mut item.favorite,
             fields: &mut item.fields,
         },
-        CommonChanges {
-            name: changes.name.as_ref(),
-            notes: changes.notes.as_ref(),
-            favorite: changes.favorite,
-            fields: &changes.fields,
-            remove_fields: &changes.remove_fields,
-        },
+        Changes::Identity(changes).common(),
     )?;
     set_identity_fields(&mut item, &changes.identity);
     Ok(item)
@@ -2222,8 +2342,8 @@ mod tests {
     fn a_checkbox_set_to_another_value_or_a_linked_field_set_at_all_is_refused_before_asking() {
         let mut item = crate::vault::tests::login_item("login-1", "GitHub");
         item.custom_fields = vec![
-            chaveiro_vault::model::FieldSummary { name: "admin".into(), kind: FieldKind::Boolean },
-            chaveiro_vault::model::FieldSummary { name: "user".into(), kind: FieldKind::Linked },
+            FieldSummary { name: "admin".into(), kind: FieldKind::Boolean },
+            FieldSummary { name: "user".into(), kind: FieldKind::Linked },
         ];
         let set = |field: VaultCustomField| VaultLoginChanges {
             fields: vec![field],
@@ -2275,10 +2395,7 @@ mod tests {
 
         let mut found = crate::vault::tests::login_item("login-1", "GitHub");
         found.uris = vec!["https://github.com".into(), "https://gist.github.com".into()];
-        found.custom_fields = vec![chaveiro_vault::model::FieldSummary {
-            name: "pin".into(),
-            kind: FieldKind::Hidden,
-        }];
+        found.custom_fields = vec![FieldSummary { name: "pin".into(), kind: FieldKind::Hidden }];
         let changes = VaultLoginChanges {
             name: Some("GitHub work".into()),
             username: Some(String::new()),
@@ -2318,8 +2435,7 @@ mod tests {
     #[test]
     fn the_dialog_says_when_a_field_takes_another_kind_and_marks_a_hidden_one_shown() {
         let mut found = crate::vault::tests::login_item("login-1", "GitHub");
-        let summary =
-            |name: &str, kind| chaveiro_vault::model::FieldSummary { name: name.into(), kind };
+        let summary = |name: &str, kind| FieldSummary { name: name.into(), kind };
         found.custom_fields =
             vec![summary("PIN", FieldKind::Hidden), summary("team", FieldKind::Text)];
         let of_kind = |name: &str, value: &str, kind| VaultCustomField {
@@ -2691,6 +2807,218 @@ mod tests {
         assert_eq!(
             refused,
             WriteError::Refused("(vault edit): expected a card | received: a login".into())
+        );
+    }
+
+    fn names(list: &[&str]) -> Vec<String> {
+        list.iter().map(|name| (*name).to_owned()).collect()
+    }
+
+    fn summary(name: &str, kind: FieldKind) -> FieldSummary {
+        FieldSummary { name: name.into(), kind }
+    }
+
+    #[test]
+    fn a_named_order_keeps_fields_of_one_name_in_their_order_and_takes_no_misfit() {
+        fn name_of(field: &(String, i32)) -> &str {
+            &field.0
+        }
+        let numbered = |list: &[(&str, i32)]| -> Vec<(String, i32)> {
+            list.iter().map(|(name, number)| ((*name).to_owned(), *number)).collect()
+        };
+        let fields = numbered(&[("a", 1), ("b", 2), ("a", 3), ("", 4)]);
+        assert_eq!(
+            in_named_order(fields.clone(), &names(&["", "a", "b", "a"]), name_of),
+            Some(numbered(&[("", 4), ("a", 1), ("b", 2), ("a", 3)])),
+            "(two fields named a): expected the first a first"
+        );
+        for misfit in [&["a", "b", ""][..], &["a", "b", "a", "a"], &["a", "b", "c", ""]] {
+            assert_eq!(
+                in_named_order(fields.clone(), &names(misfit), name_of),
+                None,
+                "(order {misfit:?}): expected none for an order that does not name each once"
+            );
+        }
+    }
+
+    #[test]
+    fn names_after_an_edit_follow_how_the_edit_sets_and_removes() {
+        let listed = [
+            summary("shown-as", FieldKind::Linked),
+            summary("pin", FieldKind::Hidden),
+            summary("team", FieldKind::Text),
+            summary("pin", FieldKind::Text),
+        ];
+        // A removed name takes both pins but not the linked field; a set name the item has
+        // stays in place; a new one goes last.
+        assert_eq!(
+            names_after_edit(
+                &listed,
+                &[field("team", "x", None), field("new", "y", None)],
+                &names(&["pin", "shown-as"])
+            ),
+            ["shown-as", "team", "new"]
+        );
+        // A set name only a linked field has is a new field.
+        assert_eq!(
+            names_after_edit(&listed[..1], &[field("shown-as", "z", None)], &[]),
+            ["shown-as", "shown-as"]
+        );
+    }
+
+    /// The same fields, the same rules and the same dialog for every type: a card stands in
+    /// for the three that share the item form.
+    #[test]
+    fn a_card_edit_sets_removes_and_reorders_custom_fields_as_a_login_edit_does() {
+        let card = CardItem {
+            name: "Visa".into(),
+            fields: vec![
+                CustomField::hidden("PIN", Zeroizing::new("1234".into())),
+                CustomField::text("bank", "Example Bank"),
+                CustomField::boolean("virtual", false),
+                CustomField::text("old", "x"),
+            ],
+            ..CardItem::default()
+        };
+        let changes = VaultCardChanges {
+            fields: vec![field("PIN", "4321", None), field("virtual", "true", None), {
+                VaultCustomField {
+                    kind: Some(VaultFieldKind::Boolean),
+                    ..field("ok", "false", None)
+                }
+            }],
+            remove_fields: vec!["old".into()],
+            field_order: Some(names(&["ok", "virtual", "PIN", "bank"])),
+            ..VaultCardChanges::default()
+        };
+        let edited = apply_card_changes(card, &changes).unwrap();
+        assert_eq!(
+            edited.fields,
+            [
+                CustomField::boolean("ok", false),
+                CustomField::boolean("virtual", true),
+                CustomField::hidden("PIN", Zeroizing::new("4321".into())),
+                CustomField::text("bank", "Example Bank"),
+            ],
+            "(card fields): expected kinds kept, the removed one gone and the new order"
+        );
+
+        let misfit =
+            VaultNoteChanges { field_order: Some(names(&["team"])), ..VaultNoteChanges::default() };
+        let note = NoteItem {
+            name: "Router".into(),
+            fields: vec![CustomField::text("team", "a"), CustomField::text("site", "b")],
+            ..NoteItem::default()
+        };
+        assert_eq!(
+            apply_note_changes(note, &misfit).map(drop),
+            Err(WriteError::Refused(
+                "(custom field order): expected the names of the custom fields after the edit, \
+                 each once, in their new order: \"team\", \"site\" | received: \"team\""
+                    .into()
+            )),
+            "(an order the stored item outgrew): expected a refusal naming both"
+        );
+    }
+
+    #[test]
+    fn the_dialog_of_a_note_card_or_identity_edit_names_its_fields_as_for_a_login() {
+        let mut found = crate::vault::tests::login_item("card-1", "Visa");
+        found.item_type = ItemType::Card;
+        found.custom_fields =
+            vec![summary("PIN", FieldKind::Hidden), summary("bank", FieldKind::Text)];
+        let changes = VaultCardChanges {
+            fields: vec![
+                VaultCustomField { kind: Some(VaultFieldKind::Text), ..field("PIN", "4417", None) },
+                field("branch", "0042", Some(true)),
+            ],
+            remove_fields: vec!["bank".into()],
+            field_order: Some(names(&["branch", "PIN"])),
+            ..VaultCardChanges::default()
+        };
+        let action = Changes::Card(&changes).dialog(Some(&found), None);
+        assert_eq!(
+            action,
+            prompt::Action::SaveItem {
+                kind: prompt::ItemKind::Card,
+                new: false,
+                changes: vec![
+                    prompt::LoginChange::FieldKind {
+                        what: "hidden field PIN, now shown".into(),
+                        caution: true
+                    },
+                    named("field PIN"),
+                    named("hidden field branch"),
+                    named("removal of field bank"),
+                    named("custom field order"),
+                ],
+            }
+        );
+        let debug = format!("{action:?}");
+        assert!(
+            !debug.contains("4417") && !debug.contains("0042"),
+            "(card dialog): expected no field value | received: {debug}"
+        );
+        // The order the rest of the edit gives anyway is no change of its own.
+        let natural =
+            VaultCardChanges { field_order: Some(names(&["PIN", "branch"])), ..changes.clone() };
+        let shown = match Changes::Card(&natural).dialog(Some(&found), None) {
+            prompt::Action::SaveItem { changes, .. } => changes,
+            other => panic!("(card edit): expected SaveItem | received: {other:?}"),
+        };
+        assert!(!shown.contains(&named("custom field order")), "received: {shown:?}");
+    }
+
+    #[test]
+    fn a_field_order_that_misfits_or_changes_nothing_is_refused_before_asking() {
+        let mut item = crate::vault::tests::login_item("note-1", "Router");
+        item.item_type = ItemType::SecureNote;
+        item.custom_fields = vec![
+            summary("team", FieldKind::Text),
+            summary("site", FieldKind::Hidden),
+            summary("user", FieldKind::Linked),
+        ];
+        let refusal = |changes: VaultNoteChanges| {
+            check_changes(&item, Changes::Note(&changes))
+                .map_err(|refusal| (refusal.reason, refusal.error.message))
+        };
+        let ordered = |order: &[&str]| VaultNoteChanges {
+            field_order: Some(names(order)),
+            ..VaultNoteChanges::default()
+        };
+
+        assert_eq!(refusal(ordered(&["user", "site", "team"])), Ok(()));
+        assert_eq!(
+            refusal(ordered(&["site", "team"])),
+            Err((
+                "invalid-item",
+                "(vault edit \"Router\"): expected the names of the custom fields after the \
+                 edit, each once, in their new order: \"team\", \"site\", \"user\" | received: \
+                 \"site\", \"team\""
+                    .to_owned()
+            ))
+        );
+        assert_eq!(
+            refusal(ordered(&["team", "site", "user"])),
+            Err((
+                "nothing-to-change",
+                "(vault edit \"Router\"): expected at least one field to change | received: \
+                 the custom fields in the order they have"
+                    .to_owned()
+            ))
+        );
+        // The same order beside another change is no refusal: the other change is the edit.
+        let renamed =
+            VaultNoteChanges { name: Some("Modem".into()), ..ordered(&["team", "site", "user"]) };
+        assert_eq!(refusal(renamed), Ok(()));
+        // The refusals a login edit gets, a note gets too.
+        let linked = VaultNoteChanges {
+            fields: vec![field("user", "x", None)],
+            ..VaultNoteChanges::default()
+        };
+        assert!(
+            matches!(refusal(linked), Err(("invalid-item", ref message)) if message.contains("a linked field")),
+            "(linked field on a note): expected the login's refusal"
         );
     }
 
@@ -3291,6 +3619,89 @@ mod tests {
                 refused(running.call(&change_password("card-1")), ErrorCode::Failed, "not-a-login");
             assert!(error.message.contains("received: a card"), "received: {error:?}");
             assert_eq!(running.dialog.shown().len(), 1, "(refused edits): expected no dialog");
+        }
+
+        #[test]
+        fn custom_fields_of_an_identity_are_set_reordered_and_audited_by_name_only() {
+            let stored = EditableItem::Identity(Box::new(IdentityItem {
+                name: "Ana".into(),
+                fields: vec![
+                    CustomField::hidden("member id", Zeroizing::new("Q7X-41".into())),
+                    CustomField::text("team", "infra"),
+                ],
+                ..IdentityItem::default()
+            }));
+            let running = Running::start(
+                "write-identity-fields",
+                "",
+                unlocked_account().with_content("identity-1", &stored),
+                &[DialogAnswer::Approve],
+            );
+            let changes = VaultIdentityChanges {
+                fields: vec![
+                    VaultCustomField {
+                        name: "member id".into(),
+                        value: SecretText::new("Z9W-88".into()),
+                        hidden: None,
+                        kind: None,
+                    },
+                    VaultCustomField::of_kind(
+                        "badge".into(),
+                        SecretText::new("true".into()),
+                        VaultFieldKind::Boolean,
+                    ),
+                ],
+                field_order: Some(vec!["badge".into(), "team".into(), "member id".into()]),
+                ..VaultIdentityChanges::default()
+            };
+
+            written(running.call(&Request::VaultEditIdentity { item: "Ana".into(), changes }));
+
+            assert_eq!(
+                running.dialog.shown()[0].action,
+                prompt::Action::SaveItem {
+                    kind: prompt::ItemKind::Identity,
+                    new: false,
+                    changes: vec![
+                        named("hidden field member id"),
+                        named("checkbox badge"),
+                        named("custom field order"),
+                    ],
+                }
+            );
+            let Some(EditableItem::Identity(sent)) = running.server.written_item("identity-1")
+            else {
+                panic!("(written item): expected the identity");
+            };
+            assert_eq!(
+                sent.fields,
+                [
+                    CustomField::boolean("badge", true),
+                    CustomField::text("team", "infra"),
+                    CustomField::hidden("member id", Zeroizing::new("Z9W-88".into())),
+                ],
+                "(identity fields): expected the hidden one kept hidden, and the new order"
+            );
+            let audit = running.writes_audited();
+            assert!(
+                audit[0].contains(r#""purpose":"edit field_order, member id, badge""#),
+                "received: {}",
+                audit[0]
+            );
+            assert_no_secret_in_audit(&audit, &["Q7X-41", "Z9W-88"]);
+
+            // An order that leaves a field out is refused before any dialog.
+            let short = VaultIdentityChanges {
+                field_order: Some(vec!["team".into()]),
+                ..VaultIdentityChanges::default()
+            };
+            let error = refused(
+                running.call(&Request::VaultEditIdentity { item: "Ana".into(), changes: short }),
+                ErrorCode::Failed,
+                "invalid-item",
+            );
+            assert!(error.message.contains("expected the names of the custom fields"), "{error:?}");
+            assert_eq!(running.dialog.shown().len(), 1, "(misfit order): expected no dialog");
         }
 
         #[test]

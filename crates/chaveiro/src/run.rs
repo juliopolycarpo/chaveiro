@@ -11,7 +11,7 @@ use chaveiro_proto::{
     CallError, Client, ControlError, DaemonGaveUp, ErrorCode, InputPending, PasswordRules, Request,
     Response, SecretText, SshKeyMaterial, SshKeyState, TerminalAnswer, TerminalAsk, VaultCard,
     VaultCardChanges, VaultCustomField, VaultFieldValue, VaultIdentity, VaultIdentityChanges,
-    VaultLogin, VaultNewSshKey, VaultState,
+    VaultLogin, VaultNewSshKey, VaultState, capability,
 };
 use chaveiro_ssh::key::UnlockError;
 use chaveiro_ssh::new_key::{KeyFile, NewKey};
@@ -470,6 +470,27 @@ fn check_vault_unlocked<S: Read + Write>(
     )))
 }
 
+/// Refuses `--field-order` before anything is typed when the agent does not list
+/// [`capability::FIELD_ORDER`]: an older agent would save the rest of the edit and leave
+/// the order as it was, without a word.
+fn check_orders_fields<S: Read + Write>(client: &mut Client<S>) -> Result<(), Failure> {
+    let Response::Status(status) = client.call(&Request::Status)? else {
+        return Err(Failure::UnexpectedAnswer { request: "status" });
+    };
+    let listed = status.capabilities.unwrap_or_default();
+    if listed.iter().any(|name| name == capability::FIELD_ORDER) {
+        return Ok(());
+    }
+    Err(Failure::OlderAgent(ControlError::new(
+        ErrorCode::UnknownRequest,
+        format!(
+            "(--field-order): expected an agent that lists {} | received: one that does not, \
+             which would save the edit without the order; nothing was sent",
+            capability::FIELD_ORDER
+        ),
+    )))
+}
+
 /// What `chaveiro ssh new` and `ssh import` say while the agent's dialog is open.
 pub const NEW_KEY_NOTICE: &str = "Approve the new key in the chaveiro dialog.";
 
@@ -589,6 +610,14 @@ pub fn write_to_vault<S: Read + Write + Sync>(
         _ => return Err(Failure::NotForTheDaemon),
     };
     check_vault_unlocked(client, operation)?;
+    let orders_fields = match command {
+        Command::VaultEdit { changes, .. } => changes.field_order.is_some(),
+        Command::VaultEditItem { changes, .. } => changes.field_order().is_some(),
+        _ => false,
+    };
+    if orders_fields {
+        check_orders_fields(client)?;
+    }
     let mut generated = false;
     let (request, written) = match command {
         Command::VaultAdd { login, password, asked, .. } => {
@@ -1743,6 +1772,48 @@ mod tests {
                 && sent.contains(r#"{"name":"team","value":"infra"}"#),
             "(request): expected the typed values in place | received: {sent}"
         );
+    }
+
+    #[test]
+    fn a_field_order_goes_only_to_an_agent_that_lists_it() {
+        let command = Command::VaultEditItem {
+            item: "Visa".into(),
+            changes: ItemChanges::Card(VaultCardChanges {
+                field_order: Some(vec!["PIN".into(), "bank".into()]),
+                ..VaultCardChanges::default()
+            }),
+            asked: Vec::new(),
+            json: false,
+        };
+        let unlocked = || Response::Vault(sample_vault(VaultState::Unlocked));
+        let status = |capabilities: Option<Vec<String>>| {
+            Response::Status(Box::new(DaemonStatus { capabilities, ..sample_status() }))
+        };
+
+        let (result, sent, _, _) = converse_write(
+            &command,
+            &[unlocked(), status(Some(chaveiro_proto::capabilities())), written("Visa", None)],
+        );
+        assert!(result.is_ok(), "(agent listing the order): received {result:?}");
+        assert!(
+            sent.contains(r#""field_order":["PIN","bank"]"#),
+            "(request): expected the order sent | received: {sent}"
+        );
+
+        let older = vec!["status".to_owned(), "vault-edit-card".to_owned()];
+        for capabilities in [Some(older), None] {
+            let (result, sent, _, _) =
+                converse_write(&command, &[unlocked(), status(capabilities.clone())]);
+            let error = result.unwrap_err().to_string();
+            assert!(
+                error.starts_with(
+                    "(--field-order): expected an agent that lists vault-field-order | \
+                     received: one that does not"
+                ) && error.contains("Restart it"),
+                "(agent listing {capabilities:?}): received {error}"
+            );
+            assert!(!sent.contains("vault-edit-card"), "(older agent): nothing sent | {sent}");
+        }
     }
 
     /// Runs `command` with a user who types each of `typed` in turn when a hidden value is

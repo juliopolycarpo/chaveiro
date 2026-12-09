@@ -710,8 +710,12 @@ pub mod capability {
     /// [`SshKeyMaterial::ImportFile`](crate::SshKeyMaterial::ImportFile) is read: the
     /// daemon decrypts a key file a client sends.
     pub const IMPORT_KEY_FILE: &str = "vault-import-key-file";
+    /// The `field_order` of an edit ([`VaultLoginChanges::field_order`](crate::VaultLoginChanges::field_order)
+    /// and its kin) is read. A daemon older than it ignores the order and saves the rest,
+    /// so a client sends one only to a daemon that lists this.
+    pub const FIELD_ORDER: &str = "vault-field-order";
     /// Every capability, in the order [`capabilities`](crate::capabilities) lists them.
-    pub const ALL: [&str; 2] = [FIELD_KIND, IMPORT_KEY_FILE];
+    pub const ALL: [&str; 3] = [FIELD_KIND, IMPORT_KEY_FILE, FIELD_ORDER];
 }
 
 /// What this version of the daemon supports, for [`DaemonStatus::capabilities`]: every
@@ -1139,15 +1143,28 @@ pub struct VaultLoginChanges {
     /// Custom fields to remove, by name.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub remove_fields: Vec<String>,
+    /// The names of the item's custom fields in the order they take, once the fields set,
+    /// added and removed are: every field once, and a name several fields share as many
+    /// times as they share it, for them in their order. Linked fields count too. `None`
+    /// keeps the order, with new fields at the end.
+    ///
+    /// A daemon older than the field ignores it, so a client sends it only to a daemon
+    /// that lists [`capability::FIELD_ORDER`] in [`DaemonStatus::capabilities`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub field_order: Option<Vec<String>>,
     /// Shown among the favorites, or not.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub favorite: Option<bool>,
 }
 
+/// The name [`VaultLoginChanges::touched`] and its kin give a new order of the custom
+/// fields.
+pub const FIELD_ORDER_TOUCHED: &str = "field_order";
+
 impl VaultLoginChanges {
     /// What the changes touch, by the names [`Request::VaultGet`] takes: `name`,
-    /// `username`, `password`, `totp`, `notes`, `uri`, `favorite`, then the custom
-    /// fields set and removed. Never a value. Empty when nothing changes.
+    /// `username`, `password`, `totp`, `notes`, `uri`, `favorite`, [`FIELD_ORDER_TOUCHED`],
+    /// then the custom fields set and removed. Never a value. Empty when nothing changes.
     #[must_use]
     pub fn touched(&self) -> Vec<String> {
         touched_names(
@@ -1159,6 +1176,7 @@ impl VaultLoginChanges {
                 ("notes", self.notes.is_some()),
                 ("uri", self.uris.is_some()),
                 ("favorite", self.favorite.is_some()),
+                (FIELD_ORDER_TOUCHED, self.field_order.is_some()),
             ],
             &self.fields,
             &self.remove_fields,
@@ -1197,14 +1215,17 @@ pub struct VaultNoteChanges {
     /// Custom fields to remove, by name.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub remove_fields: Vec<String>,
+    /// The new order of the custom fields, as for [`VaultLoginChanges::field_order`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub field_order: Option<Vec<String>>,
     /// Shown among the favorites, or not.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub favorite: Option<bool>,
 }
 
 impl VaultNoteChanges {
-    /// What the changes touch: `name`, `notes`, `favorite`, then the custom fields set and
-    /// removed. Never a value.
+    /// What the changes touch: `name`, `notes`, `favorite`, [`FIELD_ORDER_TOUCHED`], then
+    /// the custom fields set and removed. Never a value.
     #[must_use]
     pub fn touched(&self) -> Vec<String> {
         touched_names(
@@ -1212,6 +1233,7 @@ impl VaultNoteChanges {
                 ("name", self.name.is_some()),
                 ("notes", self.notes.is_some()),
                 ("favorite", self.favorite.is_some()),
+                (FIELD_ORDER_TOUCHED, self.field_order.is_some()),
             ],
             &self.fields,
             &self.remove_fields,
@@ -1288,6 +1310,9 @@ pub struct VaultCardChanges {
     /// Custom fields to remove, by name.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub remove_fields: Vec<String>,
+    /// The new order of the custom fields, as for [`VaultLoginChanges::field_order`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub field_order: Option<Vec<String>>,
     /// Shown among the favorites, or not.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub favorite: Option<bool>,
@@ -1295,7 +1320,7 @@ pub struct VaultCardChanges {
 
 impl VaultCardChanges {
     /// What the changes touch, by their names here (`cardholder_name`, `number`, ...),
-    /// then the custom fields set and removed. Never a value.
+    /// [`FIELD_ORDER_TOUCHED`], then the custom fields set and removed. Never a value.
     #[must_use]
     pub fn touched(&self) -> Vec<String> {
         touched_names(
@@ -1309,6 +1334,7 @@ impl VaultCardChanges {
                 ("code", self.code.is_some()),
                 ("notes", self.notes.is_some()),
                 ("favorite", self.favorite.is_some()),
+                (FIELD_ORDER_TOUCHED, self.field_order.is_some()),
             ],
             &self.fields,
             &self.remove_fields,
@@ -1450,20 +1476,24 @@ pub struct VaultIdentityChanges {
     /// Custom fields to remove, by name.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub remove_fields: Vec<String>,
+    /// The new order of the custom fields, as for [`VaultLoginChanges::field_order`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub field_order: Option<Vec<String>>,
     /// Shown among the favorites, or not.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub favorite: Option<bool>,
 }
 
 impl VaultIdentityChanges {
-    /// What the changes touch, by their names here (`first_name`, `ssn`, ...), then the
-    /// custom fields set and removed. Never a value.
+    /// What the changes touch, by their names here (`first_name`, `ssn`, ...),
+    /// [`FIELD_ORDER_TOUCHED`], then the custom fields set and removed. Never a value.
     #[must_use]
     pub fn touched(&self) -> Vec<String> {
         let mut named = vec![("name", self.name.is_some())];
         named.extend(self.identity.named().map(|(name, value)| (name, value.is_some())));
         named.push(("notes", self.notes.is_some()));
         named.push(("favorite", self.favorite.is_some()));
+        named.push((FIELD_ORDER_TOUCHED, self.field_order.is_some()));
         touched_names(&named, &self.fields, &self.remove_fields)
     }
 }
@@ -3276,6 +3306,32 @@ mod tests {
     }
 
     #[test]
+    fn a_field_order_is_touched_on_every_kind_and_left_out_of_the_wire_when_none() {
+        let order = Some(vec!["PIN".to_owned(), "team".to_owned()]);
+        let touched = [
+            VaultLoginChanges { field_order: order.clone(), ..VaultLoginChanges::default() }
+                .touched(),
+            VaultNoteChanges { field_order: order.clone(), ..VaultNoteChanges::default() }
+                .touched(),
+            VaultCardChanges { field_order: order.clone(), ..VaultCardChanges::default() }
+                .touched(),
+            VaultIdentityChanges { field_order: order.clone(), ..VaultIdentityChanges::default() }
+                .touched(),
+        ];
+        for names in &touched {
+            assert_eq!(names, &[FIELD_ORDER_TOUCHED], "(touched): expected the order alone");
+        }
+        let card = VaultCardChanges { field_order: order, ..VaultCardChanges::default() };
+        let json = serde_json::to_string(&card).unwrap();
+        assert_eq!(json, r#"{"field_order":["PIN","team"]}"#);
+        assert_eq!(serde_json::from_str::<VaultCardChanges>(&json).unwrap(), card);
+        // A client older than the order sends none, and keeps the order.
+        let older: VaultCardChanges = serde_json::from_str("{}").unwrap();
+        assert_eq!(older.field_order, None);
+        assert_eq!(serde_json::to_string(&older).unwrap(), "{}");
+    }
+
+    #[test]
     fn identity_fields_are_named_in_the_clients_order_and_empty_when_none_is_set() {
         let fields = sample_identity().identity;
         let named = fields.named();
@@ -3857,7 +3913,7 @@ mod tests {
         }
         let json = serde_json::to_string(&sample_status()).unwrap();
         assert!(
-            json.ends_with(r#""vault-field-kind","vault-import-key-file"]}"#)
+            json.ends_with(r#""vault-field-kind","vault-import-key-file","vault-field-order"]}"#)
                 && json.contains(r#""capabilities":["status","#),
             "received: {json}"
         );

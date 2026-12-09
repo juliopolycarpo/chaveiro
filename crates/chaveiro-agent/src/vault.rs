@@ -11,7 +11,6 @@
 use std::any::Any;
 use std::collections::BTreeMap;
 use std::fmt;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, mpsc};
 use std::time::Instant;
 
@@ -510,10 +509,22 @@ impl KeptWarnings {
     }
 }
 
+/// The requests to lock the vault, counted so a login that comes back after one locks
+/// what it applies, and named so that lock can be recorded with its cause.
+#[derive(Debug, Default)]
+struct LockRequests {
+    count: u64,
+    /// Why the latest request was made.
+    latest_reason: Option<String>,
+    /// The reason of the request a login gave way to when it came back, until taken by
+    /// [`VaultService::take_lock_applied_by_login`].
+    applied_by_login: Option<String>,
+}
+
 /// The account, shared by the control channel and the keys the agent serves.
 ///
 /// Lock order: `login_turn` or `sync_turn` first, then `account`, then the small locks
-/// (`warnings`, `sync_problem`, `last_used`). A turn is never taken while the account is
+/// (`lock_requests`, `warnings`, `sync_problem`, `last_used`). A turn is never taken while the account is
 /// held, and the two turns are never held together.
 pub struct VaultService {
     account: Mutex<Box<dyn VaultAccount>>,
@@ -526,9 +537,9 @@ pub struct VaultService {
     /// the server's KDF against what the device holds before it sends a hash, and another
     /// login finishing meanwhile could cache stronger settings than the ones it saw.
     login_turn: Mutex<()>,
-    /// Counts the requests to lock, whatever state they found. Changed and read under the
+    /// The requests to lock, whatever state they found. Changed and read under the
     /// account: a login that comes back after one locks the vault it applies.
-    lock_requests: AtomicU64,
+    lock_requests: Mutex<LockRequests>,
     /// Why the latest sync brought nothing. A sync that works, a login and a logout
     /// clear it.
     sync_problem: Mutex<Option<String>>,
@@ -555,7 +566,7 @@ impl VaultService {
             changed,
             sync_turn: Mutex::new(()),
             login_turn: Mutex::new(()),
-            lock_requests: AtomicU64::new(0),
+            lock_requests: Mutex::new(LockRequests::default()),
             sync_problem: Mutex::new(None),
             warnings: Mutex::new(KeptWarnings::default()),
             last_used: Mutex::new(Instant::now()),
@@ -684,14 +695,19 @@ impl VaultService {
         Ok(())
     }
 
-    /// Locks the vault. Returns whether it was unlocked.
+    /// Locks the vault for `reason` (the audit log's word for the cause). Returns whether
+    /// it was unlocked.
     ///
     /// The request counts even when the vault is not unlocked: a login on the network
-    /// then locks the vault it comes back with, as it would have had it held the account.
-    pub fn lock(&self) -> bool {
+    /// then locks the vault it comes back with, as it would have had it held the account,
+    /// and keeps `reason` for [`VaultService::take_lock_applied_by_login`].
+    pub fn lock(&self, reason: &str) -> bool {
         let was_unlocked = {
             let mut account = self.account();
-            self.lock_requests.fetch_add(1, Ordering::Relaxed);
+            let mut requests = self.lock_requests();
+            requests.count += 1;
+            requests.latest_reason = Some(reason.to_owned());
+            drop(requests);
             let was_unlocked = account.state().is_unlocked();
             account.lock();
             self.kept_warnings().locked();
@@ -707,10 +723,17 @@ impl VaultService {
         self.login_turn.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// The lock requests so far. Read under the account, as [`VaultService::lock`] counts
-    /// them under it.
-    fn lock_requests(&self) -> u64 {
-        self.lock_requests.load(Ordering::Relaxed)
+    /// The lock requests so far. Taken under the account, as [`VaultService::lock`]
+    /// counts them under it.
+    fn lock_requests(&self) -> MutexGuard<'_, LockRequests> {
+        self.lock_requests.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The reason of the lock the latest login applied when it came back, because a lock
+    /// was asked for while it was on the network; `None` when it applied no lock. Taken
+    /// once, by whoever records the login.
+    pub fn take_lock_applied_by_login(&self) -> Option<String> {
+        self.lock_requests().applied_by_login.take()
     }
 
     /// Logs in, as [`VaultAccount::start_login`] and [`VaultAccount::finish_login`]. The
@@ -728,7 +751,7 @@ impl VaultService {
         let (step, lock_requests) = {
             let account = self.account();
             let step = account.start_login(email, password, code, accept_kdf_change);
-            (step, self.lock_requests())
+            (step, self.lock_requests().count)
         };
         self.logged_in(step.map(|step| step()), lock_requests)
     }
@@ -751,8 +774,12 @@ impl VaultService {
             // Kept under the account, as `lock` clears the change notice: a lock coming
             // in between would otherwise be undone by this login's report.
             *self.kept_warnings() = kept;
-            if self.lock_requests() != lock_requests {
+            let mut requests = self.lock_requests();
+            requests.applied_by_login = None;
+            if requests.count != lock_requests {
                 account.lock();
+                requests.applied_by_login = requests.latest_reason.clone();
+                drop(requests);
                 self.kept_warnings().locked();
                 locked_since = true;
             }
@@ -807,7 +834,7 @@ impl VaultService {
         let _turn = self.login_turn();
         let lock_requests = {
             let _account = self.account();
-            self.lock_requests()
+            self.lock_requests().count
         };
         self.logged_in(Ok(pending.unlock(password, accept_kdf_change)), lock_requests)
     }
@@ -1823,12 +1850,12 @@ pub(crate) mod tests {
     #[test]
     fn lock_announces_a_change_only_when_the_vault_was_unlocked() {
         let (service, changes) = service(FakeVaultAccount::locked());
-        assert!(!service.lock());
+        assert!(!service.lock("test"));
         assert!(changes.try_recv().is_err());
 
         service.prove_password(MASTER_PASSWORD).unwrap();
         let _ = changes.try_recv();
-        assert!(service.lock());
+        assert!(service.lock("test"));
         assert_eq!(changes.try_recv(), Ok(VaultChange::Locked));
         assert!(!service.state().is_unlocked());
     }
@@ -1907,7 +1934,7 @@ pub(crate) mod tests {
         // A sync that kept the account would block these two until the server answered,
         // which it does not before the guard is dropped.
         assert!(service.state().is_unlocked());
-        assert!(service.lock());
+        assert!(service.lock("test"));
         drop(network);
 
         // The vault it was for is locked now: nothing is applied, and nothing is wrong.
@@ -2054,10 +2081,15 @@ pub(crate) mod tests {
         let (service, changes) = service(account);
 
         let login = login_with_meanwhile(&service, &server, || {
-            assert!(!service.lock(), "(lock during the login): expected the vault locked already");
+            assert!(
+                !service.lock("screen-lock"),
+                "(lock during the login): expected the vault locked already"
+            );
         });
 
         login.unwrap();
+        assert_eq!(service.take_lock_applied_by_login().as_deref(), Some("screen-lock"));
+        assert_eq!(service.take_lock_applied_by_login(), None, "(taken twice): expected once");
         assert_eq!(
             service.state(),
             VaultState::Locked { email: "ana@example.com".into(), login_required: false },
@@ -2073,6 +2105,23 @@ pub(crate) mod tests {
         // A later login, with no lock in between, leaves the vault unlocked.
         login_with_meanwhile(&service, &server, || {}).unwrap();
         assert!(service.state().is_unlocked());
+        assert_eq!(
+            service.take_lock_applied_by_login(),
+            None,
+            "(no lock): expected none to record"
+        );
+    }
+
+    /// A lock asked for while nothing was logging in is not one a later login applied.
+    #[test]
+    fn a_lock_of_a_locked_vault_before_a_login_is_not_one_the_login_applied() {
+        let account = FakeVaultAccount::locked().with_login_required();
+        let server = account.server();
+        let (service, _changes) = service(account);
+        assert!(!service.lock("idle"));
+        login_with_meanwhile(&service, &server, || {}).unwrap();
+        assert!(service.state().is_unlocked());
+        assert_eq!(service.take_lock_applied_by_login(), None);
     }
 
     #[test]
@@ -2142,7 +2191,7 @@ pub(crate) mod tests {
         let server = account.server();
         let (service, changes) = service(account);
         service.prove_password(MASTER_PASSWORD).unwrap();
-        assert!(service.lock());
+        assert!(service.lock("test"));
         while changes.try_recv().is_ok() {}
 
         assert_eq!(
@@ -2231,7 +2280,7 @@ pub(crate) mod tests {
         let weak = [VaultWarning::KdfBelowRecommended { iterations: 5000 }];
         assert_eq!(service.warnings(), weak);
         service.sync().unwrap();
-        assert!(service.lock());
+        assert!(service.lock("test"));
         assert_eq!(service.warnings(), weak, "(locked): expected the weak KDF still reported");
 
         service.logout().unwrap();
@@ -2252,7 +2301,7 @@ pub(crate) mod tests {
         service.sync().unwrap();
         assert_eq!(service.warnings(), [VaultWarning::KdfChanged]);
 
-        assert!(service.lock());
+        assert!(service.lock("test"));
         assert_eq!(service.warnings(), [], "(after a lock): expected the notice gone");
     }
 
@@ -2467,7 +2516,7 @@ pub(crate) mod tests {
             Some(material.expose().to_vec())
         );
 
-        service.lock();
+        service.lock("test");
         assert!(source.ready().is_none(), "(locked again): expected no key at hand");
     }
 
@@ -2490,7 +2539,7 @@ pub(crate) mod tests {
         assert_eq!(revealed.origins, vec![OriginRule::Local]);
         assert_ne!(revealed, entry.policy, "the key was listed with the default policy");
 
-        service.lock();
+        service.lock("test");
         assert_eq!(entry.source.policy_now(), None);
     }
 

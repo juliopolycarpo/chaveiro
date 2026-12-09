@@ -1191,7 +1191,7 @@ pub(crate) mod tests {
         );
 
         // Locking the vault takes the key and its policy back.
-        assert!(daemon.state.vault.as_ref().unwrap().service.lock());
+        assert!(daemon.state.vault.as_ref().unwrap().service.lock("test"));
         eventually("the key list rebuilt after the lock", || {
             vault_key().is_some_and(|key| key.policy == KeyPolicy::vault_default())
         });
@@ -1357,6 +1357,18 @@ pub(crate) mod tests {
             },
             "(screen lock during the login): expected the login applied and the vault locked"
         );
+        // Regression (#34): the lock the login applied is recorded with its cause, as the
+        // login's own caller does once it has recorded the login.
+        commands::record_lock_applied_by_login(&daemon.state, vault);
+        let lock_recorded = || {
+            fs::read_to_string(sandbox.options.paths.audit_log()).unwrap_or_default().lines().any(
+                |line| {
+                    line.contains(r#""action":"lock","outcome":"allowed","reason":"screen-lock""#)
+                        && line.contains(r#""subject":"ana@example.com""#)
+                },
+            )
+        };
+        eventually("(audit log): expected the screen lock the login applied", lock_recorded);
     }
 
     #[test]

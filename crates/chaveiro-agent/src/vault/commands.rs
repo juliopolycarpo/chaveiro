@@ -331,12 +331,12 @@ pub(crate) fn logout(
 pub(crate) fn lock_on_request(state: &DaemonState, vault: &OpenVault, caller: &Caller<'_>) -> bool {
     // Asked whatever the state: a login on the network counts the request and locks what
     // it comes back with.
-    if !vault.service.lock() {
+    if !vault.service.lock(LOCKED_BY_USER) {
         return false;
     }
     let email = locked_account(vault);
     state.audit.record(AuditEvent {
-        reason: Some("user".to_owned()),
+        reason: Some(LOCKED_BY_USER.to_owned()),
         ..vault_event(AuditAction::Lock, AuditOutcome::Allowed, &email, caller)
     });
     state.rebuild_keys();
@@ -348,16 +348,33 @@ pub(crate) fn lock_on_request(state: &DaemonState, vault: &OpenVault, caller: &C
 /// key list follows as after any change of the vault.
 pub(crate) fn lock_unattended(state: &DaemonState, vault: &OpenVault, reason: &str) -> bool {
     // Asked whatever the state, as `lock_on_request` is.
-    if !vault.service.lock() {
+    if !vault.service.lock(reason) {
         return false;
     }
+    record_unattended_lock(state, vault, reason);
+    true
+}
+
+/// The audit word for a lock the user asked for.
+const LOCKED_BY_USER: &str = "user";
+
+/// Records a lock that the latest login applied when it came back, because one was asked
+/// for while it was on the network. The record names the cause of that request, as the
+/// lock would have had the vault been unlocked then. Records nothing when the login
+/// applied no lock.
+pub(crate) fn record_lock_applied_by_login(state: &DaemonState, vault: &OpenVault) {
+    if let Some(reason) = vault.service.take_lock_applied_by_login() {
+        record_unattended_lock(state, vault, &reason);
+    }
+}
+
+fn record_unattended_lock(state: &DaemonState, vault: &OpenVault, reason: &str) {
     state.audit.record(AuditEvent {
         subject: Some(locked_account(vault)),
         reason: Some(reason.to_owned()),
         ..AuditEvent::new(AuditAction::Lock, AuditOutcome::Allowed)
     });
     diagnostics::info(format_args!("vault {}: locked ({reason})", vault.server));
-    true
 }
 
 /// The email of the account `vault` holds, for the audit record of a lock that just

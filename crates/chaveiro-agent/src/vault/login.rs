@@ -18,7 +18,10 @@ use chaveiro_proto::{ControlError, ErrorCode, VaultStatus};
 use chaveiro_ssh::agent::{Judgement, Question, QuestionOutcome};
 use zeroize::Zeroizing;
 
-use super::commands::{audit_outcome_of, not_answered, open_vault, status_of, vault_event};
+use super::commands::{
+    audit_outcome_of, not_answered, open_vault, record_lock_applied_by_login, status_of,
+    vault_event,
+};
 use super::{ApiKey, CodeRequest, LoginCode, LoginError, VaultState};
 use crate::control::Caller;
 use crate::daemon::{DaemonState, OpenVault};
@@ -207,6 +210,7 @@ pub(crate) fn login(
             ..vault_event(AuditAction::Login, audit_outcome_of(&ended.outcome), &email, caller)
         });
     }
+    record_lock_applied_by_login(state, vault);
     // A login that failed late may have replaced what the device holds all the same.
     state.rebuild_keys();
     if accepted {
@@ -308,6 +312,7 @@ pub(crate) fn login_with_api_key(
             ..vault_event(AuditAction::Login, audit_outcome_of(&outcome), &email, caller)
         });
     }
+    record_lock_applied_by_login(state, vault);
     state.rebuild_keys();
     if accepted {
         return Ok(status_of(state, vault));

@@ -47,6 +47,13 @@ mod ui {
 
 use ui::PromptWindow;
 
+// The display is chaveiro-gui's: both windows render headless the same way.
+#[cfg(test)]
+#[path = "../../chaveiro-gui/src/headless_display.rs"]
+mod headless_display;
+#[cfg(test)]
+mod headless_tests;
+
 const EXIT_USAGE: u8 = 2;
 
 fn main() -> ExitCode {
@@ -105,28 +112,12 @@ fn ask(request_file: Option<&Path>) -> Result<(), String> {
     let window = PromptWindow::new()
         .map_err(|error| format!("(window): expected it to open | received: {error}"))?;
     let prompt_view = view::describe(&request);
-    show_view(&window, &prompt_view);
-    // Held from the first frame; the first turn of the event loop starts the clock.
-    window.set_armed(false);
-    window.set_keys_armed(false);
     let work_area = screen::active_work_area();
-    window.set_height_limit(view::dialog_height_limit(
-        work_area.as_ref().map(screen::WorkArea::logical_height),
-    ));
-    let list_reading = Arc::new(Mutex::new(view::ListReading::default()));
-    window.on_list_moved({
-        let window = window.as_weak();
-        let list_reading = Arc::clone(&list_reading);
-        move |offset, visible, total| {
-            let read = list_reading
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .observe(offset, visible, total);
-            if let Some(window) = window.upgrade() {
-                window.set_read_to_end(read);
-            }
-        }
-    });
+    dress(
+        &window,
+        &prompt_view,
+        view::dialog_height_limit(work_area.as_ref().map(screen::WorkArea::logical_height)),
+    );
     // The lines under `if` and `for` in the window exist only once it is shown: until then
     // its height leaves them out, and the list cannot tell whether it scrolls. The window
     // appears on screen with its first frame, after the position below is set.
@@ -265,6 +256,29 @@ fn read_request(request_file: Option<&Path>) -> Result<PromptRequest, String> {
         Ok(None) => Err("(request): expected one JSON line | received: end of input".to_owned()),
         Err(error) => Err(error.to_string()),
     }
+}
+
+/// Fills the window with `prompt_view`, no taller than `height_limit`, before it shows.
+/// The headless tests dress the window here too.
+fn dress(window: &PromptWindow, prompt_view: &PromptView, height_limit: f32) {
+    show_view(window, prompt_view);
+    // Held from the first frame; the first turn of the event loop starts the clock.
+    window.set_armed(false);
+    window.set_keys_armed(false);
+    window.set_height_limit(height_limit);
+    let list_reading = Arc::new(Mutex::new(view::ListReading::default()));
+    window.on_list_moved({
+        let window = window.as_weak();
+        move |offset, visible, total| {
+            let read = list_reading
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .observe(offset, visible, total);
+            if let Some(window) = window.upgrade() {
+                window.set_read_to_end(read);
+            }
+        }
+    });
 }
 
 fn show_view(window: &PromptWindow, prompt_view: &PromptView) {

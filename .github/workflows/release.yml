@@ -130,7 +130,7 @@ jobs:
       - run: rustup show active-toolchain || rustup toolchain install
       # The dialog's toolkit links fontconfig; X11, Wayland and xkbcommon load at run time.
       - if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install --yes --no-install-recommends libfontconfig1-dev
+        run: .github/scripts/apt-install.sh libfontconfig1-dev
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: ${{ matrix.target }}

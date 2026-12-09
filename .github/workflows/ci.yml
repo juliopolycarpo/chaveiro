@@ -29,7 +29,7 @@ jobs:
       # rust-toolchain.toml pins the version and components; rustup installs them on first use.
       - run: rustup show active-toolchain || rustup toolchain install
       # The dialog's toolkit links fontconfig; X11, Wayland and xkbcommon load at run time.
-      - run: sudo apt-get update && sudo apt-get install --yes --no-install-recommends libfontconfig1-dev
+      - run: .github/scripts/apt-install.sh libfontconfig1-dev
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
@@ -53,7 +53,7 @@ jobs:
       - run: rustup show active-toolchain || rustup toolchain install
       # OpenSSH for the sshd end-to-end tests below.
       - if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install --yes --no-install-recommends libfontconfig1-dev openssh-client openssh-server
+        run: .github/scripts/apt-install.sh libfontconfig1-dev openssh-client openssh-server
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - uses: taiki-e/install-action@ba5e746c23a7afe3397118297613968c6e2d46e6 # v2.90.16
         with:
@@ -83,7 +83,7 @@ jobs:
           persist-credentials: false
       - run: rustup show active-toolchain || rustup toolchain install
       - if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install --yes --no-install-recommends libfontconfig1-dev
+        run: .github/scripts/apt-install.sh libfontconfig1-dev
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - uses: taiki-e/install-action@ba5e746c23a7afe3397118297613968c6e2d46e6 # v2.90.16
         with:

@@ -26,6 +26,22 @@ export component FormLine inherits LineEdit {
     }
 }
 
+// The input of a custom field's name or value, showing `held`, what the form holds for the
+// field on its row. Typing replaces a plain `text: held` binding, and the rows stay where
+// they are as the fields move through them, so after a move the row would keep showing
+// what was typed for the field that left it. A change of `held` is written over the text
+// instead; while typing, `held` follows the text and nothing is written.
+component CustomInput inherits FormLine {
+    in property <string> held;
+    text: root.held;
+
+    changed held => {
+        if (self.text != root.held) {
+            self.text = root.held;
+        }
+    }
+}
+
 // Up and down for one custom field. The rows stay where they are as the fields move
 // through them, so after a move the keyboard would sit on the button of the field that
 // took the old place; the row the field moved to takes it back instead, on the button
@@ -89,9 +105,9 @@ component CustomLine inherits VerticalLayout {
     HorizontalLayout {
         spacing: Theme.gap-tight;
 
-        FormLine {
+        CustomInput {
             horizontal-stretch: 1;
-            text: root.field.name;
+            held: root.field.name;
             // The name of a field the item has stays: the agent finds the field by it.
             enabled: root.enabled && !root.field.existing;
             placeholder-text: "Name";
@@ -101,10 +117,10 @@ component CustomLine inherits VerticalLayout {
             }
         }
 
-        if !root.field.checkbox: FormLine {
+        if !root.field.checkbox: CustomInput {
             // With the arrows beside it, an even share keeps a name readable at 800 px.
             horizontal-stretch: root.field.movable ? 1 : 2;
-            text: root.field.value;
+            held: root.field.value;
             // A linked field shows another one and holds nothing to type.
             enabled: root.enabled && !root.field.read-only;
             placeholder-text: root.field.placeholder;

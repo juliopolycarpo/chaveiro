@@ -432,6 +432,97 @@ impl<'display> FixtureWindow<'display> {
         Ok(failures)
     }
 
+    /// Types `text` in the window, one key at a time, into whatever has the keyboard.
+    fn type_text(&self, text: &str) {
+        let window = self.window.window();
+        for key in text.chars() {
+            let text = SharedString::from(key.to_string());
+            window.dispatch_event(slint::platform::WindowEvent::KeyPressed { text: text.clone() });
+            window.dispatch_event(slint::platform::WindowEvent::KeyReleased { text });
+        }
+        slint::platform::update_timers_and_animations();
+    }
+
+    /// The value the form holds for the custom field at `row`: what the window's input
+    /// last sent for it.
+    fn custom_value(&self, row: usize) -> Option<String> {
+        let rows = self.window.global::<App>().get_form_custom();
+        rows.row_data(row).map(|field| field.value.to_string())
+    }
+
+    /// A value typed into a hidden custom field, which then moves past a text field, goes
+    /// with the field: the text field's input shows nothing typed, so a key typed there
+    /// gives it that key alone. The keyboard reaches the inputs as a user's would: a move
+    /// leaves it on the moved field's arrow, and Tab goes on from there.
+    fn typed_value_moves_with_its_field(&self) -> Result<Vec<String>, String> {
+        use slint::platform::Key;
+        let place = format!("(fixture {}, custom field moved after typing)", self.fixture);
+        let actions = self.window.global::<Actions>();
+        let app = self.window.global::<App>();
+        actions.invoke_show_section(ui::Section::Vault);
+        self.settle("vault list", |app| app.get_section() == ui::Section::Vault)?;
+        actions.invoke_select_row(row_named(&app, ui::Kind::Identity, "Ana Souza"));
+        self.settle("Ana Souza", |app| app.get_has_detail() && app.get_can_edit())?;
+        actions.invoke_edit_item();
+        self.settle("edit identity form", |app| {
+            item_form_on(app, ui::Kind::Identity, true) && app.get_form_custom().row_count() == 2
+        })?;
+        let shown = |app: &App<'_>| -> Vec<(String, bool)> {
+            app.get_form_custom()
+                .iter()
+                .map(|field| (field.name.to_string(), field.hidden))
+                .collect()
+        };
+        let mut failures = Vec::new();
+        let mut expect = |what: &str, received: String, expected: &str| {
+            if received != expected {
+                failures
+                    .push(format!("{place}: {what}: expected {expected} | received: {received}"));
+            }
+        };
+
+        // The rows take a change of the list as they are drawn, and the arrow takes the
+        // keyboard then.
+        let second_up = || -> Result<(), String> {
+            actions.invoke_form_move("custom".into(), 1, false);
+            self.display.render(800, HEIGHT).map(drop)?;
+            slint::platform::update_timers_and_animations();
+            self.display.render(800, HEIGHT).map(drop)
+        };
+        // Blood type up: the keyboard stays on row 0's Move down, and two Tabs (Remove, then
+        // the next row's value; a field's name is not editable) reach CPF's value.
+        self.display.render(800, HEIGHT).map(drop)?;
+        second_up()?;
+        self.press(Key::Tab);
+        self.press(Key::Tab);
+        self.press(Key::End);
+        self.type_text("4321");
+        expect("CPF's value after typing", format!("{:?}", self.custom_value(1)), "Some(\"4321\")");
+
+        // CPF back up: the keyboard goes to row 0's Move down again, and the same two Tabs
+        // reach the value of Blood type, now on row 1.
+        second_up()?;
+        self.press(Key::Tab);
+        self.press(Key::Tab);
+        self.press(Key::End);
+        self.type_text("9");
+        expect(
+            "rows by name and hidden",
+            format!("{:?}", shown(&app)),
+            "[(\"CPF\", true), (\"Blood type\", false)]",
+        );
+        expect("CPF's value", format!("{:?}", self.custom_value(0)), "Some(\"4321\")");
+        expect(
+            "Blood type's value after one key",
+            format!("{:?}", self.custom_value(1)),
+            "Some(\"9\")",
+        );
+
+        actions.invoke_form_cancel();
+        self.settle("closing the item form", no_form)?;
+        Ok(failures)
+    }
+
     fn walk(&self, steps: &[Step]) -> Result<Vec<String>, String> {
         let mut failures = Vec::new();
         for step in steps {
@@ -493,6 +584,9 @@ fn every_screen_renders_on_every_fixture() {
             let window = FixtureWindow::open(&display, &directory)?;
             let mut found = window.walk(&steps)?;
             if name == "vault" {
+                // Before the New menu: once it has been open, keys typed here no longer
+                // reach a form this window opens.
+                found.extend(window.typed_value_moves_with_its_field()?);
                 found.extend(window.new_menu_by_keyboard()?);
             }
             Ok::<_, String>(found)

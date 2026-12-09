@@ -32,6 +32,9 @@ use super::{
 /// issues.
 const MAX_TOKEN_PARTS: usize = 16;
 
+/// Writes of one token before one that does not read back whole is an error.
+const TOKEN_WRITE_ATTEMPTS: usize = 3;
+
 /// The vault client's tokens in the system's credential store.
 ///
 /// A credential holds at most [`MAX_SECRET_LENGTH`] bytes, the limit of Windows Credential
@@ -122,6 +125,43 @@ impl TokenStore for CredentialTokenStore {
                 ),
             });
         }
+        let mut found = String::new();
+        for _ in 0..TOKEN_WRITE_ATTEMPTS {
+            self.write_parts(name, &parts)?;
+            // The store reads back each part as it writes it, but a part written first can
+            // still be lost to another process while the later ones go in: read back the
+            // token as a whole, every part of it.
+            match self.get(name)? {
+                Some(stored) if stored.as_slice() == value => return Ok(()),
+                Some(stored) => found = format!("{} other bytes", stored.len()),
+                None => found = "no complete token".to_owned(),
+            }
+        }
+        Err(TokenStoreError {
+            detail: format!(
+                "(token {name}): expected its {} bytes in {} parts to read back | received: \
+                 {found} after {TOKEN_WRITE_ATTEMPTS} writes",
+                value.len(),
+                parts.len()
+            ),
+        })
+    }
+
+    fn delete(&self, name: &str) -> Result<(), TokenStoreError> {
+        // Every part is tried, not only up to the first gap: a write that stopped halfway
+        // may have left one.
+        for part in 0..MAX_TOKEN_PARTS {
+            self.credentials
+                .delete(&self.part_name(name, part))
+                .map_err(|error| store_error(&error))?;
+        }
+        Ok(())
+    }
+}
+
+impl CredentialTokenStore {
+    /// Writes `parts` as token `name`, and removes the parts a longer token left behind.
+    fn write_parts(&self, name: &str, parts: &[&[u8]]) -> Result<(), TokenStoreError> {
         for (part, bytes) in parts.iter().enumerate() {
             self.credentials
                 .set(&self.part_name(name, part), bytes)
@@ -136,17 +176,6 @@ impl TokenStore for CredentialTokenStore {
             if !removed {
                 break;
             }
-        }
-        Ok(())
-    }
-
-    fn delete(&self, name: &str) -> Result<(), TokenStoreError> {
-        // Every part is tried, not only up to the first gap: a write that stopped halfway
-        // may have left one.
-        for part in 0..MAX_TOKEN_PARTS {
-            self.credentials
-                .delete(&self.part_name(name, part))
-                .map_err(|error| store_error(&error))?;
         }
         Ok(())
     }
@@ -827,6 +856,65 @@ mod tests {
             longest.len() <= chaveiro_platform::credentials::MAX_NAME_LENGTH,
             "(credential name): expected at most 64 bytes | received: {} in {longest}",
             longest.len()
+        );
+    }
+
+    /// A credential store over files that loses the first part of a token while the
+    /// second goes in, `losses` times, as Credential Manager can when another process
+    /// changes it at the same time. Every single write still reads back on its own.
+    struct FirstPartLosingStore {
+        inner: FileCredentialStore,
+        losses: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl CredentialStore for FirstPartLosingStore {
+        fn get(&self, name: &str) -> std::io::Result<Option<SecretBytes>> {
+            self.inner.get(name)
+        }
+
+        fn set(&self, name: &str, secret: &[u8]) -> std::io::Result<()> {
+            self.inner.set(name, secret)?;
+            let lose = |left: usize| left.checked_sub(1);
+            let ordering = std::sync::atomic::Ordering::SeqCst;
+            if let Some(first) = name.strip_suffix(".1").map(|token| format!("{token}.0"))
+                && self.losses.try_update(ordering, ordering, lose).is_ok()
+            {
+                self.inner.delete(&first)?;
+            }
+            Ok(())
+        }
+
+        fn delete(&self, name: &str) -> std::io::Result<bool> {
+            self.inner.delete(name)
+        }
+    }
+
+    fn first_part_losing_tokens(scratch: &Scratch, losses: usize) -> CredentialTokenStore {
+        let store = FirstPartLosingStore {
+            inner: FileCredentialStore::new(&scratch.0),
+            losses: std::sync::Arc::new(losses.into()),
+        };
+        CredentialTokenStore::new(Box::new(store), &scratch.cache_directory())
+    }
+
+    #[test]
+    fn a_token_whose_first_part_is_lost_is_written_again() {
+        let scratch = Scratch::new("token-part-lost");
+        let tokens = first_part_losing_tokens(&scratch, 2);
+        let value = vec![b's'; 2 * MAX_SECRET_LENGTH];
+        tokens.set("session", &value).unwrap();
+        assert_eq!(stored(&tokens, "session").as_deref(), Some(value.as_slice()));
+    }
+
+    #[test]
+    fn a_token_that_never_reads_back_whole_is_an_error_naming_it() {
+        let scratch = Scratch::new("token-part-always-lost");
+        let tokens = first_part_losing_tokens(&scratch, usize::MAX);
+        let error = tokens.set("session", &vec![b's'; 2 * MAX_SECRET_LENGTH]).unwrap_err();
+        assert_eq!(
+            error.detail,
+            "(token session): expected its 5120 bytes in 3 parts to read back | received: no \
+             complete token after 3 writes"
         );
     }
 

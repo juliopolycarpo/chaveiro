@@ -2,7 +2,9 @@
 
 //! A store that moves entries out of an older one as they are first used.
 
+use std::collections::HashSet;
 use std::io;
+use std::sync::{Mutex, PoisonError};
 
 use chaveiro_core::secret::SecretBytes;
 
@@ -14,17 +16,22 @@ use super::CredentialStore;
 /// An entry moves on its first `get` that finds nothing in `current`: it is written to
 /// `current`, read back and compared, and only then removed from `legacy`. Any step that
 /// fails leaves the legacy entry in place and returns an error naming the entry, so the
-/// secret is never held by neither store. `set` and `delete` clear the legacy entry too,
-/// or a deleted token would come back from the old file.
+/// secret is never held by neither store. A read that finds the entry in `current` already
+/// tries once per process to remove a legacy entry a failed migration left behind. `set`
+/// and `delete` clear the legacy entry too, or a deleted token would come back from the
+/// old file; `delete` removes the legacy entry first, for the same reason.
 #[derive(Debug)]
 pub(super) struct MigratingStore<Current, Legacy> {
     current: Current,
     legacy: Legacy,
+    /// Names whose legacy entry this process has already dealt with, so a read removes
+    /// a leftover file once and not on every call.
+    swept: Mutex<HashSet<String>>,
 }
 
 impl<Current: CredentialStore, Legacy: CredentialStore> MigratingStore<Current, Legacy> {
     pub(super) fn new(current: Current, legacy: Legacy) -> Self {
-        Self { current, legacy }
+        Self { current, legacy, swept: Mutex::default() }
     }
 
     /// Moves `secret`, the legacy entry `name`, into `current`.
@@ -73,6 +80,14 @@ impl<Current: CredentialStore, Legacy: CredentialStore> CredentialStore
 {
     fn get(&self, name: &str) -> io::Result<Option<SecretBytes>> {
         if let Some(secret) = self.current.get(name)? {
+            // A migration whose last step, removing the file, failed leaves this read
+            // serving the Keychain copy next to a plaintext one. The first read of a name
+            // in this process tries once more to remove it.
+            if self.swept.lock().unwrap_or_else(PoisonError::into_inner).insert(name.to_owned()) {
+                self.legacy
+                    .delete(name)
+                    .map_err(|error| migration_error(name, "remove the old entry", &error))?;
+            }
             return Ok(Some(secret));
         }
         let Some(secret) = self
@@ -83,6 +98,8 @@ impl<Current: CredentialStore, Legacy: CredentialStore> CredentialStore
             return Ok(None);
         };
         self.migrate(name, &secret)?;
+        // The file is gone: nothing left to sweep for this name.
+        self.swept.lock().unwrap_or_else(PoisonError::into_inner).insert(name.to_owned());
         Ok(Some(secret))
     }
 
@@ -262,6 +279,43 @@ mod tests {
         );
         assert!(current.holds("api-key"), "(current): expected the verified copy kept");
         assert!(legacy.holds("api-key"));
+
+        // The next read finds the Keychain copy; it must still retry removing the file.
+        legacy.0.fail_deletes.store(false, Ordering::Relaxed);
+        assert_eq!(store.get("api-key").unwrap().unwrap().expose(), b"old token");
+        assert!(
+            !legacy.holds("api-key"),
+            "(legacy after the retry): expected the plaintext entry removed"
+        );
+    }
+
+    #[test]
+    fn a_legacy_entry_that_still_cannot_be_removed_is_reported_once_per_process() {
+        let (current, legacy, store) = pair();
+        current.set("api-key", b"kept").unwrap();
+        legacy.set("api-key", b"old token").unwrap();
+        legacy.0.fail_deletes.store(true, Ordering::Relaxed);
+        let error = store.get("api-key").unwrap_err();
+        assert!(
+            error.to_string().starts_with(
+                "(credential migration of api-key): expected to remove the old entry | received:"
+            ),
+            "(first read): expected the entry and the step | received: {error}"
+        );
+        // Tried once for this name: later reads serve the Keychain copy.
+        assert_eq!(store.get("api-key").unwrap().unwrap().expose(), b"kept");
+        assert!(legacy.holds("api-key"), "(legacy): expected the entry kept");
+    }
+
+    #[test]
+    fn a_name_without_a_legacy_entry_is_not_swept_again() {
+        let (current, legacy, store) = pair();
+        current.set("api-key", b"kept").unwrap();
+        assert_eq!(store.get("api-key").unwrap().unwrap().expose(), b"kept");
+        // A file that appears later is not this process's to remove on every read.
+        legacy.set("api-key", b"late").unwrap();
+        legacy.0.fail_deletes.store(true, Ordering::Relaxed);
+        assert_eq!(store.get("api-key").unwrap().unwrap().expose(), b"kept");
     }
 
     #[test]

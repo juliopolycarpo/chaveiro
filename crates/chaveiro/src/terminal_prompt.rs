@@ -44,6 +44,10 @@ impl<D: TerminalDevice> TerminalPrompter<D> {
             // nothing about what to do next.
             let _ = self.device.write_text(&format!("{rejected}\n"));
         }
+        // Read first, as the dialog shows them: what a typed answer approves.
+        for line in &ask.details {
+            let _ = self.device.write_text(&format!("{line}\n"));
+        }
         let Some(prompt) = prompt_for(ask) else {
             let _ = self.device.write_text(
                 "The agent asks for something this chaveiro does not know how to ask. \
@@ -126,6 +130,7 @@ fn prompt_for(ask: &TerminalAsk) -> Option<String> {
         }
         (TerminalSecret::MasterPassword, TerminalSubject::VaultItem { item }) => match ask.action {
             TerminalAction::Save => format!("Master password, to save login {item}: "),
+            TerminalAction::SaveSshKey => format!("Master password, to save SSH key {item}: "),
             TerminalAction::Trash => format!("Master password, to move {item} to the trash: "),
             _ => format!("Master password, for {item}: "),
         },
@@ -322,6 +327,28 @@ mod tests {
     }
 
     #[test]
+    fn a_new_ssh_key_shows_its_policy_before_the_master_password_prompt() {
+        let mut prompter = TerminalPrompter::new(ScriptedTerminal::typing("hunter2\n"));
+        let new_key = TerminalAsk {
+            action: TerminalAction::SaveSshKey,
+            details: vec!["Policy: gate none (looser than the default); retain never".into()],
+            ..ask(
+                TerminalSecret::MasterPassword,
+                TerminalSubject::VaultItem { item: "laptop".into() },
+            )
+        };
+
+        let answer = prompter.answer(&new_key, &still_waiting);
+
+        assert_eq!(typed_secret(&answer), Some("hunter2"));
+        assert_eq!(
+            prompter.device.shown,
+            "Policy: gate none (looser than the default); retain never\nMaster password, to \
+             save SSH key laptop: \n"
+        );
+    }
+
+    #[test]
     fn a_login_code_shows_as_it_is_typed_and_names_where_it_comes_from() {
         let mut prompter = TerminalPrompter::new(ScriptedTerminal::typing("123456\n"));
         let code = TerminalAsk {
@@ -401,6 +428,16 @@ mod tests {
                     )
                 },
                 "Master password, to move GitHub to the trash: ",
+            ),
+            (
+                TerminalAsk {
+                    action: TerminalAction::SaveSshKey,
+                    ..ask(
+                        TerminalSecret::MasterPassword,
+                        TerminalSubject::VaultItem { item: "laptop".into() },
+                    )
+                },
+                "Master password, to save SSH key laptop: ",
             ),
             (ask(TerminalSecret::MasterPassword, TerminalSubject::Other), "Master password: "),
             (ask(TerminalSecret::Passphrase, TerminalSubject::Other), "Passphrase: "),

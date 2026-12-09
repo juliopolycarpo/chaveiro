@@ -5,7 +5,10 @@
 use std::ffi::OsString;
 
 use chaveiro_core::policy::Retention;
-use chaveiro_proto::{PasswordRules, SecretText, VaultCustomField, VaultLogin, VaultLoginChanges};
+use chaveiro_proto::{
+    PasswordRules, SecretText, SshKeyMaterial, VaultCustomField, VaultLogin, VaultLoginChanges,
+    VaultNewSshKey, VaultSshKeyPolicy,
+};
 use lexopt::prelude::*;
 use zeroize::Zeroizing;
 
@@ -21,6 +24,11 @@ Commands:
   ssh lock [<key>]    Lock one SSH key, or all of them
   ssh unlock <key>    Unlock an SSH key now and keep it as its policy allows; the
                       agent asks for the passphrase
+  ssh new <name>      Make a new Ed25519 key in the vault, approved in the agent's
+                      dialog, and serve it now. RSA and ECDSA keys are imported instead
+  ssh import <file>   Save an OpenSSH private key file in the vault and serve it now.
+                      An encrypted file is decrypted here, its passphrase typed without
+                      echo; the vault keeps the key under its own encryption
   ssh setup           How to point ssh at the agent
   vault               How the vault is doing: account, state, keys
   vault unlock        Unlock the vault; the agent asks for the master password
@@ -57,11 +65,12 @@ The agent asks in its dialog. With no graphical session it asks in this terminal
 instead, for a passphrase, the master password or a login code.
 
 Options:
-      --json          Print machine-readable JSON (status, ssh keys, vault, vault list,
-                      vault get, vault add, vault edit, vault rm, log)
+      --json          Print machine-readable JSON (status, ssh keys, ssh new, ssh import,
+                      vault, vault list, vault get, vault add, vault edit, vault rm, log)
       --username <name>, --uri <uri>, --notes <text>
                       Fields of the login (vault add, vault edit). --uri repeats; in
-                      an edit it replaces the list, and an empty value clears a field
+                      an edit it replaces the list, and an empty value clears a field.
+                      --notes also goes with ssh new and ssh import
       --totp[=<secret>]
                       The TOTP secret, base32 or an otpauth:// URI, typed here without
                       echo unless given (vault add, vault edit)
@@ -72,9 +81,11 @@ Options:
                       process list
       --remove-field <name>
                       Remove a custom field (vault edit)
-      --name <name>   Rename the item (vault edit)
+      --name <name>   Rename the item (vault edit), or name the new key (ssh import;
+                      default: the key's comment, else the file name)
       --favorite, --no-favorite
-                      Mark the item as a favorite, or not (vault add, vault edit)
+                      Mark the item as a favorite, or not (vault add, vault edit;
+                      --favorite also ssh new, ssh import)
       --password      Type a new password (vault edit; vault add asks unless told
                       otherwise)
       --password-stdin
@@ -88,6 +99,12 @@ Options:
                       Password rules (vault generate, --generate); by default 20
                       characters of all four classes
       --public        Print the public keys as authorized_keys lines (ssh keys)
+      --type <type>   The type of a new key (ssh new; ed25519, the default and only one)
+      --gate <gate>, --retain <time>, --max-retain <time>, --origins <list>,
+      --relock-on <list>, --prompt <prompter>, --burst, --no-burst
+                      The new key's policy, saved in its item as chaveiro.* fields and
+                      read as the configuration reads them (ssh new, ssh import); a
+                      list is comma-separated
   -n, --lines <n>     How many log entries to show (log; default 20)
       --for <time>    Keep the key unlocked this long at most: 15m, 8h, session
                       (ssh unlock; default: as its policy says)
@@ -135,6 +152,28 @@ pub enum Command {
         /// How long to keep it at most, as the configuration writes it. `None` keeps it
         /// as its policy says.
         keep_for: Option<String>,
+    },
+    /// `chaveiro ssh new <name>`.
+    SshNew {
+        /// The key to make, with its name and policy.
+        key: VaultNewSshKey,
+        /// Print JSON.
+        json: bool,
+    },
+    /// `chaveiro ssh import <file>`. The file is read when the command runs.
+    SshImport {
+        /// The private key file, as given.
+        file: String,
+        /// The item's name. `None` takes the key's comment, else the file's name.
+        name: Option<String>,
+        /// The item's notes.
+        notes: Option<SecretText>,
+        /// Mark the item as a favorite.
+        favorite: bool,
+        /// The key's policy.
+        policy: VaultSshKeyPolicy,
+        /// Print JSON.
+        json: bool,
     },
     /// `chaveiro ssh setup`.
     SshSetup,
@@ -286,7 +325,8 @@ pub enum KeysFormat {
 }
 
 /// Every command, for the error that answers an unknown one.
-const COMMANDS: &str = "status | ssh keys | ssh lock [<key>] | ssh unlock <key> | ssh setup | \
+const COMMANDS: &str = "status | ssh keys | ssh lock [<key>] | ssh unlock <key> | \
+                        ssh new <name> | ssh import <file> | ssh setup | \
                         vault [unlock | lock | sync | list [<search>] | get <item> [<field>] | \
                         add <name> | edit <item> | rm <item> | generate | \
                         login [<email>] | logout] | gui | log | reload | stop | \
@@ -303,7 +343,7 @@ fn option_misplaced(option: &str, belongs_to: &str, words: &[String]) -> String 
 /// a secret given where an option's value was meant to go.
 fn command_words(words: &[String]) -> (String, usize) {
     let subcommands: &[&str] = match words.first().map(String::as_str) {
-        Some("ssh") => &["keys", "status", "lock", "unlock", "setup"],
+        Some("ssh") => &["keys", "status", "lock", "unlock", "new", "import", "setup"],
         Some("vault") => &[
             "status", "unlock", "lock", "sync", "list", "get", "add", "edit", "rm", "generate",
             "login", "logout",
@@ -323,6 +363,8 @@ fn arguments_expected(command: &str) -> Option<&'static str> {
     match command {
         "ssh lock" => Some("at most one key"),
         "ssh unlock" => Some("one key"),
+        "ssh new" => Some("one name"),
+        "ssh import" => Some("one key file"),
         "vault list" => Some("at most one search"),
         "vault get" => Some("one item and at most one field"),
         "vault add" => Some("one name"),
@@ -697,12 +739,125 @@ fn write_command(
 
 /// The commands that take write option `option`.
 fn write_option_commands(option: &str) -> &'static str {
-    if RULE_OPTIONS.contains(&option) {
+    if let Some(commands) =
+        SSH_KEY_ITEM_OPTIONS.iter().find(|(name, _)| *name == option).map(|(_, commands)| *commands)
+    {
+        commands
+    } else if RULE_OPTIONS.contains(&option) {
         "vault generate, or --generate"
     } else if EDIT_ONLY_OPTIONS.contains(&option) {
         "vault edit"
     } else {
         "vault add or vault edit"
+    }
+}
+
+/// The write options a new SSH key item takes, and the commands that take each.
+const SSH_KEY_ITEM_OPTIONS: [(&str, &str); 3] = [
+    ("--name", "vault edit or ssh import"),
+    ("--notes", "vault add, vault edit, ssh new or ssh import"),
+    ("--favorite", "vault add, vault edit, ssh new or ssh import"),
+];
+
+/// The options only `ssh new` and `ssh import` take: the key type and its policy.
+const SSH_KEY_OPTIONS: [&str; 9] = [
+    "--type",
+    "--gate",
+    "--retain",
+    "--max-retain",
+    "--origins",
+    "--relock-on",
+    "--prompt",
+    "--burst",
+    "--no-burst",
+];
+
+/// The key type and policy options of `ssh new` and `ssh import`, as given.
+#[derive(Default)]
+struct SshKeyOptions {
+    /// Each option given, by name, to say which one a command does not take.
+    given: Vec<&'static str>,
+    algorithm: Option<String>,
+    policy: VaultSshKeyPolicy,
+}
+
+impl SshKeyOptions {
+    /// The option `--<long>` among these.
+    fn named(long: &str) -> Option<&'static str> {
+        SSH_KEY_OPTIONS.iter().find(|option| option.strip_prefix("--") == Some(long)).copied()
+    }
+
+    /// Takes option `name`, one of [`SshKeyOptions::named`], and its value from `parser`.
+    /// The values are checked by the agent, with the reader a sync uses, so that what is
+    /// saved reads back as given.
+    fn take(&mut self, name: &'static str, parser: &mut lexopt::Parser) -> Result<(), String> {
+        self.given.push(name);
+        let list = |text: String| -> Vec<String> {
+            text.split(',')
+                .map(str::trim)
+                .filter(|item| !item.is_empty())
+                .map(String::from)
+                .collect()
+        };
+        let policy = &mut self.policy;
+        match name {
+            "--type" => self.algorithm = Some(option_value(parser, name, "a key type")?),
+            "--gate" => policy.gate = Some(option_value(parser, name, "a gate")?),
+            "--retain" => policy.retain = Some(option_value(parser, name, "a time")?),
+            "--max-retain" => policy.max_retain = Some(option_value(parser, name, "a time")?),
+            "--origins" => policy.origins = Some(list(option_value(parser, name, "a list")?)),
+            "--relock-on" => policy.relock_on = Some(list(option_value(parser, name, "a list")?)),
+            "--prompt" => policy.prompt = Some(option_value(parser, name, "a prompter")?),
+            "--burst" => policy.burst = Some(true),
+            _ => policy.burst = Some(false),
+        }
+        Ok(())
+    }
+}
+
+/// `ssh new` or `ssh import`, from `words`, the write options and the key options.
+/// `all_words` are the words as typed, for errors.
+fn ssh_key_command(
+    write: WriteOptions,
+    key: SshKeyOptions,
+    words: &[&str],
+    json: bool,
+    all_words: &[String],
+) -> Result<Command, String> {
+    let favorite = write.favorite.unwrap_or(false);
+    match words {
+        ["ssh", "import", file] => {
+            write.refuse_others(&["--name", "--notes", "--favorite"], all_words)?;
+            if key.algorithm.is_some() {
+                return Err("(--type): expected it with ssh new | received: it with ssh import, \
+                            where the file says the type"
+                    .to_owned());
+            }
+            Ok(Command::SshImport {
+                file: (*file).to_owned(),
+                name: write.name,
+                notes: write.notes,
+                favorite,
+                policy: key.policy,
+                json,
+            })
+        }
+        // `ssh new <name>`.
+        [_, _, name, ..] => {
+            write.refuse_others(&["--notes", "--favorite"], all_words)?;
+            let algorithm = key.algorithm.unwrap_or_else(|| "ed25519".to_owned());
+            Ok(Command::SshNew {
+                key: VaultNewSshKey {
+                    name: (*name).to_owned(),
+                    material: SshKeyMaterial::Generate { algorithm },
+                    notes: write.notes,
+                    favorite,
+                    policy: key.policy,
+                },
+                json,
+            })
+        }
+        _ => Err(command_error(all_words, false)),
     }
 }
 
@@ -719,6 +874,7 @@ pub fn parse(arguments: impl IntoIterator<Item = OsString>) -> Result<Command, S
     let mut lines: Option<u32> = None;
     let mut keep_for: Option<String> = None;
     let mut write = WriteOptions::default();
+    let mut ssh_key = SshKeyOptions::default();
 
     // Set right after a bare `--totp`: a word there is most likely the secret, meant as
     // its value, and is refused without being shown.
@@ -736,6 +892,12 @@ pub fn parse(arguments: impl IntoIterator<Item = OsString>) -> Result<Command, S
             let asked_before = write.asked.len();
             write.take(name, &mut parser)?;
             after_bare_totp = name == "--totp" && write.asked.len() > asked_before;
+            continue;
+        }
+        if let Long(long) = argument
+            && let Some(name) = SshKeyOptions::named(long)
+        {
+            ssh_key.take(name, &mut parser)?;
             continue;
         }
         match argument {
@@ -764,7 +926,7 @@ pub fn parse(arguments: impl IntoIterator<Item = OsString>) -> Result<Command, S
             Value(word) => words.push(word.to_string_lossy().into_owned()),
             Short(_) | Long(_) => {
                 return Err(format!(
-                    "(option): expected --json | --public | --lines <n> | --for <time> | --accept-kdf-change | --api-key | --force | --version | --help, or one of vault add, edit and generate (see --help) | received: {}",
+                    "(option): expected --json | --public | --lines <n> | --for <time> | --accept-kdf-change | --api-key | --force | --version | --help, or one of vault add, edit and generate, or ssh new and import (see --help) | received: {}",
                     argument.unexpected()
                 ));
             }
@@ -792,6 +954,13 @@ pub fn parse(arguments: impl IntoIterator<Item = OsString>) -> Result<Command, S
         ["ssh", "unlock", key] => {
             Command::SshUnlock { key: (*key).to_owned(), keep_for: keep_for.clone() }
         }
+        ["ssh", "new" | "import", _] => ssh_key_command(
+            std::mem::take(&mut write),
+            std::mem::take(&mut ssh_key),
+            &words_borrowed,
+            json,
+            &words,
+        )?,
         ["ssh", "setup"] => Command::SshSetup,
         ["vault"] | ["vault", "status"] => Command::VaultStatus { json },
         ["vault", "unlock"] => Command::VaultUnlock,
@@ -843,6 +1012,8 @@ pub fn parse(arguments: impl IntoIterator<Item = OsString>) -> Result<Command, S
         command,
         Command::Status { .. }
             | Command::SshKeys { .. }
+            | Command::SshNew { .. }
+            | Command::SshImport { .. }
             | Command::VaultStatus { .. }
             | Command::VaultList { .. }
             | Command::VaultGet { .. }
@@ -854,13 +1025,17 @@ pub fn parse(arguments: impl IntoIterator<Item = OsString>) -> Result<Command, S
     if json && !takes_json {
         return Err(option_misplaced(
             "--json",
-            "status, ssh keys, vault, vault list, vault get, vault add, vault edit, vault rm \
-             or log",
+            "status, ssh keys, ssh new, ssh import, vault, vault list, vault get, vault add, \
+             vault edit, vault rm or log",
             &words,
         ));
     }
     // Taken by the write commands above; left here, they were given to another one.
     write.refuse_others(&[], &words)?;
+    if let Some(option) = ssh_key.given.first() {
+        let commands = if *option == "--type" { "ssh new" } else { "ssh new or ssh import" };
+        return Err(option_misplaced(option, commands, &words));
+    }
     if public && !matches!(command, Command::SshKeys { .. }) {
         return Err(option_misplaced("--public", "ssh keys", &words));
     }
@@ -1124,11 +1299,11 @@ mod tests {
     fn option_on_a_command_that_ignores_it_is_refused() {
         assert_eq!(
             parse_all(&["stop", "--json"]).unwrap_err(),
-            "(--json): expected it with status, ssh keys, vault, vault list, vault get, vault add, vault edit, vault rm or log | received: it with stop"
+            "(--json): expected it with status, ssh keys, ssh new, ssh import, vault, vault list, vault get, vault add, vault edit, vault rm or log | received: it with stop"
         );
         assert_eq!(
             parse_all(&["vault", "unlock", "--json"]).unwrap_err(),
-            "(--json): expected it with status, ssh keys, vault, vault list, vault get, vault add, vault edit, vault rm or log | received: it with vault unlock"
+            "(--json): expected it with status, ssh keys, ssh new, ssh import, vault, vault list, vault get, vault add, vault edit, vault rm or log | received: it with vault unlock"
         );
         assert_eq!(
             parse_all(&["status", "--public"]).unwrap_err(),
@@ -1180,6 +1355,8 @@ mod tests {
             "vault edit <item>",
             "vault rm <item>",
             "vault generate",
+            "ssh new <name>",
+            "ssh import <file>",
             "--accept-kdf-change",
             "--api-key",
             "gui",
@@ -1201,6 +1378,7 @@ mod tests {
         .chain(LOGIN_OPTIONS)
         .chain(EDIT_ONLY_OPTIONS)
         .chain(RULE_OPTIONS)
+        .chain(SSH_KEY_OPTIONS)
         {
             assert!(USAGE.contains(word), "usage lacks {word}");
         }
@@ -1530,6 +1708,126 @@ mod tests {
     }
 
     #[test]
+    fn ssh_new_and_import_take_a_name_or_file_their_policy_and_item_options() {
+        let new = parse_all(&[
+            "ssh",
+            "new",
+            "laptop",
+            "--gate",
+            "none",
+            "--origins",
+            "local, wsl",
+            "--retain=8h",
+            "--no-burst",
+            "--favorite",
+            "--json",
+        ])
+        .unwrap();
+        assert_eq!(
+            new,
+            Command::SshNew {
+                key: VaultNewSshKey {
+                    name: "laptop".into(),
+                    material: SshKeyMaterial::Generate { algorithm: "ed25519".into() },
+                    notes: None,
+                    favorite: true,
+                    policy: VaultSshKeyPolicy {
+                        gate: Some("none".into()),
+                        retain: Some("8h".into()),
+                        origins: Some(vec!["local".into(), "wsl".into()]),
+                        burst: Some(false),
+                        ..VaultSshKeyPolicy::default()
+                    },
+                },
+                json: true,
+            }
+        );
+        let Ok(Command::SshNew { key, .. }) = parse_all(&["ssh", "new", "x", "--type", "rsa"])
+        else {
+            panic!("(ssh new --type rsa): expected the command, refused by the agent");
+        };
+        assert_eq!(key.material, SshKeyMaterial::Generate { algorithm: "rsa".into() });
+
+        assert_eq!(
+            parse_all(&[
+                "ssh",
+                "import",
+                "~/.ssh/id_ed25519",
+                "--name",
+                "work",
+                "--notes",
+                "from the old laptop",
+                "--relock-on",
+                "lock,sleep",
+                "--max-retain",
+                "1d",
+                "--prompt",
+                "terminal",
+                "--burst",
+            ])
+            .unwrap(),
+            Command::SshImport {
+                file: "~/.ssh/id_ed25519".into(),
+                name: Some("work".into()),
+                notes: Some(SecretText::new("from the old laptop".into())),
+                favorite: false,
+                policy: VaultSshKeyPolicy {
+                    max_retain: Some("1d".into()),
+                    relock_on: Some(vec!["lock".into(), "sleep".into()]),
+                    prompt: Some("terminal".into()),
+                    burst: Some(true),
+                    ..VaultSshKeyPolicy::default()
+                },
+                json: false,
+            }
+        );
+    }
+
+    #[test]
+    fn ssh_key_options_belong_to_ssh_new_and_import() {
+        for (words, error) in [
+            (
+                &["ssh", "keys", "--gate", "none"][..],
+                "(--gate): expected it with ssh new or ssh import | received: it with ssh keys",
+            ),
+            (
+                &["ssh", "import", "key", "--type", "ed25519"],
+                "(--type): expected it with ssh new | received: it with ssh import, where the \
+                 file says the type",
+            ),
+            (
+                &["vault", "add", "Mail", "--type", "ed25519"],
+                "(--type): expected it with ssh new | received: it with vault add",
+            ),
+            (
+                &["ssh", "new", "laptop", "--name", "other"],
+                "(--name): expected it with vault edit or ssh import | received: it with ssh new",
+            ),
+            (
+                &["ssh", "new", "laptop", "--username", "ana"],
+                "(--username): expected it with vault add or vault edit | received: it with ssh \
+                 new",
+            ),
+            (
+                &["ssh", "import", "key", "--no-favorite"],
+                "(--no-favorite): expected it with vault edit | received: it with ssh import",
+            ),
+            (&["ssh", "new"], "(ssh new): expected one name | received: none"),
+            (
+                &["ssh", "import", "a", "b"],
+                "(ssh import): expected one key file | received: 2 more arguments; options that \
+                 carry a value take it as --option=value",
+            ),
+            (
+                &["ssh", "new", "x", "--gate"],
+                "(--gate): expected a gate after it | received: nothing",
+            ),
+        ] {
+            assert_eq!(parse_all(words).unwrap_err(), error, "({words:?})");
+        }
+    }
+
+    #[test]
     fn write_options_belong_to_the_commands_that_take_them() {
         assert_eq!(
             parse_all(&["vault", "add", "Mail", "--password-stdin", "--generate"]).unwrap_err(),
@@ -1551,8 +1849,8 @@ mod tests {
         );
         assert_eq!(
             parse_all(&["vault", "get", "Mail", "--favorite"]).unwrap_err(),
-            "(--favorite): expected it with vault add or vault edit | received: it with \
-             vault get"
+            "(--favorite): expected it with vault add, vault edit, ssh new or ssh import | \
+             received: it with vault get"
         );
         assert!(parse_all(&["vault", "generate", "--json"]).unwrap_err().starts_with("(--json)"));
         // The value of a custom field may be a secret: an error leaves it out.

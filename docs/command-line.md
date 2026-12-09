@@ -28,6 +28,8 @@ chaveiro ssh keys            The SSH keys with their state and policy
 chaveiro ssh lock [<key>]    Lock one SSH key, or all of them
 chaveiro ssh unlock <key> [--for <time>]
                              Unlock an SSH key now and keep it as its policy allows
+chaveiro ssh new <name>      Make a new Ed25519 key in the vault and serve it
+chaveiro ssh import <file>   Save a private key file in the vault and serve it
 chaveiro ssh setup           How to point ssh at the agent
 chaveiro vault               How the vault is doing: account, state, keys
 chaveiro vault unlock        Unlock the vault; the agent asks for the master password
@@ -56,8 +58,8 @@ chaveiro autostart enable    Start the agent at login, and now
 chaveiro autostart disable   Stop starting it at login (a running agent keeps running)
 ```
 
-`--json` prints machine-readable output for `status`, `ssh keys`, `vault`, `vault list`,
-`vault get`, `vault add`, `vault edit`, `vault rm` and `log`. Colour is used on a terminal only, and never when `NO_COLOR` is set.
+`--json` prints machine-readable output for `status`, `ssh keys`, `ssh new`, `ssh import`,
+`vault`, `vault list`, `vault get`, `vault add`, `vault edit`, `vault rm` and `log`. Colour is used on a terminal only, and never when `NO_COLOR` is set.
 A command the running agent does not know yet says so: the agent is older than `chaveiro`,
 and restarting it fixes that.
 
@@ -400,7 +402,8 @@ for [`lock_after`](configuration.md#vault).
 #### Writing logins
 
 `chaveiro vault add`, `edit` and `rm` change the vault through the agent, then sync. They
-need an unlocked vault (`vault unlock` first) and work on personal login items only. The
+need an unlocked vault (`vault unlock` first) and work on personal login items only;
+`rm` also moves an SSH key item to the trash, and the agent stops serving its key. The
 agent asks before each one, in its dialog, naming the item and what changes: one click
 with `cli_gate` at `confirm` or `none`, the master password with `master` or in a
 terminal ([why](security.md#the-vault)).
@@ -451,6 +454,70 @@ with a name several items share refused. A write the server refuses says why and
 run: an item changed elsewhere since the last sync is not overwritten, and `chaveiro vault
 sync` then brings the newer one to edit. A write the server took whose sync did not go
 through says so; `chaveiro vault sync` shows it.
+
+#### New SSH keys
+
+`chaveiro ssh new <name>` makes a key in the vault, and `chaveiro ssh import <file>` saves
+one you have. Either way the key is an SSH key item, as the web vault and the official
+clients make, and the agent serves it as soon as the write and its sync are done. Both
+need an unlocked vault and ask in the dialog as `vault add` does, showing the key type,
+its fingerprint and every setting of the policy it will be served with, defaults
+included. A setting that asks for less or answers more places than a vault key's default
+(`--gate none`, `--origins local,wsl`) is marked, and the dialog then starts on Deny. In
+a terminal the same policy is printed on one line before the master password prompt.
+
+```console
+$ chaveiro ssh new laptop --gate none --origins local,wsl
+Approve the new key in the chaveiro dialog.
+Saved the new ED25519 key laptop (5d0e8f21), SHA256:wF2yUDHG2QJXiXNE3m/bLs8Mq3a6DL7XL3pfPyUFhw8.
+The agent serves it now. Its public key:
+ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIGtN3knaqS2yUOzTVnplbwOSc3uUmzcPBhy63wrecRcE
+
+$ chaveiro ssh import ~/.ssh/id_ecdsa --name work
+Passphrase for /home/ana/.ssh/id_ecdsa:
+Approve the new key in the chaveiro dialog.
+Saved the new ECDSA P-256 key work (8a41c0d7), SHA256:...
+The agent serves it now. Its public key:
+ecdsa-sha2-nistp256 AAAAE2VjZHNhLXNoYTItbmlzdHAyNTYAAAAI... ana@laptop
+```
+
+The last line is the public key, ready for `authorized_keys`; `--json` prints the item,
+its id, the public key, the fingerprint, the key type and `served` instead. "The agent
+serves it now" is printed only when it does. When the sync after the write fails, the
+item is on the server but not on this device yet, and `chaveiro vault sync` brings it;
+the output says so, and says why in any other case the key is not served.
+
+`ssh new` makes Ed25519 keys only (`--type ed25519`, the default). RSA and ECDSA keys are
+imported, not generated: make one with `ssh-keygen` and import it. The agent makes the
+key after you approve, so a denied dialog leaves nothing behind.
+
+`ssh import` reads an OpenSSH private key file, the format of `ssh-keygen` since
+OpenSSH 7.8. An older PEM file (`BEGIN RSA PRIVATE KEY`, `BEGIN EC PRIVATE KEY` or
+PKCS#8) is refused with the command that converts it in place: `ssh-keygen -p -f <file>`.
+A file with a passphrase is decrypted here, after you type the passphrase without echo,
+and the vault keeps the key without it, encrypted with the vault's keys
+([why](security.md#the-vault)). The public key and fingerprint come from the private key;
+a `.pub` file beside it is not read. The item takes the key's comment as its name unless
+`--name` gives one, and the file's name when the key has no comment.
+
+Refused before the dialog, and checked again once you approve:
+
+- a key the vault already holds, or one the agent serves from a key file, naming which;
+- a name another SSH key item has, or one an `item = "<name>"` entry of the configuration
+  names (choose another, with `--name` for an import). A second item of that name would
+  leave the entry naming two keys.
+
+| Option | For |
+| --- | --- |
+| `--gate`, `--retain`, `--max-retain`, `--origins`, `--relock-on`, `--prompt` | The key's [policy](configuration.md#vault-keys), saved in the item as `chaveiro.*` fields. A list is comma-separated: `--origins local,wsl`. |
+| `--burst`, `--no-burst` | The policy's `burst`. |
+| `--notes <text>`, `--favorite` | The item's notes, and whether it is a favorite. |
+| `--name <name>` | The item's name (import). |
+| `--type <type>` | The key type (new). |
+
+A policy is checked by the agent with the same reader a sync uses, and one that would not
+read back as given, such as `--gate mastr`, is refused before the dialog. Policy options
+left out are not saved, so the item gets the defaults of a vault key.
 
 `chaveiro vault generate` prints a new password and needs no agent: 20 characters of
 lower and upper case, digits and symbols, unless told otherwise with `--length <n>`,

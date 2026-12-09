@@ -4,13 +4,16 @@
 
 use std::fmt;
 use std::io::{Read, Write};
+use std::path::Path;
 
 use chaveiro_passgen as generator;
 use chaveiro_proto::{
     CallError, Client, ControlError, DaemonGaveUp, ErrorCode, InputPending, PasswordRules, Request,
-    Response, SecretText, SshKeyState, TerminalAnswer, TerminalAsk, VaultCustomField,
-    VaultFieldValue, VaultLogin, VaultState,
+    Response, SecretText, SshKeyMaterial, SshKeyState, TerminalAnswer, TerminalAsk,
+    VaultCustomField, VaultFieldValue, VaultLogin, VaultNewSshKey, VaultState,
 };
+use chaveiro_ssh::key::UnlockError;
+use chaveiro_ssh::new_key::{KeyFile, NewKey};
 use zeroize::Zeroizing;
 
 use crate::api_key_input::ApiKeyInput;
@@ -41,6 +44,8 @@ pub enum Failure {
     PasswordInput(String),
     /// A write needs an unlocked vault; the message says how to get one.
     VaultNotReady(String),
+    /// The key file to import could not be read or decrypted; nothing was sent.
+    KeyInput(String),
 }
 
 impl fmt::Display for Failure {
@@ -67,7 +72,8 @@ impl fmt::Display for Failure {
             }
             Self::ApiKeyInput(message)
             | Self::PasswordInput(message)
-            | Self::VaultNotReady(message) => f.write_str(message),
+            | Self::VaultNotReady(message)
+            | Self::KeyInput(message) => f.write_str(message),
         }
     }
 }
@@ -119,6 +125,8 @@ pub const fn may_ask_for_a_secret(command: &Command) -> bool {
             | Command::VaultAdd { .. }
             | Command::VaultEdit { .. }
             | Command::VaultRm { .. }
+            | Command::SshNew { .. }
+            | Command::SshImport { .. }
     )
 }
 
@@ -323,6 +331,118 @@ fn read_asked(
     Ok(())
 }
 
+/// Refuses `operation` on a vault that is not unlocked, saying how to unlock it: a write
+/// asks for nothing typed before the vault can take it.
+fn check_vault_unlocked<S: Read + Write>(
+    client: &mut Client<S>,
+    operation: &str,
+) -> Result<(), Failure> {
+    let Response::Vault(vault) = client.call(&Request::VaultStatus)? else {
+        return Err(Failure::UnexpectedAnswer { request: "vault-status" });
+    };
+    let received = match vault.state {
+        VaultState::Unlocked => return Ok(()),
+        VaultState::Locked => "locked; `chaveiro vault unlock` first",
+        VaultState::LoggedOut => "logged out; `chaveiro vault login` first",
+    };
+    Err(Failure::VaultNotReady(format!(
+        "({operation}): expected an unlocked vault | received: {received}"
+    )))
+}
+
+/// What `chaveiro ssh new` and `ssh import` say while the agent's dialog is open.
+pub const NEW_KEY_NOTICE: &str = "Approve the new key in the chaveiro dialog.";
+
+/// Reads the private key file `file` for `ssh import`, asking `read_hidden` for its
+/// passphrase when it is encrypted, and decrypts it here: the agent gets the key
+/// unencrypted, as the vault stores it.
+///
+/// # Errors
+/// [`Failure::KeyInput`] for a file that cannot be read or decrypted; the message names
+/// the file, never its content or the passphrase.
+pub fn read_key_file(file: &str, read_hidden: ReadHiddenValue<'_>) -> Result<NewKey, Failure> {
+    let key_file = KeyFile::read(Path::new(file))
+        .map_err(|error| Failure::KeyInput(format!("(ssh import {file}) {error}")))?;
+    let passphrase = if key_file.is_encrypted() {
+        let typed = read_hidden(&format!("Passphrase for {file}: "), "passphrase")
+            .map_err(Failure::KeyInput)?;
+        Some(typed)
+    } else {
+        None
+    };
+    key_file.into_new_key(passphrase.as_ref().map(SecretText::expose)).map_err(|error| {
+        Failure::KeyInput(match error {
+            UnlockError::WrongSecret => format!(
+                "(ssh import {file}): expected the passphrase of the key | received: one that \
+                 does not decrypt it; nothing was sent"
+            ),
+            other => format!("(ssh import {file}): {other}"),
+        })
+    })
+}
+
+/// The name `ssh import` gives a key when none is given: its comment, else the file's
+/// name without its directory and extension.
+fn imported_key_name(file: &str, key: &NewKey) -> String {
+    let comment = key.comment().trim();
+    if !comment.is_empty() {
+        return comment.to_owned();
+    }
+    let path = Path::new(file);
+    path.file_stem().map_or_else(|| file.to_owned(), |stem| stem.to_string_lossy().into_owned())
+}
+
+/// Carries out `chaveiro ssh new` or `ssh import`. Checks first that the vault is
+/// unlocked, so that no passphrase is typed for nothing; for an import, reads and decrypts
+/// the key file with [`read_key_file`] and sends the key unencrypted, then sends the new
+/// key. The agent makes a generated key only once the user approves.
+///
+/// # Errors
+/// [`Failure::VaultNotReady`] for a vault that is not unlocked; [`Failure::KeyInput`]
+/// for a key file that cannot be read; otherwise as [`execute`].
+pub fn create_ssh_key<S: Read + Write + Sync>(
+    command: &Command,
+    client: &mut Client<S>,
+    read_hidden: ReadHiddenValue<'_>,
+    notice: &mut dyn FnMut(&str),
+    terminal: Option<TerminalAnswerer<'_, S>>,
+) -> Result<Zeroizing<String>, Failure> {
+    let (operation, json) = match command {
+        Command::SshNew { json, .. } => ("ssh new", *json),
+        Command::SshImport { json, .. } => ("ssh import", *json),
+        _ => return Err(Failure::NotForTheDaemon),
+    };
+    check_vault_unlocked(client, operation)?;
+    let key = match command {
+        Command::SshNew { key, .. } => key.clone(),
+        Command::SshImport { file, name, notes, favorite, policy, .. } => {
+            let read = read_key_file(file, read_hidden)?;
+            VaultNewSshKey {
+                name: name.clone().unwrap_or_else(|| imported_key_name(file, &read)),
+                // A copy the request wipes; `read` wipes its own when dropped.
+                material: SshKeyMaterial::Import {
+                    private_key: SecretText::new(read.private_key().to_owned()),
+                },
+                notes: notes.clone(),
+                favorite: *favorite,
+                policy: policy.clone(),
+            }
+        }
+        _ => return Err(Failure::NotForTheDaemon),
+    };
+    if the_dialog_asks(client, terminal.is_some())? {
+        notice(NEW_KEY_NOTICE);
+    }
+    let request = Request::VaultCreateSshKey { key };
+    match send(client, &request, terminal)? {
+        Response::VaultSshKeyCreated(answer) if json => Ok(Zeroizing::new(pretty_json(&answer))),
+        Response::VaultSshKeyCreated(answer) => {
+            Ok(Zeroizing::new(render::ssh_key_created(&answer)))
+        }
+        _ => Err(Failure::UnexpectedAnswer { request: request.name() }),
+    }
+}
+
 /// Carries out `chaveiro vault add`, `edit` or `rm`. Checks first that the vault is
 /// unlocked, so that no secret is typed for nothing, then reads or makes the password
 /// with `read_password`, reads the other secrets given without a value with
@@ -345,19 +465,7 @@ pub fn write_to_vault<S: Read + Write + Sync>(
         Command::VaultRm { json, .. } => ("vault rm", *json),
         _ => return Err(Failure::NotForTheDaemon),
     };
-    let Response::Vault(vault) = client.call(&Request::VaultStatus)? else {
-        return Err(Failure::UnexpectedAnswer { request: "vault-status" });
-    };
-    let received = match vault.state {
-        VaultState::Unlocked => None,
-        VaultState::Locked => Some("locked; `chaveiro vault unlock` first"),
-        VaultState::LoggedOut => Some("logged out; `chaveiro vault login` first"),
-    };
-    if let Some(received) = received {
-        return Err(Failure::VaultNotReady(format!(
-            "({operation}): expected an unlocked vault | received: {received}"
-        )));
-    }
+    check_vault_unlocked(client, operation)?;
     let mut generated = false;
     let (request, written) = match command {
         Command::VaultAdd { login, password, asked, .. } => {
@@ -484,6 +592,8 @@ pub fn execute<S: Read + Write + Sync>(
         | Command::VaultAdd { .. }
         | Command::VaultEdit { .. }
         | Command::VaultRm { .. }
+        | Command::SshNew { .. }
+        | Command::SshImport { .. }
         | Command::VaultGenerate { .. } => {
             return Err(Failure::NotForTheDaemon);
         }
@@ -1573,6 +1683,216 @@ mod tests {
         let rm = Command::VaultRm { item: "GitHub".into(), json: false };
         let (result, _, _, _) = converse_write(&rm, &[unlocked, unknown]);
         assert!(matches!(result, Err(Failure::OlderAgent(_))), "received: {result:?}");
+    }
+
+    /// The passphrase of the encrypted fixture keys.
+    const FIXTURE_PASSPHRASE: &str = "correct horse battery staple";
+
+    fn fixture_path(name: &str) -> String {
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../chaveiro-ssh/tests/fixtures")
+            .join(name)
+            .display()
+            .to_string()
+    }
+
+    fn key_created(item: &str, sync_problem: Option<&str>) -> Response {
+        Response::VaultSshKeyCreated(chaveiro_proto::VaultSshKeyCreated {
+            item: item.into(),
+            item_id: "3f1c2a9e-77aa-4c3e-9b0e-1d2c3b4a5f60".into(),
+            public_key:
+                "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIGtN3knaqS2yUOzTVnplbwOSc3uUmzcPBhy63wrecRcE"
+                    .into(),
+            fingerprint: "SHA256:wF2yUDHG2QJXiXNE3m/bLs8Mq3a6DL7XL3pfPyUFhw8".into(),
+            algorithm: "ED25519".into(),
+            sync_problem: sync_problem.map(str::to_owned),
+            served: sync_problem.is_none(),
+            not_served: sync_problem.map(|problem| format!("the sync failed: {problem}")),
+        })
+    }
+
+    #[test]
+    fn a_key_the_agent_does_not_serve_is_never_said_served_and_says_why() {
+        let unlocked = Response::Vault(sample_vault(VaultState::Unlocked));
+        let new = crate::cli::parse(["ssh", "new", "laptop"].map(Into::into)).unwrap();
+        let Response::VaultSshKeyCreated(mut shadowed) = key_created("laptop", None) else {
+            unreachable!()
+        };
+        shadowed.served = false;
+        shadowed.not_served =
+            Some("it is the key of \"work\", which the agent serves instead".into());
+
+        let (result, _, _, _) =
+            converse_new_key(&new, &[unlocked, Response::VaultSshKeyCreated(shadowed)], "");
+
+        let text = result.unwrap();
+        assert!(!text.contains("serves it now"), "received: {text}");
+        assert!(
+            text.contains(
+                "The agent does not serve it: it is the key of \"work\", which the agent serves \
+                 instead. Its public key:\n"
+            ),
+            "received: {text}"
+        );
+    }
+
+    fn import(file: &str, name: Option<&str>) -> Command {
+        Command::SshImport {
+            file: fixture_path(file),
+            name: name.map(str::to_owned),
+            notes: None,
+            favorite: false,
+            policy: chaveiro_proto::VaultSshKeyPolicy::default(),
+            json: false,
+        }
+    }
+
+    /// Runs `ssh new` or `ssh import` `command` against a daemon that gives `responses`,
+    /// with a user who types `typed` when asked for a passphrase. Returns the result, what
+    /// the daemon was sent, what the user was told, and the prompts the user saw.
+    fn converse_new_key(
+        command: &Command,
+        responses: &[Response],
+        typed: &str,
+    ) -> (Result<String, Failure>, String, Vec<String>, Vec<String>) {
+        let mut client = ScriptedDaemon::answering_each(responses);
+        let (mut notices, mut prompts) = (Vec::new(), Vec::new());
+        let result = create_ssh_key(
+            command,
+            &mut client,
+            &mut |prompt, _| {
+                prompts.push(prompt.to_owned());
+                Ok(SecretText::new(typed.to_owned()))
+            },
+            &mut |text| notices.push(text.to_owned()),
+            None,
+        )
+        .map(|text| String::clone(&text));
+        (result, String::from_utf8(client.into_inner().received).unwrap(), notices, prompts)
+    }
+
+    #[test]
+    fn ssh_new_sends_the_key_to_make_and_prints_the_public_key_it_got() {
+        let unlocked = Response::Vault(sample_vault(VaultState::Unlocked));
+        let new =
+            crate::cli::parse(["ssh", "new", "laptop", "--gate", "none"].map(Into::into)).unwrap();
+
+        let (result, sent, notices, prompts) =
+            converse_new_key(&new, &[unlocked.clone(), key_created("laptop", None)], "");
+
+        assert_eq!(
+            result.unwrap(),
+            "Saved the new ED25519 key laptop (3f1c2a9e), \
+             SHA256:wF2yUDHG2QJXiXNE3m/bLs8Mq3a6DL7XL3pfPyUFhw8.\nThe agent serves it now. Its \
+             public key:\nssh-ed25519 \
+             AAAAC3NzaC1lZDI1NTE5AAAAIGtN3knaqS2yUOzTVnplbwOSc3uUmzcPBhy63wrecRcE\n"
+        );
+        assert!(prompts.is_empty());
+        assert_eq!(notices, [NEW_KEY_NOTICE]);
+        assert!(
+            sent.contains(
+                r#""request":"vault-create-ssh-key","key":{"name":"laptop","material":{"generate":{"algorithm":"ed25519"}}"#
+            ) && sent.contains(r#""policy":{"gate":"none"}"#),
+            "(request): expected the key to generate and its policy | received: {sent}"
+        );
+
+        let lagging = key_created("laptop", Some("(sync): offline"));
+        let (result, _, _, _) = converse_new_key(&new, &[unlocked, lagging], "");
+        assert!(
+            result.unwrap().contains(
+                "this device does not show it yet: (sync): offline. `chaveiro vault sync` brings \
+                 it, and the agent serves it then."
+            ),
+            "(lagging sync): expected the advice to sync"
+        );
+    }
+
+    #[test]
+    fn ssh_import_decrypts_the_file_here_and_sends_the_key_unencrypted_under_its_comment() {
+        let unlocked = Response::Vault(sample_vault(VaultState::Unlocked));
+
+        let (result, sent, _, prompts) = converse_new_key(
+            &import("id_ed25519", None),
+            &[unlocked.clone(), key_created("fixture ed25519", None)],
+            FIXTURE_PASSPHRASE,
+        );
+
+        result.unwrap();
+        assert_eq!(prompts, [format!("Passphrase for {}: ", fixture_path("id_ed25519"))]);
+        let line = sent.lines().find(|line| line.contains("vault-create-ssh-key")).unwrap();
+        let request: serde_json::Value = serde_json::from_str(line).unwrap();
+        assert_eq!(request["key"]["name"], "fixture ed25519");
+        let private_key = request["key"]["material"]["import"]["private_key"].as_str().unwrap();
+        // Decrypted: the vault stores the key without a passphrase of its own.
+        let decrypted = NewKey::from_openssh_text(private_key).unwrap();
+        assert_eq!(
+            decrypted.public_key(),
+            std::fs::read_to_string(fixture_path("id_ed25519.pub")).unwrap().trim()
+        );
+        assert!(!sent.contains(FIXTURE_PASSPHRASE), "(request): expected no passphrase sent");
+
+        // An unencrypted file asks nothing; --name wins over the comment.
+        let (result, sent, _, prompts) = converse_new_key(
+            &import("id_ed25519_plain", Some("work")),
+            &[unlocked, key_created("work", None)],
+            "",
+        );
+        result.unwrap();
+        assert!(prompts.is_empty());
+        assert!(sent.contains(r#""name":"work""#), "received: {sent}");
+    }
+
+    #[test]
+    fn a_key_file_that_cannot_be_read_or_decrypted_sends_nothing() {
+        let unlocked = Response::Vault(sample_vault(VaultState::Unlocked));
+        let file = fixture_path("id_ed25519");
+
+        let (result, sent, _, _) =
+            converse_new_key(&import("id_ed25519", None), std::slice::from_ref(&unlocked), "wrong");
+        let failure = result.unwrap_err();
+        assert_eq!(
+            failure.to_string(),
+            format!(
+                "(ssh import {file}): expected the passphrase of the key | received: one that \
+                 does not decrypt it; nothing was sent"
+            )
+        );
+        assert!(!sent.contains("vault-create-ssh-key") && !failure.to_string().contains("wrong"));
+
+        let (result, _, _, prompts) =
+            converse_new_key(&import("missing_key", None), &[unlocked], "");
+        let message = result.unwrap_err().to_string();
+        assert!(
+            message.starts_with(&format!(
+                "(ssh import {}) (key file): expected a readable file at",
+                fixture_path("missing_key")
+            )),
+            "received: {message}"
+        );
+        assert!(prompts.is_empty());
+
+        // A locked vault is reported before any passphrase is typed.
+        let locked = Response::Vault(sample_vault(VaultState::Locked));
+        let (result, _, _, prompts) = converse_new_key(&import("id_ed25519", None), &[locked], "");
+        assert!(matches!(result, Err(Failure::VaultNotReady(_))), "received: {result:?}");
+        assert!(prompts.is_empty());
+    }
+
+    #[test]
+    fn an_imported_key_without_a_comment_is_named_after_its_file() {
+        let key = NewKey::from_openssh_text(
+            &std::fs::read_to_string(fixture_path("id_ed25519_plain")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(imported_key_name("keys/id_work.key", &key), "fixture unencrypted");
+        let generated =
+            NewKey::generate(chaveiro_ssh::new_key::NewKeyAlgorithm::Ed25519, &mut test_rng())
+                .unwrap();
+        assert_eq!(imported_key_name("keys/id_work.key", &generated), "id_work");
+    }
+
+    fn test_rng() -> impl rand_core::CryptoRng {
+        rand_core::UnwrapErr(getrandom::SysRng)
     }
 
     #[test]

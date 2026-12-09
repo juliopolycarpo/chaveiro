@@ -14,8 +14,8 @@ use chaveiro_platform::local_time::UtcOffsets;
 use chaveiro_platform::paths::Endpoint;
 use chaveiro_proto::{
     AuditAction, AuditOutcome, AuditRecord, DaemonStatus, Problem, SHORT_ITEM_ID_LENGTH, SshKey,
-    SshKeyState, VaultItem, VaultItemType, VaultLoginMethod, VaultState, VaultStatus, VaultWritten,
-    local_time_words, parse_rfc3339_utc, utc_time_words,
+    SshKeyState, VaultItem, VaultItemType, VaultLoginMethod, VaultSshKeyCreated, VaultState,
+    VaultStatus, VaultWritten, local_time_words, parse_rfc3339_utc, utc_time_words,
 };
 
 /// How to decorate the text.
@@ -291,6 +291,30 @@ pub fn vault_written(written: Written, answer: &VaultWritten, generated: bool) -
              `chaveiro vault sync` brings it.\n"
         ));
     }
+    text
+}
+
+/// `chaveiro ssh new` and `ssh import`: what was saved, then the public key alone on the
+/// last line, ready for an authorized_keys file.
+#[must_use]
+pub fn ssh_key_created(answer: &VaultSshKeyCreated) -> String {
+    let short_id: String = answer.item_id.chars().take(SHORT_ITEM_ID_LENGTH).collect();
+    let VaultSshKeyCreated { item, algorithm, fingerprint, .. } = answer;
+    let mut text = format!("Saved the new {algorithm} key {item} ({short_id}), {fingerprint}.\n");
+    match (&answer.sync_problem, answer.served) {
+        (_, true) => text.push_str("The agent serves it now. Its public key:\n"),
+        // The agent serves what this device's copy holds, which lacks the key yet.
+        (Some(problem), false) => text.push_str(&format!(
+            "The server has it, but this device does not show it yet: {problem}. \
+             `chaveiro vault sync` brings it, and the agent serves it then. Its public key:\n"
+        )),
+        (None, false) => text.push_str(&format!(
+            "The agent does not serve it: {}. Its public key:\n",
+            answer.not_served.as_deref().unwrap_or("`chaveiro status` says why")
+        )),
+    }
+    text.push_str(&answer.public_key);
+    text.push('\n');
     text
 }
 

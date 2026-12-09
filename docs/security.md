@@ -439,8 +439,8 @@ dialog is open, the relay drops its connection to the agent and the dialog close
   asks at least as strictly as `vault get`: one click with `cli_gate` at `confirm` and
   also at `none`, since a value released without a question is no permission to replace
   it, and the master password with `master` or in a terminal. The window gets no
-  exemption. A locked vault, an unknown or ambiguous item, an item that is not a login,
-  an item the agent would not write (an organization's, one stored as a sealed blob, any
+  exemption. A locked vault, an unknown or ambiguous item, an item that is not a login
+  (or, for the trash, an SSH key item), an item the agent would not write (an organization's, one stored as a sealed blob, any
   item of an account at security version 2 or more), a login that does not read back as
   stored, or an edit that changes nothing is refused before any dialog. An edit keeps
   what it does not change as it was stored, the kind of a custom field included. Every
@@ -450,6 +450,35 @@ dialog is open, the relay drops its connection to the agent and the dialog close
   secrets of the item cross the control channel as described
   [above](#the-control-channel). The command line takes a password from a prompt
   without echo, from standard input, or from the generator, never from an argument.
+- `chaveiro ssh new` and `ssh import` save a new SSH key item, with the same approval as a
+  login write. The dialog shows the key type, the fingerprint and every setting of the
+  policy the key will be served with, defaults included, in words. A setting looser than
+  a vault key's default (judged as a policy edit from that default would be) is marked,
+  and the dialog then starts on Deny, as for a loosening policy edit; a terminal prints
+  the same policy on one line before it asks for the master password. A
+  new key is generated in the agent, from the operating system's random source, and only
+  after you approve, so a denied or timed-out dialog makes no key. It never crosses the
+  control channel; the answer carries the public key and fingerprint only. An imported key
+  is read and, when it has a passphrase, decrypted by `chaveiro` itself: the passphrase is
+  typed there without echo and goes nowhere else. The decrypted key then crosses the
+  control channel once, like a password, and is wiped from both processes' memory when
+  they are done with it. The agent derives the public key and fingerprint from it and
+  never takes them from the request or a `.pub` file. A locked vault, a key type the agent
+  does not generate (RSA and ECDSA are imported, not generated) and a policy that would
+  not read back as given are refused before the dialog. So are a key the vault or the
+  agent already holds, compared by public key, and a name another SSH key item has or an
+  `item = "<name>"` entry of the configuration names: an item that took such a name would
+  leave the entry naming two items. Both are checked again after you approve, against
+  what a sync or reload brought meanwhile. The answer says whether the agent serves the
+  key, and why not when it does not. The audit log records `create ssh-key` with the
+  fingerprint, never key material.
+- A configuration entry whose `item = "<name>"` matches several items, however that came
+  about, names none of them, and its restrictions apply to each of them: the key it meant
+  is never served more loosely than the entry says.
+- The vault stores the private key of an SSH key item as an unencrypted OpenSSH key,
+  encrypted under the item's key like every other field, which is what the official
+  clients write and read; a passphrase of its own would make it unusable to them. The
+  vault's encryption and the master password protect it instead of a passphrase.
 - The vault library writes as follows. A new item gets its own random key, sealed with your
   account key, and every field (name, notes, username, password, TOTP secret, URIs and
   their checksums, custom fields) is encrypted under that item key before it leaves the
@@ -461,9 +490,11 @@ dialog is open, the relay drops its connection to the agent and the dialog close
   else, and an edit names the revision it started from: if the item changed on the
   server since (by more than the servers' one second of slack), the edit is refused and
   nothing is overwritten. Delete moves the item to the trash, where the web vault can
-  restore it. chaveiro refuses to write to or trash anything but personal login items,
-  so an SSH key cannot be deleted this way, and refuses accounts at security version 2
-  or later, whose clients expect items in a format chaveiro does not write yet. After a write the vault syncs, and the copy on the device
+  restore it. chaveiro refuses to edit anything but personal login items, and to create
+  or trash anything but those and personal SSH key items. A trashed SSH key stops being
+  served at once: when the sync after the trash fails, the agent keeps the item out of
+  its key list anyway, until a sync that goes through says what the server holds. It
+  refuses accounts at security version 2 or later, whose clients expect items in a format chaveiro does not write yet. After a write the vault syncs, and the copy on the device
   is replaced only if the vault was not locked or logged out in the meantime.
 
 ## Dependencies

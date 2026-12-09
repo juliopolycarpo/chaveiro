@@ -12,6 +12,9 @@ publish = false
 chaveiro-core = { workspace = true }
 chaveiro-platform = { workspace = true }
 chaveiro-proto = { workspace = true }
+# Reads and decrypts a key file for `ssh import`, here, so that its passphrase never
+# crosses the control channel.
+chaveiro-ssh = { workspace = true }
 # The password generator and the OS RNG it draws from, for `vault generate` without an
 # agent. Not chaveiro-vault, which would link the whole vault client.
 chaveiro-passgen = { workspace = true }

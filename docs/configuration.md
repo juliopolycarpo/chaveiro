@@ -145,6 +145,11 @@ above: `chaveiro.gate`, `chaveiro.retain`, `chaveiro.max_retain`, `chaveiro.relo
 for one click per use and signs for local requests only. Its strictest gate is `master`:
 the master password on every use.
 
+Each field is a text field holding the value as this file writes it, with a list
+comma-separated: `chaveiro.origins` = `local,wsl`. Add them in the web vault, or let
+[`chaveiro ssh new` and `ssh import`](command-line.md#new-ssh-keys) write them from
+`--gate`, `--origins` and the other policy options when they save a key.
+
 A vault key has no passphrase of its own. It is at hand exactly while the vault is
 unlocked, so `retain` does not keep it past a lock, and locking it means locking the
 vault: an event in an item's `chaveiro.relock_on` locks the whole vault, as if
@@ -174,6 +179,12 @@ fingerprint = "SHA256:ZanicJayWZmrKTySGA+rZVt8YOuq4TJc4IYi2SW99sc"
 gate = "master"
 origins = ["local"]
 ```
+
+An `item` name is matched exactly, and several items can share one. An entry that names
+more than one item is reported, gives none of them its name, and tightens every one of
+them as it would its own: an item that took the name later cannot make the key the entry
+meant looser. Name the item by `item_id` or `fingerprint` to single it out.
+`chaveiro ssh new` and `ssh import` refuse a name such an entry uses.
 
 ## Changing a policy from the window
 

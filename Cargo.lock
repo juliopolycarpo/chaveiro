@@ -830,6 +830,7 @@ dependencies = [
  "chaveiro-passgen",
  "chaveiro-platform",
  "chaveiro-proto",
+ "chaveiro-ssh",
  "getrandom 0.4.4",
  "lexopt",
  "rand_core",

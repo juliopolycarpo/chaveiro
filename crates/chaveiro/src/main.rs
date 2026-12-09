@@ -85,6 +85,17 @@ fn read_hidden(prompt: &str, what: &str) -> Result<SecretText, String> {
     read_hidden_value(&mut device, prompt, what)
 }
 
+/// The passphrase of a key file to import, typed once without echo at the controlling
+/// terminal after `prompt`.
+fn read_key_passphrase(prompt: &str, what: &str) -> Result<SecretText, String> {
+    let mut device = ControllingTerminal::open().map_err(|error| {
+        format!(
+            "(terminal): expected one to type the {what} of the key file in | received: {error}"
+        )
+    })?;
+    read_hidden_value(&mut device, prompt, what)
+}
+
 /// Colors when a person is reading: a terminal, and no `NO_COLOR` (<https://no-color.org>).
 /// The classic Windows console shows escape sequences as text unless a program switches
 /// it over, so there colors wait for a terminal that announces itself.
@@ -248,6 +259,13 @@ fn main() -> ExitCode {
                 terminal,
             )
         }
+        Command::SshNew { .. } | Command::SshImport { .. } => run::create_ssh_key(
+            &command,
+            &mut client,
+            &mut read_key_passphrase,
+            &mut notice,
+            terminal,
+        ),
         _ => run::execute(&command, &mut client, style, &mut notice, terminal),
     };
     match outcome {

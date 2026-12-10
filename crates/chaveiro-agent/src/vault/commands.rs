@@ -22,12 +22,16 @@ use crate::diagnostics;
 /// The vault of a daemon that has one.
 pub(super) fn open_vault(state: &DaemonState) -> Result<&OpenVault, ControlError> {
     state.vault.as_ref().ok_or_else(|| {
+        // The file this agent reads, which `--config` may have moved from the default.
         ControlError::new(
             ErrorCode::NoVault,
-            "(vault): expected a [vault] section the agent could open at start | received: \
-             none; add `server = \"<url>\"` under [vault] in config.toml and restart the \
-             agent (`chaveiro stop`, then `chaveiro-agent`), or see `chaveiro status` for a \
-             vault that did not open",
+            format!(
+                "(vault): expected a [vault] section the agent could open at start | received: \
+                 none; add `server = \"<url>\"` under [vault] in {} and restart the agent \
+                 (`chaveiro stop`, then `chaveiro-agent`), or see `chaveiro status` for a \
+                 vault that did not open",
+                state.options.config_file.display()
+            ),
         )
     })
 }

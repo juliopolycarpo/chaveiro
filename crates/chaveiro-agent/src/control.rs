@@ -1255,8 +1255,11 @@ mod tests {
                 "received: {error}"
             );
             // What to do about it: name the setting, the file, and that a restart is needed.
+            let file = sandbox.options.config_file.display();
             assert!(
-                error.message.contains("add `server = \"<url>\"` under [vault] in config.toml")
+                error
+                    .message
+                    .contains(&format!("add `server = \"<url>\"` under [vault] in {file} and"))
                     && error.message.contains("restart the agent"),
                 "(missing [vault]): expected the fix and the restart | received: {error}"
             );

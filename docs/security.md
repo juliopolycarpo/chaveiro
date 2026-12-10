@@ -200,13 +200,16 @@ Some copies remain out of reach:
   same-user program is still refused by the system's own `task_for_pid` rules, but one
   holding the debugger entitlement is not. Not covered either: a root process, a debugger
   attached before the agent starts (the agent then exits). On macOS, `suspend`
-  comes from IOKit's system sleep message, and `screen-lock` from the console user in the
-  SystemConfiguration dynamic store, so switching to another user or to the login window
-  locks. Locking the screen without switching does not relock yet (#61): its only signal,
-  the undocumented `com.apple.screenIsLocked` distributed notification, reaches only the
-  main thread's run loop. If the Mac asks for the password after sleep, `suspend` covers
-  that path. There is no `logout` event: a logout shows as losing the console. These
-  paths have run in CI only; a real Mac has not checked them yet (#51).
+  comes from IOKit's system sleep message. `screen-lock` comes from two sources: the
+  console user in the SystemConfiguration dynamic store, so switching to another user or
+  to the login window locks, and the Darwin notify name
+  `com.apple.sessionagent.screenIsLocked`, which loginwindow posts when the screen locks.
+  That name is undocumented and could change in a macOS update; if it stops being posted, a
+  plain screen lock no longer relocks, and `suspend` still covers a Mac that asks for the
+  password after sleep. Any process of the user can post the name too, which only locks
+  more. There is no `logout` event: a logout shows as losing the console. In CI, `pmset
+  displaysleepnow` locks the runner's session in some runs, and when it does the monitor
+  gets the lock; unlocking cannot be tested there, and a real Mac has not checked any of these paths yet (#51).
 - On macOS the few named secrets kept across restarts (the API key and the refresh token)
   are generic passwords in your login Keychain, service `chaveiro`, and no longer files.
   Each item asks for `AfterFirstUnlockThisDeviceOnly` and is marked not synchronizable,

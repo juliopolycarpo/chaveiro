@@ -128,8 +128,8 @@ binary.
 What runs there today: the agent and its dialog, the command, and the window, with peer
 identification pinned by the audit token (`LOCAL_PEERTOKEN`, `getpeereid`,
 `proc_pidinfo`), the vault's API key and refresh token in the login Keychain, `PT_DENY_ATTACH` and `mlock`, and
-locking on sleep and on switching users. Not yet: locking on a plain screen lock, start at
-login (a LaunchAgent through `SMAppService`), the app bundle, and Developer ID signing with
+locking on sleep, on switching users and on a screen lock (the last through an
+undocumented system notification). Not yet: start at login (a LaunchAgent through `SMAppService`), the app bundle, and Developer ID signing with
 notarization. The start-at-login commands say "not supported on macOS yet". It has only run
 on CI runners so far, not on a Mac in daily use.
 

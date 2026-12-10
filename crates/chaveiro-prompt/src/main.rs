@@ -263,15 +263,17 @@ fn startup_timings() -> Option<Timings> {
 /// Whether the program in front of the user is `requester` or one that started it. A
 /// requester that is gone, or cannot be read, counts as nobody waiting.
 fn user_is_waiting_for(requester: u32) -> bool {
-    let ancestors = ProcessInfo::of(requester)
-        .map(|process| process.ancestors(attention::LINEAGE_LIMIT))
-        .unwrap_or_default();
-    attention::user_is_waiting(
-        screen::foreground_process_id(),
-        requester,
-        ancestors.iter().map(|ancestor| ancestor.process_id),
-        screen::console_is_in_front(requester),
-    )
+    // Read only when the requester itself is not in front.
+    let ancestors = std::iter::once_with(|| {
+        ProcessInfo::of(requester)
+            .map(|process| process.ancestors(attention::LINEAGE_LIMIT))
+            .unwrap_or_default()
+    })
+    .flatten()
+    .map(|ancestor| ancestor.process_id);
+    attention::user_is_waiting(screen::foreground_process_id(), requester, ancestors, || {
+        screen::console_is_in_front(requester)
+    })
 }
 
 fn read_request(request_file: Option<&Path>) -> Result<PromptRequest, String> {

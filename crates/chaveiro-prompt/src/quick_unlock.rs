@@ -16,8 +16,13 @@ use chaveiro_prompt_proto::{QuickUnlock, QuickUnlockAnswer, QuickUnlockMode, Sec
 /// What the dialog shows while Windows Hello is up.
 pub const WAITING: &str = "Waiting for Windows Hello\u{2026}";
 
-/// The button that gives up on Windows Hello for the password field.
-pub const USE_PASSWORD: &str = "Use master password";
+/// The line under [`WAITING`] in an unlock. The dialog cannot close Windows Hello's prompt
+/// for sure (issue 92), so the user does it, and the password field follows.
+pub const CANCEL_FOR_PASSWORD: &str = "Cancel Windows Hello to type the master password instead";
+
+/// The line under [`WAITING`] while turning quick unlock on, where the password is typed
+/// already.
+pub const CANCEL_TO_GO_BACK: &str = "Cancel Windows Hello to go back to the password";
 
 /// The button that starts Windows Hello in a dialog that opened inactive.
 pub const USE_HELLO: &str = "Use Windows Hello";
@@ -141,13 +146,18 @@ fn encode(signature: &SecretBytes) -> Secret {
 /// The dialog's checks across one request: which run is current, and the signature kept
 /// from turning quick unlock on.
 ///
-/// Each run gets a number and a [`HelloCancel`] of its own. A run the user gave up on (the
-/// "Use master password" button, or closing the dialog) is cancelled and its number
-/// retired, so its result, which may still arrive, changes nothing.
+/// Each run gets a number and a [`HelloCancel`] of its own. A run given up on (the dialog
+/// ended under it) is cancelled and its number retired, so its result, which may still
+/// arrive, changes nothing.
+///
+/// Cancelling is a best effort: Windows may leave its prompt on screen (issue 92). So a run
+/// stays [`Checks::pending`] until its result is back, given up on or not.
 #[derive(Debug, Default)]
 pub struct Checks {
     run: u64,
     cancel: HelloCancel,
+    /// The run whose result has not come back yet.
+    outstanding: Option<u64>,
     /// A signature from turning quick unlock on, kept for the next try after the daemon
     /// refused the password typed with it: the user is not asked for Windows Hello twice.
     kept: Option<QuickUnlockAnswer>,
@@ -165,18 +175,29 @@ impl Checks {
         self.cancel.cancel();
         self.run += 1;
         self.cancel = HelloCancel::new();
+        self.outstanding = Some(self.run);
         (self.run, self.cancel.clone())
     }
 
-    /// Gives up on the current run.
+    /// Gives up on the current run, and asks Windows to close its prompt. Windows may leave
+    /// it up, so the run stays pending until its result is back.
     pub fn abandon(&mut self) {
         self.cancel.cancel();
         self.run += 1;
     }
 
+    /// True while the last run started has not returned: its prompt may be on screen.
+    #[must_use]
+    pub fn pending(&self) -> bool {
+        self.outstanding.is_some()
+    }
+
     /// Run `run` ended with `answer`: the answer to send, or `None` for a run given up on.
     /// A signature is kept for the next try.
     pub fn finished(&mut self, run: u64, answer: QuickUnlockAnswer) -> Option<QuickUnlockAnswer> {
+        if self.outstanding == Some(run) {
+            self.outstanding = None;
+        }
         if run != self.run || self.cancel.is_cancelled() {
             return None;
         }
@@ -346,6 +367,34 @@ mod tests {
     }
 
     #[test]
+    fn a_held_signature_of_the_fake_ends_as_the_user_answers_it() {
+        let cases = [
+            (Ok(()), true),
+            (Err(HelloError::Cancelled), false),
+            (Err(HelloError::PrefersPassword), false),
+        ];
+        for (user_answer, signs) in cases {
+            let hello = FakeHello::with_key(CREDENTIAL);
+            hello.hold_signatures();
+            let running = std::thread::spawn({
+                let hello = hello.clone();
+                move || run(&hello, &check(QuickUnlockMode::Unlock), None, &HelloCancel::new())
+            });
+            while hello.counts() == (0, 0) {
+                std::thread::yield_now();
+            }
+            hello.answer_held(user_answer.clone());
+            let answer = running.join().unwrap_or_else(|_| panic!("(check thread): panicked"));
+            assert_eq!(
+                matches!(answer, QuickUnlockAnswer::Signed { .. }),
+                signs,
+                "(user answered {user_answer:?}): expected signed = {signs} | received: {answer:?}"
+            );
+            assert_eq!(hello.cancelled_while_held(), 0, "(user answered {user_answer:?})");
+        }
+    }
+
+    #[test]
     fn a_foreign_credential_or_a_garbled_challenge_is_refused_before_the_system_is_asked() {
         let hello = FakeHello::with_key("someone-elses-key");
         let foreign = QuickUnlock {
@@ -393,6 +442,31 @@ mod tests {
         let failed = QuickUnlockAnswer::Failed { reason: "no camera".into() };
         assert_eq!(checks.finished(fourth, failed.clone()), Some(failed));
         assert!(checks.kept().is_some(), "(failed run): expected the earlier signature kept");
+    }
+
+    #[test]
+    fn a_run_is_pending_until_its_result_is_back_even_once_given_up_on() {
+        let mut checks = Checks::new();
+        assert!(!checks.pending(), "(no run): expected nothing pending");
+        let (first, _) = checks.start();
+        assert!(checks.pending(), "(started run): expected it pending");
+        checks.abandon();
+        assert!(
+            checks.pending(),
+            "(abandoned run): expected it pending, as Windows may leave its prompt up"
+        );
+        assert_eq!(checks.finished(first, QuickUnlockAnswer::Cancelled), None);
+        assert!(!checks.pending(), "(abandoned run returned): expected nothing pending");
+
+        let (replaced, _) = checks.start();
+        let (current, _) = checks.start();
+        assert_eq!(checks.finished(replaced, QuickUnlockAnswer::Cancelled), None);
+        assert!(checks.pending(), "(replaced run returned): expected the current one pending");
+        assert_eq!(
+            checks.finished(current, QuickUnlockAnswer::Cancelled),
+            Some(QuickUnlockAnswer::Cancelled)
+        );
+        assert!(!checks.pending(), "(current run returned): expected nothing pending");
     }
 
     #[test]

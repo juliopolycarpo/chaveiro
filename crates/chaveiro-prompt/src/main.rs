@@ -19,6 +19,7 @@ use chaveiro_platform::memory::{HardeningScope, harden_process};
 use chaveiro_platform::screen;
 use chaveiro_prompt::arguments::{self, Invocation};
 use chaveiro_prompt::attention;
+use chaveiro_prompt::deadline::Deadline;
 use chaveiro_prompt::grace::{self, Grace, Input};
 use chaveiro_prompt::quick_unlock::{self, Checks, HelloSystem, WindowsHello};
 use chaveiro_prompt::session::{Session, Step};
@@ -69,6 +70,10 @@ mod hello_fake;
 use chaveiro_prompt::quick_unlock::HelloKey;
 
 const EXIT_USAGE: u8 = 2;
+
+/// How often the dialog looks at the clock: the countdown on the deny button, and the end
+/// of the time. Its whole seconds are shown at most this late.
+const CLOCK_TICK: Duration = Duration::from_millis(250);
 
 fn main() -> ExitCode {
     match arguments::parse(std::env::args_os().skip(1)) {
@@ -166,25 +171,22 @@ fn ask(request_file: Option<&Path>) -> Result<(), String> {
         &request,
         &prompt_view,
         Session::new(&request, Box::new(io::stdout()), from_daemon),
-        Arc::new(WindowsHello),
+        HelloSetup::windows(),
         Instant::now(),
+        Deadline::new(received, timeout, request.quick_unlock.is_some()),
         takes_keyboard,
     );
     connect(&window, &dialog);
 
-    // The daemon gives up at the same moment; closing here saves it from killing a window
-    // nobody can answer any more.
-    let deadline = Timer::default();
-    deadline.start(TimerMode::SingleShot, timeout.saturating_sub(received.elapsed()), {
+    // Shows the time left on the deny button and ends the dialog once it is up. The daemon
+    // gives up at the same moment; closing here saves it from killing a window nobody can
+    // answer any more. While Windows Hello is up the time waits: see `deadline`.
+    let clock = Timer::default();
+    clock.start(TimerMode::Repeated, CLOCK_TICK, {
         let dialog = Arc::clone(&dialog);
-        move || dialog.end()
+        move || dialog.tick(Instant::now())
     });
-    let countdown = Timer::default();
-    countdown.start(TimerMode::Repeated, Duration::from_secs(1), {
-        let dialog = Arc::clone(&dialog);
-        move || dialog.show_time_left(timeout.saturating_sub(received.elapsed()))
-    });
-    dialog.show_time_left(timeout.saturating_sub(received.elapsed()));
+    dialog.tick(Instant::now());
 
     // Approving input is held back for a moment after the window appears, and keys again
     // each time it becomes the active window. One timer shows when the hold ends; starting
@@ -239,7 +241,8 @@ fn ask(request_file: Option<&Path>) -> Result<(), String> {
 
     let ran =
         window.run().map_err(|error| format!("(window): expected it to run | received: {error}"));
-    // However the event loop ended, Windows Hello's prompt does not stay up after it.
+    // However the event loop ended, Windows is asked to close Windows Hello's prompt, a
+    // best effort (issue 92).
     dialog.abandon_check();
     ran?;
     let failure = dialog.failure.lock().unwrap_or_else(PoisonError::into_inner).take();
@@ -322,10 +325,6 @@ fn connect(window: &PromptWindow, dialog: &Arc<Dialog>) {
         let dialog = Arc::clone(dialog);
         move || dialog.deny()
     });
-    window.on_use_password({
-        let dialog = Arc::clone(dialog);
-        move || dialog.use_password()
-    });
     window.on_use_hello({
         let dialog = Arc::clone(dialog);
         move || dialog.use_hello()
@@ -333,6 +332,9 @@ fn connect(window: &PromptWindow, dialog: &Arc<Dialog>) {
     window.window().on_close_requested({
         let dialog = Arc::clone(dialog);
         move || {
+            if dialog.waits_for_hello() {
+                return CloseRequestResponse::KeepWindowShown;
+            }
             dialog.deny();
             CloseRequestResponse::HideWindow
         }
@@ -404,8 +406,10 @@ fn show_view(window: &PromptWindow, prompt_view: &PromptView, opened_active: boo
     let opens_on_hello = prompt_view.opens_on_hello(opened_active);
     window.set_hello_waiting(opens_on_hello);
     if opens_on_hello {
-        window.set_hello_fallback_label(quick_unlock::USE_PASSWORD.into());
-        window.set_keys_hint(prompt_view.hello_keyboard_hint().into());
+        window.set_hello_cancel_hint(quick_unlock::CANCEL_FOR_PASSWORD.into());
+        // No key does anything while Windows Hello is up; the line above the buttons says
+        // what to do.
+        window.set_keys_hint(SharedString::new());
     }
     let offer = prompt_view.offers_hello_button(opened_active);
     window.set_hello_offer_label(if offer { quick_unlock::USE_HELLO } else { "" }.into());
@@ -447,12 +451,12 @@ struct Dialog {
     session: Mutex<Session<Answers>>,
     /// When approving input starts to count; see [`grace`].
     grace: Mutex<Grace>,
+    /// When the dialog ends unanswered; see [`chaveiro_prompt::deadline`].
+    deadline: Mutex<Deadline>,
     /// The word on the button that refuses, before the countdown is added to it.
     decline_label: &'static str,
     /// What the line under the buttons says once the password field is up.
     keys_hint: String,
-    /// What it says while Windows Hello is up.
-    hello_keys_hint: String,
     /// True when Windows Hello starts as the window opens; see [`PromptView::opens_on_hello`].
     starts_hello: bool,
     /// Why the prompter failed, when it did.
@@ -461,10 +465,37 @@ struct Dialog {
     hello: Option<HelloRun>,
 }
 
+/// Work for the window's event loop, handed over from another thread.
+type EventLoopJob = Box<dyn FnOnce() + Send>;
+
+/// Hands an [`EventLoopJob`] to the window's event loop.
+type ToEventLoop = Arc<dyn Fn(EventLoopJob) + Send + Sync>;
+
+/// Where a request's Windows Hello check runs, and how its result gets from the check's
+/// thread to the window's event loop. The tests replace both.
+struct HelloSetup {
+    system: Arc<dyn HelloSystem>,
+    to_event_loop: ToEventLoop,
+}
+
+impl HelloSetup {
+    /// Windows Hello, its results handed to Slint's event loop.
+    fn windows() -> Self {
+        Self {
+            system: Arc::new(WindowsHello),
+            // An event loop that is gone has no window left to show the result in.
+            to_event_loop: Arc::new(|job| {
+                let _ = slint::invoke_from_event_loop(job);
+            }),
+        }
+    }
+}
+
 /// A Windows Hello check and the runs of it so far.
 struct HelloRun {
     check: QuickUnlock,
     system: Arc<dyn HelloSystem>,
+    to_event_loop: ToEventLoop,
     checks: Mutex<Checks>,
 }
 
@@ -487,29 +518,33 @@ fn window_handle(window: &PromptWindow) -> Option<u64> {
 
 impl Dialog {
     /// The dialog for `request` in `window`, shown as `prompt_view` at `shown_at`, where the
-    /// hold starts, and opened active or not (`opened_active`). `session` writes the
-    /// answers. A Windows Hello check runs against `hello_system`.
+    /// hold starts, and opened active or not (`opened_active`); it ends unanswered at
+    /// `deadline`. `session` writes the answers. A Windows Hello check runs as `hello`
+    /// says.
+    #[expect(clippy::too_many_arguments, reason = "one dialog needs all of it")]
     fn new(
         window: &PromptWindow,
         request: &PromptRequest,
         prompt_view: &PromptView,
         session: Session<Answers>,
-        hello_system: Arc<dyn HelloSystem>,
+        hello: HelloSetup,
         shown_at: Instant,
+        deadline: Deadline,
         opened_active: bool,
     ) -> Arc<Self> {
         Arc::new(Self {
             window: window.as_weak(),
             session: Mutex::new(session),
             grace: Mutex::new(Grace::new(shown_at)),
+            deadline: Mutex::new(deadline),
             decline_label: prompt_view.decline_label,
             keys_hint: prompt_view.keyboard_hint(false),
-            hello_keys_hint: prompt_view.hello_keyboard_hint(),
             starts_hello: prompt_view.opens_on_hello(opened_active),
             failure: Mutex::new(None),
             hello: request.quick_unlock.clone().map(|check| HelloRun {
                 check,
-                system: hello_system,
+                system: hello.system,
+                to_event_loop: hello.to_event_loop,
                 checks: Mutex::new(Checks::new()),
             }),
         })
@@ -522,6 +557,10 @@ impl Dialog {
         // enforces the part of the hold that covers both. The answer is dropped, not kept:
         // the user presses Enter again, and what they typed stays.
         if !self.grace().admits(Input::ApproveByClick, Instant::now()) {
+            return;
+        }
+        // The window disables approving while Windows Hello is up; this catches the rest.
+        if self.hello_pending() {
             return;
         }
         if let Some(hello) =
@@ -547,8 +586,9 @@ impl Dialog {
             return;
         }
         window.set_error(SharedString::new());
-        window.set_hello_fallback_label(SharedString::new());
+        window.set_hello_cancel_hint(quick_unlock::CANCEL_TO_GO_BACK.into());
         window.set_hello_waiting(true);
+        window.set_keys_hint(SharedString::new());
         self.run_check(window, hello, move |dialog, answer| {
             let step = dialog.session().approve_checked(password.expose().to_owned(), answer);
             dialog.act(step);
@@ -577,7 +617,7 @@ impl Dialog {
 
     /// An unlock with Windows Hello: shows the waiting line and starts the check, as the
     /// window opens active or when the user presses "Use Windows Hello". Offered once: a
-    /// check the user gave up on, or that failed, leaves the password field.
+    /// check the user cancelled, or that failed, leaves the password field.
     fn start_unlock_check(self: &Arc<Self>) {
         let (Some(window), Some(hello)) = (
             self.window.upgrade(),
@@ -585,14 +625,14 @@ impl Dialog {
         ) else {
             return;
         };
-        // A password already with the daemon is answer enough.
-        if window.get_busy() {
+        // A password already with the daemon is answer enough, and one prompt at a time.
+        if window.get_busy() || hello.checks().pending() {
             return;
         }
         window.set_hello_offer_label(SharedString::new());
-        window.set_hello_fallback_label(quick_unlock::USE_PASSWORD.into());
+        window.set_hello_cancel_hint(quick_unlock::CANCEL_FOR_PASSWORD.into());
         window.set_hello_waiting(true);
-        window.set_keys_hint(self.hello_keys_hint.as_str().into());
+        window.set_keys_hint(SharedString::new());
         self.run_check(&window, hello, |dialog, answer| {
             let step = dialog.session().checked(answer);
             dialog.act(step);
@@ -600,7 +640,8 @@ impl Dialog {
     }
 
     /// Runs the check on a thread of its own, the window's event loop going on meanwhile,
-    /// and hands its answer to `then` on the event loop, unless the user gave up on it.
+    /// and hands its answer to `then` on the event loop, unless the dialog gave up on it.
+    /// The dialog's time waits until the check returns.
     fn run_check(
         self: &Arc<Self>,
         window: &PromptWindow,
@@ -608,20 +649,27 @@ impl Dialog {
         then: impl FnOnce(&Self, QuickUnlockAnswer) + Send + 'static,
     ) {
         let (run, cancel) = hello.checks().start();
+        self.deadline().hold();
+        window.set_hello_cancel_stressed(false);
+        self.show_time_left(None);
         let owner = window_handle(window);
-        let (check, system, dialog) =
-            (hello.check.clone(), Arc::clone(&hello.system), Arc::clone(self));
+        let (check, system, to_event_loop, dialog) = (
+            hello.check.clone(),
+            Arc::clone(&hello.system),
+            Arc::clone(&hello.to_event_loop),
+            Arc::clone(self),
+        );
         // Shared, so a thread that fails to start leaves it here to call.
         let then = Arc::new(Mutex::new(Some(then)));
         let then_on_thread = Arc::clone(&then);
         let spawned = thread::Builder::new().name("windows-hello".to_owned()).spawn(move || {
             let answer = quick_unlock::run(system.as_ref(), &check, owner, &cancel);
-            let _ = slint::invoke_from_event_loop(move || {
+            to_event_loop(Box::new(move || {
                 let then = then_on_thread.lock().unwrap_or_else(PoisonError::into_inner).take();
                 if let Some(then) = then {
                     dialog.check_ended(run, answer, then);
                 }
-            });
+            }));
         });
         if let Err(error) = spawned {
             let reason =
@@ -640,23 +688,61 @@ impl Dialog {
         then: impl FnOnce(&Self, QuickUnlockAnswer),
     ) {
         let Some(hello) = &self.hello else { return };
-        let Some(answer) = hello.checks().finished(run, answer) else { return };
+        let (answer, pending) = {
+            let mut checks = hello.checks();
+            (checks.finished(run, answer), checks.pending())
+        };
+        // Windows Hello is off the screen: the time runs again, with room to type.
+        if !pending {
+            self.deadline().release(Instant::now());
+        }
+        let Some(answer) = answer else { return };
         self.show_password_field();
         then(self, answer);
     }
 
-    /// The user gave up on Windows Hello: the password field takes the keyboard.
-    fn use_password(&self) {
-        if let Some(hello) = &self.hello {
-            hello.checks().abandon();
+    /// True while a Windows Hello check has not returned: its prompt may be on screen.
+    fn hello_pending(&self) -> bool {
+        self.hello.as_ref().is_some_and(|hello| hello.checks().pending())
+    }
+
+    /// Whether the user's attempt to leave (deny, Escape, closing the window) waits for
+    /// Windows Hello. It does while its prompt is up: the dialog cannot be sure to close
+    /// that prompt (issue 92), and one left behind approves nothing. The line that says to
+    /// cancel Windows Hello then stands out.
+    fn waits_for_hello(&self) -> bool {
+        if !self.hello_pending() {
+            return false;
         }
-        self.show_password_field();
+        if let Some(window) = self.window.upgrade() {
+            window.set_hello_cancel_stressed(true);
+        }
+        true
     }
 
     fn show_password_field(&self) {
         let Some(window) = self.window.upgrade() else { return };
         window.set_hello_waiting(false);
+        window.set_hello_cancel_stressed(false);
         window.set_keys_hint(self.keys_hint.as_str().into());
+    }
+
+    fn deadline(&self) -> std::sync::MutexGuard<'_, Deadline> {
+        self.deadline.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Looks at the clock at `now`: ends the dialog once its time is up, and otherwise
+    /// shows the time left.
+    fn tick(&self, now: Instant) {
+        let (over, left) = {
+            let deadline = self.deadline();
+            (deadline.is_over(now), deadline.left(now))
+        };
+        if over {
+            self.end();
+        } else {
+            self.show_time_left(left);
+        }
     }
 
     fn grace(&self) -> std::sync::MutexGuard<'_, Grace> {
@@ -680,17 +766,22 @@ impl Dialog {
         window.set_keys_armed(grace.keys_are_armed(now));
     }
 
-    /// Cancels a running Windows Hello check, which closes its prompt: the prompt must not
-    /// outlive the dialog, and a signature that arrives after it changes nothing.
+    /// Cancels a running Windows Hello check as the dialog ends, so a signature that
+    /// arrives after it changes nothing. Asking Windows to close the prompt is a best
+    /// effort: it may stay on screen (issue 92), which is why only the daemon and the time
+    /// end a dialog while Windows Hello is up.
     fn abandon_check(&self) {
         if let Some(hello) = &self.hello {
             hello.checks().abandon();
         }
     }
 
+    /// The user refused, by the deny button, Escape or closing the window. While Windows
+    /// Hello is up that waits: see [`Dialog::waits_for_hello`].
     fn deny(&self) {
-        // Before the denial is written: the prompt closes with the dialog.
-        self.abandon_check();
+        if self.waits_for_hello() {
+            return;
+        }
         let step = self.session().deny();
         self.act(step);
     }
@@ -700,7 +791,9 @@ impl Dialog {
         self.act(Ok(step));
     }
 
-    /// Nobody is left to answer: the daemon went away or the time ran out.
+    /// Nobody is left to answer: the daemon went away or cancelled the request, or the
+    /// time ran out (which Windows Hello holds up to a limit, see [`Dialog::tick`]). Ends
+    /// the dialog even while Windows Hello is up, whose prompt may then stay on screen.
     fn end(&self) {
         self.abandon_check();
         let step = self.session().finish();
@@ -712,12 +805,20 @@ impl Dialog {
         self.end();
     }
 
-    fn show_time_left(&self, left: Duration) {
+    /// Shows the time `left` on the deny button; `None`, while Windows Hello holds it,
+    /// shows no count.
+    fn show_time_left(&self, left: Option<Duration>) {
         if let Some(window) = self.window.upgrade() {
             // Rounded up, so the count reaches zero when the time does.
-            let seconds = left.as_millis().div_ceil(1000);
-            let seconds = u64::try_from(seconds).unwrap_or(u64::MAX);
-            window.set_deny_label(view::deny_label(self.decline_label, seconds).into());
+            let label = left.map_or_else(
+                || self.decline_label.to_owned(),
+                |left| {
+                    let seconds = left.as_millis().div_ceil(1000);
+                    let seconds = u64::try_from(seconds).unwrap_or(u64::MAX);
+                    view::deny_label(self.decline_label, seconds)
+                },
+            );
+            window.set_deny_label(label.into());
         }
     }
 

@@ -168,12 +168,14 @@ component SecretEntry inherits VerticalLayout {
 }
 
 // What the dialog shows while Windows Hello is up, in place of the password field: a line
-// saying so and, for an unlock, the button that gives up on it for the password.
+// saying so, and one saying how to leave it. The dialog cannot close Windows Hello's prompt
+// for sure (issue 92), so it offers no button that would: the user cancels the prompt.
 component HelloWaiting inherits VerticalLayout {
     in property <string> status;
-    // Empty when there is nothing to fall back to: turning quick unlock on needs Hello.
-    in property <string> fallback-label;
-    callback fallback();
+    in property <string> cancel-hint;
+    // True once the user tried to leave the dialog while Windows Hello is up: the line
+    // that says how stands out.
+    in property <bool> stressed;
 
     spacing: Theme.gap-tight + 2px;
 
@@ -185,18 +187,13 @@ component HelloWaiting inherits VerticalLayout {
         accessible-role: text;
     }
 
-    if root.fallback-label != "": HorizontalLayout {
-        alignment: start;
-        Button {
-            text: root.fallback-label;
-            // Takes the keyboard as it appears: Enter gives up on Windows Hello.
-            init => {
-                self.focus();
-            }
-            clicked => {
-                root.fallback();
-            }
-        }
+    Text {
+        text: root.cancel-hint;
+        color: root.stressed ? Theme.caution : Theme.muted;
+        font-size: Theme.secondary;
+        font-weight: root.stressed ? 600 : 400;
+        wrap: word-wrap;
+        accessible-role: text;
     }
 }
 
@@ -221,13 +218,13 @@ export component PromptWindow inherits Window {
     in property <int> attempt;
     // True while the host waits for the daemon to check an answer.
     in property <bool> busy;
-    // True while Windows Hello is up: the password field gives way to hello-status, and
-    // to the hello-fallback-label button when there is one.
+    // True while Windows Hello is up: the password field gives way to hello-status and
+    // hello-cancel-hint, which says how to leave Windows Hello. Deny, Escape and closing
+    // the window wait for it, and set hello-cancel-stressed instead.
     in property <bool> hello-waiting;
     in property <string> hello-status;
-    in property <string> hello-fallback-label;
-    // The user gave up on Windows Hello for the password field.
-    callback use-password();
+    in property <string> hello-cancel-hint;
+    in property <bool> hello-cancel-stressed;
     // The button that starts Windows Hello, in a dialog that did not start it as it opened;
     // empty when there is none. The host empties it once Windows Hello has started.
     in property <string> hello-offer-label;
@@ -425,8 +422,9 @@ export component PromptWindow inherits Window {
     forward-focus: approve-button;
 
     scope := FocusScope {
-        // Escape denies from anywhere. The focused control sees the key first, and none
-        // of them uses it.
+        // Escape denies from anywhere, as the deny button does: while Windows Hello is up,
+        // the host waits instead. The focused control sees the key first, and none of them
+        // uses it.
         key-pressed(event) => {
             if (event.text == Key.Escape) {
                 root.deny();
@@ -670,10 +668,8 @@ export component PromptWindow inherits Window {
 
                 if root.hello-waiting: HelloWaiting {
                     status: root.hello-status;
-                    fallback-label: root.hello-fallback-label;
-                    fallback => {
-                        root.use-password();
-                    }
+                    cancel-hint: root.hello-cancel-hint;
+                    stressed: root.hello-cancel-stressed;
                 }
 
                 if !root.hello-waiting: SecretEntry {

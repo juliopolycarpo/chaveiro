@@ -134,16 +134,6 @@ impl PromptView {
         self.offers_hello && !opened_active
     }
 
-    /// The muted line under the buttons while Windows Hello is up: Enter presses the button
-    /// that gives up on it, the one with the keyboard.
-    #[must_use]
-    pub fn hello_keyboard_hint(&self) -> String {
-        format!(
-            "Enter to use the master password \u{b7} Esc to {}",
-            self.decline_label.to_lowercase()
-        )
-    }
-
     /// The line under a list that must still be read, saying why the approving button is
     /// disabled.
     #[must_use]
@@ -1471,7 +1461,6 @@ mod tests {
         let inactive = (view.opens_on_hello(false), view.offers_hello_button(false));
         assert_eq!(inactive, (false, true), "(opened inactive): expected (starts at once, button)");
         assert_eq!((view.headline.as_str(), view.approve_label), ("Unlock the vault?", "Unlock"));
-        assert_eq!(view.hello_keyboard_hint(), "Enter to use the master password · Esc to cancel");
         let plain = describe(&PromptRequest { quick_unlock: None, ..request });
         assert!(!plain.offers_hello);
         assert!(!plain.opens_on_hello(true) && !plain.offers_hello_button(false));

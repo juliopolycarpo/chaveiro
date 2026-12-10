@@ -30,8 +30,12 @@ struct FakeHelloState {
     fail_next: Option<HelloError>,
     /// Every second signature differs from the first, as a key that is not deterministic.
     unstable: bool,
-    /// Signatures wait until they are cancelled, as a prompt nobody answers does.
+    /// Signatures wait until they are cancelled or answered, as a prompt the user has not
+    /// answered yet does.
     holds: bool,
+    /// How the user answered the held prompt: `Ok` approves it, `Err` is what the
+    /// signature fails with. Taken by the signature that waits.
+    answer: Option<Result<(), HelloError>>,
     /// Signatures that waited and were cancelled.
     cancelled_while_held: u32,
     signatures: u32,
@@ -68,9 +72,16 @@ impl FakeHello {
         self.state().unstable = true;
     }
 
-    /// Makes every signature wait until it is cancelled, then fail as cancelled.
+    /// Makes every signature wait until it is cancelled, then fail as cancelled, or until
+    /// [`FakeHello::answer_held`].
     pub(crate) fn hold_signatures(&self) {
         self.state().holds = true;
+    }
+
+    /// The user answers the prompt of the signature that waits: `Ok` approves it, and `Err`
+    /// (such as [`HelloError::Cancelled`] for the prompt's Cancel button) fails it.
+    pub(crate) fn answer_held(&self, answer: Result<(), HelloError>) {
+        self.state().answer = Some(answer);
     }
 
     /// How many held signatures were cancelled.
@@ -116,19 +127,26 @@ impl HelloKey for FakeKey {
             // Waits without the state locked, so the test can read the counts meanwhile.
             drop(state);
             let started = Instant::now();
-            while !cancel.is_cancelled() && started.elapsed() < LONGEST_HOLD {
+            let answer = loop {
+                if cancel.is_cancelled() {
+                    self.system.state().cancelled_while_held += 1;
+                    return Err(HelloError::Cancelled);
+                }
+                if let Some(answer) = self.system.state().answer.take() {
+                    break answer;
+                }
+                if started.elapsed() >= LONGEST_HOLD {
+                    return Err(HelloError::Failed {
+                        reason: format!(
+                            "(fake Windows Hello): expected the held signature cancelled or \
+                             answered | received: neither in {LONGEST_HOLD:?}"
+                        ),
+                    });
+                }
                 thread::sleep(Duration::from_millis(2));
-            }
-            if !cancel.is_cancelled() {
-                return Err(HelloError::Failed {
-                    reason: format!(
-                        "(fake Windows Hello): expected the held signature cancelled | \
-                         received: no cancel in {LONGEST_HOLD:?}"
-                    ),
-                });
-            }
-            self.system.state().cancelled_while_held += 1;
-            return Err(HelloError::Cancelled);
+            };
+            answer?;
+            state = self.system.state();
         }
         if cancel.is_cancelled() {
             return Err(HelloError::Cancelled);

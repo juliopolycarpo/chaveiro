@@ -298,6 +298,21 @@ fn walk_for(name: &str) -> Option<Vec<Step>> {
             Some(closed_walk("logged out", |app| app.get_screen() == ui::Screen::LoggedOut))
         }
         "no-vault" => Some(closed_walk("no vault", |app| app.get_screen() == ui::Screen::NoVault)),
+        // Locked with quick unlock on: the toggle under Unlock turns it off.
+        "quick-unlock" => Some(closed_walk("locked, quick unlock on", |app| {
+            app.get_screen() == ui::Screen::Locked
+                && app.get_quick_unlock_shown()
+                && app.get_quick_unlock_on()
+                && app.get_quick_unlock_can_switch()
+        })),
+        "quick-unlock-unavailable" => {
+            Some(vec![step("vault list, quick unlock unavailable", nothing, |app| {
+                app.get_screen() == ui::Screen::Unlocked
+                    && app.get_item_count() > 0
+                    && app.get_quick_unlock_shown()
+                    && !app.get_quick_unlock_can_switch()
+            })])
+        }
         // With no agent there is no log to load: Activity stays on its waiting screen.
         "absent" => {
             let mut walk =
@@ -790,13 +805,16 @@ fn custom_field_inputs_keep_their_widths_whatever_they_hold() {
     }
 }
 
-/// The window over the `vault` fixture, unlocked and listing its items.
+/// The window over the `vault` fixture, unlocked and listing its items, its quick unlock
+/// toggle up: a toggle that came up later would change the pictures a test compares.
 fn unlocked_vault_window(display: &HeadlessDisplay) -> FixtureWindow<'_> {
     let directory = Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures/vault");
     let window = FixtureWindow::open(display, &directory).unwrap_or_else(|error| panic!("{error}"));
     window
         .settle("vault list", |app| {
-            app.get_screen() == ui::Screen::Unlocked && app.get_item_count() > 0
+            app.get_screen() == ui::Screen::Unlocked
+                && app.get_item_count() > 0
+                && app.get_quick_unlock_shown()
         })
         .unwrap_or_else(|error| panic!("{error}"));
     window
@@ -1113,7 +1131,9 @@ fn a_hover_hint_does_not_outlive_the_button_it_named() {
     let reference =
         FixtureWindow::open(&display, &directory).unwrap_or_else(|error| panic!("{error}"));
     reference
-        .settle("locked", |app| app.get_screen() == ui::Screen::Locked)
+        .settle("locked", |app| {
+            app.get_screen() == ui::Screen::Locked && app.get_quick_unlock_shown()
+        })
         .unwrap_or_else(|error| panic!("{error}"));
     let untouched = hover_for(&display, &reference, corner.0, corner.1, Duration::from_millis(700));
     assert_eq!(
@@ -1260,4 +1280,119 @@ fn opening_the_window_asks_the_daemon_for_what_it_shows_once() {
         "(opening, {latency:?} per request): expected the items requested within 1.75 round \
          trips of the first status | received: {before_the_list:?} later ({requests:?})"
     );
+}
+
+/// Whether the toolbar's quick unlock toggle is up, on or off as `on` says, with nothing in
+/// flight.
+fn quick_unlock_settled(app: &App<'_>, on: bool) -> bool {
+    app.get_screen() == ui::Screen::Unlocked
+        && app.get_quick_unlock_shown()
+        && app.get_quick_unlock_on() == on
+        && app.get_quick_unlock_can_switch()
+        && !app.get_busy()
+}
+
+/// The toolbar's toggle turns quick unlock on, through the fixture's dialog, and off again,
+/// and the toolbar draws at every width in each state.
+#[test]
+fn the_quick_unlock_toggle_turns_it_on_and_off_in_the_toolbar() {
+    let display = HeadlessDisplay::install().unwrap_or_else(|error| panic!("{error}"));
+    let directory = Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures/vault");
+    let daemon = FixtureDaemon::with_scenario(&directory, |scenario| scenario.dialog_ms = 0)
+        .unwrap_or_else(|error| panic!("{error}"));
+    let window =
+        FixtureWindow::open_over(&display, "vault, quick dialogs".to_owned(), Arc::new(daemon))
+            .unwrap_or_else(|error| panic!("{error}"));
+    let actions = window.window.global::<Actions>();
+    let off: fn(&App<'_>) -> bool = |app| quick_unlock_settled(app, false);
+    let on: fn(&App<'_>) -> bool = |app| quick_unlock_settled(app, true);
+    let mut failures = Vec::new();
+    for (screen, click, reached) in
+        [("quick unlock off", false, off), ("quick unlock on", true, on), ("off again", true, off)]
+    {
+        if click {
+            actions.invoke_switch_quick_unlock();
+        }
+        window.settle(screen, reached).unwrap_or_else(|error| panic!("{error}"));
+        failures.extend(window.render_widths(screen));
+    }
+    let app = window.window.global::<App>();
+    assert_eq!(
+        app.get_notice().as_str(),
+        "Quick unlock is off.",
+        "(after turning it off): expected the footer to say so"
+    );
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// An agent older than quick unlock shows no toggle once everything it was asked has come
+/// back.
+#[test]
+fn an_agent_older_than_quick_unlock_shows_no_toggle() {
+    let display = HeadlessDisplay::install().unwrap_or_else(|error| panic!("{error}"));
+    let directory = Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures/old-agent");
+    let window =
+        FixtureWindow::open(&display, &directory).unwrap_or_else(|error| panic!("{error}"));
+    window
+        .settle("vault list", |app| {
+            app.get_screen() == ui::Screen::Unlocked && app.get_item_count() > 0
+        })
+        .unwrap_or_else(|error| panic!("{error}"));
+    window.pump(Duration::from_millis(300));
+    assert!(
+        !window.window.global::<App>().get_quick_unlock_shown(),
+        "(old-agent): expected no quick unlock toggle | received: one shown"
+    );
+}
+
+/// The toggle alone, labelled and icon only, hovered: its hint comes up, long as it is, and
+/// Slint neither panics nor logs. A text bound to its own width would panic here.
+#[test]
+fn the_quick_unlock_hint_shows_on_hover_whether_the_toggle_is_labelled_or_not() {
+    let display = HeadlessDisplay::install().unwrap_or_else(|error| panic!("{error}"));
+    display.forget_windows();
+    let probe = ui::QuickUnlockToggleProbe::new()
+        .unwrap_or_else(|error| panic!("(quick unlock probe): {error}"));
+    let app = probe.global::<App>();
+    app.set_quick_unlock_shown(true);
+    app.set_quick_unlock_label("Quick unlock: off".into());
+    app.set_quick_unlock_tip(
+        "Quick unlock cannot be turned on here: Windows Hello is not set up on this device, and \
+         the agent says so at length to see the hint wrap."
+            .into(),
+    );
+    app.set_quick_unlock_can_switch(false);
+    probe.show().unwrap_or_else(|error| panic!("(quick unlock probe): {error}"));
+    let (width, height) = (420, 240);
+    for labelled in [true, false] {
+        let place = format!("(quick unlock hint, labelled: {labelled})");
+        enter(place.clone());
+        probe.set_show_label(labelled);
+        let render =
+            || display.render(width, height).unwrap_or_else(|error| panic!("{place}: {error}"));
+        let away = slint::LogicalPosition::new(400.0, 230.0);
+        probe
+            .window()
+            .dispatch_event(slint::platform::WindowEvent::PointerMoved { position: away });
+        let bare = render().fingerprint;
+        probe.window().dispatch_event(slint::platform::WindowEvent::PointerMoved {
+            position: slint::LogicalPosition::new(12.0, 15.0),
+        });
+        let until = Instant::now() + Duration::from_secs(5);
+        let mut hinted = bare;
+        while hinted == bare && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(20));
+            hinted = render().fingerprint;
+        }
+        assert_ne!(
+            hinted, bare,
+            "{place}: expected the hint drawn within 5 s of a hover | received: the bare picture"
+        );
+        let logged = display.take_log();
+        assert!(logged.is_empty(), "{place}: expected Slint to log nothing | received: {logged:?}");
+        probe
+            .window()
+            .dispatch_event(slint::platform::WindowEvent::PointerMoved { position: away });
+        render();
+    }
 }

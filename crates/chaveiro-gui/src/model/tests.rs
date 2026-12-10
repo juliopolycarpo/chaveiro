@@ -16,6 +16,8 @@ use crate::view::{ActivityScreen, WritesView};
 use crate::worker::ItemWrite;
 use crate::worker::poll_once;
 
+mod quick_unlock;
+
 /// A fake clipboard the test keeps a handle on while the model owns it.
 #[derive(Clone, Default)]
 struct SharedFakeClipboard(Rc<RefCell<FakeClipboard>>);
@@ -52,18 +54,26 @@ fn new_model() -> (AppModel, SharedFakeClipboard, Instant) {
     (AppModel::new(Box::new(clipboard.clone())), clipboard, Instant::now())
 }
 
-/// A model that polled the standard fixture and received its items.
+/// `effects` without the read of quick unlock a poll asks for when the vault's state
+/// changed, for the tests of other matters.
+fn beside_quick_unlock(effects: Vec<Effect>) -> Vec<Effect> {
+    effects.into_iter().filter(|effect| *effect != Effect::Run(Job::FetchQuickUnlock)).collect()
+}
+
+/// A model that polled the standard fixture and received its items and quick unlock.
 fn unlocked_model() -> (AppModel, SharedFakeClipboard, Instant) {
     let (mut model, clipboard, now) = new_model();
     let daemon = fixture("vault");
     let effects = model.apply(poll_once(&daemon), now);
     assert_eq!(
         effects,
-        [Effect::Run(Job::FetchItems)],
-        "(first poll of an unlocked vault): expected the items fetched"
+        [Effect::Run(Job::FetchQuickUnlock), Effect::Run(Job::FetchItems)],
+        "(first poll of an unlocked vault): expected quick unlock and the items fetched"
     );
     let items = daemon.call(&Request::VaultItems { search: None, prompt: true });
     model.apply(Event::Finished { job: Job::FetchItems, outcome: items }, now);
+    let quick_unlock = daemon.call(&Request::VaultQuickUnlockStatus);
+    model.apply(Event::Finished { job: Job::FetchQuickUnlock, outcome: quick_unlock }, now);
     (model, clipboard, now)
 }
 
@@ -828,7 +838,7 @@ fn fixture_items() -> Result<Response, DaemonError> {
 #[test]
 fn the_items_a_poll_carries_are_the_first_list_and_ask_for_no_fetch() {
     let (mut model, _, now) = new_model();
-    let effects = model.apply(first_poll_carrying(Some(fixture_items())), now);
+    let effects = beside_quick_unlock(model.apply(first_poll_carrying(Some(fixture_items())), now));
     assert_eq!(
         effects,
         [],
@@ -849,7 +859,7 @@ fn the_items_a_poll_carries_are_the_first_list_and_ask_for_no_fetch() {
 fn a_poll_that_carries_no_items_still_asks_for_them() {
     // What an older poll, or a daemon whose items could not be read at that moment, gives.
     let (mut model, _, now) = new_model();
-    let effects = model.apply(first_poll_carrying(None), now);
+    let effects = beside_quick_unlock(model.apply(first_poll_carrying(None), now));
     assert_eq!(effects, [Effect::Run(Job::FetchItems)]);
 }
 
@@ -858,7 +868,7 @@ fn items_a_poll_carries_do_not_replace_a_fetch_the_events_asked_for() {
     let (mut model, _, now) = new_model();
     // The daemon said the vault was unlocked or replaced before this poll was read.
     model.apply(Event::Changed(DaemonEvent::Vault { change: VaultChange::Unlocked }), now);
-    let effects = model.apply(first_poll_carrying(Some(fixture_items())), now);
+    let effects = beside_quick_unlock(model.apply(first_poll_carrying(Some(fixture_items())), now));
     assert_eq!(
         effects,
         [Effect::Run(Job::FetchItems)],
@@ -870,7 +880,7 @@ fn items_a_poll_carries_do_not_replace_a_fetch_the_events_asked_for() {
 fn items_a_poll_could_not_read_show_why_and_are_asked_for_again_at_the_next_poll() {
     let (mut model, _, now) = new_model();
     let refused = Err(DaemonError::Failed("(items): the agent went away".to_owned()));
-    let effects = model.apply(first_poll_carrying(Some(refused)), now);
+    let effects = beside_quick_unlock(model.apply(first_poll_carrying(Some(refused)), now));
     assert_eq!(effects, [], "(failed prefetch): expected the reason shown, no fetch yet");
     assert!(
         model.view(now).vault.empty_text.contains("list the items"),
@@ -1825,7 +1835,11 @@ fn the_status_says_whether_the_agent_writes_and_the_window_sends_nothing_to_find
     let daemon = fixture_with(|_| {});
     let (mut model, _, now) = new_model();
     let effects = model.apply(poll_once(&daemon), now);
-    assert_eq!(effects, [Effect::Run(Job::FetchItems)], "(first poll): expected only the items");
+    assert_eq!(
+        beside_quick_unlock(effects.clone()),
+        [Effect::Run(Job::FetchItems)],
+        "(first poll): expected only the items"
+    );
     settle(&mut model, &daemon, effects, now);
     let view = writes(&model, now);
     assert!(view.can_create && view.can_edit && view.can_trash, "(agent that writes): {view:?}");

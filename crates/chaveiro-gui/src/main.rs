@@ -410,6 +410,9 @@ fn connect_actions(window: &AppWindow) {
     actions.on_unlock(|| with_shell(|shell| shell.update(|model, _| model.unlock())));
     actions.on_lock(|| with_shell(|shell| shell.update(|model, _| model.lock())));
     actions.on_sync(|| with_shell(|shell| shell.update(|model, _| model.sync())));
+    actions.on_switch_quick_unlock(|| {
+        with_shell(|shell| shell.update(|model, _| model.switch_quick_unlock()))
+    });
     actions.on_field(|index, reveal| {
         with_shell(|shell| {
             shell.update(|model, now| {
@@ -968,6 +971,12 @@ impl Shell {
         app.set_notice(notice.into());
         app.set_notice_tone(tone(notice_tone));
         app.set_sync_words(vault.sync_words.as_str().into());
+        let quick_unlock = &vault.quick_unlock;
+        app.set_quick_unlock_shown(quick_unlock.shown);
+        app.set_quick_unlock_on(quick_unlock.on);
+        app.set_quick_unlock_can_switch(quick_unlock.can_switch);
+        app.set_quick_unlock_label(quick_unlock.label.as_str().into());
+        app.set_quick_unlock_tip(quick_unlock.tip.as_str().into());
         app.set_item_count(count(vault.item_count));
         app.set_vault_item_count(count(vault.vault_item_count));
         app.set_visible_count(count(vault.visible_count));

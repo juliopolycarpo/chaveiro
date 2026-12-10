@@ -1,0 +1,6 @@
+{
+  "base": "../vault",
+  "quick_unlock_unavailable": "Windows Hello is not set up on this device",
+  "dialog_ms": 1500,
+  "sync_ms": 1200
+}

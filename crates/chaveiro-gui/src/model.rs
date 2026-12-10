@@ -17,8 +17,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use chaveiro_proto::{
     DaemonStatus, ErrorCode, Event as DaemonEvent, PasswordRules, Response, SecretText, SshKey,
-    SshKeySource, SshKeyState, VaultChange, VaultFieldValue, VaultItem, VaultItemType, VaultState,
-    VaultStatus, VaultWritten, capability,
+    SshKeySource, SshKeyState, VaultChange, VaultFieldValue, VaultItem, VaultItemType,
+    VaultQuickUnlock, VaultState, VaultStatus, VaultWritten, capability,
 };
 
 use crate::activity::{ActivityFilter, ActivityLog};
@@ -33,7 +33,7 @@ use crate::login_editor::{LoginEdit, LoginEditor};
 use crate::policy_editor::{EditorPhase, PolicyEdit, PolicyEditor};
 use crate::view::{
     ActivityRowView, ConnectionView, DetailView, FieldView, FooterLine, FooterView, KeyView,
-    KeysView, Tone, TrayView, VaultScreen, VaultView, View, WritesView,
+    KeysView, QuickUnlockView, Tone, TrayView, VaultScreen, VaultView, View, WritesView,
 };
 use crate::words::{self, WriteKind};
 use crate::worker::{Event, FieldPurpose, ItemWrite, Job};
@@ -118,6 +118,19 @@ pub enum VaultAction {
     Lock,
     /// Syncing.
     Sync,
+    /// Turning quick unlock on (`true`), which waits for the daemon's dialog, or off.
+    QuickUnlock(bool),
+}
+
+/// Quick unlock on this device, as the agent last told it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum QuickUnlock {
+    /// Not read, or the last read failed.
+    Unknown,
+    /// The agent is older than quick unlock.
+    Unsupported,
+    /// The agent's answer.
+    Known(VaultQuickUnlock),
 }
 
 /// What has to happen outside the model.
@@ -304,6 +317,13 @@ pub struct AppModel {
 
     vault_action: Option<VaultAction>,
     vault_notice: Option<Notice>,
+    quick_unlock: QuickUnlock,
+    /// The vault's state when quick unlock was last asked for: it is asked again when the
+    /// vault's state differs, so a poll that changes nothing asks nothing. `None` when it
+    /// is due.
+    quick_unlock_read_under: Option<VaultState>,
+    /// A read of quick unlock is on its way.
+    quick_unlock_reading: bool,
     /// The daemon knows no email for a login: the window asks for one.
     ask_email: bool,
     keys_notice: Option<Notice>,
@@ -371,6 +391,9 @@ impl AppModel {
             totp_refreshing_since: None,
             vault_action: None,
             vault_notice: None,
+            quick_unlock: QuickUnlock::Unknown,
+            quick_unlock_read_under: None,
+            quick_unlock_reading: false,
             ask_email: false,
             keys_notice: None,
             key_unlocking: None,
@@ -480,6 +503,8 @@ impl AppModel {
                     // The agent that comes back may be another version.
                     self.writes = Writes::Unknown;
                     self.key_creation_unsupported = false;
+                    self.quick_unlock = QuickUnlock::Unknown;
+                    self.quick_unlock_read_under = None;
                     self.forget_vault();
                     self.keys.clear();
                     self.close_editor_of_a_key_gone();
@@ -536,9 +561,13 @@ impl AppModel {
                 self.activity.mark_stale();
                 self.fetch_activity_if_due()
             }
+            // A new configuration may set another age for quick unlock: read it again.
+            DaemonEvent::Reloaded => {
+                self.quick_unlock_read_under = None;
+                vec![Effect::PollNow]
+            }
             DaemonEvent::Vault { change: VaultChange::Locked | VaultChange::SyncFailed }
             | DaemonEvent::SshKeys
-            | DaemonEvent::Reloaded
             | DaemonEvent::Stopping => vec![Effect::PollNow],
             // Unlocked, replaced, or a change this window does not know: the items may
             // differ from the ones on screen.
@@ -576,12 +605,13 @@ impl AppModel {
             // The login screen asks for the email up front when there is none to use.
             self.ask_email = vault.configured_email.is_none();
         }
+        let mut effects = self.read_quick_unlock_if_due();
         let Some(vault) = vault.filter(|vault| vault.state == VaultState::Unlocked) else {
             self.forget_vault();
-            return Vec::new();
+            return effects;
         };
         self.ask_email = false;
-        let mut effects = self.check_writes_if_due();
+        effects.extend(self.check_writes_if_due());
         // Fetch the items once per unlock, and again after a sync the daemon did by itself:
         // the copy on the device is younger than the one the items came from.
         let resynced = match (vault.synced_seconds_ago, self.items_synced_seconds_ago) {
@@ -690,6 +720,8 @@ impl AppModel {
             Job::Login { .. } | Job::Unlock | Job::Lock | Job::Sync => {
                 self.vault_finished(&job, outcome, now)
             }
+            Job::FetchQuickUnlock => self.quick_unlock_read(outcome),
+            Job::SetQuickUnlock { on } => self.quick_unlock_set(on, outcome, now),
             Job::GetField { item_id, field, purpose, .. } => {
                 self.field_finished(&item_id, &field, purpose, outcome, now)
             }
@@ -728,6 +760,157 @@ impl AppModel {
             }
             Job::WriteItem { write, what } => self.write_finished(write, &what, outcome, now),
             Job::CreateSshKey { write, .. } => self.key_created(write, outcome, now),
+        }
+    }
+
+    /// Asks what quick unlock is doing when the vault's state differs from the last time it
+    /// was asked, and the agent may know quick unlock. Logged out, or without a vault,
+    /// there is nothing to show.
+    fn read_quick_unlock_if_due(&mut self) -> Vec<Effect> {
+        let state = self
+            .vault_state()
+            .filter(|state| *state != VaultState::LoggedOut && self.connection == Connection::Up);
+        let Some(state) = state else {
+            if matches!(self.quick_unlock, QuickUnlock::Known(_)) {
+                self.quick_unlock = QuickUnlock::Unknown;
+            }
+            self.quick_unlock_read_under = None;
+            return Vec::new();
+        };
+        match self.capable("vault-quick-unlock-status") {
+            Some(false) => {
+                self.quick_unlock = QuickUnlock::Unsupported;
+                return Vec::new();
+            }
+            // The agent was replaced by a newer one between two polls.
+            Some(true) if self.quick_unlock == QuickUnlock::Unsupported => {
+                self.quick_unlock = QuickUnlock::Unknown;
+                self.quick_unlock_read_under = None;
+            }
+            _ => {}
+        }
+        // A switch in flight answers with the new state itself.
+        let switching = matches!(self.vault_action, Some(VaultAction::QuickUnlock(_)));
+        if self.quick_unlock == QuickUnlock::Unsupported
+            || self.quick_unlock_reading
+            || switching
+            || self.quick_unlock_read_under == Some(state)
+        {
+            return Vec::new();
+        }
+        self.quick_unlock_reading = true;
+        self.quick_unlock_read_under = Some(state);
+        vec![Effect::Run(Job::FetchQuickUnlock)]
+    }
+
+    /// The answer to a read of quick unlock. One that failed leaves the toggle hidden until
+    /// the vault's state changes, rather than asking again at every poll.
+    fn quick_unlock_read(&mut self, outcome: Result<Response, DaemonError>) -> Vec<Effect> {
+        self.quick_unlock_reading = false;
+        self.quick_unlock = match outcome {
+            Ok(Response::VaultQuickUnlock(held)) => QuickUnlock::Known(held),
+            Err(DaemonError::Refused(refusal)) if refusal.code == ErrorCode::UnknownRequest => {
+                QuickUnlock::Unsupported
+            }
+            Ok(_) | Err(_) => QuickUnlock::Unknown,
+        };
+        // The vault may have changed while the answer was on its way.
+        self.read_quick_unlock_if_due()
+    }
+
+    /// The answer to turning quick unlock on or off: the new state, or why not.
+    fn quick_unlock_set(
+        &mut self,
+        on: bool,
+        outcome: Result<Response, DaemonError>,
+        now: Instant,
+    ) -> Vec<Effect> {
+        self.vault_action = None;
+        let (tone, text) = match outcome {
+            Ok(Response::VaultQuickUnlock(held)) => {
+                let text = match (held.enabled, held.expires_in_seconds) {
+                    (true, Some(seconds)) => format!(
+                        "Quick unlock is on. The master password is needed again in {}.",
+                        words::human_duration(seconds)
+                    ),
+                    (true, None) => "Quick unlock is on.".to_owned(),
+                    (false, _) => "Quick unlock is off.".to_owned(),
+                };
+                self.vault_notice = Some(Notice::passing(Tone::Good, text, now));
+                self.quick_unlock = QuickUnlock::Known(held);
+                self.quick_unlock_read_under = self.vault_state();
+                return Vec::new();
+            }
+            Ok(_) => (Tone::Danger, "The agent answered with something else.".to_owned()),
+            Err(error) => {
+                let tone = match &error {
+                    DaemonError::Refused(refusal) if refusal.code == ErrorCode::NotApproved => {
+                        Tone::Neutral
+                    }
+                    DaemonError::Refused(refusal) if refusal.code == ErrorCode::UnknownRequest => {
+                        self.quick_unlock = QuickUnlock::Unsupported;
+                        Tone::Caution
+                    }
+                    _ => Tone::Danger,
+                };
+                let doing = if on { "turn quick unlock on" } else { "turn quick unlock off" };
+                (tone, words::refusal_words(doing, &error))
+            }
+        };
+        self.vault_notice = Some(Notice::lasting(tone, text));
+        // Whatever the failure left is read again.
+        self.quick_unlock_read_under = None;
+        self.read_quick_unlock_if_due()
+    }
+
+    /// What a click on the quick unlock toggle turns it to; `None` when it does nothing.
+    /// Off needs no unlocked vault, nor Windows Hello: it only takes a way in away.
+    fn quick_unlock_switch_to(&self) -> Option<bool> {
+        let QuickUnlock::Known(held) = &self.quick_unlock else { return None };
+        let state = self.vault_state()?;
+        if self.connection != Connection::Up
+            || self.vault_action.is_some()
+            || state == VaultState::LoggedOut
+        {
+            return None;
+        }
+        if held.enabled {
+            return Some(false);
+        }
+        (held.unavailable.is_none() && state == VaultState::Unlocked).then_some(true)
+    }
+
+    /// Turns quick unlock on, through the agent's dialog, or off.
+    pub fn switch_quick_unlock(&mut self) -> Vec<Effect> {
+        let Some(on) = self.quick_unlock_switch_to() else { return Vec::new() };
+        self.start_vault_action(VaultAction::QuickUnlock(on), Job::SetQuickUnlock { on })
+    }
+
+    /// Whether the next unlock goes through Windows Hello, as far as the agent said.
+    fn unlocks_with_windows_hello(&self) -> bool {
+        matches!(
+            &self.quick_unlock,
+            QuickUnlock::Known(held) if held.enabled
+                && held.unusable.is_none()
+                && held.unavailable.is_none()
+                && !held.needs_password_first
+        )
+    }
+
+    fn quick_unlock_view(&self) -> QuickUnlockView {
+        let QuickUnlock::Known(held) = &self.quick_unlock else {
+            return QuickUnlockView::default();
+        };
+        let state = self.vault_state().filter(|_| self.connection == Connection::Up);
+        let Some(state) = state.filter(|state| *state != VaultState::LoggedOut) else {
+            return QuickUnlockView::default();
+        };
+        QuickUnlockView {
+            shown: true,
+            on: held.enabled,
+            can_switch: self.quick_unlock_switch_to().is_some(),
+            label: if held.enabled { "Quick unlock: on" } else { "Quick unlock: off" }.to_owned(),
+            tip: words::quick_unlock_words(held, state == VaultState::Unlocked),
         }
     }
 
@@ -2561,6 +2744,10 @@ impl AppModel {
                     |reason| format!("{reason}. The agent asks for the master password in its own dialog."),
                 ),
             ),
+            VaultScreen::Locked if self.unlocks_with_windows_hello() => (
+                "The vault is locked".to_owned(),
+                "The agent asks for Windows Hello in its own dialog, or for the master password; this window never sees it.".to_owned(),
+            ),
             VaultScreen::Locked => (
                 "The vault is locked".to_owned(),
                 "The agent asks for the master password in its own dialog; this window never sees it.".to_owned(),
@@ -2568,11 +2755,18 @@ impl AppModel {
             _ => (String::new(), String::new()),
         };
         let busy_text = match self.vault_action {
+            Some(VaultAction::Unlock) if self.unlocks_with_windows_hello() => {
+                "Confirm with Windows Hello in the chaveiro dialog."
+            }
             Some(VaultAction::Login | VaultAction::Unlock) => {
                 "Type the master password in the chaveiro dialog."
             }
             Some(VaultAction::Sync) => "Syncing with the server…",
             Some(VaultAction::Lock) => "Locking…",
+            Some(VaultAction::QuickUnlock(true)) => {
+                "Type the master password in the chaveiro dialog, then confirm with Windows Hello."
+            }
+            Some(VaultAction::QuickUnlock(false)) => "Turning quick unlock off…",
             None => "",
         };
         let empty_text = if let Some(trash) = &self.trash {
@@ -2662,6 +2856,7 @@ impl AppModel {
             writes: self.writes_view(),
             editor: self.login_editor.as_ref().map(LoginEditor::view),
             item_editor: self.item_editor.as_ref().map(ItemEditor::view),
+            quick_unlock: self.quick_unlock_view(),
         }
     }
 

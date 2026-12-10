@@ -461,8 +461,9 @@ fn row_of(entry: &Entry, now_unix: u64, offsets: &dyn UtcOffsets) -> ActivityRow
     let purpose = match event.action {
         // A reveal names its field in the title, and the rest have no purpose.
         AuditAction::Sign => words::purpose_words(event.purpose.as_deref(), event.host.as_deref()),
-        // What a policy edit changed: `gate confirm → none`.
-        AuditAction::Policy => event.purpose.clone(),
+        // What a policy edit changed: `gate confirm → none`. Quick unlock says it in the
+        // title.
+        AuditAction::Policy if words::quick_unlock_turned(event).is_none() => event.purpose.clone(),
         _ => None,
     };
     let origin = event.origin.as_deref().map(words::origin_words);
@@ -550,7 +551,9 @@ fn detail_of(entry: &Entry, now_unix: u64, offsets: &dyn UtcOffsets) -> Activity
         reason.filter(|raw| words::reason_words(raw) != *raw).unwrap_or_default().to_owned(),
         false,
     );
+    let quick_unlock = words::quick_unlock_turned(event).is_some();
     let subject_label = match event.action {
+        AuditAction::Policy if quick_unlock => "Account",
         AuditAction::Sign | AuditAction::Policy => "Key",
         AuditAction::Reveal => "Item",
         _ => "Subject",
@@ -566,7 +569,7 @@ fn detail_of(entry: &Entry, now_unix: u64, offsets: &dyn UtcOffsets) -> Activity
             field.unwrap_or_default().to_owned(),
             false,
         );
-    } else {
+    } else if !quick_unlock {
         let label = if event.action == AuditAction::Policy { "Changes" } else { "For" };
         fact(label, event.purpose.clone().unwrap_or_default(), String::new(), false);
     }

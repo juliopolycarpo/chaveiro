@@ -183,6 +183,13 @@ export global App {
     in property <string> notice;
     in property <Tone> notice-tone;
     in property <string> sync-words;
+    // The quick unlock toggle: shown, on, whether a click switches it, its words, and what
+    // a hover over it says (what a click does, or why it does nothing).
+    in property <bool> quick-unlock-shown;
+    in property <bool> quick-unlock-on;
+    in property <bool> quick-unlock-can-switch;
+    in property <string> quick-unlock-label;
+    in property <string> quick-unlock-tip;
     in property <int> item-count;
     // The vault's own count for the sidebar: item-count is the trash's while it is shown.
     in property <int> vault-item-count;
@@ -362,6 +369,8 @@ export global Actions {
     callback unlock();
     callback lock();
     callback sync();
+    // Turns quick unlock the other way: on through the agent's dialog, or off.
+    callback switch-quick-unlock();
     // The field at an index of the selected item: reveal (true) or copy (false).
     callback field(int, bool);
     callback copy-named(string);

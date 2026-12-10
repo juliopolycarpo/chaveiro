@@ -33,6 +33,10 @@
 //! `vault-trashed`, and passwords come from `chaveiro-passgen`, the agent's generator. The
 //! scenario names the items the account would not write and the edits the server takes for
 //! a conflict, so those answers can be seen.
+//!
+//! Quick unlock is off and available unless the scenario says otherwise, whatever system
+//! the fixture runs on; turning it on waits for the dialog, as an unlock does. An agent
+//! older than events or than item types does not know its requests.
 
 use std::collections::HashMap;
 use std::fs;
@@ -49,8 +53,8 @@ use chaveiro_proto::{
     VaultChange, VaultCustomField, VaultFieldKind, VaultFieldSummary, VaultFieldValue,
     VaultIdentity, VaultIdentityChanges, VaultIdentityFields, VaultItem, VaultItemType,
     VaultListedCard, VaultListedIdentity, VaultLogin, VaultLoginChanges, VaultLoginMethod,
-    VaultNewSshKey, VaultNote, VaultNoteChanges, VaultSshKeyCreated, VaultSshKeyPolicy, VaultState,
-    VaultStatus, VaultWritten, parse_rfc3339_utc, rfc3339_utc,
+    VaultNewSshKey, VaultNote, VaultNoteChanges, VaultQuickUnlock, VaultSshKeyCreated,
+    VaultSshKeyPolicy, VaultState, VaultStatus, VaultWritten, parse_rfc3339_utc, rfc3339_utc,
 };
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
@@ -109,9 +113,24 @@ pub struct Scenario {
     pub write_conflicts: Vec<String>,
     /// Behave as an agent older than the writes of notes, cards and identities and than
     /// the trash: its status lists none of their requests, it answers them as unknown,
-    /// and it edits and trashes logins and SSH keys only.
+    /// and it edits and trashes logins and SSH keys only. It is older than quick unlock
+    /// too, as is an agent older than events.
     pub without_item_types: bool,
+    /// Quick unlock is on when the scenario opens: the vault unlocks with Windows Hello.
+    pub quick_unlock: bool,
+    /// Why quick unlock cannot run on this device, as the agent says it; it can when
+    /// absent, whatever system the fixture runs on.
+    pub quick_unlock_unavailable: Option<String>,
+    /// The user closes the dialog that turns quick unlock on without finishing it.
+    pub deny_quick_unlock: bool,
 }
+
+/// The requests of quick unlock, which an agent older than them does not know.
+const QUICK_UNLOCK_REQUESTS: [&str; 3] =
+    ["vault-quick-unlock-status", "vault-quick-unlock-enable", "vault-quick-unlock-disable"];
+
+/// `quick_unlock_max_age` of the fixtures' configuration: the default, 14 days.
+const QUICK_UNLOCK_MAX_AGE: Duration = Duration::from_secs(14 * 86_400);
 
 /// The requests an agent of [`Scenario::without_item_types`] does not know.
 const ITEM_TYPE_REQUESTS: [&str; 8] = [
@@ -152,6 +171,10 @@ struct FixtureState {
     started: Instant,
     /// The open subscriptions. One whose receiving end is gone is dropped at the next event.
     subscribers: Vec<Sender<Event>>,
+    /// Quick unlock as the session turned it; `None` while it is as the scenario says.
+    quick_unlock_on: Option<bool>,
+    /// When the master password was last typed, from which quick unlock counts its age.
+    password_typed_at: Instant,
 }
 
 /// A daemon that answers from a scenario directory. See the [module documentation](self).
@@ -504,6 +527,8 @@ impl FixtureDaemon {
                 synced_at,
                 started,
                 subscribers: Vec::new(),
+                quick_unlock_on: None,
+                password_typed_at: now,
             }),
         })
     }
@@ -593,18 +618,107 @@ impl FixtureDaemon {
         let vault = self.require_state(VaultState::Locked, "unlock")?;
         if vault.state == VaultState::Locked {
             self.answer_dialog();
+            // The dialog runs Windows Hello when quick unlock can; else the password counts
+            // as typed again.
+            let windows_hello =
+                self.quick_unlock_on() && self.scenario.quick_unlock_unavailable.is_none();
+            if !windows_hello {
+                self.state().password_typed_at = Instant::now();
+            }
             self.set_vault(|vault, synced_at| {
                 vault.state = VaultState::Unlocked;
                 *synced_at = Some(Instant::now());
             });
             self.publish_vault(VaultChange::Unlocked);
+            let approval = if windows_hello { "quick-unlock" } else { "master-password" };
             self.record_audit(AuditEvent {
                 subject: vault.account,
-                approval: Some("master-password".to_owned()),
+                approval: Some(approval.to_owned()),
                 ..AuditEvent::new(AuditAction::Unlock, AuditOutcome::Allowed)
             });
         }
         self.vault_status().map(Response::Vault)
+    }
+
+    /// Whether quick unlock is on: as the session turned it, else as the scenario says.
+    fn quick_unlock_on(&self) -> bool {
+        self.state().quick_unlock_on.unwrap_or(self.scenario.quick_unlock)
+    }
+
+    /// An agent older than quick unlock: one older than events or than item types.
+    const fn older_than_quick_unlock(&self) -> bool {
+        self.scenario.without_events || self.scenario.without_item_types
+    }
+
+    /// The answer to `vault-quick-unlock-status`, and to a switch that went through.
+    fn quick_unlock_status(&self) -> Result<Response, DaemonError> {
+        self.vault_status()?;
+        let enabled = self.quick_unlock_on();
+        let max_age = QUICK_UNLOCK_MAX_AGE.as_secs();
+        let typed_ago = self.state().password_typed_at.elapsed().as_secs();
+        Ok(Response::VaultQuickUnlock(VaultQuickUnlock {
+            enabled,
+            unusable: None,
+            unavailable: self.scenario.quick_unlock_unavailable.clone(),
+            expires_in_seconds: enabled.then(|| max_age.saturating_sub(typed_ago)),
+            needs_password_first: false,
+            max_age_seconds: max_age,
+            warning: chaveiro_core::quick_unlock::warning(QUICK_UNLOCK_MAX_AGE).into(),
+        }))
+    }
+
+    /// Turns quick unlock on as the agent does: an unlocked vault, Windows Hello ready, and
+    /// the dialog, which takes the master password and then Windows Hello, answered.
+    fn enable_quick_unlock(&self) -> Result<Response, DaemonError> {
+        let vault = self.require_state(VaultState::Unlocked, "turn quick unlock on")?;
+        if let Some(reason) = &self.scenario.quick_unlock_unavailable {
+            return Err(refusal(
+                ErrorCode::Failed,
+                format!("(quick unlock): expected Windows Hello ready to use | received: {reason}"),
+            ));
+        }
+        self.answer_dialog();
+        let turned = |outcome| AuditEvent {
+            subject: vault.account.clone(),
+            purpose: Some("quick-unlock on".to_owned()),
+            ..AuditEvent::new(AuditAction::Policy, outcome)
+        };
+        if self.scenario.deny_quick_unlock {
+            self.record_audit(AuditEvent {
+                reason: Some("user-denied".to_owned()),
+                ..turned(AuditOutcome::Denied)
+            });
+            return Err(refusal_for(
+                ErrorCode::NotApproved,
+                "user-denied",
+                "(turn quick unlock on): expected the master password and Windows Hello in the \
+                 dialog | received: the dialog was denied",
+            ));
+        }
+        {
+            let mut state = self.state();
+            state.quick_unlock_on = Some(true);
+            state.password_typed_at = Instant::now();
+        }
+        self.record_audit(AuditEvent {
+            approval: Some("master-password".to_owned()),
+            ..turned(AuditOutcome::Allowed)
+        });
+        self.quick_unlock_status()
+    }
+
+    /// Turns quick unlock off, without a dialog; logged out, there is nothing to turn off.
+    fn disable_quick_unlock(&self) -> Result<Response, DaemonError> {
+        let vault = self.vault_status()?;
+        if vault.state != VaultState::LoggedOut && self.quick_unlock_on() {
+            self.state().quick_unlock_on = Some(false);
+            self.record_audit(AuditEvent {
+                subject: vault.account,
+                purpose: Some("quick-unlock off".to_owned()),
+                ..AuditEvent::new(AuditAction::Policy, AuditOutcome::Allowed)
+            });
+        }
+        self.quick_unlock_status()
     }
 
     /// The newest `limit` records of the log, oldest first, as the agent answers.
@@ -1074,7 +1188,10 @@ impl FixtureDaemon {
         } else if status.capabilities.is_none() {
             let mut listed = chaveiro_proto::capabilities();
             if self.scenario.without_item_types {
-                listed.retain(|name| !ITEM_TYPE_REQUESTS.contains(&name.as_str()));
+                listed.retain(|name| {
+                    !ITEM_TYPE_REQUESTS.contains(&name.as_str())
+                        && !QUICK_UNLOCK_REQUESTS.contains(&name.as_str())
+                });
             }
             status.capabilities = Some(listed);
         }
@@ -2443,16 +2560,22 @@ impl FixtureDaemon {
                 self.vault_status().map(Response::Vault)
             }
             Request::VaultSync => self.sync(),
-            // As a daemon from before quick unlock.
             Request::VaultQuickUnlockStatus
             | Request::VaultQuickUnlockEnable
-            | Request::VaultQuickUnlockDisable => Err(refusal(
-                ErrorCode::UnknownRequest,
-                format!(
-                    "(request): expected a request this daemon knows | received: {:?}",
-                    request.name()
-                ),
-            )),
+            | Request::VaultQuickUnlockDisable
+                if self.older_than_quick_unlock() =>
+            {
+                Err(refusal(
+                    ErrorCode::UnknownRequest,
+                    format!(
+                        "(request): expected a request this daemon knows | received: {:?}",
+                        request.name()
+                    ),
+                ))
+            }
+            Request::VaultQuickUnlockStatus => self.quick_unlock_status(),
+            Request::VaultQuickUnlockEnable => self.enable_quick_unlock(),
+            Request::VaultQuickUnlockDisable => self.disable_quick_unlock(),
             Request::VaultItems { search, .. } => self.items(search.as_deref(), false),
             Request::VaultGet { item, field, prompt } => self.field(item, field, *prompt),
             Request::Stop => {
@@ -3764,5 +3887,145 @@ mod tests {
         assert_eq!(typed_subtitle(VaultItemType::SecureNote, &values), None);
         assert_eq!(kind_words(VaultItemType::Identity), "an identity");
         assert!(edited(VaultItemType::Card, true) && !edited(VaultItemType::Card, false));
+    }
+
+    fn quick_unlock_of(outcome: Result<Response, DaemonError>) -> VaultQuickUnlock {
+        match outcome {
+            Ok(Response::VaultQuickUnlock(held)) => held,
+            other => panic!("(quick unlock): expected its state | received: {other:?}"),
+        }
+    }
+
+    /// The purpose, approval and outcome of the newest record.
+    fn newest_record(daemon: &FixtureDaemon) -> (Option<String>, Option<String>, AuditOutcome) {
+        let record = tail(daemon, 1).pop().unwrap_or_else(|| panic!("(audit): expected a record"));
+        (record.event.purpose, record.event.approval, record.event.outcome)
+    }
+
+    #[test]
+    fn quick_unlock_turns_on_through_the_dialog_and_off_without_one_and_is_logged() {
+        let daemon = quick(Scenario::default());
+        let off = quick_unlock_of(daemon.call(&Request::VaultQuickUnlockStatus));
+        assert_eq!(
+            (off.enabled, off.unavailable.clone(), off.expires_in_seconds),
+            (false, None, None),
+            "(fresh vault fixture): expected quick unlock off and available"
+        );
+        assert_eq!(off.warning.len(), 3, "(status): expected the agent's warning lines");
+
+        let on = quick_unlock_of(daemon.call(&Request::VaultQuickUnlockEnable));
+        assert!(
+            on.enabled && on.expires_in_seconds.is_some_and(|left| left > 13 * 86_400),
+            "(enabled): expected it on for about 14 days | received: {on:?}"
+        );
+        assert_eq!(
+            newest_record(&daemon),
+            (Some("quick-unlock on".into()), Some("master-password".into()), AuditOutcome::Allowed)
+        );
+        let off = quick_unlock_of(daemon.call(&Request::VaultQuickUnlockDisable));
+        assert!(!off.enabled, "(disabled): expected it off");
+        assert_eq!(
+            newest_record(&daemon),
+            (Some("quick-unlock off".into()), None, AuditOutcome::Allowed)
+        );
+        // Off again is no change, and no record.
+        let records = tail(&daemon, 10_000).len();
+        daemon.call(&Request::VaultQuickUnlockDisable).unwrap();
+        assert_eq!(tail(&daemon, 10_000).len(), records, "(disabled twice): expected one record");
+
+        // Locked, it cannot be turned on, and it can be turned off.
+        daemon.call(&Request::VaultQuickUnlockEnable).unwrap();
+        daemon.call(&Request::VaultLock).unwrap();
+        let refusal = refusal_of(daemon.call(&Request::VaultQuickUnlockEnable));
+        assert_eq!(refusal.code, ErrorCode::VaultLocked, "(enable while locked)");
+        assert!(!quick_unlock_of(daemon.call(&Request::VaultQuickUnlockDisable)).enabled);
+    }
+
+    #[test]
+    fn quick_unlock_is_refused_where_it_cannot_run_or_the_dialog_is_denied() {
+        let reason = "Windows Hello is not set up on this device";
+        let unavailable = quick(Scenario {
+            quick_unlock_unavailable: Some(reason.into()),
+            ..Scenario::default()
+        });
+        let held = quick_unlock_of(unavailable.call(&Request::VaultQuickUnlockStatus));
+        assert_eq!(held.unavailable.as_deref(), Some(reason));
+        let refusal = refusal_of(unavailable.call(&Request::VaultQuickUnlockEnable));
+        assert_eq!(
+            (refusal.code, refusal.message.as_str()),
+            (
+                ErrorCode::Failed,
+                "(quick unlock): expected Windows Hello ready to use | received: Windows Hello is \
+                 not set up on this device"
+            )
+        );
+
+        let denied = quick(Scenario { deny_quick_unlock: true, ..Scenario::default() });
+        let refusal = refusal_of(denied.call(&Request::VaultQuickUnlockEnable));
+        assert_eq!(
+            (refusal.code, refusal.reason.as_deref()),
+            (ErrorCode::NotApproved, Some("user-denied"))
+        );
+        assert_eq!(
+            newest_record(&denied),
+            (Some("quick-unlock on".into()), None, AuditOutcome::Denied)
+        );
+        assert!(!quick_unlock_of(denied.call(&Request::VaultQuickUnlockStatus)).enabled);
+    }
+
+    #[test]
+    fn a_vault_with_quick_unlock_on_unlocks_with_windows_hello() {
+        let daemon = open("quick-unlock");
+        let daemon = FixtureDaemon {
+            scenario: Scenario { dialog_ms: 0, ..daemon.scenario.clone() },
+            ..daemon
+        };
+        assert!(quick_unlock_of(daemon.call(&Request::VaultQuickUnlockStatus)).enabled);
+        daemon.call(&Request::VaultUnlock).unwrap();
+        assert_eq!(newest_record(&daemon).1.as_deref(), Some("quick-unlock"), "(quick unlock on)");
+
+        // Where Windows Hello cannot run, the master password unlocks.
+        let mut scenario = daemon.scenario.clone();
+        scenario.quick_unlock_unavailable = Some("a remote desktop session".into());
+        let unavailable = FixtureDaemon { scenario, ..open("quick-unlock") };
+        unavailable.call(&Request::VaultUnlock).unwrap();
+        assert_eq!(
+            newest_record(&unavailable).1.as_deref(),
+            Some("master-password"),
+            "(quick unlock on, Windows Hello unavailable)"
+        );
+    }
+
+    #[test]
+    fn an_agent_older_than_quick_unlock_does_not_know_its_requests() {
+        let requests = [
+            Request::VaultQuickUnlockStatus,
+            Request::VaultQuickUnlockEnable,
+            Request::VaultQuickUnlockDisable,
+        ];
+        for name in ["old-agent", "old-item-types"] {
+            let old = open(name);
+            for request in &requests {
+                assert_eq!(
+                    refusal_of(old.call(request)).code,
+                    ErrorCode::UnknownRequest,
+                    "(fixture {name}, {})",
+                    request.name()
+                );
+            }
+            let Response::Status(status) = old.status() else {
+                panic!("(fixture {name}): expected a status");
+            };
+            let listed = status.capabilities.unwrap_or_default();
+            assert!(
+                !listed.iter().any(|listed| QUICK_UNLOCK_REQUESTS.contains(&listed.as_str())),
+                "(fixture {name}): expected no quick unlock request listed | received: {listed:?}"
+            );
+        }
+        assert_eq!(
+            QUICK_UNLOCK_REQUESTS,
+            requests.map(|request| request.name()),
+            "(QUICK_UNLOCK_REQUESTS): expected the names of the three requests"
+        );
     }
 }

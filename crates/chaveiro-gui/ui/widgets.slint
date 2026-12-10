@@ -35,6 +35,7 @@ export global Icons {
     out property <image> restore: @image-url("icons/restore.svg");
     out property <image> arrow-up: @image-url("icons/arrow-up.svg");
     out property <image> arrow-down: @image-url("icons/arrow-down.svg");
+    out property <image> fingerprint: @image-url("icons/fingerprint.svg");
 
     // The icon of an item kind.
     public pure function of-kind(kind: Kind) -> image {
@@ -87,6 +88,12 @@ export component FlatButton inherits Rectangle {
     // What a screen reader says instead of the label, for a button whose label repeats on
     // every line of a list and means something only beside what it sits on.
     in property <string> spoken;
+    // What a hover over the button says, labelled or not, and what a screen reader adds
+    // after its name: for a button whose label leaves out why it is off.
+    in property <string> tip;
+    // A button that turns something on and off, and whether it is on, for a screen reader.
+    in property <bool> toggle;
+    in property <bool> on;
     callback clicked();
 
     height: 30px;
@@ -99,6 +106,9 @@ export component FlatButton inherits Rectangle {
     animate background { duration: 120ms; }
     accessible-role: button;
     accessible-label: root.spoken != "" ? root.spoken : root.label;
+    accessible-description: root.tip;
+    accessible-checkable: root.toggle;
+    accessible-checked: root.toggle && root.on;
     accessible-enabled: root.enabled;
     accessible-action-default => {
         if (root.enabled) {
@@ -165,9 +175,13 @@ export component FlatButton inherits Rectangle {
     // A button of an icon alone says what it does on hover, after a short delay (Slint's
     // own, 500 ms). The hint never takes the pointer, so it cannot stick under it, and
     // Slint runs its timer only while the pointer is over the button. A disabled button
-    // still names itself: it is the one a reader wonders about.
-    if !root.show-label && root.label != "": Tooltip {
+    // still names itself: it is the one a reader wonders about. A tip, when there is one,
+    // says more than the name, and wraps at 300 px rather than run across the window: the
+    // hint's width comes from the words' unwrapped width, never from their own width.
+    if root.tip != "" || (!root.show-label && root.label != ""): Tooltip {
         Rectangle {
+            width: min(hint.preferred-width, 300px) + 16px;
+            height: hint.preferred-height + 8px;
             background: Theme.raised;
             border-radius: 6px;
             border-width: 1px;
@@ -175,18 +189,16 @@ export component FlatButton inherits Rectangle {
             drop-shadow-blur: 8px;
             drop-shadow-color: Theme.shadow;
 
-            HorizontalLayout {
-                padding-left: 8px;
-                padding-right: 8px;
-                padding-top: 4px;
-                padding-bottom: 4px;
-
-                Text {
-                    text: root.label;
-                    color: Theme.text;
-                    font-size: Theme.caption;
-                    vertical-alignment: center;
-                }
+            hint := Text {
+                x: 8px;
+                y: 4px;
+                width: parent.width - 16px;
+                height: parent.height - 8px;
+                text: root.tip != "" ? root.tip : root.label;
+                color: Theme.text;
+                font-size: Theme.caption;
+                vertical-alignment: center;
+                wrap: word-wrap;
             }
         }
     }

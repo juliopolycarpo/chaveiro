@@ -55,6 +55,13 @@ pub enum Job {
     Lock,
     /// Brings the vault from the server.
     Sync,
+    /// What quick unlock is doing on this device; the daemon asks nothing.
+    FetchQuickUnlock,
+    /// Turns quick unlock on, in the daemon's dialog, or off, without one.
+    SetQuickUnlock {
+        /// On rather than off.
+        on: bool,
+    },
     /// One field of one item.
     GetField {
         /// The item's full id.
@@ -290,6 +297,9 @@ impl Job {
             Self::Unlock => Request::VaultUnlock,
             Self::Lock => Request::VaultLock,
             Self::Sync => Request::VaultSync,
+            Self::FetchQuickUnlock => Request::VaultQuickUnlockStatus,
+            Self::SetQuickUnlock { on: true } => Request::VaultQuickUnlockEnable,
+            Self::SetQuickUnlock { on: false } => Request::VaultQuickUnlockDisable,
             Self::GetField { item_id, field, prompt, .. } => {
                 Request::VaultGet { item: item_id.clone(), field: field.clone(), prompt: *prompt }
             }
@@ -1241,6 +1251,9 @@ mod tests {
             (Job::Unlock, "vault-unlock"),
             (Job::Lock, "vault-lock"),
             (Job::Sync, "vault-sync"),
+            (Job::FetchQuickUnlock, "vault-quick-unlock-status"),
+            (Job::SetQuickUnlock { on: true }, "vault-quick-unlock-enable"),
+            (Job::SetQuickUnlock { on: false }, "vault-quick-unlock-disable"),
             (
                 Job::GetField {
                     item_id: "1".into(),

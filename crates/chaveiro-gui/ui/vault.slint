@@ -557,8 +557,34 @@ export component ListFooterProbe inherits Window {
     }
 }
 
+// The quick unlock toggle: its state in the label, and in the hover hint what a click does
+// or why it does nothing. Icon alone, the hint carries the state too.
+component QuickUnlockToggle inherits FlatButton {
+    icon: Icons.fingerprint;
+    label: App.quick-unlock-label;
+    tip: self.show-label ? App.quick-unlock-tip : App.quick-unlock-label + ". " + App.quick-unlock-tip;
+    toggle: true;
+    on: App.quick-unlock-on;
+    emphasized: App.quick-unlock-on;
+    enabled: App.quick-unlock-can-switch;
+    clicked => {
+        Actions.switch-quick-unlock();
+    }
+}
+
+// The quick unlock toggle alone in a window, at its top left, for the tests that hover it.
+export component QuickUnlockToggleProbe inherits Window {
+    in property <bool> show-label: true;
+    QuickUnlockToggle {
+        x: 0;
+        y: 0;
+        show-label: root.show-label;
+    }
+}
+
 component UnlockedVault inherits VerticalLayout {
     in property <length> list-width;
+    in property <length> pane-width;
     property <int> search-requests: UiState.search-requests;
     property <int> new-menu-requests: UiState.new-menu-requests;
     property <int> selected-row: App.selected-row;
@@ -845,6 +871,15 @@ component UnlockedVault inherits VerticalLayout {
             }
         }
 
+        // The icon alone, its words in the hover hint, unless the pane has room for them
+        // beside everything else: the toolbar would otherwise push the pane past the window.
+        if App.quick-unlock-shown: VerticalLayout {
+            alignment: center;
+            QuickUnlockToggle {
+                show-label: root.pane-width >= 960px;
+            }
+        }
+
         VerticalLayout {
             alignment: center;
             FlatButton {
@@ -954,11 +989,14 @@ export component VaultPane inherits Rectangle {
     // The width of the item list. Set from the window's width, not the pane's, which the
     // list's width would feed back into.
     in property <length> list-width: 320px;
+    // The pane's width, set from the window's for the same reason.
+    in property <length> pane-width: 800px;
     // What the email field holds, for the Log in button: the field may not exist.
     property <string> typed-email;
 
     if App.screen == Screen.unlocked: UnlockedVault {
         list-width: root.list-width;
+        pane-width: root.pane-width;
     }
 
     if App.screen == Screen.loading || App.screen == Screen.connecting: VerticalLayout {
@@ -1015,6 +1053,12 @@ export component VaultPane inherits Rectangle {
             font-size: Theme.secondary;
             horizontal-alignment: center;
             wrap: word-wrap;
+        }
+
+        // Locked, it can only be turned off; its hint says how to turn it on.
+        if App.quick-unlock-shown: HorizontalLayout {
+            alignment: center;
+            QuickUnlockToggle { }
         }
     }
 

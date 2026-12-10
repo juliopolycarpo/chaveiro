@@ -222,6 +222,24 @@ pub struct VaultView {
     pub editor: Option<LoginEditorView>,
     /// The form of a note, a card or an identity, when it is open, in the same place.
     pub item_editor: Option<ItemEditorView>,
+    /// The quick unlock toggle of the locked screen and of the toolbar.
+    pub quick_unlock: QuickUnlockView,
+}
+
+/// The toggle that turns quick unlock on and off.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct QuickUnlockView {
+    /// The toggle shows: the agent knows quick unlock, and an account is on the device.
+    pub shown: bool,
+    /// Quick unlock is on.
+    pub on: bool,
+    /// A click turns it the other way now.
+    pub can_switch: bool,
+    /// Its words: "Quick unlock: on".
+    pub label: String,
+    /// What a hover over it says, and a screen reader after the label: what a click does,
+    /// or why it does nothing.
+    pub tip: String,
 }
 
 /// The buttons that write to the vault, and why one is off.

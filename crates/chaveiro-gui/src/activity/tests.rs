@@ -295,6 +295,32 @@ fn a_row_reads_as_a_title_an_outcome_a_reason_and_who_asked() {
 }
 
 #[test]
+fn quick_unlock_turned_on_names_the_account_and_says_the_change_in_its_title_only() {
+    let turned_on = AuditEvent {
+        subject: Some("ana@example.com".to_owned()),
+        purpose: Some("quick-unlock on".to_owned()),
+        approval: Some("master-password".to_owned()),
+        origin: Some("local".to_owned()),
+        ..AuditEvent::new(AuditAction::Policy, AuditOutcome::Allowed)
+    };
+    let mut log = loaded(vec![record(BASE, turned_on)]);
+    let row = log.rows(BASE + 5).remove(0);
+    assert_eq!(
+        (row.title.as_str(), row.how.as_str(), row.context.as_str()),
+        ("Turn quick unlock on", "Master password typed in the dialog", "Local"),
+        "(quick unlock row): expected the title, the approval and no raw purpose in the context"
+    );
+    log.open_detail();
+    let detail = log.view(BASE + 5).detail.unwrap();
+    let labels: Vec<&str> = detail.facts.iter().map(|fact| fact.label.as_str()).collect();
+    assert_eq!(
+        labels,
+        ["When", "Result", "Approval", "Account", "From"],
+        "(facts of quick unlock turned on): expected the account, and no key or changes"
+    );
+}
+
+#[test]
 fn a_denied_or_failed_record_is_amber_and_a_refused_one_red() {
     for (outcome, tone) in [
         (AuditOutcome::Allowed, Tone::Neutral),

@@ -5,7 +5,7 @@
 
 use chaveiro_proto::{
     AuditAction, AuditEvent, AuditOutcome, ControlError, ErrorCode, SshKey, SshKeySource,
-    SshKeyState, VaultItemType, local_time_words, utc_time_words,
+    SshKeyState, VaultItemType, VaultQuickUnlock, local_time_words, utc_time_words,
 };
 
 use crate::daemon::DaemonError;
@@ -99,6 +99,67 @@ pub fn policy_words(key: &SshKey) -> String {
 #[must_use]
 pub fn origins_words(key: &SshKey) -> String {
     if key.policy.origins.is_empty() { "nowhere".to_owned() } else { key.policy.origins.join(", ") }
+}
+
+/// What the quick unlock toggle does, or why it does nothing, for its hover hint: `held`
+/// as the agent reports it, with the vault `unlocked` or not.
+#[must_use]
+pub fn quick_unlock_words(held: &VaultQuickUnlock, unlocked: bool) -> String {
+    const TURNS_OFF: &str = "A click turns quick unlock off.";
+    let unavailable = held.unavailable.as_deref().map(plain_reason);
+    if !held.enabled {
+        return match (unavailable, unlocked) {
+            (Some(reason), _) => format!("Quick unlock cannot be turned on here: {reason}."),
+            (None, false) => "Unlock the vault to turn quick unlock on.".to_owned(),
+            (None, true) => "A click turns quick unlock on: the vault then unlocks with Windows \
+                 Hello. The agent's dialog asks for the master password first."
+                .to_owned(),
+        };
+    }
+    if let Some(reason) = unavailable {
+        return format!("Windows Hello cannot run here: {reason}. {TURNS_OFF}");
+    }
+    if let Some(reason) = held.unusable.as_deref().map(plain_reason) {
+        return format!(
+            "Windows Hello will not unlock the vault: {reason}. The next unlock takes the master \
+             password. {TURNS_OFF}"
+        );
+    }
+    if held.needs_password_first {
+        return format!(
+            "The agent restarted: the master password unlocks the vault once, then Windows Hello \
+             does. {TURNS_OFF}"
+        );
+    }
+    match held.expires_in_seconds {
+        Some(seconds) => format!(
+            "The vault unlocks with Windows Hello; the master password is needed again in {}. \
+             {TURNS_OFF}",
+            human_duration(seconds)
+        ),
+        None => format!("The vault unlocks with Windows Hello. {TURNS_OFF}"),
+    }
+}
+
+/// A reason the agent gives, without the house form's `(subject): expected … | received: `
+/// before it and without a closing full stop, to sit inside a sentence.
+fn plain_reason(reason: &str) -> &str {
+    let received = reason.rsplit_once("| received: ").map_or(reason, |(_, received)| received);
+    received.trim().trim_end_matches('.')
+}
+
+/// Whether a record is quick unlock turned on (`Some(true)`) or off (`Some(false)`); `None`
+/// for any other record.
+#[must_use]
+pub fn quick_unlock_turned(event: &AuditEvent) -> Option<bool> {
+    if event.action != AuditAction::Policy {
+        return None;
+    }
+    match event.purpose.as_deref() {
+        Some("quick-unlock on") => Some(true),
+        Some("quick-unlock off") => Some(false),
+        _ => None,
+    }
 }
 
 /// What a refused vault action means for the person who asked, with the daemon's own
@@ -223,6 +284,7 @@ pub fn approval_words(approval: &str) -> String {
         "master-password+code" => "Master password and login code typed".to_owned(),
         "burst" => "Covered by an earlier approval".to_owned(),
         "window" => "Approved by a click in this window".to_owned(),
+        "quick-unlock" => "Confirmed with Windows Hello".to_owned(),
         other => other.to_owned(),
     }
 }
@@ -310,6 +372,13 @@ pub fn activity_title(event: &AuditEvent) -> String {
         (AuditAction::Logout, Some(account)) => format!("Log out {account}"),
         (AuditAction::Logout, None) => "Log out".to_owned(),
         (AuditAction::Mutate, _) => "Change the agent's keys".to_owned(),
+        // The subject of these is the account, not a key.
+        (AuditAction::Policy, _) if quick_unlock_turned(event) == Some(true) => {
+            "Turn quick unlock on".to_owned()
+        }
+        (AuditAction::Policy, _) if quick_unlock_turned(event) == Some(false) => {
+            "Turn quick unlock off".to_owned()
+        }
         // A loosening reload names every key it loosened, and `settings` for the rest.
         (AuditAction::Policy, Some(keys))
             if event.purpose.as_deref().is_some_and(|purpose| {
@@ -929,5 +998,156 @@ mod tests {
             Some("web1.example.com")
         );
         assert_eq!(purpose_words(None, None), None);
+    }
+
+    #[test]
+    fn quick_unlock_records_read_as_turning_it_on_or_off_and_its_unlocks_as_windows_hello() {
+        let turned = |purpose: &str, outcome| AuditEvent {
+            subject: Some("ana@example.com".into()),
+            purpose: Some(purpose.into()),
+            ..event_of(AuditAction::Policy, outcome)
+        };
+        let on = AuditEvent {
+            approval: Some("master-password".into()),
+            ..turned("quick-unlock on", AuditOutcome::Allowed)
+        };
+        assert_eq!(
+            (activity_title(&on), how_words(&on), quick_unlock_turned(&on)),
+            (
+                "Turn quick unlock on".to_owned(),
+                "Master password typed in the dialog".to_owned(),
+                Some(true)
+            ),
+            "(quick unlock turned on)"
+        );
+        let off = turned("quick-unlock off", AuditOutcome::Allowed);
+        assert_eq!(
+            (activity_title(&off), quick_unlock_turned(&off)),
+            ("Turn quick unlock off".to_owned(), Some(false)),
+            "(quick unlock turned off)"
+        );
+        let denied = AuditEvent {
+            reason: Some("user-denied".into()),
+            ..turned("quick-unlock on", AuditOutcome::Denied)
+        };
+        assert_eq!(activity_title(&denied), "Turn quick unlock on", "(denied turn on)");
+        // A key's policy edit, and a record of another action with the same purpose, are
+        // not quick unlock.
+        let edited = AuditEvent {
+            subject: Some("work".into()),
+            purpose: Some("gate confirm → none".into()),
+            ..event_of(AuditAction::Policy, AuditOutcome::Allowed)
+        };
+        assert_eq!(quick_unlock_turned(&edited), None, "(policy edit of a key)");
+        assert_eq!(activity_title(&edited), "Edit the policy of work");
+        let other = AuditEvent {
+            purpose: Some("quick-unlock on".into()),
+            ..event_of(AuditAction::Write, AuditOutcome::Allowed)
+        };
+        assert_eq!(quick_unlock_turned(&other), None, "(a write)");
+
+        let unlocked = AuditEvent {
+            subject: Some("ana@example.com".into()),
+            approval: Some("quick-unlock".into()),
+            ..event_of(AuditAction::Unlock, AuditOutcome::Allowed)
+        };
+        assert_eq!(how_words(&unlocked), "Confirmed with Windows Hello");
+        assert_eq!(approval_words("quick-unlock"), "Confirmed with Windows Hello");
+    }
+
+    fn quick_unlock_held(enabled: bool) -> VaultQuickUnlock {
+        VaultQuickUnlock {
+            enabled,
+            unusable: None,
+            unavailable: None,
+            expires_in_seconds: enabled.then_some(3 * 86_400 + 4 * 3600),
+            needs_password_first: false,
+            max_age_seconds: 14 * 86_400,
+            warning: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn the_quick_unlock_hint_says_what_a_click_does_or_why_it_does_nothing() {
+        let off = quick_unlock_held(false);
+        let on = quick_unlock_held(true);
+        let unavailable = |held: VaultQuickUnlock| VaultQuickUnlock {
+            unavailable: Some("not supported on this system yet".into()),
+            ..held
+        };
+        let cases = [
+            (
+                "off, unlocked",
+                off.clone(),
+                true,
+                "A click turns quick unlock on: the vault then unlocks with Windows Hello. The \
+                 agent's dialog asks for the master password first.",
+            ),
+            ("off, locked", off.clone(), false, "Unlock the vault to turn quick unlock on."),
+            (
+                "off, unavailable",
+                unavailable(off),
+                true,
+                "Quick unlock cannot be turned on here: not supported on this system yet.",
+            ),
+            (
+                "on",
+                on.clone(),
+                false,
+                "The vault unlocks with Windows Hello; the master password is needed again in \
+                 3d 4h. A click turns quick unlock off.",
+            ),
+            (
+                "on, unavailable",
+                unavailable(on.clone()),
+                true,
+                "Windows Hello cannot run here: not supported on this system yet. A click turns \
+                 quick unlock off.",
+            ),
+            (
+                "on, unusable in house form",
+                VaultQuickUnlock {
+                    unusable: Some(
+                        "(quick unlock): expected the password typed within 14 days | received: \
+                         typed 15 days ago."
+                            .into(),
+                    ),
+                    expires_in_seconds: None,
+                    ..on.clone()
+                },
+                false,
+                "Windows Hello will not unlock the vault: typed 15 days ago. The next unlock \
+                 takes the master password. A click turns quick unlock off.",
+            ),
+            (
+                "on, after a restart",
+                VaultQuickUnlock { needs_password_first: true, ..on.clone() },
+                false,
+                "The agent restarted: the master password unlocks the vault once, then Windows \
+                 Hello does. A click turns quick unlock off.",
+            ),
+            (
+                "on, no expiry said",
+                VaultQuickUnlock { expires_in_seconds: None, ..on },
+                true,
+                "The vault unlocks with Windows Hello. A click turns quick unlock off.",
+            ),
+        ];
+        for (what, held, unlocked, expected) in cases {
+            assert_eq!(
+                quick_unlock_words(&held, unlocked),
+                expected,
+                "(quick unlock hint, {what}): expected the sentence for that state"
+            );
+        }
+    }
+
+    #[test]
+    fn a_plain_reason_drops_the_house_form_and_the_full_stop() {
+        assert_eq!(plain_reason("(x): expected y | received: z."), "z");
+        assert_eq!(
+            plain_reason("no Windows Hello on this device"),
+            "no Windows Hello on this device"
+        );
     }
 }

@@ -8,14 +8,15 @@ import { Palette } from "std-widgets.slint";
 import { Theme } from "@chaveiro/theme.slint";
 import { Actions, App, Section, Screen, Tone } from "globals.slint";
 import { Badge, Dot, FlatButton, Icons, StatePanel, Tones } from "widgets.slint";
-import { ListFooterProbe, UiState, VaultPane } from "vault.slint";
+import { ListFooterProbe, QuickUnlockToggleProbe, UiState, VaultPane } from "vault.slint";
 import { KeysPane } from "keys.slint";
 import { ActivityPane } from "activity.slint";
 import { TrayIcon } from "tray.slint";
 import { CustomLineProbe } from "form.slint";
 
-// `CustomLineProbe` is exported for the tests that measure a custom field's row on its own.
-export { Actions, App, UiState, TrayIcon, CustomLineProbe, ListFooterProbe }
+// `CustomLineProbe` is exported for the tests that measure a custom field's row on its own,
+// `QuickUnlockToggleProbe` for those that hover the toggle.
+export { Actions, App, UiState, TrayIcon, CustomLineProbe, ListFooterProbe, QuickUnlockToggleProbe }
 
 component NavItem inherits Rectangle {
     in property <image> icon;
@@ -558,6 +559,7 @@ export component AppWindow inherits Window {
                 if !App.agent-down && App.section == Section.vault: VaultPane {
                     // A share of what is left beside the sidebar; the detail takes the rest.
                     list-width: clamp((root.width - root.sidebar-width) * 0.4, 240px, 360px);
+                    pane-width: root.width - root.sidebar-width;
                 }
 
                 keys-pane := KeysPane {

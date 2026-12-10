@@ -358,6 +358,63 @@ fn a_long_caution_list_takes_the_keyboard_on_a_normal_screen() {
     );
 }
 
+/// An unlock with Windows Hello opens on it: the password field gives way to the waiting
+/// line and the "Use master password" button, which has the keyboard, and Enter on it
+/// brings the field back. Unlock stays off while Windows Hello is up.
+#[test]
+fn an_unlock_with_windows_hello_opens_on_it_and_enter_falls_back_to_the_password() {
+    let display = HeadlessDisplay::install().unwrap_or_else(|error| panic!("{error}"));
+    let name = "vault-quick-unlock.json";
+    let (window, prompt_view) = open_armed(&display, name, view::dialog_height_limit(None))
+        .unwrap_or_else(|error| panic!("{error}"));
+    let place = format!("(request {name})");
+    let opened = (
+        window.get_hello_waiting(),
+        window.get_secret_entry_shown(),
+        window.get_approve_enabled(),
+        window.get_hello_status().to_string(),
+        window.get_keys_line_text().to_string(),
+    );
+    let expected =
+        (true, false, false, quick_unlock::WAITING.to_owned(), prompt_view.hello_keyboard_hint());
+    assert_eq!(opened, expected, "{place} as it opens: (waiting, field, unlock, status, line)");
+
+    window.on_use_password({
+        let window = window.as_weak();
+        let keys_hint = prompt_view.keyboard_hint(false);
+        move || {
+            if let Some(window) = window.upgrade() {
+                window.set_hello_waiting(false);
+                window.set_keys_hint(keys_hint.as_str().into());
+            }
+        }
+    });
+    press(&window, slint::platform::Key::Return).unwrap_or_else(|error| panic!("{error}"));
+    redraw(&display, &window).unwrap_or_else(|error| panic!("{error}"));
+    let after = (window.get_hello_waiting(), window.get_secret_entry_shown());
+    assert_eq!(after, (false, true), "{place} after Enter: expected the password field back");
+    let logged = display.take_log();
+    assert!(logged.is_empty(), "{place}: expected Slint to log nothing | received: {logged:?}");
+}
+
+/// Turning quick unlock on opens on the password field, with the warning, and no
+/// Windows Hello line until the password is typed.
+#[test]
+fn turning_quick_unlock_on_opens_on_the_password_field() {
+    let display = HeadlessDisplay::install().unwrap_or_else(|error| panic!("{error}"));
+    let name = "vault-enable-quick-unlock.json";
+    let (window, prompt_view) = open_armed(&display, name, view::dialog_height_limit(None))
+        .unwrap_or_else(|error| panic!("{error}"));
+    assert!(!prompt_view.opens_on_hello);
+    let state = (window.get_hello_waiting(), window.get_secret_entry_shown());
+    assert_eq!(state, (false, true), "(request {name}): (waiting, field) as it opens");
+    assert!(
+        window.get_warning().contains("Windows PIN also unlocks the vault"),
+        "(request {name}): expected the warning | received: {}",
+        window.get_warning()
+    );
+}
+
 /// The examples that carry a working directory, which the folder tests walk.
 const FOLDER_REQUESTS: [&str; 4] = [
     "git-signature-confirm.json",

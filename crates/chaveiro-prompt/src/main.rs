@@ -20,11 +20,17 @@ use chaveiro_platform::screen;
 use chaveiro_prompt::arguments::{self, Invocation};
 use chaveiro_prompt::attention;
 use chaveiro_prompt::grace::{self, Grace, Input};
+use chaveiro_prompt::quick_unlock::{self, Checks, HelloSystem, WindowsHello};
 use chaveiro_prompt::session::{Session, Step};
 use chaveiro_prompt::timings::{self, Timings};
 use chaveiro_prompt::view::{self, PromptView};
-use chaveiro_prompt_proto::{PROTOCOL_VERSION, PromptRequest, Verdict, read_message};
-use slint::winit_030::{EventResult, WinitWindowAccessor, winit::event::WindowEvent};
+use chaveiro_prompt_proto::{
+    PROTOCOL_VERSION, PromptRequest, QuickUnlock, QuickUnlockAnswer, QuickUnlockMode, Secret,
+    Verdict, read_message,
+};
+use slint::winit_030::winit::event::WindowEvent;
+use slint::winit_030::winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+use slint::winit_030::{EventResult, WinitWindowAccessor};
 use slint::{
     CloseRequestResponse, ComponentHandle, ModelRc, SharedString, Timer, TimerMode, VecModel,
 };
@@ -145,6 +151,7 @@ fn ask(request_file: Option<&Path>) -> Result<(), String> {
     }
     mark("position");
 
+    let opens_on_hello = prompt_view.opens_on_hello;
     let timeout = Duration::from_millis(request.timeout_ms);
     let from_daemon = request_file.is_none();
     let dialog = Arc::new(Dialog {
@@ -152,7 +159,13 @@ fn ask(request_file: Option<&Path>) -> Result<(), String> {
         session: Mutex::new(Session::new(&request, io::stdout(), from_daemon)),
         grace: Mutex::new(Grace::new(Instant::now())),
         decline_label: prompt_view.decline_label,
+        keys_hint: prompt_view.keyboard_hint(false),
         failure: Mutex::new(None),
+        hello: request.quick_unlock.clone().map(|check| HelloRun {
+            check,
+            system: Arc::new(WindowsHello),
+            checks: Mutex::new(Checks::new()),
+        }),
     });
 
     window.on_approve({
@@ -162,6 +175,10 @@ fn ask(request_file: Option<&Path>) -> Result<(), String> {
     window.on_deny({
         let dialog = Arc::clone(&dialog);
         move || dialog.deny()
+    });
+    window.on_use_password({
+        let dialog = Arc::clone(&dialog);
+        move || dialog.use_password()
     });
     window.window().on_close_requested({
         let dialog = Arc::clone(&dialog);
@@ -226,6 +243,11 @@ fn ask(request_file: Option<&Path>) -> Result<(), String> {
             if takes_keyboard {
                 // The window stays on top either way; without the keyboard it waits for a click.
                 let _ = screen::take_keyboard();
+            }
+            // After the window took the keyboard: Windows Hello's prompt is brought in front
+            // of it only from a window of this process in front.
+            if opens_on_hello {
+                dialog.start_unlock_check();
             }
         }
     });
@@ -360,6 +382,13 @@ fn show_view(window: &PromptWindow, prompt_view: &PromptView) {
     window.set_read_to_end_hint(prompt_view.read_to_end_hint().into());
     // Until the window is shown nobody knows whether the list scrolls; see `ask`.
     window.set_keys_hint(prompt_view.keyboard_hint(false).into());
+    // An unlock with Windows Hello opens on it; the first turn of the event loop starts it.
+    window.set_hello_status(quick_unlock::WAITING.into());
+    window.set_hello_waiting(prompt_view.opens_on_hello);
+    if prompt_view.opens_on_hello {
+        window.set_hello_fallback_label(quick_unlock::USE_PASSWORD.into());
+        window.set_keys_hint(prompt_view.hello_keyboard_hint().into());
+    }
     window.set_hold_hint(view::HOLD_HINT.into());
     window.set_key_hold_hint(view::KEY_HOLD_HINT.into());
 }
@@ -397,12 +426,40 @@ struct Dialog {
     grace: Mutex<Grace>,
     /// The word on the button that refuses, before the countdown is added to it.
     decline_label: &'static str,
+    /// What the line under the buttons says once the password field is up.
+    keys_hint: String,
     /// Why the prompter failed, when it did.
     failure: Mutex<Option<String>>,
+    /// The request's Windows Hello check, when it carries one.
+    hello: Option<HelloRun>,
+}
+
+/// A Windows Hello check and the runs of it so far.
+struct HelloRun {
+    check: QuickUnlock,
+    system: Arc<dyn HelloSystem>,
+    checks: Mutex<Checks>,
+}
+
+impl HelloRun {
+    fn checks(&self) -> std::sync::MutexGuard<'_, Checks> {
+        self.checks.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// The `HWND` of `window`, which Windows Hello puts its prompt over. `None` elsewhere.
+fn window_handle(window: &PromptWindow) -> Option<u64> {
+    window
+        .window()
+        .with_winit_window(|winit| match winit.window_handle().ok()?.as_raw() {
+            RawWindowHandle::Win32(handle) => u64::try_from(handle.hwnd.get()).ok(),
+            _ => None,
+        })
+        .flatten()
 }
 
 impl Dialog {
-    fn approve(&self, secret: &SharedString, burst: bool) {
+    fn approve(self: &Arc<Self>, secret: &SharedString, burst: bool) {
         let Some(window) = self.window.upgrade() else { return };
         // The window disables its approving buttons and swallows Enter during the hold, so
         // this only catches what gets past them. It cannot tell a click from a key, so it
@@ -411,9 +468,106 @@ impl Dialog {
         if !self.grace().admits(Input::ApproveByClick, Instant::now()) {
             return;
         }
+        if let Some(hello) =
+            self.hello.as_ref().filter(|hello| hello.check.mode == QuickUnlockMode::Enrol)
+        {
+            if !secret.is_empty() {
+                self.enrol(&window, hello, Secret::new(secret.as_str().to_owned()));
+            }
+            return;
+        }
         let retention_index = usize::try_from(window.get_retention_index()).unwrap_or(0);
         let step = self.session().approve(secret.as_str().to_owned(), retention_index, burst);
         self.act(step);
+    }
+
+    /// Turning quick unlock on: Windows Hello signs once the password is typed, and the two
+    /// go to the daemon together. A signature from an earlier try, whose password the daemon
+    /// refused, is used again.
+    fn enrol(self: &Arc<Self>, window: &PromptWindow, hello: &HelloRun, password: Secret) {
+        if let Some(kept) = hello.checks().kept() {
+            let step = self.session().approve_checked(password.expose().to_owned(), kept);
+            self.act(step);
+            return;
+        }
+        window.set_error(SharedString::new());
+        window.set_hello_fallback_label(SharedString::new());
+        window.set_hello_waiting(true);
+        self.run_check(window, hello, move |dialog, answer| {
+            let step = dialog.session().approve_checked(password.expose().to_owned(), answer);
+            dialog.act(step);
+        });
+    }
+
+    /// An unlock with Windows Hello: starts it as the window opens.
+    fn start_unlock_check(self: &Arc<Self>) {
+        let (Some(window), Some(hello)) = (self.window.upgrade(), self.hello.as_ref()) else {
+            return;
+        };
+        self.run_check(&window, hello, |dialog, answer| {
+            let step = dialog.session().checked(answer);
+            dialog.act(step);
+        });
+    }
+
+    /// Runs the check on a thread of its own, the window's event loop going on meanwhile,
+    /// and hands its answer to `then` on the event loop, unless the user gave up on it.
+    fn run_check(
+        self: &Arc<Self>,
+        window: &PromptWindow,
+        hello: &HelloRun,
+        then: impl FnOnce(&Self, QuickUnlockAnswer) + Send + 'static,
+    ) {
+        let (run, cancel) = hello.checks().start();
+        let owner = window_handle(window);
+        let (check, system, dialog) =
+            (hello.check.clone(), Arc::clone(&hello.system), Arc::clone(self));
+        // Shared, so a thread that fails to start leaves it here to call.
+        let then = Arc::new(Mutex::new(Some(then)));
+        let then_on_thread = Arc::clone(&then);
+        let spawned = thread::Builder::new().name("windows-hello".to_owned()).spawn(move || {
+            let answer = quick_unlock::run(system.as_ref(), &check, owner, &cancel);
+            let _ = slint::invoke_from_event_loop(move || {
+                let then = then_on_thread.lock().unwrap_or_else(PoisonError::into_inner).take();
+                if let Some(then) = then {
+                    dialog.check_ended(run, answer, then);
+                }
+            });
+        });
+        if let Err(error) = spawned {
+            let reason =
+                format!("(Windows Hello thread): expected it to start | received: {error}");
+            let then = then.lock().unwrap_or_else(PoisonError::into_inner).take();
+            if let Some(then) = then {
+                self.check_ended(run, QuickUnlockAnswer::Failed { reason }, then);
+            }
+        }
+    }
+
+    fn check_ended(
+        &self,
+        run: u64,
+        answer: QuickUnlockAnswer,
+        then: impl FnOnce(&Self, QuickUnlockAnswer),
+    ) {
+        let Some(hello) = &self.hello else { return };
+        let Some(answer) = hello.checks().finished(run, answer) else { return };
+        self.show_password_field();
+        then(self, answer);
+    }
+
+    /// The user gave up on Windows Hello: the password field takes the keyboard.
+    fn use_password(&self) {
+        if let Some(hello) = &self.hello {
+            hello.checks().abandon();
+        }
+        self.show_password_field();
+    }
+
+    fn show_password_field(&self) {
+        let Some(window) = self.window.upgrade() else { return };
+        window.set_hello_waiting(false);
+        window.set_keys_hint(self.keys_hint.as_str().into());
     }
 
     fn grace(&self) -> std::sync::MutexGuard<'_, Grace> {
@@ -438,6 +592,10 @@ impl Dialog {
     }
 
     fn deny(&self) {
+        // Closes Windows Hello's prompt with the dialog.
+        if let Some(hello) = &self.hello {
+            hello.checks().abandon();
+        }
         let step = self.session().deny();
         self.act(step);
     }

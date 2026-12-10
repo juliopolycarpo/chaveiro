@@ -167,6 +167,39 @@ component SecretEntry inherits VerticalLayout {
     }
 }
 
+// What the dialog shows while Windows Hello is up, in place of the password field: a line
+// saying so and, for an unlock, the button that gives up on it for the password.
+component HelloWaiting inherits VerticalLayout {
+    in property <string> status;
+    // Empty when there is nothing to fall back to: turning quick unlock on needs Hello.
+    in property <string> fallback-label;
+    callback fallback();
+
+    spacing: Theme.gap-tight + 2px;
+
+    Text {
+        text: root.status;
+        color: Theme.text;
+        font-size: Theme.secondary;
+        font-weight: 600;
+        accessible-role: text;
+    }
+
+    if root.fallback-label != "": HorizontalLayout {
+        alignment: start;
+        Button {
+            text: root.fallback-label;
+            // Takes the keyboard as it appears: Enter gives up on Windows Hello.
+            init => {
+                self.focus();
+            }
+            clicked => {
+                root.fallback();
+            }
+        }
+    }
+}
+
 export component PromptWindow inherits Window {
     // What is being asked, as one sentence.
     in property <string> headline;
@@ -185,6 +218,13 @@ export component PromptWindow inherits Window {
     in property <int> attempt;
     // True while the host waits for the daemon to check an answer.
     in property <bool> busy;
+    // True while Windows Hello is up: the password field gives way to hello-status, and
+    // to the hello-fallback-label button when there is one.
+    in property <bool> hello-waiting;
+    in property <string> hello-status;
+    in property <string> hello-fallback-label;
+    // The user gave up on Windows Hello for the password field.
+    callback use-password();
 
     in property <[string]> retention-choices;
     in-out property <int> retention-index;
@@ -248,7 +288,9 @@ export component PromptWindow inherits Window {
     out property <bool> deny-focused: deny-button.has-focus;
     out property <bool> list-focused: list-scope.has-focus;
     // Whether the approve button answers a click now, for the tests.
-    out property <bool> approve-enabled: !root.busy && root.approvable;
+    out property <bool> approve-enabled: !root.busy && !root.hello-waiting && root.approvable;
+    // Whether the password field is on screen, for the tests.
+    out property <bool> secret-entry-shown: root.ask-secret && !root.hello-waiting;
     // True when the last line of the list is on screen: the list is scrolled to its end and
     // the bottom of its box is inside the part of the region above the buttons shown. For
     // the tests, from the boxes' places rather than from what `report-list` tells the host.
@@ -591,7 +633,16 @@ export component PromptWindow inherits Window {
                 }
             }
 
-            if root.ask-secret: SecretEntry {
+            if root.hello-waiting: HelloWaiting {
+                vertical-stretch: 0;
+                status: root.hello-status;
+                fallback-label: root.hello-fallback-label;
+                fallback => {
+                    root.use-password();
+                }
+            }
+
+            if root.ask-secret && !root.hello-waiting: SecretEntry {
                 vertical-stretch: 0;
                 label: root.secret-label;
                 shown: root.secret-shown;
@@ -642,7 +693,7 @@ export component PromptWindow inherits Window {
 
                     if root.burst-label != "": Button {
                         text: root.burst-label;
-                        enabled: !root.busy && root.approvable;
+                        enabled: !root.busy && !root.hello-waiting && root.approvable;
                         clicked => {
                             root.submit(true);
                         }
@@ -651,7 +702,7 @@ export component PromptWindow inherits Window {
                     approve-button := Button {
                         text: root.approve-label;
                         primary: true;
-                        enabled: !root.busy && root.approvable;
+                        enabled: !root.busy && !root.hello-waiting && root.approvable;
                         clicked => {
                             root.submit(false);
                         }

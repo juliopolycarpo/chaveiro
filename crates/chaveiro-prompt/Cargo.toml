@@ -10,6 +10,8 @@ publish = false
 build = "build.rs"
 
 [dependencies]
+# The Windows Hello challenge and signature travel as base64.
+base64 = { workspace = true, features = ["alloc"] }
 chaveiro-core = { workspace = true }
 chaveiro-peercred = { workspace = true }
 chaveiro-platform = { workspace = true }

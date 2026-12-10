@@ -73,6 +73,9 @@ pub struct PromptView {
     pub decline_label: &'static str,
     /// Text of the "allow this process for a while" button, when the request offers it.
     pub burst_label: Option<String>,
+    /// True when the dialog opens on Windows Hello, with the password field behind a
+    /// button: an unlock that carries a quick unlock check.
+    pub opens_on_hello: bool,
 }
 
 impl PromptView {
@@ -108,6 +111,16 @@ impl PromptView {
     #[must_use]
     pub fn starts_on_list(&self, list_scrolls: bool, region_scrolls: bool) -> bool {
         list_scrolls && !region_scrolls && self.must_read_to_end() && self.secret_label.is_none()
+    }
+
+    /// The muted line under the buttons while Windows Hello is up: Enter presses the button
+    /// that gives up on it, the one with the keyboard.
+    #[must_use]
+    pub fn hello_keyboard_hint(&self) -> String {
+        format!(
+            "Enter to use the master password \u{b7} Esc to {}",
+            self.decline_label.to_lowercase()
+        )
     }
 
     /// The line under a list that must still be read, saying why the approving button is
@@ -300,6 +313,10 @@ pub fn describe_for_home(request: &PromptRequest, home: Option<&str>) -> PromptV
             Action::EnableQuickUnlock { .. } => "Turn on",
         },
         decline_label: decline_label(&request.action),
+        opens_on_hello: request
+            .quick_unlock
+            .as_ref()
+            .is_some_and(|check| check.mode == chaveiro_prompt_proto::QuickUnlockMode::Unlock),
         burst_label: request.burst_seconds.map(|seconds| {
             let span = human_span(u64::from(seconds), "s");
             match &request.process {
@@ -1363,6 +1380,31 @@ mod tests {
         let expected = chaveiro_core::quick_unlock::warning(Duration::from_secs(14 * 86_400));
         assert_eq!(view.warning, expected.join(" "));
         assert!(view.warning.contains("every 14 days"), "(warning): received {}", view.warning);
+        assert!(!view.opens_on_hello, "(turning it on): expected the password field first");
+    }
+
+    #[test]
+    fn an_unlock_with_a_quick_unlock_check_opens_on_windows_hello() {
+        let check = chaveiro_prompt_proto::QuickUnlock {
+            mode: chaveiro_prompt_proto::QuickUnlockMode::Unlock,
+            credential: "chaveiro-quick-unlock-0123456789abcdef".into(),
+            challenge: "AAEC".into(),
+        };
+        let request = PromptRequest {
+            subject: Subject::Vault {
+                account: "ana@example.com".into(),
+                server: "https://vault.example.com".into(),
+            },
+            origin: Origin::Local,
+            quick_unlock: Some(check),
+            ..vault_write_request(Ask::MasterPassword, Action::Unlock)
+        };
+        let view = describe(&request);
+        assert!(view.opens_on_hello);
+        assert_eq!((view.headline.as_str(), view.approve_label), ("Unlock the vault?", "Unlock"));
+        assert_eq!(view.hello_keyboard_hint(), "Enter to use the master password · Esc to cancel");
+        let plain = describe(&PromptRequest { quick_unlock: None, ..request });
+        assert!(!plain.opens_on_hello);
     }
 
     #[test]

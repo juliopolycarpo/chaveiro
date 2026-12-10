@@ -10,7 +10,8 @@
 use std::io::{self, Write};
 
 use chaveiro_prompt_proto::{
-    Ask, Decision, PromptRequest, PromptResponse, Secret, Verdict, write_message,
+    Ask, Decision, PromptRequest, PromptResponse, QuickUnlockAnswer, QuickUnlockMode, Secret,
+    Verdict, write_message,
 };
 
 /// What the window does next.
@@ -42,6 +43,8 @@ pub struct Session<W> {
     id: String,
     ask: Ask,
     retention_values: Vec<String>,
+    /// What the request's Windows Hello check does, when it carries one.
+    check: Option<QuickUnlockMode>,
     /// False when the daemon is not there to send a verdict, as when the request came from
     /// a file. The first answer then ends the session.
     verdict_expected: bool,
@@ -60,6 +63,7 @@ impl<W: Write> Session<W> {
                 .as_ref()
                 .map(|offered| offered.choices.clone())
                 .unwrap_or_default(),
+            check: request.quick_unlock.as_ref().map(|check| check.mode),
             verdict_expected,
             answers,
             phase: Phase::Asking,
@@ -78,11 +82,47 @@ impl<W: Write> Session<W> {
         retention_index: usize,
         burst: bool,
     ) -> io::Result<Step> {
+        self.approve_with(secret, retention_index, burst, None)
+    }
+
+    /// The request's Windows Hello check ended with `answer` before the user typed the
+    /// password: it answers an unlock on its own. Does not count for any other request.
+    pub fn checked(&mut self, answer: QuickUnlockAnswer) -> io::Result<Step> {
+        if self.check != Some(QuickUnlockMode::Unlock) {
+            return Ok(Step::Stay);
+        }
+        self.approve_with(String::new(), 0, false, Some(answer))
+    }
+
+    /// The user approved with `secret`, and the request's Windows Hello check, run once
+    /// the secret was typed, ended with `answer`: the password and the outcome go together,
+    /// as turning quick unlock on needs both.
+    pub fn approve_checked(
+        &mut self,
+        secret: String,
+        answer: QuickUnlockAnswer,
+    ) -> io::Result<Step> {
+        if self.check != Some(QuickUnlockMode::Enrol) {
+            return Ok(Step::Stay);
+        }
+        self.approve_with(secret, 0, false, Some(answer))
+    }
+
+    fn approve_with(
+        &mut self,
+        secret: String,
+        retention_index: usize,
+        burst: bool,
+        quick_unlock: Option<QuickUnlockAnswer>,
+    ) -> io::Result<Step> {
         let secret = Secret::new(secret);
         if self.phase != Phase::Asking {
             return Ok(Step::Stay);
         }
-        let secret = if self.ask.needs_secret() {
+        // An unlock the check answered carries no password.
+        let answered_by_check =
+            quick_unlock.is_some() && self.check == Some(QuickUnlockMode::Unlock);
+        let secret = if self.ask.needs_secret() && !answered_by_check {
             if secret.expose().is_empty() {
                 return Ok(Step::Stay);
             }
@@ -96,7 +136,7 @@ impl<W: Write> Session<W> {
             secret,
             retention: self.retention_values.get(retention_index).cloned(),
             burst,
-            quick_unlock: None,
+            quick_unlock,
         };
         write_message(&mut self.answers, &response)?;
         // A yes has nothing the daemon could refuse, so nothing is left to wait for.
@@ -331,6 +371,75 @@ mod tests {
 
         assert_eq!(step, Step::Stay);
         assert_eq!(session.approve("first".into(), 0, false).ok(), Some(Step::AwaitVerdict));
+    }
+
+    fn with_check(mode: QuickUnlockMode) -> PromptRequest {
+        PromptRequest {
+            ask: Ask::MasterPassword,
+            action: Action::Unlock,
+            retention: None,
+            burst_seconds: None,
+            quick_unlock: Some(chaveiro_prompt_proto::QuickUnlock {
+                mode,
+                credential: "chaveiro-quick-unlock-0123456789abcdef".into(),
+                challenge: "AAEC".into(),
+            }),
+            ..request(Ask::MasterPassword)
+        }
+    }
+
+    fn signed() -> QuickUnlockAnswer {
+        QuickUnlockAnswer::Signed { signature: Secret::new("c2lnbmVk".into()) }
+    }
+
+    #[test]
+    fn a_check_answers_an_unlock_without_the_password_and_a_refusal_asks_for_it() {
+        let mut session = Session::new(&with_check(QuickUnlockMode::Unlock), Vec::new(), true);
+
+        assert_eq!(session.checked(QuickUnlockAnswer::Cancelled).ok(), Some(Step::AwaitVerdict));
+        let refused = Verdict::Rejected { message: "Windows Hello was cancelled.".into() };
+        assert_eq!(
+            session.verdict(refused),
+            Step::AskAgain { message: "Windows Hello was cancelled.".into() }
+        );
+        assert_eq!(session.approve("open sesame".into(), 0, false).ok(), Some(Step::AwaitVerdict));
+
+        let responses = written(&session);
+        assert_eq!(responses[0].quick_unlock, Some(QuickUnlockAnswer::Cancelled));
+        assert_eq!(responses[0].secret, None, "(check answer): expected no password");
+        assert_eq!(responses[1].quick_unlock, None, "(password answer): expected no check");
+        assert_eq!(responses[1].secret.as_ref().map(Secret::expose), Some("open sesame"));
+    }
+
+    #[test]
+    fn a_check_counts_only_where_the_request_asked_for_it_and_only_once() {
+        let mut plain = Session::new(&request(Ask::MasterPassword), Vec::new(), true);
+        assert_eq!(plain.checked(signed()).ok(), Some(Step::Stay));
+        assert_eq!(plain.approve_checked("pw".into(), signed()).ok(), Some(Step::Stay));
+        assert_eq!(written(&plain), []);
+
+        let mut enrol = Session::new(&with_check(QuickUnlockMode::Enrol), Vec::new(), true);
+        assert_eq!(enrol.checked(signed()).ok(), Some(Step::Stay), "(enrol): needs the password");
+
+        let mut unlock = Session::new(&with_check(QuickUnlockMode::Unlock), Vec::new(), true);
+        assert_eq!(unlock.checked(signed()).ok(), Some(Step::AwaitVerdict));
+        assert_eq!(unlock.checked(signed()).ok(), Some(Step::Stay), "(while checked)");
+        assert_eq!(unlock.verdict(Verdict::Accepted), Step::Finish);
+        assert_eq!(written(&unlock).len(), 1);
+    }
+
+    #[test]
+    fn turning_quick_unlock_on_sends_the_password_with_the_check() {
+        let mut session = Session::new(&with_check(QuickUnlockMode::Enrol), Vec::new(), true);
+        assert_eq!(session.approve_checked(String::new(), signed()).ok(), Some(Step::Stay));
+
+        let step = session.approve_checked("open sesame".into(), signed());
+
+        assert_eq!(step.ok(), Some(Step::AwaitVerdict));
+        let responses = written(&session);
+        assert_eq!(responses.len(), 1);
+        assert_eq!(responses[0].secret.as_ref().map(Secret::expose), Some("open sesame"));
+        assert_eq!(responses[0].quick_unlock, Some(signed()));
     }
 
     /// A pipe whose reader went away.

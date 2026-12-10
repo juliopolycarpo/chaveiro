@@ -924,6 +924,7 @@ dependencies = [
 name = "chaveiro-prompt"
 version = "0.1.0"
 dependencies = [
+ "base64",
  "chaveiro-core",
  "chaveiro-peercred",
  "chaveiro-platform",

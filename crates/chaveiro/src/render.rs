@@ -427,10 +427,7 @@ fn hardening(style: Style, measures: &[String]) -> String {
 #[must_use]
 pub fn keys_table(style: Style, keys: &[SshKey]) -> String {
     if keys.is_empty() {
-        return "No SSH keys are served. Add one to the configuration file as [keys.<name>] \
-                with a path, then run `chaveiro reload`. `chaveiro status` shows where the \
-                file is.\n"
-            .to_owned();
+        return no_keys_served(0);
     }
     let header = ["NAME", "TYPE", "STATE", "GATE", "RETAIN", "ORIGINS"];
     let mut rows =
@@ -459,6 +456,26 @@ pub fn keys_table(style: Style, keys: &[SshKey]) -> String {
         ]);
     }
     table(style, &rows)
+}
+
+/// `chaveiro ssh keys` when no key is served. `problems` is how many the agent reported
+/// loading the configured keys: with some, the keys are configured and failed, which
+/// adding one more does not fix.
+#[must_use]
+pub fn no_keys_served(problems: usize) -> String {
+    match problems {
+        0 => "No SSH keys are served. Add one to the configuration file as [keys.<name>] \
+              with a path, then run `chaveiro reload`. `chaveiro status` shows where the \
+              file is.\n"
+            .to_owned(),
+        1 => "No SSH keys are served: the agent reported 1 problem loading the configured \
+              keys. `chaveiro status` shows it.\n"
+            .to_owned(),
+        problems => format!(
+            "No SSH keys are served: the agent reported {problems} problems loading the \
+             configured keys. `chaveiro status` shows them.\n"
+        ),
+    }
 }
 
 /// `chaveiro ssh keys --public`: one `authorized_keys` line per key.
@@ -1205,6 +1222,18 @@ mod tests {
         let text = keys_table(Style::PLAIN, &[]);
         assert!(text.starts_with("No SSH keys are served."), "received: {text}");
         assert!(text.contains("[keys.<name>]") && text.contains("chaveiro reload"));
+    }
+
+    #[test]
+    fn no_keys_with_problems_points_at_the_status_instead_of_advising_to_add_one() {
+        assert_eq!(
+            no_keys_served(1),
+            "No SSH keys are served: the agent reported 1 problem loading the configured keys. \
+             `chaveiro status` shows it.\n"
+        );
+        let several = no_keys_served(3);
+        assert!(several.contains("reported 3 problems") && several.contains("shows them"));
+        assert!(!several.contains("Add one"), "received: {several}");
     }
 
     #[test]

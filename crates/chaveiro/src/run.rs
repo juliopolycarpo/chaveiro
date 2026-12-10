@@ -213,6 +213,17 @@ fn announce_a_locked_vault<S: Read + Write>(
     }
 }
 
+/// Asks the daemon how many problems it found loading the configured keys: what the
+/// status lists, less the daemon's own protection, which is not about keys.
+fn key_problems<S: Read + Write>(client: &mut Client<S>) -> Result<usize, Failure> {
+    match client.call(&Request::Status)? {
+        Response::Status(status) => {
+            Ok(status.problems.iter().filter(|problem| problem.subject != "hardening").count())
+        }
+        _ => Err(Failure::UnexpectedAnswer { request: "status" }),
+    }
+}
+
 /// Asks the daemon whether key `key` is locked, and when it is tells the user that the
 /// request about to be sent opens the dialog for its passphrase. An unknown key is left
 /// to the request to report.
@@ -829,6 +840,9 @@ pub fn execute<S: Read + Write + Sync>(
             render::status(style, &status)
         }
         (Command::SshKeys { format }, Response::SshKeys { keys }) => match format {
+            // Nothing served may be an empty configuration or keys that failed to load:
+            // only the status knows which.
+            KeysFormat::Table if keys.is_empty() => render::no_keys_served(key_problems(client)?),
             KeysFormat::Table => render::keys_table(style, &keys),
             KeysFormat::Json => pretty_json(&keys),
             KeysFormat::Public => render::public_keys(&keys),
@@ -1573,7 +1587,7 @@ mod tests {
             ),
             (
                 Command::SshKeys { format: KeysFormat::Table },
-                Response::SshKeys { keys: Vec::new() },
+                Response::SshKeys { keys: vec![sample_key()] },
                 "{\"version\":1,\"request\":\"ssh-keys\"}\n",
             ),
             (
@@ -1604,6 +1618,47 @@ mod tests {
             let sent = String::from_utf8(client.into_inner().received).unwrap();
             assert_eq!(sent, expected, "command {command:?}");
         }
+    }
+
+    #[test]
+    fn an_empty_key_list_says_whether_configured_keys_failed_to_load() {
+        let table = Command::SshKeys { format: KeysFormat::Table };
+        let none_served = Response::SshKeys { keys: Vec::new() };
+        let problem = |subject: &str| Problem { subject: subject.into(), message: "gone".into() };
+
+        // No key configured: add one.
+        let (result, sent, _) =
+            converse(&table, &[none_served.clone(), Response::Status(Box::new(sample_status()))]);
+        assert!(
+            result.unwrap().starts_with("No SSH keys are served. Add one"),
+            "(nothing configured): expected the advice to add a key"
+        );
+        assert_eq!(
+            sent,
+            "{\"version\":1,\"request\":\"ssh-keys\"}\n{\"version\":1,\"request\":\"status\"}\n"
+        );
+
+        // Keys configured and failed: the hardening problem is not one of them.
+        let failed = DaemonStatus {
+            problems: vec![problem("work"), problem("hardening"), problem("vault")],
+            ..sample_status()
+        };
+        let (result, _, _) = converse(&table, &[none_served, Response::Status(Box::new(failed))]);
+        assert_eq!(
+            result.unwrap(),
+            "No SSH keys are served: the agent reported 2 problems loading the configured keys. \
+             `chaveiro status` shows them.\n"
+        );
+    }
+
+    #[test]
+    fn a_json_list_of_no_keys_asks_nothing_more() {
+        let (result, sent, _) = converse(
+            &Command::SshKeys { format: KeysFormat::Json },
+            &[Response::SshKeys { keys: Vec::new() }],
+        );
+        assert_eq!(result.unwrap(), "[]\n");
+        assert_eq!(sent, "{\"version\":1,\"request\":\"ssh-keys\"}\n");
     }
 
     #[test]

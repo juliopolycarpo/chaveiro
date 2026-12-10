@@ -199,16 +199,14 @@ Some copies remain out of reach:
   `get-task-allow`), which builds from source and these unpackaged binaries do not have: a
   same-user program is still refused by the system's own `task_for_pid` rules, but one
   holding the debugger entitlement is not. Not covered either: a root process, a debugger
-  attached before the agent starts (the agent then exits). `relock_on` works on macOS
-  from three sources: the `com.apple.screenIsLocked` distributed notification for
-  `screen-lock`, IOKit's system sleep message for `suspend`, and the console user in the
+  attached before the agent starts (the agent then exits). On macOS, `suspend`
+  comes from IOKit's system sleep message, and `screen-lock` from the console user in the
   SystemConfiguration dynamic store, so switching to another user or to the login window
-  counts as `screen-lock`. Apple does not document the lock notification and could drop
-  it; sleep comes from the documented power API, so a Mac set to lock on sleep still
-  relocks then. There is no `logout` event: a logout shows as losing the console. Any
-  process of the same user can post the lock notification, which can only lock keys,
-  never unlock them. These paths are tested in CI without a login session; a real Mac
-  has not checked them yet (#51).
+  locks. Locking the screen without switching does not relock yet (#61): its only signal,
+  the undocumented `com.apple.screenIsLocked` distributed notification, reaches only the
+  main thread's run loop. If the Mac asks for the password after sleep, `suspend` covers
+  that path. There is no `logout` event: a logout shows as losing the console. These
+  paths have run in CI only; a real Mac has not checked them yet (#51).
 - On macOS the few named secrets kept across restarts (the API key and the refresh token)
   are generic passwords in your login Keychain, service `chaveiro`, and no longer files.
   Each item asks for `AfterFirstUnlockThisDeviceOnly` and is marked not synchronizable,

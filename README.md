@@ -125,10 +125,10 @@ The pictures show the sample data in `crates/chaveiro-gui/fixtures` and
 **macOS** builds and passes the test suite in CI, but there is no release archive, app
 bundle or signed binary. What runs there today: the agent and its dialog, the command, and
 the window, with peer identification (`getpeereid`, `LOCAL_PEERPID`, `proc_pidinfo`),
-`PT_DENY_ATTACH` and `mlock`, and locking on screen lock, sleep and switching users. Not
-yet: start at login (a LaunchAgent through `SMAppService`), the app bundle, and Developer ID signing
-with notarization. The commands for those say "not supported on macOS yet". Nothing has
-run there under a graphical login, since CI has none.
+`PT_DENY_ATTACH` and `mlock`, and locking on sleep and on switching users. Not yet: locking
+on a plain screen lock, start at login (a LaunchAgent through `SMAppService`), the app
+bundle, and Developer ID signing with notarization. The start-at-login commands say "not
+supported on macOS yet". Nothing has run there under a graphical login, since CI has none.
 
 The vault client is tested against Vaultwarden. Logins use the master password, with an
 authenticator or emailed code as the second step.

@@ -70,6 +70,15 @@ fn render_request(
         (whole_pixels(window.get_natural_width()), whole_pixels(window.get_natural_height()));
     let place = format!("(request {name}, limit {height_limit} px, {width} x {height} px)");
     let mut failures = controls_in_view(&window, &prompt_view, &place);
+    // Above the floor every example fits with only its list scrolling: the region above the
+    // buttons scrolls on screens shorter than any common one, and cuts the list box when it
+    // does.
+    if height_limit > view::dialog_height_limit(Some(0.0)) && window.get_upper_scrolls() {
+        failures.push(format!(
+            "{place}: expected only the list to scroll | received: the region above the \
+             buttons scrolls too"
+        ));
+    }
     if name == LONG_LIST_REQUEST && !window.get_list_overflows() {
         failures.push(format!(
             "{place}: expected its list to scroll, so a list that gives way is covered | \
@@ -151,7 +160,7 @@ fn open_armed(
     window
         .show()
         .map_err(|error| format!("{place}: expected the window shown | received: {error}"))?;
-    window.invoke_report_list();
+    place_keyboard(&window, &prompt_view);
     redraw(display, &window)?;
     window.set_armed(true);
     window.set_keys_armed(true);
@@ -181,8 +190,14 @@ fn press(window: &PromptWindow, key: slint::platform::Key) -> Result<(), String>
 
 /// Checks the reading gate of the caution request `name` at the smallest height limit:
 /// the approve button stays off until the last line of the list has been on screen, and
-/// End on the list brings that line into view (issue 67). Returns what went wrong.
-fn reading_gate_at_floor(display: &HeadlessDisplay, name: &str) -> Vec<String> {
+/// End on the list brings that line into view (issue 67). `scrolls_in_box` is whether the
+/// list is taller than its own box there, so each case covers what it is meant to. Returns
+/// what went wrong.
+fn reading_gate_at_floor(
+    display: &HeadlessDisplay,
+    name: &str,
+    scrolls_in_box: bool,
+) -> Vec<String> {
     let limit = view::dialog_height_limit(Some(0.0));
     let place = format!("(request {name}, limit {limit} px)");
     let (window, prompt_view) = match open_armed(display, name, limit) {
@@ -193,8 +208,19 @@ fn reading_gate_at_floor(display: &HeadlessDisplay, name: &str) -> Vec<String> {
         return vec![format!("{place}: expected a request with the reading gate | received: none")];
     }
     let mut failures = Vec::new();
+    if window.get_facts_scroll() != scrolls_in_box || !window.get_upper_scrolls() {
+        failures.push(format!(
+            "{place}: expected the list to scroll in its own box: {scrolls_in_box}, and the \
+             region above the buttons to scroll | received: {}, {}",
+            window.get_facts_scroll(),
+            window.get_upper_scrolls()
+        ));
+    }
+    // Once the end has been on screen the list stays read, as `ListReading` keeps it.
+    let mut end_seen = false;
     let mut check_gate = |moment: &str| {
-        if window.get_approve_enabled() && !window.get_list_end_on_screen() {
+        end_seen |= window.get_list_end_on_screen();
+        if window.get_approve_enabled() && !end_seen {
             failures.push(format!(
                 "{place} {moment}: expected the approve button off while the end of the list \
                  has not been on screen | received: it answers, the end hidden"
@@ -242,10 +268,60 @@ fn reading_gate_at_floor(display: &HeadlessDisplay, name: &str) -> Vec<String> {
 #[test]
 fn reading_gate_holds_at_the_smallest_height_limit() {
     let display = HeadlessDisplay::install().unwrap_or_else(|error| panic!("{error}"));
-    let failures: Vec<String> = ["reload-loosen.json", "policy-loosen-short.json"]
+    let failures: Vec<String> = [("reload-loosen.json", true), ("policy-loosen-short.json", false)]
         .into_iter()
-        .flat_map(|name| reading_gate_at_floor(&display, name))
+        .flat_map(|(name, scrolls_in_box)| reading_gate_at_floor(&display, name, scrolls_in_box))
         .collect();
+    assert!(failures.is_empty(), "{} failures:\n{}", failures.len(), failures.join("\n"));
+}
+
+/// Every caution request opens at the smallest height limit with the region above the
+/// buttons at its top, so its question and warning are the first thing shown, wherever the
+/// keyboard starts (those without a password field start on the list); and with the approve
+/// button off while the list's end is out of sight. reload-loosen, whose list box is below
+/// the region's first view, must not arm Load as it opens.
+#[test]
+fn caution_dialogs_open_on_their_question_at_the_smallest_height_limit() {
+    let display = HeadlessDisplay::install().unwrap_or_else(|error| panic!("{error}"));
+    let limit = view::dialog_height_limit(Some(0.0));
+    let mut failures = Vec::new();
+    let mut checked = Vec::new();
+    for file in request_files() {
+        let name = file.file_name().unwrap_or_default().to_string_lossy().into_owned();
+        let place = format!("(request {name}, limit {limit} px) as it opens");
+        let (window, prompt_view) = match open_armed(&display, &name, limit) {
+            Ok(opened) => opened,
+            Err(error) => {
+                failures.push(error);
+                continue;
+            }
+        };
+        if !prompt_view.must_read_to_end() {
+            continue;
+        }
+        checked.push(name.clone());
+        let scrolled = window.get_upper_scrolled();
+        if scrolled.abs() > 0.5 {
+            failures.push(format!(
+                "{place}: expected the region above the buttons at its top | received: \
+                 scrolled {scrolled} px down"
+            ));
+        }
+        let enabled = window.get_approve_enabled();
+        if enabled && (!window.get_list_end_on_screen() || name == "reload-loosen.json") {
+            failures.push(format!(
+                "{place}: expected the approve button off before the list is read | received: on"
+            ));
+        }
+        for message in display.take_log() {
+            failures.push(format!("{place}: expected Slint to log nothing | received: {message}"));
+        }
+    }
+    if !checked.iter().any(|name| name == "reload-loosen.json") {
+        failures.push(format!(
+            "(caution requests): expected reload-loosen.json among them | received: {checked:?}"
+        ));
+    }
     assert!(failures.is_empty(), "{} failures:\n{}", failures.len(), failures.join("\n"));
 }
 

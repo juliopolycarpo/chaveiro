@@ -61,7 +61,8 @@ fingerprint.
   lines of the list above the buttons, those three scroll together, and the password field,
   the buttons and the line under them stay at the bottom of the window. The keyboard then
   brings the list's box into view before it scrolls the list, and the list counts as read
-  only once its end is inside the part of that region on screen.
+  only once its end is inside the part of that region on screen. The window still opens
+  with that region at its top, so the question and the warning come first.
 - A request marked for caution whose list scrolls keeps its approving button disabled until
   the end of the list has been on screen, and says so under the list. A reload names each
   key before its changes, so a loosening line can sit anywhere; reading to the end is what

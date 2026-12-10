@@ -137,13 +137,7 @@ fn ask(request_file: Option<&Path>) -> Result<(), String> {
     // appears on screen with its first frame, after the position below is set.
     window.show().map_err(|error| format!("(window): expected it to show | received: {error}"))?;
     mark("show");
-    window.invoke_report_list();
-    if prompt_view.starts_on_list(window.get_list_overflows()) {
-        window.invoke_focus_list();
-        window.set_keys_hint(prompt_view.keyboard_hint(true).into());
-    } else if prompt_view.starts_on_deny() {
-        window.invoke_focus_deny();
-    }
+    place_keyboard(&window, &prompt_view);
     // Open where the user is looking, not where the system stacks new windows.
     if let Some(area) = work_area {
         let (x, y) = area.dialog_position(window.get_natural_width(), window.get_natural_height());
@@ -294,6 +288,19 @@ fn read_request(request_file: Option<&Path>) -> Result<PromptRequest, String> {
         Ok(Some(request)) => Ok(request),
         Ok(None) => Err("(request): expected one JSON line | received: end of input".to_owned()),
         Err(error) => Err(error.to_string()),
+    }
+}
+
+/// Tells the host what of the list the shown window has on screen, then puts the keyboard
+/// where `prompt_view` starts it: on the list, on the deny button, or on the window's own
+/// first control. The headless tests open the window through here too.
+fn place_keyboard(window: &PromptWindow, prompt_view: &PromptView) {
+    window.invoke_report_list();
+    if prompt_view.starts_on_list(window.get_list_overflows()) {
+        window.invoke_focus_list();
+        window.set_keys_hint(prompt_view.keyboard_hint(true).into());
+    } else if prompt_view.starts_on_deny() {
+        window.invoke_focus_deny();
     }
 }
 

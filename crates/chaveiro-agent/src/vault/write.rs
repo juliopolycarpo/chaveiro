@@ -1855,6 +1855,7 @@ fn approve(
         asker: caller.asker(),
         code_source: None,
         quick_unlock: None,
+        quick_unlock_notice: None,
     };
     let outcome =
         state.agent.ask_question(question, caller.terminal, caller.hung_up, &mut |response| {

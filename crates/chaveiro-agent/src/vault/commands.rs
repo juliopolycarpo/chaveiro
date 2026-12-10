@@ -277,6 +277,7 @@ pub(crate) fn unlock(
         asker: caller.asker(),
         code_source: None,
         quick_unlock: check,
+        quick_unlock_notice: None,
     };
     // The dialog of a signature may unlock the vault while this request waits behind it:
     // then there is nothing left to ask.
@@ -452,7 +453,8 @@ pub(crate) fn quick_unlock_status_of(
             && !settings.after_restart
             && !vault.service.password_proved_since_start(),
         max_age_seconds: settings.limits.max_age_seconds,
-        warning: chaveiro_core::quick_unlock::warning(settings.max_age).into(),
+        warning: chaveiro_core::quick_unlock::warning(settings.max_age, settings.after_restart)
+            .into(),
     })
 }
 
@@ -513,12 +515,14 @@ pub(crate) fn enable_quick_unlock(
         subject: prompt::Subject::Vault { account: account.clone(), server: vault.server.clone() },
         action: prompt::Action::EnableQuickUnlock {
             max_age_seconds: settings.limits.max_age_seconds,
+            password_after_restart: !settings.after_restart,
         },
         origin: prompt::Origin::Local,
         process: caller.requester.process.clone(),
         asker: caller.asker(),
         code_source: None,
         quick_unlock: Some(check(prompt::QuickUnlockMode::Enrol, credential, pending.challenge())),
+        quick_unlock_notice: None,
     };
     let mut pending = Some(pending);
     let mut enabled = false;
@@ -1109,7 +1113,10 @@ mod tests {
         assert_eq!(shown.len(), 1, "(dialogs): expected one, answered three times");
         assert_eq!(
             shown[0].action,
-            prompt::Action::EnableQuickUnlock { max_age_seconds: 7 * 24 * 3600 }
+            prompt::Action::EnableQuickUnlock {
+                max_age_seconds: 7 * 24 * 3600,
+                password_after_restart: false,
+            }
         );
         assert_eq!(
             shown[0].quick_unlock.as_ref().map(|check| check.mode),

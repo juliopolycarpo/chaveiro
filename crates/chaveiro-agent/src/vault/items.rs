@@ -300,6 +300,7 @@ fn ask_about_reveal(
         asker: caller.asker(),
         code_source: None,
         quick_unlock: None,
+        quick_unlock_notice: None,
     };
     state.agent.ask_question(question, caller.terminal, caller.hung_up, &mut |response| match ask {
         prompt::Ask::MasterPassword => judge_master_password(vault, response),

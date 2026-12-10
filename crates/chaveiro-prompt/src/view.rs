@@ -902,9 +902,12 @@ fn warning(origin: &Origin, action: &Action, unrecognized: bool, loosening: bool
         Some(UNRECOGNIZED_WARNING)
     } else if matches!(action, Action::ReloadConfiguration { .. }) {
         Some(RELOAD_WARNING)
-    } else if let Action::EnableQuickUnlock { max_age_seconds } = action {
+    } else if let Action::EnableQuickUnlock { max_age_seconds, password_after_restart } = action {
         // What the user gives up, in the words the command line and the window use too.
-        let lines = chaveiro_core::quick_unlock::warning(Duration::from_secs(*max_age_seconds));
+        let lines = chaveiro_core::quick_unlock::warning(
+            Duration::from_secs(*max_age_seconds),
+            !*password_after_restart,
+        );
         return lines
             .into_iter()
             .chain(about_origin.map(str::to_owned))
@@ -1043,6 +1046,7 @@ mod tests {
             burst_seconds: None,
             code_source: None,
             quick_unlock: None,
+            quick_unlock_notice: None,
             timeout_ms: 100_000,
         }
     }
@@ -1368,7 +1372,10 @@ mod tests {
             origin: Origin::Local,
             ..vault_write_request(
                 Ask::MasterPassword,
-                Action::EnableQuickUnlock { max_age_seconds: 14 * 86_400 },
+                Action::EnableQuickUnlock {
+                    max_age_seconds: 14 * 86_400,
+                    password_after_restart: false,
+                },
             )
         };
         let view = describe(&request);
@@ -1377,9 +1384,9 @@ mod tests {
         assert_eq!((view.approve_label, view.decline_label), ("Turn on", "Cancel"));
         assert_eq!(view.secret_label.as_deref(), Some("Master password for ana@example.com"));
         assert!(!view.starts_on_deny(), "(password field): expected the keyboard to start there");
-        let expected = chaveiro_core::quick_unlock::warning(Duration::from_secs(14 * 86_400));
+        let expected = chaveiro_core::quick_unlock::warning(Duration::from_secs(14 * 86_400), true);
         assert_eq!(view.warning, expected.join(" "));
-        assert!(view.warning.contains("every 14 days"), "(warning): received {}", view.warning);
+        assert!(view.warning.contains("after 14 days"), "(warning): received {}", view.warning);
         assert!(!view.opens_on_hello, "(turning it on): expected the password field first");
     }
 

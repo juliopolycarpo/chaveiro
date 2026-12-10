@@ -1838,6 +1838,7 @@ fn vault_unlock_question() -> Question {
         asker: requester(7, "chaveiro", false).lineage.map(|lineage| lineage.process),
         code_source: None,
         quick_unlock: None,
+        quick_unlock_notice: None,
     }
 }
 
@@ -1959,6 +1960,7 @@ fn a_quick_unlock_answer_needs_no_password_and_a_failed_one_is_not_a_wrong_attem
     ]));
     let question = Question {
         quick_unlock: Some(quick_unlock_check(proto::QuickUnlockMode::Unlock)),
+        quick_unlock_notice: Some("A notice.".to_owned()),
         ..vault_unlock_question()
     };
 
@@ -1968,6 +1970,7 @@ fn a_quick_unlock_answer_needs_no_password_and_a_failed_one_is_not_a_wrong_attem
     assert_eq!(outcome, QuestionOutcome::Accepted, "(three failed checks): expected no limit");
     let shown = &harness.approver.requests()[0];
     assert_eq!(shown.quick_unlock, Some(quick_unlock_check(proto::QuickUnlockMode::Unlock)));
+    assert_eq!(shown.quick_unlock_notice.as_deref(), Some("A notice."));
     let retry =
         proto::Verdict::Rejected { message: "Windows Hello did not unlock the vault.".to_owned() };
     assert_eq!(
@@ -1993,6 +1996,7 @@ fn a_prompter_that_does_not_run_the_check_never_sees_it() {
     ]));
     let question = Question {
         quick_unlock: Some(quick_unlock_check(proto::QuickUnlockMode::Unlock)),
+        quick_unlock_notice: Some("Quick unlock turned off after 14 days.".to_owned()),
         ..vault_unlock_question()
     };
 
@@ -2001,6 +2005,11 @@ fn a_prompter_that_does_not_run_the_check_never_sees_it() {
 
     assert_eq!(outcome, QuestionOutcome::Accepted);
     assert_eq!(harness.approver.requests()[0].quick_unlock, None);
+    assert_eq!(
+        harness.approver.requests()[0].quick_unlock_notice,
+        None,
+        "(prompter without quick unlock): expected no notice"
+    );
     assert_eq!(
         harness.approver.verdicts()[0],
         proto::Verdict::Rejected { message: "Type the master password.".to_owned() }

@@ -663,7 +663,7 @@ impl FixtureDaemon {
             expires_in_seconds: enabled.then(|| max_age.saturating_sub(typed_ago)),
             needs_password_first: false,
             max_age_seconds: max_age,
-            warning: chaveiro_core::quick_unlock::warning(QUICK_UNLOCK_MAX_AGE).into(),
+            warning: chaveiro_core::quick_unlock::warning(QUICK_UNLOCK_MAX_AGE, true).into(),
         }))
     }
 

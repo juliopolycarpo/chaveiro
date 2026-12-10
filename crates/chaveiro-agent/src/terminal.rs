@@ -375,6 +375,7 @@ mod tests {
             burst_seconds: None,
             code_source: None,
             quick_unlock: None,
+            quick_unlock_notice: None,
             timeout_ms,
         }
     }

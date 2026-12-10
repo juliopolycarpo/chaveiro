@@ -1206,6 +1206,7 @@ impl Agent {
                 .map(|burst| u32::try_from(burst.as_secs()).unwrap_or(u32::MAX)),
             code_source: None,
             quick_unlock: None,
+            quick_unlock_notice: None,
             timeout_ms: u64::try_from(settings.prompt_timeout.as_millis()).unwrap_or(u64::MAX),
         };
 

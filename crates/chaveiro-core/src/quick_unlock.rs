@@ -38,18 +38,32 @@ pub fn age_in_words(max_age: Duration) -> String {
 /// The warning shown before quick unlock is turned on, by the command line, the window and
 /// the dialog: what the user trades for not typing the password. Kept short: the dialog
 /// must fit a small laptop screen with it.
+///
+/// `after_restart` is `quick_unlock_after_restart`: when it is off, the warning adds that
+/// the master password comes first after a restart.
 #[must_use]
-pub fn warning(max_age: Duration) -> [String; 3] {
+pub fn warning(max_age: Duration, after_restart: bool) -> [String; 3] {
+    let restart = if after_restart { "" } else { ", and a restart needs the password first" };
     [
         "Your Windows PIN also unlocks the vault.".to_owned(),
-        "Any program on your Windows account can ask Windows Hello for this key: approve a \
-         prompt only right after chaveiro's unlock dialog opens."
+        "Any program you run can ask Windows Hello for the key; a face needs no click. \
+         Approve only right after chaveiro asks."
             .to_owned(),
         format!(
-            "The master password is still needed every {} and after you sign out.",
+            "It turns off after {} and at logout until turned on again{restart}.",
             age_in_words(max_age)
         ),
     ]
+}
+
+/// The line an unlock dialog shows when quick unlock just turned off because the master
+/// password was last typed more than `max_age` ago.
+#[must_use]
+pub fn expired_notice(max_age: Duration) -> String {
+    format!(
+        "Quick unlock turned off after {}. Turn it on again once unlocked.",
+        age_in_words(max_age)
+    )
 }
 
 #[cfg(test)]
@@ -84,13 +98,33 @@ mod tests {
 
     #[test]
     fn the_warning_says_the_three_things_the_user_trades() {
-        let [pin, programs, password] = warning(Duration::from_secs(14 * 86_400));
+        let [pin, programs, password] = warning(Duration::from_secs(14 * 86_400), true);
         assert!(pin.contains("Windows PIN also unlocks the vault"), "received: {pin}");
         assert!(
-            programs.contains("Any program on your Windows account")
-                && programs.contains("right after chaveiro's unlock dialog"),
+            programs.contains("Any program you run")
+                && programs.contains("right after chaveiro asks")
+                && programs.contains("a face needs no click"),
             "received: {programs}"
         );
-        assert!(password.contains("every 14 days"), "received: {password}");
+        assert!(
+            password.contains("turns off after 14 days")
+                && password.contains("at logout")
+                && password.contains("until turned on again")
+                && !password.contains("restart"),
+            "received: {password}"
+        );
+        let [_, _, password] = warning(Duration::from_secs(14 * 86_400), false);
+        assert!(
+            password.ends_with("turned on again, and a restart needs the password first."),
+            "(quick_unlock_after_restart off): expected the restart sentence | received: {password}"
+        );
+    }
+
+    #[test]
+    fn the_expired_notice_names_the_age_and_what_to_do() {
+        assert_eq!(
+            expired_notice(Duration::from_secs(14 * 86_400)),
+            "Quick unlock turned off after 14 days. Turn it on again once unlocked."
+        );
     }
 }

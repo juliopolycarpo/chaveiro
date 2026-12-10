@@ -82,6 +82,13 @@ pub struct PromptRequest {
     /// to a prompter it knows runs the check, such as the one shipped in the same release.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub quick_unlock: Option<QuickUnlock>,
+    /// One line about quick unlock that the prompter shows above the master password
+    /// field of an unlock, such as why it turned off. Absent when there is nothing to say.
+    ///
+    /// Added in version 1 as [`PromptRequest::quick_unlock`] was, and sent only to the same
+    /// prompters.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quick_unlock_notice: Option<String>,
     /// Milliseconds the user has, counted from when the prompter receives the request. A
     /// relative value keeps the two processes independent of wall-clock adjustments.
     pub timeout_ms: u64,
@@ -383,6 +390,10 @@ pub enum Action {
     EnableQuickUnlock {
         /// How long quick unlock works after the master password last opened the vault.
         max_age_seconds: u64,
+        /// The master password comes first after the agent restarts
+        /// (`quick_unlock_after_restart = false`). Omitted when false.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        password_after_restart: bool,
     },
 }
 
@@ -826,6 +837,7 @@ mod tests {
             burst_seconds: Some(30),
             code_source: None,
             quick_unlock: None,
+            quick_unlock_notice: None,
             timeout_ms: 90_000,
         }
     }
@@ -954,7 +966,10 @@ mod tests {
             })
         );
         let enable = PromptRequest {
-            action: Action::EnableQuickUnlock { max_age_seconds: 1_209_600 },
+            action: Action::EnableQuickUnlock {
+                max_age_seconds: 1_209_600,
+                password_after_restart: false,
+            },
             quick_unlock: Some(QuickUnlock {
                 mode: QuickUnlockMode::Enrol,
                 ..vault_unlock_with_hello().quick_unlock.unwrap()
@@ -972,6 +987,35 @@ mod tests {
 
         let without = serde_json::to_string(&login_request()).unwrap();
         assert!(!without.contains("quick"), "(request without one): received: {without}");
+    }
+
+    #[test]
+    fn a_quick_unlock_notice_and_the_restart_rule_have_a_stable_wire_form() {
+        let expired = PromptRequest {
+            quick_unlock: None,
+            quick_unlock_notice: Some("Quick unlock turned off after 14 days.".into()),
+            ..vault_unlock_with_hello()
+        };
+        let json = serde_json::to_value(&expired).unwrap();
+        assert_eq!(json["quick-unlock-notice"], "Quick unlock turned off after 14 days.");
+        let line = serde_json::to_string(&expired).unwrap();
+        assert_eq!(serde_json::from_str::<PromptRequest>(&line).unwrap(), expired);
+
+        let restart =
+            Action::EnableQuickUnlock { max_age_seconds: 3600, password_after_restart: true };
+        assert_eq!(
+            serde_json::to_value(&restart).unwrap(),
+            serde_json::json!({
+                "type": "enable-quick-unlock",
+                "max-age-seconds": 3600,
+                "password-after-restart": true
+            })
+        );
+        let error = serde_json::from_str::<RequestBeforeQuickUnlock>(&line).unwrap_err();
+        assert!(
+            error.to_string().contains("unknown field `quick-unlock-notice`"),
+            "(old prompter): expected it to refuse the notice | received: {error}"
+        );
     }
 
     #[test]

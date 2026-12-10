@@ -37,6 +37,9 @@ pub struct Question {
     /// Dropped when the question goes to a prompter that does not run it: the judge then
     /// sees password answers only.
     pub quick_unlock: Option<proto::QuickUnlock>,
+    /// One line about quick unlock to show above the password field, such as why it
+    /// turned off. Dropped, as the check is, for a prompter that does not run quick unlock.
+    pub quick_unlock_notice: Option<String>,
 }
 
 /// What the caller makes of one approving answer.
@@ -146,6 +149,8 @@ impl Agent {
         };
         // A prompter that does not know the field would refuse the whole request.
         let quick_unlock = question.quick_unlock.filter(|_| approver.runs_quick_unlock());
+        let quick_unlock_notice =
+            question.quick_unlock_notice.filter(|_| approver.runs_quick_unlock());
         // An unlock the system check answers carries no password.
         let check_may_answer =
             quick_unlock.as_ref().is_some_and(|check| check.mode == proto::QuickUnlockMode::Unlock);
@@ -164,6 +169,7 @@ impl Agent {
             burst_seconds: None,
             code_source: question.code_source,
             quick_unlock,
+            quick_unlock_notice,
             timeout_ms: u64::try_from(self.settings().prompt_timeout.as_millis())
                 .unwrap_or(u64::MAX),
         };

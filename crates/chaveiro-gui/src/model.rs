@@ -2683,6 +2683,7 @@ impl AppModel {
             .map(|(spec, state)| field_view(spec, state, item, secret_wait, now))
             .collect();
         Some(DetailView {
+            id: item.id.clone(),
             name: display_name(item),
             kind: item.item_type,
             kind_words: item_type_words(item.item_type).to_owned(),

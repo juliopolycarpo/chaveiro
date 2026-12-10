@@ -643,6 +643,38 @@ impl<'display> FixtureWindow<'display> {
                 asked.get()
             ));
         }
+
+        // The item, not its row, decides. The same item on another row (a sync put an item
+        // above it) keeps the cursor; another item on the same row (the shown one was
+        // trashed, the next took its place) starts again. Both are written to the window
+        // as the shell would write them.
+        self.press(Key::DownArrow);
+        self.press(Key::DownArrow);
+        app.set_selected_row(app.get_selected_row() + 1);
+        slint::platform::update_timers_and_animations();
+        asked.set(None);
+        self.press(Key::Return);
+        if asked.get() != Some(2) {
+            failures.push(format!(
+                "{place}: expected the same item on another row to keep the cursor on field 2 \
+                 | received: {:?}",
+                asked.get()
+            ));
+        }
+        // Off field 0 first, whatever the case above left.
+        self.press(Key::DownArrow);
+        self.press(Key::DownArrow);
+        app.set_detail_id("an item that took the row of the one trashed".into());
+        slint::platform::update_timers_and_animations();
+        asked.set(None);
+        self.press(Key::Return);
+        if asked.get() != Some(0) {
+            failures.push(format!(
+                "{place}: expected another item on the same row to start at field 0 \
+                 | received: {:?}",
+                asked.get()
+            ));
+        }
         Ok(failures)
     }
 

@@ -75,6 +75,24 @@ fn select_named(model: &mut AppModel, query: &str) {
     );
 }
 
+#[test]
+fn the_detail_names_the_item_by_its_id_and_not_by_its_row() {
+    let (mut model, _, now) = unlocked_model();
+    select_named(&mut model, "fastmail");
+    let fastmail = model.view(now).vault.detail.map(|detail| detail.id);
+    let selected = model.selected_item().map(|item| item.id.clone());
+    assert_eq!(
+        fastmail, selected,
+        "(detail of Fastmail): expected the id of the selected item | received: {fastmail:?}"
+    );
+    select_named(&mut model, "github");
+    let github = model.view(now).vault.detail.map(|detail| detail.id);
+    assert!(
+        github.is_some() && github != fastmail,
+        "(detail of GitHub): expected another id than Fastmail's | received: {github:?} and {fastmail:?}"
+    );
+}
+
 fn field_index(model: &AppModel, name: &str) -> usize {
     model
         .view(Instant::now())

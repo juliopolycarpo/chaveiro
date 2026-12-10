@@ -987,6 +987,7 @@ impl Shell {
 
         app.set_has_detail(vault.detail.is_some());
         if let Some(detail) = &vault.detail {
+            app.set_detail_id(detail.id.as_str().into());
             app.set_detail_name(detail.name.as_str().into());
             app.set_detail_kind(kind(detail.kind));
             app.set_detail_kind_words(detail.kind_words.as_str().into());

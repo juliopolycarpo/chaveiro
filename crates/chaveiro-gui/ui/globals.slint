@@ -205,6 +205,8 @@ export global App {
     in property <bool> trash-offered;
 
     in property <bool> has-detail;
+    // The id of the item shown, which changes with the item and not with its row.
+    in property <string> detail-id;
     in property <string> detail-name;
     in property <Kind> detail-kind;
     in property <string> detail-kind-words;

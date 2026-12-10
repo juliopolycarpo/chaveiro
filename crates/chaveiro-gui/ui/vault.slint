@@ -296,10 +296,12 @@ component DetailPane inherits Rectangle {
     // another row does not move the keyboard out of the pane, and the new item may have
     // fewer fields than the one the cursor was on.
     property <int> field-cursor: clamp(root.active-field, 0, max(0, App.fields.length - 1));
-    property <int> selected-row: App.selected-row;
+    property <string> shown-id: App.detail-id;
 
-    // A different item starts at its first field.
-    changed selected-row => {
+    // A different item starts at its first field. The item is told by its id, not by its
+    // row: a sync can move the same item to another row, and a trashed item's row goes to
+    // the next one.
+    changed shown-id => {
         root.active-field = 0;
     }
 

@@ -153,6 +153,9 @@ impl Drop for FieldView {
 /// The selected item.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DetailView {
+    /// Its id in the vault, which tells the window the item shown changed even when its
+    /// place in the list did not.
+    pub id: String,
     /// Its name.
     pub name: String,
     /// Its kind, for the icon.

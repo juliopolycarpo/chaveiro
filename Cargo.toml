@@ -99,6 +99,11 @@ toml = { version = "1.2", default-features = false, features = ["std", "parse", 
 # the build through Slint's compiler; it adds no crate.
 toml_edit = { version = "0.25.21", default-features = false, features = ["parse", "display"] }
 ureq = { version = "3.6.0", default-features = false }
+# WinRT for Windows Hello (`KeyCredentialManager`), which `windows-sys` does not cover.
+# Both are already in the Windows build through Slint; pinned to those versions so the
+# build adds no crate.
+windows = { version = "=0.62.2", default-features = false, features = ["std"] }
+windows-future = { version = "=0.3.2", default-features = false, features = ["std"] }
 windows-sys = "0.101.0"
 # Already in the Linux build through Slint's tray (`ksni`); the window asks it whether a
 # tray host is there. `blocking-api` adds no crate.

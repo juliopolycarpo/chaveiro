@@ -914,6 +914,8 @@ dependencies = [
  "chaveiro-core",
  "chaveiro-peercred",
  "libc",
+ "windows",
+ "windows-future",
  "windows-sys 0.101.0",
  "zeroize",
 ]

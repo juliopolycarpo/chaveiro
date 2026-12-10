@@ -17,6 +17,12 @@ zeroize = { workspace = true }
 libc = { workspace = true }
 
 [target.'cfg(windows)'.dependencies]
+windows = { workspace = true, features = [
+    "Foundation",
+    "Security_Credentials",
+    "Storage_Streams",
+] }
+windows-future = { workspace = true }
 windows-sys = { workspace = true, features = [
     "Win32_Foundation",
     "Win32_Graphics_Gdi",

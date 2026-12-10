@@ -20,6 +20,7 @@
 //! - [`display`]: finding the user's display from a daemon that started before the
 //!   graphical session.
 //! - [`screen`]: where a dialog belongs on the monitor the user is working on.
+//! - [`hello`]: Windows Hello, whose signature of a challenge is the key of quick unlock.
 //! - [`termination`]: hearing `SIGTERM`, Ctrl+C and a closing console in time to clean up.
 //! - [`terminal`]: reading a secret from the terminal a command runs in, without echo.
 //! - [`agent_process`]: finding the agent's process by what the kernel says and ending it,
@@ -31,6 +32,7 @@ pub mod config_file;
 pub mod console;
 pub mod credentials;
 pub mod display;
+pub mod hello;
 pub mod ipc;
 pub mod local_time;
 pub mod memory;

@@ -182,6 +182,7 @@ pub(crate) struct Monitor {
 
 impl Monitor {
     pub(crate) fn start(delivery: Arc<Delivery>) -> io::Result<Monitor> {
+        delivery.admit_repeated_suspending();
         let stop = Arc::new(AtomicBool::new(false));
         let thread_stop = Arc::clone(&stop);
         let (ready_sender, ready) = mpsc::channel();

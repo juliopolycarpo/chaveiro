@@ -32,6 +32,15 @@ impl Delivery {
         })
     }
 
+    /// Lets every [`SessionEvent::Suspending`] through, repeats included. macOS may send
+    /// `kIOMessageSystemWillSleep` twice without a wake in between (an aborted sleep, a
+    /// dark wake), and each one must relock; an extra relock costs nothing.
+    #[cfg(any(test, target_os = "macos"))]
+    pub(crate) fn admit_repeated_suspending(&self) {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        state.filter.repeat_suspending = true;
+    }
+
     /// Runs the callback for `event` unless it repeats the current state. Returns once the
     /// callback has returned, which the Windows `WM_ENDSESSION` handler relies on.
     pub(crate) fn deliver(&self, event: SessionEvent) {
@@ -54,6 +63,8 @@ struct TransitionFilter {
     locked: Option<bool>,
     suspended: Option<bool>,
     last_admitted: Option<SessionEvent>,
+    /// Admit a `Suspending` that repeats the current state too.
+    repeat_suspending: bool,
 }
 
 impl TransitionFilter {
@@ -61,7 +72,9 @@ impl TransitionFilter {
         let admitted = match event {
             SessionEvent::Locked => self.locked.replace(true) != Some(true),
             SessionEvent::Unlocked => self.locked.replace(false) != Some(false),
-            SessionEvent::Suspending => self.suspended.replace(true) != Some(true),
+            SessionEvent::Suspending => {
+                self.suspended.replace(true) != Some(true) || self.repeat_suspending
+            }
             SessionEvent::Resumed => self.suspended.replace(false) != Some(false),
             // A cancelled shutdown can be followed by a real one, so only back-to-back
             // reports collapse.
@@ -105,6 +118,21 @@ mod tests {
         assert_eq!(
             admitted(&[Suspending, Suspending, Resumed, Resumed, Suspending]),
             [Suspending, Resumed, Suspending]
+        );
+    }
+
+    #[test]
+    fn repeated_suspending_is_admitted_when_asked_and_the_rest_still_filters() {
+        let (sender, receiver) = mpsc::channel();
+        let delivery = Delivery::new(move |event| sender.send(event).unwrap());
+        delivery.admit_repeated_suspending();
+        for event in [Suspending, Suspending, Resumed, Resumed, Locked, Locked] {
+            delivery.deliver(event);
+        }
+        assert_eq!(
+            receiver.try_iter().collect::<Vec<_>>(),
+            [Suspending, Suspending, Resumed, Locked],
+            "(admit_repeated_suspending): expected both Suspending, other repeats dropped"
         );
     }
 

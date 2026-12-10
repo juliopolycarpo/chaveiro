@@ -1112,6 +1112,27 @@ mod tests {
         );
     }
 
+    /// The unique ID matches the first token, but the PID changed hands before the second
+    /// token read: the second token wins and no unique ID is pinned.
+    #[test]
+    fn a_matching_unique_id_with_a_second_token_at_another_version_is_a_peer_that_is_gone() {
+        let (server_end, _client_end, process_id, user_id) = pair_and_ids();
+        let first = token_of(process_id, user_id, 40);
+        let reused = token_of(process_id, user_id, 41);
+        let tokens = FakeTokens::with_peer_reads(vec![Some(first), Some(reused)], None);
+        tokens.unique.set(Some(UniqueIdentity { unique_id: 9_000, process_id_version: 40 }));
+        let peer = identify(server_end.as_fd(), &tokens).unwrap();
+        assert_eq!(
+            peer.pin.start_time,
+            None,
+            "(start time): expected none, the second token is at pid-version 41 | received: \
+             some; pin: {}",
+            fallback_reason(&peer.pin)
+        );
+        assert_eq!(peer.pin.version, VersionPin::Pinned(40));
+        assert!(!peer.is_alive());
+    }
+
     /// The PID changed hands between the cross-check and the unique-ID read: the unique ID is
     /// another process's, and its PID version says so.
     #[test]

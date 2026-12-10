@@ -758,6 +758,130 @@ fn the_search_box_holds_what_filters_the_list_after_a_section_switch() {
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
+/// The window's smallest size, from `min-width` and `min-height` in `ui/app.slint`.
+const MINIMUM_SIZE: (u32, u32) = (800, 480);
+
+/// The vault pane's width at the minimum window width: the window less the sidebar (184 px
+/// below 900 px) and its 1 px divider.
+const MINIMUM_PANE_WIDTH: f32 = 615.0;
+
+/// The footer's side padding: `Theme.gap-wide` and 4 px.
+const FOOTER_PADDING: f32 = 20.0;
+
+/// How far past an edge a text may measure from rounding.
+const SLACK: f32 = 0.5;
+
+/// Where the footer's two texts end, in a footer `width` wide that holds `counts` on the
+/// left and `message` on the right.
+fn footer_text_ends(width: f32, counts: &str, message: &str, busy: bool) -> (f32, f32) {
+    let probe =
+        ui::ListFooterProbe::new().unwrap_or_else(|error| panic!("(footer probe): {error}"));
+    probe.set_counts(counts.into());
+    probe.set_message(message.into());
+    probe.set_busy(busy);
+    probe.window().set_size(slint::PhysicalSize::new(width as u32, 26));
+    slint::platform::update_timers_and_animations();
+    (probe.get_counts_right(), probe.get_message_right())
+}
+
+/// The size of a toast saying `text` in a place `room` wide.
+fn toast_size(text: &str, room: f32) -> (f32, f32) {
+    let probe = ui::ToastProbe::new().unwrap_or_else(|error| panic!("(toast probe): {error}"));
+    probe.set_text(text.into());
+    probe.set_room(room);
+    probe.window().set_size(slint::PhysicalSize::new(room as u32, 200));
+    slint::platform::update_timers_and_animations();
+    (probe.get_toast_width(), probe.get_toast_height())
+}
+
+/// A line of `words` words, none very long, so that it wraps wherever it is cut.
+fn long_line(words: usize) -> String {
+    (0..words).map(|index| format!("word{index}")).collect::<Vec<_>>().join(" ")
+}
+
+/// The footer's two texts stay inside the footer, with an ellipsis where they were cut,
+/// however long they are, at the narrowest pane.
+#[test]
+fn the_footer_elides_a_long_text_instead_of_running_past_the_pane() {
+    HeadlessDisplay::install().unwrap_or_else(|error| panic!("{error}"));
+    let right_edge = MINIMUM_PANE_WIDTH - FOOTER_PADDING + SLACK;
+    let long = long_line(60);
+    for (what, counts, message, busy) in [
+        ("short counts, short message", "120 items", "Synced", false),
+        ("long counts", long.as_str(), "Synced", false),
+        ("long message", "120 items", long.as_str(), false),
+        ("long counts and message", long.as_str(), long.as_str(), false),
+        ("long counts and message, busy", long.as_str(), long.as_str(), true),
+    ] {
+        let (counts_right, message_right) =
+            footer_text_ends(MINIMUM_PANE_WIDTH, counts, message, busy);
+        assert!(
+            counts_right <= right_edge && message_right <= right_edge,
+            "(footer, {what}, {MINIMUM_PANE_WIDTH} px wide): expected both texts to end by \
+             {right_edge} | received: counts end at {counts_right}, message at {message_right}"
+        );
+    }
+    // Short text is not shortened: the counts keep the room they ask for.
+    let (counts_right, _) = footer_text_ends(MINIMUM_PANE_WIDTH, "120 items", "", false);
+    assert!(
+        counts_right > FOOTER_PADDING + 30.0,
+        "(footer, short counts): expected them whole | received: ending at {counts_right}"
+    );
+}
+
+/// A short toast is the pill it always was; a long one wraps inside the room it has.
+#[test]
+fn a_long_toast_wraps_inside_its_room_and_a_short_one_stays_a_pill() {
+    HeadlessDisplay::install().unwrap_or_else(|error| panic!("{error}"));
+    let short = "Copied password · clears in 20 s";
+    let long = long_line(80);
+    let wide = toast_size(short, 2000.0);
+    let narrow = toast_size(short, 600.0);
+    assert_eq!(
+        (wide, wide.1),
+        (narrow, 34.0),
+        "(short toast): expected the same one-line pill, 34 px tall, in any room"
+    );
+    for room in [600.0_f32, 300.0, 120.0] {
+        let (width, height) = toast_size(&long, room);
+        assert!(
+            width <= room - 32.0 + SLACK,
+            "(long toast, room {room}): expected it to leave 16 px on each side | received: {width} wide"
+        );
+        assert!(
+            height > 34.0,
+            "(long toast, room {room}): expected it to wrap onto more lines | received: {height} tall"
+        );
+    }
+}
+
+/// A long toast and a long footer, drawn in the window at its smallest size: nothing panics
+/// (a text that reads its own width would, at run time), Slint logs nothing, and the frame
+/// is not blank.
+#[test]
+fn a_long_toast_and_footer_render_at_the_minimum_window_size() {
+    let display = HeadlessDisplay::install().unwrap_or_else(|error| panic!("{error}"));
+    let window = unlocked_vault_window(&display);
+    let app = window.window.global::<App>();
+    let long = long_line(80);
+    // The properties the shell would write for these texts. Nothing refreshes in between.
+    app.set_toast(long.as_str().into());
+    app.set_notice(long.as_str().into());
+    app.set_sync_words(long.as_str().into());
+    let (width, height) = MINIMUM_SIZE;
+    enter(format!("(long toast and footer, {width} x {height})"));
+    let frame = display.render(width, height).unwrap_or_else(|error| panic!("{error}"));
+    assert!(
+        frame.foreground_pixels > 0,
+        "(long toast and footer, {width} x {height}): expected something drawn | received: a blank frame"
+    );
+    let logged = display.take_log();
+    assert!(
+        logged.is_empty(),
+        "(long toast and footer, {width} x {height}): expected Slint to log nothing | received: {logged:?}"
+    );
+}
+
 /// One test for every fixture: Slint's platform is set once per thread, and one walk
 /// keeps the whole run to a few seconds.
 #[test]

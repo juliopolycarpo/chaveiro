@@ -489,6 +489,72 @@ component DetailPane inherits Rectangle {
     }
 }
 
+// One quiet line: how many items and how fresh on the left, what the last action did on the
+// right. Both elide: a long message, or a large system font, shortens the text with an
+// ellipsis where it used to cut it off at the edge.
+component ListFooter inherits HorizontalLayout {
+    in property <string> counts;
+    in property <bool> busy;
+    in property <string> message;
+    in property <brush> message-color;
+    // Where each text ends, in the footer's own coordinates, for the tests that check that
+    // neither runs past the footer.
+    out property <length> counts-right: counts-text.x + counts-text.width;
+    out property <length> message-right: message-text.x + message-text.width;
+
+    padding-left: Theme.gap-wide + 4px;
+    padding-right: Theme.gap-wide + 4px;
+    padding-bottom: Theme.gap;
+    spacing: Theme.gap;
+
+    counts-text := Text {
+        text: root.counts;
+        color: Theme.faint;
+        font-size: Theme.caption;
+        vertical-alignment: center;
+        overflow: elide;
+    }
+
+    Rectangle {
+        horizontal-stretch: 1;
+    }
+
+    if root.busy: Spinner {
+        width: 14px;
+        height: 14px;
+        indeterminate: true;
+    }
+
+    message-text := Text {
+        text: root.message;
+        color: root.message-color;
+        font-size: Theme.caption;
+        vertical-alignment: center;
+        horizontal-alignment: right;
+        overflow: elide;
+    }
+}
+
+// The footer alone in a window, for the tests that measure it: the window is the pane's width.
+export component ListFooterProbe inherits Window {
+    in property <string> counts;
+    in property <bool> busy;
+    in property <string> message;
+    out property <length> counts-right: footer.counts-right;
+    out property <length> message-right: footer.message-right;
+
+    footer := ListFooter {
+        x: 0;
+        y: 0;
+        width: root.width;
+        height: 26px;
+        counts: root.counts;
+        busy: root.busy;
+        message: root.message;
+        message-color: Theme.muted;
+    }
+}
+
 component UnlockedVault inherits VerticalLayout {
     in property <length> list-width;
     property <int> search-requests: UiState.search-requests;
@@ -806,38 +872,12 @@ component UnlockedVault inherits VerticalLayout {
     }
 
     // One quiet line: how many items, how fresh, and what the last action did.
-    HorizontalLayout {
-        padding-left: Theme.gap-wide + 4px;
-        padding-right: Theme.gap-wide + 4px;
-        padding-bottom: Theme.gap;
-        spacing: Theme.gap;
+    ListFooter {
         height: 26px;
-
-        Text {
-            text: App.trash-shown ? (App.visible-count == App.item-count ? "\{App.item-count} in the trash" : "\{App.visible-count} of \{App.item-count} in the trash") : (App.visible-count == App.item-count ? "\{App.item-count} items" : "\{App.visible-count} of \{App.item-count} items") + (App.sync-words == "" ? "" : " · \{App.sync-words}");
-            color: Theme.faint;
-            font-size: Theme.caption;
-            vertical-alignment: center;
-        }
-
-        Rectangle {
-            horizontal-stretch: 1;
-        }
-
-        if App.busy: Spinner {
-            width: 14px;
-            height: 14px;
-            indeterminate: true;
-        }
-
-        Text {
-            text: App.busy ? App.busy-text : App.notice;
-            color: App.busy ? Theme.muted : Tones.color(App.notice-tone);
-            font-size: Theme.caption;
-            vertical-alignment: center;
-            horizontal-alignment: right;
-            overflow: elide;
-        }
+        counts: App.trash-shown ? (App.visible-count == App.item-count ? "\{App.item-count} in the trash" : "\{App.visible-count} of \{App.item-count} in the trash") : (App.visible-count == App.item-count ? "\{App.item-count} items" : "\{App.visible-count} of \{App.item-count} items") + (App.sync-words == "" ? "" : " · \{App.sync-words}");
+        busy: App.busy;
+        message: App.busy ? App.busy-text : App.notice;
+        message-color: App.busy ? Theme.muted : Tones.color(App.notice-tone);
     }
 
     Rectangle {

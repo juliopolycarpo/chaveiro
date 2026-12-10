@@ -8,14 +8,14 @@ import { Palette } from "std-widgets.slint";
 import { Theme } from "@chaveiro/theme.slint";
 import { Actions, App, Section, Screen, Tone } from "globals.slint";
 import { Badge, Dot, FlatButton, Icons, StatePanel, Tones } from "widgets.slint";
-import { UiState, VaultPane } from "vault.slint";
+import { ListFooterProbe, UiState, VaultPane } from "vault.slint";
 import { KeysPane } from "keys.slint";
 import { ActivityPane } from "activity.slint";
 import { TrayIcon } from "tray.slint";
 import { CustomLineProbe } from "form.slint";
 
 // `CustomLineProbe` is exported for the tests that measure a custom field's row on its own.
-export { Actions, App, UiState, TrayIcon, CustomLineProbe }
+export { Actions, App, UiState, TrayIcon, CustomLineProbe, ListFooterProbe }
 
 component NavItem inherits Rectangle {
     in property <image> icon;
@@ -296,10 +296,16 @@ component AgentDown inherits StatePanel {
 component Toast inherits Rectangle {
     in property <string> text;
     in property <Tone> tone;
+    // The width of the place the toast sits in. A line that does not fit in it, less a margin
+    // on each side, wraps onto more lines instead of running past the window.
+    in property <length> room;
 
-    height: 34px;
-    width: label.preferred-width + 32px;
-    border-radius: 17px;
+    // A short line is one line in a pill, as before; a long one makes the pill taller. The
+    // label's width comes from the toast's, which comes from the label's preferred width
+    // (the line unwrapped), never from the label's own width.
+    height: max(34px, label.preferred-height + 16px);
+    width: min(label.preferred-width + 32px, max(root.room - 2 * Theme.gap-wide, 0px));
+    border-radius: min(17px, self.height / 2);
     background: Theme.raised;
     border-width: 1px;
     border-color: Theme.hairline;
@@ -310,10 +316,32 @@ component Toast inherits Rectangle {
     accessible-label: root.text;
 
     label := Text {
+        x: 16px;
+        y: 0;
+        width: root.width - 32px;
+        height: root.height;
         text: root.text;
         color: root.tone == Tone.neutral ? Theme.text : Tones.color(root.tone);
         font-size: Theme.secondary;
         vertical-alignment: center;
+        horizontal-alignment: center;
+        wrap: word-wrap;
+    }
+}
+
+// The toast alone in a window `room` wide, for the tests that measure it.
+export component ToastProbe inherits Window {
+    in property <string> text;
+    in property <length> room: 600px;
+    out property <length> toast-width: toast.width;
+    out property <length> toast-height: toast.height;
+
+    toast := Toast {
+        x: 0;
+        y: 0;
+        text: root.text;
+        tone: Tone.neutral;
+        room: root.room;
     }
 }
 
@@ -541,6 +569,7 @@ export component AppWindow inherits Window {
                 }
 
                 if App.toast != "": Toast {
+                    room: parent.width;
                     x: (parent.width - self.width) / 2;
                     y: parent.height - self.height - Theme.gap-wide;
                     text: App.toast;

@@ -73,6 +73,9 @@ pub struct PromptView {
     pub decline_label: &'static str,
     /// Text of the "allow this process for a while" button, when the request offers it.
     pub burst_label: Option<String>,
+    /// One line about quick unlock shown above the password field, such as why it just
+    /// turned off; empty when the request carries none or asks for no secret.
+    pub quick_unlock_notice: String,
     /// True when the dialog offers Windows Hello in place of the password: an unlock that
     /// carries a quick unlock check. See [`PromptView::opens_on_hello`] for when it starts.
     pub offers_hello: bool,
@@ -303,13 +306,23 @@ pub fn describe_for_home(request: &PromptRequest, home: Option<&str>) -> PromptV
     }
 
     let (retention, retention_default) = retention_options(request);
+    let secret_label = secret_label(request);
+    // The line sits above the password field; with none, there is nowhere to put it.
+    let quick_unlock_notice = request
+        .quick_unlock_notice
+        .as_deref()
+        .filter(|_| secret_label.is_some())
+        .unwrap_or_default()
+        .trim()
+        .to_owned();
     PromptView {
         headline: headline(&request.action, &request.subject),
         subject: subject_line(&request.subject),
         emblem,
         facts,
         warning: warning(&request.origin, &request.action, unrecognized, loosening),
-        secret_label: secret_label(request),
+        secret_label,
+        quick_unlock_notice,
         secret_shown: request.ask == Ask::Code,
         retention,
         retention_default,
@@ -1289,6 +1302,32 @@ mod tests {
         assert!(!view.secret_shown, "(master password): expected it hidden as it is typed");
         assert_eq!(view.approve_label, "Unlock");
         assert_eq!(view.decline_label, "Cancel");
+        assert_eq!(view.quick_unlock_notice, "", "(no notice): expected no line");
+    }
+
+    #[test]
+    fn a_quick_unlock_notice_goes_above_a_password_field_only() {
+        let notice = "Quick unlock turned off after 14 days. Turn it on again once unlocked.";
+        let mut request = login_request();
+        request.ask = Ask::MasterPassword;
+        request.action = Action::Unlock;
+        request.quick_unlock_notice = Some(format!(" {notice}\n"));
+        assert_eq!(describe(&request).quick_unlock_notice, notice, "(unlock): expected it trimmed");
+
+        request.quick_unlock = Some(chaveiro_prompt_proto::QuickUnlock {
+            mode: chaveiro_prompt_proto::QuickUnlockMode::Unlock,
+            credential: "chaveiro-quick-unlock-0123456789abcdef".into(),
+            challenge: "AAEC".into(),
+        });
+        assert_eq!(describe(&request).quick_unlock_notice, notice, "(unlock with a check)");
+
+        request.ask = Ask::Confirm;
+        request.quick_unlock = None;
+        assert_eq!(
+            describe(&request).quick_unlock_notice,
+            "",
+            "(no password field): expected no line"
+        );
     }
 
     fn vault_login_request(ask: Ask, code_source: Option<CodeSource>) -> PromptRequest {

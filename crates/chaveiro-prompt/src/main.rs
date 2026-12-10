@@ -385,6 +385,7 @@ fn show_view(window: &PromptWindow, prompt_view: &PromptView, opened_active: boo
     window.set_ask_secret(prompt_view.secret_label.is_some());
     window.set_secret_label(prompt_view.secret_label.as_deref().unwrap_or_default().into());
     window.set_secret_shown(prompt_view.secret_shown);
+    window.set_quick_unlock_notice(prompt_view.quick_unlock_notice.as_str().into());
     window.set_deny_label(prompt_view.decline_label.into());
     let choices: Vec<SharedString> =
         prompt_view.retention.iter().map(|option| option.label.as_str().into()).collect();
@@ -738,6 +739,12 @@ impl Dialog {
             }
             Ok(Step::AskAgain { message }) => {
                 window.set_busy(false);
+                // The agent's message replaces the notice about quick unlock for the rest of
+                // the dialog, as it replaces an earlier refusal: it is what is true now (a
+                // check that failed, a wrong password), and two lines would compete for one
+                // attempt. Cleared rather than hidden while the message shows, so the notice
+                // does not come back while the next answer is checked.
+                window.set_quick_unlock_notice(SharedString::new());
                 window.set_error(message.into());
                 // A new attempt clears the field and gives it the keyboard again.
                 window.set_attempt(window.get_attempt() + 1);

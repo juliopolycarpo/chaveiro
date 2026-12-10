@@ -588,6 +588,61 @@ fn an_unlock_opened_active_starts_windows_hello_at_once() {
     );
 }
 
+/// The notice of the example that carries one.
+const EXPIRED_NOTICE: &str =
+    "Quick unlock turned off after 14 days. Turn it on again once unlocked.";
+
+/// The notice about quick unlock shows above the password field of an unlock, with or
+/// without a check, and the agent's first message back replaces it for good.
+#[test]
+fn the_quick_unlock_notice_shows_until_the_agent_says_something_newer() {
+    let display = HeadlessDisplay::install().unwrap_or_else(|error| panic!("{error}"));
+    let name = "vault-unlock-quick-unlock-expired.json";
+    let place = format!("(request {name})");
+    let hello = FakeHello::new();
+    let (window, _, dialog) = open_dialog(&display, name, true, &hello, hold_over());
+    let opened = (
+        window.get_notice_shown(),
+        window.get_quick_unlock_notice().to_string(),
+        window.get_secret_entry_shown(),
+        window.get_hello_offer_shown(),
+    );
+    let expected = (true, EXPIRED_NOTICE.to_owned(), true, false);
+    assert_eq!(opened, expected, "{place} as it opens: (notice, its text, field, button)");
+
+    dialog.approve(&SharedString::from("wrong"), false);
+    assert!(window.get_notice_shown(), "{place} while checked: expected the notice still up");
+    dialog.verdict(Verdict::Rejected { message: "Wrong master password. Try again.".into() });
+    let refused = (window.get_notice_shown(), window.get_error().to_string());
+    let expected = (false, "Wrong master password. Try again.".to_owned());
+    assert_eq!(refused, expected, "{place} after a refusal: (notice, error line)");
+    dialog.approve(&SharedString::from("right"), false);
+    assert!(!window.get_notice_shown(), "{place} checked again: expected the notice gone");
+
+    // The same line over Windows Hello, opened active and inactive.
+    let with_check = "vault-quick-unlock.json";
+    let mut request = example_request(with_check).unwrap_or_else(|error| panic!("{error}"));
+    request.quick_unlock_notice = Some(EXPIRED_NOTICE.to_owned());
+    for opened_active in [true, false] {
+        let place = format!("(request {with_check} with a notice, opened active {opened_active})");
+        display.forget_windows();
+        let window = PromptWindow::new().unwrap_or_else(|error| panic!("{place}: {error}"));
+        let prompt_view = view::describe(&request);
+        dress(&window, &prompt_view, view::dialog_height_limit(None), opened_active);
+        window.show().unwrap_or_else(|error| panic!("{place}: {error}"));
+        redraw(&display, &window).unwrap_or_else(|error| panic!("{place}: {error}"));
+        let shown = (
+            window.get_notice_shown(),
+            window.get_hello_waiting(),
+            window.get_secret_entry_shown(),
+        );
+        let expected = (true, opened_active, !opened_active);
+        assert_eq!(shown, expected, "{place}: (notice, waiting, field)");
+    }
+    let logged = display.take_log();
+    assert!(logged.is_empty(), "{place}: expected Slint to log nothing | received: {logged:?}");
+}
+
 /// One way a dialog ends, given its window and itself.
 type Ending = fn(&PromptWindow, &Dialog);
 

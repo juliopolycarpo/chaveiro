@@ -215,6 +215,9 @@ export component PromptWindow inherits Window {
     // True when the secret is a one-time code, shown as it is typed.
     in property <bool> secret-shown;
     in property <string> error;
+    // One muted line above the password field about quick unlock, such as why it turned
+    // off; empty for none. The host empties it once the agent has said something newer.
+    in property <string> quick-unlock-notice;
     in property <int> attempt;
     // True while the host waits for the daemon to check an answer.
     in property <bool> busy;
@@ -294,6 +297,8 @@ export component PromptWindow inherits Window {
     out property <bool> list-focused: list-scope.has-focus;
     // Whether the approve button answers a click now, for the tests.
     out property <bool> approve-enabled: !root.busy && !root.hello-waiting && root.approvable;
+    // Whether the notice about quick unlock is on screen, for the tests.
+    out property <bool> notice-shown: root.ask-secret && root.quick-unlock-notice != "";
     // Whether the password field is on screen, for the tests.
     out property <bool> secret-entry-shown: root.ask-secret && !root.hello-waiting;
     // Whether the button that starts Windows Hello is on screen, and answers a click now,
@@ -647,25 +652,38 @@ export component PromptWindow inherits Window {
                 }
             }
 
-            if root.hello-waiting: HelloWaiting {
+            // The password field, or Windows Hello in its place, under the notice about quick
+            // unlock when there is one. Under an `if` of its own: an empty layout would still
+            // take a gap in the window's.
+            if root.ask-secret: VerticalLayout {
                 vertical-stretch: 0;
-                status: root.hello-status;
-                fallback-label: root.hello-fallback-label;
-                fallback => {
-                    root.use-password();
-                }
-            }
+                spacing: Theme.gap-tight + 2px;
 
-            if root.ask-secret && !root.hello-waiting: SecretEntry {
-                vertical-stretch: 0;
-                label: root.secret-label;
-                shown: root.secret-shown;
-                error: root.error;
-                busy: root.busy;
-                attempt: root.attempt;
-                text <=> root.typed;
-                submitted => {
-                    root.submit(false);
+                if root.quick-unlock-notice != "": Text {
+                    text: root.quick-unlock-notice;
+                    color: Theme.muted;
+                    font-size: Theme.secondary;
+                    wrap: word-wrap;
+                }
+
+                if root.hello-waiting: HelloWaiting {
+                    status: root.hello-status;
+                    fallback-label: root.hello-fallback-label;
+                    fallback => {
+                        root.use-password();
+                    }
+                }
+
+                if !root.hello-waiting: SecretEntry {
+                    label: root.secret-label;
+                    shown: root.secret-shown;
+                    error: root.error;
+                    busy: root.busy;
+                    attempt: root.attempt;
+                    text <=> root.typed;
+                    submitted => {
+                        root.submit(false);
+                    }
                 }
             }
 

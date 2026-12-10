@@ -70,9 +70,9 @@ pub fn check_configuration(config_file: &Path, home: &Path, explicit: bool) -> R
         )
     } else {
         let mut report = format!(
-            "The configuration {path} is valid, but {} of {} did not load:\n",
-            loaded.problems.len(),
-            keys_in_words(loaded.problems.len() + loaded.entries.len()),
+            "The configuration {path} is valid, but {} did not load; {} would be served:\n",
+            keys_in_words(loaded.problems.len()),
+            keys_in_words(loaded.entries.len()),
         );
         for problem in &loaded.problems {
             let _ = writeln!(report, "  {}  {}", problem.name, problem.message);
@@ -181,7 +181,7 @@ mod tests {
 
         assert!(!report.passed, "received: {}", report.text);
         let expected_start = format!(
-            "The configuration {} is valid, but 1 of 2 keys did not load:\n",
+            "The configuration {} is valid, but 1 key did not load; 1 key would be served:\n",
             file.display()
         );
         assert!(report.text.starts_with(&expected_start), "received: {}", report.text);

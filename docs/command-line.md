@@ -60,7 +60,7 @@ report, 1 otherwise. It does not contact the vault, so vault keys are not checke
 
 ```console
 $ chaveiro-agent --check
-The configuration /home/ana/.config/chaveiro/config.toml is valid, but 1 of 2 keys did not load:
+The configuration /home/ana/.config/chaveiro/config.toml is valid, but 1 key did not load; 1 key would be served:
   old  (key file): expected a readable file at /home/ana/.ssh/id_old | received: No such file or directory (os error 2)
 
 $ echo $?

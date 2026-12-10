@@ -40,14 +40,15 @@ tighten security: lock on `Locked`, `Suspending` and `Ending`, and never unlock 
 `Unlocked` or `Resumed` alone. On Linux, signals that claim to come from logind are
 accepted only from the connection that owns `org.freedesktop.login1`.
 
-- **macOS**: one thread running its own CoreFoundation run loop with three sources. The
-  `com.apple.screenIsLocked` and `com.apple.screenIsUnlocked` distributed notifications
-  give lock and unlock. Apple does not document them, so sleep also comes from the
-  documented IOKit power API (`IORegisterForSystemPower`); each sleep is acknowledged after
-  the callback returns and never vetoed. The console user key of the SystemConfiguration
-  dynamic store covers fast user switching: losing the console to another user or to the
-  login window is `Locked`, getting it back is `Unlocked`. macOS has no logout event here;
-  a logout shows as that console change. No Objective-C runtime is involved.
+- **macOS**: one thread running its own CoreFoundation run loop with two sources. Sleep
+  and wake come from the IOKit power API (`IORegisterForSystemPower`); each sleep is
+  acknowledged after the callback returns and never vetoed. The console user key of the
+  SystemConfiguration dynamic store covers fast user switching: losing the console to
+  another user or to the login window is `Locked`, getting it back is `Unlocked`. A screen
+  lock on its own is not reported yet: its `com.apple.screenIsLocked` distributed
+  notification reaches only the main thread's run loop, which a library does not own.
+  macOS has no logout event here; a logout shows as the console change. No Objective-C
+  runtime is involved.
 
 Other platforms compile, and `start` returns `io::ErrorKind::Unsupported` there.
 

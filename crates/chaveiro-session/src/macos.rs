@@ -1,9 +1,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! macOS: a thread running its own CoreFoundation run loop, with three sources on it.
+//! macOS: a thread running its own CoreFoundation run loop, with two sources on it.
 //!
-//! - Observers on the distributed notification center for the screen lock and unlock
-//!   notifications (see [`crate::macos_events`] for why they are only one of the sources).
 //! - `IORegisterForSystemPower`'s notification port, for sleep and wake.
 //! - A SystemConfiguration dynamic store session watching the console user key, for fast
 //!   user switching and the login window.
@@ -11,6 +9,11 @@
 //! Each callback runs on the monitor thread, inside its run loop, and finds the delivery in
 //! a thread local, as the Windows window procedure does. Nothing passes a raw pointer to
 //! Rust data through the OS. `Drop` stops the run loop with `CFRunLoopStop` and joins.
+//!
+//! Screen lock is missing. Its `com.apple.screenIsLocked` distributed notification reaches
+//! only observers on the main thread's run loop: on a CI runner an observer on this thread
+//! received nothing, while one on the main thread of the same process received the post.
+//! A library cannot own the main thread, so that source waits for another design (#61).
 //!
 //! The functions are declared here rather than taken from a crate: the surface is small,
 //! and the CoreFoundation, IOKit and SystemConfiguration frameworks ship with the system.
@@ -28,16 +31,14 @@ use std::sync::{Arc, mpsc};
 use std::thread::{self, JoinHandle};
 
 use crate::delivery::Delivery;
-use crate::macos_events::{ConsoleUser, PowerChangeAcknowledger, ScreenNotifications};
+use crate::macos_events::{ConsoleUser, PowerChangeAcknowledger};
 
 type CFTypeRef = *const c_void;
 type CFAllocatorRef = *const c_void;
 type CFStringRef = *const c_void;
 type CFArrayRef = *const c_void;
-type CFDictionaryRef = *const c_void;
 type CFRunLoopRef = *mut c_void;
 type CFRunLoopSourceRef = *mut c_void;
-type CFNotificationCenterRef = *mut c_void;
 type CFIndex = isize;
 type CFTimeInterval = f64;
 type Boolean = u8;
@@ -59,17 +60,14 @@ const _: () = assert!(size_of::<CFIndex>() == size_of::<*const c_void>());
 
 /// `kCFStringEncodingUTF8`.
 const CF_STRING_ENCODING_UTF8: u32 = 0x0800_0100;
-/// `CFNotificationSuspensionBehaviorDeliverImmediately`: deliver even while the process is
-/// marked suspended, which a daemon without an app bundle never undoes.
-const CF_NOTIFICATION_DELIVER_IMMEDIATELY: CFIndex = 4;
 /// `kCFRunLoopRunFinished`: the run loop has no sources left.
 const CF_RUN_LOOP_RUN_FINISHED: i32 = 1;
 /// The longest a lost `CFRunLoopStop` can delay `Drop`. A stop that arrives before the
 /// thread enters the run loop does not carry over to the next run, so the loop runs in
 /// slices and checks the stop flag between them.
 const RUN_SLICE_SECONDS: CFTimeInterval = 0.25;
-/// The longest notification name read back. Longer names are no name the monitor knows.
-const NOTIFICATION_NAME_CAPACITY: usize = 256;
+/// The longest console user name read back; macOS short names are far shorter.
+const USER_NAME_CAPACITY: usize = 256;
 
 /// The callback tables of `CFArrayCreate`, never read here, only passed by address.
 #[repr(C)]
@@ -77,13 +75,6 @@ struct CFArrayCallBacks {
     _opaque: [u8; 0],
 }
 
-type CFNotificationCallback = extern "C" fn(
-    center: CFNotificationCenterRef,
-    observer: *mut c_void,
-    name: CFStringRef,
-    object: *const c_void,
-    user_info: CFDictionaryRef,
-);
 type SCDynamicStoreCallBack =
     extern "C" fn(store: SCDynamicStoreRef, changed_keys: CFArrayRef, info: *mut c_void);
 type IOServiceInterestCallback = extern "C" fn(
@@ -129,27 +120,6 @@ unsafe extern "C" {
     fn CFRunLoopWakeUp(run_loop: CFRunLoopRef);
     fn CFRunLoopAddSource(run_loop: CFRunLoopRef, source: CFRunLoopSourceRef, mode: CFStringRef);
     fn CFRunLoopRemoveSource(run_loop: CFRunLoopRef, source: CFRunLoopSourceRef, mode: CFStringRef);
-    fn CFNotificationCenterGetDistributedCenter() -> CFNotificationCenterRef;
-    fn CFNotificationCenterAddObserver(
-        center: CFNotificationCenterRef,
-        observer: *const c_void,
-        callback: CFNotificationCallback,
-        name: CFStringRef,
-        object: *const c_void,
-        suspension_behavior: CFIndex,
-    );
-    fn CFNotificationCenterRemoveEveryObserver(
-        center: CFNotificationCenterRef,
-        observer: *const c_void,
-    );
-    #[cfg(test)]
-    fn CFNotificationCenterPostNotification(
-        center: CFNotificationCenterRef,
-        name: CFStringRef,
-        object: *const c_void,
-        user_info: CFDictionaryRef,
-        deliver_immediately: Boolean,
-    );
 }
 
 #[link(name = "SystemConfiguration", kind = "framework")]
@@ -200,8 +170,6 @@ unsafe extern "C" {
 thread_local! {
     /// The delivery of the monitor whose run loop is this thread's.
     static DELIVERY: RefCell<Option<Arc<Delivery>>> = const { RefCell::new(None) };
-    /// The notification names the screen observer maps to events.
-    static SCREEN_NAMES: RefCell<Option<ScreenNotifications>> = const { RefCell::new(None) };
     /// The root power domain connection `IOAllowPowerChange` answers on; 0 when none.
     static ROOT_POWER_DOMAIN: Cell<io_connect_t> = const { Cell::new(0) };
 }
@@ -214,17 +182,12 @@ pub(crate) struct Monitor {
 
 impl Monitor {
     pub(crate) fn start(delivery: Arc<Delivery>) -> io::Result<Monitor> {
-        Monitor::start_observing(delivery, ScreenNotifications::system())
-    }
-
-    /// Starts with `names` as the screen lock notifications. Tests pass private names.
-    fn start_observing(delivery: Arc<Delivery>, names: ScreenNotifications) -> io::Result<Monitor> {
         let stop = Arc::new(AtomicBool::new(false));
         let thread_stop = Arc::clone(&stop);
         let (ready_sender, ready) = mpsc::channel();
         let thread = thread::Builder::new()
             .name("chaveiro-session".to_owned())
-            .spawn(move || run_monitor_thread(delivery, names, &thread_stop, &ready_sender))?;
+            .spawn(move || run_monitor_thread(delivery, &thread_stop, &ready_sender))?;
         match ready.recv() {
             Ok(Ok(run_loop)) => Ok(Monitor { thread: Some(thread), run_loop, stop }),
             Ok(Err(error)) => {
@@ -293,12 +256,10 @@ impl Drop for RunLoopHandle {
 
 fn run_monitor_thread(
     delivery: Arc<Delivery>,
-    names: ScreenNotifications,
     stop: &AtomicBool,
     ready: &mpsc::Sender<io::Result<RunLoopHandle>>,
 ) {
     DELIVERY.set(Some(delivery));
-    SCREEN_NAMES.set(Some(names));
     match Subscriptions::create() {
         Ok(subscriptions) => {
             if ready.send(Ok(RunLoopHandle::current())).is_ok() {
@@ -311,7 +272,6 @@ fn run_monitor_thread(
             let _ = ready.send(Err(error));
         }
     }
-    SCREEN_NAMES.set(None);
     DELIVERY.set(None);
 }
 
@@ -337,7 +297,6 @@ fn current_delivery() -> Option<Arc<Delivery>> {
 
 /// Every source on the monitor's run loop. Fields drop in declaration order.
 struct Subscriptions {
-    _screen: ScreenObserver,
     _console: ConsoleUserWatch,
     _power: SystemPowerWatch,
 }
@@ -346,8 +305,7 @@ impl Subscriptions {
     fn create() -> io::Result<Subscriptions> {
         let power = SystemPowerWatch::register()?;
         let console = ConsoleUserWatch::register()?;
-        let screen = ScreenObserver::register()?;
-        Ok(Subscriptions { _screen: screen, _console: console, _power: power })
+        Ok(Subscriptions { _console: console, _power: power })
     }
 }
 
@@ -402,76 +360,6 @@ fn read_cf_string(string: CFStringRef, capacity: usize) -> Option<String> {
     let end = buffer.iter().position(|&byte| byte == 0)?;
     buffer.truncate(end);
     String::from_utf8(buffer).ok()
-}
-
-/// Observers for the screen lock and unlock notifications on the distributed center.
-struct ScreenObserver {
-    center: CFNotificationCenterRef,
-    /// The observer's identity for the center: the address of this allocation, unique for
-    /// as long as the observer lives.
-    token: Box<u8>,
-}
-
-impl ScreenObserver {
-    fn register() -> io::Result<ScreenObserver> {
-        let names =
-            SCREEN_NAMES.with_borrow(Clone::clone).unwrap_or_else(ScreenNotifications::system);
-        // SAFETY: no preconditions; the distributed center is a process-wide singleton.
-        let center = unsafe { CFNotificationCenterGetDistributedCenter() };
-        if center.is_null() {
-            return Err(io::Error::other(
-                "(CFNotificationCenterGetDistributedCenter): expected the distributed center \
-                 | received: null",
-            ));
-        }
-        let observer = ScreenObserver { center, token: Box::new(0) };
-        for name in [&names.locked, &names.unlocked] {
-            let name = cf_string(name)?;
-            // SAFETY: `center` is valid, the token is a unique non-null address that stays
-            // valid until `Drop` removes it, and the center copies the name. A null object
-            // matches the notification from every sender.
-            unsafe {
-                CFNotificationCenterAddObserver(
-                    observer.center,
-                    observer.token_address(),
-                    screen_notification_received,
-                    name.0,
-                    ptr::null(),
-                    CF_NOTIFICATION_DELIVER_IMMEDIATELY,
-                );
-            }
-        }
-        Ok(observer)
-    }
-
-    fn token_address(&self) -> *const c_void {
-        ptr::from_ref::<u8>(&self.token).cast()
-    }
-}
-
-impl Drop for ScreenObserver {
-    fn drop(&mut self) {
-        // SAFETY: removes the registrations `register` made under this token, which is
-        // still allocated.
-        unsafe { CFNotificationCenterRemoveEveryObserver(self.center, self.token_address()) };
-    }
-}
-
-extern "C" fn screen_notification_received(
-    _center: CFNotificationCenterRef,
-    _observer: *mut c_void,
-    name: CFStringRef,
-    _object: *const c_void,
-    _user_info: CFDictionaryRef,
-) {
-    let Some(name) = read_cf_string(name, NOTIFICATION_NAME_CAPACITY) else { return };
-    let event = SCREEN_NAMES
-        .try_with(|names| names.borrow().as_ref().and_then(|names| names.event_for(&name)))
-        .ok()
-        .flatten();
-    if let (Some(event), Some(delivery)) = (event, current_delivery()) {
-        delivery.deliver(event);
-    }
 }
 
 /// A dynamic store session told about changes to the console user.
@@ -537,22 +425,27 @@ extern "C" fn console_user_changed(
     _keys: CFArrayRef,
     _info: *mut c_void,
 ) {
+    // SAFETY: getuid cannot fail.
+    let own_user_id = unsafe { getuid() };
+    let event = read_console_user(store).event_for(own_user_id);
+    if let Some(delivery) = current_delivery() {
+        delivery.deliver(event);
+    }
+}
+
+/// Who holds the console now, as `store` reports it.
+fn read_console_user(store: SCDynamicStoreRef) -> ConsoleUser {
     let mut user_id: uid_t = 0;
     let mut group_id: gid_t = 0;
-    // SAFETY: `store` is the live session the callback belongs to, and both outputs are
-    // writable. The name follows the Copy rule and may be null.
+    // SAFETY: `store` is a live dynamic store session, and both outputs are writable. The
+    // name follows the Copy rule and may be null.
     let name = unsafe { SCDynamicStoreCopyConsoleUser(store, &mut user_id, &mut group_id) };
-    let text = read_cf_string(name, NOTIFICATION_NAME_CAPACITY);
+    let text = read_cf_string(name, USER_NAME_CAPACITY);
     if !name.is_null() {
         // SAFETY: the one reference the Copy rule handed over.
         unsafe { CFRelease(name) };
     }
-    // SAFETY: getuid cannot fail.
-    let own_user_id = unsafe { getuid() };
-    let event = ConsoleUser::from_store(text.as_deref(), user_id).event_for(own_user_id);
-    if let Some(delivery) = current_delivery() {
-        delivery.deliver(event);
-    }
+    ConsoleUser::from_store(text.as_deref(), user_id)
 }
 
 /// A registration with the root power domain for system sleep and wake messages.
@@ -649,79 +542,33 @@ extern "C" fn system_power_changed(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::SessionEvent::{Locked, Unlocked};
+    use crate::SessionEvent::Resumed;
+    use crate::macos_events::IO_MESSAGE_SYSTEM_HAS_POWERED_ON;
     use crate::test_support::{
         PATIENCE, drop_promptly, expect_events, expect_no_more_events, record_events,
     };
     use std::time::Instant;
 
-    /// Notification names private to this process and test, so a test run never tells the
-    /// rest of the login session that the screen locked.
-    fn private_names(test: &str) -> ScreenNotifications {
-        let prefix =
-            format!("com.github.juliopolycarpo.chaveiro.test.{}.{test}", std::process::id());
-        ScreenNotifications {
-            locked: format!("{prefix}.locked"),
-            unlocked: format!("{prefix}.unlocked"),
-        }
+    /// Runs `body` with `delivery` installed as this thread's monitor delivery, the way the
+    /// monitor thread has it while its callbacks run.
+    fn with_thread_delivery(delivery: Arc<Delivery>, body: impl FnOnce()) {
+        DELIVERY.set(Some(delivery));
+        body();
+        DELIVERY.set(None);
     }
 
-    fn post_distributed(name: &str) {
-        let name = cf_string(name).unwrap();
-        // SAFETY: no preconditions.
-        let center = unsafe { CFNotificationCenterGetDistributedCenter() };
-        // SAFETY: the distributed center and a valid name; no object or user info.
-        unsafe {
-            CFNotificationCenterPostNotification(center, name.0, ptr::null(), ptr::null(), 1);
-        }
+    /// A dynamic store session with no callback, for reading the console user.
+    fn store_session() -> Owned {
+        let label = cf_string("chaveiro-session-test").unwrap();
+        // SAFETY: a valid label and no callback. Create rule.
+        let store = unsafe { SCDynamicStoreCreate(ptr::null(), label.0, None, ptr::null_mut()) };
+        Owned::new(store.cast_const(), "SCDynamicStoreCreate").unwrap()
     }
 
     #[test]
-    fn a_posted_lock_notification_arrives_as_locked_then_unlocked() {
-        let names = private_names("lock-unlock");
-        let (delivery, events) = record_events();
-        let monitor = Monitor::start_observing(delivery, names.clone()).unwrap();
-        post_distributed(&names.locked);
-        post_distributed(&names.locked);
-        post_distributed(&names.unlocked);
-        expect_events(&events, &[Locked, Unlocked]);
-        expect_no_more_events(&events);
-        drop_promptly(monitor);
-    }
-
-    /// The real notification name, end to end. It tells every process in the login
-    /// session that the screen locked, so it runs on CI only.
-    #[test]
-    fn the_system_screen_lock_notification_arrives_as_locked() {
-        if std::env::var_os("GITHUB_ACTIONS").is_none() {
-            eprintln!("skipped: posts com.apple.screenIsLocked to the whole session; CI only");
-            return;
-        }
-        let (delivery, events) = record_events();
-        let monitor = Monitor::start(delivery).unwrap();
-        post_distributed(crate::macos_events::SCREEN_IS_LOCKED);
-        expect_events(&events, &[Locked]);
-        post_distributed(crate::macos_events::SCREEN_IS_UNLOCKED);
-        expect_events(&events, &[Unlocked]);
-        drop_promptly(monitor);
-    }
-
-    #[test]
-    fn unknown_notifications_are_ignored() {
-        let names = private_names("unknown");
-        let (delivery, events) = record_events();
-        let monitor = Monitor::start_observing(delivery, names.clone()).unwrap();
-        post_distributed(&format!("{}.other", names.locked));
-        post_distributed(&names.unlocked);
-        expect_events(&events, &[Unlocked]);
-        expect_no_more_events(&events);
-        drop_promptly(monitor);
-    }
-
-    #[test]
-    fn drop_stops_the_run_loop_well_within_a_slice_of_patience() {
+    fn drop_stops_the_run_loop_well_within_patience() {
         let (delivery, _events) = record_events();
-        let monitor = Monitor::start_observing(delivery, private_names("drop")).unwrap();
+        let monitor = Monitor::start(delivery).unwrap();
         let started = Instant::now();
         drop(monitor);
         let elapsed = started.elapsed();
@@ -733,59 +580,58 @@ mod tests {
     }
 
     #[test]
-    fn several_monitors_run_side_by_side() {
+    fn several_monitors_start_and_stop_side_by_side() {
         let (first_delivery, first_events) = record_events();
         let (second_delivery, second_events) = record_events();
-        let first_names = private_names("first");
-        let second_names = private_names("second");
-        let first = Monitor::start_observing(first_delivery, first_names.clone()).unwrap();
-        let second = Monitor::start_observing(second_delivery, second_names.clone()).unwrap();
-        post_distributed(&first_names.locked);
-        post_distributed(&second_names.unlocked);
-        expect_events(&first_events, &[Locked]);
-        expect_events(&second_events, &[Unlocked]);
+        let first = Monitor::start(first_delivery).unwrap();
+        let second = Monitor::start(second_delivery).unwrap();
         drop_promptly(first);
         drop_promptly(second);
+        expect_no_more_events(&first_events);
+        expect_no_more_events(&second_events);
     }
 
     #[test]
-    fn callback_may_drop_its_own_monitor() {
-        let names = private_names("self-drop");
-        let slot = Arc::new(std::sync::Mutex::new(None::<Monitor>));
-        let (dropped, dropped_in_callback) = mpsc::channel();
-        let callback_slot = Arc::clone(&slot);
-        let delivery = Delivery::new(move |_| {
-            drop(callback_slot.lock().unwrap().take());
-            let _ = dropped.send(());
+    fn a_console_change_delivers_what_the_store_reports() {
+        // On a runner the console holds the runner's own user, the login window or nobody;
+        // whichever it is, the callback must read it and deliver its event once.
+        let store = store_session();
+        // SAFETY: getuid cannot fail.
+        let own_user_id = unsafe { getuid() };
+        let expected = read_console_user(store.0.cast_mut()).event_for(own_user_id);
+        let (delivery, events) = record_events();
+        with_thread_delivery(delivery, || {
+            console_user_changed(store.0.cast_mut(), ptr::null(), ptr::null_mut());
+            // The same state again is a repeat the delivery drops.
+            console_user_changed(store.0.cast_mut(), ptr::null(), ptr::null_mut());
         });
-        *slot.lock().unwrap() = Some(Monitor::start_observing(delivery, names.clone()).unwrap());
-        post_distributed(&names.locked);
-        assert!(
-            dropped_in_callback.recv_timeout(PATIENCE).is_ok(),
-            "(Drop in callback): expected the callback to finish | received: timeout"
-        );
+        expect_events(&events, &[expected]);
+        expect_no_more_events(&events);
     }
 
     #[test]
-    fn the_console_user_is_readable_from_a_store_session() {
-        let label = cf_string("chaveiro-session-test").unwrap();
-        // SAFETY: a valid label and no callback. Create rule.
-        let store = unsafe { SCDynamicStoreCreate(ptr::null(), label.0, None, ptr::null_mut()) };
-        let store = Owned::new(store.cast_const(), "SCDynamicStoreCreate").unwrap();
-        let mut user_id = 0;
-        let mut group_id = 0;
-        // SAFETY: as in `console_user_changed`.
-        let name = unsafe {
-            SCDynamicStoreCopyConsoleUser(store.0.cast_mut(), &mut user_id, &mut group_id)
-        };
-        let text = read_cf_string(name, NOTIFICATION_NAME_CAPACITY);
-        if !name.is_null() {
-            // SAFETY: Copy rule.
-            unsafe { CFRelease(name) };
-        }
-        // A CI runner may have its user, the login window or nobody at the console; any is
-        // fine, as long as reading it neither fails nor crashes.
-        eprintln!("console user: {text:?} (uid {user_id})");
+    fn a_wake_message_delivers_resumed_without_a_power_domain() {
+        let (delivery, events) = record_events();
+        // No registration on this thread, so the root domain is 0 and nothing is
+        // acknowledged; a wake asks for no acknowledgement anyway.
+        with_thread_delivery(delivery, || {
+            system_power_changed(
+                ptr::null_mut(),
+                0,
+                IO_MESSAGE_SYSTEM_HAS_POWERED_ON,
+                ptr::null_mut(),
+            );
+        });
+        expect_events(&events, &[Resumed]);
+        expect_no_more_events(&events);
+    }
+
+    #[test]
+    fn callbacks_without_a_monitor_on_the_thread_deliver_nothing() {
+        let store = store_session();
+        // Neither may panic or reach another monitor's delivery.
+        console_user_changed(store.0.cast_mut(), ptr::null(), ptr::null_mut());
+        system_power_changed(ptr::null_mut(), 0, IO_MESSAGE_SYSTEM_HAS_POWERED_ON, ptr::null_mut());
     }
 
     #[test]

@@ -2,26 +2,21 @@
 
 //! What the macOS sources mean, kept apart from the FFI so the tests run on every host.
 //!
-//! Three sources feed the macOS monitor:
+//! Two sources feed the macOS monitor:
 //!
-//! - The distributed notifications `com.apple.screenIsLocked` and `com.apple.screenIsUnlocked`.
-//!   Apple does not document them; loginwindow has posted them for many releases and
-//!   screen savers and password managers rely on them, but a release could drop them. That
-//!   is why sleep comes from the documented power API below too: a Mac that locks on sleep
-//!   still relocks if the lock notification ever goes away.
 //! - IOKit system power messages (`IORegisterForSystemPower`), the documented C API for
 //!   sleep and wake.
 //! - The console user in the SystemConfiguration dynamic store. Fast user switching hands
 //!   the console to another user or to the login window; the dynamic store reports that
 //!   through a documented key without the Objective-C runtime that the equivalent
 //!   `NSWorkspaceSessionDidResignActiveNotification` would need.
+//!
+//! Screen lock has no source yet (#61). Its signal, the `com.apple.screenIsLocked`
+//! distributed notification, is undocumented and reaches only the main thread's run loop.
+//! Until it has one, sleep is the documented backstop: a Mac set to require the password
+//! after sleep relocks the keys on `suspend`.
 
 use crate::SessionEvent;
-
-/// The distributed notification loginwindow posts when the screen locks.
-pub(crate) const SCREEN_IS_LOCKED: &str = "com.apple.screenIsLocked";
-/// The distributed notification loginwindow posts when the screen unlocks.
-pub(crate) const SCREEN_IS_UNLOCKED: &str = "com.apple.screenIsUnlocked";
 
 /// `kIOMessageCanSystemSleep`: idle sleep asks first, and may be vetoed.
 pub(crate) const IO_MESSAGE_CAN_SYSTEM_SLEEP: u32 = 0xE000_0270;
@@ -38,35 +33,6 @@ const IO_MESSAGE_SYSTEM_WILL_POWER_ON: u32 = 0xE000_0320;
 
 /// The console user `SCDynamicStoreCopyConsoleUser` names at the login window.
 const LOGIN_WINDOW_USER: &str = "loginwindow";
-
-/// The distributed notification names the monitor observes. Tests swap in private names,
-/// so they exercise the whole path without telling the rest of the session it locked.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct ScreenNotifications {
-    pub(crate) locked: String,
-    pub(crate) unlocked: String,
-}
-
-impl ScreenNotifications {
-    /// The names loginwindow posts.
-    pub(crate) fn system() -> ScreenNotifications {
-        ScreenNotifications {
-            locked: SCREEN_IS_LOCKED.to_owned(),
-            unlocked: SCREEN_IS_UNLOCKED.to_owned(),
-        }
-    }
-
-    /// The event a notification called `name` reports, if any.
-    pub(crate) fn event_for(&self, name: &str) -> Option<SessionEvent> {
-        if name == self.locked {
-            Some(SessionEvent::Locked)
-        } else if name == self.unlocked {
-            Some(SessionEvent::Unlocked)
-        } else {
-            None
-        }
-    }
-}
 
 /// Acknowledges a power message, as `IOAllowPowerChange` does. The system waits up to 30
 /// seconds for it before sleeping anyway, so every message that asks must get one.
@@ -156,33 +122,6 @@ mod tests {
             );
             self.log.take()
         }
-    }
-
-    #[test]
-    fn system_names_are_the_loginwindow_notifications() {
-        let names = ScreenNotifications::system();
-        assert_eq!(names.event_for("com.apple.screenIsLocked"), Some(Locked));
-        assert_eq!(names.event_for("com.apple.screenIsUnlocked"), Some(Unlocked));
-    }
-
-    #[test]
-    fn other_notification_names_report_nothing() {
-        let names = ScreenNotifications::system();
-        for name in ["", "com.apple.screensaver.didstart", "com.apple.screenIsLocked.extra"] {
-            assert_eq!(
-                names.event_for(name),
-                None,
-                "(notification): expected no event for {name:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn private_names_replace_the_system_ones() {
-        let names =
-            ScreenNotifications { locked: "test.lock".into(), unlocked: "test.unlock".into() };
-        assert_eq!(names.event_for("test.lock"), Some(Locked));
-        assert_eq!(names.event_for(SCREEN_IS_LOCKED), None);
     }
 
     #[test]

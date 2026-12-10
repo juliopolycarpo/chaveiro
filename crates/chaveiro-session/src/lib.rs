@@ -13,11 +13,10 @@
 //!   `SessionRemoved`, and the caller's session `Lock`, `Unlock` and `LockedHint`), and the
 //!   freedesktop and GNOME screen savers on the session bus. The crate speaks just enough
 //!   D-Bus for this itself.
-//! - macOS: the `com.apple.screenIsLocked` and `com.apple.screenIsUnlocked` distributed
-//!   notifications (undocumented), IOKit system power messages for sleep and wake, and the
-//!   console user in the SystemConfiguration dynamic store for fast user switching. There
-//!   is no logout event: a logout hands the console to the login window and reports
-//!   [`SessionEvent::Locked`].
+//! - macOS: IOKit system power messages for sleep and wake, and the console user in the
+//!   SystemConfiguration dynamic store for fast user switching. The screen locking by
+//!   itself is not reported yet. There is no logout event: a logout hands the console to
+//!   the login window and reports [`SessionEvent::Locked`].
 //!
 //! Other platforms compile, and [`SessionMonitor::start`] returns
 //! [`std::io::ErrorKind::Unsupported`] there.

@@ -18,6 +18,7 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::Duration;
 
 use super::{AutostartState, Enabled};
 
@@ -274,6 +275,20 @@ fn says_no_session(output: &LaunchctlOutput) -> bool {
         })
 }
 
+/// How often a bootstrap right after a bootout is tried again, [`LaunchAgents`]'s retry
+/// interval apart: two seconds in all with the real interval.
+const BOOTSTRAP_RETRIES: u32 = 20;
+const BOOTSTRAP_RETRY_INTERVAL: Duration = Duration::from_millis(100);
+
+/// Whether a failed `bootstrap` is launchd's `5: Input/output error`, which it gives while
+/// a job of the same label is still being booted out.
+fn is_bootout_in_progress(output: &LaunchctlOutput) -> bool {
+    !output.success
+        && [&output.stdout, &output.stderr]
+            .iter()
+            .any(|text| text.contains("Bootstrap failed: 5: Input/output error"))
+}
+
 /// Runs `arguments`; `None` when launchctl says the user has no login session.
 fn run_unless_no_session(
     launchctl: &dyn Launchctl,
@@ -348,6 +363,8 @@ pub(crate) struct LaunchAgents<L> {
     directory: PathBuf,
     domain: String,
     launchctl: L,
+    /// The pause between bootstrap retries; zero in tests.
+    retry_interval: Duration,
 }
 
 impl LaunchAgents<SystemLaunchctl> {
@@ -367,7 +384,7 @@ impl LaunchAgents<SystemLaunchctl> {
 
 impl<L: Launchctl> LaunchAgents<L> {
     pub(crate) fn new(directory: PathBuf, domain: String, launchctl: L) -> Self {
-        Self { directory, domain, launchctl }
+        Self { directory, domain, launchctl, retry_interval: BOOTSTRAP_RETRY_INTERVAL }
     }
 
     fn plist_file(&self, label: &str) -> io::Result<PathBuf> {
@@ -469,17 +486,30 @@ impl<L: Launchctl> LaunchAgents<L> {
                 plist_file.display()
             ))
         })?;
-        match self.job_state(&agent.label)? {
+        let booted_out = match self.job_state(&agent.label)? {
             JobState::Running { .. } => return Ok(Enabled::Now),
             JobState::Stopped => {
                 run_checked(&self.launchctl, &["bootout", &target])?;
+                true
             }
-            JobState::NotLoaded => {}
+            JobState::NotLoaded => false,
+        };
+        let bootstrap = ["bootstrap", self.domain.as_str(), plist];
+        // launchd may still be tearing down the job it just booted out, and then refuses
+        // the bootstrap with error 5 for a moment. Only that case is tried again.
+        let mut retries_left = if booted_out { BOOTSTRAP_RETRIES } else { 0 };
+        loop {
+            let output = self.launchctl.run(&bootstrap)?;
+            if retries_left > 0 && is_bootout_in_progress(&output) {
+                retries_left -= 1;
+                std::thread::sleep(self.retry_interval);
+                continue;
+            }
+            if says_no_session(&output) {
+                return Ok(Enabled::AtNextLogin);
+            }
+            return failure_unless_success(&bootstrap, output).map(|_| Enabled::Now);
         }
-        Ok(match run_unless_no_session(&self.launchctl, &["bootstrap", &self.domain, plist])? {
-            Some(_) => Enabled::Now,
-            None => Enabled::AtNextLogin,
-        })
     }
 
     /// Removes the property list of `label`, so nothing starts it at the next login.
@@ -551,6 +581,8 @@ mod tests {
         disabled: bool,
         failing: &'static [&'static str],
         without_session: &'static [&'static str],
+        /// How many `bootstrap` calls fail with error 5 before they succeed.
+        bootstrap_failures_left: std::cell::Cell<u32>,
         missing: bool,
     }
 
@@ -575,7 +607,11 @@ mod tests {
                 stdout: String::new(),
                 stderr: stderr.to_owned(),
             };
-            if self.failing.contains(&command) {
+            let transient = command == "bootstrap" && self.bootstrap_failures_left.get() > 0;
+            if transient {
+                self.bootstrap_failures_left.set(self.bootstrap_failures_left.get() - 1);
+            }
+            if transient || self.failing.contains(&command) {
                 return Ok(failure("Bootstrap failed: 5: Input/output error\n"));
             }
             if self.without_session.contains(&command) {
@@ -641,7 +677,54 @@ mod tests {
         scratch: &ScratchLaunchAgentsDirectory,
         launchctl: &'a RecordingLaunchctl,
     ) -> LaunchAgents<&'a RecordingLaunchctl> {
-        LaunchAgents::new(scratch.directory(), DOMAIN.to_owned(), launchctl)
+        LaunchAgents {
+            retry_interval: Duration::ZERO,
+            ..LaunchAgents::new(scratch.directory(), DOMAIN.to_owned(), launchctl)
+        }
+    }
+
+    #[test]
+    fn a_bootstrap_racing_a_bootout_is_tried_again_a_bounded_number_of_times() {
+        let scratch = ScratchLaunchAgentsDirectory::new("race");
+        let racing = RecordingLaunchctl {
+            loaded: true,
+            bootstrap_failures_left: 3.into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            agents(&scratch, &racing).install(&agent_launch_agent(Path::new("/opt/a"))).unwrap(),
+            Enabled::Now
+        );
+        let bootstraps = racing.calls().iter().filter(|call| call.starts_with("bootstrap")).count();
+        assert_eq!(
+            bootstraps, 4,
+            "(bootstraps after 3 races): expected 4 | received: {bootstraps}"
+        );
+
+        let stuck =
+            RecordingLaunchctl { loaded: true, failing: &["bootstrap"], ..Default::default() };
+        let error =
+            agents(&scratch, &stuck).install(&agent_launch_agent(Path::new("/opt/a"))).unwrap_err();
+        assert!(error.to_string().contains("received: Bootstrap failed: 5"), "received: {error}");
+        let bootstraps = stuck.calls().iter().filter(|call| call.starts_with("bootstrap")).count();
+        assert_eq!(
+            bootstraps,
+            BOOTSTRAP_RETRIES as usize + 1,
+            "(bootstraps of a stuck job): expected {} | received: {bootstraps}",
+            BOOTSTRAP_RETRIES + 1
+        );
+
+        // Without a bootout first, error 5 is not a race and is not tried again.
+        let unloaded = RecordingLaunchctl { failing: &["bootstrap"], ..Default::default() };
+        assert!(
+            agents(&scratch, &unloaded).install(&agent_launch_agent(Path::new("/opt/a"))).is_err()
+        );
+        let bootstraps =
+            unloaded.calls().iter().filter(|call| call.starts_with("bootstrap")).count();
+        assert_eq!(
+            bootstraps, 1,
+            "(bootstraps with no bootout): expected 1 | received: {bootstraps}"
+        );
     }
 
     /// The agent's property list, byte for byte. A change here changes every installed
@@ -1198,15 +1281,50 @@ mod tests {
             if matches!(state, JobState::Running { pid: Some(_) }) {
                 break;
             }
-            std::thread::sleep(std::time::Duration::from_millis(100));
+            std::thread::sleep(Duration::from_millis(100));
         }
         assert!(
             matches!(state, JobState::Running { pid: Some(_) }),
             "(launchctl print {}): expected running with a pid | received: {state:?}",
             agents.service_target(&label)
         );
-        // A second enable leaves the running copy alone.
-        agents.install(&agent).unwrap();
+        // A second enable leaves the running copy alone: same process before and after.
+        assert_eq!(agents.install(&agent).unwrap(), Enabled::Now);
+        let after = agents.job_state(&label).unwrap();
+        assert_eq!(after, state, "(pid after a second enable): expected the same process");
+
+        // A job that ran and exited 0 stays loaded with no process; enabling it again
+        // boots it out and bootstraps it, against the real launchd.
+        let exited_label = format!("{label}.exited");
+        let _boot_out_exited = BootOutOnDrop(&agents, &exited_label);
+        let exited = LaunchAgent {
+            label: exited_label.clone(),
+            program: PathBuf::from("/usr/bin/true"),
+            arguments: Vec::new(),
+        };
+        assert_eq!(agents.install(&exited).unwrap(), Enabled::Now);
+        let mut exited_state = JobState::NotLoaded;
+        for _ in 0..50 {
+            exited_state = agents.job_state(&exited_label).unwrap();
+            if exited_state == JobState::Stopped {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        assert_eq!(
+            exited_state,
+            JobState::Stopped,
+            "(launchctl print {}): expected loaded with `state = not running` and no pid",
+            agents.service_target(&exited_label)
+        );
+        assert_eq!(
+            agents.install(&exited).unwrap(),
+            Enabled::Now,
+            "(enable of a stopped job): expected bootout, then bootstrap, to succeed"
+        );
+        let reloaded = agents.job_state(&exited_label).unwrap();
+        assert_ne!(reloaded, JobState::NotLoaded, "(job after the reload): expected loaded");
+        assert!(agents.remove(&exited_label).unwrap());
 
         assert!(agents.remove(&label).unwrap(), "(remove of the scratch agent): expected true");
         assert_eq!(agents.status(&label).unwrap(), AutostartState::NotRegistered);
@@ -1217,7 +1335,7 @@ mod tests {
             if state == JobState::NotLoaded {
                 break;
             }
-            std::thread::sleep(std::time::Duration::from_millis(100));
+            std::thread::sleep(Duration::from_millis(100));
             state = agents.job_state(&label).unwrap();
         }
         assert_eq!(

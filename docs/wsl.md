@@ -18,7 +18,9 @@ as it starts, so the first `ssh` does not wait, and starts a new one if that rel
 
 The agent sees the relay on its pipe, not the program that asked. The listener reads the
 real client from its socket (process, executable, parents) and sends that ahead of the
-first request, with the name of the distribution. The dialog then reads `From: WSL ·
+first request, with the name of the distribution and the client's current directory, which
+the dialog shows on a signature as a hint (the listener reads it for every client, since
+the hello comes before it knows what will be asked). The dialog then reads `From: WSL ·
 Ubuntu` and names the program, and the audit log records the origin as `wsl:Ubuntu`.
 
 ## Set it up

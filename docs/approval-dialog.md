@@ -16,6 +16,14 @@ gone a moment later.
   (`ssh ← git ← code`). For a forwarded request the line reads **Carried by** and names the
   local `ssh`; the remote program is not visible to the agent. For a request from WSL it is
   the program inside WSL, as the [WSL listener](wsl.md) reports it.
+- **Working in**: on a signature request from this computer or from WSL, the folder the
+  signing process works in, which for a Git commit is the repository, as
+  `chaveiro · ~/projects/chaveiro`. A path under your home folder starts with `~`. Past 56
+  characters the name is dropped and the path is cut in its middle, keeping more of its end.
+  For WSL the Linux path is shown as it is, with the distribution after it. SSH logins, forwarded requests and requests
+  with no known process have no such line. The program that asked names this folder, so
+  treat it as a hint and not as proof of the repository: see
+  [security](security.md#the-folder-in-a-signature-dialog).
 - **A warning band** when the request is forwarded, when its origin cannot be told, or when
   the data to sign is not something an SSH client produces.
 - For a policy edit, each setting that changes, before and after. For a reload of the

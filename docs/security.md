@@ -45,6 +45,36 @@ The agent parses what it is asked to sign. A login is shown with its user and ho
 signature made by `ssh-keygen -Y sign` with its namespace. Data it does not recognize is
 shown as such, with a warning.
 
+### The folder in a signature dialog
+
+A signature dialog from this computer or from WSL has a **Working in** line with the
+current directory of the signing process (`ssh-keygen`, which Git starts in the repository's
+folder). It exists so that approving many commit signatures a day does not mean approving
+blind.
+
+It is a hint and nothing more:
+
+- The program that connects controls its own current directory. Another program of yours
+  can sign from a folder named like a project it is not working on. The line does not tell
+  you the repository is the one you meant.
+- It is never an input to a decision. No policy, `origins` list, burst allowance, "allow
+  this process" scope or audit entry reads it. A request in any folder is judged the same.
+- The agent reads it only for a signature (any namespace), only after the request has
+  passed the key's origin check and only when it opens the dialog, so an SSH login costs
+  nothing. It uses the signing process itself and not a parent, since a parent shell or
+  editor may sit in another folder and would present a guess as the repository.
+- On Windows the read needs `PROCESS_QUERY_INFORMATION | PROCESS_VM_READ`, more than the
+  command-line read needs. A process it cannot open (a higher integrity level, another
+  account) has no line, and neither has a 32-bit process on 64-bit Windows.
+- From WSL the path is what the listener reports, bounded and cleaned like the rest of its
+  hello, and shown with the distribution. A forwarded request has none: the folder is
+  on a machine this agent cannot see.
+- The dialog strips control and direction characters and shortens the path, so a folder
+  name cannot add lines or reorder text.
+- The agent sends the folder only to the `chaveiro-prompt` that ships with it. A program
+  set in `agent.prompter` does not get the field: its request parser may reject fields it
+  does not know, which would turn the request into a denial. Its requests are as before.
+
 Refused always:
 
 - RSA signatures with SHA-1 (`ssh-rsa`).

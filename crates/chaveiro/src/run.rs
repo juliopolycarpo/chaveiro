@@ -106,15 +106,25 @@ pub const RELOAD_NOTICE: &str =
 /// reads and parses, so the agent gets as far as asking. For a file that does not, the
 /// agent refuses at once and its error is all there is to read, so the notice would only
 /// point at a dialog that never opens.
-///
-/// The agent may have been started with another `--config`; then this looks at the wrong
-/// file, and the worst that follows is a notice that is missing or superfluous.
 #[must_use]
 pub fn reload_may_ask(config_file: &Path) -> bool {
     match std::fs::read_to_string(config_file) {
         Ok(text) => text.parse::<chaveiro_core::config::Config>().is_ok(),
         // No file is an empty configuration, which can loosen settings back to defaults.
         Err(error) => error.kind() == std::io::ErrorKind::NotFound,
+    }
+}
+
+/// Whether to print [`RELOAD_NOTICE`] before a reload, judged on the file the agent says
+/// it reads: the one it was started with, which `--config` may have moved from the default.
+///
+/// # Errors
+///
+/// See [`Failure`]: the agent did not answer its status.
+pub fn reload_notice_wanted<S: Read + Write>(client: &mut Client<S>) -> Result<bool, Failure> {
+    match client.call(&Request::Status)? {
+        Response::Status(status) => Ok(reload_may_ask(Path::new(&status.config_file))),
+        _ => Err(Failure::UnexpectedAnswer { request: "status" }),
     }
 }
 
@@ -1786,6 +1796,40 @@ mod tests {
         assert!(!syntax_error, "(TOML syntax error): expected no notice");
         assert!(!bad_value, "(invalid gate): expected no notice");
         assert!(missing, "(no file): expected the notice, an empty configuration can loosen");
+    }
+
+    #[test]
+    fn the_reload_notice_is_judged_on_the_file_the_agent_reads() {
+        let directory = std::env::temp_dir()
+            .join(format!("chaveiro-reload-notice-agent-file-{}", std::process::id()));
+        std::fs::create_dir_all(&directory).unwrap();
+        let broken = directory.join("elsewhere.toml");
+        std::fs::write(&broken, "[keys.work\npath = ").unwrap();
+        let readable = directory.join("started-with.toml");
+        std::fs::write(&readable, "[agent]\nprompt_timeout = \"30s\"\n").unwrap();
+        let status_of = |file: &Path| {
+            Response::Status(Box::new(DaemonStatus {
+                config_file: file.display().to_string(),
+                ..sample_status()
+            }))
+        };
+
+        // The default file would not read, but this agent was started with another one.
+        let mut client = ScriptedDaemon::answering(&status_of(&readable));
+        let wanted = reload_notice_wanted(&mut client).unwrap();
+        let sent = String::from_utf8(client.into_inner().received).unwrap();
+        let mut client = ScriptedDaemon::answering(&status_of(&broken));
+        let unwanted = reload_notice_wanted(&mut client).unwrap();
+        let other = reload_notice_wanted(&mut ScriptedDaemon::answering(&Response::Stopping));
+        std::fs::remove_dir_all(&directory).unwrap();
+
+        assert!(wanted, "(agent's file {}): expected the notice", readable.display());
+        assert_eq!(sent, "{\"version\":1,\"request\":\"status\"}\n");
+        assert!(!unwanted, "(agent's file {}): expected no notice", broken.display());
+        assert_eq!(
+            other.unwrap_err().to_string(),
+            "(control response): expected the answer to \"status\" | received: an answer of another kind"
+        );
     }
 
     #[test]

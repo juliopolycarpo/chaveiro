@@ -249,8 +249,14 @@ fn main() -> ExitCode {
     let mut client = Client::with_answer_deadline(stream, deadline);
     if command == Command::Reload {
         // Only for a file that reads: otherwise no dialog opens and the notice misleads.
-        if run::reload_may_ask(&paths.config_file()) {
-            notice(run::RELOAD_NOTICE);
+        // The file is the one the agent says it reads, which `--config` may have moved.
+        match run::reload_notice_wanted(&mut client) {
+            Ok(true) => notice(run::RELOAD_NOTICE),
+            Ok(false) => {}
+            Err(failure) => {
+                eprintln!("chaveiro: {failure}");
+                return ExitCode::FAILURE;
+            }
         }
         return match run::reload(&mut client, style) {
             // The report is the answer; the status says whether it is a clean one.

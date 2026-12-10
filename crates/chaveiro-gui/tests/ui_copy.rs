@@ -72,23 +72,28 @@ fn mojibake_lines_finds_cp1252_round_trips_and_passes_clean_text() {
     assert!(mojibake_lines("↓ · — é ç ã").is_empty(), "(clean UTF-8): expected no markers");
 }
 
-/// Every window's source, the approval dialog's included, still holds the characters it was
-/// written with (issue 67: an edit through a Windows-1252 shell turned the dialog's `↓`
-/// into `â†“` on screen).
+/// Every window's source, the approval dialog's and the shared theme included, still holds
+/// the characters it was written with (issue 67: an edit through a Windows-1252 shell
+/// turned the dialog's `↓` into `â†“` on screen).
 #[test]
 fn no_slint_file_holds_mojibake() {
     let crates = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+    // Both windows' own `ui` dirs, and the repository's, which both import the theme from.
+    let ui_dirs = [
+        crates.join("chaveiro-gui").join("ui"),
+        crates.join("chaveiro-prompt").join("ui"),
+        crates.join("..").join("ui"),
+    ];
     let mut files = Vec::new();
-    for name in ["chaveiro-gui", "chaveiro-prompt"] {
-        files.extend(
-            slint_files_under(&crates.join(name).join("ui"))
-                .unwrap_or_else(|error| panic!("{error}")),
+    for dir in &ui_dirs {
+        files.extend(slint_files_under(dir).unwrap_or_else(|error| panic!("{error}")));
+    }
+    for expected in ["prompt.slint", "theme.slint"] {
+        assert!(
+            files.iter().any(|path| path.ends_with(expected)),
+            "(slint files): expected {expected} among them | received: {files:?}"
         );
     }
-    assert!(
-        files.iter().any(|path| path.ends_with("prompt.slint")),
-        "(slint files): expected the approval dialog's prompt.slint among them | received: {files:?}"
-    );
     let mut offenders = Vec::new();
     for path in &files {
         let text = fs::read_to_string(path).unwrap_or_else(|error| {

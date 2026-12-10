@@ -342,8 +342,13 @@ fn write_frame(stream: &mut Stream, body: &[u8]) -> io::Result<()> {
     stream.write_all(&frame)
 }
 
-/// The hello for a client: its process and ancestors as the kernel reports them, and the
-/// distribution. A client that cannot be read gets a hello with the distribution only.
+/// The hello for a client: its process and ancestors as the kernel reports them, the
+/// directory the client works in, and the distribution. A client that cannot be read gets a
+/// hello with the distribution only.
+///
+/// The directory is read for every client: the listener sees a connection before it sees
+/// what the connection asks for, and the hello goes ahead of the first request. It costs one
+/// `readlink` of `/proc/<pid>/cwd`; the daemon shows it only when the request is a signature.
 #[must_use]
 pub fn hello_of(peer: io::Result<Peer>, distribution: Option<String>) -> Hello {
     let process = peer.and_then(|peer| peer.process());
@@ -351,7 +356,14 @@ pub fn hello_of(peer: io::Result<Peer>, distribution: Option<String>) -> Hello {
         Ok(process) => {
             let ancestors = process.ancestors(MAX_HELLO_ANCESTORS);
             let programs = programs_of_the_user(&ancestors);
-            (Some(claim(&process)), programs.iter().map(claim).collect())
+            let client = HelloProcess {
+                working_directory: process
+                    .working_directory()
+                    .ok()
+                    .map(|directory| directory.to_string_lossy().into_owned()),
+                ..claim(&process)
+            };
+            (Some(client), programs.iter().map(claim).collect())
         }
         Err(_) => (None, Vec::new()),
     };
@@ -385,6 +397,7 @@ fn claim(process: &ProcessInfo) -> HelloProcess {
         executable: process.executable.as_ref().map(|path| path.display().to_string()),
         start_time: process.start_time,
         process_group: process.process_group_id,
+        working_directory: None,
     }
 }
 
@@ -698,6 +711,15 @@ mod tests {
         assert_eq!(process.pid, std::process::id());
         assert!(!process.name.is_empty());
         assert!(hello.ancestors.len() <= MAX_HELLO_ANCESTORS);
+        // Only the client carries its directory, not the programs that started it.
+        let folder =
+            process.working_directory.expect("expected the client's directory | received: none");
+        assert_eq!(
+            std::path::Path::new(&folder).canonicalize().unwrap(),
+            std::env::current_dir().unwrap().canonicalize().unwrap(),
+            "(hello directory): expected this process's current directory"
+        );
+        assert!(hello.ancestors.iter().all(|ancestor| ancestor.working_directory.is_none()));
 
         let unreadable = hello_of(Err(io::Error::other("gone")), None);
         assert_eq!(unreadable, Hello { version: HELLO_VERSION, ..Hello::default() });

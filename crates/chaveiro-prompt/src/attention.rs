@@ -184,6 +184,7 @@ mod tests {
                 name: "ssh.exe".into(),
                 executable: None,
                 ancestors: Vec::new(),
+                working_directory: None,
             }),
             retention: None,
             burst_seconds: None,

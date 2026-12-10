@@ -63,6 +63,12 @@ pub struct HelloProcess {
     /// Process group id.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub process_group: Option<u32>,
+    /// The directory the process works in, as a Linux path. Only the client that connected
+    /// carries it, and only the listener's own reading of `/proc`: a claim like the rest
+    /// of the hello, which the dialog shows as a hint and never decides on. An older
+    /// listener sends none, and an older daemon ignores it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub working_directory: Option<String>,
 }
 
 /// Why a hello was refused.
@@ -159,9 +165,27 @@ impl HelloProcess {
                 .executable
                 .map(|path| shown_safely(&path, MAX_PATH_CHARS))
                 .filter(|path| !path.is_empty()),
+            working_directory: self
+                .working_directory
+                .map(|path| directory_shown_safely(&path))
+                .filter(|path| !path.is_empty()),
             ..self
         }
     }
+}
+
+/// Most characters kept of a working directory.
+pub const MAX_DIRECTORY_CHARS: usize = 512;
+
+/// A working directory as the dialog may show it: the same cleaning as every other claimed
+/// text, but cut at the front. A path ends in the folder that matters, so a path over
+/// [`MAX_DIRECTORY_CHARS`] keeps its last characters. The hello uses it, and so does the
+/// daemon for a process it read itself, since a Linux file name can hold a line break.
+#[must_use]
+pub fn directory_shown_safely(text: &str) -> String {
+    let cleaned = shown_safely(text, usize::MAX);
+    let excess = cleaned.chars().count().saturating_sub(MAX_DIRECTORY_CHARS);
+    cleaned.chars().skip(excess).collect()
 }
 
 /// `text` without what could change how the rest of a dialog line reads, cut to `limit`
@@ -188,7 +212,73 @@ mod tests {
             executable: Some(format!("/usr/bin/{name}")),
             start_time: Some(u64::from(pid) * 10),
             process_group: Some(7),
+            working_directory: None,
         }
+    }
+
+    /// `HelloProcess` as a daemon built before `working_directory` reads it.
+    #[derive(Debug, Deserialize)]
+    struct HelloProcessBeforeWorkingDirectory {
+        pid: u32,
+        name: String,
+        #[serde(default)]
+        start_time: Option<u64>,
+    }
+
+    fn hello_in_a_folder(folder: &str) -> Hello {
+        let client =
+            HelloProcess { working_directory: Some(folder.to_owned()), ..process(30, "ssh") };
+        Hello { process: Some(client), ..hello() }
+    }
+
+    #[test]
+    fn a_working_directory_survives_the_round_trip() {
+        let sent = hello_in_a_folder("/home/ana/chaveiro");
+        let decoded = Hello::decode(&sent.encode().unwrap()).unwrap();
+        assert_eq!(
+            decoded.process.unwrap().working_directory.as_deref(),
+            Some("/home/ana/chaveiro")
+        );
+        assert!(decoded.ancestors.iter().all(|ancestor| ancestor.working_directory.is_none()));
+    }
+
+    #[test]
+    fn a_hello_from_a_listener_without_the_field_decodes_with_no_directory() {
+        let before = br#"{"version":1,"process":{"pid":30,"name":"ssh","start_time":300}}"#;
+        let decoded = Hello::decode(before).unwrap();
+        assert_eq!(decoded.process.unwrap().working_directory, None);
+    }
+
+    #[test]
+    fn a_daemon_from_before_the_field_ignores_it() {
+        let encoded = hello_in_a_folder("/srv/app").encode().unwrap();
+        let text = String::from_utf8(encoded).unwrap();
+        assert!(text.contains(r#""working_directory":"/srv/app""#), "received: {text}");
+        let value: serde_json::Value = serde_json::from_str(&text).unwrap();
+        let old: HelloProcessBeforeWorkingDirectory =
+            serde_json::from_value(value["process"].clone()).unwrap();
+        assert_eq!((old.pid, old.name.as_str(), old.start_time), (30, "ssh", Some(300)));
+    }
+
+    #[test]
+    fn a_working_directory_loses_control_characters_and_keeps_its_end() {
+        let long = format!("/{}chaveiro", "deep/".repeat(200));
+        let cleaned = Hello::decode(&hello_in_a_folder(&long).encode().unwrap()).unwrap();
+        let kept = cleaned.process.unwrap().working_directory.unwrap();
+        assert_eq!(kept.chars().count(), MAX_DIRECTORY_CHARS);
+        assert!(
+            kept.ends_with("/deep/chaveiro"),
+            "(kept path): expected its end | received: {kept}"
+        );
+
+        let spoofed = directory_shown_safely("/home/ana/\u{202E}gpj.exe\nrepo\u{1b}[2J");
+        assert_eq!(spoofed, "/home/ana/gpj.exerepo[2J");
+    }
+
+    #[test]
+    fn a_working_directory_with_nothing_left_to_show_is_dropped() {
+        let cleaned = hello_in_a_folder("\n\u{202E}").sanitized();
+        assert_eq!(cleaned.process.unwrap().working_directory, None);
     }
 
     fn hello() -> Hello {

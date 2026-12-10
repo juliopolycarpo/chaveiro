@@ -17,6 +17,7 @@ use chaveiro_core::engine::{
 use chaveiro_core::policy::{Gate, KeyPolicy, Origin, RelockEvent, Retention};
 use chaveiro_core::refusal_pause::{PausedRetry, RefusalPauses};
 use chaveiro_core::secret::SecretBytes;
+use chaveiro_core::wsl_hello::directory_shown_safely;
 use chaveiro_prompt_proto as proto;
 use chaveiro_ssh_parse::{
     Identity, Request, Response, SESSION_BIND_EXTENSION, SignData, SignFlags,
@@ -130,6 +131,87 @@ pub struct Requester {
     /// The WSL distribution the process runs in, when it came through the WSL relay and
     /// the relay named one.
     pub distribution: Option<String>,
+    /// Where the process says it works, for the dialog of a signature. Read only when such a
+    /// dialog opens, so a login never pays for it.
+    pub working_directory: Option<WorkingDirectory>,
+}
+
+/// Where a [`WorkingDirectory`] gets its text. An implementation reads from the operating
+/// system, or holds what a client claimed.
+pub trait DirectorySource: Send + Sync + fmt::Debug {
+    /// The directory now, or `None` when it cannot be read.
+    fn read(&self) -> Option<String>;
+}
+
+/// The directory a requester works in, behind a source that is asked at most once per
+/// dialog. Whatever the source returns is a hint for the user: the requester chooses it, so
+/// nothing decides on it.
+#[derive(Clone)]
+pub struct WorkingDirectory(Arc<dyn DirectorySource>);
+
+impl WorkingDirectory {
+    /// A directory read from `source` each time a dialog needs it.
+    #[must_use]
+    pub fn from_source(source: impl DirectorySource + 'static) -> Self {
+        Self(Arc::new(source))
+    }
+
+    /// A directory a client already named, such as the one in a WSL hello.
+    #[must_use]
+    pub fn claimed(directory: String) -> Self {
+        Self::from_source(ClaimedDirectory(directory))
+    }
+
+    /// The directory, cleaned for display and cut to a length a dialog can carry, or `None`
+    /// when it cannot be read or nothing is left of it.
+    #[must_use]
+    pub fn read(&self) -> Option<String> {
+        self.0.read().map(|text| directory_shown_safely(&text)).filter(|text| !text.is_empty())
+    }
+}
+
+impl fmt::Debug for WorkingDirectory {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("WorkingDirectory").field(&self.0).finish()
+    }
+}
+
+/// Two are equal when they are the same source, as a requester cloned from another is.
+impl PartialEq for WorkingDirectory {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl Eq for WorkingDirectory {}
+
+/// A directory that was named, not read.
+#[derive(Debug)]
+struct ClaimedDirectory(String);
+
+impl DirectorySource for ClaimedDirectory {
+    fn read(&self) -> Option<String> {
+        Some(self.0.clone())
+    }
+}
+
+/// The process of `requester` as the dialog shows it. For a signature that stays on this
+/// computer, or comes from WSL, it carries the working directory: read now and only now, so
+/// that no other kind of request pays for it. A forwarded signature is carried by an `ssh`
+/// here whose directory says nothing about the host that asked.
+fn process_for_prompt(
+    requester: &Requester,
+    action: &proto::Action,
+    origin: &proto::Origin,
+) -> Option<proto::Process> {
+    let mut process = requester.process.clone()?;
+    let is_signature = matches!(action, proto::Action::SshSignature { .. });
+    let is_on_this_computer = matches!(origin, proto::Origin::Local | proto::Origin::Wsl { .. });
+    if is_signature && is_on_this_computer {
+        process.working_directory =
+            requester.working_directory.as_ref().and_then(WorkingDirectory::read);
+    }
+    Some(process)
 }
 
 /// Whether a key is usable without typing its secret.
@@ -1101,7 +1183,7 @@ impl Agent {
             subject: subject_of(entry),
             action: described.action.clone(),
             origin: described.prompt_origin.clone(),
-            process: requester.process.clone(),
+            process: process_for_prompt(requester, &described.action, &described.prompt_origin),
             retention: plan.retention.as_ref().map(|offer| proto::RetentionChoices {
                 choices: offer.choices.iter().map(ToString::to_string).collect(),
                 default: offer.default.to_string(),

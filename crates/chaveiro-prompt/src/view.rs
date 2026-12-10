@@ -199,6 +199,13 @@ const RELOAD_WARNING: &str = "The configuration file was edited, and it makes th
 /// Describes `request` in the words the window shows.
 #[must_use]
 pub fn describe(request: &PromptRequest) -> PromptView {
+    describe_for_home(request, std::env::home_dir().as_deref().and_then(|home| home.to_str()))
+}
+
+/// Like [`describe`], with the home folder of the user whose dialog this is given, so that
+/// a folder under it can be shown as `~`.
+#[must_use]
+pub fn describe_for_home(request: &PromptRequest, home: Option<&str>) -> PromptView {
     let unusual_origin = matches!(request.origin, Origin::Forwarded { .. } | Origin::Unknown);
     let unrecognized = matches!(request.action, Action::SshUnrecognized);
     let loosening = match &request.action {
@@ -251,6 +258,7 @@ pub fn describe(request: &PromptRequest) -> PromptView {
     facts.push(origin_fact(&request.origin));
     if let Some(process) = &request.process {
         facts.push(process_fact(process, &request.origin));
+        facts.extend(folder_fact(process, &request.origin, home));
     }
     if let Action::SshLogin { host: None, host_key_fingerprint: Some(fingerprint), .. } =
         &request.action
@@ -696,6 +704,129 @@ fn process_fact(process: &Process, origin: &Origin) -> Fact {
     Fact { label, value, caution: false }
 }
 
+/// The label of the folder line. It says where the process works, as the process reports it,
+/// and not "repository" or "project": nothing here checks that the folder is either.
+const FOLDER_LABEL: &str = "Working in";
+
+/// The most characters of the folder line. A typical path under `~` fits one line of the
+/// dialog's list; a longer one wraps to a second, and this bound keeps it from a third.
+const MAX_FOLDER_CHARS: usize = 56;
+
+/// The most characters kept of the distribution's name, with the parentheses around it
+/// taking [`MAX_FOLDER_DISTRIBUTION_CHARS`] + 3 of the line. That leaves a path at least
+/// 38 characters.
+const MAX_FOLDER_DISTRIBUTION_CHARS: usize = 15;
+
+/// The line that says where the requesting process works: `chaveiro · ~\projects\chaveiro`,
+/// and for a request from WSL `chaveiro · /home/ana/projects/chaveiro (Ubuntu)`.
+///
+/// The process chooses this directory, so the line is a hint that the signature is for the
+/// folder the user thinks it is for. It is never marked as a caution and never changes the
+/// buttons, and it is left out for a forwarded request, where the local process only
+/// carries a request that another host made. `home` is the user's home folder on this
+/// computer: it makes a path under it start with `~`. A WSL path is not shortened that way,
+/// since the home folder inside the distribution is not known here.
+fn folder_fact(process: &Process, origin: &Origin, home: Option<&str>) -> Option<Fact> {
+    let distribution = match origin {
+        Origin::Local => None,
+        Origin::Wsl { distribution } => Some(distribution.as_deref()),
+        Origin::Forwarded { .. } | Origin::Unknown => return None,
+    };
+    let directory = without_disguises(process.working_directory.as_deref()?);
+    if directory.is_empty() {
+        return None;
+    }
+    let separator = if is_windows_path(&directory) { '\\' } else { '/' };
+    let shown = match (distribution, home) {
+        (None, Some(home)) => under_home(&directory, home, separator),
+        _ => directory,
+    };
+    let suffix = distribution
+        .flatten()
+        .map(without_disguises)
+        .filter(|name| !name.is_empty())
+        .map_or_else(String::new, |name| {
+            format!(" ({})", elide_middle(&name, MAX_FOLDER_DISTRIBUTION_CHARS))
+        });
+    Some(Fact {
+        label: FOLDER_LABEL,
+        value: folder_line(&shown, separator, &suffix),
+        caution: false,
+    })
+}
+
+/// `text` without control characters and the characters that reorder or hide text: what a
+/// path may hold that would make a line read as something else. The sender cleans these
+/// too; the dialog does not rely on it.
+fn without_disguises(text: &str) -> String {
+    text.chars()
+        .filter(|&c| {
+            !c.is_control()
+                && !matches!(c, '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2060}'..='\u{2069}' | '\u{FEFF}')
+        })
+        .collect()
+}
+
+/// Whether `path` is spelled as a Windows path: a drive letter, or a UNC or device prefix.
+/// The spelling, not the host the dialog runs on, decides how the path is split.
+fn is_windows_path(path: &str) -> bool {
+    let mut chars = path.chars();
+    let drive = matches!((chars.next(), chars.next()), (Some(letter), Some(':')) if letter.is_ascii_alphabetic());
+    drive || path.starts_with(r"\\")
+}
+
+/// `path` with `home` at its start replaced by `~`, when the path is the home folder or
+/// inside it. Windows paths compare without regard to case, as the file system does.
+fn under_home(path: &str, home: &str, separator: char) -> String {
+    let home = home.trim_end_matches(['/', '\\']);
+    let prefix: String = path.chars().take(home.chars().count()).collect();
+    let same = if separator == '\\' { prefix.eq_ignore_ascii_case(home) } else { prefix == home };
+    let rest = path.get(prefix.len()..).unwrap_or_default();
+    // The next character must end the home folder's name: `/home/ana` is not the home of
+    // `/home/anabel`.
+    if home.is_empty() || !same || !(rest.is_empty() || rest.starts_with(['/', '\\'])) {
+        return path.to_owned();
+    }
+    format!("~{rest}")
+}
+
+/// The folder line for `path`: its last component, a dot, then the path, as long as that
+/// and `suffix` fit [`MAX_FOLDER_CHARS`]. Past that the name is not repeated: it ends the
+/// path, and a path cut in its middle keeps more of its end than of its start, so the
+/// folder stays readable and the room goes to the path. A root, or a path that is only `~`,
+/// has no name to put first.
+fn folder_line(path: &str, separator: char, suffix: &str) -> String {
+    // A Windows path may use either slash.
+    let is_separator = |c: char| c == separator || (separator == '\\' && c == '/');
+    let trimmed = path.trim_end_matches(is_separator);
+    // A root (`/`, `C:\`) keeps the separator that makes it one.
+    let path = if trimmed.is_empty() || trimmed.ends_with(':') { path } else { trimmed };
+    let name = path.trim_end_matches(is_separator).rsplit(is_separator).next().unwrap_or_default();
+    let has_name = !name.is_empty() && !name.ends_with(':') && name != path;
+    if has_name {
+        let whole = format!("{name} \u{b7} {path}{suffix}");
+        if whole.chars().count() <= MAX_FOLDER_CHARS {
+            return whole;
+        }
+    }
+    let room = MAX_FOLDER_CHARS.saturating_sub(suffix.chars().count());
+    format!("{}{suffix}", elide_keeping_end(path, room))
+}
+
+/// `text` cut to `max` characters with an ellipsis in place of the middle, keeping twice as
+/// much of the end as of the start: the last folders of a path say more than the first.
+fn elide_keeping_end(text: &str, max: usize) -> String {
+    let count = text.chars().count();
+    if count <= max {
+        return text.to_owned();
+    }
+    let kept = max.saturating_sub(1);
+    let head = kept / 3;
+    let start: String = text.chars().take(head).collect();
+    let end: String = text.chars().skip(count - (kept - head)).collect();
+    format!("{start}\u{2026}{end}")
+}
+
 fn warning(origin: &Origin, action: &Action, unrecognized: bool, loosening: bool) -> String {
     let about_origin = match origin {
         Origin::Forwarded { .. } => Some(FORWARDED_WARNING),
@@ -830,6 +961,7 @@ mod tests {
                 name: "ssh".into(),
                 executable: Some("/usr/bin/ssh".into()),
                 ancestors: vec!["git".into(), "code".into()],
+                working_directory: None,
             }),
             retention: Some(RetentionChoices {
                 choices: vec!["never".into(), "15m".into(), "1h".into(), "8h".into()],
@@ -1620,6 +1752,7 @@ mod tests {
             ]
             .map(String::from)
             .to_vec(),
+            working_directory: None,
         });
 
         let view = describe(&request);
@@ -1680,6 +1813,7 @@ mod tests {
                 name: "chaveiro-gui.exe".into(),
                 executable: None,
                 ancestors: Vec::new(),
+                working_directory: None,
             }),
             ..login_request()
         }
@@ -1794,6 +1928,7 @@ mod tests {
                 name: "chaveiro.exe".into(),
                 executable: None,
                 ancestors: vec!["pwsh.exe".into()],
+                working_directory: None,
             }),
             ..login_request()
         }
@@ -1996,6 +2131,210 @@ mod tests {
         // Within the slack of a fractional scroll stop.
         assert!(reading.observe(598.5, 300.0, 900.0), "(898.5 of 900 shown): expected read");
         assert!(reading.observe(0.0, 300.0, 900.0), "(back at the top): expected still read");
+    }
+
+    /// A request to sign in the folder `directory`, from `origin`.
+    fn signature_in(origin: Origin, directory: Option<&str>) -> PromptRequest {
+        PromptRequest {
+            ask: Ask::Confirm,
+            action: Action::SshSignature { namespace: "git".into() },
+            origin,
+            retention: None,
+            process: Some(Process {
+                pid: 4212,
+                name: "ssh-keygen.exe".into(),
+                executable: None,
+                ancestors: vec!["git.exe".into(), "bash.exe".into()],
+                working_directory: directory.map(str::to_owned),
+            }),
+            ..login_request()
+        }
+    }
+
+    /// The text of the folder line of `request`, with `home` as the user's home folder.
+    fn folder_line_of(request: &PromptRequest, home: Option<&str>) -> Option<String> {
+        describe_for_home(request, home)
+            .facts
+            .into_iter()
+            .find(|fact| fact.label == FOLDER_LABEL)
+            .map(|fact| fact.value)
+    }
+
+    #[test]
+    fn a_signature_names_the_folder_after_who_asked_and_marks_it_as_reported() {
+        let request = signature_in(Origin::Local, Some(r"C:\Users\ana\projects\chaveiro"));
+        let view = describe_for_home(&request, Some(r"C:\Users\ana"));
+        let labels: Vec<&str> = view.facts.iter().map(|fact| fact.label).collect();
+        // Under who asked: it describes that process, and it is the line a user glances at.
+        assert_eq!(labels, ["From", "Asked by", "Working in"]);
+        assert_eq!(
+            view.facts[2],
+            Fact {
+                label: "Working in",
+                value: r"chaveiro · ~\projects\chaveiro".into(),
+                caution: false
+            }
+        );
+        // A hint changes neither the emblem, the warning nor where the keyboard starts.
+        assert_eq!((view.emblem, view.warning.as_str()), (Emblem::Key, ""));
+        assert!(!view.starts_on_deny());
+        assert!(!FOLDER_LABEL.to_lowercase().contains("repo"), "(label): it is not checked");
+    }
+
+    #[test]
+    fn a_request_without_a_folder_has_no_folder_line() {
+        assert_eq!(folder_line_of(&signature_in(Origin::Local, None), Some("/home/ana")), None);
+        assert_eq!(folder_line_of(&signature_in(Origin::Local, Some("")), None), None);
+        // Nothing but characters that cannot be shown leaves nothing to show.
+        assert_eq!(folder_line_of(&signature_in(Origin::Local, Some("\n\u{202E}")), None), None);
+        let mut no_process = signature_in(Origin::Local, Some("/srv/app"));
+        no_process.process = None;
+        assert_eq!(folder_line_of(&no_process, None), None);
+    }
+
+    #[test]
+    fn a_folder_is_shown_only_for_a_request_on_this_computer_or_from_wsl() {
+        let forwarded = Origin::Forwarded {
+            host: Some("bastion".into()),
+            host_key_fingerprint: "SHA256:hop".into(),
+            through: Vec::new(),
+        };
+        for origin in [forwarded, Origin::Unknown] {
+            let request = signature_in(origin.clone(), Some("/srv/app"));
+            assert_eq!(folder_line_of(&request, None), None, "(origin {origin:?})");
+        }
+        let wsl = signature_in(Origin::Wsl { distribution: None }, Some("/srv/app"));
+        assert_eq!(folder_line_of(&wsl, None).as_deref(), Some("app · /srv/app"));
+    }
+
+    #[test]
+    fn a_folder_under_the_home_folder_starts_with_a_tilde() {
+        let cases = [
+            ("/home/ana/projects/chaveiro", "/home/ana", "chaveiro · ~/projects/chaveiro"),
+            ("/home/ana", "/home/ana", "~"),
+            ("/home/ana/", "/home/ana", "~"),
+            // The next character has to end the home folder's name.
+            ("/home/anabel/app", "/home/ana", "app · /home/anabel/app"),
+            ("/srv/app", "/home/ana", "app · /srv/app"),
+            ("/home/ana/app", "/home/ana/", "app · ~/app"),
+            (r"C:\Users\Ana\app", r"c:\users\ana", r"app · ~\app"),
+            (r"D:\work\app", r"C:\Users\ana", r"app · D:\work\app"),
+            // Only a Windows path is compared without regard to case.
+            ("/home/Ana/app", "/home/ana", "app · /home/Ana/app"),
+        ];
+        for (directory, home, line) in cases {
+            let request = signature_in(Origin::Local, Some(directory));
+            assert_eq!(
+                folder_line_of(&request, Some(home)).as_deref(),
+                Some(line),
+                "(folder {directory}, home {home})"
+            );
+        }
+        // Without a home folder nothing is shortened.
+        let request = signature_in(Origin::Local, Some("/home/ana/app"));
+        assert_eq!(folder_line_of(&request, None).as_deref(), Some("app · /home/ana/app"));
+    }
+
+    #[test]
+    fn a_wsl_folder_names_its_distribution_and_keeps_its_home_folder() {
+        // The home folder inside a distribution is not known here, so the path stays whole.
+        let request = signature_in(
+            Origin::Wsl { distribution: Some("Ubuntu".into()) },
+            Some("/home/ana/projects/chaveiro"),
+        );
+        assert_eq!(
+            folder_line_of(&request, Some("/home/ana")).as_deref(),
+            Some("chaveiro · /home/ana/projects/chaveiro (Ubuntu)")
+        );
+    }
+
+    #[test]
+    fn a_long_path_loses_its_middle_and_keeps_its_last_folders_whole() {
+        let deep = format!("/srv/{}chaveiro", "very-long-folder-name/".repeat(8));
+        let line = folder_line_of(&signature_in(Origin::Local, Some(&deep)), None).unwrap();
+        // The name is not said twice: it ends the path.
+        assert!(line.starts_with("/srv/"), "(line): expected the path alone | received: {line}");
+        assert!(line.ends_with("/chaveiro"), "(line): expected the folder last | received: {line}");
+        assert!(line.contains('\u{2026}'), "(line): expected an elision | received: {line}");
+        assert!(
+            line.chars().count() <= MAX_FOLDER_CHARS,
+            "(line): expected at most {MAX_FOLDER_CHARS} characters | received: {} in {line}",
+            line.chars().count()
+        );
+
+        // Name, dot and path that just fit keep the name in front: 24 + 3 + 5 + 24 is 56.
+        let fits = format!("/srv/{}", "n".repeat(24));
+        assert_eq!(MAX_FOLDER_CHARS, 56, "(budget): the numbers in this test assume it");
+        let line = folder_line_of(&signature_in(Origin::Local, Some(&fits)), None).unwrap();
+        assert!(
+            line.contains(" \u{b7} /srv/"),
+            "(line): expected the name first | received: {line}"
+        );
+        // One character more and the name goes, while the path still fits whole.
+        let over = format!("{fits}n");
+        let line = folder_line_of(&signature_in(Origin::Local, Some(&over)), None).unwrap();
+        assert_eq!(line, over, "(line): expected the path alone");
+
+        // A name longer than the line is cut in its middle, from the path alone.
+        let wide = format!("/srv/{}", "n".repeat(300));
+        let line = folder_line_of(&signature_in(Origin::Local, Some(&wide)), None).unwrap();
+        assert_eq!(line.chars().count(), MAX_FOLDER_CHARS, "(line): received: {line}");
+    }
+
+    #[test]
+    fn a_cut_keeps_twice_as_much_of_the_end_as_of_the_start() {
+        assert_eq!(elide_keeping_end("0123456789", 10), "0123456789");
+        assert_eq!(elide_keeping_end("0123456789ABCDEF", 10), "012\u{2026}ABCDEF");
+        assert_eq!(elide_keeping_end("0123456789ABCDEF", 1), "\u{2026}");
+        assert_eq!(elide_keeping_end("0123456789ABCDEF", 0), "\u{2026}");
+    }
+
+    #[test]
+    fn the_longest_lines_stay_within_the_budget_with_a_distribution_too() {
+        let wide = format!("/{}/{}", "a".repeat(200), "b".repeat(200));
+        let request =
+            signature_in(Origin::Wsl { distribution: Some("Ubuntu-24.04".into()) }, Some(&wide));
+        let line = folder_line_of(&request, None).unwrap();
+        assert!(line.ends_with(" (Ubuntu-24.04)"), "(line): received: {line}");
+        assert!(line.chars().count() <= MAX_FOLDER_CHARS, "(line): received: {line}");
+    }
+
+    #[test]
+    fn a_root_or_a_drive_has_no_name_to_put_first() {
+        for (directory, line) in
+            [("/", "/"), (r"C:\", r"C:\"), ("~", "~"), ("relative", "relative")]
+        {
+            let request = signature_in(Origin::Local, Some(directory));
+            assert_eq!(
+                folder_line_of(&request, None).as_deref(),
+                Some(line),
+                "(folder {directory})"
+            );
+        }
+    }
+
+    #[test]
+    fn a_folder_cannot_carry_a_line_break_or_a_reordering_mark_into_the_dialog() {
+        let request =
+            signature_in(Origin::Local, Some("/srv/\u{202E}gpj.exe\nsigned by ana\u{200B}/app"));
+        let line = folder_line_of(&request, None).unwrap();
+        assert_eq!(line, "app · /srv/gpj.exesigned by ana/app");
+    }
+
+    #[test]
+    fn a_path_is_split_by_how_it_is_spelled_and_not_by_the_host() {
+        for (path, windows) in [
+            (r"C:\Users\ana", true),
+            ("c:/Users/ana", true),
+            (r"\\server\share\dir", true),
+            ("/home/ana", false),
+            ("~/app", false),
+            ("a:", true),
+            ("1:\\x", false),
+            ("", false),
+        ] {
+            assert_eq!(is_windows_path(path), windows, "(path {path:?})");
+        }
     }
 
     #[test]

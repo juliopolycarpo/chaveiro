@@ -304,6 +304,7 @@ fn requester(pid: u32, name: &str, is_ssh_client: bool) -> Requester {
             name: name.to_owned(),
             executable: Some(format!("/usr/bin/{name}")),
             ancestors: vec!["git".to_owned(), "bash".to_owned()],
+            working_directory: None,
         }),
         lineage: Some(Lineage {
             process: ProcessIdentity { pid, start_time: Some(u64::from(pid)) },
@@ -312,6 +313,39 @@ fn requester(pid: u32, name: &str, is_ssh_client: bool) -> Requester {
         }),
         is_ssh_client,
         distribution: None,
+        working_directory: None,
+    }
+}
+
+/// A directory source that returns a fixed text and counts how often it was read.
+#[derive(Debug, Clone)]
+struct CountedDirectory {
+    text: &'static str,
+    reads: Arc<AtomicU64>,
+}
+
+impl CountedDirectory {
+    fn new(text: &'static str) -> Self {
+        Self { text, reads: Arc::new(AtomicU64::new(0)) }
+    }
+
+    fn reads(&self) -> u64 {
+        self.reads.load(Ordering::SeqCst)
+    }
+}
+
+impl DirectorySource for CountedDirectory {
+    fn read(&self) -> Option<String> {
+        self.reads.fetch_add(1, Ordering::SeqCst);
+        Some(self.text.to_owned())
+    }
+}
+
+/// A requester like [`requester`] that works in the directory `source` reads.
+fn requester_in(pid: u32, name: &str, is_ssh_client: bool, source: &CountedDirectory) -> Requester {
+    Requester {
+        working_directory: Some(WorkingDirectory::from_source(source.clone())),
+        ..requester(pid, name, is_ssh_client)
     }
 }
 
@@ -1006,6 +1040,115 @@ fn local_login_shows_the_user_and_the_resolved_host() {
     assert_eq!(event.purpose.as_deref(), Some("login deploy"));
     assert_eq!(event.host.as_deref(), Some("web1.example.com"));
     assert_eq!(event.origin.as_deref(), Some("local"));
+}
+
+#[test]
+fn a_git_signature_dialog_names_the_folder_the_signing_process_works_in() {
+    let harness = Harness::with_key("id_ed25519", policy(Gate::Confirm, Retention::Session));
+    let folder = CountedDirectory::new("/home/ana/projects/chaveiro");
+    let mut connection =
+        harness.agent.connect(Transport::Local, requester_in(100, "ssh-keygen", false, &folder));
+    let data = sshsig_data("git");
+    harness.approver.answer(Answer::secret(PASSPHRASE));
+    assert_signed(&call(&mut connection, sign_request(&ed25519(), &data, 0)), &ed25519(), &data);
+
+    let request = &harness.approver.requests()[0];
+    assert_eq!(request.action, proto::Action::SshSignature { namespace: "git".into() });
+    assert_eq!(
+        request.process.as_ref().and_then(|process| process.working_directory.as_deref()),
+        Some("/home/ana/projects/chaveiro")
+    );
+    assert_eq!(folder.reads(), 1, "(reads): expected one read for one dialog");
+}
+
+#[test]
+fn a_login_dialog_never_reads_the_working_directory() {
+    let hosts = StaticHosts::default().with("host_ed25519", &["web1.example.com"]);
+    let mut harness = Harness::with_hosts(hosts);
+    let entry = harness.entry("work", "id_ed25519", policy(Gate::Confirm, Retention::Session));
+    harness.agent.replace_keys(vec![entry]);
+    let folder = CountedDirectory::new("/home/ana/projects/chaveiro");
+
+    let mut connection =
+        harness.agent.connect(Transport::Local, requester_in(7, "ssh", true, &folder));
+    let bind = extension_request(
+        "session-bind@openssh.com",
+        &bind_contents("host_ed25519", b"session-1", false),
+    );
+    assert_eq!(call(&mut connection, bind), [SUCCESS]);
+    let data = login_data(b"session-1", "deploy", &ed25519(), Some(&host_blob("host_ed25519")));
+    harness.approver.answer(Answer::secret(PASSPHRASE));
+    assert_signed(&call(&mut connection, sign_request(&ed25519(), &data, 0)), &ed25519(), &data);
+
+    let request = &harness.approver.requests()[0];
+    assert!(matches!(request.action, proto::Action::SshLogin { .. }), "received: {request:?}");
+    assert_eq!(request.process.as_ref().unwrap().working_directory, None);
+    assert_eq!(folder.reads(), 0, "(reads): expected a login to cost no read");
+}
+
+#[test]
+fn only_a_signature_on_this_computer_or_from_wsl_carries_a_folder() {
+    let folder = CountedDirectory::new("/srv/app");
+    let requester = requester_in(7, "ssh", true, &folder);
+    let signature = proto::Action::SshSignature { namespace: "file".into() };
+    let wsl = proto::Origin::Wsl { distribution: Some("Ubuntu".into()) };
+    let forwarded = proto::Origin::Forwarded {
+        host: None,
+        host_key_fingerprint: "SHA256:hop".into(),
+        through: Vec::new(),
+    };
+    let shown = |action: &proto::Action, origin: &proto::Origin| {
+        process_for_prompt(&requester, action, origin).unwrap().working_directory
+    };
+
+    assert_eq!(shown(&signature, &proto::Origin::Local).as_deref(), Some("/srv/app"));
+    assert_eq!(shown(&signature, &wsl).as_deref(), Some("/srv/app"));
+    assert_eq!(folder.reads(), 2);
+    for (action, origin) in [
+        (&signature, &forwarded),
+        (&signature, &proto::Origin::Unknown),
+        (&proto::Action::SshUnrecognized, &proto::Origin::Local),
+        (&proto::Action::Unlock, &proto::Origin::Local),
+        (&proto::Action::Reveal, &proto::Origin::Local),
+    ] {
+        assert_eq!(shown(action, origin), None, "(action {action:?}, origin {origin:?})");
+    }
+    assert_eq!(folder.reads(), 2, "(reads): expected no read outside a local or WSL signature");
+}
+
+#[test]
+fn a_requester_without_a_folder_or_a_process_shows_none() {
+    let signature = proto::Action::SshSignature { namespace: "git".into() };
+    let without_folder = requester(7, "ssh-keygen", false);
+    assert_eq!(
+        process_for_prompt(&without_folder, &signature, &proto::Origin::Local)
+            .unwrap()
+            .working_directory,
+        None
+    );
+    assert_eq!(
+        process_for_prompt(&Requester::default(), &signature, &proto::Origin::Local),
+        None,
+        "(anonymous requester): expected no process line"
+    );
+}
+
+#[test]
+fn a_folder_is_cleaned_for_display_before_it_reaches_the_dialog() {
+    let claimed = WorkingDirectory::claimed("/home/ana/\u{202E}gpj\nrepo".to_owned());
+    assert_eq!(claimed.read().as_deref(), Some("/home/ana/gpjrepo"));
+    assert_eq!(WorkingDirectory::claimed("\n".to_owned()).read(), None);
+    let long = format!("/{}chaveiro", "deep/".repeat(300));
+    let kept = WorkingDirectory::claimed(long).read().unwrap();
+    assert!(kept.ends_with("/deep/chaveiro"), "(kept path): expected its end | received: {kept}");
+    assert!(kept.chars().count() <= 512, "(kept path): expected at most 512 characters");
+}
+
+#[test]
+fn working_directories_are_equal_only_when_they_are_the_same_source() {
+    let first = WorkingDirectory::claimed("/srv/a".to_owned());
+    assert_eq!(first, first.clone());
+    assert_ne!(first, WorkingDirectory::claimed("/srv/a".to_owned()));
 }
 
 #[test]

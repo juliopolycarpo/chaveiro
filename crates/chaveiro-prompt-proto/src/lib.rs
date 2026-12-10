@@ -520,6 +520,20 @@ pub struct Process {
     /// login you typed from one started by an editor, a build or an automation tool.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub ancestors: Vec<String>,
+    /// The directory the process says it is working in, for a request to sign: the folder
+    /// of the repository a Git signature is for. Absent for other requests, for a process
+    /// that cannot be read, and for a forwarded request, where the local process only
+    /// carries it.
+    ///
+    /// The process picks this directory, so it is a hint to show next to the requester's
+    /// name and never a fact to decide on. A prompter must not present it as verified.
+    ///
+    /// Added in version 1 of the contract without a change of number. [`Process`] rejects
+    /// fields it does not know, so a prompter built before this one fails to read a request
+    /// that carries it, which counts as a denial. A daemon therefore sends it only to a
+    /// prompter it knows reads it, such as the one shipped in the same release.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub working_directory: Option<String>,
 }
 
 /// The retention options the user may pick from.
@@ -709,6 +723,7 @@ mod tests {
                 name: "ssh".into(),
                 executable: Some("/usr/bin/ssh".into()),
                 ancestors: vec!["git".into(), "bash".into()],
+                working_directory: None,
             }),
             retention: Some(RetentionChoices {
                 choices: vec!["never".into(), "8h".into()],
@@ -745,6 +760,70 @@ mod tests {
             "timeout-ms": 90000
         });
         assert_eq!(json, expected);
+    }
+
+    /// `Process` as the contract had it before `working-directory`, which a prompter built
+    /// then still reads requests with.
+    #[derive(Debug, PartialEq, Deserialize)]
+    #[serde(rename_all = "kebab-case", deny_unknown_fields)]
+    struct ProcessBeforeWorkingDirectory {
+        pid: u32,
+        name: String,
+        #[serde(default)]
+        executable: Option<String>,
+        #[serde(default)]
+        ancestors: Vec<String>,
+    }
+
+    fn process_in_a_folder() -> Process {
+        Process {
+            pid: 7,
+            name: "ssh-keygen".into(),
+            executable: None,
+            ancestors: vec!["git".into()],
+            working_directory: Some("/home/ana/chaveiro".into()),
+        }
+    }
+
+    #[test]
+    fn a_working_directory_has_a_stable_wire_form_and_is_omitted_when_absent() {
+        let json = serde_json::to_value(process_in_a_folder()).unwrap();
+        assert_eq!(
+            json,
+            serde_json::json!({
+                "pid": 7, "name": "ssh-keygen", "ancestors": ["git"],
+                "working-directory": "/home/ana/chaveiro"
+            })
+        );
+        let without = Process { working_directory: None, ..process_in_a_folder() };
+        let json = serde_json::to_string(&without).unwrap();
+        assert!(!json.contains("working"), "(process without a folder): received: {json}");
+    }
+
+    #[test]
+    fn a_request_from_before_the_working_directory_still_reads() {
+        // What a daemon built before the field sends: no `working-directory` at all.
+        let old = br#"{"pid":7,"name":"ssh","executable":"/usr/bin/ssh","ancestors":["git"]}"#;
+        let process: Process = serde_json::from_slice(old).unwrap();
+        assert_eq!(process.working_directory, None);
+        assert_eq!(process.name, "ssh");
+    }
+
+    #[test]
+    fn a_prompter_from_before_the_working_directory_refuses_the_field() {
+        // Why a daemon withholds the field from a prompter it cannot vouch for: the old
+        // `Process` rejects what it does not know, so sending it would deny the request.
+        let json = serde_json::to_string(&process_in_a_folder()).unwrap();
+        let error = serde_json::from_str::<ProcessBeforeWorkingDirectory>(&json).unwrap_err();
+        assert!(
+            error.to_string().contains("unknown field `working-directory`"),
+            "(old prompter): expected it to refuse the field | received: {error}"
+        );
+
+        let without = Process { working_directory: None, ..process_in_a_folder() };
+        let json = serde_json::to_string(&without).unwrap();
+        let read: ProcessBeforeWorkingDirectory = serde_json::from_str(&json).unwrap();
+        assert_eq!((read.pid, read.name.as_str()), (7, "ssh-keygen"));
     }
 
     #[test]

@@ -206,11 +206,16 @@ mod tests {
             executable: Some(format!("/usr/bin/{name}")),
             start_time: Some(99),
             process_group: Some(pid),
+            working_directory: None,
+        };
+        let client = HelloProcess {
+            working_directory: Some("/home/ana/projects/chaveiro".to_owned()),
+            ..claimed(4242, "ssh-keygen")
         };
         let hello = Hello {
             version: HELLO_VERSION,
             distribution: Some("Ubuntu".to_owned()),
-            process: Some(claimed(4242, "ssh-keygen")),
+            process: Some(client),
             ancestors: vec![claimed(4200, "git"), claimed(4100, "bash")],
         };
 
@@ -225,6 +230,8 @@ mod tests {
         let process = shown[0].process.clone().unwrap();
         assert_eq!((process.pid, process.name.as_str()), (4242, "ssh-keygen"));
         assert_eq!(process.ancestors, ["git", "bash"]);
+        // A signature from WSL names the folder its hello claimed, for the dialog only.
+        assert_eq!(process.working_directory.as_deref(), Some("/home/ana/projects/chaveiro"));
         // The client is not an ssh client and sent no bind: a file signature from WSL.
         let record = last_audit_record(&sandbox);
         assert!(record.contains(r#""origin":"wsl:Ubuntu""#), "received: {record}");

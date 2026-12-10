@@ -6,7 +6,7 @@ use chaveiro_core::burst::{Lineage, ProcessIdentity};
 use chaveiro_core::wsl_hello::{Hello, HelloProcess};
 use chaveiro_peercred::{Peer, ProcessInfo};
 use chaveiro_prompt_proto::Process;
-use chaveiro_ssh::agent::Requester;
+use chaveiro_ssh::agent::{DirectorySource, Requester, WorkingDirectory};
 
 /// How many ancestors are read. Enough to reach the terminal or the editor behind a
 /// `git` that started `ssh`, and short enough to show.
@@ -37,6 +37,7 @@ pub fn describe(process: &ProcessInfo, ancestors: &[ProcessInfo]) -> Requester {
             name: process.name.clone(),
             executable: process.executable.as_ref().map(|path| path.display().to_string()),
             ancestors: ancestors.iter().map(|ancestor| ancestor.name.clone()).collect(),
+            working_directory: None,
         }),
         lineage: Some(Lineage {
             process: identity(process),
@@ -45,6 +46,21 @@ pub fn describe(process: &ProcessInfo, ancestors: &[ProcessInfo]) -> Requester {
         }),
         is_ssh_client: is_ssh_client_name(&process.name),
         distribution: None,
+        // The process itself, not an ancestor: Git starts `ssh-keygen` without changing its
+        // directory, while a shell or an editor above it may sit in another folder, and
+        // showing that one would present a guess as the repository.
+        working_directory: Some(WorkingDirectory::from_source(ProcessDirectory(process.clone()))),
+    }
+}
+
+/// The directory of a process, read from the system when a dialog asks for it.
+#[derive(Debug)]
+struct ProcessDirectory(ProcessInfo);
+
+impl DirectorySource for ProcessDirectory {
+    fn read(&self) -> Option<String> {
+        // A process that exited, another user's, or a protected one has none to show.
+        self.0.working_directory().ok().map(|path| path.to_string_lossy().into_owned())
     }
 }
 
@@ -68,6 +84,7 @@ pub fn requester_from_hello(hello: &Hello) -> Requester {
             name: process.name.clone(),
             executable: process.executable.clone(),
             ancestors: hello.ancestors.iter().map(|ancestor| ancestor.name.clone()).collect(),
+            working_directory: None,
         }),
         lineage: Some(Lineage {
             process: identity(process),
@@ -76,6 +93,7 @@ pub fn requester_from_hello(hello: &Hello) -> Requester {
         }),
         is_ssh_client: is_ssh_client_name(&process.name),
         distribution: hello.distribution.clone(),
+        working_directory: process.working_directory.clone().map(WorkingDirectory::claimed),
     }
 }
 
@@ -133,7 +151,41 @@ mod tests {
             executable: Some(format!("/usr/bin/{name}")),
             start_time: Some(u64::from(pid) * 10),
             process_group: Some(7),
+            working_directory: None,
         }
+    }
+
+    #[test]
+    fn a_hello_that_names_a_directory_makes_it_the_requesters_folder() {
+        let client = HelloProcess {
+            working_directory: Some("/home/ana/chaveiro".to_owned()),
+            ..claimed(30, "ssh-keygen")
+        };
+        let hello = Hello {
+            version: chaveiro_core::wsl_hello::HELLO_VERSION,
+            distribution: Some("Ubuntu".to_owned()),
+            process: Some(client),
+            ancestors: vec![claimed(29, "git")],
+        };
+        let requester = requester_from_hello(&hello);
+        assert_eq!(
+            requester.working_directory.unwrap().read().as_deref(),
+            Some("/home/ana/chaveiro")
+        );
+        // The dialog's process line is built later, from this and the action.
+        assert_eq!(requester.process.unwrap().working_directory, None);
+
+        let without = Hello { process: Some(claimed(30, "ssh-keygen")), ..hello };
+        assert_eq!(requester_from_hello(&without).working_directory, None);
+    }
+
+    #[test]
+    fn a_process_that_is_not_the_one_described_has_no_folder() {
+        // The PID is this process's, the start time is not: a reused PID reads as none.
+        let mut impostor = process(std::process::id(), "ssh-keygen");
+        impostor.start_time = Some(1);
+        let requester = describe(&impostor, &[process(1, "git")]);
+        assert_eq!(requester.working_directory.unwrap().read(), None);
     }
 
     #[test]
@@ -202,6 +254,17 @@ mod tests {
         assert_eq!(shown.pid, std::process::id());
         assert!(!shown.name.is_empty());
         assert_eq!(requester.lineage.unwrap().process.pid, std::process::id());
+        // The folder is read on request, from the system, for the process behind the peer.
+        let folder = requester
+            .working_directory
+            .expect("expected a folder source | received: none")
+            .read()
+            .expect("expected this process's directory | received: none");
+        assert_eq!(
+            std::path::Path::new(&folder).canonicalize().unwrap(),
+            std::env::current_dir().unwrap().canonicalize().unwrap(),
+            "(folder): expected this process's current directory"
+        );
         if let Endpoint::UnixSocket(path) = &endpoint {
             drop(listener);
             let _ = std::fs::remove_dir_all(path.parent().unwrap());

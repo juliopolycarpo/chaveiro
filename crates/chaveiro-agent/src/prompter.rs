@@ -6,6 +6,7 @@
 //! passphrase live in a process that exits as soon as the answer is in, and nothing but
 //! the program the daemon itself started can approve a request.
 
+use std::borrow::Cow;
 use std::io::{self, BufReader, PipeReader, PipeWriter};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
@@ -107,6 +108,26 @@ impl ProcessApprover {
         &self.program
     }
 
+    /// `request` as this prompter can be sent it.
+    ///
+    /// The working directory of the requesting process is a field that prompters from before
+    /// it was added refuse, and a refused request is a denial. The bundled prompter is built
+    /// with this daemon, so it knows the field; a program the user named is not known to
+    /// (it may be a replacement written for the contract as it was), so it gets the request
+    /// without the field and shows what it always showed.
+    fn request_for_program<'a>(&self, request: &'a PromptRequest) -> Cow<'a, PromptRequest> {
+        let carries_directory =
+            request.process.as_ref().is_some_and(|process| process.working_directory.is_some());
+        if self.bundled || !carries_directory {
+            return Cow::Borrowed(request);
+        }
+        let mut withheld = request.clone();
+        if let Some(process) = withheld.process.as_mut() {
+            process.working_directory = None;
+        }
+        Cow::Owned(withheld)
+    }
+
     fn spawn(&self) -> io::Result<RunningPrompter> {
         let display = self.display();
         // The hardened daemon gives new objects a restricted access list, and the dialog
@@ -182,7 +203,7 @@ impl Approver for ProcessApprover {
                 return AskOutcome::Failed(reason);
             }
         };
-        if let Err(error) = proto::write_message(&mut stdin, request) {
+        if let Err(error) = proto::write_message(&mut stdin, &self.request_for_program(request)) {
             stop(child);
             return AskOutcome::Failed(format!(
                 "(prompter stdin): expected the request to be read | received: {error}"
@@ -389,6 +410,95 @@ mod tests {
             ask_through(&approver, "secret:hunter2", 10_000, &|| false, |_| Verdict::Accepted);
         assert_eq!(outcome, AskOutcome::Answered);
         assert_eq!(seen, [(Decision::Approve, Some("hunter2".to_owned()))]);
+    }
+
+    /// A request to sign whose process works in a folder.
+    fn signature_request_in_a_folder() -> PromptRequest {
+        PromptRequest {
+            version: proto::PROTOCOL_VERSION,
+            id: "9".into(),
+            ask: Ask::Confirm,
+            subject: Subject::SshKey {
+                name: "approve".into(),
+                fingerprint: "SHA256:test".into(),
+                algorithm: "ED25519".into(),
+                source: proto::KeySource::File,
+            },
+            action: Action::SshSignature { namespace: "git".into() },
+            origin: Origin::Local,
+            process: Some(proto::Process {
+                pid: 7,
+                name: "ssh-keygen".into(),
+                executable: None,
+                ancestors: vec!["git".into()],
+                working_directory: Some("/home/ana/chaveiro".into()),
+            }),
+            retention: None,
+            burst_seconds: None,
+            code_source: None,
+            timeout_ms: 10_000,
+        }
+    }
+
+    #[test]
+    fn only_the_bundled_prompter_is_sent_the_working_directory() {
+        let request = signature_request_in_a_folder();
+        let program = || {
+            ProcessApprover::with_display(
+                scripted_prompter(),
+                Box::new(|| DisplayEnvironment::Inherited),
+            )
+        };
+
+        let bundled = program().bundled();
+        let sent = bundled.request_for_program(&request);
+        assert!(matches!(sent, Cow::Borrowed(_)), "(bundled): expected the request as it is");
+        assert_eq!(sent.process, request.process);
+
+        let named = program();
+        let sent = named.request_for_program(&request);
+        let process = sent.process.as_ref().unwrap();
+        assert_eq!(process.working_directory, None, "(named program): expected no folder");
+        // Everything else of the request, the requester's name and its ancestors, is kept.
+        assert_eq!((process.pid, process.name.as_str()), (7, "ssh-keygen"));
+        assert_eq!(process.ancestors, ["git"]);
+        assert_eq!(sent.action, request.action);
+        assert_eq!(
+            request.process.unwrap().working_directory.as_deref(),
+            Some("/home/ana/chaveiro")
+        );
+    }
+
+    #[test]
+    fn a_request_without_a_folder_is_sent_as_it_is_to_any_prompter() {
+        let mut request = signature_request_in_a_folder();
+        request.process.as_mut().unwrap().working_directory = None;
+        let named = ProcessApprover::with_display(
+            scripted_prompter(),
+            Box::new(|| DisplayEnvironment::Inherited),
+        );
+        assert!(matches!(named.request_for_program(&request), Cow::Borrowed(_)));
+        request.process = None;
+        assert!(matches!(named.request_for_program(&request), Cow::Borrowed(_)));
+    }
+
+    #[test]
+    fn a_prompter_reads_a_request_that_carries_the_working_directory() {
+        let request = signature_request_in_a_folder();
+        for bundled in [false, true] {
+            let approver = ProcessApprover::with_display(
+                scripted_prompter(),
+                Box::new(|| DisplayEnvironment::Inherited),
+            );
+            let approver = if bundled { approver.bundled() } else { approver };
+            let mut answers = 0;
+            let outcome = approver.ask(&request, &|| false, &mut |_| {
+                answers += 1;
+                Verdict::Accepted
+            });
+            assert_eq!(outcome, AskOutcome::Answered, "(bundled {bundled})");
+            assert_eq!(answers, 1, "(bundled {bundled}): expected one answer");
+        }
     }
 
     #[test]

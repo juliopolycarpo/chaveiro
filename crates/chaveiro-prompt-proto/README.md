@@ -56,7 +56,16 @@ with the defaults. `passphrase-of` names the key whose passphrase an `ask` of
 ```
 
 It came later than `change-policy`, with the same rule: a prompter that does not know the
-action or the subject fails to read the request, and the reload is denied. Any program
+action or the subject fails to read the request, and the reload is denied.
+
+For a request to sign, `process` may carry `working-directory`: the folder the requesting
+process says it works in, such as the repository of a Git signature. The process chooses
+it, so a prompter shows it as a hint and never as a verified fact, and a daemon never
+decides on it. `process` rejects fields it does not know, which makes the field a
+breaking one for a prompter built before it. The stock daemon therefore sends it only to
+the stock prompter it ships with, and leaves it out for a program named in its
+configuration: the contract has no negotiation, and a prompter it cannot vouch for would
+refuse the request. Any program
 that honors the contract can replace
 the stock prompter: a GNOME Shell system prompt, a Win32 dialog, a terminal UI.
 

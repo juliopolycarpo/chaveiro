@@ -358,6 +358,140 @@ fn a_long_caution_list_takes_the_keyboard_on_a_normal_screen() {
     );
 }
 
+/// The examples that carry a working directory, which the folder tests walk.
+const FOLDER_REQUESTS: [&str; 3] = [
+    "git-signature-confirm.json",
+    "git-signature-windows-folder.json",
+    "git-signature-long-folder.json",
+];
+
+/// The natural height of the dialog for `request` at `height_limit`, and whether its list
+/// lines were all drawn, from a window opened as the dialog opens it.
+fn natural_height_of(
+    display: &HeadlessDisplay,
+    request: &PromptRequest,
+    height_limit: f32,
+) -> Result<f32, String> {
+    display.forget_windows();
+    let window = PromptWindow::new()
+        .map_err(|error| format!("expected the window to open | received: {error}"))?;
+    // No home folder: the line reads the same on every machine that runs the tests.
+    let prompt_view = view::describe_for_home(request, None);
+    dress(&window, &prompt_view, height_limit);
+    window.show().map_err(|error| format!("expected the window shown | received: {error}"))?;
+    window.invoke_report_list();
+    redraw(display, &window)?;
+    Ok(window.get_natural_height())
+}
+
+/// A folder takes one line of the list when short and at most two however long: the text is
+/// cut in its middle to a fixed number of characters, so a path of any length cannot push
+/// the buttons down. Checked at the height of a screen the system does not describe, where
+/// the list is not cut by the limit.
+#[test]
+fn a_long_folder_takes_at_most_one_line_more_than_a_short_one() {
+    let display = HeadlessDisplay::install().unwrap_or_else(|error| panic!("{error}"));
+    let limit = view::dialog_height_limit(None);
+    let load = |name: &str| {
+        let file = Path::new(env!("CARGO_MANIFEST_DIR")).join("requests").join(name);
+        read_request(Some(&file)).unwrap_or_else(|error| panic!("({name}): {error}"))
+    };
+    let with_folder = |name: &str, folder: Option<&str>| {
+        let mut request = load(name);
+        if let Some(process) = request.process.as_mut() {
+            process.working_directory = folder.map(str::to_owned);
+        }
+        request
+    };
+    let height = |request: &PromptRequest| {
+        natural_height_of(&display, request, limit).unwrap_or_else(|error| panic!("{error}"))
+    };
+
+    let long = load("git-signature-long-folder.json");
+    let long_folder = long.process.as_ref().and_then(|process| process.working_directory.clone());
+    assert!(
+        long_folder.as_ref().is_some_and(|folder| folder.chars().count() > 120),
+        "(git-signature-long-folder.json): expected a path far longer than the dialog | \
+         received: {long_folder:?}"
+    );
+    let without = height(&with_folder("git-signature-long-folder.json", None));
+    let short = height(&with_folder("git-signature-long-folder.json", Some("/srv/app")));
+    let long = height(&long);
+    assert!(
+        short > without + 4.0,
+        "(folder line): expected the list to grow by a line | received: {without} px without, \
+         {short} px with a short folder"
+    );
+    // One more line of the list is about 17 px.
+    assert!(
+        long > short && long - short < 24.0,
+        "(folder line): expected a long path to take one line more than a short one | \
+         received: {short} px short, {long} px long"
+    );
+    let huge = format!("/srv/{}", "x/".repeat(4000));
+    let huge = height(&with_folder("git-signature-long-folder.json", Some(&huge)));
+    assert!(
+        (huge - long).abs() < 1.0,
+        "(folder line): expected 8000 characters to take the room of 120 | received: \
+         {long} px for the fixture, {huge} px for the huge path"
+    );
+    let log = display.take_log();
+    assert!(log.is_empty(), "(folder line): expected Slint to log nothing | received: {log:?}");
+}
+
+/// Every example with a folder opens at each height limit with the folder in its list and
+/// the buttons inside the window, down to the 320 px floor.
+#[test]
+fn the_folder_line_is_in_the_list_at_every_height_limit() {
+    use slint::Model;
+
+    let display = HeadlessDisplay::install().unwrap_or_else(|error| panic!("{error}"));
+    let limits = [
+        view::dialog_height_limit(None),
+        view::dialog_height_limit(Some(SMALL_SCREEN_WORK_AREA)),
+        view::dialog_height_limit(Some(0.0)),
+    ];
+    let mut failures = Vec::new();
+    for name in FOLDER_REQUESTS {
+        for limit in limits {
+            let place = format!("(request {name}, limit {limit} px)");
+            match open_armed(&display, name, limit) {
+                Ok((window, prompt_view)) => {
+                    let has_folder =
+                        prompt_view.facts.iter().any(|fact| fact.label == "Working in");
+                    if !has_folder {
+                        failures.push(format!(
+                            "{place}: expected a Working in line | received: {:?}",
+                            prompt_view.facts
+                        ));
+                    }
+                    let shown: Vec<String> =
+                        window.get_facts().iter().map(|fact| fact.label.to_string()).collect();
+                    if shown.iter().filter(|label| *label == "Working in").count() != 1 {
+                        failures.push(format!(
+                            "{place}: expected one Working in line in the window | received: {shown:?}"
+                        ));
+                    }
+                    let (bottom, height) =
+                        (window.get_controls_bottom(), window.get_natural_height());
+                    if bottom > height + 0.5 {
+                        failures.push(format!(
+                            "{place}: expected the buttons inside the window height {height} px | \
+                             received: they end at {bottom} px"
+                        ));
+                    }
+                }
+                Err(error) => failures.push(error),
+            }
+            for message in display.take_log() {
+                failures
+                    .push(format!("{place}: expected Slint to log nothing | received: {message}"));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{} failures:\n{}", failures.len(), failures.join("\n"));
+}
+
 #[test]
 fn whole_pixels_rounds_up() {
     assert_eq!(whole_pixels(459.2), 460, "(whole pixels of 459.2): expected 460");

@@ -132,7 +132,8 @@ pub struct AuditEvent {
     /// `forwarded:<host>`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub origin: Option<String>,
-    /// How the user approved: `none`, `confirm`, `passphrase`, `master-password`, `burst`.
+    /// How the user approved: `none`, `confirm`, `passphrase`, `master-password`, `burst`,
+    /// `quick-unlock` (an unlock the system prompt of Windows Hello or Touch ID approved).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub approval: Option<String>,
     /// The requesting process.

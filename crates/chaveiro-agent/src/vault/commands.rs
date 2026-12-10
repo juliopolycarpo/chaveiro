@@ -14,7 +14,10 @@ use chaveiro_prompt_proto as prompt;
 use chaveiro_proto::{ControlError, ErrorCode, VaultLoginMethod, VaultStatus};
 use chaveiro_ssh::agent::{Judgement, Question, QuestionOutcome};
 
-use super::{LoginMethod, SyncError, VaultError, VaultState};
+use super::{
+    LoginMethod, ProviderContext, QuickUnlockFailure, QuickUnlockKeyProvider, QuickUnlockLimits,
+    SyncError, VaultError, VaultState,
+};
 use crate::control::Caller;
 use crate::daemon::{DaemonState, OpenVault};
 use crate::diagnostics;
@@ -297,6 +300,57 @@ pub(crate) fn unlock(
     Ok(status_of(state, vault))
 }
 
+/// Unlocks the vault with quick unlock instead of the master password dialog, and
+/// records it: `approval` is `quick-unlock`, the user's proof being the system prompt
+/// `provider` showed.
+///
+/// A vault that is unlocked already is left alone and records nothing. A cancelled
+/// prompt is recorded as denied, a failure as failed, with the reason, and a vault with
+/// no envelope records nothing, as no prompt was shown. The caller rebuilds the key list
+/// after a success, as [`unlock`] does, since the policies are known only now.
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "the control channel reaches it in the next step")
+)]
+pub(crate) fn quick_unlock(
+    vault: &OpenVault,
+    audit: &dyn AuditSink,
+    caller: &Caller<'_>,
+    provider: &dyn QuickUnlockKeyProvider,
+    limits: &QuickUnlockLimits,
+    context: &ProviderContext,
+) -> Result<(), QuickUnlockFailure> {
+    let account = match vault.service.state() {
+        VaultState::Unlocked { .. } => return Ok(()),
+        VaultState::LoggedOut { .. } => {
+            return Err(QuickUnlockFailure::Unavailable(format!(
+                "(vault {}): expected a locked vault to quick unlock | received: logged out",
+                vault.server
+            )));
+        }
+        VaultState::Locked { email, .. } => email,
+    };
+    let result = vault.service.quick_unlock(provider, limits, context);
+    let (outcome, reason, approval) = match &result {
+        Ok(()) => (AuditOutcome::Allowed, None, Some("quick-unlock")),
+        Err(QuickUnlockFailure::Cancelled) => (AuditOutcome::Denied, Some("cancelled"), None),
+        Err(QuickUnlockFailure::Invalidated(_)) => {
+            (AuditOutcome::Failed, Some("invalidated"), None)
+        }
+        Err(QuickUnlockFailure::Unavailable(_) | QuickUnlockFailure::WrongPassword) => {
+            (AuditOutcome::Failed, Some("unavailable"), None)
+        }
+        // No prompt was shown and nothing was asked of the user.
+        Err(QuickUnlockFailure::NotEnrolled) => return result,
+    };
+    audit.record(AuditEvent {
+        reason: reason.map(str::to_owned),
+        approval: approval.map(str::to_owned),
+        ..vault_event(AuditAction::Unlock, outcome, &account, caller)
+    });
+    result
+}
+
 /// Answers `vault-lock`.
 pub(crate) fn lock(state: &DaemonState, caller: &Caller<'_>) -> Result<VaultStatus, ControlError> {
     let vault = open_vault(state)?;
@@ -396,6 +450,139 @@ fn locked_account(vault: &OpenVault) -> String {
 mod tests {
     use super::*;
     use crate::vault::tests::{FakeVaultAccount, MASTER_PASSWORD, service};
+    use chaveiro_ssh::agent::Requester;
+    use chaveiro_vault::account::{FakeQuickUnlockProvider, ProviderError};
+    use std::sync::Mutex;
+
+    /// An audit sink that keeps what it is given.
+    #[derive(Default)]
+    struct CollectedAudit(Mutex<Vec<AuditEvent>>);
+
+    impl AuditSink for CollectedAudit {
+        fn record(&self, event: AuditEvent) {
+            self.0.lock().unwrap().push(event);
+        }
+    }
+
+    impl CollectedAudit {
+        fn events(&self) -> Vec<AuditEvent> {
+            self.0.lock().unwrap().clone()
+        }
+    }
+
+    /// A vault of the fake account, locked, with quick unlock turned on or not.
+    fn quick_vault(
+        account: FakeVaultAccount,
+        provider: &FakeQuickUnlockProvider,
+        enrolled: bool,
+    ) -> OpenVault {
+        let (service, _changes) = service(account);
+        if enrolled {
+            service
+                .enable_quick_unlock(MASTER_PASSWORD, provider, &ProviderContext::default())
+                .unwrap();
+        }
+        OpenVault { server: "https://vault.example.com".into(), service }
+    }
+
+    fn quick_unlock_as_caller(
+        vault: &OpenVault,
+        audit: &CollectedAudit,
+        provider: &FakeQuickUnlockProvider,
+    ) -> Result<(), QuickUnlockFailure> {
+        let requester = Requester::default();
+        let caller =
+            Caller { requester: &requester, hung_up: &|| false, terminal: None, window: false };
+        quick_unlock(
+            vault,
+            audit,
+            &caller,
+            provider,
+            &QuickUnlockLimits::default(),
+            &ProviderContext::default(),
+        )
+    }
+
+    #[test]
+    fn a_quick_unlock_is_audited_as_an_unlock_approved_by_the_system_prompt() {
+        let provider = FakeQuickUnlockProvider::new();
+        let vault = quick_vault(FakeVaultAccount::locked(), &provider, true);
+        let audit = CollectedAudit::default();
+        quick_unlock_as_caller(&vault, &audit, &provider).unwrap();
+        assert!(vault.service.state().is_unlocked());
+        let events = audit.events();
+        assert_eq!(events.len(), 1, "{events:?}");
+        assert_eq!(events[0].action, AuditAction::Unlock);
+        assert_eq!(events[0].outcome, AuditOutcome::Allowed);
+        assert_eq!(events[0].approval.as_deref(), Some("quick-unlock"));
+        assert_eq!(events[0].subject.as_deref(), Some("ana@example.com"));
+        assert_eq!(events[0].origin.as_deref(), Some("local"));
+    }
+
+    #[test]
+    fn a_cancelled_or_failed_quick_unlock_is_audited_and_leaves_the_vault_locked() {
+        let provider = FakeQuickUnlockProvider::new();
+        let vault = quick_vault(FakeVaultAccount::locked(), &provider, true);
+        let audit = CollectedAudit::default();
+
+        provider.fail_next_derive(ProviderError::Cancelled);
+        assert_eq!(
+            quick_unlock_as_caller(&vault, &audit, &provider),
+            Err(QuickUnlockFailure::Cancelled)
+        );
+        provider.fail_next_derive(ProviderError::Failed { reason: "the TPM timed out".into() });
+        assert!(matches!(
+            quick_unlock_as_caller(&vault, &audit, &provider),
+            Err(QuickUnlockFailure::Unavailable(_))
+        ));
+        provider.lose_credential();
+        assert!(matches!(
+            quick_unlock_as_caller(&vault, &audit, &provider),
+            Err(QuickUnlockFailure::Invalidated(_))
+        ));
+        assert!(!vault.service.state().is_unlocked());
+
+        let seen: Vec<_> = audit
+            .events()
+            .into_iter()
+            .map(|event| (event.outcome, event.reason, event.approval))
+            .collect();
+        assert_eq!(
+            seen,
+            [
+                (AuditOutcome::Denied, Some("cancelled".to_owned()), None),
+                (AuditOutcome::Failed, Some("unavailable".to_owned()), None),
+                (AuditOutcome::Failed, Some("invalidated".to_owned()), None),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_quick_unlock_with_nothing_to_do_or_nothing_asked_is_not_audited() {
+        let provider = FakeQuickUnlockProvider::new();
+        let audit = CollectedAudit::default();
+
+        // No envelope: no prompt was shown.
+        let vault = quick_vault(FakeVaultAccount::locked(), &provider, false);
+        assert_eq!(
+            quick_unlock_as_caller(&vault, &audit, &provider),
+            Err(QuickUnlockFailure::NotEnrolled)
+        );
+
+        // Unlocked already.
+        vault.service.prove_password(MASTER_PASSWORD).unwrap();
+        quick_unlock_as_caller(&vault, &audit, &provider).unwrap();
+
+        // Logged out.
+        let vault = quick_vault(FakeVaultAccount::logged_out(), &provider, false);
+        let refused = quick_unlock_as_caller(&vault, &audit, &provider);
+        assert!(
+            matches!(&refused, Err(QuickUnlockFailure::Unavailable(reason)) if reason.contains("received: logged out")),
+            "(logged out): expected a refusal naming the state | received: {refused:?}"
+        );
+        assert_eq!(provider.derives(), 0, "(nothing to do): expected no prompt");
+        assert!(audit.events().is_empty(), "{:?}", audit.events());
+    }
 
     #[test]
     fn the_unattended_sync_leaves_a_vault_it_cannot_sync_alone() {

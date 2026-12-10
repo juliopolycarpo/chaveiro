@@ -9,8 +9,9 @@ use chaveiro_core::secret::SecretBytes;
 use chaveiro_platform::credentials::{CredentialStore, MAX_SECRET_LENGTH};
 use chaveiro_vault::account::{
     Account, AccountError, AccountStatus, AccountWarning, ApiKeyLogin, FetchedSync, FetchedWrite,
-    KdfChange, LoginMethod, Report, SystemClock, SystemRng, TokenStore, TokenStoreError,
-    VaultWrite, check_editable, check_restorable, check_trashable, system_rng,
+    KdfChange, LoginMethod, ProviderContext, QuickUnlockError, QuickUnlockKeyProvider,
+    QuickUnlockLimits, QuickUnlockStatus, Report, SystemClock, SystemRng, TokenStore,
+    TokenStoreError, VaultWrite, check_editable, check_restorable, check_trashable, system_rng,
 };
 use chaveiro_vault::api::{
     ApiError, ApiKey, SecondFactor, ServerUrl, TwoFactorProvider, UreqTransport,
@@ -24,8 +25,9 @@ use zeroize::Zeroizing;
 
 use super::{
     ApiKeyUnlock, CodeRequest, EditableItem, FetchedLogin, FetchedVault, LoginCode, LoginError,
-    LoginStep, PendingApiKeyLogin, RevealedSecret, SentWrite, SyncError, VaultAccount, VaultError,
-    VaultFetch, VaultItem, VaultSshKey, VaultState, VaultWarning, WriteDone, WriteError, WriteSend,
+    LoginStep, PendingApiKeyLogin, QuickUnlockFailure, RevealedSecret, SentWrite, SyncError,
+    VaultAccount, VaultError, VaultFetch, VaultItem, VaultSshKey, VaultState, VaultWarning,
+    WriteDone, WriteError, WriteSend,
 };
 
 /// Most parts one token is stored in: 40 KiB, several times the largest session a server
@@ -219,6 +221,20 @@ fn vault_error(error: &AccountError) -> VaultError {
     }
 }
 
+/// A quick unlock error, in the daemon's terms: what happened to the envelope decides
+/// what the user is told to do next.
+fn quick_unlock_failure(error: &AccountError) -> QuickUnlockFailure {
+    match error {
+        AccountError::Crypto(CryptoError::WrongPassword) => QuickUnlockFailure::WrongPassword,
+        AccountError::QuickUnlock(QuickUnlockError::Cancelled) => QuickUnlockFailure::Cancelled,
+        AccountError::QuickUnlock(QuickUnlockError::NotEnrolled) => QuickUnlockFailure::NotEnrolled,
+        AccountError::QuickUnlock(QuickUnlockError::Invalidated { .. }) => {
+            QuickUnlockFailure::Invalidated(error.to_string())
+        }
+        other => QuickUnlockFailure::Unavailable(other.to_string()),
+    }
+}
+
 /// What a request that needs an unlocked vault gets from a locked one.
 fn locked(what: &str) -> VaultError {
     VaultError::Unavailable(format!("({what}): expected an unlocked vault | received: locked"))
@@ -377,6 +393,43 @@ impl VaultAccount for ClientAccount {
 
     fn verify_password(&self, password: &str) -> Result<(), VaultError> {
         self.account.check_password(password).map_err(|error| vault_error(&error))
+    }
+
+    fn quick_unlock(
+        &mut self,
+        provider: &dyn QuickUnlockKeyProvider,
+        limits: &QuickUnlockLimits,
+        context: &ProviderContext,
+    ) -> Result<Vec<VaultWarning>, QuickUnlockFailure> {
+        self.account
+            .quick_unlock(provider, limits, context)
+            .map(vault_warnings)
+            .map_err(|error| quick_unlock_failure(&error))
+    }
+
+    fn enable_quick_unlock(
+        &mut self,
+        password: &str,
+        provider: &dyn QuickUnlockKeyProvider,
+        context: &ProviderContext,
+    ) -> Result<(), QuickUnlockFailure> {
+        self.account
+            .enable_quick_unlock(password, provider, context)
+            .map_err(|error| quick_unlock_failure(&error))
+    }
+
+    fn disable_quick_unlock(
+        &mut self,
+        provider: &dyn QuickUnlockKeyProvider,
+    ) -> Result<(), VaultError> {
+        self.account.disable_quick_unlock(provider).map_err(|error| vault_error(&error))
+    }
+
+    fn quick_unlock_status(
+        &self,
+        limits: &QuickUnlockLimits,
+    ) -> Result<QuickUnlockStatus, VaultError> {
+        self.account.quick_unlock_status(limits).map_err(|error| vault_error(&error))
     }
 
     fn lock(&mut self) {
@@ -971,6 +1024,72 @@ mod tests {
             matches!(&other, VaultError::Unavailable(reason) if reason.contains("the cache is gone")),
             "received: {other:?}"
         );
+    }
+
+    #[test]
+    fn quick_unlock_errors_keep_what_happened_to_the_envelope() {
+        use chaveiro_vault::account::QuickUnlockError;
+
+        assert_eq!(
+            quick_unlock_failure(&AccountError::Crypto(CryptoError::WrongPassword)),
+            QuickUnlockFailure::WrongPassword
+        );
+        assert_eq!(
+            quick_unlock_failure(&QuickUnlockError::Cancelled.into()),
+            QuickUnlockFailure::Cancelled
+        );
+        assert_eq!(
+            quick_unlock_failure(&QuickUnlockError::NotEnrolled.into()),
+            QuickUnlockFailure::NotEnrolled
+        );
+        let deleted = quick_unlock_failure(
+            &QuickUnlockError::Invalidated { reason: "it expired".into() }.into(),
+        );
+        assert!(
+            matches!(&deleted, QuickUnlockFailure::Invalidated(text) if text.contains("it expired") && text.contains("it was deleted")),
+            "(invalidated envelope): expected the reason and the deletion | received: {deleted:?}"
+        );
+        for kept in [
+            AccountError::from(QuickUnlockError::ProviderUnavailable { reason: "no Hello".into() }),
+            AccountError::from(QuickUnlockError::ProviderFailed { reason: "boom".into() }),
+            AccountError::Cache { detail: "the cache is gone".into() },
+        ] {
+            let failure = quick_unlock_failure(&kept);
+            assert_eq!(failure, QuickUnlockFailure::Unavailable(kept.to_string()), "{kept}");
+        }
+    }
+
+    #[test]
+    fn a_logged_out_client_refuses_quick_unlock_and_has_none_to_report() {
+        use chaveiro_vault::account::FakeQuickUnlockProvider;
+
+        let scratch = Scratch::new("client-quick-unlock");
+        let mut account = ClientAccount::open(
+            "https://vault.example.com",
+            &scratch.0.join("vault"),
+            scratch.credentials(),
+        )
+        .unwrap();
+        let provider = FakeQuickUnlockProvider::new();
+        let (limits, context) = (QuickUnlockLimits::default(), ProviderContext::default());
+
+        assert_eq!(account.quick_unlock_status(&limits), Ok(QuickUnlockStatus::NotEnrolled));
+        assert_eq!(
+            account.quick_unlock(&provider, &limits, &context),
+            Err(QuickUnlockFailure::Unavailable(
+                "(quick unlock): expected the account locked | received: logged out".into()
+            ))
+        );
+        assert_eq!(
+            account.enable_quick_unlock("anything", &provider, &context),
+            Err(QuickUnlockFailure::Unavailable(
+                "(enable quick unlock): expected the account locked or unlocked | received: \
+                 logged out"
+                    .into()
+            ))
+        );
+        assert_eq!(account.disable_quick_unlock(&provider), Ok(()));
+        assert_eq!((provider.enrols(), provider.derives(), provider.forgets()), (0, 0, 1));
     }
 
     #[test]

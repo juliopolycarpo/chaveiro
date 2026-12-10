@@ -6,11 +6,13 @@
 // window. A debug build keeps one, so its log is visible while developing.
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
+use std::path::PathBuf;
 use std::process::ExitCode;
 
 use chaveiro_agent::arguments::{self, Invocation};
 use chaveiro_agent::daemon::{self, Daemon, Options, StartError, StopReason};
-use chaveiro_agent::{diagnostics, hardening};
+use chaveiro_agent::{check, diagnostics, hardening};
+use chaveiro_platform::console;
 use chaveiro_platform::paths::Paths;
 use chaveiro_platform::termination;
 
@@ -19,18 +21,46 @@ const EXIT_USAGE: u8 = 2;
 /// Exit status when another daemon is already serving this user.
 const EXIT_ALREADY_RUNNING: u8 = 3;
 
+/// Prints what `--check` found on standard output and ends with its verdict.
+fn check(config_file: Option<PathBuf>) -> ExitCode {
+    let explicit = config_file.is_some();
+    let report = match (Paths::from_process_environment(), std::env::home_dir()) {
+        (Ok(paths), Some(home)) => {
+            let config_file = config_file.unwrap_or_else(|| paths.config_file());
+            check::check_configuration(&config_file, &home, explicit)
+        }
+        (Err(error), _) => check::Report { text: format!("{error}\n"), passed: false },
+        (_, None) => check::Report {
+            text: "(home directory): expected one for this user | received: none\n".to_owned(),
+            passed: false,
+        },
+    };
+    print!("{}", report.text);
+    if report.passed { ExitCode::SUCCESS } else { ExitCode::FAILURE }
+}
+
 fn main() -> ExitCode {
+    // Only a command that has something to print takes the console of whoever typed it:
+    // a daemon holding one would end when that terminal closed. In a debug build, and on
+    // other systems, the process has its streams already and this does nothing.
     let config_file = match arguments::parse(std::env::args_os().skip(1)) {
         Ok(Invocation::Run { config_file }) => config_file,
+        Ok(Invocation::Check { config_file }) => {
+            console::attach_parent_console();
+            return check(config_file);
+        }
         Ok(Invocation::Help) => {
+            console::attach_parent_console();
             print!("{}", arguments::USAGE);
             return ExitCode::SUCCESS;
         }
         Ok(Invocation::Version) => {
+            console::attach_parent_console();
             println!("chaveiro-agent {}", env!("CARGO_PKG_VERSION"));
             return ExitCode::SUCCESS;
         }
         Err(message) => {
+            console::attach_parent_console();
             eprintln!("{message}\n\n{}", arguments::USAGE);
             return ExitCode::from(EXIT_USAGE);
         }

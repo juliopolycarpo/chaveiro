@@ -83,6 +83,70 @@ impl Drop for Sandbox {
 }
 
 #[test]
+fn check_prints_a_verdict_on_standard_output_and_exits_0_for_a_valid_file() {
+    let sandbox = Sandbox::new("check-valid");
+    let file = sandbox.path("good.toml");
+    fs::write(&file, "[agent]\nprompt_timeout = \"30s\"\n").unwrap();
+
+    let output = sandbox.run(&[Path::new("--check"), Path::new("--config"), &file]);
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert_eq!(output.status.code(), Some(0), "(exit status): expected 0 | stdout: {stdout}");
+    assert_eq!(
+        stdout,
+        format!("The configuration {} is valid: no keys would be served.\n", file.display())
+    );
+}
+
+#[test]
+fn check_prints_every_problem_and_exits_1_for_a_file_with_problems() {
+    let sandbox = Sandbox::new("check-invalid");
+    let file = sandbox.path("bad.toml");
+    fs::write(&file, "[keys.work]\npath = \"~/id_ed25519\"\ngate = \"sometimes\"\n").unwrap();
+
+    let output = sandbox.run(&[Path::new("--check"), Path::new("--config"), &file]);
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert_eq!(output.status.code(), Some(1), "(exit status): expected 1 | stdout: {stdout}");
+    assert!(
+        stdout.starts_with(&format!("the configuration {} has problems:", file.display()))
+            && stdout.contains("keys.work.gate"),
+        "(stdout): expected the file and the bad setting named | received: {stdout}"
+    );
+}
+
+#[test]
+fn check_of_a_config_path_that_does_not_exist_exits_1() {
+    let sandbox = Sandbox::new("check-missing");
+    let typo = sandbox.path("confg.toml");
+
+    let output = sandbox.run(&[Path::new("--check"), Path::new("--config"), &typo]);
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert_eq!(output.status.code(), Some(1), "(exit status): expected 1 | stdout: {stdout}");
+    assert!(
+        stdout.contains("expected a file that exists | received: no such file"),
+        "(stdout): expected the missing --config file named | received: {stdout}"
+    );
+}
+
+#[test]
+fn check_without_a_config_option_reads_the_default_file() {
+    let sandbox = Sandbox::new("check-default");
+
+    let absent = sandbox.run(&[Path::new("--check")]);
+    let stdout = String::from_utf8_lossy(&absent.stdout);
+    assert_eq!(absent.status.code(), Some(0), "(exit status): expected 0 | stdout: {stdout}");
+    assert!(stdout.starts_with("No configuration at "), "(stdout): received: {stdout}");
+
+    fs::create_dir_all(sandbox.path("config")).unwrap();
+    fs::write(sandbox.path("config").join("config.toml"), "[agent]\nbogus = 1\n").unwrap();
+    let broken = sandbox.run(&[Path::new("--check")]);
+    let stdout = String::from_utf8_lossy(&broken.stdout);
+    assert_eq!(broken.status.code(), Some(1), "(exit status): expected 1 | stdout: {stdout}");
+}
+
+#[test]
 fn a_config_path_that_does_not_exist_is_an_error_and_nothing_starts() {
     let sandbox = Sandbox::new("missing-config");
     let typo = sandbox.path("confg.toml");

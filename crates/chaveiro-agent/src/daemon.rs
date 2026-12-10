@@ -585,18 +585,27 @@ impl fmt::Debug for Daemon {
 /// Reads the configuration, and the text it came from. A file that does not exist is an
 /// empty configuration: the daemon then serves vault keys only, once a vault is set up.
 fn read_configuration(path: &Path) -> Result<(Config, Option<String>), StartError> {
+    let read = read_configuration_silently(path)?;
+    if read.1.is_none() {
+        diagnostics::info(format_args!(
+            "no configuration at {}; starting with defaults",
+            path.display()
+        ));
+    }
+    Ok(read)
+}
+
+/// [`read_configuration`] without the log line for a file that does not exist: the text
+/// is `None` then. `--check` says so in its own words.
+pub(crate) fn read_configuration_silently(
+    path: &Path,
+) -> Result<(Config, Option<String>), StartError> {
     match fs::read_to_string(path) {
         Ok(text) => match text.parse() {
             Ok(config) => Ok((config, Some(text))),
             Err(errors) => Err(StartError::ConfigInvalid { path: path.to_owned(), errors }),
         },
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            diagnostics::info(format_args!(
-                "no configuration at {}; starting with defaults",
-                path.display()
-            ));
-            Ok((Config::default(), None))
-        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok((Config::default(), None)),
         Err(error) => Err(StartError::ConfigUnreadable { path: path.to_owned(), error }),
     }
 }

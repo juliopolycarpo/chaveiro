@@ -12,6 +12,7 @@
 //! - [`prompter`]: running the prompter program.
 //! - [`requester`]: describing the process behind a connection.
 //! - [`keys`]: loading the configured keys.
+//! - [`check`]: `--check`, validating the configuration and the key files without serving.
 //! - [`audit_log`]: the audit log on disk.
 //! - [`diagnostics`]: the daemon's own log.
 //! - [`vault`]: the vault account and the SSH keys it holds.
@@ -23,6 +24,7 @@
 mod acceptor;
 pub mod arguments;
 pub mod audit_log;
+pub mod check;
 mod control;
 pub mod daemon;
 pub mod diagnostics;

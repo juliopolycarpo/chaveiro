@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-//! The daemon's command line. It has three options, so it is parsed by hand.
+//! The daemon's command line. It has four options, so it is parsed by hand.
 
 use std::ffi::OsString;
 use std::path::PathBuf;
@@ -12,11 +12,15 @@ chaveiro-agent: the chaveiro daemon
 It holds your SSH keys, serves the ssh-agent protocol and asks before signing.
 It is normally started at login; use the `chaveiro` command to talk to it.
 
-Usage: chaveiro-agent [--config <file>]
+Usage: chaveiro-agent [--config <file>] [--check]
 
 Options:
   -c, --config <file>  Read this configuration instead of the default one. The file
                        must exist
+      --check          Read the configuration and the key files the way the daemon
+                       does, print what is wrong with them and exit: 0 when nothing
+                       is, 1 otherwise. Nothing is served and no running agent is
+                       touched
   -V, --version        Print the version
   -h, --help           Print this help
 ";
@@ -26,6 +30,11 @@ Options:
 pub enum Invocation {
     /// Run the daemon.
     Run {
+        /// The configuration file, when given.
+        config_file: Option<PathBuf>,
+    },
+    /// Validate the configuration and the key files it names, without serving.
+    Check {
         /// The configuration file, when given.
         config_file: Option<PathBuf>,
     },
@@ -42,11 +51,13 @@ pub enum Invocation {
 /// A message naming the argument that was not understood.
 pub fn parse(arguments: impl IntoIterator<Item = OsString>) -> Result<Invocation, String> {
     let mut config_file = None;
+    let mut check = false;
     let mut arguments = arguments.into_iter();
     while let Some(argument) = arguments.next() {
         match argument.to_str() {
             Some("-h" | "--help") => return Ok(Invocation::Help),
             Some("-V" | "--version") => return Ok(Invocation::Version),
+            Some("--check") => check = true,
             Some("-c" | "--config") => {
                 let value = arguments.next().ok_or_else(|| {
                     "(--config): expected a file path after it | received: nothing".to_owned()
@@ -58,13 +69,13 @@ pub fn parse(arguments: impl IntoIterator<Item = OsString>) -> Result<Invocation
             }
             _ => {
                 return Err(format!(
-                    "(argument): expected --config <file> | --version | --help | received: {}",
+                    "(argument): expected --config <file> | --check | --version | --help | received: {}",
                     argument.to_string_lossy()
                 ));
             }
         }
     }
-    Ok(Invocation::Run { config_file })
+    Ok(if check { Invocation::Check { config_file } } else { Invocation::Run { config_file } })
 }
 
 #[cfg(test)]
@@ -89,6 +100,14 @@ mod tests {
     }
 
     #[test]
+    fn check_validates_instead_of_running_with_or_without_a_configuration() {
+        assert_eq!(parse_all(&["--check"]), Ok(Invocation::Check { config_file: None }));
+        let expected = Ok(Invocation::Check { config_file: Some(PathBuf::from("/etc/c.toml")) });
+        assert_eq!(parse_all(&["--check", "--config", "/etc/c.toml"]), expected);
+        assert_eq!(parse_all(&["-c", "/etc/c.toml", "--check"]), expected);
+    }
+
+    #[test]
     fn help_and_version_win_over_what_follows() {
         assert_eq!(parse_all(&["--help", "--bogus"]), Ok(Invocation::Help));
         assert_eq!(parse_all(&["-h"]), Ok(Invocation::Help));
@@ -100,7 +119,7 @@ mod tests {
     fn unknown_argument_and_missing_value_are_named() {
         assert_eq!(
             parse_all(&["--verbose"]).unwrap_err(),
-            "(argument): expected --config <file> | --version | --help | received: --verbose"
+            "(argument): expected --config <file> | --check | --version | --help | received: --verbose"
         );
         assert_eq!(
             parse_all(&["--config"]).unwrap_err(),
@@ -110,7 +129,7 @@ mod tests {
 
     #[test]
     fn usage_mentions_every_option() {
-        for option in ["--config", "--version", "--help"] {
+        for option in ["--config", "--check", "--version", "--help"] {
             assert!(USAGE.contains(option), "option {option}");
         }
     }

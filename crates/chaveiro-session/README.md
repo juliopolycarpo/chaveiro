@@ -31,7 +31,8 @@ notifications), it runs once.
 
 The crate has its own small D-Bus client: it connects, authenticates, subscribes, and
 decodes signals in either byte order, with every length bounds-checked. That keeps the
-dependencies to `libc` on Linux and `windows-sys` on Windows. It does not reconnect if the
+dependencies to `libc` on Linux and `windows-sys` on Windows; macOS declares the few system
+framework functions it calls and needs no crate. It does not reconnect if the
 bus restarts.
 
 Events are hints. Another process of the same user can forge them, so use them only to
@@ -39,7 +40,16 @@ tighten security: lock on `Locked`, `Suspending` and `Ending`, and never unlock 
 `Unlocked` or `Resumed` alone. On Linux, signals that claim to come from logind are
 accepted only from the connection that owns `org.freedesktop.login1`.
 
-macOS and other platforms compile, and `start` returns `io::ErrorKind::Unsupported` there.
+- **macOS**: one thread running its own CoreFoundation run loop with three sources. The
+  `com.apple.screenIsLocked` and `com.apple.screenIsUnlocked` distributed notifications
+  give lock and unlock. Apple does not document them, so sleep also comes from the
+  documented IOKit power API (`IORegisterForSystemPower`); each sleep is acknowledged after
+  the callback returns and never vetoed. The console user key of the SystemConfiguration
+  dynamic store covers fast user switching: losing the console to another user or to the
+  login window is `Locked`, getting it back is `Unlocked`. macOS has no logout event here;
+  a logout shows as that console change. No Objective-C runtime is involved.
+
+Other platforms compile, and `start` returns `io::ErrorKind::Unsupported` there.
 
 ## License
 

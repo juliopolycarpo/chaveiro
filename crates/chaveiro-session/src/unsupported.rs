@@ -16,16 +16,8 @@ impl Monitor {
     }
 }
 
-/// What the error says. macOS gets its own text: it is the one system here with a backend
-/// planned (`com.apple.screenIsLocked` and the workspace sleep notifications).
 fn unsupported_message() -> String {
-    if cfg!(target_os = "macos") {
-        "(session events): not supported on macOS yet | received: no screen lock or sleep \
-         monitor is implemented"
-            .to_owned()
-    } else {
-        format!("(platform): expected Linux or Windows | received: {}", std::env::consts::OS)
-    }
+    format!("(platform): expected Linux, macOS or Windows | received: {}", std::env::consts::OS)
 }
 
 #[cfg(test)]
@@ -40,13 +32,9 @@ mod tests {
     }
 
     #[test]
-    fn the_message_names_the_feature_on_macos_and_the_system_elsewhere() {
+    fn the_message_names_the_supported_systems() {
         let message = super::unsupported_message();
-        let expected = if cfg!(target_os = "macos") {
-            "(session events): not supported on macOS yet"
-        } else {
-            "(platform): expected Linux or Windows"
-        };
+        let expected = "(platform): expected Linux, macOS or Windows";
         assert!(message.starts_with(expected), "expected {expected:?} | received: {message}");
     }
 }

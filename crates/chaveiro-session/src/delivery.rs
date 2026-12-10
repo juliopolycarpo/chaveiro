@@ -3,7 +3,7 @@
 //! The callback, shared by every source of events, behind a filter that drops repeats.
 
 // Without a backend nothing delivers; the code still has to compile there.
-#![cfg_attr(not(any(target_os = "linux", windows)), allow(dead_code))]
+#![cfg_attr(not(any(target_os = "linux", target_os = "macos", windows)), allow(dead_code))]
 
 use std::panic::{self, AssertUnwindSafe};
 use std::sync::{Arc, Mutex, PoisonError};

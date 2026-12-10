@@ -13,6 +13,11 @@
 //!   `SessionRemoved`, and the caller's session `Lock`, `Unlock` and `LockedHint`), and the
 //!   freedesktop and GNOME screen savers on the session bus. The crate speaks just enough
 //!   D-Bus for this itself.
+//! - macOS: the `com.apple.screenIsLocked` and `com.apple.screenIsUnlocked` distributed
+//!   notifications (undocumented), IOKit system power messages for sleep and wake, and the
+//!   console user in the SystemConfiguration dynamic store for fast user switching. There
+//!   is no logout event: a logout hands the console to the login window and reports
+//!   [`SessionEvent::Locked`].
 //!
 //! Other platforms compile, and [`SessionMonitor::start`] returns
 //! [`std::io::ErrorKind::Unsupported`] there.
@@ -50,17 +55,24 @@ mod delivery;
 mod fake_bus;
 #[cfg(target_os = "linux")]
 mod linux;
+#[cfg(target_os = "macos")]
+mod macos;
+// The mapping has no FFI, so its tests run on every host.
+#[cfg(any(test, target_os = "macos"))]
+mod macos_events;
 #[cfg(test)]
-#[cfg(any(target_os = "linux", windows))]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 mod test_support;
-#[cfg(not(any(target_os = "linux", windows)))]
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
 mod unsupported;
 #[cfg(windows)]
 mod windows;
 
 #[cfg(target_os = "linux")]
 use linux as sys;
-#[cfg(not(any(target_os = "linux", windows)))]
+#[cfg(target_os = "macos")]
+use macos as sys;
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
 use unsupported as sys;
 #[cfg(windows)]
 use windows as sys;
@@ -70,7 +82,8 @@ use windows as sys;
 pub enum SessionEvent {
     /// The screen locked, or the desktop asked for it to be locked. On Windows a session
     /// that loses its display, by a Remote Desktop disconnect or by fast user switching to
-    /// another user, is reported as locked too.
+    /// another user, is reported as locked too; on macOS, a session that loses the console
+    /// to another user or to the login window.
     Locked,
     /// The screen unlocked. On Windows a session that reconnects to a display is reported
     /// as unlocked, even if it shows the lock screen first.
@@ -112,6 +125,7 @@ impl SessionMonitor {
     /// - Linux: neither the system bus nor the session bus could be reached; the error lists
     ///   every address tried. One missing bus (a headless box has no session bus) is not an
     ///   error.
+    /// - macOS: the power or dynamic store registration failed.
     /// - Elsewhere: [`io::ErrorKind::Unsupported`].
     pub fn start(on_event: impl Fn(SessionEvent) + Send + 'static) -> io::Result<SessionMonitor> {
         let delivery = delivery::Delivery::new(on_event);

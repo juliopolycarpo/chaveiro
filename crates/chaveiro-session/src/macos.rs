@@ -1104,17 +1104,28 @@ mod tests {
             let mut token = 0;
             // SAFETY: a NUL-terminated name and a writable token.
             let status = unsafe { notify_register_check(c_name.as_ptr(), &mut token) };
-            assert_eq!(status, NOTIFY_STATUS_OK, "(notify_register_check {name:?}): status");
+            assert_eq!(
+                status, NOTIFY_STATUS_OK,
+                "(notify_register_check {name:?}): expected NOTIFY_STATUS_OK | received: \
+                 status {status}"
+            );
             let witness = PostedWitness(token);
             // The first check after registering always reports a post; clear it.
             witness.posted_since_last_check();
             witness
         }
 
+        /// Whether the name was posted since the last call. A failed check panics: reading
+        /// it as "not posted" would let the real-lock test pass without checking anything.
         fn posted_since_last_check(&self) -> bool {
             let mut check = 0;
             // SAFETY: a live token and a writable output.
-            unsafe { notify_check(self.0, &mut check) };
+            let status = unsafe { notify_check(self.0, &mut check) };
+            assert_eq!(
+                status, NOTIFY_STATUS_OK,
+                "(notify_check token {}): expected NOTIFY_STATUS_OK | received: status {status}",
+                self.0
+            );
             check != 0
         }
     }
@@ -1124,6 +1135,14 @@ mod tests {
             // SAFETY: a token from notify_register_check, cancelled once.
             unsafe { notify_cancel(self.0) };
         }
+    }
+
+    #[test]
+    #[should_panic(expected = "expected NOTIFY_STATUS_OK")]
+    fn a_failed_check_panics_instead_of_reading_as_not_posted() {
+        // No registration hands out a negative token, so notify_check fails on this one.
+        let witness = PostedWitness(-1);
+        witness.posted_since_last_check();
     }
 
     #[test]

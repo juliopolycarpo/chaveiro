@@ -29,11 +29,13 @@ fingerprint.
 
 ## How it behaves
 
+- The approving button says what approving does, in the verb of the question: **Log in**,
+  **Sign**, **Unlock**, **Reveal**, **Save**, **Load**, **Move to trash**, **Restore**.
 - `Enter` approves and `Esc` denies. On a request with a warning, `Enter` denies: approving
   takes a deliberate Tab or click.
 - For 400 ms after the window appears, anything that would approve is ignored, so a key you
   were already pressing or a click aimed at the window below does not answer it. That is
-  Allow, the burst button, Save and Load, `Enter` on any of them, and `Enter` in the
+  the approving button, the burst button, `Enter` on either, and `Enter` in the
   password field. The approving buttons look disabled until the hold ends. Deny, Cancel
   and `Esc` work at once, and typing in the password field is never held: what you type
   stays, and only the `Enter` that submits it is dropped, so press it again. A key held
@@ -52,7 +54,7 @@ fingerprint.
   password field and the buttons stay in view. Wheel, drag, or the keyboard scroll it: `Page
   Up`/`Page Down` from anywhere, and the arrows, `Home` and `End` once Tab has put the
   keyboard on the list.
-- A request marked for caution whose list scrolls keeps Allow, Save or Load disabled until
+- A request marked for caution whose list scrolls keeps its approving button disabled until
   the end of the list has been on screen, and says so under the list. A reload names each
   key before its changes, so a loosening line can sit anywhere; reading to the end is what
   makes sure none was skipped. Without a password field, such a dialog starts with the

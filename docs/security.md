@@ -62,8 +62,8 @@ click, so a request from the background cannot catch what you are typing elsewhe
 window is created that way, not just left alone: Windows activates a new window by itself
 once you have been idle for a few seconds. A key or click that arrives while the dialog
 is taking the keyboard could still land on its approving button, so for 400 ms after the
-window appears, anything that approves is dropped: Allow, the burst button, Save, Load,
-`Enter` on them and `Enter` in the password field. Each time the window is activated again,
+window appears, anything that approves is dropped: the approving button (Log in, Sign,
+Save and the others), the burst button, `Enter` on them and `Enter` in the password field. Each time the window is activated again,
 `Enter` and `Space` are held for another 400 ms; clicks are not, since a click on a window
 you can see is your answer. Deny, Cancel and `Esc` work at once, and typing is never
 swallowed. An `Enter` that comes during the hold is dropped, not kept for when it ends: a

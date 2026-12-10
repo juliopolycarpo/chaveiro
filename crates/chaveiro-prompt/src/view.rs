@@ -240,7 +240,11 @@ pub fn describe(request: &PromptRequest) -> PromptView {
         secret_shown: request.ask == Ask::Code,
         retention,
         retention_default,
+        // The verb of the headline, so the button answers the question it asks. No
+        // catch-all: a new kind of request names its own.
         approve_label: match request.action {
+            Action::SshLogin { .. } => "Log in",
+            Action::SshSignature { .. } | Action::SshUnrecognized => "Sign",
             Action::Unlock => "Unlock",
             Action::Login => "Log in",
             Action::Reveal => "Reveal",
@@ -251,7 +255,6 @@ pub fn describe(request: &PromptRequest) -> PromptView {
             }
             Action::TrashItem => "Move to trash",
             Action::RestoreItem | Action::RestoreSshKey { .. } => "Restore",
-            _ => "Allow",
         },
         decline_label: decline_label(&request.action),
         burst_label: request.burst_seconds.map(|seconds| {
@@ -829,7 +832,8 @@ mod tests {
         );
         assert_eq!(view.warning, "");
         assert_eq!(view.secret_label.as_deref(), Some("Passphrase for work"));
-        assert_eq!(view.approve_label, "Allow");
+        // The button repeats the verb of the headline.
+        assert_eq!(view.approve_label, "Log in");
         assert_eq!(view.burst_label, None);
     }
 
@@ -1479,6 +1483,52 @@ mod tests {
             examples += 1;
         }
         assert!(examples >= 5, "(requests/): expected the example requests | received: {examples}");
+    }
+
+    #[test]
+    fn approve_button_repeats_the_verb_of_the_headline() {
+        let directory = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("requests");
+        let mut mismatches = Vec::new();
+        for entry in std::fs::read_dir(&directory).unwrap() {
+            let path = entry.unwrap().path();
+            let file = std::fs::File::open(&path).unwrap();
+            let request = chaveiro_prompt_proto::read_message::<PromptRequest>(
+                &mut std::io::BufReader::new(file),
+            )
+            .unwrap()
+            .unwrap();
+            let view = describe(&request);
+            // A policy edit asks to change it; the button saves the edit, as in any editor.
+            let verb = match request.action {
+                Action::ChangePolicy { .. } => "Change",
+                _ => view.approve_label.split(' ').next().unwrap_or_default(),
+            };
+            if !view.headline.starts_with(verb) {
+                mismatches.push(format!(
+                    "{}: button {:?}, headline {:?}",
+                    path.display(),
+                    view.approve_label,
+                    view.headline
+                ));
+            }
+        }
+        assert!(
+            mismatches.is_empty(),
+            "(approve button): expected the headline's verb | received:\n{}",
+            mismatches.join("\n")
+        );
+    }
+
+    #[test]
+    fn ssh_requests_name_what_approving_does() {
+        let mut request = login_request();
+        assert_eq!(describe(&request).approve_label, "Log in", "(ssh login): button");
+
+        request.action = Action::SshSignature { namespace: "git".into() };
+        assert_eq!(describe(&request).approve_label, "Sign", "(ssh signature): button");
+
+        request.action = Action::SshUnrecognized;
+        assert_eq!(describe(&request).approve_label, "Sign", "(unrecognized data): button");
     }
 
     #[test]

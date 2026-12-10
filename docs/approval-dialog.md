@@ -128,8 +128,10 @@ brings it forward, and touches no other window.
   unlocked." The first message the agent sends back to that dialog (a wrong password, a
   check that failed) replaces it.
 - Turning quick unlock on uses the same dialog the other way round: the warning of what
-  it gives up, the password field, and Windows Hello once the password is typed. A wrong
-  password is asked again without a second Windows Hello prompt.
+  it gives up, the password field, and Windows Hello once the password is typed. That can
+  take up to three Windows Hello prompts: one to create the key, then one for each of two
+  signatures, which must match. An existing key skips the first. A wrong password is
+  asked again without asking Windows Hello again.
 
 Only the bundled dialog is sent the check: a prompter named by `agent.prompter` never sees
 it, and asks for the master password as before.
@@ -160,9 +162,11 @@ Windows Hello starts after that line, so it adds nothing to it: over five releas
 Windows 11, `vault-unlock.json` took 29 to 56 ms (median 40) to its first frame and
 `vault-quick-unlock.json` 29 to 43 ms (median 35), the spread being the system's. The
 quick unlock example names a key that does not exist, so it shows no Windows Hello prompt:
-the dialog answers `credential-gone` and closes. `vault-enable-quick-unlock.json` shows
-the dialog that turns quick unlock on, and `vault-unlock-quick-unlock-expired.json` an
-unlock with the line saying quick unlock turned off.
+once Windows Hello starts, the dialog answers `credential-gone` and closes. Its requester is
+made up, so the dialog usually opens inactive and waits for **Use Windows Hello**.
+`vault-enable-quick-unlock.json` shows the dialog that turns quick unlock on, and
+`vault-unlock-quick-unlock-expired.json` an unlock with the line saying quick unlock turned
+off.
 
 ## Replacing it
 

@@ -79,6 +79,11 @@ pub struct PromptView {
     /// True when the dialog offers Windows Hello in place of the password: an unlock that
     /// carries a quick unlock check. See [`PromptView::opens_on_hello`] for when it starts.
     pub offers_hello: bool,
+    /// True when the request asks for the unlock alone, so Windows Hello may start without
+    /// a press. A signature whose key unlocks the vault asks for the use of the key too:
+    /// its Windows Hello waits for the button, whose press is the approval a click on
+    /// Sign would give.
+    pub hello_starts_unpressed: bool,
 }
 
 impl PromptView {
@@ -122,16 +127,21 @@ impl PromptView {
     /// with no deliberate act, and a PIN typed for it could land in another program. A
     /// window opened inactive starts on the password field and offers Windows Hello on a
     /// button instead.
+    ///
+    /// Never for a signature, a login or another use of a key: the dialog approves that
+    /// use, and the key's gate may want a deliberate click for it. There Windows Hello
+    /// waits for its button, held as the approving buttons are (see
+    /// [`PromptView::hello_starts_unpressed`]).
     #[must_use]
     pub fn opens_on_hello(&self, opened_active: bool) -> bool {
-        self.offers_hello && opened_active
+        self.offers_hello && self.hello_starts_unpressed && opened_active
     }
 
     /// True when the dialog shows the button that starts Windows Hello: it offers it, and
     /// did not start it as it opened.
     #[must_use]
     pub fn offers_hello_button(&self, opened_active: bool) -> bool {
-        self.offers_hello && !opened_active
+        self.offers_hello && !self.opens_on_hello(opened_active)
     }
 
     /// The line under a list that must still be read, saying why the approving button is
@@ -338,6 +348,7 @@ pub fn describe_for_home(request: &PromptRequest, home: Option<&str>) -> PromptV
             .quick_unlock
             .as_ref()
             .is_some_and(|check| check.mode == chaveiro_prompt_proto::QuickUnlockMode::Unlock),
+        hello_starts_unpressed: matches!(request.action, Action::Unlock),
         burst_label: request.burst_seconds.map(|seconds| {
             let span = human_span(u64::from(seconds), "s");
             match &request.process {
@@ -1464,6 +1475,45 @@ mod tests {
         let plain = describe(&PromptRequest { quick_unlock: None, ..request });
         assert!(!plain.offers_hello);
         assert!(!plain.opens_on_hello(true) && !plain.offers_hello_button(false));
+    }
+
+    #[test]
+    fn the_use_of_a_key_never_starts_windows_hello_without_its_button() {
+        let check = chaveiro_prompt_proto::QuickUnlock {
+            mode: chaveiro_prompt_proto::QuickUnlockMode::Unlock,
+            credential: "chaveiro-quick-unlock-0123456789abcdef".into(),
+            challenge: "AAEC".into(),
+        };
+        let uses = [
+            Action::SshSignature { namespace: "git".into() },
+            Action::SshLogin {
+                user: "git".into(),
+                host: Some("github.com".into()),
+                host_key_fingerprint: None,
+            },
+            Action::SshUnrecognized,
+        ];
+        for action in uses {
+            let request = PromptRequest {
+                ask: Ask::MasterPassword,
+                quick_unlock: Some(check.clone()),
+                retention: None,
+                action: action.clone(),
+                ..login_request()
+            };
+            let view = describe(&request);
+            assert!(view.offers_hello, "({action:?}): expected Windows Hello offered");
+            for opened_active in [true, false] {
+                let opening =
+                    (view.opens_on_hello(opened_active), view.offers_hello_button(opened_active));
+                assert_eq!(
+                    opening,
+                    (false, true),
+                    "({action:?}, opened active {opened_active}): expected (starts at once, \
+                     button) | received: {opening:?}"
+                );
+            }
+        }
     }
 
     #[test]

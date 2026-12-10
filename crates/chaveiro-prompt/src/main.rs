@@ -401,8 +401,8 @@ fn show_view(window: &PromptWindow, prompt_view: &PromptView, opened_active: boo
     // Until the window is shown nobody knows whether the list scrolls; see `ask`.
     window.set_keys_hint(prompt_view.keyboard_hint(false).into());
     // An unlock with Windows Hello opens on it when the window opens active, and the first
-    // turn of the event loop starts it; otherwise it opens on the password field, with a
-    // button that starts Windows Hello.
+    // turn of the event loop starts it; otherwise, and always for the use of a key, it
+    // opens on the password field, with a button that starts Windows Hello.
     window.set_hello_status(quick_unlock::WAITING.into());
     let opens_on_hello = prompt_view.opens_on_hello(opened_active);
     window.set_hello_waiting(opens_on_hello);
@@ -624,7 +624,9 @@ impl Dialog {
         }
     }
 
-    /// The user pressed "Use Windows Hello", in an unlock that opened inactive.
+    /// The user pressed "Use Windows Hello", in an unlock that opened inactive or in the
+    /// dialog of a key whose vault is locked. For a key the press is the approval of its
+    /// use, and the hold below is the one a click on Sign gets.
     fn use_hello(self: &Arc<Self>) {
         // Starting Windows Hello can unlock with no further act (face recognition), so it is
         // held as approving is: the window disables the button during the hold and drops

@@ -767,6 +767,67 @@ fn an_unlock_opened_active_starts_windows_hello_at_once() {
     );
 }
 
+/// The dialog of a key whose vault is locked does not start Windows Hello, even opened
+/// active: the press of its held button approves the signature, as a click on Sign would,
+/// and what Windows Hello signs goes to the agent as the answer.
+#[test]
+fn a_signature_starts_windows_hello_only_from_its_button_even_opened_active() {
+    let display = HeadlessDisplay::install().unwrap_or_else(|error| panic!("{error}"));
+    let name = "git-signature-vault-quick-unlock.json";
+    let place = format!("(request {name}, opened active)");
+    let hello = FakeHello::with_key(&credential_of(name));
+    hello.hold_signatures();
+
+    let held = open_dialog(&display, name, true, &hello, Instant::now());
+    let (window, prompt_view) = (held.window, held.prompt_view);
+    window.set_armed(false);
+    window.invoke_use_hello();
+    assert_eq!(hello.counts(), (0, 0), "{place} pressed during the hold: expected no signature");
+
+    let armed = open_dialog(&display, name, true, &hello, hold_over());
+    let window = &armed.window;
+    assert_eq!(prompt_view, armed.prompt_view);
+    let opened = (
+        window.get_hello_waiting(),
+        window.get_secret_entry_shown(),
+        window.get_hello_offer_shown(),
+        window.get_hello_offer_enabled(),
+        window.get_keys_line_text().to_string(),
+    );
+    let expected = (false, true, true, true, prompt_view.keyboard_hint(false));
+    assert_eq!(opened, expected, "{place} as it opens: (waiting, field, button, button on, line)");
+    thread::sleep(Duration::from_millis(100));
+    assert_eq!(hello.counts(), (0, 0), "{place} as it opens: expected no signature asked for");
+
+    window.invoke_use_hello();
+    assert!(
+        wait_for(|| hello.counts() == (1, 0)),
+        "{place} after the button: expected one signature asked for | received: {:?}",
+        hello.counts()
+    );
+    let waiting = (window.get_hello_waiting(), window.get_secret_entry_shown());
+    assert_eq!(waiting, (true, false), "{place} after the button: (waiting, field)");
+
+    // The user approves Windows Hello's prompt.
+    hello.answer_held(Ok(()));
+    let ran = armed.events.run_when_queued();
+    let sent = armed.answers.responses();
+    let answered = (
+        ran,
+        sent.iter().map(|response| response.decision).collect::<Vec<_>>(),
+        sent.first().is_some_and(|response| {
+            matches!(response.quick_unlock, Some(QuickUnlockAnswer::Signed { .. }))
+        }),
+    );
+    assert_eq!(
+        answered,
+        (1, vec![Decision::Approve], true),
+        "{place} after Windows Hello signed: expected (results run, decisions, signature sent)"
+    );
+    let logged = display.take_log();
+    assert!(logged.is_empty(), "{place}: expected Slint to log nothing | received: {logged:?}");
+}
+
 /// The notice of the example that carries one.
 const EXPIRED_NOTICE: &str =
     "Quick unlock turned off after 14 days. Turn it on again once unlocked.";

@@ -4,6 +4,10 @@
 //!
 //! - Linux: a systemd user unit, `~/.config/systemd/user/chaveiro-agent.service`, enabled
 //!   and started with `systemctl --user`.
+//! - macOS: a LaunchAgent,
+//!   `~/Library/LaunchAgents/io.github.juliopolycarpo.chaveiro.agent.plist`, loaded into
+//!   the login session with `launchctl bootstrap`. `SMAppService` replaces it once the
+//!   programs ship in a signed app bundle.
 //! - Windows: the value `chaveiro-agent` under the per-user `Run` key, which needs no
 //!   elevation. Enabling also starts the agent now, detached and without a window.
 //! - Other systems: [`io::ErrorKind::Unsupported`].
@@ -17,6 +21,7 @@ use std::fmt;
 use std::io;
 use std::path::{Path, PathBuf};
 
+mod launch_agent;
 #[cfg(windows)]
 mod run_key;
 pub mod systemd;
@@ -75,7 +80,8 @@ impl fmt::Display for AutostartState {
 /// # Errors
 ///
 /// The system's error when the registration cannot be read, such as a missing
-/// `systemctl`; [`io::ErrorKind::Unsupported`] on systems other than Linux and Windows.
+/// `systemctl`; [`io::ErrorKind::Unsupported`] on systems other than Linux, macOS and
+/// Windows.
 pub fn status() -> io::Result<AutostartState> {
     #[cfg(target_os = "linux")]
     {
@@ -86,11 +92,15 @@ pub fn status() -> io::Result<AutostartState> {
             _ => AutostartState::NotRegistered,
         })
     }
+    #[cfg(target_os = "macos")]
+    {
+        launch_agent::LaunchAgents::for_current_user()?.status(launch_agent::AGENT_LABEL)
+    }
     #[cfg(windows)]
     {
         run_key::RunKey::current_user().status()
     }
-    #[cfg(not(any(target_os = "linux", windows)))]
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
     {
         Err(unsupported())
     }
@@ -104,19 +114,25 @@ pub fn status() -> io::Result<AutostartState> {
 ///
 /// [`io::ErrorKind::InvalidInput`] for a program path the registration cannot hold, the
 /// system's error when it cannot be written or the agent cannot be started, and
-/// [`io::ErrorKind::Unsupported`] on systems other than Linux and Windows.
+/// [`io::ErrorKind::Unsupported`] on systems other than Linux, macOS and Windows.
 pub fn enable(program: &Path) -> io::Result<()> {
     #[cfg(target_os = "linux")]
     {
         // A running agent keeps its unlocked keys: it is started only when stopped.
         systemd::install(&agent_service(program), systemd::OnInstall::StartIfStopped)
     }
+    #[cfg(target_os = "macos")]
+    {
+        // As on Linux, a running agent keeps running with its unlocked keys.
+        launch_agent::LaunchAgents::for_current_user()?
+            .install(&launch_agent::agent_launch_agent(program))
+    }
     #[cfg(windows)]
     {
         run_key::RunKey::current_user().enable(program)?;
         run_key::start_detached(program)
     }
-    #[cfg(not(any(target_os = "linux", windows)))]
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
     {
         let _ = program;
         Err(unsupported())
@@ -129,41 +145,35 @@ pub fn enable(program: &Path) -> io::Result<()> {
 /// # Errors
 ///
 /// The system's error when the registration cannot be removed, and
-/// [`io::ErrorKind::Unsupported`] on systems other than Linux and Windows.
+/// [`io::ErrorKind::Unsupported`] on systems other than Linux, macOS and Windows.
 pub fn disable() -> io::Result<bool> {
     #[cfg(target_os = "linux")]
     {
         systemd::remove(AGENT_SERVICE_NAME, systemd::OnRemove::KeepRunning)
     }
+    #[cfg(target_os = "macos")]
+    {
+        launch_agent::LaunchAgents::for_current_user()?.remove(launch_agent::AGENT_LABEL)
+    }
     #[cfg(windows)]
     {
         run_key::RunKey::current_user().disable()
     }
-    #[cfg(not(any(target_os = "linux", windows)))]
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
     {
         Err(unsupported())
     }
 }
 
-#[cfg(any(not(any(target_os = "linux", windows)), test))]
+#[cfg(any(not(any(target_os = "linux", target_os = "macos", windows)), test))]
 fn unsupported() -> io::Error {
-    io::Error::new(io::ErrorKind::Unsupported, unsupported_message())
-}
-
-/// macOS is named as not supported yet: a LaunchAgent registered through `SMAppService` is
-/// planned. Other systems get the usual expected/received shape.
-#[cfg(any(not(any(target_os = "linux", windows)), test))]
-fn unsupported_message() -> String {
-    if cfg!(target_os = "macos") {
-        "(start at login): not supported on macOS yet | received: no LaunchAgent registration \
-         is implemented"
-            .to_owned()
-    } else {
+    io::Error::new(
+        io::ErrorKind::Unsupported,
         format!(
-            "(start at login): expected Linux with systemd or Windows | received: {}",
+            "(start at login): expected Linux with systemd, macOS or Windows | received: {}",
             std::env::consts::OS
-        )
-    }
+        ),
+    )
 }
 
 #[cfg(test)]
@@ -178,23 +188,20 @@ mod tests {
     }
 
     #[test]
-    fn unsupported_names_the_system_or_says_macos_is_not_supported_yet() {
+    fn unsupported_names_the_system() {
         let error = unsupported();
         assert_eq!(error.kind(), io::ErrorKind::Unsupported);
-        if cfg!(target_os = "macos") {
-            assert!(
-                error.to_string().starts_with("(start at login): not supported on macOS yet"),
-                "(unsupported error): expected the feature named | received: {error}"
-            );
-        } else {
-            assert!(
-                error.to_string().ends_with(&format!("received: {}", std::env::consts::OS)),
-                "(unsupported error): expected the system name at the end | received: {error}"
-            );
-        }
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "(start at login): expected Linux with systemd, macOS or Windows | received: {}",
+                std::env::consts::OS
+            )
+        );
     }
 
-    /// The real registration of this machine is read, never changed.
+    /// The real registration of this machine is read, never changed. macOS is left out:
+    /// reading it there would ask launchd about the developer's own agent.
     #[cfg(any(target_os = "linux", windows))]
     #[test]
     fn status_reads_the_real_registration() {

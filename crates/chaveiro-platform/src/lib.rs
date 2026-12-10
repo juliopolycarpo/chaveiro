@@ -9,8 +9,8 @@
 //! - [`memory`]: secret buffers pinned in RAM, and the process-wide hardening against core
 //!   dumps, crash reports and other processes of the same user reading the daemon's memory.
 //! - [`process`]: starting children with the user's normal access from a hardened daemon.
-//! - [`autostart`]: starting the agent at login, with a systemd user unit on Linux and
-//!   the per-user `Run` key on Windows; [`autostart::systemd`] installs other user
+//! - [`autostart`]: starting the agent at login, with a systemd user unit on Linux, a
+//!   LaunchAgent on macOS and the per-user `Run` key on Windows; [`autostart::systemd`] installs other user
 //!   services the same way.
 //! - [`config_file`]: the configuration file, replaced in one step when the agent edits it.
 //! - [`credentials`]: the few named secrets kept across restarts, in Credential Manager on

@@ -153,6 +153,9 @@ mod tests {
         assert_eq!(calls, 4, "(checks without success): expected 4 | received: {calls}");
     }
 
+    // Not on macOS, where reading the registration would ask launchd about the developer's
+    // own agent.
+    #[cfg(not(target_os = "macos"))]
     #[test]
     fn status_never_fails_for_a_missing_agent() {
         // Read-only: the registration is looked at, never changed.

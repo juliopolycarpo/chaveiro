@@ -1,0 +1,1013 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+//! macOS: a per-user LaunchAgent, written as a property list under
+//! `~/Library/LaunchAgents` and loaded into the login session with `launchctl`.
+//!
+//! The follow-up is `SMAppService`, which registers the agent from inside a signed app
+//! bundle and shows it by name in System Settings > Login Items. It needs the signed
+//! bundle first (#48); until then a plain LaunchAgent does the same job (#46).
+//!
+//! The property list and its reading back are built on every system, so they can be
+//! checked anywhere. The parts that run `launchctl` are used on macOS only.
+
+// Hence no dead-code warnings for the launchctl parts outside macOS.
+#![cfg_attr(not(target_os = "macos"), allow(dead_code))]
+
+use std::ffi::OsString;
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use super::AutostartState;
+
+/// The launchd label of the agent, which also names its property list.
+pub(crate) const AGENT_LABEL: &str = "io.github.juliopolycarpo.chaveiro.agent";
+
+/// A LaunchAgent, as data. [`LaunchAgent::plist_text`] renders it.
+///
+/// Every agent starts at load, which is at login, and launchd starts it again only after
+/// it was killed by a signal, such as a crash. An exit of its own, whatever the status,
+/// ends it until the next login: the agent exits 2 for a command line it does not
+/// understand and 3 when another agent already serves the user, and a restart would only
+/// do the same again. Linux gets the same rule from `RestartPreventExitStatus=2 3`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct LaunchAgent {
+    /// The launchd label, such as [`AGENT_LABEL`].
+    pub(crate) label: String,
+    /// The program to run. It must be absolute: launchd does not search `PATH` for it.
+    pub(crate) program: PathBuf,
+    /// The arguments after the program, each passed as written.
+    pub(crate) arguments: Vec<String>,
+}
+
+/// The agent's LaunchAgent, running `program` with no arguments.
+pub(crate) fn agent_launch_agent(program: &Path) -> LaunchAgent {
+    LaunchAgent {
+        label: AGENT_LABEL.to_owned(),
+        program: program.to_path_buf(),
+        arguments: Vec::new(),
+    }
+}
+
+fn invalid_input(message: String) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidInput, message)
+}
+
+/// Refuses a label that would leave the LaunchAgents directory or that launchd would not
+/// take as a reverse-DNS name: letters, digits and `-_.`, not starting with a dot.
+fn check_label(label: &str) -> io::Result<()> {
+    let allowed = |character: char| character.is_ascii_alphanumeric() || "-_.".contains(character);
+    if !label.is_empty() && !label.starts_with('.') && label.chars().all(allowed) {
+        return Ok(());
+    }
+    Err(invalid_input(format!(
+        "(launchd label): expected a reverse-DNS name with letters, digits and -_. | received: \
+         {label}"
+    )))
+}
+
+/// `text` escaped for an XML element. Control characters are refused: XML 1.0 cannot
+/// hold most of them, and none belongs in a path or an argument of the agent.
+fn escape_xml(what: &str, text: &str) -> io::Result<String> {
+    if text.chars().any(char::is_control) {
+        return Err(invalid_input(format!(
+            "({what}): expected UTF-8 text without control characters | received: {text}"
+        )));
+    }
+    let mut escaped = String::with_capacity(text.len());
+    for character in text.chars() {
+        match character {
+            '&' => escaped.push_str("&amp;"),
+            '<' => escaped.push_str("&lt;"),
+            '>' => escaped.push_str("&gt;"),
+            '"' => escaped.push_str("&quot;"),
+            '\'' => escaped.push_str("&apos;"),
+            _ => escaped.push(character),
+        }
+    }
+    Ok(escaped)
+}
+
+/// Undoes [`escape_xml`], and the numeric references another plist writer may use.
+/// Returns `None` for an entity it does not know.
+fn unescape_xml(text: &str) -> Option<String> {
+    let mut plain = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(start) = rest.find('&') {
+        plain.push_str(rest.get(..start)?);
+        let after = rest.get(start + 1..)?;
+        let end = after.find(';')?;
+        let entity = after.get(..end)?;
+        let character = match entity {
+            "amp" => '&',
+            "lt" => '<',
+            "gt" => '>',
+            "quot" => '"',
+            "apos" => '\'',
+            _ => {
+                let code = if let Some(hex) = entity.strip_prefix("#x") {
+                    u32::from_str_radix(hex, 16).ok()?
+                } else {
+                    entity.strip_prefix('#')?.parse().ok()?
+                };
+                char::from_u32(code)?
+            }
+        };
+        plain.push(character);
+        rest = after.get(end + 1..)?;
+    }
+    plain.push_str(rest);
+    Some(plain)
+}
+
+impl LaunchAgent {
+    /// The text of the property list, in Apple's XML format.
+    ///
+    /// # Errors
+    ///
+    /// [`io::ErrorKind::InvalidInput`] for a label that is not a reverse-DNS name, or a
+    /// program or argument that is not UTF-8 or holds a control character.
+    pub(crate) fn plist_text(&self) -> io::Result<String> {
+        check_label(&self.label)?;
+        let label = &self.label;
+        let program = self.program.to_str().ok_or_else(|| {
+            invalid_input(format!(
+                "(program of {label}): expected UTF-8 text without control characters | \
+                 received: {}",
+                self.program.display()
+            ))
+        })?;
+        let mut arguments = format!(
+            "\t\t<string>{}</string>\n",
+            escape_xml(&format!("program of {label}"), program)?
+        );
+        for (position, argument) in self.arguments.iter().enumerate() {
+            let what = format!("argument {} of {label}", position + 1);
+            arguments.push_str(&format!("\t\t<string>{}</string>\n", escape_xml(&what, argument)?));
+        }
+        // `Interactive` gives the agent the resource limits of an app rather than the
+        // throttled CPU and I/O of `Background`: an `ssh` waiting on a signature is the
+        // user waiting.
+        Ok(format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>Label</key>
+	<string>{label}</string>
+	<key>ProgramArguments</key>
+	<array>
+{arguments}	</array>
+	<key>RunAtLoad</key>
+	<true/>
+	<key>KeepAlive</key>
+	<dict>
+		<key>Crashed</key>
+		<true/>
+	</dict>
+	<key>ProcessType</key>
+	<string>Interactive</string>
+</dict>
+</plist>
+"#
+        ))
+    }
+}
+
+/// The program of the property list `text`: the first string of `ProgramArguments`.
+/// `None` when there is no such string, or when it cannot be read, such as in a binary
+/// plist.
+fn program_in_plist(text: &str) -> Option<PathBuf> {
+    let (_, after_key) = text.split_once("<key>ProgramArguments</key>")?;
+    let array = after_key.trim_start().strip_prefix("<array>")?;
+    let first = array.trim_start().strip_prefix("<string>")?;
+    let (escaped, _) = first.split_once("</string>")?;
+    let program = unescape_xml(escaped)?;
+    (!program.is_empty()).then(|| PathBuf::from(program))
+}
+
+/// Where launchd looks for the user's own agents: `$HOME/Library/LaunchAgents`. A
+/// relative `HOME` is refused rather than resolved against the current directory.
+fn launch_agents_directory(variable: &dyn Fn(&str) -> Option<OsString>) -> io::Result<PathBuf> {
+    variable("HOME")
+        .map(PathBuf::from)
+        .filter(|home| home.is_absolute())
+        .map(|home| home.join("Library").join("LaunchAgents"))
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::NotFound,
+                "(LaunchAgents directory): expected an absolute HOME | received: none",
+            )
+        })
+}
+
+/// What a `launchctl` run printed and how it ended.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct LaunchctlOutput {
+    pub(crate) success: bool,
+    pub(crate) stdout: String,
+    pub(crate) stderr: String,
+}
+
+/// Runs `launchctl` with the given arguments. A trait so tests record the calls instead of
+/// changing the login session.
+pub(crate) trait Launchctl {
+    /// # Errors
+    ///
+    /// The error from starting `launchctl`, such as [`io::ErrorKind::NotFound`].
+    fn run(&self, arguments: &[&str]) -> io::Result<LaunchctlOutput>;
+}
+
+/// The real `/bin/launchctl`.
+pub(crate) struct SystemLaunchctl;
+
+impl Launchctl for SystemLaunchctl {
+    fn run(&self, arguments: &[&str]) -> io::Result<LaunchctlOutput> {
+        let output = Command::new("/bin/launchctl").args(arguments).output().map_err(|error| {
+            io::Error::new(
+                error.kind(),
+                format!("(launchctl): expected /bin/launchctl to start | received: {error}"),
+            )
+        })?;
+        Ok(LaunchctlOutput {
+            success: output.status.success(),
+            stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+            stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+        })
+    }
+}
+
+/// Runs `arguments` and fails unless `launchctl` reports success.
+fn run_checked(launchctl: &dyn Launchctl, arguments: &[&str]) -> io::Result<LaunchctlOutput> {
+    let output = launchctl.run(arguments)?;
+    if output.success {
+        return Ok(output);
+    }
+    // launchctl prints some failures, such as `bootstrap`'s, on stdout.
+    let said = if output.stderr.trim().is_empty() { &output.stdout } else { &output.stderr };
+    Err(io::Error::other(format!(
+        "(launchctl {}): expected success | received: {}",
+        arguments.join(" "),
+        said.trim()
+    )))
+}
+
+/// Whether a job is loaded into the session, and whether it has a process.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum JobState {
+    NotLoaded,
+    Loaded { running: bool },
+}
+
+/// Reads `launchctl print`'s description of a job. A loaded job with a process has a
+/// `pid = <number>` line; one without has none.
+fn job_state_in_print(output: &LaunchctlOutput) -> JobState {
+    if !output.success {
+        return JobState::NotLoaded;
+    }
+    let running = output.stdout.lines().any(|line| {
+        line.trim()
+            .strip_prefix("pid = ")
+            .is_some_and(|pid| !pid.is_empty() && pid.bytes().all(|byte| byte.is_ascii_digit()))
+    });
+    JobState::Loaded { running }
+}
+
+/// Whether `launchctl print-disabled` lists `label` as disabled. macOS 13 and later print
+/// `"label" => disabled`; earlier releases print `"label" => true`.
+fn is_disabled_in(print_disabled: &str, label: &str) -> bool {
+    let quoted = format!("\"{label}\"");
+    print_disabled.lines().any(|line| {
+        line.trim()
+            .strip_prefix(&quoted)
+            .and_then(|rest| rest.trim().strip_prefix("=>"))
+            .is_some_and(|value| matches!(value.trim(), "disabled" | "true"))
+    })
+}
+
+/// The user's LaunchAgents directory, the user's login session (`gui/<uid>`) and the
+/// `launchctl` that loads agents into it.
+pub(crate) struct LaunchAgents<L> {
+    directory: PathBuf,
+    domain: String,
+    launchctl: L,
+}
+
+impl LaunchAgents<SystemLaunchctl> {
+    /// The agents of the user this process runs as, in their login session.
+    #[cfg(target_os = "macos")]
+    #[allow(unsafe_code)]
+    pub(crate) fn for_current_user() -> io::Result<Self> {
+        // SAFETY: getuid has no preconditions and cannot fail.
+        let user_id = unsafe { libc::getuid() };
+        Ok(Self::new(
+            launch_agents_directory(&|name| std::env::var_os(name))?,
+            format!("gui/{user_id}"),
+            SystemLaunchctl,
+        ))
+    }
+}
+
+impl<L: Launchctl> LaunchAgents<L> {
+    pub(crate) fn new(directory: PathBuf, domain: String, launchctl: L) -> Self {
+        Self { directory, domain, launchctl }
+    }
+
+    fn plist_file(&self, label: &str) -> io::Result<PathBuf> {
+        check_label(label)?;
+        Ok(self.directory.join(format!("{label}.plist")))
+    }
+
+    fn service_target(&self, label: &str) -> String {
+        format!("{}/{label}", self.domain)
+    }
+
+    fn job_state(&self, label: &str) -> io::Result<JobState> {
+        Ok(job_state_in_print(&self.launchctl.run(&["print", &self.service_target(label)])?))
+    }
+
+    fn is_disabled(&self, label: &str) -> io::Result<bool> {
+        let output = run_checked(&self.launchctl, &["print-disabled", &self.domain])?;
+        Ok(is_disabled_in(&output.stdout, label))
+    }
+
+    /// Whether the agent `label` starts at login, and which program does. A property list
+    /// that `launchctl disable` overrides starts nothing, as `systemctl is-enabled` saying
+    /// `disabled` does on Linux.
+    pub(crate) fn status(&self, label: &str) -> io::Result<AutostartState> {
+        let plist_file = self.plist_file(label)?;
+        let text = match fs::read_to_string(&plist_file) {
+            Ok(text) => text,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                return Ok(AutostartState::NotRegistered);
+            }
+            Err(error) => {
+                return Err(io::Error::new(
+                    error.kind(),
+                    format!(
+                        "({}): expected a readable property list | received: {error}",
+                        plist_file.display()
+                    ),
+                ));
+            }
+        };
+        let program = program_in_plist(&text).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "({}): expected an XML property list with a ProgramArguments string | \
+                     received: none",
+                    plist_file.display()
+                ),
+            )
+        })?;
+        if self.is_disabled(label)? {
+            return Ok(AutostartState::NotRegistered);
+        }
+        Ok(AutostartState::Registered { program })
+    }
+
+    /// Writes the property list of `agent` and makes sure it runs, without restarting a
+    /// copy that already runs: that copy keeps its unlocked keys, and the new property
+    /// list takes effect at the next login.
+    ///
+    /// - Not loaded: `bootstrap` loads it, and `RunAtLoad` starts it.
+    /// - Loaded but stopped, such as after an exit 3: `bootout`, then `bootstrap`, so the
+    ///   new property list is the one loaded. Nothing is killed.
+    /// - Loaded and running: left as it is.
+    ///
+    /// A label `launchctl disable` turned off is turned on first. A new property list that
+    /// launchd could not load is removed again.
+    pub(crate) fn install(&self, agent: &LaunchAgent) -> io::Result<()> {
+        let text = agent.plist_text()?;
+        let plist_file = self.plist_file(&agent.label)?;
+        let existed = plist_file.exists();
+        self.write_plist(&plist_file, &text)?;
+        let loaded = self.load(agent, &plist_file);
+        if loaded.is_err() && !existed {
+            let _ = fs::remove_file(&plist_file);
+        }
+        loaded
+    }
+
+    fn load(&self, agent: &LaunchAgent, plist_file: &Path) -> io::Result<()> {
+        let target = self.service_target(&agent.label);
+        if self.is_disabled(&agent.label)? {
+            run_checked(&self.launchctl, &["enable", &target])?;
+        }
+        let plist = plist_file.to_str().ok_or_else(|| {
+            invalid_input(format!(
+                "(property list path): expected UTF-8 text | received: {}",
+                plist_file.display()
+            ))
+        })?;
+        match self.job_state(&agent.label)? {
+            JobState::Loaded { running: true } => return Ok(()),
+            JobState::Loaded { running: false } => {
+                run_checked(&self.launchctl, &["bootout", &target])?;
+            }
+            JobState::NotLoaded => {}
+        }
+        run_checked(&self.launchctl, &["bootstrap", &self.domain, plist]).map(drop)
+    }
+
+    /// Removes the property list of `label`, so nothing starts it at the next login. A
+    /// running copy keeps running until it exits or the user logs out; a loaded copy with
+    /// no process is booted out, which kills nothing. Returns false when there was no
+    /// property list.
+    pub(crate) fn remove(&self, label: &str) -> io::Result<bool> {
+        let plist_file = self.plist_file(label)?;
+        if !plist_file.exists() {
+            return Ok(false);
+        }
+        fs::remove_file(&plist_file).map_err(|error| {
+            io::Error::new(
+                error.kind(),
+                format!(
+                    "({}): expected to remove the property list | received: {error}",
+                    plist_file.display()
+                ),
+            )
+        })?;
+        if self.job_state(label)? == (JobState::Loaded { running: false }) {
+            run_checked(&self.launchctl, &["bootout", &self.service_target(label)])?;
+        }
+        Ok(true)
+    }
+
+    /// Writes the property list with mode 0644 through a temporary file in the same
+    /// directory, so launchd never reads half of it. The file belongs to the user who
+    /// runs this, the only one besides root who can change it.
+    fn write_plist(&self, plist_file: &Path, text: &str) -> io::Result<()> {
+        let describe = |error: io::Error| {
+            io::Error::new(
+                error.kind(),
+                format!(
+                    "({}): expected to write the property list | received: {error}",
+                    plist_file.display()
+                ),
+            )
+        };
+        fs::create_dir_all(&self.directory).map_err(describe)?;
+        let file_name = plist_file.file_name().unwrap_or_default().to_string_lossy();
+        let temporary = self.directory.join(format!(".{file_name}.tmp"));
+        fs::write(&temporary, text).map_err(describe)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&temporary, fs::Permissions::from_mode(0o644)).map_err(describe)?;
+        }
+        fs::rename(&temporary, plist_file).map_err(describe)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::RefCell;
+
+    use super::*;
+
+    const DOMAIN: &str = "gui/501";
+
+    /// A `launchctl` that records each call and answers from a script: `print` succeeds
+    /// when `loaded`, with a `pid` line when `running`; `print-disabled` lists the agent
+    /// as `disabled` when `disabled`; a command listed in `failing` fails; `missing` makes
+    /// every call fail as if the program were not there.
+    #[derive(Default)]
+    struct RecordingLaunchctl {
+        calls: RefCell<Vec<String>>,
+        loaded: bool,
+        running: bool,
+        disabled: bool,
+        failing: &'static [&'static str],
+        missing: bool,
+    }
+
+    impl RecordingLaunchctl {
+        fn calls(&self) -> Vec<String> {
+            self.calls.borrow().clone()
+        }
+    }
+
+    impl Launchctl for &RecordingLaunchctl {
+        fn run(&self, arguments: &[&str]) -> io::Result<LaunchctlOutput> {
+            if self.missing {
+                return Err(io::Error::new(
+                    io::ErrorKind::NotFound,
+                    "(launchctl): expected /bin/launchctl to start | received: not found",
+                ));
+            }
+            self.calls.borrow_mut().push(arguments.join(" "));
+            let command = arguments.first().copied().unwrap_or_default();
+            let failure = |stderr: &str| LaunchctlOutput {
+                success: false,
+                stdout: String::new(),
+                stderr: stderr.to_owned(),
+            };
+            if self.failing.contains(&command) {
+                return Ok(failure("Bootstrap failed: 5: Input/output error\n"));
+            }
+            let stdout = match command {
+                "print" if !self.loaded => {
+                    return Ok(failure("Could not find service in domain for user gui: 501\n"));
+                }
+                "print" => {
+                    let pid = if self.running { "\tpid = 4242\n" } else { "" };
+                    format!("{DOMAIN}/{AGENT_LABEL} = {{\n\tstate = running\n{pid}}}\n")
+                }
+                "print-disabled" => {
+                    let value = if self.disabled { "disabled" } else { "enabled" };
+                    format!("disabled services = {{\n\t\"{AGENT_LABEL}\" => {value}\n}}\n")
+                }
+                _ => String::new(),
+            };
+            Ok(LaunchctlOutput { success: true, stdout, stderr: String::new() })
+        }
+    }
+
+    /// A fresh directory standing in for `~/Library/LaunchAgents`, under the system's
+    /// temporary directory, removed on drop.
+    struct ScratchLaunchAgentsDirectory(PathBuf);
+
+    impl ScratchLaunchAgentsDirectory {
+        fn new(label: &str) -> Self {
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |elapsed| elapsed.as_nanos());
+            Self(
+                std::env::temp_dir()
+                    .join(format!("chaveiro-launchd-test-{}-{nanos}-{label}", std::process::id())),
+            )
+        }
+
+        fn directory(&self) -> PathBuf {
+            self.0.join("LaunchAgents")
+        }
+
+        fn agent_plist(&self) -> PathBuf {
+            self.directory().join(format!("{AGENT_LABEL}.plist"))
+        }
+    }
+
+    impl Drop for ScratchLaunchAgentsDirectory {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn agents<'a>(
+        scratch: &ScratchLaunchAgentsDirectory,
+        launchctl: &'a RecordingLaunchctl,
+    ) -> LaunchAgents<&'a RecordingLaunchctl> {
+        LaunchAgents::new(scratch.directory(), DOMAIN.to_owned(), launchctl)
+    }
+
+    /// The agent's property list, byte for byte. A change here changes every installed
+    /// agent at its next `autostart enable`.
+    #[test]
+    fn agent_plist_text_is_unchanged() {
+        let text =
+            agent_launch_agent(Path::new("/opt/chaveiro/chaveiro-agent")).plist_text().unwrap();
+        assert_eq!(
+            text,
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>Label</key>
+	<string>io.github.juliopolycarpo.chaveiro.agent</string>
+	<key>ProgramArguments</key>
+	<array>
+		<string>/opt/chaveiro/chaveiro-agent</string>
+	</array>
+	<key>RunAtLoad</key>
+	<true/>
+	<key>KeepAlive</key>
+	<dict>
+		<key>Crashed</key>
+		<true/>
+	</dict>
+	<key>ProcessType</key>
+	<string>Interactive</string>
+</dict>
+</plist>
+"#
+        );
+    }
+
+    #[test]
+    fn program_and_arguments_are_escaped_and_read_back_as_written() {
+        let paths = [
+            "/opt/my apps/agent",
+            "/opt/a&b/agent",
+            "/opt/<x>/agent",
+            r#"/opt/"q'/agent"#,
+            "/é/agent",
+        ];
+        for path in paths {
+            let agent = LaunchAgent {
+                arguments: vec!["a&<b>".to_owned()],
+                ..agent_launch_agent(Path::new(path))
+            };
+            let text = agent.plist_text().unwrap();
+            assert!(
+                text.contains("\t\t<string>a&amp;&lt;b&gt;</string>\n\t</array>"),
+                "(argument in plist for {path}): expected it escaped after the program | \
+                 received: {text}"
+            );
+            assert_eq!(
+                program_in_plist(&text),
+                Some(PathBuf::from(path)),
+                "(program read back from the plist of {path:?})"
+            );
+        }
+    }
+
+    #[test]
+    fn escaping_covers_every_markup_character() {
+        assert_eq!(escape_xml("t", r#"&<>"'"#).unwrap(), "&amp;&lt;&gt;&quot;&apos;");
+        assert_eq!(
+            unescape_xml("&amp;&lt;&gt;&quot;&apos;&#65;&#x42;").as_deref(),
+            Some(r#"&<>"'AB"#)
+        );
+        for broken in ["&nbsp;", "&amp", "&#xZZ;", "&#55296;"] {
+            assert_eq!(unescape_xml(broken), None, "(unescape {broken:?}): expected refused");
+        }
+    }
+
+    #[test]
+    fn plist_text_refuses_what_a_plist_cannot_hold() {
+        let cases: [(LaunchAgent, &str); 3] = [
+            (
+                agent_launch_agent(Path::new("/opt/a\nb")),
+                "(program of io.github.juliopolycarpo.chaveiro.agent): expected UTF-8 text \
+                 without control characters | received: /opt/a\nb",
+            ),
+            (
+                LaunchAgent {
+                    arguments: vec!["a\u{1}b".to_owned()],
+                    ..agent_launch_agent(Path::new("/a"))
+                },
+                "(argument 1 of io.github.juliopolycarpo.chaveiro.agent): expected UTF-8 text \
+                 without control characters | received: a\u{1}b",
+            ),
+            (
+                LaunchAgent {
+                    label: "../escape".to_owned(),
+                    ..agent_launch_agent(Path::new("/a"))
+                },
+                "(launchd label): expected a reverse-DNS name with letters, digits and -_. | \
+                 received: ../escape",
+            ),
+        ];
+        for (agent, expected) in cases {
+            let error = agent.plist_text().unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::InvalidInput, "received: {error}");
+            assert_eq!(error.to_string(), expected);
+        }
+    }
+
+    #[test]
+    fn labels_are_checked() {
+        for good in [AGENT_LABEL, "a-b_c.d"] {
+            assert!(check_label(good).is_ok(), "(label {good}): expected accepted");
+        }
+        for bad in ["", ".hidden", "a/b", "a b", "a\\b"] {
+            assert!(check_label(bad).is_err(), "(label {bad:?}): expected refused");
+        }
+    }
+
+    #[test]
+    fn a_plist_without_a_readable_program_has_none() {
+        for unreadable in [
+            "",
+            "<dict><key>Label</key><string>x</string></dict>",
+            "<key>ProgramArguments</key><array></array>",
+            "<key>ProgramArguments</key><array><string></string></array>",
+            "<key>ProgramArguments</key><array><string>&bogus;</string></array>",
+            "bplist00",
+        ] {
+            assert_eq!(program_in_plist(unreadable), None, "(plist {unreadable:?}): expected none");
+        }
+    }
+
+    #[test]
+    fn launch_agents_directory_needs_an_absolute_home() {
+        let lookup = |home: &'static str| move |name: &str| (name == "HOME").then(|| home.into());
+        if cfg!(unix) {
+            assert_eq!(
+                launch_agents_directory(&lookup("/Users/someone")).unwrap(),
+                PathBuf::from("/Users/someone/Library/LaunchAgents")
+            );
+        }
+        for home in ["", "relative"] {
+            let error = launch_agents_directory(&lookup(home)).unwrap_err();
+            assert_eq!(
+                error.to_string(),
+                "(LaunchAgents directory): expected an absolute HOME | received: none",
+                "(HOME={home:?})"
+            );
+        }
+    }
+
+    #[test]
+    fn job_state_reads_the_pid_line() {
+        let output = |success: bool, stdout: &str| LaunchctlOutput {
+            success,
+            stdout: stdout.to_owned(),
+            stderr: String::new(),
+        };
+        assert_eq!(job_state_in_print(&output(false, "")), JobState::NotLoaded);
+        assert_eq!(
+            job_state_in_print(&output(true, "x = {\n\tpid = 12\n}")),
+            JobState::Loaded { running: true }
+        );
+        for stopped in ["x = {\n\tstate = waiting\n}", "x = {\n\tpid = \n}", "\tparent pid = 1"] {
+            assert_eq!(
+                job_state_in_print(&output(true, stopped)),
+                JobState::Loaded { running: false },
+                "(print output {stopped:?}): expected loaded, not running"
+            );
+        }
+    }
+
+    #[test]
+    fn print_disabled_is_read_in_old_and_new_forms() {
+        let label = "a.b";
+        for (text, expected) in [
+            ("\t\"a.b\" => disabled", true),
+            ("\t\"a.b\" => true", true),
+            ("\t\"a.b\" => enabled", false),
+            ("\t\"a.b\" => false", false),
+            ("\t\"a.b.c\" => disabled", false),
+            ("", false),
+        ] {
+            assert_eq!(is_disabled_in(text, label), expected, "(print-disabled {text:?})");
+        }
+    }
+
+    #[test]
+    fn enable_writes_the_plist_then_bootstraps_it() {
+        let scratch = ScratchLaunchAgentsDirectory::new("enable");
+        let launchctl = RecordingLaunchctl::default();
+        let agents = agents(&scratch, &launchctl);
+        assert_eq!(agents.status(AGENT_LABEL).unwrap(), AutostartState::NotRegistered);
+        assert!(
+            launchctl.calls().is_empty(),
+            "(status without a plist): expected no launchctl call"
+        );
+
+        let program = Path::new("/opt/chaveiro/chaveiro-agent");
+        agents.install(&agent_launch_agent(program)).unwrap();
+        let plist = scratch.agent_plist();
+        assert_eq!(
+            launchctl.calls(),
+            [
+                "print-disabled gui/501".to_owned(),
+                format!("print gui/501/{AGENT_LABEL}"),
+                format!("bootstrap gui/501 {}", plist.display()),
+            ],
+            "(launchctl calls of enable): expected a check, then bootstrap"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&plist).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o644, "(plist mode): expected 0644 | received: {mode:o}");
+        }
+        assert_eq!(
+            agents.status(AGENT_LABEL).unwrap(),
+            AutostartState::Registered { program: program.to_path_buf() }
+        );
+    }
+
+    #[test]
+    fn enable_leaves_a_running_agent_alone_and_reloads_a_stopped_one() {
+        let scratch = ScratchLaunchAgentsDirectory::new("loaded");
+        let running = RecordingLaunchctl { loaded: true, running: true, ..Default::default() };
+        agents(&scratch, &running).install(&agent_launch_agent(Path::new("/opt/a"))).unwrap();
+        assert_eq!(
+            running.calls(),
+            ["print-disabled gui/501".to_owned(), format!("print gui/501/{AGENT_LABEL}")],
+            "(enable with the agent running): expected no bootout or bootstrap"
+        );
+
+        // The binaries moved: the new plist replaces the old one on disk.
+        let stopped = RecordingLaunchctl { loaded: true, ..Default::default() };
+        let agents = agents(&scratch, &stopped);
+        agents.install(&agent_launch_agent(Path::new("/opt/moved"))).unwrap();
+        assert_eq!(
+            stopped.calls().get(2..),
+            Some(
+                [
+                    format!("bootout gui/501/{AGENT_LABEL}"),
+                    format!("bootstrap gui/501 {}", scratch.agent_plist().display()),
+                ]
+                .as_slice()
+            ),
+            "(enable with the agent loaded but stopped): expected bootout, then bootstrap"
+        );
+        assert_eq!(
+            agents.status(AGENT_LABEL).unwrap(),
+            AutostartState::Registered { program: PathBuf::from("/opt/moved") }
+        );
+    }
+
+    #[test]
+    fn a_disabled_label_reads_as_not_registered_until_enable_turns_it_on() {
+        let scratch = ScratchLaunchAgentsDirectory::new("disabled");
+        let launchctl = RecordingLaunchctl { disabled: true, ..Default::default() };
+        let agents = agents(&scratch, &launchctl);
+        agents.install(&agent_launch_agent(Path::new("/opt/a"))).unwrap();
+        assert_eq!(
+            launchctl.calls().get(1).map(String::as_str),
+            Some(format!("enable gui/501/{AGENT_LABEL}").as_str()),
+            "(enable of a disabled label): expected launchctl enable after the check"
+        );
+        // The fake keeps answering `disabled`, as a real override would if enable failed.
+        assert_eq!(agents.status(AGENT_LABEL).unwrap(), AutostartState::NotRegistered);
+    }
+
+    #[test]
+    fn a_failed_bootstrap_removes_a_new_plist_and_names_the_command() {
+        let scratch = ScratchLaunchAgentsDirectory::new("failed");
+        let launchctl = RecordingLaunchctl { failing: &["bootstrap"], ..Default::default() };
+        let error = agents(&scratch, &launchctl)
+            .install(&agent_launch_agent(Path::new("/opt/a")))
+            .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "(launchctl bootstrap gui/501 {}): expected success | received: Bootstrap \
+                 failed: 5: Input/output error",
+                scratch.agent_plist().display()
+            )
+        );
+        assert!(!scratch.agent_plist().exists(), "(plist after a failed enable): expected none");
+    }
+
+    #[test]
+    fn a_failed_bootstrap_keeps_a_plist_that_was_there_before() {
+        let scratch = ScratchLaunchAgentsDirectory::new("kept");
+        let working = RecordingLaunchctl::default();
+        agents(&scratch, &working).install(&agent_launch_agent(Path::new("/opt/a"))).unwrap();
+        let failing = RecordingLaunchctl { failing: &["bootstrap"], ..Default::default() };
+        assert!(
+            agents(&scratch, &failing).install(&agent_launch_agent(Path::new("/opt/b"))).is_err()
+        );
+        assert!(
+            scratch.agent_plist().exists(),
+            "(earlier plist after a failed enable): expected kept"
+        );
+    }
+
+    #[test]
+    fn missing_launchctl_leaves_no_plist_behind() {
+        let scratch = ScratchLaunchAgentsDirectory::new("missing");
+        let launchctl = RecordingLaunchctl { missing: true, ..Default::default() };
+        let error = agents(&scratch, &launchctl)
+            .install(&agent_launch_agent(Path::new("/opt/a")))
+            .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::NotFound, "received: {error}");
+        assert!(!scratch.agent_plist().exists(), "(plist after a failed enable): expected none");
+    }
+
+    #[test]
+    fn disable_removes_the_plist_and_keeps_a_running_agent() {
+        let scratch = ScratchLaunchAgentsDirectory::new("disable-running");
+        let launchctl = RecordingLaunchctl { loaded: true, running: true, ..Default::default() };
+        let agents = agents(&scratch, &launchctl);
+        assert!(!agents.remove(AGENT_LABEL).unwrap(), "(disable with no plist): expected false");
+        assert!(
+            launchctl.calls().is_empty(),
+            "(disable with no plist): expected no launchctl call"
+        );
+
+        agents.install(&agent_launch_agent(Path::new("/opt/a"))).unwrap();
+        assert!(
+            agents.remove(AGENT_LABEL).unwrap(),
+            "(disable of an enabled agent): expected true"
+        );
+        assert_eq!(
+            launchctl.calls().last().map(String::as_str),
+            Some(format!("print gui/501/{AGENT_LABEL}").as_str()),
+            "(launchctl calls of disable with the agent running): expected no bootout"
+        );
+        assert!(!scratch.agent_plist().exists(), "(plist after disable): expected none");
+        assert_eq!(agents.status(AGENT_LABEL).unwrap(), AutostartState::NotRegistered);
+    }
+
+    #[test]
+    fn disable_boots_out_a_loaded_agent_with_no_process() {
+        let scratch = ScratchLaunchAgentsDirectory::new("disable-stopped");
+        let launchctl = RecordingLaunchctl::default();
+        let agents = agents(&scratch, &launchctl);
+        agents.install(&agent_launch_agent(Path::new("/opt/a"))).unwrap();
+        let stopped = RecordingLaunchctl { loaded: true, ..Default::default() };
+        let agents = LaunchAgents::new(scratch.directory(), DOMAIN.to_owned(), &stopped);
+        assert!(agents.remove(AGENT_LABEL).unwrap());
+        assert_eq!(
+            stopped.calls(),
+            [format!("print gui/501/{AGENT_LABEL}"), format!("bootout gui/501/{AGENT_LABEL}")],
+            "(launchctl calls of disable with the agent stopped): expected print, then bootout"
+        );
+    }
+
+    #[test]
+    fn status_names_an_unreadable_plist() {
+        let scratch = ScratchLaunchAgentsDirectory::new("unreadable");
+        fs::create_dir_all(scratch.directory()).unwrap();
+        fs::write(scratch.agent_plist(), "bplist00").unwrap();
+        let launchctl = RecordingLaunchctl::default();
+        let error = agents(&scratch, &launchctl).status(AGENT_LABEL).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "({}): expected an XML property list with a ProgramArguments string | received: \
+                 none",
+                scratch.agent_plist().display()
+            )
+        );
+    }
+
+    /// Against the real launchd of a macOS login session: a uniquely labelled agent that
+    /// runs `/bin/sleep`, loaded from a scratch directory, never `~/Library/LaunchAgents`.
+    /// It needs a `gui/<uid>` domain, which CI's macOS runner has, so it runs only with
+    /// `CHAVEIRO_TEST_LAUNCHD=1`.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_real_launchd_loads_and_boots_out_a_scratch_agent() {
+        if std::env::var_os("CHAVEIRO_TEST_LAUNCHD").is_none() {
+            eprintln!("skipped: set CHAVEIRO_TEST_LAUNCHD=1 to load a scratch agent into launchd");
+            return;
+        }
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |elapsed| elapsed.as_nanos());
+        let label =
+            format!("io.github.juliopolycarpo.chaveiro.test.{}-{nanos}", std::process::id());
+        let scratch = ScratchLaunchAgentsDirectory::new("real");
+        // SAFETY: getuid has no preconditions and cannot fail.
+        #[allow(unsafe_code)]
+        let user_id = unsafe { libc::getuid() };
+        let agents =
+            LaunchAgents::new(scratch.directory(), format!("gui/{user_id}"), SystemLaunchctl);
+
+        /// Boots the scratch agent out however the test ends.
+        struct BootOutOnDrop<'a>(&'a LaunchAgents<SystemLaunchctl>, &'a str);
+        impl Drop for BootOutOnDrop<'_> {
+            fn drop(&mut self) {
+                let _ = self.0.launchctl.run(&["bootout", &self.0.service_target(self.1)]);
+            }
+        }
+        let _boot_out = BootOutOnDrop(&agents, &label);
+
+        let agent = LaunchAgent {
+            label: label.clone(),
+            program: PathBuf::from("/bin/sleep"),
+            arguments: vec!["30".to_owned()],
+        };
+        agents.install(&agent).unwrap();
+        assert_eq!(
+            agents.status(&label).unwrap(),
+            AutostartState::Registered { program: PathBuf::from("/bin/sleep") }
+        );
+        // RunAtLoad starts it; give launchd a moment to spawn the process.
+        let mut state = JobState::NotLoaded;
+        for _ in 0..50 {
+            state = agents.job_state(&label).unwrap();
+            if state == (JobState::Loaded { running: true }) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        assert_eq!(
+            state,
+            JobState::Loaded { running: true },
+            "(launchctl print {}): expected loaded with a pid",
+            agents.service_target(&label)
+        );
+        // A second enable leaves the running copy alone.
+        agents.install(&agent).unwrap();
+
+        assert!(agents.remove(&label).unwrap(), "(remove of the scratch agent): expected true");
+        assert_eq!(agents.status(&label).unwrap(), AutostartState::NotRegistered);
+        run_checked(&agents.launchctl, &["bootout", &agents.service_target(&label)]).unwrap();
+        // bootout may return before launchd forgets the job.
+        let mut state = agents.job_state(&label).unwrap();
+        for _ in 0..50 {
+            if state == JobState::NotLoaded {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            state = agents.job_state(&label).unwrap();
+        }
+        assert_eq!(
+            state,
+            JobState::NotLoaded,
+            "(launchctl print after bootout): expected the scratch agent gone"
+        );
+    }
+}

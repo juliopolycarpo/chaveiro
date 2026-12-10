@@ -52,6 +52,11 @@ pub struct Options {
 /// Why the daemon did not start.
 #[derive(Debug)]
 pub enum StartError {
+    /// The file `--config` names does not exist.
+    ConfigMissing {
+        /// The file.
+        path: PathBuf,
+    },
     /// The configuration file exists and cannot be read.
     ConfigUnreadable {
         /// The file.
@@ -90,6 +95,13 @@ pub enum StartError {
 impl fmt::Display for StartError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::ConfigMissing { path } => {
+                write!(
+                    f,
+                    "(--config {}): expected a file that exists | received: no such file",
+                    path.display()
+                )
+            }
             Self::ConfigUnreadable { path, error } => {
                 write!(
                     f,
@@ -586,6 +598,26 @@ fn read_configuration(path: &Path) -> Result<(Config, Option<String>), StartErro
             Ok((Config::default(), None))
         }
         Err(error) => Err(StartError::ConfigUnreadable { path: path.to_owned(), error }),
+    }
+}
+
+/// Refuses a file `--config` names when it does not exist.
+///
+/// The default file may be absent: a first run has none, and the daemon then serves what
+/// the vault holds. A file the user named is a choice, and a typo in it would otherwise
+/// start a key agent that serves no keys at all and says so only at info level. Failing
+/// is the safer answer: nothing is served from a configuration the user did not write.
+///
+/// # Errors
+///
+/// [`StartError::ConfigMissing`] when nothing exists at `path`. Any other failure to
+/// reach it is left to the read that follows, which names it.
+pub fn require_config_file(path: &Path) -> Result<(), StartError> {
+    match fs::metadata(path) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            Err(StartError::ConfigMissing { path: path.to_owned() })
+        }
+        _ => Ok(()),
     }
 }
 
@@ -1687,6 +1719,30 @@ pub(crate) mod tests {
         fs::remove_file(&sandbox.options.config_file).unwrap();
         let _daemon = Daemon::start(&sandbox.options).unwrap();
         assert!(listed_keys(&sandbox.request(&[11])).is_empty());
+    }
+
+    #[test]
+    fn a_configuration_file_named_by_the_user_must_exist() {
+        let directory = std::env::temp_dir()
+            .join(format!("chaveiro-daemon-explicit-config-{}", std::process::id()));
+        fs::create_dir_all(&directory).unwrap();
+        let existing = directory.join("config.toml");
+        fs::write(&existing, "").unwrap();
+        let typo = directory.join("confg.toml");
+
+        let error = require_config_file(&typo).unwrap_err();
+
+        assert!(matches!(error, StartError::ConfigMissing { .. }), "received: {error}");
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "(--config {}): expected a file that exists | received: no such file",
+                typo.display()
+            )
+        );
+        let accepted = require_config_file(&existing);
+        fs::remove_dir_all(&directory).unwrap();
+        accepted.expect("(existing --config file): expected it to be accepted");
     }
 
     #[test]

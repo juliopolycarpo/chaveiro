@@ -9,7 +9,7 @@
 use std::process::ExitCode;
 
 use chaveiro_agent::arguments::{self, Invocation};
-use chaveiro_agent::daemon::{Daemon, Options, StartError, StopReason};
+use chaveiro_agent::daemon::{self, Daemon, Options, StartError, StopReason};
 use chaveiro_agent::{diagnostics, hardening};
 use chaveiro_platform::paths::Paths;
 use chaveiro_platform::termination;
@@ -55,6 +55,12 @@ fn main() -> ExitCode {
         return ExitCode::FAILURE;
     };
 
+    if let Some(file) = &config_file
+        && let Err(error) = daemon::require_config_file(file)
+    {
+        diagnostics::error(format_args!("{error}"));
+        return ExitCode::FAILURE;
+    }
     let options =
         Options { config_file: config_file.unwrap_or_else(|| paths.config_file()), paths, home };
     match Daemon::start(&options) {

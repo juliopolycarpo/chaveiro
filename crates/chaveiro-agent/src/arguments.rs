@@ -15,7 +15,8 @@ It is normally started at login; use the `chaveiro` command to talk to it.
 Usage: chaveiro-agent [--config <file>]
 
 Options:
-  -c, --config <file>  Read this configuration instead of the default one
+  -c, --config <file>  Read this configuration instead of the default one. The file
+                       must exist
   -V, --version        Print the version
   -h, --help           Print this help
 ";

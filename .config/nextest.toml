@@ -15,6 +15,11 @@ slow-timeout = { period = "60s", terminate-after = 3 }
 filter = 'test(the_official_client_and_chaveiro_read_each_others_items)'
 slow-timeout = { period = "60s", terminate-after = 5 }
 
+# Waits up to 60 s for loginwindow to report a real screen lock.
+[[profile.default.overrides]]
+filter = 'test(a_real_screen_lock_delivers_locked)'
+slow-timeout = { period = "30s", terminate-after = 4 }
+
 [profile.ci]
 fail-fast = false
 retries = 0

@@ -72,6 +72,14 @@ jobs:
         run: cargo nextest run -p chaveiro-agent --test sshd --locked --profile ci
         env:
           CHAVEIRO_TEST_SSHD: "1"
+      # `pmset displaysleepnow` locks the runner's session for real, some of the time. When
+      # loginwindow posts its notify name, the monitor must have heard it; when it does not,
+      # the test says so and passes. The session may stay locked, so this step comes last.
+      - name: a real screen lock reaches the session monitor
+        if: runner.os == 'macOS'
+        run: cargo nextest run -p chaveiro-session --locked --profile ci -E 'test(a_real_screen_lock_delivers_locked)' --no-capture
+        env:
+          CHAVEIRO_TEST_SCREEN_LOCK: "1"
 
   # The same tests as built for a release. Code that is wrong only when optimized, such as
   # a pointer left behind by a value the unoptimized build happens not to move, shows here.

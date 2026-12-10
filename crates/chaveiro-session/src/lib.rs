@@ -14,9 +14,10 @@
 //!   freedesktop and GNOME screen savers on the session bus. The crate speaks just enough
 //!   D-Bus for this itself.
 //! - macOS: IOKit system power messages for sleep and wake, and the console user in the
-//!   SystemConfiguration dynamic store for fast user switching. The screen locking by
-//!   itself is not reported yet. There is no logout event: a logout hands the console to
-//!   the login window and reports [`SessionEvent::Locked`].
+//!   SystemConfiguration dynamic store for fast user switching, and loginwindow's
+//!   undocumented Darwin notify names for the screen locking and unlocking. There is no
+//!   logout event: a logout hands the console to the login window and reports
+//!   [`SessionEvent::Locked`].
 //!
 //! Other platforms compile, and [`SessionMonitor::start`] returns
 //! [`std::io::ErrorKind::Unsupported`] there.
@@ -124,7 +125,7 @@ impl SessionMonitor {
     /// - Linux: neither the system bus nor the session bus could be reached; the error lists
     ///   every address tried. One missing bus (a headless box has no session bus) is not an
     ///   error.
-    /// - macOS: the power or dynamic store registration failed.
+    /// - macOS: the power, dynamic store or notify(3) registration failed.
     /// - Elsewhere: [`io::ErrorKind::Unsupported`].
     pub fn start(on_event: impl Fn(SessionEvent) + Send + 'static) -> io::Result<SessionMonitor> {
         let delivery = delivery::Delivery::new(on_event);

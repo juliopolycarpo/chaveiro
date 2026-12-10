@@ -2,7 +2,7 @@
 
 //! What the macOS sources mean, kept apart from the FFI so the tests run on every host.
 //!
-//! Two sources feed the macOS monitor:
+//! Three sources feed the macOS monitor:
 //!
 //! - IOKit system power messages (`IORegisterForSystemPower`), the documented C API for
 //!   sleep and wake.
@@ -10,13 +10,13 @@
 //!   the console to another user or to the login window; the dynamic store reports that
 //!   through a documented key without the Objective-C runtime that the equivalent
 //!   `NSWorkspaceSessionDidResignActiveNotification` would need.
-//!
-//! Screen lock has no source yet (#61). Its signal, the `com.apple.screenIsLocked`
-//! distributed notification, is undocumented and reaches only the main thread's run loop.
-//! Until it has one, sleep is the documented backstop: a Mac set to require the password
-//! after sleep relocks the keys on `suspend`.
+//! - Two Darwin notify(3) names that loginwindow posts when the screen locks and unlocks.
+//!   The names are undocumented. Unlike the `com.apple.screenIsLocked` distributed
+//!   notification, which reaches only the main thread's run loop, a notify name can be
+//!   received on any thread through a Mach port (#61).
 
 use crate::SessionEvent;
+use crate::delivery::Delivery;
 
 /// `kIOMessageCanSystemSleep`: idle sleep asks first, and may be vetoed.
 pub(crate) const IO_MESSAGE_CAN_SYSTEM_SLEEP: u32 = 0xE000_0270;
@@ -93,11 +93,72 @@ impl ConsoleUser {
     }
 }
 
+/// The notify(3) name loginwindow posts once the screen has locked. A CI probe saw it about
+/// eleven seconds after `pmset displaysleepnow`, with the name's state set to 1.
+pub(crate) const SCREEN_LOCKED_NAME: &str = "com.apple.sessionagent.screenIsLocked";
+/// Its counterpart for the unlock, found in the loginwindow binary. CI cannot unlock a
+/// runner's screen, so nothing has seen it posted yet.
+pub(crate) const SCREEN_UNLOCKED_NAME: &str = "com.apple.sessionagent.screenIsUnlocked";
+
+/// The notify names a monitor registers for screen lock and unlock. Tests pick names of
+/// their own so that a test run never tells the rest of the Mac its screen locked.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ScreenLockNames {
+    pub(crate) locked: &'static str,
+    pub(crate) unlocked: &'static str,
+}
+
+impl ScreenLockNames {
+    /// The names loginwindow posts.
+    pub(crate) const SYSTEM: ScreenLockNames =
+        ScreenLockNames { locked: SCREEN_LOCKED_NAME, unlocked: SCREEN_UNLOCKED_NAME };
+}
+
+/// The tokens `notify_register_mach_port` returned for the two names. Each notify message
+/// carries its token as the Mach message ID, which says which name was posted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ScreenLockTokens {
+    pub(crate) locked: i32,
+    pub(crate) unlocked: i32,
+}
+
+impl ScreenLockTokens {
+    /// The event a notify message with `token` as its ID stands for, if it is one of ours.
+    pub(crate) fn event_for(self, token: i32) -> Option<SessionEvent> {
+        if token == self.locked {
+            Some(SessionEvent::Locked)
+        } else if token == self.unlocked {
+            Some(SessionEvent::Unlocked)
+        } else {
+            None
+        }
+    }
+}
+
+/// Delivers what a screen lock notify message stands for.
+///
+/// A lock goes out even when the filter already holds the screen locked. The unlock name
+/// has not been seen posted, and a missed unlock would otherwise swallow every later lock.
+/// An extra lock costs nothing: the console user source may report the same moment, and
+/// relocking what is already locked does nothing.
+pub(crate) fn deliver_screen_lock_message(
+    tokens: ScreenLockTokens,
+    token: i32,
+    delivery: &Delivery,
+) {
+    match tokens.event_for(token) {
+        Some(SessionEvent::Locked) => delivery.deliver_admitting_repeat(SessionEvent::Locked),
+        Some(event) => delivery.deliver(event),
+        None => {}
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use SessionEvent::{Locked, Resumed, Unlocked};
     use std::cell::RefCell;
+    use std::sync::mpsc;
 
     /// Stands in for IOKit's root power domain: records each `IOAllowPowerChange`, and the
     /// order of events and acknowledgements.
@@ -175,5 +236,59 @@ mod tests {
                 "(console user for uid 501): expected {expected:?} | received console {console:?}"
             );
         }
+    }
+
+    const FAKE_TOKENS: ScreenLockTokens = ScreenLockTokens { locked: 4, unlocked: 5 };
+
+    /// A delivery that records what reaches the callback.
+    fn recording_delivery() -> (std::sync::Arc<Delivery>, mpsc::Receiver<SessionEvent>) {
+        let (sender, receiver) = mpsc::channel();
+        (Delivery::new(move |event| sender.send(event).unwrap()), receiver)
+    }
+
+    #[test]
+    fn screen_lock_tokens_name_their_events_and_nothing_else() {
+        let cases = [(4, Some(Locked)), (5, Some(Unlocked)), (6, None), (0, None), (-1, None)];
+        for (token, expected) in cases {
+            assert_eq!(
+                FAKE_TOKENS.event_for(token),
+                expected,
+                "(token {token} against {FAKE_TOKENS:?}): expected {expected:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn system_names_are_loginwindows_session_agent_names() {
+        assert_eq!(ScreenLockNames::SYSTEM.locked, "com.apple.sessionagent.screenIsLocked");
+        assert_eq!(ScreenLockNames::SYSTEM.unlocked, "com.apple.sessionagent.screenIsUnlocked");
+    }
+
+    #[test]
+    fn a_screen_lock_after_a_missed_unlock_still_locks() {
+        let (delivery, events) = recording_delivery();
+        for token in [4, 4, 5, 5, 4, 99] {
+            deliver_screen_lock_message(FAKE_TOKENS, token, &delivery);
+        }
+        assert_eq!(
+            events.try_iter().collect::<Vec<_>>(),
+            [Locked, Locked, Unlocked, Locked],
+            "(tokens 4 4 5 5 4 99): expected every lock, one unlock, the stray token dropped"
+        );
+    }
+
+    #[test]
+    fn a_console_unlock_after_a_screen_unlock_is_dropped_as_a_repeat() {
+        // Switching back to this user can report the unlock from both sources.
+        let (delivery, events) = recording_delivery();
+        deliver_screen_lock_message(FAKE_TOKENS, 4, &delivery);
+        deliver_screen_lock_message(FAKE_TOKENS, 5, &delivery);
+        delivery.deliver(ConsoleUser::User(501).event_for(501));
+        delivery.deliver(ConsoleUser::Nobody.event_for(501));
+        assert_eq!(
+            events.try_iter().collect::<Vec<_>>(),
+            [Locked, Unlocked, Locked],
+            "(screen lock, screen unlock, console back, console lost): expected one Unlocked"
+        );
     }
 }

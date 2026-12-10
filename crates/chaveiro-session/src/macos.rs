@@ -1,23 +1,26 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! macOS: a thread running its own CoreFoundation run loop, with two sources on it.
+//! macOS: a thread running its own CoreFoundation run loop, with three sources on it.
 //!
 //! - `IORegisterForSystemPower`'s notification port, for sleep and wake.
 //! - A SystemConfiguration dynamic store session watching the console user key, for fast
 //!   user switching and the login window.
+//! - A Mach port registered with notify(3) for loginwindow's screen lock and unlock names,
+//!   wrapped in a `CFMachPort`, for a plain screen lock.
 //!
 //! Each callback runs on the monitor thread, inside its run loop, and finds the delivery in
 //! a thread local, as the Windows window procedure does. Nothing passes a raw pointer to
 //! Rust data through the OS. `Drop` signals a stop source on the run loop, whose callback
 //! calls `CFRunLoopStop`, and joins. The loop has no timeout, so an idle monitor never wakes.
 //!
-//! Screen lock is missing. Its `com.apple.screenIsLocked` distributed notification reaches
-//! only observers on the main thread's run loop: on a CI runner an observer on this thread
-//! received nothing, while one on the main thread of the same process received the post.
-//! A library cannot own the main thread, so that source waits for another design (#61).
+//! The screen lock does not come from the `com.apple.screenIsLocked` distributed
+//! notification: on a CI runner it reached observers on the main thread's run loop only,
+//! and a library cannot own the main thread. loginwindow posts a notify name at the same
+//! moment, and notify delivers to a Mach port on any thread (#61).
 //!
 //! The functions are declared here rather than taken from a crate: the surface is small,
-//! and the CoreFoundation, IOKit and SystemConfiguration frameworks ship with the system.
+//! and the CoreFoundation, IOKit and SystemConfiguration frameworks and libSystem's
+//! notify(3) ship with the system.
 
 #![allow(unsafe_code)]
 // The frameworks' own names, kept as they are so they can be searched for in Apple's docs.
@@ -32,7 +35,10 @@ use std::sync::{Arc, mpsc};
 use std::thread::{self, JoinHandle};
 
 use crate::delivery::Delivery;
-use crate::macos_events::{ConsoleUser, PowerChangeAcknowledger};
+use crate::macos_events::{
+    ConsoleUser, PowerChangeAcknowledger, ScreenLockNames, ScreenLockTokens,
+    deliver_screen_lock_message,
+};
 
 type CFTypeRef = *const c_void;
 type CFAllocatorRef = *const c_void;
@@ -40,6 +46,7 @@ type CFStringRef = *const c_void;
 type CFArrayRef = *const c_void;
 type CFRunLoopRef = *mut c_void;
 type CFRunLoopSourceRef = *mut c_void;
+type CFMachPortRef = *mut c_void;
 type CFIndex = isize;
 type CFTimeInterval = f64;
 type Boolean = u8;
@@ -91,6 +98,39 @@ struct CFRunLoopSourceContext {
 }
 
 const _: () = assert!(size_of::<CFRunLoopSourceContext>() == 10 * size_of::<*const c_void>());
+
+/// `CFMachPortContext`: version, info and three optional callbacks.
+#[repr(C)]
+struct CFMachPortContext {
+    version: CFIndex,
+    info: *mut c_void,
+    retain: Option<extern "C" fn(info: *const c_void) -> *const c_void>,
+    release: Option<extern "C" fn(info: *const c_void)>,
+    copy_description: Option<extern "C" fn(info: *const c_void) -> CFStringRef>,
+}
+
+/// `mach_msg_header_t`, the start of every Mach message. notify(3) sends a bare header
+/// whose `id` is the token of the name that was posted.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct MachMessageHeader {
+    _bits: u32,
+    _size: u32,
+    _remote_port: mach_port_t,
+    _local_port: mach_port_t,
+    _voucher_port: mach_port_t,
+    id: i32,
+}
+
+const _: () = assert!(size_of::<MachMessageHeader>() == 24);
+
+/// `NOTIFY_STATUS_OK`.
+const NOTIFY_STATUS_OK: u32 = 0;
+/// `NOTIFY_REUSE`: register on the port passed in rather than a new one.
+const NOTIFY_REUSE: i32 = 1;
+
+type CFMachPortCallBack =
+    extern "C" fn(port: CFMachPortRef, message: *mut c_void, size: CFIndex, info: *mut c_void);
 
 type SCDynamicStoreCallBack =
     extern "C" fn(store: SCDynamicStoreRef, changed_keys: CFArrayRef, info: *mut c_void);
@@ -144,6 +184,36 @@ unsafe extern "C" {
     fn CFRunLoopWakeUp(run_loop: CFRunLoopRef);
     fn CFRunLoopAddSource(run_loop: CFRunLoopRef, source: CFRunLoopSourceRef, mode: CFStringRef);
     fn CFRunLoopRemoveSource(run_loop: CFRunLoopRef, source: CFRunLoopSourceRef, mode: CFStringRef);
+    fn CFMachPortCreateWithPort(
+        allocator: CFAllocatorRef,
+        port: mach_port_t,
+        callout: CFMachPortCallBack,
+        context: *mut CFMachPortContext,
+        should_free_info: *mut Boolean,
+    ) -> CFMachPortRef;
+    fn CFMachPortCreateRunLoopSource(
+        allocator: CFAllocatorRef,
+        port: CFMachPortRef,
+        order: CFIndex,
+    ) -> CFRunLoopSourceRef;
+    fn CFMachPortInvalidate(port: CFMachPortRef);
+}
+
+// notify(3) lives in libSystem, which every program links.
+unsafe extern "C" {
+    fn notify_register_mach_port(
+        name: *const c_char,
+        notify_port: *mut mach_port_t,
+        flags: i32,
+        out_token: *mut i32,
+    ) -> u32;
+    fn notify_cancel(token: i32) -> u32;
+    #[cfg(test)]
+    fn notify_post(name: *const c_char) -> u32;
+    #[cfg(test)]
+    fn notify_register_check(name: *const c_char, out_token: *mut i32) -> u32;
+    #[cfg(test)]
+    fn notify_check(token: i32, check: *mut i32) -> u32;
 }
 
 #[link(name = "SystemConfiguration", kind = "framework")]
@@ -196,6 +266,8 @@ thread_local! {
     static DELIVERY: RefCell<Option<Arc<Delivery>>> = const { RefCell::new(None) };
     /// The root power domain connection `IOAllowPowerChange` answers on; 0 when none.
     static ROOT_POWER_DOMAIN: Cell<io_connect_t> = const { Cell::new(0) };
+    /// The notify tokens of this thread's screen lock watch; `None` when none.
+    static SCREEN_LOCK_TOKENS: Cell<Option<ScreenLockTokens>> = const { Cell::new(None) };
 }
 
 pub(crate) struct Monitor {
@@ -208,13 +280,22 @@ pub(crate) struct Monitor {
 
 impl Monitor {
     pub(crate) fn start(delivery: Arc<Delivery>) -> io::Result<Monitor> {
+        Monitor::start_watching(delivery, ScreenLockNames::SYSTEM)
+    }
+
+    /// Starts a monitor that takes `screen_lock` as the screen lock and unlock names.
+    fn start_watching(
+        delivery: Arc<Delivery>,
+        screen_lock: ScreenLockNames,
+    ) -> io::Result<Monitor> {
         delivery.admit_repeated_suspending();
         let stop = Arc::new(AtomicBool::new(false));
         let thread_stop = Arc::clone(&stop);
         let (ready_sender, ready) = mpsc::channel();
-        let thread = thread::Builder::new()
-            .name("chaveiro-session".to_owned())
-            .spawn(move || run_monitor_thread(delivery, &thread_stop, &ready_sender))?;
+        let thread =
+            thread::Builder::new().name("chaveiro-session".to_owned()).spawn(move || {
+                run_monitor_thread(delivery, screen_lock, &thread_stop, &ready_sender);
+            })?;
         match ready.recv() {
             Ok(Ok(started)) => Ok(Monitor {
                 thread: Some(thread),
@@ -354,11 +435,12 @@ extern "C" fn stop_current_run_loop(_info: *mut c_void) {
 
 fn run_monitor_thread(
     delivery: Arc<Delivery>,
+    screen_lock: ScreenLockNames,
     stop: &AtomicBool,
     ready: &mpsc::Sender<io::Result<Started>>,
 ) {
     DELIVERY.set(Some(delivery));
-    match Subscriptions::create().and_then(|subscriptions| {
+    match Subscriptions::create(screen_lock).and_then(|subscriptions| {
         let stop_signal = StopSignal::install()?;
         Ok((subscriptions, stop_signal))
     }) {
@@ -408,15 +490,17 @@ fn current_delivery() -> Option<Arc<Delivery>> {
 
 /// Every source on the monitor's run loop. Fields drop in declaration order.
 struct Subscriptions {
+    _screen_lock: ScreenLockWatch,
     _console: ConsoleUserWatch,
     _power: SystemPowerWatch,
 }
 
 impl Subscriptions {
-    fn create() -> io::Result<Subscriptions> {
+    fn create(screen_lock: ScreenLockNames) -> io::Result<Subscriptions> {
         let power = SystemPowerWatch::register()?;
         let console = ConsoleUserWatch::register()?;
-        Ok(Subscriptions { _console: console, _power: power })
+        let screen_lock = ScreenLockWatch::register(screen_lock)?;
+        Ok(Subscriptions { _screen_lock: screen_lock, _console: console, _power: power })
     }
 }
 
@@ -559,6 +643,122 @@ fn read_console_user(store: SCDynamicStoreRef) -> ConsoleUser {
     ConsoleUser::from_store(text.as_deref(), user_id)
 }
 
+/// One notify(3) registration, cancelled on drop. Cancelling the last token on a port
+/// also releases the port, which notify(3) allocated.
+struct NotifyToken(i32);
+
+impl NotifyToken {
+    /// Registers `name` to send a message to `port`. With `port` at `MACH_PORT_NULL`,
+    /// notify(3) allocates a port and writes it back; otherwise the port is reused.
+    fn register(name: &str, port: &mut mach_port_t) -> io::Result<NotifyToken> {
+        let c_name = std::ffi::CString::new(name).map_err(|_| {
+            io::Error::other(format!("(notify name {name:?}): expected no NUL byte"))
+        })?;
+        let flags = if *port == 0 { 0 } else { NOTIFY_REUSE };
+        let mut token = 0;
+        // SAFETY: a NUL-terminated name, and writable port and token outputs.
+        let status = unsafe { notify_register_mach_port(c_name.as_ptr(), port, flags, &mut token) };
+        if status != NOTIFY_STATUS_OK {
+            return Err(io::Error::other(format!(
+                "(notify_register_mach_port {name:?}): expected NOTIFY_STATUS_OK \
+                 | received: status {status}"
+            )));
+        }
+        Ok(NotifyToken(token))
+    }
+}
+
+impl Drop for NotifyToken {
+    fn drop(&mut self) {
+        // SAFETY: a token from notify_register_mach_port, cancelled once.
+        unsafe { notify_cancel(self.0) };
+    }
+}
+
+/// loginwindow's screen lock and unlock names, delivered as Mach messages to one port
+/// whose `CFMachPort` source sits on this thread's run loop. A message only arrives when
+/// a name is posted, so the watch adds no wakeups.
+///
+/// Fields drop in declaration order, after `Drop` has taken the source off the loop: the
+/// CoreFoundation objects go first, then the tokens, whose cancelling releases the port.
+struct ScreenLockWatch {
+    run_loop: CFRunLoopRef,
+    source: Owned,
+    mach_port: Owned,
+    _locked: NotifyToken,
+    _unlocked: NotifyToken,
+}
+
+impl ScreenLockWatch {
+    fn register(names: ScreenLockNames) -> io::Result<ScreenLockWatch> {
+        let mut port: mach_port_t = 0;
+        let locked = NotifyToken::register(names.locked, &mut port)?;
+        let unlocked = NotifyToken::register(names.unlocked, &mut port)?;
+        let mut context = CFMachPortContext {
+            version: 0,
+            info: ptr::null_mut(),
+            retain: None,
+            release: None,
+            copy_description: None,
+        };
+        let mut should_free_info: Boolean = 0;
+        // SAFETY: a receive right notify(3) allocated and still holds, a valid callback and
+        // a context CoreFoundation copies. The port wrapper does not take the right over.
+        // Create rule.
+        let mach_port = unsafe {
+            CFMachPortCreateWithPort(
+                ptr::null(),
+                port,
+                screen_lock_message,
+                &mut context,
+                &mut should_free_info,
+            )
+        };
+        let mach_port = Owned::new(mach_port.cast_const(), "CFMachPortCreateWithPort")?;
+        // SAFETY: a valid port wrapper; order 0. Create rule.
+        let source =
+            unsafe { CFMachPortCreateRunLoopSource(ptr::null(), mach_port.0.cast_mut(), 0) };
+        let source = Owned::new(source.cast_const(), "CFMachPortCreateRunLoopSource")?;
+        // SAFETY: no preconditions.
+        let run_loop = unsafe { CFRunLoopGetCurrent() };
+        // SAFETY: this thread's run loop and a valid source, removed in `Drop`.
+        unsafe { CFRunLoopAddSource(run_loop, source.0.cast_mut(), kCFRunLoopDefaultMode) };
+        SCREEN_LOCK_TOKENS.set(Some(ScreenLockTokens { locked: locked.0, unlocked: unlocked.0 }));
+        Ok(ScreenLockWatch { run_loop, source, mach_port, _locked: locked, _unlocked: unlocked })
+    }
+}
+
+impl Drop for ScreenLockWatch {
+    fn drop(&mut self) {
+        SCREEN_LOCK_TOKENS.set(None);
+        // SAFETY: on the thread that added it, which still owns the run loop.
+        unsafe {
+            CFRunLoopRemoveSource(self.run_loop, self.source.0.cast_mut(), kCFRunLoopDefaultMode)
+        };
+        // SAFETY: a valid port wrapper; invalidating it leaves the right to notify(3).
+        unsafe { CFMachPortInvalidate(self.mach_port.0.cast_mut()) };
+    }
+}
+
+extern "C" fn screen_lock_message(
+    _port: CFMachPortRef,
+    message: *mut c_void,
+    size: CFIndex,
+    _info: *mut c_void,
+) {
+    let header_size = CFIndex::try_from(size_of::<MachMessageHeader>()).unwrap_or(CFIndex::MAX);
+    if message.is_null() || size < header_size {
+        return;
+    }
+    // SAFETY: the run loop hands over a received message of `size` bytes, checked above to
+    // hold a whole header; the read makes no alignment assumption.
+    let header = unsafe { ptr::read_unaligned(message.cast::<MachMessageHeader>()) };
+    let tokens = SCREEN_LOCK_TOKENS.try_with(Cell::get).ok().flatten();
+    if let (Some(tokens), Some(delivery)) = (tokens, current_delivery()) {
+        deliver_screen_lock_message(tokens, header.id, &delivery);
+    }
+}
+
 /// A registration with the root power domain for system sleep and wake messages.
 struct SystemPowerWatch {
     run_loop: CFRunLoopRef,
@@ -653,6 +853,7 @@ extern "C" fn system_power_changed(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::SessionEvent;
     use crate::SessionEvent::Resumed;
     use crate::macos_events::IO_MESSAGE_SYSTEM_HAS_POWERED_ON;
     use crate::test_support::{
@@ -763,6 +964,7 @@ mod tests {
         // monitor's, which lives on the monitor thread only.
         console_user_changed(store.0.cast_mut(), ptr::null(), ptr::null_mut());
         system_power_changed(ptr::null_mut(), 0, IO_MESSAGE_SYSTEM_HAS_POWERED_ON, ptr::null_mut());
+        send_message(&mut notify_message(1), 24);
         let stray = events.recv_timeout(Duration::from_millis(200));
         assert!(
             stray.is_err(),
@@ -792,6 +994,191 @@ mod tests {
             "(read_cf_string): expected None for an 8-byte buffer"
         );
         assert_eq!(read_cf_string(ptr::null(), 8), None);
+    }
+
+    /// Screen lock names private to one test, so posting them tells nothing to the rest of
+    /// the Mac and parallel tests do not hear each other.
+    fn private_screen_lock_names(test: &str) -> ScreenLockNames {
+        let prefix = format!("dev.chaveiro.session-test.{}.{test}", std::process::id());
+        ScreenLockNames {
+            locked: Box::leak(format!("{prefix}.locked").into_boxed_str()),
+            unlocked: Box::leak(format!("{prefix}.unlocked").into_boxed_str()),
+        }
+    }
+
+    fn post(name: &str) {
+        let c_name = std::ffi::CString::new(name).unwrap();
+        // SAFETY: a NUL-terminated name.
+        let status = unsafe { notify_post(c_name.as_ptr()) };
+        assert_eq!(
+            status, NOTIFY_STATUS_OK,
+            "(notify_post {name:?}): expected NOTIFY_STATUS_OK | received: status {status}"
+        );
+    }
+
+    /// A notify message as the run loop hands it over: a bare header carrying `token`.
+    fn notify_message(token: i32) -> MachMessageHeader {
+        MachMessageHeader {
+            _bits: 0,
+            _size: 24,
+            _remote_port: 0,
+            _local_port: 0,
+            _voucher_port: 0,
+            id: token,
+        }
+    }
+
+    fn send_message(message: &mut MachMessageHeader, size: CFIndex) {
+        screen_lock_message(ptr::null_mut(), ptr::from_mut(message).cast(), size, ptr::null_mut());
+    }
+
+    #[test]
+    fn posting_the_screen_lock_names_delivers_on_the_monitor_thread() {
+        let names = private_screen_lock_names("posting");
+        let (delivery, events) = record_events();
+        let monitor = Monitor::start_watching(delivery, names).unwrap();
+        post(names.locked);
+        expect_events(&events, &[SessionEvent::Locked]);
+        post(names.unlocked);
+        expect_events(&events, &[SessionEvent::Unlocked]);
+        post(names.locked);
+        expect_events(&events, &[SessionEvent::Locked]);
+        // A lock that follows a lock still goes out: the unlock may have been missed.
+        post(names.locked);
+        expect_events(&events, &[SessionEvent::Locked]);
+        drop_promptly(monitor);
+        expect_no_more_events(&events);
+    }
+
+    #[test]
+    fn names_posted_after_the_monitor_stops_deliver_nothing() {
+        let names = private_screen_lock_names("stopped");
+        let (delivery, events) = record_events();
+        let monitor = Monitor::start_watching(delivery, names).unwrap();
+        drop_promptly(monitor);
+        post(names.locked);
+        let stray = events.recv_timeout(Duration::from_millis(300));
+        assert!(stray.is_err(), "(post after Drop): expected no event | received: {stray:?}");
+    }
+
+    #[test]
+    fn a_screen_lock_message_maps_its_token_and_ignores_short_or_foreign_ones() {
+        let (delivery, events) = record_events();
+        let tokens = ScreenLockTokens { locked: 40, unlocked: 41 };
+        with_thread_delivery(delivery, || {
+            SCREEN_LOCK_TOKENS.set(Some(tokens));
+            send_message(&mut notify_message(40), 24);
+            // Too short to hold a header, and a token that is not ours.
+            send_message(&mut notify_message(41), 23);
+            send_message(&mut notify_message(42), 24);
+            send_message(&mut notify_message(41), 24);
+            screen_lock_message(ptr::null_mut(), ptr::null_mut(), 24, ptr::null_mut());
+            SCREEN_LOCK_TOKENS.set(None);
+            // Without tokens on the thread, nothing maps.
+            send_message(&mut notify_message(40), 24);
+        });
+        expect_events(&events, &[SessionEvent::Locked, SessionEvent::Unlocked]);
+        expect_no_more_events(&events);
+    }
+
+    #[test]
+    fn notify_token_refuses_a_name_with_a_nul_byte() {
+        let mut port = 0;
+        let error = NotifyToken::register("bad\0name", &mut port).err();
+        let message = error.map(|error| error.to_string()).unwrap_or_default();
+        assert!(
+            message.contains("expected no NUL byte"),
+            "(NotifyToken::register \"bad\\0name\"): expected a NUL byte error | received: \
+             {message:?}"
+        );
+        assert_eq!(port, 0, "(port after a refused name): expected 0 | received: {port}");
+    }
+
+    /// An independent witness of a notify name: a check token, which polls shared state
+    /// instead of receiving a message, so it does not share the monitor's delivery path.
+    struct PostedWitness(i32);
+
+    impl PostedWitness {
+        fn register(name: &str) -> PostedWitness {
+            let c_name = std::ffi::CString::new(name).unwrap();
+            let mut token = 0;
+            // SAFETY: a NUL-terminated name and a writable token.
+            let status = unsafe { notify_register_check(c_name.as_ptr(), &mut token) };
+            assert_eq!(status, NOTIFY_STATUS_OK, "(notify_register_check {name:?}): status");
+            let witness = PostedWitness(token);
+            // The first check after registering always reports a post; clear it.
+            witness.posted_since_last_check();
+            witness
+        }
+
+        fn posted_since_last_check(&self) -> bool {
+            let mut check = 0;
+            // SAFETY: a live token and a writable output.
+            unsafe { notify_check(self.0, &mut check) };
+            check != 0
+        }
+    }
+
+    impl Drop for PostedWitness {
+        fn drop(&mut self) {
+            // SAFETY: a token from notify_register_check, cancelled once.
+            unsafe { notify_cancel(self.0) };
+        }
+    }
+
+    #[test]
+    fn a_posted_witness_sees_a_post_once() {
+        let names = private_screen_lock_names("witness");
+        let witness = PostedWitness::register(names.locked);
+        assert!(!witness.posted_since_last_check(), "(no post yet): expected false");
+        post(names.locked);
+        // notifyd records the post asynchronously, so the check may need a moment.
+        let deadline = Instant::now() + PATIENCE;
+        let mut seen = witness.posted_since_last_check();
+        while !seen && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
+            seen = witness.posted_since_last_check();
+        }
+        assert!(seen, "(after notify_post): expected a post seen within {PATIENCE:?}");
+        assert!(!witness.posted_since_last_check(), "(second check): expected false");
+    }
+
+    /// Locks the real screen with `pmset displaysleepnow` and waits for loginwindow's
+    /// notify name. It leaves the session locked, so CI runs it alone, last, and only when
+    /// `CHAVEIRO_TEST_SCREEN_LOCK` is set.
+    ///
+    /// On a runner the command locks the session only some of the time. A check token on
+    /// the same name tells the cases apart: when loginwindow posted the name, the monitor
+    /// must have delivered Locked; when it did not, there was no lock to see, and the test
+    /// says so instead of failing.
+    #[test]
+    fn a_real_screen_lock_delivers_locked() {
+        if std::env::var_os("CHAVEIRO_TEST_SCREEN_LOCK").is_none() {
+            return;
+        }
+        let witness = PostedWitness::register(crate::macos_events::SCREEN_LOCKED_NAME);
+        let (delivery, events) = record_events();
+        let monitor = Monitor::start(delivery).unwrap();
+        let status = std::process::Command::new("pmset").arg("displaysleepnow").status().unwrap();
+        assert!(status.success(), "(pmset displaysleepnow): expected success | received {status}");
+        // The probe for #61 saw the name about eleven seconds after the display slept.
+        let event = events.recv_timeout(Duration::from_secs(60));
+        let posted = witness.posted_since_last_check();
+        drop_promptly(monitor);
+        match (event, posted) {
+            (Ok(SessionEvent::Locked), _) => {}
+            (Err(_), false) => {
+                eprintln!(
+                    "pmset displaysleepnow did not lock the session: loginwindow never posted \
+                     {}; nothing to check",
+                    crate::macos_events::SCREEN_LOCKED_NAME
+                );
+            }
+            (event, posted) => panic!(
+                "(screen lock by pmset displaysleepnow, name posted: {posted}): expected \
+                 Ok(Locked) within 60s | received: {event:?}"
+            ),
+        }
     }
 
     #[test]

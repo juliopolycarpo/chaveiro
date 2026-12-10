@@ -40,15 +40,20 @@ tighten security: lock on `Locked`, `Suspending` and `Ending`, and never unlock 
 `Unlocked` or `Resumed` alone. On Linux, signals that claim to come from logind are
 accepted only from the connection that owns `org.freedesktop.login1`.
 
-- **macOS**: one thread running its own CoreFoundation run loop with two sources. Sleep
+- **macOS**: one thread running its own CoreFoundation run loop with three sources. Sleep
   and wake come from the IOKit power API (`IORegisterForSystemPower`); each sleep is
   acknowledged after the callback returns and never vetoed. The console user key of the
   SystemConfiguration dynamic store covers fast user switching: losing the console to
-  another user or to the login window is `Locked`, getting it back is `Unlocked`. A screen
-  lock on its own is not reported yet: its `com.apple.screenIsLocked` distributed
-  notification reaches only the main thread's run loop, which a library does not own.
-  macOS has no logout event here; a logout shows as the console change. No Objective-C
-  runtime is involved.
+  another user or to the login window is `Locked`, getting it back is `Unlocked`. A plain
+  screen lock comes from the Darwin notify(3) names loginwindow posts,
+  `com.apple.sessionagent.screenIsLocked` and `...screenIsUnlocked`, received on a Mach
+  port. The names are undocumented. CI has seen the lock name posted after
+  `pmset displaysleepnow`; nothing has seen the unlock name yet, so a screen lock is
+  reported even when the last state was locked, in case an unlock was missed. The
+  `com.apple.screenIsLocked` distributed notification is not used: it reaches only the
+  main thread's run loop, which a library does not own. macOS has no logout event here; a
+  logout shows as the console change. No Objective-C runtime is involved, and nothing
+  polls.
 
 Other platforms compile, and `start` returns `io::ErrorKind::Unsupported` there.
 

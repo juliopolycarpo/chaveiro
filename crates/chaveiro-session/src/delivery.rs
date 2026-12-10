@@ -54,6 +54,17 @@ impl Delivery {
         // would silently stop the events. The panic hook has already reported it.
         let _ = panic::catch_unwind(AssertUnwindSafe(|| (state.on_event)(event)));
     }
+
+    /// Runs the callback for `event` even when it repeats the current state, and records
+    /// the state as [`Delivery::deliver`] would. For a source that reports each transition
+    /// once and whose opposite transition may never be seen.
+    #[cfg(any(test, target_os = "macos"))]
+    pub(crate) fn deliver_admitting_repeat(&self, event: SessionEvent) {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        state.filter.admit(event);
+        state.filter.last_admitted = Some(event);
+        let _ = panic::catch_unwind(AssertUnwindSafe(|| (state.on_event)(event)));
+    }
 }
 
 /// Tracks the lock and power state reported so far, to drop a second report of the same
@@ -133,6 +144,23 @@ mod tests {
             receiver.try_iter().collect::<Vec<_>>(),
             [Suspending, Suspending, Resumed, Locked],
             "(admit_repeated_suspending): expected both Suspending, other repeats dropped"
+        );
+    }
+
+    #[test]
+    fn an_admitted_repeat_is_delivered_and_still_moves_the_filter() {
+        let (sender, receiver) = mpsc::channel();
+        let delivery = Delivery::new(move |event| sender.send(event).unwrap());
+        delivery.deliver(Locked);
+        delivery.deliver_admitting_repeat(Locked);
+        // The forced lock left the state locked, so a normal repeat is still dropped,
+        // and the unlock after it goes through.
+        delivery.deliver(Locked);
+        delivery.deliver(Unlocked);
+        assert_eq!(
+            receiver.try_iter().collect::<Vec<_>>(),
+            [Locked, Locked, Unlocked],
+            "(deliver_admitting_repeat): expected the forced Locked, the plain repeat dropped"
         );
     }
 

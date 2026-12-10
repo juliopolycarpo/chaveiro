@@ -226,7 +226,9 @@ export component PromptWindow inherits Window {
     // True when the question, the warning and the list do not fit above the buttons. The
     // host then starts the keyboard on deny rather than on the list: focusing the list
     // would scroll the question and the warning out of view.
-    out property <bool> upper-scrolls: upper-view.content-height > upper-view.height + 1px;
+    // No slack: any overflow at all lets Slint scroll the region when the list takes the
+    // focus, and `content-height` is exactly `height` while everything fits.
+    out property <bool> upper-scrolls: upper-view.content-height > upper-view.height;
     // How far down the region above the buttons is scrolled, for the tests.
     out property <length> upper-scrolled: -upper-view.content-y;
 

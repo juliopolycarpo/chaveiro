@@ -95,6 +95,14 @@ fn render_view(
         (whole_pixels(window.get_natural_width()), whole_pixels(window.get_natural_height()));
     let place = format!("{place} {width} x {height} px");
     let mut failures = controls_in_view(&window, prompt_view, &place);
+    let overflow = window.get_buttons_overflow();
+    if overflow > 0.5 {
+        failures.push(format!(
+            "{place}: expected the buttons to fit the window's width | received: {overflow} px \
+             too wide, the burst button reading {:?}",
+            window.get_burst_text()
+        ));
+    }
     // Above the floor every example fits with only its list scrolling: the region above the
     // buttons scrolls on screens shorter than any common one, and cuts the list box when it
     // does.
@@ -924,6 +932,64 @@ fn the_burst_button_uses_windows_hello_and_its_answer_carries_the_burst() {
         logged.is_empty(),
         "(request {name}): expected Slint to log nothing | received: {logged:?}"
     );
+}
+
+/// Types `text` into whatever has the keyboard, a key at a time.
+fn type_text(window: &PromptWindow, text: &str) {
+    for character in text.chars() {
+        for event in [
+            slint::platform::WindowEvent::KeyPressed { text: character.into() },
+            slint::platform::WindowEvent::KeyReleased { text: character.into() },
+        ] {
+            window.window().dispatch_event_with_result(event).unwrap_or_else(|error| {
+                panic!("(key {character:?}): expected it delivered | received: {error}")
+            });
+        }
+    }
+}
+
+/// While the burst button would start Windows Hello (it is offered and the password field
+/// is empty), it says so; with something typed it reads as usual again. The row of buttons
+/// fits either way, at every height limit.
+#[test]
+fn the_burst_button_says_when_it_uses_windows_hello() {
+    let display = HeadlessDisplay::install().unwrap_or_else(|error| panic!("{error}"));
+    let name = "git-signature-vault-quick-unlock.json";
+    let limits = [
+        view::dialog_height_limit(None),
+        view::dialog_height_limit(Some(SMALL_SCREEN_WORK_AREA)),
+        view::dialog_height_limit(Some(0.0)),
+    ];
+    let with_hello = "Windows Hello \u{b7} allow ssh-keygen for 30 s";
+    let plain = "Allow ssh-keygen for 30 s";
+    let mut failures = Vec::new();
+    for limit in limits {
+        let place = format!("(request {name}, limit {limit} px)");
+        let (window, _, _) = open_armed_as(&display, name, limit, true)
+            .unwrap_or_else(|error| panic!("{place}: {error}"));
+        let mut look = |moment: &str, expected: &str| {
+            redraw(&display, &window).unwrap_or_else(|error| panic!("{place}: {error}"));
+            let (shown, overflow) =
+                (window.get_burst_text().to_string(), window.get_buttons_overflow());
+            if shown != expected || overflow > 0.5 {
+                failures.push(format!(
+                    "{place} {moment}: expected the burst button to read {expected:?} and the \
+                     buttons to fit | received: {shown:?}, {overflow} px too wide"
+                ));
+            }
+        };
+        look("as it opens", with_hello);
+        type_text(&window, "o");
+        look("with a letter typed", plain);
+        press(&window, slint::platform::Key::Backspace).unwrap_or_else(|error| panic!("{error}"));
+        look("with the field empty again", with_hello);
+    }
+    let logged = display.take_log();
+    assert!(
+        logged.is_empty(),
+        "(request {name}): expected Slint to log nothing | received: {logged:?}"
+    );
+    assert!(failures.is_empty(), "{} failures:\n{}", failures.len(), failures.join("\n"));
 }
 
 /// Windows Hello unlocked the vault, and the agent refuses the check alone because the

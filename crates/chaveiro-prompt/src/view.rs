@@ -73,6 +73,9 @@ pub struct PromptView {
     pub decline_label: &'static str,
     /// Text of the "allow this process for a while" button, when the request offers it.
     pub burst_label: Option<String>,
+    /// Text of the same button while pressing it starts Windows Hello: in the dialog of a
+    /// key whose vault is locked, with the password field empty. `None` when it never does.
+    pub burst_hello_label: Option<String>,
     /// One line about quick unlock shown above the password field, such as why it just
     /// turned off; empty when the request carries none or asks for no secret.
     pub quick_unlock_notice: String,
@@ -349,14 +352,33 @@ pub fn describe_for_home(request: &PromptRequest, home: Option<&str>) -> PromptV
             .as_ref()
             .is_some_and(|check| check.mode == chaveiro_prompt_proto::QuickUnlockMode::Unlock),
         hello_starts_unpressed: matches!(request.action, Action::Unlock),
-        burst_label: request.burst_seconds.map(|seconds| {
-            let span = human_span(u64::from(seconds), "s");
-            match &request.process {
-                Some(process) => format!("Allow {} for {span}", program_name(&process.name)),
-                None => format!("Allow for {span}"),
-            }
-        }),
+        burst_label: burst_allowance(request).map(|allowance| format!("Allow {allowance}")),
+        burst_hello_label: burst_allowance(request)
+            .filter(|_| burst_starts_hello(request))
+            .map(|allowance| format!("Windows Hello \u{b7} allow {allowance}")),
     }
+}
+
+/// What the burst button allows, after its verb: "ssh for 30 s", or "for 30 s" when the
+/// request names no process. `None` when the request offers no burst.
+fn burst_allowance(request: &PromptRequest) -> Option<String> {
+    request.burst_seconds.map(|seconds| {
+        let span = human_span(u64::from(seconds), "s");
+        match &request.process {
+            Some(process) => format!("{} for {span}", program_name(&process.name)),
+            None => format!("for {span}"),
+        }
+    })
+}
+
+/// True when the burst button, pressed with the password field empty, starts Windows
+/// Hello: the use of a key whose vault is locked, with a quick unlock check.
+fn burst_starts_hello(request: &PromptRequest) -> bool {
+    !matches!(request.action, Action::Unlock)
+        && request
+            .quick_unlock
+            .as_ref()
+            .is_some_and(|check| check.mode == chaveiro_prompt_proto::QuickUnlockMode::Unlock)
 }
 
 fn headline(action: &Action, subject: &Subject) -> String {
@@ -1854,6 +1876,49 @@ mod tests {
 
         request.process = None;
         assert_eq!(describe(&request).burst_label.as_deref(), Some("Allow for 30 s"));
+    }
+
+    /// The burst button says it uses Windows Hello only in the dialog of a key whose vault
+    /// is locked, with a check: there, pressed with the field empty, it starts it.
+    #[test]
+    fn the_burst_button_names_windows_hello_only_where_it_starts_it() {
+        let check = chaveiro_prompt_proto::QuickUnlock {
+            mode: chaveiro_prompt_proto::QuickUnlockMode::Unlock,
+            credential: "chaveiro-quick-unlock-0123456789abcdef".into(),
+            challenge: "AAEC".into(),
+        };
+        let key_use = PromptRequest {
+            ask: Ask::MasterPassword,
+            burst_seconds: Some(30),
+            quick_unlock: Some(check.clone()),
+            ..login_request()
+        };
+        let enrol = chaveiro_prompt_proto::QuickUnlock {
+            mode: chaveiro_prompt_proto::QuickUnlockMode::Enrol,
+            ..check.clone()
+        };
+        let cases = [
+            (
+                "key use with a check",
+                key_use.clone(),
+                Some("Windows Hello \u{b7} allow ssh for 30 s"),
+            ),
+            (
+                "key use without a check",
+                PromptRequest { quick_unlock: None, ..key_use.clone() },
+                None,
+            ),
+            ("key use, no burst", PromptRequest { burst_seconds: None, ..key_use.clone() }, None),
+            ("an enrolment", PromptRequest { quick_unlock: Some(enrol), ..key_use.clone() }, None),
+            ("an unlock", PromptRequest { action: Action::Unlock, ..key_use }, None),
+        ];
+        for (place, request, expected) in cases {
+            assert_eq!(
+                describe(&request).burst_hello_label.as_deref(),
+                expected,
+                "({place}): burst button's Windows Hello label"
+            );
+        }
     }
 
     #[test]

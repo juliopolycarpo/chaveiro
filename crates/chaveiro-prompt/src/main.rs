@@ -396,6 +396,8 @@ fn show_view(window: &PromptWindow, prompt_view: &PromptView, opened_active: boo
     window.set_retention_index(i32::try_from(prompt_view.retention_default).unwrap_or(0));
     window.set_approve_label(prompt_view.approve_label.into());
     window.set_burst_label(prompt_view.burst_label.as_deref().unwrap_or_default().into());
+    window
+        .set_burst_hello_label(prompt_view.burst_hello_label.as_deref().unwrap_or_default().into());
     window.set_must_read_to_end(prompt_view.must_read_to_end());
     window.set_read_to_end_hint(prompt_view.read_to_end_hint().into());
     // Until the window is shown nobody knows whether the list scrolls; see `ask`.

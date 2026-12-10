@@ -117,19 +117,21 @@ brings it forward, and touches no other window.
   another window. It opens on the password field with a **Use Windows Hello** button next
   to **Unlock**. The button is held after the window appears like the approving buttons
   are, and pressing it starts Windows Hello as above.
-- The dialog of a vault SSH key whose vault is locked ("Sign a Git commit or tag?", "Log
-  in to …?") offers Windows Hello the same way, but always on the button, even when it
-  opens in front: pressing **Use Windows Hello** approves the signature as **Sign** would,
-  and Windows Hello unlocks the vault. When the key's policy also wants the master
-  password typed (`gate = "master"`), the dialog stays open after Windows Hello with "The
-  vault is unlocked. This key also asks for the master password." over the password
-  field. The button is not there when the key's entry in the configuration file already
-  sets `gate = "master"`, or when the request's origin is `unknown`. The burst button
-  ("Allow ssh for 30 s"), pressed with the password field empty, starts Windows Hello in
-  the same way and grants the burst with it. While Windows Hello is up, the dialog of a
-  signature can stay open up to `prompt_timeout` plus two minutes, as an unlock's can,
-  and `git` waits that long. The dialog of an SSH login stays open 110 s at most, so the
-  login ends before `sshd` gives up on it at 120 s.
+- The dialog of a vault SSH key whose vault is locked ("Sign a Git commit or tag?", "Log in
+  to …?") offers Windows Hello the same way, but always on the button, even when it opens
+  in front: pressing **Use Windows Hello** approves the signature as **Sign** would, and
+  Windows Hello unlocks the vault. When the key's policy also wants the master password
+  typed (`gate = "master"`), the dialog stays open after Windows Hello with "The vault is
+  unlocked. This key also asks for the master password." over the password field. The
+  button is not there when the key's entry in the configuration file already sets
+  `gate = "master"`, or when the request's origin is `unknown`.
+- In that dialog the burst button has a row of its own, above the others. While the
+  password field is empty it reads "Windows Hello · allow ssh for 30 s": pressing it starts
+  Windows Hello in the same way and grants the burst with it. Once you type, it reads "Allow
+  ssh for 30 s" and approves with the password, as in any other dialog.
+- While Windows Hello is up, the dialog of a signature can stay open up to `prompt_timeout`
+  plus two minutes, as an unlock's can, and `git` waits that long. The dialog of an SSH
+  login stays open 110 s at most, so the login ends before `sshd` gives up on it at 120 s.
 - To type the master password instead, cancel the Windows Hello prompt; the dialog says so
   under "Waiting for Windows Hello…", and shows the password field once the prompt is gone.
   The dialog has no button for it: Windows answers when chaveiro cancels its prompt, but can
@@ -141,13 +143,13 @@ brings it forward, and touches no other window.
   3 s while the dialog still waits for it, the refusal goes through anyway.
 - The time does not run out while the prompt is up. The deny button counts down only the
   last 15 s before `prompt_timeout` plus two minutes (110 s in all for an SSH login), when
-  the agent stops waiting all the same; Windows Hello has timeouts of its own. Once Windows Hello returns you have what was
-  left, or at least 30 s.
+  the agent stops waiting all the same; Windows Hello has timeouts of its own. Once Windows
+  Hello returns you have what was left, or at least 30 s.
 - The agent can still end the dialog while the Windows Hello prompt is up. When the
   program that asked gives up or disconnects, or a newer request takes its place, the
   agent ends the dialog's process at once, and nothing asks Windows to take the prompt
-  away. When that time runs out, the dialog closes itself and asks Windows to take
-  the prompt away, which Windows may ignore. Either way the prompt may stay on screen.
+  away. When that time runs out, the dialog closes itself and asks Windows to take the
+  prompt away, which Windows may ignore. Either way the prompt may stay on screen.
   Approving it does nothing, since no dialog is waiting for it. Cancel it.
 - A signature goes to the agent, which unlocks with it. Anything else (cancelled, not set
   up, the key gone, a failure) shows the password field with one line saying why. There is
@@ -196,8 +198,8 @@ once Windows Hello starts, the dialog answers `credential-gone` and closes. Its 
 made up, so the dialog usually opens inactive and waits for **Use Windows Hello**.
 `vault-enable-quick-unlock.json` shows the dialog that turns quick unlock on,
 `vault-unlock-quick-unlock-expired.json` an unlock with the line saying quick unlock turned
-off, and `git-signature-vault-quick-unlock.json` a Git signature with a locked vault and its
-**Use Windows Hello** button.
+off, and `git-signature-vault-quick-unlock.json` a Git signature with a locked vault, its
+**Use Windows Hello** button and its burst button on a row of its own.
 
 ## Replacing it
 

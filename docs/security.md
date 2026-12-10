@@ -491,9 +491,9 @@ dialog is open, the relay drops its connection to the agent and the dialog close
   configuration file names that origin; otherwise it is refused without one. A remote
   host can make that dialog appear only from a place you named on this machine, and a
   Deny holds it back for a few seconds ([After you say no](#after-you-say-no)). Your
-  answer unlocks the vault; the item's own policy then decides the signature. With
-  [quick unlock](#quick-unlock) on, that dialog offers Windows Hello under the same rule:
-  only where the master password dialog would open.
+  answer unlocks the vault; the item's own policy then decides the signature. With [quick
+  unlock](#quick-unlock) on, that dialog offers Windows Hello under the same rule: only
+  where the master password dialog would open.
 - A private key of the vault is decrypted in the agent's memory when it is first used and
   dropped when the vault locks. It is never written to disk outside the encrypted copy.
 - The session tokens are kept by Credential Manager on Windows, and in files only you can
@@ -685,33 +685,33 @@ How it works:
 - The agent can still end the dialog: it ends the dialog's process when the program that
   asked gives up or disconnects, or when a newer request replaces it, and nothing asks
   Windows to take the prompt away. `prompt_timeout` plus two minutes after it opened (110 s
-  in all for an SSH login, which `sshd` waits 120 s for), the dialog closes itself and asks Windows to, which Windows may ignore. Either way the
-  Windows Hello prompt may stay on screen. Approving it does nothing, since no dialog is
-  waiting for it: cancel it.
+  in all for an SSH login, which `sshd` waits 120 s for), the dialog closes itself and asks
+  Windows to, which Windows may ignore. Either way the Windows Hello prompt may stay on
+  screen. Approving it does nothing, since no dialog is waiting for it: cancel it.
 - The dialog of a vault SSH key whose vault is locked, opened by `ssh` or `git`, offers
-  Windows Hello too, by the same rules, and only where it would ask for the master
-  password at all: a request forwarded from a host the key's entry does not name gets no
-  dialog. A request whose origin is `unknown` (no session bind) gets the password field
-  alone, even from a key that allows `unknown`: the dialog cannot show where it came
-  from. That dialog never starts Windows Hello by itself, in front or not: it opens on
-  the password field with the **Use Windows Hello** button, held like **Sign**. The press
-  is your approval of the signature, so a key with `gate = "confirm"` asks for nothing
-  more, as when you type the password and press **Sign**. The burst button, pressed with
-  the password field empty, starts Windows Hello the same way and grants the burst with
-  it. While Windows Hello is up, a signature's dialog can wait up to `prompt_timeout` plus
-  two minutes, and the program that asked waits with it; a login's stays within 110 s.
-  Windows Hello only unlocks the vault; the item's own policy then decides, as after the
+  Windows Hello too, by the same rules, and only where it would ask for the master password
+  at all: a request forwarded from a host the key's entry does not name gets no dialog. A
+  request whose origin is `unknown` (no session bind) gets the password field alone, even
+  from a key that allows `unknown`: the dialog cannot show where it came from.
+- That dialog never starts Windows Hello by itself, in front or not: it opens on the
+  password field with the **Use Windows Hello** button, held like **Sign**. The press is
+  your approval of the signature, so a key with `gate = "confirm"` asks for nothing more,
+  as when you type the password and press **Sign**. The burst button, which reads "Windows
+  Hello · allow …" while the password field is empty, starts Windows Hello the same way and
+  grants the burst with it. While Windows Hello is up, a signature's dialog can wait up to
+  `prompt_timeout` plus two minutes, and the program that asked waits with it; a login's
+  stays within 110 s.
+- Windows Hello only unlocks the vault; the item's own policy then decides, as after the
   password. A key with `gate = "master"` still takes the master password typed. When its
-  entry in the configuration file sets that gate, the locked vault knows it and the
-  dialog offers the password field alone. When
-  only the item sets it, the dialog stays open after Windows Hello, says "The vault is
-  unlocked. This key also asks for the master password.", and signs once it is typed. If
-  a sync tightens the gate between Windows Hello and the signature, the signature is
-  refused with the reason `gate-tightened`. The audit log records the `unlock` with the
-  approval `quick-unlock`, the origin and the program that asked, then the `sign` with
-  the approval `quick-unlock`, or `master-password` when the password was typed. A
-  request that waits behind another unlock's Windows Hello prompt gets the password field
-  alone, rather than wait for it.
+  entry in the configuration file sets that gate, the locked vault knows it and the dialog
+  offers the password field alone. When only the item sets it, the dialog stays open after
+  Windows Hello, says "The vault is unlocked. This key also asks for the master
+  password.", and signs once it is typed. If a sync tightens the gate between Windows Hello
+  and the signature, the signature is refused with the reason `gate-tightened`.
+- The audit log records the `unlock` with the approval `quick-unlock`, the origin and the
+  program that asked, then the `sign` with the approval `quick-unlock`, or
+  `master-password` when the password was typed. A request that waits behind another
+  unlock's Windows Hello prompt gets the password field alone, rather than wait for it.
 - A lock while Windows Hello is open, from the window, `chaveiro vault lock` or the
   inactivity timer, throws its answer away: the vault stays locked, the audit log records
   the unlock as failed with the reason `superseded`, and the dialog falls back to the

@@ -277,6 +277,8 @@ export component PromptWindow inherits Window {
     // No slack: any overflow at all lets Slint scroll the region when the list takes the
     // focus, and `content-height` is exactly `height` while everything fits.
     out property <bool> upper-scrolls: upper-view.content-height > upper-view.height;
+    // How much taller the region above the buttons is than its box, for the tests' messages.
+    out property <length> upper-overflow: upper-view.content-height - upper-view.height;
     // How far down the region above the buttons is scrolled, for the tests.
     out property <length> upper-scrolled: -upper-view.content-y;
 

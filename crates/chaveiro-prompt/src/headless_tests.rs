@@ -97,7 +97,8 @@ fn render_view(
     if height_limit > view::dialog_height_limit(Some(0.0)) && window.get_upper_scrolls() {
         failures.push(format!(
             "{place}: expected only the list to scroll | received: the region above the \
-             buttons scrolls too"
+             buttons scrolls too, by {} px",
+            window.get_upper_overflow()
         ));
     }
     if name == LONG_LIST_REQUEST && !window.get_list_overflows() {

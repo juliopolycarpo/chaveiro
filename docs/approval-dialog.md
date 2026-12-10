@@ -123,7 +123,8 @@ brings it forward, and touches no other window.
   and Windows Hello unlocks the vault. When the key's policy also wants the master
   password typed (`gate = "master"`), the dialog stays open after Windows Hello with "The
   vault is unlocked. This key also asks for the master password." over the password
-  field.
+  field. The button is not there when the key's entry in the configuration file already
+  sets `gate = "master"`, or when the request's origin is `unknown`.
 - To type the master password instead, cancel the Windows Hello prompt; the dialog says so
   under "Waiting for Windows Hello…", and shows the password field once the prompt is gone.
   The dialog has no button for it: Windows answers when chaveiro cancels its prompt, but can

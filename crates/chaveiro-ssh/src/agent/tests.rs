@@ -73,6 +73,7 @@ struct ScriptedApproverState {
     requests: Vec<proto::PromptRequest>,
     verdicts: Vec<proto::Verdict>,
     while_next_is_open: Option<WhileOpen>,
+    after_next_is_accepted: Option<WhileOpen>,
     runs_quick_unlock: bool,
 }
 
@@ -88,6 +89,7 @@ impl ScriptedApprover {
             requests: Vec::new(),
             verdicts: Vec::new(),
             while_next_is_open: None,
+            after_next_is_accepted: None,
             runs_quick_unlock: false,
         })))
     }
@@ -95,6 +97,12 @@ impl ScriptedApprover {
     /// Runs `event` after the next dialog opened and before the user answers it.
     fn while_next_dialog_is_open(&self, event: impl FnOnce() + Send + 'static) {
         self.0.lock().unwrap().while_next_is_open = Some(WhileOpen(Box::new(event)));
+    }
+
+    /// Runs `event` once the agent accepted an answer, before the dialog closes: between
+    /// the agent's judgement of the answer and the signature.
+    fn after_next_answer_is_accepted(&self, event: impl FnOnce() + Send + 'static) {
+        self.0.lock().unwrap().after_next_is_accepted = Some(WhileOpen(Box::new(event)));
     }
 
     fn script(&self, dialog: Dialog) {
@@ -178,7 +186,18 @@ impl Approver for ScriptedApprover {
                 burst: answer.burst,
                 quick_unlock: answer.quick_unlock,
             });
-            self.0.lock().unwrap().verdicts.push(verdict.clone());
+            let after_accepted = {
+                let mut state = self.0.lock().unwrap();
+                state.verdicts.push(verdict.clone());
+                if verdict == proto::Verdict::Accepted {
+                    state.after_next_is_accepted.take()
+                } else {
+                    None
+                }
+            };
+            if let Some(WhileOpen(event)) = after_accepted {
+                event();
+            }
             match verdict {
                 proto::Verdict::Accepted => return AskOutcome::Answered,
                 proto::Verdict::Cancelled => return AskOutcome::Cancelled,
@@ -1637,7 +1656,8 @@ impl SealedVaultKey {
 
 /// The Windows Hello of a [`SealedVaultKey`]'s vault. It offers a check while the vault is
 /// locked, keeps the unlock records the key completes, and unlocks on a signed answer
-/// unless the vault was locked while the check was open.
+/// unless the vault was locked while the check was open. It also stands for the vault's
+/// syncs, which can bring the key another policy.
 #[derive(Debug, Clone, Default)]
 struct FakeVaultQuickUnlock(Arc<Mutex<FakeVaultQuickUnlockState>>);
 
@@ -1648,6 +1668,11 @@ struct FakeVaultQuickUnlockState {
     expired_notice: Option<String>,
     /// A lock came while the check was open: a signed answer is thrown away.
     locked_while_open: bool,
+    /// The item changed since the key was listed: a signed answer unlocks the vault, and
+    /// the key it was listed with is gone.
+    key_changed: bool,
+    /// The policy a sync brought for the key, in place of the one it carried.
+    synced_policy: Option<KeyPolicy>,
     records: Vec<AuditEvent>,
 }
 
@@ -1670,6 +1695,15 @@ impl FakeVaultQuickUnlock {
     fn lock_while_open(&self) {
         self.0.lock().unwrap().locked_while_open = true;
     }
+
+    fn change_the_key(&self) {
+        self.0.lock().unwrap().key_changed = true;
+    }
+
+    /// A sync of the vault brings `policy` for the key.
+    fn sync_policy(&self, policy: KeyPolicy) {
+        self.0.lock().unwrap().synced_policy = Some(policy);
+    }
 }
 
 /// The check of a [`FakeVaultQuickUnlock`], in a dialog.
@@ -1689,6 +1723,10 @@ impl StartedQuickUnlock for FakeStartedVaultUnlock<'_> {
                 Err(QuickUnlockRefusal::Fallback(FakeVaultQuickUnlock::SUPERSEDED.to_owned())),
                 AuditOutcome::Failed,
             ),
+            proto::QuickUnlockAnswer::Signed { .. } if state.key_changed => {
+                self.key.unlocked.store(true, Ordering::SeqCst);
+                (Err(QuickUnlockRefusal::Key(UnlockError::KeyChanged)), AuditOutcome::Allowed)
+            }
             proto::QuickUnlockAnswer::Signed { .. } => {
                 self.key.unlocked.store(true, Ordering::SeqCst);
                 (Ok(SecretBytes::new(self.key.private_key.clone())), AuditOutcome::Allowed)
@@ -1733,7 +1771,8 @@ impl KeySource for SealedVaultKey {
     }
 
     fn policy_now(&self) -> Option<KeyPolicy> {
-        self.is_unlocked().then(|| self.carried_policy.clone())
+        let synced = self.quick_unlock.0.lock().unwrap().synced_policy.clone();
+        self.is_unlocked().then(|| synced.unwrap_or_else(|| self.carried_policy.clone()))
     }
 
     fn origins_named_locally(&self) -> Vec<OriginRule> {
@@ -1776,7 +1815,13 @@ fn sealed_vault_key_behind(
     carried_policy: KeyPolicy,
     named_locally: Vec<OriginRule>,
 ) -> (Harness, Arc<std::sync::atomic::AtomicBool>) {
-    serve_sealed_vault_key(harness, carried_policy, named_locally, &FakeVaultQuickUnlock::default())
+    serve_sealed_vault_key(
+        harness,
+        KeyPolicy::vault_default(),
+        carried_policy,
+        named_locally,
+        &FakeVaultQuickUnlock::default(),
+    )
 }
 
 /// As [`sealed_vault_key_behind`], with `hello` as the vault's Windows Hello, and a
@@ -1787,13 +1832,32 @@ fn sealed_vault_key_with_hello(
     named_locally: Vec<OriginRule>,
     hello: &FakeVaultQuickUnlock,
 ) -> (Harness, Arc<std::sync::atomic::AtomicBool>) {
-    let served = serve_sealed_vault_key(harness, carried_policy, named_locally, hello);
+    sealed_vault_key_listed_with_hello(
+        harness,
+        KeyPolicy::vault_default(),
+        carried_policy,
+        named_locally,
+        hello,
+    )
+}
+
+/// As [`sealed_vault_key_with_hello`], listed while locked with `listed`, the default
+/// policy as the key's local entries tighten it.
+fn sealed_vault_key_listed_with_hello(
+    harness: Harness,
+    listed: KeyPolicy,
+    carried_policy: KeyPolicy,
+    named_locally: Vec<OriginRule>,
+    hello: &FakeVaultQuickUnlock,
+) -> (Harness, Arc<std::sync::atomic::AtomicBool>) {
+    let served = serve_sealed_vault_key(harness, listed, carried_policy, named_locally, hello);
     served.0.approver.set_runs_quick_unlock(true);
     served
 }
 
 fn serve_sealed_vault_key(
     harness: Harness,
+    listed: KeyPolicy,
     carried_policy: KeyPolicy,
     named_locally: Vec<OriginRule>,
     hello: &FakeVaultQuickUnlock,
@@ -1804,7 +1868,7 @@ fn serve_sealed_vault_key(
     harness.agent.replace_keys(vec![KeyEntry {
         name: "deploy".to_owned(),
         public,
-        policy: KeyPolicy::vault_default(),
+        policy: listed,
         kind: proto::KeySource::Vault,
         source: Box::new(SealedVaultKey {
             private_key: file.unlock(None).unwrap().expose().to_vec(),
@@ -2920,7 +2984,7 @@ fn a_locked_vault_key_offers_windows_hello_and_its_signature_signs() {
     assert!(unlocked.load(Ordering::SeqCst), "(vault): expected it unlocked by the check");
     // The unlock is recorded by the vault, with what the agent knows of the request.
     let unlocks = hello.records();
-    assert_eq!(unlocks.len(), 1, "(unlock records): received {unlocks:?}");
+    assert_eq!(unlocks.len(), 1, "(unlock records): expected one | received: {unlocks:?}");
     assert_eq!(
         (unlocks[0].action, unlocks[0].outcome, unlocks[0].approval.as_deref()),
         (AuditAction::Unlock, AuditOutcome::Allowed, Some("quick-unlock"))
@@ -2966,11 +3030,14 @@ fn windows_hello_cannot_stand_in_for_a_gate_that_wants_the_master_password() {
 
     sign_locally_with_sealed_key(&harness);
 
-    assert!(unlocked.load(Ordering::SeqCst));
+    assert!(
+        unlocked.load(Ordering::SeqCst),
+        "(vault after the check): expected unlocked | received: locked"
+    );
     assert_eq!(
         harness.approver.verdicts(),
         [
-            proto::Verdict::Rejected { message: secret_owed_message(Ask::MasterPassword) },
+            proto::Verdict::Rejected { message: SECRET_OWED_AFTER_QUICK_UNLOCK.to_owned() },
             proto::Verdict::Rejected { message: "Wrong master password. Try again.".to_owned() },
             proto::Verdict::Accepted,
         ],
@@ -3004,9 +3071,13 @@ fn a_check_that_does_not_unlock_leaves_the_password_without_a_wrong_try() {
             proto::Verdict::Rejected { message: "Windows Hello was cancelled.".to_owned() },
             proto::Verdict::Rejected { message: QUICK_UNLOCK_SPENT.to_owned() },
         ],
-        "(after the check): received {verdicts:?}"
+        "(after the check): expected the check's line, then the spent line | received: {verdicts:?}"
     );
-    assert_eq!(hello.records()[0].outcome, AuditOutcome::Denied);
+    assert_eq!(
+        hello.records()[0].outcome,
+        AuditOutcome::Denied,
+        "(unlock record of the cancelled check): expected outcome denied"
+    );
     assert_eq!(harness.audit.last().approval.as_deref(), Some("master-password"));
 }
 
@@ -3026,7 +3097,11 @@ fn a_check_answered_after_a_lock_is_thrown_away_and_the_password_still_unlocks()
         harness.approver.verdicts()[0],
         proto::Verdict::Rejected { message: FakeVaultQuickUnlock::SUPERSEDED.to_owned() }
     );
-    assert_eq!(hello.records()[0].outcome, AuditOutcome::Failed);
+    assert_eq!(
+        hello.records()[0].outcome,
+        AuditOutcome::Failed,
+        "(unlock record of the superseded check): expected outcome failed"
+    );
     assert!(unlocked.load(Ordering::SeqCst), "(password): expected it to unlock");
     assert_eq!(harness.audit.last().approval.as_deref(), Some("master-password"));
 }
@@ -3098,7 +3173,178 @@ fn a_forwarded_request_gets_windows_hello_only_from_a_host_the_entry_names() {
         harness.approver.requests()[0].quick_unlock.is_some(),
         "(host named): expected the check"
     );
-    assert!(unlocked.load(Ordering::SeqCst));
+    assert!(
+        unlocked.load(Ordering::SeqCst),
+        "(vault after the check from a named host): expected unlocked | received: locked"
+    );
     assert_eq!(hello.records()[0].origin.as_deref(), Some("forwarded:hop.example.com"));
     assert_eq!(harness.audit.last().approval.as_deref(), Some("quick-unlock"));
+}
+
+/// A request whose path the agent could not tell gets no check, even from a key that
+/// allows unknown origins: the dialog cannot show where it comes from.
+#[test]
+fn a_request_from_an_unknown_path_gets_the_password_dialog_without_windows_hello() {
+    let hello = FakeVaultQuickUnlock::default();
+    let carried = KeyPolicy {
+        origins: vec![OriginRule::Local, OriginRule::Unknown],
+        ..KeyPolicy::vault_default()
+    };
+    let (harness, unlocked) =
+        sealed_vault_key_with_hello(Harness::new(), carried, vec![OriginRule::Unknown], &hello);
+    harness.approver.answer(Answer::secret(MASTER_PASSWORD));
+    let blob = fixture_public_blob("id_ed25519_plain");
+    // What an ssh older than 8.9 sends: no session bind, so no path.
+    let data = login_data(b"session-1", "deploy", &blob, None);
+    let mut connection = harness.agent.connect(Transport::Local, requester(7, "ssh", true));
+
+    assert_signed(&call(&mut connection, sign_request(&blob, &data, 0)), &blob, &data);
+
+    let asked = &harness.approver.requests()[0];
+    assert!(
+        matches!(asked.origin, proto::Origin::Unknown),
+        "(dialog origin): expected unknown | received: {:?}",
+        asked.origin
+    );
+    assert_eq!(asked.quick_unlock, None, "(unknown path): expected the password alone");
+    assert_eq!(hello.offers(), 0, "(unknown path): expected no check started");
+    assert!(unlocked.load(Ordering::SeqCst), "(password): expected it to unlock");
+}
+
+/// A gate the local entry already sets to `master` is known while the vault is locked:
+/// the check could unlock the vault but never approve, so it is not offered.
+#[test]
+fn a_key_whose_local_entry_wants_the_master_password_gets_no_check() {
+    let hello = FakeVaultQuickUnlock::default();
+    let master = KeyPolicy { gate: Gate::Master, burst: false, ..KeyPolicy::vault_default() };
+    let (harness, _unlocked) = sealed_vault_key_listed_with_hello(
+        Harness::new(),
+        master.clone(),
+        master,
+        Vec::new(),
+        &hello,
+    );
+    harness.approver.answer(Answer::secret(MASTER_PASSWORD));
+
+    sign_locally_with_sealed_key(&harness);
+
+    let asked = &harness.approver.requests()[0];
+    assert_eq!(asked.ask, proto::Ask::MasterPassword);
+    assert_eq!(asked.quick_unlock, None, "(listed gate master): expected the password alone");
+    assert_eq!(hello.offers(), 0, "(listed gate master): expected no check started");
+    assert_eq!(harness.audit.last().approval.as_deref(), Some("master-password"));
+}
+
+/// The burst chosen with Windows Hello counts as it does with the password, when the gate
+/// is a click: the next signature of the same process needs no dialog.
+#[test]
+fn windows_hello_with_the_burst_chosen_lets_the_next_signature_through() {
+    let hello = FakeVaultQuickUnlock::default();
+    let (harness, _unlocked) =
+        sealed_vault_key_with_hello(Harness::new(), KeyPolicy::vault_default(), Vec::new(), &hello);
+    harness.approver.answer(Answer { burst: true, ..checked(hello_signed()) });
+
+    sign_locally_with_sealed_key(&harness);
+    sign_locally_with_sealed_key(&harness);
+
+    let requests = harness.approver.requests();
+    assert!(
+        requests[0].burst_seconds.is_some(),
+        "(dialog): expected the burst offered | received: {:?}",
+        requests[0].burst_seconds
+    );
+    assert_eq!(requests.len(), 1, "(second signature): expected no dialog");
+    let signed: Vec<_> = harness
+        .audit
+        .events()
+        .into_iter()
+        .filter(|event| event.action == AuditAction::Sign)
+        .map(|event| event.approval)
+        .collect();
+    assert_eq!(
+        signed,
+        [Some("quick-unlock".to_owned()), Some("burst".to_owned())],
+        "(sign records): expected the check, then the burst"
+    );
+}
+
+/// The dialog judged the check by the policy it read then. A sync that tightens the gate
+/// before the signature leaves the check short of what the gate wants now.
+#[test]
+fn a_sync_that_tightens_the_gate_after_windows_hello_answered_refuses_the_signature() {
+    let hello = FakeVaultQuickUnlock::default();
+    let (harness, _unlocked) =
+        sealed_vault_key_with_hello(Harness::new(), KeyPolicy::vault_default(), Vec::new(), &hello);
+    harness.approver.answer(checked(hello_signed()));
+    let syncing = hello.clone();
+    harness.approver.after_next_answer_is_accepted(move || {
+        syncing.sync_policy(KeyPolicy {
+            gate: Gate::Master,
+            burst: false,
+            ..KeyPolicy::vault_default()
+        });
+    });
+    let blob = fixture_public_blob("id_ed25519_plain");
+
+    assert_failure(&call(&mut harness.local(), sign_request(&blob, &sshsig_data("git"), 0)));
+
+    let refused = harness.audit.last();
+    assert_eq!(
+        (refused.action, refused.outcome, refused.reason.as_deref()),
+        (AuditAction::Sign, AuditOutcome::Refused, Some(GATE_TIGHTENED)),
+        "(sign record): expected a refusal for the tightened gate"
+    );
+}
+
+/// A check that unlocks the vault but finds the key gone stops the dialog, as the password
+/// would: there is nothing left to sign with.
+#[test]
+fn a_check_that_finds_the_key_changed_ends_the_dialog_with_the_reason() {
+    let hello = FakeVaultQuickUnlock::default();
+    let (harness, _unlocked) =
+        sealed_vault_key_with_hello(Harness::new(), KeyPolicy::vault_default(), Vec::new(), &hello);
+    hello.change_the_key();
+    harness
+        .approver
+        .script(Dialog::Answers(vec![checked(hello_signed()), Answer::secret(MASTER_PASSWORD)]));
+    let blob = fixture_public_blob("id_ed25519_plain");
+
+    assert_failure(&call(&mut harness.local(), sign_request(&blob, &sshsig_data("git"), 0)));
+
+    assert_eq!(
+        harness.approver.verdicts(),
+        [proto::Verdict::Cancelled],
+        "(dialog): expected it closed after the check"
+    );
+    let failed = harness.audit.last();
+    assert_eq!(
+        (failed.outcome, failed.reason.as_deref()),
+        (AuditOutcome::Failed, Some("key-changed")),
+        "(sign record): expected the key's change as the reason"
+    );
+}
+
+/// Windows Hello opens the vault, and the policy it reveals still decides: a path the key
+/// does not allow is refused after the unlock.
+#[test]
+fn windows_hello_unlocks_but_the_policy_it_reveals_still_refuses_the_path() {
+    let hello = FakeVaultQuickUnlock::default();
+    let carried = KeyPolicy { origins: vec![OriginRule::Wsl], ..KeyPolicy::vault_default() };
+    let (harness, unlocked) =
+        sealed_vault_key_with_hello(Harness::new(), carried, Vec::new(), &hello);
+    harness.approver.answer(checked(hello_signed()));
+    let blob = fixture_public_blob("id_ed25519_plain");
+
+    assert_failure(&call(&mut harness.local(), sign_request(&blob, &sshsig_data("git"), 0)));
+
+    assert!(
+        unlocked.load(Ordering::SeqCst),
+        "(vault after the check): expected unlocked | received: locked"
+    );
+    let refused = harness.audit.last();
+    assert_eq!(
+        (refused.outcome, refused.reason.as_deref()),
+        (AuditOutcome::Refused, Some("origin-not-allowed")),
+        "(sign record): expected the revealed policy to refuse the local path"
+    );
 }

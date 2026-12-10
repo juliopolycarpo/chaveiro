@@ -975,6 +975,18 @@ impl Agent {
                         }
                         approved.limit_to(&revealed);
                     }
+                    // The dialog judged a quick unlock by the policy it read then. A sync
+                    // since may have tightened the gate to one that wants the secret typed,
+                    // which the check did not prove.
+                    if approved.by_quick_unlock
+                        && self.secret_owed_after_quick_unlock(
+                            &entry,
+                            &described,
+                            context.requester,
+                        )
+                    {
+                        return Err(self.refuse(event, AuditOutcome::Refused, GATE_TIGHTENED));
+                    }
                     // Retention and burst count from the answer, not from when the dialog
                     // opened: time spent typing is not time the key was usable.
                     self.apply(&entry, &described.origin, lineage, &approved, self.clock.now());
@@ -1195,10 +1207,15 @@ impl Agent {
         // A dialog that unlocks the key's source may offer a system check beside the field,
         // when the prompter runs it. Taken without waiting: this request holds the dialog
         // turn, and an unlock from the control channel takes the check's turn before it.
+        // Not for a request whose path the agent could not tell, whatever the key allows,
+        // and not for a key whose listed gate already wants the secret typed: the check
+        // could unlock, but never approve.
         let dialog_unlocks = plan.ask != Ask::Confirm && ready.is_none();
         let QuickUnlockOffer { check, notice } = if dialog_unlocks
             && approver.available() == Prompter::Graphical
             && approver.runs_quick_unlock()
+            && !matches!(described.origin, Origin::Unknown)
+            && !policy_in_effect(entry).gate.retypes_secret()
         {
             entry.source.quick_unlock(&|| true)
         } else {
@@ -1262,13 +1279,15 @@ impl Agent {
                     // each use still wants it, and the dialog stays open for it. A click
                     // the gate wants is the press that started the check.
                     Ok(_) if self.secret_owed_after_quick_unlock(entry, described, requester) => {
-                        proto::Verdict::Rejected { message: secret_owed_message(plan.ask) }
+                        proto::Verdict::Rejected {
+                            message: SECRET_OWED_AFTER_QUICK_UNLOCK.to_owned(),
+                        }
                     }
                     Ok(material) => {
                         approved = Some(Approved {
                             material,
                             retain: None,
-                            burst: None,
+                            burst: offered_burst.filter(|_| response.burst),
                             by_quick_unlock: true,
                         });
                         proto::Verdict::Accepted
@@ -1460,18 +1479,14 @@ const fn wrong_secret_message(ask: Ask) -> &'static str {
 pub const QUICK_UNLOCK_SPENT: &str =
     "Windows Hello answered once already. Type the master password.";
 
-/// What a dialog says when a quick unlock opened the key and its gate wants the secret
-/// typed as well.
-fn secret_owed_message(ask: Ask) -> String {
-    match ask {
-        Ask::MasterPassword => {
-            "The vault is unlocked. This key also asks for the master password.".to_owned()
-        }
-        Ask::Passphrase | Ask::Confirm => {
-            "Unlocked. This key also asks for its passphrase.".to_owned()
-        }
-    }
-}
+/// What a dialog says when a quick unlock opened the vault and the key's gate wants the
+/// master password typed as well. Only a vault offers the check.
+const SECRET_OWED_AFTER_QUICK_UNLOCK: &str =
+    "The vault is unlocked. This key also asks for the master password.";
+
+/// The audit reason of a signature refused because the gate in force, changed by a sync
+/// after a quick unlock answered the dialog, wants the secret typed.
+const GATE_TIGHTENED: &str = "gate-tightened";
 
 const fn secret_required_message(ask: Ask) -> &'static str {
     match ask {

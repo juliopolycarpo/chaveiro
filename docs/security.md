@@ -691,14 +691,19 @@ How it works:
 - The dialog of a vault SSH key whose vault is locked, opened by `ssh` or `git`, offers
   Windows Hello too, by the same rules, and only where it would ask for the master
   password at all: a request forwarded from a host the key's entry does not name gets no
-  dialog. That dialog never starts Windows Hello by itself, in front or not: it opens on
+  dialog. A request whose origin is `unknown` (no session bind) gets the password field
+  alone, even from a key that allows `unknown`: the dialog cannot show where it came
+  from. That dialog never starts Windows Hello by itself, in front or not: it opens on
   the password field with the **Use Windows Hello** button, held like **Sign**. The press
   is your approval of the signature, so a key with `gate = "confirm"` asks for nothing
   more, as when you type the password and press **Sign**. Windows Hello only unlocks the
-  vault; the item's own policy then decides, as after the password. A key with
-  `gate = "master"` still takes the master password typed: the dialog stays open after
-  Windows Hello, says "The vault is unlocked. This key also asks for the master
-  password.", and signs once it is typed. The audit log records the `unlock` with the
+  vault; the item's own policy then decides, as after the password. A key with `gate = "master"` still
+  takes the master password typed. When its entry in the configuration file sets that
+  gate, the locked vault knows it and the dialog offers the password field alone. When
+  only the item sets it, the dialog stays open after Windows Hello, says "The vault is
+  unlocked. This key also asks for the master password.", and signs once it is typed. If
+  a sync tightens the gate between Windows Hello and the signature, the signature is
+  refused with the reason `gate-tightened`. The audit log records the `unlock` with the
   approval `quick-unlock`, the origin and the program that asked, then the `sign` with
   the approval `quick-unlock`, or `master-password` when the password was typed. A
   request that waits behind another unlock's Windows Hello prompt gets the password field

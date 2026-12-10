@@ -87,11 +87,14 @@ impl<W: Write> Session<W> {
 
     /// The request's Windows Hello check ended with `answer` before the user typed the
     /// password: it answers an unlock on its own. Does not count for any other request.
-    pub fn checked(&mut self, answer: QuickUnlockAnswer) -> io::Result<Step> {
+    ///
+    /// `burst` is the burst allowance chosen with the press that started the check: in the
+    /// dialog of a key, that press approves its use.
+    pub fn checked(&mut self, answer: QuickUnlockAnswer, burst: bool) -> io::Result<Step> {
         if self.check != Some(QuickUnlockMode::Unlock) {
             return Ok(Step::Stay);
         }
-        self.approve_with(String::new(), 0, false, Some(answer))
+        self.approve_with(String::new(), 0, burst, Some(answer))
     }
 
     /// The user approved with `secret`, and the request's Windows Hello check, run once
@@ -397,7 +400,8 @@ mod tests {
     fn a_check_answers_an_unlock_without_the_password_and_a_refusal_asks_for_it() {
         let mut session = Session::new(&with_check(QuickUnlockMode::Unlock), Vec::new(), true);
 
-        assert_eq!(session.checked(QuickUnlockAnswer::Cancelled).ok(), Some(Step::AwaitVerdict));
+        let step = session.checked(QuickUnlockAnswer::Cancelled, false);
+        assert_eq!(step.ok(), Some(Step::AwaitVerdict));
         let refused = Verdict::Rejected { message: "Windows Hello was cancelled.".into() };
         assert_eq!(
             session.verdict(refused),
@@ -423,7 +427,7 @@ mod tests {
         let mut session = Session::new(&signature, Vec::new(), true);
         let owed = "The vault is unlocked. This key also asks for the master password.";
 
-        assert_eq!(session.checked(signed()).ok(), Some(Step::AwaitVerdict));
+        assert_eq!(session.checked(signed(), false).ok(), Some(Step::AwaitVerdict));
         assert_eq!(
             session.verdict(Verdict::Rejected { message: owed.into() }),
             Step::AskAgain { message: owed.into() },
@@ -441,19 +445,37 @@ mod tests {
         );
     }
 
+    /// In a key's dialog the press that starts Windows Hello approves the use of the key,
+    /// and the burst chosen with it goes with the check's answer.
+    #[test]
+    fn a_check_carries_the_burst_chosen_with_its_press() {
+        let signature = PromptRequest {
+            action: Action::SshSignature { namespace: "git".into() },
+            burst_seconds: Some(30),
+            ..with_check(QuickUnlockMode::Unlock)
+        };
+        for burst in [true, false] {
+            let mut session = Session::new(&signature, Vec::new(), true);
+            assert_eq!(session.checked(signed(), burst).ok(), Some(Step::AwaitVerdict));
+            let sent: Vec<_> = written(&session).iter().map(|response| response.burst).collect();
+            assert_eq!(sent, [burst], "(check answer, burst chosen {burst}): burst sent");
+        }
+    }
+
     #[test]
     fn a_check_counts_only_where_the_request_asked_for_it_and_only_once() {
         let mut plain = Session::new(&request(Ask::MasterPassword), Vec::new(), true);
-        assert_eq!(plain.checked(signed()).ok(), Some(Step::Stay));
+        assert_eq!(plain.checked(signed(), false).ok(), Some(Step::Stay));
         assert_eq!(plain.approve_checked("pw".into(), signed()).ok(), Some(Step::Stay));
         assert_eq!(written(&plain), []);
 
         let mut enrol = Session::new(&with_check(QuickUnlockMode::Enrol), Vec::new(), true);
-        assert_eq!(enrol.checked(signed()).ok(), Some(Step::Stay), "(enrol): needs the password");
+        let step = enrol.checked(signed(), false);
+        assert_eq!(step.ok(), Some(Step::Stay), "(enrol): needs the password");
 
         let mut unlock = Session::new(&with_check(QuickUnlockMode::Unlock), Vec::new(), true);
-        assert_eq!(unlock.checked(signed()).ok(), Some(Step::AwaitVerdict));
-        assert_eq!(unlock.checked(signed()).ok(), Some(Step::Stay), "(while checked)");
+        assert_eq!(unlock.checked(signed(), false).ok(), Some(Step::AwaitVerdict));
+        assert_eq!(unlock.checked(signed(), false).ok(), Some(Step::Stay), "(while checked)");
         assert_eq!(unlock.verdict(Verdict::Accepted), Step::Finish);
         assert_eq!(written(&unlock).len(), 1);
     }

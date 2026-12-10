@@ -828,6 +828,69 @@ fn a_signature_starts_windows_hello_only_from_its_button_even_opened_active() {
     assert!(logged.is_empty(), "{place}: expected Slint to log nothing | received: {logged:?}");
 }
 
+/// A press on the window under test, such as a button.
+type Press = fn(&PromptWindow);
+
+/// Opens the key dialog of the example `name` past its hold, with a Windows Hello whose
+/// prompt waits for the user, starts Windows Hello with `press`, and returns once the
+/// dialog asked it for a signature.
+fn open_key_dialog_on_waiting_hello(
+    display: &HeadlessDisplay,
+    name: &str,
+    press: Press,
+) -> (OpenDialog, FakeHello) {
+    let hello = FakeHello::with_key(&credential_of(name));
+    hello.hold_signatures();
+    let opened = open_dialog(display, name, true, &hello, hold_over());
+    press(&opened.window);
+    assert!(
+        wait_for(|| hello.counts() == (1, 0)),
+        "(request {name}, pressed): expected the check waiting on one signature | received: {:?}",
+        hello.counts()
+    );
+    (opened, hello)
+}
+
+/// In a key's dialog the press that starts Windows Hello is the approval. The burst
+/// button, pressed with the password field empty, starts it too, and its answer carries
+/// the burst; "Use Windows Hello" sends none.
+#[test]
+fn the_burst_button_uses_windows_hello_and_its_answer_carries_the_burst() {
+    let display = HeadlessDisplay::install().unwrap_or_else(|error| panic!("{error}"));
+    let name = "git-signature-vault-quick-unlock.json";
+    let presses: [(&str, Press, bool); 2] = [
+        ("the burst button", |window| window.invoke_approve(SharedString::new(), true), true),
+        ("Use Windows Hello", |window| window.invoke_use_hello(), false),
+    ];
+    for (button, press, burst) in presses {
+        let place = format!("(request {name}, {button} with the field empty)");
+        let (opened, hello) = open_key_dialog_on_waiting_hello(&display, name, press);
+        hello.answer_held(Ok(()));
+        let ran = opened.events.run_when_queued();
+        let sent: Vec<_> = opened
+            .answers
+            .responses()
+            .iter()
+            .map(|response| {
+                (
+                    response.burst,
+                    matches!(response.quick_unlock, Some(QuickUnlockAnswer::Signed { .. })),
+                )
+            })
+            .collect();
+        assert_eq!(
+            (ran, sent),
+            (1, vec![(burst, true)]),
+            "{place}: expected (results run, [(burst, signature sent)])"
+        );
+    }
+    let logged = display.take_log();
+    assert!(
+        logged.is_empty(),
+        "(request {name}): expected Slint to log nothing | received: {logged:?}"
+    );
+}
+
 /// The notice of the example that carries one.
 const EXPIRED_NOTICE: &str =
     "Quick unlock turned off after 14 days. Turn it on again once unlocked.";

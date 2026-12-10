@@ -124,7 +124,9 @@ brings it forward, and touches no other window.
   password typed (`gate = "master"`), the dialog stays open after Windows Hello with "The
   vault is unlocked. This key also asks for the master password." over the password
   field. The button is not there when the key's entry in the configuration file already
-  sets `gate = "master"`, or when the request's origin is `unknown`.
+  sets `gate = "master"`, or when the request's origin is `unknown`. The burst button
+  ("Allow ssh for 30 s"), pressed with the password field empty, starts Windows Hello in
+  the same way and grants the burst with it.
 - To type the master password instead, cancel the Windows Hello prompt; the dialog says so
   under "Waiting for Windows Hello…", and shows the password field once the prompt is gone.
   The dialog has no button for it: Windows answers when chaveiro cancels its prompt, but can

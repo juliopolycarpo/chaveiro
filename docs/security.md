@@ -696,9 +696,10 @@ How it works:
   from. That dialog never starts Windows Hello by itself, in front or not: it opens on
   the password field with the **Use Windows Hello** button, held like **Sign**. The press
   is your approval of the signature, so a key with `gate = "confirm"` asks for nothing
-  more, as when you type the password and press **Sign**. Windows Hello only unlocks the
-  vault; the item's own policy then decides, as after the password. A key with `gate = "master"` still
-  takes the master password typed. When its entry in the configuration file sets that
+  more, as when you type the password and press **Sign**. The burst button, pressed with
+  the password field empty, starts Windows Hello the same way and grants the burst with
+  it. Windows Hello only unlocks the vault; the item's own policy then decides, as after
+  the password. A key with `gate = "master"` still takes the master password typed. When its entry in the configuration file sets that
   gate, the locked vault knows it and the dialog offers the password field alone. When
   only the item sets it, the dialog stays open after Windows Hello, says "The vault is
   unlocked. This key also asks for the master password.", and signs once it is typed. If

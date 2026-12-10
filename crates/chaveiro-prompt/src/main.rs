@@ -583,6 +583,13 @@ impl Dialog {
         if self.hello_pending() {
             return;
         }
+        // In the dialog of a key, the burst button pressed with the password field empty
+        // uses Windows Hello as "Use Windows Hello" would, and its answer carries the burst:
+        // the press approves the use of the key either way.
+        if burst && secret.is_empty() && window.get_hello_offer_shown() {
+            self.start_unlock_check(true);
+            return;
+        }
         if let Some(hello) =
             self.hello.as_ref().filter(|hello| hello.check.mode == QuickUnlockMode::Enrol)
         {
@@ -620,7 +627,7 @@ impl Dialog {
     /// from a window of this process in front.
     fn opened(self: &Arc<Self>) {
         if self.starts_hello {
-            self.start_unlock_check();
+            self.start_unlock_check(false);
         }
     }
 
@@ -634,13 +641,14 @@ impl Dialog {
         if !self.grace().admits(Input::ApproveByClick, Instant::now()) {
             return;
         }
-        self.start_unlock_check();
+        self.start_unlock_check(false);
     }
 
     /// An unlock with Windows Hello: shows the waiting line and starts the check, as the
     /// window opens active or when the user presses "Use Windows Hello". Offered once: a
-    /// check the user cancelled, or that failed, leaves the password field.
-    fn start_unlock_check(self: &Arc<Self>) {
+    /// check the user cancelled, or that failed, leaves the password field. `burst` goes
+    /// with the check's answer: the burst button started it.
+    fn start_unlock_check(self: &Arc<Self>, burst: bool) {
         let (Some(window), Some(hello)) = (
             self.window.upgrade(),
             self.hello.as_ref().filter(|hello| hello.check.mode == QuickUnlockMode::Unlock),
@@ -655,8 +663,8 @@ impl Dialog {
         window.set_hello_cancel_hint(quick_unlock::CANCEL_FOR_PASSWORD.into());
         window.set_hello_waiting(true);
         window.set_keys_hint(SharedString::new());
-        self.run_check(&window, hello, |dialog, answer| {
-            let step = dialog.session().checked(answer);
+        self.run_check(&window, hello, move |dialog, answer| {
+            let step = dialog.session().checked(answer, burst);
             dialog.act(step);
         });
     }

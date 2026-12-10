@@ -36,10 +36,16 @@ use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
 mod cache;
+mod quick_unlock;
 mod token_store;
 mod write;
 
 use cache::{CacheDir, CacheIndex, CacheProblem, CachedSshKey, FORMAT, uuid_v4};
+pub use quick_unlock::{
+    Availability, CHALLENGE_LEN, DEFAULT_MAX_AGE_SECONDS, FakeQuickUnlockProvider, MIN_SECRET_LEN,
+    ProviderContext, ProviderError, QuickUnlockError, QuickUnlockKeyProvider, QuickUnlockLimits,
+    QuickUnlockStatus,
+};
 pub use token_store::{
     Clock, FailingTokenStore, ManualClock, MemoryTokenStore, SystemClock, TokenStore,
     TokenStoreError,
@@ -271,6 +277,9 @@ pub enum AccountError {
         /// The item.
         id: String,
     },
+    /// A quick unlock did not happen; see [`QuickUnlockError`] for what it means for the
+    /// stored envelope.
+    QuickUnlock(QuickUnlockError),
 }
 
 impl fmt::Display for AccountError {
@@ -343,11 +352,18 @@ impl fmt::Display for AccountError {
                 "(vault write): expected item {id} on the server | received: none; it was \
                  deleted elsewhere, sync and try again"
             ),
+            Self::QuickUnlock(error) => error.fmt(f),
         }
     }
 }
 
 impl std::error::Error for AccountError {}
+
+impl From<QuickUnlockError> for AccountError {
+    fn from(error: QuickUnlockError) -> Self {
+        Self::QuickUnlock(error)
+    }
+}
 
 impl From<ApiError> for AccountError {
     fn from(error: ApiError) -> Self {
@@ -489,6 +505,13 @@ enum State {
     LoggedOut { reason: Option<String> },
     Locked { index: CacheIndex, login_required: bool },
     Unlocked { index: CacheIndex, vault: Box<Vault>, login_required: bool },
+}
+
+/// What an unlock reads from the cache: the index and the sync response it points at.
+struct CachedAccount {
+    index: CacheIndex,
+    sync: Vec<u8>,
+    login_required: bool,
 }
 
 impl State {
@@ -920,23 +943,44 @@ where
     /// unless locked; [`AccountError::Cache`] when the cache became unusable, which also
     /// logs the account out with the reason.
     pub fn unlock(&mut self, password: &str) -> Result<Report, AccountError> {
+        let cached = self.load_locked_cache("unlock")?;
+        let kdf = cached.index.kdf.to_kdf()?;
+        let master_key = MasterKey::derive(password, &cached.index.salt, &kdf)?;
+        let user_key = decrypt_user_key(&master_key, &cached.index.wrapped_user_key)?;
+        self.unlock_with_user_key(user_key, cached)
+    }
+
+    /// Reads the cache of a locked account for an unlock by `operation`. A cache that is
+    /// gone or unusable logs the account out, with the reason.
+    fn load_locked_cache(
+        &mut self,
+        operation: &'static str,
+    ) -> Result<CachedAccount, AccountError> {
         let State::Locked { login_required, .. } = self.state else {
-            return Err(self.wrong_state("unlock", "locked"));
+            return Err(self.wrong_state(operation, "locked"));
         };
-        let (mut index, sync) = match self.cache.load() {
-            Ok(loaded) => loaded,
+        match self.cache.load() {
+            Ok((index, sync)) => Ok(CachedAccount { index, sync, login_required }),
             Err(CacheProblem::Empty) => {
                 self.set_state(State::LoggedOut { reason: None });
-                return Err(AccountError::Cache { detail: "the cache is gone".into() });
+                Err(AccountError::Cache { detail: "the cache is gone".into() })
             }
             Err(CacheProblem::Unusable(reason)) => {
                 self.set_state(State::LoggedOut { reason: Some(reason.clone()) });
-                return Err(AccountError::Cache { detail: reason });
+                Err(AccountError::Cache { detail: reason })
             }
-        };
+        }
+    }
+
+    /// Opens the account keys and the vault of `cached` with `user_key`, however the user
+    /// key was obtained (the master password, or a quick unlock envelope), and unlocks.
+    fn unlock_with_user_key(
+        &mut self,
+        user_key: SymmetricKey,
+        cached: CachedAccount,
+    ) -> Result<Report, AccountError> {
+        let CachedAccount { mut index, sync, login_required } = cached;
         let kdf = index.kdf.to_kdf()?;
-        let master_key = MasterKey::derive(password, &index.salt, &kdf)?;
-        let user_key = decrypt_user_key(&master_key, &index.wrapped_user_key)?;
         let account = unlock_with_user_key(user_key, &index.account_keys.as_wrapped())?;
         let vault = Vault::from_sync_json(&sync, account, &mut self.rng)?;
         // The index is cleartext anyone with access to the directory can edit; once the
@@ -1215,6 +1259,7 @@ where
             self.tokens.delete(SESSION).map_err(AccountError::from),
             self.tokens.delete(API_KEY).map_err(AccountError::from),
             self.tokens.delete(REMEMBER).map_err(AccountError::from),
+            self.tokens.delete(quick_unlock::ENTRY).map_err(AccountError::from),
             self.cache.clear().map_err(AccountError::from),
         ];
         results.into_iter().collect()
@@ -1297,6 +1342,11 @@ where
         self.session_generation = next_generation();
         // The session is unusable anyway; a store that fails to delete it changes nothing.
         let _ = self.tokens.delete(SESSION);
+        // The server ended the session: a changed password, or a "log out all sessions",
+        // which is when a stolen device's convenience unlock has to stop working too. A
+        // store that fails to delete it leaves an envelope the account binding refuses
+        // after a password change, and the age limit refuses after a while.
+        let _ = self.tokens.delete(quick_unlock::ENTRY);
         self.require_login(reason)
     }
 

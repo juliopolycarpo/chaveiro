@@ -491,7 +491,9 @@ dialog is open, the relay drops its connection to the agent and the dialog close
   configuration file names that origin; otherwise it is refused without one. A remote
   host can make that dialog appear only from a place you named on this machine, and a
   Deny holds it back for a few seconds ([After you say no](#after-you-say-no)). Your
-  answer unlocks the vault; the item's own policy then decides the signature.
+  answer unlocks the vault; the item's own policy then decides the signature. With
+  [quick unlock](#quick-unlock) on, that dialog offers Windows Hello under the same rule:
+  only where the master password dialog would open.
 - A private key of the vault is decrypted in the agent's memory when it is first used and
   dropped when the vault locks. It is never written to disk outside the encrypted copy.
 - The session tokens are kept by Credential Manager on Windows, and in files only you can
@@ -686,6 +688,25 @@ How it works:
   dialog closes itself and asks Windows to, which Windows may ignore. Either way the
   Windows Hello prompt may stay on screen. Approving it does nothing, since no dialog is
   waiting for it: cancel it.
+- The dialog of a vault SSH key whose vault is locked, opened by `ssh` or `git`, offers
+  Windows Hello too, by the same rules, and only where it would ask for the master
+  password at all: a request forwarded from a host the key's entry does not name gets no
+  dialog. That dialog never starts Windows Hello by itself, in front or not: it opens on
+  the password field with the **Use Windows Hello** button, held like **Sign**. The press
+  is your approval of the signature, so a key with `gate = "confirm"` asks for nothing
+  more, as when you type the password and press **Sign**. Windows Hello only unlocks the
+  vault; the item's own policy then decides, as after the password. A key with
+  `gate = "master"` still takes the master password typed: the dialog stays open after
+  Windows Hello, says "The vault is unlocked. This key also asks for the master
+  password.", and signs once it is typed. The audit log records the `unlock` with the
+  approval `quick-unlock`, the origin and the program that asked, then the `sign` with
+  the approval `quick-unlock`, or `master-password` when the password was typed. A
+  request that waits behind another unlock's Windows Hello prompt gets the password field
+  alone, rather than wait for it.
+- A lock while Windows Hello is open, from the window, `chaveiro vault lock` or the
+  inactivity timer, throws its answer away: the vault stays locked, the audit log records
+  the unlock as failed with the reason `superseded`, and the dialog falls back to the
+  password field.
 - The master password is still needed every `quick_unlock_max_age` (14 days by default,
   at most 90), counted from the last time it was typed: an unlock, a login, or turning
   quick unlock on. A password typed for an unlocked vault, such as `cli_gate = "master"`

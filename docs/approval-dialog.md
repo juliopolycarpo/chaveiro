@@ -117,6 +117,13 @@ brings it forward, and touches no other window.
   another window. It opens on the password field with a **Use Windows Hello** button next
   to **Unlock**. The button is held after the window appears like the approving buttons
   are, and pressing it starts Windows Hello as above.
+- The dialog of a vault SSH key whose vault is locked ("Sign a Git commit or tag?", "Log
+  in to …?") offers Windows Hello the same way, but always on the button, even when it
+  opens in front: pressing **Use Windows Hello** approves the signature as **Sign** would,
+  and Windows Hello unlocks the vault. When the key's policy also wants the master
+  password typed (`gate = "master"`), the dialog stays open after Windows Hello with "The
+  vault is unlocked. This key also asks for the master password." over the password
+  field.
 - To type the master password instead, cancel the Windows Hello prompt; the dialog says so
   under "Waiting for Windows Hello…", and shows the password field once the prompt is gone.
   The dialog has no button for it: Windows answers when chaveiro cancels its prompt, but can
@@ -181,9 +188,10 @@ Windows 11, `vault-unlock.json` took 29 to 56 ms (median 40) to its first frame 
 quick unlock example names a key that does not exist, so it shows no Windows Hello prompt:
 once Windows Hello starts, the dialog answers `credential-gone` and closes. Its requester is
 made up, so the dialog usually opens inactive and waits for **Use Windows Hello**.
-`vault-enable-quick-unlock.json` shows the dialog that turns quick unlock on, and
+`vault-enable-quick-unlock.json` shows the dialog that turns quick unlock on,
 `vault-unlock-quick-unlock-expired.json` an unlock with the line saying quick unlock turned
-off.
+off, and `git-signature-vault-quick-unlock.json` a Git signature with a locked vault and its
+**Use Windows Hello** button.
 
 ## Replacing it
 

@@ -60,8 +60,8 @@ Commands:
   vault logout        Remove the account, its session and API key from this device
   vault quick-unlock  Whether the vault unlocks with Windows Hello, and why not
   vault quick-unlock enable
-                      Unlock the vault with Windows Hello from now on, until the master
-                      password is due again. Says what that gives up and asks first;
+                      Unlock the vault with Windows Hello from now on; it turns off at
+                      quick_unlock_max_age. Says what that gives up and asks first;
                       the agent then asks for the master password. Windows only
   vault quick-unlock disable
                       Stop it and delete the Windows Hello key

@@ -162,7 +162,7 @@ fn turning_quick_unlock_on_and_off_runs_one_job_each_and_shows_the_new_state() {
     let on = model.view(now).vault;
     assert_eq!(
         on.notice,
-        Some((Tone::Good, "Quick unlock is on. The master password is needed again in 5h.".into()))
+        Some((Tone::Good, "Quick unlock is on. It turns off in 5h; turn it on again then.".into()))
     );
     assert_eq!(
         (on.busy, on.quick_unlock.on, on.quick_unlock.can_switch, on.quick_unlock.label.as_str()),

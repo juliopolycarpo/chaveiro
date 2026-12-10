@@ -256,7 +256,10 @@ pub fn quick_unlock_status(style: Style, held: &VaultQuickUnlock) -> String {
         rows.push(("why", reason.clone()));
     }
     if let Some(seconds) = held.expires_in_seconds {
-        rows.push(("password", format!("needed again in {}", human_duration(seconds))));
+        rows.push((
+            "expires",
+            format!("in {}; then it is off until turned on", human_duration(seconds)),
+        ));
     }
     if held.needs_password_first {
         rows.push(("password", "needed once since the agent started".to_owned()));
@@ -277,8 +280,8 @@ pub fn quick_unlock_status(style: Style, held: &VaultQuickUnlock) -> String {
 #[must_use]
 pub fn quick_unlock_enabled(held: &VaultQuickUnlock) -> String {
     format!(
-        "Quick unlock is on: the vault unlocks with Windows Hello, and the master password is \
-         needed again in {}.\n",
+        "Quick unlock is on: the vault unlocks with Windows Hello. It turns off in {}; turn it \
+         on again with the master password.\n",
         human_duration(held.expires_in_seconds.unwrap_or(held.max_age_seconds))
     )
 }

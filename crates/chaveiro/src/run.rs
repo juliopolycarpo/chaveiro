@@ -1439,8 +1439,8 @@ mod tests {
         );
         assert_eq!(
             result.unwrap(),
-            "Quick unlock is on: the vault unlocks with Windows Hello, and the master password is \
-             needed again in 13d.\n"
+            "Quick unlock is on: the vault unlocks with Windows Hello. It turns off in 13d; turn \
+             it on again with the master password.\n"
         );
     }
 
@@ -1477,7 +1477,8 @@ mod tests {
             converse(&status, &[Response::VaultQuickUnlock(quick_unlock_held(true, None))]);
         let text = result.unwrap();
         assert!(
-            text.contains("state     on") && text.contains("needed again in 13d"),
+            text.contains("state     on")
+                && text.contains("expires   in 13d; then it is off until turned on"),
             "received: {text}"
         );
         let (result, sent, _) = converse(

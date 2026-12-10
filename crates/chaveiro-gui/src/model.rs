@@ -830,7 +830,7 @@ impl AppModel {
             Ok(Response::VaultQuickUnlock(held)) => {
                 let text = match (held.enabled, held.expires_in_seconds) {
                     (true, Some(seconds)) => format!(
-                        "Quick unlock is on. The master password is needed again in {}.",
+                        "Quick unlock is on. It turns off in {}; turn it on again then.",
                         words::human_duration(seconds)
                     ),
                     (true, None) => "Quick unlock is on.".to_owned(),

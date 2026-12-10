@@ -133,7 +133,7 @@ pub fn quick_unlock_words(held: &VaultQuickUnlock, unlocked: bool) -> String {
     }
     match held.expires_in_seconds {
         Some(seconds) => format!(
-            "The vault unlocks with Windows Hello; the master password is needed again in {}. \
+            "The vault unlocks with Windows Hello until quick unlock turns off in {}. \
              {TURNS_OFF}",
             human_duration(seconds)
         ),
@@ -1094,8 +1094,8 @@ mod tests {
                 "on",
                 on.clone(),
                 false,
-                "The vault unlocks with Windows Hello; the master password is needed again in \
-                 3d 4h. A click turns quick unlock off.",
+                "The vault unlocks with Windows Hello until quick unlock turns off in 3d 4h. A \
+                 click turns quick unlock off.",
             ),
             (
                 "on, unavailable",

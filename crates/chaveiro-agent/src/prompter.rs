@@ -197,6 +197,7 @@ impl Approver for ProcessApprover {
         respond: &mut dyn FnMut(PromptResponse) -> Verdict,
     ) -> AskOutcome {
         let started = Instant::now();
+        let request = self.request_for_program(request);
         let timeout = Duration::from_millis(request.timeout_ms);
         let RunningPrompter { child, input: mut stdin, output: stdout } = match self.spawn() {
             Ok(prompter) => prompter,
@@ -209,7 +210,7 @@ impl Approver for ProcessApprover {
                 return AskOutcome::Failed(reason);
             }
         };
-        if let Err(error) = proto::write_message(&mut stdin, &self.request_for_program(request)) {
+        if let Err(error) = proto::write_message(&mut stdin, &*request) {
             stop(child);
             return AskOutcome::Failed(format!(
                 "(prompter stdin): expected the request to be read | received: {error}"
@@ -217,7 +218,8 @@ impl Approver for ProcessApprover {
         }
 
         let responses = read_responses(stdout);
-        let outcome = converse(&responses, &mut stdin, started, timeout, cancelled, respond);
+        let clock = Clock { started, timeout, patience: patience_for(&request) };
+        let outcome = converse(&responses, &mut stdin, clock, cancelled, respond);
         // Closing stdin tells a prompter that is still open to exit.
         drop(stdin);
         match &outcome {
@@ -260,14 +262,33 @@ fn read_responses(stdout: PipeReader) -> Receiver<io::Result<PromptResponse>> {
     receiver
 }
 
+/// The times one conversation with a prompter is measured against.
+#[derive(Debug, Clone, Copy)]
+struct Clock {
+    /// When the prompter was started.
+    started: Instant,
+    /// The user's time, the request's `timeout_ms`.
+    timeout: Duration,
+    /// How long the prompter is waited for before it is stopped: see [`patience_for`].
+    patience: Duration,
+}
+
+/// How long the daemon waits for a prompter that was sent `request` before it stops it:
+/// the user's time and [`PROCESS_GRACE`], and for a quick unlock check the time its dialog
+/// may wait on top while the system prompt is up ([`proto::QUICK_UNLOCK_EXTRA_MS`]).
+fn patience_for(request: &PromptRequest) -> Duration {
+    let extra = if request.quick_unlock.is_some() { proto::QUICK_UNLOCK_EXTRA_MS } else { 0 };
+    Duration::from_millis(request.timeout_ms.saturating_add(extra)) + PROCESS_GRACE
+}
+
 fn converse(
     responses: &Receiver<io::Result<PromptResponse>>,
     stdin: &mut PipeWriter,
-    started: Instant,
-    timeout: Duration,
+    clock: Clock,
     cancelled: &dyn Fn() -> bool,
     respond: &mut dyn FnMut(PromptResponse) -> Verdict,
 ) -> AskOutcome {
+    let Clock { started, timeout, patience } = clock;
     loop {
         match responses.recv_timeout(POLL_INTERVAL) {
             Ok(Ok(response)) => {
@@ -286,7 +307,7 @@ fn converse(
                 if cancelled() {
                     return AskOutcome::Cancelled;
                 }
-                if started.elapsed() > timeout + PROCESS_GRACE {
+                if started.elapsed() > patience {
                     return AskOutcome::TimedOut;
                 }
             }
@@ -622,6 +643,33 @@ mod tests {
         let (outcome, seen) = ask_with("timeout", 300, &|| false, |_| Verdict::Accepted);
         assert_eq!(outcome, AskOutcome::TimedOut);
         assert!(seen.is_empty());
+    }
+
+    #[test]
+    fn a_quick_unlock_dialog_is_waited_for_longer_while_its_system_prompt_is_up() {
+        let mut request = signature_request_in_a_folder();
+        assert_eq!(
+            patience_for(&request),
+            Duration::from_secs(10) + PROCESS_GRACE,
+            "(request without a check): expected its timeout and the process grace"
+        );
+        request.quick_unlock = Some(proto::QuickUnlock {
+            mode: proto::QuickUnlockMode::Unlock,
+            credential: "chaveiro-quick-unlock-0123456789abcdef".into(),
+            challenge: "AAEC".into(),
+        });
+        assert_eq!(
+            patience_for(&request),
+            Duration::from_secs(10 + 120) + PROCESS_GRACE,
+            "(request with a check): expected {} ms more",
+            proto::QUICK_UNLOCK_EXTRA_MS
+        );
+        request.timeout_ms = u64::MAX;
+        assert_eq!(
+            patience_for(&request),
+            Duration::from_millis(u64::MAX) + PROCESS_GRACE,
+            "(longest timeout): expected the sum saturated, not wrapped"
+        );
     }
 
     #[test]

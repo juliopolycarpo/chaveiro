@@ -18,6 +18,8 @@
 //!
 //! - Show nothing the request does not contain, and send nothing but responses on stdout.
 //! - Treat end of input, [`Verdict::Cancelled`] or the timeout as the end: close and exit.
+//!   While the system prompt of a [`QuickUnlock`] check is up, the timeout may wait, for
+//!   [`QUICK_UNLOCK_EXTRA_MS`] at most.
 //! - Exit non-zero on any internal failure. The daemon counts a non-zero exit, malformed
 //!   output or a missed deadline as a denial; a prompter can fail, but it cannot approve
 //!   by accident.
@@ -42,6 +44,15 @@ pub const PROTOCOL_VERSION: u32 = 1;
 
 /// Longest line either side accepts. A secret, a path and a few labels fit many times over.
 pub const MAX_LINE_LENGTH: usize = 64 * 1024;
+
+/// How much longer than [`PromptRequest::timeout_ms`] a prompter may keep its dialog open
+/// for a request with a [`QuickUnlock`] check, in milliseconds.
+///
+/// The system prompt of the check (Windows Hello) has timeouts of its own, and cancelling
+/// it does not always take it off the screen: a dialog that ended under it would leave a
+/// prompt that approves nothing. So the dialog's timeout waits while that prompt is up, and
+/// the daemon waits this much longer for such a request before it stops the prompter.
+pub const QUICK_UNLOCK_EXTRA_MS: u64 = 120_000;
 
 /// What the daemon asks the user to decide.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

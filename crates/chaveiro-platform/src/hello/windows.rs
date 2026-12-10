@@ -378,6 +378,11 @@ fn nudge_until(stop: &AtomicBool) {
     }
 }
 
+/// See [`super::prompt_on_screen`].
+pub(super) fn prompt_on_screen() -> bool {
+    system_root().is_some_and(|root| prompt_window(&root, &mut HashMap::new()).is_some())
+}
+
 /// A visible window of the prompt's class drawn by the credential program.
 fn prompt_window(system_root: &Path, is_prompt_program: &mut HashMap<u32, bool>) -> Option<HWND> {
     let class = wide(PROMPT_WINDOW_CLASS);
@@ -506,6 +511,18 @@ mod tests {
             let process = process_of(window).unwrap();
             assert_eq!(seen.get(&process), Some(&true));
         }
+    }
+
+    #[test]
+    fn the_prompt_is_on_screen_only_when_the_search_finds_one() {
+        // As above: another program's prompt could be up, so the two answers are compared.
+        let found = prompt_window(&system_root().unwrap(), &mut HashMap::new()).is_some();
+        assert_eq!(
+            prompt_on_screen(),
+            found,
+            "(prompt on screen): expected the answer of the window search, {found} | \
+             received: the opposite"
+        );
     }
 
     /// A process snapshot of a program named like the credential program, at `executable`.

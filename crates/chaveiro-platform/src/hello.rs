@@ -108,6 +108,21 @@ pub fn in_remote_session() -> bool {
     }
 }
 
+/// True while a Windows Hello prompt is on screen: a visible window of its class, drawn by
+/// `%SystemRoot%\System32\CredentialUIBroker.exe`. Any program's prompt counts, not only this
+/// one's. Only reads windows; sends them nothing. Always false elsewhere.
+#[must_use]
+pub fn prompt_on_screen() -> bool {
+    #[cfg(windows)]
+    {
+        windows::prompt_on_screen()
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
 /// Creates the credential `name`, replacing one that has the name already. Windows may show
 /// the Hello prompt for it.
 ///
@@ -389,6 +404,7 @@ mod tests {
         } else {
             assert_eq!(availability, HelloAvailability::NotSupported);
             assert!(!in_remote_session());
+            assert!(!prompt_on_screen(), "(prompt on screen): expected none without Windows");
         }
     }
 

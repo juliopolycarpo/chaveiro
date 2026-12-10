@@ -676,6 +676,50 @@ fn a_vault_that_locks_takes_every_item_and_secret_with_it() {
     assert_eq!(model.catalog_generation(), 0);
 }
 
+/// The view's `search` is what the search box has to show. The box is built anew with the
+/// vault section and with each unlock, so the text it starts from has to be the one that
+/// really filters the list (issue 69).
+#[test]
+fn the_view_gives_the_search_that_filters_the_list_across_a_section_switch_and_a_relock() {
+    let (mut model, _, now) = unlocked_model();
+    model.set_query("git");
+    model.select_visible(1);
+    let filtered = model.view(now).vault;
+    assert_eq!(filtered.search, "git", "(typed search): expected the view to carry it");
+    assert!(
+        filtered.visible_count < filtered.item_count,
+        "(search \"git\"): expected a narrowed list | received: {} of {}",
+        filtered.visible_count,
+        filtered.item_count
+    );
+    let selected = selected_name(&model, now);
+
+    model.select_section(Section::SshKeys);
+    model.select_section(Section::Vault);
+    let back = model.view(now).vault;
+    assert_eq!(
+        (back.search.as_str(), back.visible_count, selected_name(&model, now)),
+        ("git", filtered.visible_count, selected),
+        "(section switch): expected the same search, list and selection"
+    );
+
+    // Locked, the list is gone but the search stays; unlocked again, the items come back
+    // under it, and the box has to be able to show it.
+    model.apply(poll_once(&fixture("locked")), now);
+    assert_eq!(model.view(now).vault.search, "git", "(locked): expected the search kept");
+    let daemon = fixture("vault");
+    let effects = model.apply(poll_once(&daemon), now);
+    assert_eq!(effects, [Effect::Run(Job::FetchItems)]);
+    let items = daemon.call(&Request::VaultItems { search: None, prompt: false });
+    model.apply(Event::Finished { job: Job::FetchItems, outcome: items }, now);
+    let relocked = model.view(now).vault;
+    assert_eq!(
+        (relocked.search.as_str(), relocked.visible_count),
+        ("git", filtered.visible_count),
+        "(unlocked again): expected the list still filtered by the search the box shows"
+    );
+}
+
 #[test]
 fn an_absent_agent_shows_how_to_start_it_and_forgets_the_vault() {
     let (mut model, _, now) = unlocked_model();

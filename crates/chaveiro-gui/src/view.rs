@@ -194,6 +194,9 @@ pub struct VaultView {
     pub vault_item_count: usize,
     /// How many match the search.
     pub visible_count: usize,
+    /// The search text as the model holds it: what filters the list, whatever the search
+    /// box was last built with.
+    pub search: String,
     /// The selected row.
     pub selected_position: Option<usize>,
     /// The line shown where the list is empty.

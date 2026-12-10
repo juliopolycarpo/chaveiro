@@ -12,6 +12,8 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 
+use chaveiro_gui::catalog::FolderFilter;
+
 use super::headless_display::HeadlessDisplay;
 use super::*;
 
@@ -432,6 +434,47 @@ impl<'display> FixtureWindow<'display> {
         Ok(failures)
     }
 
+    /// The search box shows what filters the list. Another section, and back, builds the box
+    /// anew: it has to come back holding the search, so that what is typed next adds to it
+    /// (issue 69).
+    fn search_box_holds_what_filters_the_list(&self) -> Result<Vec<String>, String> {
+        let place = format!("(fixture {}, search after a section switch)", self.fixture);
+        let actions = self.window.global::<Actions>();
+        let app = self.window.global::<App>();
+        actions.invoke_show_section(ui::Section::Vault);
+        self.settle("vault list", |app| app.get_section() == ui::Section::Vault)?;
+        self.display.render(800, HEIGHT).map(drop)?;
+        self.type_text("git");
+        let all = app.get_item_count();
+        if app.get_visible_count() >= all {
+            return Err(format!(
+                "{place}: expected typing \"git\" to narrow the list | received: {} of {all} items",
+                app.get_visible_count()
+            ));
+        }
+
+        actions.invoke_show_section(ui::Section::Keys);
+        self.settle("ssh keys", |app| app.get_section() == ui::Section::Keys)?;
+        self.display.render(800, HEIGHT).map(drop)?;
+        actions.invoke_show_section(ui::Section::Vault);
+        self.settle("vault list", |app| app.get_section() == ui::Section::Vault)?;
+        self.display.render(800, HEIGHT).map(drop)?;
+
+        // One more letter: "gith" if the box still holds "git", "h" if it came back empty.
+        self.type_text("h");
+        let expected = self.shell.model.borrow().catalog().search("gith", &FolderFilter::All).len();
+        let received = app.get_visible_count();
+        let mut failures = Vec::new();
+        if usize::try_from(received).ok() != Some(expected) {
+            failures.push(format!(
+                "{place}: expected \"git\" then \"h\" to list the {expected} items matching \
+                 \"gith\" | received: {received} items for the search {:?}",
+                app.get_search_text()
+            ));
+        }
+        Ok(failures)
+    }
+
     /// Types `text` in the window, one key at a time, into whatever has the keyboard.
     fn type_text(&self, text: &str) {
         let window = self.window.window();
@@ -617,6 +660,27 @@ fn custom_field_inputs_keep_their_widths_whatever_they_hold() {
             );
         }
     }
+}
+
+/// The window over the `vault` fixture, unlocked and listing its items.
+fn unlocked_vault_window(display: &HeadlessDisplay) -> FixtureWindow<'_> {
+    let directory = Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures/vault");
+    let window = FixtureWindow::open(display, &directory).unwrap_or_else(|error| panic!("{error}"));
+    window
+        .settle("vault list", |app| {
+            app.get_screen() == ui::Screen::Unlocked && app.get_item_count() > 0
+        })
+        .unwrap_or_else(|error| panic!("{error}"));
+    window
+}
+
+#[test]
+fn the_search_box_holds_what_filters_the_list_after_a_section_switch() {
+    let display = HeadlessDisplay::install().unwrap_or_else(|error| panic!("{error}"));
+    let window = unlocked_vault_window(&display);
+    let failures =
+        window.search_box_holds_what_filters_the_list().unwrap_or_else(|e| panic!("{e}"));
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
 /// One test for every fixture: Slint's platform is set once per thread, and one walk

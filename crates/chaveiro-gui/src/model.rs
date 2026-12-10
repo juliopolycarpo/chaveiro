@@ -2633,6 +2633,7 @@ impl AppModel {
                 .as_ref()
                 .map_or(self.catalog.len(), |trash| trash.vault.len()),
             visible_count: self.visible.len(),
+            search: self.query.clone(),
             selected_position: self.selected_position(),
             empty_text,
             folder_choices,

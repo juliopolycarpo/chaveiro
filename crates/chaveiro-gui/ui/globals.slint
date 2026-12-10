@@ -187,6 +187,10 @@ export global App {
     // The vault's own count for the sidebar: item-count is the trash's while it is shown.
     in property <int> vault-item-count;
     in property <int> visible-count;
+    // Two-way, like the folder choice: the search box writes what the user types, the host
+    // the text that really filters the list. The box is built anew with each section and
+    // each unlock, and starts from this rather than from nothing.
+    in-out property <string> search-text;
     in property <int> selected-row: -1;
     in property <string> empty-text;
     in property <[ItemRow]> rows;

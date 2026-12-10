@@ -957,6 +957,11 @@ impl Shell {
         app.set_item_count(count(vault.item_count));
         app.set_vault_item_count(count(vault.vault_item_count));
         app.set_visible_count(count(vault.visible_count));
+        // The box writes the same text through its two-way binding as the user types; a
+        // write of the model's own text is not a change.
+        if app.get_search_text() != vault.search.as_str() {
+            app.set_search_text(vault.search.as_str().into());
+        }
         app.set_selected_row(vault.selected_position.map_or(-1, count));
         app.set_empty_text(vault.empty_text.as_str().into());
         let choices: Vec<SharedString> =

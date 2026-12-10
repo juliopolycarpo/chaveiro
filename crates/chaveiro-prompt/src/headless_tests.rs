@@ -926,6 +926,85 @@ fn the_burst_button_uses_windows_hello_and_its_answer_carries_the_burst() {
     );
 }
 
+/// Windows Hello unlocked the vault, and the agent refuses the check alone because the
+/// key's gate wants the master password too: its line shows over the password field, the
+/// button is gone, and the password typed next is the answer.
+#[test]
+fn a_key_dialog_whose_windows_hello_the_agent_refuses_asks_for_the_password() {
+    let display = HeadlessDisplay::install().unwrap_or_else(|error| panic!("{error}"));
+    let name = "git-signature-vault-quick-unlock.json";
+    let place = format!("(request {name}, Windows Hello signed, then refused)");
+    let (opened, hello) =
+        open_key_dialog_on_waiting_hello(&display, name, |window| window.invoke_use_hello());
+    hello.answer_held(Ok(()));
+    opened.events.run_when_queued();
+
+    let needs_password = "The vault is unlocked. This key also asks for the master password.";
+    opened.dialog.verdict(Verdict::Rejected { message: needs_password.into() });
+    redraw(&display, &opened.window).unwrap_or_else(|error| panic!("{error}"));
+    let refused = (
+        opened.window.get_hello_waiting(),
+        opened.window.get_secret_entry_shown(),
+        opened.window.get_hello_offer_shown(),
+        opened.window.get_error().to_string(),
+    );
+    let expected = (false, true, false, needs_password.to_owned());
+    assert_eq!(refused, expected, "{place}: (waiting, field, button, error line)");
+
+    opened.dialog.approve(&SharedString::from("open sesame"), false);
+    let sent = opened.answers.responses();
+    let answers: Vec<_> = sent
+        .iter()
+        .map(|response| {
+            (
+                response.quick_unlock.is_some(),
+                response.secret.as_ref().map(|s| s.expose().to_owned()),
+            )
+        })
+        .collect();
+    assert_eq!(
+        answers,
+        [(true, None), (false, Some("open sesame".to_owned()))],
+        "{place}: expected [(check sent, password sent)] for the check, then the password"
+    );
+    let logged = display.take_log();
+    assert!(logged.is_empty(), "{place}: expected Slint to log nothing | received: {logged:?}");
+}
+
+/// A refusal while the Windows Hello of a key's dialog is up wins, as in an unlock: the
+/// dialog sends only the refusal, even when Windows Hello then signs, so the agent signs
+/// nothing.
+#[test]
+fn a_refusal_while_a_key_dialogs_windows_hello_is_up_sends_only_the_refusal() {
+    let display = HeadlessDisplay::install().unwrap_or_else(|error| panic!("{error}"));
+    let name = "git-signature-vault-quick-unlock.json";
+    let mut failures = Vec::new();
+    for (attempt, refuse) in refusals() {
+        let place = format!("(request {name}, {attempt} while Windows Hello is up, then it signs)");
+        let (opened, hello) =
+            open_key_dialog_on_waiting_hello(&display, name, |window| window.invoke_use_hello());
+        refuse(&opened);
+        if hello_state(&opened) != (true, true, true, 0) {
+            failures.push(format!(
+                "{place}: expected (waiting, line stands out, visible, answers) = (true, true, \
+                 true, 0) | received: {:?}",
+                hello_state(&opened)
+            ));
+        }
+        hello.answer_held(Ok(()));
+        let ran = opened.events.run_when_queued();
+        let ended = (ran, decisions_sent(&opened), opened.window.window().is_visible());
+        let expected = (1, (vec![Decision::Deny], false), false);
+        if ended != expected {
+            failures.push(format!(
+                "{place}: expected (results run, (decisions, a check sent), visible) = \
+                 {expected:?} | received: {ended:?}"
+            ));
+        }
+    }
+    assert!(failures.is_empty(), "{} failures:\n{}", failures.len(), failures.join("\n"));
+}
+
 /// The notice of the example that carries one.
 const EXPIRED_NOTICE: &str =
     "Quick unlock turned off after 14 days. Turn it on again once unlocked.";

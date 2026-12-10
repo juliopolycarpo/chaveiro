@@ -3181,6 +3181,40 @@ fn a_forwarded_request_gets_windows_hello_only_from_a_host_the_entry_names() {
     assert_eq!(harness.audit.last().approval.as_deref(), Some("quick-unlock"));
 }
 
+/// A refusal in a dialog that offered Windows Hello is a refusal: the prompter sends it in
+/// place of whatever Windows Hello answered, and the agent signs nothing and unlocks
+/// nothing.
+#[test]
+fn a_refusal_in_a_dialog_that_offered_windows_hello_signs_nothing() {
+    let hello = FakeVaultQuickUnlock::default();
+    let (harness, unlocked) =
+        sealed_vault_key_with_hello(Harness::new(), KeyPolicy::vault_default(), Vec::new(), &hello);
+    harness.approver.answer(Answer::deny());
+    let blob = fixture_public_blob("id_ed25519_plain");
+
+    assert_failure(&call(&mut harness.local(), sign_request(&blob, &sshsig_data("git"), 0)));
+
+    assert!(
+        harness.approver.requests()[0].quick_unlock.is_some(),
+        "(dialog): expected the check offered"
+    );
+    assert!(
+        !unlocked.load(Ordering::SeqCst),
+        "(vault after the refusal): expected locked | received: unlocked"
+    );
+    assert!(
+        hello.records().is_empty(),
+        "(unlock records): expected none | received: {:?}",
+        hello.records()
+    );
+    let refused = harness.audit.last();
+    assert_eq!(
+        (refused.action, refused.outcome, refused.reason.as_deref()),
+        (AuditAction::Sign, AuditOutcome::Denied, Some(USER_DENIED)),
+        "(sign record): expected the user's refusal"
+    );
+}
+
 /// A request whose path the agent could not tell gets no check, even from a key that
 /// allows unknown origins: the dialog cannot show where it comes from.
 #[test]

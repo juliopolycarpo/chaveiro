@@ -145,7 +145,11 @@ and restarting it fixes that. `status --json` lists what the agent knows under
 Each entry of `problems` has a `kind`: `key` (a configured key or vault key that is not
 served), `vault` (the vault did not open), `agent` (a setting a reload could not apply) or
 `hardening`, besides its `subject` and `message`. A key can be named like any subject, so
-count by `kind`; an agent older than the field leaves it out.
+count by `kind`. The `problems` of the agent's answer to `reload`, which `chaveiro reload`
+prints as text, carry the same `kind`. `status --json`
+prints the status after parsing it, so a `chaveiro` older than a kind prints `"kind":
+"other"` for it. An agent older than the field leaves `kind` out, and so does a `chaveiro`
+older than the field when it prints the status.
 
 ```console
 $ chaveiro status

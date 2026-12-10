@@ -1766,7 +1766,7 @@ pub enum ProblemKind {
     Agent,
     /// A protection of the daemon's own process that did not apply.
     Hardening,
-    /// A kind from a newer daemon. It is none of the above, so it is no key problem.
+    /// A kind from a newer daemon that this build does not know.
     #[serde(other)]
     Other,
 }

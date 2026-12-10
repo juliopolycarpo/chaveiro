@@ -89,6 +89,13 @@ names itself in a hint after the pointer rests on it for half a second.
 [Changing items](#changing-items). The folder filter ends with **Trash**, which lists what
 was moved there; see [The trash](#the-trash).
 
+**Quick unlock: on/off**, in the toolbar before **Sync** and under **Unlock** on the locked
+screen, turns [quick unlock](security.md#quick-unlock) with Windows Hello on or off. Turning
+it on needs an unlocked vault and opens the agent's dialog, which says what it gives up and
+takes the master password; turning it off works locked too. Where Windows Hello cannot run
+(another system, a remote desktop session, Windows Hello not set up), the button is greyed
+and its hint says why. An agent older than quick unlock shows no button.
+
 **SSH keys.** Every key the agent serves: its name, type and fingerprint, whether it lives in
 a key file or the vault, whether it is unlocked and for how long, what each use requires,
 and where requests may come from. Each key has buttons to copy its public key or
@@ -483,6 +490,8 @@ state:
 | `large` | 5,000 items and 5,000 audit records |
 | `policy-denied` | The `vault` fixture whose policy dialog is denied |
 | `write-denied` | The `vault` fixture whose first write dialog is denied |
+| `quick-unlock` | A locked vault with quick unlock on |
+| `quick-unlock-unavailable` | Quick unlock where Windows Hello cannot run |
 
 The fixture plays the agent's part, dialogs included: an unlock or a field behind a
 confirmation takes a moment, as a click in the dialog would. Its audit log is moved in time

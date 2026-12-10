@@ -102,6 +102,26 @@ fingerprint.
   (`DISPLAY`, `WAYLAND_DISPLAY`, `XAUTHORITY`), or else from the Wayland and X11 sockets of
   your user. With no display at all, a key that needs an approval is refused.
 
+## Windows Hello
+
+With [quick unlock](security.md#quick-unlock) on, the master password dialog of an unlock
+opens on "Waiting for Windows Hello…" and starts Windows Hello as its first frame is shown,
+on a thread of its own, with the dialog as the owner of the Windows Hello prompt. Windows
+still draws that prompt in a process of its own and often leaves it behind the dialog
+without the keyboard; the dialog brings it forward, and touches no other window.
+
+- **Use master password**, or Enter, closes the Windows Hello prompt and shows the
+  password field. Esc denies, as always.
+- A signature goes to the agent, which unlocks with it. Anything else (cancelled, not set
+  up, the key gone, a failure) shows the password field with one line saying why. There is
+  no wait beyond the one Windows Hello takes.
+- Turning quick unlock on uses the same dialog the other way round: the warning of what
+  it gives up, the password field, and Windows Hello once the password is typed. A wrong
+  password is asked again without a second Windows Hello prompt.
+
+Only the bundled dialog is sent the check: a prompter named by `agent.prompter` never sees
+it, and asks for the master password as before.
+
 ## Trying it without an agent
 
 `chaveiro-prompt --request <file>` shows the dialog for a request read from a file and
@@ -123,6 +143,13 @@ works when the agent starts the dialog, which passes its environment and standar
 $ CHAVEIRO_PROMPT_TIMINGS=1 chaveiro-prompt --request crates/chaveiro-prompt/requests/vault-unlock.json
 chaveiro-prompt timings: main 19.7 ms, harden 1.6 ms, request 0.4 ms, focus decision 1.3 ms, backend 6.8 ms, PromptWindow::new 8.3 ms, work area 0.1 ms, dress 0.0 ms, show 2.2 ms, position 0.0 ms, first turn 0.1 ms, total 40.6 ms
 ```
+
+Windows Hello starts after that line, so it adds nothing to it: over five release runs on
+Windows 11, `vault-unlock.json` took 29 to 56 ms (median 40) to its first frame and
+`vault-quick-unlock.json` 29 to 43 ms (median 35), the spread being the system's. The
+quick unlock example names a key that does not exist, so it shows no Windows Hello prompt:
+the dialog answers `credential-gone` and closes. `vault-enable-quick-unlock.json` shows
+the dialog that turns quick unlock on.
 
 ## Replacing it
 

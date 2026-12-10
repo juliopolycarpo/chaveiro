@@ -65,7 +65,26 @@ decides on it. `process` rejects fields it does not know, which makes the field 
 breaking one for a prompter built before it. The stock daemon therefore sends it only to
 the stock prompter it ships with, and leaves it out for a program named in its
 configuration: the contract has no negotiation, and a prompter it cannot vouch for would
-refuse the request. Any program
+refuse the request.
+
+A master password request may carry `quick-unlock`, the same way: only the stock prompter
+gets it. It names a system credential (Windows Hello on Windows) and a challenge to sign.
+In `unlock` mode the prompter signs at once and may answer without a password; in `enrol`
+mode it takes the password first, then signs. The response carries the outcome beside the
+decision, the signature in base64, as a secret:
+
+```json
+{"version":1,"id":"7","ask":"master-password","action":{"type":"unlock"},
+ "quick-unlock":{"mode":"unlock","credential":"chaveiro-quick-unlock-1f2e3d4c5b6a7980",
+  "challenge":"AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8="}, ...}
+{"id":"7","decision":"approve","quick-unlock":{"outcome":"signed","signature":"..."}}
+```
+
+The other outcomes are `cancelled`, `unavailable`, `credential-gone` and `failed`, each but
+the first with a `reason`. A daemon that cannot use the answer rejects it with a message,
+and the prompter shows the password field.
+
+Any program
 that honors the contract can replace
 the stock prompter: a GNOME Shell system prompt, a Win32 dialog, a terminal UI.
 

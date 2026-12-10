@@ -124,6 +124,12 @@ chaveiro vault login [<email>]
 chaveiro vault login --api-key
                              Log in with the account's personal API key instead
 chaveiro vault logout        Remove the account, its session and API key from this device
+chaveiro vault quick-unlock [status]
+                             Whether the vault unlocks with Windows Hello, and why not
+chaveiro vault quick-unlock enable [--yes]
+                             Unlock it with Windows Hello from now on (Windows only)
+chaveiro vault quick-unlock disable
+                             Stop that and delete the Windows Hello key
 chaveiro gui                 Open the agent's password manager window, or bring it forward
 chaveiro log                 The latest entries of the audit log
 chaveiro reload              Read the configuration and the keys again
@@ -135,7 +141,7 @@ chaveiro autostart disable   Stop starting it at login (a running agent keeps ru
 ```
 
 `--json` prints machine-readable output for `status`, `ssh keys`, `ssh new`, `ssh import`,
-`vault`, `vault list`, `vault get`, `vault add`, `vault edit`, `vault rm`, `vault restore`
+`vault`, `vault quick-unlock`, `vault list`, `vault get`, `vault add`, `vault edit`, `vault rm`, `vault restore`
 and `log`. Colour is used on a terminal only, and never when `NO_COLOR` is set.
 A command the running agent does not know yet says so: the agent is older than `chaveiro`,
 and restarting it fixes that. `status --json` lists what the agent knows under
@@ -391,6 +397,42 @@ A login is refused before anything is sent when the server offers weaker key der
 settings than this device knows for the account: a server that lies about them would get
 a password hash that is cheap to guess. `--accept-kdf-change` goes on, for the case where
 you changed them in the web vault yourself.
+
+### Quick unlock
+
+On Windows, the vault can unlock with Windows Hello (face, fingerprint or PIN) instead of
+the master password, until the master password is due again: every 14 days by default
+(`quick_unlock_max_age` in [`[vault]`](configuration.md#vault)). The unlock dialog then
+starts Windows Hello as it opens, and **Use master password** goes to the password field.
+Read [what quick unlock gives up](security.md#quick-unlock) before you turn it on.
+
+```console
+$ chaveiro vault quick-unlock enable
+Quick unlock opens the vault with Windows Hello.
+  - Your Windows PIN also unlocks the vault.
+  - Any program on your Windows account can ask Windows Hello for this key: approve a prompt only right after chaveiro's unlock dialog opens.
+  - The master password is still needed every 14 days and after you sign out.
+Turn quick unlock on? [y/N] y
+Type the master password in the chaveiro dialog, then pass Windows Hello.
+Quick unlock is on: the vault unlocks with Windows Hello, and the master password is needed again in 14d.
+
+$ chaveiro vault quick-unlock
+quick unlock
+  state     on
+  password  needed again in 13d 23h
+  max age   14d
+  here      Windows Hello is ready
+
+$ chaveiro vault quick-unlock disable
+Quick unlock is off and its Windows Hello key is deleted.
+```
+
+`enable` needs an unlocked vault. It asks at the terminal first; `--yes` skips that
+question and still prints the warning. The agent's dialog then shows the warning again,
+takes the master password and has Windows Hello make its key. It never asks in a
+terminal, and needs chaveiro's own dialog in a graphical session. `status` (the default)
+says why quick unlock cannot run here: Windows Hello not set up, a remote desktop session,
+or "not supported on this system yet" off Windows. `disable` works locked or unlocked.
 
 ### Logging in with a personal API key
 
@@ -753,10 +795,10 @@ start when it cannot write the log.
 
 | Field | Values |
 | --- | --- |
-| `action` | `sign`, `unlock`, `lock`, `login`, `logout`, `reveal` (a `vault get`), `write` (a `vault add`, `edit`, `rm` or `restore`), `mutate` (an `ssh-add` that tried to change the agent; always refused), `policy` (an edit of a key's policy from the window, or a `reload` that loosens: its `subject` names the loosened keys, and `settings` for loosened settings, and its `purpose` starts with `reload: `) |
+| `action` | `sign`, `unlock`, `lock`, `login`, `logout`, `reveal` (a `vault get`), `write` (a `vault add`, `edit`, `rm` or `restore`), `mutate` (an `ssh-add` that tried to change the agent; always refused), `policy` (an edit of a key's policy from the window, or a `reload` that loosens: its `subject` names the loosened keys, and `settings` for loosened settings, and its `purpose` starts with `reload: `; or quick unlock turned on or off, with the `purpose` `quick-unlock on` or `quick-unlock off`) |
 | `outcome` | `allowed`, `denied` (you said no or did not answer), `refused` (a rule said no before you were asked), `failed` |
 | `reason` | Why, for anything but a plain success: `origin-not-allowed`, `user-denied`, `recently-denied` (refused without a dialog because you said no to the same request from the same process a few seconds before; a loop of retries leaves one such record per refusal), `timeout`, `wrong-secret`, `sha1-refused`, `agent-is-read-only`, `ssh-private-key`, `unknown-item`, `ambiguous-item`, `unknown-field`, `field-absent`, `not-asked` (a client read a field on its own, such as the window's next TOTP code, and the gate or a locked vault would have opened a dialog), `config-changed` (a policy edit found the configuration file edited since the agent loaded it), `beyond-item` (a policy edit would loosen what the vault item allows), `invalid-policy`, ... A `lock` always says why: `user` (`chaveiro ssh lock`, `vault lock`, the window's Lock), `expired` (the time to stay unlocked ran out), `idle` (the vault went unused), `screen-lock`, `suspend`, `logout`, `agent-stopped`. One lock is one record: it names the key when it locked one, and no key when it locked several. A lock that found nothing unlocked is not recorded. |
-| `approval` | `none`, `confirm`, `passphrase`, `master-password`, `master-password+code` (a login with a second step), `burst`, `window` (a field read in the agent's own window, where the click was the confirmation) |
+| `approval` | `none`, `confirm`, `passphrase`, `master-password`, `master-password+code` (a login with a second step), `api-key+master-password` (a login with a personal API key), `quick-unlock` (an unlock approved by Windows Hello), `burst`, `window` (a field read in the agent's own window, where the click was the confirmation) |
 | `origin` | `local`, `wsl:<distribution>` (`wsl` from a relay that names none), `unknown`, `forwarded:<host>` |
 
 A `reveal` entry names the item in `subject`, its id in `subject_id` and the field in

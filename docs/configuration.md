@@ -151,6 +151,13 @@ puts the account on the device.
 | `relock_on` | none | Events that lock the vault: `screen-lock`, `suspend`, `logout`. On Windows, `screen-lock` also covers a Remote Desktop disconnect and switching to another user. On macOS, `screen-lock` also covers switching to another user or to the login window; a plain screen lock is seen through an undocumented system notification, so a macOS update could break it. There is no `logout` event on macOS. |
 | `sync_interval` | `30m` | How often an unlocked vault is brought from the server again. At least `1m`. It also syncs after each unlock. |
 | `cli_gate` | `confirm` | What a secret field read by [`chaveiro vault get`](command-line.md#items) requires: `none`, `confirm` (one click in the dialog for each), or `master` (the master password each time). A locked vault asks for the master password whatever the gate. |
+| `quick_unlock_max_age` | `14d` | How long [quick unlock](security.md#quick-unlock) works after the master password was last typed, from `1h` to `90d`. Then the master password is needed again. |
+| `quick_unlock_after_restart` | `true` | Whether quick unlock works right after the agent starts. `false` needs the master password once after each start first. |
+
+Quick unlock itself is turned on with [`chaveiro vault quick-unlock enable`](command-line.md#quick-unlock)
+or the window's toggle, not in this file: it needs the master password and Windows Hello.
+A longer `quick_unlock_max_age`, and `quick_unlock_after_restart` turned on, loosen the
+vault, so a reload that brings either is asked first, like any other loosening.
 
 The vault also locks with `chaveiro vault lock` and when the agent stops. Every lock is
 in the audit log with its reason: `user`, `idle`, or the event.

@@ -75,10 +75,15 @@ pub fn execute(action: AutostartAction, control: &Endpoint) -> Result<String, St
         }
         AutostartAction::Enable => {
             let agent = agent_beside(&executable)?;
-            autostart::enable(&agent).map_err(|error| error.to_string())?;
-            let running =
-                wait_until(START_ATTEMPTS, START_INTERVAL, || Stream::connect(control).is_ok());
-            Ok(render::autostart_enabled(running))
+            match autostart::enable(&agent).map_err(|error| error.to_string())? {
+                autostart::Enabled::AtNextLogin => Ok(render::autostart_enabled_at_next_login()),
+                autostart::Enabled::Now => {
+                    let running = wait_until(START_ATTEMPTS, START_INTERVAL, || {
+                        Stream::connect(control).is_ok()
+                    });
+                    Ok(render::autostart_enabled(running))
+                }
+            }
         }
         AutostartAction::Disable => {
             let removed = autostart::disable().map_err(|error| error.to_string())?;

@@ -72,12 +72,12 @@ jobs:
         run: cargo nextest run -p chaveiro-agent --test sshd --locked --profile ci
         env:
           CHAVEIRO_TEST_SSHD: "1"
-      # Loads a uniquely labelled `/bin/sleep` agent from a scratch plist into the runner's
-      # gui/<uid> session, checks `launchctl print` sees it running, and boots it out. It
-      # never touches ~/Library/LaunchAgents.
-      - name: a scratch LaunchAgent loads into the real launchd
+      # Loads uniquely labelled scratch agents from scratch plists into the runner's
+      # gui/<uid> session, checks `launchctl print` sees them, and boots them out; and asks
+      # launchd about a gui domain with no session. It never touches ~/Library/LaunchAgents.
+      - name: scratch LaunchAgents load into the real launchd
         if: runner.os == 'macOS'
-        run: cargo nextest run -p chaveiro-platform --locked --profile ci -E 'test(a_real_launchd_loads_and_boots_out_a_scratch_agent)' --no-capture
+        run: cargo nextest run -p chaveiro-platform --locked --profile ci -E 'test(/^autostart::launch_agent::tests::a_real_launchd_/)' --no-capture
         env:
           CHAVEIRO_TEST_LAUNCHD: "1"
       # `pmset displaysleepnow` locks the runner's session for real, some of the time. When

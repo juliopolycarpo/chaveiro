@@ -629,6 +629,14 @@ pub fn autostart_enabled(running: bool) -> String {
     }
 }
 
+/// `chaveiro autostart enable` with no login session to start the agent in now, such as
+/// macOS over SSH while nobody is logged in at the screen.
+#[must_use]
+pub fn autostart_enabled_at_next_login() -> String {
+    "The agent is registered and starts at your next login. There is no login session to start it in now.\n"
+        .to_owned()
+}
+
 /// `chaveiro autostart disable`. `was_registered` says whether anything was removed.
 #[must_use]
 pub fn autostart_disabled(was_registered: bool) -> String {
@@ -981,6 +989,10 @@ mod tests {
     fn autostart_changes_say_what_happened() {
         assert_eq!(autostart_enabled(true), "The agent starts at login, and is running now.\n");
         assert!(autostart_enabled(false).contains("has not answered yet"));
+        assert_eq!(
+            autostart_enabled_at_next_login(),
+            "The agent is registered and starts at your next login. There is no login session to start it in now.\n"
+        );
         assert!(autostart_disabled(true).contains("keeps running until `chaveiro stop`"));
         assert_eq!(
             autostart_disabled(false),

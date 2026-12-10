@@ -75,6 +75,16 @@ impl fmt::Display for AutostartState {
     }
 }
 
+/// What [`enable`] achieved.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Enabled {
+    /// The agent starts at login, and was started now unless it already ran.
+    Now,
+    /// The agent starts at the next login, but there was no login session to start it in
+    /// now: macOS over SSH with nobody logged in at the screen.
+    AtNextLogin,
+}
+
 /// Whether the agent starts at login.
 ///
 /// # Errors
@@ -115,11 +125,12 @@ pub fn status() -> io::Result<AutostartState> {
 /// [`io::ErrorKind::InvalidInput`] for a program path the registration cannot hold, the
 /// system's error when it cannot be written or the agent cannot be started, and
 /// [`io::ErrorKind::Unsupported`] on systems other than Linux, macOS and Windows.
-pub fn enable(program: &Path) -> io::Result<()> {
+pub fn enable(program: &Path) -> io::Result<Enabled> {
     #[cfg(target_os = "linux")]
     {
         // A running agent keeps its unlocked keys: it is started only when stopped.
         systemd::install(&agent_service(program), systemd::OnInstall::StartIfStopped)
+            .map(|()| Enabled::Now)
     }
     #[cfg(target_os = "macos")]
     {
@@ -130,7 +141,7 @@ pub fn enable(program: &Path) -> io::Result<()> {
     #[cfg(windows)]
     {
         run_key::RunKey::current_user().enable(program)?;
-        run_key::start_detached(program)
+        run_key::start_detached(program).map(|()| Enabled::Now)
     }
     #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
     {

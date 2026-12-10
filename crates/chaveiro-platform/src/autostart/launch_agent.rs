@@ -19,7 +19,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use super::AutostartState;
+use super::{AutostartState, Enabled};
 
 /// The launchd label of the agent, which also names its property list.
 pub(crate) const AGENT_LABEL: &str = "io.github.juliopolycarpo.chaveiro.agent";
@@ -259,6 +259,37 @@ impl Launchctl for SystemLaunchctl {
 /// Runs `arguments` and fails unless `launchctl` reports success.
 fn run_checked(launchctl: &dyn Launchctl, arguments: &[&str]) -> io::Result<LaunchctlOutput> {
     let output = launchctl.run(arguments)?;
+    failure_unless_success(arguments, output)
+}
+
+/// Whether a failed `launchctl` run says the `gui/<uid>` domain does not exist, which is
+/// the case when the user has no login session at the screen. launchctl's text is not an
+/// API, so this matches only the wordings seen: error 125 from `bootstrap`, and the
+/// domain lookup that `print` and `print-disabled` fail.
+fn says_no_session(output: &LaunchctlOutput) -> bool {
+    !output.success
+        && [&output.stdout, &output.stderr].iter().any(|text| {
+            text.contains("125: Domain does not support specified action")
+                || text.contains("Could not find domain for")
+        })
+}
+
+/// Runs `arguments`; `None` when launchctl says the user has no login session.
+fn run_unless_no_session(
+    launchctl: &dyn Launchctl,
+    arguments: &[&str],
+) -> io::Result<Option<LaunchctlOutput>> {
+    let output = launchctl.run(arguments)?;
+    if says_no_session(&output) {
+        return Ok(None);
+    }
+    failure_unless_success(arguments, output).map(Some)
+}
+
+fn failure_unless_success(
+    arguments: &[&str],
+    output: LaunchctlOutput,
+) -> io::Result<LaunchctlOutput> {
     if output.success {
         return Ok(output);
     }
@@ -352,9 +383,11 @@ impl<L: Launchctl> LaunchAgents<L> {
         Ok(job_state_in_print(&self.launchctl.run(&["print", &self.service_target(label)])?))
     }
 
-    fn is_disabled(&self, label: &str) -> io::Result<bool> {
-        let output = run_checked(&self.launchctl, &["print-disabled", &self.domain])?;
-        Ok(is_disabled_in(&output.stdout, label))
+    /// Whether `launchctl disable` turned `label` off, or `None` when the user has no
+    /// login session to ask.
+    fn is_disabled(&self, label: &str) -> io::Result<Option<bool>> {
+        Ok(run_unless_no_session(&self.launchctl, &["print-disabled", &self.domain])?
+            .map(|output| is_disabled_in(&output.stdout, label)))
     }
 
     /// Whether the agent `label` starts at login, and which program does. A property list
@@ -387,7 +420,9 @@ impl<L: Launchctl> LaunchAgents<L> {
                 ),
             )
         })?;
-        if self.is_disabled(label)? {
+        // With no login session there is no override to read; the file is what the next
+        // login loads.
+        if self.is_disabled(label)? == Some(true) {
             return Ok(AutostartState::NotRegistered);
         }
         Ok(AutostartState::Registered { program })
@@ -404,7 +439,12 @@ impl<L: Launchctl> LaunchAgents<L> {
     ///
     /// A label `launchctl disable` turned off is turned on first. A new property list that
     /// launchd could not load is removed again.
-    pub(crate) fn install(&self, agent: &LaunchAgent) -> io::Result<()> {
+    ///
+    /// With no login session, such as over SSH while nobody is logged in at the screen,
+    /// the property list stays and [`Enabled::AtNextLogin`] says it loads at the next
+    /// login, as a systemd unit enabled without starting would. An override from
+    /// `launchctl disable` cannot be read or cleared then.
+    pub(crate) fn install(&self, agent: &LaunchAgent) -> io::Result<Enabled> {
         let text = agent.plist_text()?;
         let plist_file = self.plist_file(&agent.label)?;
         let existed = plist_file.exists();
@@ -416,10 +456,12 @@ impl<L: Launchctl> LaunchAgents<L> {
         loaded
     }
 
-    fn load(&self, agent: &LaunchAgent, plist_file: &Path) -> io::Result<()> {
+    fn load(&self, agent: &LaunchAgent, plist_file: &Path) -> io::Result<Enabled> {
         let target = self.service_target(&agent.label);
-        if self.is_disabled(&agent.label)? {
-            run_checked(&self.launchctl, &["enable", &target])?;
+        match self.is_disabled(&agent.label)? {
+            None => return Ok(Enabled::AtNextLogin),
+            Some(true) => drop(run_checked(&self.launchctl, &["enable", &target])?),
+            Some(false) => {}
         }
         let plist = plist_file.to_str().ok_or_else(|| {
             invalid_input(format!(
@@ -428,13 +470,16 @@ impl<L: Launchctl> LaunchAgents<L> {
             ))
         })?;
         match self.job_state(&agent.label)? {
-            JobState::Running { .. } => return Ok(()),
+            JobState::Running { .. } => return Ok(Enabled::Now),
             JobState::Stopped => {
                 run_checked(&self.launchctl, &["bootout", &target])?;
             }
             JobState::NotLoaded => {}
         }
-        run_checked(&self.launchctl, &["bootstrap", &self.domain, plist]).map(drop)
+        Ok(match run_unless_no_session(&self.launchctl, &["bootstrap", &self.domain, plist])? {
+            Some(_) => Enabled::Now,
+            None => Enabled::AtNextLogin,
+        })
     }
 
     /// Removes the property list of `label`, so nothing starts it at the next login.
@@ -495,7 +540,8 @@ mod tests {
     /// when `loaded`, showing `state = running` and a `pid` line when `running` and
     /// `state = not running` without one otherwise, or `print_body` in place of both;
     /// `print-disabled` lists the agent as `disabled` when `disabled`; a command listed in
-    /// `failing` fails; `missing` makes every call fail as if the program were not there.
+    /// `failing` fails; a command listed in `without_session` fails as it does with no
+    /// `gui/<uid>` domain; `missing` makes every call fail as if the program were not there.
     #[derive(Default)]
     struct RecordingLaunchctl {
         calls: RefCell<Vec<String>>,
@@ -504,6 +550,7 @@ mod tests {
         print_body: Option<&'static str>,
         disabled: bool,
         failing: &'static [&'static str],
+        without_session: &'static [&'static str],
         missing: bool,
     }
 
@@ -530,6 +577,13 @@ mod tests {
             };
             if self.failing.contains(&command) {
                 return Ok(failure("Bootstrap failed: 5: Input/output error\n"));
+            }
+            if self.without_session.contains(&command) {
+                return Ok(failure(if command == "bootstrap" {
+                    "Bootstrap failed: 125: Domain does not support specified action\n"
+                } else {
+                    "Could not find domain for user gui: 501\n"
+                }));
             }
             let stdout = match command {
                 "print" if !self.loaded => {
@@ -816,7 +870,7 @@ mod tests {
         );
 
         let program = Path::new("/opt/chaveiro/chaveiro-agent");
-        agents.install(&agent_launch_agent(program)).unwrap();
+        assert_eq!(agents.install(&agent_launch_agent(program)).unwrap(), Enabled::Now);
         let plist = scratch.agent_plist();
         assert_eq!(
             launchctl.calls(),
@@ -936,6 +990,54 @@ mod tests {
     }
 
     #[test]
+    fn no_session_is_read_only_from_its_known_wordings() {
+        let failure = |stderr: &str| LaunchctlOutput {
+            success: false,
+            stdout: String::new(),
+            stderr: stderr.to_owned(),
+        };
+        for no_session in [
+            "Bootstrap failed: 125: Domain does not support specified action",
+            "Could not find domain for user gui: 501",
+        ] {
+            assert!(says_no_session(&failure(no_session)), "({no_session:?}): expected no session");
+        }
+        for other in ["Bootstrap failed: 5: Input/output error", "Operation not permitted", ""] {
+            assert!(!says_no_session(&failure(other)), "({other:?}): expected another failure");
+        }
+        let succeeded = LaunchctlOutput {
+            success: true,
+            stdout: "Could not find domain for user gui: 501".to_owned(),
+            stderr: String::new(),
+        };
+        assert!(!says_no_session(&succeeded), "(a successful run): expected no verdict");
+    }
+
+    #[test]
+    fn enable_without_a_session_keeps_the_plist_for_the_next_login() {
+        for without_session in [&["print-disabled", "bootstrap"][..], &["bootstrap"][..]] {
+            let scratch = ScratchLaunchAgentsDirectory::new("no-session");
+            let launchctl = RecordingLaunchctl { without_session, ..Default::default() };
+            let agents = agents(&scratch, &launchctl);
+            let program = Path::new("/opt/a");
+            assert_eq!(
+                agents.install(&agent_launch_agent(program)).unwrap(),
+                Enabled::AtNextLogin,
+                "(enable with {without_session:?} failing for want of a session)"
+            );
+            assert!(
+                scratch.agent_plist().exists(),
+                "(plist after enable without a session, {without_session:?}): expected kept"
+            );
+            assert_eq!(
+                agents.status(AGENT_LABEL).unwrap(),
+                AutostartState::Registered { program: program.to_path_buf() },
+                "(status without a session, {without_session:?})"
+            );
+        }
+    }
+
+    #[test]
     fn missing_launchctl_leaves_no_plist_behind() {
         let scratch = ScratchLaunchAgentsDirectory::new("missing");
         let launchctl = RecordingLaunchctl { missing: true, ..Default::default() };
@@ -1001,6 +1103,49 @@ mod tests {
                  none",
                 scratch.agent_plist().display()
             )
+        );
+    }
+
+    /// Against the real launchd: a `gui/<uid>` domain for a user id with no session reads as
+    /// no session, in the words this launchctl uses. Prints them, so a new wording shows
+    /// in the CI log. Runs only with `CHAVEIRO_TEST_LAUNCHD=1`.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_real_launchd_reports_a_missing_session_in_known_words() {
+        if std::env::var_os("CHAVEIRO_TEST_LAUNCHD").is_none() {
+            eprintln!(
+                "skipped: set CHAVEIRO_TEST_LAUNCHD=1 to ask launchd about a missing session"
+            );
+            return;
+        }
+        let scratch = ScratchLaunchAgentsDirectory::new("no-session");
+        // No such user has a session; nothing is loaded anywhere.
+        let agents =
+            LaunchAgents::new(scratch.directory(), "gui/99999".to_owned(), SystemLaunchctl);
+        let agent = LaunchAgent {
+            label: "io.github.juliopolycarpo.chaveiro.test.no-session".to_owned(),
+            program: PathBuf::from("/usr/bin/true"),
+            arguments: Vec::new(),
+        };
+        let plist = agents.plist_file(&agent.label).unwrap();
+        fs::create_dir_all(scratch.directory()).unwrap();
+        fs::write(&plist, agent.plist_text().unwrap()).unwrap();
+        let plist = plist.to_str().unwrap().to_owned();
+        for arguments in
+            [vec!["print-disabled", "gui/99999"], vec!["bootstrap", "gui/99999", &plist]]
+        {
+            let output = SystemLaunchctl.run(&arguments).unwrap();
+            eprintln!("launchctl {}: {output:?}", arguments.join(" "));
+            assert!(
+                output.success || says_no_session(&output),
+                "(launchctl {}): expected success or a no-session failure | received: {output:?}",
+                arguments.join(" ")
+            );
+        }
+        assert_eq!(
+            agents.install(&agent).unwrap(),
+            Enabled::AtNextLogin,
+            "(install into gui/99999): expected registered for the next login"
         );
     }
 

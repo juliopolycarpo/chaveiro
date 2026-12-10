@@ -225,6 +225,11 @@ export component PromptWindow inherits Window {
     in property <string> hello-fallback-label;
     // The user gave up on Windows Hello for the password field.
     callback use-password();
+    // The button that starts Windows Hello, in a dialog that did not start it as it opened;
+    // empty when there is none. The host empties it once Windows Hello has started.
+    in property <string> hello-offer-label;
+    // The user pressed that button.
+    callback use-hello();
 
     in property <[string]> retention-choices;
     in-out property <int> retention-index;
@@ -291,6 +296,10 @@ export component PromptWindow inherits Window {
     out property <bool> approve-enabled: !root.busy && !root.hello-waiting && root.approvable;
     // Whether the password field is on screen, for the tests.
     out property <bool> secret-entry-shown: root.ask-secret && !root.hello-waiting;
+    // Whether the button that starts Windows Hello is on screen, and answers a click now,
+    // for the tests.
+    out property <bool> hello-offer-shown: root.hello-offer-label != "" && !root.hello-waiting;
+    out property <bool> hello-offer-enabled: root.hello-offer-shown && !root.busy && root.approvable;
     // True when the last line of the list is on screen: the list is scrolled to its end and
     // the bottom of its box is inside the part of the region above the buttons shown. For
     // the tests, from the boxes' places rather than from what `report-list` tells the host.
@@ -356,6 +365,10 @@ export component PromptWindow inherits Window {
     // Whether the approving buttons answer: not while a list that must be read is unread,
     // and not during the hold above. The two compose, and either one alone keeps them off.
     private property <bool> approvable: (!root.must-read-to-end || !root.list-overflows || root.read-to-end) && root.armed;
+    // Set by the button that starts Windows Hello, which lives under an `if` and so cannot
+    // be asked from outside it. Gone with the button, it keeps its last value: read it
+    // only together with `hello-offer-shown`.
+    private property <bool> hello-offer-focused;
     private property <length> line-step: 40px;
     private property <length> page-step: max(root.line-step, min(facts-view.height, upper-view.height) - root.line-step);
 
@@ -425,9 +438,10 @@ export component PromptWindow inherits Window {
             // Enter and Space answer through the focused button, and Enter submits the
             // password field. They do nothing during the hold, and a key held down since
             // before the dialog appeared does not keep repeating into an answer after it.
-            // Space is left alone when there is a password field, where it types a space,
-            // and Enter on the deny button refuses, which is never held.
-            if ((event.text == Key.Return || (event.text == " " && !root.ask-secret))
+            // Space is left alone in the password field, where it types a space, but not
+            // on the button that starts Windows Hello, which it presses. Enter on the deny
+            // button refuses, which is never held.
+            if ((event.text == Key.Return || (event.text == " " && (!root.ask-secret || (root.hello-offer-shown && root.hello-offer-focused))))
                 && (event.repeat || (!root.keys-armed && !deny-button.has-focus))) {
                 return accept;
             }
@@ -689,6 +703,20 @@ export component PromptWindow inherits Window {
 
                     Rectangle {
                         horizontal-stretch: 1;
+                    }
+
+                    // Starting Windows Hello can unlock without another act (face recognition),
+                    // so it is held like the approving buttons: it needs `approvable`, and
+                    // Enter and Space on it are held above.
+                    if root.hello-offer-shown: Button {
+                        text: root.hello-offer-label;
+                        enabled: root.hello-offer-enabled;
+                        changed has-focus => {
+                            root.hello-offer-focused = self.has-focus;
+                        }
+                        clicked => {
+                            root.use-hello();
+                        }
                     }
 
                     if root.burst-label != "": Button {

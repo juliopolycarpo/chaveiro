@@ -105,11 +105,17 @@ fingerprint.
 ## Windows Hello
 
 With [quick unlock](security.md#quick-unlock) on, the master password dialog of an unlock
-opens on "Waiting for Windows Hello…" and starts Windows Hello as its first frame is shown,
-on a thread of its own, with the dialog as the owner of the Windows Hello prompt. Windows
-still draws that prompt in a process of its own and often leaves it behind the dialog
-without the keyboard; the dialog brings it forward, and touches no other window.
+that opens as the active window (see above for when it does) opens on "Waiting for Windows
+Hello…" and starts Windows Hello as its first frame is shown, on a thread of its own, with
+the dialog as the owner of the Windows Hello prompt. Windows still draws that prompt in a
+process of its own and often leaves it behind the dialog without the keyboard; the dialog
+brings it forward, and touches no other window.
 
+- A dialog that opens inactive does not start Windows Hello: with face recognition that
+  would unlock with nobody looking at the dialog, and a PIN typed for it could go to
+  another window. It opens on the password field with a **Use Windows Hello** button next
+  to **Unlock**. The button is held after the window appears like the approving buttons
+  are, and pressing it starts Windows Hello as above.
 - **Use master password**, or Enter, closes the Windows Hello prompt and shows the
   password field. Esc denies, as always.
 - A signature goes to the agent, which unlocks with it. Anything else (cancelled, not set

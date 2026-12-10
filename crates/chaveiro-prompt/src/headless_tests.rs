@@ -10,6 +10,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 
 use super::headless_display::HeadlessDisplay;
+use super::hello_fake::FakeHello;
 use super::*;
 
 fn request_files() -> Vec<PathBuf> {
@@ -41,7 +42,8 @@ const SMALL_SCREEN_WORK_AREA: f32 = 566.0;
 const LONG_LIST_REQUEST: &str = "reload-many-keys.json";
 
 /// Opens the dialog on `file`, no taller than `height_limit`, and draws it once; returns
-/// what went wrong.
+/// what went wrong. An unlock that offers Windows Hello is drawn twice: opened active, on
+/// the waiting line, and opened inactive, on the password field and its button.
 fn render_request(
     display: &HeadlessDisplay,
     file: &Path,
@@ -53,6 +55,26 @@ fn render_request(
         Ok(request) => request,
         Err(error) => return vec![format!("{place}: {error}")],
     };
+    let prompt_view = view::describe(&request);
+    let openings: &[bool] = if prompt_view.offers_hello { &[true, false] } else { &[true] };
+    openings
+        .iter()
+        .flat_map(|&opened_active| {
+            let place = if opened_active { place.clone() } else { format!("{place} inactive") };
+            render_view(display, &prompt_view, &place, name, height_limit, opened_active)
+        })
+        .collect()
+}
+
+/// Draws `prompt_view` once, as [`render_request`] describes.
+fn render_view(
+    display: &HeadlessDisplay,
+    prompt_view: &PromptView,
+    place: &str,
+    name: &str,
+    height_limit: f32,
+    opened_active: bool,
+) -> Vec<String> {
     display.forget_windows();
     let window = match PromptWindow::new() {
         Ok(window) => window,
@@ -60,16 +82,15 @@ fn render_request(
             return vec![format!("{place}: expected the window to open | received: {error}")];
         }
     };
-    let prompt_view = view::describe(&request);
-    dress(&window, &prompt_view, height_limit);
+    dress(&window, prompt_view, height_limit, opened_active);
     if let Err(error) = window.show() {
         return vec![format!("{place}: expected the window shown | received: {error}")];
     }
     window.invoke_report_list();
     let (width, height) =
         (whole_pixels(window.get_natural_width()), whole_pixels(window.get_natural_height()));
-    let place = format!("(request {name}, limit {height_limit} px, {width} x {height} px)");
-    let mut failures = controls_in_view(&window, &prompt_view, &place);
+    let place = format!("{place} {width} x {height} px");
+    let mut failures = controls_in_view(&window, prompt_view, &place);
     // Above the floor every example fits with only its list scrolling: the region above the
     // buttons scrolls on screens shorter than any common one, and cuts the list box when it
     // does.
@@ -141,22 +162,38 @@ fn controls_in_view(window: &PromptWindow, prompt_view: &PromptView, place: &str
     failures
 }
 
-/// Opens the dialog on the example request `name` at `height_limit`, draws it once at the
-/// size it takes, and ends the hold, so that only the reading gate can keep the approve
-/// button off.
+/// Opens the dialog on the example request `name` at `height_limit`, as the active window,
+/// draws it once at the size it takes, and ends the hold, so that only the reading gate can
+/// keep the approve button off.
 fn open_armed(
     display: &HeadlessDisplay,
     name: &str,
     height_limit: f32,
 ) -> Result<(PromptWindow, PromptView), String> {
-    let place = format!("(request {name}, limit {height_limit} px)");
+    open_armed_as(display, name, height_limit, true)
+        .map(|(window, prompt_view, _)| (window, prompt_view))
+}
+
+/// The example request `name`, from the `requests` folder.
+fn example_request(name: &str) -> Result<PromptRequest, String> {
     let file = Path::new(env!("CARGO_MANIFEST_DIR")).join("requests").join(name);
-    let request = read_request(Some(&file)).map_err(|error| format!("{place}: {error}"))?;
+    read_request(Some(&file)).map_err(|error| format!("(request {name}): {error}"))
+}
+
+/// Like [`open_armed`], opened active or not (`opened_active`); also returns the request.
+fn open_armed_as(
+    display: &HeadlessDisplay,
+    name: &str,
+    height_limit: f32,
+    opened_active: bool,
+) -> Result<(PromptWindow, PromptView, PromptRequest), String> {
+    let place = format!("(request {name}, limit {height_limit} px)");
+    let request = example_request(name)?;
     display.forget_windows();
     let window = PromptWindow::new()
         .map_err(|error| format!("{place}: expected the window to open | received: {error}"))?;
     let prompt_view = view::describe(&request);
-    dress(&window, &prompt_view, height_limit);
+    dress(&window, &prompt_view, height_limit, opened_active);
     window
         .show()
         .map_err(|error| format!("{place}: expected the window shown | received: {error}"))?;
@@ -164,7 +201,7 @@ fn open_armed(
     redraw(display, &window)?;
     window.set_armed(true);
     window.set_keys_armed(true);
-    Ok((window, prompt_view))
+    Ok((window, prompt_view, request))
 }
 
 /// Draws `window` again at the size it takes, so that its layout follows what changed.
@@ -405,13 +442,149 @@ fn turning_quick_unlock_on_opens_on_the_password_field() {
     let name = "vault-enable-quick-unlock.json";
     let (window, prompt_view) = open_armed(&display, name, view::dialog_height_limit(None))
         .unwrap_or_else(|error| panic!("{error}"));
-    assert!(!prompt_view.opens_on_hello);
-    let state = (window.get_hello_waiting(), window.get_secret_entry_shown());
-    assert_eq!(state, (false, true), "(request {name}): (waiting, field) as it opens");
+    assert!(!prompt_view.offers_hello);
+    assert!(!prompt_view.opens_on_hello(true) && !prompt_view.offers_hello_button(false));
+    let state = (
+        window.get_hello_waiting(),
+        window.get_secret_entry_shown(),
+        window.get_hello_offer_shown(),
+    );
+    assert_eq!(
+        state,
+        (false, true, false),
+        "(request {name}): (waiting, field, button) as it opens"
+    );
     assert!(
         window.get_warning().contains("Windows PIN also unlocks the vault"),
         "(request {name}): expected the warning | received: {}",
         window.get_warning()
+    );
+}
+
+/// Waits up to five seconds for `condition`, which a Windows Hello thread makes true.
+fn wait_for(condition: impl Fn() -> bool) -> bool {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !condition() {
+        if Instant::now() > deadline {
+            return false;
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+    true
+}
+
+/// A moment at which the hold of a window shown then is over.
+fn hold_over() -> Instant {
+    Instant::now().checked_sub(grace::HOLD).unwrap_or_else(Instant::now)
+}
+
+/// The dialog for the example `name`, opened active or not, connected to its window, with
+/// `hello` as Windows Hello and its hold starting at `shown_at`, past its first turn of the
+/// event loop. Answers are dropped.
+fn open_dialog(
+    display: &HeadlessDisplay,
+    name: &str,
+    opened_active: bool,
+    hello: &FakeHello,
+    shown_at: Instant,
+) -> (PromptWindow, PromptView, Arc<Dialog>) {
+    let (window, prompt_view, request) =
+        open_armed_as(display, name, view::dialog_height_limit(None), opened_active)
+            .unwrap_or_else(|error| panic!("{error}"));
+    let dialog = Dialog::new(
+        &window,
+        &request,
+        &prompt_view,
+        Session::new(&request, Box::new(io::sink()), true),
+        Arc::new(hello.clone()),
+        shown_at,
+        opened_active,
+    );
+    connect(&window, &dialog);
+    dialog.opened();
+    (window, prompt_view, dialog)
+}
+
+/// The credential of the example `name`'s check.
+fn credential_of(name: &str) -> String {
+    let request = example_request(name).unwrap_or_else(|error| panic!("{error}"));
+    request.quick_unlock.map(|check| check.credential).unwrap_or_default()
+}
+
+/// An unlock whose dialog opened inactive does not start Windows Hello: with face
+/// recognition that would unlock with no deliberate act. It opens on the password field
+/// with a "Use Windows Hello" button, held like the approving buttons; pressing it shows
+/// the waiting line and starts the check.
+#[test]
+fn an_unlock_opened_inactive_starts_windows_hello_only_from_its_button() {
+    let display = HeadlessDisplay::install().unwrap_or_else(|error| panic!("{error}"));
+    let name = "vault-quick-unlock.json";
+    let place = format!("(request {name}, opened inactive)");
+    let hello = FakeHello::with_key(&credential_of(name));
+
+    // Pressed during the hold: the window disables the button, and a press that gets past
+    // it is dropped.
+    let (window, prompt_view, _held) = open_dialog(&display, name, false, &hello, Instant::now());
+    window.set_armed(false);
+    assert!(!window.get_hello_offer_enabled(), "{place} during the hold: expected the button off");
+    window.invoke_use_hello();
+    let state = (window.get_hello_waiting(), window.get_hello_offer_shown(), hello.counts());
+    assert_eq!(
+        state,
+        (false, true, (0, 0)),
+        "{place} pressed during the hold: (waiting, button, (signatures, keys made))"
+    );
+
+    let (window, prompt_view_armed, _dialog) =
+        open_dialog(&display, name, false, &hello, hold_over());
+    assert_eq!(prompt_view, prompt_view_armed);
+    let opened = (
+        window.get_hello_waiting(),
+        window.get_secret_entry_shown(),
+        window.get_hello_offer_shown(),
+        window.get_hello_offer_enabled(),
+        window.get_keys_line_text().to_string(),
+    );
+    let expected = (false, true, true, true, prompt_view.keyboard_hint(false));
+    assert_eq!(opened, expected, "{place} as it opens: (waiting, field, button, button on, line)");
+    // A check starts on the window's first turn, which `open_dialog` ran: its thread asks
+    // for a signature within milliseconds.
+    thread::sleep(Duration::from_millis(100));
+    assert_eq!(hello.counts(), (0, 0), "{place} as it opens: expected no signature asked for");
+
+    window.invoke_use_hello();
+    redraw(&display, &window).unwrap_or_else(|error| panic!("{error}"));
+    let pressed = (
+        window.get_hello_waiting(),
+        window.get_secret_entry_shown(),
+        window.get_hello_offer_shown(),
+        window.get_keys_line_text().to_string(),
+    );
+    let expected = (true, false, false, prompt_view.hello_keyboard_hint());
+    assert_eq!(pressed, expected, "{place} after the button: (waiting, field, button, line)");
+    assert!(
+        wait_for(|| hello.counts() == (1, 0)),
+        "{place} after the button: expected one signature asked for | received: {:?}",
+        hello.counts()
+    );
+    let logged = display.take_log();
+    assert!(logged.is_empty(), "{place}: expected Slint to log nothing | received: {logged:?}");
+}
+
+/// An unlock whose dialog opened active starts Windows Hello on its first turn, and offers
+/// no button for it.
+#[test]
+fn an_unlock_opened_active_starts_windows_hello_at_once() {
+    let display = HeadlessDisplay::install().unwrap_or_else(|error| panic!("{error}"));
+    let name = "vault-quick-unlock.json";
+    let hello = FakeHello::with_key(&credential_of(name));
+    let (window, _, _dialog) = open_dialog(&display, name, true, &hello, Instant::now());
+    let opened = (window.get_hello_waiting(), window.get_hello_offer_shown());
+    assert_eq!(opened, (true, false), "(request {name}, opened active): (waiting, button)");
+    assert!(
+        wait_for(|| hello.counts() == (1, 0)),
+        "(request {name}, opened active): expected one signature asked for | received: {:?}",
+        hello.counts()
     );
 }
 
@@ -435,7 +608,7 @@ fn natural_height_of(
         .map_err(|error| format!("expected the window to open | received: {error}"))?;
     // No home folder: the line reads the same on every machine that runs the tests.
     let prompt_view = view::describe_for_home(request, None);
-    dress(&window, &prompt_view, height_limit);
+    dress(&window, &prompt_view, height_limit, true);
     window.show().map_err(|error| format!("expected the window shown | received: {error}"))?;
     window.invoke_report_list();
     redraw(display, &window)?;

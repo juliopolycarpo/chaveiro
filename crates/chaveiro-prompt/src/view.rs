@@ -73,9 +73,9 @@ pub struct PromptView {
     pub decline_label: &'static str,
     /// Text of the "allow this process for a while" button, when the request offers it.
     pub burst_label: Option<String>,
-    /// True when the dialog opens on Windows Hello, with the password field behind a
-    /// button: an unlock that carries a quick unlock check.
-    pub opens_on_hello: bool,
+    /// True when the dialog offers Windows Hello in place of the password: an unlock that
+    /// carries a quick unlock check. See [`PromptView::opens_on_hello`] for when it starts.
+    pub offers_hello: bool,
 }
 
 impl PromptView {
@@ -111,6 +111,24 @@ impl PromptView {
     #[must_use]
     pub fn starts_on_list(&self, list_scrolls: bool, region_scrolls: bool) -> bool {
         list_scrolls && !region_scrolls && self.must_read_to_end() && self.secret_label.is_none()
+    }
+
+    /// True when the dialog opens on Windows Hello and starts it at once, with the password
+    /// field behind a button. Only in a window that opened active (`opened_active`): with
+    /// face recognition, starting it in a window the user is not looking at would unlock
+    /// with no deliberate act, and a PIN typed for it could land in another program. A
+    /// window opened inactive starts on the password field and offers Windows Hello on a
+    /// button instead.
+    #[must_use]
+    pub fn opens_on_hello(&self, opened_active: bool) -> bool {
+        self.offers_hello && opened_active
+    }
+
+    /// True when the dialog shows the button that starts Windows Hello: it offers it, and
+    /// did not start it as it opened.
+    #[must_use]
+    pub fn offers_hello_button(&self, opened_active: bool) -> bool {
+        self.offers_hello && !opened_active
     }
 
     /// The muted line under the buttons while Windows Hello is up: Enter presses the button
@@ -313,7 +331,7 @@ pub fn describe_for_home(request: &PromptRequest, home: Option<&str>) -> PromptV
             Action::EnableQuickUnlock { .. } => "Turn on",
         },
         decline_label: decline_label(&request.action),
-        opens_on_hello: request
+        offers_hello: request
             .quick_unlock
             .as_ref()
             .is_some_and(|check| check.mode == chaveiro_prompt_proto::QuickUnlockMode::Unlock),
@@ -1387,11 +1405,12 @@ mod tests {
         let expected = chaveiro_core::quick_unlock::warning(Duration::from_secs(14 * 86_400), true);
         assert_eq!(view.warning, expected.join(" "));
         assert!(view.warning.contains("after 14 days"), "(warning): received {}", view.warning);
-        assert!(!view.opens_on_hello, "(turning it on): expected the password field first");
+        assert!(!view.offers_hello, "(turning it on): expected the password field first");
+        assert!(!view.opens_on_hello(true) && !view.offers_hello_button(false));
     }
 
     #[test]
-    fn an_unlock_with_a_quick_unlock_check_opens_on_windows_hello() {
+    fn an_unlock_with_a_quick_unlock_check_opens_on_windows_hello_only_when_active() {
         let check = chaveiro_prompt_proto::QuickUnlock {
             mode: chaveiro_prompt_proto::QuickUnlockMode::Unlock,
             credential: "chaveiro-quick-unlock-0123456789abcdef".into(),
@@ -1407,11 +1426,16 @@ mod tests {
             ..vault_write_request(Ask::MasterPassword, Action::Unlock)
         };
         let view = describe(&request);
-        assert!(view.opens_on_hello);
+        assert!(view.offers_hello);
+        let active = (view.opens_on_hello(true), view.offers_hello_button(true));
+        assert_eq!(active, (true, false), "(opened active): expected (starts at once, button)");
+        let inactive = (view.opens_on_hello(false), view.offers_hello_button(false));
+        assert_eq!(inactive, (false, true), "(opened inactive): expected (starts at once, button)");
         assert_eq!((view.headline.as_str(), view.approve_label), ("Unlock the vault?", "Unlock"));
         assert_eq!(view.hello_keyboard_hint(), "Enter to use the master password · Esc to cancel");
         let plain = describe(&PromptRequest { quick_unlock: None, ..request });
-        assert!(!plain.opens_on_hello);
+        assert!(!plain.offers_hello);
+        assert!(!plain.opens_on_hello(true) && !plain.offers_hello_button(false));
     }
 
     #[test]

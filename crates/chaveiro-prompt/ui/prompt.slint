@@ -220,7 +220,8 @@ export component PromptWindow inherits Window {
     in property <bool> busy;
     // True while Windows Hello is up: the password field gives way to hello-status and
     // hello-cancel-hint, which says how to leave Windows Hello. Deny, Escape and closing
-    // the window wait for it, and set hello-cancel-stressed instead.
+    // the window wait for it: the host keeps the refusal, says so in hello-cancel-hint and
+    // sets hello-cancel-stressed.
     in property <bool> hello-waiting;
     in property <string> hello-status;
     in property <string> hello-cancel-hint;

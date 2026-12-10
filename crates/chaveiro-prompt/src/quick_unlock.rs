@@ -17,12 +17,19 @@ use chaveiro_prompt_proto::{QuickUnlock, QuickUnlockAnswer, QuickUnlockMode, Sec
 pub const WAITING: &str = "Waiting for Windows Hello\u{2026}";
 
 /// The line under [`WAITING`] in an unlock. The dialog cannot close Windows Hello's prompt
-/// for sure (issue 92), so the user does it, and the password field follows.
-pub const CANCEL_FOR_PASSWORD: &str = "Cancel Windows Hello to type the master password instead";
+/// for sure (issue 92), so the user does it, and the password field follows. It names the
+/// prompt's own Cancel button: the dialog's deny button says "Cancel" too.
+pub const CANCEL_FOR_PASSWORD: &str =
+    "Close the Windows Hello prompt (its Cancel button) to type the master password";
 
 /// The line under [`WAITING`] while turning quick unlock on, where the password is typed
 /// already.
-pub const CANCEL_TO_GO_BACK: &str = "Cancel Windows Hello to go back to the password";
+pub const CANCEL_TO_GO_BACK: &str =
+    "Close the Windows Hello prompt (its Cancel button) to go back to the password";
+
+/// The line under [`WAITING`] once the user refused while Windows Hello is up: the dialog
+/// refuses as soon as the prompt is gone, whatever Windows Hello answers.
+pub const REFUSED_WAITING: &str = "Refused. Close the Windows Hello prompt to finish.";
 
 /// The button that starts Windows Hello in a dialog that opened inactive.
 pub const USE_HELLO: &str = "Use Windows Hello";
@@ -268,9 +275,9 @@ mod tests {
     fn an_unlock_signs_with_the_key_there_is_over_the_dialog() {
         let hello = FakeHello::with_key(CREDENTIAL);
         let answer = run(&hello, &check(QuickUnlockMode::Unlock), Some(42), &HelloCancel::new());
-        assert_eq!(signature_of(&answer).len(), 256);
-        assert_eq!(hello.counts(), (1, 0));
-        assert_eq!(hello.windows(), [Some(42)]);
+        assert_eq!(signature_of(&answer).len(), 256, "(signature): expected 256 bytes");
+        assert_eq!(hello.counts(), (1, 0), "(unlock): expected (signatures, keys made)");
+        assert_eq!(hello.windows(), [Some(42)], "(unlock): expected it signed over the dialog");
     }
 
     #[test]
@@ -281,9 +288,10 @@ mod tests {
             answer,
             QuickUnlockAnswer::CredentialGone {
                 reason: "the Windows Hello credential is gone".into()
-            }
+            },
+            "(unlock without a key): answer"
         );
-        assert_eq!(hello.counts(), (0, 0));
+        assert_eq!(hello.counts(), (0, 0), "(unlock without a key): expected nothing asked");
     }
 
     #[test]
@@ -296,7 +304,10 @@ mod tests {
 
         let kept = FakeHello::with_key(CREDENTIAL);
         let again = run(&kept, &check(QuickUnlockMode::Enrol), None, &HelloCancel::new());
-        assert!(matches!(again, QuickUnlockAnswer::Signed { .. }));
+        assert!(
+            matches!(again, QuickUnlockAnswer::Signed { .. }),
+            "(key there): expected a signature | received: {again:?}"
+        );
         assert_eq!(kept.counts(), (2, 0), "(key there): expected it kept, not replaced");
     }
 
@@ -311,7 +322,8 @@ mod tests {
                 reason: "(Windows Hello signatures): expected the same signature twice | \
                          received: two different ones"
                     .into()
-            }
+            },
+            "(unstable key): answer"
         );
     }
 
@@ -343,8 +355,8 @@ mod tests {
         let cancel = HelloCancel::new();
         cancel.cancel();
         let answer = run(&hello, &check(QuickUnlockMode::Enrol), None, &cancel);
-        assert_eq!(answer, QuickUnlockAnswer::Cancelled);
-        assert_eq!(hello.counts(), (0, 0));
+        assert_eq!(answer, QuickUnlockAnswer::Cancelled, "(cancelled check): answer");
+        assert_eq!(hello.counts(), (0, 0), "(cancelled check): expected nothing asked");
     }
 
     #[test]
@@ -362,8 +374,12 @@ mod tests {
         assert_eq!(hello.cancelled_while_held(), 0, "(held signature): expected it waiting");
         cancel.cancel();
         let answer = running.join().unwrap_or_else(|_| panic!("(check thread): panicked"));
-        assert_eq!(answer, QuickUnlockAnswer::Cancelled);
-        assert_eq!(hello.cancelled_while_held(), 1);
+        assert_eq!(answer, QuickUnlockAnswer::Cancelled, "(cancelled held signature): answer");
+        assert_eq!(
+            hello.cancelled_while_held(),
+            1,
+            "(cancelled held signature): expected it counted once as cancelled while held"
+        );
     }
 
     #[test]
@@ -408,7 +424,8 @@ mod tests {
                 reason: "(credential): expected a name starting chaveiro-quick-unlock- | \
                          received: \"someone-elses-key\""
                     .into()
-            }
+            },
+            "(foreign credential): answer"
         );
         let garbled =
             QuickUnlock { challenge: "not base64!".into(), ..check(QuickUnlockMode::Unlock) };
@@ -417,30 +434,42 @@ mod tests {
             matches!(&answer, QuickUnlockAnswer::Failed { reason } if reason.starts_with("(challenge): expected standard base64")),
             "(garbled challenge): received {answer:?}"
         );
-        assert_eq!(hello.counts(), (0, 0));
+        assert_eq!(hello.counts(), (0, 0), "(refused requests): expected nothing asked");
     }
 
     #[test]
     fn a_run_given_up_on_or_replaced_changes_nothing_and_a_signature_is_kept() {
         let mut checks = Checks::new();
-        assert_eq!(checks.kept(), None);
+        assert_eq!(checks.kept(), None, "(no run): expected no signature kept");
         let (first, first_cancel) = checks.start();
         checks.abandon();
-        assert!(first_cancel.is_cancelled(), "(abandoned run): expected its prompt closed");
-        assert_eq!(checks.finished(first, QuickUnlockAnswer::Cancelled), None);
+        assert!(first_cancel.is_cancelled(), "(abandoned run): expected its call cancelled");
+        assert_eq!(
+            checks.finished(first, QuickUnlockAnswer::Cancelled),
+            None,
+            "(abandoned run): expected its result dropped"
+        );
 
         let (second, second_cancel) = checks.start();
         let (third, _) = checks.start();
-        assert!(second_cancel.is_cancelled(), "(replaced run): expected its prompt closed");
+        assert!(second_cancel.is_cancelled(), "(replaced run): expected its call cancelled");
         let signed = QuickUnlockAnswer::Signed { signature: Secret::new("c2lnbmVk".into()) };
         assert_eq!(checks.finished(second, signed.clone()), None, "(replaced run)");
-        assert_eq!(checks.kept(), None);
+        assert_eq!(checks.kept(), None, "(replaced run's signature): expected it not kept");
 
-        assert_eq!(checks.finished(third, signed.clone()), Some(signed.clone()));
-        assert_eq!(checks.kept(), Some(signed));
+        assert_eq!(
+            checks.finished(third, signed.clone()),
+            Some(signed.clone()),
+            "(current run): expected its signature sent"
+        );
+        assert_eq!(checks.kept(), Some(signed), "(current run): expected its signature kept");
         let (fourth, _) = checks.start();
         let failed = QuickUnlockAnswer::Failed { reason: "no camera".into() };
-        assert_eq!(checks.finished(fourth, failed.clone()), Some(failed));
+        assert_eq!(
+            checks.finished(fourth, failed.clone()),
+            Some(failed),
+            "(failed run): expected its failure sent"
+        );
         assert!(checks.kept().is_some(), "(failed run): expected the earlier signature kept");
     }
 
@@ -455,16 +484,25 @@ mod tests {
             checks.pending(),
             "(abandoned run): expected it pending, as Windows may leave its prompt up"
         );
-        assert_eq!(checks.finished(first, QuickUnlockAnswer::Cancelled), None);
+        assert_eq!(
+            checks.finished(first, QuickUnlockAnswer::Cancelled),
+            None,
+            "(abandoned run returned): expected its result dropped"
+        );
         assert!(!checks.pending(), "(abandoned run returned): expected nothing pending");
 
         let (replaced, _) = checks.start();
         let (current, _) = checks.start();
-        assert_eq!(checks.finished(replaced, QuickUnlockAnswer::Cancelled), None);
+        assert_eq!(
+            checks.finished(replaced, QuickUnlockAnswer::Cancelled),
+            None,
+            "(replaced run returned): expected its result dropped"
+        );
         assert!(checks.pending(), "(replaced run returned): expected the current one pending");
         assert_eq!(
             checks.finished(current, QuickUnlockAnswer::Cancelled),
-            Some(QuickUnlockAnswer::Cancelled)
+            Some(QuickUnlockAnswer::Cancelled),
+            "(current run returned): expected its result sent"
         );
         assert!(!checks.pending(), "(current run returned): expected nothing pending");
     }
@@ -472,6 +510,6 @@ mod tests {
     #[test]
     fn the_signature_travels_as_padded_base64() {
         let secret = encode(&SecretBytes::new(vec![0xff, 0x00]));
-        assert_eq!(secret.expose(), "/wA=");
+        assert_eq!(secret.expose(), "/wA=", "(signature ff 00): expected padded base64");
     }
 }

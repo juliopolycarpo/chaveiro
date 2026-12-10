@@ -58,17 +58,23 @@ impl Deadline {
         self.ends_at = self.ends_at.max(now + AFTER_HELLO).min(self.latest);
     }
 
-    /// The time left at `now`, `None` while Windows Hello holds it.
+    /// The time left at `now`: to the timeout, or while Windows Hello holds it, to the
+    /// latest moment the daemon waits for.
     #[must_use]
-    pub fn left(&self, now: Instant) -> Option<Duration> {
-        (!self.held).then(|| self.ends_at.saturating_duration_since(now))
+    pub fn left(&self, now: Instant) -> Duration {
+        self.end().saturating_duration_since(now)
     }
 
     /// True once the dialog is to end at `now`: its time is up and nothing holds it, or
     /// even a hold has reached the latest moment.
     #[must_use]
     pub fn is_over(&self, now: Instant) -> bool {
-        now >= if self.held { self.latest } else { self.ends_at }
+        now >= self.end()
+    }
+
+    /// When the dialog ends as things stand.
+    fn end(&self) -> Instant {
+        if self.held { self.latest } else { self.ends_at }
     }
 }
 
@@ -84,10 +90,14 @@ mod tests {
         let received = Instant::now();
         let deadline = Deadline::new(received, TIMEOUT, true);
         let just_before = received + TIMEOUT - Duration::from_millis(1);
-        assert_eq!(deadline.left(received), Some(TIMEOUT));
+        assert_eq!(deadline.left(received), TIMEOUT, "(as received): expected the whole timeout");
         assert!(!deadline.is_over(just_before), "(1 ms before the timeout): expected time left");
         assert!(deadline.is_over(received + TIMEOUT), "(at the timeout): expected it over");
-        assert_eq!(deadline.left(received + TIMEOUT + TIMEOUT), Some(Duration::ZERO));
+        assert_eq!(
+            deadline.left(received + TIMEOUT + TIMEOUT),
+            Duration::ZERO,
+            "(long past the timeout): expected nothing left, not an underflow"
+        );
     }
 
     #[test]
@@ -95,7 +105,11 @@ mod tests {
         let received = Instant::now();
         let mut deadline = Deadline::new(received, TIMEOUT, true);
         deadline.hold();
-        assert_eq!(deadline.left(received), None, "(held): expected no count shown");
+        assert_eq!(
+            deadline.left(received),
+            TIMEOUT + EXTRA,
+            "(held): expected the time to the latest moment the daemon waits for"
+        );
         assert!(
             !deadline.is_over(received + TIMEOUT + Duration::from_secs(60)),
             "(held past the timeout): expected the dialog still waiting"
@@ -121,7 +135,8 @@ mod tests {
         early.release(received + Duration::from_secs(5));
         assert_eq!(
             early.left(received + Duration::from_secs(5)),
-            Some(TIMEOUT - Duration::from_secs(5))
+            TIMEOUT - Duration::from_secs(5),
+            "(released 5 s in): expected the time that was left"
         );
 
         // After the timeout: a fresh grace.
@@ -129,15 +144,22 @@ mod tests {
         late.hold();
         let returned = received + TIMEOUT + Duration::from_secs(20);
         late.release(returned);
-        assert_eq!(late.left(returned), Some(AFTER_HELLO));
-        assert!(!late.is_over(returned + AFTER_HELLO - Duration::from_millis(1)));
-        assert!(late.is_over(returned + AFTER_HELLO));
+        assert_eq!(late.left(returned), AFTER_HELLO, "(released after the timeout)");
+        assert!(
+            !late.is_over(returned + AFTER_HELLO - Duration::from_millis(1)),
+            "(1 ms before the grace ends): expected time left"
+        );
+        assert!(late.is_over(returned + AFTER_HELLO), "(at the end of the grace): expected over");
 
         // Near the latest moment: only what the daemon still waits for.
         let mut last = Deadline::new(received, TIMEOUT, true);
         last.hold();
         let returned = received + TIMEOUT + EXTRA - Duration::from_secs(10);
         last.release(returned);
-        assert_eq!(last.left(returned), Some(Duration::from_secs(10)));
+        assert_eq!(
+            last.left(returned),
+            Duration::from_secs(10),
+            "(released 10 s before the latest moment): expected only those 10 s"
+        );
     }
 }

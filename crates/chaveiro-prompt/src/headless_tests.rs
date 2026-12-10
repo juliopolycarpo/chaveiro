@@ -442,6 +442,74 @@ fn an_unlock_with_windows_hello_opens_on_it_with_the_line_to_cancel_it() {
     assert!(logged.is_empty(), "{place}: expected Slint to log nothing | received: {logged:?}");
 }
 
+/// Each line under Windows Hello's waiting one, standing out as it does once the user tried
+/// to leave, keeps the buttons inside the window at every height limit, in an unlock and
+/// while turning quick unlock on. Above the floor, nothing but the list scrolls for it.
+#[test]
+fn the_windows_hello_lines_fit_when_they_stand_out() {
+    let display = HeadlessDisplay::install().unwrap_or_else(|error| panic!("{error}"));
+    let limits = [
+        view::dialog_height_limit(None),
+        view::dialog_height_limit(Some(SMALL_SCREEN_WORK_AREA)),
+        view::dialog_height_limit(Some(0.0)),
+    ];
+    let modes = [
+        ("vault-quick-unlock.json", quick_unlock::CANCEL_FOR_PASSWORD),
+        ("vault-enable-quick-unlock.json", quick_unlock::CANCEL_TO_GO_BACK),
+    ];
+    let mut failures = Vec::new();
+    for (name, first_line) in modes {
+        for line in [first_line, quick_unlock::REFUSED_WAITING] {
+            for limit in limits {
+                let place = format!("(request {name}, limit {limit} px, line {line:?})");
+                let (window, _, _) = match open_armed_as(&display, name, limit, true) {
+                    Ok(opened) => opened,
+                    Err(error) => {
+                        failures.push(error);
+                        continue;
+                    }
+                };
+                window.set_hello_status(quick_unlock::WAITING.into());
+                window.set_hello_cancel_hint(line.into());
+                window.set_hello_cancel_stressed(true);
+                window.set_hello_waiting(true);
+                window.set_keys_hint(SharedString::new());
+                let (width, height) = (
+                    whole_pixels(window.get_natural_width()),
+                    whole_pixels(window.get_natural_height()),
+                );
+                match display.render(width, height) {
+                    Ok(frame) if frame.foreground_pixels == 0 => failures.push(format!(
+                        "{place}: expected a frame with something drawn | received: a blank frame"
+                    )),
+                    Ok(_) => {}
+                    Err(error) => failures.push(format!("{place}: {error}")),
+                }
+                let (bottom, natural) = (window.get_controls_bottom(), window.get_natural_height());
+                if bottom > natural + 0.5 {
+                    failures.push(format!(
+                        "{place}: expected the buttons inside the window height {natural} px | \
+                         received: they end at {bottom} px"
+                    ));
+                }
+                if limit > view::dialog_height_limit(Some(0.0)) && window.get_upper_scrolls() {
+                    failures.push(format!(
+                        "{place}: expected nothing above the buttons to scroll | received: it \
+                         scrolls by {} px",
+                        window.get_upper_overflow()
+                    ));
+                }
+                for message in display.take_log() {
+                    failures.push(format!(
+                        "{place}: expected Slint to log nothing | received: {message}"
+                    ));
+                }
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{} failures:\n{}", failures.len(), failures.join("\n"));
+}
+
 /// Turning quick unlock on opens on the password field, with the warning, and no
 /// Windows Hello line until the password is typed.
 #[test]
@@ -542,6 +610,30 @@ impl Write for RecordedAnswers {
     }
 }
 
+/// The dialog's view of whether a Windows Hello prompt is on screen, for the tests: on
+/// screen until the test says the user closed it.
+#[derive(Clone)]
+struct FakePromptOnScreen(Arc<std::sync::atomic::AtomicBool>);
+
+impl Default for FakePromptOnScreen {
+    fn default() -> Self {
+        Self(Arc::new(std::sync::atomic::AtomicBool::new(true)))
+    }
+}
+
+impl FakePromptOnScreen {
+    /// What the dialog asks.
+    fn lookup(&self) -> PromptLookup {
+        let shown = Arc::clone(&self.0);
+        Arc::new(move || shown.load(std::sync::atomic::Ordering::SeqCst))
+    }
+
+    /// The prompt is gone from the screen, while its call has not returned.
+    fn close(&self) {
+        self.0.store(false, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
 /// A dialog under test and what the tests watch it through.
 struct OpenDialog {
     window: PromptWindow,
@@ -549,6 +641,7 @@ struct OpenDialog {
     dialog: Arc<Dialog>,
     events: QueuedEventLoop,
     answers: RecordedAnswers,
+    prompt: FakePromptOnScreen,
     /// When its time is up, unless Windows Hello holds it.
     times_out_at: Instant,
 }
@@ -567,20 +660,26 @@ fn open_dialog(
         open_armed_as(display, name, view::dialog_height_limit(None), opened_active)
             .unwrap_or_else(|error| panic!("{error}"));
     let (events, answers) = (QueuedEventLoop::default(), RecordedAnswers::default());
+    let prompt = FakePromptOnScreen::default();
     let timeout = Duration::from_millis(request.timeout_ms);
     let dialog = Dialog::new(
         &window,
         &request,
         &prompt_view,
         Session::new(&request, Box::new(answers.clone()), true),
-        HelloSetup { system: Arc::new(hello.clone()), to_event_loop: events.handle() },
+        HelloSetup {
+            system: Arc::new(hello.clone()),
+            to_event_loop: events.handle(),
+            prompt_on_screen: prompt.lookup(),
+        },
         shown_at,
         Deadline::new(shown_at, timeout, request.quick_unlock.is_some()),
         opened_active,
     );
     connect(&window, &dialog);
     dialog.opened();
-    OpenDialog { window, prompt_view, dialog, events, answers, times_out_at: shown_at + timeout }
+    let times_out_at = shown_at + timeout;
+    OpenDialog { window, prompt_view, dialog, events, answers, prompt, times_out_at }
 }
 
 /// The credential of the example `name`'s check.
@@ -760,92 +859,65 @@ fn hello_state(opened: &OpenDialog) -> (bool, bool, bool, usize) {
     )
 }
 
+/// The ways the user refuses: the deny button, Escape, and closing the window.
+fn refusals() -> [(&'static str, Ending); 3] {
+    [
+        ("the deny button", |opened| opened.window.invoke_deny()),
+        ("Escape", |opened| press(&opened.window, slint::platform::Key::Escape).unwrap()),
+        ("closing the window", |opened| request_close(&opened.window)),
+    ]
+}
+
+/// The decisions a dialog sent, and whether any answer carried a Windows Hello result.
+fn decisions_sent(opened: &OpenDialog) -> (Vec<Decision>, bool) {
+    let sent = opened.answers.responses();
+    let decisions = sent.iter().map(|response| response.decision).collect();
+    (decisions, sent.iter().any(|response| response.quick_unlock.is_some()))
+}
+
 /// While Windows Hello is up, the dialog does not end on the user's say or on its own time:
-/// it cannot be sure to close Windows Hello's prompt (issue 92). Deny, Escape and closing the
-/// window make the line that says to cancel Windows Hello stand out instead, and the time
-/// shows no count and runs past the timeout. Once the user cancels Windows Hello, the
-/// password field is back, the time runs again, and deny ends the dialog.
+/// it cannot be sure to close Windows Hello's prompt (issue 92). A refusal (deny, Escape,
+/// closing the window) is kept and the line under the waiting one says so; the time runs
+/// past the timeout, counting down only near the end of the hold. Whatever Windows Hello
+/// then answers, even a signature, the dialog refuses.
 #[test]
-fn leaving_while_windows_hello_is_up_waits_for_the_user_to_cancel_it() {
+fn a_refusal_while_windows_hello_is_up_wins_over_its_answer() {
     let display = HeadlessDisplay::install().unwrap_or_else(|error| panic!("{error}"));
     let name = "vault-quick-unlock.json";
-    let attempts: [(&str, Ending, bool); 4] = [
-        ("the deny button", |opened| opened.window.invoke_deny(), true),
-        ("Escape", |opened| press(&opened.window, slint::platform::Key::Escape).unwrap(), true),
-        ("closing the window", |opened| request_close(&opened.window), true),
-        (
-            "the timeout",
-            |opened| opened.dialog.tick(opened.times_out_at + Duration::from_secs(60)),
-            false,
-        ),
-    ];
+    let user_answers = [Ok(()), Err(HelloError::Cancelled)];
     let mut failures = Vec::new();
-    for (attempt, try_to_end, stresses) in attempts {
-        let place = format!("(request {name}, {attempt} while Windows Hello is up)");
-        let (opened, hello) = open_on_waiting_hello(&display, name);
-        try_to_end(&opened);
-        let state = hello_state(&opened);
-        if state != (true, stresses, true, 0) {
-            failures.push(format!(
-                "{place}: expected (waiting, line stands out, visible, answers) = (true, \
-                 {stresses}, true, 0) | received: {state:?}"
-            ));
-        }
-        if hello.cancelled_while_held() != 0 {
-            failures
-                .push(format!("{place}: expected Windows Hello left alone | received: cancelled"));
-        }
-        let label = opened.window.get_deny_label();
-        if label != opened.prompt_view.decline_label {
-            failures.push(format!(
-                "{place}: expected the deny button without a count, {:?} | received: {label:?}",
-                opened.prompt_view.decline_label
-            ));
-        }
-        // The user cancels Windows Hello's prompt.
-        hello.answer_held(Err(HelloError::Cancelled));
-        let ran = opened.events.run_when_queued();
-        let back = (
-            ran,
-            opened.window.get_hello_waiting(),
-            opened.window.get_secret_entry_shown(),
-            opened.window.get_hello_cancel_stressed(),
-        );
-        if back != (1, false, true, false) {
-            failures.push(format!(
-                "{place}, then Windows Hello cancelled: expected (results run, waiting, field, \
-                 line stands out) = (1, false, true, false) | received: {back:?}"
-            ));
-        }
-        let sent = opened.answers.responses();
-        let check = sent.first().and_then(|response| response.quick_unlock.clone());
-        if check != Some(QuickUnlockAnswer::Cancelled) {
-            failures.push(format!(
-                "{place}, then Windows Hello cancelled: expected the check sent as cancelled | \
-                 received: {check:?}"
-            ));
-        }
-        // The time runs again, with room to type the password.
-        let now = Instant::now();
-        opened.dialog.tick(now + deadline::AFTER_HELLO - Duration::from_secs(1));
-        if !opened.window.window().is_visible() {
-            failures.push(format!(
-                "{place}, then Windows Hello cancelled: expected {:?} to type the password | \
-                 received: the dialog ended sooner",
-                deadline::AFTER_HELLO
-            ));
-        }
-        // The daemon asks for the password, as it does after a cancelled check; deny ends it.
-        opened.dialog.verdict(Verdict::Rejected { message: "Windows Hello was cancelled.".into() });
-        opened.window.invoke_deny();
-        let decisions: Vec<_> = opened.answers.responses().iter().map(|r| r.decision).collect();
-        let ended = (decisions.clone(), opened.window.window().is_visible());
-        let expected = (vec![Decision::Approve, Decision::Deny], false);
-        if ended != expected {
-            failures.push(format!(
-                "{place}, then deny after the password field is back: expected (decisions, \
-                 visible) = {expected:?} | received: {ended:?}"
-            ));
+    for (attempt, refuse) in refusals() {
+        for user_answer in user_answers.clone() {
+            let place = format!(
+                "(request {name}, {attempt} while Windows Hello is up, then it answers \
+                 {user_answer:?})"
+            );
+            let (opened, hello) = open_on_waiting_hello(&display, name);
+            refuse(&opened);
+            refuse(&opened);
+            let state = (hello_state(&opened), opened.window.get_hello_cancel_hint().to_string());
+            let expected = ((true, true, true, 0), quick_unlock::REFUSED_WAITING.to_owned());
+            if state != expected {
+                failures.push(format!(
+                    "{place}: expected ((waiting, line stands out, visible, answers), line) = \
+                     {expected:?} | received: {state:?}"
+                ));
+            }
+            if hello.cancelled_while_held() != 0 {
+                failures.push(format!(
+                    "{place}: expected Windows Hello left alone | received: cancelled"
+                ));
+            }
+            hello.answer_held(user_answer);
+            let ran = opened.events.run_when_queued();
+            let ended = (ran, decisions_sent(&opened), opened.window.window().is_visible());
+            let expected = (1, (vec![Decision::Deny], false), false);
+            if ended != expected {
+                failures.push(format!(
+                    "{place}: expected (results run, (decisions, a check sent), visible) = \
+                     {expected:?} | received: {ended:?}"
+                ));
+            }
         }
     }
     let logged = display.take_log();
@@ -856,10 +928,181 @@ fn leaving_while_windows_hello_is_up_waits_for_the_user_to_cancel_it() {
     assert!(failures.is_empty(), "{} failures:\n{}", failures.len(), failures.join("\n"));
 }
 
-/// The daemon still ends a dialog while Windows Hello is up: when the client hung up, when
-/// the request was cancelled or superseded, and once even a hold has used the time the
-/// daemon waits. The dialog asks Windows Hello to close its prompt, a best effort that
-/// Windows may ignore (issue 92), and a signature that arrives after it changes nothing.
+/// A refusal whose Windows Hello prompt is gone from the screen, while its call has not
+/// returned, goes through once the prompt has been gone for a while: there is nothing left
+/// for the user to close. A prompt still on screen keeps the refusal waiting.
+#[test]
+fn a_refusal_goes_through_once_the_windows_hello_prompt_is_gone() {
+    let display = HeadlessDisplay::install().unwrap_or_else(|error| panic!("{error}"));
+    let name = "vault-quick-unlock.json";
+    let mut failures = Vec::new();
+    for (attempt, refuse) in refusals() {
+        let place = format!("(request {name}, {attempt} while Windows Hello is up)");
+        let (opened, hello) = open_on_waiting_hello(&display, name);
+        let refused_at = Instant::now();
+        refuse(&opened);
+        // On screen: the refusal waits, however long.
+        let last_seen = refused_at + PROMPT_GONE_AFTER + Duration::from_secs(60);
+        opened.dialog.tick(last_seen);
+        if !opened.window.window().is_visible() {
+            failures.push(format!(
+                "{place}, prompt on screen: expected the dialog waiting | received: it ended"
+            ));
+        }
+        // The user closed the prompt; its call has not returned.
+        opened.prompt.close();
+        let gone_at = last_seen;
+        opened.dialog.tick(gone_at + Duration::from_secs(1));
+        opened.dialog.tick(gone_at + PROMPT_GONE_AFTER - Duration::from_millis(1));
+        if !opened.window.window().is_visible() {
+            failures.push(format!(
+                "{place}, prompt gone for less than {PROMPT_GONE_AFTER:?}: expected the dialog \
+                 waiting | received: it ended"
+            ));
+        }
+        opened.dialog.tick(gone_at + PROMPT_GONE_AFTER);
+        let ended = (decisions_sent(&opened), opened.window.window().is_visible());
+        let expected = ((vec![Decision::Deny], false), false);
+        if ended != expected {
+            failures.push(format!(
+                "{place}, prompt gone for {PROMPT_GONE_AFTER:?}: expected ((decisions, a check \
+                 sent), visible) = {expected:?} | received: {ended:?}"
+            ));
+        }
+        if !wait_for(|| hello.cancelled_while_held() == 1) {
+            failures.push(format!(
+                "{place}, refused: expected Windows Hello's call cancelled | received: still waiting"
+            ));
+        }
+        // A signature that arrives after it changes nothing.
+        opened.events.run_when_queued();
+        if opened.answers.responses().len() != 1 {
+            failures.push(format!(
+                "{place}, refused: expected one answer | received: {:?}",
+                opened.answers.responses()
+            ));
+        }
+    }
+
+    // Without a refusal, a prompt that is gone changes nothing: the user may still use it.
+    let (opened, _hello) = open_on_waiting_hello(&display, name);
+    opened.prompt.close();
+    let now = Instant::now();
+    opened.dialog.tick(now);
+    opened.dialog.tick(now + PROMPT_GONE_AFTER + Duration::from_secs(1));
+    let state = hello_state(&opened);
+    if state != (true, false, true, 0) {
+        failures.push(format!(
+            "(request {name}, prompt gone without a refusal): expected (waiting, line stands \
+             out, visible, answers) = (true, false, true, 0) | received: {state:?}"
+        ));
+    }
+    assert!(failures.is_empty(), "{} failures:\n{}", failures.len(), failures.join("\n"));
+}
+
+/// While Windows Hello holds the time, the deny button counts down the end of the hold, as
+/// it counts down the timeout otherwise.
+#[test]
+fn the_deny_button_counts_down_the_end_of_the_hold() {
+    let display = HeadlessDisplay::install().unwrap_or_else(|error| panic!("{error}"));
+    let name = "vault-quick-unlock.json";
+    let (opened, _hello) = open_on_waiting_hello(&display, name);
+    let decline = opened.prompt_view.decline_label;
+    let extra = Duration::from_millis(chaveiro_prompt_proto::QUICK_UNLOCK_EXTRA_MS);
+    let hold_ends_at = opened.times_out_at + extra;
+    let cases = [
+        (opened.times_out_at + Duration::from_secs(1), decline.to_owned()),
+        (hold_ends_at - Duration::from_secs(10), view::deny_label(decline, 10)),
+    ];
+    for (now, expected) in cases {
+        opened.dialog.tick(now);
+        let label = opened.window.get_deny_label();
+        assert_eq!(
+            label.as_str(),
+            expected,
+            "(request {name}, held, {:?} before the hold ends): deny button",
+            hold_ends_at.saturating_duration_since(now)
+        );
+    }
+    assert!(opened.window.window().is_visible(), "(request {name}, held): expected it shown");
+}
+
+/// While Windows Hello is up, the timeout does not end the dialog. Once the user cancels
+/// Windows Hello without having refused, the password field is back, the time runs again,
+/// and deny ends the dialog.
+#[test]
+fn cancelling_windows_hello_brings_the_password_field_back() {
+    let display = HeadlessDisplay::install().unwrap_or_else(|error| panic!("{error}"));
+    let name = "vault-quick-unlock.json";
+    let mut failures = Vec::new();
+    let place = format!("(request {name}, the timeout while Windows Hello is up)");
+    let (opened, hello) = open_on_waiting_hello(&display, name);
+    opened.dialog.tick(opened.times_out_at + Duration::from_secs(60));
+    let state = hello_state(&opened);
+    if state != (true, false, true, 0) {
+        failures.push(format!(
+            "{place}: expected (waiting, line stands out, visible, answers) = (true, \
+                 false, true, 0) | received: {state:?}"
+        ));
+    }
+    // The user cancels Windows Hello's prompt.
+    hello.answer_held(Err(HelloError::Cancelled));
+    let ran = opened.events.run_when_queued();
+    let back = (
+        ran,
+        opened.window.get_hello_waiting(),
+        opened.window.get_secret_entry_shown(),
+        opened.window.get_hello_cancel_stressed(),
+    );
+    if back != (1, false, true, false) {
+        failures.push(format!(
+            "{place}, then Windows Hello cancelled: expected (results run, waiting, field, \
+                 line stands out) = (1, false, true, false) | received: {back:?}"
+        ));
+    }
+    let sent = opened.answers.responses();
+    let check = sent.first().and_then(|response| response.quick_unlock.clone());
+    if check != Some(QuickUnlockAnswer::Cancelled) {
+        failures.push(format!(
+            "{place}, then Windows Hello cancelled: expected the check sent as cancelled | \
+                 received: {check:?}"
+        ));
+    }
+    // The time runs again, with room to type the password.
+    let now = Instant::now();
+    opened.dialog.tick(now + deadline::AFTER_HELLO - Duration::from_secs(1));
+    if !opened.window.window().is_visible() {
+        failures.push(format!(
+            "{place}, then Windows Hello cancelled: expected {:?} to type the password | \
+                 received: the dialog ended sooner",
+            deadline::AFTER_HELLO
+        ));
+    }
+    // The daemon asks for the password, as it does after a cancelled check; deny ends it.
+    opened.dialog.verdict(Verdict::Rejected { message: "Windows Hello was cancelled.".into() });
+    opened.window.invoke_deny();
+    let decisions: Vec<_> = opened.answers.responses().iter().map(|r| r.decision).collect();
+    let ended = (decisions.clone(), opened.window.window().is_visible());
+    let expected = (vec![Decision::Approve, Decision::Deny], false);
+    if ended != expected {
+        failures.push(format!(
+            "{place}, then deny after the password field is back: expected (decisions, \
+                 visible) = {expected:?} | received: {ended:?}"
+        ));
+    }
+    let logged = display.take_log();
+    assert!(
+        logged.is_empty(),
+        "(request {name}): expected Slint to log nothing | received: {logged:?}"
+    );
+    assert!(failures.is_empty(), "{} failures:\n{}", failures.len(), failures.join("\n"));
+}
+
+/// The daemon's word still ends a dialog while Windows Hello is up: its end closing, a
+/// cancelled request, and a hold that used all the time the daemon waits. (On a hang-up or
+/// a superseded request the agent kills the dialog instead, which no test here can show.)
+/// The dialog cancels the Windows Hello call, a best effort that may leave its prompt on
+/// screen (issue 92), and a signature that arrives after it changes nothing.
 #[test]
 fn the_daemon_ends_the_dialog_while_windows_hello_is_up() {
     let display = HeadlessDisplay::install().unwrap_or_else(|error| panic!("{error}"));
@@ -898,22 +1141,37 @@ fn the_daemon_ends_the_dialog_while_windows_hello_is_up() {
     assert!(failures.is_empty(), "{} failures:\n{}", failures.len(), failures.join("\n"));
 }
 
-/// Turning quick unlock on waits for Windows Hello too, once the password is typed: deny
-/// waits, the line says cancelling goes back to the password, and once the user cancels,
-/// the password and the cancelled check go to the daemon together.
-#[test]
-fn turning_quick_unlock_on_waits_for_windows_hello_too() {
-    let display = HeadlessDisplay::install().unwrap_or_else(|error| panic!("{error}"));
-    let name = "vault-enable-quick-unlock.json";
-    let place = format!("(request {name})");
+/// Opens turning quick unlock on, types the password, and returns once the dialog asked
+/// Windows Hello for a signature.
+fn open_enrolling(display: &HeadlessDisplay, name: &str) -> (OpenDialog, FakeHello) {
     let hello = FakeHello::with_key(&credential_of(name));
     hello.hold_signatures();
-    let opened = open_dialog(&display, name, true, &hello, hold_over());
+    let opened = open_dialog(display, name, true, &hello, hold_over());
     opened.dialog.approve(&SharedString::from("open sesame"), false);
     assert!(
         wait_for(|| hello.counts() == (1, 0)),
-        "{place}: expected the check waiting on one signature | received: {:?}",
+        "(request {name}): expected the check waiting on one signature | received: {:?}",
         hello.counts()
+    );
+    (opened, hello)
+}
+
+/// Turning quick unlock on waits for Windows Hello too, once the password is typed: deny
+/// waits and is kept, and wins over a signature that arrives afterwards.
+#[test]
+fn turning_quick_unlock_on_refused_while_windows_hello_is_up_sends_only_the_refusal() {
+    let display = HeadlessDisplay::install().unwrap_or_else(|error| panic!("{error}"));
+    let name = "vault-enable-quick-unlock.json";
+    let place = format!("(request {name})");
+    let (opened, hello) = open_enrolling(&display, name);
+    let line = (
+        opened.window.get_hello_cancel_hint().to_string(),
+        opened.window.get_hello_cancel_stressed(),
+    );
+    assert_eq!(
+        line,
+        (quick_unlock::CANCEL_TO_GO_BACK.to_owned(), false),
+        "{place} while Windows Hello is up: (line, stands out)"
     );
     opened.window.invoke_deny();
     let waiting = (
@@ -921,13 +1179,37 @@ fn turning_quick_unlock_on_waits_for_windows_hello_too() {
         opened.window.get_hello_cancel_hint().to_string(),
         opened.window.get_approve_enabled(),
     );
-    let expected = ((true, true, true, 0), quick_unlock::CANCEL_TO_GO_BACK.to_owned(), false);
+    let expected = ((true, true, true, 0), quick_unlock::REFUSED_WAITING.to_owned(), false);
     assert_eq!(
         waiting, expected,
         "{place} denied while Windows Hello is up: ((waiting, line stands out, visible, \
-         answers), cancel line, turn on enabled)"
+         answers), line, turn on enabled)"
     );
+    // Turning it on signs twice, and the user approves both.
+    hello.answer_held(Ok(()));
+    assert!(
+        wait_for(|| hello.counts() == (2, 0)),
+        "{place}: expected the check waiting on its second signature | received: {:?}",
+        hello.counts()
+    );
+    hello.answer_held(Ok(()));
+    assert_eq!(opened.events.run_when_queued(), 1, "{place}: expected the check's result run");
+    let ended = (decisions_sent(&opened), opened.window.window().is_visible());
+    assert_eq!(
+        ended,
+        ((vec![Decision::Deny], false), false),
+        "{place} denied, then Windows Hello signed: ((decisions, a check sent), visible)"
+    );
+}
 
+/// Once the user cancels Windows Hello while turning quick unlock on, the password and the
+/// cancelled check go to the daemon together.
+#[test]
+fn turning_quick_unlock_on_sends_the_password_with_a_cancelled_check() {
+    let display = HeadlessDisplay::install().unwrap_or_else(|error| panic!("{error}"));
+    let name = "vault-enable-quick-unlock.json";
+    let place = format!("(request {name})");
+    let (opened, hello) = open_enrolling(&display, name);
     hello.answer_held(Err(HelloError::Cancelled));
     assert_eq!(opened.events.run_when_queued(), 1, "{place}: expected the check's result run");
     let sent = opened.answers.responses();
@@ -948,19 +1230,46 @@ fn turning_quick_unlock_on_waits_for_windows_hello_too() {
     assert!(!opened.window.get_hello_waiting(), "{place}: expected the password field back");
 }
 
+/// Sets its flag when dropped: shows that a job holding it was dropped, not kept to run
+/// later.
+struct DropFlag(Arc<std::sync::atomic::AtomicBool>);
+
+impl Drop for DropFlag {
+    fn drop(&mut self) {
+        self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
 /// The dialog's own setup hands Windows Hello's results to Slint's event loop, and drops
 /// one that has no event loop left to run it in rather than failing.
 #[test]
 fn windows_hello_results_go_to_slint_and_are_dropped_without_an_event_loop() {
+    use std::sync::atomic::{AtomicBool, Ordering};
     let _display = HeadlessDisplay::install().unwrap_or_else(|error| panic!("{error}"));
     let setup = HelloSetup::windows();
-    let ran = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let flag = Arc::clone(&ran);
-    (setup.to_event_loop)(Box::new(move || flag.store(true, std::sync::atomic::Ordering::SeqCst)));
-    assert!(
-        !ran.load(std::sync::atomic::Ordering::SeqCst),
-        "(headless display, no event loop): expected the job dropped | received: it ran"
+    let (ran, dropped) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
+    let (ran_flag, guard) = (Arc::clone(&ran), DropFlag(Arc::clone(&dropped)));
+    (setup.to_event_loop)(Box::new(move || {
+        let _guard = &guard;
+        ran_flag.store(true, Ordering::SeqCst);
+    }));
+    let state = (ran.load(Ordering::SeqCst), dropped.load(Ordering::SeqCst));
+    assert_eq!(
+        state,
+        (false, true),
+        "(headless display, no event loop): expected (job ran, job dropped) = (false, true) | \
+         received: {state:?}"
     );
+}
+
+#[test]
+fn a_drop_flag_is_set_only_once_dropped() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let dropped = Arc::new(AtomicBool::new(false));
+    let flag = DropFlag(Arc::clone(&dropped));
+    assert!(!dropped.load(Ordering::SeqCst), "(drop flag, kept): expected unset");
+    drop(flag);
+    assert!(dropped.load(Ordering::SeqCst), "(drop flag, dropped): expected set");
 }
 
 /// The examples that carry a working directory, which the folder tests walk.

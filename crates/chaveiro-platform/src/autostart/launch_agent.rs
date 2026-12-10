@@ -257,21 +257,28 @@ fn run_checked(launchctl: &dyn Launchctl, arguments: &[&str]) -> io::Result<Laun
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum JobState {
     NotLoaded,
-    Loaded { running: bool },
+    /// Loaded, and shown with `state = not running` and no pid: booting it out kills
+    /// nothing.
+    Stopped,
+    /// Loaded, and not shown as stopped. `pid` is the process id when the output names
+    /// one.
+    Running {
+        pid: Option<u32>,
+    },
 }
 
-/// Reads `launchctl print`'s description of a job. A loaded job with a process has a
-/// `pid = <number>` line; one without has none.
+/// Reads `launchctl print`'s description of a job. launchctl(1) says that output is not an
+/// API, so only a positive `state = not running` with no `pid = <number>` line reads as
+/// stopped. Anything else that loaded reads as running: a misread then leaves a job alone
+/// rather than booting out an agent that holds unlocked keys.
 fn job_state_in_print(output: &LaunchctlOutput) -> JobState {
     if !output.success {
         return JobState::NotLoaded;
     }
-    let running = output.stdout.lines().any(|line| {
-        line.trim()
-            .strip_prefix("pid = ")
-            .is_some_and(|pid| !pid.is_empty() && pid.bytes().all(|byte| byte.is_ascii_digit()))
-    });
-    JobState::Loaded { running }
+    let lines = || output.stdout.lines().map(str::trim);
+    let pid = lines().find_map(|line| line.strip_prefix("pid = ")?.parse::<u32>().ok());
+    let shown_stopped = lines().any(|line| line == "state = not running");
+    if pid.is_none() && shown_stopped { JobState::Stopped } else { JobState::Running { pid } }
 }
 
 /// Whether `launchctl print-disabled` lists `label` as disabled. macOS 13 and later print
@@ -373,9 +380,9 @@ impl<L: Launchctl> LaunchAgents<L> {
     /// list takes effect at the next login.
     ///
     /// - Not loaded: `bootstrap` loads it, and `RunAtLoad` starts it.
-    /// - Loaded but stopped, such as after an exit 3: `bootout`, then `bootstrap`, so the
-    ///   new property list is the one loaded. Nothing is killed.
-    /// - Loaded and running: left as it is.
+    /// - Loaded and shown stopped, such as after an exit 3: `bootout`, then `bootstrap`,
+    ///   so the new property list is the one loaded. Nothing is killed.
+    /// - Loaded and running, or shown in a form this cannot read: left as it is.
     ///
     /// A label `launchctl disable` turned off is turned on first. A new property list that
     /// launchd could not load is removed again.
@@ -403,8 +410,8 @@ impl<L: Launchctl> LaunchAgents<L> {
             ))
         })?;
         match self.job_state(&agent.label)? {
-            JobState::Loaded { running: true } => return Ok(()),
-            JobState::Loaded { running: false } => {
+            JobState::Running { .. } => return Ok(()),
+            JobState::Stopped => {
                 run_checked(&self.launchctl, &["bootout", &target])?;
             }
             JobState::NotLoaded => {}
@@ -412,28 +419,24 @@ impl<L: Launchctl> LaunchAgents<L> {
         run_checked(&self.launchctl, &["bootstrap", &self.domain, plist]).map(drop)
     }
 
-    /// Removes the property list of `label`, so nothing starts it at the next login. A
-    /// running copy keeps running until it exits or the user logs out; a loaded copy with
-    /// no process is booted out, which kills nothing. Returns false when there was no
-    /// property list.
+    /// Removes the property list of `label`, so nothing starts it at the next login.
+    /// launchctl is not called: a running copy keeps running until it exits or the user
+    /// logs out, and a loaded copy with no process is harmless until then; the next
+    /// [`install`](Self::install) reloads it. Returns false when there was no property
+    /// list.
     pub(crate) fn remove(&self, label: &str) -> io::Result<bool> {
         let plist_file = self.plist_file(label)?;
-        if !plist_file.exists() {
-            return Ok(false);
-        }
-        fs::remove_file(&plist_file).map_err(|error| {
-            io::Error::new(
+        match fs::remove_file(&plist_file) {
+            Ok(()) => Ok(true),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(error) => Err(io::Error::new(
                 error.kind(),
                 format!(
                     "({}): expected to remove the property list | received: {error}",
                     plist_file.display()
                 ),
-            )
-        })?;
-        if self.job_state(label)? == (JobState::Loaded { running: false }) {
-            run_checked(&self.launchctl, &["bootout", &self.service_target(label)])?;
+            )),
         }
-        Ok(true)
     }
 
     /// Writes the property list with mode 0644 through a temporary file in the same
@@ -471,14 +474,16 @@ mod tests {
     const DOMAIN: &str = "gui/501";
 
     /// A `launchctl` that records each call and answers from a script: `print` succeeds
-    /// when `loaded`, with a `pid` line when `running`; `print-disabled` lists the agent
-    /// as `disabled` when `disabled`; a command listed in `failing` fails; `missing` makes
-    /// every call fail as if the program were not there.
+    /// when `loaded`, showing `state = running` and a `pid` line when `running` and
+    /// `state = not running` without one otherwise, or `print_body` in place of both;
+    /// `print-disabled` lists the agent as `disabled` when `disabled`; a command listed in
+    /// `failing` fails; `missing` makes every call fail as if the program were not there.
     #[derive(Default)]
     struct RecordingLaunchctl {
         calls: RefCell<Vec<String>>,
         loaded: bool,
         running: bool,
+        print_body: Option<&'static str>,
         disabled: bool,
         failing: &'static [&'static str],
         missing: bool,
@@ -513,8 +518,12 @@ mod tests {
                     return Ok(failure("Could not find service in domain for user gui: 501\n"));
                 }
                 "print" => {
-                    let pid = if self.running { "\tpid = 4242\n" } else { "" };
-                    format!("{DOMAIN}/{AGENT_LABEL} = {{\n\tstate = running\n{pid}}}\n")
+                    let body = self.print_body.unwrap_or(if self.running {
+                        "\tstate = running\n\tpid = 4242\n"
+                    } else {
+                        "\tstate = not running\n"
+                    });
+                    format!("{DOMAIN}/{AGENT_LABEL} = {{\n{body}}}\n")
                 }
                 "print-disabled" => {
                     let value = if self.disabled { "disabled" } else { "enabled" };
@@ -712,7 +721,7 @@ mod tests {
     }
 
     #[test]
-    fn job_state_reads_the_pid_line() {
+    fn job_state_reads_stopped_only_from_a_positive_not_running() {
         let output = |success: bool, stdout: &str| LaunchctlOutput {
             success,
             stdout: stdout.to_owned(),
@@ -720,14 +729,26 @@ mod tests {
         };
         assert_eq!(job_state_in_print(&output(false, "")), JobState::NotLoaded);
         assert_eq!(
-            job_state_in_print(&output(true, "x = {\n\tpid = 12\n}")),
-            JobState::Loaded { running: true }
+            job_state_in_print(&output(true, "x = {\n\tstate = running\n\tpid = 12\n}")),
+            JobState::Running { pid: Some(12) }
         );
-        for stopped in ["x = {\n\tstate = waiting\n}", "x = {\n\tpid = \n}", "\tparent pid = 1"] {
-            assert_eq!(
-                job_state_in_print(&output(true, stopped)),
-                JobState::Loaded { running: false },
-                "(print output {stopped:?}): expected loaded, not running"
+        assert_eq!(
+            job_state_in_print(&output(true, "x = {\n\tstate = not running\n}")),
+            JobState::Stopped
+        );
+        // Unread forms are taken as running, so nothing is booted out on a guess.
+        for unread in [
+            "x = {\n\tstate = running\n}",
+            "x = {\n\tstate = waiting\n}",
+            "x = {\n\tpid = \n}",
+            "\tparent pid = 1",
+            "",
+            "x = {\n\tstate = not running\n\tpid = 7\n}",
+        ] {
+            let state = job_state_in_print(&output(true, unread));
+            assert!(
+                matches!(state, JobState::Running { .. }),
+                "(print output {unread:?}): expected running | received: {state:?}"
             );
         }
     }
@@ -815,6 +836,22 @@ mod tests {
     }
 
     #[test]
+    fn enable_never_boots_out_a_job_whose_print_it_cannot_read() {
+        let scratch = ScratchLaunchAgentsDirectory::new("unread-print");
+        let launchctl = RecordingLaunchctl {
+            loaded: true,
+            print_body: Some("\tstate = running\n"),
+            ..Default::default()
+        };
+        agents(&scratch, &launchctl).install(&agent_launch_agent(Path::new("/opt/a"))).unwrap();
+        assert_eq!(
+            launchctl.calls(),
+            ["print-disabled gui/501".to_owned(), format!("print gui/501/{AGENT_LABEL}")],
+            "(enable with `state = running` and no pid): expected no bootout or bootstrap"
+        );
+    }
+
+    #[test]
     fn a_disabled_label_reads_as_not_registered_until_enable_turns_it_on() {
         let scratch = ScratchLaunchAgentsDirectory::new("disabled");
         let launchctl = RecordingLaunchctl { disabled: true, ..Default::default() };
@@ -885,32 +922,31 @@ mod tests {
         );
 
         agents.install(&agent_launch_agent(Path::new("/opt/a"))).unwrap();
+        let calls_before_disable = launchctl.calls().len();
         assert!(
             agents.remove(AGENT_LABEL).unwrap(),
             "(disable of an enabled agent): expected true"
         );
         assert_eq!(
-            launchctl.calls().last().map(String::as_str),
-            Some(format!("print gui/501/{AGENT_LABEL}").as_str()),
-            "(launchctl calls of disable with the agent running): expected no bootout"
+            launchctl.calls().get(calls_before_disable..),
+            Some([].as_slice()),
+            "(launchctl calls of disable): expected none"
         );
         assert!(!scratch.agent_plist().exists(), "(plist after disable): expected none");
         assert_eq!(agents.status(AGENT_LABEL).unwrap(), AutostartState::NotRegistered);
     }
 
     #[test]
-    fn disable_boots_out_a_loaded_agent_with_no_process() {
+    fn disable_leaves_a_stopped_job_loaded_for_the_next_enable() {
         let scratch = ScratchLaunchAgentsDirectory::new("disable-stopped");
-        let launchctl = RecordingLaunchctl::default();
+        let launchctl = RecordingLaunchctl { loaded: true, ..Default::default() };
         let agents = agents(&scratch, &launchctl);
-        agents.install(&agent_launch_agent(Path::new("/opt/a"))).unwrap();
-        let stopped = RecordingLaunchctl { loaded: true, ..Default::default() };
-        let agents = LaunchAgents::new(scratch.directory(), DOMAIN.to_owned(), &stopped);
+        fs::create_dir_all(scratch.directory()).unwrap();
+        fs::write(scratch.agent_plist(), "x").unwrap();
         assert!(agents.remove(AGENT_LABEL).unwrap());
-        assert_eq!(
-            stopped.calls(),
-            [format!("print gui/501/{AGENT_LABEL}"), format!("bootout gui/501/{AGENT_LABEL}")],
-            "(launchctl calls of disable with the agent stopped): expected print, then bootout"
+        assert!(
+            launchctl.calls().is_empty(),
+            "(disable of a stopped job): expected no launchctl call"
         );
     }
 
@@ -978,15 +1014,14 @@ mod tests {
         let mut state = JobState::NotLoaded;
         for _ in 0..50 {
             state = agents.job_state(&label).unwrap();
-            if state == (JobState::Loaded { running: true }) {
+            if matches!(state, JobState::Running { pid: Some(_) }) {
                 break;
             }
             std::thread::sleep(std::time::Duration::from_millis(100));
         }
-        assert_eq!(
-            state,
-            JobState::Loaded { running: true },
-            "(launchctl print {}): expected loaded with a pid",
+        assert!(
+            matches!(state, JobState::Running { pid: Some(_) }),
+            "(launchctl print {}): expected running with a pid | received: {state:?}",
             agents.service_target(&label)
         );
         // A second enable leaves the running copy alone.

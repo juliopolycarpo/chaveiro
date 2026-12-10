@@ -31,7 +31,8 @@ inherited a recycled PID.
   `NotFound` when the start time no longer matches. The process sets its own directory, so
   the answer is a hint for display, not something to base a decision on. On Windows it
   opens the process with `PROCESS_QUERY_INFORMATION | PROCESS_VM_READ`, which
-  `ProcessInfo` itself does not need, and it refuses 32-bit processes on 64-bit Windows.
+  `ProcessInfo` itself does not need. It returns `Unsupported` for a 32-bit target process
+  on 64-bit Windows, and for every call made from a program built for a 32-bit target.
 
 ```rust
 use chaveiro_peercred::Peer;

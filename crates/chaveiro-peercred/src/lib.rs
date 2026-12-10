@@ -251,6 +251,8 @@ impl ProcessInfo {
     ///   [`Peer`] and [`ProcessInfo::of`] do not need, so a process that refuses those rights
     ///   (a protected one) is described without it. A 32-bit process on 64-bit Windows keeps
     ///   its directory in a second PEB and is refused with [`io::ErrorKind::Unsupported`].
+    ///   So is every call from a program built for a 32-bit target: it would see the 32-bit
+    ///   views of the system structures, and only the 64-bit ones are read.
     ///
     /// # Errors
     ///

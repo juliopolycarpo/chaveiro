@@ -106,11 +106,29 @@ fn describe_handle(process: &OwnedHandle, process_id: u32) -> io::Result<Process
 /// Where `RTL_USER_PROCESS_PARAMETERS.CurrentDirectory.DosPath` sits, a `UNICODE_STRING`.
 /// `windows-sys` declares only the leading fields of that structure, so the offset is written
 /// out: the three `ULONG`/`BOOLEAN` header fields, `ConsoleHandle`, `ConsoleFlags` and the
-/// three standard handles come first, and the layout has not moved since Windows XP.
-#[cfg(target_pointer_width = "64")]
+/// three standard handles come first, and the layout has not moved since Windows XP. This is
+/// the 64-bit layout, the only one read: see [`refuse_a_caller_that_is_not_64_bit`].
 const CURRENT_DIRECTORY_OFFSET: usize = 0x38;
-#[cfg(target_pointer_width = "32")]
-const CURRENT_DIRECTORY_OFFSET: usize = 0x24;
+
+/// Fails with `Unsupported` when the code reading the memory is not a 64-bit program
+/// (`pointer_bits` is its pointer width).
+///
+/// Only the 64-bit structures are read: the offset above, and the `PEB` and
+/// `PROCESS_BASIC_INFORMATION` that `windows-sys` declares for the width it is built for. A
+/// 32-bit program, on 64-bit Windows or not, sees the 32-bit views of those, so reading a
+/// native process with them would return unrelated memory as the directory.
+fn refuse_a_caller_that_is_not_64_bit(pointer_bits: u32) -> io::Result<()> {
+    if pointer_bits == 64 {
+        return Ok(());
+    }
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        format!(
+            "(working directory): expected a 64-bit program to read it | received: a \
+             {pointer_bits}-bit program"
+        ),
+    ))
+}
 
 /// The directory `process_id` is working in, read from `CurrentDirectory` in the parameters
 /// block its PEB points to.
@@ -121,6 +139,7 @@ const CURRENT_DIRECTORY_OFFSET: usize = 0x24;
 /// open for the whole read, which keeps the PID bound to the process whose creation time was
 /// compared with `start_time`.
 pub(crate) fn working_directory(process_id: u32, start_time: u64) -> io::Result<PathBuf> {
+    refuse_a_caller_that_is_not_64_bit(usize::BITS)?;
     let process = open_process(process_id, PROCESS_QUERY_INFORMATION | PROCESS_VM_READ)?;
     let handle = process.as_raw_handle();
     let found = creation_time(handle)?;
@@ -656,6 +675,21 @@ mod tests {
         let error = working_directory(process_id, created + 1).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::NotFound, "received: {error}");
         assert!(error.to_string().contains("(the PID was reused)"), "received: {error}");
+    }
+
+    #[test]
+    fn only_a_64_bit_program_reads_a_working_directory() {
+        refuse_a_caller_that_is_not_64_bit(64).unwrap();
+        for bits in [32, 16] {
+            let error = refuse_a_caller_that_is_not_64_bit(bits).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::Unsupported, "({bits} bits): {error}");
+            assert!(
+                error.to_string().contains(&format!("received: a {bits}-bit program")),
+                "({bits} bits): expected the width named | received: {error}"
+            );
+        }
+        // The test binary itself is the case that must pass.
+        assert_eq!(usize::BITS, 64, "expected a 64-bit test binary");
     }
 
     #[test]

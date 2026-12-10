@@ -33,8 +33,19 @@ fn quick_error(error: AccountError) -> QuickUnlockError {
     }
 }
 
+const PROOF_ENTRY: &str = "quick-unlock-proof";
+
+fn stored_text(harness: &Harness, name: &str) -> Option<String> {
+    harness.store.get(name).unwrap().map(|bytes| String::from_utf8(bytes.to_vec()).unwrap())
+}
+
 fn stored_entry(harness: &Harness) -> Option<String> {
-    harness.store.get(ENTRY).unwrap().map(|bytes| String::from_utf8(bytes.to_vec()).unwrap())
+    stored_text(harness, ENTRY)
+}
+
+/// The record of the last master password unlock, as stored.
+fn stored_proof(harness: &Harness) -> Option<String> {
+    stored_text(harness, PROOF_ENTRY)
 }
 
 #[test]
@@ -45,7 +56,7 @@ fn a_quick_unlock_opens_the_vault_without_the_password_or_the_network() {
     assert_eq!(account.status(), locked(false));
     assert_eq!(
         account.quick_unlock_status(&limits()).unwrap(),
-        QuickUnlockStatus::Enrolled { created_at: NOW, unlocks: 0 }
+        QuickUnlockStatus::Enrolled { created_at: NOW, unlocks: 0, password_proved_at: NOW }
     );
     let requests = harness.server.requests().len();
 
@@ -90,6 +101,8 @@ fn the_stored_envelope_holds_no_key_and_no_password() {
         "(token store entries): expected {ENTRY} among {:?}",
         harness.store.names()
     );
+    let record = stored_proof(&harness).unwrap();
+    assert!(record.starts_with(&format!("{{\"v\":1,\"provedAt\":{NOW},\"mac\":\"")), "{record}");
 }
 
 #[test]
@@ -136,7 +149,11 @@ fn enabling_again_replaces_the_envelope_and_restarts_its_age() {
     assert_ne!(stored_entry(&harness).unwrap(), first);
     assert_eq!(
         account.quick_unlock_status(&limits()).unwrap(),
-        QuickUnlockStatus::Enrolled { created_at: NOW + 3 * DAY, unlocks: 0 }
+        QuickUnlockStatus::Enrolled {
+            created_at: NOW + 3 * DAY,
+            unlocks: 0,
+            password_proved_at: NOW + 3 * DAY,
+        }
     );
     account.quick_unlock(&provider, &limits(), &context()).unwrap();
     assert_eq!((provider.enrols(), provider.forgets()), (2, 0));
@@ -269,26 +286,28 @@ fn an_envelope_older_than_the_age_limit_is_deleted_without_asking_the_provider()
     harness.clock.advance(14 * DAY);
     assert_eq!(
         account.quick_unlock_status(&limits()).unwrap(),
-        QuickUnlockStatus::Enrolled { created_at: NOW, unlocks: 0 },
+        QuickUnlockStatus::Enrolled { created_at: NOW, unlocks: 0, password_proved_at: NOW },
         "the limit day itself is allowed"
     );
     harness.clock.advance(1);
     assert_eq!(
         account.quick_unlock_status(&limits()).unwrap(),
         QuickUnlockStatus::Unusable {
-            reason: "an envelope 1209601 seconds past the master password, the limit is 1209600"
+            reason: "the master password was last proved 1209601 seconds ago, the limit is \
+                     1209600"
                 .into()
         }
     );
     let error = quick_error(account.quick_unlock(&provider, &limits(), &context()).unwrap_err());
     assert_eq!(
         error.to_string(),
-        "(quick unlock): expected a usable envelope | received: an envelope 1209601 seconds \
-         past the master password, the limit is 1209600; it was deleted, unlock with the \
+        "(quick unlock): expected a usable envelope | received: the master password was last \
+         proved 1209601 seconds ago, the limit is 1209600; it was deleted, unlock with the \
          master password"
     );
     assert_eq!(provider.derives(), 0, "an expired envelope does not prompt");
     assert_eq!(stored_entry(&harness), None);
+    assert_eq!(stored_proof(&harness), None, "the record goes with the envelope");
     assert_eq!(account.status(), locked(false));
     assert_eq!(account.quick_unlock_status(&limits()).unwrap(), QuickUnlockStatus::NotEnrolled);
 }
@@ -463,6 +482,7 @@ fn a_security_stamp_change_deletes_the_envelope() {
     assert!(matches!(account.sync(), Err(AccountError::LoginRequired { .. })));
     assert_eq!(account.status(), locked(true));
     assert_eq!(stored_entry(&harness), None, "the session end takes the envelope along");
+    assert_eq!(stored_proof(&harness), None, "and its record");
     assert_eq!(
         quick_error(account.quick_unlock(&provider, &limits(), &context()).unwrap_err()),
         QuickUnlockError::NotEnrolled
@@ -477,6 +497,7 @@ fn a_logout_deletes_the_envelope() {
     assert!(stored_entry(&harness).is_some());
     account.logout().unwrap();
     assert_eq!(stored_entry(&harness), None);
+    assert_eq!(stored_proof(&harness), None);
     assert_eq!(account.status(), AccountStatus::LoggedOut { reason: None });
     assert_eq!(account.quick_unlock_status(&limits()).unwrap(), QuickUnlockStatus::NotEnrolled);
 }
@@ -488,6 +509,7 @@ fn disabling_deletes_the_envelope_and_the_system_credential() {
     let mut account = enrolled(&harness, &provider);
     account.disable_quick_unlock(&provider).unwrap();
     assert_eq!(stored_entry(&harness), None);
+    assert_eq!(stored_proof(&harness), None);
     assert_eq!(provider.forgets(), 1);
     assert_eq!(account.quick_unlock_status(&limits()).unwrap(), QuickUnlockStatus::NotEnrolled);
     // Turning it off twice is not an error.
@@ -507,7 +529,7 @@ fn the_unlock_limit_counts_each_quick_unlock_and_then_refuses() {
         account.lock();
         assert_eq!(
             account.quick_unlock_status(&limits()).unwrap(),
-            QuickUnlockStatus::Enrolled { created_at: NOW, unlocks: used },
+            QuickUnlockStatus::Enrolled { created_at: NOW, unlocks: used, password_proved_at: NOW },
             "(unlock count after {used} unlocks)"
         );
     }
@@ -634,4 +656,313 @@ fn the_account_error_of_a_quick_unlock_prints_as_the_quick_unlock_error() {
     let error = AccountError::from(QuickUnlockError::Cancelled);
     assert_eq!(error.to_string(), QuickUnlockError::Cancelled.to_string());
     assert_eq!(error, AccountError::QuickUnlock(QuickUnlockError::Cancelled));
+}
+
+/// Regression: a cache that vanished logged the account out but left the envelope in the
+/// token store.
+#[test]
+fn a_cache_that_is_gone_takes_the_envelope_with_it() {
+    for by_password in [false, true] {
+        let harness = Harness::new(if by_password { "qu-cache-gone-pw" } else { "qu-cache-gone" });
+        let provider = FakeQuickUnlockProvider::new();
+        let mut account = enrolled(&harness, &provider);
+        CacheDir::open(&harness.dir.0).unwrap().clear().unwrap();
+        let error = if by_password {
+            account.unlock(PASSWORD).unwrap_err()
+        } else {
+            account.quick_unlock(&provider, &limits(), &context()).unwrap_err()
+        };
+        assert_eq!(error, AccountError::Cache { detail: "the cache is gone".into() });
+        assert_eq!(account.status(), AccountStatus::LoggedOut { reason: None });
+        assert_eq!(stored_entry(&harness), None, "(envelope, by password: {by_password})");
+        assert_eq!(stored_proof(&harness), None, "(record, by password: {by_password})");
+    }
+}
+
+#[test]
+fn an_unusable_cache_takes_the_envelope_with_it() {
+    let harness = Harness::new("qu-cache-unusable");
+    let provider = FakeQuickUnlockProvider::new();
+    let mut account = enrolled(&harness, &provider);
+    let cache = CacheDir::open(&harness.dir.0).unwrap();
+    let mut index = cache.load().unwrap().0;
+    // An index that points at a sync file that is not there.
+    index.sync_file = "sync-0123456789abcdef.json".into();
+    cache.store_index(&index).unwrap();
+    let error = account.quick_unlock(&provider, &limits(), &context()).unwrap_err();
+    assert!(matches!(error, AccountError::Cache { .. }), "{error}");
+    assert!(matches!(account.status(), AccountStatus::LoggedOut { reason: Some(_) }));
+    assert_eq!(stored_entry(&harness), None);
+    assert_eq!(stored_proof(&harness), None);
+}
+
+/// A password unlock restarts the age limit; the envelope of an account that is opened
+/// with the password every week does not run out.
+#[test]
+fn a_password_unlock_extends_the_window_and_a_quick_unlock_does_not() {
+    let harness = Harness::new("qu-window");
+    let provider = FakeQuickUnlockProvider::new();
+    let mut account = enrolled(&harness, &provider);
+
+    harness.clock.advance(10 * DAY);
+    account.unlock(PASSWORD).unwrap();
+    assert_eq!(
+        account.quick_unlock_status(&limits()).unwrap(),
+        QuickUnlockStatus::Enrolled {
+            created_at: NOW,
+            unlocks: 0,
+            password_proved_at: NOW + 10 * DAY
+        }
+    );
+    account.lock();
+
+    // 20 days after the enrolment, 10 after the password: inside the window.
+    harness.clock.advance(10 * DAY);
+    account.quick_unlock(&provider, &limits(), &context()).unwrap();
+    account.lock();
+    assert_eq!(
+        account.quick_unlock_status(&limits()).unwrap(),
+        QuickUnlockStatus::Enrolled {
+            created_at: NOW,
+            unlocks: 0,
+            password_proved_at: NOW + 10 * DAY
+        },
+        "a quick unlock never moves the date"
+    );
+
+    // 15 days after the password, the quick unlock of day 20 notwithstanding.
+    harness.clock.advance(5 * DAY);
+    let derives = provider.derives();
+    let error = quick_error(account.quick_unlock(&provider, &limits(), &context()).unwrap_err());
+    assert!(
+        matches!(&error, QuickUnlockError::Invalidated { reason } if reason.contains("last proved 1296000 seconds ago")),
+        "(15 days after the password): expected an invalidation | received: {error}"
+    );
+    assert_eq!(provider.derives(), derives, "no prompt for a window that has closed");
+    assert_eq!(stored_entry(&harness), None);
+    account.unlock(PASSWORD).unwrap();
+}
+
+#[test]
+fn quick_unlocks_alone_never_extend_the_window() {
+    let harness = Harness::new("qu-no-refresh");
+    let provider = FakeQuickUnlockProvider::new();
+    let mut account = enrolled(&harness, &provider);
+    let record = stored_proof(&harness).unwrap();
+    harness.clock.advance(10 * DAY);
+    account.quick_unlock(&provider, &limits(), &context()).unwrap();
+    account.lock();
+    assert_eq!(stored_proof(&harness).unwrap(), record, "the record is not rewritten");
+    harness.clock.advance(5 * DAY);
+    assert!(matches!(
+        quick_error(account.quick_unlock(&provider, &limits(), &context()).unwrap_err()),
+        QuickUnlockError::Invalidated { .. }
+    ));
+}
+
+#[test]
+fn a_password_unlock_writes_the_record_only_when_quick_unlock_is_on() {
+    let harness = Harness::new("qu-record-only-when-on");
+    drop(harness.logged_in());
+    let mut account = harness.open();
+    account.unlock(PASSWORD).unwrap();
+    assert_eq!(stored_proof(&harness), None, "no envelope, no record");
+    assert_eq!(stored_entry(&harness), None);
+}
+
+#[test]
+fn restoring_an_older_record_only_shortens_the_window() {
+    let harness = Harness::new("qu-restored-record");
+    let provider = FakeQuickUnlockProvider::new();
+    let mut account = enrolled(&harness, &provider);
+    let first = stored_proof(&harness).unwrap();
+
+    harness.clock.advance(10 * DAY);
+    account.unlock(PASSWORD).unwrap();
+    account.lock();
+    assert_ne!(stored_proof(&harness).unwrap(), first, "the password unlock rewrote it");
+
+    // Someone with the store puts the record of the enrolment back.
+    harness.store.set(PROOF_ENTRY, first.as_bytes()).unwrap();
+    harness.clock.advance(5 * DAY);
+    let error = quick_error(account.quick_unlock(&provider, &limits(), &context()).unwrap_err());
+    assert!(
+        matches!(&error, QuickUnlockError::Invalidated { reason } if reason.contains("last proved 1296000 seconds ago")),
+        "(older record): expected the window counted from it | received: {error}"
+    );
+    assert_eq!(provider.derives(), 0, "the old date is refused before the prompt");
+}
+
+#[test]
+fn a_record_that_does_not_verify_fails_closed_to_the_master_password() {
+    let harness = Harness::new("qu-bad-record");
+    let provider = FakeQuickUnlockProvider::new();
+    let mut account = enrolled(&harness, &provider);
+    harness.clock.advance(10 * DAY);
+    let good = stored_proof(&harness).unwrap();
+    let (before, after) = good.split_once("\"mac\":\"").unwrap();
+    let zeroes = crate::crypto::encoding::b64_encode(&[0u8; 32]);
+    let forged_mac = format!("{before}\"mac\":\"{zeroes}\"}}");
+    // A younger date under the old MAC, and a date and MAC that were never made together.
+    let younger =
+        good.replace(&format!("\"provedAt\":{NOW}"), &format!("\"provedAt\":{}", NOW + 9 * DAY));
+    for (what, edited) in [("zero MAC", forged_mac), ("younger date", younger)] {
+        assert_ne!(edited, good, "(fixture {what}): expected an edit; after = {after}");
+        harness.store.set(PROOF_ENTRY, edited.as_bytes()).unwrap();
+        harness
+            .store
+            .set(ENTRY, stored_entry(&harness).unwrap_or_else(|| "x".into()).as_bytes())
+            .unwrap();
+        let error =
+            quick_error(account.quick_unlock(&provider, &limits(), &context()).unwrap_err());
+        assert!(
+            matches!(&error, QuickUnlockError::Invalidated { reason } if reason.contains("did not verify")),
+            "({what}): expected the record to fail verification | received: {error}"
+        );
+        assert_eq!(stored_entry(&harness), None, "({what})");
+        assert_eq!(stored_proof(&harness), None, "({what})");
+        assert_eq!(account.status(), locked(false));
+        // Quick unlock has to be turned on again, with the password.
+        account.enable_quick_unlock(PASSWORD, &provider, &context()).unwrap();
+    }
+}
+
+#[test]
+fn a_missing_or_unreadable_record_fails_closed_before_the_prompt() {
+    let harness = Harness::new("qu-no-record");
+    let provider = FakeQuickUnlockProvider::new();
+    let mut account = enrolled(&harness, &provider);
+    for (what, record) in [("missing", None), ("unreadable", Some("not json"))] {
+        match record {
+            Some(text) => harness.store.set(PROOF_ENTRY, text.as_bytes()).unwrap(),
+            None => harness.store.delete(PROOF_ENTRY).unwrap(),
+        }
+        let error =
+            quick_error(account.quick_unlock(&provider, &limits(), &context()).unwrap_err());
+        assert!(matches!(error, QuickUnlockError::Invalidated { .. }), "({what}) {error}");
+        assert_eq!(stored_entry(&harness), None, "({what})");
+        assert_eq!(provider.derives(), 0, "({what}): expected no prompt");
+        account.enable_quick_unlock(PASSWORD, &provider, &context()).unwrap();
+    }
+}
+
+#[test]
+fn the_status_reads_a_missing_record_as_unusable() {
+    let harness = Harness::new("qu-status-record");
+    let provider = FakeQuickUnlockProvider::new();
+    let account = enrolled(&harness, &provider);
+    harness.store.delete(PROOF_ENTRY).unwrap();
+    assert!(matches!(
+        account.quick_unlock_status(&limits()).unwrap(),
+        QuickUnlockStatus::Unusable { reason } if reason.starts_with("no record of the last master password unlock")
+    ));
+    harness.store.set(PROOF_ENTRY, b"nope").unwrap();
+    assert!(matches!(
+        account.quick_unlock_status(&limits()).unwrap(),
+        QuickUnlockStatus::Unusable { reason } if reason.starts_with("an unreadable master password record")
+    ));
+}
+
+#[test]
+fn a_result_from_before_a_lock_logout_or_unlock_is_thrown_away() {
+    let harness = Harness::new("qu-superseded");
+    let provider = FakeQuickUnlockProvider::new();
+    let mut account = enrolled(&harness, &provider);
+
+    // The account is free while the prompt is open.
+    let ticket = account.start_quick_unlock(&limits()).unwrap();
+    assert_eq!(account.status(), locked(false));
+    let attempt = ticket.derive(&provider, &context());
+    // Unlocked by the password in the meantime.
+    account.unlock(PASSWORD).unwrap();
+    let error = quick_error(account.finish_quick_unlock(attempt).unwrap_err());
+    assert!(matches!(error, QuickUnlockError::Superseded { .. }), "{error}");
+    assert!(stored_entry(&harness).is_some(), "a discarded result deletes nothing");
+
+    // Locked, started, then the account is logged out before the prompt answers.
+    account.lock();
+    let attempt = account.start_quick_unlock(&limits()).unwrap().derive(&provider, &context());
+    account.logout().unwrap();
+    let error = quick_error(account.finish_quick_unlock(attempt).unwrap_err());
+    assert_eq!(
+        error.to_string(),
+        "(quick unlock result): expected the account as the prompt found it | received: the \
+         account logged out, changed since; nothing applied, try again"
+    );
+    assert_eq!(account.status(), AccountStatus::LoggedOut { reason: None });
+}
+
+#[test]
+fn a_failed_prompt_from_before_a_change_deletes_nothing() {
+    let harness = Harness::new("qu-superseded-failure");
+    let provider = FakeQuickUnlockProvider::new();
+    let mut account = enrolled(&harness, &provider);
+    provider.lose_credential();
+    let attempt = account.start_quick_unlock(&limits()).unwrap().derive(&provider, &context());
+    account.unlock(PASSWORD).unwrap();
+    account.lock();
+    let error = quick_error(account.finish_quick_unlock(attempt).unwrap_err());
+    assert!(matches!(error, QuickUnlockError::Superseded { .. }), "{error}");
+    assert!(stored_entry(&harness).is_some(), "the result of a stale prompt is not acted on");
+}
+
+#[test]
+fn an_enrolment_from_before_a_logout_stores_nothing() {
+    let harness = Harness::new("qu-enable-superseded");
+    let provider = FakeQuickUnlockProvider::new();
+    let mut account = harness.logged_in();
+    let ticket = account.start_enable_quick_unlock().unwrap();
+    // The account is free while the key is derived and the prompt is open.
+    assert_eq!(account.status(), unlocked(false));
+    let enabled = ticket.enrol(PASSWORD, &provider, &context()).unwrap();
+    account.logout().unwrap();
+    let error = quick_error(account.finish_enable_quick_unlock(enabled).unwrap_err());
+    assert!(matches!(error, QuickUnlockError::Superseded { .. }), "{error}");
+    assert_eq!(stored_entry(&harness), None);
+    assert_eq!(stored_proof(&harness), None);
+}
+
+#[test]
+fn an_enrolment_with_a_wrong_password_never_reaches_the_provider() {
+    let harness = Harness::new("qu-enable-ticket-password");
+    let provider = FakeQuickUnlockProvider::new();
+    let mut account = harness.logged_in();
+    let ticket = account.start_enable_quick_unlock().unwrap();
+    assert_eq!(
+        ticket.enrol("wrong password", &provider, &context()).unwrap_err(),
+        AccountError::Crypto(CryptoError::WrongPassword)
+    );
+    assert_eq!(provider.enrols(), 0);
+    let mut logged_out = harness.open();
+    drop(account);
+    logged_out.logout().unwrap();
+    assert!(matches!(
+        logged_out.start_enable_quick_unlock().unwrap_err(),
+        AccountError::WrongState { .. }
+    ));
+}
+
+/// Regression guard: with a count limit, a quick unlock that finished after the user
+/// turned quick unlock off would write the envelope back.
+#[test]
+fn turning_quick_unlock_off_during_a_prompt_keeps_it_off() {
+    let harness = Harness::new("qu-disable-in-flight");
+    let provider = FakeQuickUnlockProvider::new();
+    let mut account = enrolled(&harness, &provider);
+    let counted = QuickUnlockLimits { max_unlocks: Some(5), ..limits() };
+    let attempt = account.start_quick_unlock(&counted).unwrap().derive(&provider, &context());
+    account.disable_quick_unlock(&provider).unwrap();
+    let error = quick_error(account.finish_quick_unlock(attempt).unwrap_err());
+    assert!(matches!(error, QuickUnlockError::Superseded { .. }), "{error}");
+    assert_eq!(stored_entry(&harness), None, "the envelope stays deleted");
+    assert_eq!(account.status(), locked(false));
+
+    let enabled = {
+        let ticket = account.start_enable_quick_unlock().unwrap();
+        ticket.enrol(PASSWORD, &provider, &context()).unwrap()
+    };
+    account.disable_quick_unlock(&provider).unwrap();
+    let error = quick_error(account.finish_enable_quick_unlock(enabled).unwrap_err());
+    assert!(matches!(error, QuickUnlockError::Superseded { .. }), "{error}");
+    assert_eq!(stored_entry(&harness), None);
 }

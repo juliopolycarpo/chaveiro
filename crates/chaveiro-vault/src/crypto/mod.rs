@@ -23,6 +23,7 @@ mod error;
 pub mod kdf;
 pub mod keys;
 mod primitives;
+pub(crate) use primitives::{hmac_sha256, hmac_sha256_verify};
 pub mod signing;
 pub mod totp;
 pub mod unlock;

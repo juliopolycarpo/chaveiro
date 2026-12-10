@@ -2495,7 +2495,7 @@ pub(crate) mod tests {
             _limits: &QuickUnlockLimits,
         ) -> Result<QuickUnlockStatus, VaultError> {
             Ok(if self.quick_unlock_enrolled {
-                QuickUnlockStatus::Enrolled { created_at: 0, unlocks: 0 }
+                QuickUnlockStatus::Enrolled { created_at: 0, unlocks: 0, password_proved_at: 0 }
             } else {
                 QuickUnlockStatus::NotEnrolled
             })

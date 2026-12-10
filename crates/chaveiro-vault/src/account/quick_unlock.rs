@@ -11,8 +11,8 @@
 //! - a format version;
 //! - a random 32-byte *challenge*, which the provider turns into its secret: the same
 //!   challenge gives the same secret on the same device and user, and no other input does;
-//! - `created_at`: when the user last proved the master password, which is when the
-//!   envelope was made ([`Account::enable_quick_unlock`] requires the password);
+//! - `created_at`: when the envelope was made, which takes the master password
+//!   ([`Account::enable_quick_unlock`]);
 //! - an unlock count, kept only when [`QuickUnlockLimits::max_unlocks`] is set;
 //! - the user key, as the text form of an `EncString` (type 2) under the *wrapping key*.
 //!
@@ -23,34 +23,46 @@
 //! - a changed master password, KDF, salt or user key changes the digest, the wrapping key
 //!   is another one and the envelope no longer opens;
 //! - `created_at` and the count are authenticated: editing either makes the envelope fail
-//!   to open, so the age limit cannot be extended by editing the stored text;
+//!   to open;
 //! - the provider's secret is never stored, and the envelope alone, without the user's
 //!   presence, opens nothing.
 //!
+//! The age limit counts from the last time the master password opened the account, which
+//! a second entry records (`quick-unlock-proof`, see the `proof` module): written after
+//! every password unlock and at enrolment, never by a quick unlock, and authenticated by a
+//! MAC under a key made from the user key, so a quick unlock checks it once the envelope
+//! has opened. A missing, unreadable or unverified record means the master password is
+//! needed.
+//!
 //! What this does not stop: whoever can run code as the user on an unlocked session can
 //! ask the provider for the secret as the daemon does, and a same-user attacker who saved
-//! an older envelope can put it back, which resets the unlock count (not the age: that is
-//! authenticated). It replaces the typing of the master password at unlock and nothing
-//! else; approvals that ask for the master password keep asking for the typed one.
+//! an older envelope can put it back, which resets the unlock count. Putting back an older
+//! password record only shortens the age window. Quick unlock replaces the typing of the
+//! master password at unlock and nothing else; approvals that ask for the master password
+//! keep asking for the typed one.
 
 use std::fmt;
 use std::sync::Mutex;
 
 use chaveiro_core::secret::SecretBytes;
 use hkdf::Hkdf;
-use rand_core::CryptoRng;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
 
 use super::cache::CacheIndex;
-use super::{Account, AccountError, Clock, Report, State, TokenStore};
-use crate::api::HttpTransport;
+use super::{TokenStore, TokenStoreError};
 use crate::crypto::encoding::{b64_decode, b64_encode};
-use crate::crypto::kdf::MasterKey;
 use crate::crypto::keys::SymmetricKey;
-use crate::crypto::unlock::decrypt_user_key;
 use crate::crypto::{CryptoError, EncString};
+use rand_core::CryptoRng;
+
+mod flow;
+mod proof;
+
+pub use flow::{
+    EnableQuickUnlockTicket, EnabledQuickUnlock, QuickUnlockAttempt, QuickUnlockTicket,
+};
 
 /// Token store entry of the envelope.
 pub(super) const ENTRY: &str = "quick-unlock";
@@ -229,10 +241,13 @@ pub enum QuickUnlockStatus {
     /// An envelope the limits still accept. It may fail to open later: only the provider
     /// and the account can tell.
     Enrolled {
-        /// When the master password last proved it.
+        /// When the envelope was made, by the master password.
         created_at: u64,
         /// The quick unlocks counted since, when [`QuickUnlockLimits::max_unlocks`] is set.
         unlocks: u32,
+        /// When the master password last opened the account, as the stored record claims;
+        /// the unlock verifies it. The age limit counts from here.
+        password_proved_at: u64,
     },
     /// An envelope that no unlock will accept, and why. The next quick unlock deletes it.
     Unusable {
@@ -266,6 +281,13 @@ pub enum QuickUnlockError {
         /// Why.
         reason: String,
     },
+    /// The account changed while the system prompt was open (a lock, a logout, an unlock
+    /// by the password, a session that ended), so the result was thrown away. Nothing was
+    /// applied or deleted.
+    Superseded {
+        /// What the account is now.
+        received: String,
+    },
 }
 
 impl fmt::Display for QuickUnlockError {
@@ -291,6 +313,11 @@ impl fmt::Display for QuickUnlockError {
                 f,
                 "(quick unlock): expected a usable envelope | received: {reason}; it was \
                  deleted, unlock with the master password"
+            ),
+            Self::Superseded { received } => write!(
+                f,
+                "(quick unlock result): expected the account as the prompt found it | \
+                 received: {received}; nothing applied, try again"
             ),
         }
     }
@@ -375,27 +402,13 @@ impl Envelope {
 }
 
 impl ParsedEnvelope {
-    /// Why the limits do not accept this envelope at `now`, if they do not.
-    pub(super) fn refusal(&self, limits: &QuickUnlockLimits, now: u64) -> Option<String> {
-        if self.created_at > now.saturating_add(FUTURE_SKEW_SECONDS) {
-            return Some(format!(
-                "an envelope dated {} seconds ahead of the clock",
-                self.created_at - now
-            ));
-        }
-        let age = now.saturating_sub(self.created_at);
-        if age > limits.max_age_seconds {
-            return Some(format!(
-                "an envelope {age} seconds past the master password, the limit is {}",
-                limits.max_age_seconds
-            ));
-        }
-        if let Some(max) = limits.max_unlocks
-            && self.unlocks >= max
-        {
-            return Some(format!("{} quick unlocks used, the limit is {max}", self.unlocks));
-        }
-        None
+    /// Why the unlock count of the limits does not accept this envelope, if it does not.
+    /// The age is not judged here: it counts from the last master password unlock, which
+    /// the envelope does not know (see [`proof`]).
+    pub(super) fn count_refusal(&self, limits: &QuickUnlockLimits) -> Option<String> {
+        let max = limits.max_unlocks?;
+        (self.unlocks >= max)
+            .then(|| format!("{} quick unlocks used, the limit is {max}", self.unlocks))
     }
 
     /// Opens the envelope: the user key it holds.
@@ -468,226 +481,12 @@ pub(super) fn wrapping_key(
     SymmetricKey::from_bytes(key.as_slice())
 }
 
-impl<T, S, C, R> Account<T, S, C, R>
-where
-    T: HttpTransport,
-    S: TokenStore,
-    C: Clock,
-    R: CryptoRng,
-{
-    /// Turns quick unlock on, or replaces the envelope: proves `password`, asks `provider`
-    /// for a new credential, and stores the user key sealed under it, dated now.
-    ///
-    /// Works on a locked or an unlocked account. The password is the proof that makes the
-    /// envelope's date the day the user last typed it; a caller that unlocks with the
-    /// password after an envelope ran out should enrol again here, with the same password,
-    /// to start the age over.
-    ///
-    /// The provider's prompt may appear (a new credential asks the user once), so this
-    /// can take seconds.
-    ///
-    /// # Errors
-    /// [`CryptoError::WrongPassword`] for a wrong password; [`AccountError::WrongState`]
-    /// when logged out; [`QuickUnlockError::Cancelled`], [`QuickUnlockError::ProviderUnavailable`]
-    /// or [`QuickUnlockError::ProviderFailed`] from the provider, with any earlier envelope
-    /// left as it was; token store failures.
-    pub fn enable_quick_unlock(
-        &mut self,
-        password: &str,
-        provider: &dyn QuickUnlockKeyProvider,
-        context: &ProviderContext,
-    ) -> Result<(), AccountError> {
-        let index = match &self.state {
-            State::LoggedOut { .. } => {
-                return Err(self.wrong_state("enable quick unlock", "locked or unlocked"));
-            }
-            State::Locked { index, .. } | State::Unlocked { index, .. } => index,
-        };
-        let binding = account_binding(index);
-        let kdf = index.kdf.to_kdf()?;
-        let master_key = MasterKey::derive(password, &index.salt, &kdf)?;
-        let user_key = decrypt_user_key(&master_key, &index.wrapped_user_key)?;
-
-        let mut challenge = [0u8; CHALLENGE_LEN];
-        self.rng.fill_bytes(&mut challenge);
-        let secret = provider
-            .enrol(&challenge, context)
-            .and_then(|secret| check_secret(&secret).map(|()| secret))
-            .map_err(|error| provider_failure(&error))?;
-        let envelope = Envelope::seal(
-            &user_key,
-            &secret,
-            &challenge,
-            &binding,
-            self.clock.now_unix(),
-            0,
-            &mut self.rng,
-        )?;
-        self.store_envelope(&envelope)
-    }
-
-    /// Unlocks with the quick unlock envelope instead of the master password: `provider`
-    /// checks the user and makes the key that opens it.
-    ///
-    /// Checks in this order: the envelope exists and is readable, `limits` accept it, the
-    /// provider answers, the envelope opens under the key and the account as the cache has
-    /// it now, and the account keys and the vault open under the user key inside. The
-    /// result is the same as [`Account::unlock`]'s.
-    ///
-    /// The envelope is deleted when it cannot open again: unreadable, over a limit, dated
-    /// ahead of the clock, sealed for another password or KDF or another key, or the
-    /// system credential is gone. It is kept when the user cancels, the provider is
-    /// unavailable or fails, or the cache or the token store fails.
-    ///
-    /// With [`QuickUnlockLimits::max_unlocks`] set, the count is written back before the
-    /// account unlocks, and an unlock whose write fails does not happen. A same-user
-    /// attacker who kept an older envelope can restore it and reset the count; the age
-    /// limit holds, as the date is authenticated.
-    ///
-    /// # Errors
-    /// [`AccountError::WrongState`] unless locked; [`AccountError::QuickUnlock`] as above;
-    /// [`AccountError::Cache`] when the cache became unusable, which also logs the account
-    /// out.
-    pub fn quick_unlock(
-        &mut self,
-        provider: &dyn QuickUnlockKeyProvider,
-        limits: &QuickUnlockLimits,
-        context: &ProviderContext,
-    ) -> Result<Report, AccountError> {
-        if !matches!(self.state, State::Locked { .. }) {
-            return Err(self.wrong_state("quick unlock", "locked"));
-        }
-        let envelope = self.read_envelope(limits)?;
-        let cached = self.load_locked_cache("quick unlock")?;
-        let binding = account_binding(&cached.index);
-        let secret = provider
-            .derive(&envelope.challenge, context)
-            .and_then(|secret| check_secret(&secret).map(|()| secret))
-            .map_err(|error| self.provider_error(&error))?;
-        let user_key = envelope.open(&secret, &binding).map_err(|_| {
-            self.invalidate(
-                "the envelope did not open: the master password, the KDF or the account key \
-                 changed since it was made, or its system credential was replaced",
-            )
-        })?;
-        if limits.max_unlocks.is_some() {
-            let counted = Envelope::seal(
-                &user_key,
-                &secret,
-                &envelope.challenge,
-                &binding,
-                envelope.created_at,
-                envelope.unlocks.saturating_add(1),
-                &mut self.rng,
-            )?;
-            self.store_envelope(&counted)?;
-        }
-        match self.unlock_with_user_key(user_key, cached) {
-            Err(AccountError::Crypto(error)) => {
-                // The user key opened the envelope but not the account: it is not this
-                // account's key any more.
-                Err(self.invalidate(&format!("the account keys did not open ({error})")))
-            }
-            other => other,
-        }
-    }
-
-    /// What the account holds for quick unlock, judged by `limits` at the clock's now.
-    ///
-    /// # Errors
-    /// Token store failures.
-    pub fn quick_unlock_status(
-        &self,
-        limits: &QuickUnlockLimits,
-    ) -> Result<QuickUnlockStatus, AccountError> {
-        let Some(stored) = self.tokens.get(ENTRY)? else {
-            return Ok(QuickUnlockStatus::NotEnrolled);
-        };
-        Ok(match Envelope::parse(&stored) {
-            Err(reason) => QuickUnlockStatus::Unusable { reason },
-            Ok(envelope) => match envelope.refusal(limits, self.clock.now_unix()) {
-                Some(reason) => QuickUnlockStatus::Unusable { reason },
-                None => QuickUnlockStatus::Enrolled {
-                    created_at: envelope.created_at,
-                    unlocks: envelope.unlocks,
-                },
-            },
-        })
-    }
-
-    /// Turns quick unlock off: deletes the envelope and asks `provider` to delete its
-    /// system credential. The credential is asked even when the envelope delete fails, and
-    /// a provider that cannot delete it changes nothing here.
-    ///
-    /// # Errors
-    /// Token store failures.
-    pub fn disable_quick_unlock(
-        &mut self,
-        provider: &dyn QuickUnlockKeyProvider,
-    ) -> Result<(), AccountError> {
-        let deleted = self.tokens.delete(ENTRY);
-        provider.forget();
-        Ok(deleted?)
-    }
-
-    /// Reads the envelope and checks it against `limits`; one that is unreadable or over a
-    /// limit is deleted.
-    fn read_envelope(
-        &mut self,
-        limits: &QuickUnlockLimits,
-    ) -> Result<ParsedEnvelope, AccountError> {
-        let Some(stored) = self.tokens.get(ENTRY)? else {
-            return Err(QuickUnlockError::NotEnrolled.into());
-        };
-        let envelope = match Envelope::parse(&stored) {
-            Ok(envelope) => envelope,
-            Err(reason) => return Err(self.invalidate(&reason)),
-        };
-        match envelope.refusal(limits, self.clock.now_unix()) {
-            Some(reason) => Err(self.invalidate(&reason)),
-            None => Ok(envelope),
-        }
-    }
-
-    fn store_envelope(&self, envelope: &Envelope) -> Result<(), AccountError> {
-        let json = envelope.to_json().map_err(|error| AccountError::Cache {
-            detail: format!("the quick unlock envelope could not be written ({error})"),
-        })?;
-        Ok(self.tokens.set(ENTRY, &json)?)
-    }
-
-    /// Deletes the envelope and says so. A store that fails to delete it leaves an
-    /// envelope the next check refuses again.
-    fn invalidate(&mut self, reason: &str) -> AccountError {
-        let _ = self.tokens.delete(ENTRY);
-        QuickUnlockError::Invalidated { reason: reason.to_owned() }.into()
-    }
-
-    /// The account's error for a provider failure; a credential that is gone also deletes
-    /// the envelope.
-    fn provider_error(&mut self, error: &ProviderError) -> AccountError {
-        match error {
-            ProviderError::CredentialGone { reason } => {
-                self.invalidate(&format!("the system credential is gone ({reason})"))
-            }
-            other => provider_failure(other),
-        }
-    }
-}
-
-/// The account's error for a provider failure that keeps the envelope.
-fn provider_failure(error: &ProviderError) -> AccountError {
-    match error {
-        ProviderError::Cancelled => QuickUnlockError::Cancelled,
-        ProviderError::Unavailable { reason } => {
-            QuickUnlockError::ProviderUnavailable { reason: reason.clone() }
-        }
-        // A credential that is gone at enrolment is a failure to make one.
-        ProviderError::CredentialGone { reason } | ProviderError::Failed { reason } => {
-            QuickUnlockError::ProviderFailed { reason: reason.clone() }
-        }
-    }
-    .into()
+/// Deletes the envelope and the record of the last master password unlock, both even when
+/// the first delete fails. Returns the first failure.
+pub(super) fn delete_entries(tokens: &(impl TokenStore + ?Sized)) -> Result<(), TokenStoreError> {
+    let envelope = tokens.delete(ENTRY);
+    let record = tokens.delete(proof::ENTRY);
+    envelope.and(record)
 }
 
 /// Why a provider's secret is not usable, if it is not.
@@ -1048,28 +847,22 @@ mod tests {
     }
 
     #[test]
-    fn refusal_applies_the_age_count_and_clock_limits() {
-        let parsed = |created_at, unlocks| {
-            let (_, envelope) = sealed(created_at, unlocks);
+    fn the_count_limit_refuses_an_envelope_that_used_it_up() {
+        let parsed = |unlocks| {
+            let (_, envelope) = sealed(1_000, unlocks);
             Envelope::parse(&envelope.to_json().unwrap()).unwrap()
         };
-        let limits = QuickUnlockLimits { max_age_seconds: 100, max_unlocks: Some(3) };
-        assert_eq!(parsed(1_000, 0).refusal(&limits, 1_100), None, "the limit itself is allowed");
+        let limits = QuickUnlockLimits { max_unlocks: Some(3), ..QuickUnlockLimits::default() };
+        assert_eq!(parsed(2).count_refusal(&limits), None);
         assert_eq!(
-            parsed(1_000, 0).refusal(&limits, 1_101).as_deref(),
-            Some("an envelope 101 seconds past the master password, the limit is 100")
-        );
-        assert_eq!(parsed(1_000, 2).refusal(&limits, 1_000), None);
-        assert_eq!(
-            parsed(1_000, 3).refusal(&limits, 1_000).as_deref(),
+            parsed(3).count_refusal(&limits).as_deref(),
             Some("3 quick unlocks used, the limit is 3")
         );
-        let unlimited = QuickUnlockLimits { max_unlocks: None, ..limits };
-        assert_eq!(parsed(1_000, 50).refusal(&unlimited, 1_000), None);
-        assert_eq!(parsed(1_300, 0).refusal(&limits, 1_000), None, "small clock skew is allowed");
+        assert_eq!(parsed(50).count_refusal(&QuickUnlockLimits::default()), None, "no limit");
+        // The age is no business of the envelope: it counts from the password record.
         assert_eq!(
-            parsed(1_301, 0).refusal(&limits, 1_000).as_deref(),
-            Some("an envelope dated 301 seconds ahead of the clock")
+            parsed(0).count_refusal(&QuickUnlockLimits { max_age_seconds: 0, ..limits }),
+            None
         );
         assert_eq!(QuickUnlockLimits::default().max_age_seconds, 14 * 24 * 3600);
         assert_eq!(QuickUnlockLimits::default().max_unlocks, None);
@@ -1083,6 +876,7 @@ mod tests {
             QuickUnlockError::ProviderUnavailable { reason: "no Hello".into() }.to_string(),
             QuickUnlockError::ProviderFailed { reason: "boom".into() }.to_string(),
             QuickUnlockError::Invalidated { reason: "old".into() }.to_string(),
+            QuickUnlockError::Superseded { received: "the account locked".into() }.to_string(),
             ProviderError::Cancelled.to_string(),
             ProviderError::Unavailable { reason: "no Hello".into() }.to_string(),
             ProviderError::CredentialGone { reason: "reset".into() }.to_string(),

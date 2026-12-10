@@ -42,9 +42,10 @@ mod write;
 
 use cache::{CacheDir, CacheIndex, CacheProblem, CachedSshKey, FORMAT, uuid_v4};
 pub use quick_unlock::{
-    Availability, CHALLENGE_LEN, DEFAULT_MAX_AGE_SECONDS, FakeQuickUnlockProvider, MIN_SECRET_LEN,
-    ProviderContext, ProviderError, QuickUnlockError, QuickUnlockKeyProvider, QuickUnlockLimits,
-    QuickUnlockStatus,
+    Availability, CHALLENGE_LEN, DEFAULT_MAX_AGE_SECONDS, EnableQuickUnlockTicket,
+    EnabledQuickUnlock, FakeQuickUnlockProvider, MIN_SECRET_LEN, ProviderContext, ProviderError,
+    QuickUnlockAttempt, QuickUnlockError, QuickUnlockKeyProvider, QuickUnlockLimits,
+    QuickUnlockStatus, QuickUnlockTicket,
 };
 pub use token_store::{
     Clock, FailingTokenStore, ManualClock, MemoryTokenStore, SystemClock, TokenStore,
@@ -947,7 +948,13 @@ where
         let kdf = cached.index.kdf.to_kdf()?;
         let master_key = MasterKey::derive(password, &cached.index.salt, &kdf)?;
         let user_key = decrypt_user_key(&master_key, &cached.index.wrapped_user_key)?;
-        self.unlock_with_user_key(user_key, cached)
+        // The password just opened the account: when quick unlock is on, that is the date
+        // its age limit counts from (see `quick_unlock`).
+        let proof_key = user_key.duplicate();
+        let binding = quick_unlock::account_binding(&cached.index);
+        let report = self.unlock_with_user_key(user_key, cached)?;
+        self.record_password_proof(&proof_key, &binding);
+        Ok(report)
     }
 
     /// Reads the cache of a locked account for an unlock by `operation`. A cache that is
@@ -963,10 +970,14 @@ where
             Ok((index, sync)) => Ok(CachedAccount { index, sync, login_required }),
             Err(CacheProblem::Empty) => {
                 self.set_state(State::LoggedOut { reason: None });
+                // Nothing left for a quick unlock envelope to open. A store that fails to
+                // delete it leaves one the account binding refuses after the next login.
+                let _ = quick_unlock::delete_entries(&self.tokens);
                 Err(AccountError::Cache { detail: "the cache is gone".into() })
             }
             Err(CacheProblem::Unusable(reason)) => {
                 self.set_state(State::LoggedOut { reason: Some(reason.clone()) });
+                let _ = quick_unlock::delete_entries(&self.tokens);
                 Err(AccountError::Cache { detail: reason })
             }
         }
@@ -1259,7 +1270,7 @@ where
             self.tokens.delete(SESSION).map_err(AccountError::from),
             self.tokens.delete(API_KEY).map_err(AccountError::from),
             self.tokens.delete(REMEMBER).map_err(AccountError::from),
-            self.tokens.delete(quick_unlock::ENTRY).map_err(AccountError::from),
+            quick_unlock::delete_entries(&self.tokens).map_err(AccountError::from),
             self.cache.clear().map_err(AccountError::from),
         ];
         results.into_iter().collect()
@@ -1346,7 +1357,7 @@ where
         // which is when a stolen device's convenience unlock has to stop working too. A
         // store that fails to delete it leaves an envelope the account binding refuses
         // after a password change, and the age limit refuses after a while.
-        let _ = self.tokens.delete(quick_unlock::ENTRY);
+        let _ = quick_unlock::delete_entries(&self.tokens);
         self.require_login(reason)
     }
 

@@ -32,12 +32,15 @@ fingerprint.
 - The approving button says what approving does, in the verb of the question: **Log in**,
   **Sign**, **Unlock**, **Reveal**, **Save**, **Load**, **Move to trash**, **Restore**.
 - `Enter` approves and `Esc` denies. On a request with a warning, `Enter` denies: approving
-  takes a deliberate Tab or click.
+  takes a deliberate Tab or click. A muted line under the buttons says what the keys do
+  where the keyboard starts ("Enter to log in · Esc to deny", "Enter or Esc to deny", "End
+  shows the rest · Esc to cancel").
 - For 400 ms after the window appears, anything that would approve is ignored, so a key you
   were already pressing or a click aimed at the window below does not answer it. That is
-  the approving button, the burst button, `Enter` on either, and `Enter` in the
-  password field. The approving buttons look disabled until the hold ends. Deny, Cancel
-  and `Esc` work at once, and typing in the password field is never held: what you type
+  the approving button, the burst button, `Enter` on either, and `Enter` in the password
+  field. The approving buttons look disabled until the hold ends, and the line under them
+  says why: "Held for a moment, so a stray key or click can't answer". Deny, Cancel and
+  `Esc` work at once, and typing in the password field is never held: what you type
   stays, and only the `Enter` that submits it is dropped, so press it again. A key held
   down since before the dialog opened is not read as repeated `Enter` presses either.
 - Each time the window becomes the active one again, by being raised or reached with

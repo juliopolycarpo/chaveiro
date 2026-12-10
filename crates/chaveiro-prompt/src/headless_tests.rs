@@ -33,9 +33,22 @@ fn whole_pixels(length: f32) -> u32 {
     pixels
 }
 
-/// Opens the dialog on `file` and draws it once; returns what went wrong.
-fn render_request(display: &HeadlessDisplay, file: &Path, name: &str) -> Vec<String> {
-    let place = format!("(request {name})");
+/// The work area of a 1366 x 768 screen at 125 % scale with a 48 px taskbar, in logical
+/// pixels: a small laptop screen as it is commonly set up.
+const SMALL_SCREEN_WORK_AREA: f32 = 566.0;
+
+/// The example whose list is long enough to scroll on that screen.
+const LONG_LIST_REQUEST: &str = "reload-many-keys.json";
+
+/// Opens the dialog on `file`, no taller than `height_limit`, and draws it once; returns
+/// what went wrong.
+fn render_request(
+    display: &HeadlessDisplay,
+    file: &Path,
+    name: &str,
+    height_limit: f32,
+) -> Vec<String> {
+    let place = format!("(request {name}, limit {height_limit} px)");
     let request = match read_request(Some(file)) {
         Ok(request) => request,
         Err(error) => return vec![format!("{place}: {error}")],
@@ -47,15 +60,21 @@ fn render_request(display: &HeadlessDisplay, file: &Path, name: &str) -> Vec<Str
             return vec![format!("{place}: expected the window to open | received: {error}")];
         }
     };
-    dress(&window, &view::describe(&request), view::dialog_height_limit(None));
+    dress(&window, &view::describe(&request), height_limit);
     if let Err(error) = window.show() {
         return vec![format!("{place}: expected the window shown | received: {error}")];
     }
     window.invoke_report_list();
     let (width, height) =
         (whole_pixels(window.get_natural_width()), whole_pixels(window.get_natural_height()));
-    let place = format!("(request {name}, {width} x {height} px)");
-    let mut failures = Vec::new();
+    let place = format!("(request {name}, limit {height_limit} px, {width} x {height} px)");
+    let mut failures = controls_in_view(&window, &place);
+    if name == LONG_LIST_REQUEST && !window.get_list_overflows() {
+        failures.push(format!(
+            "{place}: expected its list to scroll, so a list that gives way is covered | \
+             received: the whole list in view"
+        ));
+    }
     match display.render(width, height) {
         Ok(frame) if frame.foreground_pixels == 0 => failures.push(format!(
             "{place}: expected a frame with something drawn | received: a blank frame"
@@ -69,30 +88,65 @@ fn render_request(display: &HeadlessDisplay, file: &Path, name: &str) -> Vec<Str
     failures
 }
 
+/// Checks that the buttons and the line under them end inside the window, and that the
+/// line shows its whole text, both during the hold and after it. A long list must give way
+/// to them (issue 17).
+fn controls_in_view(window: &PromptWindow, place: &str) -> Vec<String> {
+    let mut failures = Vec::new();
+    for (moment, armed) in [("during the hold", false), ("after the hold", true)] {
+        window.set_armed(armed);
+        window.set_keys_armed(armed);
+        let (bottom, height) = (window.get_controls_bottom(), window.get_natural_height());
+        if bottom > height + 0.5 {
+            failures.push(format!(
+                "{place} {moment}: expected the line under the buttons to end within the window \
+                 height {height} px | received: it ends at {bottom} px"
+            ));
+        }
+        if !window.get_keys_line_fits() {
+            failures.push(format!(
+                "{place} {moment}: expected the line under the buttons whole | received: \
+                 {:?} cut short",
+                if armed { window.get_keys_hint() } else { window.get_hold_hint() }
+            ));
+        }
+    }
+    // As the window shows it: held, from the first frame.
+    window.set_armed(false);
+    window.set_keys_armed(false);
+    failures
+}
+
 #[test]
 fn whole_pixels_rounds_up() {
     assert_eq!(whole_pixels(459.2), 460, "(whole pixels of 459.2): expected 460");
     assert_eq!(whole_pixels(-3.0), 0, "(whole pixels of -3.0): expected 0");
 }
 
-/// One test for every request: Slint's platform is set once per thread.
+/// One test for every request: Slint's platform is set once per thread. Each renders on
+/// a screen the system does not describe, and on a small laptop screen.
 #[test]
 fn every_request_renders() {
     let display = HeadlessDisplay::install().unwrap_or_else(|error| panic!("{error}"));
     let mut failures = Vec::new();
-    for file in request_files() {
+    let limits =
+        [view::dialog_height_limit(None), view::dialog_height_limit(Some(SMALL_SCREEN_WORK_AREA))];
+    'requests: for file in request_files() {
         let name = file.file_name().unwrap_or_default().to_string_lossy().into_owned();
-        match catch_unwind(AssertUnwindSafe(|| render_request(&display, &file, &name))) {
-            Ok(found) => failures.extend(found),
-            // Slint's state after a panic cannot be trusted: stop here.
-            Err(payload) => {
-                let text = payload
-                    .downcast_ref::<String>()
-                    .cloned()
-                    .or_else(|| payload.downcast_ref::<&str>().map(|text| (*text).to_owned()))
-                    .unwrap_or_default();
-                failures.push(format!("(request {name}): expected no panic | received: {text}"));
-                break;
+        for limit in limits {
+            match catch_unwind(AssertUnwindSafe(|| render_request(&display, &file, &name, limit))) {
+                Ok(found) => failures.extend(found),
+                // Slint's state after a panic cannot be trusted: stop here.
+                Err(payload) => {
+                    let text = payload
+                        .downcast_ref::<String>()
+                        .cloned()
+                        .or_else(|| payload.downcast_ref::<&str>().map(|text| (*text).to_owned()))
+                        .unwrap_or_default();
+                    failures
+                        .push(format!("(request {name}): expected no panic | received: {text}"));
+                    break 'requests;
+                }
             }
         }
     }

@@ -140,6 +140,7 @@ fn ask(request_file: Option<&Path>) -> Result<(), String> {
     window.invoke_report_list();
     if prompt_view.starts_on_list(window.get_list_overflows()) {
         window.invoke_focus_list();
+        window.set_keys_hint(prompt_view.keyboard_hint(true).into());
     } else if prompt_view.starts_on_deny() {
         window.invoke_focus_deny();
     }
@@ -350,6 +351,9 @@ fn show_view(window: &PromptWindow, prompt_view: &PromptView) {
     window.set_burst_label(prompt_view.burst_label.as_deref().unwrap_or_default().into());
     window.set_must_read_to_end(prompt_view.must_read_to_end());
     window.set_read_to_end_hint(prompt_view.read_to_end_hint().into());
+    // Until the window is shown nobody knows whether the list scrolls; see `ask`.
+    window.set_keys_hint(prompt_view.keyboard_hint(false).into());
+    window.set_hold_hint(view::HOLD_HINT.into());
 }
 
 /// Reads the daemon's verdicts on a thread of their own and hands each to the window.

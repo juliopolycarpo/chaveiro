@@ -109,7 +109,27 @@ impl PromptView {
     pub fn read_to_end_hint(&self) -> String {
         format!("Scroll to the end of the list to enable {}.", self.approve_label)
     }
+
+    /// The muted line under the buttons that says what the keys do where the keyboard
+    /// starts: on the list (`on_list`, see [`PromptView::starts_on_list`]), on the deny
+    /// button, or on the approving button or the password field.
+    #[must_use]
+    pub fn keyboard_hint(&self, on_list: bool) -> String {
+        let decline = self.decline_label.to_lowercase();
+        if on_list {
+            format!("End shows the rest \u{b7} Esc to {decline}")
+        } else if self.starts_on_deny() {
+            // Enter presses the deny button the keyboard starts on.
+            format!("Enter or Esc to {decline}")
+        } else {
+            format!("Enter to {} \u{b7} Esc to {decline}", self.approve_label.to_lowercase())
+        }
+    }
 }
+
+/// What the line under the buttons says while approving input is held back; see
+/// [`crate::grace`].
+pub const HOLD_HINT: &str = "Held for a moment, so a stray key or click can\u{2019}t answer";
 
 /// The tallest the dialog may be, in logical pixels, when the system does not say how much
 /// room the screen has. It fits a 1366 x 768 screen with a taskbar.
@@ -1516,6 +1536,48 @@ mod tests {
             mismatches.is_empty(),
             "(approve button): expected the headline's verb | received:\n{}",
             mismatches.join("\n")
+        );
+    }
+
+    #[test]
+    fn keyboard_hint_names_the_keys_where_the_keyboard_starts() {
+        let routine = describe(&login_request());
+        assert_eq!(routine.keyboard_hint(false), "Enter to log in \u{b7} Esc to deny");
+
+        let mut forwarded = login_request();
+        forwarded.ask = Ask::Confirm;
+        forwarded.origin = Origin::Forwarded {
+            host: None,
+            host_key_fingerprint: "SHA256:host".into(),
+            through: Vec::new(),
+        };
+        let caution = describe(&forwarded);
+        assert!(caution.starts_on_deny(), "(forwarded confirm): expected to start on deny");
+        assert_eq!(
+            caution.keyboard_hint(false),
+            "Enter or Esc to deny",
+            "(forwarded confirm): Enter presses the deny button"
+        );
+        assert_eq!(
+            caution.keyboard_hint(true),
+            "End shows the rest \u{b7} Esc to deny",
+            "(forwarded confirm, list overflowing): the keyboard starts on the list"
+        );
+    }
+
+    #[test]
+    fn keyboard_hint_uses_the_words_of_the_buttons() {
+        let mut request = login_request();
+        request.action = Action::Unlock;
+        request.subject = Subject::Vault {
+            account: "ana@example.com".into(),
+            server: "vault.example.com".into(),
+        };
+        let view = describe(&request);
+        assert_eq!(
+            view.keyboard_hint(false),
+            "Enter to unlock \u{b7} Esc to cancel",
+            "(vault unlock): expected the buttons' words in lower case"
         );
     }
 

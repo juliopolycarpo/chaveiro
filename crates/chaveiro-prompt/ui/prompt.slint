@@ -193,6 +193,10 @@ export component PromptWindow inherits Window {
     in property <string> deny-label: "Deny";
     // Empty when the request offers no burst allowance.
     in property <string> burst-label;
+    // The muted line under the buttons: what Enter and Esc do, and while approving is held
+    // back, why the buttons do not answer yet.
+    in property <string> keys-hint;
+    in property <string> hold-hint;
 
     // Approve, with the typed secret (empty when none was asked) and whether the user
     // chose the burst allowance.
@@ -220,6 +224,10 @@ export component PromptWindow inherits Window {
     // The size the window takes, for the host to place it before it is shown.
     out property <length> natural-width: self.width;
     out property <length> natural-height: min(content.preferred-height, root.height-limit);
+    // Where the last line of the dialog ends, for the tests to check it stays in the window.
+    out property <length> controls-bottom: keys-line.absolute-position.y + keys-line.height;
+    // True when the line under the buttons shows its whole text, without an ellipsis.
+    out property <bool> keys-line-fits: keys-line.preferred-width <= keys-line.width;
 
     // Moves the keyboard from the approve button, where it starts, to the deny button.
     public function focus-deny() {
@@ -501,36 +509,50 @@ export component PromptWindow inherits Window {
                 }
             }
 
-            HorizontalLayout {
+            VerticalLayout {
                 vertical-stretch: 0;
                 spacing: Theme.gap;
 
-                deny-button := Button {
-                    text: root.deny-label;
-                    clicked => {
-                        root.deny();
+                HorizontalLayout {
+                    spacing: Theme.gap;
+
+                    deny-button := Button {
+                        text: root.deny-label;
+                        clicked => {
+                            root.deny();
+                        }
+                    }
+
+                    Rectangle {
+                        horizontal-stretch: 1;
+                    }
+
+                    if root.burst-label != "": Button {
+                        text: root.burst-label;
+                        enabled: !root.busy && root.approvable;
+                        clicked => {
+                            root.submit(true);
+                        }
+                    }
+
+                    approve-button := Button {
+                        text: root.approve-label;
+                        primary: true;
+                        enabled: !root.busy && root.approvable;
+                        clicked => {
+                            root.submit(false);
+                        }
                     }
                 }
 
-                Rectangle {
-                    horizontal-stretch: 1;
-                }
-
-                if root.burst-label != "": Button {
-                    text: root.burst-label;
-                    enabled: !root.busy && root.approvable;
-                    clicked => {
-                        root.submit(true);
-                    }
-                }
-
-                approve-button := Button {
-                    text: root.approve-label;
-                    primary: true;
-                    enabled: !root.busy && root.approvable;
-                    clicked => {
-                        root.submit(false);
-                    }
+                // One line, always laid out, so the window does not move when the text
+                // changes as the hold ends.
+                keys-line := Text {
+                    text: root.armed && root.keys-armed ? root.keys-hint : root.hold-hint;
+                    color: Theme.muted;
+                    font-size: Theme.secondary;
+                    horizontal-alignment: right;
+                    overflow: elide;
                 }
             }
         }

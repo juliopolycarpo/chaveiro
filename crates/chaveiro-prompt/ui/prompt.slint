@@ -170,7 +170,7 @@ component SecretEntry inherits VerticalLayout {
 export component PromptWindow inherits Window {
     // What is being asked, as one sentence.
     in property <string> headline;
-    // The secret the request is about, such as "work Â· ED25519 Â· file".
+    // The secret the request is about, such as "work · ED25519 · file".
     in property <string> subject;
     in property <Emblem> emblem;
     in property <[Fact]> facts;
@@ -494,7 +494,7 @@ export component PromptWindow inherits Window {
                             hint := Text {
                                 x: 12px;
                                 width: parent.width - 24px;
-                                text: "â†“ " + root.read-to-end-hint;
+                                text: "↓ " + root.read-to-end-hint;
                                 color: Theme.caution;
                                 font-size: Theme.secondary;
                                 font-weight: 600;

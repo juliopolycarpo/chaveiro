@@ -25,7 +25,9 @@ pub(super) fn open_vault(state: &DaemonState) -> Result<&OpenVault, ControlError
         ControlError::new(
             ErrorCode::NoVault,
             "(vault): expected a [vault] section the agent could open at start | received: \
-             none; see `chaveiro status` for a vault that did not open",
+             none; add `server = \"<url>\"` under [vault] in config.toml and restart the \
+             agent (`chaveiro stop`, then `chaveiro-agent`), or see `chaveiro status` for a \
+             vault that did not open",
         )
     })
 }

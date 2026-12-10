@@ -6,7 +6,7 @@
 //! The master password is asked for in the daemon's own dialog and never travels over the
 //! control channel: a client can start an unlock, only the user can finish it.
 
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use chaveiro_core::audit::{AuditAction, AuditEvent, AuditOutcome, AuditProcess, AuditSink};
 use chaveiro_core::engine::Prompter;
@@ -15,7 +15,8 @@ use chaveiro_proto::{ControlError, ErrorCode, VaultLoginMethod, VaultQuickUnlock
 use chaveiro_ssh::agent::{Judgement, Question, QuestionOutcome};
 
 use super::quick_unlock::{
-    CheckAnswer, Forgetting, check, enrolment_line, fallback_line, unsigned,
+    ANSWERED_ONCE, CheckAnswer, Forgetting, VaultQuickUnlockOffer, check, enrolment_line,
+    fallback_line, offer_quick_unlock, unsigned,
 };
 use super::{
     Availability, LoginMethod, PendingQuickUnlock, PendingQuickUnlockEnrolment, ProviderContext,
@@ -269,7 +270,8 @@ pub(crate) fn unlock(
     // then there is nothing left to ask.
     let no_longer_needed = || (caller.hung_up)() || vault.service.state().is_unlocked();
     // Windows Hello first, when quick unlock is on and the dialog can run it.
-    let QuickUnlockOffer { check, notice } = quick_unlock_offer(state, vault, &no_longer_needed);
+    let VaultQuickUnlockOffer { check, notice } =
+        quick_unlock_offer(state, vault, &no_longer_needed);
     let (check, mut pending) = match check {
         Some((check, pending)) => (Some(check), Some(pending)),
         None => (None, None),
@@ -294,7 +296,9 @@ pub(crate) fn unlock(
             match (&response.quick_unlock, pending) {
                 (Some(answer), Some(pending)) => {
                     let provider = CheckAnswer::new(answer);
-                    match finish_quick_unlock(&*state.audit, caller, &account, pending, &provider) {
+                    let record =
+                        vault_event(AuditAction::Unlock, AuditOutcome::Allowed, &account, caller);
+                    match finish_quick_unlock(&*state.audit, record, pending, &provider) {
                         Ok(_) => {
                             quick_unlocked = true;
                             Judgement::Accept
@@ -302,9 +306,7 @@ pub(crate) fn unlock(
                         Err(failure) => Judgement::Retry(fallback_line(&failure)),
                     }
                 }
-                (Some(_), None) => Judgement::Retry(
-                    "Windows Hello answered once already. Type the master password.".to_owned(),
-                ),
+                (Some(_), None) => Judgement::Retry(ANSWERED_ONCE.to_owned()),
                 (None, _) => judge_master_password(vault, response),
             }
         });
@@ -333,76 +335,36 @@ pub(crate) fn unlock(
     Ok(status_of(state, vault))
 }
 
-/// What an unlock dialog is offered of quick unlock.
-#[derive(Default)]
-struct QuickUnlockOffer<'vault> {
-    /// The Windows Hello check the dialog runs first, and the quick unlock it finishes.
-    /// `None` when quick unlock is off, cannot run here, or the dialog cannot run it: the
-    /// dialog then asks for the master password alone.
-    check: Option<(prompt::QuickUnlock, PendingQuickUnlock<'vault>)>,
-    /// The line the dialog shows about quick unlock, such as that it just turned off.
-    notice: Option<String>,
-}
-
-/// What `vault`'s unlock dialog is offered of quick unlock. `give_up` ends the wait for
-/// another quick unlock's dialog, when the caller went away or the vault opened meanwhile.
+/// What `vault`'s unlock dialog is offered of quick unlock: nothing unless the dialog runs
+/// Windows Hello. `give_up` ends the wait for another quick unlock's dialog, when the
+/// caller went away or the vault opened meanwhile.
 fn quick_unlock_offer<'vault>(
     state: &DaemonState,
     vault: &'vault OpenVault,
     give_up: &dyn Fn() -> bool,
-) -> QuickUnlockOffer<'vault> {
-    let nothing = QuickUnlockOffer::default;
+) -> VaultQuickUnlockOffer<'vault> {
     if !state.agent.dialog_runs_quick_unlock() {
-        return nothing();
+        return VaultQuickUnlockOffer::default();
     }
-    let settings = state.quick_unlock_settings();
-    if !settings.after_restart && !vault.service.password_proved_since_start() {
-        return nothing();
-    }
-    if let Err(reason) = vault.quick_unlock.ready() {
-        diagnostics::info(format_args!(
-            "vault {}: quick unlock not offered: {reason}",
-            vault.server
-        ));
-        return nothing();
-    }
-    let Some(credential) = vault.service.quick_unlock_credential() else {
-        return nothing();
-    };
-    match vault.service.start_quick_unlock_unless(&settings.limits, give_up) {
-        Ok(Some(pending)) => {
-            let check = check(prompt::QuickUnlockMode::Unlock, credential, pending.challenge());
-            QuickUnlockOffer { check: Some((check, pending)), notice: None }
-        }
-        Ok(None) | Err(QuickUnlockFailure::NotEnrolled) => nothing(),
-        // The age limit ran out: quick unlock just turned off, and the user expects
-        // Windows Hello. Say why it is not there.
-        Err(QuickUnlockFailure::Expired { max_age_seconds }) => QuickUnlockOffer {
-            check: None,
-            notice: Some(chaveiro_core::quick_unlock::expired_notice(Duration::from_secs(
-                max_age_seconds,
-            ))),
-        },
-        Err(failure) => {
-            diagnostics::info(format_args!(
-                "vault {}: quick unlock not offered: {failure}",
-                vault.server
-            ));
-            nothing()
-        }
-    }
+    offer_quick_unlock(
+        &vault.service,
+        &*vault.quick_unlock,
+        &state.quick_unlock_settings(),
+        &vault.server,
+        give_up,
+    )
 }
 
-/// Finishes the quick unlock `pending` of `account` with what `provider` holds, and records
-/// it: `approval` is `quick-unlock`, the user's proof being the Windows Hello prompt.
+/// Finishes the quick unlock `pending` with what `provider` holds, and records it in
+/// `record`, the unlock record of the request with its account and origin filled in:
+/// `approval` is `quick-unlock`, the user's proof being the Windows Hello prompt.
 ///
 /// A cancelled prompt is recorded as denied, a failure as failed, with the reason. An
 /// unlock that another one beat records nothing, as that one recorded itself. The caller
 /// rebuilds the key list after a success, since the policies are known only now.
 pub(crate) fn finish_quick_unlock(
     audit: &dyn AuditSink,
-    caller: &Caller<'_>,
-    account: &str,
+    record: AuditEvent,
     pending: PendingQuickUnlock<'_>,
     provider: &dyn QuickUnlockKeyProvider,
 ) -> Result<QuickUnlockOutcome, QuickUnlockFailure> {
@@ -426,9 +388,10 @@ pub(crate) fn finish_quick_unlock(
         Err(QuickUnlockFailure::Expired { .. }) => (AuditOutcome::Failed, Some("expired"), None),
     };
     audit.record(AuditEvent {
+        outcome,
         reason: reason.map(str::to_owned),
         approval: approval.map(str::to_owned),
-        ..vault_event(AuditAction::Unlock, outcome, account, caller)
+        ..record
     });
     result
 }
@@ -808,6 +771,7 @@ mod tests {
     use chaveiro_ssh::agent::Requester;
     use chaveiro_vault::account::{FakeQuickUnlockProvider, ProviderError};
     use std::sync::{Arc, Mutex};
+    use std::time::Duration;
 
     /// An audit sink that keeps what it is given.
     #[derive(Default)]
@@ -860,7 +824,13 @@ mod tests {
             Caller { requester: &requester, hung_up: &|| false, terminal: None, window: false };
         match vault.service.start_quick_unlock(&QuickUnlockLimits::default())? {
             Some(pending) => {
-                finish_quick_unlock(audit, &caller, "ana@example.com", pending, provider).map(drop)
+                let record = vault_event(
+                    AuditAction::Unlock,
+                    AuditOutcome::Allowed,
+                    "ana@example.com",
+                    &caller,
+                );
+                finish_quick_unlock(audit, record, pending, provider).map(drop)
             }
             None => Ok(()),
         }

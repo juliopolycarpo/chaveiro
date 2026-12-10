@@ -19,8 +19,8 @@ use chaveiro_platform::hello;
 use chaveiro_prompt_proto as prompt;
 
 use super::{
-    Availability, CHALLENGE_LEN, ProviderContext, ProviderError, QuickUnlockFailure,
-    QuickUnlockKeyProvider, QuickUnlockLimits,
+    Availability, CHALLENGE_LEN, PendingQuickUnlock, ProviderContext, ProviderError,
+    QuickUnlockFailure, QuickUnlockKeyProvider, QuickUnlockLimits, VaultService,
 };
 use crate::diagnostics;
 
@@ -111,6 +111,64 @@ impl QuickUnlockSettings {
             limits: QuickUnlockLimits { max_age_seconds: max_age.as_secs(), max_unlocks: None },
             max_age,
             after_restart,
+        }
+    }
+}
+
+/// What a dialog that asks for the master password is offered of quick unlock.
+#[derive(Default)]
+pub(crate) struct VaultQuickUnlockOffer<'vault> {
+    /// The Windows Hello check the dialog runs first, and the quick unlock it finishes.
+    /// `None` when quick unlock is off or cannot run here: the dialog then asks for the
+    /// master password alone.
+    pub(crate) check: Option<(prompt::QuickUnlock, PendingQuickUnlock<'vault>)>,
+    /// The line the dialog shows about quick unlock, such as that it just turned off.
+    pub(crate) notice: Option<String>,
+}
+
+/// What a master password dialog of `service` is offered of quick unlock under
+/// `settings`, with the credential in `system`. The caller has made sure the dialog runs
+/// Windows Hello. `give_up` ends the wait for another quick unlock's dialog; `server`
+/// names the vault in the daemon's log.
+///
+/// Nothing is offered when quick unlock is off, after a restart that wants the password
+/// first, or where Windows Hello cannot run (a remote session). An envelope past its age
+/// limit is gone after this call, and the offer carries the notice that says so.
+pub(crate) fn offer_quick_unlock<'vault>(
+    service: &'vault VaultService,
+    system: &dyn QuickUnlockSystem,
+    settings: &QuickUnlockSettings,
+    server: &str,
+    give_up: &dyn Fn() -> bool,
+) -> VaultQuickUnlockOffer<'vault> {
+    let nothing = VaultQuickUnlockOffer::default;
+    if !settings.after_restart && !service.password_proved_since_start() {
+        return nothing();
+    }
+    if let Err(reason) = system.ready() {
+        diagnostics::info(format_args!("vault {server}: quick unlock not offered: {reason}"));
+        return nothing();
+    }
+    let Some(credential) = service.quick_unlock_credential() else {
+        return nothing();
+    };
+    match service.start_quick_unlock_unless(&settings.limits, give_up) {
+        Ok(Some(pending)) => {
+            let check = check(prompt::QuickUnlockMode::Unlock, credential, pending.challenge());
+            VaultQuickUnlockOffer { check: Some((check, pending)), notice: None }
+        }
+        Ok(None) | Err(QuickUnlockFailure::NotEnrolled) => nothing(),
+        // The age limit ran out: quick unlock just turned off, and the user expects
+        // Windows Hello. Say why it is not there.
+        Err(QuickUnlockFailure::Expired { max_age_seconds }) => VaultQuickUnlockOffer {
+            check: None,
+            notice: Some(chaveiro_core::quick_unlock::expired_notice(Duration::from_secs(
+                max_age_seconds,
+            ))),
+        },
+        Err(failure) => {
+            diagnostics::info(format_args!("vault {server}: quick unlock not offered: {failure}"));
+            nothing()
         }
     }
 }
@@ -256,6 +314,11 @@ pub(crate) fn fallback_line(failure: &QuickUnlockFailure) -> String {
         QuickUnlockFailure::WrongPassword => "Wrong master password. Try again.".to_owned(),
     }
 }
+
+/// The line a dialog shows when its Windows Hello check answers a second time: the quick
+/// unlock it started is spent, and only the password is left.
+pub(crate) const ANSWERED_ONCE: &str =
+    "Windows Hello answered once already. Type the master password.";
 
 /// The line the dialog that turns quick unlock on shows when Windows Hello gave no
 /// signature: nothing was being unlocked, so it does not say so.
@@ -478,6 +541,76 @@ mod tests {
                 "(enrolment line): expected no word of unlocking | received: {line}"
             );
         }
+    }
+
+    /// The offer for `service` under `settings`, never waiting for the turn.
+    fn offer_of<'vault>(
+        service: &'vault VaultService,
+        system: &FakeQuickUnlockSystem,
+        settings: &QuickUnlockSettings,
+    ) -> VaultQuickUnlockOffer<'vault> {
+        offer_quick_unlock(service, system, settings, "https://vault.example.com", &|| true)
+    }
+
+    #[test]
+    fn an_offer_follows_the_envelope_the_system_and_the_restart_rule() {
+        use crate::vault::tests::{FAKE_CHALLENGE, FAKE_CREDENTIAL_ID, FakeVaultAccount, service};
+        let settings = QuickUnlockSettings::of(&Config::default());
+        let system = FakeQuickUnlockSystem::default();
+
+        let (off, _changes) = service(FakeVaultAccount::locked());
+        let offer = offer_of(&off, &system, &settings);
+        assert!(
+            offer.check.is_none() && offer.notice.is_none(),
+            "(quick unlock off): expected nothing offered"
+        );
+
+        let (on, _changes) = service(FakeVaultAccount::locked().with_quick_unlock());
+        let (check, pending) = offer_of(&on, &system, &settings)
+            .check
+            .expect("(quick unlock on): expected a check | received: none");
+        assert_eq!(check.mode, prompt::QuickUnlockMode::Unlock);
+        assert_eq!(
+            check.credential,
+            chaveiro_core::quick_unlock::credential_name(FAKE_CREDENTIAL_ID)
+        );
+        assert_eq!(check.challenge, STANDARD.encode(FAKE_CHALLENGE));
+        // The pending unlock holds the turn: a second offer does not wait for it.
+        assert!(
+            offer_of(&on, &system, &settings).check.is_none(),
+            "(turn held): expected no second check"
+        );
+        drop(pending);
+
+        let password_first = QuickUnlockSettings { after_restart: false, ..settings };
+        assert!(
+            offer_of(&on, &system, &password_first).check.is_none(),
+            "(after a restart, password first): expected no check"
+        );
+
+        system.refuse("Windows Hello does not work in a remote desktop session");
+        assert!(
+            offer_of(&on, &system, &settings).check.is_none(),
+            "(remote session): expected no check"
+        );
+    }
+
+    #[test]
+    fn an_offer_past_the_age_limit_carries_the_notice_once() {
+        use crate::vault::tests::{FakeVaultAccount, service};
+        let settings = QuickUnlockSettings::of(&Config::default());
+        let system = FakeQuickUnlockSystem::default();
+        let (expired, _changes) =
+            service(FakeVaultAccount::locked().with_expired_quick_unlock(14 * 24 * 3600));
+
+        let offer = offer_of(&expired, &system, &settings);
+        assert!(offer.check.is_none(), "(expired): expected no check");
+        assert_eq!(
+            offer.notice.as_deref(),
+            Some("Quick unlock turned off after 14 days. Turn it on again once unlocked.")
+        );
+        let again = offer_of(&expired, &system, &settings);
+        assert_eq!(again.notice, None, "(second offer): expected the notice said once");
     }
 
     #[test]

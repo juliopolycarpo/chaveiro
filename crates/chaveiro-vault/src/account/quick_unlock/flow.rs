@@ -14,13 +14,14 @@ use chaveiro_core::secret::SecretBytes;
 use rand_core::CryptoRng;
 
 use super::{
-    CHALLENGE_LEN, ENTRY, Envelope, ParsedEnvelope, ProviderContext, ProviderError,
-    QuickUnlockError, QuickUnlockKeyProvider, QuickUnlockLimits, QuickUnlockStatus,
-    account_binding, check_secret, delete_entries, proof,
+    CHALLENGE_LEN, ENTRY, Envelope, PROOF_REFRESH_SECONDS, ParsedEnvelope, ProviderContext,
+    ProviderError, QuickUnlockError, QuickUnlockKeyProvider, QuickUnlockLimits, QuickUnlockStatus,
+    account_binding, check_secret, credential_id, delete_entries, proof,
 };
 use crate::account::cache::CacheIndex;
 use crate::account::{
-    Account, AccountError, CachedAccount, Clock, Report, State, TokenStore, next_generation,
+    Account, AccountError, CachedAccount, Clock, QuickUnlockForget, Report, State, TokenStore,
+    TokenStoreError, next_generation,
 };
 use crate::api::HttpTransport;
 use crate::crypto::kdf::MasterKey;
@@ -71,6 +72,14 @@ enum Outcome {
 }
 
 impl QuickUnlockTicket {
+    /// The challenge the provider is asked to turn into its secret. Not a secret: the
+    /// envelope stores it in the clear. A caller whose provider runs in another process
+    /// sends it there, and hands the answer back through a provider that relays it.
+    #[must_use]
+    pub const fn challenge(&self) -> &[u8; CHALLENGE_LEN] {
+        &self.envelope.challenge
+    }
+
     /// Asks `provider` for the key, opens the envelope with it and checks the password
     /// record. Runs without the account and can take as long as the user takes.
     #[must_use]
@@ -135,6 +144,13 @@ impl std::fmt::Debug for EnabledQuickUnlock {
 }
 
 impl EnableQuickUnlockTicket {
+    /// The challenge the new credential is asked to sign, as for
+    /// [`QuickUnlockTicket::challenge`].
+    #[must_use]
+    pub const fn challenge(&self) -> &[u8; CHALLENGE_LEN] {
+        &self.challenge
+    }
+
     /// Proves `password`, then asks `provider` for a new credential. Runs without the
     /// account: the key derivation and the system prompt are what take the time.
     ///
@@ -174,6 +190,26 @@ where
     C: Clock,
     R: CryptoRng,
 {
+    /// A name for the system credential of this account's quick unlock: 16 hex digits
+    /// of a digest of the server and the user id, the same on every device and every run.
+    /// `None` when logged out.
+    #[must_use]
+    pub fn quick_unlock_credential_id(&self) -> Option<String> {
+        match &self.state {
+            State::LoggedOut { .. } => None,
+            State::Locked { index, .. } | State::Unlocked { index, .. } => {
+                Some(credential_id(index))
+            }
+        }
+    }
+
+    /// Has `forget` called with [`Account::quick_unlock_credential_id`] whenever the account
+    /// deletes its envelope by itself (a logout, a session the server ended, a cache that
+    /// is gone, an envelope that cannot open), so the system credential goes with it.
+    pub fn on_quick_unlock_dropped(&mut self, forget: QuickUnlockForget) {
+        self.quick_unlock_forget = Some(forget);
+    }
+
     /// Starts turning quick unlock on: checks the state and takes the account's index and
     /// a new challenge. Run [`EnableQuickUnlockTicket::enrol`] on the ticket without the
     /// account, then [`Account::finish_enable_quick_unlock`].
@@ -408,6 +444,37 @@ where
         }
     }
 
+    /// Like [`Account::record_password_proof`], for a master password checked against the
+    /// account without unlocking it ([`Account::check_password`]), which happens on every
+    /// approval that asks for it. The record is written only when the stored one is older
+    /// than [`PROOF_REFRESH_SECONDS`], or does not verify: a Credential Manager write costs
+    /// about a quarter of a second, and a read nothing. The window this gives away is that
+    /// hour at most, and only ever shortens it.
+    pub(in crate::account) fn refresh_password_proof(
+        &self,
+        user_key: &SymmetricKey,
+        binding: &[u8; 32],
+    ) {
+        if !matches!(self.tokens.get(ENTRY), Ok(Some(_))) {
+            return;
+        }
+        let now = self.clock.now_unix();
+        let recent = self
+            .tokens
+            .get(proof::ENTRY)
+            .ok()
+            .flatten()
+            .and_then(|stored| proof::parse(&stored).ok())
+            .is_some_and(|record| {
+                record.proved_at <= now
+                    && now - record.proved_at < PROOF_REFRESH_SECONDS
+                    && record.verify(user_key, binding)
+            });
+        if !recent {
+            let _ = self.store_proof(user_key, binding, now);
+        }
+    }
+
     fn store_proof(
         &self,
         user_key: &SymmetricKey,
@@ -481,8 +548,28 @@ where
     /// Deletes the envelope and its record and says so. A store that fails to delete them
     /// leaves what the next check refuses again.
     pub(in crate::account) fn invalidate(&mut self, reason: &str) -> AccountError {
-        let _ = delete_entries(&self.tokens);
+        let _ = self.drop_quick_unlock();
         QuickUnlockError::Invalidated { reason: reason.to_owned() }.into()
+    }
+
+    /// Deletes the envelope and its record, as every path that gives up on them does (a
+    /// logout, a session the server ended, a cache that is gone, an envelope that cannot
+    /// open), and when there was an envelope, has the system credential deleted through
+    /// [`Account::on_quick_unlock_dropped`]: nothing can use it any more. Turning quick
+    /// unlock off asks its own provider instead.
+    ///
+    /// # Errors
+    /// The first failure to delete an entry; the hook is called either way.
+    pub(in crate::account) fn drop_quick_unlock(&self) -> Result<(), TokenStoreError> {
+        let had_envelope = !matches!(self.tokens.get(ENTRY), Ok(None));
+        let deleted = delete_entries(&self.tokens);
+        if had_envelope
+            && let (Some(forget), Some(credential)) =
+                (&self.quick_unlock_forget, self.quick_unlock_credential_id())
+        {
+            forget(&credential);
+        }
+        deleted
     }
 
     /// The account's error for a provider failure; a credential that is gone also deletes

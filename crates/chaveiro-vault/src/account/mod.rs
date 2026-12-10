@@ -553,7 +553,13 @@ pub struct Account<T, S, C, R> {
     /// Changes whenever the stored session is written or deleted. A stale sync result
     /// whose session is still the stored one may keep the tokens it renewed.
     session_generation: u64,
+    /// See [`Account::on_quick_unlock_dropped`].
+    quick_unlock_forget: Option<QuickUnlockForget>,
 }
+
+/// What deletes a quick unlock credential of the system, given its id: see
+/// [`Account::on_quick_unlock_dropped`]. A failure is its own to report.
+pub type QuickUnlockForget = Arc<dyn Fn(&str) + Send + Sync>;
 
 /// A generation no other account state in this process had.
 fn next_generation() -> u64 {
@@ -642,6 +648,7 @@ where
             logout_generation: next_generation(),
             generation: next_generation(),
             session_generation: next_generation(),
+            quick_unlock_forget: None,
         })
     }
 
@@ -969,15 +976,16 @@ where
         match self.cache.load() {
             Ok((index, sync)) => Ok(CachedAccount { index, sync, login_required }),
             Err(CacheProblem::Empty) => {
-                self.set_state(State::LoggedOut { reason: None });
                 // Nothing left for a quick unlock envelope to open. A store that fails to
                 // delete it leaves one the account binding refuses after the next login.
-                let _ = quick_unlock::delete_entries(&self.tokens);
+                // Dropped while the state still names the account, for its credential.
+                let _ = self.drop_quick_unlock();
+                self.set_state(State::LoggedOut { reason: None });
                 Err(AccountError::Cache { detail: "the cache is gone".into() })
             }
             Err(CacheProblem::Unusable(reason)) => {
+                let _ = self.drop_quick_unlock();
                 self.set_state(State::LoggedOut { reason: Some(reason.clone()) });
-                let _ = quick_unlock::delete_entries(&self.tokens);
                 Err(AccountError::Cache { detail: reason })
             }
         }
@@ -1019,7 +1027,10 @@ where
         };
         let kdf = index.kdf.to_kdf()?;
         let master_key = MasterKey::derive(password, &index.salt, &kdf)?;
-        decrypt_user_key(&master_key, &index.wrapped_user_key)?;
+        let user_key = decrypt_user_key(&master_key, &index.wrapped_user_key)?;
+        // The password was proved, as by an unlock: the age limit of quick unlock may count
+        // from here.
+        self.refresh_password_proof(&user_key, &quick_unlock::account_binding(index));
         Ok(())
     }
 
@@ -1261,6 +1272,8 @@ where
     /// The first cache or token store failure; the rest is still attempted and the
     /// account is logged out either way.
     pub fn logout(&mut self) -> Result<(), AccountError> {
+        // First, while the state still names the account whose system credential goes.
+        let quick_unlock = self.drop_quick_unlock().map_err(AccountError::from);
         self.set_state(State::LoggedOut { reason: None });
         self.session_generation = next_generation();
         self.logout_generation = next_generation();
@@ -1270,7 +1283,7 @@ where
             self.tokens.delete(SESSION).map_err(AccountError::from),
             self.tokens.delete(API_KEY).map_err(AccountError::from),
             self.tokens.delete(REMEMBER).map_err(AccountError::from),
-            quick_unlock::delete_entries(&self.tokens).map_err(AccountError::from),
+            quick_unlock,
             self.cache.clear().map_err(AccountError::from),
         ];
         results.into_iter().collect()
@@ -1357,7 +1370,7 @@ where
         // which is when a stolen device's convenience unlock has to stop working too. A
         // store that fails to delete it leaves an envelope the account binding refuses
         // after a password change, and the age limit refuses after a while.
-        let _ = quick_unlock::delete_entries(&self.tokens);
+        let _ = self.drop_quick_unlock();
         self.require_login(reason)
     }
 

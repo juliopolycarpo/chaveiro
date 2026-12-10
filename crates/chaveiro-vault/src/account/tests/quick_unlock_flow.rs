@@ -966,3 +966,176 @@ fn turning_quick_unlock_off_during_a_prompt_keeps_it_off() {
     assert!(matches!(error, QuickUnlockError::Superseded { .. }), "{error}");
     assert_eq!(stored_entry(&harness), None);
 }
+
+#[test]
+fn the_tickets_name_the_challenge_the_provider_is_asked_for() {
+    let harness = Harness::new("qu-challenge");
+    let provider = FakeQuickUnlockProvider::new();
+    let mut account = harness.logged_in();
+    let ticket = account.start_enable_quick_unlock().unwrap();
+    let enrolment_challenge = *ticket.challenge();
+    // What a provider in another process gets: the challenge, and nothing else.
+    let relayed = provider.enrol(&enrolment_challenge, &context()).unwrap();
+    let enabled = ticket.enrol(PASSWORD, &provider, &context()).unwrap();
+    account.finish_enable_quick_unlock(enabled).unwrap();
+    account.lock();
+
+    let ticket = account.start_quick_unlock(&limits()).unwrap();
+    assert_eq!(
+        *ticket.challenge(),
+        enrolment_challenge,
+        "(unlock challenge): expected the one the envelope was made for"
+    );
+    let derived = provider.derive(ticket.challenge(), &context()).unwrap();
+    assert_ne!(derived.expose(), relayed.expose(), "a new enrolment is a new credential");
+    account.finish_quick_unlock(ticket.derive(&provider, &context())).unwrap();
+    assert_eq!(account.status(), unlocked(false));
+}
+
+#[test]
+fn the_credential_id_is_stable_per_account_and_absent_when_logged_out() {
+    let harness = Harness::new("qu-credential-id");
+    let account = harness.open();
+    assert_eq!(account.quick_unlock_credential_id(), None);
+    drop(account);
+    let mut account = harness.logged_in();
+    let id = account.quick_unlock_credential_id().unwrap();
+    assert_eq!(id.len(), 16, "(credential id {id}): expected 16 hex digits");
+    assert!(id.chars().all(|digit| digit.is_ascii_hexdigit()), "(credential id): {id}");
+    account.lock();
+    assert_eq!(account.quick_unlock_credential_id().as_deref(), Some(id.as_str()));
+    drop(account);
+    assert_eq!(harness.open().quick_unlock_credential_id(), Some(id));
+}
+
+/// The credential ids a [`QuickUnlockForget`] hook was called with.
+#[derive(Default)]
+struct ForgetRecorder(std::sync::Mutex<Vec<String>>);
+
+impl ForgetRecorder {
+    fn hook(self: &Arc<Self>) -> QuickUnlockForget {
+        let recorder = Arc::clone(self);
+        Arc::new(move |credential: &str| {
+            recorder.0.lock().unwrap().push(credential.to_owned());
+        })
+    }
+
+    fn forgotten(&self) -> Vec<String> {
+        self.0.lock().unwrap().clone()
+    }
+}
+
+#[test]
+fn the_system_credential_is_forgotten_when_the_account_drops_the_envelope() {
+    // A logout.
+    let harness = Harness::new("qu-forget-logout");
+    let provider = FakeQuickUnlockProvider::new();
+    let recorder = Arc::new(ForgetRecorder::default());
+    let mut account = enrolled(&harness, &provider);
+    account.on_quick_unlock_dropped(recorder.hook());
+    let id = account.quick_unlock_credential_id().unwrap();
+    account.logout().unwrap();
+    assert_eq!(recorder.forgotten(), [id.as_str()], "(logout): expected the credential forgotten");
+    // Nothing to forget: no second call.
+    account.logout().unwrap();
+    assert_eq!(recorder.forgotten().len(), 1, "(second logout): expected no second call");
+
+    // A session the server ended.
+    let harness = Harness::new("qu-forget-stamp");
+    let recorder = Arc::new(ForgetRecorder::default());
+    let mut account = harness.logged_in();
+    account.on_quick_unlock_dropped(recorder.hook());
+    account.enable_quick_unlock(PASSWORD, &provider, &context()).unwrap();
+    harness.remote.borrow_mut().security_stamp = "stamp-2".into();
+    harness.server.expect(Method::Get, SYNC, 200, &harness.remote().sync());
+    assert!(matches!(account.sync(), Err(AccountError::LoginRequired { .. })));
+    assert_eq!(recorder.forgotten(), [id.as_str()], "(session end): expected it forgotten");
+
+    // An envelope that no longer opens.
+    let harness = Harness::new("qu-forget-invalid");
+    let recorder = Arc::new(ForgetRecorder::default());
+    let mut account = enrolled(&harness, &provider);
+    account.on_quick_unlock_dropped(recorder.hook());
+    provider.lose_credential();
+    assert!(matches!(
+        quick_error(account.quick_unlock(&provider, &limits(), &context()).unwrap_err()),
+        QuickUnlockError::Invalidated { .. }
+    ));
+    assert_eq!(recorder.forgotten(), [id.as_str()], "(invalidated): expected it forgotten");
+
+    // A cache that is gone.
+    let harness = Harness::new("qu-forget-cache");
+    let recorder = Arc::new(ForgetRecorder::default());
+    let mut account = enrolled(&harness, &provider);
+    account.on_quick_unlock_dropped(recorder.hook());
+    CacheDir::open(&harness.dir.0).unwrap().clear().unwrap();
+    assert!(account.unlock(PASSWORD).is_err());
+    assert_eq!(recorder.forgotten(), [id], "(cache gone): expected it forgotten");
+}
+
+#[test]
+fn a_cancelled_prompt_or_an_account_without_quick_unlock_forgets_nothing() {
+    let harness = Harness::new("qu-forget-nothing");
+    let provider = FakeQuickUnlockProvider::new();
+    let recorder = Arc::new(ForgetRecorder::default());
+    let mut account = enrolled(&harness, &provider);
+    account.on_quick_unlock_dropped(recorder.hook());
+    provider.fail_next_derive(ProviderError::Cancelled);
+    assert_eq!(
+        quick_error(account.quick_unlock(&provider, &limits(), &context()).unwrap_err()),
+        QuickUnlockError::Cancelled
+    );
+    // Turning it off asks the provider itself, not the hook.
+    account.disable_quick_unlock(&provider).unwrap();
+    account.logout().unwrap();
+    assert_eq!(recorder.forgotten(), Vec::<String>::new());
+}
+
+#[test]
+fn a_password_check_refreshes_a_record_older_than_an_hour() {
+    let harness = Harness::new("qu-check-refresh");
+    let provider = FakeQuickUnlockProvider::new();
+    let mut account = harness.logged_in();
+    account.enable_quick_unlock(PASSWORD, &provider, &context()).unwrap();
+    let proved_at = |account: &TestAccount<'_>| match account.quick_unlock_status(&limits()) {
+        Ok(QuickUnlockStatus::Enrolled { password_proved_at, .. }) => password_proved_at,
+        other => panic!("(status): expected an envelope | received: {other:?}"),
+    };
+
+    // Within the hour: a read, no write.
+    harness.clock.advance(30 * 60);
+    let record = stored_proof(&harness).unwrap();
+    account.check_password(PASSWORD).unwrap();
+    assert_eq!(stored_proof(&harness).unwrap(), record, "(30 min): expected no rewrite");
+
+    // Past it: the check counts as a password unlock.
+    harness.clock.advance(DAY);
+    account.check_password(PASSWORD).unwrap();
+    assert_eq!(proved_at(&account), NOW + 30 * 60 + DAY);
+
+    // A wrong password proves nothing.
+    harness.clock.advance(DAY);
+    assert!(account.check_password("wrong password").is_err());
+    assert_eq!(proved_at(&account), NOW + 30 * 60 + DAY);
+
+    // The refreshed record opens a quick unlock 13 days after it, 15 after the enrolment.
+    harness.clock.advance(12 * DAY);
+    account.lock();
+    account.quick_unlock(&provider, &limits(), &context()).unwrap();
+}
+
+#[test]
+fn a_password_check_rewrites_a_record_that_does_not_verify_and_writes_none_without_quick_unlock() {
+    let harness = Harness::new("qu-check-bad-record");
+    let provider = FakeQuickUnlockProvider::new();
+    let mut account = harness.logged_in();
+    account.check_password(PASSWORD).unwrap();
+    assert_eq!(stored_proof(&harness), None, "no envelope, no record");
+
+    account.enable_quick_unlock(PASSWORD, &provider, &context()).unwrap();
+    let record = stored_proof(&harness).unwrap();
+    let forged = record.replace("\"mac\":\"", "\"mac\":\"AAAA");
+    harness.store.set(PROOF_ENTRY, forged.as_bytes()).unwrap();
+    account.check_password(PASSWORD).unwrap();
+    assert_eq!(stored_proof(&harness).unwrap(), record, "(forged record): expected a fresh one");
+}

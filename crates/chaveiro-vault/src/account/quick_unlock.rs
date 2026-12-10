@@ -82,9 +82,16 @@ const FUTURE_SKEW_SECONDS: u64 = 300;
 const WRAPPING_INFO: &[u8] = b"chaveiro quick-unlock v1";
 /// Domain separation of the account digest.
 const BINDING_LABEL: &[u8] = b"chaveiro quick-unlock account v1";
+/// Domain separation of the credential id.
+const CREDENTIAL_LABEL: &[u8] = b"chaveiro quick-unlock credential v1";
+/// A master password checked without an unlock rewrites the record of the last one only
+/// when that record is at least this old: an hour.
+const PROOF_REFRESH_SECONDS: u64 = 60 * 60;
 
-/// How long an envelope may be used after the master password last proved it: 14 days.
-pub const DEFAULT_MAX_AGE_SECONDS: u64 = 14 * 24 * 60 * 60;
+/// How long an envelope may be used after the master password last proved it: 14 days,
+/// the configuration's default.
+pub const DEFAULT_MAX_AGE_SECONDS: u64 =
+    chaveiro_core::config::VaultConfig::DEFAULT_QUICK_UNLOCK_MAX_AGE.as_secs();
 
 /// When an envelope stops being accepted. Both bounds are checked on every quick unlock;
 /// the envelope is deleted when one is crossed, and the master password is needed again.
@@ -450,6 +457,19 @@ pub(super) fn account_binding(index: &CacheIndex) -> [u8; 32] {
     field(&mut hash, index.salt.as_bytes());
     field(&mut hash, index.wrapped_user_key.as_bytes());
     hash.finalize().into()
+}
+
+/// 16 hex digits of SHA-256 over the server and the user id, length-prefixed: a name for
+/// the account's system credential that says nothing about the account to whoever lists
+/// the credentials, and stays the same across logins of the same account.
+pub(super) fn credential_id(index: &CacheIndex) -> String {
+    let mut hash = Sha256::new();
+    for field in [CREDENTIAL_LABEL, index.server.as_bytes(), index.user_id.as_bytes()] {
+        hash.update((field.len() as u64).to_be_bytes());
+        hash.update(field);
+    }
+    let digest = hash.finalize();
+    crate::crypto::encoding::hex_encode(digest.get(..8).unwrap_or_default())
 }
 
 /// The 64-byte key that seals the user key: HKDF-SHA256 of `secret`, salted with the

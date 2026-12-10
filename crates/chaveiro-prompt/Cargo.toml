@@ -10,6 +10,7 @@ publish = false
 build = "build.rs"
 
 [dependencies]
+chaveiro-core = { workspace = true }
 chaveiro-peercred = { workspace = true }
 chaveiro-platform = { workspace = true }
 chaveiro-prompt-proto = { workspace = true }

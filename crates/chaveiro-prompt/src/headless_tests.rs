@@ -359,10 +359,11 @@ fn a_long_caution_list_takes_the_keyboard_on_a_normal_screen() {
 }
 
 /// The examples that carry a working directory, which the folder tests walk.
-const FOLDER_REQUESTS: [&str; 3] = [
+const FOLDER_REQUESTS: [&str; 4] = [
     "git-signature-confirm.json",
     "git-signature-windows-folder.json",
     "git-signature-long-folder.json",
+    "git-signature-wide-folder.json",
 ];
 
 /// The natural height of the dialog for `request` at `height_limit`, and whether its list
@@ -384,14 +385,19 @@ fn natural_height_of(
     Ok(window.get_natural_height())
 }
 
-/// A folder takes one line of the list when short and at most two however long: the text is
-/// cut in its middle to a fixed number of characters, so a path of any length cannot push
-/// the buttons down. Checked at the height of a screen the system does not describe, where
-/// the list is not cut by the limit.
+/// A folder takes one line of the list when short and at most two however long or wide: the
+/// text is cut in its middle to a fixed number of columns, so a path of any length or of
+/// wide characters cannot push the buttons down. Checked at the default height limit and at
+/// the two small-screen limits, down to the 320 px floor, where these dialogs are still
+/// shorter than their limit and so show how many lines the folder took.
 #[test]
-fn a_long_folder_takes_at_most_one_line_more_than_a_short_one() {
+fn a_long_or_wide_folder_takes_at_most_one_line_more_than_a_short_one() {
     let display = HeadlessDisplay::install().unwrap_or_else(|error| panic!("{error}"));
-    let limit = view::dialog_height_limit(None);
+    let limits = [
+        view::dialog_height_limit(None),
+        view::dialog_height_limit(Some(SMALL_SCREEN_WORK_AREA)),
+        view::dialog_height_limit(Some(0.0)),
+    ];
     let load = |name: &str| {
         let file = Path::new(env!("CARGO_MANIFEST_DIR")).join("requests").join(name);
         read_request(Some(&file)).unwrap_or_else(|error| panic!("({name}): {error}"))
@@ -403,40 +409,43 @@ fn a_long_folder_takes_at_most_one_line_more_than_a_short_one() {
         }
         request
     };
-    let height = |request: &PromptRequest| {
+    let height = |request: &PromptRequest, limit: f32| {
         natural_height_of(&display, request, limit).unwrap_or_else(|error| panic!("{error}"))
     };
-
-    let long = load("git-signature-long-folder.json");
-    let long_folder = long.process.as_ref().and_then(|process| process.working_directory.clone());
-    assert!(
-        long_folder.as_ref().is_some_and(|folder| folder.chars().count() > 120),
-        "(git-signature-long-folder.json): expected a path far longer than the dialog | \
-         received: {long_folder:?}"
-    );
-    let without = height(&with_folder("git-signature-long-folder.json", None));
-    let short = height(&with_folder("git-signature-long-folder.json", Some("/srv/app")));
-    let long = height(&long);
-    assert!(
-        short > without + 4.0,
-        "(folder line): expected the list to grow by a line | received: {without} px without, \
-         {short} px with a short folder"
-    );
-    // One more line of the list is about 17 px.
-    assert!(
-        long >= short && long - short < 24.0,
-        "(folder line): expected a long path to take at most one line more than a short one | \
-         received: {short} px short, {long} px long"
-    );
-    let huge = format!("/srv/{}", "x/".repeat(4000));
-    let huge = height(&with_folder("git-signature-long-folder.json", Some(&huge)));
-    // Not compared with the fixture's height: how many lines a text wraps to depends on the
-    // glyph widths of the machine's font.
-    assert!(
-        huge >= short && huge - short < 24.0,
-        "(folder line): expected 8000 characters to take at most one line more than a short \
-         folder | received: {short} px short, {huge} px for the huge path"
-    );
+    let huge_narrow = format!("/srv/{}", "x/".repeat(4000));
+    let huge_wide = format!("/srv/{}", "\u{65e5}".repeat(4000));
+    for name in ["git-signature-long-folder.json", "git-signature-wide-folder.json"] {
+        let folder = load(name).process.and_then(|process| process.working_directory);
+        let folder = folder.unwrap_or_default();
+        assert!(
+            folder.chars().count() > 40,
+            "({name}): expected a path far longer than a short one | received: {folder:?}"
+        );
+        for limit in limits {
+            let place = format!("(request {name}, limit {limit} px)");
+            let without = height(&with_folder(name, None), limit);
+            let short = height(&with_folder(name, Some("/srv/app")), limit);
+            assert!(
+                short > without + 4.0,
+                "{place}: expected the list to grow by a line | received: {without} px \
+                 without, {short} px with a short folder"
+            );
+            // One more line of the list is about 17 px. The heights are not compared with a
+            // fixed number: how many lines a text wraps to depends on the machine's font.
+            for (what, text) in [
+                ("the fixture", folder.as_str()),
+                ("8000 narrow characters", huge_narrow.as_str()),
+                ("4000 wide characters", huge_wide.as_str()),
+            ] {
+                let tall = height(&with_folder(name, Some(text)), limit);
+                assert!(
+                    tall >= short && tall - short < 24.0,
+                    "{place}: expected {what} to take at most one line more than a short \
+                     folder | received: {short} px short, {tall} px long"
+                );
+            }
+        }
+    }
     let log = display.take_log();
     assert!(log.is_empty(), "(folder line): expected Slint to log nothing | received: {log:?}");
 }

@@ -16,6 +16,7 @@
 //! - [`burst`]: grants behind "allow this process for 30 s".
 //! - [`refusal_pause`]: the short pause after the user refuses a dialog.
 //! - [`audit`]: the record written for every use and refusal.
+//! - [`display_text`]: the characters a name from another program may not carry into a dialog.
 //! - [`secret`]: buffers for key material.
 //! - [`timestamp`]: the RFC 3339 times of the audit log, written and read back.
 //! - [`wsl_hello`]: how the WSL relay names the client a connection speaks for.
@@ -27,6 +28,7 @@ pub mod burst;
 pub mod config;
 pub mod config_edit;
 pub mod config_loosening;
+pub mod display_text;
 pub mod duration;
 pub mod engine;
 pub mod policy;

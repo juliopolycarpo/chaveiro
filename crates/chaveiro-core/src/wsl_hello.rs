@@ -16,6 +16,8 @@ use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
+use crate::display_text::is_hidden_in_display;
+
 /// The version this build writes and accepts.
 pub const HELLO_VERSION: u32 = 1;
 
@@ -189,16 +191,11 @@ pub fn directory_shown_safely(text: &str) -> String {
 }
 
 /// `text` without what could change how the rest of a dialog line reads, cut to `limit`
-/// characters: control characters (line breaks, escapes), bidirectional overrides and
-/// invisible joiners, which can make `ssh` look like another name.
+/// characters: control characters (line breaks, escapes), line and paragraph separators,
+/// bidirectional marks and overrides and invisible joiners, which can make `ssh` look like
+/// another name. See [`is_hidden_in_display`].
 fn shown_safely(text: &str, limit: usize) -> String {
-    text.chars()
-        .filter(|&c| {
-            !c.is_control()
-                && !matches!(c, '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2060}'..='\u{2069}' | '\u{FEFF}')
-        })
-        .take(limit)
-        .collect()
+    text.chars().filter(|&character| !is_hidden_in_display(character)).take(limit).collect()
 }
 
 #[cfg(test)]
@@ -273,6 +270,11 @@ mod tests {
 
         let spoofed = directory_shown_safely("/home/ana/\u{202E}gpj.exe\nrepo\u{1b}[2J");
         assert_eq!(spoofed, "/home/ana/gpj.exerepo[2J");
+
+        // Line and paragraph separators and the Arabic letter mark are not control
+        // characters, and a dialog breaks its lines on the first two.
+        let split = directory_shown_safely("/srv/a\u{2028}b\u{2029}c\u{61C}d");
+        assert_eq!(split, "/srv/abcd");
     }
 
     #[test]
@@ -355,6 +357,26 @@ mod tests {
         assert_eq!(shown.executable.unwrap().chars().count(), MAX_PATH_CHARS);
         assert_eq!(cleaned.ancestors.len(), MAX_HELLO_ANCESTORS);
         assert!(cleaned.ancestors.iter().all(|ancestor| ancestor.name.len() == MAX_NAME_CHARS));
+    }
+
+    #[test]
+    fn separators_and_marks_that_are_not_control_characters_are_removed_from_every_text() {
+        let mut claimed = hello();
+        claimed.distribution = Some("Ubu\u{2028}ntu\u{2029}".to_owned());
+        claimed.process = Some(HelloProcess {
+            executable: Some("/usr/bin/s\u{61C}sh".to_owned()),
+            working_directory: Some("/srv/a\u{2028}b".to_owned()),
+            ..process(30, "s\u{2028}sh\u{2029}")
+        });
+        claimed.ancestors = vec![process(29, "g\u{61C}it")];
+
+        let cleaned = claimed.sanitized();
+        assert_eq!(cleaned.distribution.as_deref(), Some("Ubuntu"));
+        let shown = cleaned.process.unwrap();
+        assert_eq!(shown.name, "ssh");
+        assert_eq!(shown.executable.as_deref(), Some("/usr/bin/ssh"));
+        assert_eq!(shown.working_directory.as_deref(), Some("/srv/ab"));
+        assert_eq!(cleaned.ancestors[0].name, "git");
     }
 
     #[test]

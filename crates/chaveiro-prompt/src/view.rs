@@ -5,6 +5,7 @@
 //! [`describe`] turns a request into everything the window shows. It is the only place
 //! that decides wording, so the text can be read and tested without opening a window.
 
+use chaveiro_core::display_text::without_disguises;
 use chaveiro_prompt_proto::{
     Action, Ask, CodeSource, KeyPolicyChanges, KeySource, LoginChange, Origin, PolicyChange,
     PolicySetting, Process, PromptRequest, Subject,
@@ -708,9 +709,10 @@ fn process_fact(process: &Process, origin: &Origin) -> Fact {
 /// and not "repository" or "project": nothing here checks that the folder is either.
 const FOLDER_LABEL: &str = "Working in";
 
-/// The most characters of the folder line. A typical path under `~` fits one line of the
-/// dialog's list; a longer one wraps to a second, and this bound keeps it from a third.
-const MAX_FOLDER_CHARS: usize = 56;
+/// The most columns of the folder line, where a narrow character takes one and a wide one
+/// (CJK, fullwidth, emoji) two. A typical path under `~` fits one line of the dialog's
+/// list; a longer one wraps to a second, and this bound keeps it from a third.
+const MAX_FOLDER_COLUMNS: usize = 56;
 
 /// The most characters kept of the distribution's name, with the parentheses around it
 /// taking [`MAX_FOLDER_DISTRIBUTION_CHARS`] + 3 of the line. That leaves a path at least
@@ -732,6 +734,7 @@ fn folder_fact(process: &Process, origin: &Origin, home: Option<&str>) -> Option
         Origin::Wsl { distribution } => Some(distribution.as_deref()),
         Origin::Forwarded { .. } | Origin::Unknown => return None,
     };
+    // The agent cleans these too; the dialog does not rely on it.
     let directory = without_disguises(process.working_directory.as_deref()?);
     if directory.is_empty() {
         return None;
@@ -755,16 +758,35 @@ fn folder_fact(process: &Process, origin: &Origin, home: Option<&str>) -> Option
     })
 }
 
-/// `text` without control characters and the characters that reorder or hide text: what a
-/// path may hold that would make a line read as something else. The sender cleans these
-/// too; the dialog does not rely on it.
-fn without_disguises(text: &str) -> String {
-    text.chars()
-        .filter(|&c| {
-            !c.is_control()
-                && !matches!(c, '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2060}'..='\u{2069}' | '\u{FEFF}')
-        })
-        .collect()
+/// How many columns `character` takes on a line: two for a wide one, one otherwise. An
+/// approximation without a width table: the blocks of East Asian wide and fullwidth
+/// characters, Hangul syllables, and the emoji blocks. A narrow font and a wide character
+/// are both within a column of the truth, which is enough to bound the lines a text wraps to.
+fn columns(character: char) -> usize {
+    let wide = matches!(
+        character,
+        '\u{1100}'..='\u{115F}'
+            | '\u{2E80}'..='\u{303E}'
+            | '\u{3041}'..='\u{33FF}'
+            | '\u{3400}'..='\u{4DBF}'
+            | '\u{4E00}'..='\u{9FFF}'
+            | '\u{A000}'..='\u{A4CF}'
+            | '\u{AC00}'..='\u{D7A3}'
+            | '\u{F900}'..='\u{FAFF}'
+            | '\u{FE30}'..='\u{FE6F}'
+            | '\u{FF00}'..='\u{FF60}'
+            | '\u{FFE0}'..='\u{FFE6}'
+            | '\u{1F300}'..='\u{1F64F}'
+            | '\u{1F680}'..='\u{1F6FF}'
+            | '\u{1F900}'..='\u{1F9FF}'
+            | '\u{20000}'..='\u{3FFFD}'
+    );
+    if wide { 2 } else { 1 }
+}
+
+/// The columns `text` takes, as [`columns`] counts them.
+fn width_of(text: &str) -> usize {
+    text.chars().map(columns).sum()
 }
 
 /// Whether `path` is spelled as a Windows path: a drive letter, or a UNC or device prefix.
@@ -791,7 +813,7 @@ fn under_home(path: &str, home: &str, separator: char) -> String {
 }
 
 /// The folder line for `path`: its last component, a dot, then the path, as long as that
-/// and `suffix` fit [`MAX_FOLDER_CHARS`]. Past that the name is not repeated: it ends the
+/// and `suffix` fit [`MAX_FOLDER_COLUMNS`]. Past that the name is not repeated: it ends the
 /// path, and a path cut in its middle keeps more of its end than of its start, so the
 /// folder stays readable and the room goes to the path. A root, or a path that is only `~`,
 /// has no name to put first.
@@ -805,26 +827,45 @@ fn folder_line(path: &str, separator: char, suffix: &str) -> String {
     let has_name = !name.is_empty() && !name.ends_with(':') && name != path;
     if has_name {
         let whole = format!("{name} \u{b7} {path}{suffix}");
-        if whole.chars().count() <= MAX_FOLDER_CHARS {
+        if width_of(&whole) <= MAX_FOLDER_COLUMNS {
             return whole;
         }
     }
-    let room = MAX_FOLDER_CHARS.saturating_sub(suffix.chars().count());
+    let room = MAX_FOLDER_COLUMNS.saturating_sub(width_of(suffix));
     format!("{}{suffix}", elide_keeping_end(path, room))
 }
 
-/// `text` cut to `max` characters with an ellipsis in place of the middle, keeping twice as
-/// much of the end as of the start: the last folders of a path say more than the first.
+/// `text` cut to `max` columns with an ellipsis in place of the middle, keeping twice as
+/// much of the end as of the start: the last folders of a path say more than the first. A
+/// wide character that does not fit the room is left out, so the result is never wider
+/// than `max`, except for the ellipsis alone when `max` is 0.
 fn elide_keeping_end(text: &str, max: usize) -> String {
-    let count = text.chars().count();
-    if count <= max {
+    if width_of(text) <= max {
         return text.to_owned();
     }
     let kept = max.saturating_sub(1);
-    let head = kept / 3;
-    let start: String = text.chars().take(head).collect();
-    let end: String = text.chars().skip(count - (kept - head)).collect();
-    format!("{start}\u{2026}{end}")
+    let head_room = kept / 3;
+    let mut head = String::new();
+    let mut head_width = 0;
+    for character in text.chars() {
+        if head_width + columns(character) > head_room {
+            break;
+        }
+        head.push(character);
+        head_width += columns(character);
+    }
+    let tail_room = kept - head_width;
+    let mut tail = Vec::new();
+    let mut tail_width = 0;
+    for character in text.chars().rev() {
+        if tail_width + columns(character) > tail_room {
+            break;
+        }
+        tail.push(character);
+        tail_width += columns(character);
+    }
+    let end: String = tail.into_iter().rev().collect();
+    format!("{head}\u{2026}{end}")
 }
 
 fn warning(origin: &Origin, action: &Action, unrecognized: bool, loosening: bool) -> String {
@@ -2161,7 +2202,7 @@ mod tests {
     }
 
     #[test]
-    fn a_signature_names_the_folder_after_who_asked_and_marks_it_as_reported() {
+    fn a_signature_adds_the_folder_line_after_who_asked_and_changes_nothing_else() {
         let request = signature_in(Origin::Local, Some(r"C:\Users\ana\projects\chaveiro"));
         let view = describe_for_home(&request, Some(r"C:\Users\ana"));
         let labels: Vec<&str> = view.facts.iter().map(|fact| fact.label).collect();
@@ -2257,14 +2298,14 @@ mod tests {
         assert!(line.ends_with("/chaveiro"), "(line): expected the folder last | received: {line}");
         assert!(line.contains('\u{2026}'), "(line): expected an elision | received: {line}");
         assert!(
-            line.chars().count() <= MAX_FOLDER_CHARS,
-            "(line): expected at most {MAX_FOLDER_CHARS} characters | received: {} in {line}",
-            line.chars().count()
+            width_of(&line) <= MAX_FOLDER_COLUMNS,
+            "(line): expected at most {MAX_FOLDER_COLUMNS} columns | received: {} in {line}",
+            width_of(&line)
         );
 
         // Name, dot and path that just fit keep the name in front: 24 + 3 + 5 + 24 is 56.
         let fits = format!("/srv/{}", "n".repeat(24));
-        assert_eq!(MAX_FOLDER_CHARS, 56, "(budget): the numbers in this test assume it");
+        assert_eq!(MAX_FOLDER_COLUMNS, 56, "(budget): the numbers in this test assume it");
         let line = folder_line_of(&signature_in(Origin::Local, Some(&fits)), None).unwrap();
         assert!(
             line.contains(" \u{b7} /srv/"),
@@ -2278,7 +2319,7 @@ mod tests {
         // A name longer than the line is cut in its middle, from the path alone.
         let wide = format!("/srv/{}", "n".repeat(300));
         let line = folder_line_of(&signature_in(Origin::Local, Some(&wide)), None).unwrap();
-        assert_eq!(line.chars().count(), MAX_FOLDER_CHARS, "(line): received: {line}");
+        assert_eq!(width_of(&line), MAX_FOLDER_COLUMNS, "(line): received: {line}");
     }
 
     #[test]
@@ -2290,13 +2331,63 @@ mod tests {
     }
 
     #[test]
+    fn wide_characters_take_two_columns_in_the_budget() {
+        for (character, name, expected) in [
+            ('a', "latin", 1),
+            ('\u{e9}', "latin with accent", 1),
+            ('\u{65e5}', "CJK ideograph", 2),
+            ('\u{30d7}', "katakana", 2),
+            ('\u{d55c}', "Hangul syllable", 2),
+            ('\u{ff21}', "fullwidth latin", 2),
+            ('\u{1f642}', "emoji", 2),
+            ('\u{20bb7}', "CJK extension B", 2),
+            ('\u{ff71}', "halfwidth katakana", 1),
+        ] {
+            assert_eq!(columns(character), expected, "({name}, U+{:04X})", u32::from(character));
+        }
+        assert_eq!(width_of("ab\u{65e5}\u{1f642}"), 6);
+    }
+
+    #[test]
+    fn a_cut_of_wide_characters_fits_its_columns_and_never_splits_one() {
+        let text = "\u{65e5}".repeat(40);
+        for max in [1, 2, 3, 10, 11, 25, 56] {
+            let cut = elide_keeping_end(&text, max);
+            assert!(
+                width_of(&cut) <= max.max(1),
+                "(max {max}): expected at most {max} columns | received: {} in {cut}",
+                width_of(&cut)
+            );
+            assert!(cut.contains('\u{2026}'), "(max {max}): expected an elision | received: {cut}");
+        }
+        // A cut that falls inside a wide character leaves the column empty.
+        assert_eq!(elide_keeping_end(&"\u{65e5}".repeat(6), 6), "\u{2026}\u{65e5}\u{65e5}");
+    }
+
+    #[test]
+    fn a_folder_of_wide_characters_stays_within_the_budget_and_names_its_end() {
+        let folder =
+            format!("/home/ana/{}/\u{8a2d}\u{5b9a}", "\u{65e5}\u{672c}\u{8a9e}".repeat(20));
+        let request =
+            signature_in(Origin::Wsl { distribution: Some("Ubuntu-24.04".into()) }, Some(&folder));
+        let line = folder_line_of(&request, None).unwrap();
+        assert!(width_of(&line) <= MAX_FOLDER_COLUMNS, "(line): received: {line}");
+        assert!(
+            line.ends_with("/\u{8a2d}\u{5b9a} (Ubuntu-24.04)"),
+            "(line): expected the folder and the distribution last | received: {line}"
+        );
+        // 56 narrow characters would be 56 columns, but 56 wide ones would be 112.
+        assert!(line.chars().count() < MAX_FOLDER_COLUMNS, "(line): received: {line}");
+    }
+
+    #[test]
     fn the_longest_lines_stay_within_the_budget_with_a_distribution_too() {
         let wide = format!("/{}/{}", "a".repeat(200), "b".repeat(200));
         let request =
             signature_in(Origin::Wsl { distribution: Some("Ubuntu-24.04".into()) }, Some(&wide));
         let line = folder_line_of(&request, None).unwrap();
         assert!(line.ends_with(" (Ubuntu-24.04)"), "(line): received: {line}");
-        assert!(line.chars().count() <= MAX_FOLDER_CHARS, "(line): received: {line}");
+        assert!(width_of(&line) <= MAX_FOLDER_COLUMNS, "(line): received: {line}");
     }
 
     #[test]
@@ -2319,6 +2410,16 @@ mod tests {
             signature_in(Origin::Local, Some("/srv/\u{202E}gpj.exe\nsigned by ana\u{200B}/app"));
         let line = folder_line_of(&request, None).unwrap();
         assert_eq!(line, "app · /srv/gpj.exesigned by ana/app");
+
+        // Not control characters, yet Slint breaks a line on U+2028 and U+2029, and U+061C
+        // is a direction mark. Each would add lines to the value column or reorder it.
+        let request = signature_in(
+            Origin::Wsl { distribution: Some("Ubu\u{2028}ntu\u{2029}".into()) },
+            Some("/srv/a\u{2028}b\u{2029}c\u{61C}d\u{ad}/app"),
+        );
+        let line = folder_line_of(&request, None).unwrap();
+        assert_eq!(line, "app · /srv/abcd/app (Ubuntu)");
+        assert!(!line.contains(['\u{2028}', '\u{2029}', '\u{61C}', '\u{ad}']), "(line): {line:?}");
     }
 
     #[test]

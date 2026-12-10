@@ -135,9 +135,18 @@ the agent asks in the terminal there, as
 Create the folder and describe a key in the [configuration](configuration.md)
 (nothing creates them for you), check it, then start the agent and point `ssh` at it:
 
+The file is `~/.config/chaveiro/config.toml` on Linux, `~/Library/Application
+Support/chaveiro/config.toml` on macOS and `%APPDATA%\chaveiro\config.toml` on Windows:
+
 ```sh
-mkdir -p ~/.config/chaveiro
-$EDITOR ~/.config/chaveiro/config.toml
+mkdir -p ~/.config/chaveiro                                       # Linux
+mkdir -p ~/Library/Application\ Support/chaveiro                  # macOS
+New-Item -ItemType Directory -Force $env:APPDATA\chaveiro         # Windows, in PowerShell
+```
+
+Then, from any system with the file written:
+
+```sh
 chaveiro-agent --check  # prints what is wrong with the file; exit status 1 if anything
 chaveiro-agent &
 chaveiro ssh setup      # prints the lines for ~/.ssh/config, SSH_AUTH_SOCK and git

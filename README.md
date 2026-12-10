@@ -33,9 +33,14 @@ Download the archive for your system from the
 your `PATH` ([Installing](docs/install.md)), or build them as in
 [Development](#development).
 
-Create the folder and describe a key in `~/.config/chaveiro/config.toml`
-(`mkdir -p ~/.config/chaveiro`; on Windows `%APPDATA%\chaveiro\config.toml`, with
-`New-Item -ItemType Directory -Force $env:APPDATA\chaveiro` in PowerShell):
+Create the folder and describe a key in `config.toml` there. Nothing creates it for you:
+
+| System | File | Create the folder |
+| --- | --- | --- |
+| Linux | `~/.config/chaveiro/config.toml` | `mkdir -p ~/.config/chaveiro` |
+| macOS | `~/Library/Application Support/chaveiro/config.toml` | `mkdir -p ~/Library/Application\ Support/chaveiro` |
+| Windows | `%APPDATA%\chaveiro\config.toml` | `New-Item -ItemType Directory -Force $env:APPDATA\chaveiro` |
+
 
 ```toml
 [keys.infra]

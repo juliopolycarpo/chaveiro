@@ -56,7 +56,12 @@ chaveiro-agent --check [--config <file>]
 Reads the configuration and opens the key files the way a start does, prints what a start
 would refuse or skip to standard output, and ends: nothing is served, no endpoint is
 opened, and an agent that runs is not touched. Exit status 0 when there is nothing to
-report, 1 otherwise. It does not contact the vault, so vault keys are not checked.
+report, 1 otherwise.
+
+It checks the configuration and the key files, and nothing else: not whether the endpoint
+can be created, not whether another agent already runs (a start would then exit with
+status 3), not whether the audit log can be written, and not the vault, which it does not
+contact, so vault keys are not checked.
 
 ```console
 $ chaveiro-agent --check

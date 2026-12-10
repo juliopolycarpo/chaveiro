@@ -5,6 +5,7 @@ One TOML file, read at start and again on `chaveiro reload`.
 | System | File |
 | --- | --- |
 | Linux | `~/.config/chaveiro/config.toml` |
+| macOS | `~/Library/Application Support/chaveiro/config.toml` |
 | Windows | `%APPDATA%\chaveiro\config.toml` |
 
 `chaveiro-agent --config <file>` reads another file, which must exist: a path that names
@@ -15,11 +16,17 @@ Nothing creates the folder or the file, so on a first run make them, then start 
 [example](#example) below:
 
 ```sh
+# Linux
 mkdir -p ~/.config/chaveiro
 $EDITOR ~/.config/chaveiro/config.toml
+
+# macOS
+mkdir -p ~/Library/Application\ Support/chaveiro
+$EDITOR ~/Library/Application\ Support/chaveiro/config.toml
 ```
 
 ```powershell
+# Windows
 New-Item -ItemType Directory -Force $env:APPDATA\chaveiro
 notepad $env:APPDATA\chaveiro\config.toml
 ```
@@ -226,15 +233,15 @@ written through it, and the link stays. On Linux a file another user owns is not
 
 ## Locations
 
-| What | Linux | Windows |
-| --- | --- | --- |
-| Configuration | `~/.config/chaveiro/` | `%APPDATA%\chaveiro\` |
-| Audit log | `~/.local/state/chaveiro/audit.jsonl` | `%LOCALAPPDATA%\chaveiro\audit.jsonl` |
-| Agent's own log | `~/.local/state/chaveiro/agent.log`, and the journal under systemd | `%LOCALAPPDATA%\chaveiro\agent.log` |
-| Vault cache | `~/.cache/chaveiro/` | `%LOCALAPPDATA%\chaveiro\cache\` |
-| Agent endpoint | `$XDG_RUNTIME_DIR/chaveiro/agent.sock`, or `/tmp/chaveiro-<uid>/agent.sock` when `XDG_RUNTIME_DIR` is unset | `\\.\pipe\chaveiro-<user>-agent` |
-| Control endpoint | `$XDG_RUNTIME_DIR/chaveiro/control.sock`, or `/tmp/chaveiro-<uid>/control.sock` | `\\.\pipe\chaveiro-<user>-control` |
-| WSL endpoint | | `\\.\pipe\chaveiro-<user>-wsl` |
+| What | Linux | macOS | Windows |
+| --- | --- | --- | --- |
+| Configuration | `~/.config/chaveiro/` | `~/Library/Application Support/chaveiro/` | `%APPDATA%\chaveiro\` |
+| Audit log | `~/.local/state/chaveiro/audit.jsonl` | `~/Library/Logs/chaveiro/audit.jsonl` | `%LOCALAPPDATA%\chaveiro\audit.jsonl` |
+| Agent's own log | `~/.local/state/chaveiro/agent.log`, and the journal under systemd | `~/Library/Logs/chaveiro/agent.log` | `%LOCALAPPDATA%\chaveiro\agent.log` |
+| Vault cache | `~/.cache/chaveiro/` | `~/Library/Caches/chaveiro/` | `%LOCALAPPDATA%\chaveiro\cache\` |
+| Agent endpoint | `$XDG_RUNTIME_DIR/chaveiro/agent.sock`, or `/tmp/chaveiro-<uid>/agent.sock` when `XDG_RUNTIME_DIR` is unset | `~/.chaveiro/agent.sock` | `\\.\pipe\chaveiro-<user>-agent` |
+| Control endpoint | `$XDG_RUNTIME_DIR/chaveiro/control.sock`, or `/tmp/chaveiro-<uid>/control.sock` | `~/.chaveiro/control.sock` | `\\.\pipe\chaveiro-<user>-control` |
+| WSL endpoint | | | `\\.\pipe\chaveiro-<user>-wsl` |
 
 The XDG variables are honoured on Linux. Each location can also be moved by itself, which is
 how a second instance runs beside the real one:
@@ -268,8 +275,8 @@ unset to get the usual location. `CHAVEIRO_PIPE_PREFIX` must be non-empty text, 
 The system variables (`HOME`, `APPDATA`, `LOCALAPPDATA`, `XDG_*`) are more lenient: an empty
 or relative value is skipped and the next source is used.
 
-Where `XDG_RUNTIME_DIR` is not set, as in a session that logind did not start (a cron job,
-`sudo -u`, a container, WSL without systemd), the sockets go to `/tmp/chaveiro-<uid>/`. The
+On Linux, where `XDG_RUNTIME_DIR` is not set, as in a session that logind did not start (a
+cron job, `sudo -u`, a container, WSL without systemd), the sockets go to `/tmp/chaveiro-<uid>/`. The
 agent creates that directory with mode 0700 and refuses one that someone else owns.
 `chaveiro ssh setup` prints the path in use, which differs
 between a shell with the variable and one without it: a command that finds no agent may be

@@ -184,6 +184,12 @@ impl Approver for ProcessApprover {
         }
     }
 
+    /// Only the bundled prompter knows the check, and it runs Windows Hello only on
+    /// Windows. Another program would refuse the request that carries it.
+    fn runs_quick_unlock(&self) -> bool {
+        self.bundled && cfg!(windows)
+    }
+
     fn ask(
         &self,
         request: &PromptRequest,
@@ -394,6 +400,25 @@ mod tests {
         let (outcome, seen) = ask_with("secret:hunter2", 10_000, &|| false, |_| Verdict::Accepted);
         assert_eq!(outcome, AskOutcome::Answered);
         assert_eq!(seen, [(Decision::Approve, Some("hunter2".to_owned()))]);
+    }
+
+    #[test]
+    fn only_the_bundled_prompter_on_windows_runs_quick_unlock() {
+        let configured = ProcessApprover::with_display(
+            scripted_prompter(),
+            Box::new(|| DisplayEnvironment::Inherited),
+        );
+        assert!(!configured.runs_quick_unlock(), "(configured prompter): expected no check");
+        let bundled = ProcessApprover::with_display(
+            scripted_prompter(),
+            Box::new(|| DisplayEnvironment::Inherited),
+        )
+        .bundled();
+        assert_eq!(
+            bundled.runs_quick_unlock(),
+            cfg!(windows),
+            "(bundled prompter): expected the check on Windows only"
+        );
     }
 
     #[test]

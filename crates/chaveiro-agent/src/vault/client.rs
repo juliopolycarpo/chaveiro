@@ -10,9 +10,9 @@ use chaveiro_platform::credentials::{CredentialStore, MAX_SECRET_LENGTH};
 use chaveiro_vault::account::{
     Account, AccountError, AccountStatus, AccountWarning, ApiKeyLogin, EnabledQuickUnlock,
     FetchedSync, FetchedWrite, KdfChange, LoginMethod, QuickUnlockAttempt, QuickUnlockError,
-    QuickUnlockKeyProvider, QuickUnlockLimits, QuickUnlockStatus, Report, SystemClock, SystemRng,
-    TokenStore, TokenStoreError, VaultWrite, check_editable, check_restorable, check_trashable,
-    system_rng,
+    QuickUnlockForget, QuickUnlockKeyProvider, QuickUnlockLimits, QuickUnlockStatus, Report,
+    SystemClock, SystemRng, TokenStore, TokenStoreError, VaultWrite, check_editable,
+    check_restorable, check_trashable, system_rng,
 };
 use chaveiro_vault::api::{
     ApiError, ApiKey, SecondFactor, ServerUrl, TwoFactorProvider, UreqTransport,
@@ -377,6 +377,13 @@ impl ClientAccount {
         .map_err(|error| vault_error(&error))?;
         Ok(Self { account })
     }
+
+    /// Has `forget` called with the credential id whenever the account drops a quick
+    /// unlock envelope it held: at logout, at the end of the server session, and when the
+    /// envelope stops opening.
+    pub fn on_quick_unlock_dropped(&mut self, forget: QuickUnlockForget) {
+        self.account.on_quick_unlock_dropped(forget);
+    }
 }
 
 impl VaultAccount for ClientAccount {
@@ -417,9 +424,12 @@ impl VaultAccount for ClientAccount {
             .account
             .start_quick_unlock(limits)
             .map_err(|error| quick_unlock_failure(&error))?;
-        Ok(Box::new(move |provider, context| {
-            QuickUnlockHandoff::new(ticket.derive(provider, context))
-        }))
+        Ok(QuickUnlockPrompt {
+            challenge: *ticket.challenge(),
+            derive: Box::new(move |provider, context| {
+                QuickUnlockHandoff::new(ticket.derive(provider, context))
+            }),
+        })
     }
 
     fn finish_quick_unlock(
@@ -438,12 +448,15 @@ impl VaultAccount for ClientAccount {
             .account
             .start_enable_quick_unlock()
             .map_err(|error| quick_unlock_failure(&error))?;
-        Ok(Box::new(move |password, provider, context| {
-            ticket
-                .enrol(password, provider, context)
-                .map(QuickUnlockHandoff::new)
-                .map_err(|error| quick_unlock_failure(&error))
-        }))
+        Ok(QuickUnlockEnrolment {
+            challenge: *ticket.challenge(),
+            enrol: Box::new(move |password, provider, context| {
+                ticket
+                    .enrol(password, provider, context)
+                    .map(QuickUnlockHandoff::new)
+                    .map_err(|error| quick_unlock_failure(&error))
+            }),
+        })
     }
 
     fn finish_enable_quick_unlock(
@@ -468,6 +481,10 @@ impl VaultAccount for ClientAccount {
         limits: &QuickUnlockLimits,
     ) -> Result<QuickUnlockStatus, VaultError> {
         self.account.quick_unlock_status(limits).map_err(|error| vault_error(&error))
+    }
+
+    fn quick_unlock_credential_id(&self) -> Option<String> {
+        self.account.quick_unlock_credential_id()
     }
 
     fn lock(&mut self) {
@@ -1128,6 +1145,32 @@ mod tests {
         );
         assert_eq!(account.disable_quick_unlock(&provider), Ok(()));
         assert_eq!((provider.enrols(), provider.derives(), provider.forgets()), (0, 0, 1));
+    }
+
+    #[test]
+    fn a_logged_out_client_names_no_credential_and_its_logout_forgets_none() {
+        use std::sync::{Arc, Mutex};
+
+        let scratch = Scratch::new("client-quick-unlock-forget");
+        let mut account = ClientAccount::open(
+            "https://vault.example.com",
+            &scratch.0.join("vault"),
+            scratch.credentials(),
+        )
+        .unwrap();
+        let forgotten = Arc::new(Mutex::new(Vec::<String>::new()));
+        let recorder = Arc::clone(&forgotten);
+        account.on_quick_unlock_dropped(Arc::new(move |id: &str| {
+            recorder.lock().unwrap().push(id.to_owned());
+        }));
+        assert_eq!(account.quick_unlock_credential_id(), None);
+        account.logout().unwrap();
+        // The hook fires only for an envelope the account held; the vault crate's tests
+        // cover that side.
+        assert!(
+            forgotten.lock().unwrap().is_empty(),
+            "(logout without an envelope): expected nothing forgotten"
+        );
     }
 
     #[test]

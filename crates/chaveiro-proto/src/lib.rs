@@ -189,6 +189,19 @@ pub enum Request {
     /// Brings the vault from the server now. The daemon also does it by itself, after
     /// each unlock and at an interval. The vault has to be unlocked.
     VaultSync,
+    /// What quick unlock is doing on this device, answered with
+    /// [Response::VaultQuickUnlock]. Asks nothing. A daemon older than the quick unlock
+    /// requests answers [ErrorCode::UnknownRequest].
+    VaultQuickUnlockStatus,
+    /// Turns quick unlock on: the vault then unlocks with Windows Hello, until the master
+    /// password is needed again. The vault has to be unlocked. The daemon's own dialog
+    /// shows what the user gives up, takes the master password and has Windows Hello make
+    /// the credential; it never asks in a terminal. Answered with
+    /// [Response::VaultQuickUnlock].
+    VaultQuickUnlockEnable,
+    /// Turns quick unlock off and deletes the Windows Hello credential. Asks nothing, as
+    /// it only takes a way in away. Answered with [Response::VaultQuickUnlock].
+    VaultQuickUnlockDisable,
     /// The items of the vault, without the deleted ones and without any secret. A locked
     /// vault is unlocked first: the daemon asks for the master password as for
     /// [`Request::VaultUnlock`], unless `prompt` is false.
@@ -349,6 +362,9 @@ impl Request {
             Self::VaultLoginApiKey { .. } => "vault-login-api-key",
             Self::VaultLogout => "vault-logout",
             Self::VaultSync => "vault-sync",
+            Self::VaultQuickUnlockStatus => "vault-quick-unlock-status",
+            Self::VaultQuickUnlockEnable => "vault-quick-unlock-enable",
+            Self::VaultQuickUnlockDisable => "vault-quick-unlock-disable",
             Self::VaultItems { .. } => "vault-items",
             Self::VaultGet { .. } => "vault-get",
             Self::VaultCreateLogin { .. } => "vault-create-login",
@@ -384,6 +400,8 @@ impl Request {
             | Self::VaultStatus
             | Self::VaultLock
             | Self::VaultLogout
+            | Self::VaultQuickUnlockStatus
+            | Self::VaultQuickUnlockDisable
             | Self::VaultItems { prompt: false, .. }
             | Self::VaultTrashed { prompt: false, .. }
             | Self::VaultGet { prompt: false, .. }
@@ -398,6 +416,7 @@ impl Request {
             | Self::SshSetPolicy { .. }
             | Self::Reload
             | Self::VaultUnlock
+            | Self::VaultQuickUnlockEnable
             | Self::VaultLogin { .. }
             | Self::VaultLoginApiKey { .. }
             | Self::VaultItems { prompt: true, .. }
@@ -502,6 +521,9 @@ pub enum Response {
     VaultWritten(VaultWritten),
     /// Answer to [`Request::VaultCreateSshKey`]: the server took the item.
     VaultSshKeyCreated(VaultSshKeyCreated),
+    /// Answer to [`Request::VaultQuickUnlockStatus`], [`Request::VaultQuickUnlockEnable`]
+    /// and [`Request::VaultQuickUnlockDisable`].
+    VaultQuickUnlock(VaultQuickUnlock),
     /// Answer to [`Request::VaultGeneratePassword`].
     GeneratedPassword {
         /// The password.
@@ -773,6 +795,34 @@ pub struct VaultStatus {
     /// nothing, and from a daemon older than the field.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<VaultWarning>,
+}
+
+/// Quick unlock on this device, for the account the daemon's vault holds.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VaultQuickUnlock {
+    /// Turned on: the device holds an envelope for the account, usable or not.
+    pub enabled: bool,
+    /// Why the envelope that is there will not unlock, such as the master password not
+    /// typed for longer than `max_age_seconds`. The next unlock takes the master
+    /// password and deletes it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unusable: Option<String>,
+    /// Why quick unlock cannot run on this device now: no Windows Hello, a remote
+    /// desktop session, a system other than Windows. `None` when it can.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unavailable: Option<String>,
+    /// Seconds until the master password is needed again. Absent while turned off.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_in_seconds: Option<u64>,
+    /// The agent restarted and `quick_unlock_after_restart` is false: the master password
+    /// has to unlock once before quick unlock does.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub needs_password_first: bool,
+    /// `quick_unlock_max_age` of `[vault]`, in seconds.
+    pub max_age_seconds: u64,
+    /// What turning it on gives up, one sentence per line, for a client to show before it
+    /// asks.
+    pub warning: Vec<String>,
 }
 
 /// Something about the vault's account the user should know, though nothing failed.
@@ -2292,7 +2342,7 @@ fn decode_request(line: &[u8]) -> Result<IncomingRequest, ControlError> {
 }
 
 /// Every request name, for the error that answers an unknown one.
-const KNOWN_REQUESTS: [&str; 32] = [
+const KNOWN_REQUESTS: [&str; 35] = [
     "status",
     "ssh-keys",
     "ssh-lock",
@@ -2307,6 +2357,9 @@ const KNOWN_REQUESTS: [&str; 32] = [
     "vault-login-api-key",
     "vault-logout",
     "vault-sync",
+    "vault-quick-unlock-status",
+    "vault-quick-unlock-enable",
+    "vault-quick-unlock-disable",
     "vault-items",
     "vault-get",
     "vault-create-login",
@@ -2726,6 +2779,9 @@ mod tests {
             api_key_login(true),
             Request::VaultLogout,
             Request::VaultSync,
+            Request::VaultQuickUnlockStatus,
+            Request::VaultQuickUnlockEnable,
+            Request::VaultQuickUnlockDisable,
             Request::VaultItems { search: None, prompt: true },
             Request::VaultItems { search: Some("git".into()), prompt: true },
             Request::VaultItems { search: None, prompt: false },
@@ -4026,6 +4082,34 @@ mod tests {
         assert!(!serde_json::to_string(&none).unwrap().contains("capabilities"));
     }
 
+    fn sample_quick_unlock() -> VaultQuickUnlock {
+        VaultQuickUnlock {
+            enabled: true,
+            unusable: None,
+            unavailable: None,
+            expires_in_seconds: Some(3600),
+            needs_password_first: false,
+            max_age_seconds: 1_209_600,
+            warning: vec!["Your Windows PIN also unlocks the vault.".into()],
+        }
+    }
+
+    #[test]
+    fn the_quick_unlock_answer_has_a_stable_wire_form() {
+        let mut line = Vec::new();
+        write_response(&mut line, &Response::VaultQuickUnlock(sample_quick_unlock())).unwrap();
+        assert_eq!(
+            String::from_utf8(line).unwrap(),
+            "{\"response\":\"vault-quick-unlock\",\"enabled\":true,\"expires_in_seconds\":3600,\
+             \"max_age_seconds\":1209600,\"warning\":[\"Your Windows PIN also unlocks the \
+             vault.\"]}\n"
+        );
+        assert_eq!(
+            request_line(&Request::VaultQuickUnlockEnable),
+            "{\"version\":1,\"request\":\"vault-quick-unlock-enable\"}\n"
+        );
+    }
+
     fn every_response() -> Vec<Response> {
         vec![
             Response::Status(Box::new(sample_status())),
@@ -4055,6 +4139,13 @@ mod tests {
             Response::VaultItems { items: vec![sample_item()] },
             Response::VaultItems { items: Vec::new() },
             Response::VaultField(sample_field()),
+            Response::VaultQuickUnlock(sample_quick_unlock()),
+            Response::VaultQuickUnlock(VaultQuickUnlock {
+                enabled: false,
+                unavailable: Some("not supported on this system yet".into()),
+                expires_in_seconds: None,
+                ..sample_quick_unlock()
+            }),
             Response::Stopping,
             Response::Watching { window: false },
             Response::Watching { window: true },
@@ -4360,6 +4451,7 @@ mod tests {
                 | "ssh-set-policy"
                 | "reload"
                 | "vault-unlock"
+                | "vault-quick-unlock-enable"
                 | "vault-login"
                 | "vault-login-api-key"
                 | "vault-create-login"

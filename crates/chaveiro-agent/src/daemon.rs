@@ -35,7 +35,11 @@ use crate::keys::{
 use crate::prompter::ProcessApprover;
 use crate::server::serve;
 use crate::vault::client::ClientAccount;
-use crate::vault::{VaultAccount, VaultChange, VaultService, commands, load_vault_keys};
+use crate::vault::quick_unlock::QuickUnlockSettings;
+use crate::vault::{
+    QuickUnlockSystem, VaultAccount, VaultChange, VaultService, WindowsHelloSystem, commands,
+    load_vault_keys,
+};
 use crate::window::{ProgramWindowLauncher, WindowLauncher, WindowSlot};
 
 /// What the daemon needs to know to start.
@@ -171,6 +175,8 @@ pub(crate) struct OpenVault {
     /// The server it belongs to, as the configuration named it then.
     pub(crate) server: String,
     pub(crate) service: Arc<VaultService>,
+    /// Where the credential of quick unlock lives.
+    pub(crate) quick_unlock: Arc<dyn QuickUnlockSystem>,
 }
 
 /// What a running daemon is made of. The control channel works on this.
@@ -232,6 +238,11 @@ impl DaemonState {
             .vault
             .as_ref()
             .map_or(VaultConfig::DEFAULT_CLIPBOARD_CLEAR, |vault| vault.clipboard_clear)
+    }
+
+    /// Quick unlock as the configuration in effect sets it.
+    pub(crate) fn quick_unlock_settings(&self) -> QuickUnlockSettings {
+        QuickUnlockSettings::of(&self.config.lock().unwrap_or_else(PoisonError::into_inner))
     }
 
     /// How the daemon runs its window, by the configuration in effect.
@@ -423,6 +434,8 @@ pub struct Replacements {
     pub vault_account: Option<Box<dyn VaultAccount>>,
     /// Starts the window, instead of `chaveiro-gui` beside this executable.
     pub window_launcher: Option<Box<dyn WindowLauncher>>,
+    /// Holds the credential of quick unlock, instead of Windows Hello.
+    pub quick_unlock_system: Option<Arc<dyn QuickUnlockSystem>>,
 }
 
 impl fmt::Debug for Replacements {
@@ -431,6 +444,7 @@ impl fmt::Debug for Replacements {
             .field("approver", &self.approver.is_some())
             .field("vault_account", &self.vault_account.is_some())
             .field("window_launcher", &self.window_launcher.is_some())
+            .field("quick_unlock_system", &self.quick_unlock_system.is_some())
             .finish()
     }
 }
@@ -441,9 +455,12 @@ fn open_vault(
     config: &Config,
     options: &Options,
     replacement: Option<Box<dyn VaultAccount>>,
+    quick_unlock_system: Option<Arc<dyn QuickUnlockSystem>>,
 ) -> VaultAtStart {
     let Some(configured) = &config.vault else { return VaultAtStart::default() };
     let server = configured.server.clone();
+    let quick_unlock: Arc<dyn QuickUnlockSystem> =
+        quick_unlock_system.unwrap_or_else(|| Arc::new(WindowsHelloSystem));
     let account: Result<Box<dyn VaultAccount>, _> = match replacement {
         Some(account) => Ok(account),
         None => ClientAccount::open(
@@ -451,7 +468,14 @@ fn open_vault(
             &options.paths.cache_dir.join("vault"),
             credentials::default_store(&options.paths.state_dir),
         )
-        .map(|account| Box::new(account) as Box<dyn VaultAccount>),
+        .map(|mut account| {
+            // An envelope the account drops takes its system credential with it.
+            let system = Arc::clone(&quick_unlock);
+            account.on_quick_unlock_dropped(Arc::new(move |id: &str| {
+                system.forget(&chaveiro_core::quick_unlock::credential_name(id));
+            }));
+            Box::new(account) as Box<dyn VaultAccount>
+        }),
     };
     match account {
         Ok(account) => {
@@ -459,7 +483,7 @@ fn open_vault(
             let service = VaultService::new(account, changed);
             diagnostics::info(format_args!("vault {server}: {}", service.state()));
             VaultAtStart {
-                vault: Some(OpenVault { server, service }),
+                vault: Some(OpenVault { server, service, quick_unlock }),
                 changes: Some(changes),
                 failure: None,
             }
@@ -742,7 +766,8 @@ impl Daemon {
         options: &Options,
         replacements: Replacements,
     ) -> Result<Self, StartError> {
-        let Replacements { approver, vault_account, window_launcher } = replacements;
+        let Replacements { approver, vault_account, window_launcher, quick_unlock_system } =
+            replacements;
         let (config, config_text) = read_configuration(&options.config_file)?;
 
         // Bind first: it is what tells a second daemon from the first, before either
@@ -786,7 +811,7 @@ impl Daemon {
         ));
 
         let VaultAtStart { vault, changes: vault_changes, failure: vault_failure } =
-            open_vault(&config, options, vault_account);
+            open_vault(&config, options, vault_account, quick_unlock_system);
 
         let events = Arc::new(EventHub::default());
         let keys_events = Arc::clone(&events);
@@ -1155,6 +1180,7 @@ pub(crate) mod tests {
             approver: headless(),
             vault_account: Some(Box::new(account)),
             window_launcher: None,
+            quick_unlock_system: None,
         };
         Daemon::start_replacing(&sandbox.options, replacements).unwrap()
     }
@@ -1246,6 +1272,7 @@ pub(crate) mod tests {
             approver: scripted(script),
             vault_account: Some(Box::new(account)),
             window_launcher,
+            quick_unlock_system: None,
         };
         Daemon::start_replacing(&sandbox.options, replacements).unwrap()
     }

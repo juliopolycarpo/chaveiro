@@ -26,6 +26,9 @@ mod windows;
 /// Longest accepted credential name, in bytes.
 pub const MAX_NAME_LENGTH: usize = 64;
 
+/// Why Windows Hello cannot be asked in a remote desktop session.
+pub const REMOTE_SESSION: &str = "Windows Hello does not work in a remote desktop session";
+
 /// Whether Windows Hello can be asked now.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HelloAvailability {

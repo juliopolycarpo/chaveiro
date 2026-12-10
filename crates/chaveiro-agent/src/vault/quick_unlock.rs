@@ -1,0 +1,453 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+//! Quick unlock as the daemon runs it.
+//!
+//! The daemon never shows the Windows Hello prompt itself: the bundled dialog does, over
+//! its own window, and sends back what Windows signed. Here are the system the credential
+//! lives in ([`QuickUnlockSystem`]), the provider that hands the vault the dialog's answer
+//! (`CheckAnswer`), and the words the dialog shows when a check does not unlock.
+
+use std::sync::{Mutex, PoisonError};
+use std::time::Duration;
+
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD;
+use chaveiro_core::config::Config;
+use chaveiro_core::quick_unlock::NOT_SUPPORTED;
+use chaveiro_core::secret::SecretBytes;
+use chaveiro_platform::hello;
+use chaveiro_prompt_proto as prompt;
+
+use super::{
+    Availability, CHALLENGE_LEN, ProviderContext, ProviderError, QuickUnlockFailure,
+    QuickUnlockKeyProvider, QuickUnlockLimits,
+};
+use crate::diagnostics;
+
+/// Where the system credential of quick unlock lives: Windows Hello, or a fake in tests.
+/// Nothing here shows a prompt; signing is the dialog's.
+pub trait QuickUnlockSystem: Send + Sync {
+    /// Whether a quick unlock may be offered now, by what a single cheap check can tell:
+    /// the system has Windows Hello and this is not a remote desktop session. The dialog
+    /// finds out the rest, and falls back to the password.
+    ///
+    /// # Errors
+    ///
+    /// Why not, for the user.
+    fn ready(&self) -> Result<(), String>;
+
+    /// Whether quick unlock can be turned on: [`QuickUnlockSystem::ready`], and Windows
+    /// Hello set up for this account. Takes up to a tenth of a second.
+    fn availability(&self) -> Availability;
+
+    /// Deletes the credential `name`. One that is gone already is no error; a failure is
+    /// logged and changes nothing else, as the envelope it opened is gone.
+    fn forget(&self, name: &str);
+}
+
+/// Windows Hello, through `chaveiro-platform`.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct WindowsHelloSystem;
+
+impl QuickUnlockSystem for WindowsHelloSystem {
+    fn ready(&self) -> Result<(), String> {
+        if !cfg!(windows) {
+            return Err(NOT_SUPPORTED.to_owned());
+        }
+        if hello::in_remote_session() {
+            return Err(hello::REMOTE_SESSION.to_owned());
+        }
+        Ok(())
+    }
+
+    fn availability(&self) -> Availability {
+        match hello::availability() {
+            hello::HelloAvailability::Available => Availability::Available,
+            hello::HelloAvailability::NotSupported => {
+                Availability::Unavailable { reason: NOT_SUPPORTED.to_owned() }
+            }
+            hello::HelloAvailability::Unavailable { reason } => {
+                Availability::Unavailable { reason }
+            }
+        }
+    }
+
+    fn forget(&self, name: &str) {
+        if let Err(error) = hello::forget(name) {
+            diagnostics::warning(format_args!(
+                "quick unlock: the Windows Hello credential {name} could not be deleted: {error}"
+            ));
+        }
+    }
+}
+
+/// Quick unlock as the configuration in effect sets it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct QuickUnlockSettings {
+    /// What the envelope is judged by.
+    pub(crate) limits: QuickUnlockLimits,
+    /// `quick_unlock_max_age`, for the words of the warning.
+    pub(crate) max_age: Duration,
+    /// `quick_unlock_after_restart`.
+    pub(crate) after_restart: bool,
+}
+
+impl QuickUnlockSettings {
+    /// The settings of `config`; the defaults when it has no `[vault]`, as after a reload
+    /// that dropped the section.
+    pub(crate) fn of(config: &Config) -> Self {
+        let (max_age, after_restart) = config.vault.as_ref().map_or(
+            (
+                chaveiro_core::config::VaultConfig::DEFAULT_QUICK_UNLOCK_MAX_AGE,
+                chaveiro_core::config::VaultConfig::DEFAULT_QUICK_UNLOCK_AFTER_RESTART,
+            ),
+            |vault| (vault.quick_unlock_max_age, vault.quick_unlock_after_restart),
+        );
+        Self {
+            limits: QuickUnlockLimits { max_age_seconds: max_age.as_secs(), max_unlocks: None },
+            max_age,
+            after_restart,
+        }
+    }
+}
+
+/// The check a dialog runs, for `credential` and `challenge`.
+pub(crate) fn check(
+    mode: prompt::QuickUnlockMode,
+    credential: String,
+    challenge: &[u8; CHALLENGE_LEN],
+) -> prompt::QuickUnlock {
+    prompt::QuickUnlock { mode, credential, challenge: STANDARD.encode(challenge) }
+}
+
+/// What the dialog's check brought back, as a provider the vault asks once: the vault
+/// asks for the key after the user passed Windows Hello, not before.
+pub(crate) struct CheckAnswer(Mutex<Option<Result<SecretBytes, ProviderError>>>);
+
+impl CheckAnswer {
+    /// The provider that answers with `answer`.
+    pub(crate) fn new(answer: &prompt::QuickUnlockAnswer) -> Self {
+        Self(Mutex::new(Some(provider_result(answer))))
+    }
+
+    fn take(&self) -> Result<SecretBytes, ProviderError> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner).take().unwrap_or_else(|| {
+            Err(ProviderError::Failed {
+                reason: "(dialog answer): expected to be asked once | received: a second \
+                         time"
+                    .to_owned(),
+            })
+        })
+    }
+}
+
+impl QuickUnlockKeyProvider for CheckAnswer {
+    fn availability(&self) -> Availability {
+        Availability::Available
+    }
+
+    fn enrol(
+        &self,
+        _challenge: &[u8; CHALLENGE_LEN],
+        _context: &ProviderContext,
+    ) -> Result<SecretBytes, ProviderError> {
+        self.take()
+    }
+
+    fn derive(
+        &self,
+        _challenge: &[u8; CHALLENGE_LEN],
+        _context: &ProviderContext,
+    ) -> Result<SecretBytes, ProviderError> {
+        self.take()
+    }
+}
+
+/// The provider of turning quick unlock off: it only forgets `credential`.
+pub(crate) struct Forgetting<'system> {
+    pub(crate) system: &'system dyn QuickUnlockSystem,
+    pub(crate) credential: String,
+}
+
+impl QuickUnlockKeyProvider for Forgetting<'_> {
+    fn availability(&self) -> Availability {
+        self.system.availability()
+    }
+
+    fn enrol(
+        &self,
+        _challenge: &[u8; CHALLENGE_LEN],
+        _context: &ProviderContext,
+    ) -> Result<SecretBytes, ProviderError> {
+        Err(ProviderError::Failed { reason: FORGETTING_ONLY.to_owned() })
+    }
+
+    fn derive(
+        &self,
+        _challenge: &[u8; CHALLENGE_LEN],
+        _context: &ProviderContext,
+    ) -> Result<SecretBytes, ProviderError> {
+        Err(ProviderError::Failed { reason: FORGETTING_ONLY.to_owned() })
+    }
+
+    fn forget(&self) {
+        self.system.forget(&self.credential);
+    }
+}
+
+const FORGETTING_ONLY: &str =
+    "(quick unlock provider): expected only a deletion | received: a request for the key";
+
+/// The vault's view of what the dialog sent: the signature is the key material.
+fn provider_result(answer: &prompt::QuickUnlockAnswer) -> Result<SecretBytes, ProviderError> {
+    match answer {
+        prompt::QuickUnlockAnswer::Signed { signature } => STANDARD
+            .decode(signature.expose())
+            .map(SecretBytes::new)
+            .map_err(|_| ProviderError::Failed {
+                reason: "(Windows Hello signature): expected base64 | received: something \
+                             else"
+                    .to_owned(),
+            }),
+        prompt::QuickUnlockAnswer::Cancelled => Err(ProviderError::Cancelled),
+        prompt::QuickUnlockAnswer::Unavailable { reason } => {
+            Err(ProviderError::Unavailable { reason: reason.clone() })
+        }
+        prompt::QuickUnlockAnswer::CredentialGone { reason } => {
+            Err(ProviderError::CredentialGone { reason: reason.clone() })
+        }
+        prompt::QuickUnlockAnswer::Failed { reason } => {
+            Err(ProviderError::Failed { reason: reason.clone() })
+        }
+    }
+}
+
+/// Why the dialog's check gave no usable signature, as the failure of a quick unlock;
+/// `None` for one.
+pub(crate) fn unsigned(answer: &prompt::QuickUnlockAnswer) -> Option<QuickUnlockFailure> {
+    match provider_result(answer) {
+        Ok(_) => None,
+        Err(ProviderError::Cancelled) => Some(QuickUnlockFailure::Cancelled),
+        Err(other) => Some(QuickUnlockFailure::Unavailable(other.to_string())),
+    }
+}
+
+/// The line the dialog shows above the password field when a check did not unlock.
+pub(crate) fn fallback_line(failure: &QuickUnlockFailure) -> String {
+    match failure {
+        QuickUnlockFailure::Cancelled => "Windows Hello was cancelled.".to_owned(),
+        QuickUnlockFailure::Invalidated(_) => {
+            "Quick unlock is off: its Windows Hello key is gone.".to_owned()
+        }
+        QuickUnlockFailure::NotEnrolled => "Quick unlock is off.".to_owned(),
+        QuickUnlockFailure::Superseded(_) => {
+            "The vault changed while Windows Hello was open.".to_owned()
+        }
+        QuickUnlockFailure::Unavailable(reason) => {
+            format!("Windows Hello did not unlock: {}", short_reason(reason))
+        }
+        QuickUnlockFailure::WrongPassword => "Wrong master password. Try again.".to_owned(),
+    }
+}
+
+/// The part of an error the user reads: the `received` part of `(subject): expected … |
+/// received: …`, or all of it.
+fn short_reason(reason: &str) -> &str {
+    reason.rsplit_once("| received: ").map_or(reason, |(_, received)| received)
+}
+
+#[cfg(test)]
+pub(crate) mod fake {
+    use std::sync::{Mutex, PoisonError};
+
+    use super::{Availability, QuickUnlockSystem};
+
+    /// A system that is always ready unless told otherwise, and keeps what it was asked
+    /// to forget.
+    #[derive(Debug, Default)]
+    pub(crate) struct FakeQuickUnlockSystem {
+        not_ready: Mutex<Option<String>>,
+        forgotten: Mutex<Vec<String>>,
+    }
+
+    impl FakeQuickUnlockSystem {
+        /// From now on, not ready, for `reason`.
+        pub(crate) fn refuse(&self, reason: &str) {
+            *self.not_ready.lock().unwrap_or_else(PoisonError::into_inner) =
+                Some(reason.to_owned());
+        }
+
+        /// The credentials deleted, in order.
+        pub(crate) fn forgotten(&self) -> Vec<String> {
+            self.forgotten.lock().unwrap_or_else(PoisonError::into_inner).clone()
+        }
+    }
+
+    impl QuickUnlockSystem for FakeQuickUnlockSystem {
+        fn ready(&self) -> Result<(), String> {
+            match &*self.not_ready.lock().unwrap_or_else(PoisonError::into_inner) {
+                Some(reason) => Err(reason.clone()),
+                None => Ok(()),
+            }
+        }
+
+        fn availability(&self) -> Availability {
+            match self.ready() {
+                Ok(()) => Availability::Available,
+                Err(reason) => Availability::Unavailable { reason },
+            }
+        }
+
+        fn forget(&self, name: &str) {
+            self.forgotten.lock().unwrap_or_else(PoisonError::into_inner).push(name.to_owned());
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::fake::FakeQuickUnlockSystem;
+    use super::*;
+
+    fn context() -> ProviderContext {
+        ProviderContext::default()
+    }
+
+    #[test]
+    fn a_signed_answer_is_the_key_once_and_a_second_request_fails() {
+        let answer = CheckAnswer::new(&prompt::QuickUnlockAnswer::Signed {
+            signature: prompt::Secret::new(STANDARD.encode([9_u8; 256])),
+        });
+        let key = answer.derive(&[0; CHALLENGE_LEN], &context()).unwrap();
+        assert_eq!(key.expose(), [9_u8; 256], "(key): expected the decoded signature");
+        let again = answer.enrol(&[0; CHALLENGE_LEN], &context()).unwrap_err();
+        assert!(
+            matches!(&again, ProviderError::Failed { reason } if reason.contains("a second time")),
+            "(second request): expected Failed naming a second time | received: {again:?}"
+        );
+    }
+
+    #[test]
+    fn each_dialog_outcome_is_its_provider_error() {
+        let reason = || "why".to_owned();
+        let cases = [
+            (prompt::QuickUnlockAnswer::Cancelled, ProviderError::Cancelled),
+            (
+                prompt::QuickUnlockAnswer::Unavailable { reason: reason() },
+                ProviderError::Unavailable { reason: reason() },
+            ),
+            (
+                prompt::QuickUnlockAnswer::CredentialGone { reason: reason() },
+                ProviderError::CredentialGone { reason: reason() },
+            ),
+            (
+                prompt::QuickUnlockAnswer::Failed { reason: reason() },
+                ProviderError::Failed { reason: reason() },
+            ),
+        ];
+        for (answer, expected) in cases {
+            let received = CheckAnswer::new(&answer).derive(&[0; CHALLENGE_LEN], &context());
+            assert_eq!(
+                received.as_ref().err(),
+                Some(&expected),
+                "(provider result of {answer:?}): expected {expected:?}"
+            );
+        }
+        let garbled = CheckAnswer::new(&prompt::QuickUnlockAnswer::Signed {
+            signature: prompt::Secret::new("not base64!".to_owned()),
+        });
+        let error = garbled.derive(&[0; CHALLENGE_LEN], &context()).unwrap_err();
+        assert!(
+            matches!(&error, ProviderError::Failed { reason } if reason.contains("base64")),
+            "(garbled signature): expected Failed naming base64 | received: {error:?}"
+        );
+    }
+
+    #[test]
+    fn only_a_decodable_signature_counts_as_signed() {
+        let signed = prompt::QuickUnlockAnswer::Signed {
+            signature: prompt::Secret::new(STANDARD.encode([3_u8; 256])),
+        };
+        assert_eq!(unsigned(&signed), None);
+        assert_eq!(
+            unsigned(&prompt::QuickUnlockAnswer::Cancelled),
+            Some(QuickUnlockFailure::Cancelled)
+        );
+        let garbled =
+            prompt::QuickUnlockAnswer::Signed { signature: prompt::Secret::new("%%".to_owned()) };
+        assert!(
+            matches!(unsigned(&garbled), Some(QuickUnlockFailure::Unavailable(reason)) if reason.contains("base64")),
+            "(garbled signature): expected Unavailable naming base64"
+        );
+    }
+
+    #[test]
+    fn turning_it_off_forgets_the_credential_and_asks_for_no_key() {
+        let system = FakeQuickUnlockSystem::default();
+        let provider =
+            Forgetting { system: &system, credential: "chaveiro-quick-unlock-0a".to_owned() };
+        assert!(provider.derive(&[0; CHALLENGE_LEN], &context()).is_err());
+        assert!(provider.enrol(&[0; CHALLENGE_LEN], &context()).is_err());
+        provider.forget();
+        assert_eq!(system.forgotten(), ["chaveiro-quick-unlock-0a"]);
+    }
+
+    #[test]
+    fn the_settings_follow_the_configuration_and_default_without_a_vault() {
+        let none = QuickUnlockSettings::of(&Config::default());
+        assert_eq!(none.limits.max_age_seconds, 14 * 24 * 3600);
+        assert!(none.after_restart);
+        let set: Config = "[vault]\nserver = \"https://v\"\nquick_unlock_max_age = \"2d\"\n\
+                           quick_unlock_after_restart = false\n"
+            .parse()
+            .unwrap();
+        let set = QuickUnlockSettings::of(&set);
+        assert_eq!(
+            set.limits,
+            QuickUnlockLimits { max_age_seconds: 2 * 24 * 3600, max_unlocks: None }
+        );
+        assert_eq!(set.max_age, Duration::from_secs(2 * 24 * 3600));
+        assert!(!set.after_restart);
+    }
+
+    #[test]
+    fn the_check_carries_the_challenge_in_padded_base64() {
+        let check =
+            check(prompt::QuickUnlockMode::Unlock, "chaveiro-quick-unlock-0a".into(), &[1; 32]);
+        assert_eq!(check.challenge, STANDARD.encode([1_u8; 32]));
+        assert!(
+            check.challenge.ends_with('='),
+            "(challenge): expected padding | received: {}",
+            check.challenge
+        );
+        assert_eq!(check.mode, prompt::QuickUnlockMode::Unlock);
+    }
+
+    #[test]
+    fn each_failure_has_a_short_line_for_the_dialog() {
+        let lines = [
+            fallback_line(&QuickUnlockFailure::Cancelled),
+            fallback_line(&QuickUnlockFailure::Invalidated("x".into())),
+            fallback_line(&QuickUnlockFailure::NotEnrolled),
+            fallback_line(&QuickUnlockFailure::Superseded("x".into())),
+            fallback_line(&QuickUnlockFailure::Unavailable(
+                "(Windows Hello): expected a signature | received: the device is busy".into(),
+            )),
+        ];
+        assert_eq!(lines[4], "Windows Hello did not unlock: the device is busy");
+        for line in lines {
+            assert!(
+                line.len() < 80 && !line.contains("expected"),
+                "(fallback line): expected one short sentence | received: {line}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_real_system_is_not_ready_off_windows() {
+        // Ready on Windows depends on the session; only the refusal elsewhere is fixed.
+        if !cfg!(windows) {
+            assert_eq!(WindowsHelloSystem.ready(), Err(NOT_SUPPORTED.to_owned()));
+        }
+    }
+}

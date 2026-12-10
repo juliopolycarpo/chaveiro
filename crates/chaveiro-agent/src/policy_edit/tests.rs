@@ -31,6 +31,7 @@ fn start_with_account(
         approver: Some(Box::new(dialog.clone())),
         vault_account: account.map(|account| Box::new(account) as _),
         window_launcher: None,
+        quick_unlock_system: None,
     };
     Daemon::start_replacing(&sandbox.options, replacements).unwrap()
 }

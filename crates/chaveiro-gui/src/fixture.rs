@@ -2443,6 +2443,16 @@ impl FixtureDaemon {
                 self.vault_status().map(Response::Vault)
             }
             Request::VaultSync => self.sync(),
+            // As a daemon from before quick unlock.
+            Request::VaultQuickUnlockStatus
+            | Request::VaultQuickUnlockEnable
+            | Request::VaultQuickUnlockDisable => Err(refusal(
+                ErrorCode::UnknownRequest,
+                format!(
+                    "(request): expected a request this daemon knows | received: {:?}",
+                    request.name()
+                ),
+            )),
             Request::VaultItems { search, .. } => self.items(search.as_deref(), false),
             Request::VaultGet { item, field, prompt } => self.field(item, field, *prompt),
             Request::Stop => {

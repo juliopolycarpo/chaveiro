@@ -11,12 +11,14 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use chaveiro_core::audit::{AuditAction, AuditEvent, AuditOutcome, AuditProcess, AuditSink};
 use chaveiro_core::engine::Prompter;
 use chaveiro_prompt_proto as prompt;
-use chaveiro_proto::{ControlError, ErrorCode, VaultLoginMethod, VaultStatus};
+use chaveiro_proto::{ControlError, ErrorCode, VaultLoginMethod, VaultQuickUnlock, VaultStatus};
 use chaveiro_ssh::agent::{Judgement, Question, QuestionOutcome};
 
+use super::quick_unlock::{CheckAnswer, Forgetting, check, fallback_line, unsigned};
 use super::{
-    LoginMethod, ProviderContext, QuickUnlockFailure, QuickUnlockKeyProvider, QuickUnlockLimits,
-    QuickUnlockOutcome, SyncError, VaultError, VaultState,
+    Availability, LoginMethod, PendingQuickUnlock, PendingQuickUnlockEnrolment, ProviderContext,
+    QuickUnlockFailure, QuickUnlockKeyProvider, QuickUnlockOutcome, QuickUnlockStatus, SyncError,
+    VaultError, VaultState,
 };
 use crate::control::Caller;
 use crate::daemon::{DaemonState, OpenVault};
@@ -261,6 +263,11 @@ pub(crate) fn unlock(
         VaultState::Locked { email, .. } => email,
     };
 
+    // Windows Hello first, when quick unlock is on and the dialog can run it.
+    let (check, mut pending) = match quick_unlock_offer(state, vault) {
+        Some((check, pending)) => (Some(check), Some(pending)),
+        None => (None, None),
+    };
     let question = Question {
         ask: prompt::Ask::MasterPassword,
         subject: prompt::Subject::Vault { account: account.clone(), server: vault.server.clone() },
@@ -269,17 +276,38 @@ pub(crate) fn unlock(
         process: caller.requester.process.clone(),
         asker: caller.asker(),
         code_source: None,
-        quick_unlock: None,
+        quick_unlock: check,
     };
     // The dialog of a signature may unlock the vault while this request waits behind it:
     // then there is nothing left to ask.
     let no_longer_needed = || (caller.hung_up)() || vault.service.state().is_unlocked();
+    let mut quick_unlocked = false;
     let outcome =
         state.agent.ask_question(question, caller.terminal, &no_longer_needed, &mut |response| {
-            judge_master_password(vault, response)
+            // The check is answered once; a password after it, or instead, drops the turn
+            // the pending unlock holds.
+            let pending = pending.take();
+            match (&response.quick_unlock, pending) {
+                (Some(answer), Some(pending)) => {
+                    let provider = CheckAnswer::new(answer);
+                    match finish_quick_unlock(&*state.audit, caller, &account, pending, &provider) {
+                        Ok(_) => {
+                            quick_unlocked = true;
+                            Judgement::Accept
+                        }
+                        Err(failure) => Judgement::Retry(fallback_line(&failure)),
+                    }
+                }
+                (Some(_), None) => Judgement::Retry(
+                    "Windows Hello answered once already. Type the master password.".to_owned(),
+                ),
+                (None, _) => judge_master_password(vault, response),
+            }
         });
 
-    if outcome == QuestionOutcome::Accepted {
+    if quick_unlocked {
+        // Recorded by `finish_quick_unlock`, approved by Windows Hello.
+    } else if outcome == QuestionOutcome::Accepted {
         state.audit.record(AuditEvent {
             approval: Some("master-password".to_owned()),
             ..vault_event(AuditAction::Unlock, AuditOutcome::Allowed, &account, caller)
@@ -301,60 +329,315 @@ pub(crate) fn unlock(
     Ok(status_of(state, vault))
 }
 
-/// Unlocks the vault with quick unlock instead of the master password dialog, and
-/// records it: `approval` is `quick-unlock`, the user's proof being the system prompt
-/// `provider` showed.
+/// The Windows Hello check an unlock dialog runs first, and the quick unlock it finishes.
+/// `None` when quick unlock is off, cannot run here, or the dialog cannot run it: the
+/// dialog then asks for the master password alone.
+fn quick_unlock_offer<'vault>(
+    state: &DaemonState,
+    vault: &'vault OpenVault,
+) -> Option<(prompt::QuickUnlock, PendingQuickUnlock<'vault>)> {
+    if !state.agent.dialog_runs_quick_unlock() {
+        return None;
+    }
+    let settings = state.quick_unlock_settings();
+    if !settings.after_restart && !vault.service.password_proved_since_start() {
+        return None;
+    }
+    if let Err(reason) = vault.quick_unlock.ready() {
+        diagnostics::info(format_args!(
+            "vault {}: quick unlock not offered: {reason}",
+            vault.server
+        ));
+        return None;
+    }
+    let credential = vault.service.quick_unlock_credential()?;
+    match vault.service.start_quick_unlock(&settings.limits) {
+        Ok(Some(pending)) => {
+            let check = check(prompt::QuickUnlockMode::Unlock, credential, pending.challenge());
+            Some((check, pending))
+        }
+        Ok(None) | Err(QuickUnlockFailure::NotEnrolled) => None,
+        Err(failure) => {
+            diagnostics::info(format_args!(
+                "vault {}: quick unlock not offered: {failure}",
+                vault.server
+            ));
+            None
+        }
+    }
+}
+
+/// Finishes the quick unlock `pending` of `account` with what `provider` holds, and records
+/// it: `approval` is `quick-unlock`, the user's proof being the Windows Hello prompt.
 ///
-/// A vault that is unlocked already is left alone and records nothing. A cancelled
-/// prompt is recorded as denied, a failure as failed, with the reason, and a vault with
-/// no envelope records nothing, as no prompt was shown. The caller rebuilds the key list
-/// after a success, as [`unlock`] does, since the policies are known only now.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the control channel reaches it in the next step")
-)]
-pub(crate) fn quick_unlock(
-    vault: &OpenVault,
+/// A cancelled prompt is recorded as denied, a failure as failed, with the reason. An
+/// unlock that another one beat records nothing, as that one recorded itself. The caller
+/// rebuilds the key list after a success, since the policies are known only now.
+pub(crate) fn finish_quick_unlock(
     audit: &dyn AuditSink,
     caller: &Caller<'_>,
+    account: &str,
+    pending: PendingQuickUnlock<'_>,
     provider: &dyn QuickUnlockKeyProvider,
-    limits: &QuickUnlockLimits,
-    context: &ProviderContext,
-) -> Result<(), QuickUnlockFailure> {
-    let account = match vault.service.state() {
-        VaultState::Unlocked { .. } => return Ok(()),
-        VaultState::LoggedOut { .. } => {
-            return Err(QuickUnlockFailure::Unavailable(format!(
-                "(vault {}): expected a locked vault to quick unlock | received: logged out",
-                vault.server
-            )));
-        }
-        VaultState::Locked { email, .. } => email,
-    };
-    let result = vault.service.quick_unlock(provider, limits, context);
+) -> Result<QuickUnlockOutcome, QuickUnlockFailure> {
+    let result = pending.finish(provider, &ProviderContext::default());
     let (outcome, reason, approval) = match &result {
         Ok(QuickUnlockOutcome::Unlocked) => (AuditOutcome::Allowed, None, Some("quick-unlock")),
         // Another unlock got there first: it recorded itself, and this one did nothing.
-        Ok(QuickUnlockOutcome::AlreadyUnlocked) => return Ok(()),
+        Ok(QuickUnlockOutcome::AlreadyUnlocked) => return result,
         Err(QuickUnlockFailure::Cancelled) => (AuditOutcome::Denied, Some("cancelled"), None),
         Err(QuickUnlockFailure::Invalidated(_)) => {
             (AuditOutcome::Failed, Some("invalidated"), None)
         }
-        Err(QuickUnlockFailure::Unavailable(_) | QuickUnlockFailure::WrongPassword) => {
-            (AuditOutcome::Failed, Some("unavailable"), None)
-        }
+        Err(
+            QuickUnlockFailure::Unavailable(_)
+            | QuickUnlockFailure::WrongPassword
+            | QuickUnlockFailure::NotEnrolled,
+        ) => (AuditOutcome::Failed, Some("unavailable"), None),
         // A lock, logout or disable came while the prompt was open: the user said yes to
         // something that no longer applies, and the vault stayed as they left it.
         Err(QuickUnlockFailure::Superseded(_)) => (AuditOutcome::Failed, Some("superseded"), None),
-        // No prompt was shown and nothing was asked of the user.
-        Err(QuickUnlockFailure::NotEnrolled) => return result.map(|_| ()),
     };
     audit.record(AuditEvent {
         reason: reason.map(str::to_owned),
         approval: approval.map(str::to_owned),
-        ..vault_event(AuditAction::Unlock, outcome, &account, caller)
+        ..vault_event(AuditAction::Unlock, outcome, account, caller)
     });
-    result.map(|_| ())
+    result
+}
+
+/// What quick unlock is doing for `vault`, judged by the configuration in effect.
+pub(crate) fn quick_unlock_status_of(
+    state: &DaemonState,
+    vault: &OpenVault,
+) -> Result<VaultQuickUnlock, ControlError> {
+    let settings = state.quick_unlock_settings();
+    let held = vault.service.quick_unlock_status(&settings.limits).map_err(|error| {
+        ControlError::new(
+            ErrorCode::Failed,
+            format!(
+                "(vault {}): expected to read the quick unlock record | received: {error}",
+                vault.server
+            ),
+        )
+    })?;
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |since| since.as_secs());
+    let (enabled, unusable, expires_in_seconds) = match held {
+        QuickUnlockStatus::NotEnrolled => (false, None, None),
+        QuickUnlockStatus::Enrolled { password_proved_at, .. } => (
+            true,
+            None,
+            Some(
+                password_proved_at
+                    .saturating_add(settings.limits.max_age_seconds)
+                    .saturating_sub(now),
+            ),
+        ),
+        QuickUnlockStatus::Unusable { reason } => (true, Some(reason), None),
+    };
+    let unavailable = match vault.quick_unlock.availability() {
+        Availability::Available if !state.agent.dialog_runs_quick_unlock() => Some(
+            "the dialog that runs Windows Hello is not in use: chaveiro's own prompter is needed"
+                .to_owned(),
+        ),
+        Availability::Available => None,
+        Availability::Unavailable { reason } => Some(reason),
+    };
+    Ok(VaultQuickUnlock {
+        enabled,
+        unusable,
+        unavailable,
+        expires_in_seconds,
+        needs_password_first: enabled
+            && !settings.after_restart
+            && !vault.service.password_proved_since_start(),
+        max_age_seconds: settings.limits.max_age_seconds,
+        warning: chaveiro_core::quick_unlock::warning(settings.max_age).into(),
+    })
+}
+
+/// Answers `vault-quick-unlock-status`.
+pub(crate) fn quick_unlock_status(state: &DaemonState) -> Result<VaultQuickUnlock, ControlError> {
+    let vault = open_vault(state)?;
+    quick_unlock_status_of(state, vault)
+}
+
+/// Answers `vault-quick-unlock-enable`: the daemon's dialog shows what the user gives up,
+/// takes the master password and has Windows Hello make the credential. Never in a
+/// terminal: the dialog runs Windows Hello over its own window.
+pub(crate) fn enable_quick_unlock(
+    state: &DaemonState,
+    caller: &Caller<'_>,
+) -> Result<VaultQuickUnlock, ControlError> {
+    let vault = open_vault(state)?;
+    let account = match vault.service.state() {
+        VaultState::Unlocked { email, .. } => email,
+        VaultState::Locked { .. } => {
+            return Err(ControlError::new(
+                ErrorCode::VaultLocked,
+                format!(
+                    "(vault {}): expected an unlocked vault to turn quick unlock on | received: \
+                     locked; unlock it first",
+                    vault.server
+                ),
+            ));
+        }
+        VaultState::LoggedOut { .. } => return Err(logged_out(vault, "turn quick unlock on")),
+    };
+    let refused = |received: &str| {
+        ControlError::new(
+            ErrorCode::Failed,
+            format!("(quick unlock): expected Windows Hello ready to use | received: {received}"),
+        )
+    };
+    if let Availability::Unavailable { reason } = vault.quick_unlock.availability() {
+        return Err(refused(&reason));
+    }
+    if !state.agent.dialog_runs_quick_unlock() {
+        return Err(refused(
+            "no dialog that runs Windows Hello: chaveiro's own prompter is needed, in a \
+             graphical session",
+        ));
+    }
+    let credential = vault
+        .service
+        .quick_unlock_credential()
+        .ok_or_else(|| logged_out(vault, "turn quick unlock on"))?;
+    let settings = state.quick_unlock_settings();
+    let pending = vault
+        .service
+        .start_enable_quick_unlock()
+        .map_err(|failure| refused(&failure.to_string()))?;
+    let question = Question {
+        ask: prompt::Ask::MasterPassword,
+        subject: prompt::Subject::Vault { account: account.clone(), server: vault.server.clone() },
+        action: prompt::Action::EnableQuickUnlock {
+            max_age_seconds: settings.limits.max_age_seconds,
+        },
+        origin: prompt::Origin::Local,
+        process: caller.requester.process.clone(),
+        asker: caller.asker(),
+        code_source: None,
+        quick_unlock: Some(check(prompt::QuickUnlockMode::Enrol, credential, pending.challenge())),
+    };
+    let mut pending = Some(pending);
+    let mut enabled = false;
+    // No terminal: only the dialog runs Windows Hello.
+    let outcome = state.agent.ask_question(question, None, caller.hung_up, &mut |response| {
+        judge_enrolment(vault, &mut pending, response, &mut enabled)
+    });
+
+    if enabled {
+        state.audit.record(AuditEvent {
+            purpose: Some(QUICK_UNLOCK_ON.to_owned()),
+            approval: Some("master-password".to_owned()),
+            ..vault_event(AuditAction::Policy, AuditOutcome::Allowed, &account, caller)
+        });
+        return quick_unlock_status_of(state, vault);
+    }
+    if outcome.is_worth_recording() {
+        state.audit.record(AuditEvent {
+            purpose: Some(QUICK_UNLOCK_ON.to_owned()),
+            reason: outcome.audit_reason().map(str::to_owned),
+            ..vault_event(AuditAction::Policy, audit_outcome_of(&outcome), &account, caller)
+        });
+    }
+    let asker = state.agent.prompter_with(None);
+    Err(not_answered(
+        "turn quick unlock on",
+        "the master password and Windows Hello",
+        outcome,
+        asker,
+    ))
+}
+
+/// The purpose of the record of turning quick unlock on.
+pub(crate) const QUICK_UNLOCK_ON: &str = "quick-unlock on";
+
+/// The purpose of the record of turning quick unlock off.
+pub(crate) const QUICK_UNLOCK_OFF: &str = "quick-unlock off";
+
+/// What an answer to the enrolment dialog comes to. The password is proved first, so a
+/// wrong one leaves the enrolment to try again with the signature the dialog keeps; a
+/// Windows Hello check that did not sign leaves it too, and the dialog runs it again.
+fn judge_enrolment(
+    vault: &OpenVault,
+    pending: &mut Option<PendingQuickUnlockEnrolment<'_>>,
+    response: &prompt::PromptResponse,
+    enabled: &mut bool,
+) -> Judgement {
+    let password = response.secret.as_ref().map_or("", prompt::Secret::expose);
+    match vault.service.prove_password(password) {
+        Ok(()) => {}
+        Err(VaultError::WrongPassword) => {
+            return Judgement::Wrong("Wrong master password. Try again.".to_owned());
+        }
+        Err(VaultError::Unavailable(reason)) => return Judgement::Stop(reason),
+    }
+    let Some(answer) = &response.quick_unlock else {
+        return Judgement::Stop(
+            "(quick unlock): expected the dialog to run Windows Hello | received: no answer from it"
+                .to_owned(),
+        );
+    };
+    if let Some(failure) = unsigned(answer) {
+        return Judgement::Retry(fallback_line(&failure));
+    }
+    let Some(started) = pending.take() else {
+        return Judgement::Stop(
+            "(quick unlock): expected one enrolment per dialog | received: a second one".to_owned(),
+        );
+    };
+    match started.finish(password, &CheckAnswer::new(answer), &ProviderContext::default()) {
+        Ok(()) => {
+            *enabled = true;
+            Judgement::Accept
+        }
+        Err(failure) => Judgement::Stop(failure.to_string()),
+    }
+}
+
+/// Answers `vault-quick-unlock-disable`: deletes the envelope and the Windows Hello
+/// credential. Asks nothing: it only takes a way in away.
+pub(crate) fn disable_quick_unlock(
+    state: &DaemonState,
+    caller: &Caller<'_>,
+) -> Result<VaultQuickUnlock, ControlError> {
+    let vault = open_vault(state)?;
+    let account = match vault.service.state() {
+        VaultState::LoggedOut { .. } => return quick_unlock_status_of(state, vault),
+        VaultState::Locked { email, .. } | VaultState::Unlocked { email, .. } => email,
+    };
+    let was_on = !matches!(
+        vault.service.quick_unlock_status(&state.quick_unlock_settings().limits),
+        Ok(QuickUnlockStatus::NotEnrolled)
+    );
+    // Without a name there is no credential to delete: the account is logged out.
+    let credential = vault.service.quick_unlock_credential().unwrap_or_default();
+    let provider = Forgetting { system: &*vault.quick_unlock, credential };
+    let removed = vault.service.disable_quick_unlock(&provider);
+    if was_on || removed.is_err() {
+        state.audit.record(AuditEvent {
+            purpose: Some(QUICK_UNLOCK_OFF.to_owned()),
+            reason: removed.is_err().then(|| "unavailable".to_owned()),
+            ..vault_event(
+                AuditAction::Policy,
+                if removed.is_ok() { AuditOutcome::Allowed } else { AuditOutcome::Failed },
+                &account,
+                caller,
+            )
+        });
+    }
+    removed.map_err(|error| {
+        ControlError::new(
+            ErrorCode::Failed,
+            format!(
+                "(vault {}): expected quick unlock turned off | received: {error}",
+                vault.server
+            ),
+        )
+    })?;
+    quick_unlock_status_of(state, vault)
 }
 
 /// Answers `vault-lock`.
@@ -455,10 +738,19 @@ fn locked_account(vault: &OpenVault) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::control::respond;
+    use crate::daemon::tests::{Sandbox, VAULT_SECTION};
+    use crate::daemon::{Daemon, Replacements};
+    use crate::test_support::{DialogAnswer, ScriptedDialog};
+    use crate::vault::quick_unlock::fake::FakeQuickUnlockSystem;
     use crate::vault::tests::{FakeVaultAccount, MASTER_PASSWORD, service};
+    use crate::vault::{QuickUnlockLimits, QuickUnlockSystem, VaultService};
+    use base64::Engine as _;
+    use base64::engine::general_purpose::STANDARD;
+    use chaveiro_proto::{Request, Response};
     use chaveiro_ssh::agent::Requester;
     use chaveiro_vault::account::{FakeQuickUnlockProvider, ProviderError};
-    use std::sync::Mutex;
+    use std::sync::{Arc, Mutex};
 
     /// An audit sink that keeps what it is given.
     #[derive(Default)]
@@ -488,9 +780,19 @@ mod tests {
                 .enable_quick_unlock(MASTER_PASSWORD, provider, &ProviderContext::default())
                 .unwrap();
         }
-        OpenVault { server: "https://vault.example.com".into(), service }
+        open(service)
     }
 
+    fn open(service: Arc<VaultService>) -> OpenVault {
+        OpenVault {
+            server: "https://vault.example.com".into(),
+            service,
+            quick_unlock: Arc::new(FakeQuickUnlockSystem::default()),
+        }
+    }
+
+    /// Starts and finishes a quick unlock as the unlock dialog does, `provider` standing in
+    /// for its answer.
     fn quick_unlock_as_caller(
         vault: &OpenVault,
         audit: &CollectedAudit,
@@ -499,14 +801,12 @@ mod tests {
         let requester = Requester::default();
         let caller =
             Caller { requester: &requester, hung_up: &|| false, terminal: None, window: false };
-        quick_unlock(
-            vault,
-            audit,
-            &caller,
-            provider,
-            &QuickUnlockLimits::default(),
-            &ProviderContext::default(),
-        )
+        match vault.service.start_quick_unlock(&QuickUnlockLimits::default())? {
+            Some(pending) => {
+                finish_quick_unlock(audit, &caller, "ana@example.com", pending, provider).map(drop)
+            }
+            None => Ok(()),
+        }
     }
 
     #[test]
@@ -583,7 +883,7 @@ mod tests {
         let vault = quick_vault(FakeVaultAccount::logged_out(), &provider, false);
         let refused = quick_unlock_as_caller(&vault, &audit, &provider);
         assert!(
-            matches!(&refused, Err(QuickUnlockFailure::Unavailable(reason)) if reason.contains("received: logged out")),
+            matches!(&refused, Err(QuickUnlockFailure::Unavailable(reason)) if reason.contains("expected a locked vault")),
             "(logged out): expected a refusal naming the state | received: {refused:?}"
         );
         assert_eq!(provider.derives(), 0, "(nothing to do): expected no prompt");
@@ -595,7 +895,7 @@ mod tests {
         let account = FakeVaultAccount::locked();
         let server = account.server();
         let (service, _changes) = service(account);
-        let vault = OpenVault { server: "https://vault.example.com".into(), service };
+        let vault = open(service);
 
         sync_unattended(&vault);
         assert_eq!(server.syncs_started(), 0, "(locked vault): expected no sync started");
@@ -612,5 +912,264 @@ mod tests {
         sync_unattended(&vault);
         assert_eq!(server.syncs_started(), 2, "(login due): expected no sync started");
         assert_eq!(vault.service.sync_problem().as_deref(), Some("the session ended"));
+    }
+
+    /// A daemon whose vault is the fake account, whose dialog runs the Windows Hello check
+    /// and answers from a script, and whose Windows Hello is a fake.
+    struct QuickDaemon {
+        sandbox: Sandbox,
+        daemon: Daemon,
+        dialog: ScriptedDialog,
+        system: Arc<FakeQuickUnlockSystem>,
+    }
+
+    impl QuickDaemon {
+        fn start(
+            name: &str,
+            extra: &str,
+            account: FakeVaultAccount,
+            answers: &[DialogAnswer],
+        ) -> Self {
+            let sandbox = Sandbox::new(name, &format!("{VAULT_SECTION}{extra}"));
+            let dialog = ScriptedDialog::answering(answers).running_quick_unlock();
+            let system = Arc::new(FakeQuickUnlockSystem::default());
+            let replacements = Replacements {
+                approver: Some(Box::new(dialog.clone())),
+                vault_account: Some(Box::new(account)),
+                window_launcher: None,
+                quick_unlock_system: Some(Arc::clone(&system) as Arc<dyn QuickUnlockSystem>),
+            };
+            let daemon = Daemon::start_replacing(&sandbox.options, replacements).unwrap();
+            Self { sandbox, daemon, dialog, system }
+        }
+
+        fn call(&self, request: &Request) -> Response {
+            let requester = Requester::default();
+            let caller =
+                Caller { requester: &requester, hung_up: &|| false, terminal: None, window: false };
+            respond(self.daemon.state(), request, &caller)
+        }
+
+        fn quick_unlock(&self, request: &Request) -> VaultQuickUnlock {
+            match self.call(request) {
+                Response::VaultQuickUnlock(held) => held,
+                other => panic!(
+                    "({}): expected vault-quick-unlock | received: {other:?}",
+                    request.name()
+                ),
+            }
+        }
+
+        fn vault_state(&self) -> chaveiro_proto::VaultState {
+            match self.call(&Request::VaultStatus) {
+                Response::Vault(status) => status.state,
+                other => panic!("(vault-status): expected vault | received: {other:?}"),
+            }
+        }
+
+        fn audit(&self) -> Vec<String> {
+            std::fs::read_to_string(self.sandbox.options.paths.audit_log())
+                .unwrap_or_default()
+                .lines()
+                .map(str::to_owned)
+                .collect()
+        }
+    }
+
+    fn signed() -> prompt::QuickUnlockAnswer {
+        prompt::QuickUnlockAnswer::Signed {
+            signature: prompt::Secret::new(STANDARD.encode([5_u8; 256])),
+        }
+    }
+
+    #[test]
+    fn an_unlock_offers_windows_hello_and_its_signature_unlocks_without_the_password() {
+        let account = FakeVaultAccount::locked().with_quick_unlock();
+        let running =
+            QuickDaemon::start("quick-unlock", "", account, &[DialogAnswer::Check(signed())]);
+        assert!(matches!(running.call(&Request::VaultUnlock), Response::Vault(_)));
+        assert_eq!(running.vault_state(), chaveiro_proto::VaultState::Unlocked);
+
+        let shown = running.dialog.shown();
+        let check = shown[0].quick_unlock.as_ref().expect("(unlock dialog): expected a check");
+        assert_eq!(check.mode, prompt::QuickUnlockMode::Unlock);
+        assert_eq!(
+            check.credential,
+            chaveiro_core::quick_unlock::credential_name(crate::vault::tests::FAKE_CREDENTIAL_ID)
+        );
+        assert_eq!(check.challenge, STANDARD.encode(crate::vault::tests::FAKE_CHALLENGE));
+        let audit = running.audit();
+        assert_eq!(audit.len(), 1, "(audit): expected one record | received: {audit:?}");
+        assert!(audit[0].contains(r#""approval":"quick-unlock""#), "received: {}", audit[0]);
+    }
+
+    #[test]
+    fn a_cancelled_check_falls_back_to_the_password_with_one_line_and_no_wrong_attempt() {
+        let account = FakeVaultAccount::locked().with_quick_unlock();
+        let answers = [
+            DialogAnswer::Check(prompt::QuickUnlockAnswer::Cancelled),
+            DialogAnswer::Secret("wrong"),
+            DialogAnswer::Secret("wrong"),
+            DialogAnswer::Secret(MASTER_PASSWORD),
+        ];
+        let running = QuickDaemon::start("quick-unlock-cancelled", "", account, &answers);
+        // A cancelled check is not one of the three tries: two wrong passwords still leave
+        // the third.
+        assert!(matches!(running.call(&Request::VaultUnlock), Response::Vault(_)));
+        assert_eq!(running.vault_state(), chaveiro_proto::VaultState::Unlocked);
+        let audit = running.audit();
+        assert!(
+            audit[0].contains(r#""outcome":"denied""#) && audit[0].contains("cancelled"),
+            "(first record): expected the cancelled check | received: {}",
+            audit[0]
+        );
+        assert!(
+            audit.last().unwrap().contains(r#""approval":"master-password""#),
+            "(last record): expected the password unlock | received: {audit:?}"
+        );
+    }
+
+    #[test]
+    fn a_gone_credential_turns_quick_unlock_off_and_the_password_still_unlocks() {
+        let account = FakeVaultAccount::locked().with_quick_unlock();
+        let gone = prompt::QuickUnlockAnswer::CredentialGone { reason: "reset".into() };
+        let answers = [DialogAnswer::Check(gone), DialogAnswer::Secret(MASTER_PASSWORD)];
+        let running = QuickDaemon::start("quick-unlock-gone", "", account, &answers);
+        assert!(matches!(running.call(&Request::VaultUnlock), Response::Vault(_)));
+        let held = running.quick_unlock(&Request::VaultQuickUnlockStatus);
+        assert!(!held.enabled, "(quick unlock after a gone credential): expected off");
+    }
+
+    #[test]
+    fn no_check_is_offered_where_it_cannot_run_or_is_off() {
+        // Off.
+        let running = QuickDaemon::start(
+            "quick-unlock-off",
+            "",
+            FakeVaultAccount::locked(),
+            &[DialogAnswer::Secret(MASTER_PASSWORD)],
+        );
+        running.call(&Request::VaultUnlock);
+        assert!(running.dialog.shown()[0].quick_unlock.is_none(), "(off): expected no check");
+
+        // A remote desktop session.
+        let running = QuickDaemon::start(
+            "quick-unlock-remote",
+            "",
+            FakeVaultAccount::locked().with_quick_unlock(),
+            &[DialogAnswer::Secret(MASTER_PASSWORD)],
+        );
+        running.system.refuse("Windows Hello does not work in a remote desktop session");
+        running.call(&Request::VaultUnlock);
+        assert!(running.dialog.shown()[0].quick_unlock.is_none(), "(remote): expected no check");
+        let held = running.quick_unlock(&Request::VaultQuickUnlockStatus);
+        assert_eq!(
+            held.unavailable.as_deref(),
+            Some("Windows Hello does not work in a remote desktop session")
+        );
+
+        // After a restart, when the configuration wants the password first.
+        let running = QuickDaemon::start(
+            "quick-unlock-restart",
+            "quick_unlock_after_restart = false\n",
+            FakeVaultAccount::locked().with_quick_unlock(),
+            &[DialogAnswer::Secret(MASTER_PASSWORD), DialogAnswer::Check(signed())],
+        );
+        assert!(running.quick_unlock(&Request::VaultQuickUnlockStatus).needs_password_first);
+        running.call(&Request::VaultUnlock);
+        assert!(running.dialog.shown()[0].quick_unlock.is_none(), "(restart): expected no check");
+        running.call(&Request::VaultLock);
+        running.call(&Request::VaultUnlock);
+        assert!(
+            running.dialog.shown()[1].quick_unlock.is_some(),
+            "(after the password once): expected the check"
+        );
+    }
+
+    #[test]
+    fn turning_it_on_shows_the_warning_takes_the_password_and_the_signature() {
+        let answers = [
+            DialogAnswer::SecretWithCheck("wrong", signed()),
+            DialogAnswer::SecretWithCheck(MASTER_PASSWORD, prompt::QuickUnlockAnswer::Cancelled),
+            DialogAnswer::SecretWithCheck(MASTER_PASSWORD, signed()),
+        ];
+        let account = FakeVaultAccount::locked().already_unlocked();
+        let running = QuickDaemon::start(
+            "quick-unlock-enable",
+            "quick_unlock_max_age = \"7d\"\n",
+            account,
+            &answers,
+        );
+        let held = running.quick_unlock(&Request::VaultQuickUnlockEnable);
+        assert!(held.enabled, "(after enable): expected on | received: {held:?}");
+        assert_eq!(held.max_age_seconds, 7 * 24 * 3600);
+        assert!(held.warning[2].contains("7 days"), "received: {:?}", held.warning);
+
+        let shown = running.dialog.shown();
+        assert_eq!(shown.len(), 1, "(dialogs): expected one, answered three times");
+        assert_eq!(
+            shown[0].action,
+            prompt::Action::EnableQuickUnlock { max_age_seconds: 7 * 24 * 3600 }
+        );
+        assert_eq!(
+            shown[0].quick_unlock.as_ref().map(|check| check.mode),
+            Some(prompt::QuickUnlockMode::Enrol)
+        );
+        let audit = running.audit();
+        let record = audit.last().unwrap();
+        assert!(
+            record.contains(r#""action":"policy""#)
+                && record.contains(QUICK_UNLOCK_ON)
+                && record.contains(r#""approval":"master-password""#),
+            "(audit): expected the policy record of turning it on | received: {record}"
+        );
+    }
+
+    #[test]
+    fn turning_it_on_needs_an_unlocked_vault_windows_hello_and_the_dialog() {
+        let running =
+            QuickDaemon::start("quick-unlock-enable-locked", "", FakeVaultAccount::locked(), &[]);
+        let Response::Error(error) = running.call(&Request::VaultQuickUnlockEnable) else {
+            panic!("(enable while locked): expected an error");
+        };
+        assert_eq!(error.code, ErrorCode::VaultLocked);
+
+        let running = QuickDaemon::start(
+            "quick-unlock-enable-nohello",
+            "",
+            FakeVaultAccount::locked().already_unlocked(),
+            &[],
+        );
+        running.system.refuse("Windows Hello is not set up for this account");
+        let Response::Error(error) = running.call(&Request::VaultQuickUnlockEnable) else {
+            panic!("(enable without Hello): expected an error");
+        };
+        assert!(
+            error.message.contains("received: Windows Hello is not set up for this account"),
+            "received: {}",
+            error.message
+        );
+        assert!(running.dialog.shown().is_empty(), "(refused): expected no dialog");
+    }
+
+    #[test]
+    fn turning_it_off_forgets_the_credential_and_is_recorded_once() {
+        let running = QuickDaemon::start(
+            "quick-unlock-disable",
+            "",
+            FakeVaultAccount::locked().with_quick_unlock(),
+            &[],
+        );
+        let held = running.quick_unlock(&Request::VaultQuickUnlockDisable);
+        assert!(!held.enabled);
+        assert_eq!(
+            running.system.forgotten(),
+            [chaveiro_core::quick_unlock::credential_name(crate::vault::tests::FAKE_CREDENTIAL_ID)]
+        );
+        // Off already: nothing more to record.
+        running.quick_unlock(&Request::VaultQuickUnlockDisable);
+        let off: Vec<_> =
+            running.audit().into_iter().filter(|line| line.contains(QUICK_UNLOCK_OFF)).collect();
+        assert_eq!(off.len(), 1, "(audit): expected one record | received: {off:?}");
     }
 }

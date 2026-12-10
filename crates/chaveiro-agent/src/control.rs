@@ -21,8 +21,8 @@ use chaveiro_platform::ipc::{Listener, Stream};
 use chaveiro_prompt_proto::KeySource;
 use chaveiro_proto::{
     ControlError, DaemonStatus, ErrorCode, Problem, ProblemKind, Request, Response, SshKey,
-    SshKeyPolicy, SshKeyPolicyEdit, SshKeySource, SshKeyState, VaultStatus, WipingBufReader,
-    read_request, write_response,
+    SshKeyPolicy, SshKeyPolicyEdit, SshKeySource, SshKeyState, VaultQuickUnlock, VaultStatus,
+    WipingBufReader, read_request, write_response,
 };
 use chaveiro_ssh::agent::{
     Approver, KeyState, KeyStatus, KeyUnlockRefusal, KeyUnlocked, LOCKED_BY_USER, Requester,
@@ -164,6 +164,10 @@ pub(crate) fn respond(state: &DaemonState, request: &Request, caller: &Caller<'_
         Ok(status) => Response::Vault(status),
         Err(error) => Response::Error(error),
     };
+    let quick_unlock = |result: Result<VaultQuickUnlock, ControlError>| match result {
+        Ok(held) => Response::VaultQuickUnlock(held),
+        Err(error) => Response::Error(error),
+    };
     match request {
         Request::Status => Response::Status(Box::new(status(state))),
         Request::SshKeys => {
@@ -195,6 +199,13 @@ pub(crate) fn respond(state: &DaemonState, request: &Request, caller: &Caller<'_
         }
         Request::VaultLogout => vault(commands::logout(state, caller)),
         Request::VaultSync => vault(commands::sync(state)),
+        Request::VaultQuickUnlockStatus => quick_unlock(commands::quick_unlock_status(state)),
+        Request::VaultQuickUnlockEnable => {
+            quick_unlock(commands::enable_quick_unlock(state, caller))
+        }
+        Request::VaultQuickUnlockDisable => {
+            quick_unlock(commands::disable_quick_unlock(state, caller))
+        }
         Request::VaultItems { search, prompt } => {
             match items::list(state, caller, search.as_deref(), *prompt) {
                 Ok(items) => Response::VaultItems { items },

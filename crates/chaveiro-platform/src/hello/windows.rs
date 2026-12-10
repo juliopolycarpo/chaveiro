@@ -40,9 +40,7 @@ pub(super) fn in_remote_session() -> bool {
 
 pub(super) fn availability() -> HelloAvailability {
     if in_remote_session() {
-        return HelloAvailability::Unavailable {
-            reason: "Windows Hello does not work in a remote desktop session".to_owned(),
-        };
+        return HelloAvailability::Unavailable { reason: super::REMOTE_SESSION.to_owned() };
     }
     match KeyCredentialManager::IsSupportedAsync().and_then(|operation| operation.join()) {
         Ok(true) => HelloAvailability::Available,

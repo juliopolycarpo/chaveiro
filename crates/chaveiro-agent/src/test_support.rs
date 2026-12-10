@@ -18,6 +18,11 @@ pub(crate) const PASSPHRASE: &str = "correct horse battery staple";
 pub(crate) enum DialogAnswer {
     Approve,
     Secret(&'static str),
+    /// What the dialog's Windows Hello check brought back, without a password.
+    Check(prompt::QuickUnlockAnswer),
+    /// A password, with what the check brought back after it, as turning quick unlock on
+    /// sends them.
+    SecretWithCheck(&'static str, prompt::QuickUnlockAnswer),
     Deny,
     /// Lets the request time out.
     Silence,
@@ -29,6 +34,8 @@ struct ScriptedDialogState {
     shown: Vec<prompt::PromptRequest>,
     /// Runs once the next dialog is on screen, before it is answered.
     while_open: Option<Box<dyn FnOnce() + Send>>,
+    /// Says it runs the Windows Hello check of quick unlock, as the bundled dialog does.
+    runs_quick_unlock: bool,
 }
 
 /// The daemon's dialog, answering from a script and keeping what it was shown.
@@ -40,6 +47,12 @@ impl ScriptedDialog {
         let dialog = Self::default();
         dialog.0.lock().unwrap().answers = answers.iter().cloned().collect();
         dialog
+    }
+
+    /// From now on, says it runs the Windows Hello check of quick unlock.
+    pub(crate) fn running_quick_unlock(self) -> Self {
+        self.0.lock().unwrap().runs_quick_unlock = true;
+        self
     }
 
     pub(crate) fn while_open(&self, event: impl FnOnce() + Send + 'static) {
@@ -54,6 +67,10 @@ impl ScriptedDialog {
 impl Approver for ScriptedDialog {
     fn available(&self) -> Prompter {
         Prompter::Graphical
+    }
+
+    fn runs_quick_unlock(&self) -> bool {
+        self.0.lock().unwrap().runs_quick_unlock
     }
 
     fn ask(
@@ -74,12 +91,15 @@ impl Approver for ScriptedDialog {
             let Some(answer) = self.0.lock().unwrap().answers.pop_front() else {
                 return AskOutcome::TimedOut;
             };
-            let (decision, secret) = match answer {
-                DialogAnswer::Approve => (prompt::Decision::Approve, None),
-                DialogAnswer::Secret(secret) => {
-                    (prompt::Decision::Approve, Some(prompt::Secret::new(secret.to_owned())))
+            let typed = |secret: &str| Some(prompt::Secret::new(secret.to_owned()));
+            let (decision, secret, quick_unlock) = match answer {
+                DialogAnswer::Approve => (prompt::Decision::Approve, None, None),
+                DialogAnswer::Secret(secret) => (prompt::Decision::Approve, typed(secret), None),
+                DialogAnswer::Check(check) => (prompt::Decision::Approve, None, Some(check)),
+                DialogAnswer::SecretWithCheck(secret, check) => {
+                    (prompt::Decision::Approve, typed(secret), Some(check))
                 }
-                DialogAnswer::Deny => (prompt::Decision::Deny, None),
+                DialogAnswer::Deny => (prompt::Decision::Deny, None, None),
                 DialogAnswer::Silence => return AskOutcome::TimedOut,
             };
             let verdict = respond(prompt::PromptResponse {
@@ -88,7 +108,7 @@ impl Approver for ScriptedDialog {
                 secret,
                 retention: None,
                 burst: false,
-                quick_unlock: None,
+                quick_unlock,
             });
             match verdict {
                 prompt::Verdict::Accepted => return AskOutcome::Answered,

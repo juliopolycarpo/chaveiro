@@ -3289,6 +3289,7 @@ mod tests {
                     approver: Some(Box::new(dialog.clone())),
                     vault_account: Some(Box::new(account)),
                     window_launcher: None,
+                    quick_unlock_system: None,
                 };
                 let daemon = Daemon::start_replacing(&sandbox.options, replacements).unwrap();
                 Self { sandbox, daemon, dialog, server }

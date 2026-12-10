@@ -9,6 +9,7 @@ license.workspace = true
 publish = false
 
 [dependencies]
+base64 = { workspace = true, features = ["alloc"] }
 chaveiro-core = { workspace = true }
 chaveiro-peercred = { workspace = true }
 chaveiro-platform = { workspace = true }
@@ -23,7 +24,6 @@ zeroize = { workspace = true }
 
 # For the seeding of the tests against a real Vaultwarden, shared with chaveiro-vault.
 [dev-dependencies]
-base64 = { workspace = true, features = ["alloc"] }
 getrandom = { workspace = true, features = ["sys_rng"] }
 rsa = { workspace = true, features = ["std", "encoding"] }
 

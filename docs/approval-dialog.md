@@ -19,11 +19,14 @@ gone a moment later.
 - **Working in**: on a signature request from this computer or from WSL, the folder the
   signing process works in, which for a Git commit is the repository, as
   `chaveiro · ~/projects/chaveiro`. A path under your home folder starts with `~`. Past 56
-  characters the name is dropped and the path is cut in its middle, keeping more of its end.
-  For WSL the Linux path is shown as it is, with the distribution after it. SSH logins, forwarded requests and requests
-  with no known process have no such line. The program that asked names this folder, so
-  treat it as a hint and not as proof of the repository: see
-  [security](security.md#the-folder-in-a-signature-dialog).
+  columns (a wide character, such as CJK or an emoji, counts as two) the name is dropped and
+  the path is cut in its middle, keeping more of its end. For WSL the Linux path is shown as
+  it is, with the distribution after it. SSH logins, forwarded requests and requests with
+  no known process have no such line. The program that asked names this folder, so treat it
+  as a hint and not as proof of the repository: see
+  [security](security.md#the-folder-in-a-signature-dialog). The agent and the bundled
+  `chaveiro-prompt` have to be updated together: an older `chaveiro-prompt` refuses a
+  request that carries the folder.
 - **A warning band** when the request is forwarded, when its origin cannot be told, or when
   the data to sign is not something an SSH client produces.
 - For a policy edit, each setting that changes, before and after. For a reload of the

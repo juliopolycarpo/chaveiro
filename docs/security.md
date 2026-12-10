@@ -65,15 +65,23 @@ It is a hint and nothing more:
   editor may sit in another folder and would present a guess as the repository.
 - On Windows the read needs `PROCESS_QUERY_INFORMATION | PROCESS_VM_READ`, more than the
   command-line read needs. A process it cannot open (a higher integrity level, another
-  account) has no line, and neither has a 32-bit process on 64-bit Windows.
+  account) has no line, and neither has a 32-bit process on 64-bit Windows. The shipped
+  agent is a 64-bit program; a 32-bit build could not read the directory at all.
 - From WSL the path is what the listener reports, bounded and cleaned like the rest of its
   hello, and shown with the distribution. A forwarded request has none: the folder is
   on a machine this agent cannot see.
-- The dialog strips control and direction characters and shortens the path, so a folder
-  name cannot add lines or reorder text.
+- The agent and the dialog both drop control characters, line and paragraph separators
+  (U+2028, U+2029) and invisible or direction-changing formatting characters (the Unicode
+  categories Cc, Cf, Zl and Zp, as far as a table-free filter lists them), then shorten the
+  path to a fixed width where a wide character counts as two. A folder name cannot add
+  lines or reorder text, and cannot take more than two lines. The same filter cleans the
+  program names and the distribution that the relay reports.
 - The agent sends the folder only to the `chaveiro-prompt` that ships with it. A program
   set in `agent.prompter` does not get the field: its request parser may reject fields it
   does not know, which would turn the request into a denial. Its requests are as before.
+  For the same reason the agent and the bundled `chaveiro-prompt` must be updated together:
+  a prompter from before this field refuses a signature request that carries it, and the
+  request is denied.
 
 Refused always:
 

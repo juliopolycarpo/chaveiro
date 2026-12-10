@@ -59,7 +59,7 @@ fn stored_login(remote: &mut ServerAccount, organization: Option<&str>) -> (Valu
 }
 
 /// Logs in with `extra` items in the vault.
-fn logged_in_with<'a>(harness: &'a Harness, extra: &[Value]) -> TestAccount<'a> {
+pub(super) fn logged_in_with<'a>(harness: &'a Harness, extra: &[Value]) -> TestAccount<'a> {
     let sync = sync_with(&harness.remote(), extra);
     harness
         .server

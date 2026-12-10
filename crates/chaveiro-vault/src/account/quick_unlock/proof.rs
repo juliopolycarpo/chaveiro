@@ -98,6 +98,13 @@ impl ParsedProof {
     }
 }
 
+/// Whether a password proved at `proved_at` is older than `limits` allow at `now`: the
+/// age limit ran out, as opposed to a record dated ahead of the clock.
+pub(super) fn is_expired(proved_at: u64, limits: &QuickUnlockLimits, now: u64) -> bool {
+    proved_at <= now.saturating_add(FUTURE_SKEW_SECONDS)
+        && now.saturating_sub(proved_at) > limits.max_age_seconds
+}
+
 /// Why a password proved at `proved_at` is too old, or too far ahead of the clock, at
 /// `now` for `limits`.
 pub(super) fn age_refusal(proved_at: u64, limits: &QuickUnlockLimits, now: u64) -> Option<String> {
@@ -170,6 +177,17 @@ mod tests {
         assert_eq!(
             age_refusal(1_301, &limits, 1_000).as_deref(),
             Some("a master password proof dated 301 seconds ahead of the clock")
+        );
+    }
+
+    #[test]
+    fn only_an_age_past_the_limit_counts_as_expired() {
+        let limits = QuickUnlockLimits { max_age_seconds: 100, max_unlocks: None };
+        assert!(!is_expired(1_000, &limits, 1_100), "(age at the limit): expected not expired");
+        assert!(is_expired(1_000, &limits, 1_101), "(age past the limit): expected expired");
+        assert!(
+            !is_expired(1_301, &limits, 1_000),
+            "(dated ahead of the clock): expected refused as edited, not as expired"
         );
     }
 }

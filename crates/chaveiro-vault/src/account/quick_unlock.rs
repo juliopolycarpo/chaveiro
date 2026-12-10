@@ -288,6 +288,12 @@ pub enum QuickUnlockError {
         /// Why.
         reason: String,
     },
+    /// The master password was last typed longer ago than the age limit, so the envelope
+    /// was deleted: quick unlock is off until it is turned on again.
+    Expired {
+        /// The age limit it ran past, in seconds.
+        max_age_seconds: u64,
+    },
     /// The account changed while the system prompt was open (a lock, a logout, an unlock
     /// by the password, a session that ended), so the result was thrown away. Nothing was
     /// applied or deleted.
@@ -320,6 +326,12 @@ impl fmt::Display for QuickUnlockError {
                 f,
                 "(quick unlock): expected a usable envelope | received: {reason}; it was \
                  deleted, unlock with the master password"
+            ),
+            Self::Expired { max_age_seconds } => write!(
+                f,
+                "(quick unlock): expected the master password typed within the last \
+                 {max_age_seconds} seconds | received: longer ago; quick unlock turned off, \
+                 unlock with the master password and turn it on again"
             ),
             Self::Superseded { received } => write!(
                 f,

@@ -358,10 +358,6 @@ fn new_key_request(key: &NewKeyJob) -> Result<Request, DaemonError> {
 
 /// What the workers report.
 #[derive(Debug)]
-#[expect(
-    clippy::large_enum_variant,
-    reason = "one event per poll or job, moved once: boxing saves nothing that matters"
-)]
 pub enum Event {
     /// The daemon answered a poll. `keys` is `None` when the key list could not be read.
     Polled {
@@ -369,6 +365,9 @@ pub enum Event {
         status: Box<DaemonStatus>,
         /// The answer to `ssh-keys`.
         keys: Option<Vec<SshKey>>,
+        /// The answer to `vault-items`, asked for along with the keys when this poll found
+        /// the vault unlocked after one that did not; `None` when it was not asked.
+        items: Option<Result<Response, DaemonError>>,
     },
     /// A poll found no daemon, or one that failed to answer.
     Unreachable {
@@ -403,19 +402,50 @@ pub enum Event {
 
 /// Asks the daemon how it is doing, and returns the event that says so.
 pub fn poll_once(daemon: &dyn Daemon) -> Event {
-    event_of_status(daemon, daemon.call(&Request::Status))
+    event_of_status(daemon, daemon.call(&Request::Status), false)
+}
+
+/// The keys in the daemon's answer to `ssh-keys`, if it gave one.
+fn keys_of(answer: Result<Response, DaemonError>) -> Option<Vec<SshKey>> {
+    match answer {
+        Ok(Response::SshKeys { keys }) => Some(keys),
+        _ => None,
+    }
 }
 
 /// The event that says how the daemon is doing, from its answer to `status`; the keys are
 /// asked for next.
-fn event_of_status(daemon: &dyn Daemon, status: Result<Response, DaemonError>) -> Event {
+///
+/// With `prefetch_items`, a status that says the vault is unlocked also asks for the items,
+/// at the same time as the keys: the window would ask for them as soon as it read the
+/// status, and the list shows one round trip sooner this way.
+fn event_of_status(
+    daemon: &dyn Daemon,
+    status: Result<Response, DaemonError>,
+    prefetch_items: bool,
+) -> Event {
     match status {
         Ok(Response::Status(status)) => {
-            let keys = match daemon.call(&Request::SshKeys) {
-                Ok(Response::SshKeys { keys }) => Some(keys),
-                _ => None,
-            };
-            Event::Polled { status, keys }
+            let unlocked = status
+                .vault
+                .as_ref()
+                .is_some_and(|vault| vault.state == chaveiro_proto::VaultState::Unlocked);
+            if !(prefetch_items && unlocked) {
+                let keys = keys_of(daemon.call(&Request::SshKeys));
+                return Event::Polled { status, keys, items: None };
+            }
+            let (keys, items) = thread::scope(|scope| {
+                let items = scope.spawn(|| daemon.call(&Job::FetchItems.plain_request()));
+                let keys = keys_of(daemon.call(&Request::SshKeys));
+                let items = items.join().unwrap_or_else(|_| {
+                    Err(DaemonError::Failed(
+                        "(items thread): expected an answer | received: the thread panicked"
+                            .to_owned(),
+                    ))
+                });
+                (keys, items)
+            });
+            Event::Polled { status, keys, items: Some(items) }
         }
         Ok(_) => Event::Unreachable {
             error: DaemonError::Failed(
@@ -519,7 +549,7 @@ impl Poller {
         patience: Duration,
     ) -> Result<Self, String> {
         let (control, requests) = mpsc::channel();
-        let poll_loop = PollLoop { daemon, sink, requests, cadence, patience };
+        let poll_loop = PollLoop { daemon, sink, requests, cadence, patience, saw_unlocked: false };
         thread::Builder::new()
             .name("chaveiro-gui-poll".to_owned())
             .spawn(move || poll_loop.run())
@@ -545,6 +575,8 @@ struct PollLoop {
     requests: Receiver<PollerControl>,
     cadence: Option<Duration>,
     patience: Duration,
+    /// Whether the last poll found the vault unlocked.
+    saw_unlocked: bool,
 }
 
 impl PollLoop {
@@ -570,7 +602,17 @@ impl PollLoop {
     /// One poll; `None` when the [`Poller`] was dropped while it waited.
     fn poll(&mut self) -> Option<Event> {
         let status = self.status_waiting_for_a_late_answer()?;
-        Some(event_of_status(self.daemon.as_ref(), status))
+        // The first poll, and the first after the vault was out of reach, carry the items
+        // when the vault is unlocked: that is when the window asks for them.
+        let event = event_of_status(self.daemon.as_ref(), status, !self.saw_unlocked);
+        self.saw_unlocked = match &event {
+            Event::Polled { status, .. } => status
+                .vault
+                .as_ref()
+                .is_some_and(|vault| vault.state == chaveiro_proto::VaultState::Unlocked),
+            _ => false,
+        };
+        Some(event)
     }
 
     /// Asks for the status on a connection of its own, on a thread of its own. An answer
@@ -601,6 +643,8 @@ impl PollLoop {
             Err(RecvTimeoutError::Timeout) => {}
         }
         (self.sink)(Event::Unreachable { error: late_answer_error(self.patience) });
+        // The window forgot the vault on that: the poll that follows brings the items again.
+        self.saw_unlocked = false;
         loop {
             match answer.recv_timeout(LATE_ANSWER_CHECK) {
                 Ok(status) => return Some(status),
@@ -808,11 +852,135 @@ mod tests {
 
     #[test]
     fn a_poll_reads_the_status_and_the_keys() {
-        let Event::Polled { status, keys } = poll_once(standard_fixture().as_ref()) else {
+        let Event::Polled { status, keys, .. } = poll_once(standard_fixture().as_ref()) else {
             panic!("expected a poll result");
         };
         assert!(status.vault.is_some());
         assert!(keys.is_some_and(|keys| !keys.is_empty()));
+    }
+
+    #[test]
+    fn a_poll_asked_to_prefetch_carries_the_items_of_an_unlocked_vault_only() {
+        let unlocked = fixture("vault");
+        let Event::Polled { items, .. } =
+            event_of_status(unlocked.as_ref(), unlocked.call(&Request::Status), true)
+        else {
+            panic!("(unlocked vault): expected a poll result");
+        };
+        let Some(Ok(Response::VaultItems { items })) = items else {
+            panic!(
+                "(unlocked vault, prefetch on): expected the answer to vault-items | received: {items:?}"
+            );
+        };
+        assert!(!items.is_empty(), "(unlocked vault): expected the fixture's items");
+
+        // Not asked for: no items, as for `poll_once`.
+        let Event::Polled { items, .. } =
+            event_of_status(unlocked.as_ref(), unlocked.call(&Request::Status), false)
+        else {
+            panic!("(unlocked vault): expected a poll result");
+        };
+        assert!(items.is_none(), "(prefetch off): expected no items | received: {items:?}");
+
+        // A vault that is not unlocked has none to give, and is not asked.
+        let locked = fixture("logged-out");
+        let Event::Polled { items, .. } =
+            event_of_status(locked.as_ref(), locked.call(&Request::Status), true)
+        else {
+            panic!("(logged-out vault): expected a poll result");
+        };
+        assert!(items.is_none(), "(logged-out vault): expected no items | received: {items:?}");
+    }
+
+    #[test]
+    fn only_the_first_poll_of_an_unlocked_vault_carries_the_items() {
+        let (sink, events) = channel_sink();
+        let poller =
+            Poller::start(standard_fixture(), sink, Some(Duration::from_secs(3600))).unwrap();
+        let carried = |event: Event| match event {
+            Event::Polled { items, .. } => items.is_some(),
+            other => panic!("(poller): expected a poll result | received: {other:?}"),
+        };
+        assert!(
+            carried(next(&events)),
+            "(first poll, vault unlocked): expected the items along with the keys"
+        );
+        poller.poll_now();
+        assert!(
+            !carried(next(&events)),
+            "(second poll, vault still unlocked): expected no items again"
+        );
+    }
+
+    #[test]
+    fn a_poll_that_finds_the_agent_gone_asks_for_the_items_again_when_it_is_back() {
+        // Answers `status` as a locked vault, then an unlocked one, then not at all, then
+        // an unlocked one again, and counts the `vault-items` asked for.
+        struct ComingAndGoing {
+            fixture: Arc<FixtureDaemon>,
+            statuses: Mutex<usize>,
+            item_requests: Mutex<usize>,
+        }
+        impl Daemon for ComingAndGoing {
+            fn call(&self, request: &Request) -> Result<Response, DaemonError> {
+                match request {
+                    Request::Status => {
+                        let mut statuses = self.statuses.lock().unwrap();
+                        *statuses += 1;
+                        if *statuses == 3 {
+                            return Err(DaemonError::NotRunning { endpoint: "e".into() });
+                        }
+                        let answer = self.fixture.call(request);
+                        if *statuses == 1
+                            && let Ok(Response::Status(mut status)) = answer
+                        {
+                            if let Some(vault) = &mut status.vault {
+                                vault.state = chaveiro_proto::VaultState::Locked;
+                            }
+                            return Ok(Response::Status(status));
+                        }
+                        answer
+                    }
+                    Request::VaultItems { .. } => {
+                        *self.item_requests.lock().unwrap() += 1;
+                        self.fixture.call(request)
+                    }
+                    other => self.fixture.call(other),
+                }
+            }
+
+            fn watch(&self) -> Result<Box<dyn crate::daemon::EventFeed>, DaemonError> {
+                self.fixture.watch()
+            }
+        }
+        let daemon = ComingAndGoing {
+            fixture: fixture("vault"),
+            statuses: Mutex::new(0),
+            item_requests: Mutex::new(0),
+        };
+        let mut poll_loop = PollLoop {
+            daemon: Arc::new(daemon),
+            sink: channel_sink().0,
+            requests: mpsc::channel().1,
+            cadence: None,
+            patience: Duration::from_secs(5),
+            saw_unlocked: false,
+        };
+        let mut carried = Vec::new();
+        for _ in 0..5 {
+            let event = poll_loop.poll().expect("(poll): expected an event");
+            carried.push(match event {
+                Event::Polled { items, .. } => Some(items.is_some()),
+                _ => None,
+            });
+        }
+        // locked, unlocked (items), unreachable, unlocked (items), unlocked (none).
+        assert_eq!(
+            carried,
+            [Some(false), Some(true), None, Some(true), Some(false)],
+            "(polls: locked, unlocked, gone, unlocked, unlocked): expected the items on the first \
+             poll after the vault was locked or out of reach, and no other"
+        );
     }
 
     #[test]

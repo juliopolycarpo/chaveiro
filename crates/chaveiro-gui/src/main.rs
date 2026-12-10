@@ -576,6 +576,8 @@ struct Shell {
     /// Holds the subscription to the daemon's events for as long as the process runs.
     _watcher: Watcher,
     cadence: Cell<Option<Duration>>,
+    /// An effect asked for a poll that `settle_polling` has not sent yet.
+    poll_wanted: Cell<bool>,
     timer: Timer,
     items: Rc<FilteredRows<ui::ItemRow>>,
     /// The catalog generation `items` was built from.
@@ -620,6 +622,7 @@ impl Shell {
         Self {
             window,
             cadence: Cell::new(model.poll_cadence()),
+            poll_wanted: Cell::new(false),
             model: RefCell::new(model),
             daemon,
             sink,
@@ -765,11 +768,9 @@ impl Shell {
                         withdrawal.withdraw();
                     }
                 }
-                Effect::PollNow => {
-                    if let Some(poller) = self.poller.borrow().as_ref() {
-                        poller.poll_now();
-                    }
-                }
+                // Not sent yet: a change of cadence in the same step polls as well, and one
+                // poll serves both (see `settle_polling`).
+                Effect::PollNow => self.poll_wanted.set(true),
                 Effect::Raise => self.raise(),
                 Effect::Close => {
                     // Nothing this window copied outlives it: the daemon that would have
@@ -781,6 +782,24 @@ impl Shell {
                     self.close();
                 }
             }
+        }
+        self.settle_polling();
+    }
+
+    /// Tells the poller what the model now wants: a new cadence, and a poll at once if an
+    /// effect asked for one. A new cadence polls by itself, so asking for both would read the
+    /// status, the keys and the items twice; the subscription opening is where that
+    /// happened, as it asks for a poll and slows the cadence from 3 s to a minute.
+    fn settle_polling(&self) {
+        let wanted = self.poll_wanted.take();
+        let cadence = self.model.borrow().poll_cadence();
+        let changed = cadence != self.cadence.replace(cadence);
+        let poller = self.poller.borrow();
+        let Some(poller) = poller.as_ref() else { return };
+        if changed {
+            poller.set_cadence(cadence);
+        } else if wanted {
+            poller.poll_now();
         }
     }
 
@@ -829,12 +848,7 @@ impl Shell {
             let _ = slint::quit_event_loop();
             return;
         }
-        let cadence = model.poll_cadence();
-        if cadence != self.cadence.replace(cadence)
-            && let Some(poller) = self.poller.borrow().as_ref()
-        {
-            poller.set_cadence(cadence);
-        }
+        self.settle_polling();
         self.sync_tray(&model);
         // Hidden, the window is not written to: nothing redraws, and it shows the model
         // again from the refresh after it comes back.

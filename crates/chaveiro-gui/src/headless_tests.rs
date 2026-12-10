@@ -13,6 +13,8 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 
 use chaveiro_gui::catalog::FolderFilter;
+use chaveiro_gui::daemon::{DaemonError, EventFeed};
+use chaveiro_proto::{Request, Response};
 
 use super::headless_display::HeadlessDisplay;
 use super::*;
@@ -321,7 +323,15 @@ impl<'display> FixtureWindow<'display> {
         let fixture = directory
             .file_name()
             .map_or_else(String::new, |name| name.to_string_lossy().into_owned());
-        let daemon: Arc<dyn Daemon> = Arc::new(FixtureDaemon::open(directory)?);
+        Self::open_over(display, fixture, Arc::new(FixtureDaemon::open(directory)?))
+    }
+
+    /// The window of `fixture` over `daemon`, which may wrap the fixture's own.
+    fn open_over(
+        display: &'display HeadlessDisplay,
+        fixture: String,
+        daemon: Arc<dyn Daemon>,
+    ) -> Result<Self, String> {
         let (sender, events) = mpsc::channel();
         let sink: EventSink = Arc::new(move |event: Event| {
             let _ = sender.send(event);
@@ -361,6 +371,17 @@ impl<'display> FixtureWindow<'display> {
                         self.fixture
                     ));
                 }
+            }
+        }
+    }
+
+    /// Hands the workers' results to the shell for `lasting`, whatever the window shows.
+    fn pump(&self, lasting: Duration) {
+        let until = Instant::now() + lasting;
+        while let Some(left) = until.checked_duration_since(Instant::now()) {
+            slint::platform::update_timers_and_animations();
+            if let Ok(event) = self.events.recv_timeout(left.min(Duration::from_millis(5))) {
+                self.shell.apply(event);
             }
         }
     }
@@ -983,4 +1004,92 @@ fn every_screen_renders_on_every_fixture() {
         }
     }
     assert!(failures.is_empty(), "{} failures:\n{}", failures.len(), failures.join("\n"));
+}
+
+/// The `vault` fixture's daemon behind a link that takes `latency` to answer, noting each
+/// request as it is made: when, counted from the daemon's creation, and its name.
+struct RecordingDaemon {
+    inner: FixtureDaemon,
+    started: Instant,
+    latency: Duration,
+    calls: std::sync::Mutex<Vec<(Duration, &'static str)>>,
+}
+
+impl RecordingDaemon {
+    fn over_the_vault_fixture(latency: Duration) -> Arc<Self> {
+        let directory = Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures/vault");
+        Arc::new(Self {
+            inner: FixtureDaemon::open(&directory).unwrap_or_else(|error| panic!("{error}")),
+            started: Instant::now(),
+            latency,
+            calls: std::sync::Mutex::default(),
+        })
+    }
+
+    fn note(&self, name: &'static str) {
+        self.calls.lock().unwrap().push((self.started.elapsed(), name));
+    }
+
+    /// The requests made so far, in order.
+    fn requests(&self) -> Vec<(Duration, &'static str)> {
+        self.calls.lock().unwrap().clone()
+    }
+}
+
+impl Daemon for RecordingDaemon {
+    fn call(&self, request: &Request) -> Result<Response, DaemonError> {
+        self.note(request.name());
+        std::thread::sleep(self.latency);
+        self.inner.call(request)
+    }
+
+    fn watch(&self) -> Result<Box<dyn EventFeed>, DaemonError> {
+        self.note("watch");
+        self.inner.watch()
+    }
+}
+
+/// Opening the window reads the status and the keys, and the items as soon as the status
+/// says the vault is unlocked, with nothing asked twice: the subscription opening polls
+/// once more (it closes the gap between the first poll and the subscription), not twice.
+#[test]
+fn opening_the_window_asks_the_daemon_for_what_it_shows_once() {
+    let display = HeadlessDisplay::install().unwrap_or_else(|error| panic!("{error}"));
+    let latency = Duration::from_millis(200);
+    let daemon = RecordingDaemon::over_the_vault_fixture(latency);
+    let window = FixtureWindow::open_over(
+        &display,
+        "vault, 200 ms away".to_owned(),
+        Arc::clone(&daemon) as Arc<dyn Daemon>,
+    )
+    .unwrap_or_else(|error| panic!("{error}"));
+    window
+        .settle("vault list", |app| {
+            app.get_screen() == ui::Screen::Unlocked && app.get_item_count() > 0
+        })
+        .unwrap_or_else(|error| panic!("{error}"));
+    // The list is up; what the subscription's own poll asks follows.
+    window.pump(latency * 6);
+    let requests = daemon.requests();
+    let names: Vec<&str> = requests.iter().map(|(_, name)| *name).collect();
+    let count = |wanted: &str| names.iter().filter(|name| **name == wanted).count();
+    assert_eq!(
+        (count("status"), count("ssh-keys"), count("vault-items")),
+        (2, 2, 1),
+        "(opening on the vault fixture): expected two polls (the first, and the one after the \
+         subscription opened) and the items once | received: {names:?}"
+    );
+    let at = |wanted: &str| {
+        requests.iter().find(|(_, name)| *name == wanted).map(|(when, _)| *when).unwrap_or_else(
+            || panic!("(opening on the vault fixture): expected a {wanted} request | received: {names:?}"),
+        )
+    };
+    // The items are asked for when the first status is answered, alongside the keys: one
+    // round trip after the status began, not two.
+    let before_the_list = at("vault-items") - at("status");
+    assert!(
+        before_the_list < latency.mul_f32(1.5),
+        "(opening, {latency:?} per request): expected the items requested within 1.5 round \
+         trips of the first status | received: {before_the_list:?} later ({requests:?})"
+    );
 }

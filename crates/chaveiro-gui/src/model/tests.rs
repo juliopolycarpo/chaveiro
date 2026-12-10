@@ -216,7 +216,7 @@ fn a_locked_vault_unlocks_once_at_a_time_and_says_why_it_did_not() {
 /// The poll of a logged-out vault, as a daemon would answer it whose configuration names
 /// `configured_email`, or as a daemon older than the vault's settings would.
 fn logged_out_poll(configured_email: Option<&str>, reports_settings: bool) -> Event {
-    let Event::Polled { mut status, keys } = poll_once(&fixture("logged-out")) else {
+    let Event::Polled { mut status, keys, .. } = poll_once(&fixture("logged-out")) else {
         panic!("(logged-out fixture): expected a poll result");
     };
     if let Some(vault) = status.vault.as_mut() {
@@ -225,7 +225,7 @@ fn logged_out_poll(configured_email: Option<&str>, reports_settings: bool) -> Ev
             (vault.cli_gate, vault.clipboard_clear_seconds) = (None, None);
         }
     }
-    Event::Polled { status, keys }
+    Event::Polled { status, keys, items: None }
 }
 
 #[test]
@@ -769,13 +769,84 @@ fn a_sync_fetches_the_items_again_or_says_why_it_failed() {
 #[test]
 fn a_sync_the_daemon_did_by_itself_brings_the_items_again() {
     let (mut model, _, now) = unlocked_model();
-    let Event::Polled { mut status, keys } = poll_once(&fixture("vault")) else {
+    let Event::Polled { mut status, keys, .. } = poll_once(&fixture("vault")) else {
         panic!("expected a poll")
     };
     if let Some(vault) = &mut status.vault {
         vault.synced_seconds_ago = Some(3);
     }
-    assert_eq!(model.apply(Event::Polled { status, keys }, now), [Effect::Run(Job::FetchItems)]);
+    assert_eq!(
+        model.apply(Event::Polled { status, keys, items: None }, now),
+        [Effect::Run(Job::FetchItems)]
+    );
+}
+
+/// The first poll of the `vault` fixture, with the items it would carry unless `items` says
+/// otherwise.
+fn first_poll_carrying(items: Option<Result<Response, DaemonError>>) -> Event {
+    let daemon = fixture("vault");
+    let Event::Polled { status, keys, .. } = poll_once(&daemon) else { panic!("expected a poll") };
+    Event::Polled { status, keys, items }
+}
+
+fn fixture_items() -> Result<Response, DaemonError> {
+    fixture("vault").call(&Request::VaultItems { search: None, prompt: false })
+}
+
+#[test]
+fn the_items_a_poll_carries_are_the_first_list_and_ask_for_no_fetch() {
+    let (mut model, _, now) = new_model();
+    let effects = model.apply(first_poll_carrying(Some(fixture_items())), now);
+    assert_eq!(
+        effects,
+        [],
+        "(first poll carrying the items): expected no fetch to ask for | received: {effects:?}"
+    );
+    let view = model.view(now);
+    assert_eq!(
+        (view.vault.screen, view.vault.item_count),
+        (VaultScreen::Unlocked, 43),
+        "(first poll carrying the items): expected the list shown"
+    );
+    // The next poll, which carries none, asks for nothing either: the list is there.
+    let effects = model.apply(poll_once(&fixture("vault")), now);
+    assert_eq!(effects, [], "(next poll): expected no fetch | received: {effects:?}");
+}
+
+#[test]
+fn a_poll_that_carries_no_items_still_asks_for_them() {
+    // What an older poll, or a daemon whose items could not be read at that moment, gives.
+    let (mut model, _, now) = new_model();
+    let effects = model.apply(first_poll_carrying(None), now);
+    assert_eq!(effects, [Effect::Run(Job::FetchItems)]);
+}
+
+#[test]
+fn items_a_poll_carries_do_not_replace_a_fetch_the_events_asked_for() {
+    let (mut model, _, now) = new_model();
+    // The daemon said the vault was unlocked or replaced before this poll was read.
+    model.apply(Event::Changed(DaemonEvent::Vault { change: VaultChange::Unlocked }), now);
+    let effects = model.apply(first_poll_carrying(Some(fixture_items())), now);
+    assert_eq!(
+        effects,
+        [Effect::Run(Job::FetchItems)],
+        "(items stale since the poll's read): expected a fetch of their own | received: {effects:?}"
+    );
+}
+
+#[test]
+fn items_a_poll_could_not_read_show_why_and_are_asked_for_again_at_the_next_poll() {
+    let (mut model, _, now) = new_model();
+    let refused = Err(DaemonError::Failed("(items): the agent went away".to_owned()));
+    let effects = model.apply(first_poll_carrying(Some(refused)), now);
+    assert_eq!(effects, [], "(failed prefetch): expected the reason shown, no fetch yet");
+    assert!(
+        model.view(now).vault.empty_text.contains("list the items"),
+        "(failed prefetch): expected the reason to name what failed | received: {:?}",
+        model.view(now).vault.empty_text
+    );
+    let effects = model.apply(poll_once(&fixture("vault")), now);
+    assert_eq!(effects, [Effect::Run(Job::FetchItems)], "(poll after the failure)");
 }
 
 #[test]
@@ -813,7 +884,7 @@ fn the_footer_lists_what_the_daemon_reports_as_not_working() {
 #[test]
 fn the_footer_lists_each_vault_warning_as_a_sentence() {
     let (mut model, _, now) = new_model();
-    let Event::Polled { mut status, keys } = poll_once(&fixture("vault")) else {
+    let Event::Polled { mut status, keys, .. } = poll_once(&fixture("vault")) else {
         panic!("expected a poll")
     };
     if let Some(vault) = &mut status.vault {
@@ -822,7 +893,7 @@ fn the_footer_lists_each_vault_warning_as_a_sentence() {
             chaveiro_proto::VaultWarning::KdfChanged,
         ];
     }
-    model.apply(Event::Polled { status, keys }, now);
+    model.apply(Event::Polled { status, keys, items: None }, now);
     let footer = model.view(now).footer;
     let kdf: Vec<&str> = footer
         .problems
@@ -1728,11 +1799,11 @@ fn the_status_says_whether_the_agent_writes_and_the_window_sends_nothing_to_find
     assert!(view.can_create && view.can_edit && view.can_trash, "(agent that writes): {view:?}");
 
     // An agent whose list leaves writes out offers none, at once.
-    let Event::Polled { mut status, keys } = poll_once(&daemon) else {
+    let Event::Polled { mut status, keys, .. } = poll_once(&daemon) else {
         panic!("(poll): expected the fixture to answer");
     };
     status.capabilities = Some(vec!["status".into(), "vault-items".into()]);
-    model.apply(Event::Polled { status, keys }, now);
+    model.apply(Event::Polled { status, keys, items: None }, now);
     let view = writes(&model, now);
     assert!(!view.can_create && !view.can_edit, "(list without writes): {view:?}");
     assert!(view.blocked.contains("older than the window"), "{}", view.blocked);
@@ -1740,11 +1811,11 @@ fn the_status_says_whether_the_agent_writes_and_the_window_sends_nothing_to_find
 
 /// A poll of `daemon` as an agent older than the list of what it supports answers it.
 fn poll_without_list(daemon: &FixtureDaemon) -> Event {
-    let Event::Polled { mut status, keys } = poll_once(daemon) else {
+    let Event::Polled { mut status, keys, .. } = poll_once(daemon) else {
         panic!("(poll): expected the fixture to answer");
     };
     status.capabilities = None;
-    Event::Polled { status, keys }
+    Event::Polled { status, keys, items: None }
 }
 
 /// A model over `daemon` answering as an agent older than the list, with the check of
@@ -2207,13 +2278,13 @@ fn an_import_sends_the_file_to_the_agent_and_a_wrong_passphrase_keeps_the_form()
 fn an_agent_that_does_not_list_key_files_offers_generate_only() {
     let daemon = fixture_with(|_| {});
     let (mut model, _, now) = new_model();
-    let Event::Polled { mut status, keys } = poll_once(&daemon) else {
+    let Event::Polled { mut status, keys, .. } = poll_once(&daemon) else {
         panic!("(poll): expected the fixture to answer");
     };
     if let Some(listed) = &mut status.capabilities {
         listed.retain(|name| name != capability::IMPORT_KEY_FILE);
     }
-    model.apply(Event::Polled { status, keys }, now);
+    model.apply(Event::Polled { status, keys, items: None }, now);
     model.open_key_creator();
     model.edit_new_key(NewKeyEdit::Source(1));
     let form = creator(&model, now);

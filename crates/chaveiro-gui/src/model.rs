@@ -468,8 +468,8 @@ impl AppModel {
     /// Takes in what a worker reported.
     pub fn apply(&mut self, event: Event, now: Instant) -> Vec<Effect> {
         match event {
-            Event::Polled { status, keys } => {
-                let mut effects = self.polled(status, keys);
+            Event::Polled { status, keys, items } => {
+                let mut effects = self.polled(status, keys, items, now);
                 // The first poll after the agent came back: the log shown is read again.
                 effects.extend(self.fetch_activity_if_due());
                 effects
@@ -549,7 +549,14 @@ impl AppModel {
         }
     }
 
-    fn polled(&mut self, status: Box<DaemonStatus>, keys: Option<Vec<SshKey>>) -> Vec<Effect> {
+    /// `items` is the poll's own read of the items, when it made one.
+    fn polled(
+        &mut self,
+        status: Box<DaemonStatus>,
+        keys: Option<Vec<SshKey>>,
+        items: Option<Result<Response, DaemonError>>,
+        now: Instant,
+    ) -> Vec<Effect> {
         self.connection = Connection::Up;
         if let Some(keys) = keys {
             self.keys = keys;
@@ -584,9 +591,17 @@ impl AppModel {
         // A fetch that failed is tried again at the next poll.
         let never_fetched = self.catalog_generation == 0;
         if !self.items_loading && (never_fetched || resynced || self.items_stale) {
+            self.items_synced_seconds_ago = vault.synced_seconds_ago;
+            // The poll read the items right after the status it carries: as fresh as a fetch
+            // started now. Only for the first list of an unlock, where nothing has marked what
+            // it read stale or resynced since; any other reason fetches again.
+            if let Some(outcome) = items.filter(|_| never_fetched && !resynced && !self.items_stale)
+            {
+                effects.extend(self.finished(Job::FetchItems, outcome, now));
+                return effects;
+            }
             self.items_loading = true;
             self.items_stale = false;
-            self.items_synced_seconds_ago = vault.synced_seconds_ago;
             effects.push(Effect::Run(Job::FetchItems));
             return effects;
         }

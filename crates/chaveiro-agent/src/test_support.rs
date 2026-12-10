@@ -131,7 +131,7 @@ impl Approver for ApprovingTerminal {
 pub(crate) fn scripted_prompter() -> PathBuf {
     let name = if cfg!(windows) { "scripted_prompter.exe" } else { "scripted_prompter" };
     let test_binary = std::env::current_exe().unwrap();
-    test_binary
+    let found = test_binary
         .ancestors()
         .map(|directory| directory.join("examples").join(name))
         .find(|candidate| candidate.is_file())
@@ -140,5 +140,67 @@ pub(crate) fn scripted_prompter() -> PathBuf {
                 "(scripted prompter): expected examples/{name} in a directory above {} | received: none",
                 test_binary.display()
             )
-        })
+        });
+    // A damaged file (a partial CI cache restore, #63) otherwise fails every dialog test
+    // downstream with "the prompter exited without an answer"; name the real cause here.
+    let head = read_head(&found);
+    assert!(
+        is_native_executable(&head),
+        "(scripted prompter): expected an ELF, Mach-O or PE executable at {} | received: first bytes {head:02x?}",
+        found.display()
+    );
+    found
+}
+
+/// The first four bytes of `path`, or fewer when the file is shorter.
+fn read_head(path: &std::path::Path) -> Vec<u8> {
+    use std::io::Read;
+    let mut head = Vec::with_capacity(4);
+    std::fs::File::open(path).and_then(|file| file.take(4).read_to_end(&mut head)).unwrap_or_else(
+        |error| {
+            panic!("(scripted prompter): expected to read {} | received: {error}", path.display())
+        },
+    );
+    head
+}
+
+/// Whether `head` starts like an executable this host's loader accepts: ELF, 64-bit
+/// little-endian Mach-O, a universal (fat) Mach-O, or a PE (`MZ`).
+fn is_native_executable(head: &[u8]) -> bool {
+    const MAGICS: [&[u8]; 4] =
+        [b"\x7fELF", &[0xcf, 0xfa, 0xed, 0xfe], &[0xca, 0xfe, 0xba, 0xbe], b"MZ"];
+    MAGICS.iter().any(|magic| head.starts_with(magic))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn executable_headers_of_every_supported_format_are_accepted() {
+        for head in
+            [&b"\x7fELF"[..], &[0xcf, 0xfa, 0xed, 0xfe], &[0xca, 0xfe, 0xba, 0xbe], b"MZ\x90\0"]
+        {
+            assert!(
+                is_native_executable(head),
+                "expected an executable header | received: {head:02x?}"
+            );
+        }
+    }
+
+    #[test]
+    fn empty_truncated_or_text_files_are_not_executables() {
+        for head in [&b""[..], b"\x7fEL", b"#!/b", &[0, 0, 0, 0]] {
+            assert!(
+                !is_native_executable(head),
+                "expected a non-executable header | received: {head:02x?}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_built_scripted_prompter_is_an_executable() {
+        let path = scripted_prompter();
+        assert!(is_native_executable(&read_head(&path)), "received: {}", path.display());
+    }
 }

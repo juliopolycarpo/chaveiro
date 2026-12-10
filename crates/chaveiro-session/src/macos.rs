@@ -8,7 +8,8 @@
 //!
 //! Each callback runs on the monitor thread, inside its run loop, and finds the delivery in
 //! a thread local, as the Windows window procedure does. Nothing passes a raw pointer to
-//! Rust data through the OS. `Drop` stops the run loop with `CFRunLoopStop` and joins.
+//! Rust data through the OS. `Drop` signals a stop source on the run loop, whose callback
+//! calls `CFRunLoopStop`, and joins. The loop has no timeout, so an idle monitor never wakes.
 //!
 //! Screen lock is missing. Its `com.apple.screenIsLocked` distributed notification reaches
 //! only observers on the main thread's run loop: on a CI runner an observer on this thread
@@ -62,10 +63,9 @@ const _: () = assert!(size_of::<CFIndex>() == size_of::<*const c_void>());
 const CF_STRING_ENCODING_UTF8: u32 = 0x0800_0100;
 /// `kCFRunLoopRunFinished`: the run loop has no sources left.
 const CF_RUN_LOOP_RUN_FINISHED: i32 = 1;
-/// The longest a lost `CFRunLoopStop` can delay `Drop`. A stop that arrives before the
-/// thread enters the run loop does not carry over to the next run, so the loop runs in
-/// slices and checks the stop flag between them.
-const RUN_SLICE_SECONDS: CFTimeInterval = 0.25;
+/// How long one run of the loop may last: effectively forever (about 3,000 years), since only
+/// the stop source ends a run.
+const RUN_FOREVER_SECONDS: CFTimeInterval = 1.0e11;
 /// The longest console user name read back; macOS short names are far shorter.
 const USER_NAME_CAPACITY: usize = 256;
 
@@ -74,6 +74,23 @@ const USER_NAME_CAPACITY: usize = 256;
 struct CFArrayCallBacks {
     _opaque: [u8; 0],
 }
+
+/// `CFRunLoopSourceContext`, the version-0 layout: ten pointer-sized fields.
+#[repr(C)]
+struct CFRunLoopSourceContext {
+    version: CFIndex,
+    info: *mut c_void,
+    retain: Option<extern "C" fn(info: *const c_void) -> *const c_void>,
+    release: Option<extern "C" fn(info: *const c_void)>,
+    copy_description: Option<extern "C" fn(info: *const c_void) -> CFStringRef>,
+    equal: Option<extern "C" fn(first: *const c_void, second: *const c_void) -> Boolean>,
+    hash: Option<extern "C" fn(info: *const c_void) -> usize>,
+    schedule: Option<extern "C" fn(info: *mut c_void, run_loop: CFRunLoopRef, mode: CFStringRef)>,
+    cancel: Option<extern "C" fn(info: *mut c_void, run_loop: CFRunLoopRef, mode: CFStringRef)>,
+    perform: Option<extern "C" fn(info: *mut c_void)>,
+}
+
+const _: () = assert!(size_of::<CFRunLoopSourceContext>() == 10 * size_of::<*const c_void>());
 
 type SCDynamicStoreCallBack =
     extern "C" fn(store: SCDynamicStoreRef, changed_keys: CFArrayRef, info: *mut c_void);
@@ -117,6 +134,13 @@ unsafe extern "C" {
         return_after_source_handled: Boolean,
     ) -> i32;
     fn CFRunLoopStop(run_loop: CFRunLoopRef);
+    fn CFRunLoopSourceCreate(
+        allocator: CFAllocatorRef,
+        order: CFIndex,
+        context: *mut CFRunLoopSourceContext,
+    ) -> CFRunLoopSourceRef;
+    fn CFRunLoopSourceSignal(source: CFRunLoopSourceRef);
+    fn CFRunLoopSourceInvalidate(source: CFRunLoopSourceRef);
     fn CFRunLoopWakeUp(run_loop: CFRunLoopRef);
     fn CFRunLoopAddSource(run_loop: CFRunLoopRef, source: CFRunLoopSourceRef, mode: CFStringRef);
     fn CFRunLoopRemoveSource(run_loop: CFRunLoopRef, source: CFRunLoopSourceRef, mode: CFStringRef);
@@ -176,7 +200,7 @@ thread_local! {
 
 pub(crate) struct Monitor {
     thread: Option<JoinHandle<()>>,
-    run_loop: RunLoopHandle,
+    stop_signal: StopSignal,
     stop: Arc<AtomicBool>,
 }
 
@@ -190,7 +214,9 @@ impl Monitor {
             .name("chaveiro-session".to_owned())
             .spawn(move || run_monitor_thread(delivery, &thread_stop, &ready_sender))?;
         match ready.recv() {
-            Ok(Ok(run_loop)) => Ok(Monitor { thread: Some(thread), run_loop, stop }),
+            Ok(Ok(started)) => {
+                Ok(Monitor { thread: Some(thread), stop_signal: started.stop_signal, stop })
+            }
             Ok(Err(error)) => {
                 let _ = thread.join();
                 Err(error)
@@ -208,7 +234,7 @@ impl Monitor {
 impl Drop for Monitor {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::SeqCst);
-        self.run_loop.stop();
+        self.stop_signal.signal();
         if let Some(thread) = self.thread.take() {
             // A callback that drops the monitor runs on the monitor thread, which cannot
             // join itself; it exits once the callback returns.
@@ -219,53 +245,122 @@ impl Drop for Monitor {
     }
 }
 
-/// A retained reference to the monitor thread's run loop, for stopping it from another
-/// thread.
-struct RunLoopHandle(CFRunLoopRef);
+/// What the monitor thread hands back once its sources are on the run loop.
+struct Started {
+    stop_signal: StopSignal,
+}
 
-// SAFETY: CFRunLoopStop and CFRunLoopWakeUp are documented as callable from any thread, and
-// they are all the handle is used for; the retained reference keeps the run loop alive.
-unsafe impl Send for RunLoopHandle {}
-// SAFETY: as above; both calls take the run loop's own lock.
-unsafe impl Sync for RunLoopHandle {}
+/// A version-0 run loop source on the monitor thread whose only job is to stop that run
+/// loop, with retained references to both.
+///
+/// `CFRunLoopStop` alone loses a stop sent before the thread enters the loop: the stop is
+/// per run. A signalled source stays pending until the loop runs it, so the stop arrives
+/// whenever the thread gets there, and the loop needs no timeout to recheck a flag.
+struct StopSignal {
+    run_loop: CFRunLoopRef,
+    source: CFRunLoopSourceRef,
+}
 
-impl RunLoopHandle {
-    /// Retains the calling thread's run loop.
-    fn current() -> RunLoopHandle {
-        // SAFETY: CFRunLoopGetCurrent has no preconditions and never returns null; the
-        // retain is released in `Drop`.
+// SAFETY: CFRunLoopSourceSignal and CFRunLoopWakeUp are documented as callable from any
+// thread, and they are all another thread does with the handle; the retained references keep
+// both objects alive.
+unsafe impl Send for StopSignal {}
+// SAFETY: as above; both calls take the objects' own locks.
+unsafe impl Sync for StopSignal {}
+
+impl StopSignal {
+    /// Creates the source and adds it to the calling thread's run loop.
+    fn install() -> io::Result<StopSignal> {
+        let mut context = CFRunLoopSourceContext {
+            version: 0,
+            info: ptr::null_mut(),
+            retain: None,
+            release: None,
+            copy_description: None,
+            equal: None,
+            hash: None,
+            schedule: None,
+            cancel: None,
+            perform: Some(stop_current_run_loop),
+        };
+        // SAFETY: a valid version-0 context, which CoreFoundation copies; order 0. Create
+        // rule: the reference is released in `Drop`.
+        let source = unsafe { CFRunLoopSourceCreate(ptr::null(), 0, &mut context) };
+        if source.is_null() {
+            return Err(io::Error::other(
+                "(CFRunLoopSourceCreate): expected a stop source | received: null",
+            ));
+        }
+        // SAFETY: no preconditions; never null.
         let run_loop = unsafe { CFRunLoopGetCurrent() };
-        // SAFETY: `run_loop` is a valid CoreFoundation object.
+        // SAFETY: a valid run loop; the retain is released in `Drop`.
         unsafe { CFRetain(run_loop.cast_const()) };
-        RunLoopHandle(run_loop)
+        // SAFETY: this thread's run loop and a valid source.
+        unsafe { CFRunLoopAddSource(run_loop, source, kCFRunLoopDefaultMode) };
+        Ok(StopSignal { run_loop, source })
     }
 
-    fn stop(&self) {
-        // SAFETY: the run loop is retained; both calls are thread-safe.
-        unsafe { CFRunLoopStop(self.0) };
+    /// Asks the monitor thread's run loop to stop, from any thread.
+    fn signal(&self) {
+        // SAFETY: the source is retained; signalling is thread-safe, and harmless once the
+        // source is invalidated.
+        unsafe { CFRunLoopSourceSignal(self.source) };
+        // SAFETY: the run loop is retained; waking it is thread-safe.
+        unsafe { CFRunLoopWakeUp(self.run_loop) };
+    }
+
+    /// Another handle to the same source and run loop.
+    fn retained(&self) -> StopSignal {
+        // SAFETY: both objects are valid; each retain is released by the new handle's Drop.
+        unsafe { CFRetain(self.source.cast_const()) };
         // SAFETY: as above.
-        unsafe { CFRunLoopWakeUp(self.0) };
+        unsafe { CFRetain(self.run_loop.cast_const()) };
+        StopSignal { run_loop: self.run_loop, source: self.source }
+    }
+
+    /// Takes the source off every run loop. The monitor thread calls this as it leaves.
+    fn invalidate(&self) {
+        // SAFETY: the source is retained and valid.
+        unsafe { CFRunLoopSourceInvalidate(self.source) };
     }
 }
 
-impl Drop for RunLoopHandle {
+impl Drop for StopSignal {
     fn drop(&mut self) {
-        // SAFETY: releases the reference taken in `current`, once.
-        unsafe { CFRelease(self.0.cast_const()) };
+        // SAFETY: the two references `install` took, each released once.
+        unsafe { CFRelease(self.source.cast_const()) };
+        // SAFETY: as above.
+        unsafe { CFRelease(self.run_loop.cast_const()) };
     }
+}
+
+/// The perform callback of the stop source; it runs inside the loop it stops.
+extern "C" fn stop_current_run_loop(_info: *mut c_void) {
+    // SAFETY: called by the run loop on its own thread; both calls have no preconditions.
+    let run_loop = unsafe { CFRunLoopGetCurrent() };
+    // SAFETY: as above.
+    unsafe { CFRunLoopStop(run_loop) };
 }
 
 fn run_monitor_thread(
     delivery: Arc<Delivery>,
     stop: &AtomicBool,
-    ready: &mpsc::Sender<io::Result<RunLoopHandle>>,
+    ready: &mpsc::Sender<io::Result<Started>>,
 ) {
     DELIVERY.set(Some(delivery));
-    match Subscriptions::create() {
-        Ok(subscriptions) => {
-            if ready.send(Ok(RunLoopHandle::current())).is_ok() {
+    match Subscriptions::create().and_then(|subscriptions| {
+        let stop_signal = StopSignal::install()?;
+        Ok((subscriptions, stop_signal))
+    }) {
+        Ok((subscriptions, stop_signal)) => {
+            // The thread keeps its own handle to invalidate the source on the way out, even
+            // when the monitor (and the handle it holds) was dropped inside a callback.
+            let own_handle = stop_signal.retained();
+            let started = Started { stop_signal };
+            if ready.send(Ok(started)).is_ok() {
                 run_until_stopped(stop);
             }
+            own_handle.invalidate();
             // Teardown happens here, on the thread whose run loop holds the sources.
             drop(subscriptions);
         }
@@ -277,11 +372,12 @@ fn run_monitor_thread(
 }
 
 fn run_until_stopped(stop: &AtomicBool) {
+    // The stop source is the only way out of a run, so the flag is checked only after one.
     while !stop.load(Ordering::SeqCst) {
         // SAFETY: the mode is the framework's constant; the call runs this thread's loop.
-        let result = unsafe { CFRunLoopRunInMode(kCFRunLoopDefaultMode, RUN_SLICE_SECONDS, 0) };
-        // The power and console sources stay until the subscriptions drop, so this means a
-        // source was invalidated behind the monitor's back; spinning would burn a core.
+        let result = unsafe { CFRunLoopRunInMode(kCFRunLoopDefaultMode, RUN_FOREVER_SECONDS, 0) };
+        // The stop source stays until this function returns, so this means a source was
+        // invalidated behind the monitor's back; looping would burn a core.
         if result == CF_RUN_LOOP_RUN_FINISHED {
             return;
         }
@@ -548,7 +644,7 @@ mod tests {
     use crate::test_support::{
         PATIENCE, drop_promptly, expect_events, expect_no_more_events, record_events,
     };
-    use std::time::Instant;
+    use std::time::{Duration, Instant};
 
     /// Runs `body` with `delivery` installed as this thread's monitor delivery, the way the
     /// monitor thread has it while its callbacks run.
@@ -578,6 +674,23 @@ mod tests {
             "(Drop): expected the monitor thread to join within {:?} | received: {elapsed:?}",
             PATIENCE / 5
         );
+    }
+
+    #[test]
+    fn drop_right_after_start_still_joins_promptly() {
+        // The stop is signalled before the thread is likely to have entered its run loop;
+        // a stop lost there would hang the join for good.
+        for attempt in 0..20 {
+            let (delivery, _events) = record_events();
+            let monitor = Monitor::start(delivery).unwrap();
+            let started = Instant::now();
+            drop(monitor);
+            let elapsed = started.elapsed();
+            assert!(
+                elapsed < Duration::from_secs(1),
+                "(Drop, attempt {attempt}): expected a join under 1s | received: {elapsed:?}"
+            );
+        }
     }
 
     #[test]

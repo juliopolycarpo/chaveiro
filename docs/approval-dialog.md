@@ -67,7 +67,9 @@ fingerprint.
   the end of the list has been on screen, and says so under the list. A reload names each
   key before its changes, so a loosening line can sit anywhere; reading to the end is what
   makes sure none was skipped. Without a password field, such a dialog starts with the
-  keyboard on the list: `End`, then Tab to Cancel and Tab again to the button.
+  keyboard on the list: `End`, then Tab to Cancel and Tab again to the button. On a screen
+  so short that the question and the warning scroll too, it starts on Cancel instead, so
+  they stay in view; `Page Down` or Tab still reach the list.
 - A wrong passphrase is asked again in the same window.
 - **Keep unlocked** offers the times your policy allows, up to `max_retain`. Arrow keys move
   between them.

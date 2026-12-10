@@ -221,10 +221,11 @@ export component PromptWindow inherits Window {
     // True when the list of facts must be scrolled to be read whole: it is taller than its
     // box, or the region above the buttons scrolls and so can hide part of it.
     out property <bool> list-overflows: root.facts-scroll || root.upper-scrolls;
-    // True when the list is taller than its own box. Out for the tests.
+    // True when the list is taller than its own box.
     out property <bool> facts-scroll: facts-view.content-height > facts-view.height + 1px;
-    // True when the question, the warning and the list do not fit above the buttons. Out
-    // for the tests.
+    // True when the question, the warning and the list do not fit above the buttons. The
+    // host then starts the keyboard on deny rather than on the list: focusing the list
+    // would scroll the question and the warning out of view.
     out property <bool> upper-scrolls: upper-view.content-height > upper-view.height + 1px;
     // How far down the region above the buttons is scrolled, for the tests.
     out property <length> upper-scrolled: -upper-view.content-y;
@@ -241,6 +242,9 @@ export component PromptWindow inherits Window {
     out property <bool> keys-line-fits: keys-line.preferred-width <= keys-line.width;
     // What that line shows now, for the tests.
     out property <string> keys-line-text: keys-line.text;
+    // Where the keyboard is, for the tests.
+    out property <bool> deny-focused: deny-button.has-focus;
+    out property <bool> list-focused: list-scope.has-focus;
     // Whether the approve button answers a click now, for the tests.
     out property <bool> approve-enabled: !root.busy && root.approvable;
     // True when the last line of the list is on screen: the list is scrolled to its end and
@@ -255,34 +259,15 @@ export component PromptWindow inherits Window {
         deny-button.focus();
     }
 
-    // Moves the keyboard to the list of facts, where the arrow and page keys scroll it. The
-    // host calls this as the window opens; the view stays at the top, so the question and
-    // the warning are what the user sees first. Only Tab, and the keys that scroll the
-    // list, bring the list's box into view.
+    // Moves the keyboard to the list of facts, where the arrow and page keys scroll it.
     public function focus-list() {
-        root.keep-view-on-focus = true;
         list-scope.focus();
-        // Without the focus, `list-scope` never clears the flag, and the list would never be
-        // reported read.
-        if (!list-scope.has-focus) {
-            root.keep-view-on-focus = false;
-        }
     }
-
-    // Set while `focus-list` gives the list the keyboard, so that `list-scope` keeps the
-    // region at its top.
-    private property <bool> keep-view-on-focus;
 
     // Tells the host which part of the list is on screen: what its own box shows, less what
     // the region above the buttons scrolls out of view. While that region does not scroll,
     // this is the whole box.
     public function report-list() {
-        // Not while the opening focus is still pending: Slint's animation toward the list
-        // can move the region for a frame before `list-scope` stops it, and the host keeps
-        // a list read once its end was reported shown. `list-scope` reports once it is back.
-        if (root.keep-view-on-focus) {
-            return;
-        }
         // The box's top, from the top of the region as it is shown.
         let box-top = list-box.y + upper-view.content-y;
         let shown-top = max(0px, box-top);
@@ -513,23 +498,11 @@ export component PromptWindow inherits Window {
                         // keyboard. It takes the keyboard only when there is something to scroll.
                         list-scope := FocusScope {
                             enabled: root.list-overflows;
-                            // Whoever reaches the list with Tab sees it. Not the focus the
-                            // host gives as the window opens (see `focus-list`): Slint answers
-                            // any focus by animating the region to show the focused list,
-                            // and this stops that. The animation may not have moved yet, and
-                            // an instant scroll to where the region already is writes nothing
-                            // and leaves it running, so it steps away and back. Then it tells
-                            // the host what is on screen, which `report-list` held back.
+                            // Whoever reaches the list with the keyboard sees it.
                             changed has-focus => {
-                                if (self.has-focus && root.keep-view-on-focus) {
-                                    upper-view.scroll-to({ x: 0px, y: 1px }, ScrollBehavior.instant);
-                                    upper-view.scroll-to({ x: 0px, y: 0px }, ScrollBehavior.instant);
-                                    root.keep-view-on-focus = false;
-                                    root.report-list();
-                                } else if (self.has-focus) {
+                                if (self.has-focus) {
                                     root.reveal-list();
                                 }
-                                root.keep-view-on-focus = false;
                             }
                             key-pressed(event) => {
                                 if (event.text == Key.DownArrow) {

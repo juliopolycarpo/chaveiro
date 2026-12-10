@@ -95,12 +95,16 @@ impl PromptView {
         self.emblem == Emblem::Caution
     }
 
-    /// True when the keyboard should start on the list of facts: the list scrolls
-    /// (`list_overflows`) and must be read to the end, and there is no password field to
+    /// True when the keyboard should start on the list of facts: the list scrolls in its own
+    /// box (`list_scrolls`) and must be read to the end, and there is no password field to
     /// type in. The arrow and page keys then scroll it, and Tab moves on to the buttons.
+    ///
+    /// Not when the region above the buttons scrolls too (`region_scrolls`, on a very short
+    /// screen): the focus would scroll the question and the warning out of view before they
+    /// are read. The keyboard starts on deny then, and Tab or Page Down still reach the list.
     #[must_use]
-    pub fn starts_on_list(&self, list_overflows: bool) -> bool {
-        list_overflows && self.must_read_to_end() && self.secret_label.is_none()
+    pub fn starts_on_list(&self, list_scrolls: bool, region_scrolls: bool) -> bool {
+        list_scrolls && !region_scrolls && self.must_read_to_end() && self.secret_label.is_none()
     }
 
     /// The line under a list that must still be read, saying why the approving button is
@@ -1918,7 +1922,10 @@ mod tests {
     fn only_a_request_marked_for_caution_must_be_read_to_the_end() {
         let routine = describe(&login_request());
         assert!(!routine.must_read_to_end(), "(routine login): expected no reading gate");
-        assert!(!routine.starts_on_list(true), "(routine login): expected focus off the list");
+        assert!(
+            !routine.starts_on_list(true, false),
+            "(routine login): expected focus off the list"
+        );
 
         let reload = describe(&reload_request(
             Ask::Confirm,
@@ -1928,8 +1935,21 @@ mod tests {
         ));
         assert!(reload.must_read_to_end(), "(loosening reload): expected the reading gate");
         assert_eq!(reload.read_to_end_hint(), "Scroll to the end of the list to enable Load.");
-        assert!(reload.starts_on_list(true), "(long loosening reload): expected focus on list");
-        assert!(!reload.starts_on_list(false), "(short loosening reload): expected focus on deny");
+        assert!(
+            reload.starts_on_list(true, false),
+            "(long loosening reload): expected focus on list"
+        );
+        assert!(
+            !reload.starts_on_list(false, false),
+            "(short loosening reload): expected focus on deny"
+        );
+        // On a screen so short that the question and the warning scroll too, focusing the
+        // list would scroll them away: the keyboard starts on deny, whatever the list does.
+        assert!(
+            !reload.starts_on_list(true, true) && !reload.starts_on_list(false, true),
+            "(loosening reload, region above the buttons scrolling): expected focus on deny"
+        );
+        assert!(reload.starts_on_deny(), "(loosening reload): expected deny as the fallback");
 
         // With a password field the keyboard stays in the field; the page keys still scroll.
         let protected = describe(&policy_request(
@@ -1937,7 +1957,10 @@ mod tests {
             vec![change("gate", "passphrase", "confirm", true)],
         ));
         assert!(protected.must_read_to_end(), "(loosening edit): expected the reading gate");
-        assert!(!protected.starts_on_list(true), "(secret asked): expected focus in the field");
+        assert!(
+            !protected.starts_on_list(true, false),
+            "(secret asked): expected focus in the field"
+        );
     }
 
     #[test]

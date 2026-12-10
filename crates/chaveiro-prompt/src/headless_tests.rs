@@ -276,10 +276,11 @@ fn reading_gate_holds_at_the_smallest_height_limit() {
 }
 
 /// Every caution request opens at the smallest height limit with the region above the
-/// buttons at its top, so its question and warning are the first thing shown, wherever the
-/// keyboard starts (those without a password field start on the list); and with the approve
-/// button off while the list's end is out of sight. reload-loosen, whose list box is below
-/// the region's first view, must not arm Load as it opens.
+/// buttons at its top, so its question and warning are the first thing shown; and with the
+/// approve button off while the list's end is out of sight. Where that region scrolls and
+/// there is no password field, the keyboard starts on deny, not on the list: focusing the
+/// list would scroll the question away. reload-loosen and forwarded-login-long-host, whose
+/// list boxes are below the region's first view, must not arm their approve button.
 #[test]
 fn caution_dialogs_open_on_their_question_at_the_smallest_height_limit() {
     let display = HeadlessDisplay::install().unwrap_or_else(|error| panic!("{error}"));
@@ -308,21 +309,53 @@ fn caution_dialogs_open_on_their_question_at_the_smallest_height_limit() {
             ));
         }
         let enabled = window.get_approve_enabled();
-        if enabled && (!window.get_list_end_on_screen() || name == "reload-loosen.json") {
+        let hidden_list = ["reload-loosen.json", "forwarded-login-long-host.json"];
+        if enabled && (!window.get_list_end_on_screen() || hidden_list.contains(&name.as_str())) {
             failures.push(format!(
                 "{place}: expected the approve button off before the list is read | received: on"
             ));
+        }
+        if window.get_upper_scrolls() && prompt_view.starts_on_deny() {
+            let (on_deny, on_list) = (window.get_deny_focused(), window.get_list_focused());
+            let (shown, expected) = (window.get_keys_line_text(), prompt_view.keyboard_hint(false));
+            if !on_deny || on_list || shown != expected {
+                failures.push(format!(
+                    "{place}: expected the keyboard on deny and the line {expected:?} | \
+                     received: on deny {on_deny}, on the list {on_list}, line {shown:?}"
+                ));
+            }
         }
         for message in display.take_log() {
             failures.push(format!("{place}: expected Slint to log nothing | received: {message}"));
         }
     }
-    if !checked.iter().any(|name| name == "reload-loosen.json") {
-        failures.push(format!(
-            "(caution requests): expected reload-loosen.json among them | received: {checked:?}"
-        ));
+    for expected in ["reload-loosen.json", "forwarded-login-long-host.json"] {
+        if !checked.iter().any(|name| name == expected) {
+            failures.push(format!(
+                "(caution requests): expected {expected} among them | received: {checked:?}"
+            ));
+        }
     }
     assert!(failures.is_empty(), "{} failures:\n{}", failures.len(), failures.join("\n"));
+}
+
+/// On a screen of common size, a caution request without a password field whose list
+/// scrolls in its own box still starts with the keyboard on the list, as before issue 67.
+#[test]
+fn a_long_caution_list_takes_the_keyboard_on_a_normal_screen() {
+    let display = HeadlessDisplay::install().unwrap_or_else(|error| panic!("{error}"));
+    let limit = view::dialog_height_limit(None);
+    let place = format!("(request {LONG_LIST_REQUEST}, limit {limit} px) as it opens");
+    let (window, prompt_view) =
+        open_armed(&display, LONG_LIST_REQUEST, limit).unwrap_or_else(|error| panic!("{error}"));
+    let (on_list, region_scrolls) = (window.get_list_focused(), window.get_upper_scrolls());
+    let (shown, expected) = (window.get_keys_line_text(), prompt_view.keyboard_hint(true));
+    assert!(
+        on_list && !region_scrolls && shown == expected,
+        "{place}: expected the keyboard on the list, the region still and the line \
+         {expected:?} | received: on the list {on_list}, region scrolls {region_scrolls}, \
+         line {shown:?}"
+    );
 }
 
 #[test]

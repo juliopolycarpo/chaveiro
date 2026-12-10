@@ -296,7 +296,7 @@ fn read_request(request_file: Option<&Path>) -> Result<PromptRequest, String> {
 /// first control. The headless tests open the window through here too.
 fn place_keyboard(window: &PromptWindow, prompt_view: &PromptView) {
     window.invoke_report_list();
-    if prompt_view.starts_on_list(window.get_list_overflows()) {
+    if prompt_view.starts_on_list(window.get_facts_scroll(), window.get_upper_scrolls()) {
         window.invoke_focus_list();
         window.set_keys_hint(prompt_view.keyboard_hint(true).into());
     } else if prompt_view.starts_on_deny() {

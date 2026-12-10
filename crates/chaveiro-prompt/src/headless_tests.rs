@@ -132,6 +132,123 @@ fn controls_in_view(window: &PromptWindow, prompt_view: &PromptView, place: &str
     failures
 }
 
+/// Opens the dialog on the example request `name` at `height_limit`, draws it once at the
+/// size it takes, and ends the hold, so that only the reading gate can keep the approve
+/// button off.
+fn open_armed(
+    display: &HeadlessDisplay,
+    name: &str,
+    height_limit: f32,
+) -> Result<(PromptWindow, PromptView), String> {
+    let place = format!("(request {name}, limit {height_limit} px)");
+    let file = Path::new(env!("CARGO_MANIFEST_DIR")).join("requests").join(name);
+    let request = read_request(Some(&file)).map_err(|error| format!("{place}: {error}"))?;
+    display.forget_windows();
+    let window = PromptWindow::new()
+        .map_err(|error| format!("{place}: expected the window to open | received: {error}"))?;
+    let prompt_view = view::describe(&request);
+    dress(&window, &prompt_view, height_limit);
+    window
+        .show()
+        .map_err(|error| format!("{place}: expected the window shown | received: {error}"))?;
+    window.invoke_report_list();
+    redraw(display, &window)?;
+    window.set_armed(true);
+    window.set_keys_armed(true);
+    Ok((window, prompt_view))
+}
+
+/// Draws `window` again at the size it takes, so that its layout follows what changed.
+fn redraw(display: &HeadlessDisplay, window: &PromptWindow) -> Result<(), String> {
+    display
+        .render(whole_pixels(window.get_natural_width()), whole_pixels(window.get_natural_height()))
+        .map(|_| ())
+}
+
+/// Presses and releases `key` in `window`, as the keyboard would.
+fn press(window: &PromptWindow, key: slint::platform::Key) -> Result<(), String> {
+    for event in [
+        slint::platform::WindowEvent::KeyPressed { text: key.into() },
+        slint::platform::WindowEvent::KeyReleased { text: key.into() },
+    ] {
+        window
+            .window()
+            .dispatch_event_with_result(event)
+            .map_err(|error| format!("(key {key:?}): expected it delivered | received: {error}"))?;
+    }
+    Ok(())
+}
+
+/// Checks the reading gate of the caution request `name` at the smallest height limit:
+/// the approve button stays off until the last line of the list has been on screen, and
+/// End on the list brings that line into view (issue 67). Returns what went wrong.
+fn reading_gate_at_floor(display: &HeadlessDisplay, name: &str) -> Vec<String> {
+    let limit = view::dialog_height_limit(Some(0.0));
+    let place = format!("(request {name}, limit {limit} px)");
+    let (window, prompt_view) = match open_armed(display, name, limit) {
+        Ok(opened) => opened,
+        Err(error) => return vec![error],
+    };
+    if !prompt_view.must_read_to_end() {
+        return vec![format!("{place}: expected a request with the reading gate | received: none")];
+    }
+    let mut failures = Vec::new();
+    let mut check_gate = |moment: &str| {
+        if window.get_approve_enabled() && !window.get_list_end_on_screen() {
+            failures.push(format!(
+                "{place} {moment}: expected the approve button off while the end of the list \
+                 has not been on screen | received: it answers, the end hidden"
+            ));
+        }
+    };
+    check_gate("as it opens");
+    // Page Down scrolls the list from wherever the keyboard is, the password field
+    // included, without moving the focus to the list.
+    for press_count in 1..=8 {
+        if let Err(error) =
+            press(&window, slint::platform::Key::PageDown).and_then(|()| redraw(display, &window))
+        {
+            return vec![format!("{place}: {error}")];
+        }
+        check_gate(&format!("after Page Down {press_count}"));
+    }
+    window.invoke_focus_list();
+    if let Err(error) = redraw(display, &window) {
+        return vec![format!("{place}: {error}")];
+    }
+    check_gate("with the keyboard on the list");
+    if let Err(error) =
+        press(&window, slint::platform::Key::End).and_then(|()| redraw(display, &window))
+    {
+        return vec![format!("{place}: {error}")];
+    }
+    check_gate("after End");
+    let (shown, enabled) = (window.get_list_end_on_screen(), window.get_approve_enabled());
+    if !shown || !enabled {
+        failures.push(format!(
+            "{place} after End: expected the end of the list on screen and the approve button \
+             on | received: end on screen {shown}, button on {enabled}"
+        ));
+    }
+    for message in display.take_log() {
+        failures.push(format!("{place}: expected Slint to log nothing | received: {message}"));
+    }
+    failures
+}
+
+/// A long caution list whose box the region above the buttons hides at the floor, and a
+/// short one that fits its own box but is hidden the same way: neither may be approved
+/// before its end has been on screen.
+#[test]
+fn reading_gate_holds_at_the_smallest_height_limit() {
+    let display = HeadlessDisplay::install().unwrap_or_else(|error| panic!("{error}"));
+    let failures: Vec<String> = ["reload-loosen.json", "policy-loosen-short.json"]
+        .into_iter()
+        .flat_map(|name| reading_gate_at_floor(&display, name))
+        .collect();
+    assert!(failures.is_empty(), "{} failures:\n{}", failures.len(), failures.join("\n"));
+}
+
 #[test]
 fn whole_pixels_rounds_up() {
     assert_eq!(whole_pixels(459.2), 460, "(whole pixels of 459.2): expected 460");

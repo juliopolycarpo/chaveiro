@@ -129,9 +129,10 @@ What runs there today: the agent and its dialog, the command, and the window, wi
 identification pinned by the audit token (`LOCAL_PEERTOKEN`, `getpeereid`,
 `proc_pidinfo`), the vault's API key and refresh token in the login Keychain, `PT_DENY_ATTACH` and `mlock`, and
 locking on sleep, on switching users and on a screen lock (the last through an
-undocumented system notification). Not yet: start at login (a LaunchAgent through `SMAppService`), the app bundle, and Developer ID signing with
-notarization. The start-at-login commands say "not supported on macOS yet". It has only run
-on CI runners so far, not on a Mac in daily use.
+undocumented system notification), and start at login as a LaunchAgent in
+`~/Library/LaunchAgents`. Not yet: the app bundle, registration through `SMAppService`, and
+Developer ID signing with notarization. It has only run on CI runners so far, not on a Mac in
+daily use.
 
 The vault client is tested against Vaultwarden. Logins use the master password, with an
 authenticator or emailed code as the second step.

@@ -609,6 +609,16 @@ agent is not the one beside it. These commands work whether or not the agent run
   (`$XDG_CONFIG_HOME` when set). It starts with `default.target`, so it runs on a desktop,
   under a plain window manager, in WSL and on a machine you only reach over SSH. The agent
   then is older than the graphical session; it finds the display when a dialog is due.
+- **macOS:** a LaunchAgent,
+  `~/Library/LaunchAgents/io.github.juliopolycarpo.chaveiro.agent.plist`, loaded into your
+  login session with `launchctl bootstrap gui/<uid>`. `enable` does not restart an agent
+  that already runs, so its unlocked keys stay; a moved agent's new path takes effect at the
+  next login, or right away if the old one is stopped. `disable` deletes the file and leaves
+  a running agent alone until logout. launchd restarts the agent only after a crash. A
+  `launchctl disable` override makes `chaveiro autostart` report it as not starting, and
+  `enable` turns it back on. This is a stopgap until the programs ship in a signed app bundle that registers itself
+  through `SMAppService` (#46, #48), and it has not yet been tried on a Mac in daily use
+  (#51).
 - **Windows:** the value `chaveiro-agent` under
   `HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Run`. No administrator
   rights are needed.

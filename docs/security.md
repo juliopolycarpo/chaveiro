@@ -215,6 +215,15 @@ Some copies remain out of reach:
   That command locks a runner only some of the time, so no CI run so far records the
   monitor receiving a real lock. The unlock name has never been seen posted, and a real
   Mac has not checked any of these paths yet (#51).
+- On macOS, `chaveiro autostart enable` writes
+  `~/Library/LaunchAgents/io.github.juliopolycarpo.chaveiro.agent.plist`, mode 0644, owned
+  by you, through a temporary file renamed into place. It holds the label, the absolute path
+  of the agent as its only argument, `RunAtLoad`, `KeepAlive` with `Crashed` (a restart only
+  after the agent is killed by a signal) and `ProcessType` `Interactive`; no environment and
+  no other program. Anything running as you, and root, can rewrite that file or the agent it
+  points at and have it run at your next login, as with the systemd unit on Linux and the
+  `Run` key on Windows; the file adds no path that was not open before. A signed bundle registering
+  through `SMAppService` replaces it once signing lands (#46, #48).
 - On macOS the few named secrets kept across restarts (the API key and the refresh token)
   are generic passwords in your login Keychain, service `chaveiro`, and no longer files.
   Each item asks for `AfterFirstUnlockThisDeviceOnly` and is marked not synchronizable,

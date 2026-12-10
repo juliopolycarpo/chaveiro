@@ -15,9 +15,10 @@ build from source instead, see [Development](../README.md#development).
 
 The macOS archives are experimental. The code builds and its tests pass on macOS in CI, and
 the archives hold the same five programs, but they are plain binaries: not bundled, not
-signed or notarized (see [macOS: Gatekeeper](#macos-gatekeeper)), and start at login and
-locking on screen lock are not implemented there. The window and the dialog have not been
-run under a real macOS login session. The Intel build is cross-compiled and its programs
+signed or notarized (see [macOS: Gatekeeper](#macos-gatekeeper)). Start at login is a
+plain LaunchAgent rather than a registration through `SMAppService`, which waits for a
+signed app bundle. The window, the dialog and start at login have not been run under a
+real macOS login session in daily use. The Intel build is cross-compiled and its programs
 are not run in CI. If anything misbehaves, build from source with `cargo build --release`.
 
 Each archive holds one directory with the five programs, `LICENSE`, `README.md` and
@@ -146,8 +147,11 @@ at once.
 chaveiro autostart enable
 ```
 
-It registers the agent beside `chaveiro`: a systemd user unit on Linux, a `Run` entry under
-the current user on Windows. Run it again after moving the programs.
+It registers the agent beside `chaveiro`: a systemd user unit on Linux, a LaunchAgent in
+`~/Library/LaunchAgents` on macOS, a `Run` entry under the current user on Windows. Run it
+again after moving the programs. On macOS, clear the quarantine mark first (see
+[macOS: Gatekeeper](#macos-gatekeeper)): nobody is there to choose Open Anyway when launchd
+starts the agent at login.
 [Starting at login](command-line.md#starting-at-login) has the details.
 
 For WSL, put the Linux `chaveiro-wsl` on the `PATH` inside the distribution and run

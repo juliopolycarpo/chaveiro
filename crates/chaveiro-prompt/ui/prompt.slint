@@ -410,8 +410,10 @@ export component PromptWindow inherits Window {
                     // limit; the list then scrolls inside it.
                     Rectangle {
                         vertical-stretch: 1;
-                        // A few lines stay in view however short the window gets.
-                        min-height: min(facts-view.preferred-height, 96px);
+                        // A few lines stay in view however short the window gets. Low enough
+                        // that the longest example still fits a small laptop screen without
+                        // the region above scrolling.
+                        min-height: min(facts-view.preferred-height, 80px);
                         border-radius: Theme.radius;
                         background: Theme.raised;
                         border-width: list-scope.has-focus ? 2px : 1px;

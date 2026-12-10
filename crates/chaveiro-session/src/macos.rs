@@ -202,6 +202,8 @@ pub(crate) struct Monitor {
     thread: Option<JoinHandle<()>>,
     stop_signal: StopSignal,
     stop: Arc<AtomicBool>,
+    #[cfg(test)]
+    root_power_domain: io_connect_t,
 }
 
 impl Monitor {
@@ -214,9 +216,13 @@ impl Monitor {
             .name("chaveiro-session".to_owned())
             .spawn(move || run_monitor_thread(delivery, &thread_stop, &ready_sender))?;
         match ready.recv() {
-            Ok(Ok(started)) => {
-                Ok(Monitor { thread: Some(thread), stop_signal: started.stop_signal, stop })
-            }
+            Ok(Ok(started)) => Ok(Monitor {
+                thread: Some(thread),
+                stop_signal: started.stop_signal,
+                stop,
+                #[cfg(test)]
+                root_power_domain: started.root_power_domain,
+            }),
             Ok(Err(error)) => {
                 let _ = thread.join();
                 Err(error)
@@ -248,6 +254,10 @@ impl Drop for Monitor {
 /// What the monitor thread hands back once its sources are on the run loop.
 struct Started {
     stop_signal: StopSignal,
+    /// The connection `IOAllowPowerChange` answers on, as the thread saw it once its
+    /// sources were registered.
+    #[cfg(test)]
+    root_power_domain: io_connect_t,
 }
 
 /// A version-0 run loop source on the monitor thread whose only job is to stop that run
@@ -356,7 +366,11 @@ fn run_monitor_thread(
             // The thread keeps its own handle to invalidate the source on the way out, even
             // when the monitor (and the handle it holds) was dropped inside a callback.
             let own_handle = stop_signal.retained();
-            let started = Started { stop_signal };
+            let started = Started {
+                stop_signal,
+                #[cfg(test)]
+                root_power_domain: ROOT_POWER_DOMAIN.get(),
+            };
             if ready.send(Ok(started)).is_ok() {
                 run_until_stopped(stop);
             }
@@ -741,11 +755,31 @@ mod tests {
     }
 
     #[test]
-    fn callbacks_without_a_monitor_on_the_thread_deliver_nothing() {
+    fn callbacks_on_another_thread_do_not_reach_a_running_monitor() {
+        let (delivery, events) = record_events();
+        let monitor = Monitor::start(delivery).unwrap();
         let store = store_session();
-        // Neither may panic or reach another monitor's delivery.
+        // This test thread has no delivery of its own; the callbacks must not find the
+        // monitor's, which lives on the monitor thread only.
         console_user_changed(store.0.cast_mut(), ptr::null(), ptr::null_mut());
         system_power_changed(ptr::null_mut(), 0, IO_MESSAGE_SYSTEM_HAS_POWERED_ON, ptr::null_mut());
+        let stray = events.recv_timeout(Duration::from_millis(200));
+        assert!(
+            stray.is_err(),
+            "(callbacks off the monitor thread): expected no event | received: {stray:?}"
+        );
+        drop_promptly(monitor);
+    }
+
+    #[test]
+    fn the_monitor_thread_holds_a_root_power_domain_to_acknowledge_on() {
+        let (delivery, _events) = record_events();
+        let monitor = Monitor::start(delivery).unwrap();
+        assert_ne!(
+            monitor.root_power_domain, 0,
+            "(ROOT_POWER_DOMAIN after Subscriptions::create): expected a connection | received: 0"
+        );
+        drop_promptly(monitor);
     }
 
     #[test]

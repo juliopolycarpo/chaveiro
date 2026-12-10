@@ -292,6 +292,16 @@ component FieldLine inherits Rectangle {
 component DetailPane inherits Rectangle {
     callback back();
     in-out property <int> active-field;
+    // The field the keyboard is on: `active-field`, held inside the item's fields. Clicking
+    // another row does not move the keyboard out of the pane, and the new item may have
+    // fewer fields than the one the cursor was on.
+    property <int> field-cursor: clamp(root.active-field, 0, max(0, App.fields.length - 1));
+    property <int> selected-row: App.selected-row;
+
+    // A different item starts at its first field.
+    changed selected-row => {
+        root.active-field = 0;
+    }
 
     public function enter() {
         root.active-field = 0;
@@ -301,19 +311,19 @@ component DetailPane inherits Rectangle {
     scope := FocusScope {
         key-pressed(event) => {
             if (event.text == Key.UpArrow) {
-                root.active-field = max(0, root.active-field - 1);
+                root.active-field = max(0, root.field-cursor - 1);
                 return accept;
             }
             if (event.text == Key.DownArrow) {
-                root.active-field = min(App.fields.length - 1, root.active-field + 1);
+                root.active-field = min(App.fields.length - 1, root.field-cursor + 1);
                 return accept;
             }
             if (event.text == Key.Return && !App.trash-shown) {
-                Actions.field(root.active-field, false);
+                Actions.field(root.field-cursor, false);
                 return accept;
             }
             if (event.text == " ") {
-                Actions.field(root.active-field, true);
+                Actions.field(root.field-cursor, true);
                 return accept;
             }
             if (event.text == Key.Escape) {
@@ -464,7 +474,7 @@ component DetailPane inherits Rectangle {
                         for field[index] in App.fields: FieldLine {
                             field: field;
                             first: index == 0;
-                            active: scope.has-focus && index == root.active-field;
+                            active: scope.has-focus && index == root.field-cursor;
                             reveal => {
                                 Actions.field(index, true);
                             }

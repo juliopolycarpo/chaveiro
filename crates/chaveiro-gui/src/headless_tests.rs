@@ -566,6 +566,65 @@ impl<'display> FixtureWindow<'display> {
         Ok(failures)
     }
 
+    /// The arrows of the detail pane move a field cursor, and Enter acts on it. Clicking
+    /// another item leaves the keyboard in the pane: the cursor then has to fall on one of
+    /// the new item's fields, not past them (issue 70).
+    fn field_cursor_stays_within_the_shown_item(&self) -> Result<Vec<String>, String> {
+        use slint::platform::Key;
+        let place =
+            format!("(fixture {}, field cursor after another row is clicked)", self.fixture);
+        let actions = self.window.global::<Actions>();
+        let app = self.window.global::<App>();
+        actions.invoke_show_section(ui::Section::Vault);
+        self.settle("vault list", |app| app.get_section() == ui::Section::Vault)?;
+        actions.invoke_select_row(first_login(&app));
+        self.settle("login detail", |app| {
+            app.get_has_detail() && app.get_fields().row_count() == 5
+        })?;
+        // The parts of the vault come to be as the window is drawn.
+        self.display.render(800, HEIGHT).map(drop)?;
+
+        // Enter in the search moves the keyboard to the pane; three arrows put the cursor
+        // on the fourth of the login's five fields.
+        self.press(Key::Return);
+        for _ in 0..3 {
+            self.press(Key::DownArrow);
+        }
+        // The note has a single field. Clicking its row does not move the keyboard.
+        actions.invoke_select_row(row_named(&app, ui::Kind::Note, "Wi-Fi at home"));
+        self.settle("note detail", |app| app.get_fields().row_count() == 1)?;
+
+        let asked = Rc::new(Cell::new(None));
+        let heard = Rc::clone(&asked);
+        actions.on_field(move |index, _| heard.set(Some(index)));
+        self.press(Key::Return);
+        let mut failures = Vec::new();
+        if asked.get() != Some(0) {
+            failures.push(format!(
+                "{place}: expected Enter to act on field 0 of the note's 1 field | received: {:?}",
+                asked.get()
+            ));
+        }
+
+        // Between two items with as many fields, a cursor that is in range starts again at
+        // the first field too.
+        actions.invoke_select_row(row_named(&app, ui::Kind::Login, "GitLab"));
+        self.settle("GitLab detail", |app| app.get_fields().row_count() == 5)?;
+        self.press(Key::DownArrow);
+        self.press(Key::DownArrow);
+        actions.invoke_select_row(row_named(&app, ui::Kind::Login, "Google"));
+        self.settle("Google detail", |app| app.get_detail_name().as_str() == "Google")?;
+        asked.set(None);
+        self.press(Key::Return);
+        if asked.get() != Some(0) {
+            failures.push(format!(
+                "{place}: expected Enter to act on field 0 of the next login | received: {:?}",
+                asked.get()
+            ));
+        }
+        Ok(failures)
+    }
+
     fn walk(&self, steps: &[Step]) -> Result<Vec<String>, String> {
         let mut failures = Vec::new();
         for step in steps {
@@ -606,6 +665,22 @@ fn panic_text(payload: &(dyn std::any::Any + Send)) -> String {
         .cloned()
         .or_else(|| payload.downcast_ref::<&str>().map(|text| (*text).to_owned()))
         .unwrap_or_else(|| "a panic without a message".to_owned())
+}
+
+#[test]
+fn the_field_cursor_stays_on_a_field_of_the_item_shown() {
+    let display = HeadlessDisplay::install().unwrap_or_else(|error| panic!("{error}"));
+    let directory = Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures/vault");
+    let window =
+        FixtureWindow::open(&display, &directory).unwrap_or_else(|error| panic!("{error}"));
+    window
+        .settle("vault list", |app| {
+            app.get_screen() == ui::Screen::Unlocked && app.get_item_count() > 0
+        })
+        .unwrap_or_else(|error| panic!("{error}"));
+    let failures =
+        window.field_cursor_stays_within_the_shown_item().unwrap_or_else(|e| panic!("{e}"));
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
 /// The widths of the name and the value input of a custom field's row, `row_width` wide.

@@ -675,10 +675,17 @@ How it works:
   button or its timeout. Windows does not reliably take its prompt away when chaveiro
   cancels it, and a prompt left behind by a closed dialog teaches you to approve Windows
   Hello prompts that no dialog asked for, which is what the warning below tells you not to
-  do. The agent can still close the dialog, when the program that asked gives up or
-  disconnects, when a newer request replaces it, or `prompt_timeout` plus two minutes
-  after it opened. Then the Windows Hello prompt may stay on screen. Approving it does
-  nothing, since no dialog is waiting for it: cancel it.
+  do. A refusal during that wait is kept and wins: the dialog refuses once the prompt is
+  gone, even if Windows Hello was approved, so approving a prompt after refusing unlocks
+  nothing. If no Windows Hello prompt has been on screen for 3 s, the refusal goes through
+  without waiting for Windows Hello to return. The dialog only reads which windows are on
+  screen; it sends the prompt nothing.
+- The agent can still end the dialog: it ends the dialog's process when the program that
+  asked gives up or disconnects, or when a newer request replaces it, and nothing asks
+  Windows to take the prompt away. `prompt_timeout` plus two minutes after it opened, the
+  dialog closes itself and asks Windows to, which Windows may ignore. Either way the
+  Windows Hello prompt may stay on screen. Approving it does nothing, since no dialog is
+  waiting for it: cancel it.
 - The master password is still needed every `quick_unlock_max_age` (14 days by default,
   at most 90), counted from the last time it was typed: an unlock, a login, or turning
   quick unlock on. A password typed for an unlocked vault, such as `cli_gate = "master"`

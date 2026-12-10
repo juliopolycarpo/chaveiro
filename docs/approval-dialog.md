@@ -122,14 +122,20 @@ brings it forward, and touches no other window.
   The dialog has no button for it: Windows answers when chaveiro cancels its prompt, but can
   leave the prompt on screen anyway, even after the dialog has exited.
 - For the same reason the dialog stays while the Windows Hello prompt is up. **Cancel**, Esc
-  and the window's close button wait, and make that line stand out. The time does not run
-  out either: the deny button shows no countdown, and once Windows Hello returns you have
-  what was left, or at least 30 s. Windows Hello has timeouts of its own; past
-  `prompt_timeout` plus two minutes, the agent stops waiting all the same.
-- The agent can still end the dialog while the Windows Hello prompt is up: the program that
-  asked gave up or disconnected, a newer request took its place, or those two minutes ran
-  out. The dialog closes and asks Windows to close the prompt, which may stay on screen.
-  Approving that prompt then does nothing: no dialog is waiting for it. Cancel it.
+  and the window's close button are kept: the line changes to "Refused. Close the Windows
+  Hello prompt to finish." and stands out. Once the prompt is gone the dialog refuses,
+  even if Windows Hello was approved. If no Windows Hello prompt has been on screen for
+  3 s while the dialog still waits for it, the refusal goes through anyway.
+- The time does not run out while the prompt is up. The deny button counts down only the
+  last 15 s before `prompt_timeout` plus two minutes, when the agent stops waiting all the
+  same; Windows Hello has timeouts of its own. Once Windows Hello returns you have what was
+  left, or at least 30 s.
+- The agent can still end the dialog while the Windows Hello prompt is up. When the
+  program that asked gives up or disconnects, or a newer request takes its place, the
+  agent ends the dialog's process at once, and nothing asks Windows to take the prompt
+  away. When those two minutes run out, the dialog closes itself and asks Windows to take
+  the prompt away, which Windows may ignore. Either way the prompt may stay on screen.
+  Approving it does nothing, since no dialog is waiting for it. Cancel it.
 - A signature goes to the agent, which unlocks with it. Anything else (cancelled, not set
   up, the key gone, a failure) shows the password field with one line saying why. There is
   no wait beyond the one Windows Hello takes.

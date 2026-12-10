@@ -424,16 +424,18 @@ fn a_long_folder_takes_at_most_one_line_more_than_a_short_one() {
     );
     // One more line of the list is about 17 px.
     assert!(
-        long > short && long - short < 24.0,
-        "(folder line): expected a long path to take one line more than a short one | \
+        long >= short && long - short < 24.0,
+        "(folder line): expected a long path to take at most one line more than a short one | \
          received: {short} px short, {long} px long"
     );
     let huge = format!("/srv/{}", "x/".repeat(4000));
     let huge = height(&with_folder("git-signature-long-folder.json", Some(&huge)));
+    // Not compared with the fixture's height: how many lines a text wraps to depends on the
+    // glyph widths of the machine's font.
     assert!(
-        (huge - long).abs() < 1.0,
-        "(folder line): expected 8000 characters to take the room of 120 | received: \
-         {long} px for the fixture, {huge} px for the huge path"
+        huge >= short && huge - short < 24.0,
+        "(folder line): expected 8000 characters to take at most one line more than a short \
+         folder | received: {short} px short, {huge} px for the huge path"
     );
     let log = display.take_log();
     assert!(log.is_empty(), "(folder line): expected Slint to log nothing | received: {log:?}");

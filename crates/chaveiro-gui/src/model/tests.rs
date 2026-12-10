@@ -696,9 +696,9 @@ fn a_vault_that_locks_takes_every_item_and_secret_with_it() {
 
 /// The view's `search` is what the search box has to show. The box is built anew with the
 /// vault section and with each unlock, so the text it starts from has to be the one that
-/// really filters the list (issue 69).
+/// really filters the list (issue 69). A lock, a log out and an agent that is gone clear it.
 #[test]
-fn the_view_gives_the_search_that_filters_the_list_across_a_section_switch_and_a_relock() {
+fn the_view_gives_the_search_that_filters_the_list_across_a_section_switch_and_a_lock_clears_it() {
     let (mut model, _, now) = unlocked_model();
     model.set_query("git");
     model.select_visible(1);
@@ -721,10 +721,10 @@ fn the_view_gives_the_search_that_filters_the_list_across_a_section_switch_and_a
         "(section switch): expected the same search, list and selection"
     );
 
-    // Locked, the list is gone but the search stays; unlocked again, the items come back
-    // under it, and the box has to be able to show it.
+    // A lock starts clean: what was searched for is a trace of the vault, so it goes with
+    // the items, and the list is whole when they come back.
     model.apply(poll_once(&fixture("locked")), now);
-    assert_eq!(model.view(now).vault.search, "git", "(locked): expected the search kept");
+    assert_eq!(model.view(now).vault.search, "", "(locked): expected the search cleared");
     let daemon = fixture("vault");
     let effects = model.apply(poll_once(&daemon), now);
     assert_eq!(effects, [Effect::Run(Job::FetchItems)]);
@@ -732,10 +732,24 @@ fn the_view_gives_the_search_that_filters_the_list_across_a_section_switch_and_a
     model.apply(Event::Finished { job: Job::FetchItems, outcome: items }, now);
     let relocked = model.view(now).vault;
     assert_eq!(
-        (relocked.search.as_str(), relocked.visible_count),
-        ("git", filtered.visible_count),
-        "(unlocked again): expected the list still filtered by the search the box shows"
+        (relocked.search.as_str(), relocked.visible_count, relocked.item_count),
+        ("", relocked.item_count, filtered.item_count),
+        "(unlocked again): expected an empty search and the whole list"
     );
+}
+
+#[test]
+fn a_log_out_or_an_absent_agent_clears_the_search_too() {
+    for (state, fixture_name) in [("logged out", "logged-out"), ("agent gone", "absent")] {
+        let (mut model, _, now) = unlocked_model();
+        model.set_query("git");
+        model.apply(poll_once(&fixture(fixture_name)), now);
+        assert_eq!(
+            model.view(now).vault.search,
+            "",
+            "(search \"git\", then {state}): expected the search cleared"
+        );
+    }
 }
 
 #[test]

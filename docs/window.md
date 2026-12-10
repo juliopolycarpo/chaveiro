@@ -70,7 +70,8 @@ Favorites come first, marked with a star, then the rest by name. The list search
 type, in the window: names, user names and websites, in any case, every word anywhere.
 Names that start with what you typed come first; the rest keep the list's order. Nothing is
 sent to the agent per keystroke. The search stays when you visit another section and come
-back, or when the vault locks and unlocks, and the box shows it. A vault with folders gets a
+back, and the box shows it. A lock, a log out or an agent that stops clears it, so the
+vault comes back with the whole list. A vault with folders gets a
 folder choice beside the search, which narrows the list and the search to one folder, or to
 the items in none.
 

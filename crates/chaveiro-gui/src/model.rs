@@ -632,6 +632,9 @@ impl AppModel {
     /// The vault is out of reach: every item and every shown secret goes.
     fn forget_vault(&mut self) {
         self.catalog = Catalog::default();
+        // What was searched for is a trace of what the vault holds: a lock, a log out or an
+        // agent that restarted leaves the box empty. A section switch does not come here.
+        self.query.clear();
         self.catalog_generation = 0;
         self.items_loading = false;
         self.items_stale = false;

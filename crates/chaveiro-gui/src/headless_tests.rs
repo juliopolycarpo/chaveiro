@@ -809,6 +809,24 @@ fn the_search_box_holds_what_filters_the_list_after_a_section_switch() {
     let failures =
         window.search_box_holds_what_filters_the_list().unwrap_or_else(|e| panic!("{e}"));
     assert!(failures.is_empty(), "{}", failures.join("\n"));
+
+    // A lock starts clean: the search box is empty, and holds nothing from before when the
+    // vault is unlocked again.
+    let app = window.window.global::<App>();
+    assert_eq!(
+        app.get_search_text().as_str(),
+        "gith",
+        "(before the lock): expected the typed search"
+    );
+    let directory = Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures/locked");
+    let locked = FixtureDaemon::open(&directory).unwrap_or_else(|error| panic!("{error}"));
+    window.shell.apply(worker::poll_once(&locked));
+    assert_eq!(
+        app.get_search_text().as_str(),
+        "",
+        "(after a lock): expected the search box cleared | received: {:?}",
+        app.get_search_text()
+    );
 }
 
 /// The window's smallest size, from `min-width` and `min-height` in `ui/app.slint`.

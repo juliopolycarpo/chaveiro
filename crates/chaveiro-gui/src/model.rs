@@ -1760,7 +1760,7 @@ impl AppModel {
             return Vec::new();
         }
         let mut choices = vec![FolderFilter::All];
-        choices.extend(names.into_iter().map(FolderFilter::Named));
+        choices.extend(names.iter().cloned().map(FolderFilter::Named));
         if unfiled {
             choices.push(FolderFilter::Unfiled);
         }

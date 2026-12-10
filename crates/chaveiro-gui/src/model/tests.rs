@@ -2474,3 +2474,75 @@ fn a_trashed_note_can_be_restored_from_the_folder_choice() {
     settle(&mut model, &daemon, restored, now);
     assert_eq!(selected_name(&model, now), "Wi-Fi at home");
 }
+
+/// A model over the `large` fixture's 5,000 items, spread over `folders` folders (none for
+/// zero) with a sixth of them in no folder, the way a vault that uses folders looks.
+fn large_model(folders: usize) -> (AppModel, Instant) {
+    let daemon = fixture("large");
+    let (mut model, _, now) = new_model();
+    model.apply(poll_once(&daemon), now);
+    let Ok(Response::VaultItems { mut items }) =
+        daemon.call(&Request::VaultItems { search: None, prompt: false })
+    else {
+        panic!("(large fixture): expected its items");
+    };
+    if folders > 0 {
+        for (index, item) in items.iter_mut().enumerate() {
+            // Mixed case, so the folder sort has to fold it.
+            item.folder = (index % 6 != 5).then(|| format!("Folder {}", index % folders));
+        }
+    }
+    model.apply(
+        Event::Finished { job: Job::FetchItems, outcome: Ok(Response::VaultItems { items }) },
+        now,
+    );
+    (model, now)
+}
+
+/// Runs `work` `runs` times and prints the mean, in microseconds.
+fn mean_micros(label: &str, runs: u32, mut work: impl FnMut()) -> f64 {
+    work();
+    let started = Instant::now();
+    for _ in 0..runs {
+        work();
+    }
+    let micros = started.elapsed().as_secs_f64() * 1e6 / f64::from(runs);
+    eprintln!("{label:<58} {micros:>10.1} us");
+    micros
+}
+
+/// Not a check: prints what the window's refresh asks of the model on a 5,000-item vault.
+/// Every keystroke and every countdown tick ends in a refresh, which reads the whole view.
+/// Run it in release mode:
+/// `cargo test --release -p chaveiro-gui refresh_cost -- --ignored --nocapture`.
+#[test]
+#[ignore = "a benchmark: it prints timings and asserts none"]
+fn refresh_cost_on_a_large_vault() {
+    for folders in [0, 40] {
+        let (mut model, now) = large_model(folders);
+        eprintln!("-- 5000 items, {folders} folders");
+        mean_micros("view (one refresh)", 2000, || {
+            std::hint::black_box(model.view(now));
+        });
+        mean_micros("folder choices (part of the view)", 2000, || {
+            std::hint::black_box(model.listed_folder_choices());
+        });
+        // The selected item sits far down the listing, where finding it by id costs most.
+        model.move_selection(i32::MAX);
+        mean_micros("view, last item selected", 2000, || {
+            std::hint::black_box(model.view(now));
+        });
+        model.move_selection(i32::MIN);
+        let mut longer = false;
+        mean_micros("keystroke: set_query + view", 500, || {
+            longer = !longer;
+            model.set_query(if longer { "alpha 1" } else { "alpha" });
+            std::hint::black_box(model.view(now));
+        });
+        model.set_query("");
+        mean_micros("countdown tick: tick + view", 2000, || {
+            std::hint::black_box(model.tick(now));
+            std::hint::black_box(model.view(now));
+        });
+    }
+}

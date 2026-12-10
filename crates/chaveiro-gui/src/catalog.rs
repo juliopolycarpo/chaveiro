@@ -8,6 +8,7 @@
 //! substring tests and nothing else.
 
 use std::cmp::Ordering;
+use std::collections::HashMap;
 
 use chaveiro_proto::VaultItem;
 
@@ -39,6 +40,13 @@ impl CatalogEntry {
 #[derive(Debug, Clone, Default)]
 pub struct Catalog {
     entries: Vec<CatalogEntry>,
+    /// The listing index of each item, by id. The window asks for the selected item on
+    /// every refresh, and a scan of thousands of ids each time showed in the profile.
+    positions: HashMap<String, usize>,
+    /// The folder names, sorted in any case. Read on every refresh, so computed once here.
+    folders: Vec<String>,
+    /// Whether some item is in no folder.
+    unfiled: bool,
 }
 
 fn listing_order(one: &CatalogEntry, other: &CatalogEntry) -> Ordering {
@@ -48,6 +56,20 @@ fn listing_order(one: &CatalogEntry, other: &CatalogEntry) -> Ordering {
         &other.name_key,
         &other.item.id,
     ))
+}
+
+/// The distinct folder names of `entries`, sorted in any case, then by exact spelling.
+///
+/// The names are deduplicated before they are folded to lowercase: a vault has thousands of
+/// items and a handful of folders, so the fold runs once per folder, not per comparison.
+fn folder_names(entries: &[CatalogEntry]) -> Vec<String> {
+    let mut names: Vec<&str> =
+        entries.iter().filter_map(|entry| entry.item.folder.as_deref()).collect();
+    names.sort_unstable();
+    names.dedup();
+    let mut names: Vec<String> = names.into_iter().map(str::to_owned).collect();
+    names.sort_by_cached_key(|name| (name.to_lowercase(), name.clone()));
+    names
 }
 
 /// Which items a search looks at, by folder.
@@ -78,7 +100,14 @@ impl Catalog {
     pub fn new(items: Vec<VaultItem>) -> Self {
         let mut entries: Vec<CatalogEntry> = items.into_iter().map(CatalogEntry::new).collect();
         entries.sort_by(listing_order);
-        Self { entries }
+        let mut positions = HashMap::with_capacity(entries.len());
+        for (index, entry) in entries.iter().enumerate() {
+            // Ids are unique; were one repeated, the first would stay the one found.
+            positions.entry(entry.item.id.clone()).or_insert(index);
+        }
+        let folders = folder_names(&entries);
+        let unfiled = entries.iter().any(|entry| entry.item.folder.is_none());
+        Self { entries, positions, folders, unfiled }
     }
 
     /// How many items there are.
@@ -107,21 +136,14 @@ impl Catalog {
     /// The listing index of the item with `id`.
     #[must_use]
     pub fn position_of(&self, id: &str) -> Option<usize> {
-        self.entries.iter().position(|entry| entry.item.id == id)
+        self.positions.get(id).copied()
     }
 
     /// The names of the folders that hold an item, sorted in any case, and whether some
     /// item is in no folder.
     #[must_use]
-    pub fn folders(&self) -> (Vec<String>, bool) {
-        let mut names: Vec<String> =
-            self.entries.iter().filter_map(|entry| entry.item.folder.clone()).collect();
-        names.sort_by(|one, other| {
-            (one.to_lowercase(), one.as_str()).cmp(&(other.to_lowercase(), other.as_str()))
-        });
-        names.dedup();
-        let unfiled = self.entries.iter().any(|entry| entry.item.folder.is_none());
-        (names, unfiled)
+    pub fn folders(&self) -> (&[String], bool) {
+        (&self.folders, self.unfiled)
     }
 
     /// The listing indices of the items in `folder` that match `query`, in the order to
@@ -239,13 +261,61 @@ mod tests {
             filed(item("3", "GitHub", None, &[]), Some("Work"), false),
             item("4", "Mail", None, &[]),
         ]);
-        assert_eq!(catalog.folders(), (vec!["money".to_owned(), "Work".to_owned()], true));
+        assert_eq!(catalog.folders(), (["money".to_owned(), "Work".to_owned()].as_slice(), true));
         let money = FolderFilter::Named("money".into());
         assert_eq!(names(&catalog, &catalog.search("", &money)), ["Bank", "Broker"]);
         assert_eq!(names(&catalog, &catalog.search("bro", &money)), ["Broker"]);
         assert_eq!(names(&catalog, &catalog.search("", &FolderFilter::Unfiled)), ["Mail"]);
         assert!(catalog.search("mail", &money).is_empty());
-        assert_eq!(sample().folders(), (Vec::new(), true));
+        assert_eq!(sample().folders(), (Vec::new().as_slice(), true));
+    }
+
+    #[test]
+    fn folders_are_sorted_in_any_case_and_listed_once_whatever_their_items() {
+        let in_folder =
+            |id: &str, folder: &str| filed(item(id, id, None, &[]), Some(folder), false);
+        let catalog = Catalog::new(vec![
+            in_folder("1", "work"),
+            in_folder("2", "Bank"),
+            in_folder("3", "work"),
+            in_folder("4", "Work"),
+            in_folder("5", "bank"),
+            in_folder("6", "Bank"),
+        ]);
+        // Equal in any case, they keep their own spelling and stay apart: capitals first.
+        assert_eq!(
+            catalog.folders(),
+            (
+                ["Bank".to_owned(), "bank".to_owned(), "Work".to_owned(), "work".to_owned()]
+                    .as_slice(),
+                false
+            ),
+            "(folders): expected each spelling once, sorted in any case then by spelling"
+        );
+    }
+
+    #[test]
+    fn the_folders_are_computed_once_and_not_on_every_read() {
+        let catalog = Catalog::new(vec![filed(item("1", "Bank", None, &[]), Some("money"), false)]);
+        let (first, _) = catalog.folders();
+        let (second, _) = catalog.folders();
+        assert!(
+            std::ptr::eq(first.as_ptr(), second.as_ptr()),
+            "(folders read twice): expected the same stored list | received: two different lists"
+        );
+    }
+
+    #[test]
+    fn an_item_is_found_by_id_at_its_listing_index() {
+        let catalog = sample();
+        for (index, listed) in catalog.items().enumerate() {
+            assert_eq!(
+                catalog.position_of(&listed.id),
+                Some(index),
+                "(position of {:?}): expected its listing index",
+                listed.id
+            );
+        }
     }
 
     #[test]

@@ -225,5 +225,20 @@ how a second instance runs beside the real one:
 | `CHAVEIRO_CONFIG_DIR` | `config.toml` |
 | `CHAVEIRO_STATE_DIR` | the audit log |
 | `CHAVEIRO_CACHE_DIR` | the vault cache |
-| `CHAVEIRO_RUNTIME_DIR` | the sockets (Linux) |
+| `CHAVEIRO_RUNTIME_DIR` | the sockets (Linux, macOS) |
 | `CHAVEIRO_PIPE_PREFIX` | the pipe names (Windows) |
+
+A directory override must be an absolute path. A relative one is refused, and the program
+that read it stops without touching any file:
+
+```text
+(CHAVEIRO_CONFIG_DIR): expected an absolute path | received: "sandbox"
+```
+
+The override is not skipped in favour of the real directories, because a second instance
+with a mistyped path would then read and write your real configuration, cache and keys. A
+`CHAVEIRO_PIPE_PREFIX` that is not text is refused the same way. A variable that is unset or
+empty is not given, and the usual location applies: shells often export an empty value.
+
+The system variables (`HOME`, `APPDATA`, `LOCALAPPDATA`, `XDG_*`) are more lenient: an empty
+or relative value is skipped and the next source is used.

@@ -58,6 +58,13 @@ Commands:
                       as two lines on standard input; no second step is asked, the
                       master password still is
   vault logout        Remove the account, its session and API key from this device
+  vault quick-unlock  Whether the vault unlocks with Windows Hello, and why not
+  vault quick-unlock enable
+                      Unlock the vault with Windows Hello from now on, until the master
+                      password is due again. Says what that gives up and asks first;
+                      the agent then asks for the master password. Windows only
+  vault quick-unlock disable
+                      Stop it and delete the Windows Hello key
   gui                 Open the agent's password manager window, or bring it forward
   log                 The latest entries of the audit log
   reload              Read the configuration and the keys again
@@ -73,8 +80,10 @@ instead, for a passphrase, the master password or a login code.
 
 Options:
       --json          Print machine-readable JSON (status, ssh keys, ssh new, ssh import,
-                      vault, vault list, vault get, vault add, vault edit, vault rm,
-                      vault restore, log)
+                      vault, vault quick-unlock, vault list, vault get, vault add,
+                      vault edit, vault rm, vault restore, log)
+      --yes           Turn quick unlock on without asking here (vault quick-unlock
+                      enable); the agent's dialog still asks
       --trash         List the items in the trash (vault list)
       --type <type>   What vault add saves or vault edit changes: login (the default),
                       note, card or identity. For ssh new, the type of the key
@@ -232,6 +241,8 @@ pub enum Command {
     VaultLogout,
     /// `chaveiro vault sync`.
     VaultSync,
+    /// `chaveiro vault quick-unlock [status | enable [--yes] | disable]`.
+    VaultQuickUnlock(QuickUnlockAction),
     /// `chaveiro vault list [<search>] [--trash]`.
     VaultList {
         /// Text the name, the subtitle or a URI has to contain.
@@ -340,6 +351,23 @@ pub enum AutostartAction {
     /// Start the agent at login, and now.
     Enable,
     /// Stop starting the agent at login.
+    Disable,
+}
+
+/// What `chaveiro vault quick-unlock` does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QuickUnlockAction {
+    /// Say whether quick unlock is on, and whether it can run here.
+    Status {
+        /// Print JSON.
+        json: bool,
+    },
+    /// Turn it on.
+    Enable {
+        /// Ask nothing at the terminal first: `--yes`.
+        yes: bool,
+    },
+    /// Turn it off.
     Disable,
 }
 
@@ -665,7 +693,8 @@ const COMMANDS: &str = "status | ssh keys | ssh status | ssh lock [<key>] | ssh 
                         ssh new <name> | ssh import <file> | ssh setup | \
                         vault [status | unlock | lock | sync | list [<search>] | get <item> [<field>] | \
                         add <name> | edit <item> | rm <item> | restore <item> | generate | \
-                        login [<email>] | logout] | gui | log | reload | stop | \
+                        login [<email>] | logout | quick-unlock [status | enable | disable]] | \
+                        gui | log | reload | stop | \
                         autostart [enable | disable]";
 
 fn option_misplaced(option: &str, belongs_to: &str, words: &[String]) -> String {
@@ -681,8 +710,20 @@ fn command_words(words: &[String]) -> (String, usize) {
     let subcommands: &[&str] = match words.first().map(String::as_str) {
         Some("ssh") => &["keys", "status", "lock", "unlock", "new", "import", "setup"],
         Some("vault") => &[
-            "status", "unlock", "lock", "sync", "list", "get", "add", "edit", "rm", "restore",
-            "generate", "login", "logout",
+            "status",
+            "unlock",
+            "lock",
+            "sync",
+            "list",
+            "get",
+            "add",
+            "edit",
+            "rm",
+            "restore",
+            "generate",
+            "login",
+            "logout",
+            "quick-unlock",
         ],
         Some("autostart") => &["enable", "disable"],
         Some("status" | "gui" | "log" | "reload" | "stop" | "help") => &[],
@@ -1486,6 +1527,7 @@ pub fn parse(arguments: impl IntoIterator<Item = OsString>) -> Result<Command, S
     // The last secret asked for by an option given bare, for the hint of a word left over.
     let mut last_bare_secret: Option<AskedSecret> = None;
     let mut trash = false;
+    let mut yes = false;
     while let Some(argument) = parser.next().map_err(|error| error.to_string())? {
         if let Some(secret) = &after_bare_secret
             && matches!(argument, Value(_))
@@ -1519,6 +1561,7 @@ pub fn parse(arguments: impl IntoIterator<Item = OsString>) -> Result<Command, S
             Long("api-key") => api_key = true,
             Long("force") => force = true,
             Long("trash") => trash = true,
+            Long("yes") => yes = true,
             Short('n') | Long("lines") => {
                 let value = parser.value().map_err(|_| {
                     "(--lines): expected a number after it | received: nothing".to_owned()
@@ -1537,7 +1580,7 @@ pub fn parse(arguments: impl IntoIterator<Item = OsString>) -> Result<Command, S
             Value(word) => words.push(word.to_string_lossy().into_owned()),
             Short(_) | Long(_) => {
                 return Err(format!(
-                    "(option): expected --json | --public | --lines <n> | --for <time> | --accept-kdf-change | --api-key | --force | --trash | --version | --help, or one of vault add, edit and generate, or ssh new and import (see --help) | received: {}",
+                    "(option): expected --json | --public | --lines <n> | --for <time> | --accept-kdf-change | --api-key | --force | --trash | --yes | --version | --help, or one of vault add, edit and generate, or ssh new and import (see --help) | received: {}",
                     argument.unexpected()
                 ));
             }
@@ -1589,6 +1632,15 @@ pub fn parse(arguments: impl IntoIterator<Item = OsString>) -> Result<Command, S
         }
         ["vault", "logout"] => Command::VaultLogout,
         ["vault", "sync"] => Command::VaultSync,
+        ["vault", "quick-unlock"] | ["vault", "quick-unlock", "status"] => {
+            Command::VaultQuickUnlock(QuickUnlockAction::Status { json })
+        }
+        ["vault", "quick-unlock", "enable"] => {
+            Command::VaultQuickUnlock(QuickUnlockAction::Enable { yes })
+        }
+        ["vault", "quick-unlock", "disable"] => {
+            Command::VaultQuickUnlock(QuickUnlockAction::Disable)
+        }
         ["vault", "list"] => Command::VaultList { search: None, trash, json },
         ["vault", "list", search] => {
             Command::VaultList { search: Some((*search).to_owned()), trash, json }
@@ -1638,6 +1690,7 @@ pub fn parse(arguments: impl IntoIterator<Item = OsString>) -> Result<Command, S
             | Command::SshNew { .. }
             | Command::SshImport { .. }
             | Command::VaultStatus { .. }
+            | Command::VaultQuickUnlock(QuickUnlockAction::Status { .. })
             | Command::VaultList { .. }
             | Command::VaultGet { .. }
             | Command::VaultAdd { .. }
@@ -1651,8 +1704,8 @@ pub fn parse(arguments: impl IntoIterator<Item = OsString>) -> Result<Command, S
     if json && !takes_json {
         return Err(option_misplaced(
             "--json",
-            "status, ssh keys, ssh new, ssh import, vault, vault list, vault get, vault add, \
-             vault edit, vault rm, vault restore or log",
+            "status, ssh keys, ssh new, ssh import, vault, vault quick-unlock status, vault list, \
+             vault get, vault add, vault edit, vault rm, vault restore or log",
             &words,
         ));
     }
@@ -1689,6 +1742,9 @@ pub fn parse(arguments: impl IntoIterator<Item = OsString>) -> Result<Command, S
     if force && command != Command::ForceStop {
         return Err(option_misplaced("--force", "stop", &words));
     }
+    if yes && !matches!(command, Command::VaultQuickUnlock(QuickUnlockAction::Enable { .. })) {
+        return Err(option_misplaced("--yes", "vault quick-unlock enable", &words));
+    }
     Ok(command)
 }
 
@@ -1722,7 +1778,7 @@ mod tests {
             key: "work".into(),
             keep_for: keep_for.map(str::to_owned),
         };
-        let cases: [(&[&str], Command); 39] = [
+        let cases: [(&[&str], Command); 44] = [
             (&["stop", "--force"], Command::ForceStop),
             (&["--force", "stop"], Command::ForceStop),
             (&["ssh", "unlock", "work"], unlock(None)),
@@ -1756,6 +1812,26 @@ mod tests {
             ),
             (&["vault", "logout"], Command::VaultLogout),
             (&["vault", "sync"], Command::VaultSync),
+            (
+                &["vault", "quick-unlock"],
+                Command::VaultQuickUnlock(QuickUnlockAction::Status { json: false }),
+            ),
+            (
+                &["vault", "quick-unlock", "status", "--json"],
+                Command::VaultQuickUnlock(QuickUnlockAction::Status { json: true }),
+            ),
+            (
+                &["vault", "quick-unlock", "enable"],
+                Command::VaultQuickUnlock(QuickUnlockAction::Enable { yes: false }),
+            ),
+            (
+                &["vault", "quick-unlock", "enable", "--yes"],
+                Command::VaultQuickUnlock(QuickUnlockAction::Enable { yes: true }),
+            ),
+            (
+                &["vault", "quick-unlock", "disable"],
+                Command::VaultQuickUnlock(QuickUnlockAction::Disable),
+            ),
             (&["vault"], Command::VaultStatus { json: false }),
             (&["vault", "status"], Command::VaultStatus { json: false }),
             (&["vault", "unlock"], Command::VaultUnlock),
@@ -1945,11 +2021,11 @@ mod tests {
     fn option_on_a_command_that_ignores_it_is_refused() {
         assert_eq!(
             parse_all(&["stop", "--json"]).unwrap_err(),
-            "(--json): expected it with status, ssh keys, ssh new, ssh import, vault, vault list, vault get, vault add, vault edit, vault rm, vault restore or log | received: it with stop"
+            "(--json): expected it with status, ssh keys, ssh new, ssh import, vault, vault quick-unlock status, vault list, vault get, vault add, vault edit, vault rm, vault restore or log | received: it with stop"
         );
         assert_eq!(
             parse_all(&["vault", "unlock", "--json"]).unwrap_err(),
-            "(--json): expected it with status, ssh keys, ssh new, ssh import, vault, vault list, vault get, vault add, vault edit, vault rm, vault restore or log | received: it with vault unlock"
+            "(--json): expected it with status, ssh keys, ssh new, ssh import, vault, vault quick-unlock status, vault list, vault get, vault add, vault edit, vault rm, vault restore or log | received: it with vault unlock"
         );
         assert_eq!(
             parse_all(&["status", "--public"]).unwrap_err(),
@@ -1977,6 +2053,16 @@ mod tests {
         );
         // `stop` has no JSON output, forced or not.
         assert!(parse_all(&["stop", "--force", "--json"]).unwrap_err().starts_with("(--json)"));
+        assert_eq!(
+            parse_all(&["vault", "quick-unlock", "disable", "--yes"]).unwrap_err(),
+            "(--yes): expected it with vault quick-unlock enable | received: it with vault \
+             quick-unlock"
+        );
+        assert!(
+            parse_all(&["vault", "quick-unlock", "enable", "--json"])
+                .unwrap_err()
+                .starts_with("(--json)")
+        );
     }
 
     #[test]
@@ -1999,6 +2085,10 @@ mod tests {
             "vault login [<email>]",
             "vault login --api-key",
             "vault logout",
+            "vault quick-unlock",
+            "vault quick-unlock enable",
+            "vault quick-unlock disable",
+            "--yes",
             "vault add <name>",
             "vault edit <item>",
             "vault rm <item>",

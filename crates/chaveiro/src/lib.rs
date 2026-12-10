@@ -19,6 +19,7 @@ pub mod autostart;
 pub mod cli;
 pub mod force_stop;
 pub mod password_input;
+pub mod quick_unlock_input;
 pub mod render;
 pub mod run;
 pub mod terminal_prompt;

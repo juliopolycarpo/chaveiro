@@ -14,8 +14,8 @@ use chaveiro_platform::local_time::UtcOffsets;
 use chaveiro_platform::paths::{Endpoint, System};
 use chaveiro_proto::{
     AuditAction, AuditOutcome, AuditRecord, DaemonStatus, Problem, SHORT_ITEM_ID_LENGTH, SshKey,
-    SshKeyState, VaultItem, VaultItemType, VaultLoginMethod, VaultSshKeyCreated, VaultState,
-    VaultStatus, VaultWritten, local_time_words, parse_rfc3339_utc, utc_time_words,
+    SshKeyState, VaultItem, VaultItemType, VaultLoginMethod, VaultQuickUnlock, VaultSshKeyCreated,
+    VaultState, VaultStatus, VaultWritten, local_time_words, parse_rfc3339_utc, utc_time_words,
 };
 
 /// How to decorate the text.
@@ -241,6 +241,52 @@ pub fn vault_logged_in(vault: &VaultStatus, now: bool) -> String {
             "Already logged in as {account}. The vault is locked; `chaveiro vault unlock` opens it.\n"
         ),
     }
+}
+
+/// `chaveiro vault quick-unlock [status]`.
+#[must_use]
+pub fn quick_unlock_status(style: Style, held: &VaultQuickUnlock) -> String {
+    let (state, tone) = match (held.enabled, &held.unusable) {
+        (false, _) => ("off", Tone::Dim),
+        (true, Some(_)) => ("on, unusable", Tone::Warning),
+        (true, None) => ("on", Tone::Good),
+    };
+    let mut rows = vec![("state", style.paint(tone, state))];
+    if let Some(reason) = &held.unusable {
+        rows.push(("why", reason.clone()));
+    }
+    if let Some(seconds) = held.expires_in_seconds {
+        rows.push(("password", format!("needed again in {}", human_duration(seconds))));
+    }
+    if held.needs_password_first {
+        rows.push(("password", "needed once since the agent started".to_owned()));
+    }
+    rows.push(("max age", human_duration(held.max_age_seconds)));
+    match &held.unavailable {
+        Some(reason) => rows.push(("here", style.paint(Tone::Warning, reason))),
+        None => rows.push(("here", "Windows Hello is ready".to_owned())),
+    }
+    let mut out = format!("{}\n", style.paint(Tone::Strong, "quick unlock"));
+    for (label, value) in rows {
+        let _ = writeln!(out, "  {}  {value}", style.paint(Tone::Dim, &format!("{label:<8}")));
+    }
+    out
+}
+
+/// `chaveiro vault quick-unlock enable`, once the agent turned it on.
+#[must_use]
+pub fn quick_unlock_enabled(held: &VaultQuickUnlock) -> String {
+    format!(
+        "Quick unlock is on: the vault unlocks with Windows Hello, and the master password is \
+         needed again in {}.\n",
+        human_duration(held.expires_in_seconds.unwrap_or(held.max_age_seconds))
+    )
+}
+
+/// `chaveiro vault quick-unlock disable`.
+#[must_use]
+pub fn quick_unlock_disabled() -> String {
+    "Quick unlock is off and its Windows Hello key is deleted.\n".to_owned()
 }
 
 /// `chaveiro vault sync`.

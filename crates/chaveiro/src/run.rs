@@ -11,14 +11,16 @@ use chaveiro_proto::{
     CallError, Client, ControlError, DaemonGaveUp, ErrorCode, InputPending, PasswordRules, Problem,
     ProblemKind, Request, Response, SecretText, SshKeyMaterial, SshKeyState, TerminalAnswer,
     TerminalAsk, VaultCard, VaultCardChanges, VaultCustomField, VaultFieldValue, VaultIdentity,
-    VaultIdentityChanges, VaultLogin, VaultNewSshKey, VaultState, capability,
+    VaultIdentityChanges, VaultLogin, VaultNewSshKey, VaultQuickUnlock, VaultState, capability,
 };
 use chaveiro_ssh::key::UnlockError;
 use chaveiro_ssh::new_key::{KeyFile, NewKey};
 use zeroize::Zeroizing;
 
 use crate::api_key_input::ApiKeyInput;
-use crate::cli::{AskedSecret, Command, ItemChanges, KeysFormat, NewItem, PasswordSource};
+use crate::cli::{
+    AskedSecret, Command, ItemChanges, KeysFormat, NewItem, PasswordSource, QuickUnlockAction,
+};
 use crate::render::{self, Style};
 
 /// Why a command produced nothing to print.
@@ -47,6 +49,9 @@ pub enum Failure {
     VaultNotReady(String),
     /// The key file to import could not be read or decrypted; nothing was sent.
     KeyInput(String),
+    /// Quick unlock was not turned on before anything was sent: Windows Hello cannot run
+    /// here, or the user said no at the terminal.
+    QuickUnlockNotAsked(String),
 }
 
 impl fmt::Display for Failure {
@@ -74,7 +79,8 @@ impl fmt::Display for Failure {
             Self::ApiKeyInput(message)
             | Self::PasswordInput(message)
             | Self::VaultNotReady(message)
-            | Self::KeyInput(message) => f.write_str(message),
+            | Self::KeyInput(message)
+            | Self::QuickUnlockNotAsked(message) => f.write_str(message),
         }
     }
 }
@@ -777,6 +783,45 @@ pub fn write_to_vault<S: Read + Write + Sync>(
 ///
 /// # Errors
 ///
+/// What `chaveiro vault quick-unlock enable` says while the agent's dialog is open.
+pub const QUICK_UNLOCK_NOTICE: &str =
+    "Type the master password in the chaveiro dialog, then pass Windows Hello.";
+
+/// Turns quick unlock on: reads what the agent holds, fails early where Windows Hello
+/// cannot run, has `confirm` show the warning and ask (`--yes` answers for it), then sends
+/// the request, whose dialog asks for the master password.
+///
+/// # Errors
+///
+/// See [`Failure`]; a refusal at the terminal is [`Failure::QuickUnlockNotAsked`] and sends
+/// nothing.
+pub fn enable_quick_unlock<S: Read + Write + Sync>(
+    client: &mut Client<S>,
+    confirm: &mut dyn FnMut(&VaultQuickUnlock) -> Result<bool, String>,
+    notice: &mut dyn FnMut(&str),
+) -> Result<Zeroizing<String>, Failure> {
+    let held = match send(client, &Request::VaultQuickUnlockStatus, None)? {
+        Response::VaultQuickUnlock(held) => held,
+        _ => return Err(Failure::UnexpectedAnswer { request: "vault-quick-unlock-status" }),
+    };
+    if let Some(reason) = &held.unavailable {
+        return Err(Failure::QuickUnlockNotAsked(format!(
+            "(quick unlock): expected Windows Hello ready to use | received: {reason}"
+        )));
+    }
+    if !confirm(&held).map_err(Failure::QuickUnlockNotAsked)? {
+        return Err(Failure::QuickUnlockNotAsked(
+            "(quick unlock): expected a yes to turn it on | received: no; nothing changed"
+                .to_owned(),
+        ));
+    }
+    notice(QUICK_UNLOCK_NOTICE);
+    match send(client, &Request::VaultQuickUnlockEnable, None)? {
+        Response::VaultQuickUnlock(held) => Ok(Zeroizing::new(render::quick_unlock_enabled(&held))),
+        _ => Err(Failure::UnexpectedAnswer { request: "vault-quick-unlock-enable" }),
+    }
+}
+
 /// See [`Failure`]. Commands that need no daemon (`help`, `ssh setup`, `autostart`) are
 /// [`Failure::NotForTheDaemon`]; the caller handles them before connecting.
 pub fn execute<S: Read + Write + Sync>(
@@ -836,6 +881,10 @@ pub fn execute<S: Read + Write + Sync>(
         }
         Command::VaultLogout => Request::VaultLogout,
         Command::VaultSync => Request::VaultSync,
+        Command::VaultQuickUnlock(QuickUnlockAction::Status { .. }) => {
+            Request::VaultQuickUnlockStatus
+        }
+        Command::VaultQuickUnlock(QuickUnlockAction::Disable) => Request::VaultQuickUnlockDisable,
         Command::VaultList { search, trash, .. } => {
             announce_a_locked_vault(client, notice, offers_terminal)?;
             if *trash {
@@ -860,6 +909,7 @@ pub fn execute<S: Read + Write + Sync>(
         | Command::Autostart(_)
         | Command::ForceStop
         | Command::VaultLoginApiKey { .. }
+        | Command::VaultQuickUnlock(QuickUnlockAction::Enable { .. })
         | Command::VaultAdd { .. }
         | Command::VaultEdit { .. }
         | Command::VaultAddItem { .. }
@@ -904,6 +954,17 @@ pub fn execute<S: Read + Write + Sync>(
         }
         (Command::VaultLogout, Response::Vault(_)) => render::vault_logged_out(),
         (Command::VaultSync, Response::Vault(vault)) => render::vault_synced(&vault),
+        (
+            Command::VaultQuickUnlock(QuickUnlockAction::Status { json: true }),
+            Response::VaultQuickUnlock(held),
+        ) => pretty_json(&held),
+        (
+            Command::VaultQuickUnlock(QuickUnlockAction::Status { json: false }),
+            Response::VaultQuickUnlock(held),
+        ) => render::quick_unlock_status(style, &held),
+        (Command::VaultQuickUnlock(QuickUnlockAction::Disable), Response::VaultQuickUnlock(_)) => {
+            render::quick_unlock_disabled()
+        }
         (Command::VaultList { json: true, .. }, Response::VaultItems { items }) => {
             pretty_json(&items)
         }
@@ -1327,6 +1388,104 @@ mod tests {
         )
         .map(|text| String::clone(&text));
         (result, String::from_utf8(client.into_inner().received).unwrap(), notices, reader.reads)
+    }
+
+    fn quick_unlock_held(enabled: bool, unavailable: Option<&str>) -> VaultQuickUnlock {
+        VaultQuickUnlock {
+            enabled,
+            unusable: None,
+            unavailable: unavailable.map(str::to_owned),
+            expires_in_seconds: enabled.then_some(13 * 86_400),
+            needs_password_first: false,
+            max_age_seconds: 14 * 86_400,
+            warning: vec!["Your Windows PIN also unlocks the vault.".into()],
+        }
+    }
+
+    /// Runs `vault quick-unlock enable` against `responses`, answering the terminal's
+    /// question with `yes`. Returns also the lines sent and how often it was asked.
+    fn converse_quick_unlock_enable(
+        responses: &[Response],
+        yes: bool,
+    ) -> (Result<String, Failure>, String, Vec<String>, usize) {
+        let mut client = ScriptedDaemon::answering_each(responses);
+        let (mut notices, mut asked) = (Vec::new(), 0);
+        let result = enable_quick_unlock(
+            &mut client,
+            &mut |_| {
+                asked += 1;
+                Ok(yes)
+            },
+            &mut |text| notices.push(text.to_owned()),
+        )
+        .map(|text| String::clone(&text));
+        (result, String::from_utf8(client.into_inner().received).unwrap(), notices, asked)
+    }
+
+    #[test]
+    fn turning_quick_unlock_on_asks_here_first_then_the_dialog() {
+        let (result, sent, notices, asked) = converse_quick_unlock_enable(
+            &[
+                Response::VaultQuickUnlock(quick_unlock_held(false, None)),
+                Response::VaultQuickUnlock(quick_unlock_held(true, None)),
+            ],
+            true,
+        );
+        assert_eq!(asked, 1);
+        assert_eq!(notices, [QUICK_UNLOCK_NOTICE]);
+        assert!(
+            sent.contains("vault-quick-unlock-status")
+                && sent.contains("vault-quick-unlock-enable")
+        );
+        assert_eq!(
+            result.unwrap(),
+            "Quick unlock is on: the vault unlocks with Windows Hello, and the master password is \
+             needed again in 13d.\n"
+        );
+    }
+
+    #[test]
+    fn a_no_here_or_no_windows_hello_sends_nothing_more() {
+        let (result, sent, _, _) = converse_quick_unlock_enable(
+            &[Response::VaultQuickUnlock(quick_unlock_held(false, None))],
+            false,
+        );
+        assert!(matches!(result, Err(Failure::QuickUnlockNotAsked(_))), "received: {result:?}");
+        assert!(!sent.contains("vault-quick-unlock-enable"), "(said no): expected no enable sent");
+
+        let (result, sent, _, asked) = converse_quick_unlock_enable(
+            &[Response::VaultQuickUnlock(quick_unlock_held(
+                false,
+                Some("not supported on this system yet"),
+            ))],
+            true,
+        );
+        let message = result.unwrap_err().to_string();
+        assert_eq!(
+            message,
+            "(quick unlock): expected Windows Hello ready to use | received: not supported on this \
+             system yet"
+        );
+        assert_eq!(asked, 0, "(unavailable): expected no question");
+        assert!(!sent.contains("vault-quick-unlock-enable"));
+    }
+
+    #[test]
+    fn quick_unlock_status_and_disable_render_what_the_agent_holds() {
+        let status = Command::VaultQuickUnlock(QuickUnlockAction::Status { json: false });
+        let (result, _, _) =
+            converse(&status, &[Response::VaultQuickUnlock(quick_unlock_held(true, None))]);
+        let text = result.unwrap();
+        assert!(
+            text.contains("state     on") && text.contains("needed again in 13d"),
+            "received: {text}"
+        );
+        let (result, sent, _) = converse(
+            &Command::VaultQuickUnlock(QuickUnlockAction::Disable),
+            &[Response::VaultQuickUnlock(quick_unlock_held(false, None))],
+        );
+        assert!(sent.contains("vault-quick-unlock-disable"));
+        assert_eq!(result.unwrap(), "Quick unlock is off and its Windows Hello key is deleted.\n");
     }
 
     #[test]

@@ -8,8 +8,9 @@ use std::io::{self, IsTerminal, Write};
 use std::process::ExitCode;
 
 use chaveiro::api_key_input::{ApiKeyInput, read_api_key_from_terminal, read_api_key_lines};
-use chaveiro::cli::{self, Command, PasswordSource};
+use chaveiro::cli::{self, Command, PasswordSource, QuickUnlockAction};
 use chaveiro::password_input::{read_hidden_value, read_new_password, read_password_line};
+use chaveiro::quick_unlock_input::{confirm_quick_unlock, warning_text};
 use chaveiro::render::{self, Style};
 use chaveiro::terminal_prompt::TerminalPrompter;
 use chaveiro::{autostart, force_stop, run};
@@ -18,7 +19,7 @@ use chaveiro_platform::paths::{Paths, System};
 use chaveiro_platform::terminal::{self, ControllingTerminal};
 use chaveiro_platform::termination::on_termination;
 use chaveiro_proto::{
-    AnswerDeadline, Client, DaemonGaveUp, SecretText, TerminalAnswer, TerminalAsk,
+    AnswerDeadline, Client, DaemonGaveUp, SecretText, TerminalAnswer, TerminalAsk, VaultQuickUnlock,
 };
 
 /// Exit status for a command line that was not understood.
@@ -91,6 +92,22 @@ fn read_key_passphrase(prompt: &str, what: &str) -> Result<SecretText, String> {
         )
     })?;
     read_hidden_value(&mut device, prompt, what)
+}
+
+/// Shows what quick unlock gives up and asks at the controlling terminal; with `--yes`, only
+/// shows it, on standard error.
+fn confirm_quick_unlock_here(held: &VaultQuickUnlock, yes: bool) -> Result<bool, String> {
+    if yes {
+        eprint!("{}", warning_text(held));
+        return Ok(true);
+    }
+    let mut device = ControllingTerminal::open().map_err(|error| {
+        format!(
+            "(terminal): expected one to ask whether to turn quick unlock on | received: \
+             {error}; add --yes to turn it on without asking here"
+        )
+    })?;
+    confirm_quick_unlock(&mut device, held)
 }
 
 /// Colors when a person is reading: a terminal, and no `NO_COLOR` (<https://no-color.org>).
@@ -290,6 +307,11 @@ fn main() -> ExitCode {
             &mut read_hidden,
             &mut notice,
             terminal,
+        ),
+        Command::VaultQuickUnlock(QuickUnlockAction::Enable { yes }) => run::enable_quick_unlock(
+            &mut client,
+            &mut |held| confirm_quick_unlock_here(held, yes),
+            &mut notice,
         ),
         Command::SshNew { .. } | Command::SshImport { .. } => run::create_ssh_key(
             &command,

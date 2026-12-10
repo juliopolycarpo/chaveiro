@@ -46,7 +46,7 @@ pub enum HelloAvailability {
 /// Why a Windows Hello call did not give what was asked.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HelloError {
-    /// The user closed the prompt, or [`HelloCancel::cancel`] closed it.
+    /// The user closed the prompt, or [`HelloCancel::cancel`] cancelled the call.
     Cancelled,
     /// The user chose to type a password instead.
     PrefersPassword,
@@ -210,8 +210,12 @@ impl fmt::Debug for HelloCredential {
     }
 }
 
-/// Closes a Windows Hello prompt from another thread: the dialog's "Use master password"
-/// button does it while the prompt's thread waits.
+/// Cancels a Windows Hello call from another thread, as the dialog does when it ends while
+/// the prompt's thread waits.
+///
+/// The call then returns [`HelloError::Cancelled`], but Windows 11 may leave its prompt on
+/// screen, even after this process exits, until the user closes it (issue 92). Treat it as
+/// a best effort, never as a way to take the prompt away.
 ///
 /// Once cancelled it stays so: every later call with it fails with
 /// [`HelloError::Cancelled`] without asking.
@@ -232,7 +236,7 @@ impl HelloCancel {
         Self::default()
     }
 
-    /// Closes the prompt in progress, if any, and every later one.
+    /// Cancels the call in progress, if any, and every later one.
     pub fn cancel(&self) {
         self.0.cancelled.store(true, Ordering::SeqCst);
         let running = self.0.running.lock().unwrap_or_else(PoisonError::into_inner).take();
@@ -415,7 +419,10 @@ mod tests {
         let again = open(&name).unwrap().sign(&challenge, None, &none).unwrap();
         assert_eq!(again.expose(), first.expose(), "(reopened): expected the same signature");
 
-        eprintln!("(3/3) do not approve: this prompt closes by itself after 3 s");
+        eprintln!(
+            "(3/3) do not approve: the test cancels this prompt after 3 s. Windows may leave it \
+             on screen (issue 92); close it yourself then"
+        );
         let cancel = HelloCancel::new();
         let closer = cancel.clone();
         let timer = std::thread::spawn(move || {

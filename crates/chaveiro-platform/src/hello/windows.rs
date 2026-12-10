@@ -452,6 +452,9 @@ fn process_of(window: HWND) -> Option<u32> {
 }
 
 #[cfg(test)]
+mod owner_probe;
+
+#[cfg(test)]
 mod tests {
     use windows_sys::Win32::UI::WindowsAndMessaging::GetDesktopWindow;
 

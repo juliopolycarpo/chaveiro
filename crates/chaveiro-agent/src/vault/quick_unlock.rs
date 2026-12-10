@@ -315,11 +315,6 @@ pub(crate) fn fallback_line(failure: &QuickUnlockFailure) -> String {
     }
 }
 
-/// The line a dialog shows when its Windows Hello check answers a second time: the quick
-/// unlock it started is spent, and only the password is left.
-pub(crate) const ANSWERED_ONCE: &str =
-    "Windows Hello answered once already. Type the master password.";
-
 /// The line the dialog that turns quick unlock on shows when Windows Hello gave no
 /// signature: nothing was being unlocked, so it does not say so.
 pub(crate) fn enrolment_line(failure: &QuickUnlockFailure) -> String {

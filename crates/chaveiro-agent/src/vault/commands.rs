@@ -12,11 +12,11 @@ use chaveiro_core::audit::{AuditAction, AuditEvent, AuditOutcome, AuditProcess, 
 use chaveiro_core::engine::Prompter;
 use chaveiro_prompt_proto as prompt;
 use chaveiro_proto::{ControlError, ErrorCode, VaultLoginMethod, VaultQuickUnlock, VaultStatus};
-use chaveiro_ssh::agent::{Judgement, Question, QuestionOutcome};
+use chaveiro_ssh::agent::{Judgement, QUICK_UNLOCK_SPENT, Question, QuestionOutcome};
 
 use super::quick_unlock::{
-    ANSWERED_ONCE, CheckAnswer, Forgetting, VaultQuickUnlockOffer, check, enrolment_line,
-    fallback_line, offer_quick_unlock, unsigned,
+    CheckAnswer, Forgetting, VaultQuickUnlockOffer, check, enrolment_line, fallback_line,
+    offer_quick_unlock, unsigned,
 };
 use super::{
     Availability, LoginMethod, PendingQuickUnlock, PendingQuickUnlockEnrolment, ProviderContext,
@@ -306,7 +306,7 @@ pub(crate) fn unlock(
                         Err(failure) => Judgement::Retry(fallback_line(&failure)),
                     }
                 }
-                (Some(_), None) => Judgement::Retry(ANSWERED_ONCE.to_owned()),
+                (Some(_), None) => Judgement::Retry(QUICK_UNLOCK_SPENT.to_owned()),
                 (None, _) => judge_master_password(vault, response),
             }
         });

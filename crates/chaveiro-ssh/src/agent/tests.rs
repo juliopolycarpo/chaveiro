@@ -15,8 +15,8 @@ use ssh_key::{PublicKey, Signature};
 
 use super::*;
 use crate::hosts::HostResolver;
-use crate::key::FileKeySource;
 use crate::key::tests::{FixtureKey, PASSPHRASE, fixture_public_blob};
+use crate::key::{FileKeySource, StartedQuickUnlock};
 use crate::origin::tests::{bind_contents, host_private_key, login_data, sshsig_data};
 
 const EIGHT_HOURS: Duration = Duration::from_secs(8 * 3600);
@@ -1625,11 +1625,86 @@ struct SealedVaultKey {
     /// The `origins` of the key's local entry.
     named_locally: Vec<OriginRule>,
     unlocked: Arc<std::sync::atomic::AtomicBool>,
+    /// The vault's Windows Hello.
+    quick_unlock: FakeVaultQuickUnlock,
 }
 
 impl SealedVaultKey {
     fn is_unlocked(&self) -> bool {
         self.unlocked.load(Ordering::SeqCst)
+    }
+}
+
+/// The Windows Hello of a [`SealedVaultKey`]'s vault. It offers a check while the vault is
+/// locked, keeps the unlock records the key completes, and unlocks on a signed answer
+/// unless the vault was locked while the check was open.
+#[derive(Debug, Clone, Default)]
+struct FakeVaultQuickUnlock(Arc<Mutex<FakeVaultQuickUnlockState>>);
+
+#[derive(Debug, Default)]
+struct FakeVaultQuickUnlockState {
+    offers: u32,
+    /// Offered with no check, as after the age limit ran out.
+    expired_notice: Option<String>,
+    /// A lock came while the check was open: a signed answer is thrown away.
+    locked_while_open: bool,
+    records: Vec<AuditEvent>,
+}
+
+impl FakeVaultQuickUnlock {
+    /// The line of an unlock the fake threw away.
+    const SUPERSEDED: &str = "The vault changed while Windows Hello was open.";
+
+    fn offers(&self) -> u32 {
+        self.0.lock().unwrap().offers
+    }
+
+    fn records(&self) -> Vec<AuditEvent> {
+        self.0.lock().unwrap().records.clone()
+    }
+
+    fn expire(&self, notice: &str) {
+        self.0.lock().unwrap().expired_notice = Some(notice.to_owned());
+    }
+
+    fn lock_while_open(&self) {
+        self.0.lock().unwrap().locked_while_open = true;
+    }
+}
+
+/// The check of a [`FakeVaultQuickUnlock`], in a dialog.
+struct FakeStartedVaultUnlock<'key> {
+    key: &'key SealedVaultKey,
+}
+
+impl StartedQuickUnlock for FakeStartedVaultUnlock<'_> {
+    fn finish(
+        self: Box<Self>,
+        answer: &proto::QuickUnlockAnswer,
+        record: AuditEvent,
+    ) -> Result<SecretBytes, QuickUnlockRefusal> {
+        let mut state = self.key.quick_unlock.0.lock().unwrap();
+        let (result, outcome) = match answer {
+            proto::QuickUnlockAnswer::Signed { .. } if state.locked_while_open => (
+                Err(QuickUnlockRefusal::Fallback(FakeVaultQuickUnlock::SUPERSEDED.to_owned())),
+                AuditOutcome::Failed,
+            ),
+            proto::QuickUnlockAnswer::Signed { .. } => {
+                self.key.unlocked.store(true, Ordering::SeqCst);
+                (Ok(SecretBytes::new(self.key.private_key.clone())), AuditOutcome::Allowed)
+            }
+            _ => (
+                Err(QuickUnlockRefusal::Fallback("Windows Hello was cancelled.".to_owned())),
+                AuditOutcome::Denied,
+            ),
+        };
+        state.records.push(AuditEvent {
+            subject: Some("ana@example.com".to_owned()),
+            outcome,
+            approval: (outcome == AuditOutcome::Allowed).then(|| "quick-unlock".to_owned()),
+            ..record
+        });
+        result
     }
 }
 
@@ -1664,6 +1739,26 @@ impl KeySource for SealedVaultKey {
     fn origins_named_locally(&self) -> Vec<OriginRule> {
         self.named_locally.clone()
     }
+
+    fn quick_unlock(&self, _give_up: &dyn Fn() -> bool) -> QuickUnlockOffer<'_> {
+        let mut state = self.quick_unlock.0.lock().unwrap();
+        state.offers += 1;
+        if let Some(notice) = state.expired_notice.take() {
+            return QuickUnlockOffer { check: None, notice: Some(notice) };
+        }
+        if self.is_unlocked() {
+            return QuickUnlockOffer::default();
+        }
+        let check = proto::QuickUnlock {
+            mode: proto::QuickUnlockMode::Unlock,
+            credential: "chaveiro-quick-unlock-test".to_owned(),
+            challenge: "AAEC".to_owned(),
+        };
+        QuickUnlockOffer {
+            check: Some((check, Box::new(FakeStartedVaultUnlock { key: self }))),
+            notice: None,
+        }
+    }
 }
 
 /// Serves the unencrypted fixture key as a vault key listed with the default policy of a
@@ -1681,6 +1776,28 @@ fn sealed_vault_key_behind(
     carried_policy: KeyPolicy,
     named_locally: Vec<OriginRule>,
 ) -> (Harness, Arc<std::sync::atomic::AtomicBool>) {
+    serve_sealed_vault_key(harness, carried_policy, named_locally, &FakeVaultQuickUnlock::default())
+}
+
+/// As [`sealed_vault_key_behind`], with `hello` as the vault's Windows Hello, and a
+/// prompter that runs it.
+fn sealed_vault_key_with_hello(
+    harness: Harness,
+    carried_policy: KeyPolicy,
+    named_locally: Vec<OriginRule>,
+    hello: &FakeVaultQuickUnlock,
+) -> (Harness, Arc<std::sync::atomic::AtomicBool>) {
+    let served = serve_sealed_vault_key(harness, carried_policy, named_locally, hello);
+    served.0.approver.set_runs_quick_unlock(true);
+    served
+}
+
+fn serve_sealed_vault_key(
+    harness: Harness,
+    carried_policy: KeyPolicy,
+    named_locally: Vec<OriginRule>,
+    hello: &FakeVaultQuickUnlock,
+) -> (Harness, Arc<std::sync::atomic::AtomicBool>) {
     let fixture = FixtureKey::new("id_ed25519_plain");
     let (file, public) = FileKeySource::open(&fixture.path, true).unwrap();
     let unlocked = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -1694,6 +1811,7 @@ fn sealed_vault_key_behind(
             carried_policy,
             named_locally,
             unlocked: Arc::clone(&unlocked),
+            quick_unlock: hello.clone(),
         }),
     }]);
     (harness, unlocked)
@@ -1716,6 +1834,7 @@ fn an_entry_reports_the_policy_its_source_vouches_for_once_it_can() {
             carried_policy: carried.clone(),
             named_locally: Vec::new(),
             unlocked: Arc::clone(&unlocked),
+            quick_unlock: FakeVaultQuickUnlock::default(),
         }),
     };
 
@@ -1807,6 +1926,7 @@ fn an_approval_is_limited_to_what_a_policy_allows() {
         material: SecretBytes::new(vec![0; 4]),
         retain: Some(Retention::Session),
         burst: Some(Duration::from_secs(30)),
+        by_quick_unlock: false,
     };
     let hour = Retention::For(Duration::from_secs(3600));
 
@@ -2761,4 +2881,224 @@ fn an_unlock_is_offered_only_while_the_key_is_behind_a_locked_vault() {
     );
     unlocked.store(true, Ordering::SeqCst);
     assert_eq!(unlock_offered_under(&entry, &entry.policy), None, "(unlocked vault)");
+}
+
+/// An answer that carries what the dialog's Windows Hello check brought back, and no
+/// password.
+fn checked(answer: proto::QuickUnlockAnswer) -> Answer {
+    Answer { quick_unlock: Some(answer), ..Answer::default() }
+}
+
+fn hello_signed() -> proto::QuickUnlockAnswer {
+    proto::QuickUnlockAnswer::Signed { signature: proto::Secret::new("c2lnbmVk".to_owned()) }
+}
+
+/// Signs `sshsig_data("git")` with the sealed vault key from a local process, and checks
+/// the signature.
+fn sign_locally_with_sealed_key(harness: &Harness) {
+    let blob = fixture_public_blob("id_ed25519_plain");
+    let data = sshsig_data("git");
+    assert_signed(&call(&mut harness.local(), sign_request(&blob, &data, 0)), &blob, &data);
+}
+
+#[test]
+fn a_locked_vault_key_offers_windows_hello_and_its_signature_signs() {
+    let hello = FakeVaultQuickUnlock::default();
+    let (harness, unlocked) =
+        sealed_vault_key_with_hello(Harness::new(), KeyPolicy::vault_default(), Vec::new(), &hello);
+    harness.approver.answer(checked(hello_signed()));
+
+    sign_locally_with_sealed_key(&harness);
+
+    let asked = &harness.approver.requests()[0];
+    assert_eq!(asked.ask, proto::Ask::MasterPassword);
+    assert_eq!(
+        asked.quick_unlock.as_ref().map(|check| check.mode),
+        Some(proto::QuickUnlockMode::Unlock),
+        "(dialog): expected the Windows Hello check beside the password"
+    );
+    assert!(unlocked.load(Ordering::SeqCst), "(vault): expected it unlocked by the check");
+    // The unlock is recorded by the vault, with what the agent knows of the request.
+    let unlocks = hello.records();
+    assert_eq!(unlocks.len(), 1, "(unlock records): received {unlocks:?}");
+    assert_eq!(
+        (unlocks[0].action, unlocks[0].outcome, unlocks[0].approval.as_deref()),
+        (AuditAction::Unlock, AuditOutcome::Allowed, Some("quick-unlock"))
+    );
+    assert_eq!(unlocks[0].origin.as_deref(), Some("local"));
+    assert_eq!(unlocks[0].process.as_ref().map(|process| process.pid), Some(100));
+    let signed = harness.audit.last();
+    assert_eq!(
+        (signed.action, signed.outcome, signed.approval.as_deref()),
+        (AuditAction::Sign, AuditOutcome::Allowed, Some("quick-unlock"))
+    );
+}
+
+#[test]
+fn a_prompter_that_does_not_run_windows_hello_gets_the_password_dialog_alone() {
+    let hello = FakeVaultQuickUnlock::default();
+    let (harness, _unlocked) =
+        sealed_vault_key_with_hello(Harness::new(), KeyPolicy::vault_default(), Vec::new(), &hello);
+    harness.approver.set_runs_quick_unlock(false);
+    harness.approver.answer(Answer::secret(MASTER_PASSWORD));
+
+    sign_locally_with_sealed_key(&harness);
+
+    let asked = &harness.approver.requests()[0];
+    assert_eq!((asked.quick_unlock.as_ref(), asked.quick_unlock_notice.as_ref()), (None, None));
+    assert_eq!(hello.offers(), 0, "(prompter without the check): expected none started");
+    assert_eq!(harness.audit.last().approval.as_deref(), Some("master-password"));
+}
+
+/// Unlocking is not approving: a key whose own policy wants the master password typed
+/// for each use still wants it after Windows Hello opened the vault.
+#[test]
+fn windows_hello_cannot_stand_in_for_a_gate_that_wants_the_master_password() {
+    let hello = FakeVaultQuickUnlock::default();
+    let carried = KeyPolicy { gate: Gate::Master, burst: false, ..KeyPolicy::vault_default() };
+    let (harness, unlocked) =
+        sealed_vault_key_with_hello(Harness::new(), carried, Vec::new(), &hello);
+    harness.approver.script(Dialog::Answers(vec![
+        checked(hello_signed()),
+        Answer::secret("wrong"),
+        Answer::secret(MASTER_PASSWORD),
+    ]));
+
+    sign_locally_with_sealed_key(&harness);
+
+    assert!(unlocked.load(Ordering::SeqCst));
+    assert_eq!(
+        harness.approver.verdicts(),
+        [
+            proto::Verdict::Rejected { message: secret_owed_message(Ask::MasterPassword) },
+            proto::Verdict::Rejected { message: "Wrong master password. Try again.".to_owned() },
+            proto::Verdict::Accepted,
+        ],
+        "(one dialog): expected the password asked for after the check, and checked"
+    );
+    assert_eq!(harness.approver.requests().len(), 1, "(dialogs): expected one");
+    assert_eq!(harness.audit.last().approval.as_deref(), Some("master-password"));
+}
+
+#[test]
+fn a_check_that_does_not_unlock_leaves_the_password_without_a_wrong_try() {
+    let hello = FakeVaultQuickUnlock::default();
+    let (harness, _unlocked) =
+        sealed_vault_key_with_hello(Harness::new(), KeyPolicy::vault_default(), Vec::new(), &hello);
+    // Two wrong passwords after the cancelled check still leave the third try, and a
+    // second answer of the check gets the password line.
+    harness.approver.script(Dialog::Answers(vec![
+        checked(proto::QuickUnlockAnswer::Cancelled),
+        checked(hello_signed()),
+        Answer::secret("wrong"),
+        Answer::secret("wrong"),
+        Answer::secret(MASTER_PASSWORD),
+    ]));
+
+    sign_locally_with_sealed_key(&harness);
+
+    let verdicts = harness.approver.verdicts();
+    assert_eq!(
+        verdicts[..2],
+        [
+            proto::Verdict::Rejected { message: "Windows Hello was cancelled.".to_owned() },
+            proto::Verdict::Rejected { message: QUICK_UNLOCK_SPENT.to_owned() },
+        ],
+        "(after the check): received {verdicts:?}"
+    );
+    assert_eq!(hello.records()[0].outcome, AuditOutcome::Denied);
+    assert_eq!(harness.audit.last().approval.as_deref(), Some("master-password"));
+}
+
+#[test]
+fn a_check_answered_after_a_lock_is_thrown_away_and_the_password_still_unlocks() {
+    let hello = FakeVaultQuickUnlock::default();
+    let (harness, unlocked) =
+        sealed_vault_key_with_hello(Harness::new(), KeyPolicy::vault_default(), Vec::new(), &hello);
+    hello.lock_while_open();
+    harness
+        .approver
+        .script(Dialog::Answers(vec![checked(hello_signed()), Answer::secret(MASTER_PASSWORD)]));
+
+    sign_locally_with_sealed_key(&harness);
+
+    assert_eq!(
+        harness.approver.verdicts()[0],
+        proto::Verdict::Rejected { message: FakeVaultQuickUnlock::SUPERSEDED.to_owned() }
+    );
+    assert_eq!(hello.records()[0].outcome, AuditOutcome::Failed);
+    assert!(unlocked.load(Ordering::SeqCst), "(password): expected it to unlock");
+    assert_eq!(harness.audit.last().approval.as_deref(), Some("master-password"));
+}
+
+#[test]
+fn the_notice_of_an_expired_quick_unlock_goes_to_the_password_dialog() {
+    let hello = FakeVaultQuickUnlock::default();
+    let (harness, _unlocked) =
+        sealed_vault_key_with_hello(Harness::new(), KeyPolicy::vault_default(), Vec::new(), &hello);
+    let notice = "Quick unlock turned off after 14 days. Turn it on again once unlocked.";
+    hello.expire(notice);
+    harness.approver.answer(Answer::secret(MASTER_PASSWORD));
+
+    sign_locally_with_sealed_key(&harness);
+
+    let asked = &harness.approver.requests()[0];
+    assert_eq!(asked.quick_unlock, None, "(expired): expected no check");
+    assert_eq!(asked.quick_unlock_notice.as_deref(), Some(notice));
+}
+
+#[test]
+fn a_key_of_an_unlocked_vault_whose_gate_retypes_gets_no_check() {
+    let hello = FakeVaultQuickUnlock::default();
+    let carried = KeyPolicy { gate: Gate::Master, burst: false, ..KeyPolicy::vault_default() };
+    let (harness, unlocked) =
+        sealed_vault_key_with_hello(Harness::new(), carried, Vec::new(), &hello);
+    unlocked.store(true, Ordering::SeqCst);
+    harness.approver.answer(Answer::secret(MASTER_PASSWORD));
+
+    sign_locally_with_sealed_key(&harness);
+
+    let asked = &harness.approver.requests()[0];
+    assert_eq!(asked.ask, proto::Ask::MasterPassword);
+    assert_eq!(asked.quick_unlock, None, "(retyped gate): expected the password alone");
+    assert_eq!(hello.offers(), 0, "(nothing to unlock): expected no check started");
+}
+
+/// A forwarded request gets Windows Hello exactly where it gets the master password
+/// dialog: from a host the key's local entry names.
+#[test]
+fn a_forwarded_request_gets_windows_hello_only_from_a_host_the_entry_names() {
+    let hosts = || StaticHosts::default().with("host_ed25519", &["hop.example.com"]);
+    let carried =
+        KeyPolicy { origins: vec![OriginRule::Local, hop_rule()], ..KeyPolicy::vault_default() };
+
+    let hello = FakeVaultQuickUnlock::default();
+    let (harness, unlocked) = sealed_vault_key_with_hello(
+        Harness::with_hosts(hosts()),
+        carried.clone(),
+        Vec::new(),
+        &hello,
+    );
+    assert_failure(&sign_through_hop(&harness));
+    assert!(harness.approver.requests().is_empty(), "(host not named): expected no dialog");
+    assert_eq!(hello.offers(), 0, "(host not named): expected no check started");
+    assert!(!unlocked.load(Ordering::SeqCst));
+
+    let hello = FakeVaultQuickUnlock::default();
+    let (harness, unlocked) = sealed_vault_key_with_hello(
+        Harness::with_hosts(hosts()),
+        carried,
+        vec![hop_rule()],
+        &hello,
+    );
+    harness.approver.answer(checked(hello_signed()));
+    let blob = fixture_public_blob("id_ed25519_plain");
+    assert_signed(&sign_through_hop(&harness), &blob, &sshsig_data("git"));
+    assert!(
+        harness.approver.requests()[0].quick_unlock.is_some(),
+        "(host named): expected the check"
+    );
+    assert!(unlocked.load(Ordering::SeqCst));
+    assert_eq!(hello.records()[0].origin.as_deref(), Some("forwarded:hop.example.com"));
+    assert_eq!(harness.audit.last().approval.as_deref(), Some("quick-unlock"));
 }

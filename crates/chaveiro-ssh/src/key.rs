@@ -8,9 +8,11 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
+use chaveiro_core::audit::AuditEvent;
 use chaveiro_core::engine::Protection;
 use chaveiro_core::policy::{KeyPolicy, OriginRule};
 use chaveiro_core::secret::SecretBytes;
+use chaveiro_prompt_proto as proto;
 use ssh_key::private::KeypairData;
 use ssh_key::public::KeyData;
 use ssh_key::{EcdsaCurve, HashAlg, PrivateKey, PublicKey};
@@ -209,6 +211,65 @@ pub trait KeySource: Send + Sync {
     fn origins_named_locally(&self) -> Vec<OriginRule> {
         Vec::new()
     }
+
+    /// A way to unlock the source without its secret, for the dialog that is about to ask
+    /// for that secret: a system check the dialog runs beside the field, such as Windows
+    /// Hello for the vault. Called only for a dialog that unlocks the source, from a
+    /// prompter that runs such checks. Nothing by default.
+    ///
+    /// `give_up` is asked while the source waits for another such check to end; the offer
+    /// is empty once it says so.
+    fn quick_unlock(&self, give_up: &dyn Fn() -> bool) -> QuickUnlockOffer<'_> {
+        let _ = give_up;
+        QuickUnlockOffer::default()
+    }
+}
+
+/// What the dialog that asks for a source's secret is offered besides the field: see
+/// [`KeySource::quick_unlock`].
+#[derive(Default)]
+pub struct QuickUnlockOffer<'source> {
+    /// The check the dialog runs, and the unlock its answer finishes. `None` when there
+    /// is nothing to offer: the dialog asks for the secret alone.
+    pub check: Option<(proto::QuickUnlock, Box<dyn StartedQuickUnlock + 'source>)>,
+    /// One line the dialog shows above the field, such as why quick unlock turned off.
+    pub notice: Option<String>,
+}
+
+impl fmt::Debug for QuickUnlockOffer<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("QuickUnlockOffer")
+            .field("check", &self.check.as_ref().map(|(check, _)| check))
+            .field("notice", &self.notice)
+            .finish()
+    }
+}
+
+/// A quick unlock whose check went to a dialog, waiting for its answer.
+pub trait StartedQuickUnlock {
+    /// Finishes the unlock with the check's `answer` and returns the private key.
+    /// `record` is the audit record of the unlock, with the request's origin and process
+    /// filled in; the source completes it, records it and decides its outcome.
+    ///
+    /// # Errors
+    ///
+    /// [`QuickUnlockRefusal::Fallback`] when the check did not unlock, and
+    /// [`QuickUnlockRefusal::Key`] when the source unlocked but its key cannot be had.
+    fn finish(
+        self: Box<Self>,
+        answer: &proto::QuickUnlockAnswer,
+        record: AuditEvent,
+    ) -> Result<SecretBytes, QuickUnlockRefusal>;
+}
+
+/// Why a [`StartedQuickUnlock`] gave no key.
+#[derive(Debug)]
+pub enum QuickUnlockRefusal {
+    /// The check did not unlock: it was cancelled or failed, or the source changed while
+    /// it was open. The dialog shows the line, and the secret still unlocks.
+    Fallback(String),
+    /// The source is unlocked, but its key cannot be had.
+    Key(UnlockError),
 }
 
 /// A private key in an OpenSSH file, read in place every time it is unlocked.
@@ -515,6 +576,17 @@ pub(crate) mod tests {
         let material = source.unlock(None).unwrap();
         let private_key = PrivateKey::from_bytes(material.expose()).unwrap();
         assert_eq!(private_key.public_key().to_bytes().unwrap(), public.blob);
+    }
+
+    #[test]
+    fn a_key_file_offers_no_quick_unlock() {
+        let fixture = FixtureKey::new("id_ed25519");
+        let (source, _) = FileKeySource::open(&fixture.path, false).unwrap();
+        let offer = source.quick_unlock(&|| false);
+        assert!(
+            offer.check.is_none() && offer.notice.is_none(),
+            "(key file): expected no check and no notice | received: {offer:?}"
+        );
     }
 
     #[test]

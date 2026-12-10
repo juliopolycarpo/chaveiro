@@ -26,7 +26,7 @@ use chaveiro_ssh_parse::{
 use zeroize::Zeroize;
 
 use crate::hosts::HostResolver;
-use crate::key::{KeySource, PublicKeyInfo, UnlockError};
+use crate::key::{KeySource, PublicKeyInfo, QuickUnlockOffer, QuickUnlockRefusal, UnlockError};
 use crate::origin::{Classified, HostKey, Purpose, Route, SessionBinds, Transport};
 use crate::sign::{SignError, is_rsa_key_blob, sign};
 
@@ -421,6 +421,9 @@ struct Approved {
     /// chose that. It is the duration the dialog showed, even if the settings changed
     /// while it was open.
     burst: Option<Duration>,
+    /// True when a quick unlock (Windows Hello) opened the key and the user typed no
+    /// secret: the audit log names that approval instead of the secret.
+    by_quick_unlock: bool,
 }
 
 impl Approved {
@@ -946,8 +949,10 @@ impl Agent {
                     // The secret typed into this dialog may have unlocked more than the
                     // key: the policy it was asked under was the cautious one of a locked
                     // vault. What the user approved still has to pass the real one. The
-                    // gate is settled, since the strongest secret was just typed for this
-                    // very request; origins, the prompt mode and the limits are not.
+                    // gate is settled: the strongest secret was just typed for this very
+                    // request, or a quick unlock opened the key and the dialog asked for
+                    // the secret too where the gate wants it. Origins, the prompt mode and
+                    // the limits are not settled.
                     let revealed = policy_in_effect(&entry);
                     if *revealed != *policy {
                         if !allows_every_hop(&revealed) {
@@ -975,6 +980,7 @@ impl Agent {
                     self.apply(&entry, &described.origin, lineage, &approved, self.clock.now());
                     drop(turn);
                     let approval = match plan.ask {
+                        _ if approved.by_quick_unlock => "quick-unlock",
                         Ask::Confirm => "confirm",
                         Ask::Passphrase => "passphrase",
                         Ask::MasterPassword => "master-password",
@@ -1186,6 +1192,29 @@ impl Agent {
         let settings = self.settings();
         let offered_burst =
             (plan.offer_burst && requester.lineage.is_some()).then_some(settings.burst);
+        // A dialog that unlocks the key's source may offer a system check beside the field,
+        // when the prompter runs it. Taken without waiting: this request holds the dialog
+        // turn, and an unlock from the control channel takes the check's turn before it.
+        let dialog_unlocks = plan.ask != Ask::Confirm && ready.is_none();
+        let QuickUnlockOffer { check, notice } = if dialog_unlocks
+            && approver.available() == Prompter::Graphical
+            && approver.runs_quick_unlock()
+        {
+            entry.source.quick_unlock(&|| true)
+        } else {
+            QuickUnlockOffer::default()
+        };
+        let (quick_unlock, mut started) = match check {
+            Some((check, started)) => (Some(check), Some(started)),
+            None => (None, None),
+        };
+        let check_offered = started.is_some();
+        // The unlock record of a check, as the source completes it.
+        let unlock_record = AuditEvent {
+            origin: Some(described.audit_origin.clone()),
+            process: requester.process.as_ref().map(audit_process),
+            ..AuditEvent::new(AuditAction::Unlock, AuditOutcome::Allowed)
+        };
         let request = proto::PromptRequest {
             version: proto::PROTOCOL_VERSION,
             id: id.clone(),
@@ -1205,8 +1234,8 @@ impl Agent {
             burst_seconds: offered_burst
                 .map(|burst| u32::try_from(burst.as_secs()).unwrap_or(u32::MAX)),
             code_source: None,
-            quick_unlock: None,
-            quick_unlock_notice: None,
+            quick_unlock,
+            quick_unlock_notice: notice,
             timeout_ms: u64::try_from(settings.prompt_timeout.as_millis()).unwrap_or(u64::MAX),
         };
 
@@ -1222,6 +1251,37 @@ impl Agent {
             if response.decision == proto::Decision::Deny {
                 stopped = Some((AuditOutcome::Denied, USER_DENIED));
                 return proto::Verdict::Accepted;
+            }
+            if check_offered && let Some(answer) = &response.quick_unlock {
+                // The check is answered once; after it only the secret is left.
+                let Some(pending) = started.take() else {
+                    return proto::Verdict::Rejected { message: QUICK_UNLOCK_SPENT.to_owned() };
+                };
+                return match pending.finish(answer, unlock_record.clone()) {
+                    // Unlocking is not approving: a gate that wants the secret typed for
+                    // each use still wants it, and the dialog stays open for it. A click
+                    // the gate wants is the press that started the check.
+                    Ok(_) if self.secret_owed_after_quick_unlock(entry, described, requester) => {
+                        proto::Verdict::Rejected { message: secret_owed_message(plan.ask) }
+                    }
+                    Ok(material) => {
+                        approved = Some(Approved {
+                            material,
+                            retain: None,
+                            burst: None,
+                            by_quick_unlock: true,
+                        });
+                        proto::Verdict::Accepted
+                    }
+                    // Not a wrong answer: the user goes on with the secret.
+                    Err(QuickUnlockRefusal::Fallback(line)) => {
+                        proto::Verdict::Rejected { message: line }
+                    }
+                    Err(QuickUnlockRefusal::Key(error)) => {
+                        stopped = Some((AuditOutcome::Failed, unlock_reason(&error)));
+                        proto::Verdict::Cancelled
+                    }
+                };
             }
             let unlocked = match plan.ask {
                 // A click approves the use of a key that is already at hand. An
@@ -1253,6 +1313,7 @@ impl Agent {
                         material,
                         retain,
                         burst: offered_burst.filter(|_| response.burst),
+                        by_quick_unlock: false,
                     });
                     proto::Verdict::Accepted
                 }
@@ -1282,6 +1343,35 @@ impl Agent {
             (AskOutcome::Cancelled, ..) => Err((AuditOutcome::Denied, "cancelled")),
             (AskOutcome::Failed(_), ..) => Err((AuditOutcome::Failed, "prompter-failed")),
         }
+    }
+
+    /// Whether the policy `entry` carries now still asks for its secret typed for the
+    /// request `described`, once a quick unlock opened it: a gate that retypes the secret,
+    /// with no burst grant of `requester` standing in. A quick unlock shows the user is
+    /// there; it does not show they know the secret.
+    fn secret_owed_after_quick_unlock(
+        &self,
+        entry: &KeyEntry,
+        described: &Described,
+        requester: &Requester,
+    ) -> bool {
+        let policy = policy_in_effect(entry);
+        let now = self.clock.now();
+        let burst_granted = requester.lineage.as_ref().is_some_and(|lineage| {
+            self.state().grants.covers(&entry.public.fingerprint, &described.origin, lineage, now)
+        });
+        let decision = decide(&UseRequest {
+            policy: &policy,
+            origin: &described.origin,
+            protection: entry.source.protection(),
+            material: Material::Ready,
+            burst_granted,
+            prompter: Prompter::Graphical,
+        });
+        matches!(
+            decision,
+            Decision::Ask(AskPlan { ask: Ask::Passphrase | Ask::MasterPassword, .. })
+        )
     }
 
     /// Stores what an approval allows beyond this one signature.
@@ -1362,6 +1452,24 @@ const fn wrong_secret_message(ask: Ask) -> &'static str {
     match ask {
         Ask::MasterPassword => "Wrong master password. Try again.",
         Ask::Passphrase | Ask::Confirm => "Wrong passphrase. Try again.",
+    }
+}
+
+/// What a dialog says when its quick unlock check answers a second time: the unlock it
+/// started is spent, and only the master password is left.
+pub const QUICK_UNLOCK_SPENT: &str =
+    "Windows Hello answered once already. Type the master password.";
+
+/// What a dialog says when a quick unlock opened the key and its gate wants the secret
+/// typed as well.
+fn secret_owed_message(ask: Ask) -> String {
+    match ask {
+        Ask::MasterPassword => {
+            "The vault is unlocked. This key also asks for the master password.".to_owned()
+        }
+        Ask::Passphrase | Ask::Confirm => {
+            "Unlocked. This key also asks for its passphrase.".to_owned()
+        }
     }
 }
 

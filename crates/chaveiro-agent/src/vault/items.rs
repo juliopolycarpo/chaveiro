@@ -299,6 +299,7 @@ fn ask_about_reveal(
         process: caller.requester.process.clone(),
         asker: caller.asker(),
         code_source: None,
+        quick_unlock: None,
     };
     state.agent.ask_question(question, caller.terminal, caller.hung_up, &mut |response| match ask {
         prompt::Ask::MasterPassword => judge_master_password(vault, response),

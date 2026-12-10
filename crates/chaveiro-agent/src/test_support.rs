@@ -88,6 +88,7 @@ impl Approver for ScriptedDialog {
                 secret,
                 retention: None,
                 burst: false,
+                quick_unlock: None,
             });
             match verdict {
                 prompt::Verdict::Accepted => return AskOutcome::Answered,
@@ -118,6 +119,7 @@ impl Approver for ApprovingTerminal {
             secret: Some(prompt::Secret::new(PASSPHRASE.to_owned())),
             retention: None,
             burst: false,
+            quick_unlock: None,
         });
         AskOutcome::Answered
     }

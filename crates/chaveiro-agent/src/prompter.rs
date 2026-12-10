@@ -374,6 +374,7 @@ mod tests {
             retention: None,
             burst_seconds: None,
             code_source: None,
+            quick_unlock: None,
             timeout_ms,
         };
         let mut seen = Vec::new();
@@ -436,6 +437,7 @@ mod tests {
             retention: None,
             burst_seconds: None,
             code_source: None,
+            quick_unlock: None,
             timeout_ms: 10_000,
         }
     }
@@ -547,6 +549,7 @@ mod tests {
             retention: None,
             burst_seconds: None,
             code_source: None,
+            quick_unlock: None,
             timeout_ms: 10_000,
         };
         let mut secrets = Vec::new();

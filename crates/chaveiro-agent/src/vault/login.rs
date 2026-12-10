@@ -111,6 +111,7 @@ fn converse(
             process: caller.requester.process.clone(),
             asker: caller.asker(),
             code_source,
+            quick_unlock: None,
         };
         state.agent.ask_question(question, caller.terminal, caller.hung_up, judge)
     };
@@ -289,6 +290,7 @@ pub(crate) fn login_with_api_key(
         process: caller.requester.process.clone(),
         asker: caller.asker(),
         code_source: None,
+        quick_unlock: None,
     };
     let outcome =
         state.agent.ask_question(question, caller.terminal, caller.hung_up, &mut |response| {
@@ -344,6 +346,7 @@ mod tests {
             secret: secret.map(|secret| prompt::Secret::new(secret.to_owned())),
             retention: None,
             burst: false,
+            quick_unlock: None,
         }
     }
 

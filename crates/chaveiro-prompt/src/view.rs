@@ -5,6 +5,8 @@
 //! [`describe`] turns a request into everything the window shows. It is the only place
 //! that decides wording, so the text can be read and tested without opening a window.
 
+use std::time::Duration;
+
 use chaveiro_core::display_text::without_disguises;
 use chaveiro_prompt_proto::{
     Action, Ask, CodeSource, KeyPolicyChanges, KeySource, LoginChange, Origin, PolicyChange,
@@ -213,6 +215,8 @@ pub fn describe_for_home(request: &PromptRequest, home: Option<&str>) -> PromptV
         Action::ChangePolicy { changes } => changes.iter().any(|change| change.loosens),
         // The daemon asks about a reload only when it loosens something.
         Action::ReloadConfiguration { .. } => true,
+        // Quick unlock trades some of the vault's protection for convenience.
+        Action::EnableQuickUnlock { .. } => true,
         Action::SaveSshKey { policy, .. } | Action::RestoreSshKey { policy, .. } => {
             policy.iter().any(|setting| setting.caution)
         }
@@ -293,6 +297,7 @@ pub fn describe_for_home(request: &PromptRequest, home: Option<&str>) -> PromptV
             }
             Action::TrashItem => "Move to trash",
             Action::RestoreItem | Action::RestoreSshKey { .. } => "Restore",
+            Action::EnableQuickUnlock { .. } => "Turn on",
         },
         decline_label: decline_label(&request.action),
         burst_label: request.burst_seconds.map(|seconds| {
@@ -389,6 +394,7 @@ fn headline(action: &Action, subject: &Subject) -> String {
                 _ => "Load a configuration that loosens several keys or settings?".into(),
             }
         }
+        Action::EnableQuickUnlock { .. } => "Turn on quick unlock with Windows Hello?".into(),
     }
 }
 
@@ -418,7 +424,8 @@ fn decline_label(action: &Action) -> &'static str {
         Action::Unlock
         | Action::Login
         | Action::ChangePolicy { .. }
-        | Action::ReloadConfiguration { .. } => "Cancel",
+        | Action::ReloadConfiguration { .. }
+        | Action::EnableQuickUnlock { .. } => "Cancel",
         _ => "Deny",
     }
 }
@@ -878,6 +885,14 @@ fn warning(origin: &Origin, action: &Action, unrecognized: bool, loosening: bool
         Some(UNRECOGNIZED_WARNING)
     } else if matches!(action, Action::ReloadConfiguration { .. }) {
         Some(RELOAD_WARNING)
+    } else if let Action::EnableQuickUnlock { max_age_seconds } = action {
+        // What the user gives up, in the words the command line and the window use too.
+        let lines = chaveiro_core::quick_unlock::warning(Duration::from_secs(*max_age_seconds));
+        return lines
+            .into_iter()
+            .chain(about_origin.map(str::to_owned))
+            .collect::<Vec<_>>()
+            .join(" ");
     } else if matches!(action, Action::SaveSshKey { .. }) {
         loosening.then_some(LOOSE_NEW_KEY_WARNING)
     } else if matches!(action, Action::RestoreSshKey { .. }) {
@@ -1010,6 +1025,7 @@ mod tests {
             }),
             burst_seconds: None,
             code_source: None,
+            quick_unlock: None,
             timeout_ms: 100_000,
         }
     }
@@ -1323,6 +1339,30 @@ mod tests {
             .take_while(|fact| fact.label != "From")
             .map(|fact| (fact.label, fact.value.as_str()))
             .collect()
+    }
+
+    #[test]
+    fn turning_quick_unlock_on_says_what_the_user_gives_up() {
+        let request = PromptRequest {
+            subject: Subject::Vault {
+                account: "ana@example.com".into(),
+                server: "https://vault.example.com".into(),
+            },
+            origin: Origin::Local,
+            ..vault_write_request(
+                Ask::MasterPassword,
+                Action::EnableQuickUnlock { max_age_seconds: 14 * 86_400 },
+            )
+        };
+        let view = describe(&request);
+        assert_eq!(view.headline, "Turn on quick unlock with Windows Hello?");
+        assert_eq!(view.emblem, Emblem::Caution);
+        assert_eq!((view.approve_label, view.decline_label), ("Turn on", "Cancel"));
+        assert_eq!(view.secret_label.as_deref(), Some("Master password for ana@example.com"));
+        assert!(!view.starts_on_deny(), "(password field): expected the keyboard to start there");
+        let expected = chaveiro_core::quick_unlock::warning(Duration::from_secs(14 * 86_400));
+        assert_eq!(view.warning, expected.join(" "));
+        assert!(view.warning.contains("every 14 days"), "(warning): received {}", view.warning);
     }
 
     #[test]

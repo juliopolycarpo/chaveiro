@@ -33,6 +33,10 @@ pub struct Question {
     pub asker: Option<ProcessIdentity>,
     /// Where the user finds the code, for [`proto::Ask::Code`].
     pub code_source: Option<proto::CodeSource>,
+    /// The system check the dialog runs beside the master password field (Windows Hello).
+    /// Dropped when the question goes to a prompter that does not run it: the judge then
+    /// sees password answers only.
+    pub quick_unlock: Option<proto::QuickUnlock>,
 }
 
 /// What the caller makes of one approving answer.
@@ -42,6 +46,10 @@ pub enum Judgement {
     Accept,
     /// The secret was wrong. The user reads the text and may try again.
     Wrong(String),
+    /// The answer did not do it, through no fault of what the user typed: a quick unlock
+    /// that failed. The user reads the text and goes on with the password; the attempt is
+    /// not counted as a wrong one.
+    Retry(String),
     /// Nothing the user types can help: the dialog closes with this reason.
     Stop(String),
 }
@@ -136,6 +144,11 @@ impl Agent {
         let Some((approver, _)) = self.approver_for(question.ask.needs_secret(), terminal) else {
             return QuestionOutcome::NoPrompter;
         };
+        // A prompter that does not know the field would refuse the whole request.
+        let quick_unlock = question.quick_unlock.filter(|_| approver.runs_quick_unlock());
+        // An unlock the system check answers carries no password.
+        let check_may_answer =
+            quick_unlock.as_ref().is_some_and(|check| check.mode == proto::QuickUnlockMode::Unlock);
 
         let id = self.next_request_id.fetch_add(1, Ordering::Relaxed).to_string();
         let ask = question.ask;
@@ -150,6 +163,7 @@ impl Agent {
             retention: None,
             burst_seconds: None,
             code_source: question.code_source,
+            quick_unlock,
             timeout_ms: u64::try_from(self.settings().prompt_timeout.as_millis())
                 .unwrap_or(u64::MAX),
         };
@@ -170,7 +184,8 @@ impl Agent {
             }
             let has_answer =
                 response.secret.as_ref().is_some_and(|secret| !secret.expose().is_empty());
-            if ask.needs_secret() && !has_answer {
+            let checked = check_may_answer && response.quick_unlock.is_some();
+            if ask.needs_secret() && !has_answer && !checked {
                 return proto::Verdict::Rejected {
                     message: answer_required_message(ask).to_owned(),
                 };
@@ -189,6 +204,7 @@ impl Agent {
                         proto::Verdict::Rejected { message }
                     }
                 }
+                Judgement::Retry(message) => proto::Verdict::Rejected { message },
                 Judgement::Stop(reason) => {
                     ended = Some(QuestionOutcome::Stopped(reason));
                     proto::Verdict::Cancelled

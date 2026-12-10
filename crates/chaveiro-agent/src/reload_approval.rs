@@ -298,6 +298,7 @@ fn ask_about_reload(
         process: caller.requester.process.clone(),
         asker: caller.asker(),
         code_source: None,
+        quick_unlock: None,
     };
     // No terminal: a loosening reload is approved in the daemon's own dialog or not at all.
     state.agent.ask_question(question, None, caller.hung_up, &mut |response| proof.judge(response))

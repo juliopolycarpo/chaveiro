@@ -30,6 +30,8 @@ struct Answer {
     burst: bool,
     /// Answers with an id other than the request's, as a confused prompter would.
     wrong_id: bool,
+    /// How the system check of a quick unlock ended, for a request that carried one.
+    quick_unlock: Option<proto::QuickUnlockAnswer>,
 }
 
 impl Answer {
@@ -71,6 +73,7 @@ struct ScriptedApproverState {
     requests: Vec<proto::PromptRequest>,
     verdicts: Vec<proto::Verdict>,
     while_next_is_open: Option<WhileOpen>,
+    runs_quick_unlock: bool,
 }
 
 /// A prompter that follows a script and records what it was asked.
@@ -85,6 +88,7 @@ impl ScriptedApprover {
             requests: Vec::new(),
             verdicts: Vec::new(),
             while_next_is_open: None,
+            runs_quick_unlock: false,
         })))
     }
 
@@ -103,6 +107,10 @@ impl ScriptedApprover {
 
     fn set_available(&self, available: Prompter) {
         self.0.lock().unwrap().available = available;
+    }
+
+    fn set_runs_quick_unlock(&self, runs: bool) {
+        self.0.lock().unwrap().runs_quick_unlock = runs;
     }
 
     /// A client's terminal, as the daemon offers it to a question.
@@ -124,6 +132,10 @@ impl ScriptedApprover {
 impl Approver for ScriptedApprover {
     fn available(&self) -> Prompter {
         self.0.lock().unwrap().available
+    }
+
+    fn runs_quick_unlock(&self) -> bool {
+        self.0.lock().unwrap().runs_quick_unlock
     }
 
     fn ask(
@@ -164,6 +176,7 @@ impl Approver for ScriptedApprover {
                 secret: answer.secret.map(|secret| proto::Secret::new(secret.to_owned())),
                 retention: answer.retention.map(str::to_owned),
                 burst: answer.burst,
+                quick_unlock: answer.quick_unlock,
             });
             self.0.lock().unwrap().verdicts.push(verdict.clone());
             match verdict {
@@ -1824,6 +1837,7 @@ fn vault_unlock_question() -> Question {
         process: requester(7, "chaveiro", false).process,
         asker: requester(7, "chaveiro", false).lineage.map(|lineage| lineage.process),
         code_source: None,
+        quick_unlock: None,
     }
 }
 
@@ -1904,6 +1918,122 @@ fn a_question_ends_as_the_user_the_judge_or_the_prompter_ends_it() {
         QuestionOutcome::Failed(
             "(prompt response): expected id 1 | received: not-the-request-id".to_owned()
         )
+    );
+}
+
+fn quick_unlock_check(mode: proto::QuickUnlockMode) -> proto::QuickUnlock {
+    proto::QuickUnlock {
+        mode,
+        credential: "chaveiro-quick-unlock-0123456789abcdef".to_owned(),
+        challenge: "AAEC".to_owned(),
+    }
+}
+
+fn signed() -> proto::QuickUnlockAnswer {
+    proto::QuickUnlockAnswer::Signed { signature: proto::Secret::new("c2lnbmVk".into()) }
+}
+
+/// Accepts a signed check, sends a failed one back to the password, and judges a password
+/// as [`judge_the_password`] does.
+fn judge_the_check_or_the_password(response: &proto::PromptResponse) -> Judgement {
+    match &response.quick_unlock {
+        Some(proto::QuickUnlockAnswer::Signed { .. }) => Judgement::Accept,
+        Some(_) => Judgement::Retry("Windows Hello did not unlock the vault.".to_owned()),
+        None => judge_the_password(response),
+    }
+}
+
+#[test]
+fn a_quick_unlock_answer_needs_no_password_and_a_failed_one_is_not_a_wrong_attempt() {
+    let harness = Harness::new();
+    harness.approver.set_runs_quick_unlock(true);
+    assert!(harness.agent.dialog_runs_quick_unlock());
+    let failed = proto::QuickUnlockAnswer::Failed { reason: "no camera".into() };
+    let check_failed = Answer { quick_unlock: Some(failed), ..Answer::approve() };
+    harness.approver.script(Dialog::Answers(vec![
+        check_failed.clone(),
+        check_failed.clone(),
+        check_failed,
+        Answer::secret("guess"),
+        Answer { quick_unlock: Some(signed()), ..Answer::approve() },
+    ]));
+    let question = Question {
+        quick_unlock: Some(quick_unlock_check(proto::QuickUnlockMode::Unlock)),
+        ..vault_unlock_question()
+    };
+
+    let outcome =
+        harness.agent.ask_question(question, None, &|| false, &mut judge_the_check_or_the_password);
+
+    assert_eq!(outcome, QuestionOutcome::Accepted, "(three failed checks): expected no limit");
+    let shown = &harness.approver.requests()[0];
+    assert_eq!(shown.quick_unlock, Some(quick_unlock_check(proto::QuickUnlockMode::Unlock)));
+    let retry =
+        proto::Verdict::Rejected { message: "Windows Hello did not unlock the vault.".to_owned() };
+    assert_eq!(
+        harness.approver.verdicts(),
+        [
+            retry.clone(),
+            retry.clone(),
+            retry,
+            proto::Verdict::Rejected { message: "Wrong master password. Try again.".to_owned() },
+            proto::Verdict::Accepted,
+        ]
+    );
+}
+
+#[test]
+fn a_prompter_that_does_not_run_the_check_never_sees_it() {
+    let harness = Harness::new();
+    assert!(!harness.agent.dialog_runs_quick_unlock());
+    // A prompter that answers with a check anyway gets no unlock without the password.
+    harness.approver.script(Dialog::Answers(vec![
+        Answer { quick_unlock: Some(signed()), ..Answer::approve() },
+        Answer::secret("open sesame"),
+    ]));
+    let question = Question {
+        quick_unlock: Some(quick_unlock_check(proto::QuickUnlockMode::Unlock)),
+        ..vault_unlock_question()
+    };
+
+    let outcome =
+        harness.agent.ask_question(question, None, &|| false, &mut judge_the_check_or_the_password);
+
+    assert_eq!(outcome, QuestionOutcome::Accepted);
+    assert_eq!(harness.approver.requests()[0].quick_unlock, None);
+    assert_eq!(
+        harness.approver.verdicts()[0],
+        proto::Verdict::Rejected { message: "Type the master password.".to_owned() }
+    );
+
+    harness.approver.set_runs_quick_unlock(true);
+    harness.approver.set_available(Prompter::Unavailable);
+    assert!(!harness.agent.dialog_runs_quick_unlock(), "(no dialog): expected no check");
+}
+
+#[test]
+fn turning_quick_unlock_on_still_needs_the_password() {
+    let harness = Harness::new();
+    harness.approver.set_runs_quick_unlock(true);
+    harness.approver.script(Dialog::Answers(vec![
+        Answer { quick_unlock: Some(signed()), ..Answer::approve() },
+        Answer { quick_unlock: Some(signed()), ..Answer::secret("open sesame") },
+    ]));
+    let question = Question {
+        quick_unlock: Some(quick_unlock_check(proto::QuickUnlockMode::Enrol)),
+        ..vault_unlock_question()
+    };
+
+    let outcome =
+        harness.agent.ask_question(question, None, &|| false, &mut judge_the_check_or_the_password);
+
+    assert_eq!(outcome, QuestionOutcome::Accepted);
+    assert_eq!(
+        harness.approver.verdicts(),
+        [
+            proto::Verdict::Rejected { message: "Type the master password.".to_owned() },
+            proto::Verdict::Accepted,
+        ]
     );
 }
 

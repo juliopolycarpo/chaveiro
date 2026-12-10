@@ -128,6 +128,7 @@ mod tests {
                 secret: Some(proto::Secret::new(PASSPHRASE.to_owned())),
                 retention: None,
                 burst: false,
+                quick_unlock: None,
             });
             AskOutcome::Answered
         }

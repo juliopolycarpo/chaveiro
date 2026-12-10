@@ -353,6 +353,7 @@ impl Approver for ApprovesWithThePassphrase {
             secret: request.ask.needs_secret().then(|| prompt::Secret::new(PASSPHRASE.to_owned())),
             retention: None,
             burst: false,
+            quick_unlock: None,
         };
         match respond(response) {
             prompt::Verdict::Accepted => AskOutcome::Answered,
@@ -387,6 +388,7 @@ impl Approver for DeniesEveryDialog {
             secret: None,
             retention: None,
             burst: false,
+            quick_unlock: None,
         };
         match respond(response) {
             prompt::Verdict::Accepted => AskOutcome::Answered,

@@ -1,4 +1,4 @@
-﻿// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: GPL-3.0-or-later
 
 //! One conversation with the daemon: what each thing the user does, and each verdict the
 //! daemon sends, leads to.
@@ -96,6 +96,7 @@ impl<W: Write> Session<W> {
             secret,
             retention: self.retention_values.get(retention_index).cloned(),
             burst,
+            quick_unlock: None,
         };
         write_message(&mut self.answers, &response)?;
         // A yes has nothing the daemon could refuse, so nothing is left to wait for.
@@ -117,6 +118,7 @@ impl<W: Write> Session<W> {
                 secret: None,
                 retention: None,
                 burst: false,
+                quick_unlock: None,
             };
             write_message(&mut self.answers, &response)?;
         }
@@ -174,6 +176,7 @@ mod tests {
             }),
             burst_seconds: Some(30),
             code_source: None,
+            quick_unlock: None,
             timeout_ms: 60_000,
         }
     }
@@ -203,6 +206,7 @@ mod tests {
                 secret: None,
                 retention: Some("15m".into()),
                 burst: false,
+                quick_unlock: None,
             }]
         );
     }
@@ -292,6 +296,7 @@ mod tests {
                 secret: None,
                 retention: None,
                 burst: false,
+                quick_unlock: None,
             }]
         );
     }

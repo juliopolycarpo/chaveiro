@@ -84,6 +84,13 @@ pub trait Approver: Send + Sync {
         cancelled: &dyn Fn() -> bool,
         respond: &mut dyn FnMut(proto::PromptResponse) -> proto::Verdict,
     ) -> AskOutcome;
+
+    /// Whether this prompter runs the system check of a [`proto::QuickUnlock`] (Windows
+    /// Hello), so a request to it may carry one. A prompter that does not know the field
+    /// refuses the whole request, so the default is no.
+    fn runs_quick_unlock(&self) -> bool {
+        false
+    }
 }
 
 /// Settings of the agent as a whole.
@@ -486,6 +493,13 @@ impl Agent {
     #[must_use]
     pub fn prompter_with(&self, terminal: Option<&dyn Approver>) -> Prompter {
         self.approver_for(true, terminal).map_or(Prompter::Unavailable, |(_, prompter)| prompter)
+    }
+
+    /// Whether a question asked now would open a dialog that runs the system check of a
+    /// quick unlock: the graphical prompter is there and runs it.
+    #[must_use]
+    pub fn dialog_runs_quick_unlock(&self) -> bool {
+        self.approver.available() == Prompter::Graphical && self.approver.runs_quick_unlock()
     }
 
     /// The approver for a question, and which kind it is. The dialog wins whenever it can
@@ -1191,6 +1205,7 @@ impl Agent {
             burst_seconds: offered_burst
                 .map(|burst| u32::try_from(burst.as_secs()).unwrap_or(u32::MAX)),
             code_source: None,
+            quick_unlock: None,
             timeout_ms: u64::try_from(settings.prompt_timeout.as_millis()).unwrap_or(u64::MAX),
         };
 

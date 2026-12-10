@@ -61,6 +61,7 @@ fn main() -> ExitCode {
             secret: None,
             retention: None,
             burst: false,
+            quick_unlock: None,
         };
         for option in parts {
             match option.split_once('=') {

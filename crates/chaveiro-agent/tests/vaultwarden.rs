@@ -65,6 +65,7 @@ impl Approver for TypesTheMasterPassword {
             secret: request.ask.needs_secret().then(|| prompt::Secret::new(self.0.clone())),
             retention: None,
             burst: false,
+            quick_unlock: None,
         };
         // Told the secret was wrong, this user types the same one again, until the agent
         // has had enough.

@@ -189,6 +189,7 @@ mod tests {
             retention: None,
             burst_seconds: None,
             code_source: None,
+            quick_unlock: None,
             timeout_ms: 60_000,
         }
     }

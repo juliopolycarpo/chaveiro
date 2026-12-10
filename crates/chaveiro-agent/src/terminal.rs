@@ -209,8 +209,11 @@ fn terminal_ask(request: &prompt::PromptRequest) -> Option<TerminalAsk> {
         | prompt::Action::SshUnrecognized => TerminalAction::Other,
         // Only the agent's own dialog approves a policy edit or a loosening reload, whatever
         // it asks for: the daemon never offers it to a terminal, and a terminal never
-        // answers it.
-        prompt::Action::ChangePolicy { .. } | prompt::Action::ReloadConfiguration { .. } => {
+        // answers it. The same goes for turning quick unlock on, which needs the dialog's
+        // Windows Hello.
+        prompt::Action::ChangePolicy { .. }
+        | prompt::Action::ReloadConfiguration { .. }
+        | prompt::Action::EnableQuickUnlock { .. } => {
             return None;
         }
     };
@@ -278,6 +281,7 @@ fn prompt_response(
         secret,
         retention: None,
         burst: false,
+        quick_unlock: None,
     }
 }
 
@@ -370,6 +374,7 @@ mod tests {
             }),
             burst_seconds: None,
             code_source: None,
+            quick_unlock: None,
             timeout_ms,
         }
     }

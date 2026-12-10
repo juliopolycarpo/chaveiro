@@ -72,9 +72,84 @@ pub struct PromptRequest {
     /// Where the code of an [`Ask::Code`] request comes from. Absent for other requests.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub code_source: Option<CodeSource>,
+    /// The system check the prompter runs for an [`Ask::MasterPassword`] request, such as
+    /// Windows Hello: to unlock without the password, or to turn that on. Absent for other
+    /// requests, and wherever the daemon offers no such check.
+    ///
+    /// Added in version 1 of the contract without a change of number. [`PromptRequest`]
+    /// rejects fields it does not know, so a prompter built before this one fails to read a
+    /// request that carries it, which counts as a denial. A daemon therefore sends it only
+    /// to a prompter it knows runs the check, such as the one shipped in the same release.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quick_unlock: Option<QuickUnlock>,
     /// Milliseconds the user has, counted from when the prompter receives the request. A
     /// relative value keeps the two processes independent of wall-clock adjustments.
     pub timeout_ms: u64,
+}
+
+/// What a prompter asks the system for, alongside the master password field of a request.
+///
+/// The system signs `challenge` with a key it keeps for the user under `credential`, once
+/// the user proves presence (a face, a fingerprint, a PIN), and the signature is the
+/// secret the daemon unlocks with. The prompter reports the outcome in
+/// [`PromptResponse::quick_unlock`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+pub struct QuickUnlock {
+    /// Whether to use the credential or make it.
+    pub mode: QuickUnlockMode,
+    /// The name of the system credential, such as `chaveiro-quick-unlock-1f2e3d4c5b6a7980`.
+    pub credential: String,
+    /// The bytes to sign, in base64 (standard alphabet, with padding).
+    pub challenge: String,
+}
+
+/// What a [`QuickUnlock`] does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum QuickUnlockMode {
+    /// Unlock: start the check as soon as the window opens, and offer the password field
+    /// once the user chooses it or the check fails.
+    Unlock,
+    /// Turn quick unlock on: once the user typed the master password, make a new
+    /// credential, replacing an earlier one of the same name, and sign with it. The
+    /// response carries both the password and the outcome.
+    Enrol,
+}
+
+/// How the system check of a [`QuickUnlock`] ended.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(
+    tag = "outcome",
+    rename_all = "kebab-case",
+    rename_all_fields = "kebab-case",
+    deny_unknown_fields
+)]
+pub enum QuickUnlockAnswer {
+    /// The user passed and the system signed: the signature, in base64 (standard
+    /// alphabet, with padding).
+    Signed {
+        /// The signature.
+        signature: Secret,
+    },
+    /// The user dismissed the system prompt.
+    Cancelled,
+    /// The check cannot run now: no Windows Hello set up, a remote session, a locked
+    /// security device.
+    Unavailable {
+        /// Why, in the system's words.
+        reason: String,
+    },
+    /// The credential does not exist: it was deleted, or the system reset it.
+    CredentialGone {
+        /// Why.
+        reason: String,
+    },
+    /// Anything else, without secret material.
+    Failed {
+        /// What went wrong.
+        reason: String,
+    },
 }
 
 /// What the user has to provide to approve.
@@ -297,6 +372,17 @@ pub enum Action {
         /// setting, defaults and the configuration's tightening included.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         policy: Vec<PolicySetting>,
+    },
+    /// Turn on quick unlock of the vault in the subject: after the master password, the
+    /// system's own check (Windows Hello) opens the vault too, for `max_age_seconds` after
+    /// each time the password did. The prompter shows what the user gives up for it, and
+    /// the request carries a [`QuickUnlock`] in [`QuickUnlockMode::Enrol`].
+    ///
+    /// Added in version 1 of the contract without a change of number: a prompter older
+    /// than this action fails to read the request, which counts as a denial.
+    EnableQuickUnlock {
+        /// How long quick unlock works after the master password last opened the vault.
+        max_age_seconds: u64,
     },
 }
 
@@ -565,6 +651,14 @@ pub struct PromptResponse {
     /// True when the user chose "allow this process for N seconds".
     #[serde(default, skip_serializing_if = "is_false")]
     pub burst: bool,
+    /// How the system check of the request's [`PromptRequest::quick_unlock`] ended. Absent
+    /// when the request had none, and for an unlock the user answered with the password.
+    /// An unlock answered by the check carries no [`PromptResponse::secret`].
+    ///
+    /// Added in version 1 of the contract without a change of number; a prompter sends it
+    /// only for a request that carried a [`QuickUnlock`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quick_unlock: Option<QuickUnlockAnswer>,
 }
 
 #[expect(clippy::trivially_copy_pass_by_ref, reason = "serde passes the field by reference")]
@@ -731,6 +825,7 @@ mod tests {
             }),
             burst_seconds: Some(30),
             code_source: None,
+            quick_unlock: None,
             timeout_ms: 90_000,
         }
     }
@@ -826,6 +921,136 @@ mod tests {
         assert_eq!((read.pid, read.name.as_str()), (7, "ssh-keygen"));
     }
 
+    fn vault_unlock_with_hello() -> PromptRequest {
+        PromptRequest {
+            ask: Ask::MasterPassword,
+            subject: Subject::Vault {
+                account: "ana@example.com".into(),
+                server: "https://vault.example.com".into(),
+            },
+            action: Action::Unlock,
+            origin: Origin::Local,
+            process: None,
+            retention: None,
+            burst_seconds: None,
+            quick_unlock: Some(QuickUnlock {
+                mode: QuickUnlockMode::Unlock,
+                credential: "chaveiro-quick-unlock-0123456789abcdef".into(),
+                challenge: "AAECAw==".into(),
+            }),
+            ..login_request()
+        }
+    }
+
+    #[test]
+    fn a_quick_unlock_has_a_stable_wire_form() {
+        let json = serde_json::to_value(vault_unlock_with_hello()).unwrap();
+        assert_eq!(
+            json["quick-unlock"],
+            serde_json::json!({
+                "mode": "unlock",
+                "credential": "chaveiro-quick-unlock-0123456789abcdef",
+                "challenge": "AAECAw=="
+            })
+        );
+        let enable = PromptRequest {
+            action: Action::EnableQuickUnlock { max_age_seconds: 1_209_600 },
+            quick_unlock: Some(QuickUnlock {
+                mode: QuickUnlockMode::Enrol,
+                ..vault_unlock_with_hello().quick_unlock.unwrap()
+            }),
+            ..vault_unlock_with_hello()
+        };
+        let json = serde_json::to_value(&enable).unwrap();
+        assert_eq!(
+            json["action"],
+            serde_json::json!({ "type": "enable-quick-unlock", "max-age-seconds": 1_209_600 })
+        );
+        assert_eq!(json["quick-unlock"]["mode"], "enrol");
+        let line = serde_json::to_string(&enable).unwrap();
+        assert_eq!(serde_json::from_str::<PromptRequest>(&line).unwrap(), enable);
+
+        let without = serde_json::to_string(&login_request()).unwrap();
+        assert!(!without.contains("quick"), "(request without one): received: {without}");
+    }
+
+    #[test]
+    fn each_quick_unlock_outcome_has_a_stable_wire_form() {
+        let answers = [
+            (
+                QuickUnlockAnswer::Signed { signature: Secret::new("c2lnbmVk".into()) },
+                serde_json::json!({ "outcome": "signed", "signature": "c2lnbmVk" }),
+            ),
+            (QuickUnlockAnswer::Cancelled, serde_json::json!({ "outcome": "cancelled" })),
+            (
+                QuickUnlockAnswer::Unavailable { reason: "remote session".into() },
+                serde_json::json!({ "outcome": "unavailable", "reason": "remote session" }),
+            ),
+            (
+                QuickUnlockAnswer::CredentialGone { reason: "deleted".into() },
+                serde_json::json!({ "outcome": "credential-gone", "reason": "deleted" }),
+            ),
+            (
+                QuickUnlockAnswer::Failed { reason: "no camera".into() },
+                serde_json::json!({ "outcome": "failed", "reason": "no camera" }),
+            ),
+        ];
+        for (answer, expected) in answers {
+            let response = PromptResponse {
+                id: "9".into(),
+                decision: Decision::Approve,
+                secret: None,
+                retention: None,
+                burst: false,
+                quick_unlock: Some(answer.clone()),
+            };
+            let json = serde_json::to_value(&response).unwrap();
+            assert_eq!(json["quick-unlock"], expected, "(answer {answer:?})");
+            let line = serde_json::to_string(&response).unwrap();
+            assert_eq!(serde_json::from_str::<PromptResponse>(&line).unwrap(), response);
+        }
+        let signed = QuickUnlockAnswer::Signed { signature: Secret::new("c2lnbmVk".into()) };
+        assert!(
+            !format!("{signed:?}").contains("c2lnbmVk"),
+            "(debug of a signature): expected it redacted"
+        );
+    }
+
+    /// `PromptRequest` as the contract had it before `quick-unlock`.
+    #[derive(Debug, Deserialize)]
+    #[serde(rename_all = "kebab-case", deny_unknown_fields)]
+    #[expect(dead_code, reason = "only whether it reads matters")]
+    struct RequestBeforeQuickUnlock {
+        version: u32,
+        id: String,
+        ask: Ask,
+        subject: Subject,
+        action: Action,
+        origin: Origin,
+        #[serde(default)]
+        process: Option<Process>,
+        #[serde(default)]
+        retention: Option<RetentionChoices>,
+        #[serde(default)]
+        burst_seconds: Option<u32>,
+        #[serde(default)]
+        code_source: Option<CodeSource>,
+        timeout_ms: u64,
+    }
+
+    #[test]
+    fn a_prompter_from_before_quick_unlock_refuses_the_field_and_reads_the_rest() {
+        let json = serde_json::to_string(&vault_unlock_with_hello()).unwrap();
+        let error = serde_json::from_str::<RequestBeforeQuickUnlock>(&json).unwrap_err();
+        assert!(
+            error.to_string().contains("unknown field `quick-unlock`"),
+            "(old prompter): expected it to refuse the field | received: {error}"
+        );
+        let without = PromptRequest { quick_unlock: None, ..vault_unlock_with_hello() };
+        let json = serde_json::to_string(&without).unwrap();
+        serde_json::from_str::<RequestBeforeQuickUnlock>(&json).unwrap();
+    }
+
     #[test]
     fn minimal_request_omits_optional_fields() {
         let request = PromptRequest {
@@ -852,6 +1077,7 @@ mod tests {
             secret: Some(Secret::new("correct horse\n\"battery\"".into())),
             retention: Some("8h".into()),
             burst: true,
+            quick_unlock: None,
         };
         let mut stream = Vec::new();
         write_message(&mut stream, &login_request()).unwrap();
@@ -879,6 +1105,7 @@ mod tests {
             secret: None,
             retention: None,
             burst: false,
+            quick_unlock: None,
         };
         assert_eq!(serde_json::to_string(&response).unwrap(), r#"{"id":"1","decision":"deny"}"#);
     }

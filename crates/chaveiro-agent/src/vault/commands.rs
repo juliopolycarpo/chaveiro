@@ -269,6 +269,7 @@ pub(crate) fn unlock(
         process: caller.requester.process.clone(),
         asker: caller.asker(),
         code_source: None,
+        quick_unlock: None,
     };
     // The dialog of a signature may unlock the vault while this request waits behind it:
     // then there is nothing left to ask.

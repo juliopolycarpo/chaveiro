@@ -10,21 +10,28 @@ use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::ptr;
 use std::sync::{Mutex, PoisonError};
 
-use windows_sys::Win32::Foundation::HANDLE;
+use windows_sys::Win32::Foundation::{
+    ERROR_ACCESS_DENIED, ERROR_INVALID_PARAMETER, ERROR_NO_MORE_FILES, HANDLE, INVALID_HANDLE_VALUE,
+};
 use windows_sys::Win32::Security::{
     ACL, GetTokenInformation, SetTokenInformation, TOKEN_ADJUST_DEFAULT, TOKEN_DEFAULT_DACL,
     TOKEN_QUERY, TokenDefaultDacl,
 };
+use windows_sys::Win32::Storage::FileSystem::WRITE_DAC;
 use windows_sys::Win32::System::Diagnostics::Debug::{
     GetErrorMode, SEM_FAILCRITICALERRORS, SEM_NOGPFAULTERRORBOX, SetErrorMode,
+};
+use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+    CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
 };
 use windows_sys::Win32::System::ErrorReporting::{WER_FAULT_REPORTING_FLAG_NOHEAP, WerSetFlags};
 use windows_sys::Win32::System::Memory::{VirtualLock, VirtualUnlock};
 use windows_sys::Win32::System::SystemInformation::{GetSystemInfo, SYSTEM_INFO};
 use windows_sys::Win32::System::Threading::{
-    GetCurrentProcess, GetProcessWorkingSetSize, OpenProcessToken, PROCESS_ALL_ACCESS,
-    PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
-    SetProcessWorkingSetSize, THREAD_ALL_ACCESS,
+    GetCurrentProcess, GetCurrentProcessId, GetProcessIdOfThread, GetProcessWorkingSetSize,
+    OpenProcessToken, OpenThread, PROCESS_ALL_ACCESS, PROCESS_QUERY_LIMITED_INFORMATION,
+    PROCESS_SYNCHRONIZE, PROCESS_TERMINATE, SetProcessWorkingSetSize, THREAD_ALL_ACCESS,
+    THREAD_QUERY_LIMITED_INFORMATION,
 };
 
 use super::{Hardening, HardeningScope, MeasureOutcome};
@@ -189,9 +196,8 @@ pub(super) fn spawn_restricted(request: ChildRequest) -> io::Result<ChildProcess
 /// and hardens itself from `main` (see [`HardeningScope::Leaf`]).
 ///
 /// It is one window: the restricted list goes back as soon as the child exists, and the
-/// threads created meanwhile are swept only after that. The sweep looks at every thread of
-/// the system and takes tens of milliseconds, which the child spends starting instead of
-/// waiting to exist.
+/// threads created meanwhile are swept only after that, so the child starts without
+/// waiting for the sweep.
 pub(super) fn spawn_restricted_after<P>(
     prepare: impl FnOnce() -> io::Result<(ChildRequest, P)>,
 ) -> io::Result<(ChildProcess, P)> {
@@ -377,10 +383,76 @@ fn restricted_sddl() -> io::Result<String> {
 /// WRITE_DAC, the restricted one does not.
 fn restrict_threads(descriptor: &SecurityDescriptor) -> io::Result<()> {
     // `apply` names the call in its error, which keeps the kind but not the system's code.
-    for_each_own_thread(|thread| match descriptor.apply("a thread", thread) {
-        Err(error) if error.kind() == io::ErrorKind::PermissionDenied => Ok(()),
-        applied => applied,
-    })
+    walk_threads_or_fall_back(
+        next_own_thread,
+        // `apply` names the call in its error, which keeps the kind but not the code.
+        |thread: &OwnedHandle| match descriptor.apply("a thread", thread.as_raw_handle()) {
+            Err(error) if error.kind() == io::ErrorKind::PermissionDenied => Ok(()),
+            applied => applied,
+        },
+        || restrict_threads_from_snapshot(descriptor),
+    )
+}
+
+/// Walks threads with `next` (given the thread before, `None` for the first), handing each
+/// to `visit`. When `next` fails with an `NTSTATUS` other than the end of the list, the walk
+/// cannot step past that thread, so `fall_back` sweeps them all the slow way instead: no
+/// thread is left unswept, and the sweep does not fail for it.
+///
+/// `NtGetNextThread` opens each thread with MAXIMUM_ALLOWED, and every list this code sets
+/// grants the owner something, so the walk is not expected to fail; the unelevated tests
+/// see none. The fallback is for what nobody has seen.
+fn walk_threads_or_fall_back<T>(
+    mut next: impl FnMut(Option<&T>) -> Result<Option<T>, i32>,
+    mut visit: impl FnMut(&T) -> io::Result<()>,
+    fall_back: impl FnOnce() -> io::Result<()>,
+) -> io::Result<()> {
+    let mut previous: Option<T> = None;
+    loop {
+        match next(previous.as_ref()) {
+            Ok(Some(thread)) => {
+                visit(&thread)?;
+                previous = Some(thread);
+            }
+            Ok(None) => return Ok(()),
+            Err(_status) => return fall_back(),
+        }
+    }
+}
+
+/// Every thread of this process from a system-wide snapshot, restricted where the user can
+/// still change its list. Slow (tens of milliseconds); only the fallback of the walk.
+fn restrict_threads_from_snapshot(descriptor: &SecurityDescriptor) -> io::Result<()> {
+    // SAFETY: `GetCurrentProcessId` takes no arguments and cannot fail.
+    let process_id = unsafe { GetCurrentProcessId() };
+    for thread_id in thread_ids(process_id)? {
+        // SAFETY: plain values; the result is checked before use.
+        let thread =
+            unsafe { OpenThread(WRITE_DAC | THREAD_QUERY_LIMITED_INFORMATION, 0, thread_id) };
+        if thread.is_null() {
+            let code = io::Error::last_os_error().raw_os_error();
+            // The thread ended after the snapshot, or is restricted already.
+            if code == Some(ERROR_INVALID_PARAMETER as i32)
+                || code == Some(ERROR_ACCESS_DENIED as i32)
+            {
+                continue;
+            }
+            return Err(last_error(&format!("OpenThread({thread_id}, WRITE_DAC)")));
+        }
+        // SAFETY: the call succeeded, so `thread` is an open handle this code owns.
+        let thread = unsafe { OwnedHandle::from_raw_handle(thread) };
+        // SAFETY: `thread` is open with THREAD_QUERY_LIMITED_INFORMATION.
+        let owner = unsafe { GetProcessIdOfThread(thread.as_raw_handle()) };
+        if owner == 0 {
+            return Err(last_error("GetProcessIdOfThread"));
+        }
+        // A thread id freed after the snapshot can already belong to another process.
+        if owner != process_id {
+            continue;
+        }
+        descriptor.apply("a thread", thread.as_raw_handle())?;
+    }
+    Ok(())
 }
 
 /// `NTSTATUS` of `NtGetNextThread` once no thread is left.
@@ -405,36 +477,55 @@ unsafe extern "system" {
     ) -> i32;
 }
 
-/// Calls `visit` with a handle to each thread of this process, opened with the most access
-/// this process has to it.
+/// The thread of this process after `previous` (the first when `None`), opened with the
+/// most access this process has to it; `Ok(None)` after the last one, `Err` with the
+/// `NTSTATUS` when the system refuses.
 ///
 /// It walks this process's own list of threads. A system-wide snapshot of every thread,
 /// as `CreateToolhelp32Snapshot` takes, cost 40 to 50 ms on a busy desktop, at the start
 /// of every dialog; and its thread ids could change hands before they were opened.
-fn for_each_own_thread(mut visit: impl FnMut(HANDLE) -> io::Result<()>) -> io::Result<()> {
-    let mut previous: Option<OwnedHandle> = None;
-    loop {
-        let mut next: HANDLE = ptr::null_mut();
-        let cursor = previous.as_ref().map_or(ptr::null_mut(), AsRawHandle::as_raw_handle);
-        // SAFETY: the process pseudo handle is valid, `cursor` is null or an open thread
-        // handle of this process, and `next` is a writable slot.
-        let status = unsafe {
-            NtGetNextThread(current_process(), cursor, MAXIMUM_ALLOWED, 0, 0, &raw mut next)
-        };
-        if status == STATUS_NO_MORE_ENTRIES {
-            return Ok(());
-        }
-        if status < 0 {
-            return Err(io::Error::other(format!(
-                "(NtGetNextThread): expected a thread or STATUS_NO_MORE_ENTRIES | received: \
-                 NTSTATUS {status:#010x}"
-            )));
-        }
-        // SAFETY: the call succeeded, so `next` is a new handle this code owns.
-        let thread = unsafe { OwnedHandle::from_raw_handle(next) };
-        visit(thread.as_raw_handle())?;
-        previous = Some(thread);
+fn next_own_thread(previous: Option<&OwnedHandle>) -> Result<Option<OwnedHandle>, i32> {
+    let mut next: HANDLE = ptr::null_mut();
+    let cursor = previous.map_or(ptr::null_mut(), AsRawHandle::as_raw_handle);
+    // SAFETY: the process pseudo handle is valid, `cursor` is null or an open thread
+    // handle of this process, and `next` is a writable slot.
+    let status =
+        unsafe { NtGetNextThread(current_process(), cursor, MAXIMUM_ALLOWED, 0, 0, &raw mut next) };
+    if status == STATUS_NO_MORE_ENTRIES {
+        return Ok(None);
     }
+    if status < 0 {
+        return Err(status);
+    }
+    // SAFETY: the call succeeded, so `next` is a new handle this code owns.
+    Ok(Some(unsafe { OwnedHandle::from_raw_handle(next) }))
+}
+
+/// The ids of the threads of process `process_id`, from a system-wide snapshot.
+fn thread_ids(process_id: u32) -> io::Result<Vec<u32>> {
+    // SAFETY: plain values; the result is checked before use.
+    let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0) };
+    if snapshot == INVALID_HANDLE_VALUE {
+        return Err(last_error("CreateToolhelp32Snapshot"));
+    }
+    // SAFETY: the call succeeded, so `snapshot` is an open handle this code owns.
+    let snapshot = unsafe { OwnedHandle::from_raw_handle(snapshot) };
+    let mut entry =
+        THREADENTRY32 { dwSize: size_of::<THREADENTRY32>() as u32, ..THREADENTRY32::default() };
+    let mut ids = Vec::new();
+    // SAFETY: `entry` is writable and its size field is set.
+    let mut more = unsafe { Thread32First(snapshot.as_raw_handle(), &raw mut entry) } != 0;
+    while more {
+        if entry.th32OwnerProcessID == process_id {
+            ids.push(entry.th32ThreadID);
+        }
+        // SAFETY: as above.
+        more = unsafe { Thread32Next(snapshot.as_raw_handle(), &raw mut entry) } != 0;
+    }
+    if io::Error::last_os_error().raw_os_error() != Some(ERROR_NO_MORE_FILES as i32) {
+        return Err(last_error("Thread32Next"));
+    }
+    Ok(ids)
 }
 
 /// Makes `dacl` the token's default list; the system copies it.
@@ -492,12 +583,6 @@ mod tests {
         THREAD_SUSPEND_RESUME,
     };
 
-    use windows_sys::Win32::Foundation::{
-        ERROR_ACCESS_DENIED, ERROR_NO_MORE_FILES, INVALID_HANDLE_VALUE,
-    };
-    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
-        CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
-    };
     use windows_sys::Win32::System::Threading::{GetCurrentProcessId, GetThreadId, OpenThread};
 
     use super::*;
@@ -508,32 +593,6 @@ mod tests {
         hardened_child_role,
     };
 
-    /// The ids of the threads of process `process_id`, from a system-wide snapshot.
-    fn thread_ids(process_id: u32) -> io::Result<Vec<u32>> {
-        // SAFETY: plain values; the result is checked before use.
-        let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0) };
-        if snapshot == INVALID_HANDLE_VALUE {
-            return Err(last_error("CreateToolhelp32Snapshot"));
-        }
-        // SAFETY: the call succeeded, so `snapshot` is an open handle this code owns.
-        let snapshot = unsafe { OwnedHandle::from_raw_handle(snapshot) };
-        let mut entry =
-            THREADENTRY32 { dwSize: size_of::<THREADENTRY32>() as u32, ..THREADENTRY32::default() };
-        let mut ids = Vec::new();
-        // SAFETY: `entry` is writable and its size field is set.
-        let mut more = unsafe { Thread32First(snapshot.as_raw_handle(), &raw mut entry) } != 0;
-        while more {
-            if entry.th32OwnerProcessID == process_id {
-                ids.push(entry.th32ThreadID);
-            }
-            // SAFETY: as above.
-            more = unsafe { Thread32Next(snapshot.as_raw_handle(), &raw mut entry) } != 0;
-        }
-        if io::Error::last_os_error().raw_os_error() != Some(ERROR_NO_MORE_FILES as i32) {
-            return Err(last_error("Thread32Next"));
-        }
-        Ok(ids)
-    }
     use crate::process::ChildStdio;
     use crate::win32::from_wide_nul;
     use crate::win32::{LocalAllocation, wide};
@@ -1551,21 +1610,99 @@ mod tests {
         });
         let helper_id = helper_id.recv().unwrap();
         let mut walked = Vec::new();
-        let walk = for_each_own_thread(|thread| {
-            // SAFETY: `thread` is an open handle to a thread of this unhardened process.
-            walked.push(unsafe { GetThreadId(thread) });
-            Ok(())
-        });
+        let mut fell_back = false;
+        let walk = walk_threads_or_fall_back(
+            next_own_thread,
+            |thread: &OwnedHandle| {
+                // SAFETY: `thread` is an open handle to a thread of this unhardened process.
+                walked.push(unsafe { GetThreadId(thread.as_raw_handle()) });
+                Ok(())
+            },
+            || {
+                fell_back = true;
+                Ok(())
+            },
+        );
         release.send(()).unwrap();
         helper.join().unwrap().unwrap();
 
         walk.unwrap();
+        assert!(!fell_back, "(own threads): expected the walk to finish without the fallback");
         for expected in [current_thread_id(), helper_id] {
             assert!(
                 walked.contains(&expected),
                 "(own threads): expected thread {expected} among them | received: {walked:?}"
             );
         }
+    }
+
+    /// `NTSTATUS` STATUS_ACCESS_DENIED.
+    const FAKE_ACCESS_DENIED: i32 = 0xC000_0022_u32 as i32;
+
+    /// A thread list for the walk: hands out `threads` in order, then fails with
+    /// `failure` if one is given, else reports the end.
+    struct FakeThreadWalk {
+        threads: Vec<u32>,
+        failure: Option<i32>,
+    }
+
+    impl FakeThreadWalk {
+        fn next(&self, previous: Option<&u32>) -> Result<Option<u32>, i32> {
+            let position = previous
+                .map_or(0, |id| self.threads.iter().position(|thread| thread == id).unwrap() + 1);
+            match (self.threads.get(position), self.failure) {
+                (Some(&thread), _) => Ok(Some(thread)),
+                (None, Some(status)) => Err(status),
+                (None, None) => Ok(None),
+            }
+        }
+    }
+
+    #[test]
+    fn a_walk_refused_midway_falls_back_to_the_snapshot_sweep() {
+        let walk = FakeThreadWalk { threads: vec![7, 8], failure: Some(FAKE_ACCESS_DENIED) };
+        let mut visited = Vec::new();
+        let mut fell_back = 0;
+        let result = walk_threads_or_fall_back(
+            |previous| walk.next(previous),
+            |thread: &u32| {
+                visited.push(*thread);
+                Ok(())
+            },
+            || {
+                fell_back += 1;
+                Ok(())
+            },
+        );
+        assert!(result.is_ok(), "(walk refused): expected the fallback's result | {result:?}");
+        assert_eq!(
+            (visited, fell_back),
+            (vec![7, 8], 1),
+            "(walk refused after two threads): expected (threads visited, fallbacks run)"
+        );
+    }
+
+    #[test]
+    fn a_walk_that_reaches_the_end_runs_no_fallback() {
+        let walk = FakeThreadWalk { threads: vec![7, 8], failure: None };
+        let mut fell_back = false;
+        let result = walk_threads_or_fall_back(
+            |previous| walk.next(previous),
+            |_: &u32| Ok(()),
+            || {
+                fell_back = true;
+                Ok(())
+            },
+        );
+        assert!(result.is_ok() && !fell_back, "(whole walk): expected Ok without the fallback");
+    }
+
+    #[test]
+    fn snapshot_sweep_restricts_this_process_threads() {
+        let descriptor =
+            SecurityDescriptor::from_sddl(&format!("D:(A;;{FULL_ACCESS:#x};;;WD)")).unwrap();
+        let swept = restrict_threads_from_snapshot(&descriptor);
+        assert!(swept.is_ok(), "(snapshot sweep, full-access list): expected Ok | {swept:?}");
     }
 
     #[test]

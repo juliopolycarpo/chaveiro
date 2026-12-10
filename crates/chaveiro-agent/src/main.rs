@@ -13,6 +13,7 @@ use chaveiro_agent::arguments::{self, Invocation};
 use chaveiro_agent::daemon::{self, Daemon, Options, StartError, StopReason};
 use chaveiro_agent::{check, diagnostics, hardening};
 use chaveiro_platform::console;
+use chaveiro_platform::memory::{HardeningScope, harden_process};
 use chaveiro_platform::paths::Paths;
 use chaveiro_platform::termination;
 
@@ -46,6 +47,12 @@ fn main() -> ExitCode {
     let config_file = match arguments::parse(std::env::args_os().skip(1)) {
         Ok(Invocation::Run { config_file }) => config_file,
         Ok(Invocation::Check { config_file }) => {
+            // The check reads the key files the configuration names, so what it holds
+            // gets what the prompter and the window get: no dumps, no reach for the
+            // user's other programs. Best effort, as there; `Leaf` because it starts no
+            // programs and makes no pipes. Nothing observable changes, so no test can
+            // tell whether this ran.
+            let _hardening = harden_process(HardeningScope::Leaf);
             console::attach_parent_console();
             return check(config_file);
         }

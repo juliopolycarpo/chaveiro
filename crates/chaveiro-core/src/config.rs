@@ -99,6 +99,12 @@ pub struct VaultConfig {
     pub clipboard_clear: Duration,
     /// How often the vault syncs while unlocked.
     pub sync_interval: Duration,
+    /// How long quick unlock (Windows Hello) keeps working after the master password last
+    /// opened the vault; past it, the master password is needed again.
+    pub quick_unlock_max_age: Duration,
+    /// Whether quick unlock works for the first unlock after the agent starts, as after a
+    /// restart of the computer. When false, that unlock takes the master password.
+    pub quick_unlock_after_restart: bool,
 }
 
 impl VaultConfig {
@@ -109,6 +115,17 @@ impl VaultConfig {
     /// How often an unlocked vault syncs when the configuration does not say.
     pub const DEFAULT_SYNC_INTERVAL: Duration = Duration::from_secs(30 * 60);
     const MIN_SYNC_INTERVAL: Duration = Duration::from_secs(60);
+    /// How long quick unlock works after the master password, when the configuration does
+    /// not say: 14 days.
+    pub const DEFAULT_QUICK_UNLOCK_MAX_AGE: Duration = Duration::from_secs(14 * 24 * 60 * 60);
+    /// The shortest `quick_unlock_max_age`: an hour.
+    pub const MIN_QUICK_UNLOCK_MAX_AGE: Duration = Duration::from_secs(60 * 60);
+    /// The longest `quick_unlock_max_age`: 90 days. Past that the master password would be
+    /// typed so rarely that it is forgotten, and a stolen PIN would open the vault for
+    /// months.
+    pub const MAX_QUICK_UNLOCK_MAX_AGE: Duration = Duration::from_secs(90 * 24 * 60 * 60);
+    /// Whether quick unlock works after a restart, when the configuration does not say.
+    pub const DEFAULT_QUICK_UNLOCK_AFTER_RESTART: bool = true;
 }
 
 /// One `[keys.<name>]` entry.
@@ -257,6 +274,8 @@ struct RawVault {
     cli_gate: Option<String>,
     clipboard_clear: Option<String>,
     sync_interval: Option<String>,
+    quick_unlock_max_age: Option<String>,
+    quick_unlock_after_restart: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -417,6 +436,24 @@ fn validate_vault(raw: RawVault, problems: &mut Problems) -> VaultConfig {
             }
             interval
         });
+    let quick_unlock_max_age = problems
+        .parse("vault.quick_unlock_max_age", raw.quick_unlock_max_age.as_deref(), parse_duration)
+        .map_or(VaultConfig::DEFAULT_QUICK_UNLOCK_MAX_AGE, |age| {
+            let allowed =
+                VaultConfig::MIN_QUICK_UNLOCK_MAX_AGE..=VaultConfig::MAX_QUICK_UNLOCK_MAX_AGE;
+            if allowed.contains(&age) {
+                age
+            } else {
+                problems.add(
+                    "vault.quick_unlock_max_age",
+                    format!(
+                        "expected 1h to 90d | received: {:?}",
+                        raw.quick_unlock_max_age.as_deref().unwrap_or_default()
+                    ),
+                );
+                VaultConfig::DEFAULT_QUICK_UNLOCK_MAX_AGE
+            }
+        });
     VaultConfig {
         server,
         email: raw.email.filter(|email| !email.is_empty()),
@@ -430,6 +467,10 @@ fn validate_vault(raw: RawVault, problems: &mut Problems) -> VaultConfig {
             .parse("vault.clipboard_clear", raw.clipboard_clear.as_deref(), parse_duration)
             .unwrap_or(VaultConfig::DEFAULT_CLIPBOARD_CLEAR),
         sync_interval,
+        quick_unlock_max_age,
+        quick_unlock_after_restart: raw
+            .quick_unlock_after_restart
+            .unwrap_or(VaultConfig::DEFAULT_QUICK_UNLOCK_AFTER_RESTART),
     }
 }
 
@@ -949,6 +990,53 @@ prompt = "tty"
         assert_eq!(
             errors("[vault]\nlock_after = \"never\"\n"),
             ["(vault.server): expected a server URL | received: nothing"]
+        );
+    }
+
+    #[test]
+    fn quick_unlock_settings_default_to_fourteen_days_and_after_a_restart() {
+        let default: Config = "[vault]\nserver = \"https://v\"\n".parse().unwrap();
+        let vault = default.vault.unwrap();
+        assert_eq!(vault.quick_unlock_max_age, Duration::from_secs(14 * 24 * 3600));
+        assert!(vault.quick_unlock_after_restart);
+
+        let set: Config = "[vault]\nserver = \"https://v\"\nquick_unlock_max_age = \"7d\"\n\
+                           quick_unlock_after_restart = false\n"
+            .parse()
+            .unwrap();
+        let vault = set.vault.unwrap();
+        assert_eq!(vault.quick_unlock_max_age, Duration::from_secs(7 * 24 * 3600));
+        assert!(!vault.quick_unlock_after_restart);
+    }
+
+    #[test]
+    fn quick_unlock_max_age_is_an_hour_to_ninety_days() {
+        for (age, accepted) in
+            [("59m", false), ("1h", true), ("90d", true), ("91d", false), ("0s", false)]
+        {
+            let text =
+                format!("[vault]\nserver = \"https://v\"\nquick_unlock_max_age = \"{age}\"\n");
+            match text.parse::<Config>() {
+                Ok(config) => assert!(
+                    accepted,
+                    "(quick_unlock_max_age {age}): expected a refusal | received: {:?}",
+                    config.vault.map(|vault| vault.quick_unlock_max_age)
+                ),
+                Err(errors) => {
+                    assert!(!accepted, "(quick_unlock_max_age {age}): received: {errors}");
+                    assert_eq!(
+                        errors.to_string(),
+                        format!(
+                            "(vault.quick_unlock_max_age): expected 1h to 90d | received: {age:?}"
+                        )
+                    );
+                }
+            }
+        }
+        assert_eq!(
+            errors("[vault]\nserver = \"https://v\"\nquick_unlock_max_age = \"soon\"\n").len(),
+            1,
+            "(quick_unlock_max_age soon): expected one problem"
         );
     }
 

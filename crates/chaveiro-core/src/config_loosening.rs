@@ -16,6 +16,8 @@
 //! | `vault.lock_after`     | it is longer, or `never`                                   |
 //! | `vault.relock_on`      | an event is removed                                        |
 //! | `vault.clipboard_clear`| a copied secret stays longer                               |
+//! | `vault.quick_unlock_max_age` | quick unlock goes on longer without the password     |
+//! | `vault.quick_unlock_after_restart` | it goes from `false` to `true`                 |
 //!
 //! A setting the file leaves out counts at its default, so removing `[vault]` from the
 //! file is read as each of its settings going back to its default.
@@ -95,6 +97,18 @@ pub fn setting_changes(old: &Config, new: &Config) -> Vec<SettingChange> {
         format_duration(new_vault.clipboard_clear),
         new_vault.clipboard_clear > old_vault.clipboard_clear,
     );
+    compare(
+        "vault.quick_unlock_max_age",
+        format_duration(old_vault.quick_unlock_max_age),
+        format_duration(new_vault.quick_unlock_max_age),
+        new_vault.quick_unlock_max_age > old_vault.quick_unlock_max_age,
+    );
+    compare(
+        "vault.quick_unlock_after_restart",
+        old_vault.quick_unlock_after_restart.to_string(),
+        new_vault.quick_unlock_after_restart.to_string(),
+        new_vault.quick_unlock_after_restart && !old_vault.quick_unlock_after_restart,
+    );
     changes
 }
 
@@ -111,6 +125,8 @@ struct VaultSettings {
     lock_after: Option<Duration>,
     relock_on: BTreeSet<RelockEvent>,
     clipboard_clear: Duration,
+    quick_unlock_max_age: Duration,
+    quick_unlock_after_restart: bool,
 }
 
 impl VaultSettings {
@@ -121,12 +137,16 @@ impl VaultSettings {
                 lock_after: Some(VaultConfig::DEFAULT_LOCK_AFTER),
                 relock_on: BTreeSet::new(),
                 clipboard_clear: VaultConfig::DEFAULT_CLIPBOARD_CLEAR,
+                quick_unlock_max_age: VaultConfig::DEFAULT_QUICK_UNLOCK_MAX_AGE,
+                quick_unlock_after_restart: VaultConfig::DEFAULT_QUICK_UNLOCK_AFTER_RESTART,
             },
             |vault| Self {
                 cli_gate: vault.cli_gate,
                 lock_after: vault.lock_after,
                 relock_on: vault.relock_on.clone(),
                 clipboard_clear: vault.clipboard_clear,
+                quick_unlock_max_age: vault.quick_unlock_max_age,
+                quick_unlock_after_restart: vault.quick_unlock_after_restart,
             },
         )
     }
@@ -177,6 +197,30 @@ mod tests {
                 "clipboard_clear = \"5m\"\n",
                 true,
             ),
+            (
+                "vault.quick_unlock_max_age",
+                "quick_unlock_max_age = \"14d\"\n",
+                "quick_unlock_max_age = \"30d\"\n",
+                true,
+            ),
+            (
+                "vault.quick_unlock_max_age",
+                "quick_unlock_max_age = \"14d\"\n",
+                "quick_unlock_max_age = \"1d\"\n",
+                false,
+            ),
+            (
+                "vault.quick_unlock_after_restart",
+                "quick_unlock_after_restart = false\n",
+                "quick_unlock_after_restart = true\n",
+                true,
+            ),
+            (
+                "vault.quick_unlock_after_restart",
+                "quick_unlock_after_restart = true\n",
+                "quick_unlock_after_restart = false\n",
+                false,
+            ),
         ];
         for (setting, old, new, loosens) in rows {
             // Agent settings are whole files; vault ones go under one [vault] table.
@@ -203,6 +247,12 @@ mod tests {
             ]
         );
         assert_eq!(changes(VAULT, ""), []);
+        // Turning it back on by leaving the setting out is a loosening too.
+        let off = format!("{VAULT}quick_unlock_after_restart = false\n");
+        assert_eq!(
+            changes(&off, VAULT),
+            [("vault.quick_unlock_after_restart", "false".to_owned(), "true".to_owned(), true)]
+        );
     }
 
     #[test]

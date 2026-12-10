@@ -7,6 +7,7 @@
 //! or none, records nothing. Standard error carries no answer, so the daemon's exchange
 //! with the dialog is the same either way.
 
+use std::io::Write;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// The variable that turns the timings on.
@@ -60,6 +61,13 @@ impl Timings {
         parts.push(span("total", self.process_start.unwrap_or(self.started), previous));
         format!("chaveiro-prompt timings: {}", parts.join(", "))
     }
+
+    /// Writes [`Timings::report`] as one line to `out`. A failed write is ignored: the
+    /// dialog shares the agent's standard error, which may be closed, and timings must
+    /// never end a dialog.
+    pub fn write_report(&self, out: &mut impl Write) {
+        let _ = writeln!(out, "{}", self.report());
+    }
 }
 
 /// How long ago a process created at `created`, a Windows `FILETIME` (100 ns units since
@@ -95,6 +103,36 @@ mod tests {
             None,
             "(created 2 s after now): expected no age"
         );
+    }
+
+    /// A standard error that is closed: every write fails.
+    struct ClosedStderr;
+
+    impl Write for ClosedStderr {
+        fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+            Err(std::io::Error::from(std::io::ErrorKind::BrokenPipe))
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Err(std::io::Error::from(std::io::ErrorKind::BrokenPipe))
+        }
+    }
+
+    #[test]
+    fn report_is_written_as_one_line_and_a_closed_stream_is_ignored() {
+        let start = Instant::now();
+        let mut timings = Timings::from_env_value(Some("1"), start).unwrap();
+        timings.mark("show", start + Duration::from_millis(3));
+
+        let mut written = Vec::new();
+        timings.write_report(&mut written);
+        assert_eq!(
+            String::from_utf8(written).unwrap(),
+            format!("{}\n", timings.report()),
+            "(written report): expected the report and one newline"
+        );
+        // Must return, not panic.
+        timings.write_report(&mut ClosedStderr);
     }
 
     #[test]

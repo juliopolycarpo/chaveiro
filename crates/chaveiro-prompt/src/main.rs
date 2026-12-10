@@ -225,7 +225,7 @@ fn ask(request_file: Option<&Path>) -> Result<(), String> {
         move || {
             if let Some(mut timings) = timings {
                 timings.mark("first turn", Instant::now());
-                eprintln!("{}", timings.report());
+                timings.write_report(&mut io::stderr());
             }
             dialog.grace().restart(Instant::now());
             dialog.show_hold(&hold_timer);
@@ -354,6 +354,7 @@ fn show_view(window: &PromptWindow, prompt_view: &PromptView) {
     // Until the window is shown nobody knows whether the list scrolls; see `ask`.
     window.set_keys_hint(prompt_view.keyboard_hint(false).into());
     window.set_hold_hint(view::HOLD_HINT.into());
+    window.set_key_hold_hint(view::KEY_HOLD_HINT.into());
 }
 
 /// Reads the daemon's verdicts on a thread of their own and hands each to the window.

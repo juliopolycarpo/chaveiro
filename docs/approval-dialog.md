@@ -39,7 +39,8 @@ fingerprint.
   were already pressing or a click aimed at the window below does not answer it. That is
   the approving button, the burst button, `Enter` on either, and `Enter` in the password
   field. The approving buttons look disabled until the hold ends, and the line under them
-  says why: "Held for a moment, so a stray key or click can't answer". Deny, Cancel and
+  says why: "Held for a moment, so a stray key or click can't answer" (or "Keys held …"
+  when only keys are, as below). Deny, Cancel and
   `Esc` work at once, and typing in the password field is never held: what you type
   stays, and only the `Enter` that submits it is dropped, so press it again. A key held
   down since before the dialog opened is not read as repeated `Enter` presses either.

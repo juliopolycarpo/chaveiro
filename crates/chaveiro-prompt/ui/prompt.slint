@@ -197,6 +197,8 @@ export component PromptWindow inherits Window {
     // back, why the buttons do not answer yet.
     in property <string> keys-hint;
     in property <string> hold-hint;
+    // The same while only keys are held: a click answers then.
+    in property <string> key-hold-hint;
 
     // Approve, with the typed secret (empty when none was asked) and whether the user
     // chose the burst allowance.
@@ -228,6 +230,8 @@ export component PromptWindow inherits Window {
     out property <length> controls-bottom: keys-line.absolute-position.y + keys-line.height;
     // True when the line under the buttons shows its whole text, without an ellipsis.
     out property <bool> keys-line-fits: keys-line.preferred-width <= keys-line.width;
+    // What that line shows now, for the tests.
+    out property <string> keys-line-text: keys-line.text;
 
     // Moves the keyboard from the approve button, where it starts, to the deny button.
     public function focus-deny() {
@@ -548,7 +552,7 @@ export component PromptWindow inherits Window {
                 // One line, always laid out, so the window does not move when the text
                 // changes as the hold ends.
                 keys-line := Text {
-                    text: root.armed && root.keys-armed ? root.keys-hint : root.hold-hint;
+                    text: !root.armed ? root.hold-hint : !root.keys-armed ? root.key-hold-hint : root.keys-hint;
                     color: Theme.muted;
                     font-size: Theme.secondary;
                     horizontal-alignment: right;

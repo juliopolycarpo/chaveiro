@@ -131,6 +131,10 @@ impl PromptView {
 /// [`crate::grace`].
 pub const HOLD_HINT: &str = "Held for a moment, so a stray key or click can\u{2019}t answer";
 
+/// What it says while only keys are held, after the window is activated again or while
+/// someone is typing: a click answers at once then.
+pub const KEY_HOLD_HINT: &str = "Keys held for a moment, so a stray key can\u{2019}t answer";
+
 /// The tallest the dialog may be, in logical pixels, when the system does not say how much
 /// room the screen has. It fits a 1366 x 768 screen with a taskbar.
 pub const FALLBACK_HEIGHT_LIMIT: f32 = 640.0;

@@ -60,7 +60,8 @@ fn render_request(
             return vec![format!("{place}: expected the window to open | received: {error}")];
         }
     };
-    dress(&window, &view::describe(&request), height_limit);
+    let prompt_view = view::describe(&request);
+    dress(&window, &prompt_view, height_limit);
     if let Err(error) = window.show() {
         return vec![format!("{place}: expected the window shown | received: {error}")];
     }
@@ -68,7 +69,7 @@ fn render_request(
     let (width, height) =
         (whole_pixels(window.get_natural_width()), whole_pixels(window.get_natural_height()));
     let place = format!("(request {name}, limit {height_limit} px, {width} x {height} px)");
-    let mut failures = controls_in_view(&window, &place);
+    let mut failures = controls_in_view(&window, &prompt_view, &place);
     if name == LONG_LIST_REQUEST && !window.get_list_overflows() {
         failures.push(format!(
             "{place}: expected its list to scroll, so a list that gives way is covered | \
@@ -88,14 +89,28 @@ fn render_request(
     failures
 }
 
-/// Checks that the buttons and the line under them end inside the window, and that the
-/// line shows its whole text, both during the hold and after it. A long list must give way
-/// to them (issue 17).
-fn controls_in_view(window: &PromptWindow, place: &str) -> Vec<String> {
+/// Checks the line under the buttons in each state of the hold and with each keys hint
+/// (where the keyboard starts on a button, and on the list): it says the right thing,
+/// ends inside the window and shows its whole text. A long list must give way to it
+/// (issue 17).
+fn controls_in_view(window: &PromptWindow, prompt_view: &PromptView, place: &str) -> Vec<String> {
     let mut failures = Vec::new();
-    for (moment, armed) in [("during the hold", false), ("after the hold", true)] {
+    let states = [
+        ("during the hold", false, false, view::HOLD_HINT.to_owned(), false),
+        ("with only keys held", true, false, view::KEY_HOLD_HINT.to_owned(), false),
+        ("after the hold", true, true, prompt_view.keyboard_hint(false), false),
+        ("after the hold, on the list", true, true, prompt_view.keyboard_hint(true), true),
+    ];
+    for (moment, armed, keys_armed, expected, on_list) in states {
+        window.set_keys_hint(prompt_view.keyboard_hint(on_list).into());
         window.set_armed(armed);
-        window.set_keys_armed(armed);
+        window.set_keys_armed(keys_armed);
+        let shown = window.get_keys_line_text();
+        if shown != expected {
+            failures.push(format!(
+                "{place} {moment}: expected the line to read {expected:?} | received: {shown:?}"
+            ));
+        }
         let (bottom, height) = (window.get_controls_bottom(), window.get_natural_height());
         if bottom > height + 0.5 {
             failures.push(format!(
@@ -106,12 +121,12 @@ fn controls_in_view(window: &PromptWindow, place: &str) -> Vec<String> {
         if !window.get_keys_line_fits() {
             failures.push(format!(
                 "{place} {moment}: expected the line under the buttons whole | received: \
-                 {:?} cut short",
-                if armed { window.get_keys_hint() } else { window.get_hold_hint() }
+                 {shown:?} cut short"
             ));
         }
     }
     // As the window shows it: held, from the first frame.
+    window.set_keys_hint(prompt_view.keyboard_hint(false).into());
     window.set_armed(false);
     window.set_keys_armed(false);
     failures

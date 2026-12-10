@@ -46,7 +46,7 @@ pub fn is_typed_text(key: &str) -> bool {
 /// What the user did, as far as the hold is concerned.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Input {
-    /// A click on a button that answers yes: Allow, the burst allowance, Save or Load.
+    /// A click on a button that answers yes: the approving button or the burst allowance.
     ApproveByClick,
     /// A key that answers yes: Enter on one of those buttons, or Enter in the password field.
     ApproveByKey,

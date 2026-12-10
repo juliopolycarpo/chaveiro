@@ -718,20 +718,20 @@ pub fn ssh_setup(style: Style, agent: &Endpoint) -> String {
         "{}\n\n    Host *\n        IdentityAgent {identity_agent}\n\n",
         style.paint(Tone::Strong, "Add to ~/.ssh/config, above any other Host block:"),
     );
+    // `ssh-add` and every program built on its library read SSH_AUTH_SOCK alone: for
+    // them IdentityAgent does not exist, and `ssh-add -l` lists another agent's keys.
+    let environment = style.paint(
+        Tone::Strong,
+        "ssh-add and other programs that only read the environment ignore IdentityAgent. For them:",
+    );
     match agent {
         Endpoint::UnixSocket(path) => {
-            let _ = write!(
-                out,
-                "{}\n\n    export SSH_AUTH_SOCK={}\n",
-                style.paint(Tone::Strong, "Or, for programs that only read the environment:"),
-                path.display(),
-            );
+            let _ = write!(out, "{environment}\n\n    export SSH_AUTH_SOCK={}\n", path.display());
         }
         Endpoint::NamedPipe(name) => {
             let _ = write!(
                 out,
-                "{}\n\n    setx SSH_AUTH_SOCK \\\\.\\pipe\\{name}\n\n{}\n\n    git config --global core.sshCommand C:/Windows/System32/OpenSSH/ssh.exe\n    git config --global gpg.ssh.program C:/Windows/System32/OpenSSH/ssh-keygen.exe\n",
-                style.paint(Tone::Strong, "Or, for programs that only read the environment:"),
+                "{environment}\n\n    setx SSH_AUTH_SOCK \\\\.\\pipe\\{name}\n\nsetx only reaches terminals opened after it: open a new one.\n\n{}\n\n    git config --global core.sshCommand C:/Windows/System32/OpenSSH/ssh.exe\n    git config --global gpg.ssh.program C:/Windows/System32/OpenSSH/ssh-keygen.exe\n",
                 // Two settings: git signs commits with ssh-keygen, which the first one
                 // does not cover.
                 style.paint(
@@ -741,7 +741,15 @@ pub fn ssh_setup(style: Style, agent: &Endpoint) -> String {
             );
         }
     }
-    out.push_str("\nThen `ssh-add -l` lists the keys the agent serves.\n");
+    // `user.signingkey` takes the public key itself, which `ssh-keygen -Y sign` hands to
+    // the agent. The key is the user's to pick, so the command that lists them is named
+    // instead of one filled in: this command needs no agent to run.
+    let _ = write!(
+        out,
+        "\n{}\n\n    git config --global gpg.format ssh\n    git config --global user.signingkey \"key::ssh-ed25519 AAAA...\"\n\nwith one line of `chaveiro ssh keys --public` instead of the example. `git commit -S` then signs with the agent.\n",
+        style.paint(Tone::Strong, "To sign git commits with a key the agent serves:"),
+    );
+    out.push_str("\nThen, with SSH_AUTH_SOCK set, `ssh-add -l` lists the keys the agent serves.\n");
     out
 }
 
@@ -1535,7 +1543,8 @@ mod tests {
             text.contains("    export SSH_AUTH_SOCK=/run/user/1000/chaveiro/agent.sock\n"),
             "{text}"
         );
-        assert!(!text.contains("git config"), "{text}");
+        // The Windows-only settings are not for a system whose git reaches a socket.
+        assert!(!text.contains("core.sshCommand") && !text.contains("gpg.ssh.program"), "{text}");
 
         let pipe = Endpoint::NamedPipe("chaveiro-ana-agent".into());
         let text = ssh_setup(Style::PLAIN, &pipe);
@@ -1546,6 +1555,53 @@ mod tests {
             "{text}"
         );
         assert!(text.contains("git config --global core.sshCommand"), "{text}");
+    }
+
+    #[test]
+    fn setup_says_ssh_add_reads_only_the_environment() {
+        for agent in [
+            Endpoint::UnixSocket(PathBuf::from("/run/user/1000/chaveiro/agent.sock")),
+            Endpoint::NamedPipe("chaveiro-ana-agent".into()),
+        ] {
+            let text = ssh_setup(Style::PLAIN, &agent);
+            assert!(
+                text.contains(
+                    "ssh-add and other programs that only read the environment ignore IdentityAgent. For them:\n"
+                ),
+                "(environment paragraph): expected it to name ssh-add and IdentityAgent | received:\n{text}"
+            );
+            assert!(
+                text.ends_with(
+                    "Then, with SSH_AUTH_SOCK set, `ssh-add -l` lists the keys the agent serves.\n"
+                ),
+                "(last line): expected the check to need SSH_AUTH_SOCK | received:\n{text}"
+            );
+        }
+        let pipe = ssh_setup(Style::PLAIN, &Endpoint::NamedPipe("p".into()));
+        assert!(
+            pipe.contains("setx only reaches terminals opened after it: open a new one.\n"),
+            "(setx): expected the new-terminal note | received:\n{pipe}"
+        );
+    }
+
+    #[test]
+    fn setup_gives_the_git_settings_to_sign_commits_with_the_agent() {
+        for agent in [
+            Endpoint::UnixSocket(PathBuf::from("/run/user/1000/chaveiro/agent.sock")),
+            Endpoint::NamedPipe("chaveiro-ana-agent".into()),
+        ] {
+            let text = ssh_setup(Style::PLAIN, &agent);
+            for line in [
+                "    git config --global gpg.format ssh\n",
+                "    git config --global user.signingkey \"key::ssh-ed25519 AAAA...\"\n",
+            ] {
+                assert!(text.contains(line), "expected {line:?} | received:\n{text}");
+            }
+            assert!(
+                text.contains("with one line of `chaveiro ssh keys --public`"),
+                "(signing key): expected where the key comes from | received:\n{text}"
+            );
+        }
     }
 
     #[test]

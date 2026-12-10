@@ -14,7 +14,7 @@ use chaveiro::render::{self, Style};
 use chaveiro::terminal_prompt::TerminalPrompter;
 use chaveiro::{autostart, force_stop, run};
 use chaveiro_platform::ipc::Stream;
-use chaveiro_platform::paths::Paths;
+use chaveiro_platform::paths::{Paths, System};
 use chaveiro_platform::terminal::{self, ControllingTerminal};
 use chaveiro_platform::termination::on_termination;
 use chaveiro_proto::{
@@ -193,9 +193,18 @@ fn main() -> ExitCode {
             if command == Command::Stop {
                 return print("The agent is not running.\n");
             }
+            let system = System::current();
+            let variable = render::endpoint_variable(system);
+            let in_this_shell = std::env::var(variable).ok().filter(|value| !value.is_empty());
             eprintln!(
-                "chaveiro: the agent is not running (nothing listens on {}).\nStart it with `chaveiro-agent`.",
-                paths.control
+                "chaveiro: {}",
+                render::agent_not_running(
+                    system,
+                    &paths.control,
+                    // The agent's own file name: `chaveiro-agent` writes it in the state directory.
+                    &paths.state_dir.join("agent.log"),
+                    in_this_shell.as_deref().map(|value| (variable, value)),
+                )
             );
             return ExitCode::from(EXIT_NOT_RUNNING);
         }

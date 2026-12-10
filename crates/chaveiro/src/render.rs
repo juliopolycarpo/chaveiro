@@ -11,7 +11,7 @@ use std::time::UNIX_EPOCH;
 
 use chaveiro_platform::autostart::AutostartState;
 use chaveiro_platform::local_time::UtcOffsets;
-use chaveiro_platform::paths::Endpoint;
+use chaveiro_platform::paths::{Endpoint, System};
 use chaveiro_proto::{
     AuditAction, AuditOutcome, AuditRecord, DaemonStatus, Problem, SHORT_ITEM_ID_LENGTH, SshKey,
     SshKeyState, VaultItem, VaultItemType, VaultLoginMethod, VaultSshKeyCreated, VaultState,
@@ -646,6 +646,51 @@ pub fn autostart_disabled(was_registered: bool) -> String {
     } else {
         "The agent did not start at login; nothing changed.\n".to_owned()
     }
+}
+
+/// The variable that moves the agent's endpoints on `system`: the pipe prefix on Windows,
+/// the runtime directory elsewhere.
+#[must_use]
+pub const fn endpoint_variable(system: System) -> &'static str {
+    match system {
+        System::Windows => "CHAVEIRO_PIPE_PREFIX",
+        System::Linux | System::MacOs => "CHAVEIRO_RUNTIME_DIR",
+    }
+}
+
+/// What a command says when nothing listens on `control`: how to start the agent, where
+/// it wrote why it stopped, and how to check its configuration without starting it.
+/// `endpoint_override` is the name and value of [`endpoint_variable`] when this shell
+/// sets it, which moves the endpoint this command looks at away from the default one.
+#[must_use]
+pub fn agent_not_running(
+    system: System,
+    control: &Endpoint,
+    log_file: &Path,
+    endpoint_override: Option<(&str, &str)>,
+) -> String {
+    let mut out = format!("the agent is not running (nothing listens on {control}).\n");
+    out.push_str("Start it with `chaveiro-agent`");
+    if system == System::Linux {
+        out.push_str(
+            ", or with `systemctl --user start chaveiro-agent` once `chaveiro autostart enable` \
+             has installed its service",
+        );
+    }
+    out.push_str(".\n");
+    let _ = write!(out, "If it stops at once, its errors are in {}", log_file.display());
+    if system == System::Linux {
+        out.push_str(" and in `journalctl --user -u chaveiro-agent`");
+    }
+    out.push_str(". `chaveiro-agent --check` validates the configuration without starting it.");
+    if let Some((name, value)) = endpoint_override {
+        let _ = write!(
+            out,
+            "\n{name} is set in this shell ({value}), so this looked for the agent started with \
+             it. Unset it to reach an agent started without."
+        );
+    }
+    out
 }
 
 /// `chaveiro ssh setup`: how to point `ssh` at `agent`.
@@ -1393,6 +1438,60 @@ mod tests {
             reloaded(Style::PLAIN, 0, &[problem]),
             "Configuration reloaded: no keys served.\n\nproblems\n  old  not found\n"
         );
+    }
+
+    #[test]
+    fn a_missing_agent_on_linux_names_systemd_the_journal_and_the_log_file() {
+        let control = Endpoint::UnixSocket(PathBuf::from("/run/user/1000/chaveiro/control.sock"));
+        let log = Path::new("/home/ana/.local/state/chaveiro/agent.log");
+        assert_eq!(
+            agent_not_running(System::Linux, &control, log, None),
+            "the agent is not running (nothing listens on /run/user/1000/chaveiro/control.sock).\n\
+             Start it with `chaveiro-agent`, or with `systemctl --user start chaveiro-agent` once \
+             `chaveiro autostart enable` has installed its service.\n\
+             If it stops at once, its errors are in /home/ana/.local/state/chaveiro/agent.log and \
+             in `journalctl --user -u chaveiro-agent`. `chaveiro-agent --check` validates the \
+             configuration without starting it."
+        );
+    }
+
+    #[test]
+    fn a_missing_agent_on_windows_and_macos_names_the_log_file_and_no_systemd() {
+        let pipe = Endpoint::NamedPipe("chaveiro-ana-control".into());
+        let log = Path::new("C:/Users/ana/AppData/Local/chaveiro/agent.log");
+        let text = agent_not_running(System::Windows, &pipe, log, None);
+        assert_eq!(
+            text,
+            "the agent is not running (nothing listens on \\\\.\\pipe\\chaveiro-ana-control).\n\
+             Start it with `chaveiro-agent`.\n\
+             If it stops at once, its errors are in C:/Users/ana/AppData/Local/chaveiro/agent.log. \
+             `chaveiro-agent --check` validates the configuration without starting it."
+        );
+        let socket = Endpoint::UnixSocket(PathBuf::from("/Users/ana/.chaveiro/control.sock"));
+        let text = agent_not_running(System::MacOs, &socket, Path::new("/log/agent.log"), None);
+        assert!(!text.contains("systemctl") && !text.contains("journalctl"), "{text}");
+        assert!(text.contains("errors are in /log/agent.log."), "{text}");
+    }
+
+    #[test]
+    fn a_missing_agent_names_an_endpoint_variable_set_in_this_shell() {
+        let pipe = Endpoint::NamedPipe("sandbox-control".into());
+        let text = agent_not_running(
+            System::Windows,
+            &pipe,
+            Path::new("agent.log"),
+            Some(("CHAVEIRO_PIPE_PREFIX", "sandbox")),
+        );
+        assert!(
+            text.ends_with(
+                "\nCHAVEIRO_PIPE_PREFIX is set in this shell (sandbox), so this looked for the \
+                 agent started with it. Unset it to reach an agent started without."
+            ),
+            "{text}"
+        );
+        assert_eq!(endpoint_variable(System::Windows), "CHAVEIRO_PIPE_PREFIX");
+        assert_eq!(endpoint_variable(System::Linux), "CHAVEIRO_RUNTIME_DIR");
+        assert_eq!(endpoint_variable(System::MacOs), "CHAVEIRO_RUNTIME_DIR");
     }
 
     #[test]

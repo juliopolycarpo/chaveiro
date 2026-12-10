@@ -26,6 +26,12 @@ inherited a recycled PID.
   session) checked against the pin, and fails once the peer has exited.
 - `ProcessInfo::ancestors` walks the parent chain, stopping at a "parent" that started after
   its child, which is how a reused parent PID shows up on Windows.
+- `ProcessInfo::working_directory` reads the process's current directory when you ask for
+  it (`/proc/<pid>/cwd`, `proc_pidinfo`, the process parameters on Windows) and fails with
+  `NotFound` when the start time no longer matches. The process sets its own directory, so
+  the answer is a hint for display, not something to base a decision on. On Windows it
+  opens the process with `PROCESS_QUERY_INFORMATION | PROCESS_VM_READ`, which
+  `ProcessInfo` itself does not need, and it refuses 32-bit processes on 64-bit Windows.
 
 ```rust
 use chaveiro_peercred::Peer;

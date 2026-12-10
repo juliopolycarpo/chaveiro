@@ -34,8 +34,9 @@
 //!
 //! [`Peer::process`] returns a [`ProcessInfo`] snapshot only after checking it against the
 //! pinned identity, and fails once the peer has exited. [`ProcessInfo::ancestors`] walks the
-//! parent chain for process-tree policies. Other platforms compile, and every call there
-//! returns [`std::io::ErrorKind::Unsupported`].
+//! parent chain for process-tree policies, and [`ProcessInfo::working_directory`] reads where
+//! a process is working, on request. Other platforms compile, and every call there returns
+//! [`std::io::ErrorKind::Unsupported`].
 //!
 //! ```
 //! # #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -230,6 +231,48 @@ impl ProcessInfo {
         sys::describe(process_id)
     }
 
+    /// The directory this process is working in now.
+    ///
+    /// Read on demand rather than stored in [`ProcessInfo`]: most callers never need it, and
+    /// Windows needs a stronger process handle for it than for the rest. The process's own
+    /// `chdir` moves it at any time and can point it anywhere, so treat it as a hint about
+    /// what the process is doing, never as a fact about where it was started or what it may
+    /// touch.
+    ///
+    /// The directory is read only if the process holding the PID still started at
+    /// [`ProcessInfo::start_time`], both before and after the read, so a recycled PID is
+    /// never described.
+    ///
+    /// - Linux: the target of `/proc/<pid>/cwd`. A directory that was removed keeps the
+    ///   kernel's ` (deleted)` suffix.
+    /// - macOS: `proc_pidinfo(PROC_PIDVNODEPATHINFO)`.
+    /// - Windows: `CurrentDirectory` in the process's PEB, read with `ReadProcessMemory`. This
+    ///   opens the process with `PROCESS_QUERY_INFORMATION | PROCESS_VM_READ`, which
+    ///   [`Peer`] and [`ProcessInfo::of`] do not need, so a process that refuses those rights
+    ///   (a protected one) is described without it. A 32-bit process on 64-bit Windows keeps
+    ///   its directory in a second PEB and is refused with [`io::ErrorKind::Unsupported`].
+    ///
+    /// # Errors
+    ///
+    /// Fails with [`io::ErrorKind::InvalidInput`] when this snapshot has no start time to
+    /// check against, with [`io::ErrorKind::NotFound`] when the process has exited or its PID
+    /// belongs to another process, with the underlying error when the system refuses (another
+    /// user's process, a protected one), and with [`io::ErrorKind::Unsupported`] on platforms
+    /// other than Linux, macOS and Windows.
+    pub fn working_directory(&self) -> io::Result<PathBuf> {
+        let Some(start_time) = self.start_time else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "(working directory): expected PID {} to have a start time, to tell it from \
+                     a reused PID | received: none",
+                    self.process_id
+                ),
+            ));
+        };
+        sys::working_directory(self.process_id, start_time)
+    }
+
     /// Parent, grandparent, and so on, nearest first, at most `limit` entries.
     ///
     /// Stops before PID 0 and 1, at a process that cannot be read, and at a "parent" that
@@ -296,6 +339,71 @@ mod live_tests {
             info.command_line.as_ref().is_some_and(|arguments| !arguments.is_empty()),
             "expected a non-empty command line | received: {info:?}"
         );
+    }
+
+    /// Whether two paths name the same directory, whatever the spelling: the system may
+    /// return a long form, a symlink target or another case than `current_dir`.
+    fn same_directory(left: &std::path::Path, right: &std::path::Path) -> bool {
+        match (left.canonicalize(), right.canonicalize()) {
+            (Ok(left), Ok(right)) => left == right,
+            _ => false,
+        }
+    }
+
+    #[test]
+    fn working_directory_of_this_process_is_its_current_directory() {
+        let info = ProcessInfo::of(std::process::id()).unwrap();
+        let read = info.working_directory().unwrap();
+        let expected = std::env::current_dir().unwrap();
+        assert!(
+            same_directory(&read, &expected),
+            "(working directory): expected {} | received: {}",
+            expected.display(),
+            read.display()
+        );
+    }
+
+    #[test]
+    fn working_directory_of_a_child_is_the_directory_it_was_started_in() {
+        const THIS_TEST: &str =
+            "live_tests::working_directory_of_a_child_is_the_directory_it_was_started_in";
+        if test_support::child_target().is_some() {
+            test_support::hold_connection_until_stdin_closes();
+            return;
+        }
+        let scratch = std::env::temp_dir().join(test_support::unique_name("cwd"));
+        std::fs::create_dir_all(&scratch).unwrap();
+        let mut child = test_support::ConnectedChild::spawn_in(THIS_TEST, "unused", &scratch);
+        let read = ProcessInfo::of(child.id()).and_then(|info| info.working_directory());
+        let matches = read.as_ref().is_ok_and(|read| same_directory(read, &scratch));
+        // The child holds its directory open: end it before removing the directory.
+        child.kill_and_reap();
+        std::fs::remove_dir_all(&scratch).unwrap();
+        assert!(
+            matches,
+            "(working directory): expected {} | received: {read:?}",
+            scratch.display()
+        );
+    }
+
+    #[test]
+    fn working_directory_needs_a_start_time_to_rule_out_a_reused_pid() {
+        let info = ProcessInfo { start_time: None, ..ProcessInfo::of(std::process::id()).unwrap() };
+        let error = info.working_directory().unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput, "received: {error}");
+        assert!(
+            error.to_string().contains(&format!("PID {}", std::process::id())),
+            "expected the PID in the message | received: {error}"
+        );
+    }
+
+    #[test]
+    fn working_directory_of_another_process_with_the_same_pid_is_refused() {
+        // The PID is this process's, the start time is not: the PID looks reused.
+        let real = ProcessInfo::of(std::process::id()).unwrap();
+        let reused = ProcessInfo { start_time: real.start_time.map(|time| time + 1), ..real };
+        let error = reused.working_directory().unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::NotFound, "received: {error}");
     }
 
     #[test]

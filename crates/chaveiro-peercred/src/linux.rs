@@ -9,6 +9,7 @@ use std::fs;
 use std::io;
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
 use std::os::unix::net::UnixStream;
+use std::path::PathBuf;
 
 use crate::proc_stat::{self, ProcStat};
 use crate::{Peer, PinStrength, ProcessInfo};
@@ -158,6 +159,38 @@ pub(crate) fn describe(process_id: u32) -> io::Result<ProcessInfo> {
         process_group_id: Some(stat.process_group_id),
         session_id: Some(stat.session_id),
     })
+}
+
+/// The target of `/proc/<pid>/cwd`, if the PID still belongs to the process that started at
+/// `start_time` before and after the read.
+pub(crate) fn working_directory(process_id: u32, start_time: u64) -> io::Result<PathBuf> {
+    let reused = |found: u64| {
+        io::Error::new(
+            io::ErrorKind::NotFound,
+            format!(
+                "(working directory): expected PID {process_id} started at tick {start_time} | \
+                 received: a process started at tick {found} (the PID was reused)"
+            ),
+        )
+    };
+    let before = read_stat(process_id)?;
+    if before.start_time != start_time {
+        return Err(reused(before.start_time));
+    }
+    let path = format!("/proc/{process_id}/cwd");
+    let directory = fs::read_link(&path).map_err(|error| {
+        io::Error::new(
+            error.kind(),
+            format!("(working directory): expected the target of {path} | received: {error}"),
+        )
+    })?;
+    // The link was read between the two stats: the same start time on both sides means the
+    // PID did not change hands in between.
+    let after = read_stat(process_id)?;
+    if after.start_time != start_time {
+        return Err(reused(after.start_time));
+    }
+    Ok(directory)
 }
 
 fn read_stat(process_id: u32) -> io::Result<ProcStat> {
@@ -411,6 +444,40 @@ mod tests {
         assert!(
             error.to_string().starts_with("(SO_PEERPIDFD): expected a pidfd or ENOPROTOOPT"),
             "received: {error}"
+        );
+    }
+
+    #[test]
+    fn working_directory_of_this_process_is_read_from_proc_at_its_start_time() {
+        let process_id = std::process::id();
+        let start_time = read_stat(process_id).unwrap().start_time;
+        let read = working_directory(process_id, start_time).unwrap();
+        assert_eq!(read, std::env::current_dir().unwrap(), "(working directory)");
+        let error = working_directory(process_id, start_time + 1).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::NotFound, "received: {error}");
+        assert!(error.to_string().contains("(the PID was reused)"), "received: {error}");
+    }
+
+    #[test]
+    fn working_directory_that_was_removed_keeps_the_kernels_deleted_suffix() {
+        const THIS_TEST: &str =
+            "linux::tests::working_directory_that_was_removed_keeps_the_kernels_deleted_suffix";
+        if test_support::child_target().is_some() {
+            test_support::hold_connection_until_stdin_closes();
+            return;
+        }
+        let scratch = std::env::temp_dir().join(test_support::unique_name("deleted-cwd"));
+        fs::create_dir_all(&scratch).unwrap();
+        let mut child = ConnectedChild::spawn_in(THIS_TEST, "unused", &scratch);
+        fs::remove_dir(&scratch).unwrap();
+        let start_time = read_stat(child.id()).unwrap().start_time;
+        let read = working_directory(child.id(), start_time);
+        child.kill_and_reap();
+        let read = read.unwrap();
+        assert!(
+            read.to_string_lossy().ends_with(" (deleted)"),
+            "(working directory): expected the ` (deleted)` suffix | received: {}",
+            read.display()
         );
     }
 

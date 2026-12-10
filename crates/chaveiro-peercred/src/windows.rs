@@ -12,16 +12,19 @@ use std::path::PathBuf;
 
 use windows_sys::Wdk::System::Threading::{
     NtQueryInformationProcess, ProcessBasicInformation, ProcessCommandLineInformation,
+    ProcessWow64Information,
 };
 use windows_sys::Win32::Foundation::{
     ERROR_INSUFFICIENT_BUFFER, FILETIME, HANDLE, LocalFree, NTSTATUS, RtlNtStatusToDosError,
     UNICODE_STRING, WAIT_TIMEOUT,
 };
+use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
 use windows_sys::Win32::System::Pipes::GetNamedPipeClientProcessId;
 use windows_sys::Win32::System::RemoteDesktop::ProcessIdToSessionId;
 use windows_sys::Win32::System::Threading::{
-    GetProcessId, GetProcessTimes, OpenProcess, PROCESS_ACCESS_RIGHTS, PROCESS_BASIC_INFORMATION,
-    PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
+    GetProcessId, GetProcessTimes, OpenProcess, PEB, PROCESS_ACCESS_RIGHTS,
+    PROCESS_BASIC_INFORMATION, PROCESS_NAME_WIN32, PROCESS_QUERY_INFORMATION,
+    PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, PROCESS_VM_READ,
     QueryFullProcessImageNameW, WaitForSingleObject,
 };
 use windows_sys::Win32::UI::Shell::CommandLineToArgvW;
@@ -98,6 +101,172 @@ fn describe_handle(process: &OwnedHandle, process_id: u32) -> io::Result<Process
         process_group_id: None,
         session_id: session_id(process_id).ok(),
     })
+}
+
+/// Where `RTL_USER_PROCESS_PARAMETERS.CurrentDirectory.DosPath` sits, a `UNICODE_STRING`.
+/// `windows-sys` declares only the leading fields of that structure, so the offset is written
+/// out: the three `ULONG`/`BOOLEAN` header fields, `ConsoleHandle`, `ConsoleFlags` and the
+/// three standard handles come first, and the layout has not moved since Windows XP.
+#[cfg(target_pointer_width = "64")]
+const CURRENT_DIRECTORY_OFFSET: usize = 0x38;
+#[cfg(target_pointer_width = "32")]
+const CURRENT_DIRECTORY_OFFSET: usize = 0x24;
+
+/// The directory `process_id` is working in, read from `CurrentDirectory` in the parameters
+/// block its PEB points to.
+///
+/// The command line comes from `NtQueryInformationProcess`, which needs only
+/// `PROCESS_QUERY_LIMITED_INFORMATION`. No such class exists for the directory, so this
+/// reads the target's memory and opens it with the two rights that needs. The handle stays
+/// open for the whole read, which keeps the PID bound to the process whose creation time was
+/// compared with `start_time`.
+pub(crate) fn working_directory(process_id: u32, start_time: u64) -> io::Result<PathBuf> {
+    let process = open_process(process_id, PROCESS_QUERY_INFORMATION | PROCESS_VM_READ)?;
+    let handle = process.as_raw_handle();
+    let found = creation_time(handle)?;
+    if found != start_time {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!(
+                "(working directory): expected PID {process_id} created at FILETIME {start_time} \
+                 | received: a process created at {found} (the PID was reused)"
+            ),
+        ));
+    }
+    // A 32-bit process on 64-bit Windows keeps its directory in a second, 32-bit PEB. That
+    // layout is not read, and the native PEB it also has holds a stale copy.
+    if is_wow64(handle)? {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            format!(
+                "(working directory): expected a native process | received: PID {process_id} \
+                 is a 32-bit process on 64-bit Windows"
+            ),
+        ));
+    }
+    let parameters = process_parameters_address(handle)?;
+    let directory: UNICODE_STRING = read_value(handle, parameters + CURRENT_DIRECTORY_OFFSET)?;
+    let units = read_wide(handle, directory.Buffer.addr(), usize::from(directory.Length / 2))?;
+    Ok(PathBuf::from(OsString::from_wide(&without_trailing_separator(units))))
+}
+
+/// The directory as the system keeps it ends in a backslash. A directory that is not a root
+/// loses it, as `std::env::current_dir` returns it: `C:\Users\me\` is `C:\Users\me`, while
+/// `C:\` stays whole.
+fn without_trailing_separator(mut units: Vec<u16>) -> Vec<u16> {
+    const BACKSLASH: u16 = b'\\' as u16;
+    const COLON: u16 = b':' as u16;
+    let is_root = units.len() < 2 || units.get(units.len() - 2) == Some(&COLON);
+    if units.last() == Some(&BACKSLASH) && !is_root {
+        units.pop();
+    }
+    units
+}
+
+/// Whether `process` is a 32-bit process on 64-bit Windows.
+fn is_wow64(process: HANDLE) -> io::Result<bool> {
+    let mut peb32 = 0usize;
+    let mut written = 0u32;
+    // SAFETY: `peb32` is a writable pointer-sized value, which is what this class fills, and
+    // the handle is open.
+    let status = unsafe {
+        NtQueryInformationProcess(
+            process,
+            ProcessWow64Information,
+            (&raw mut peb32).cast(),
+            u32::try_from(size_of::<usize>()).unwrap_or(u32::MAX),
+            &mut written,
+        )
+    };
+    if status < 0 {
+        return Err(nt_error(status, "ProcessWow64Information"));
+    }
+    Ok(peb32 != 0)
+}
+
+/// Address of the `RTL_USER_PROCESS_PARAMETERS` of `process`, from its PEB.
+fn process_parameters_address(process: HANDLE) -> io::Result<usize> {
+    let mut information = PROCESS_BASIC_INFORMATION::default();
+    let size = u32::try_from(size_of::<PROCESS_BASIC_INFORMATION>()).unwrap_or(u32::MAX);
+    let mut written = 0u32;
+    // SAFETY: `information` is a writable PROCESS_BASIC_INFORMATION of `size` bytes and the
+    // handle is open.
+    let status = unsafe {
+        NtQueryInformationProcess(
+            process,
+            ProcessBasicInformation,
+            (&raw mut information).cast(),
+            size,
+            &mut written,
+        )
+    };
+    if status < 0 {
+        return Err(nt_error(status, "ProcessBasicInformation"));
+    }
+    let peb = information.PebBaseAddress.addr();
+    if peb == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            "(working directory): expected a PEB address | received: none (the process is ending)",
+        ));
+    }
+    let parameters: usize =
+        read_value(process, peb + std::mem::offset_of!(PEB, ProcessParameters))?;
+    if parameters == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            "(working directory): expected process parameters | received: none (the process is \
+             ending)",
+        ));
+    }
+    Ok(parameters)
+}
+
+/// Reads one `T` from `address` in the memory of `process`. Only for plain data that is
+/// valid whatever bytes it holds, which the target controls.
+fn read_value<T: Copy + Default>(process: HANDLE, address: usize) -> io::Result<T> {
+    let mut value = T::default();
+    read_memory(process, address, (&raw mut value).cast(), size_of::<T>())?;
+    Ok(value)
+}
+
+/// Reads `length` UTF-16 units from `address` in the memory of `process`.
+fn read_wide(process: HANDLE, address: usize, length: usize) -> io::Result<Vec<u16>> {
+    let mut units = vec![0u16; length];
+    read_memory(process, address, units.as_mut_ptr().cast(), length * 2)?;
+    Ok(units)
+}
+
+fn read_memory(
+    process: HANDLE,
+    address: usize,
+    destination: *mut core::ffi::c_void,
+    length: usize,
+) -> io::Result<()> {
+    let mut read = 0usize;
+    // SAFETY: `destination` is writable for `length` bytes, which the callers take from the
+    // size of a value or a buffer they own, and the handle is open with PROCESS_VM_READ. A
+    // bad address in the target fails the call, it does not touch this process's memory.
+    let ok = unsafe {
+        ReadProcessMemory(
+            process,
+            std::ptr::without_provenance(address),
+            destination,
+            length,
+            &mut read,
+        )
+    };
+    if ok == 0 || read != length {
+        let error = io::Error::last_os_error();
+        return Err(io::Error::new(
+            error.kind(),
+            format!(
+                "(ReadProcessMemory): expected {length} bytes at {address:#x} | received: \
+                 {read} bytes ({error})"
+            ),
+        ));
+    }
+    Ok(())
 }
 
 fn open_process(process_id: u32, access: PROCESS_ACCESS_RIGHTS) -> io::Result<OwnedHandle> {
@@ -468,6 +637,63 @@ mod tests {
         assert!(!peer.is_alive());
         let error = peer.process().unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::NotFound, "received: {error}");
+    }
+
+    #[test]
+    fn working_directory_of_this_process_is_read_from_its_peb_at_its_creation_time() {
+        let process_id = std::process::id();
+        let process = open_process(process_id, PROCESS_QUERY_LIMITED_INFORMATION).unwrap();
+        let created = creation_time(process.as_raw_handle()).unwrap();
+        let read = working_directory(process_id, created).unwrap();
+        let expected = std::env::current_dir().unwrap();
+        assert!(
+            read.to_string_lossy().eq_ignore_ascii_case(&expected.to_string_lossy()),
+            "(working directory): expected {} | received: {}",
+            expected.display(),
+            read.display()
+        );
+
+        let error = working_directory(process_id, created + 1).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::NotFound, "received: {error}");
+        assert!(error.to_string().contains("(the PID was reused)"), "received: {error}");
+    }
+
+    #[test]
+    fn this_process_is_not_wow64_and_its_parameters_are_found() {
+        let process =
+            open_process(std::process::id(), PROCESS_QUERY_INFORMATION | PROCESS_VM_READ).unwrap();
+        assert!(!is_wow64(process.as_raw_handle()).unwrap(), "expected a native test binary");
+        assert_ne!(process_parameters_address(process.as_raw_handle()).unwrap(), 0);
+    }
+
+    #[test]
+    fn a_read_of_unmapped_memory_names_the_address() {
+        let process =
+            open_process(std::process::id(), PROCESS_QUERY_INFORMATION | PROCESS_VM_READ).unwrap();
+        let error = read_value::<usize>(process.as_raw_handle(), 8).unwrap_err();
+        assert!(
+            error.to_string().starts_with("(ReadProcessMemory): expected 8 bytes at 0x8"),
+            "received: {error}"
+        );
+    }
+
+    #[test]
+    fn a_trailing_backslash_is_dropped_except_on_a_root() {
+        let wide = |text: &str| text.encode_utf16().collect::<Vec<u16>>();
+        for (system, shown) in [
+            (r"C:\Users\me\", r"C:\Users\me"),
+            (r"C:\Users\me", r"C:\Users\me"),
+            (r"C:\", r"C:\"),
+            (r"\\server\share\dir\", r"\\server\share\dir"),
+            ("", ""),
+            (r"\", r"\"),
+        ] {
+            assert_eq!(
+                without_trailing_separator(wide(system)),
+                wide(shown),
+                "(directory {system}): expected {shown}"
+            );
+        }
     }
 
     #[test]

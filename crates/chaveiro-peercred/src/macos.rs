@@ -468,6 +468,86 @@ fn read_bsd_info(process_id: u32) -> io::Result<libc::proc_bsdinfo> {
     ))
 }
 
+/// The current directory of `process_id`, if the PID still belongs to the process that started
+/// at `start_time` (microseconds since the epoch) before and after the read.
+pub(crate) fn working_directory(process_id: u32, start_time: u64) -> io::Result<PathBuf> {
+    let reused = |found: u64| {
+        io::Error::new(
+            io::ErrorKind::NotFound,
+            format!(
+                "(working directory): expected PID {process_id} started at {start_time} us | \
+                 received: a process started at {found} us (the PID was reused)"
+            ),
+        )
+    };
+    let before = start_time_of(&read_bsd_info(process_id)?);
+    if before != start_time {
+        return Err(reused(before));
+    }
+    let directory = read_current_directory(process_id)?;
+    let after = start_time_of(&read_bsd_info(process_id)?);
+    if after != start_time {
+        return Err(reused(after));
+    }
+    Ok(directory)
+}
+
+/// `proc_pidinfo(PROC_PIDVNODEPATHINFO)`: the current and root directory of a process of the
+/// same user (or any, as root), of which this returns the first.
+fn read_current_directory(process_id: u32) -> io::Result<PathBuf> {
+    use std::os::unix::ffi::OsStringExt;
+    let pid = pid_of(process_id)?;
+    // SAFETY: `proc_vnodepathinfo` is plain integers and character arrays, for which all
+    // zeroes is a valid value.
+    let mut info: libc::proc_vnodepathinfo = unsafe { std::mem::zeroed() };
+    let size = c_int::try_from(size_of::<libc::proc_vnodepathinfo>())
+        .map_err(|_| io::Error::other("(proc_vnodepathinfo): expected a size an int holds"))?;
+    // SAFETY: `info` is writable for `size` bytes, which is what PROC_PIDVNODEPATHINFO fills
+    // at most; the call keeps no pointer.
+    let written = unsafe {
+        libc::proc_pidinfo(pid, libc::PROC_PIDVNODEPATHINFO, 0, (&raw mut info).cast(), size)
+    };
+    if written != size {
+        // 0 is the failure value; the call sets errno only then.
+        let error = io::Error::last_os_error();
+        let (kind, received) = if written <= 0 {
+            let kind = if error.raw_os_error() == Some(libc::ESRCH) {
+                io::ErrorKind::NotFound
+            } else {
+                error.kind()
+            };
+            (kind, error.to_string())
+        } else {
+            (io::ErrorKind::InvalidData, format!("{written} bytes"))
+        };
+        return Err(io::Error::new(
+            kind,
+            format!(
+                "(proc_pidinfo PROC_PIDVNODEPATHINFO of PID {process_id}): expected {size} \
+                 bytes | received: {received}"
+            ),
+        ));
+    }
+    let path: Vec<u8> = info
+        .pvi_cdir
+        .vip_path
+        .as_flattened()
+        .iter()
+        .take_while(|&&byte| byte != 0)
+        .map(|&byte| byte.cast_unsigned())
+        .collect();
+    if path.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!(
+                "(proc_pidinfo PROC_PIDVNODEPATHINFO of PID {process_id}): expected a current \
+                 directory path | received: an empty path"
+            ),
+        ));
+    }
+    Ok(PathBuf::from(std::ffi::OsString::from_vec(path)))
+}
+
 /// The executable's path. Another user's process refuses it; the caller then has the name.
 fn read_executable(process_id: u32) -> Option<PathBuf> {
     use std::os::unix::ffi::OsStringExt;
@@ -1383,6 +1463,22 @@ mod tests {
         assert!(!arguments.is_empty(), "(command line): expected arguments | received: none");
         assert!(info.session_id.is_some(), "expected a session | received: none");
         assert!(info.start_time.is_some_and(|time| time > 0));
+    }
+
+    #[test]
+    fn this_process_reads_its_own_current_directory_at_its_start_time() {
+        let info = describe(std::process::id()).unwrap();
+        let start_time = info.start_time.unwrap();
+        let read = working_directory(std::process::id(), start_time).unwrap();
+        // The kernel resolves symlinks (`/tmp` is `/private/tmp`), so compare real paths.
+        assert_eq!(
+            read.canonicalize().unwrap(),
+            std::env::current_dir().unwrap().canonicalize().unwrap(),
+            "(working directory): expected this process's current directory"
+        );
+        let error = working_directory(std::process::id(), start_time + 1).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::NotFound, "received: {error}");
+        assert!(error.to_string().contains("(the PID was reused)"), "received: {error}");
     }
 
     #[test]

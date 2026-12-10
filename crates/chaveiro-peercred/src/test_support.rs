@@ -38,13 +38,33 @@ impl ConnectedChild {
     /// Runs `test_name` (a path such as `linux::tests::child_peer`) in a new process that
     /// connects to `target`, and returns once the child reports the connection.
     pub(crate) fn spawn(test_name: &str, target: &str) -> ConnectedChild {
-        let mut child = Command::new(std::env::current_exe().unwrap())
+        Self::spawn_command(test_name, target, None)
+    }
+
+    /// Like [`ConnectedChild::spawn`], with the child started in `directory`.
+    pub(crate) fn spawn_in(
+        test_name: &str,
+        target: &str,
+        directory: &std::path::Path,
+    ) -> ConnectedChild {
+        Self::spawn_command(test_name, target, Some(directory))
+    }
+
+    fn spawn_command(
+        test_name: &str,
+        target: &str,
+        directory: Option<&std::path::Path>,
+    ) -> ConnectedChild {
+        let mut command = Command::new(std::env::current_exe().unwrap());
+        command
             .args([test_name, "--exact", "--nocapture", "--test-threads=1"])
             .env(CHILD_TARGET_ENV, target)
             .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .spawn()
-            .unwrap();
+            .stdout(Stdio::piped());
+        if let Some(directory) = directory {
+            command.current_dir(directory);
+        }
+        let mut child = command.spawn().unwrap();
         let stdin = child.stdin.take().unwrap();
         let stdout = BufReader::new(child.stdout.take().unwrap());
         let mut seen = Vec::new();

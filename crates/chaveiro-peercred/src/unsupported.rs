@@ -33,6 +33,13 @@ pub(crate) fn describe(_process_id: u32) -> io::Result<ProcessInfo> {
     Err(unsupported())
 }
 
+pub(crate) fn working_directory(
+    _process_id: u32,
+    _start_time: u64,
+) -> io::Result<std::path::PathBuf> {
+    Err(unsupported())
+}
+
 fn unsupported() -> io::Error {
     io::Error::new(
         io::ErrorKind::Unsupported,
@@ -50,6 +57,8 @@ mod tests {
     #[test]
     fn every_entry_point_is_unsupported() {
         let error = ProcessInfo::of(std::process::id()).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::Unsupported);
+        let error = working_directory(std::process::id(), 1).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::Unsupported);
         #[cfg(unix)]
         {

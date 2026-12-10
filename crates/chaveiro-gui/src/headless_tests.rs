@@ -1022,24 +1022,42 @@ fn hover_until_stops_on_the_wanted_picture_or_at_the_deadline() {
     let display = HeadlessDisplay::install().unwrap_or_else(|error| panic!("{error}"));
     let window = unlocked_vault_window(&display);
     display.render(1040, 680).unwrap_or_else(|error| panic!("{error}"));
+    // The pictures `wanted` saw, in order. Comparing the returned picture with the last one
+    // seen checks the contract without assuming the window stays still between two calls: a
+    // hover state settling under the pointer once made that comparison flaky.
+    let seen = RefCell::new(Vec::new());
     let started = Instant::now();
-    let first = hover_until(&display, &window, (700.0, 600.0), Duration::from_secs(5), |_| true);
+    let first = hover_until(&display, &window, (700.0, 600.0), Duration::from_secs(5), |picture| {
+        seen.borrow_mut().push(picture);
+        true
+    });
     assert!(
         started.elapsed() < Duration::from_secs(5),
         "(hover_until, always wanted): expected an early return | received: {:?}",
         started.elapsed()
     );
+    assert_eq!(
+        *seen.borrow(),
+        vec![first],
+        "(hover_until, always wanted): expected one picture checked and returned | received: \
+         another sequence"
+    );
+    seen.borrow_mut().clear();
     let started = Instant::now();
     let last =
-        hover_until(&display, &window, (700.0, 600.0), Duration::from_millis(200), |_| false);
+        hover_until(&display, &window, (700.0, 600.0), Duration::from_millis(200), |picture| {
+            seen.borrow_mut().push(picture);
+            false
+        });
     assert!(
         started.elapsed() >= Duration::from_millis(200),
         "(hover_until, never wanted): expected to wait out 200 ms | received: {:?}",
         started.elapsed()
     );
     assert_eq!(
-        last, first,
-        "(hover_until, still pointer): expected the same picture | received: another one"
+        seen.borrow().last(),
+        Some(&last),
+        "(hover_until, never wanted): expected the last picture checked | received: another one"
     );
 }
 

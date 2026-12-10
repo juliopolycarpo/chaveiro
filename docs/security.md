@@ -206,10 +206,15 @@ Some copies remain out of reach:
   `com.apple.sessionagent.screenIsLocked`, which loginwindow posts when the screen locks.
   That name is undocumented and could change in a macOS update; if it stops being posted, a
   plain screen lock no longer relocks, and `suspend` still covers a Mac that asks for the
-  password after sleep. Any process of the user can post the name too, which only locks
-  more. There is no `logout` event: a logout shows as losing the console. In CI, `pmset
-  displaysleepnow` locks the runner's session in some runs, and when it does the monitor
-  gets the lock; unlocking cannot be tested there, and a real Mac has not checked any of these paths yet (#51).
+  password after sleep. Any process of the user can post the lock and unlock names too. A
+  forged post can force a relock but cannot suppress one: every lock from either source is
+  acted on, even after another lock with no unlock in between, and an unlock never
+  unlocks anything. There is no `logout` event: a logout shows as losing the console. What
+  CI shows: a probe saw loginwindow post the lock name after `pmset displaysleepnow`
+  locked a runner's session, and tests show that posting the names reaches the monitor.
+  That command locks a runner only some of the time, so no CI run so far records the
+  monitor receiving a real lock. The unlock name has never been seen posted, and a real
+  Mac has not checked any of these paths yet (#51).
 - On macOS the few named secrets kept across restarts (the API key and the refresh token)
   are generic passwords in your login Keychain, service `chaveiro`, and no longer files.
   Each item asks for `AfterFirstUnlockThisDeviceOnly` and is marked not synchronizable,

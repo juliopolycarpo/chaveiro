@@ -47,9 +47,10 @@ accepted only from the connection that owns `org.freedesktop.login1`.
   another user or to the login window is `Locked`, getting it back is `Unlocked`. A plain
   screen lock comes from the Darwin notify(3) names loginwindow posts,
   `com.apple.sessionagent.screenIsLocked` and `...screenIsUnlocked`, received on a Mach
-  port. The names are undocumented. CI has seen the lock name posted after
-  `pmset displaysleepnow`; nothing has seen the unlock name yet, so a screen lock is
-  reported even when the last state was locked, in case an unlock was missed. The
+  port. The names are undocumented. A CI probe saw loginwindow post the lock name after
+  `pmset displaysleepnow` locked the session; nothing has seen the unlock name yet. On
+  macOS every `Locked`, from either source, is reported even when the last state was
+  locked, so a missed or forged unlock cannot hide the next lock. The
   `com.apple.screenIsLocked` distributed notification is not used: it reaches only the
   main thread's run loop, which a library does not own. macOS has no logout event here; a
   logout shows as the console change. No Objective-C runtime is involved, and nothing

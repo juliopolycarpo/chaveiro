@@ -74,7 +74,8 @@ jobs:
           CHAVEIRO_TEST_SSHD: "1"
       # `pmset displaysleepnow` locks the runner's session for real, some of the time. When
       # loginwindow posts its notify name, the monitor must have heard it; when it does not,
-      # the test says so and passes. The session may stay locked, so this step comes last.
+      # the test passes and emits a `::warning::` that the lock went unchecked. The session
+      # may stay locked, so this step comes last.
       - name: a real screen lock reaches the session monitor
         if: runner.os == 'macOS'
         run: cargo nextest run -p chaveiro-session --locked --profile ci -E 'test(a_real_screen_lock_delivers_locked)' --no-capture

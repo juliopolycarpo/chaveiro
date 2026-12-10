@@ -1187,9 +1187,11 @@ mod tests {
         match (event, posted) {
             (Ok(SessionEvent::Locked), _) => {}
             (Err(_), false) => {
-                eprintln!(
-                    "pmset displaysleepnow did not lock the session: loginwindow never posted \
-                     {}; nothing to check",
+                // A GitHub Actions workflow command, so that a pass with nothing checked
+                // shows as a warning on the run rather than as a plain green step.
+                println!(
+                    "::warning::pmset displaysleepnow did not lock the session: loginwindow \
+                     never posted {}; the real screen lock went unchecked",
                     crate::macos_events::SCREEN_LOCKED_NAME
                 );
             }

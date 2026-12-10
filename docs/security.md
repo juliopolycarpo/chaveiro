@@ -218,9 +218,11 @@ Some copies remain out of reach:
 - On macOS, `chaveiro autostart enable` writes
   `~/Library/LaunchAgents/io.github.juliopolycarpo.chaveiro.agent.plist`, mode 0644, owned
   by you, through a temporary file renamed into place. It holds the label, the absolute path
-  of the agent as its only argument, `RunAtLoad`, `KeepAlive` with `Crashed` (a restart only
-  after the agent is killed by a signal) and `ProcessType` `Interactive`; no environment and
-  no other program. Anything running as you, and root, can rewrite that file or the agent it
+  of the agent as the program (`ProgramArguments`, with no arguments after it),
+  `RunAtLoad`, `KeepAlive` with `Crashed` (a restart only after a crash signal such as
+  `SIGSEGV`, `SIGILL` or a panic's `SIGABRT`; not after `SIGTERM`, `SIGKILL` or any exit of
+  its own, which is narrower than `Restart=on-failure` on Linux) and `ProcessType`
+  `Interactive`; no environment and no other program. Anything running as you, and root, can rewrite that file or the agent it
   points at and have it run at your next login, as with the systemd unit on Linux and the
   `Run` key on Windows; the file adds no path that was not open before. A signed bundle registering
   through `SMAppService` replaces it once signing lands (#46, #48).

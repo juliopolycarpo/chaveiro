@@ -614,7 +614,9 @@ agent is not the one beside it. These commands work whether or not the agent run
   login session with `launchctl bootstrap gui/<uid>`. `enable` does not restart an agent
   that already runs, so its unlocked keys stay; a moved agent's new path takes effect at the
   next login, or right away if the old one is stopped. `disable` deletes the file and leaves
-  a running agent alone until logout. launchd restarts the agent only after a crash. A
+  a running agent alone until logout. launchd restarts the agent only after a crash signal
+  (`SIGSEGV`, a panic's `SIGABRT` and the like), not after `chaveiro stop`, `kill` or an
+  exit of its own; on Linux, systemd also restarts it after other failures. A
   `launchctl disable` override makes `chaveiro autostart` report it as not starting, and
   `enable` turns it back on. This is a stopgap until the programs ship in a signed app bundle that registers itself
   through `SMAppService` (#46, #48), and it has not yet been tried on a Mac in daily use

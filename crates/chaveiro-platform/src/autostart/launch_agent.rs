@@ -26,11 +26,17 @@ pub(crate) const AGENT_LABEL: &str = "io.github.juliopolycarpo.chaveiro.agent";
 
 /// A LaunchAgent, as data. [`LaunchAgent::plist_text`] renders it.
 ///
-/// Every agent starts at load, which is at login, and launchd starts it again only after
-/// it was killed by a signal, such as a crash. An exit of its own, whatever the status,
-/// ends it until the next login: the agent exits 2 for a command line it does not
-/// understand and 3 when another agent already serves the user, and a restart would only
-/// do the same again. Linux gets the same rule from `RestartPreventExitStatus=2 3`.
+/// Every agent starts at load, which is at login. `KeepAlive` `Crashed` has launchd start
+/// it again only after a crash signal, such as `SIGSEGV`, `SIGILL` or the `SIGABRT` of a
+/// panic that aborts; not after `SIGTERM` or `SIGKILL`, and not after an exit of its own,
+/// whatever the status. So exits 2 (a command line it does not understand) and 3 (another
+/// agent already serves the user) end it until the next login, which would only fail the
+/// same way again.
+///
+/// This is narrower than Linux's `Restart=on-failure`, which also restarts after any
+/// other non-zero exit and after a kill by any signal other than the clean ones. launchd
+/// has no way to exclude exits 2 and 3 alone: `SuccessfulExit` `false` would restart
+/// after exit 3 every ten seconds while another agent runs.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct LaunchAgent {
     /// The launchd label, such as [`AGENT_LABEL`].
@@ -67,12 +73,17 @@ fn check_label(label: &str) -> io::Result<()> {
     )))
 }
 
-/// `text` escaped for an XML element. Control characters are refused: XML 1.0 cannot
-/// hold most of them, and none belongs in a path or an argument of the agent.
+/// `text` escaped for an XML element. Control characters and the noncharacters U+FFFE and
+/// U+FFFF are refused: XML 1.0 cannot hold them, besides tab and line breaks, and none
+/// belongs in a path or an argument of the agent.
 fn escape_xml(what: &str, text: &str) -> io::Result<String> {
-    if text.chars().any(char::is_control) {
+    if text
+        .chars()
+        .any(|character| character.is_control() || matches!(character, '\u{FFFE}' | '\u{FFFF}'))
+    {
         return Err(invalid_input(format!(
-            "({what}): expected UTF-8 text without control characters | received: {text}"
+            "({what}): expected UTF-8 text without control characters or U+FFFE/U+FFFF | \
+             received: {text}"
         )));
     }
     let mut escaped = String::with_capacity(text.len());
@@ -138,6 +149,13 @@ impl LaunchAgent {
                 self.program.display()
             ))
         })?;
+        // launchd does not search PATH, and a plist path is read on macOS, so `/` decides
+        // on every system the text is built on.
+        if !program.starts_with('/') {
+            return Err(invalid_input(format!(
+                "(program of {label}): expected an absolute path | received: {program}"
+            )));
+        }
         let mut arguments = format!(
             "\t\t<string>{}</string>\n",
             escape_xml(&format!("program of {label}"), program)?
@@ -647,11 +665,21 @@ mod tests {
 
     #[test]
     fn plist_text_refuses_what_a_plist_cannot_hold() {
-        let cases: [(LaunchAgent, &str); 3] = [
+        let cases: [(LaunchAgent, &str); 6] = [
             (
                 agent_launch_agent(Path::new("/opt/a\nb")),
                 "(program of io.github.juliopolycarpo.chaveiro.agent): expected UTF-8 text \
-                 without control characters | received: /opt/a\nb",
+                 without control characters or U+FFFE/U+FFFF | received: /opt/a\nb",
+            ),
+            (
+                agent_launch_agent(Path::new("bin/chaveiro-agent")),
+                "(program of io.github.juliopolycarpo.chaveiro.agent): expected an absolute \
+                 path | received: bin/chaveiro-agent",
+            ),
+            (
+                agent_launch_agent(Path::new("/opt/a\u{FFFF}")),
+                "(program of io.github.juliopolycarpo.chaveiro.agent): expected UTF-8 text \
+                 without control characters or U+FFFE/U+FFFF | received: /opt/a\u{FFFF}",
             ),
             (
                 LaunchAgent {
@@ -659,7 +687,15 @@ mod tests {
                     ..agent_launch_agent(Path::new("/a"))
                 },
                 "(argument 1 of io.github.juliopolycarpo.chaveiro.agent): expected UTF-8 text \
-                 without control characters | received: a\u{1}b",
+                 without control characters or U+FFFE/U+FFFF | received: a\u{1}b",
+            ),
+            (
+                LaunchAgent {
+                    arguments: vec!["\u{FFFE}".to_owned()],
+                    ..agent_launch_agent(Path::new("/a"))
+                },
+                "(argument 1 of io.github.juliopolycarpo.chaveiro.agent): expected UTF-8 text \
+                 without control characters or U+FFFE/U+FFFF | received: \u{FFFE}",
             ),
             (
                 LaunchAgent {

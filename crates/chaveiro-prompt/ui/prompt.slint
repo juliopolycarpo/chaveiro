@@ -262,6 +262,11 @@ export component PromptWindow inherits Window {
     public function focus-list() {
         root.keep-view-on-focus = true;
         list-scope.focus();
+        // Without the focus, `list-scope` never clears the flag, and the list would never be
+        // reported read.
+        if (!list-scope.has-focus) {
+            root.keep-view-on-focus = false;
+        }
     }
 
     // Set while `focus-list` gives the list the keyboard, so that `list-scope` keeps the
@@ -272,6 +277,12 @@ export component PromptWindow inherits Window {
     // the region above the buttons scrolls out of view. While that region does not scroll,
     // this is the whole box.
     public function report-list() {
+        // Not while the opening focus is still pending: Slint's animation toward the list
+        // can move the region for a frame before `list-scope` stops it, and the host keeps
+        // a list read once its end was reported shown. `list-scope` reports once it is back.
+        if (root.keep-view-on-focus) {
+            return;
+        }
         // The box's top, from the top of the region as it is shown.
         let box-top = list-box.y + upper-view.content-y;
         let shown-top = max(0px, box-top);
@@ -505,13 +516,16 @@ export component PromptWindow inherits Window {
                             // Whoever reaches the list with Tab sees it. Not the focus the
                             // host gives as the window opens (see `focus-list`): Slint answers
                             // any focus by animating the region to show the focused list,
-                            // and this stops that. The animation has not moved by the time
-                            // this runs, and an instant scroll to where the region already is
-                            // writes nothing and leaves it running, so it steps away and back.
+                            // and this stops that. The animation may not have moved yet, and
+                            // an instant scroll to where the region already is writes nothing
+                            // and leaves it running, so it steps away and back. Then it tells
+                            // the host what is on screen, which `report-list` held back.
                             changed has-focus => {
                                 if (self.has-focus && root.keep-view-on-focus) {
                                     upper-view.scroll-to({ x: 0px, y: 1px }, ScrollBehavior.instant);
                                     upper-view.scroll-to({ x: 0px, y: 0px }, ScrollBehavior.instant);
+                                    root.keep-view-on-focus = false;
+                                    root.report-list();
                                 } else if (self.has-focus) {
                                     root.reveal-list();
                                 }

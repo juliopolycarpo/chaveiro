@@ -9,8 +9,14 @@
 //! window is owned by it (`GetWindow(GW_OWNER)`), and whether destroying our own window
 //! takes the prompt with it, as Windows does for the windows a window owns.
 //!
-//! It only reads the prompt's window: class, process, owner, whether it still exists. It
-//! sends it no message and gives it no input. The only window it changes is its own.
+//! The probe's own calls send the prompt's window no message and give it no input: they
+//! read its class, process, owner, and whether it still exists. That is not the whole
+//! effect on the prompt, though:
+//!
+//! - Signing is what opens the prompt, and Windows may bring it to the foreground.
+//! - Step 3 destroys the probe's own window. If the prompt turns out to be owned by it,
+//!   Windows destroys the prompt too. Finding out whether it does is the point of the step.
+//! - A signature with no answer is cancelled, which Windows may or may not act on.
 
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -235,17 +241,33 @@ fn wait_for_prompt(limit: Duration) -> Option<HWND> {
     None
 }
 
-/// Waits, the probe's windows answering meanwhile, for the signature to end; asks Windows
-/// to cancel it after `limit`.
-fn wait_for_outcome(signed: &Signed, cancel: &HelloCancel, limit: Duration) -> String {
+/// Waits, the probe's windows answering meanwhile, for the signature to end. Asks Windows
+/// to cancel it after `limit`, and gives up `after_cancel` later: a cancel can go unheeded
+/// (issue 92), and the probe must still end and delete its key. The signing thread is then
+/// left behind; the test process ends it.
+fn wait_for_outcome(
+    signed: &Signed,
+    cancel: &HelloCancel,
+    limit: Duration,
+    after_cancel: Duration,
+) -> String {
     let until = Instant::now() + limit;
+    let mut cancelled_at = None;
     loop {
         if let Some(outcome) = outcome_of(signed) {
             return outcome;
         }
-        if Instant::now() > until && !cancel.is_cancelled() {
-            eprintln!("   no answer in {limit:?}: the probe cancels the signature");
-            cancel.cancel();
+        let now = Instant::now();
+        match cancelled_at {
+            None if now >= until => {
+                eprintln!("   no answer in {limit:?}: the probe cancels the signature");
+                cancel.cancel();
+                cancelled_at = Some(now);
+            }
+            Some(at) if now.duration_since(at) >= after_cancel => {
+                return format!("no completion {after_cancel:?} after the cancel");
+            }
+            _ => {}
         }
         pump_for(Duration::from_millis(50));
     }
@@ -310,6 +332,10 @@ fn probe_who_owns_the_windows_hello_prompt() {
     let _forget = ForgetOnDrop(name.clone());
     let wait = Duration::from_secs(30);
     let answer_limit = Duration::from_secs(120);
+    let after_cancel = Duration::from_secs(20);
+    let outcome = |signed: &Signed, cancel: &HelloCancel| {
+        wait_for_outcome(signed, cancel, answer_limit, after_cancel)
+    };
 
     eprintln!(
         "(2/4) A window titled \"chaveiro owner probe\" opens, then a Windows Hello prompt over \
@@ -332,13 +358,14 @@ fn probe_who_owns_the_windows_hello_prompt() {
         None => eprintln!("   no Windows Hello prompt window found in {wait:?}"),
     }
     eprintln!("   now press Cancel on the Windows Hello prompt.");
-    eprintln!("   outcome: {}", wait_for_outcome(&signed, &cancel, answer_limit));
+    eprintln!("   outcome: {}", outcome(&signed, &cancel));
     drop(window);
 
     eprintln!(
         "(3/4) Another probe window and prompt. Do not answer the prompt: once the probe prints \
-         what it found, it destroys its own window, as a dialog that ends does. Watch whether \
-         the Windows Hello prompt closes with it."
+         what it found, it destroys its own window, as a dialog that ends does. The Windows \
+         Hello prompt may disappear with it; that is what this step looks for. Watch whether \
+         it does."
     );
     let mut window =
         ProbeWindow::open("chaveiro owner probe", None).unwrap_or_else(|e| panic!("{e}"));
@@ -366,7 +393,7 @@ fn probe_who_owns_the_windows_hello_prompt() {
             "   no Windows Hello prompt window found in {wait:?}; press Cancel on it if one shows"
         );
     }
-    eprintln!("   outcome: {}", wait_for_outcome(&signed, &cancel, answer_limit));
+    eprintln!("   outcome: {}", outcome(&signed, &cancel));
     drop(window);
 
     eprintln!(
@@ -380,7 +407,7 @@ fn probe_who_owns_the_windows_hello_prompt() {
         None => eprintln!("   no Windows Hello prompt window found in {wait:?}"),
     }
     eprintln!("   now press Cancel on the Windows Hello prompt.");
-    eprintln!("   outcome: {}", wait_for_outcome(&signed, &cancel, answer_limit));
+    eprintln!("   outcome: {}", outcome(&signed, &cancel));
 }
 
 #[test]
@@ -394,16 +421,28 @@ fn the_owners_of_a_window_are_read_nearest_first() {
     assert_eq!(
         (facts.class.as_str(), facts.process, facts.visible),
         (class.as_str(), Some(std::process::id()), false),
-        "(probe window): expected (class, process, visible)"
+        "(probe window): expected (class, process, visible) as the right value | received: \
+         the left value"
     );
     assert_eq!(
         owners_of(owned.window, 8),
         std::slice::from_ref(&facts),
-        "(owned window): expected its owner"
+        "(owned window): expected its owner as the right value | received: the left value"
     );
-    assert_eq!(owners_of(owner.window, 8), [], "(top window): expected no owner");
-    assert_eq!(owners_of(owned.window, 0), [], "(limit 0): expected nothing read");
-    assert!(still_exists(owned.window), "(owned window): expected it to exist");
+    assert_eq!(
+        owners_of(owner.window, 8),
+        [],
+        "(top window): expected no owner | received: the left value"
+    );
+    assert_eq!(
+        owners_of(owned.window, 0),
+        [],
+        "(limit 0): expected nothing read | received: the left value"
+    );
+    assert!(
+        still_exists(owned.window),
+        "(owned window): expected it to exist | received: IsWindow says it does not"
+    );
 }
 
 #[test]
@@ -427,13 +466,32 @@ fn a_signature_that_cannot_start_reports_why() {
     let missing = format!("chaveiro-test-missing-{}", std::process::id());
     let cancel = HelloCancel::new();
     let signed = sign_on_a_thread(&missing, None, &cancel);
-    let outcome = wait_for_outcome(&signed, &cancel, Duration::from_secs(30));
+    let outcome = wait_for_outcome(&signed, &cancel, Duration::from_secs(30), Duration::ZERO);
     assert!(
         outcome == "NotFound" || outcome.starts_with("Unavailable"),
         "(sign with {missing}): expected NotFound, or Unavailable without Windows Hello | \
          received: {outcome}"
     );
     assert!(!cancel.is_cancelled(), "(failed signature): expected no cancel needed");
+}
+
+#[test]
+fn a_signature_that_ignores_its_cancel_is_given_up_on() {
+    // A slot no thread fills: a signature whose cancel Windows does not act on.
+    let never: Signed = Arc::new(Mutex::new(None));
+    let cancel = HelloCancel::new();
+    let started = Instant::now();
+    let outcome = wait_for_outcome(&never, &cancel, Duration::ZERO, Duration::from_millis(100));
+    assert_eq!(
+        (outcome.as_str(), cancel.is_cancelled()),
+        ("no completion 100ms after the cancel", true),
+        "(signature that never ends): expected (outcome, cancelled)"
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "(signature that never ends): expected the wait over in under 5 s | received: {:?}",
+        started.elapsed()
+    );
 }
 
 #[test]
@@ -460,5 +518,8 @@ fn the_report_reads_an_own_window_and_the_test_key_is_forgotten_when_missing() {
     report_prompt(owner.window, 0);
     // Deleting a key that is not there is fine: dropping the guard must not panic.
     drop(ForgetOnDrop(format!("chaveiro-test-missing-{}", std::process::id())));
-    assert!(still_exists(owned.window));
+    assert!(
+        still_exists(owned.window),
+        "(window reported on): expected it untouched | received: IsWindow says it is gone"
+    );
 }

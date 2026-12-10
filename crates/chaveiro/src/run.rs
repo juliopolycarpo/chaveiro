@@ -102,6 +102,50 @@ pub const LOGIN_NOTICE: &str = "Type the master password in the chaveiro dialog.
 pub const RELOAD_NOTICE: &str =
     "If the edit loosens a key or a setting, approve it in the chaveiro dialog.";
 
+/// Whether [`RELOAD_NOTICE`] is worth printing for a reload of `config_file`: the file
+/// reads and parses, so the agent gets as far as asking. For a file that does not, the
+/// agent refuses at once and its error is all there is to read, so the notice would only
+/// point at a dialog that never opens.
+///
+/// The agent may have been started with another `--config`; then this looks at the wrong
+/// file, and the worst that follows is a notice that is missing or superfluous.
+#[must_use]
+pub fn reload_may_ask(config_file: &Path) -> bool {
+    match std::fs::read_to_string(config_file) {
+        Ok(text) => text.parse::<chaveiro_core::config::Config>().is_ok(),
+        // No file is an empty configuration, which can loosen settings back to defaults.
+        Err(error) => error.kind() == std::io::ErrorKind::NotFound,
+    }
+}
+
+/// What `chaveiro reload` prints, and whether the agent still reports problems after it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Reloaded {
+    /// The text to print.
+    pub report: String,
+    /// True when the configuration loaded but some of what it names did not: the command
+    /// exits with status 1, as a script that reloads after an edit expects.
+    pub problems_left: bool,
+}
+
+/// Asks the agent to read its configuration again.
+///
+/// # Errors
+///
+/// See [`Failure`]: the agent refused the file, or the approval its edit needed.
+pub fn reload<S: Read + Write + Sync>(
+    client: &mut Client<S>,
+    style: Style,
+) -> Result<Reloaded, Failure> {
+    match send(client, &Request::Reload, None)? {
+        Response::Reloaded { keys, problems } => Ok(Reloaded {
+            report: render::reloaded(style, keys, &problems),
+            problems_left: !problems.is_empty(),
+        }),
+        _ => Err(Failure::UnexpectedAnswer { request: Request::Reload.name() }),
+    }
+}
+
 /// Answers the agent's questions in the terminal: see [`Client::call_answering`].
 pub struct TerminalAnswerer<'a, S> {
     /// Whether a read of the connection would return at once, which while a question is
@@ -755,8 +799,7 @@ pub fn execute<S: Read + Write + Sync>(
         }
         Command::Log { lines, .. } => Request::AuditTail { limit: *lines },
         Command::Reload => {
-            notice(RELOAD_NOTICE);
-            Request::Reload
+            return reload(client, style).map(|reloaded| Zeroizing::new(reloaded.report));
         }
         Command::Stop => Request::Stop,
         Command::Gui => Request::OpenWindow,
@@ -832,9 +875,6 @@ pub fn execute<S: Read + Write + Sync>(
         }
         (Command::Log { json: false, .. }, Response::AuditTail { records }) => {
             render::audit_table(style, &records, &chaveiro_platform::local_time::SystemUtcOffsets)
-        }
-        (Command::Reload, Response::Reloaded { keys, problems }) => {
-            render::reloaded(style, keys, &problems)
         }
         (Command::Stop, Response::Stopping) => {
             "The agent locked its keys and is stopping.\n".to_owned()
@@ -1626,11 +1666,12 @@ mod tests {
     }
 
     #[test]
-    fn reload_says_where_a_loosening_edit_is_approved_and_prints_a_refusal_whole() {
+    fn reload_prints_a_refusal_whole() {
         let (result, _, notices) =
             converse(&Command::Reload, &[Response::Reloaded { keys: 1, problems: Vec::new() }]);
         assert_eq!(result.unwrap(), "Configuration reloaded: 1 key served.\n");
-        assert_eq!(notices, [RELOAD_NOTICE]);
+        // The notice is main's to print, once the file is known to read.
+        assert!(notices.is_empty(), "received: {notices:?}");
 
         let refused = "(reload): expected an approval of what it loosens in the dialog | \
                        received: the dialog was denied\nThe agent keeps the configuration in force.";
@@ -1641,6 +1682,55 @@ mod tests {
             )],
         );
         assert_eq!(result.unwrap_err().to_string(), refused);
+    }
+
+    #[test]
+    fn a_reload_that_leaves_problems_says_so_for_the_exit_status() {
+        let problem = Problem { subject: "old".into(), message: "not found".into() };
+        let mut client = ScriptedDaemon::answering_each(&[
+            Response::Reloaded { keys: 1, problems: vec![problem] },
+            Response::Reloaded { keys: 1, problems: Vec::new() },
+        ]);
+
+        let with_problem = reload(&mut client, Style::PLAIN).unwrap();
+        assert!(with_problem.problems_left, "(problems left): expected true");
+        assert_eq!(
+            with_problem.report,
+            "Configuration reloaded: 1 key served.\n\nproblems\n  old  not found\n"
+        );
+
+        let clean = reload(&mut client, Style::PLAIN).unwrap();
+        assert!(!clean.problems_left, "(problems left): expected false");
+        assert_eq!(clean.report, "Configuration reloaded: 1 key served.\n");
+
+        let failure = reload(&mut ScriptedDaemon::answering(&Response::Stopping), Style::PLAIN);
+        assert_eq!(
+            failure.unwrap_err().to_string(),
+            "(control response): expected the answer to \"reload\" | received: an answer of another kind"
+        );
+    }
+
+    #[test]
+    fn the_reload_notice_waits_for_a_configuration_that_reads() {
+        let directory =
+            std::env::temp_dir().join(format!("chaveiro-reload-notice-{}", std::process::id()));
+        std::fs::create_dir_all(&directory).unwrap();
+        let file = directory.join("config.toml");
+
+        std::fs::write(&file, "[agent]\nprompt_timeout = \"30s\"\n").unwrap();
+        let valid = reload_may_ask(&file);
+        std::fs::write(&file, "[keys.work\npath = ").unwrap();
+        let syntax_error = reload_may_ask(&file);
+        std::fs::write(&file, "[keys.work]\npath = \"~/k\"\ngate = \"sometimes\"\n").unwrap();
+        let bad_value = reload_may_ask(&file);
+        std::fs::remove_file(&file).unwrap();
+        let missing = reload_may_ask(&file);
+        std::fs::remove_dir_all(&directory).unwrap();
+
+        assert!(valid, "(valid file): expected the notice");
+        assert!(!syntax_error, "(TOML syntax error): expected no notice");
+        assert!(!bad_value, "(invalid gate): expected no notice");
+        assert!(missing, "(no file): expected the notice, an empty configuration can loosen");
     }
 
     #[test]

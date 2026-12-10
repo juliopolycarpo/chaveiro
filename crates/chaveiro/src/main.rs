@@ -247,6 +247,23 @@ fn main() -> ExitCode {
     };
     let deadline = AnswerDeadline::new(paths.control.to_string(), move || interrupter.interrupt());
     let mut client = Client::with_answer_deadline(stream, deadline);
+    if command == Command::Reload {
+        // Only for a file that reads: otherwise no dialog opens and the notice misleads.
+        if run::reload_may_ask(&paths.config_file()) {
+            notice(run::RELOAD_NOTICE);
+        }
+        return match run::reload(&mut client, style) {
+            // The report is the answer; the status says whether it is a clean one.
+            Ok(reloaded) => {
+                let printed = print(&reloaded.report);
+                if reloaded.problems_left { ExitCode::FAILURE } else { printed }
+            }
+            Err(failure) => {
+                eprintln!("chaveiro: {failure}");
+                ExitCode::FAILURE
+            }
+        };
+    }
     let outcome = match command {
         Command::VaultLoginApiKey { accept_kdf_change } => run::login_with_api_key(
             &mut client,

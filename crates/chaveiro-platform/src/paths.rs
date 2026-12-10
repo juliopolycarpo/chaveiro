@@ -13,9 +13,11 @@
 //! | `CHAVEIRO_RUNTIME_DIR` | the sockets (Unix) |
 //! | `CHAVEIRO_PIPE_PREFIX` | the pipe names (Windows) |
 //!
-//! An override that is unset or empty is not given, and the system's location applies. One
-//! set to anything other than an absolute path (for the prefix, text) is an error
-//! ([`PathsError::Override`]): falling back would run a sandbox on the user's real files.
+//! An override that is unset is not given, and the system's location applies. One that is
+//! set to anything other than an absolute path (for the prefix, non-empty text) is an error
+//! ([`PathsError::Override`]), an empty one included: falling back would run a sandbox on
+//! the user's real files, and `CHAVEIRO_CONFIG_DIR="$SANDBOX"` with `$SANDBOX` unset is a
+//! likelier typo than a deliberate empty value.
 //! The system variables (`HOME`, `APPDATA`, `LOCALAPPDATA`, `XDG_*`) are lenient instead: an
 //! empty or relative one is skipped, as the XDG specification asks.
 
@@ -113,8 +115,14 @@ impl fmt::Display for PathsError {
                 "({location}): expected an absolute path in one of {} | received: none set",
                 tried.join(", ")
             ),
+            // Not `{value:?}`: it doubles the backslashes of a Windows path, so `\sandbox`
+            // would read as a UNC path.
             Self::Override { variable, expected, value } => {
-                write!(f, "({variable}): expected {expected} | received: {value:?}")
+                write!(
+                    f,
+                    "({variable}): expected {expected} | received: \"{}\"",
+                    value.to_string_lossy()
+                )
             }
         }
     }
@@ -167,22 +175,18 @@ impl Paths {
         let absolute = |name: &str| {
             variable(name).map(PathBuf::from).filter(|path| is_absolute_for(system, path))
         };
-        // A `CHAVEIRO_*` directory override is strict: unset or empty (shells often export
-        // an empty value, so it means "not given") falls through to the system directories,
-        // but a value that is not an absolute path is an error, never a fall-back.
+        // A `CHAVEIRO_*` directory override is strict: only an unset variable falls through
+        // to the system directories. Any value that is not an absolute path is an error,
+        // never a fall-back, and that includes an empty one: it is most likely an unset
+        // shell variable in `CHAVEIRO_CONFIG_DIR="$SANDBOX"`.
         let chaveiro_directory = |name: &'static str| match variable(name) {
-            Some(value) if !value.is_empty() => {
-                if is_absolute_for(system, Path::new(&value)) {
-                    Ok(Some(PathBuf::from(value)))
-                } else {
-                    Err(PathsError::Override {
-                        variable: name,
-                        expected: "an absolute path",
-                        value,
-                    })
-                }
+            None => Ok(None),
+            Some(value) if is_absolute_for(system, Path::new(&value)) => {
+                Ok(Some(PathBuf::from(value)))
             }
-            _ => Ok(None),
+            Some(value) => {
+                Err(PathsError::Override { variable: name, expected: "an absolute path", value })
+            }
         };
         let first = |location: &'static str, tried: &'static [&'static str], suffix: &[&str]| {
             // The first variable is the chaveiro override and is used as it is; the others
@@ -278,18 +282,21 @@ impl Paths {
             System::Windows => {
                 // Pipe names are shared by every session on the machine, so each user gets
                 // their own.
-                // Like the directories, an empty prefix is "not given" and one that is not
-                // text is refused: dropping it would put the sandbox on the real pipes.
+                // Like the directories, only an unset prefix is "not given". An empty one or
+                // one that is not text is refused: dropping it would put the sandbox on the
+                // real pipes.
                 let prefix = match variable("CHAVEIRO_PIPE_PREFIX") {
-                    Some(value) if !value.is_empty() => {
-                        let text = value.into_string().map_err(|value| PathsError::Override {
-                            variable: "CHAVEIRO_PIPE_PREFIX",
-                            expected: "UTF-8 text",
-                            value,
-                        })?;
-                        pipe_name_part(&text)
-                    }
-                    _ => format!("{APP}-{}", pipe_name_part(user_id)),
+                    None => format!("{APP}-{}", pipe_name_part(user_id)),
+                    Some(value) => match value.to_str().filter(|text| !text.is_empty()) {
+                        Some(text) => pipe_name_part(text),
+                        None => {
+                            return Err(PathsError::Override {
+                                variable: "CHAVEIRO_PIPE_PREFIX",
+                                expected: "non-empty UTF-8 text",
+                                value,
+                            });
+                        }
+                    },
                 };
                 Ok(Self {
                     config_dir: first(
@@ -556,7 +563,7 @@ mod tests {
                 for value in ["sandbox", "./sandbox", "../sandbox", " "] {
                     assert_eq!(
                         refusal_message(system, environment, name, value),
-                        format!("({name}): expected an absolute path | received: {value:?}"),
+                        format!("({name}): expected an absolute path | received: \"{value}\""),
                         "(relative {name} on {system:?})"
                     );
                 }
@@ -565,35 +572,68 @@ mod tests {
     }
 
     #[test]
-    fn a_windows_path_that_names_no_drive_is_refused() {
+    fn a_home_relative_override_is_refused_because_nothing_expands_the_tilde() {
+        // `CHAVEIRO_CONFIG_DIR='~/x'` (quoted, or set by a program) is not expanded by
+        // anything between the shell and here.
+        assert_eq!(
+            refusal_message(
+                System::Linux,
+                scenarios()[0].environment,
+                "CHAVEIRO_CONFIG_DIR",
+                "~/x"
+            ),
+            "(CHAVEIRO_CONFIG_DIR): expected an absolute path | received: \"~/x\"",
+        );
+    }
+
+    #[test]
+    fn a_windows_path_that_names_no_drive_is_refused_and_prints_its_backslashes_once() {
         for value in [r"\sandbox", r"C:sandbox", "/sandbox"] {
             assert_eq!(
                 refusal_message(System::Windows, WINDOWS_ENVIRONMENT, "CHAVEIRO_STATE_DIR", value),
-                format!("(CHAVEIRO_STATE_DIR): expected an absolute path | received: {value:?}"),
+                format!("(CHAVEIRO_STATE_DIR): expected an absolute path | received: \"{value}\""),
             );
         }
     }
 
     #[test]
-    fn an_empty_chaveiro_override_counts_as_unset() {
-        // Shells and service managers often export a variable as an empty string.
+    fn a_windows_path_with_a_drive_or_a_unc_root_is_accepted() {
+        for value in [r"C:\sandbox", "c:/sandbox", r"\\server\share\sandbox"] {
+            let lookup = |name: &str| match name {
+                "CHAVEIRO_STATE_DIR" => Some(OsString::from(value)),
+                other => lookup(WINDOWS_ENVIRONMENT)(other),
+            };
+            let paths = Paths::resolve(System::Windows, &lookup, "ana").unwrap();
+            assert_eq!(paths.state_dir, Path::new(value), "(CHAVEIRO_STATE_DIR {value})");
+        }
+    }
+
+    #[test]
+    fn an_empty_chaveiro_override_is_refused_not_treated_as_unset() {
+        // `CHAVEIRO_CONFIG_DIR="$SANDBOX"` with `$SANDBOX` unset exports an empty value,
+        // which must not send a sandbox to the real directories.
         for Scenario { system, environment, overrides } in scenarios() {
-            let unset = Paths::resolve(system, &lookup(environment), "1000").unwrap();
-            for name in overrides.iter().chain(&["CHAVEIRO_PIPE_PREFIX"]) {
-                let with_empty = |wanted: &str| {
-                    if wanted == *name {
-                        Some(OsString::new())
-                    } else {
-                        lookup(environment)(wanted)
-                    }
-                };
+            for name in overrides {
                 assert_eq!(
-                    Paths::resolve(system, &with_empty, "1000").as_ref(),
-                    Ok(&unset),
-                    "(empty {name} on {system:?}): expected the same as unset"
+                    refusal_message(system, environment, name, ""),
+                    format!("({name}): expected an absolute path | received: \"\""),
+                    "(empty {name} on {system:?})"
                 );
             }
         }
+        assert_eq!(
+            refusal_message(System::Windows, WINDOWS_ENVIRONMENT, "CHAVEIRO_PIPE_PREFIX", ""),
+            "(CHAVEIRO_PIPE_PREFIX): expected non-empty UTF-8 text | received: \"\"",
+        );
+    }
+
+    #[test]
+    fn an_empty_system_variable_is_still_skipped() {
+        // Only the `CHAVEIRO_*` overrides are strict.
+        let environment = [("HOME", "/home/ana"), ("XDG_CONFIG_HOME", ""), ("XDG_RUNTIME_DIR", "")];
+        let paths = Paths::resolve(System::Linux, &lookup(&environment), "1000").unwrap();
+        assert_eq!(paths.config_dir, Path::new("/home/ana/.config/chaveiro"));
+        assert_eq!(paths.agent, Endpoint::UnixSocket("/tmp/chaveiro-1000/agent.sock".into()));
     }
 
     #[test]
@@ -635,7 +675,10 @@ mod tests {
         let error = Paths::resolve(System::Windows, &lookup, "ana").map(|paths| paths.agent);
         assert_eq!(
             error.map_err(|error| error.to_string()),
-            Err(format!("(CHAVEIRO_PIPE_PREFIX): expected UTF-8 text | received: {not_text:?}")),
+            Err(format!(
+                "(CHAVEIRO_PIPE_PREFIX): expected non-empty UTF-8 text | received: \"{}\"",
+                not_text.to_string_lossy()
+            )),
         );
     }
 

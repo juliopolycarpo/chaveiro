@@ -173,7 +173,15 @@ pub fn parse(
                 options.socket = Some(PathBuf::from(value()?));
             }
             (_, "--pipe-prefix") if takes_run_options => {
-                options.pipe_prefix = Some(value()?.to_string_lossy().into_owned());
+                let prefix = value()?;
+                // An empty prefix would be read as "not given" further on and connect to the
+                // real agent's pipe, and `install` would write it into the unit.
+                if prefix.is_empty() {
+                    return Err(
+                        "(--pipe-prefix): expected a non-empty name | received: \"\"".to_owned()
+                    );
+                }
+                options.pipe_prefix = Some(prefix.to_string_lossy().into_owned());
             }
             _ => {
                 return Err(format!(
@@ -316,6 +324,20 @@ mod tests {
             parse_all(Role::Listener, &["--verbose"]).unwrap_err(),
             "(argument): expected --relay <path> | --socket <path> | --pipe-prefix <name> | \
              --version | --help | received: --verbose"
+        );
+    }
+
+    #[test]
+    fn an_empty_pipe_prefix_is_refused_in_both_spellings_and_for_both_roles() {
+        let refused = "(--pipe-prefix): expected a non-empty name | received: \"\"";
+        for role in [Role::Listener, Role::Relay] {
+            assert_eq!(parse_all(role, &["--pipe-prefix", ""]), Err(refused.to_owned()));
+            assert_eq!(parse_all(role, &["--pipe-prefix="]), Err(refused.to_owned()));
+        }
+        // `install` would otherwise write the empty prefix into the unit.
+        assert_eq!(
+            parse_all(Role::Listener, &["install", "--pipe-prefix", ""]),
+            Err(refused.to_owned())
         );
     }
 

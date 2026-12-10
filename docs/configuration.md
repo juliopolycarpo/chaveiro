@@ -235,10 +235,16 @@ that read it stops without touching any file:
 (CHAVEIRO_CONFIG_DIR): expected an absolute path | received: "sandbox"
 ```
 
+On Linux and macOS an absolute path starts with `/`; `~` is not expanded here, so `~/x` is
+refused. On Windows it needs a drive root (`C:\`) or a UNC root (`\\`); `\sandbox` and `C:sandbox`
+are refused.
+
 The override is not skipped in favour of the real directories, because a second instance
-with a mistyped path would then read and write your real configuration, cache and keys. A
-`CHAVEIRO_PIPE_PREFIX` that is not text is refused the same way. A variable that is unset or
-empty is not given, and the usual location applies: shells often export an empty value.
+with a mistyped path would then read and write your real configuration, cache and keys. An
+empty value is refused too, with `received: ""`: `CHAVEIRO_CONFIG_DIR="$SANDBOX"` with
+`$SANDBOX` unset is more likely a typo than a request for the default. Leave the variable
+unset to get the usual location. `CHAVEIRO_PIPE_PREFIX` must be non-empty text, and
+`chaveiro-wsl --pipe-prefix ""` is refused as well.
 
 The system variables (`HOME`, `APPDATA`, `LOCALAPPDATA`, `XDG_*`) are more lenient: an empty
 or relative value is skipped and the next source is used.

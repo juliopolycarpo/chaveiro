@@ -118,6 +118,8 @@ brings it forward, and touches no other window.
   are, and pressing it starts Windows Hello as above.
 - **Use master password**, or Enter, closes the Windows Hello prompt and shows the
   password field. Esc denies, as always.
+- The Windows Hello prompt closes with the dialog, however it ends: denied, closed, timed
+  out, or the agent no longer waiting.
 - A signature goes to the agent, which unlocks with it. Anything else (cancelled, not set
   up, the key gone, a failure) shows the password field with one line saying why. There is
   no wait beyond the one Windows Hello takes.

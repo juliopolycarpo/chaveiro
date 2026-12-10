@@ -588,6 +588,48 @@ fn an_unlock_opened_active_starts_windows_hello_at_once() {
     );
 }
 
+/// One way a dialog ends, given its window and itself.
+type Ending = fn(&PromptWindow, &Dialog);
+
+/// Windows Hello does not outlive the dialog: the deadline, a verdict that finishes it and
+/// closing the window each cancel a check that is still waiting, so its prompt closes.
+#[test]
+fn ending_the_dialog_cancels_a_running_windows_hello_check() {
+    let display = HeadlessDisplay::install().unwrap_or_else(|error| panic!("{error}"));
+    let name = "vault-quick-unlock.json";
+    let endings: [(&str, Ending); 3] = [
+        ("the deadline", |_, dialog| dialog.end()),
+        ("a verdict that finishes it", |_, dialog| dialog.verdict(Verdict::Cancelled)),
+        ("closing the window", |window, _| {
+            let close = slint::platform::WindowEvent::CloseRequested;
+            window.window().dispatch_event_with_result(close).unwrap_or_else(|error| {
+                panic!("(close): expected it delivered | received: {error}")
+            });
+        }),
+    ];
+    let mut failures = Vec::new();
+    for (ending, end) in endings {
+        let place = format!("(request {name}, ended by {ending})");
+        let hello = FakeHello::with_key(&credential_of(name));
+        hello.hold_signatures();
+        let (window, _, dialog) = open_dialog(&display, name, true, &hello, hold_over());
+        if !wait_for(|| hello.counts() == (1, 0)) {
+            failures.push(format!(
+                "{place}: expected the check waiting on one signature | received: {:?}",
+                hello.counts()
+            ));
+            continue;
+        }
+        end(&window, &dialog);
+        if !wait_for(|| hello.cancelled_while_held() == 1) {
+            failures.push(format!(
+                "{place}: expected the waiting signature cancelled | received: still waiting"
+            ));
+        }
+    }
+    assert!(failures.is_empty(), "{} failures:\n{}", failures.len(), failures.join("\n"));
+}
+
 /// The examples that carry a working directory, which the folder tests walk.
 const FOLDER_REQUESTS: [&str; 4] = [
     "git-signature-confirm.json",

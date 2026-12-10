@@ -327,6 +327,25 @@ mod tests {
     }
 
     #[test]
+    fn a_held_signature_of_the_fake_waits_for_its_cancel() {
+        let hello = FakeHello::with_key(CREDENTIAL);
+        hello.hold_signatures();
+        let cancel = HelloCancel::new();
+        let running = std::thread::spawn({
+            let (hello, cancel) = (hello.clone(), cancel.clone());
+            move || run(&hello, &check(QuickUnlockMode::Unlock), None, &cancel)
+        });
+        while hello.counts() == (0, 0) {
+            std::thread::yield_now();
+        }
+        assert_eq!(hello.cancelled_while_held(), 0, "(held signature): expected it waiting");
+        cancel.cancel();
+        let answer = running.join().unwrap_or_else(|_| panic!("(check thread): panicked"));
+        assert_eq!(answer, QuickUnlockAnswer::Cancelled);
+        assert_eq!(hello.cancelled_while_held(), 1);
+    }
+
+    #[test]
     fn a_foreign_credential_or_a_garbled_challenge_is_refused_before_the_system_is_asked() {
         let hello = FakeHello::with_key("someone-elses-key");
         let foreign = QuickUnlock {

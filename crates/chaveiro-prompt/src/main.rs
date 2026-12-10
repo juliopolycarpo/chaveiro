@@ -237,7 +237,11 @@ fn ask(request_file: Option<&Path>) -> Result<(), String> {
         listen_for_verdicts(&dialog)?;
     }
 
-    window.run().map_err(|error| format!("(window): expected it to run | received: {error}"))?;
+    let ran =
+        window.run().map_err(|error| format!("(window): expected it to run | received: {error}"));
+    // However the event loop ended, Windows Hello's prompt does not stay up after it.
+    dialog.abandon_check();
+    ran?;
     let failure = dialog.failure.lock().unwrap_or_else(PoisonError::into_inner).take();
     failure.map_or(Ok(()), Err)
 }
@@ -675,11 +679,17 @@ impl Dialog {
         window.set_keys_armed(grace.keys_are_armed(now));
     }
 
-    fn deny(&self) {
-        // Closes Windows Hello's prompt with the dialog.
+    /// Cancels a running Windows Hello check, which closes its prompt: the prompt must not
+    /// outlive the dialog, and a signature that arrives after it changes nothing.
+    fn abandon_check(&self) {
         if let Some(hello) = &self.hello {
             hello.checks().abandon();
         }
+    }
+
+    fn deny(&self) {
+        // Before the denial is written: the prompt closes with the dialog.
+        self.abandon_check();
         let step = self.session().deny();
         self.act(step);
     }
@@ -691,6 +701,7 @@ impl Dialog {
 
     /// Nobody is left to answer: the daemon went away or the time ran out.
     fn end(&self) {
+        self.abandon_check();
         let step = self.session().finish();
         self.act(Ok(step));
     }
@@ -714,6 +725,10 @@ impl Dialog {
     }
 
     fn act(&self, step: io::Result<Step>) {
+        // Whatever ends the dialog ends Windows Hello with it, the window gone or not.
+        if matches!(step, Ok(Step::Finish)) {
+            self.abandon_check();
+        }
         let Some(window) = self.window.upgrade() else { return };
         match step {
             Ok(Step::Stay) => {}

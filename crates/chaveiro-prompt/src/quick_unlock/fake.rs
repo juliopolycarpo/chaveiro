@@ -9,6 +9,8 @@
 //! [`HelloSystem`] in scope.
 
 use std::sync::{Arc, Mutex, PoisonError};
+use std::thread;
+use std::time::{Duration, Instant};
 
 use chaveiro_core::secret::SecretBytes;
 use chaveiro_platform::hello::{HelloCancel, HelloError};
@@ -28,10 +30,18 @@ struct FakeHelloState {
     fail_next: Option<HelloError>,
     /// Every second signature differs from the first, as a key that is not deterministic.
     unstable: bool,
+    /// Signatures wait until they are cancelled, as a prompt nobody answers does.
+    holds: bool,
+    /// Signatures that waited and were cancelled.
+    cancelled_while_held: u32,
     signatures: u32,
     creates: u32,
     windows: Vec<Option<u64>>,
 }
+
+/// The longest a held signature waits to be cancelled, so a test that fails to cancel it
+/// does not leave its thread behind for good.
+const LONGEST_HOLD: Duration = Duration::from_secs(10);
 
 impl FakeHello {
     /// A system with no keys.
@@ -56,6 +66,17 @@ impl FakeHello {
     /// Makes every key sign differently each time.
     pub(crate) fn make_unstable(&self) {
         self.state().unstable = true;
+    }
+
+    /// Makes every signature wait until it is cancelled, then fail as cancelled.
+    pub(crate) fn hold_signatures(&self) {
+        self.state().holds = true;
+    }
+
+    /// How many held signatures were cancelled.
+    #[must_use]
+    pub(crate) fn cancelled_while_held(&self) -> u32 {
+        self.state().cancelled_while_held
     }
 
     /// How many signatures were asked for, and how many keys made.
@@ -91,6 +112,24 @@ impl HelloKey for FakeKey {
         let mut state = self.system.state();
         state.signatures += 1;
         state.windows.push(window);
+        if state.holds {
+            // Waits without the state locked, so the test can read the counts meanwhile.
+            drop(state);
+            let started = Instant::now();
+            while !cancel.is_cancelled() && started.elapsed() < LONGEST_HOLD {
+                thread::sleep(Duration::from_millis(2));
+            }
+            if !cancel.is_cancelled() {
+                return Err(HelloError::Failed {
+                    reason: format!(
+                        "(fake Windows Hello): expected the held signature cancelled | \
+                         received: no cancel in {LONGEST_HOLD:?}"
+                    ),
+                });
+            }
+            self.system.state().cancelled_while_held += 1;
+            return Err(HelloError::Cancelled);
+        }
         if cancel.is_cancelled() {
             return Err(HelloError::Cancelled);
         }

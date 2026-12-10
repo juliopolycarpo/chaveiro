@@ -422,6 +422,14 @@ export component PromptWindow inherits Window {
     default-font-size: 14px;
     forward-focus: approve-button;
 
+    // Starting Windows Hello removes the password field, or the button that started it,
+    // and the keyboard goes with them: the dialog takes it back, so Escape still refuses.
+    changed hello-waiting => {
+        if (root.hello-waiting) {
+            scope.focus();
+        }
+    }
+
     scope := FocusScope {
         // Escape denies from anywhere, as the deny button does: while Windows Hello is up,
         // the host waits instead. The focused control sees the key first, and none of them

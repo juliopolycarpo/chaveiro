@@ -749,6 +749,41 @@ fn an_unlock_opened_inactive_starts_windows_hello_only_from_its_button() {
     assert!(logged.is_empty(), "{place}: expected Slint to log nothing | received: {logged:?}");
 }
 
+/// Starting Windows Hello from its button removes the password field and the button, and
+/// the keyboard with them: the dialog takes the keyboard back, so Escape still refuses
+/// while Windows Hello is up, and the refusal wins over its answer.
+#[test]
+fn escape_refuses_while_windows_hello_started_from_its_button_is_up() {
+    let display = HeadlessDisplay::install().unwrap_or_else(|error| panic!("{error}"));
+    let name = "vault-quick-unlock.json";
+    let place = format!("(request {name}, opened inactive, Escape after the button)");
+    let hello = FakeHello::with_key(&credential_of(name));
+    hello.hold_signatures();
+    let opened = open_dialog(&display, name, false, &hello, hold_over());
+    opened.window.invoke_use_hello();
+    assert!(
+        wait_for(|| hello.counts() == (1, 0)),
+        "{place}: expected the check waiting on one signature | received: {:?}",
+        hello.counts()
+    );
+
+    press(&opened.window, slint::platform::Key::Escape).unwrap_or_else(|error| panic!("{error}"));
+    assert_eq!(
+        hello_state(&opened),
+        (true, true, true, 0),
+        "{place}: expected (waiting, line stands out, visible, answers)"
+    );
+    hello.answer_held(Ok(()));
+    let ran = opened.events.run_when_queued();
+    let ended = (ran, decisions_sent(&opened), opened.window.window().is_visible());
+    assert_eq!(
+        ended,
+        (1, (vec![Decision::Deny], false), false),
+        "{place}, then Windows Hello signs: expected (results run, (decisions, a check sent), \
+         visible)"
+    );
+}
+
 /// An unlock whose dialog opened active starts Windows Hello on its first turn, and offers
 /// no button for it.
 #[test]

@@ -135,21 +135,16 @@ impl ScreenLockTokens {
     }
 }
 
-/// Delivers what a screen lock notify message stands for.
-///
-/// A lock goes out even when the filter already holds the screen locked. The unlock name
-/// has not been seen posted, and a missed unlock would otherwise swallow every later lock.
-/// An extra lock costs nothing: the console user source may report the same moment, and
-/// relocking what is already locked does nothing.
+/// Delivers what a screen lock notify message stands for. The macOS monitor's delivery
+/// admits every lock (`Delivery::admit_repeated_relocks`), so a missed or forged unlock
+/// cannot make it drop a later lock from this source or the console user one.
 pub(crate) fn deliver_screen_lock_message(
     tokens: ScreenLockTokens,
     token: i32,
     delivery: &Delivery,
 ) {
-    match tokens.event_for(token) {
-        Some(SessionEvent::Locked) => delivery.deliver_admitting_repeat(SessionEvent::Locked),
-        Some(event) => delivery.deliver(event),
-        None => {}
+    if let Some(event) = tokens.event_for(token) {
+        delivery.deliver(event);
     }
 }
 
@@ -240,10 +235,44 @@ mod tests {
 
     const FAKE_TOKENS: ScreenLockTokens = ScreenLockTokens { locked: 4, unlocked: 5 };
 
-    /// A delivery that records what reaches the callback.
+    /// A delivery set up as the macOS monitor sets up its own, recording what reaches the
+    /// callback.
     fn recording_delivery() -> (std::sync::Arc<Delivery>, mpsc::Receiver<SessionEvent>) {
         let (sender, receiver) = mpsc::channel();
-        (Delivery::new(move |event| sender.send(event).unwrap()), receiver)
+        let delivery = Delivery::new(move |event| sender.send(event).unwrap());
+        delivery.admit_repeated_relocks();
+        (delivery, receiver)
+    }
+
+    #[test]
+    fn a_console_switch_after_a_screen_lock_still_locks() {
+        // Regression: a screen lock used to leave the shared filter locked, so the console
+        // source's lock that followed a missed unlock was dropped as a repeat.
+        let (delivery, events) = recording_delivery();
+        deliver_screen_lock_message(FAKE_TOKENS, 4, &delivery);
+        delivery.deliver(ConsoleUser::Nobody.event_for(501));
+        assert_eq!(
+            events.try_iter().collect::<Vec<_>>(),
+            [Locked, Locked],
+            "(screen lock, then the console lost to the login window): expected both locks"
+        );
+    }
+
+    #[test]
+    fn forged_lock_and_unlock_posts_cannot_suppress_a_console_lock() {
+        // Another process of the user can post either name. Whatever it posts, losing the
+        // console afterwards must still lock.
+        let (delivery, events) = recording_delivery();
+        deliver_screen_lock_message(FAKE_TOKENS, 4, &delivery);
+        deliver_screen_lock_message(FAKE_TOKENS, 5, &delivery);
+        deliver_screen_lock_message(FAKE_TOKENS, 4, &delivery);
+        delivery.deliver(ConsoleUser::User(502).event_for(501));
+        assert_eq!(
+            events.try_iter().collect::<Vec<_>>(),
+            [Locked, Unlocked, Locked, Locked],
+            "(forged lock, forged unlock, forged lock, switch to uid 502): expected the \
+             switch's Locked last"
+        );
     }
 
     #[test]

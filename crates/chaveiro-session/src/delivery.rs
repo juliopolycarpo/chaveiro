@@ -32,13 +32,16 @@ impl Delivery {
         })
     }
 
-    /// Lets every [`SessionEvent::Suspending`] through, repeats included. macOS may send
-    /// `kIOMessageSystemWillSleep` twice without a wake in between (an aborted sleep, a
-    /// dark wake), and each one must relock; an extra relock costs nothing.
+    /// Lets every [`SessionEvent::Locked`] and [`SessionEvent::Suspending`] through, repeats
+    /// included; an extra relock costs nothing, while a dropped one leaves keys unlocked.
+    /// macOS may send `kIOMessageSystemWillSleep` twice without a wake in between (an
+    /// aborted sleep, a dark wake). Its screen lock and console sources share the lock
+    /// state, and the screen unlock name has never been seen posted: a missed or forged
+    /// unlock must not make the filter swallow the next lock from either source.
     #[cfg(any(test, target_os = "macos"))]
-    pub(crate) fn admit_repeated_suspending(&self) {
+    pub(crate) fn admit_repeated_relocks(&self) {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        state.filter.repeat_suspending = true;
+        state.filter.repeat_relocks = true;
     }
 
     /// Runs the callback for `event` unless it repeats the current state. Returns once the
@@ -54,17 +57,6 @@ impl Delivery {
         // would silently stop the events. The panic hook has already reported it.
         let _ = panic::catch_unwind(AssertUnwindSafe(|| (state.on_event)(event)));
     }
-
-    /// Runs the callback for `event` even when it repeats the current state, and records
-    /// the state as [`Delivery::deliver`] would. For a source that reports each transition
-    /// once and whose opposite transition may never be seen.
-    #[cfg(any(test, target_os = "macos"))]
-    pub(crate) fn deliver_admitting_repeat(&self, event: SessionEvent) {
-        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        state.filter.admit(event);
-        state.filter.last_admitted = Some(event);
-        let _ = panic::catch_unwind(AssertUnwindSafe(|| (state.on_event)(event)));
-    }
 }
 
 /// Tracks the lock and power state reported so far, to drop a second report of the same
@@ -74,17 +66,17 @@ struct TransitionFilter {
     locked: Option<bool>,
     suspended: Option<bool>,
     last_admitted: Option<SessionEvent>,
-    /// Admit a `Suspending` that repeats the current state too.
-    repeat_suspending: bool,
+    /// Admit a `Locked` or `Suspending` that repeats the current state too.
+    repeat_relocks: bool,
 }
 
 impl TransitionFilter {
     fn admit(&mut self, event: SessionEvent) -> bool {
         let admitted = match event {
-            SessionEvent::Locked => self.locked.replace(true) != Some(true),
+            SessionEvent::Locked => self.locked.replace(true) != Some(true) || self.repeat_relocks,
             SessionEvent::Unlocked => self.locked.replace(false) != Some(false),
             SessionEvent::Suspending => {
-                self.suspended.replace(true) != Some(true) || self.repeat_suspending
+                self.suspended.replace(true) != Some(true) || self.repeat_relocks
             }
             SessionEvent::Resumed => self.suspended.replace(false) != Some(false),
             // A cancelled shutdown can be followed by a real one, so only back-to-back
@@ -133,34 +125,19 @@ mod tests {
     }
 
     #[test]
-    fn repeated_suspending_is_admitted_when_asked_and_the_rest_still_filters() {
+    fn repeated_relocks_are_admitted_when_asked_and_the_rest_still_filters() {
         let (sender, receiver) = mpsc::channel();
         let delivery = Delivery::new(move |event| sender.send(event).unwrap());
-        delivery.admit_repeated_suspending();
-        for event in [Suspending, Suspending, Resumed, Resumed, Locked, Locked] {
+        delivery.admit_repeated_relocks();
+        let sent = [Suspending, Suspending, Resumed, Resumed, Locked, Locked, Unlocked, Unlocked];
+        for event in sent {
             delivery.deliver(event);
         }
         assert_eq!(
             receiver.try_iter().collect::<Vec<_>>(),
-            [Suspending, Suspending, Resumed, Locked],
-            "(admit_repeated_suspending): expected both Suspending, other repeats dropped"
-        );
-    }
-
-    #[test]
-    fn an_admitted_repeat_is_delivered_and_still_moves_the_filter() {
-        let (sender, receiver) = mpsc::channel();
-        let delivery = Delivery::new(move |event| sender.send(event).unwrap());
-        delivery.deliver(Locked);
-        delivery.deliver_admitting_repeat(Locked);
-        // The forced lock left the state locked, so a normal repeat is still dropped,
-        // and the unlock after it goes through.
-        delivery.deliver(Locked);
-        delivery.deliver(Unlocked);
-        assert_eq!(
-            receiver.try_iter().collect::<Vec<_>>(),
-            [Locked, Locked, Unlocked],
-            "(deliver_admitting_repeat): expected the forced Locked, the plain repeat dropped"
+            [Suspending, Suspending, Resumed, Locked, Locked, Unlocked],
+            "(admit_repeated_relocks, sent {sent:?}): expected every Suspending and Locked, \
+             repeated Resumed and Unlocked dropped"
         );
     }
 

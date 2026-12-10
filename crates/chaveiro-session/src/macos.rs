@@ -288,7 +288,7 @@ impl Monitor {
         delivery: Arc<Delivery>,
         screen_lock: ScreenLockNames,
     ) -> io::Result<Monitor> {
-        delivery.admit_repeated_suspending();
+        delivery.admit_repeated_relocks();
         let stop = Arc::new(AtomicBool::new(false));
         let thread_stop = Arc::clone(&stop);
         let (ready_sender, ready) = mpsc::channel();

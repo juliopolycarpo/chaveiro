@@ -126,7 +126,10 @@ brings it forward, and touches no other window.
   field. The button is not there when the key's entry in the configuration file already
   sets `gate = "master"`, or when the request's origin is `unknown`. The burst button
   ("Allow ssh for 30 s"), pressed with the password field empty, starts Windows Hello in
-  the same way and grants the burst with it.
+  the same way and grants the burst with it. While Windows Hello is up, the dialog of a
+  signature can stay open up to `prompt_timeout` plus two minutes, as an unlock's can,
+  and `git` waits that long. The dialog of an SSH login stays open 110 s at most, so the
+  login ends before `sshd` gives up on it at 120 s.
 - To type the master password instead, cancel the Windows Hello prompt; the dialog says so
   under "Waiting for Windows Hello…", and shows the password field once the prompt is gone.
   The dialog has no button for it: Windows answers when chaveiro cancels its prompt, but can
@@ -137,13 +140,13 @@ brings it forward, and touches no other window.
   even if Windows Hello was approved. If no Windows Hello prompt has been on screen for
   3 s while the dialog still waits for it, the refusal goes through anyway.
 - The time does not run out while the prompt is up. The deny button counts down only the
-  last 15 s before `prompt_timeout` plus two minutes, when the agent stops waiting all the
-  same; Windows Hello has timeouts of its own. Once Windows Hello returns you have what was
+  last 15 s before `prompt_timeout` plus two minutes (110 s in all for an SSH login), when
+  the agent stops waiting all the same; Windows Hello has timeouts of its own. Once Windows Hello returns you have what was
   left, or at least 30 s.
 - The agent can still end the dialog while the Windows Hello prompt is up. When the
   program that asked gives up or disconnects, or a newer request takes its place, the
   agent ends the dialog's process at once, and nothing asks Windows to take the prompt
-  away. When those two minutes run out, the dialog closes itself and asks Windows to take
+  away. When that time runs out, the dialog closes itself and asks Windows to take
   the prompt away, which Windows may ignore. Either way the prompt may stay on screen.
   Approving it does nothing, since no dialog is waiting for it. Cancel it.
 - A signature goes to the agent, which unlocks with it. Anything else (cancelled, not set

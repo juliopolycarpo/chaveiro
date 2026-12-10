@@ -79,7 +79,7 @@ offered against their attempt limit, so put the ones you use most first.
 
 | Field | Default | Meaning |
 | --- | --- | --- |
-| `prompt_timeout` | `90s` | How long a dialog, or a question in the terminal, waits before it denies. Between `5s` and `110s`: `sshd` gives a login 120 s. A Windows Hello prompt holds it, for two minutes more at most. |
+| `prompt_timeout` | `90s` | How long a dialog, or a question in the terminal, waits before it denies. Between `5s` and `110s`: `sshd` gives a login 120 s. A Windows Hello prompt holds it, for two minutes more at most, and for an SSH login only until 110 s in all, so the login still ends within those 120 s. |
 | `burst` | `30s` | How long "allow this process" lasts. At most `5m`. |
 | `prompter` | the bundled `chaveiro-prompt` | A program to run instead. It has to speak the [prompter contract](../crates/chaveiro-prompt-proto/README.md). Read at start only. |
 

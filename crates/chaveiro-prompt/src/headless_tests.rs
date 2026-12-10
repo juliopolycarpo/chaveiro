@@ -673,7 +673,7 @@ fn open_dialog(
             prompt_on_screen: prompt.lookup(),
         },
         shown_at,
-        Deadline::new(shown_at, timeout, request.quick_unlock.is_some()),
+        Deadline::new(shown_at, timeout, Duration::from_millis(request.quick_unlock_extra_ms())),
         opened_active,
     );
     connect(&window, &dialog);

@@ -19,7 +19,7 @@
 //! - Show nothing the request does not contain, and send nothing but responses on stdout.
 //! - Treat end of input, [`Verdict::Cancelled`] or the timeout as the end: close and exit.
 //!   While the system prompt of a [`QuickUnlock`] check is up, the timeout may wait, for
-//!   [`QUICK_UNLOCK_EXTRA_MS`] at most.
+//!   [`PromptRequest::quick_unlock_extra_ms`] at most.
 //! - Exit non-zero on any internal failure. The daemon counts a non-zero exit, malformed
 //!   output or a missed deadline as a denial; a prompter can fail, but it cannot approve
 //!   by accident.
@@ -51,8 +51,17 @@ pub const MAX_LINE_LENGTH: usize = 64 * 1024;
 /// The system prompt of the check (Windows Hello) has timeouts of its own, and cancelling
 /// it does not always take it off the screen: a dialog that ended under it would leave a
 /// prompt that approves nothing. So the dialog's timeout waits while that prompt is up, and
-/// the daemon waits this much longer for such a request before it stops the prompter.
+/// the daemon waits this much longer for such a request before it stops the prompter. A
+/// login gets less: see [`PromptRequest::quick_unlock_extra_ms`].
 pub const QUICK_UNLOCK_EXTRA_MS: u64 = 120_000;
+
+/// The longest a prompter keeps the dialog of an SSH login open, its timeout and any wait
+/// for a [`QuickUnlock`] check together, in milliseconds.
+///
+/// `sshd` gives a login 120 s by default (`LoginGraceTime`). The daemon stops a prompter
+/// 5 s after the dialog's time, so a dialog that ends by this point keeps the whole login
+/// under that limit, as the longest `prompt_timeout` does without a check.
+pub const LOGIN_DIALOG_LIMIT_MS: u64 = 110_000;
 
 /// What the daemon asks the user to decide.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -103,6 +112,28 @@ pub struct PromptRequest {
     /// Milliseconds the user has, counted from when the prompter receives the request. A
     /// relative value keeps the two processes independent of wall-clock adjustments.
     pub timeout_ms: u64,
+}
+
+impl PromptRequest {
+    /// How much longer than [`PromptRequest::timeout_ms`] the prompter may keep this
+    /// request's dialog open while the system prompt of its check is up, in milliseconds:
+    /// [`QUICK_UNLOCK_EXTRA_MS`] with a [`QuickUnlock`] check, and nothing without one.
+    ///
+    /// For an SSH login, and for a use of a key the daemon could not name, which may be a
+    /// login, only what keeps the dialog within [`LOGIN_DIALOG_LIMIT_MS`]: past it `sshd`
+    /// has dropped the connection the answer was for.
+    #[must_use]
+    pub fn quick_unlock_extra_ms(&self) -> u64 {
+        if self.quick_unlock.is_none() {
+            return 0;
+        }
+        match self.action {
+            Action::SshLogin { .. } | Action::SshUnrecognized => {
+                LOGIN_DIALOG_LIMIT_MS.saturating_sub(self.timeout_ms).min(QUICK_UNLOCK_EXTRA_MS)
+            }
+            _ => QUICK_UNLOCK_EXTRA_MS,
+        }
+    }
 }
 
 /// What a prompter asks the system for, alongside the master password field of a request.
@@ -850,6 +881,42 @@ mod tests {
             quick_unlock: None,
             quick_unlock_notice: None,
             timeout_ms: 90_000,
+        }
+    }
+
+    /// A check may hold a dialog two minutes past its time, except where `sshd` waits on
+    /// the answer: a login, or a use the daemon could not name, stays within 110 s.
+    #[test]
+    fn a_check_holds_a_dialog_longer_except_past_a_logins_limit() {
+        let check = QuickUnlock {
+            mode: QuickUnlockMode::Unlock,
+            credential: "chaveiro-quick-unlock-0123456789abcdef".into(),
+            challenge: "AAEC".into(),
+        };
+        let with = |action: Action, timeout_ms: u64, quick_unlock: Option<QuickUnlock>| {
+            PromptRequest { action, timeout_ms, quick_unlock, ..login_request() }
+        };
+        let login = login_request().action;
+        let signature = Action::SshSignature { namespace: "git".into() };
+        let cases = [
+            ("login, no check", with(login.clone(), 90_000, None), 0),
+            ("login, 90 s", with(login.clone(), 90_000, Some(check.clone())), 20_000),
+            ("login, 110 s", with(login.clone(), 110_000, Some(check.clone())), 0),
+            ("login, 5 s", with(login, 5_000, Some(check.clone())), 105_000),
+            (
+                "unrecognized, 90 s",
+                with(Action::SshUnrecognized, 90_000, Some(check.clone())),
+                20_000,
+            ),
+            ("git signature, 110 s", with(signature, 110_000, Some(check.clone())), 120_000),
+            ("unlock, 90 s", with(Action::Unlock, 90_000, Some(check)), QUICK_UNLOCK_EXTRA_MS),
+        ];
+        for (place, request, expected) in cases {
+            assert_eq!(
+                request.quick_unlock_extra_ms(),
+                expected,
+                "({place}): expected this many ms of hold past the timeout"
+            );
         }
     }
 

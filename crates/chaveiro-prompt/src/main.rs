@@ -174,7 +174,7 @@ fn ask(request_file: Option<&Path>) -> Result<(), String> {
         Session::new(&request, Box::new(io::stdout()), from_daemon),
         HelloSetup::windows(),
         Instant::now(),
-        Deadline::new(received, timeout, request.quick_unlock.is_some()),
+        Deadline::new(received, timeout, Duration::from_millis(request.quick_unlock_extra_ms())),
         takes_keyboard,
     );
     connect(&window, &dialog);

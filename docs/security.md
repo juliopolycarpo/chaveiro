@@ -684,8 +684,8 @@ How it works:
   screen; it sends the prompt nothing.
 - The agent can still end the dialog: it ends the dialog's process when the program that
   asked gives up or disconnects, or when a newer request replaces it, and nothing asks
-  Windows to take the prompt away. `prompt_timeout` plus two minutes after it opened, the
-  dialog closes itself and asks Windows to, which Windows may ignore. Either way the
+  Windows to take the prompt away. `prompt_timeout` plus two minutes after it opened (110 s
+  in all for an SSH login, which `sshd` waits 120 s for), the dialog closes itself and asks Windows to, which Windows may ignore. Either way the
   Windows Hello prompt may stay on screen. Approving it does nothing, since no dialog is
   waiting for it: cancel it.
 - The dialog of a vault SSH key whose vault is locked, opened by `ssh` or `git`, offers
@@ -698,9 +698,12 @@ How it works:
   is your approval of the signature, so a key with `gate = "confirm"` asks for nothing
   more, as when you type the password and press **Sign**. The burst button, pressed with
   the password field empty, starts Windows Hello the same way and grants the burst with
-  it. Windows Hello only unlocks the vault; the item's own policy then decides, as after
-  the password. A key with `gate = "master"` still takes the master password typed. When its entry in the configuration file sets that
-  gate, the locked vault knows it and the dialog offers the password field alone. When
+  it. While Windows Hello is up, a signature's dialog can wait up to `prompt_timeout` plus
+  two minutes, and the program that asked waits with it; a login's stays within 110 s.
+  Windows Hello only unlocks the vault; the item's own policy then decides, as after the
+  password. A key with `gate = "master"` still takes the master password typed. When its
+  entry in the configuration file sets that gate, the locked vault knows it and the
+  dialog offers the password field alone. When
   only the item sets it, the dialog stays open after Windows Hello, says "The vault is
   unlocked. This key also asks for the master password.", and signs once it is typed. If
   a sync tightens the gate between Windows Hello and the signature, the signature is

@@ -275,9 +275,10 @@ struct Clock {
 
 /// How long the daemon waits for a prompter that was sent `request` before it stops it:
 /// the user's time and [`PROCESS_GRACE`], and for a quick unlock check the time its dialog
-/// may wait on top while the system prompt is up ([`proto::QUICK_UNLOCK_EXTRA_MS`]).
+/// may wait on top while the system prompt is up
+/// ([`PromptRequest::quick_unlock_extra_ms`]).
 fn patience_for(request: &PromptRequest) -> Duration {
-    let extra = if request.quick_unlock.is_some() { proto::QUICK_UNLOCK_EXTRA_MS } else { 0 };
+    let extra = request.quick_unlock_extra_ms();
     Duration::from_millis(request.timeout_ms.saturating_add(extra)) + PROCESS_GRACE
 }
 
@@ -663,6 +664,21 @@ mod tests {
             Duration::from_secs(10 + 120) + PROCESS_GRACE,
             "(request with a check): expected {} ms more",
             proto::QUICK_UNLOCK_EXTRA_MS
+        );
+        // sshd gives a login 120 s: its dialog ends by 110 s, and the prompter 5 s later.
+        let login = PromptRequest {
+            action: Action::SshLogin {
+                user: "git".into(),
+                host: Some("github.com".into()),
+                host_key_fingerprint: None,
+            },
+            timeout_ms: 90_000,
+            ..request.clone()
+        };
+        assert_eq!(
+            patience_for(&login),
+            Duration::from_millis(proto::LOGIN_DIALOG_LIMIT_MS) + PROCESS_GRACE,
+            "(login with a check): expected the login limit and the process grace"
         );
         request.timeout_ms = u64::MAX;
         assert_eq!(

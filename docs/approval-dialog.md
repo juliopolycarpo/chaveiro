@@ -88,6 +88,7 @@ fingerprint.
   same process, its process group, and the helpers its parent starts in a row (`git rebase`
   signing every commit). The grant is tied to the key and the origin.
 - No answer within `prompt_timeout` is a denial. The deny button counts down the last 15 s.
+  A Windows Hello prompt holds the count (see [below](#windows-hello)).
 - The window opens on the monitor you are working on and stays above other windows. On
   Windows it takes the keyboard only when the program in front is the one that asked, one
   that started it, or the window that shows the asking program's console (Windows Terminal
@@ -116,10 +117,19 @@ brings it forward, and touches no other window.
   another window. It opens on the password field with a **Use Windows Hello** button next
   to **Unlock**. The button is held after the window appears like the approving buttons
   are, and pressing it starts Windows Hello as above.
-- **Use master password**, or Enter, closes the Windows Hello prompt and shows the
-  password field. Esc denies, as always.
-- The Windows Hello prompt closes with the dialog, however it ends: denied, closed, timed
-  out, or the agent no longer waiting.
+- To type the master password instead, cancel the Windows Hello prompt; the dialog says so
+  under "Waiting for Windows Hello…", and shows the password field once the prompt is gone.
+  The dialog has no button for it: Windows answers when chaveiro cancels its prompt, but can
+  leave the prompt on screen anyway, even after the dialog has exited.
+- For the same reason the dialog stays while the Windows Hello prompt is up. **Cancel**, Esc
+  and the window's close button wait, and make that line stand out. The time does not run
+  out either: the deny button shows no countdown, and once Windows Hello returns you have
+  what was left, or at least 30 s. Windows Hello has timeouts of its own; past
+  `prompt_timeout` plus two minutes, the agent stops waiting all the same.
+- The agent can still end the dialog while the Windows Hello prompt is up: the program that
+  asked gave up or disconnected, a newer request took its place, or those two minutes ran
+  out. The dialog closes and asks Windows to close the prompt, which may stay on screen.
+  Approving that prompt then does nothing: no dialog is waiting for it. Cancel it.
 - A signature goes to the agent, which unlocks with it. Anything else (cancelled, not set
   up, the key gone, a failure) shows the password field with one line saying why. There is
   no wait beyond the one Windows Hello takes.
@@ -131,7 +141,8 @@ brings it forward, and touches no other window.
   it gives up, the password field, and Windows Hello once the password is typed. That can
   take up to three Windows Hello prompts: one to create the key, then one for each of two
   signatures, which must match. An existing key skips the first. A wrong password is
-  asked again without asking Windows Hello again.
+  asked again without asking Windows Hello again. Cancelling Windows Hello there goes back
+  to the password field.
 
 Only the bundled dialog is sent the check: a prompter named by `agent.prompter` never sees
 it, and asks for the master password as before.

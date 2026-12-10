@@ -404,7 +404,7 @@ On Windows, the vault can unlock with Windows Hello (face, fingerprint or PIN) i
 the master password. It turns off after 14 days by default (`quick_unlock_max_age` in
 [`[vault]`](configuration.md#vault)), counted from the last time you typed the master
 password, and when you log out; then you turn it on again. The unlock dialog starts Windows
-Hello as it opens, and **Use master password** goes to the password field.
+Hello as it opens; cancel the Windows Hello prompt to type the master password instead.
 Read [what quick unlock gives up](security.md#quick-unlock) before you turn it on.
 
 ```console

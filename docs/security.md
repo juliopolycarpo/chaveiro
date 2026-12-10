@@ -667,10 +667,18 @@ How it works:
   opened behind another window, it starts on the password field with a **Use Windows
   Hello** button instead, so a face in front of the camera does not unlock the vault
   before you chose to. A signature that opens the envelope unlocks the vault; the
-  audit log records `unlock` with the approval `quick-unlock`. **Use master password**, or
-  Enter, goes to the password field. If Windows Hello fails, is cancelled or is not set up,
+  audit log records `unlock` with the approval `quick-unlock`. Cancelling the Windows Hello
+  prompt goes to the password field. If Windows Hello fails, is cancelled or is not set up,
   the dialog falls back to the password field with one line saying why; that attempt does
   not count as a wrong password.
+- While the Windows Hello prompt is up, the dialog does not close on Cancel, Esc, its close
+  button or its timeout. Windows does not reliably take its prompt away when chaveiro
+  cancels it, and a prompt left behind by a closed dialog teaches you to approve Windows
+  Hello prompts that no dialog asked for, which is what the warning below tells you not to
+  do. The agent can still close the dialog, when the program that asked gives up or
+  disconnects, when a newer request replaces it, or `prompt_timeout` plus two minutes
+  after it opened. Then the Windows Hello prompt may stay on screen. Approving it does
+  nothing, since no dialog is waiting for it: cancel it.
 - The master password is still needed every `quick_unlock_max_age` (14 days by default,
   at most 90), counted from the last time it was typed: an unlock, a login, or turning
   quick unlock on. A password typed for an unlocked vault, such as `cli_gate = "master"`

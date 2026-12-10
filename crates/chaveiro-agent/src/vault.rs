@@ -4949,7 +4949,10 @@ pub(crate) mod tests {
             matches!(&refused, Err(QuickUnlockRefusal::Fallback(line)) if line == "Windows Hello was cancelled."),
             "(cancelled): expected the fallback line | received: {refused:?}"
         );
-        assert!(!service.state().is_unlocked());
+        assert!(
+            !service.state().is_unlocked(),
+            "(vault after a cancelled check): expected locked | received: unlocked"
+        );
 
         // A signed one unlocks the vault and hands over this key.
         let (_, started) = source.quick_unlock(&|| true).check.expect("(locked): expected a check");
@@ -4958,7 +4961,10 @@ pub(crate) mod tests {
         let material = started
             .finish(&proto::QuickUnlockAnswer::Signed { signature }, template())
             .expect("(signed): expected the key");
-        assert!(service.state().is_unlocked());
+        assert!(
+            service.state().is_unlocked(),
+            "(vault after a signed check): expected unlocked | received: locked"
+        );
         assert_eq!(
             Some(material.expose().to_vec()),
             source.ready().map(|ready| ready.expose().to_vec())

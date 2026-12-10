@@ -1067,7 +1067,7 @@ mod tests {
 
         let audit = running.audit();
         let unlocks = lines_of(&audit, "unlock");
-        assert_eq!(unlocks.len(), 1, "(unlock records): received {audit:?}");
+        assert_eq!(unlocks.len(), 1, "(unlock records): expected one | received: {audit:?}");
         for expected in [
             r#""outcome":"allowed""#,
             r#""approval":"quick-unlock""#,
@@ -1081,7 +1081,7 @@ mod tests {
             );
         }
         let signs = lines_of(&audit, "sign");
-        assert_eq!(signs.len(), 1, "(sign records): received {audit:?}");
+        assert_eq!(signs.len(), 1, "(sign records): expected one | received: {audit:?}");
         assert!(
             signs[0].contains(r#""approval":"quick-unlock""#)
                 && signs[0].contains(r#""subject":"deploy""#),
@@ -1099,7 +1099,8 @@ mod tests {
 
         assert_signature(&running.sign_with_the_vault_key(), "signature after both");
 
-        assert_eq!(running.dialog.shown().len(), 1, "(dialogs): expected one, answered twice");
+        let shown = running.dialog.shown();
+        assert_eq!(shown.len(), 1, "(dialogs): expected one, answered twice | received: {shown:?}");
         let audit = running.audit();
         let unlocks = lines_of(&audit, "unlock");
         assert!(

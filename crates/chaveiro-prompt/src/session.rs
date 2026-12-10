@@ -412,6 +412,35 @@ mod tests {
         assert_eq!(responses[1].secret.as_ref().map(Secret::expose), Some("open sesame"));
     }
 
+    /// The dialog of a key whose vault is locked: Windows Hello unlocked it, and the agent
+    /// refuses the check alone because the key's gate wants the password too.
+    #[test]
+    fn a_signed_check_of_a_key_refused_for_its_gate_leaves_the_password_to_type() {
+        let signature = PromptRequest {
+            action: Action::SshSignature { namespace: "git".into() },
+            ..with_check(QuickUnlockMode::Unlock)
+        };
+        let mut session = Session::new(&signature, Vec::new(), true);
+        let owed = "The vault is unlocked. This key also asks for the master password.";
+
+        assert_eq!(session.checked(signed()).ok(), Some(Step::AwaitVerdict));
+        assert_eq!(
+            session.verdict(Verdict::Rejected { message: owed.into() }),
+            Step::AskAgain { message: owed.into() },
+            "(refused check): expected the line over the password field"
+        );
+        assert_eq!(session.approve("open sesame".into(), 0, false).ok(), Some(Step::AwaitVerdict));
+        assert_eq!(session.verdict(Verdict::Accepted), Step::Finish);
+
+        let responses = written(&session);
+        assert_eq!(responses[0].quick_unlock, Some(signed()), "(first answer): expected the check");
+        assert_eq!(
+            responses[1].secret.as_ref().map(Secret::expose),
+            Some("open sesame"),
+            "(second answer): expected the password"
+        );
+    }
+
     #[test]
     fn a_check_counts_only_where_the_request_asked_for_it_and_only_once() {
         let mut plain = Session::new(&request(Ask::MasterPassword), Vec::new(), true);

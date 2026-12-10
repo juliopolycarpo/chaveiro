@@ -253,6 +253,67 @@ pub enum QuickUnlockFailure {
     /// Anything else, in words that name what was expected and what was found. The
     /// envelope is kept.
     Unavailable(String),
+    /// The vault was locked, logged out or unlocked by another way while the system prompt
+    /// was open, so the answer was thrown away, with the reason. Nothing was applied.
+    Superseded(String),
+}
+
+/// What a quick unlock or an enrolment hands from its first half to its last: the
+/// account's own types, which this module does not know, as [`FetchedVault`] does for a
+/// sync. Holds secrets and is wiped when dropped.
+pub struct QuickUnlockHandoff(Box<dyn Any + Send>);
+
+impl QuickUnlockHandoff {
+    /// Wraps what an account's own half returned.
+    #[must_use]
+    pub fn new<T: Any + Send>(handoff: T) -> Self {
+        Self(Box::new(handoff))
+    }
+
+    /// What is inside, when it is a `T`.
+    #[must_use]
+    pub fn into_inner<T: Any>(self) -> Option<T> {
+        self.0.downcast().ok().map(|handoff| *handoff)
+    }
+}
+
+impl fmt::Debug for QuickUnlockHandoff {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("QuickUnlockHandoff").finish_non_exhaustive()
+    }
+}
+
+/// The half of a quick unlock that asks the provider for the key and opens the envelope
+/// with it. Runs without the account.
+pub type QuickUnlockPrompt =
+    Box<dyn FnOnce(&dyn QuickUnlockKeyProvider, &ProviderContext) -> QuickUnlockHandoff + Send>;
+
+/// The half of an enrolment that proves the master password and asks the provider for a
+/// new credential. Runs without the account.
+pub type QuickUnlockEnrolment = Box<
+    dyn FnOnce(
+            &str,
+            &dyn QuickUnlockKeyProvider,
+            &ProviderContext,
+        ) -> Result<QuickUnlockHandoff, QuickUnlockFailure>
+        + Send,
+>;
+
+/// The failure of an account that has no quick unlock.
+fn quick_unlock_unsupported() -> QuickUnlockFailure {
+    QuickUnlockFailure::Unavailable(
+        "(quick unlock): expected an account that supports it | received: this account".to_owned(),
+    )
+}
+
+/// What a quick unlock did to the vault.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QuickUnlockOutcome {
+    /// The vault was locked and is unlocked now.
+    Unlocked,
+    /// Another unlock got there first, while the prompt was open or before it started: the
+    /// vault is unlocked, and nothing here did it.
+    AlreadyUnlocked,
 }
 
 impl fmt::Display for QuickUnlockFailure {
@@ -267,7 +328,9 @@ impl fmt::Display for QuickUnlockFailure {
                 "(quick unlock): expected quick unlock turned on | received: no envelope; \
                  unlock with the master password",
             ),
-            Self::Invalidated(reason) | Self::Unavailable(reason) => f.write_str(reason),
+            Self::Invalidated(reason) | Self::Unavailable(reason) | Self::Superseded(reason) => {
+                f.write_str(reason)
+            }
         }
     }
 }
@@ -613,38 +676,50 @@ pub trait VaultAccount: Send {
     /// Checks the master password against an unlocked vault and changes nothing.
     fn verify_password(&self, password: &str) -> Result<(), VaultError>;
 
-    /// Unlocks a locked vault with the quick unlock envelope: `provider` checks the user
-    /// and makes the key that opens it. Without the network, as
-    /// [`VaultAccount::unlock`], and with the same warnings.
+    /// Starts a quick unlock of a locked vault: reads what the account holds and returns
+    /// the half that asks a provider for the key, which runs without the account and for as
+    /// long as the user takes. Hand what that returns to
+    /// [`VaultAccount::finish_quick_unlock`]. Without the network, as
+    /// [`VaultAccount::unlock`].
     ///
     /// An account that has no quick unlock says so, which is the default.
-    fn quick_unlock(
+    fn start_quick_unlock(
         &mut self,
-        _provider: &dyn QuickUnlockKeyProvider,
         _limits: &QuickUnlockLimits,
-        _context: &ProviderContext,
-    ) -> Result<Vec<VaultWarning>, QuickUnlockFailure> {
-        Err(QuickUnlockFailure::Unavailable(
-            "(quick unlock): expected an account that supports it | received: this account"
-                .to_owned(),
-        ))
+    ) -> Result<QuickUnlockPrompt, QuickUnlockFailure> {
+        Err(quick_unlock_unsupported())
     }
 
-    /// Turns quick unlock on, or replaces the envelope: proves `password`, then makes the
-    /// envelope under a new credential of `provider`. Works locked or unlocked.
-    fn enable_quick_unlock(
+    /// Applies what the prompt of [`VaultAccount::start_quick_unlock`] brought back and
+    /// unlocks, with the warnings of [`VaultAccount::unlock`]. A result for an account that
+    /// changed since the start is [`QuickUnlockFailure::Superseded`], with nothing applied.
+    fn finish_quick_unlock(
         &mut self,
-        _password: &str,
-        _provider: &dyn QuickUnlockKeyProvider,
-        _context: &ProviderContext,
-    ) -> Result<(), QuickUnlockFailure> {
-        Err(QuickUnlockFailure::Unavailable(
-            "(quick unlock): expected an account that supports it | received: this account"
-                .to_owned(),
-        ))
+        _answer: QuickUnlockHandoff,
+    ) -> Result<Vec<VaultWarning>, QuickUnlockFailure> {
+        Err(quick_unlock_unsupported())
     }
 
-    /// Turns quick unlock off: deletes the envelope and the credential of `provider`.
+    /// Starts turning quick unlock on, or replacing the envelope: returns the half that
+    /// proves the password and asks a provider for a new credential, which runs without the
+    /// account. Works locked or unlocked. Hand what that returns to
+    /// [`VaultAccount::finish_enable_quick_unlock`].
+    fn start_enable_quick_unlock(&mut self) -> Result<QuickUnlockEnrolment, QuickUnlockFailure> {
+        Err(quick_unlock_unsupported())
+    }
+
+    /// Stores what the enrolment of [`VaultAccount::start_enable_quick_unlock`] made. An
+    /// account that changed since the start is [`QuickUnlockFailure::Superseded`], with
+    /// nothing stored.
+    fn finish_enable_quick_unlock(
+        &mut self,
+        _enrolled: QuickUnlockHandoff,
+    ) -> Result<(), QuickUnlockFailure> {
+        Err(quick_unlock_unsupported())
+    }
+
+    /// Turns quick unlock off: deletes the envelope and the credential of `provider`. A
+    /// quick unlock or enrolment started before is discarded when it comes back.
     fn disable_quick_unlock(
         &mut self,
         _provider: &dyn QuickUnlockKeyProvider,
@@ -813,9 +888,9 @@ struct LockRequests {
 
 /// The account, shared by the control channel and the keys the agent serves.
 ///
-/// Lock order: `login_turn` or `sync_turn` first, then `account`, then the small locks
-/// (`lock_requests`, `warnings`, `sync_problem`, `last_used`). A turn is never taken while the account is
-/// held, and the two turns are never held together.
+/// Lock order: `login_turn`, `sync_turn` or `quick_turn` first, then `account`, then the
+/// small locks (`lock_requests`, `warnings`, `sync_problem`, `last_used`). A turn is never
+/// taken while the account is held, and no two turns are held together.
 ///
 /// A write takes `sync_turn`, as a sync does, because a write ends with a sync. Two of
 /// them on the network at once would each start from the same account; the first to
@@ -834,6 +909,10 @@ pub struct VaultService {
     /// the server's KDF against what the device holds before it sends a hash, and another
     /// login finishing meanwhile could cache stronger settings than the ones it saw.
     login_turn: Mutex<()>,
+    /// Held for a whole quick unlock or enrolment, system prompt included: a second prompt
+    /// would open over the first, and an enrolment finishing meanwhile would replace the
+    /// envelope an unlock is about to count a use on. The account is free throughout.
+    quick_turn: Mutex<()>,
     /// The requests to lock, whatever state they found. Changed and read under the
     /// account: a login that comes back after one locks the vault it applies.
     lock_requests: Mutex<LockRequests>,
@@ -869,6 +948,7 @@ impl VaultService {
             changed,
             sync_turn: Mutex::new(()),
             login_turn: Mutex::new(()),
+            quick_turn: Mutex::new(()),
             lock_requests: Mutex::new(LockRequests::default()),
             sync_problem: Mutex::new(sync_problem),
             warnings: Mutex::new(KeptWarnings::default()),
@@ -1112,35 +1192,70 @@ impl VaultService {
         Ok(())
     }
 
-    /// Unlocks a locked vault with quick unlock, as [`VaultAccount::quick_unlock`], and
-    /// announces the unlock.
+    /// Unlocks a locked vault with quick unlock, as [`VaultAccount::start_quick_unlock`]
+    /// and [`VaultAccount::finish_quick_unlock`], and announces the unlock.
     ///
-    /// The account stays held while the system prompt is open, as it is during the key
-    /// derivation of a password unlock: a lock request waits for the user's answer.
+    /// The account is held only to start and to finish: the system prompt can stay open
+    /// as long as the user likes while the state, the key list and `lock` go on. One quick
+    /// unlock or enrolment runs at a time; another waits for it.
+    ///
+    /// The answer is thrown away, and the vault stays locked, when a lock was asked for
+    /// while the prompt was open ([`QuickUnlockFailure::Superseded`]): the user who locked
+    /// it did not mean it to unlock a moment later. A vault that another unlock opened
+    /// meanwhile is [`QuickUnlockOutcome::AlreadyUnlocked`], not a failure.
     pub fn quick_unlock(
         &self,
         provider: &dyn QuickUnlockKeyProvider,
         limits: &QuickUnlockLimits,
         context: &ProviderContext,
-    ) -> Result<(), QuickUnlockFailure> {
+    ) -> Result<QuickUnlockOutcome, QuickUnlockFailure> {
+        let _turn = self.quick_turn.lock().unwrap_or_else(PoisonError::into_inner);
+        let (prompt, lock_requests) = {
+            let mut account = self.account();
+            if account.state().is_unlocked() {
+                return Ok(QuickUnlockOutcome::AlreadyUnlocked);
+            }
+            let prompt = account.start_quick_unlock(limits)?;
+            (prompt, self.lock_requests().count)
+        };
+        let answer = prompt(provider, context);
         {
             let mut account = self.account();
-            let reported = account.quick_unlock(provider, limits, context)?;
-            self.kept_warnings().take(reported);
+            if self.lock_requests().count != lock_requests {
+                return Err(QuickUnlockFailure::Superseded(
+                    "(quick unlock result): expected no lock request while the prompt was open | \
+                     received: one; the answer was thrown away and the vault stays locked"
+                        .to_owned(),
+                ));
+            }
+            match account.finish_quick_unlock(answer) {
+                Ok(reported) => self.kept_warnings().take(reported),
+                // Another unlock won: nothing to apply and nothing to announce.
+                Err(QuickUnlockFailure::Superseded(_)) if account.state().is_unlocked() => {
+                    return Ok(QuickUnlockOutcome::AlreadyUnlocked);
+                }
+                Err(failure) => return Err(failure),
+            }
         }
         self.mark_used();
         self.announce(VaultChange::Unlocked);
-        Ok(())
+        Ok(QuickUnlockOutcome::Unlocked)
     }
 
-    /// Turns quick unlock on, as [`VaultAccount::enable_quick_unlock`].
+    /// Turns quick unlock on, as [`VaultAccount::start_enable_quick_unlock`] and
+    /// [`VaultAccount::finish_enable_quick_unlock`]. The account is held only to start and
+    /// to finish: the key derivation and the system prompt run without it, and a lock,
+    /// logout or unlock in between discards the result ([`QuickUnlockFailure::Superseded`]).
     pub fn enable_quick_unlock(
         &self,
         password: &str,
         provider: &dyn QuickUnlockKeyProvider,
         context: &ProviderContext,
     ) -> Result<(), QuickUnlockFailure> {
-        self.account().enable_quick_unlock(password, provider, context)
+        let _turn = self.quick_turn.lock().unwrap_or_else(PoisonError::into_inner);
+        let enrol = self.account().start_enable_quick_unlock()?;
+        let enrolled = enrol(password, provider, context)?;
+        self.account().finish_enable_quick_unlock(enrolled)
     }
 
     /// Turns quick unlock off, as [`VaultAccount::disable_quick_unlock`].
@@ -2055,6 +2170,17 @@ pub(crate) mod tests {
         }
     }
 
+    /// What the prompt half of the fake's quick unlock brings back.
+    struct FakePrompted {
+        generation: u32,
+        derived: Result<(), chaveiro_vault::account::ProviderError>,
+    }
+
+    /// What the enrolment half of the fake's quick unlock brings back.
+    struct FakeEnrolment {
+        generation: u32,
+    }
+
     /// What the network half of the fake's sync brings back.
     struct FakeFetched {
         generation: u32,
@@ -2437,12 +2563,10 @@ pub(crate) mod tests {
             if password == MASTER_PASSWORD { Ok(()) } else { Err(VaultError::WrongPassword) }
         }
 
-        fn quick_unlock(
+        fn start_quick_unlock(
             &mut self,
-            provider: &dyn QuickUnlockKeyProvider,
             _limits: &QuickUnlockLimits,
-            context: &ProviderContext,
-        ) -> Result<Vec<VaultWarning>, QuickUnlockFailure> {
+        ) -> Result<QuickUnlockPrompt, QuickUnlockFailure> {
             if !self.logged_in || self.unlocked {
                 return Err(QuickUnlockFailure::Unavailable(
                     "(quick unlock): expected a locked vault | received: not locked".into(),
@@ -2451,8 +2575,29 @@ pub(crate) mod tests {
             if !self.quick_unlock_enrolled {
                 return Err(QuickUnlockFailure::NotEnrolled);
             }
-            match provider.derive(&[0; chaveiro_vault::account::CHALLENGE_LEN], context) {
-                Ok(_) => {}
+            let generation = self.generation;
+            Ok(Box::new(move |provider, context| {
+                let derived =
+                    provider.derive(&[0; chaveiro_vault::account::CHALLENGE_LEN], context);
+                QuickUnlockHandoff::new(FakePrompted { generation, derived: derived.map(drop) })
+            }))
+        }
+
+        fn finish_quick_unlock(
+            &mut self,
+            answer: QuickUnlockHandoff,
+        ) -> Result<Vec<VaultWarning>, QuickUnlockFailure> {
+            let FakePrompted { generation, derived } =
+                answer.into_inner().expect("the fake's own prompt");
+            if generation != self.generation {
+                return Err(QuickUnlockFailure::Superseded(
+                    "(quick unlock result): expected the account unchanged since the prompt \
+                     | received: changed; nothing applied"
+                        .into(),
+                ));
+            }
+            match derived {
+                Ok(()) => {}
                 Err(chaveiro_vault::account::ProviderError::Cancelled) => {
                     return Err(QuickUnlockFailure::Cancelled);
                 }
@@ -2467,16 +2612,41 @@ pub(crate) mod tests {
             Ok(self.warnings(false))
         }
 
-        fn enable_quick_unlock(
+        fn start_enable_quick_unlock(
             &mut self,
-            password: &str,
-            provider: &dyn QuickUnlockKeyProvider,
-            context: &ProviderContext,
+        ) -> Result<QuickUnlockEnrolment, QuickUnlockFailure> {
+            if !self.logged_in {
+                return Err(QuickUnlockFailure::Unavailable(
+                    "(enable quick unlock): expected a locked or unlocked vault | received: \
+                     logged out"
+                        .into(),
+                ));
+            }
+            let generation = self.generation;
+            Ok(Box::new(move |password, provider, context| {
+                if password != MASTER_PASSWORD {
+                    return Err(QuickUnlockFailure::WrongPassword);
+                }
+                provider
+                    .enrol(&[0; chaveiro_vault::account::CHALLENGE_LEN], context)
+                    .map_err(|error| QuickUnlockFailure::Unavailable(error.to_string()))?;
+                Ok(QuickUnlockHandoff::new(FakeEnrolment { generation }))
+            }))
+        }
+
+        fn finish_enable_quick_unlock(
+            &mut self,
+            enrolled: QuickUnlockHandoff,
         ) -> Result<(), QuickUnlockFailure> {
-            self.verify_password(password).map_err(|_| QuickUnlockFailure::WrongPassword)?;
-            provider
-                .enrol(&[0; chaveiro_vault::account::CHALLENGE_LEN], context)
-                .map_err(|error| QuickUnlockFailure::Unavailable(error.to_string()))?;
+            let FakeEnrolment { generation } =
+                enrolled.into_inner().expect("the fake's own enrolment");
+            if generation != self.generation {
+                return Err(QuickUnlockFailure::Superseded(
+                    "(enable quick unlock result): expected the account unchanged since the \
+                     prompt | received: changed; nothing stored"
+                        .into(),
+                ));
+            }
             self.quick_unlock_enrolled = true;
             Ok(())
         }
@@ -2486,6 +2656,8 @@ pub(crate) mod tests {
             provider: &dyn QuickUnlockKeyProvider,
         ) -> Result<(), VaultError> {
             self.quick_unlock_enrolled = false;
+            // As the real account does: what a prompt brings back after this is stale.
+            self.generation += 1;
             provider.forget();
             Ok(())
         }
@@ -3026,7 +3198,10 @@ pub(crate) mod tests {
         ));
         assert!(changes.try_recv().is_err(), "(enabling): expected no change announced");
 
-        service.quick_unlock(&provider, &limits, &quick_context()).unwrap();
+        assert_eq!(
+            service.quick_unlock(&provider, &limits, &quick_context()),
+            Ok(QuickUnlockOutcome::Unlocked)
+        );
         assert!(service.state().is_unlocked());
         assert_eq!(changes.try_recv(), Ok(VaultChange::Unlocked));
         assert_eq!(service.warnings(), [VaultWarning::KdfBelowRecommended { iterations: 5000 }]);
@@ -3034,9 +3209,9 @@ pub(crate) mod tests {
         // Unlocked already: nothing to do, and the user is not asked.
         let derived = provider.derives();
         let again = service.quick_unlock(&provider, &limits, &quick_context());
-        assert!(matches!(again, Err(QuickUnlockFailure::Unavailable(_))), "{again:?}");
+        assert_eq!(again, Ok(QuickUnlockOutcome::AlreadyUnlocked));
         assert_eq!(provider.derives(), derived);
-        assert!(changes.try_recv().is_err(), "(refused): expected no change announced");
+        assert!(changes.try_recv().is_err(), "(left alone): expected no change announced");
     }
 
     #[test]
@@ -3072,6 +3247,202 @@ pub(crate) mod tests {
         service.prove_password(MASTER_PASSWORD).unwrap();
     }
 
+    /// A provider that stops inside `derive` until the test lets it go, standing for a
+    /// Hello prompt the user has not answered. `entered` says the prompt is open.
+    struct GatedProvider {
+        inner: chaveiro_vault::account::FakeQuickUnlockProvider,
+        entered: mpsc::Sender<()>,
+        release: Mutex<mpsc::Receiver<()>>,
+    }
+
+    impl GatedProvider {
+        /// The provider, a receiver that hears when the prompt opens, and the sender that
+        /// answers it.
+        fn new() -> (Self, mpsc::Receiver<()>, mpsc::Sender<()>) {
+            let (entered, opened) = mpsc::channel();
+            let (answer, release) = mpsc::channel();
+            let provider = Self {
+                inner: chaveiro_vault::account::FakeQuickUnlockProvider::new(),
+                entered,
+                release: Mutex::new(release),
+            };
+            (provider, opened, answer)
+        }
+    }
+
+    impl QuickUnlockKeyProvider for GatedProvider {
+        fn availability(&self) -> chaveiro_vault::account::Availability {
+            self.inner.availability()
+        }
+        fn enrol(
+            &self,
+            challenge: &[u8; chaveiro_vault::account::CHALLENGE_LEN],
+            context: &ProviderContext,
+        ) -> Result<SecretBytes, chaveiro_vault::account::ProviderError> {
+            self.inner.enrol(challenge, context)
+        }
+        fn derive(
+            &self,
+            challenge: &[u8; chaveiro_vault::account::CHALLENGE_LEN],
+            context: &ProviderContext,
+        ) -> Result<SecretBytes, chaveiro_vault::account::ProviderError> {
+            let _ = self.entered.send(());
+            // A test that never answers fails by timeout, not by hanging the run.
+            let _ = self.release.lock().unwrap().recv_timeout(std::time::Duration::from_secs(30));
+            self.inner.derive(challenge, context)
+        }
+        fn forget(&self) {
+            self.inner.forget();
+        }
+    }
+
+    /// A service whose account has quick unlock on, behind a [`GatedProvider`].
+    struct Gated {
+        service: Arc<VaultService>,
+        changes: mpsc::Receiver<VaultChange>,
+        provider: Arc<GatedProvider>,
+        opened: mpsc::Receiver<()>,
+        answer: mpsc::Sender<()>,
+    }
+
+    impl Gated {
+        fn new() -> Self {
+            let (provider, opened, answer) = GatedProvider::new();
+            let provider = Arc::new(provider);
+            let (service, changes) = service(FakeVaultAccount::locked());
+            service.enable_quick_unlock(MASTER_PASSWORD, &*provider, &quick_context()).unwrap();
+            Self { service, changes, provider, opened, answer }
+        }
+
+        /// Runs `quick_unlock` on another thread, waits until the prompt is open, lets
+        /// `during` act on the service, then answers the prompt.
+        fn quick_unlock_during(
+            &self,
+            during: impl FnOnce(&VaultService),
+        ) -> Result<QuickUnlockOutcome, QuickUnlockFailure> {
+            let worker = {
+                let (service, provider) = (Arc::clone(&self.service), Arc::clone(&self.provider));
+                std::thread::spawn(move || {
+                    service.quick_unlock(
+                        &*provider,
+                        &QuickUnlockLimits::default(),
+                        &quick_context(),
+                    )
+                })
+            };
+            self.opened
+                .recv_timeout(std::time::Duration::from_secs(30))
+                .expect("(prompt): expected the provider to be asked | received: nothing");
+            during(&self.service);
+            self.answer.send(()).unwrap();
+            worker.join().unwrap()
+        }
+    }
+
+    /// An open system prompt does not freeze the vault: the state, the key list and a lock
+    /// request answer while it waits.
+    #[test]
+    fn an_open_quick_unlock_prompt_does_not_hold_the_account() {
+        let gated = Gated::new();
+        let outcome = gated.quick_unlock_during(|service| {
+            assert!(!service.state().is_unlocked());
+            assert!(service.ssh_keys().is_empty());
+            assert!(!service.lock("test"), "(lock request): expected the vault locked already");
+        });
+        // The lock request came while the prompt was open: the answer is thrown away.
+        assert!(
+            matches!(&outcome, Err(QuickUnlockFailure::Superseded(reason)) if reason.contains("lock request")),
+            "(unlock after a lock request): expected the answer discarded | received: {outcome:?}"
+        );
+        assert!(!gated.service.state().is_unlocked());
+        assert!(gated.changes.try_recv().is_err(), "(discarded): expected no change announced");
+    }
+
+    #[test]
+    fn a_quick_unlock_is_applied_when_nothing_happened_during_the_prompt() {
+        let gated = Gated::new();
+        let outcome = gated.quick_unlock_during(|service| {
+            // Reads only: the vault is still locked and the account answers.
+            assert!(!service.state().is_unlocked());
+        });
+        assert_eq!(outcome, Ok(QuickUnlockOutcome::Unlocked));
+        assert!(gated.service.state().is_unlocked());
+        assert_eq!(gated.changes.try_recv(), Ok(VaultChange::Unlocked));
+    }
+
+    #[test]
+    fn a_logout_during_the_prompt_discards_the_answer() {
+        let gated = Gated::new();
+        let outcome = gated.quick_unlock_during(|service| {
+            service.logout().unwrap();
+        });
+        assert!(matches!(outcome, Err(QuickUnlockFailure::Superseded(_))), "{outcome:?}");
+        assert!(!gated.service.state().is_unlocked());
+        assert!(
+            !gated.changes.try_iter().any(|change| change == VaultChange::Unlocked),
+            "(discarded): expected no unlock announced"
+        );
+    }
+
+    /// Regression: another unlock got there while the prompt was open. That is not a
+    /// failure, and not announced twice.
+    #[test]
+    fn a_vault_unlocked_by_the_password_during_the_prompt_is_not_a_failure() {
+        let gated = Gated::new();
+        let outcome = gated.quick_unlock_during(|service| {
+            service.prove_password(MASTER_PASSWORD).unwrap();
+        });
+        assert_eq!(outcome, Ok(QuickUnlockOutcome::AlreadyUnlocked));
+        assert!(gated.service.state().is_unlocked());
+        let announced: Vec<_> = gated.changes.try_iter().collect();
+        assert_eq!(announced, [VaultChange::Unlocked], "(announcements): expected exactly one");
+    }
+
+    #[test]
+    fn disabling_during_the_prompt_discards_the_answer() {
+        let gated = Gated::new();
+        let outcome = gated.quick_unlock_during(|service| {
+            service.disable_quick_unlock(&*gated.provider).unwrap();
+        });
+        assert!(matches!(outcome, Err(QuickUnlockFailure::Superseded(_))), "{outcome:?}");
+        assert!(!gated.service.state().is_unlocked());
+    }
+
+    #[test]
+    fn an_enrolment_does_not_hold_the_account_and_a_lock_during_it_discards_it() {
+        let (provider, _opened, _answer) = GatedProvider::new();
+        let provider = Arc::new(provider);
+        let (service, _changes) = service(FakeVaultAccount::locked());
+        service.prove_password(MASTER_PASSWORD).unwrap();
+        // The enrolment's prompt is the provider's `enrol`, which the gate does not hold;
+        // the account's own start and finish are what the lock lands between.
+        let enrol = service.account().start_enable_quick_unlock().unwrap();
+        // The account is free while the enrolment runs.
+        assert!(service.state().is_unlocked());
+        let enrolled = enrol(MASTER_PASSWORD, &*provider, &quick_context()).unwrap();
+        service.lock("test");
+        let finished = service.account().finish_enable_quick_unlock(enrolled);
+        assert!(matches!(finished, Err(QuickUnlockFailure::Superseded(_))), "{finished:?}");
+        assert_eq!(
+            service.quick_unlock_status(&QuickUnlockLimits::default()),
+            Ok(QuickUnlockStatus::NotEnrolled)
+        );
+    }
+
+    #[test]
+    fn a_quick_unlock_of_an_unlocked_vault_is_left_alone() {
+        let provider = chaveiro_vault::account::FakeQuickUnlockProvider::new();
+        let (service, changes) = enrolled_service(FakeVaultAccount::locked(), &provider);
+        service.prove_password(MASTER_PASSWORD).unwrap();
+        let _ = changes.try_recv();
+        let derived = provider.derives();
+        assert_eq!(
+            service.quick_unlock(&provider, &QuickUnlockLimits::default(), &quick_context()),
+            Ok(QuickUnlockOutcome::AlreadyUnlocked)
+        );
+        assert_eq!(provider.derives(), derived, "(prompt): expected none for an unlocked vault");
+        assert!(changes.try_recv().is_err());
+    }
     #[test]
     fn quick_unlock_is_turned_on_with_the_password_and_off_by_itself() {
         let provider = chaveiro_vault::account::FakeQuickUnlockProvider::new();
@@ -3221,6 +3592,7 @@ pub(crate) mod tests {
         }
         assert_eq!(QuickUnlockFailure::Invalidated("why".into()).to_string(), "why");
         assert_eq!(QuickUnlockFailure::Unavailable("why".into()).to_string(), "why");
+        assert_eq!(QuickUnlockFailure::Superseded("why".into()).to_string(), "why");
         assert!(QuickUnlockFailure::NotEnrolled.to_string().contains("): expected "));
         assert!(QuickUnlockFailure::Cancelled.to_string().contains(" | received: cancelled"));
     }

@@ -16,7 +16,7 @@ use chaveiro_ssh::agent::{Judgement, Question, QuestionOutcome};
 
 use super::{
     LoginMethod, ProviderContext, QuickUnlockFailure, QuickUnlockKeyProvider, QuickUnlockLimits,
-    SyncError, VaultError, VaultState,
+    QuickUnlockOutcome, SyncError, VaultError, VaultState,
 };
 use crate::control::Caller;
 use crate::daemon::{DaemonState, OpenVault};
@@ -332,7 +332,9 @@ pub(crate) fn quick_unlock(
     };
     let result = vault.service.quick_unlock(provider, limits, context);
     let (outcome, reason, approval) = match &result {
-        Ok(()) => (AuditOutcome::Allowed, None, Some("quick-unlock")),
+        Ok(QuickUnlockOutcome::Unlocked) => (AuditOutcome::Allowed, None, Some("quick-unlock")),
+        // Another unlock got there first: it recorded itself, and this one did nothing.
+        Ok(QuickUnlockOutcome::AlreadyUnlocked) => return Ok(()),
         Err(QuickUnlockFailure::Cancelled) => (AuditOutcome::Denied, Some("cancelled"), None),
         Err(QuickUnlockFailure::Invalidated(_)) => {
             (AuditOutcome::Failed, Some("invalidated"), None)
@@ -340,15 +342,18 @@ pub(crate) fn quick_unlock(
         Err(QuickUnlockFailure::Unavailable(_) | QuickUnlockFailure::WrongPassword) => {
             (AuditOutcome::Failed, Some("unavailable"), None)
         }
+        // A lock, logout or disable came while the prompt was open: the user said yes to
+        // something that no longer applies, and the vault stayed as they left it.
+        Err(QuickUnlockFailure::Superseded(_)) => (AuditOutcome::Failed, Some("superseded"), None),
         // No prompt was shown and nothing was asked of the user.
-        Err(QuickUnlockFailure::NotEnrolled) => return result,
+        Err(QuickUnlockFailure::NotEnrolled) => return result.map(|_| ()),
     };
     audit.record(AuditEvent {
         reason: reason.map(str::to_owned),
         approval: approval.map(str::to_owned),
         ..vault_event(AuditAction::Unlock, outcome, &account, caller)
     });
-    result
+    result.map(|_| ())
 }
 
 /// Answers `vault-lock`.

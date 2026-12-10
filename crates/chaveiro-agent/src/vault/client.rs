@@ -8,10 +8,11 @@ use std::path::Path;
 use chaveiro_core::secret::SecretBytes;
 use chaveiro_platform::credentials::{CredentialStore, MAX_SECRET_LENGTH};
 use chaveiro_vault::account::{
-    Account, AccountError, AccountStatus, AccountWarning, ApiKeyLogin, FetchedSync, FetchedWrite,
-    KdfChange, LoginMethod, ProviderContext, QuickUnlockError, QuickUnlockKeyProvider,
-    QuickUnlockLimits, QuickUnlockStatus, Report, SystemClock, SystemRng, TokenStore,
-    TokenStoreError, VaultWrite, check_editable, check_restorable, check_trashable, system_rng,
+    Account, AccountError, AccountStatus, AccountWarning, ApiKeyLogin, EnabledQuickUnlock,
+    FetchedSync, FetchedWrite, KdfChange, LoginMethod, QuickUnlockAttempt, QuickUnlockError,
+    QuickUnlockKeyProvider, QuickUnlockLimits, QuickUnlockStatus, Report, SystemClock, SystemRng,
+    TokenStore, TokenStoreError, VaultWrite, check_editable, check_restorable, check_trashable,
+    system_rng,
 };
 use chaveiro_vault::api::{
     ApiError, ApiKey, SecondFactor, ServerUrl, TwoFactorProvider, UreqTransport,
@@ -25,9 +26,9 @@ use zeroize::Zeroizing;
 
 use super::{
     ApiKeyUnlock, CodeRequest, EditableItem, FetchedLogin, FetchedVault, LoginCode, LoginError,
-    LoginStep, PendingApiKeyLogin, QuickUnlockFailure, RevealedSecret, SentWrite, SyncError,
-    VaultAccount, VaultError, VaultFetch, VaultItem, VaultSshKey, VaultState, VaultWarning,
-    WriteDone, WriteError, WriteSend,
+    LoginStep, PendingApiKeyLogin, QuickUnlockEnrolment, QuickUnlockFailure, QuickUnlockHandoff,
+    QuickUnlockPrompt, RevealedSecret, SentWrite, SyncError, VaultAccount, VaultError, VaultFetch,
+    VaultItem, VaultSshKey, VaultState, VaultWarning, WriteDone, WriteError, WriteSend,
 };
 
 /// Most parts one token is stored in: 40 KiB, several times the largest session a server
@@ -231,8 +232,21 @@ fn quick_unlock_failure(error: &AccountError) -> QuickUnlockFailure {
         AccountError::QuickUnlock(QuickUnlockError::Invalidated { .. }) => {
             QuickUnlockFailure::Invalidated(error.to_string())
         }
+        AccountError::QuickUnlock(QuickUnlockError::Superseded { .. }) => {
+            QuickUnlockFailure::Superseded(error.to_string())
+        }
         other => QuickUnlockFailure::Unavailable(other.to_string()),
     }
+}
+
+/// A half of a quick unlock handed to the other half of another account. The service
+/// pairs them, so this does not happen; it is refused rather than guessed at.
+fn foreign_handoff() -> QuickUnlockFailure {
+    QuickUnlockFailure::Unavailable(
+        "(quick unlock result): expected the result of this account's own prompt | received: \
+         one from another kind of account"
+            .to_owned(),
+    )
 }
 
 /// What a request that needs an unlocked vault gets from a locked one.
@@ -395,26 +409,50 @@ impl VaultAccount for ClientAccount {
         self.account.check_password(password).map_err(|error| vault_error(&error))
     }
 
-    fn quick_unlock(
+    fn start_quick_unlock(
         &mut self,
-        provider: &dyn QuickUnlockKeyProvider,
         limits: &QuickUnlockLimits,
-        context: &ProviderContext,
+    ) -> Result<QuickUnlockPrompt, QuickUnlockFailure> {
+        let ticket = self
+            .account
+            .start_quick_unlock(limits)
+            .map_err(|error| quick_unlock_failure(&error))?;
+        Ok(Box::new(move |provider, context| {
+            QuickUnlockHandoff::new(ticket.derive(provider, context))
+        }))
+    }
+
+    fn finish_quick_unlock(
+        &mut self,
+        answer: QuickUnlockHandoff,
     ) -> Result<Vec<VaultWarning>, QuickUnlockFailure> {
+        let attempt: QuickUnlockAttempt = answer.into_inner().ok_or_else(foreign_handoff)?;
         self.account
-            .quick_unlock(provider, limits, context)
+            .finish_quick_unlock(attempt)
             .map(vault_warnings)
             .map_err(|error| quick_unlock_failure(&error))
     }
 
-    fn enable_quick_unlock(
+    fn start_enable_quick_unlock(&mut self) -> Result<QuickUnlockEnrolment, QuickUnlockFailure> {
+        let ticket = self
+            .account
+            .start_enable_quick_unlock()
+            .map_err(|error| quick_unlock_failure(&error))?;
+        Ok(Box::new(move |password, provider, context| {
+            ticket
+                .enrol(password, provider, context)
+                .map(QuickUnlockHandoff::new)
+                .map_err(|error| quick_unlock_failure(&error))
+        }))
+    }
+
+    fn finish_enable_quick_unlock(
         &mut self,
-        password: &str,
-        provider: &dyn QuickUnlockKeyProvider,
-        context: &ProviderContext,
+        enrolled: QuickUnlockHandoff,
     ) -> Result<(), QuickUnlockFailure> {
+        let enabled: EnabledQuickUnlock = enrolled.into_inner().ok_or_else(foreign_handoff)?;
         self.account
-            .enable_quick_unlock(password, provider, context)
+            .finish_enable_quick_unlock(enabled)
             .map_err(|error| quick_unlock_failure(&error))
     }
 
@@ -1071,18 +1109,18 @@ mod tests {
         )
         .unwrap();
         let provider = FakeQuickUnlockProvider::new();
-        let (limits, context) = (QuickUnlockLimits::default(), ProviderContext::default());
+        let limits = QuickUnlockLimits::default();
 
         assert_eq!(account.quick_unlock_status(&limits), Ok(QuickUnlockStatus::NotEnrolled));
         assert_eq!(
-            account.quick_unlock(&provider, &limits, &context),
-            Err(QuickUnlockFailure::Unavailable(
+            account.start_quick_unlock(&limits).err(),
+            Some(QuickUnlockFailure::Unavailable(
                 "(quick unlock): expected the account locked | received: logged out".into()
             ))
         );
         assert_eq!(
-            account.enable_quick_unlock("anything", &provider, &context),
-            Err(QuickUnlockFailure::Unavailable(
+            account.start_enable_quick_unlock().err(),
+            Some(QuickUnlockFailure::Unavailable(
                 "(enable quick unlock): expected the account locked or unlocked | received: \
                  logged out"
                     .into()

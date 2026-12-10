@@ -9,7 +9,8 @@
 #![allow(unsafe_code)]
 
 use std::ffi::c_void;
-use std::fs::OpenOptions;
+use std::fs::{File, OpenOptions};
+use std::io;
 use std::os::windows::io::IntoRawHandle;
 
 use windows_sys::Win32::Foundation::{ERROR_ACCESS_DENIED, GetLastError, INVALID_HANDLE_VALUE};
@@ -38,6 +39,16 @@ fn streams_without_a_handle(handle_of: impl Fn(STD_HANDLE) -> *mut c_void) -> Ve
     OUTPUT_STREAMS.into_iter().filter(|&stream| !is_stream(handle_of(stream))).collect()
 }
 
+/// A new handle on the attached console's output buffer.
+///
+/// It is opened for reading as well as writing: std asks `GetConsoleMode` whether a handle
+/// is a console before it writes, and the call is refused for a handle without
+/// `GENERIC_READ`. Std then writes raw UTF-8, which the console decodes in its OEM code
+/// page, so "João" would print as "JoÃ£o".
+fn open_console_output() -> io::Result<File> {
+    OpenOptions::new().read(true).write(true).open("CONOUT$")
+}
+
 pub(super) fn attach_parent_console() {
     let missing = streams_without_a_handle(handle_of);
     if missing.is_empty() {
@@ -53,7 +64,7 @@ pub(super) fn attach_parent_console() {
     for stream in missing {
         // The handle is never closed: it is the process's standard handle until the
         // process ends.
-        let Ok(console) = OpenOptions::new().write(true).open("CONOUT$") else { return };
+        let Ok(console) = open_console_output() else { return };
         // SAFETY: the handle is open and owned by nobody else, because `into_raw_handle`
         // gave up the file's claim on it.
         unsafe { SetStdHandle(stream, console.into_raw_handle()) };
@@ -62,7 +73,10 @@ pub(super) fn attach_parent_console() {
 
 #[cfg(test)]
 mod tests {
+    use std::os::windows::io::AsRawHandle;
     use std::ptr;
+
+    use windows_sys::Win32::System::Console::GetConsoleMode;
 
     use super::*;
 
@@ -84,6 +98,27 @@ mod tests {
             [STD_OUTPUT_HANDLE, STD_ERROR_HANDLE]
         );
         assert!(streams_without_a_handle(|_| ptr::dangling_mut()).is_empty());
+    }
+
+    /// Whether `GetConsoleMode` accepts `handle`, which is how std tells a console from a file.
+    fn is_console(handle: *mut c_void) -> bool {
+        let mut mode = 0;
+        // SAFETY: `mode` is a live `u32` and `handle` is a handle the caller holds open.
+        unsafe { GetConsoleMode(handle, &raw mut mode) != 0 }
+    }
+
+    #[test]
+    fn the_console_handle_installed_for_a_stream_is_one_std_writes_utf16_to() {
+        // Without a console (CI, a detached run) there is nothing to open.
+        let Ok(console) = open_console_output() else {
+            eprintln!("skipped: this process has no console");
+            return;
+        };
+        assert!(
+            is_console(console.as_raw_handle()),
+            "(CONOUT$ handle): expected GetConsoleMode to accept it | received: refused, so \
+             std would write raw UTF-8 to the console"
+        );
     }
 
     #[test]

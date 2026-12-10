@@ -14,6 +14,7 @@ use std::fmt;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, TryLockError, mpsc};
 use std::time::{Duration, Instant};
 
+use chaveiro_core::audit::AuditEvent;
 use chaveiro_core::config::{Config, KeySource as ConfiguredSource, VaultKeySelector};
 use chaveiro_core::engine::Protection;
 use chaveiro_core::policy::{KeyPolicy, OriginRule, PolicyOverride};
@@ -21,7 +22,10 @@ use chaveiro_core::secret::SecretBytes;
 use chaveiro_prompt_proto as proto;
 pub use chaveiro_proto::VaultWarning;
 use chaveiro_ssh::agent::KeyEntry;
-use chaveiro_ssh::key::{KeySource, PublicKeyInfo, UnlockError, private_key_from_openssh_text};
+use chaveiro_ssh::key::{
+    KeySource, PublicKeyInfo, QuickUnlockOffer, QuickUnlockRefusal, StartedQuickUnlock,
+    UnlockError, private_key_from_openssh_text,
+};
 pub use chaveiro_vault::account::LoginMethod;
 pub use chaveiro_vault::account::VaultWrite;
 pub use chaveiro_vault::account::{
@@ -42,7 +46,7 @@ pub(crate) mod login;
 pub mod quick_unlock;
 pub(crate) mod write;
 
-pub use quick_unlock::{QuickUnlockSystem, WindowsHelloSystem};
+pub use quick_unlock::{QuickUnlockSystem, VaultKeyQuickUnlock, WindowsHelloSystem};
 
 /// Why the private key of an SSH key item is never read out of the vault.
 pub(crate) const PRIVATE_KEY_REFUSAL: &str = "(vault field): expected a field other than the \
@@ -1771,6 +1775,9 @@ pub struct VaultKeySource {
     /// What the local entries naming this item restrict, each in turn: the one entry that
     /// claims it, or every entry that names it among others. None without an entry.
     tighten: Vec<PolicyOverride>,
+    /// What the key's dialog needs to offer Windows Hello for a locked vault. `None`
+    /// offers the master password alone.
+    quick_unlock: Option<Arc<VaultKeyQuickUnlock>>,
 }
 
 impl KeySource for VaultKeySource {
@@ -1822,6 +1829,65 @@ impl KeySource for VaultKeySource {
         })?;
         self.service.private_key(&self.item_id, &self.public_blob)
     }
+
+    /// Windows Hello beside the master password, for a locked vault whose quick unlock is
+    /// on and can run here, by the same rules as `chaveiro vault unlock`.
+    fn quick_unlock(&self, give_up: &dyn Fn() -> bool) -> QuickUnlockOffer<'_> {
+        let Some(support) = &self.quick_unlock else { return QuickUnlockOffer::default() };
+        // Named in the unlock record; read now, as the control channel's unlock does.
+        let VaultState::Locked { email: account, .. } = self.service.state() else {
+            return QuickUnlockOffer::default();
+        };
+        let offered = quick_unlock::offer_quick_unlock(
+            &self.service,
+            &*support.system,
+            &support.settings,
+            &support.server,
+            give_up,
+        );
+        QuickUnlockOffer {
+            check: offered.check.map(|(check, pending)| {
+                let started: Box<dyn StartedQuickUnlock + '_> =
+                    Box::new(VaultKeyStartedUnlock { source: self, support, account, pending });
+                (check, started)
+            }),
+            notice: offered.notice,
+        }
+    }
+}
+
+/// The quick unlock of a [`VaultKeySource`]'s dialog, waiting for the check's answer.
+/// Holds the quick unlock turn until finished or dropped.
+struct VaultKeyStartedUnlock<'source> {
+    source: &'source VaultKeySource,
+    support: &'source VaultKeyQuickUnlock,
+    /// The account the unlock record names.
+    account: String,
+    pending: PendingQuickUnlock<'source>,
+}
+
+impl StartedQuickUnlock for VaultKeyStartedUnlock<'_> {
+    /// Unlocks the vault with the check's signature, records it as `vault-unlock` does
+    /// (`approval: quick-unlock`), and reads the key. A lock that came while the check
+    /// was open throws the answer away, and the vault stays locked.
+    fn finish(
+        self: Box<Self>,
+        answer: &proto::QuickUnlockAnswer,
+        record: AuditEvent,
+    ) -> Result<SecretBytes, QuickUnlockRefusal> {
+        let Self { source, support, account, pending } = *self;
+        let record = AuditEvent { subject: Some(account), ..record };
+        let provider = quick_unlock::CheckAnswer::new(answer);
+        match commands::finish_quick_unlock(&*support.audit, record, pending, &provider) {
+            Ok(_) => source
+                .service
+                .private_key(&source.item_id, &source.public_blob)
+                .map_err(QuickUnlockRefusal::Key),
+            Err(failure) => {
+                Err(QuickUnlockRefusal::Fallback(quick_unlock::fallback_line(&failure)))
+            }
+        }
+    }
 }
 
 /// Turns the vault's SSH key items into keys the agent serves.
@@ -1835,11 +1901,14 @@ impl KeySource for VaultKeySource {
 /// `served` are the keys already taken from files: a vault key equal to one of them, or
 /// to another item, is reported and left out, because `ssh` names a key by its public
 /// half and could never reach the second one.
+///
+/// With `quick_unlock`, a key's dialog offers Windows Hello while the vault is locked.
 #[must_use]
 pub fn load_vault_keys(
     service: &Arc<VaultService>,
     config: &Config,
     served: &[KeyEntry],
+    quick_unlock: Option<&Arc<VaultKeyQuickUnlock>>,
 ) -> LoadedKeys {
     let mut items = service.ssh_keys();
     // The server lists items in an order of its own, which changes from one sync to the
@@ -1945,6 +2014,7 @@ pub fn load_vault_keys(
                 item_id: item.id.clone(),
                 public_blob: public.blob.clone(),
                 tighten,
+                quick_unlock: quick_unlock.cloned(),
             }),
             public,
         });
@@ -3926,7 +3996,7 @@ pub(crate) mod tests {
     fn only_a_use_of_the_secrets_that_worked_counts_as_use() {
         let (service, _changes) =
             service(FakeVaultAccount::locked().with_key("item-1", "deploy", strict_policy()));
-        let loaded = load_vault_keys(&service, &config(SERVER), &[]);
+        let loaded = load_vault_keys(&service, &config(SERVER), &[], None);
         let source = &loaded.entries[0].source;
         // Lets the clock move, so a later use reads as later.
         let used_after = |what: &str, since: Instant, uses: &dyn Fn()| {
@@ -4573,7 +4643,7 @@ pub(crate) mod tests {
             service(FakeVaultAccount::locked().with_key("item-1", "deploy", strict_policy()));
         let config = config(SERVER);
 
-        let locked = load_vault_keys(&service, &config, &[]);
+        let locked = load_vault_keys(&service, &config, &[], None);
         assert!(locked.problems.is_empty(), "received: {:?}", locked.problems);
         assert_eq!(locked.entries.len(), 1);
         assert_eq!(locked.entries[0].name, "deploy");
@@ -4582,7 +4652,7 @@ pub(crate) mod tests {
         assert!(!locked.entries[0].source.is_ready());
 
         service.prove_password(MASTER_PASSWORD).unwrap();
-        let unlocked = load_vault_keys(&service, &config, &[]);
+        let unlocked = load_vault_keys(&service, &config, &[], None);
         assert_eq!(unlocked.entries[0].policy, strict_policy());
         assert!(unlocked.entries[0].source.is_ready());
     }
@@ -4599,7 +4669,7 @@ pub(crate) mod tests {
         ));
         service.prove_password(MASTER_PASSWORD).unwrap();
 
-        let loaded = load_vault_keys(&service, &config, &[]);
+        let loaded = load_vault_keys(&service, &config, &[], None);
 
         assert!(loaded.problems.is_empty(), "received: {:?}", loaded.problems);
         assert_eq!(loaded.entries[0].name, "infra");
@@ -4627,7 +4697,7 @@ pub(crate) mod tests {
             "{SERVER}[keys.gone]\nsource = \"vault\"\nitem = \"no such\"\n[keys.twice]\nsource = \"vault\"\nitem = \"deploy\"\n"
         ));
 
-        let loaded = load_vault_keys(&service, &config, &[]);
+        let loaded = load_vault_keys(&service, &config, &[], None);
 
         let problems: Vec<(&str, &str)> = loaded
             .problems
@@ -4674,7 +4744,7 @@ pub(crate) mod tests {
         ));
         service.prove_password(MASTER_PASSWORD).unwrap();
 
-        let loaded = load_vault_keys(&service, &config, &[]);
+        let loaded = load_vault_keys(&service, &config, &[], None);
 
         assert_eq!(loaded.problems.len(), 1, "received: {:?}", loaded.problems);
         for entry in &loaded.entries {
@@ -4715,7 +4785,7 @@ pub(crate) mod tests {
                 ),
         );
 
-        let loaded = load_vault_keys(&service, &config(SERVER), &[]);
+        let loaded = load_vault_keys(&service, &config(SERVER), &[], None);
 
         let names: Vec<&str> = loaded.entries.iter().map(|entry| entry.name.as_str()).collect();
         assert_eq!(names, ["first"]);
@@ -4753,7 +4823,7 @@ pub(crate) mod tests {
         let config =
             config(&format!("{SERVER}[keys.vault]\nsource = \"vault\"\nitem = \"no such\"\n"));
 
-        let loaded = load_vault_keys(&service, &config, &[]);
+        let loaded = load_vault_keys(&service, &config, &[], None);
 
         let problems: Vec<(ProblemKind, &str)> =
             loaded.problems.iter().map(|problem| (problem.kind, problem.name.as_str())).collect();
@@ -4781,7 +4851,7 @@ pub(crate) mod tests {
                 .with_item(item("item-7", "archive", "id_ecdsa_p256.pub"), ""),
         );
 
-        let loaded = load_vault_keys(&service, &config(SERVER), &[]);
+        let loaded = load_vault_keys(&service, &config(SERVER), &[], None);
 
         let names: Vec<&str> = loaded.entries.iter().map(|entry| entry.name.as_str()).collect();
         assert_eq!(names, ["archive", "Backup", "work"]);
@@ -4797,7 +4867,7 @@ pub(crate) mod tests {
         let config =
             config(&format!("{SERVER}[keys.infra]\nsource = \"vault\"\nitem = \"deploy\"\n"));
 
-        let loaded = load_vault_keys(&service, &config, &[]);
+        let loaded = load_vault_keys(&service, &config, &[], None);
 
         assert!(loaded.entries.is_empty());
         assert_eq!(
@@ -4810,7 +4880,7 @@ pub(crate) mod tests {
     fn the_key_source_signs_only_through_an_unlocked_vault() {
         let (service, _changes) =
             service(FakeVaultAccount::locked().with_key("item-1", "deploy", strict_policy()));
-        let loaded = load_vault_keys(&service, &config(SERVER), &[]);
+        let loaded = load_vault_keys(&service, &config(SERVER), &[], None);
         let source = &loaded.entries[0].source;
 
         assert_eq!(source.protection(), Protection::MasterPassword);
@@ -4831,6 +4901,92 @@ pub(crate) mod tests {
         assert!(source.ready().is_none(), "(locked again): expected no key at hand");
     }
 
+    /// An audit sink that keeps the records of a key's quick unlock.
+    #[derive(Default)]
+    struct KeptUnlockRecords(Mutex<Vec<AuditEvent>>);
+
+    impl chaveiro_core::audit::AuditSink for KeptUnlockRecords {
+        fn record(&self, event: AuditEvent) {
+            self.0.lock().unwrap().push(event);
+        }
+    }
+
+    #[test]
+    fn a_vault_key_offers_windows_hello_only_with_support_and_while_locked() {
+        use base64::Engine as _;
+        use chaveiro_core::audit::{AuditAction, AuditOutcome};
+        use quick_unlock::QuickUnlockSettings;
+        use quick_unlock::fake::FakeQuickUnlockSystem;
+
+        let (service, _changes) = service(
+            FakeVaultAccount::locked()
+                .with_key("item-1", "deploy", strict_policy())
+                .with_quick_unlock(),
+        );
+        let config = config(SERVER);
+        let without = load_vault_keys(&service, &config, &[], None);
+        let offer = without.entries[0].source.quick_unlock(&|| true);
+        assert!(offer.check.is_none(), "(no support): expected no check | received: {offer:?}");
+
+        let records = Arc::new(KeptUnlockRecords::default());
+        let support = Arc::new(VaultKeyQuickUnlock {
+            system: Arc::new(FakeQuickUnlockSystem::default()),
+            settings: QuickUnlockSettings::of(&config),
+            audit: Arc::clone(&records) as Arc<dyn chaveiro_core::audit::AuditSink>,
+            server: "https://vault.example.com".into(),
+        });
+        let with = load_vault_keys(&service, &config, &[], Some(&support));
+        let source = &with.entries[0].source;
+        let template = || AuditEvent {
+            origin: Some("local".into()),
+            ..AuditEvent::new(AuditAction::Unlock, AuditOutcome::Allowed)
+        };
+
+        // A cancelled check leaves the vault locked and says so.
+        let (_, started) = source.quick_unlock(&|| true).check.expect("(locked): expected a check");
+        let refused = started.finish(&proto::QuickUnlockAnswer::Cancelled, template());
+        assert!(
+            matches!(&refused, Err(QuickUnlockRefusal::Fallback(line)) if line == "Windows Hello was cancelled."),
+            "(cancelled): expected the fallback line | received: {refused:?}"
+        );
+        assert!(!service.state().is_unlocked());
+
+        // A signed one unlocks the vault and hands over this key.
+        let (_, started) = source.quick_unlock(&|| true).check.expect("(locked): expected a check");
+        let signature =
+            proto::Secret::new(base64::engine::general_purpose::STANDARD.encode([5_u8; 256]));
+        let material = started
+            .finish(&proto::QuickUnlockAnswer::Signed { signature }, template())
+            .expect("(signed): expected the key");
+        assert!(service.state().is_unlocked());
+        assert_eq!(
+            Some(material.expose().to_vec()),
+            source.ready().map(|ready| ready.expose().to_vec())
+        );
+
+        let kept: Vec<_> = records
+            .0
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|event| {
+                (event.outcome, event.subject.clone(), event.origin.clone(), event.approval.clone())
+            })
+            .collect();
+        let subject = Some("ana@example.com".to_owned());
+        let origin = Some("local".to_owned());
+        assert_eq!(
+            kept,
+            [
+                (AuditOutcome::Denied, subject.clone(), origin.clone(), None),
+                (AuditOutcome::Allowed, subject, origin, Some("quick-unlock".to_owned())),
+            ]
+        );
+
+        // Nothing left to unlock.
+        assert!(source.quick_unlock(&|| true).check.is_none(), "(unlocked): expected no check");
+    }
+
     #[test]
     fn a_key_listed_from_a_locked_vault_reveals_its_policy_once_unlocked() {
         let (service, _changes) =
@@ -4838,7 +4994,7 @@ pub(crate) mod tests {
         let config = config(&format!(
             "{SERVER}[keys.infra]\nsource = \"vault\"\nitem = \"deploy\"\norigins = [\"local\"]\n"
         ));
-        let loaded = load_vault_keys(&service, &config, &[]);
+        let loaded = load_vault_keys(&service, &config, &[], None);
         let entry = &loaded.entries[0];
 
         assert_eq!(entry.source.policy_now(), None, "(locked vault): expected no policy revealed");
@@ -4872,7 +5028,7 @@ pub(crate) mod tests {
         let config = config(&format!(
             "{SERVER}[keys.infra]\nsource = \"vault\"\nitem = \"deploy\"\norigins = [\"forwarded:hop.example.com\"]\n"
         ));
-        let loaded = load_vault_keys(&service, &config, &[]);
+        let loaded = load_vault_keys(&service, &config, &[], None);
         let named: Vec<(&str, Vec<OriginRule>)> = loaded
             .entries
             .iter()
@@ -4897,7 +5053,7 @@ pub(crate) mod tests {
         };
         let (service, _changes) =
             service(FakeVaultAccount::locked().with_item(item, &fixture("id_ed25519_plain")));
-        let loaded = load_vault_keys(&service, &config(SERVER), &[]);
+        let loaded = load_vault_keys(&service, &config(SERVER), &[], None);
         let source = &loaded.entries[0].source;
 
         let error = source.unlock(Some(MASTER_PASSWORD)).unwrap_err();

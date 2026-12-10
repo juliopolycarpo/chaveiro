@@ -759,7 +759,7 @@ fn locked_account(vault: &OpenVault) -> String {
 mod tests {
     use super::*;
     use crate::control::respond;
-    use crate::daemon::tests::{Sandbox, VAULT_SECTION};
+    use crate::daemon::tests::{Sandbox, VAULT_SECTION, listed_keys, sign_a_file_with};
     use crate::daemon::{Daemon, Replacements};
     use crate::test_support::{DialogAnswer, ScriptedDialog};
     use crate::vault::quick_unlock::fake::FakeQuickUnlockSystem;
@@ -767,6 +767,7 @@ mod tests {
     use crate::vault::{QuickUnlockLimits, QuickUnlockSystem, VaultService};
     use base64::Engine as _;
     use base64::engine::general_purpose::STANDARD;
+    use chaveiro_core::policy::{Gate, KeyPolicy};
     use chaveiro_proto::{Request, Response};
     use chaveiro_ssh::agent::Requester;
     use chaveiro_vault::account::{FakeQuickUnlockProvider, ProviderError};
@@ -957,8 +958,19 @@ mod tests {
             account: FakeVaultAccount,
             answers: &[DialogAnswer],
         ) -> Self {
-            let sandbox = Sandbox::new(name, &format!("{VAULT_SECTION}{extra}"));
             let dialog = ScriptedDialog::answering(answers).running_quick_unlock();
+            Self::start_with_dialog(name, extra, account, dialog)
+        }
+
+        /// As [`QuickDaemon::start`], with `dialog` as the daemon's dialog, which may not
+        /// run the check.
+        fn start_with_dialog(
+            name: &str,
+            extra: &str,
+            account: FakeVaultAccount,
+            dialog: ScriptedDialog,
+        ) -> Self {
+            let sandbox = Sandbox::new(name, &format!("{VAULT_SECTION}{extra}"));
             let system = Arc::new(FakeQuickUnlockSystem::default());
             let replacements = Replacements {
                 approver: Some(Box::new(dialog.clone())),
@@ -1001,6 +1013,218 @@ mod tests {
                 .map(str::to_owned)
                 .collect()
         }
+
+        /// Asks for a file signature with the first key served, the vault's own, over the
+        /// agent's endpoint, as `ssh-keygen -Y sign` does. Returns the reply.
+        fn sign_with_the_vault_key(&self) -> Vec<u8> {
+            let keys = listed_keys(&self.sandbox.request(&[11]));
+            let (blob, name) = keys.first().expect("(key list): expected the vault key");
+            assert_eq!(name, "deploy", "(key list): expected the vault key first");
+            sign_a_file_with(&self.sandbox, blob)
+        }
+    }
+
+    /// A locked account holding the SSH key `deploy`, whose item carries `policy`.
+    fn account_with_key(policy: KeyPolicy) -> FakeVaultAccount {
+        FakeVaultAccount::locked().with_key("item-1", "deploy", policy)
+    }
+
+    /// Asserts `reply` is a signature, `SSH_AGENT_SIGN_RESPONSE`.
+    fn assert_signature(reply: &[u8], case: &str) {
+        assert_eq!(
+            reply.first(),
+            Some(&14),
+            "({case}): expected SIGN_RESPONSE 14 | received: {reply:?}"
+        );
+    }
+
+    /// The audit lines of `action`.
+    fn lines_of(audit: &[String], action: &str) -> Vec<String> {
+        let needle = format!(r#""action":"{action}""#);
+        audit.iter().filter(|line| line.contains(&needle)).cloned().collect()
+    }
+
+    #[test]
+    fn a_signature_with_a_locked_vault_key_offers_windows_hello_and_signs() {
+        let account = account_with_key(KeyPolicy::vault_default()).with_quick_unlock();
+        let running =
+            QuickDaemon::start("quick-unlock-sign", "", account, &[DialogAnswer::Check(signed())]);
+
+        assert_signature(&running.sign_with_the_vault_key(), "signature after Windows Hello");
+
+        let shown = running.dialog.shown();
+        assert_eq!(shown.len(), 1, "(dialogs): expected one | received: {shown:?}");
+        assert_eq!(shown[0].ask, prompt::Ask::MasterPassword);
+        assert!(
+            matches!(shown[0].action, prompt::Action::SshSignature { .. }),
+            "(dialog action): expected a signature | received: {:?}",
+            shown[0].action
+        );
+        let check = shown[0].quick_unlock.as_ref().expect("(dialog): expected a check");
+        assert_eq!(check.mode, prompt::QuickUnlockMode::Unlock);
+        assert_eq!(check.challenge, STANDARD.encode(crate::vault::tests::FAKE_CHALLENGE));
+        assert_eq!(running.vault_state(), chaveiro_proto::VaultState::Unlocked);
+
+        let audit = running.audit();
+        let unlocks = lines_of(&audit, "unlock");
+        assert_eq!(unlocks.len(), 1, "(unlock records): received {audit:?}");
+        for expected in [
+            r#""outcome":"allowed""#,
+            r#""approval":"quick-unlock""#,
+            r#""subject":"ana@example.com""#,
+            r#""origin":"local""#,
+        ] {
+            assert!(
+                unlocks[0].contains(expected),
+                "(unlock record): expected {expected} | received: {}",
+                unlocks[0]
+            );
+        }
+        let signs = lines_of(&audit, "sign");
+        assert_eq!(signs.len(), 1, "(sign records): received {audit:?}");
+        assert!(
+            signs[0].contains(r#""approval":"quick-unlock""#)
+                && signs[0].contains(r#""subject":"deploy""#),
+            "(sign record): expected deploy approved by quick unlock | received: {}",
+            signs[0]
+        );
+    }
+
+    #[test]
+    fn a_key_whose_gate_wants_the_master_password_asks_for_it_after_windows_hello() {
+        let carried = KeyPolicy { gate: Gate::Master, burst: false, ..KeyPolicy::vault_default() };
+        let account = account_with_key(carried).with_quick_unlock();
+        let answers = [DialogAnswer::Check(signed()), DialogAnswer::Secret(MASTER_PASSWORD)];
+        let running = QuickDaemon::start("quick-unlock-sign-master", "", account, &answers);
+
+        assert_signature(&running.sign_with_the_vault_key(), "signature after both");
+
+        assert_eq!(running.dialog.shown().len(), 1, "(dialogs): expected one, answered twice");
+        let audit = running.audit();
+        let unlocks = lines_of(&audit, "unlock");
+        assert!(
+            unlocks.len() == 1 && unlocks[0].contains(r#""approval":"quick-unlock""#),
+            "(unlock record): expected the quick unlock | received: {audit:?}"
+        );
+        let signs = lines_of(&audit, "sign");
+        assert!(
+            signs.len() == 1 && signs[0].contains(r#""approval":"master-password""#),
+            "(sign record): expected the typed master password | received: {audit:?}"
+        );
+    }
+
+    #[test]
+    fn a_key_whose_gate_wants_the_master_password_is_refused_on_windows_hello_alone() {
+        let carried = KeyPolicy { gate: Gate::Master, burst: false, ..KeyPolicy::vault_default() };
+        let account = account_with_key(carried).with_quick_unlock();
+        // Windows Hello, then nothing: the dialog times out waiting for the password.
+        let running = QuickDaemon::start(
+            "quick-unlock-sign-master-alone",
+            "",
+            account,
+            &[DialogAnswer::Check(signed())],
+        );
+
+        let reply = running.sign_with_the_vault_key();
+
+        assert_eq!(
+            reply,
+            [5],
+            "(Windows Hello alone): expected SSH_AGENT_FAILURE 5 | received: {reply:?}"
+        );
+        // The unlock stands: only the signature was not approved.
+        assert_eq!(running.vault_state(), chaveiro_proto::VaultState::Unlocked);
+        let signs = lines_of(&running.audit(), "sign");
+        assert!(
+            signs.len() == 1 && signs[0].contains(r#""reason":"timeout""#),
+            "(sign record): expected a refusal for want of an answer | received: {signs:?}"
+        );
+    }
+
+    #[test]
+    fn a_key_dialog_offers_no_check_from_another_prompter_or_in_a_remote_session() {
+        let password = [DialogAnswer::Secret(MASTER_PASSWORD)];
+        let account = || account_with_key(KeyPolicy::vault_default()).with_quick_unlock();
+
+        let running = QuickDaemon::start_with_dialog(
+            "quick-unlock-sign-other-prompter",
+            "",
+            account(),
+            ScriptedDialog::answering(&password),
+        );
+        assert_signature(&running.sign_with_the_vault_key(), "another prompter");
+        let shown = running.dialog.shown();
+        assert_eq!(
+            (shown[0].quick_unlock.as_ref(), shown[0].quick_unlock_notice.as_ref()),
+            (None, None),
+            "(another prompter): expected the password dialog alone"
+        );
+
+        let running = QuickDaemon::start("quick-unlock-sign-remote", "", account(), &password);
+        running.system.refuse("Windows Hello does not work in a remote desktop session");
+        assert_signature(&running.sign_with_the_vault_key(), "remote session");
+        assert!(running.dialog.shown()[0].quick_unlock.is_none(), "(remote): expected no check");
+        assert!(
+            lines_of(&running.audit(), "sign")[0].contains(r#""approval":"master-password""#),
+            "(remote): expected the password to approve"
+        );
+    }
+
+    #[test]
+    fn a_key_dialog_after_quick_unlock_expired_says_why_windows_hello_is_gone() {
+        let account =
+            account_with_key(KeyPolicy::vault_default()).with_expired_quick_unlock(14 * 24 * 3600);
+        let running = QuickDaemon::start(
+            "quick-unlock-sign-expired",
+            "",
+            account,
+            &[DialogAnswer::Secret(MASTER_PASSWORD)],
+        );
+
+        assert_signature(&running.sign_with_the_vault_key(), "after expiry");
+
+        let shown = running.dialog.shown();
+        assert_eq!(shown[0].quick_unlock, None, "(expired): expected no check");
+        assert_eq!(
+            shown[0].quick_unlock_notice.as_deref(),
+            Some("Quick unlock turned off after 14 days. Turn it on again once unlocked.")
+        );
+        assert!(!running.quick_unlock(&Request::VaultQuickUnlockStatus).enabled);
+    }
+
+    #[test]
+    fn windows_hello_answered_after_a_lock_in_a_key_dialog_is_thrown_away() {
+        let account = account_with_key(KeyPolicy::vault_default()).with_quick_unlock();
+        let answers = [DialogAnswer::Check(signed()), DialogAnswer::Secret(MASTER_PASSWORD)];
+        let running = QuickDaemon::start("quick-unlock-sign-lock", "", account, &answers);
+        let service = Arc::clone(&running.daemon.state().vault.as_ref().unwrap().service);
+        let locked_meanwhile = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        running.dialog.while_open({
+            let locked_meanwhile = Arc::clone(&locked_meanwhile);
+            move || {
+                // Locked already: the lock request counts all the same.
+                service.lock("user");
+                locked_meanwhile.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+        });
+
+        // The password typed after it still unlocks, as in `chaveiro vault unlock`.
+        assert_signature(&running.sign_with_the_vault_key(), "password after the lock");
+
+        assert!(locked_meanwhile.load(std::sync::atomic::Ordering::SeqCst));
+        let audit = running.audit();
+        let unlocks = lines_of(&audit, "unlock");
+        assert!(
+            unlocks.len() == 1
+                && unlocks[0].contains(r#""outcome":"failed""#)
+                && unlocks[0].contains(r#""reason":"superseded""#),
+            "(unlock record): expected the thrown-away quick unlock | received: {audit:?}"
+        );
+        let signs = lines_of(&audit, "sign");
+        assert!(
+            signs.len() == 1 && signs[0].contains(r#""approval":"master-password""#),
+            "(sign record): expected the typed password | received: {audit:?}"
+        );
     }
 
     fn signed() -> prompt::QuickUnlockAnswer {

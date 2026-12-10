@@ -7,11 +7,13 @@
 //! lives in ([`QuickUnlockSystem`]), the provider that hands the vault the dialog's answer
 //! (`CheckAnswer`), and the words the dialog shows when a check does not unlock.
 
-use std::sync::{Mutex, PoisonError};
+use std::fmt;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
+use chaveiro_core::audit::AuditSink;
 use chaveiro_core::config::Config;
 use chaveiro_core::quick_unlock::NOT_SUPPORTED;
 use chaveiro_core::secret::SecretBytes;
@@ -112,6 +114,27 @@ impl QuickUnlockSettings {
             max_age,
             after_restart,
         }
+    }
+}
+
+/// What the SSH keys of a vault need to offer quick unlock in their own dialogs, shared
+/// by every key of one key list: the key list is built again on each reload, so the
+/// settings are those in effect.
+pub struct VaultKeyQuickUnlock {
+    pub(crate) system: Arc<dyn QuickUnlockSystem>,
+    pub(crate) settings: QuickUnlockSettings,
+    /// Where the unlock is recorded.
+    pub(crate) audit: Arc<dyn AuditSink>,
+    /// The vault's server, for the daemon's log.
+    pub(crate) server: String,
+}
+
+impl fmt::Debug for VaultKeyQuickUnlock {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("VaultKeyQuickUnlock")
+            .field("settings", &self.settings)
+            .field("server", &self.server)
+            .finish_non_exhaustive()
     }
 }
 

@@ -37,8 +37,8 @@ use crate::server::serve;
 use crate::vault::client::ClientAccount;
 use crate::vault::quick_unlock::QuickUnlockSettings;
 use crate::vault::{
-    QuickUnlockSystem, VaultAccount, VaultChange, VaultService, WindowsHelloSystem, commands,
-    load_vault_keys,
+    QuickUnlockSystem, VaultAccount, VaultChange, VaultKeyQuickUnlock, VaultService,
+    WindowsHelloSystem, commands, load_vault_keys,
 };
 use crate::window::{ProgramWindowLauncher, WindowLauncher, WindowSlot};
 
@@ -362,7 +362,14 @@ impl DaemonState {
     pub(crate) fn keys_of(&self, config: &Config) -> LoadedKeys {
         let mut loaded = load_file_keys(config, &self.options.home);
         if let Some(vault) = &self.vault {
-            let from_vault = load_vault_keys(&vault.service, config, &loaded.entries);
+            let quick_unlock = Arc::new(VaultKeyQuickUnlock {
+                system: Arc::clone(&vault.quick_unlock),
+                settings: QuickUnlockSettings::of(config),
+                audit: Arc::clone(&self.audit) as Arc<dyn chaveiro_core::audit::AuditSink>,
+                server: vault.server.clone(),
+            });
+            let from_vault =
+                load_vault_keys(&vault.service, config, &loaded.entries, Some(&quick_unlock));
             loaded.entries.extend(from_vault.entries);
             loaded.problems.extend(from_vault.problems);
         }
@@ -1198,7 +1205,7 @@ pub(crate) mod tests {
         )
     }
 
-    fn listed_keys(reply: &[u8]) -> Vec<(Vec<u8>, String)> {
+    pub(crate) fn listed_keys(reply: &[u8]) -> Vec<(Vec<u8>, String)> {
         let mut reader = Reader::new(reply);
         assert_eq!(
             reader.u8("type").unwrap(),
@@ -1288,7 +1295,7 @@ pub(crate) mod tests {
         panic!("({what}): expected it within 3 s | received: not yet");
     }
 
-    fn sign_a_file_with(sandbox: &Sandbox, key_blob: &[u8]) -> Vec<u8> {
+    pub(crate) fn sign_a_file_with(sandbox: &Sandbox, key_blob: &[u8]) -> Vec<u8> {
         let mut data = b"SSHSIG".to_vec();
         Writer::new(&mut data).string(b"file").string(b"").string(b"sha512").string(&[7; 64]);
         let mut sign = Vec::new();

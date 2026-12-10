@@ -9,8 +9,8 @@ use std::path::Path;
 use chaveiro_passgen as generator;
 use chaveiro_proto::{
     CallError, Client, ControlError, DaemonGaveUp, ErrorCode, InputPending, PasswordRules, Problem,
-    Request, Response, SecretText, SshKeyMaterial, SshKeyState, TerminalAnswer, TerminalAsk,
-    VaultCard, VaultCardChanges, VaultCustomField, VaultFieldValue, VaultIdentity,
+    ProblemKind, Request, Response, SecretText, SshKeyMaterial, SshKeyState, TerminalAnswer,
+    TerminalAsk, VaultCard, VaultCardChanges, VaultCustomField, VaultFieldValue, VaultIdentity,
     VaultIdentityChanges, VaultLogin, VaultNewSshKey, VaultState, capability,
 };
 use chaveiro_ssh::key::UnlockError;
@@ -223,38 +223,29 @@ fn announce_a_locked_vault<S: Read + Write>(
     }
 }
 
-/// Subjects of status problems that are not about a key: the daemon's protection, and what
-/// a reload cannot change in a running daemon. A key may carry any of these names too.
-const NOT_ABOUT_A_KEY: [&str; 3] = ["hardening", "agent.prompter", "vault.server"];
+/// Subjects that an agent older than [`Problem::kind`] gives to problems that are not about
+/// a key: the daemon's protection, and what a reload cannot change in a running daemon.
+const SUBJECTS_OF_AN_OLDER_AGENT_NOT_ABOUT_A_KEY: [&str; 3] =
+    ["hardening", "agent.prompter", "vault.server"];
 
-/// How many problems of `problems` are keys that failed to load: any whose subject is not
-/// one of [`NOT_ABOUT_A_KEY`], and the one of such a name that `configured` has as a key.
-/// A key name is unique, so a name counts once however many of the daemon's own problems
-/// share it.
-fn failed_keys(problems: &[Problem], configured: &[String]) -> usize {
-    let mut named_as_a_key: Vec<&str> = Vec::new();
-    let mut failed = 0;
-    for problem in problems {
-        let subject = problem.subject.as_str();
-        if !NOT_ABOUT_A_KEY.contains(&subject) {
-            failed += 1;
-        } else if configured.iter().any(|name| name == subject)
-            && !named_as_a_key.contains(&subject)
-        {
-            named_as_a_key.push(subject);
-            failed += 1;
-        }
+/// Whether `problem` is why a configured key is not served: the key failed to load, or the
+/// vault that holds it did not open. Notices about the agent's protection or about a
+/// setting a reload could not apply are not.
+///
+/// An agent that sets a kind is believed whatever the subject says: a key can be named
+/// `hardening`. One that does not is judged by its subject, the one guess left, so a key
+/// with such a name that failed to load goes uncounted for an agent that old.
+fn is_a_key_that_failed(problem: &Problem) -> bool {
+    match problem.kind {
+        Some(ProblemKind::Key | ProblemKind::Vault) => true,
+        Some(_) => false,
+        None => !SUBJECTS_OF_AN_OLDER_AGENT_NOT_ABOUT_A_KEY.contains(&problem.subject.as_str()),
     }
-    failed
 }
 
-/// The names of the keys the file at `config_file` configures; none when it does not read.
-fn configured_key_names(config_file: &str) -> Vec<String> {
-    std::fs::read_to_string(config_file)
-        .ok()
-        .and_then(|text| text.parse::<chaveiro_core::config::Config>().ok())
-        .map(|config| config.keys.into_iter().map(|key| key.name).collect())
-        .unwrap_or_default()
+/// How many of `problems` are configured keys that did not load.
+fn failed_keys(problems: &[Problem]) -> usize {
+    problems.iter().filter(|problem| is_a_key_that_failed(problem)).count()
 }
 
 /// Asks the daemon why it serves no key: keys of the configuration that failed to load,
@@ -264,7 +255,7 @@ fn why_no_keys<S: Read + Write>(client: &mut Client<S>) -> Result<render::NoKeys
     let Response::Status(status) = client.call(&Request::Status)? else {
         return Err(Failure::UnexpectedAnswer { request: "status" });
     };
-    let failed = failed_keys(&status.problems, &configured_key_names(&status.config_file));
+    let failed = failed_keys(&status.problems);
     Ok(match (failed, &status.vault) {
         (0, Some(vault)) if vault.state == VaultState::Locked => render::NoKeys::VaultLocked,
         (0, Some(vault)) if vault.state == VaultState::LoggedOut => render::NoKeys::VaultLoggedOut,
@@ -1673,8 +1664,6 @@ mod tests {
     fn an_empty_key_list_says_whether_configured_keys_failed_to_load() {
         let table = Command::SshKeys { format: KeysFormat::Table };
         let none_served = Response::SshKeys { keys: Vec::new() };
-        let problem = |subject: &str| Problem { subject: subject.into(), message: "gone".into() };
-
         // No key configured: add one.
         let (result, sent, _) =
             converse(&table, &[none_served.clone(), Response::Status(Box::new(sample_status()))]);
@@ -1687,9 +1676,13 @@ mod tests {
             "{\"version\":1,\"request\":\"ssh-keys\"}\n{\"version\":1,\"request\":\"status\"}\n"
         );
 
-        // Keys configured and failed: the hardening problem is not one of them.
+        // A key and a vault that failed: the hardening problem is not one of them.
         let failed = DaemonStatus {
-            problems: vec![problem("work"), problem("hardening"), problem("vault")],
+            problems: vec![
+                a_problem(Some(ProblemKind::Key), "work"),
+                a_problem(Some(ProblemKind::Hardening), "hardening"),
+                a_problem(Some(ProblemKind::Vault), "vault"),
+            ],
             ..sample_status()
         };
         let (result, _, _) = converse(&table, &[none_served, Response::Status(Box::new(failed))]);
@@ -1709,15 +1702,21 @@ mod tests {
         result.unwrap()
     }
 
+    /// A status problem as an agent builds it, of `kind` and about `subject`.
+    fn a_problem(kind: Option<ProblemKind>, subject: &str) -> Problem {
+        Problem { kind, subject: subject.into(), message: "not found".into() }
+    }
+
     #[test]
     fn notices_of_the_daemon_are_not_counted_as_failed_keys() {
-        let problem = |subject: &str| Problem { subject: subject.into(), message: "m".into() };
         // A reload that wants a restart, and weakened protection: none of them is a key.
         let notices = DaemonStatus {
             problems: vec![
-                problem("agent.prompter"),
-                problem("vault.server"),
-                problem("hardening"),
+                a_problem(Some(ProblemKind::Agent), "agent.prompter"),
+                a_problem(Some(ProblemKind::Agent), "vault.server"),
+                a_problem(Some(ProblemKind::Hardening), "hardening"),
+                // A kind from an agent newer than this client is no key either.
+                a_problem(Some(ProblemKind::Other), "proxy"),
             ],
             ..sample_status()
         };
@@ -1728,26 +1727,45 @@ mod tests {
     }
 
     #[test]
-    fn a_key_named_like_a_notice_still_counts_once_when_the_file_configures_it() {
-        let directory = std::env::temp_dir()
-            .join(format!("chaveiro-key-named-hardening-{}", std::process::id()));
-        std::fs::create_dir_all(&directory).unwrap();
-        let file = directory.join("config.toml");
-        std::fs::write(&file, "[keys.hardening]\npath = \"/k/hardening\"\n").unwrap();
-        let problem = |subject: &str| Problem { subject: subject.into(), message: "m".into() };
-        // The key failed and so did a protection measure: both say "hardening".
+    fn keys_named_like_notices_are_counted_by_their_kind() {
+        // A key named "hardening" failed and so did a protection measure. Keys carry the
+        // other subjects the agent uses for its own problems too, a vault key whose item
+        // has such a name among them, though no entry of the file names it.
         let status = DaemonStatus {
-            config_file: file.display().to_string(),
-            problems: vec![problem("hardening"), problem("hardening"), problem("agent.prompter")],
+            problems: vec![
+                a_problem(Some(ProblemKind::Key), "hardening"),
+                a_problem(Some(ProblemKind::Hardening), "hardening"),
+                a_problem(Some(ProblemKind::Agent), "agent.prompter"),
+                a_problem(Some(ProblemKind::Key), "vault.server"),
+                a_problem(Some(ProblemKind::Key), "agent.prompter"),
+            ],
             ..sample_status()
         };
-        let text = no_keys_with(status);
-        std::fs::remove_dir_all(&directory).unwrap();
 
         assert_eq!(
-            text,
-            "No SSH keys are served: the agent reported 1 problem loading the configured keys. \
-             `chaveiro status` shows it.\n"
+            no_keys_with(status),
+            "No SSH keys are served: the agent reported 3 problems loading the configured keys. \
+             `chaveiro status` shows them.\n"
+        );
+    }
+
+    #[test]
+    fn an_agent_without_kinds_is_judged_by_the_subjects_it_used_to_give() {
+        let older = DaemonStatus {
+            problems: vec![
+                a_problem(None, "work"),
+                a_problem(None, "vault"),
+                a_problem(None, "hardening"),
+                a_problem(None, "agent.prompter"),
+                a_problem(None, "vault.server"),
+            ],
+            ..sample_status()
+        };
+
+        assert_eq!(
+            no_keys_with(older),
+            "No SSH keys are served: the agent reported 2 problems loading the configured keys. \
+             `chaveiro status` shows them.\n"
         );
     }
 
@@ -1765,7 +1783,7 @@ mod tests {
 
         // Failed keys come first: a vault to open does not explain them.
         let failed = DaemonStatus {
-            problems: vec![Problem { subject: "work".into(), message: "m".into() }],
+            problems: vec![a_problem(Some(ProblemKind::Key), "work")],
             ..with_vault(VaultState::Locked)
         };
         assert!(no_keys_with(failed).contains("1 problem"), "(failed key and locked vault)");
@@ -1802,7 +1820,7 @@ mod tests {
             run(&Command::SshLock { key: None }, &Response::SshLocked { locked: 2 }).unwrap(),
             "Locked 2 keys.\n"
         );
-        let problem = Problem { subject: "old".into(), message: "not found".into() };
+        let problem = a_problem(Some(ProblemKind::Key), "old");
         assert_eq!(
             run(&Command::Reload, &Response::Reloaded { keys: 1, problems: vec![problem] })
                 .unwrap(),
@@ -1861,7 +1879,7 @@ mod tests {
 
     #[test]
     fn a_reload_that_leaves_problems_says_so_for_the_exit_status() {
-        let problem = Problem { subject: "old".into(), message: "not found".into() };
+        let problem = a_problem(Some(ProblemKind::Key), "old");
         let mut client = ScriptedDaemon::answering_each(&[
             Response::Reloaded { keys: 1, problems: vec![problem] },
             Response::Reloaded { keys: 1, problems: Vec::new() },

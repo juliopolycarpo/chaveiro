@@ -16,7 +16,7 @@ use chaveiro_platform::credentials;
 use chaveiro_platform::ipc::Listener;
 use chaveiro_platform::paths::{Endpoint, Paths};
 use chaveiro_platform::termination::Termination;
-use chaveiro_proto::Event;
+use chaveiro_proto::{Event, ProblemKind};
 use chaveiro_session::{SessionEvent, SessionMonitor};
 use chaveiro_ssh::agent::{
     Agent, AgentSettings, Approver, LOCKED_BY_STOP, SystemClock, lock_event,
@@ -365,6 +365,7 @@ impl DaemonState {
         let prompter = prompter_program(config, &self.options.home);
         if prompter != self.prompter {
             problems.push(KeyProblem {
+                kind: ProblemKind::Agent,
                 name: "agent.prompter".to_owned(),
                 message: format!(
                     "changed to {}; the daemon keeps using {} until it is restarted",
@@ -384,6 +385,7 @@ impl DaemonState {
             .or_else(|| self.vault_failure.as_ref().map(|failure| failure.server.as_str()));
         if configured != at_start {
             problems.push(KeyProblem {
+                kind: ProblemKind::Agent,
                 name: "vault.server".to_owned(),
                 message: format!(
                     "changed to {}; the daemon keeps {} until it is restarted",
@@ -464,7 +466,8 @@ fn open_vault(
         }
         Err(error) => {
             let message = format!("(vault {server}): expected to open it | received: {error}");
-            let problem = KeyProblem { name: "vault".to_owned(), message };
+            let problem =
+                KeyProblem { kind: ProblemKind::Vault, name: "vault".to_owned(), message };
             VaultAtStart { failure: Some(VaultFailure { server, problem }), ..Default::default() }
         }
     }
@@ -1550,6 +1553,7 @@ pub(crate) mod tests {
         let problems = daemon.state.problems();
         assert_eq!(problems.len(), 1, "received: {problems:?}");
         assert_eq!(problems[0].name, "vault");
+        assert_eq!(problems[0].kind, ProblemKind::Vault);
         assert!(
             problems[0]
                 .message
@@ -1563,6 +1567,7 @@ pub(crate) mod tests {
         apply_the_file(&daemon.state);
         let problems = daemon.state.problems();
         let changed = problems.iter().find(|problem| problem.name == "vault.server").unwrap();
+        assert_eq!(changed.kind, ProblemKind::Agent);
         assert_eq!(
             changed.message,
             "changed to no vault; the daemon keeps https://vault.example.com until it is restarted"

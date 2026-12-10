@@ -20,9 +20,9 @@ use chaveiro_core::timestamp::rfc3339_utc;
 use chaveiro_platform::ipc::{Listener, Stream};
 use chaveiro_prompt_proto::KeySource;
 use chaveiro_proto::{
-    ControlError, DaemonStatus, ErrorCode, Problem, Request, Response, SshKey, SshKeyPolicy,
-    SshKeyPolicyEdit, SshKeySource, SshKeyState, VaultStatus, WipingBufReader, read_request,
-    write_response,
+    ControlError, DaemonStatus, ErrorCode, Problem, ProblemKind, Request, Response, SshKey,
+    SshKeyPolicy, SshKeyPolicyEdit, SshKeySource, SshKeyState, VaultStatus, WipingBufReader,
+    read_request, write_response,
 };
 use chaveiro_ssh::agent::{
     Approver, KeyState, KeyStatus, KeyUnlockRefusal, KeyUnlocked, LOCKED_BY_USER, Requester,
@@ -293,12 +293,16 @@ pub(crate) fn count(number: usize) -> u32 {
 /// The key problems, then what is wrong with the daemon's own protection.
 pub(crate) fn problems(keys: &[KeyProblem], hardening: Vec<String>) -> Vec<Problem> {
     keys.iter()
-        .map(|problem| Problem { subject: problem.name.clone(), message: problem.message.clone() })
-        .chain(
-            hardening
-                .into_iter()
-                .map(|message| Problem { subject: "hardening".to_owned(), message }),
-        )
+        .map(|problem| Problem {
+            kind: Some(problem.kind),
+            subject: problem.name.clone(),
+            message: problem.message.clone(),
+        })
+        .chain(hardening.into_iter().map(|message| Problem {
+            kind: Some(ProblemKind::Hardening),
+            subject: "hardening".to_owned(),
+            message,
+        }))
         .collect()
 }
 
@@ -615,22 +619,50 @@ mod tests {
         }
         assert_eq!(status.problems.len(), 1);
         assert_eq!(status.problems[0].subject, "gone");
+        assert_eq!(status.problems[0].kind, Some(ProblemKind::Key));
         // A test process is not hardened: the measures cannot be undone.
         assert_eq!(status.hardening, [] as [String; 0]);
     }
 
     #[test]
     fn problems_list_the_keys_and_then_the_hardening() {
-        let keys = [KeyProblem { name: "gone".into(), message: "no such file".into() }];
+        let keys = [KeyProblem::key("gone", "no such file")];
         let listed = problems(&keys, vec!["(not_dumpable): expected it to apply".into()]);
 
-        let pairs: Vec<(&str, &str)> = listed
+        let triples: Vec<(Option<ProblemKind>, &str, &str)> = listed
             .iter()
-            .map(|problem| (problem.subject.as_str(), problem.message.as_str()))
+            .map(|problem| (problem.kind, problem.subject.as_str(), problem.message.as_str()))
             .collect();
         assert_eq!(
-            pairs,
-            [("gone", "no such file"), ("hardening", "(not_dumpable): expected it to apply")]
+            triples,
+            [
+                (Some(ProblemKind::Key), "gone", "no such file"),
+                (Some(ProblemKind::Hardening), "hardening", "(not_dumpable): expected it to apply")
+            ]
+        );
+    }
+
+    #[test]
+    fn a_key_named_like_a_notice_keeps_the_kind_of_a_key() {
+        let keys = [
+            KeyProblem::key("hardening", "no such file"),
+            KeyProblem {
+                kind: ProblemKind::Agent,
+                name: "agent.prompter".into(),
+                message: "changed".into(),
+            },
+        ];
+        let listed = problems(&keys, vec!["(not_dumpable): expected it to apply".into()]);
+
+        let kinds: Vec<(Option<ProblemKind>, &str)> =
+            listed.iter().map(|problem| (problem.kind, problem.subject.as_str())).collect();
+        assert_eq!(
+            kinds,
+            [
+                (Some(ProblemKind::Key), "hardening"),
+                (Some(ProblemKind::Agent), "agent.prompter"),
+                (Some(ProblemKind::Hardening), "hardening"),
+            ]
         );
     }
 
@@ -1046,6 +1078,7 @@ mod tests {
         assert_eq!(keys, 0);
         assert_eq!(problems.len(), 1, "received: {problems:?}");
         assert_eq!(problems[0].subject, "agent.prompter");
+        assert_eq!(problems[0].kind, Some(ProblemKind::Agent));
         assert!(problems[0].message.contains("until it is restarted"), "{}", problems[0].message);
     }
 

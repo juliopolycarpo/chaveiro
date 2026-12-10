@@ -1409,7 +1409,7 @@ pub fn load_vault_keys(
 
     for key in &config.keys {
         let ConfiguredSource::Vault { selector, tighten } = &key.source else { continue };
-        let problem = |message: String| KeyProblem { name: key.name.clone(), message };
+        let problem = |message: String| KeyProblem::key(key.name.clone(), message);
         let matches: Vec<&VaultSshKey> =
             items.iter().filter(|item| selects(selector, item)).collect();
         match matches.as_slice() {
@@ -1448,7 +1448,7 @@ pub fn load_vault_keys(
     for item in &items {
         let entry = claimed.get(&item.id).copied();
         let name = entry.map_or_else(|| item.name.clone(), |entry| entry.name.clone());
-        let problem = |message: String| KeyProblem { name: name.clone(), message };
+        let problem = |message: String| KeyProblem::key(name.clone(), message);
         let public = match item.public_key.as_deref().map(PublicKeyInfo::from_openssh_line) {
             Some(Ok(public)) => public,
             Some(Err(error)) => {
@@ -3639,6 +3639,39 @@ pub(crate) mod tests {
         assert_eq!(
             loaded.problems[1].message,
             "(vault item \"no public\"): expected a public key | received: none"
+        );
+    }
+
+    #[test]
+    fn every_problem_of_a_vault_key_is_a_key_problem_whatever_the_key_is_named() {
+        use chaveiro_proto::ProblemKind;
+        // A configured entry that selects nothing, and an item without a public key; each
+        // named like a subject the daemon uses for a problem of its own.
+        let (service, _changes) = service(
+            FakeVaultAccount::locked()
+                .with_key("item-1", "first", KeyPolicy::vault_default())
+                .with_item(
+                    VaultSshKey {
+                        id: "item-3".into(),
+                        name: "hardening".into(),
+                        public_key: None,
+                        policy: None,
+                    },
+                    "",
+                ),
+        );
+        let config =
+            config(&format!("{SERVER}[keys.vault]\nsource = \"vault\"\nitem = \"no such\"\n"));
+
+        let loaded = load_vault_keys(&service, &config, &[]);
+
+        let problems: Vec<(ProblemKind, &str)> =
+            loaded.problems.iter().map(|problem| (problem.kind, problem.name.as_str())).collect();
+        assert_eq!(
+            problems,
+            [(ProblemKind::Key, "vault"), (ProblemKind::Key, "hardening")],
+            "received: {:?}",
+            loaded.problems
         );
     }
 

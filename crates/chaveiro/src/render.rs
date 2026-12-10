@@ -774,7 +774,9 @@ pub fn ssh_setup(style: Style, agent: &Endpoint) -> String {
 mod tests {
     use std::path::PathBuf;
 
-    use chaveiro_proto::{AuditEvent, AuditProcess, SshKeyPolicy, SshKeySource, VaultWarning};
+    use chaveiro_proto::{
+        AuditEvent, AuditProcess, ProblemKind, SshKeyPolicy, SshKeySource, VaultWarning,
+    };
 
     use super::*;
 
@@ -1153,6 +1155,7 @@ mod tests {
             wsl_endpoint: Some(r"\\.\pipe\chaveiro-ana-wsl".into()),
             prompter_available: false,
             problems: vec![Problem {
+                kind: Some(ProblemKind::Key),
                 subject: "old".into(),
                 message: "(key file): expected a readable file | received: not found".into(),
             }],
@@ -1498,7 +1501,11 @@ mod tests {
 
         assert_eq!(reloaded(Style::PLAIN, 2, &[]), "Configuration reloaded: 2 keys served.\n");
         assert_eq!(reloaded(Style::PLAIN, 1, &[]), "Configuration reloaded: 1 key served.\n");
-        let problem = Problem { subject: "old".into(), message: "not found".into() };
+        let problem = Problem {
+            kind: Some(ProblemKind::Key),
+            subject: "old".into(),
+            message: "not found".into(),
+        };
         assert_eq!(
             reloaded(Style::PLAIN, 0, &[problem]),
             "Configuration reloaded: no keys served.\n\nproblems\n  old  not found\n"

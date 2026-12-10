@@ -142,6 +142,10 @@ and restarting it fixes that. `status --json` lists what the agent knows under
 `capabilities`: the names of the requests it answers, and features such as
 `vault-field-kind` (custom field kinds in `vault list --json` and on new fields) and
 `vault-field-order` (`--field-order`). An agent older than that list leaves it out.
+Each entry of `problems` has a `kind`: `key` (a configured key or vault key that is not
+served), `vault` (the vault did not open), `agent` (a setting a reload could not apply) or
+`hardening`, besides its `subject` and `message`. A key can be named like any subject, so
+count by `kind`; an agent older than the field leaves it out.
 
 ```console
 $ chaveiro status

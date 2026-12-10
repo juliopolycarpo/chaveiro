@@ -6,16 +6,27 @@ use std::path::{Path, PathBuf};
 
 use chaveiro_core::config::{Config, KeySource, expand_home};
 use chaveiro_prompt_proto as proto;
+use chaveiro_proto::ProblemKind;
 use chaveiro_ssh::agent::KeyEntry;
 use chaveiro_ssh::key::FileKeySource;
 
-/// A configured key the agent cannot serve, and why.
+/// Something the agent reports as a problem in its status: a configured key it cannot
+/// serve, and why, or a notice about the vault or a setting a reload could not apply.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct KeyProblem {
-    /// The key's name in the configuration.
+    /// What the problem is about. Clients count problems by this, not by `name`.
+    pub kind: ProblemKind,
+    /// The key's name in the configuration, or what the notice is about.
     pub name: String,
     /// What was expected and what was found.
     pub message: String,
+}
+
+impl KeyProblem {
+    /// A key, named `name`, that is not served.
+    pub fn key(name: impl Into<String>, message: impl Into<String>) -> Self {
+        Self { kind: ProblemKind::Key, name: name.into(), message: message.into() }
+    }
 }
 
 /// The outcome of loading the configured keys.
@@ -36,7 +47,7 @@ pub fn load_file_keys(config: &Config, home: &Path) -> LoadedKeys {
     for key in &config.keys {
         let KeySource::File { path, policy, allow_unencrypted } = &key.source else { continue };
         let path = expand_home(path, home);
-        let problem = |message: String| KeyProblem { name: key.name.clone(), message };
+        let problem = |message: String| KeyProblem::key(key.name.clone(), message);
         match FileKeySource::open(&path, *allow_unencrypted) {
             Ok((source, public)) => {
                 let earlier = loaded.entries.iter().find(|entry| entry.public.blob == public.blob);
@@ -184,6 +195,11 @@ mod tests {
             loaded.problems.iter().map(|problem| problem.name.as_str()).collect();
         assert_eq!(problems, ["missing", "plain"]);
         assert!(
+            loaded.problems.iter().all(|problem| problem.kind == ProblemKind::Key),
+            "(kinds of file key problems): expected all key | received: {:?}",
+            loaded.problems
+        );
+        assert!(
             loaded.problems[0].message.contains("expected a readable file"),
             "received: {}",
             loaded.problems[0].message
@@ -223,6 +239,7 @@ mod tests {
         assert_eq!(loaded.entries[0].name, "first");
         assert_eq!(loaded.problems.len(), 1);
         assert_eq!(loaded.problems[0].name, "second");
+        assert_eq!(loaded.problems[0].kind, ProblemKind::Key);
         assert!(
             loaded.problems[0].message.contains("the key of \"first\""),
             "received: {}",

@@ -1736,10 +1736,39 @@ impl fmt::Debug for SecretText {
 /// Something that does not work.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Problem {
-    /// What it is about: a key name, or `hardening`.
+    /// What kind of thing is wrong, for programs that count or sort problems. `None` from
+    /// a daemon older than the field: the [`subject`](Self::subject) is then all there is
+    /// to go by, and a key may be named like any other subject. A daemon that has the
+    /// field always sets it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<ProblemKind>,
+    /// What it is about, for people: a key name, `hardening`, `vault`, or the setting a
+    /// reload could not apply. Programs go by [`kind`](Self::kind), because a key can have
+    /// any name, including the ones the daemon uses for its own problems.
     pub subject: String,
     /// What is wrong.
     pub message: String,
+}
+
+/// What a [`Problem`] is about.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+#[non_exhaustive]
+pub enum ProblemKind {
+    /// A configured key, from a file or from the vault, or a vault item that is an SSH
+    /// key, that the daemon does not serve. The subject is the key's name.
+    Key,
+    /// The vault the configuration names could not be opened at start, so none of its
+    /// keys can be served.
+    Vault,
+    /// A setting a reload cannot change in a running daemon: the prompter program or the
+    /// vault server. The daemon keeps what it started with until it is restarted.
+    Agent,
+    /// A protection of the daemon's own process that did not apply.
+    Hardening,
+    /// A kind from a newer daemon. It is none of the above, so it is no key problem.
+    #[serde(other)]
+    Other,
 }
 
 /// One SSH key the daemon serves.
@@ -3897,9 +3926,80 @@ mod tests {
             unlocked_keys: 1,
             hardening: vec!["not_dumpable".into()],
             vault: Some(sample_vault()),
-            problems: vec![Problem { subject: "old".into(), message: "no such file".into() }],
+            problems: vec![Problem {
+                kind: Some(ProblemKind::Key),
+                subject: "old".into(),
+                message: "no such file".into(),
+            }],
             capabilities: Some(capabilities()),
         }
+    }
+
+    #[test]
+    fn a_problem_round_trips_with_its_kind_in_words() {
+        let kinds = [
+            (ProblemKind::Key, "key"),
+            (ProblemKind::Vault, "vault"),
+            (ProblemKind::Agent, "agent"),
+            (ProblemKind::Hardening, "hardening"),
+        ];
+        for (kind, word) in kinds {
+            let problem = Problem { kind: Some(kind), subject: "s".into(), message: "m".into() };
+            let json = serde_json::to_string(&problem).unwrap();
+            assert_eq!(
+                json,
+                format!(r#"{{"kind":"{word}","subject":"s","message":"m"}}"#),
+                "(problem of kind {kind:?})"
+            );
+            assert_eq!(serde_json::from_str::<Problem>(&json).unwrap(), problem);
+        }
+        // Whatever name a key has, the kind is what tells it from a notice.
+        let notice = Problem {
+            kind: Some(ProblemKind::Hardening),
+            subject: "hardening".into(),
+            message: "m".into(),
+        };
+        let key = Problem { kind: Some(ProblemKind::Key), ..notice.clone() };
+        assert_ne!(notice, key, "(subject \"hardening\"): expected the kind to tell them apart");
+    }
+
+    #[test]
+    fn a_problem_from_an_older_daemon_has_no_kind_and_none_is_written_back() {
+        let older = r#"{"subject":"work","message":"gone"}"#;
+        let read: Problem = serde_json::from_str(older).unwrap();
+        assert_eq!(read, Problem { kind: None, subject: "work".into(), message: "gone".into() });
+        assert_eq!(serde_json::to_string(&read).unwrap(), older);
+    }
+
+    #[test]
+    fn a_kind_from_a_newer_daemon_reads_as_other_and_is_no_key() {
+        let newer = r#"{"kind":"network","subject":"proxy","message":"m"}"#;
+        let read: Problem = serde_json::from_str(newer).unwrap();
+        assert_eq!(read.kind, Some(ProblemKind::Other), "received: {read:?}");
+    }
+
+    /// A problem as a reader from before [`Problem::kind`] declares it: two fields, and
+    /// the unknown ones ignored like every struct of this crate does.
+    #[derive(Debug, PartialEq, Eq, Deserialize)]
+    struct ProblemBeforeKind {
+        subject: String,
+        message: String,
+    }
+
+    #[test]
+    fn a_reader_from_before_the_kind_parses_a_status_that_carries_it() {
+        let json = serde_json::to_string(&Response::Status(Box::new(sample_status()))).unwrap();
+        assert!(json.contains(r#""kind":"key""#), "(new status): expected a kind in {json}");
+
+        let mut status: serde_json::Value = serde_json::from_str(&json).unwrap();
+        let problems = status["problems"].take();
+        let read: Vec<ProblemBeforeKind> = serde_json::from_value(problems).unwrap();
+        assert_eq!(
+            read,
+            [ProblemBeforeKind { subject: "old".into(), message: "no such file".into() }]
+        );
+        // The same line read as a whole by the daemon's own types: nothing else is touched.
+        assert!(serde_json::from_str::<Response>(&json).is_ok());
     }
 
     #[test]

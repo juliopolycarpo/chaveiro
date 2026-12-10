@@ -331,11 +331,17 @@ fn status(state: &DaemonState) -> DaemonStatus {
 /// The error for a request naming `name`, which is none of the `served` keys.
 pub(crate) fn unknown_key(served: &[KeyStatus], name: &str) -> ControlError {
     let names: Vec<&str> = served.iter().map(|served| served.name.as_str()).collect();
-    let expected = if names.is_empty() { "no key is served".to_owned() } else { names.join(" | ") };
-    ControlError::new(
-        ErrorCode::UnknownKey,
-        format!("(key): expected one of: {expected} | received: {name:?}"),
-    )
+    let message = if names.is_empty() {
+        // "one of: no key is served" would read as a key of that name. Say what is wrong,
+        // and where the list that would help is.
+        format!(
+            "(key): expected the name of a served key | received: {name:?}; no key is served, \
+             `chaveiro ssh keys` says why"
+        )
+    } else {
+        format!("(key): expected one of: {} | received: {name:?}", names.join(" | "))
+    };
+    ControlError::new(ErrorCode::UnknownKey, message)
 }
 
 fn lock(state: &DaemonState, key: Option<&str>, caller: &Caller<'_>) -> Response {
@@ -696,6 +702,17 @@ mod tests {
         let error = refusal(sandbox.control().call(&Request::SshLock { key: Some("wrok".into()) }));
         assert_eq!(error.code, ErrorCode::UnknownKey);
         assert_eq!(error.message, "(key): expected one of: work | received: \"wrok\"");
+    }
+
+    #[test]
+    fn an_unknown_key_when_none_is_served_says_so_and_where_to_look() {
+        let error = unknown_key(&[], "nosuch");
+        assert_eq!(error.code, ErrorCode::UnknownKey);
+        assert_eq!(
+            error.message,
+            "(key): expected the name of a served key | received: \"nosuch\"; no key is served, \
+             `chaveiro ssh keys` says why"
+        );
     }
 
     const PASSPHRASE: &str = "correct horse battery staple";
@@ -1236,6 +1253,12 @@ mod tests {
             assert!(
                 error.message.starts_with("(vault): expected a [vault] section"),
                 "received: {error}"
+            );
+            // What to do about it: name the setting, the file, and that a restart is needed.
+            assert!(
+                error.message.contains("add `server = \"<url>\"` under [vault] in config.toml")
+                    && error.message.contains("restart the agent"),
+                "(missing [vault]): expected the fix and the restart | received: {error}"
             );
         }
         let Response::Status(status) = control.call(&Request::Status).unwrap() else {

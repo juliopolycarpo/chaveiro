@@ -13,6 +13,8 @@
 //!   LaunchAgent on macOS and the per-user `Run` key on Windows; [`autostart::systemd`] installs other user
 //!   services the same way.
 //! - [`config_file`]: the configuration file, replaced in one step when the agent edits it.
+//! - [`console`]: giving a Windows program without a console the one that started it, to
+//!   print `--help` and `--check` in.
 //! - [`credentials`]: the few named secrets kept across restarts, in Credential Manager on
 //!   Windows and in private files elsewhere.
 //! - [`display`]: finding the user's display from a daemon that started before the
@@ -26,6 +28,7 @@
 pub mod agent_process;
 pub mod autostart;
 pub mod config_file;
+pub mod console;
 pub mod credentials;
 pub mod display;
 pub mod ipc;

@@ -6,7 +6,7 @@
 //! The master password is asked for in the daemon's own dialog and never travels over the
 //! control channel: a client can start an unlock, only the user can finish it.
 
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use chaveiro_core::audit::{AuditAction, AuditEvent, AuditOutcome, AuditProcess, AuditSink};
 use chaveiro_core::engine::Prompter;
@@ -14,7 +14,9 @@ use chaveiro_prompt_proto as prompt;
 use chaveiro_proto::{ControlError, ErrorCode, VaultLoginMethod, VaultQuickUnlock, VaultStatus};
 use chaveiro_ssh::agent::{Judgement, Question, QuestionOutcome};
 
-use super::quick_unlock::{CheckAnswer, Forgetting, check, fallback_line, unsigned};
+use super::quick_unlock::{
+    CheckAnswer, Forgetting, check, enrolment_line, fallback_line, unsigned,
+};
 use super::{
     Availability, LoginMethod, PendingQuickUnlock, PendingQuickUnlockEnrolment, ProviderContext,
     QuickUnlockFailure, QuickUnlockKeyProvider, QuickUnlockOutcome, QuickUnlockStatus, SyncError,
@@ -263,8 +265,12 @@ pub(crate) fn unlock(
         VaultState::Locked { email, .. } => email,
     };
 
+    // The dialog of a signature may unlock the vault while this request waits behind it:
+    // then there is nothing left to ask.
+    let no_longer_needed = || (caller.hung_up)() || vault.service.state().is_unlocked();
     // Windows Hello first, when quick unlock is on and the dialog can run it.
-    let (check, mut pending) = match quick_unlock_offer(state, vault) {
+    let QuickUnlockOffer { check, notice } = quick_unlock_offer(state, vault, &no_longer_needed);
+    let (check, mut pending) = match check {
         Some((check, pending)) => (Some(check), Some(pending)),
         None => (None, None),
     };
@@ -277,11 +283,8 @@ pub(crate) fn unlock(
         asker: caller.asker(),
         code_source: None,
         quick_unlock: check,
-        quick_unlock_notice: None,
+        quick_unlock_notice: notice,
     };
-    // The dialog of a signature may unlock the vault while this request waits behind it:
-    // then there is nothing left to ask.
-    let no_longer_needed = || (caller.hung_up)() || vault.service.state().is_unlocked();
     let mut quick_unlocked = false;
     let outcome =
         state.agent.ask_question(question, caller.terminal, &no_longer_needed, &mut |response| {
@@ -330,40 +333,62 @@ pub(crate) fn unlock(
     Ok(status_of(state, vault))
 }
 
-/// The Windows Hello check an unlock dialog runs first, and the quick unlock it finishes.
-/// `None` when quick unlock is off, cannot run here, or the dialog cannot run it: the
-/// dialog then asks for the master password alone.
+/// What an unlock dialog is offered of quick unlock.
+#[derive(Default)]
+struct QuickUnlockOffer<'vault> {
+    /// The Windows Hello check the dialog runs first, and the quick unlock it finishes.
+    /// `None` when quick unlock is off, cannot run here, or the dialog cannot run it: the
+    /// dialog then asks for the master password alone.
+    check: Option<(prompt::QuickUnlock, PendingQuickUnlock<'vault>)>,
+    /// The line the dialog shows about quick unlock, such as that it just turned off.
+    notice: Option<String>,
+}
+
+/// What `vault`'s unlock dialog is offered of quick unlock. `give_up` ends the wait for
+/// another quick unlock's dialog, when the caller went away or the vault opened meanwhile.
 fn quick_unlock_offer<'vault>(
     state: &DaemonState,
     vault: &'vault OpenVault,
-) -> Option<(prompt::QuickUnlock, PendingQuickUnlock<'vault>)> {
+    give_up: &dyn Fn() -> bool,
+) -> QuickUnlockOffer<'vault> {
+    let nothing = QuickUnlockOffer::default;
     if !state.agent.dialog_runs_quick_unlock() {
-        return None;
+        return nothing();
     }
     let settings = state.quick_unlock_settings();
     if !settings.after_restart && !vault.service.password_proved_since_start() {
-        return None;
+        return nothing();
     }
     if let Err(reason) = vault.quick_unlock.ready() {
         diagnostics::info(format_args!(
             "vault {}: quick unlock not offered: {reason}",
             vault.server
         ));
-        return None;
+        return nothing();
     }
-    let credential = vault.service.quick_unlock_credential()?;
-    match vault.service.start_quick_unlock(&settings.limits) {
+    let Some(credential) = vault.service.quick_unlock_credential() else {
+        return nothing();
+    };
+    match vault.service.start_quick_unlock_unless(&settings.limits, give_up) {
         Ok(Some(pending)) => {
             let check = check(prompt::QuickUnlockMode::Unlock, credential, pending.challenge());
-            Some((check, pending))
+            QuickUnlockOffer { check: Some((check, pending)), notice: None }
         }
-        Ok(None) | Err(QuickUnlockFailure::NotEnrolled) => None,
+        Ok(None) | Err(QuickUnlockFailure::NotEnrolled) => nothing(),
+        // The age limit ran out: quick unlock just turned off, and the user expects
+        // Windows Hello. Say why it is not there.
+        Err(QuickUnlockFailure::Expired { max_age_seconds }) => QuickUnlockOffer {
+            check: None,
+            notice: Some(chaveiro_core::quick_unlock::expired_notice(Duration::from_secs(
+                max_age_seconds,
+            ))),
+        },
         Err(failure) => {
             diagnostics::info(format_args!(
                 "vault {}: quick unlock not offered: {failure}",
                 vault.server
             ));
-            None
+            nothing()
         }
     }
 }
@@ -398,6 +423,7 @@ pub(crate) fn finish_quick_unlock(
         // A lock, logout or disable came while the prompt was open: the user said yes to
         // something that no longer applies, and the vault stayed as they left it.
         Err(QuickUnlockFailure::Superseded(_)) => (AuditOutcome::Failed, Some("superseded"), None),
+        Err(QuickUnlockFailure::Expired { .. }) => (AuditOutcome::Failed, Some("expired"), None),
     };
     audit.record(AuditEvent {
         reason: reason.map(str::to_owned),
@@ -506,6 +532,12 @@ pub(crate) fn enable_quick_unlock(
         .quick_unlock_credential()
         .ok_or_else(|| logged_out(vault, "turn quick unlock on"))?;
     let settings = state.quick_unlock_settings();
+    // Without an envelope, a credential the dialog makes serves nothing unless this
+    // enrolment finishes; with one, the dialog reuses its credential, which stays.
+    let was_off = matches!(
+        vault.service.quick_unlock_status(&settings.limits),
+        Ok(QuickUnlockStatus::NotEnrolled)
+    );
     let pending = vault
         .service
         .start_enable_quick_unlock()
@@ -521,7 +553,11 @@ pub(crate) fn enable_quick_unlock(
         process: caller.requester.process.clone(),
         asker: caller.asker(),
         code_source: None,
-        quick_unlock: Some(check(prompt::QuickUnlockMode::Enrol, credential, pending.challenge())),
+        quick_unlock: Some(check(
+            prompt::QuickUnlockMode::Enrol,
+            credential.clone(),
+            pending.challenge(),
+        )),
         quick_unlock_notice: None,
     };
     let mut pending = Some(pending);
@@ -530,6 +566,13 @@ pub(crate) fn enable_quick_unlock(
     let outcome = state.agent.ask_question(question, None, caller.hung_up, &mut |response| {
         judge_enrolment(vault, &mut pending, response, &mut enabled)
     });
+    // Hand the turn back before deleting anything, as a finished one would.
+    drop(pending);
+    if !enabled && was_off {
+        // The dialog may have made a Windows Hello key before it was cancelled or failed:
+        // delete it, as no envelope uses it. Best effort, and without a prompt.
+        vault.quick_unlock.forget(&credential);
+    }
 
     if enabled {
         state.audit.record(AuditEvent {
@@ -561,22 +604,23 @@ pub(crate) const QUICK_UNLOCK_ON: &str = "quick-unlock on";
 /// The purpose of the record of turning quick unlock off.
 pub(crate) const QUICK_UNLOCK_OFF: &str = "quick-unlock off";
 
-/// What an answer to the enrolment dialog comes to. The password is proved first, so a
-/// wrong one leaves the enrolment to try again with the signature the dialog keeps; a
-/// Windows Hello check that did not sign leaves it too, and the dialog runs it again.
+/// The line of an enrolment dialog whose vault was locked while it was open.
+const ENROLMENT_ON_A_LOCKED_VAULT: &str =
+    "The vault was locked while this dialog was open. Unlock it and turn quick unlock on again.";
+
+/// What an answer to the enrolment dialog comes to. The vault must still be unlocked:
+/// nothing here unlocks it, so typing the password cannot open a vault someone locked
+/// meanwhile. The enrolment proves the password, once; a wrong one leaves it to try again
+/// with the signature the dialog keeps, and a Windows Hello check that did not sign leaves
+/// it too, for the dialog to run again.
 fn judge_enrolment(
     vault: &OpenVault,
     pending: &mut Option<PendingQuickUnlockEnrolment<'_>>,
     response: &prompt::PromptResponse,
     enabled: &mut bool,
 ) -> Judgement {
-    let password = response.secret.as_ref().map_or("", prompt::Secret::expose);
-    match vault.service.prove_password(password) {
-        Ok(()) => {}
-        Err(VaultError::WrongPassword) => {
-            return Judgement::Wrong("Wrong master password. Try again.".to_owned());
-        }
-        Err(VaultError::Unavailable(reason)) => return Judgement::Stop(reason),
+    if !vault.service.state().is_unlocked() {
+        return Judgement::Stop(ENROLMENT_ON_A_LOCKED_VAULT.to_owned());
     }
     let Some(answer) = &response.quick_unlock else {
         return Judgement::Stop(
@@ -585,17 +629,26 @@ fn judge_enrolment(
         );
     };
     if let Some(failure) = unsigned(answer) {
-        return Judgement::Retry(fallback_line(&failure));
+        return Judgement::Retry(enrolment_line(&failure));
     }
-    let Some(started) = pending.take() else {
+    let Some(started) = pending.as_mut() else {
         return Judgement::Stop(
             "(quick unlock): expected one enrolment per dialog | received: a second one".to_owned(),
         );
     };
+    let password = response.secret.as_ref().map_or("", prompt::Secret::expose);
     match started.finish(password, &CheckAnswer::new(answer), &ProviderContext::default()) {
         Ok(()) => {
+            *pending = None;
             *enabled = true;
             Judgement::Accept
+        }
+        Err(QuickUnlockFailure::WrongPassword) => {
+            Judgement::Wrong("Wrong master password. Try again.".to_owned())
+        }
+        // A lock between the check above and the finish.
+        Err(QuickUnlockFailure::Superseded(_)) if !vault.service.state().is_unlocked() => {
+            Judgement::Stop(ENROLMENT_ON_A_LOCKED_VAULT.to_owned())
         }
         Err(failure) => Judgement::Stop(failure.to_string()),
     }
@@ -1178,5 +1231,131 @@ mod tests {
         let off: Vec<_> =
             running.audit().into_iter().filter(|line| line.contains(QUICK_UNLOCK_OFF)).collect();
         assert_eq!(off.len(), 1, "(audit): expected one record | received: {off:?}");
+    }
+
+    fn credential() -> String {
+        chaveiro_core::quick_unlock::credential_name(crate::vault::tests::FAKE_CREDENTIAL_ID)
+    }
+
+    #[test]
+    fn a_vault_locked_while_turning_quick_unlock_on_stays_locked() {
+        let running = QuickDaemon::start(
+            "quick-unlock-enable-lock",
+            "",
+            FakeVaultAccount::locked().already_unlocked(),
+            &[DialogAnswer::SecretWithCheck(MASTER_PASSWORD, signed())],
+        );
+        let service = Arc::clone(&running.daemon.state().vault.as_ref().unwrap().service);
+        running.dialog.while_open(move || {
+            service.lock("user");
+        });
+
+        let Response::Error(error) = running.call(&Request::VaultQuickUnlockEnable) else {
+            panic!("(enable, locked while open): expected an error");
+        };
+        assert!(
+            error.message.contains(ENROLMENT_ON_A_LOCKED_VAULT),
+            "(enable, locked while open): expected the locked line | received: {}",
+            error.message
+        );
+        assert_eq!(
+            running.vault_state(),
+            chaveiro_proto::VaultState::Locked,
+            "(typed password): expected it not to unlock the vault"
+        );
+        assert!(
+            !running.audit().iter().any(|line| line.contains(r#""action":"unlock""#)),
+            "(audit): expected no unlock record | received: {:?}",
+            running.audit()
+        );
+        assert!(!running.quick_unlock(&Request::VaultQuickUnlockStatus).enabled);
+        assert_eq!(
+            running.system.forgotten(),
+            [credential()],
+            "(unfinished first enrolment): expected the key it may have made deleted"
+        );
+    }
+
+    #[test]
+    fn an_enrolment_that_does_not_finish_deletes_only_a_key_nothing_uses() {
+        // Off before: the dialog's key serves nothing.
+        let running = QuickDaemon::start(
+            "quick-unlock-enable-deny",
+            "",
+            FakeVaultAccount::locked().already_unlocked(),
+            &[DialogAnswer::Deny],
+        );
+        assert!(matches!(running.call(&Request::VaultQuickUnlockEnable), Response::Error(_)));
+        assert_eq!(running.system.forgotten(), [credential()], "(off before)");
+
+        // On before: the dialog reused the key the envelope opens with, which stays.
+        let running = QuickDaemon::start(
+            "quick-unlock-enable-again-deny",
+            "",
+            FakeVaultAccount::locked().already_unlocked().with_quick_unlock(),
+            &[DialogAnswer::Deny],
+        );
+        assert!(matches!(running.call(&Request::VaultQuickUnlockEnable), Response::Error(_)));
+        assert_eq!(running.system.forgotten(), Vec::<String>::new(), "(on before)");
+    }
+
+    #[test]
+    fn an_expired_quick_unlock_tells_the_unlock_dialog_why_it_is_gone() {
+        let running = QuickDaemon::start(
+            "quick-unlock-expired",
+            "",
+            FakeVaultAccount::locked().with_expired_quick_unlock(14 * 24 * 3600),
+            &[DialogAnswer::Secret(MASTER_PASSWORD)],
+        );
+        assert!(matches!(running.call(&Request::VaultUnlock), Response::Vault(_)));
+        let shown = running.dialog.shown();
+        assert_eq!(shown[0].quick_unlock, None, "(expired): expected no check");
+        assert_eq!(
+            shown[0].quick_unlock_notice.as_deref(),
+            Some("Quick unlock turned off after 14 days. Turn it on again once unlocked.")
+        );
+        assert!(!running.quick_unlock(&Request::VaultQuickUnlockStatus).enabled);
+
+        // Said once: the next unlock has nothing to explain.
+        running.call(&Request::VaultLock);
+        running.call(&Request::VaultUnlock);
+        assert_eq!(running.dialog.shown()[1].quick_unlock_notice, None, "(next unlock)");
+    }
+
+    #[test]
+    fn an_unlock_waiting_for_another_quick_unlock_gives_up_when_its_client_hangs_up() {
+        let running = QuickDaemon::start(
+            "quick-unlock-second",
+            "",
+            FakeVaultAccount::locked().with_quick_unlock(),
+            &[],
+        );
+        let state = running.daemon.state();
+        let vault = state.vault.as_ref().unwrap();
+        // Another unlock's dialog is open and holds the turn.
+        let first = vault.service.start_quick_unlock(&QuickUnlockLimits::default()).unwrap();
+        assert!(first.is_some(), "(setup): expected the first quick unlock started");
+
+        let hung_up = std::sync::atomic::AtomicBool::new(false);
+        let started = std::time::Instant::now();
+        let offer = std::thread::scope(|scope| {
+            let waiting = scope.spawn(|| {
+                quick_unlock_offer(state, vault, &|| {
+                    hung_up.load(std::sync::atomic::Ordering::Relaxed)
+                })
+                .check
+                .is_some()
+            });
+            std::thread::sleep(Duration::from_millis(200));
+            hung_up.store(true, std::sync::atomic::Ordering::Relaxed);
+            waiting.join().unwrap()
+        });
+        assert!(!offer, "(client gone): expected no check offered");
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "(client gone): expected the wait to end soon | received: {:?}",
+            started.elapsed()
+        );
+        drop(first);
     }
 }

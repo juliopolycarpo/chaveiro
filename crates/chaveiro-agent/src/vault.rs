@@ -11,8 +11,8 @@
 use std::any::Any;
 use std::collections::BTreeMap;
 use std::fmt;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError, mpsc};
-use std::time::Instant;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, TryLockError, mpsc};
+use std::time::{Duration, Instant};
 
 use chaveiro_core::config::{Config, KeySource as ConfiguredSource, VaultKeySelector};
 use chaveiro_core::engine::Protection;
@@ -260,6 +260,12 @@ pub enum QuickUnlockFailure {
     /// The vault was locked, logged out or unlocked by another way while the system prompt
     /// was open, so the answer was thrown away, with the reason. Nothing was applied.
     Superseded(String),
+    /// The master password was last typed longer ago than the age limit, in seconds: the
+    /// envelope was deleted, and quick unlock is off until it is turned on again.
+    Expired {
+        /// The age limit, in seconds.
+        max_age_seconds: u64,
+    },
 }
 
 /// What a quick unlock or an enrolment hands from its first half to its last: the
@@ -308,7 +314,8 @@ impl fmt::Debug for QuickUnlockPrompt {
 }
 
 /// The half of an enrolment that proves the master password and asks the provider for a
-/// new credential. Runs without the account.
+/// new credential. Runs without the account, as often as the user needs to type the
+/// password right.
 pub struct QuickUnlockEnrolment {
     /// What the provider is asked to sign, as for [`QuickUnlockPrompt::challenge`].
     pub challenge: [u8; CHALLENGE_LEN],
@@ -318,7 +325,7 @@ pub struct QuickUnlockEnrolment {
 
 /// What [`QuickUnlockEnrolment::enrol`] is.
 pub type QuickUnlockEnrol = Box<
-    dyn FnOnce(
+    dyn Fn(
             &str,
             &dyn QuickUnlockKeyProvider,
             &ProviderContext,
@@ -338,6 +345,9 @@ fn quick_unlock_unsupported() -> QuickUnlockFailure {
         "(quick unlock): expected an account that supports it | received: this account".to_owned(),
     )
 }
+
+/// How often a quick unlock waiting for the turn asks whether its caller gave up.
+pub const QUICK_TURN_POLL: Duration = Duration::from_millis(50);
 
 /// What a quick unlock did to the vault.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -429,16 +439,19 @@ impl PendingQuickUnlockEnrolment<'_> {
 
     /// Proves `password` and asks `provider` for the credential, without the account, then
     /// stores the envelope, as [`VaultService::enable_quick_unlock`] does.
+    ///
+    /// A wrong password ([`QuickUnlockFailure::WrongPassword`]) leaves the enrolment to
+    /// try again, with the provider not asked. The password is proved here only, so the
+    /// key derivation runs once per try. Nothing here unlocks a locked vault.
     pub fn finish(
-        self,
+        &mut self,
         password: &str,
         provider: &dyn QuickUnlockKeyProvider,
         context: &ProviderContext,
     ) -> Result<(), QuickUnlockFailure> {
-        let Self { service, _turn, enrolment } = self;
-        let enrolled = (enrolment.enrol)(password, provider, context)?;
-        service.account().finish_enable_quick_unlock(enrolled)?;
-        service.password_proved();
+        let enrolled = (self.enrolment.enrol)(password, provider, context)?;
+        self.service.account().finish_enable_quick_unlock(enrolled)?;
+        self.service.password_proved();
         Ok(())
     }
 }
@@ -458,6 +471,12 @@ impl fmt::Display for QuickUnlockFailure {
             Self::Invalidated(reason) | Self::Unavailable(reason) | Self::Superseded(reason) => {
                 f.write_str(reason)
             }
+            Self::Expired { max_age_seconds } => write!(
+                f,
+                "(quick unlock): expected the master password typed within the last \
+                 {max_age_seconds} seconds | received: longer ago; quick unlock turned off, \
+                 unlock with the master password and turn it on again"
+            ),
         }
     }
 }
@@ -1362,7 +1381,30 @@ impl VaultService {
         &self,
         limits: &QuickUnlockLimits,
     ) -> Result<Option<PendingQuickUnlock<'_>>, QuickUnlockFailure> {
-        let turn = self.quick_turn.lock().unwrap_or_else(PoisonError::into_inner);
+        self.start_quick_unlock_unless(limits, &|| false)
+    }
+
+    /// [`VaultService::start_quick_unlock`] for a caller that may go away while another
+    /// quick unlock holds the turn, with its dialog open for as long as the user takes:
+    /// `give_up` is asked every [`QUICK_TURN_POLL`] while it waits, and `None` comes back
+    /// once it says so.
+    pub fn start_quick_unlock_unless(
+        &self,
+        limits: &QuickUnlockLimits,
+        give_up: &dyn Fn() -> bool,
+    ) -> Result<Option<PendingQuickUnlock<'_>>, QuickUnlockFailure> {
+        let turn = loop {
+            match self.quick_turn.try_lock() {
+                Ok(turn) => break turn,
+                Err(TryLockError::Poisoned(poisoned)) => break poisoned.into_inner(),
+                Err(TryLockError::WouldBlock) => {
+                    if give_up() {
+                        return Ok(None);
+                    }
+                    std::thread::sleep(QUICK_TURN_POLL);
+                }
+            }
+        };
         let mut account = self.account();
         if account.state().is_unlocked() {
             return Ok(None);
@@ -2083,6 +2125,9 @@ pub(crate) mod tests {
         /// Quick unlock is turned on. The fake keeps no envelope: it asks the provider for
         /// a secret and unlocks on any answer, as the real account does on a good one.
         quick_unlock_enrolled: bool,
+        /// The age limit the enrolled quick unlock ran past: the next start finds it
+        /// expired and turns it off.
+        quick_unlock_expired: Option<u64>,
         server: Arc<FakeVaultServer>,
     }
 
@@ -2543,6 +2588,7 @@ pub(crate) mod tests {
                 generation: 0,
                 logouts: 0,
                 quick_unlock_enrolled: false,
+                quick_unlock_expired: None,
                 server: Arc::new(FakeVaultServer::default()),
             }
         }
@@ -2586,6 +2632,14 @@ pub(crate) mod tests {
         /// The same account, with quick unlock turned on.
         pub(crate) fn with_quick_unlock(mut self) -> Self {
             self.quick_unlock_enrolled = true;
+            self
+        }
+
+        /// Quick unlock on, with the master password typed longer ago than
+        /// `max_age_seconds`.
+        pub(crate) fn with_expired_quick_unlock(mut self, max_age_seconds: u64) -> Self {
+            self.quick_unlock_enrolled = true;
+            self.quick_unlock_expired = Some(max_age_seconds);
             self
         }
 
@@ -2745,6 +2799,10 @@ pub(crate) mod tests {
             }
             if !self.quick_unlock_enrolled {
                 return Err(QuickUnlockFailure::NotEnrolled);
+            }
+            if let Some(max_age_seconds) = self.quick_unlock_expired.take() {
+                self.quick_unlock_enrolled = false;
+                return Err(QuickUnlockFailure::Expired { max_age_seconds });
             }
             let generation = self.generation;
             Ok(QuickUnlockPrompt {
@@ -3387,8 +3445,14 @@ pub(crate) mod tests {
     fn a_started_enrolment_names_its_challenge_and_counts_as_the_password() {
         let provider = chaveiro_vault::account::FakeQuickUnlockProvider::new();
         let (service, _changes) = service(FakeVaultAccount::locked().already_unlocked());
-        let pending = service.start_enable_quick_unlock().unwrap();
+        let mut pending = service.start_enable_quick_unlock().unwrap();
         assert_eq!(pending.challenge(), &FAKE_CHALLENGE);
+        assert_eq!(
+            pending.finish("wrong", &provider, &quick_context()),
+            Err(QuickUnlockFailure::WrongPassword)
+        );
+        assert!(!service.password_proved_since_start(), "(wrong password): expected none proved");
+        // The same enrolment takes the right password next.
         pending.finish(MASTER_PASSWORD, &provider, &quick_context()).unwrap();
         assert!(service.password_proved_since_start());
         assert!(matches!(
@@ -3514,7 +3578,7 @@ pub(crate) mod tests {
         ) -> Result<SecretBytes, ProviderError> {
             let _ = self.entered.send(());
             // A test that never answers fails by timeout, not by hanging the run.
-            let _ = self.release.lock().unwrap().recv_timeout(std::time::Duration::from_secs(30));
+            let _ = self.release.lock().unwrap().recv_timeout(Duration::from_secs(30));
             self.inner.derive(challenge, context)
         }
         fn forget(&self) {
@@ -3557,7 +3621,7 @@ pub(crate) mod tests {
                 })
             };
             self.opened
-                .recv_timeout(std::time::Duration::from_secs(30))
+                .recv_timeout(Duration::from_secs(30))
                 .expect("(prompt): expected the provider to be asked | received: nothing");
             during(&self.service);
             self.answer.send(()).unwrap();
@@ -3866,7 +3930,7 @@ pub(crate) mod tests {
         let source = &loaded.entries[0].source;
         // Lets the clock move, so a later use reads as later.
         let used_after = |what: &str, since: Instant, uses: &dyn Fn()| {
-            std::thread::sleep(std::time::Duration::from_millis(2));
+            std::thread::sleep(Duration::from_millis(2));
             uses();
             let used = service.last_used();
             assert!(used > since, "({what}): expected it to count as use | received: not");
@@ -3874,7 +3938,7 @@ pub(crate) mod tests {
         };
         let started = service.last_used();
 
-        std::thread::sleep(std::time::Duration::from_millis(2));
+        std::thread::sleep(Duration::from_millis(2));
         assert_eq!(service.prove_password("wrong"), Err(VaultError::WrongPassword));
         assert!(source.ready().is_none());
         let _ = (service.state(), service.ssh_keys(), service.last_sync());
@@ -4111,7 +4175,7 @@ pub(crate) mod tests {
             let service = Arc::clone(&service);
             std::thread::spawn(move || service.sync())
         };
-        std::thread::sleep(std::time::Duration::from_millis(50));
+        std::thread::sleep(Duration::from_millis(50));
         assert_eq!(server.syncs_started(), 1, "(sync during a write): expected it to wait");
         drop(network);
 
@@ -4123,7 +4187,7 @@ pub(crate) mod tests {
     }
 
     /// How long a test waits for something another thread should do at once.
-    const PROMPTLY: std::time::Duration = std::time::Duration::from_secs(2);
+    const PROMPTLY: Duration = Duration::from_secs(2);
 
     /// Waits up to [`PROMPTLY`] for `server` to count more than `before` logins on the
     /// network. Returns whether it did.
@@ -4889,7 +4953,7 @@ pub(crate) mod tests {
         let (service, _changes) = service(account_with_a_login());
         service.prove_password(MASTER_PASSWORD).unwrap();
         let unlocked = service.last_used();
-        std::thread::sleep(std::time::Duration::from_millis(2));
+        std::thread::sleep(Duration::from_millis(2));
 
         // Notes stored empty, and no card number at all.
         assert!(service.reveal("item-2", SecretField::Notes, 0).unwrap().is_none());

@@ -73,6 +73,10 @@ impl QuickUnlockSystem for WindowsHelloSystem {
     }
 
     fn forget(&self, name: &str) {
+        // Elsewhere there is no credential, and a logout asks for one every time.
+        if !cfg!(windows) {
+            return;
+        }
         if let Err(error) = hello::forget(name) {
             diagnostics::warning(format_args!(
                 "quick unlock: the Windows Hello credential {name} could not be deleted: {error}"
@@ -237,7 +241,10 @@ pub(crate) fn fallback_line(failure: &QuickUnlockFailure) -> String {
     match failure {
         QuickUnlockFailure::Cancelled => "Windows Hello was cancelled.".to_owned(),
         QuickUnlockFailure::Invalidated(_) => {
-            "Quick unlock is off: its Windows Hello key is gone.".to_owned()
+            "Quick unlock turned off: it could not be used any more.".to_owned()
+        }
+        QuickUnlockFailure::Expired { max_age_seconds } => {
+            chaveiro_core::quick_unlock::expired_notice(Duration::from_secs(*max_age_seconds))
         }
         QuickUnlockFailure::NotEnrolled => "Quick unlock is off.".to_owned(),
         QuickUnlockFailure::Superseded(_) => {
@@ -247,6 +254,15 @@ pub(crate) fn fallback_line(failure: &QuickUnlockFailure) -> String {
             format!("Windows Hello did not unlock: {}", short_reason(reason))
         }
         QuickUnlockFailure::WrongPassword => "Wrong master password. Try again.".to_owned(),
+    }
+}
+
+/// The line the dialog that turns quick unlock on shows when Windows Hello gave no
+/// signature: nothing was being unlocked, so it does not say so.
+pub(crate) fn enrolment_line(failure: &QuickUnlockFailure) -> String {
+    match failure {
+        QuickUnlockFailure::Cancelled => "Windows Hello was cancelled. Try again.".to_owned(),
+        other => format!("Windows Hello did not finish: {}", short_reason(&other.to_string())),
     }
 }
 
@@ -435,10 +451,31 @@ mod tests {
             )),
         ];
         assert_eq!(lines[4], "Windows Hello did not unlock: the device is busy");
+        assert_eq!(
+            fallback_line(&QuickUnlockFailure::Expired { max_age_seconds: 14 * 86_400 }),
+            "Quick unlock turned off after 14 days. Turn it on again once unlocked."
+        );
         for line in lines {
             assert!(
                 line.len() < 80 && !line.contains("expected"),
                 "(fallback line): expected one short sentence | received: {line}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_enrolment_line_never_speaks_of_unlocking() {
+        let lines = [
+            enrolment_line(&QuickUnlockFailure::Cancelled),
+            enrolment_line(&QuickUnlockFailure::Unavailable(
+                "(Windows Hello): expected a signature | received: the device is busy".into(),
+            )),
+        ];
+        assert_eq!(lines[1], "Windows Hello did not finish: the device is busy");
+        for line in lines {
+            assert!(
+                !line.contains("unlock") && !line.contains("expected"),
+                "(enrolment line): expected no word of unlocking | received: {line}"
             );
         }
     }

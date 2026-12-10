@@ -235,6 +235,9 @@ fn quick_unlock_failure(error: &AccountError) -> QuickUnlockFailure {
         AccountError::QuickUnlock(QuickUnlockError::Superseded { .. }) => {
             QuickUnlockFailure::Superseded(error.to_string())
         }
+        AccountError::QuickUnlock(QuickUnlockError::Expired { max_age_seconds }) => {
+            QuickUnlockFailure::Expired { max_age_seconds: *max_age_seconds }
+        }
         other => QuickUnlockFailure::Unavailable(other.to_string()),
     }
 }
@@ -1103,6 +1106,10 @@ mod tests {
         assert!(
             matches!(&deleted, QuickUnlockFailure::Invalidated(text) if text.contains("it expired") && text.contains("it was deleted")),
             "(invalidated envelope): expected the reason and the deletion | received: {deleted:?}"
+        );
+        assert_eq!(
+            quick_unlock_failure(&QuickUnlockError::Expired { max_age_seconds: 3600 }.into()),
+            QuickUnlockFailure::Expired { max_age_seconds: 3600 }
         );
         for kept in [
             AccountError::from(QuickUnlockError::ProviderUnavailable { reason: "no Hello".into() }),

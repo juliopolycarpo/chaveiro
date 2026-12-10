@@ -57,7 +57,9 @@ fingerprint.
   scrolls inside its box, with a bar at its edge, while the question, the warning, the
   password field and the buttons stay in view. Wheel, drag, or the keyboard scroll it: `Page
   Up`/`Page Down` from anywhere, and the arrows, `Home` and `End` once Tab has put the
-  keyboard on the list.
+  keyboard on the list. On a screen too short for the question, the warning and a few
+  lines of the list above the buttons, those three scroll together by wheel or drag, and
+  the password field, the buttons and the line under them stay at the bottom of the window.
 - A request marked for caution whose list scrolls keeps its approving button disabled until
   the end of the list has been on screen, and says so under the list. A reload names each
   key before its changes, so a loosening line can sit anywhere; reading to the end is what

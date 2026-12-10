@@ -170,7 +170,7 @@ component SecretEntry inherits VerticalLayout {
 export component PromptWindow inherits Window {
     // What is being asked, as one sentence.
     in property <string> headline;
-    // The secret the request is about, such as "work · ED25519 · file".
+    // The secret the request is about, such as "work Â· ED25519 Â· file".
     in property <string> subject;
     in property <Emblem> emblem;
     in property <[Fact]> facts;
@@ -209,7 +209,8 @@ export component PromptWindow inherits Window {
     // or Space answers.
     callback key-seen(text: string);
 
-    // The tallest the window may be; past it the list of facts scrolls.
+    // The tallest the window may be; past it the list of facts scrolls, and when even that
+    // is not enough, everything above the password field and the buttons.
     in property <length> height-limit: 640px;
     // True when the approving buttons wait until the end of a scrolling list was shown.
     in property <bool> must-read-to-end;
@@ -335,149 +336,171 @@ export component PromptWindow inherits Window {
             spacing: Theme.gap-wide;
             alignment: start;
 
-            // Everything but the list keeps its height when the window reaches its limit.
-            HorizontalLayout {
-                vertical-stretch: 0;
-                spacing: Theme.gap-wide - 2px;
-
-                VerticalLayout {
-                    alignment: start;
-                    EmblemBadge {
-                        emblem: root.emblem;
-                    }
-                }
-
-                VerticalLayout {
-                    spacing: Theme.gap-tight;
-                    alignment: center;
-
-                    Text {
-                        text: root.headline;
-                        color: Theme.text;
-                        font-size: Theme.heading;
-                        font-weight: 600;
-                        wrap: word-wrap;
-                    }
-
-                    Text {
-                        text: root.subject;
-                        color: Theme.muted;
-                        font-size: Theme.secondary;
-                        overflow: elide;
-                    }
-                }
-            }
-
-            if root.warning != "": Rectangle {
-                vertical-stretch: 0;
-                border-radius: Theme.radius;
-                background: Theme.caution-wash;
-
-                HorizontalLayout {
-                    padding: 12px;
-                    Text {
-                        text: root.warning;
-                        color: Theme.caution;
-                        font-size: Theme.secondary;
-                        wrap: word-wrap;
-                    }
-                }
-            }
-
-            // Always present: every request has at least the line saying where it comes from.
-            // The only part of the dialog that gives way when the window reaches its height
-            // limit; the list then scrolls inside it.
-            Rectangle {
+            // The question, the warning and the list. On a normal screen this never scrolls:
+            // its box is as tall as its content, and only the list gives way to the height
+            // limit. On a screen so short that the list at its smallest and the parts below
+            // still do not fit, the whole region scrolls instead, so the buttons and the line
+            // under them stay in the window (issue 67).
+            upper-view := Flickable {
                 vertical-stretch: 1;
-                // A few lines stay in view however short the window gets.
-                min-height: min(facts-view.preferred-height, 96px);
-                border-radius: Theme.radius;
-                background: Theme.raised;
-                border-width: list-scope.has-focus ? 2px : 1px;
-                border-color: list-scope.has-focus ? Theme.focus-ring : Theme.hairline;
-                clip: true;
+                preferred-height: upper.preferred-height;
+                // Any height the window can take: the parts below keep theirs first.
+                min-height: 0px;
+                // As tall as the box while everything fits; taller, and so scrolling, once
+                // the list has reached its smallest.
+                content-height: max(self.height, upper.min-height);
+                content-width: self.width;
 
-                // The arrow keys, Home and End scroll the list when it has the
-                // keyboard. It takes the keyboard only when there is something to scroll.
-                list-scope := FocusScope {
-                    enabled: root.list-overflows;
-                    key-pressed(event) => {
-                        if (event.text == Key.DownArrow) {
-                            root.scroll-list-by(root.line-step);
-                            return accept;
-                        }
-                        if (event.text == Key.UpArrow) {
-                            root.scroll-list-by(-root.line-step);
-                            return accept;
-                        }
-                        if (event.text == Key.End) {
-                            root.scroll-list-by(facts-view.content-height);
-                            return accept;
-                        }
-                        if (event.text == Key.Home) {
-                            root.scroll-list-by(-facts-view.content-height);
-                            return accept;
-                        }
-                        reject
-                    }
+                upper := VerticalLayout {
+                    width: parent.width;
+                    height: parent.height;
+                    spacing: Theme.gap-wide;
 
-                    facts-view := Flickable {
-                        // Wrapped lines take the width of the box, so only the height scrolls.
-                        content-width: self.width;
-                        changed content-y => {
-                            root.report-list();
-                        }
-                        changed height => {
-                            root.report-list();
+                    // Everything but the list keeps its height when the window reaches its limit.
+                    HorizontalLayout {
+                        vertical-stretch: 0;
+                        spacing: Theme.gap-wide - 2px;
+
+                        VerticalLayout {
+                            alignment: start;
+                            EmblemBadge {
+                                emblem: root.emblem;
+                            }
                         }
 
                         VerticalLayout {
-                            padding: 12px;
-                            spacing: Theme.gap;
-                            for fact in root.facts: FactRow {
-                                fact: fact;
+                            spacing: Theme.gap-tight;
+                            alignment: center;
+
+                            Text {
+                                text: root.headline;
+                                color: Theme.text;
+                                font-size: Theme.heading;
+                                font-weight: 600;
+                                wrap: word-wrap;
+                            }
+
+                            Text {
+                                text: root.subject;
+                                color: Theme.muted;
+                                font-size: Theme.secondary;
+                                overflow: elide;
                             }
                         }
                     }
-                }
 
-                // A slim thumb says the list is longer than its box, and how far down it is.
-                if root.list-overflows: Rectangle {
-                    property <float> shown: facts-view.height / facts-view.content-height;
-                    property <float> scrolled: -facts-view.content-y / (facts-view.content-height - facts-view.height);
-                    x: parent.width - self.width - 4px;
-                    y: 4px + (parent.height - 8px - self.height) * self.scrolled;
-                    width: 4px;
-                    height: max(24px, (parent.height - 8px) * self.shown);
-                    border-radius: 2px;
-                    background: Theme.faint;
-                }
+                    if root.warning != "": Rectangle {
+                        vertical-stretch: 0;
+                        border-radius: Theme.radius;
+                        background: Theme.caution-wash;
 
-                // Over the bottom of the list, until its end has been shown: what is below
-                // and why the approving buttons are disabled. An overlay, not a line of the
-                // layout, because it depends on the height the layout gives the list.
-                if root.list-overflows && root.must-read-to-end && !root.read-to-end: Rectangle {
-                    x: 1px;
-                    y: parent.height - self.height - 1px;
-                    width: parent.width - 2px;
-                    height: hint.preferred-height + 16px;
-                    border-radius: Theme.radius - 1px;
-                    background: Theme.raised;
-
-                    Rectangle {
-                        y: 0;
-                        height: 1px;
-                        background: Theme.hairline;
+                        HorizontalLayout {
+                            padding: 12px;
+                            Text {
+                                text: root.warning;
+                                color: Theme.caution;
+                                font-size: Theme.secondary;
+                                wrap: word-wrap;
+                            }
+                        }
                     }
 
-                    hint := Text {
-                        x: 12px;
-                        width: parent.width - 24px;
-                        text: "↓ " + root.read-to-end-hint;
-                        color: Theme.caution;
-                        font-size: Theme.secondary;
-                        font-weight: 600;
-                        wrap: word-wrap;
+                    // Always present: every request has at least the line saying where it comes from.
+                    // The only part of the dialog that gives way when the window reaches its height
+                    // limit; the list then scrolls inside it.
+                    Rectangle {
+                        vertical-stretch: 1;
+                        // A few lines stay in view however short the window gets.
+                        min-height: min(facts-view.preferred-height, 96px);
+                        border-radius: Theme.radius;
+                        background: Theme.raised;
+                        border-width: list-scope.has-focus ? 2px : 1px;
+                        border-color: list-scope.has-focus ? Theme.focus-ring : Theme.hairline;
+                        clip: true;
+
+                        // The arrow keys, Home and End scroll the list when it has the
+                        // keyboard. It takes the keyboard only when there is something to scroll.
+                        list-scope := FocusScope {
+                            enabled: root.list-overflows;
+                            key-pressed(event) => {
+                                if (event.text == Key.DownArrow) {
+                                    root.scroll-list-by(root.line-step);
+                                    return accept;
+                                }
+                                if (event.text == Key.UpArrow) {
+                                    root.scroll-list-by(-root.line-step);
+                                    return accept;
+                                }
+                                if (event.text == Key.End) {
+                                    root.scroll-list-by(facts-view.content-height);
+                                    return accept;
+                                }
+                                if (event.text == Key.Home) {
+                                    root.scroll-list-by(-facts-view.content-height);
+                                    return accept;
+                                }
+                                reject
+                            }
+
+                            facts-view := Flickable {
+                                // Wrapped lines take the width of the box, so only the height scrolls.
+                                content-width: self.width;
+                                changed content-y => {
+                                    root.report-list();
+                                }
+                                changed height => {
+                                    root.report-list();
+                                }
+
+                                VerticalLayout {
+                                    padding: 12px;
+                                    spacing: Theme.gap;
+                                    for fact in root.facts: FactRow {
+                                        fact: fact;
+                                    }
+                                }
+                            }
+                        }
+
+                        // A slim thumb says the list is longer than its box, and how far down it is.
+                        if root.list-overflows: Rectangle {
+                            property <float> shown: facts-view.height / facts-view.content-height;
+                            property <float> scrolled: -facts-view.content-y / (facts-view.content-height - facts-view.height);
+                            x: parent.width - self.width - 4px;
+                            y: 4px + (parent.height - 8px - self.height) * self.scrolled;
+                            width: 4px;
+                            height: max(24px, (parent.height - 8px) * self.shown);
+                            border-radius: 2px;
+                            background: Theme.faint;
+                        }
+
+                        // Over the bottom of the list, until its end has been shown: what is below
+                        // and why the approving buttons are disabled. An overlay, not a line of the
+                        // layout, because it depends on the height the layout gives the list.
+                        if root.list-overflows && root.must-read-to-end && !root.read-to-end: Rectangle {
+                            x: 1px;
+                            y: parent.height - self.height - 1px;
+                            width: parent.width - 2px;
+                            height: hint.preferred-height + 16px;
+                            border-radius: Theme.radius - 1px;
+                            background: Theme.raised;
+
+                            Rectangle {
+                                y: 0;
+                                height: 1px;
+                                background: Theme.hairline;
+                            }
+
+                            hint := Text {
+                                x: 12px;
+                                width: parent.width - 24px;
+                                text: "â†“ " + root.read-to-end-hint;
+                                color: Theme.caution;
+                                font-size: Theme.secondary;
+                                font-weight: 600;
+                                wrap: word-wrap;
+                            }
+                        }
                     }
                 }
             }

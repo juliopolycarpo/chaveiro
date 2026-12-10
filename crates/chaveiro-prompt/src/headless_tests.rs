@@ -139,13 +139,18 @@ fn whole_pixels_rounds_up() {
 }
 
 /// One test for every request: Slint's platform is set once per thread. Each renders on
-/// a screen the system does not describe, and on a small laptop screen.
+/// a screen the system does not describe, on a small laptop screen, and at the smallest
+/// height limit.
 #[test]
 fn every_request_renders() {
     let display = HeadlessDisplay::install().unwrap_or_else(|error| panic!("{error}"));
     let mut failures = Vec::new();
-    let limits =
-        [view::dialog_height_limit(None), view::dialog_height_limit(Some(SMALL_SCREEN_WORK_AREA))];
+    // The last is the floor a tiny work area gets: the buttons must still fit (issue 67).
+    let limits = [
+        view::dialog_height_limit(None),
+        view::dialog_height_limit(Some(SMALL_SCREEN_WORK_AREA)),
+        view::dialog_height_limit(Some(0.0)),
+    ];
     'requests: for file in request_files() {
         let name = file.file_name().unwrap_or_default().to_string_lossy().into_owned();
         for limit in limits {

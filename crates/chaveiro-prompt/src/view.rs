@@ -145,7 +145,8 @@ pub const FALLBACK_HEIGHT_LIMIT: f32 = 640.0;
 const SCREEN_MARGIN: f32 = 96.0;
 
 /// The dialog never gets shorter than this, in logical pixels, however small the screen
-/// claims to be: below it the buttons and a few lines of the list no longer fit.
+/// claims to be. When the question, the warning and the list at its smallest do not fit
+/// above the buttons, they scroll together and the buttons stay in the window.
 const SMALLEST_HEIGHT_LIMIT: f32 = 320.0;
 
 /// The tallest the dialog may be, given the height of the work area of its screen in

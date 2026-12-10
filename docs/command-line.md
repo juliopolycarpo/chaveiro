@@ -13,18 +13,84 @@ Five programs:
 ## `chaveiro-agent`
 
 ```text
-chaveiro-agent [--config <file>]
+chaveiro-agent [--config <file>] [--check]
 ```
 
 It stays in the foreground and logs to standard error. A second copy exits with status 3
 and leaves the first one alone. `chaveiro stop`, `SIGTERM` and Ctrl+C all end it the same
 way: keys wiped, sockets removed, exit status 0.
 
+`--config <file>` reads that file instead of the default one, and the file must exist: a
+typo in the path is an error (exit status 1), not a start with no keys. Without
+`--config`, a missing default file is an empty configuration, as on a first run.
+
+### Where the agent logs
+
+Every line also goes to `agent.log` in the state directory, which is where to look when
+the agent stops at once or `chaveiro status` says it is not running:
+
+| System | Log |
+| --- | --- |
+| Linux | `~/.local/state/chaveiro/agent.log`, and the journal: `journalctl --user -u chaveiro-agent` when systemd started it |
+| macOS | `~/Library/Logs/chaveiro/agent.log` |
+| Windows | `%LOCALAPPDATA%\chaveiro\agent.log` |
+
+A file over 1 MiB is moved to `agent.log.old` and a new one started. The release build for
+Windows has no console, so a failure to start reaches only that file. The log is for
+diagnosis: it never holds a secret, and the [audit log](#the-audit-log) is the record of what
+was signed.
+
+A command that finds no agent exits with status 3 and says where to look: this file, the
+journal on Linux, `chaveiro-agent --check`, and on Linux `systemctl --user start
+chaveiro-agent` for an agent installed by `chaveiro autostart enable`. When
+`CHAVEIRO_PIPE_PREFIX` (Windows) or `CHAVEIRO_RUNTIME_DIR` (elsewhere) is set in the shell
+that ran the command, it says that too, because it then looked for a different agent from
+the one your other shells use.
+
+### Checking the configuration
+
+```text
+chaveiro-agent --check [--config <file>]
+```
+
+Reads the configuration and opens the key files the way a start does, prints what a start
+would refuse or skip to standard output, and ends: nothing is served, no endpoint is
+opened, and an agent that runs is not touched. Exit status 0 when there is nothing to
+report, 1 otherwise. It does not contact the vault, so vault keys are not checked.
+
+```console
+$ chaveiro-agent --check
+The configuration /home/ana/.config/chaveiro/config.toml is valid, but 1 of 2 keys did not load:
+  old  (key file): expected a readable file at /home/ana/.ssh/id_old | received: No such file or directory (os error 2)
+
+$ echo $?
+1
+```
+
+On Windows the release build has no console of its own. It takes the console of the
+terminal that started it, which `cmd.exe` and PowerShell do not wait for: the prompt can
+come back before the output, and `$LASTEXITCODE` is not set yet. Make the shell wait for
+it to end: pipe it in PowerShell, and use `start /wait` in `cmd.exe`.
+
+```powershell
+chaveiro-agent --check | Out-Host
+$LASTEXITCODE
+```
+
+```bat
+start "" /wait chaveiro-agent --check
+echo %errorlevel%
+```
+
+`--help`, `--version` and a command line it does not understand reach the terminal the
+same way.
+
 ## `chaveiro`
 
 ```text
 chaveiro status              How the agent is doing: endpoints, keys, problems
 chaveiro ssh keys            The SSH keys with their state and policy
+chaveiro ssh status          The same as ssh keys
 chaveiro ssh lock [<key>]    Lock one SSH key, or all of them
 chaveiro ssh unlock <key> [--for <time>]
                              Unlock an SSH key now and keep it as its policy allows
@@ -32,6 +98,7 @@ chaveiro ssh new <name>      Make a new Ed25519 key in the vault and serve it
 chaveiro ssh import <file>   Save a private key file in the vault and serve it
 chaveiro ssh setup           How to point ssh at the agent
 chaveiro vault               How the vault is doing: account, state, keys
+chaveiro vault status        The same as vault
 chaveiro vault unlock        Unlock the vault; the agent asks for the master password
 chaveiro vault lock          Lock the vault and every key it holds
 chaveiro vault sync          Bring the vault from the server now
@@ -99,7 +166,25 @@ moment, so records from before and after a change to summer time read correctly.
 system cannot give an offset, the time is in UTC and ends in `UTC`. `chaveiro log --json`
 and the log file keep UTC.
 
-`chaveiro ssh keys --public` prints the public keys as `authorized_keys` lines.
+`chaveiro ssh keys --public` prints the public keys as `authorized_keys` lines. When no key
+is served, `ssh keys` asks the agent for its problems: with some it says that the
+configured keys failed to load and points at `chaveiro status`, and with none it says to
+add a key.
+
+`chaveiro ssh setup` prints the lines that point `ssh` at the agent: `IdentityAgent` for
+`ssh`, and `SSH_AUTH_SOCK` for `ssh-add` and other programs that read only the
+environment, which ignore `IdentityAgent`. Without `SSH_AUTH_SOCK`, `ssh-add -l` asks
+another agent (on Windows, the OpenSSH service's) and does not list chaveiro's keys. `setx`
+reaches terminals opened after it. It prints the git settings too, to sign commits with a
+key the agent serves:
+
+```sh
+git config --global gpg.format ssh
+git config --global user.signingkey "key::ssh-ed25519 AAAA..."   # a line of ssh keys --public
+git commit -S
+```
+
+The command needs no agent, so it cannot fill in the key.
 
 `chaveiro gui` asks the agent to open its [window](window.md). The agent starts
 `chaveiro-gui` from beside its own executable, one at a time; a second `chaveiro gui`
@@ -108,13 +193,16 @@ dialog: the click is the confirmation ([why that is safe enough](security.md#the
 
 `chaveiro reload` applies a changed configuration without stopping: settings, keys and
 policies. A file with a problem changes nothing and the problems are printed. A key that is
-unlocked stays unlocked, unless its new policy forbids that.
+unlocked stays unlocked, unless its new policy forbids that. When the file loads but a key
+or the vault it names did not, the report lists them and the command exits with 1, so a
+script can tell a clean reload from one that dropped keys.
 
 When the file loosens a key or a setting, the agent asks first, in its dialog only, with
-one dialog for everything that loosens. The command says so before it waits, and prints the
-refusal when the answer is no or does not come; the agent then keeps the configuration in
-force, and the file keeps the edit. What counts as loosening, and what the dialog asks for,
-is in [Reloading the configuration](security.md#reloading-the-configuration).
+one dialog for everything that loosens. The command says so before it waits, unless the
+file does not read or parse, where no dialog can open and the agent's error is the whole
+answer. It prints the refusal when the answer is no or does not come; the agent then keeps
+the configuration in force, and the file keeps the edit. What counts as loosening, and what
+the dialog asks for, is in [Reloading the configuration](security.md#reloading-the-configuration).
 
 ```console
 $ chaveiro reload
@@ -631,10 +719,10 @@ agent is not the one beside it. These commands work whether or not the agent run
 
 | Status | Meaning |
 | --- | --- |
-| 0 | Done. |
-| 1 | The agent answered with an error, did not answer in time, or the answer could not be printed. A field `vault get` was refused leaves standard output empty. A question nobody could answer, with no dialog and no terminal, is this status too. |
+| 0 | Done. `stop` is 0 when the agent is not running too: it is stopped, as asked, and says "The agent is not running." |
+| 1 | The agent answered with an error, did not answer in time, or the answer could not be printed. A field `vault get` was refused leaves standard output empty. A question nobody could answer, with no dialog and no terminal, is this status too. `reload` is 1 when it loaded the file but problems remain; the report is on standard output. |
 | 2 | The command line was not understood. |
-| 3 | The agent is not running. |
+| 3 | The agent is not running (every command but `stop`, and the ones that need no agent). |
 | 130 | Ended by Ctrl+C, or by another request to end, during a command that may ask in the terminal. |
 
 ## The audit log

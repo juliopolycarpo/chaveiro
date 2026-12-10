@@ -7,8 +7,26 @@ One TOML file, read at start and again on `chaveiro reload`.
 | Linux | `~/.config/chaveiro/config.toml` |
 | Windows | `%APPDATA%\chaveiro\config.toml` |
 
-`chaveiro-agent --config <file>` reads another file. A missing file is an empty
-configuration: the agent runs and serves no key.
+`chaveiro-agent --config <file>` reads another file, which must exist: a path that names
+nothing is an error, so a typo cannot start an agent with no keys. Without `--config`, a
+missing file is an empty configuration: the agent runs and serves no key from files.
+
+Nothing creates the folder or the file, so on a first run make them, then start from the
+[example](#example) below:
+
+```sh
+mkdir -p ~/.config/chaveiro
+$EDITOR ~/.config/chaveiro/config.toml
+```
+
+```powershell
+New-Item -ItemType Directory -Force $env:APPDATA\chaveiro
+notepad $env:APPDATA\chaveiro\config.toml
+```
+
+`chaveiro-agent --check` reads the file and the key files it names and prints what is
+wrong, without starting the agent ([how](command-line.md#checking-the-configuration)). Run
+it after every edit you are unsure of; `chaveiro reload` does the same on a running agent.
 
 A file with a problem is refused whole, and every problem is reported with the place it was
 found (`keys.infra.gate: expected none | confirm | passphrase ...`). At start the agent
@@ -212,9 +230,10 @@ written through it, and the link stays. On Linux a file another user owns is not
 | --- | --- | --- |
 | Configuration | `~/.config/chaveiro/` | `%APPDATA%\chaveiro\` |
 | Audit log | `~/.local/state/chaveiro/audit.jsonl` | `%LOCALAPPDATA%\chaveiro\audit.jsonl` |
+| Agent's own log | `~/.local/state/chaveiro/agent.log`, and the journal under systemd | `%LOCALAPPDATA%\chaveiro\agent.log` |
 | Vault cache | `~/.cache/chaveiro/` | `%LOCALAPPDATA%\chaveiro\cache\` |
-| Agent endpoint | `$XDG_RUNTIME_DIR/chaveiro/agent.sock` | `\\.\pipe\chaveiro-<user>-agent` |
-| Control endpoint | `$XDG_RUNTIME_DIR/chaveiro/control.sock` | `\\.\pipe\chaveiro-<user>-control` |
+| Agent endpoint | `$XDG_RUNTIME_DIR/chaveiro/agent.sock`, or `/tmp/chaveiro-<uid>/agent.sock` when `XDG_RUNTIME_DIR` is unset | `\\.\pipe\chaveiro-<user>-agent` |
+| Control endpoint | `$XDG_RUNTIME_DIR/chaveiro/control.sock`, or `/tmp/chaveiro-<uid>/control.sock` | `\\.\pipe\chaveiro-<user>-control` |
 | WSL endpoint | | `\\.\pipe\chaveiro-<user>-wsl` |
 
 The XDG variables are honoured on Linux. Each location can also be moved by itself, which is
@@ -248,3 +267,10 @@ unset to get the usual location. `CHAVEIRO_PIPE_PREFIX` must be non-empty text, 
 
 The system variables (`HOME`, `APPDATA`, `LOCALAPPDATA`, `XDG_*`) are more lenient: an empty
 or relative value is skipped and the next source is used.
+
+Where `XDG_RUNTIME_DIR` is not set, as in a session that logind did not start (a cron job,
+`sudo -u`, a container, WSL without systemd), the sockets go to `/tmp/chaveiro-<uid>/`. The
+agent creates that directory with mode 0700 and refuses one that someone else owns.
+`chaveiro ssh setup` prints the path in use, which differs
+between a shell with the variable and one without it: a command that finds no agent may be
+looking in the other place (`chaveiro status` names the endpoint it tried).

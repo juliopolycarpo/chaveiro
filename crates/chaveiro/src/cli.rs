@@ -22,6 +22,7 @@ Usage: chaveiro <command> [options]
 Commands:
   status              How the agent is doing: endpoints, keys, problems
   ssh keys            The SSH keys with their state and policy
+  ssh status          The same as ssh keys
   ssh lock [<key>]    Lock one SSH key, or all of them
   ssh unlock <key>    Unlock an SSH key now and keep it as its policy allows; the
                       agent asks for the passphrase
@@ -32,6 +33,7 @@ Commands:
                       echo; the vault keeps the key under its own encryption
   ssh setup           How to point ssh at the agent
   vault               How the vault is doing: account, state, keys
+  vault status        The same as vault
   vault unlock        Unlock the vault; the agent asks for the master password
   vault lock          Lock the vault and every key it holds
   vault sync          Bring the vault from the server now
@@ -659,9 +661,9 @@ pub enum KeysFormat {
 }
 
 /// Every command, for the error that answers an unknown one.
-const COMMANDS: &str = "status | ssh keys | ssh lock [<key>] | ssh unlock <key> | \
+const COMMANDS: &str = "status | ssh keys | ssh status | ssh lock [<key>] | ssh unlock <key> | \
                         ssh new <name> | ssh import <file> | ssh setup | \
-                        vault [unlock | lock | sync | list [<search>] | get <item> [<field>] | \
+                        vault [status | unlock | lock | sync | list [<search>] | get <item> [<field>] | \
                         add <name> | edit <item> | rm <item> | restore <item> | generate | \
                         login [<email>] | logout] | gui | log | reload | stop | \
                         autostart [enable | disable]";
@@ -716,7 +718,11 @@ fn command_error(words: &[String], bare_secret: Option<&AskedSecret>) -> String 
     if command.is_empty() {
         return format!(
             "(command): expected {COMMANDS} | received: an unknown command{}",
-            if words.is_empty() { String::new() } else { format!(" of {} words", words.len()) }
+            match words.len() {
+                0 => String::new(),
+                1 => " of 1 word".to_owned(),
+                count => format!(" of {count} words"),
+            }
         );
     }
     let expected = arguments_expected(&command);
@@ -1840,6 +1846,11 @@ mod tests {
             parse_all(&["stauts", "now"]).unwrap_err(),
             format!("(command): expected {COMMANDS} | received: an unknown command of 2 words")
         );
+        // One word is "1 word", not "1 words".
+        assert_eq!(
+            parse_all(&["stauts"]).unwrap_err(),
+            format!("(command): expected {COMMANDS} | received: an unknown command of 1 word")
+        );
         // An item is required, and one field at a time.
         assert_eq!(
             parse_all(&["vault", "get"]).unwrap_err(),
@@ -1973,11 +1984,13 @@ mod tests {
         for word in [
             "status",
             "ssh keys",
+            "ssh status",
             "ssh lock",
             "ssh unlock <key>",
             "--for <time>",
             "ssh setup",
             "vault  ",
+            "vault status",
             "vault unlock",
             "vault lock",
             "vault sync",

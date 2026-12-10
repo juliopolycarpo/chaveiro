@@ -1218,11 +1218,14 @@ impl Daemon for RecordingDaemon {
 #[test]
 fn opening_the_window_asks_the_daemon_for_what_it_shows_once() {
     let display = HeadlessDisplay::install().unwrap_or_else(|error| panic!("{error}"));
-    let latency = Duration::from_millis(200);
+    // Long enough that a loaded CI runner's scheduling delay stays well inside the margin
+    // between one round trip (the fix) and two (the sequential fetch it replaced); a macOS
+    // runner once took 108 ms over the round trip (#77).
+    let latency = Duration::from_millis(300);
     let daemon = RecordingDaemon::over_the_vault_fixture(latency);
     let window = FixtureWindow::open_over(
         &display,
-        "vault, 200 ms away".to_owned(),
+        "vault, 300 ms away".to_owned(),
         Arc::clone(&daemon) as Arc<dyn Daemon>,
     )
     .unwrap_or_else(|error| panic!("{error}"));
@@ -1248,11 +1251,13 @@ fn opening_the_window_asks_the_daemon_for_what_it_shows_once() {
         )
     };
     // The items are asked for when the first status is answered, alongside the keys: one
-    // round trip after the status began, not two.
+    // round trip after the status began, not two. The sequential fetch took at least two
+    // (status, then keys, then items), so 1.75 leaves three quarters of a round trip for a
+    // slow runner without letting that regression through.
     let before_the_list = at("vault-items") - at("status");
     assert!(
-        before_the_list < latency.mul_f32(1.5),
-        "(opening, {latency:?} per request): expected the items requested within 1.5 round \
+        before_the_list < latency.mul_f32(1.75),
+        "(opening, {latency:?} per request): expected the items requested within 1.75 round \
          trips of the first status | received: {before_the_list:?} later ({requests:?})"
     );
 }

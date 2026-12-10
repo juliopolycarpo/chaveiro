@@ -1,8 +1,11 @@
 # Installing
 
-Each [release](https://github.com/juliopolycarpo/chaveiro/releases) has one archive per
-system and processor, a `SHA256SUMS` file, and a build attestation for each archive. To
-build from source instead, see [Development](../README.md#development).
+When a [release](https://github.com/juliopolycarpo/chaveiro/releases) is published, it has
+one archive per system and processor, a `SHA256SUMS` file, and a build attestation for each
+archive. None may exist yet: check that page, and until one does, build from source as in
+[Development](../README.md#development) and skip to [Put the programs in
+place](#put-the-programs-in-place) (the programs are in `target/release`). The commands
+below use `<version>` for the number of the release you download.
 
 | System | Archive |
 | --- | --- |
@@ -34,22 +37,22 @@ Each archive holds one directory with the five programs, `LICENSE`, `README.md` 
 
 ## Download and verify
 
-With the [GitHub CLI](https://cli.github.com), for version 0.1.0 on Linux x86-64:
+With the [GitHub CLI](https://cli.github.com), on Linux x86-64:
 
 ```sh
-gh release download v0.1.0 --repo juliopolycarpo/chaveiro \
-  --pattern 'chaveiro-0.1.0-x86_64-unknown-linux-gnu.tar.gz' --pattern SHA256SUMS
+gh release download v<version> --repo juliopolycarpo/chaveiro \
+  --pattern 'chaveiro-<version>-x86_64-unknown-linux-gnu.tar.gz' --pattern SHA256SUMS
 sha256sum --check --ignore-missing SHA256SUMS
-gh attestation verify chaveiro-0.1.0-x86_64-unknown-linux-gnu.tar.gz \
-  --repo juliopolycarpo/chaveiro --source-ref refs/tags/v0.1.0
+gh attestation verify chaveiro-<version>-x86_64-unknown-linux-gnu.tar.gz \
+  --repo juliopolycarpo/chaveiro --source-ref refs/tags/v<version>
 ```
 
 On Windows, in PowerShell, compare the hash with the archive's line in `SHA256SUMS`:
 
 ```powershell
-(Get-FileHash chaveiro-0.1.0-x86_64-pc-windows-msvc.zip -Algorithm SHA256).Hash.ToLower()
-gh attestation verify chaveiro-0.1.0-x86_64-pc-windows-msvc.zip `
-  --repo juliopolycarpo/chaveiro --source-ref refs/tags/v0.1.0
+(Get-FileHash chaveiro-<version>-x86_64-pc-windows-msvc.zip -Algorithm SHA256).Hash.ToLower()
+gh attestation verify chaveiro-<version>-x86_64-pc-windows-msvc.zip `
+  --repo juliopolycarpo/chaveiro --source-ref refs/tags/v<version>
 ```
 
 The checksum shows the download is intact. The attestation shows the archive was built by
@@ -64,7 +67,7 @@ After the checks above, clear the mark on the archive before unpacking it, so th
 do not inherit it:
 
 ```powershell
-Unblock-File chaveiro-0.1.0-x86_64-pc-windows-msvc.zip
+Unblock-File chaveiro-<version>-x86_64-pc-windows-msvc.zip
 ```
 
 ### macOS: Gatekeeper
@@ -76,7 +79,7 @@ checks above, either clear the mark on the archive before unpacking it, so the p
 not inherit it:
 
 ```sh
-xattr -d com.apple.quarantine chaveiro-0.1.0-aarch64-apple-darwin.tar.gz
+xattr -d com.apple.quarantine chaveiro-<version>-aarch64-apple-darwin.tar.gz
 ```
 
 or clear it on the unpacked programs with `xattr -dr com.apple.quarantine <directory>`.
@@ -93,8 +96,8 @@ window from its own directory, and `chaveiro autostart` registers the agent foun
 On Linux, `~/.local/bin` is on the `PATH` of most distributions:
 
 ```sh
-tar -xzf chaveiro-0.1.0-x86_64-unknown-linux-gnu.tar.gz
-install -m 0755 chaveiro-0.1.0-x86_64-unknown-linux-gnu/chaveiro* ~/.local/bin/
+tar -xzf chaveiro-<version>-x86_64-unknown-linux-gnu.tar.gz
+install -m 0755 chaveiro-<version>-x86_64-unknown-linux-gnu/chaveiro* ~/.local/bin/
 ```
 
 On macOS, the same with the macOS archive, in a directory on your `PATH` such as
@@ -104,10 +107,10 @@ On Windows, a directory of your own such as `%LOCALAPPDATA%\Programs\chaveiro`, 
 your user `PATH`:
 
 ```powershell
-Expand-Archive chaveiro-0.1.0-x86_64-pc-windows-msvc.zip -DestinationPath $env:TEMP\chaveiro
+Expand-Archive chaveiro-<version>-x86_64-pc-windows-msvc.zip -DestinationPath $env:TEMP\chaveiro
 $dir = "$env:LOCALAPPDATA\Programs\chaveiro"
 New-Item -ItemType Directory -Force $dir | Out-Null
-Copy-Item $env:TEMP\chaveiro\chaveiro-0.1.0-x86_64-pc-windows-msvc\*.exe $dir
+Copy-Item $env:TEMP\chaveiro\chaveiro-<version>-x86_64-pc-windows-msvc\*.exe $dir
 [Environment]::SetEnvironmentVariable('Path', [Environment]::GetEnvironmentVariable('Path', 'User') + ";$dir", 'User')
 ```
 
@@ -129,17 +132,37 @@ the agent asks in the terminal there, as
 
 ## First run
 
-Describe a key in the [configuration](configuration.md), then start the agent and point
-`ssh` at it:
+Create the folder and describe a key in the [configuration](configuration.md)
+(nothing creates them for you), check it, then start the agent and point `ssh` at it:
 
 ```sh
+mkdir -p ~/.config/chaveiro
+$EDITOR ~/.config/chaveiro/config.toml
+chaveiro-agent --check  # prints what is wrong with the file; exit status 1 if anything
 chaveiro-agent &
-chaveiro ssh setup      # prints the lines for ~/.ssh/config
+chaveiro ssh setup      # prints the lines for ~/.ssh/config, SSH_AUTH_SOCK and git
+```
+
+`ssh` follows the `IdentityAgent` line `ssh setup` prints, but `ssh-add` reads only
+`SSH_AUTH_SOCK`. Set the variable to the path `ssh setup` shows before you check the keys,
+or `ssh-add -l` lists another agent's keys (on Windows, the OpenSSH service's) or fails to
+connect:
+
+```sh
+export SSH_AUTH_SOCK=/run/user/1000/chaveiro/agent.sock    # the path ssh setup printed
 ssh-add -l              # the keys the agent serves
 ```
 
-On Windows, run `chaveiro-agent` without the `&`: it opens no console window and returns
-at once.
+On Windows, `setx SSH_AUTH_SOCK \\.\pipe\chaveiro-<user>-agent` sets it for terminals opened
+afterwards: open a new one before `ssh-add -l`. Run `chaveiro-agent` without the `&`: it
+opens no console window and returns at once. It has no console to print to either, so
+`chaveiro-agent --check` takes the one of the terminal it runs in, which `cmd.exe` and
+PowerShell do not wait for; see [Checking the
+configuration](command-line.md#checking-the-configuration) for `start /wait` and `| Out-Host`.
+
+If the agent stops at once, its errors are in `agent.log` in the state directory
+(`%LOCALAPPDATA%\chaveiro\` on Windows, `~/.local/state/chaveiro/` on Linux) and in
+`journalctl --user -u chaveiro-agent` on Linux, when systemd started it.
 
 ## Start at login
 

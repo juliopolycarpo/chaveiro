@@ -61,7 +61,18 @@ in `~/.ssh/config`, or for every program of the shell, in `~/.bashrc`:
 export SSH_AUTH_SOCK=/run/user/1000/chaveiro/agent.sock
 ```
 
-`ssh-add -l` lists the agent's keys.
+`ssh-add` reads only `SSH_AUTH_SOCK` and ignores `IdentityAgent`, so `ssh-add -l` lists the
+agent's keys only in a shell that has the variable. With just the `~/.ssh/config` block,
+`ssh` works and a bare `ssh-add -l` fails to connect; check with the variable in front:
+
+```sh
+SSH_AUTH_SOCK=/run/user/1000/chaveiro/agent.sock ssh-add -l
+```
+
+Signing commits with `git commit -S` needs the `export` in `~/.bashrc` for the same reason:
+git runs `ssh-keygen`, which reads `SSH_AUTH_SOCK` alone. Set `gpg.format ssh` and
+`user.signingkey` as `chaveiro ssh setup` prints them, with a line of `ssh-add -L` (with the
+variable set) or of `chaveiro ssh keys --public` on the Windows side.
 
 `install` needs systemd in the distribution (`[boot] systemd=true` in `/etc/wsl.conf`) and
 WSL 2.5.7 or later (`wsl.exe --version`), the first release that lets a systemd unit start a

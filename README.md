@@ -33,8 +33,9 @@ Download the archive for your system from the
 your `PATH` ([Installing](docs/install.md)), or build them as in
 [Development](#development).
 
-Describe a key in `~/.config/chaveiro/config.toml` (`%APPDATA%\chaveiro\config.toml` on
-Windows):
+Create the folder and describe a key in `~/.config/chaveiro/config.toml`
+(`mkdir -p ~/.config/chaveiro`; on Windows `%APPDATA%\chaveiro\config.toml`, with
+`New-Item -ItemType Directory -Force $env:APPDATA\chaveiro` in PowerShell):
 
 ```toml
 [keys.infra]
@@ -44,16 +45,29 @@ retain = "8h"                     # passphrase once per working day
 origins = ["local"]
 ```
 
-Start the agent and point `ssh` at it:
+Check the file, start the agent and point `ssh` at it:
 
 ```sh
+chaveiro-agent --check      # prints what is wrong with the file; exit status 1 if anything
 chaveiro-agent &
-chaveiro ssh setup          # prints the lines for ~/.ssh/config
+chaveiro ssh setup          # prints the lines for ~/.ssh/config, SSH_AUTH_SOCK and git
+export SSH_AUTH_SOCK=...    # the path ssh setup printed; setx on Windows, in a new terminal
 ssh-add -l                  # the keys the agent serves
 chaveiro autostart enable   # start it at every login
 ```
 
-The next `ssh` or `git commit -S` opens the dialog.
+`ssh` follows `IdentityAgent` from `~/.ssh/config`, but `ssh-add` reads only
+`SSH_AUTH_SOCK` and ignores it: without the variable, `ssh-add -l` asks another agent
+(on Windows, the OpenSSH service's) and does not list chaveiro's keys. `setx` changes the
+environment of terminals opened afterwards, not the one you ran it in.
+
+The next `ssh` opens the dialog. To sign commits, `chaveiro ssh setup` prints the git
+settings as well: `gpg.format ssh` and `user.signingkey` set to a line of
+`chaveiro ssh keys --public`. With them, `git commit -S` opens the dialog.
+
+If the agent exits at once or `chaveiro status` says it is not running, the reason is in
+`agent.log` in the state directory, and in `journalctl --user -u chaveiro-agent` on Linux
+([Where the agent logs](docs/command-line.md#where-the-agent-logs)).
 
 To serve the SSH keys of a vault as well, name the server and log in once:
 

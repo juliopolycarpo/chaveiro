@@ -12,7 +12,8 @@ inherited a recycled PID.
   and the audit token from `LOCAL_PEERTOKEN`, which must agree with both or the peer is
   refused. The pin is the token's PID version, compared at accept time and on every later
   read with the live token of the PID (`task_name_for_pid`, `task_info`), plus the start time
-  from `proc_pidinfo`; where the kernel refuses the task name port the start time alone pins.
+  from `proc_pidinfo`; where the kernel refuses the task name port, the process's unique ID
+  (`PROC_PIDUNIQIDENTIFIERINFO`, never reused) at the token's PID version pins instead.
   macOS has no pidfd, and the kernel reads the token when the option is called, not at
   `connect`: a PID reused by another process of the same user before that read is not
   caught (another user's process fails the UID check), and a peer that executes another

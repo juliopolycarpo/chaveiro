@@ -18,8 +18,10 @@
 //!   There is no pidfd, so the pin is the token's PID version, compared at accept time and on
 //!   every later read with the live token of that PID (`task_name_for_pid`, then
 //!   `task_info`), plus the start time from `proc_pidinfo`. Where the kernel refuses the
-//!   task name port, the start time alone pins, as before, once `LOCAL_PEERTOKEN` read again
-//!   shows the same process still holds the PID; otherwise the peer is reported as exited.
+//!   task name port, the process's unique ID (`proc_pidinfo(PROC_PIDUNIQIDENTIFIERINFO)`,
+//!   never reused) pins instead, once its PID version matches the token and
+//!   `LOCAL_PEERTOKEN` read again shows the same process still holds the PID; otherwise the
+//!   peer is reported as exited. The start time alone pins only when that call fails too.
 //!   [`Peer::pin_strength`] says which pin was taken. The kernel reads the token of
 //!   whichever process holds the PID when the option is read, not at `connect`, so a peer
 //!   that exited and whose PID went to another process of the same user before that first
@@ -74,6 +76,8 @@ mod proc_stat;
 #[cfg(test)]
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 mod test_support;
+#[cfg(any(target_os = "macos", test))]
+mod unique_identity;
 #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
 mod unsupported;
 #[cfg(windows)]
@@ -176,7 +180,8 @@ impl Peer {
 #[non_exhaustive]
 pub enum PinStrength {
     /// The platform's strongest pin: a pidfd (Linux 6.5 or later), an open process handle
-    /// (Windows), or the audit token's PID version checked against the live token (macOS).
+    /// (Windows), or the audit token's PID version checked against the live token or, where
+    /// the name port is refused, against the never-reused unique ID (macOS).
     Pinned,
     /// Only the start time read at accept time; a PID reused before that read is not caught,
     /// and a process that started at the same time is not told apart.

@@ -182,9 +182,12 @@ Some copies remain out of reach:
   live token of that process (`task_name_for_pid`, `task_info`) on every later read, besides
   the start time from `proc_pidinfo`. That closes a process id reused after the agent
   identified the peer, and a peer that runs another program after it is identified (it is
-  refused). Where the kernel refuses the task name port, the start time alone pins, as on
-  Linux before 6.5, but only when the token read again shows the same process still holds
-  the id; otherwise the peer counts as exited. Still open: the kernel does not record the
+  refused). Where the kernel refuses the task name port, `proc_pidinfo`
+  (`PROC_PIDUNIQIDENTIFIERINFO`, no permission needed) stands in for it: the process's
+  unique id, which the kernel never reuses, is pinned when its pid-version matches the token
+  and the token read again shows the same process still holds the id, and every later read
+  compares both. A peer that fails either check counts as exited. Only if that call fails
+  too does the start time alone pin, as on Linux before 6.5. Still open: the kernel does not record the
   token at `connect`; it reads the token of whichever process holds the id the socket last
   used, so a peer that exited and whose id went to another process of the same user before
   the agent's first read is taken for that process, a peer that ran another program between

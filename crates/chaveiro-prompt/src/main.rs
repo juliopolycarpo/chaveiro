@@ -12,7 +12,7 @@ use std::process::ExitCode;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use chaveiro_peercred::ProcessInfo;
 use chaveiro_platform::memory::{HardeningScope, harden_process};
@@ -21,6 +21,7 @@ use chaveiro_prompt::arguments::{self, Invocation};
 use chaveiro_prompt::attention;
 use chaveiro_prompt::grace::{self, Grace, Input};
 use chaveiro_prompt::session::{Session, Step};
+use chaveiro_prompt::timings::{self, Timings};
 use chaveiro_prompt::view::{self, PromptView};
 use chaveiro_prompt_proto::{PROTOCOL_VERSION, PromptRequest, Verdict, read_message};
 use slint::winit_030::{EventResult, WinitWindowAccessor, winit::event::WindowEvent};
@@ -87,10 +88,18 @@ fn ask(request_file: Option<&Path>) -> Result<(), String> {
     // reach of the user's other programs for as long as it is here. The daemon starts the
     // dialog with the process and first thread already restricted; this covers the
     // threads it starts later.
+    let mut timings = startup_timings();
+    let mut mark = |phase| {
+        if let Some(timings) = timings.as_mut() {
+            timings.mark(phase, Instant::now());
+        }
+    };
     let _hardening = harden_process(HardeningScope::Leaf);
+    mark("harden");
 
     let request = read_request(request_file)?;
     let received = Instant::now();
+    mark("request");
     if request.version > PROTOCOL_VERSION {
         return Err(format!(
             "(request version): expected at most {PROTOCOL_VERSION} | received: {}",
@@ -104,24 +113,30 @@ fn ask(request_file: Option<&Path>) -> Result<(), String> {
     // seconds, and what they type next lands in the dialog. Where the toolkit cannot open
     // a window inactive (X11, Wayland) this changes nothing.
     let takes_keyboard = attention::requester_to_follow(&request).is_some_and(user_is_waiting_for);
+    mark("focus decision");
     slint::BackendSelector::new()
         .with_winit_window_attributes_hook(move |attributes| attributes.with_active(takes_keyboard))
         .select()
         .map_err(|error| format!("(window backend): expected winit | received: {error}"))?;
+    mark("backend");
 
     let window = PromptWindow::new()
         .map_err(|error| format!("(window): expected it to open | received: {error}"))?;
+    mark("PromptWindow::new");
     let prompt_view = view::describe(&request);
     let work_area = screen::active_work_area();
+    mark("work area");
     dress(
         &window,
         &prompt_view,
         view::dialog_height_limit(work_area.as_ref().map(screen::WorkArea::logical_height)),
     );
+    mark("dress");
     // The lines under `if` and `for` in the window exist only once it is shown: until then
     // its height leaves them out, and the list cannot tell whether it scrolls. The window
     // appears on screen with its first frame, after the position below is set.
     window.show().map_err(|error| format!("(window): expected it to show | received: {error}"))?;
+    mark("show");
     window.invoke_report_list();
     if prompt_view.starts_on_list(window.get_list_overflows()) {
         window.invoke_focus_list();
@@ -133,6 +148,7 @@ fn ask(request_file: Option<&Path>) -> Result<(), String> {
         let (x, y) = area.dialog_position(window.get_natural_width(), window.get_natural_height());
         window.window().set_position(slint::PhysicalPosition::new(x, y));
     }
+    mark("position");
 
     let timeout = Duration::from_millis(request.timeout_ms);
     let from_daemon = request_file.is_none();
@@ -206,6 +222,10 @@ fn ask(request_file: Option<&Path>) -> Result<(), String> {
         let dialog = Arc::clone(&dialog);
         let hold_timer = Rc::clone(&hold_timer);
         move || {
+            if let Some(mut timings) = timings {
+                timings.mark("first turn", Instant::now());
+                eprintln!("{}", timings.report());
+            }
             dialog.grace().restart(Instant::now());
             dialog.show_hold(&hold_timer);
             if takes_keyboard {
@@ -222,6 +242,22 @@ fn ask(request_file: Option<&Path>) -> Result<(), String> {
     window.run().map_err(|error| format!("(window): expected it to run | received: {error}"))?;
     let failure = dialog.failure.lock().unwrap_or_else(PoisonError::into_inner).take();
     failure.map_or(Ok(()), Err)
+}
+
+/// Timings of this run's startup, when [`timings::ENV_VAR`] asks for them.
+fn startup_timings() -> Option<Timings> {
+    let started = Instant::now();
+    let value = std::env::var(timings::ENV_VAR).ok();
+    let mut timings = Timings::from_env_value(value.as_deref(), started)?;
+    // Read only once asked: a few system calls the dialog otherwise has no use for. Only
+    // Windows reports the start of a process as a wall-clock time.
+    if cfg!(windows)
+        && let Some(created) =
+            ProcessInfo::of(std::process::id()).ok().and_then(|process| process.start_time)
+    {
+        timings.set_process_age(timings::age_of_filetime(created, SystemTime::now()));
+    }
+    Some(timings)
 }
 
 /// Whether the program in front of the user is `requester` or one that started it. A

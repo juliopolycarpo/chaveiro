@@ -89,6 +89,17 @@ $ chaveiro-prompt --request crates/chaveiro-prompt/requests/git-signature-confir
 {"id":"2","decision":"approve"}
 ```
 
+With `CHAVEIRO_PROMPT_TIMINGS=1` in its environment, the dialog writes one line to standard
+error as its first frame is due: the time each startup phase took, up to the window being
+shown. On Windows the line starts with the time from the start of the process to `main`.
+Any other value, or none, changes nothing. Standard error carries no answer, so this also
+works when the agent starts the dialog, which passes its environment and standard error on.
+
+```console
+$ CHAVEIRO_PROMPT_TIMINGS=1 chaveiro-prompt --request crates/chaveiro-prompt/requests/vault-unlock.json
+chaveiro-prompt timings: main 19.7 ms, harden 1.6 ms, request 0.4 ms, focus decision 1.3 ms, backend 6.8 ms, PromptWindow::new 8.3 ms, work area 0.1 ms, dress 0.0 ms, show 2.2 ms, position 0.0 ms, first turn 0.1 ms, total 40.6 ms
+```
+
 ## Replacing it
 
 The agent runs any program named by `agent.prompter` in the configuration. The exchange is

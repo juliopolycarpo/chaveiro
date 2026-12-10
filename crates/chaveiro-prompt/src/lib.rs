@@ -11,6 +11,7 @@
 //! - [`session`]: what each click, key and verdict leads to.
 //! - [`attention`]: whether the dialog may take the keyboard.
 //! - [`grace`]: the moment after it appears in which approving input is ignored.
+//! - [`timings`]: opt-in timing of the startup phases.
 
 #![forbid(unsafe_code)]
 
@@ -18,4 +19,5 @@ pub mod arguments;
 pub mod attention;
 pub mod grace;
 pub mod session;
+pub mod timings;
 pub mod view;

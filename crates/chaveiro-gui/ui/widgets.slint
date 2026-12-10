@@ -161,6 +161,35 @@ export component FlatButton inherits Rectangle {
             root.clicked();
         }
     }
+
+    // A button of an icon alone says what it does on hover, after a short delay (Slint's
+    // own, 500 ms). The hint never takes the pointer, so it cannot stick under it, and
+    // Slint runs its timer only while the pointer is over the button. A disabled button
+    // still names itself: it is the one a reader wonders about.
+    if !root.show-label && root.label != "": Tooltip {
+        Rectangle {
+            background: Theme.raised;
+            border-radius: 6px;
+            border-width: 1px;
+            border-color: Theme.hairline;
+            drop-shadow-blur: 8px;
+            drop-shadow-color: Theme.shadow;
+
+            HorizontalLayout {
+                padding-left: 8px;
+                padding-right: 8px;
+                padding-top: 4px;
+                padding-bottom: 4px;
+
+                Text {
+                    text: root.label;
+                    color: Theme.text;
+                    font-size: Theme.caption;
+                    vertical-alignment: center;
+                }
+            }
+        }
+    }
 }
 
 // A small round mark in a tone's color.

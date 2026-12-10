@@ -56,6 +56,12 @@ thread_local! {
 pub(crate) struct RenderedFrame {
     /// Pixels of another colour than the top left corner's, which is the background.
     pub(crate) foreground_pixels: usize,
+    /// A hash of every pixel: two frames with the same fingerprint drew the same picture.
+    #[allow(
+        dead_code,
+        reason = "chaveiro-prompt compiles this file too, and its tests never compare frames"
+    )]
+    pub(crate) fingerprint: u64,
 }
 
 /// The in-memory display of this thread.
@@ -110,6 +116,10 @@ impl HeadlessDisplay {
         }
         let background = pixels.first().map_or(0, |pixel| pixel.0);
         let foreground_pixels = pixels.iter().filter(|pixel| pixel.0 != background).count();
-        Ok(RenderedFrame { foreground_pixels })
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        for pixel in &pixels {
+            std::hash::Hash::hash(&pixel.0, &mut hasher);
+        }
+        Ok(RenderedFrame { foreground_pixels, fingerprint: std::hash::Hasher::finish(&hasher) })
     }
 }

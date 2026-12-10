@@ -882,6 +882,65 @@ fn a_long_toast_and_footer_render_at_the_minimum_window_size() {
     );
 }
 
+/// Moves the pointer to `(x, y)` in the window and lets `lasting` pass, drawing at the end.
+fn hover_for(
+    display: &HeadlessDisplay,
+    window: &FixtureWindow<'_>,
+    x: f32,
+    y: f32,
+    lasting: Duration,
+) -> u64 {
+    window.window.window().dispatch_event(slint::platform::WindowEvent::PointerMoved {
+        position: slint::LogicalPosition::new(x, y),
+    });
+    let until = Instant::now() + lasting;
+    while Instant::now() < until {
+        slint::platform::update_timers_and_animations();
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    display.render(1040, 680).unwrap_or_else(|error| panic!("{error}")).fingerprint
+}
+
+/// An icon-only button names itself after a short hover, and the hint goes with the pointer.
+#[test]
+fn an_icon_only_button_names_itself_on_hover_and_the_hint_leaves_with_the_pointer() {
+    let display = HeadlessDisplay::install().unwrap_or_else(|error| panic!("{error}"));
+    let window = unlocked_vault_window(&display);
+    let app = window.window.global::<App>();
+    window.window.global::<Actions>().invoke_select_row(first_login(&app));
+    window
+        .settle("detail of the first login", |app| app.get_has_detail())
+        .unwrap_or_else(|error| panic!("{error}"));
+    // Size the window first: a pointer position means nothing before that.
+    display.render(1040, 680).unwrap_or_else(|error| panic!("{error}"));
+    // The copy button of the first field, in the 1040 x 680 window: found in a render of it.
+    let (button_x, button_y) = (939.0, 196.0);
+    // Away from every button.
+    let (away_x, away_y) = (700.0, 600.0);
+    let bare = hover_for(&display, &window, away_x, away_y, Duration::from_millis(50));
+    // The button's own hover wash (120 ms) shows at once and is settled by the first frame
+    // here; the hint is what a later frame changes. Fingerprints compare whole pictures.
+    let soon = hover_for(&display, &window, button_x, button_y, Duration::from_millis(250));
+    assert_ne!(
+        soon, bare,
+        "(hover, 250 ms): expected the button's wash to change the picture | received: the bare picture"
+    );
+    let shown = hover_for(&display, &window, button_x, button_y, Duration::from_millis(600));
+    assert_ne!(
+        shown, soon,
+        "(hint, 850 ms into a hover over \"Copy User name\"): expected a hint added to the \
+         picture of 250 ms in | received: the same picture"
+    );
+    // The wash fades over 120 ms; the hint goes at once.
+    let gone = hover_for(&display, &window, away_x, away_y, Duration::from_millis(300));
+    assert_eq!(
+        gone, bare,
+        "(hint, pointer moved away): expected the bare picture again | received: another one"
+    );
+    let logged = display.take_log();
+    assert!(logged.is_empty(), "(hint): expected Slint to log nothing | received: {logged:?}");
+}
+
 /// One test for every fixture: Slint's platform is set once per thread, and one walk
 /// keeps the whole run to a few seconds.
 #[test]

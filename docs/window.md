@@ -69,8 +69,10 @@ derivation warnings, under `kdf`, as `chaveiro vault` shows them.
 Favorites come first, marked with a star, then the rest by name. The list searches as you
 type, in the window: names, user names and websites, in any case, every word anywhere.
 Names that start with what you typed come first; the rest keep the list's order. Nothing is
-sent to the agent per keystroke. A vault with folders gets a folder choice beside the
-search, which narrows the list and the search to one folder, or to the items in none.
+sent to the agent per keystroke. The search stays when you visit another section and come
+back, or when the vault locks and unlocks, and the box shows it. A vault with folders gets a
+folder choice beside the search, which narrows the list and the search to one folder, or to
+the items in none.
 
 The fields of an item are those the command line names (see
 [`chaveiro vault get`](command-line.md)): user name, password, one-time code, website and
@@ -78,7 +80,8 @@ notes for a login, number and code for a card, and so on. User names and website
 the list and show at once. Every other field shows as dots until you ask for it. A field the
 item holds nothing in says "Not set" and has no buttons: the agent lists which fields hold a
 value, never the values. An agent too old to list them leaves every field its buttons, and
-says "Not set" when asked.
+says "Not set" when asked. A button that is only an icon, such as a field's eye and copy,
+names itself in a hint after the pointer rests on it for half a second.
 
 **New login** (`Ctrl+N`) in the toolbar, with the arrow beside it for the other kinds, and
 **Edit** (`Ctrl+E`) and the trash button beside a selected item, change the vault; see

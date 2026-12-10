@@ -20,8 +20,10 @@ export global Theme {
 
     out property <brush> text: dark ? #f3f3f4 : #1a1b1e;
     out property <brush> muted: dark ? #a8abb2 : #5a5e66;
-    // Text that is there to be noticed only when looked for: counts, key hints.
-    out property <brush> faint: dark ? #7c7f87 : #80848c;
+    // Text that is there to be noticed only when looked for: counts, key hints. Still at
+    // least 4.5:1 on the surface, a raised card and the sidebar in both schemes (WCAG AA for
+    // small text; `crates/chaveiro-gui/tests/theme_contrast.rs` computes it).
+    out property <brush> faint: dark ? #9295a0 : #666a72;
 
     // The one brand color: the brass of a key. The wash also marks the selected row.
     out property <brush> brass: dark ? #e6b866 : #8f6210;

@@ -1012,6 +1012,56 @@ fn an_icon_only_button_names_itself_on_hover_and_the_hint_leaves_with_the_pointe
     assert!(logged.is_empty(), "(hint): expected Slint to log nothing | received: {logged:?}");
 }
 
+/// A hint showing over a button that goes away (the vault locks and the screen is swapped
+/// under a resting pointer) leaves nothing behind: the locked screen is drawn as a window
+/// that never had a hint draws it.
+#[test]
+fn a_hover_hint_does_not_outlive_the_button_it_named() {
+    let display = HeadlessDisplay::install().unwrap_or_else(|error| panic!("{error}"));
+    let window = unlocked_vault_window(&display);
+    let app = window.window.global::<App>();
+    window.window.global::<Actions>().invoke_select_row(first_login(&app));
+    window
+        .settle("detail of the first login", |app| app.get_has_detail())
+        .unwrap_or_else(|error| panic!("{error}"));
+    display.render(1040, 680).unwrap_or_else(|error| panic!("{error}"));
+    // The copy button of the first field, as in the hover test above.
+    let (button_x, button_y) = (939.0, 196.0);
+    let soon = hover_for(&display, &window, button_x, button_y, Duration::from_millis(250));
+    let shown = hover_for(&display, &window, button_x, button_y, Duration::from_millis(600));
+    assert_ne!(
+        shown, soon,
+        "(hint before the lock): expected the hint up | received: the picture of 250 ms in"
+    );
+
+    // The vault locks with the pointer still on the button: the screen under it is swapped.
+    let directory = Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures/locked");
+    let locked = FixtureDaemon::open(&directory).unwrap_or_else(|error| panic!("{error}"));
+    window.shell.apply(worker::poll_once(&locked));
+    let corner = (2.0, 2.0);
+    let after_the_lock =
+        hover_for(&display, &window, corner.0, corner.1, Duration::from_millis(700));
+    assert!(
+        window.window.global::<App>().get_screen() == ui::Screen::Locked,
+        "(after the lock): expected the locked screen"
+    );
+
+    // The same screen from a window that never showed a hint.
+    let reference =
+        FixtureWindow::open(&display, &directory).unwrap_or_else(|error| panic!("{error}"));
+    reference
+        .settle("locked", |app| app.get_screen() == ui::Screen::Locked)
+        .unwrap_or_else(|error| panic!("{error}"));
+    let untouched = hover_for(&display, &reference, corner.0, corner.1, Duration::from_millis(700));
+    assert_eq!(
+        after_the_lock, untouched,
+        "(locked screen after a hint was up): expected the picture of a window without one \
+         | received: another, with something left over"
+    );
+    let logged = display.take_log();
+    assert!(logged.is_empty(), "(hint): expected Slint to log nothing | received: {logged:?}");
+}
+
 /// One test for every fixture: Slint's platform is set once per thread, and one walk
 /// keeps the whole run to a few seconds.
 #[test]

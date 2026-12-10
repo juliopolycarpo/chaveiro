@@ -427,7 +427,7 @@ fn hardening(style: Style, measures: &[String]) -> String {
 #[must_use]
 pub fn keys_table(style: Style, keys: &[SshKey]) -> String {
     if keys.is_empty() {
-        return no_keys_served(0);
+        return no_keys_served(&NoKeys::NothingConfigured);
     }
     let header = ["NAME", "TYPE", "STATE", "GATE", "RETAIN", "ORIGINS"];
     let mut rows =
@@ -458,23 +458,40 @@ pub fn keys_table(style: Style, keys: &[SshKey]) -> String {
     table(style, &rows)
 }
 
-/// `chaveiro ssh keys` when no key is served. `problems` is how many the agent reported
-/// loading the configured keys: with some, the keys are configured and failed, which
-/// adding one more does not fix.
+/// Why `chaveiro ssh keys` has no key to list, as far as the agent says.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NoKeys {
+    /// Nothing is configured: add a key.
+    NothingConfigured,
+    /// This many configured keys failed to load, which adding one more does not fix.
+    Failed(usize),
+    /// The vault is configured and locked: its keys appear once it is unlocked.
+    VaultLocked,
+    /// The vault is configured and nobody is logged in to it.
+    VaultLoggedOut,
+}
+
+/// `chaveiro ssh keys` when no key is served.
 #[must_use]
-pub fn no_keys_served(problems: usize) -> String {
-    match problems {
-        0 => "No SSH keys are served. Add one to the configuration file as [keys.<name>] \
-              with a path, then run `chaveiro reload`. `chaveiro status` shows where the \
-              file is.\n"
+pub fn no_keys_served(why: &NoKeys) -> String {
+    match why {
+        NoKeys::NothingConfigured => "No SSH keys are served. Add one to the configuration \
+              file as [keys.<name>] with a path, then run `chaveiro reload`. `chaveiro \
+              status` shows where the file is.\n"
             .to_owned(),
-        1 => "No SSH keys are served: the agent reported 1 problem loading the configured \
-              keys. `chaveiro status` shows it.\n"
+        NoKeys::Failed(1) => "No SSH keys are served: the agent reported 1 problem loading the \
+              configured keys. `chaveiro status` shows it.\n"
             .to_owned(),
-        problems => format!(
+        NoKeys::Failed(problems) => format!(
             "No SSH keys are served: the agent reported {problems} problems loading the \
              configured keys. `chaveiro status` shows them.\n"
         ),
+        NoKeys::VaultLocked => "No SSH keys are served yet: the vault is locked, and its keys \
+              appear once it is unlocked. Run `chaveiro vault unlock`.\n"
+            .to_owned(),
+        NoKeys::VaultLoggedOut => "No SSH keys are served yet: nobody is logged in to the \
+              vault, and its keys appear after a login. Run `chaveiro vault login`.\n"
+            .to_owned(),
     }
 }
 
@@ -1235,13 +1252,24 @@ mod tests {
     #[test]
     fn no_keys_with_problems_points_at_the_status_instead_of_advising_to_add_one() {
         assert_eq!(
-            no_keys_served(1),
+            no_keys_served(&NoKeys::Failed(1)),
             "No SSH keys are served: the agent reported 1 problem loading the configured keys. \
              `chaveiro status` shows it.\n"
         );
-        let several = no_keys_served(3);
+        let several = no_keys_served(&NoKeys::Failed(3));
         assert!(several.contains("reported 3 problems") && several.contains("shows them"));
         assert!(!several.contains("Add one"), "received: {several}");
+    }
+
+    #[test]
+    fn no_keys_with_a_vault_to_open_says_how_to_open_it() {
+        let locked = no_keys_served(&NoKeys::VaultLocked);
+        assert!(locked.contains("vault is locked") && locked.contains("`chaveiro vault unlock`"));
+        let logged_out = no_keys_served(&NoKeys::VaultLoggedOut);
+        assert!(logged_out.contains("`chaveiro vault login`"), "received: {logged_out}");
+        for text in [locked, logged_out] {
+            assert!(!text.contains("Add one"), "received: {text}");
+        }
     }
 
     #[test]

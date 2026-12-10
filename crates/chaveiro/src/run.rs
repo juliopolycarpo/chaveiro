@@ -8,10 +8,10 @@ use std::path::Path;
 
 use chaveiro_passgen as generator;
 use chaveiro_proto::{
-    CallError, Client, ControlError, DaemonGaveUp, ErrorCode, InputPending, PasswordRules, Request,
-    Response, SecretText, SshKeyMaterial, SshKeyState, TerminalAnswer, TerminalAsk, VaultCard,
-    VaultCardChanges, VaultCustomField, VaultFieldValue, VaultIdentity, VaultIdentityChanges,
-    VaultLogin, VaultNewSshKey, VaultState, capability,
+    CallError, Client, ControlError, DaemonGaveUp, ErrorCode, InputPending, PasswordRules, Problem,
+    Request, Response, SecretText, SshKeyMaterial, SshKeyState, TerminalAnswer, TerminalAsk,
+    VaultCard, VaultCardChanges, VaultCustomField, VaultFieldValue, VaultIdentity,
+    VaultIdentityChanges, VaultLogin, VaultNewSshKey, VaultState, capability,
 };
 use chaveiro_ssh::key::UnlockError;
 use chaveiro_ssh::new_key::{KeyFile, NewKey};
@@ -223,15 +223,54 @@ fn announce_a_locked_vault<S: Read + Write>(
     }
 }
 
-/// Asks the daemon how many problems it found loading the configured keys: what the
-/// status lists, less the daemon's own protection, which is not about keys.
-fn key_problems<S: Read + Write>(client: &mut Client<S>) -> Result<usize, Failure> {
-    match client.call(&Request::Status)? {
-        Response::Status(status) => {
-            Ok(status.problems.iter().filter(|problem| problem.subject != "hardening").count())
+/// Subjects of status problems that are not about a key: the daemon's protection, and what
+/// a reload cannot change in a running daemon. A key may carry any of these names too.
+const NOT_ABOUT_A_KEY: [&str; 3] = ["hardening", "agent.prompter", "vault.server"];
+
+/// How many problems of `problems` are keys that failed to load: any whose subject is not
+/// one of [`NOT_ABOUT_A_KEY`], and the one of such a name that `configured` has as a key.
+/// A key name is unique, so a name counts once however many of the daemon's own problems
+/// share it.
+fn failed_keys(problems: &[Problem], configured: &[String]) -> usize {
+    let mut named_as_a_key: Vec<&str> = Vec::new();
+    let mut failed = 0;
+    for problem in problems {
+        let subject = problem.subject.as_str();
+        if !NOT_ABOUT_A_KEY.contains(&subject) {
+            failed += 1;
+        } else if configured.iter().any(|name| name == subject)
+            && !named_as_a_key.contains(&subject)
+        {
+            named_as_a_key.push(subject);
+            failed += 1;
         }
-        _ => Err(Failure::UnexpectedAnswer { request: "status" }),
     }
+    failed
+}
+
+/// The names of the keys the file at `config_file` configures; none when it does not read.
+fn configured_key_names(config_file: &str) -> Vec<String> {
+    std::fs::read_to_string(config_file)
+        .ok()
+        .and_then(|text| text.parse::<chaveiro_core::config::Config>().ok())
+        .map(|config| config.keys.into_iter().map(|key| key.name).collect())
+        .unwrap_or_default()
+}
+
+/// Asks the daemon why it serves no key: keys of the configuration that failed to load,
+/// a vault that has to be unlocked or logged in to before its keys appear, or nothing
+/// configured.
+fn why_no_keys<S: Read + Write>(client: &mut Client<S>) -> Result<render::NoKeys, Failure> {
+    let Response::Status(status) = client.call(&Request::Status)? else {
+        return Err(Failure::UnexpectedAnswer { request: "status" });
+    };
+    let failed = failed_keys(&status.problems, &configured_key_names(&status.config_file));
+    Ok(match (failed, &status.vault) {
+        (0, Some(vault)) if vault.state == VaultState::Locked => render::NoKeys::VaultLocked,
+        (0, Some(vault)) if vault.state == VaultState::LoggedOut => render::NoKeys::VaultLoggedOut,
+        (0, _) => render::NoKeys::NothingConfigured,
+        (failed, _) => render::NoKeys::Failed(failed),
+    })
 }
 
 /// Asks the daemon whether key `key` is locked, and when it is tells the user that the
@@ -852,7 +891,7 @@ pub fn execute<S: Read + Write + Sync>(
         (Command::SshKeys { format }, Response::SshKeys { keys }) => match format {
             // Nothing served may be an empty configuration or keys that failed to load:
             // only the status knows which.
-            KeysFormat::Table if keys.is_empty() => render::no_keys_served(key_problems(client)?),
+            KeysFormat::Table if keys.is_empty() => render::no_keys_served(&why_no_keys(client)?),
             KeysFormat::Table => render::keys_table(style, &keys),
             KeysFormat::Json => pretty_json(&keys),
             KeysFormat::Public => render::public_keys(&keys),
@@ -1659,6 +1698,77 @@ mod tests {
             "No SSH keys are served: the agent reported 2 problems loading the configured keys. \
              `chaveiro status` shows them.\n"
         );
+    }
+
+    /// What `ssh keys` prints for a daemon that serves no key and reports `status`.
+    fn no_keys_with(status: DaemonStatus) -> String {
+        let (result, _, _) = converse(
+            &Command::SshKeys { format: KeysFormat::Table },
+            &[Response::SshKeys { keys: Vec::new() }, Response::Status(Box::new(status))],
+        );
+        result.unwrap()
+    }
+
+    #[test]
+    fn notices_of_the_daemon_are_not_counted_as_failed_keys() {
+        let problem = |subject: &str| Problem { subject: subject.into(), message: "m".into() };
+        // A reload that wants a restart, and weakened protection: none of them is a key.
+        let notices = DaemonStatus {
+            problems: vec![
+                problem("agent.prompter"),
+                problem("vault.server"),
+                problem("hardening"),
+            ],
+            ..sample_status()
+        };
+        assert!(
+            no_keys_with(notices).starts_with("No SSH keys are served. Add one"),
+            "(only notices): expected the advice to add a key"
+        );
+    }
+
+    #[test]
+    fn a_key_named_like_a_notice_still_counts_once_when_the_file_configures_it() {
+        let directory = std::env::temp_dir()
+            .join(format!("chaveiro-key-named-hardening-{}", std::process::id()));
+        std::fs::create_dir_all(&directory).unwrap();
+        let file = directory.join("config.toml");
+        std::fs::write(&file, "[keys.hardening]\npath = \"/k/hardening\"\n").unwrap();
+        let problem = |subject: &str| Problem { subject: subject.into(), message: "m".into() };
+        // The key failed and so did a protection measure: both say "hardening".
+        let status = DaemonStatus {
+            config_file: file.display().to_string(),
+            problems: vec![problem("hardening"), problem("hardening"), problem("agent.prompter")],
+            ..sample_status()
+        };
+        let text = no_keys_with(status);
+        std::fs::remove_dir_all(&directory).unwrap();
+
+        assert_eq!(
+            text,
+            "No SSH keys are served: the agent reported 1 problem loading the configured keys. \
+             `chaveiro status` shows it.\n"
+        );
+    }
+
+    #[test]
+    fn a_vault_that_is_locked_or_logged_out_is_why_no_key_is_served() {
+        let with_vault =
+            |state| DaemonStatus { vault: Some(sample_vault(state)), ..sample_status() };
+        let locked = no_keys_with(with_vault(VaultState::Locked));
+        assert!(locked.contains("vault is locked") && locked.contains("chaveiro vault unlock"));
+        let logged_out = no_keys_with(with_vault(VaultState::LoggedOut));
+        assert!(logged_out.contains("chaveiro vault login"), "received: {logged_out}");
+        // Unlocked and empty is a vault without keys: nothing to unlock.
+        let unlocked = no_keys_with(with_vault(VaultState::Unlocked));
+        assert!(unlocked.starts_with("No SSH keys are served. Add one"), "received: {unlocked}");
+
+        // Failed keys come first: a vault to open does not explain them.
+        let failed = DaemonStatus {
+            problems: vec![Problem { subject: "work".into(), message: "m".into() }],
+            ..with_vault(VaultState::Locked)
+        };
+        assert!(no_keys_with(failed).contains("1 problem"), "(failed key and locked vault)");
     }
 
     #[test]

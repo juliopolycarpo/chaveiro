@@ -167,9 +167,11 @@ system cannot give an offset, the time is in UTC and ends in `UTC`. `chaveiro lo
 and the log file keep UTC.
 
 `chaveiro ssh keys --public` prints the public keys as `authorized_keys` lines. When no key
-is served, `ssh keys` asks the agent for its problems: with some it says that the
-configured keys failed to load and points at `chaveiro status`, and with none it says to
-add a key.
+is served, `ssh keys` asks the agent why: when configured keys failed to load it says how
+many and points at `chaveiro status` (the agent's notices about its protection or a
+setting that needs a restart are not counted); when the vault is locked or logged out it
+says to run `chaveiro vault unlock` or `chaveiro vault login`; otherwise it says to add a
+key.
 
 `chaveiro ssh setup` prints the lines that point `ssh` at the agent: `IdentityAgent` for
 `ssh`, and `SSH_AUTH_SOCK` for `ssh-add` and other programs that read only the

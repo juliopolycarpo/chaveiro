@@ -15,6 +15,10 @@ export global Theme {
     out property <brush> hover: dark ? #ffffff14 : #00000010;
     out property <brush> pressed: dark ? #ffffff24 : #0000001c;
     out property <brush> hairline: dark ? #ffffff1f : #0000001f;
+    // The shadow under what floats over the page: menus, popups and hints. The toast's is
+    // set for the way it floats over any content, a step darker in the dark scheme.
+    out property <brush> shadow: #00000040;
+    out property <brush> toast-shadow: dark ? #00000080 : #00000026;
     // The window's sidebar: a step below the surface, so the content reads as the page.
     out property <brush> sidebar: dark ? #18191b : #ececee;
 

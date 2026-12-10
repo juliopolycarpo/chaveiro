@@ -120,3 +120,31 @@ fn every_text_color_reads_at_aa_on_every_background_in_both_schemes() {
     }
     assert!(failures.is_empty(), "{} failures:\n{}", failures.len(), failures.join("\n"));
 }
+
+/// A window's own `.slint` files write the shadow of a menu or a hint as a theme token, so
+/// the color scheme decides it and the dialog that shares the theme cannot drift from it.
+#[test]
+fn no_window_file_writes_a_shadow_color_as_a_literal() {
+    let directory = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("ui");
+    let mut literals = Vec::new();
+    for entry in std::fs::read_dir(&directory).expect("(ui directory): expected it to be readable")
+    {
+        let path = entry.expect("(ui directory entry): expected a readable entry").path();
+        if path.extension().is_none_or(|extension| extension != "slint") {
+            continue;
+        }
+        let source = std::fs::read_to_string(&path).unwrap_or_else(|error| {
+            panic!("({}): expected UTF-8 text | received: {error}", path.display())
+        });
+        for (index, line) in source.lines().enumerate() {
+            if line.contains("drop-shadow-color:") && line.contains('#') {
+                literals.push(format!("{}:{}: {}", path.display(), index + 1, line.trim()));
+            }
+        }
+    }
+    assert!(
+        literals.is_empty(),
+        "(shadow colors): expected Theme.shadow or Theme.toast-shadow | received a literal at:\n{}",
+        literals.join("\n")
+    );
+}

@@ -227,7 +227,7 @@ component Sidebar inherits Rectangle {
                     border-width: 1px;
                     border-color: Theme.hairline;
                     drop-shadow-blur: 16px;
-                    drop-shadow-color: #00000040;
+                    drop-shadow-color: Theme.shadow;
                 }
 
                 VerticalLayout {
@@ -311,7 +311,7 @@ component Toast inherits Rectangle {
     border-color: Theme.hairline;
     drop-shadow-blur: 12px;
     drop-shadow-offset-y: 2px;
-    drop-shadow-color: Theme.dark ? #00000080 : #00000026;
+    drop-shadow-color: Theme.toast-shadow;
     accessible-role: AccessibleRole.text;
     accessible-label: root.text;
 

@@ -94,7 +94,9 @@ screen, turns [quick unlock](security.md#quick-unlock) with Windows Hello on or 
 it on needs an unlocked vault and opens the agent's dialog, which says what it gives up and
 takes the master password; turning it off works locked too. Where Windows Hello cannot run
 (another system, a remote desktop session, Windows Hello not set up), the button is greyed
-and its hint says why. An agent older than quick unlock shows no button.
+and its hint says why. While it is on, the hint says when it turns off; after that, the
+button shows it off until you turn it on again. An agent older than quick unlock shows no
+button.
 
 **SSH keys.** Every key the agent serves: its name, type and fingerprint, whether it lives in
 a key file or the vault, whether it is unlocked and for how long, what each use requires,

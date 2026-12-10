@@ -401,25 +401,26 @@ you changed them in the web vault yourself.
 ### Quick unlock
 
 On Windows, the vault can unlock with Windows Hello (face, fingerprint or PIN) instead of
-the master password, until the master password is due again: every 14 days by default
-(`quick_unlock_max_age` in [`[vault]`](configuration.md#vault)). The unlock dialog then
-starts Windows Hello as it opens, and **Use master password** goes to the password field.
+the master password. It turns off after 14 days by default (`quick_unlock_max_age` in
+[`[vault]`](configuration.md#vault)), counted from the last time you typed the master
+password, and when you log out; then you turn it on again. The unlock dialog starts Windows
+Hello as it opens, and **Use master password** goes to the password field.
 Read [what quick unlock gives up](security.md#quick-unlock) before you turn it on.
 
 ```console
 $ chaveiro vault quick-unlock enable
 Quick unlock opens the vault with Windows Hello.
   - Your Windows PIN also unlocks the vault.
-  - Any program on your Windows account can ask Windows Hello for this key: approve a prompt only right after chaveiro's unlock dialog opens.
-  - The master password is still needed every 14 days and after you sign out.
+  - Any program you run can ask Windows Hello for the key; a face needs no click. Approve only right after chaveiro asks.
+  - It turns off after 14 days and at logout until turned on again.
 Turn quick unlock on? [y/N] y
 Type the master password in the chaveiro dialog, then pass Windows Hello.
-Quick unlock is on: the vault unlocks with Windows Hello, and the master password is needed again in 14d.
+Quick unlock is on: the vault unlocks with Windows Hello. It turns off in 14d; turn it on again with the master password.
 
 $ chaveiro vault quick-unlock
 quick unlock
   state     on
-  password  needed again in 13d 23h
+  expires   in 13d 23h; then it is off until turned on
   max age   14d
   here      Windows Hello is ready
 
@@ -429,7 +430,8 @@ Quick unlock is off and its Windows Hello key is deleted.
 
 `enable` needs an unlocked vault. It asks at the terminal first; `--yes` skips that
 question and still prints the warning. The agent's dialog then shows the warning again,
-takes the master password and has Windows Hello make its key. It never asks in a
+takes the master password and has Windows Hello make its key, which can take up to three
+Windows Hello prompts. It never asks in a
 terminal, and needs chaveiro's own dialog in a graphical session. `status` (the default)
 says why quick unlock cannot run here: Windows Hello not set up, a remote desktop session,
 or "not supported on this system yet" off Windows. `disable` works locked or unlocked.

@@ -651,14 +651,22 @@ How it works:
 - Turning it on takes an unlocked vault and the master password, typed in the agent's own
   dialog, which first says what you give up (below). Windows Hello then makes a key pair
   for your Windows account, named `chaveiro-quick-unlock-<id>`, where the id is a hash of
-  the account and server. The dialog has Windows Hello sign a random 32-byte challenge
-  twice and keeps the signature only if both match: the RSA signature Windows Hello makes
+  the account and server, or reuses the one already there. The dialog has Windows Hello
+  sign a random 32-byte challenge twice and keeps the signature only if both match, so
+  turning it on can show up to three Windows Hello prompts: the RSA signature Windows Hello makes
   is deterministic, so the same challenge always gives the same 256 bytes. The vault's
   keys are sealed under a key derived from that signature (HKDF-SHA256, salted with the
   challenge) and stored, with the challenge, in the credential store as `quick-unlock`,
   beside a record of when the master password was last typed (`quick-unlock-proof`).
+  The password typed here is checked against the vault without unlocking it: if the vault
+  is locked while this dialog is open, turning quick unlock on stops and the vault stays
+  locked. If it does not finish while quick unlock was off, the agent deletes the Windows
+  Hello key the dialog may have made.
 - An unlock then opens the dialog on "Waiting for Windows Hello…" and starts Windows Hello
-  at once, over the dialog. A signature that opens the envelope unlocks the vault; the
+  at once, over the dialog, when the dialog opened in front and has the keyboard. When it
+  opened behind another window, it starts on the password field with a **Use Windows
+  Hello** button instead, so a face in front of the camera does not unlock the vault
+  before you chose to. A signature that opens the envelope unlocks the vault; the
   audit log records `unlock` with the approval `quick-unlock`. **Use master password**, or
   Enter, goes to the password field. If Windows Hello fails, is cancelled or is not set up,
   the dialog falls back to the password field with one line saying why; that attempt does
@@ -666,14 +674,16 @@ How it works:
 - The master password is still needed every `quick_unlock_max_age` (14 days by default,
   at most 90), counted from the last time it was typed: an unlock, a login, or turning
   quick unlock on. A password typed for an unlocked vault, such as `cli_gate = "master"`
-  asks for, renews the count too, at most once an hour. An envelope older
-  than that does not open; the next unlock takes the master password and deletes it. With
+  asks for, renews the count too, at most once an hour. At the limit quick unlock turns
+  off: the next unlock deletes the envelope, says so in one line above the password field,
+  and takes the master password; quick unlock stays off until you turn it on again. With
   `quick_unlock_after_restart = false`, the master password is also needed once after
   each start of the agent.
 - Quick unlock is not offered in a remote desktop session, where Windows Hello cannot use
   the devices of the machine you sit at; nor with a prompter other than chaveiro's own,
   which would not know the request. Turning it off, logging out, and the server ending
-  the session delete the envelope and the Windows Hello key. A Windows Hello key that is
+  the session delete the envelope and the Windows Hello key; the last two ask Windows to
+  delete the key even when there is no envelope, without a prompt. A Windows Hello key that is
   gone (deleted, or reset with a new PIN) turns quick unlock off at the next unlock.
 - The challenge travels to the dialog in its request and the signature comes back in its
   answer, over the dialog's pipes, like a typed password; both are wiped once used.
@@ -688,10 +698,14 @@ turn it on:
   Windows ties the key to your account and its name, not to chaveiro, so a program that
   runs as you can show the same Windows Hello prompt and, if you approve it, get the same
   signature, with which it could open the vault's copy on the device. Approve a Windows
-  Hello prompt only right after chaveiro's unlock dialog opens. The master password
-  does not have this weakness: a program would have to trick you into typing it.
-- **The master password is still needed every `quick_unlock_max_age`**, and after you log
-  out of the vault.
+  Hello prompt only right after chaveiro asks. **Face recognition approves without a
+  click**: while you sit at the camera, such a program can get the signature without you
+  doing anything. The master password does not have this weakness: a program would have
+  to trick you into typing it.
+- **Quick unlock turns off after `quick_unlock_max_age`** and when you log out of the
+  vault, and you turn it on again with the master password. With
+  `quick_unlock_after_restart = false`, the master password also comes first after each
+  start of the agent.
 
 Turning it on or off is in the audit log as `policy`, with the purpose `quick-unlock on` or
 `quick-unlock off`; turning it on records the approval `master-password`.

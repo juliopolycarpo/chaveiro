@@ -48,6 +48,7 @@ pub use quick_unlock::{
     QuickUnlockError, QuickUnlockKeyProvider, QuickUnlockLimits, QuickUnlockOpenFailure,
     QuickUnlockRefusal, QuickUnlockStatus, QuickUnlockTicket, QuickUnlockWording,
     QuickUnlockWriteError, SealedQuickUnlockKey, source_binding, source_credential_id,
+    source_sealed_key, source_secret,
 };
 pub use token_store::{
     Clock, FailingTokenStore, ManualClock, MemoryTokenStore, SystemClock, TokenStore,

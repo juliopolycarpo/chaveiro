@@ -520,6 +520,51 @@ pub fn source_credential_id(kind: &str, fields: &[&[u8]]) -> String {
     credential_name(SOURCE_CREDENTIAL_LABEL, &named)
 }
 
+/// Domain separation of the MAC half of [`source_sealed_key`].
+const SOURCE_KEY_LABEL: &[u8] = b"chaveiro quick-unlock source key v1";
+
+/// The MAC key that goes with a source's 32-byte secret: HKDF-SHA256 of it.
+fn source_mac_key(secret: &[u8; 32]) -> Zeroizing<[u8; 32]> {
+    let mut mac_key = Zeroizing::new([0u8; 32]);
+    // 32 bytes is within what HKDF-SHA256 expands to, so this cannot fail; a failure
+    // would leave zeros, which `source_secret` then refuses.
+    let _ = Hkdf::<Sha256>::new(None, secret).expand(SOURCE_KEY_LABEL, mac_key.as_mut_slice());
+    mac_key
+}
+
+/// The key the entries seal for a source whose own secret is 32 bytes, such as the digest
+/// of a database's composite key: the secret, then a MAC key made from it, so the
+/// envelope and the record of the last password are keyed as an account's are.
+///
+/// # Errors
+/// [`CryptoError`] when the key type refuses the bytes, which 64 bytes never are.
+pub fn source_sealed_key(secret: &[u8; 32]) -> Result<SymmetricKey, CryptoError> {
+    let mut bytes = Zeroizing::new([0u8; 64]);
+    let (first, second) = bytes.split_at_mut(32);
+    first.copy_from_slice(secret);
+    second.copy_from_slice(source_mac_key(secret).as_slice());
+    SymmetricKey::from_bytes(bytes.as_slice())
+}
+
+/// The secret [`source_sealed_key`] packed into `key`. `None` for a key it did not make:
+/// another size, or a MAC half that is not the secret's.
+#[must_use]
+pub fn source_secret(key: &SymmetricKey) -> Option<Zeroizing<[u8; 32]>> {
+    let bytes = key.to_bytes();
+    let (first, second) = bytes.split_at_checked(32)?;
+    let mut secret = Zeroizing::new([0u8; 32]);
+    if first.len() != 32 || second.len() != 32 {
+        return None;
+    }
+    secret.copy_from_slice(first);
+    let expected = source_mac_key(&secret);
+    let differing = second
+        .iter()
+        .zip(expected.iter())
+        .fold(0u8, |differing, (one, other)| differing | (one ^ other));
+    (differing == 0).then_some(secret)
+}
+
 /// Hashes `bytes` behind their length, so the end of one field is never the start of the
 /// next.
 fn hash_field(hash: &mut Sha256, bytes: &[u8]) {
@@ -843,6 +888,25 @@ mod tests {
             assert_ne!(other, base, "(source binding variant {position}): expected another digest");
         }
         assert_eq!(base, source_binding("keepass-database", &[b"vault.kdbx", b"digest"]));
+    }
+
+    #[test]
+    fn a_source_secret_comes_back_from_the_key_it_was_sealed_as_and_from_no_other() {
+        let secret = [0x5a; 32];
+        let key = source_sealed_key(&secret).unwrap();
+        assert_eq!(source_secret(&key).as_deref(), Some(&secret));
+        // Stable across runs: an envelope sealed today opens after an update.
+        assert_eq!(
+            hex_of(key.to_bytes().get(32..).unwrap()),
+            "943e2c336e20765bc6ab275cb97a8948c337d6d4e1536aaa2cfad8bd927cd81b"
+        );
+        assert_ne!(key_bytes(&key), key_bytes(&source_sealed_key(&[0x5b; 32]).unwrap()));
+
+        // An account's key, or any 64 bytes, is not a source's secret.
+        assert!(source_secret(&user_key()).is_none());
+        let mut edited = key.to_bytes();
+        edited[40] ^= 1;
+        assert!(source_secret(&SymmetricKey::from_bytes(&edited).unwrap()).is_none());
     }
 
     #[test]

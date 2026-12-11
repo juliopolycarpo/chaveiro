@@ -31,6 +31,10 @@ pub const MAX_CERTIFICATE_FILE_SIZE: u64 = 64 * 1024;
 /// `id_ed25519`.
 pub const CERTIFICATE_FILE_SUFFIX: &str = "-cert.pub";
 
+/// How many seconds before `valid_after` a certificate already counts as valid, for an
+/// authority whose clock is ahead of this machine's. The end of the window has no margin.
+pub const OPENING_SKEW_SECONDS: u64 = 300;
+
 /// Why a certificate is not offered.
 #[derive(Debug)]
 pub enum CertificateError {
@@ -218,11 +222,16 @@ impl UserCertificate {
         Err(CertificateError::OtherKey { fingerprint })
     }
 
-    /// Where `now` (Unix time) stands against the validity window. As in `sshd`, the
-    /// window opens at `valid_after` and closes before `valid_before`.
+    /// Where `now` (Unix time) stands against the validity window.
+    ///
+    /// The end is exact: the window closes before `valid_before`, as in `sshd`, and
+    /// offering a certificate the server will refuse costs an authentication try. The
+    /// start has a margin of [`OPENING_SKEW_SECONDS`]: a certificate from an authority
+    /// whose clock runs a little ahead of this machine's is already valid for the server,
+    /// and refusing it here would only make a fresh certificate fail until the clocks agree.
     #[must_use]
     pub const fn validity_at(&self, now: u64) -> Validity {
-        if now < self.valid_after {
+        if now.saturating_add(OPENING_SKEW_SECONDS) < self.valid_after {
             Validity::NotYetValid { from: self.valid_after }
         } else if now >= self.valid_before {
             Validity::Expired { at: self.valid_before }
@@ -580,18 +589,23 @@ mod tests {
     }
 
     #[test]
-    fn the_validity_window_opens_at_valid_after_and_closes_at_valid_before() {
+    fn the_validity_window_opens_the_skew_before_valid_after_and_closes_exactly_at_valid_before() {
+        let (start, end) = (10_000, 20_000);
         let spec =
-            CertificateSpec { valid_after: 100, valid_before: 200, ..CertificateSpec::default() };
+            CertificateSpec { valid_after: start, valid_before: end, ..CertificateSpec::default() };
         let certificate =
             UserCertificate::from_openssh_line(&certificate_line(&subject(), &spec)).unwrap();
+        let open = Validity::Valid { until: Some(end) };
 
         for (now, expected) in [
-            (99, Validity::NotYetValid { from: 100 }),
-            (100, Validity::Valid { until: Some(200) }),
-            (199, Validity::Valid { until: Some(200) }),
-            (200, Validity::Expired { at: 200 }),
-            (u64::MAX, Validity::Expired { at: 200 }),
+            (start - OPENING_SKEW_SECONDS - 1, Validity::NotYetValid { from: start }),
+            (start - OPENING_SKEW_SECONDS, open),
+            (start - 1, open),
+            (start, open),
+            (end - 1, open),
+            (end, Validity::Expired { at: end }),
+            (end + OPENING_SKEW_SECONDS, Validity::Expired { at: end }),
+            (u64::MAX, Validity::Expired { at: end }),
         ] {
             assert_eq!(certificate.validity_at(now), expected, "(validity at {now})");
         }

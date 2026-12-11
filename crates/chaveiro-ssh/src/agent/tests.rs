@@ -14,6 +14,7 @@ use signature::Verifier;
 use ssh_key::{PublicKey, Signature};
 
 use super::*;
+use crate::certificate::OPENING_SKEW_SECONDS;
 use crate::certificate::testing::{CertificateSpec, certificate_for, certificate_line};
 use crate::hosts::HostResolver;
 use crate::key::tests::{FixtureKey, PASSPHRASE, fixture_public_blob};
@@ -3562,7 +3563,7 @@ fn a_certificate_that_cannot_be_offered_leaves_the_key_listed_and_is_reported() 
             CertificateReading::Found(user_certificate(
                 "id_ed25519",
                 &CertificateSpec {
-                    valid_after: START_OF_TESTS + 60,
+                    valid_after: START_OF_TESTS + 2 * OPENING_SKEW_SECONDS,
                     valid_before: START_OF_TESTS + 3_600,
                     ..CertificateSpec::default()
                 },
@@ -3796,6 +3797,35 @@ fn a_request_for_one_key_whose_data_names_the_certificate_of_another_is_a_key_mi
 }
 
 #[test]
+fn a_certificate_that_opens_within_the_clock_skew_is_listed_and_signed_for() {
+    // The authority's clock is a little ahead of ours: its fresh certificate is already
+    // valid for the server.
+    let certificate = user_certificate(
+        "id_ed25519",
+        &CertificateSpec {
+            valid_after: START_OF_TESTS + OPENING_SKEW_SECONDS,
+            ..an_hour_around_the_start()
+        },
+    );
+    let source = ScriptedCertificate::holding(&certificate);
+    let harness =
+        Harness::with_certificate("id_ed25519", policy(Gate::Confirm, Retention::Session), &source);
+    let data = login_data_with(
+        b"session-1",
+        "deploy",
+        "ssh-ed25519-cert-v01@openssh.com",
+        &certificate.blob,
+    );
+    harness.approver.answer(Answer::secret(PASSPHRASE));
+
+    let blobs: Vec<Vec<u8>> = listed(&harness).into_iter().map(|(blob, _)| blob).collect();
+    let reply = call(&mut ssh_connection(&harness), sign_request(&certificate.blob, &data, 0));
+
+    assert_eq!(blobs.len(), 2, "(identities): expected the key and the certificate");
+    assert_signed(&reply, &ed25519(), &data);
+}
+
+#[test]
 fn a_signature_with_the_plain_key_records_no_certificate() {
     let certificate = user_certificate("id_ed25519", &an_hour_around_the_start());
     let source = ScriptedCertificate::holding(&certificate);
@@ -3877,7 +3907,7 @@ fn a_certificate_outside_its_window_is_refused_without_a_dialog_and_audited() {
         (
             "not yet valid",
             CertificateSpec {
-                valid_after: START_OF_TESTS + 1,
+                valid_after: START_OF_TESTS + 2 * OPENING_SKEW_SECONDS,
                 valid_before: START_OF_TESTS + 7_200,
                 ..CertificateSpec::default()
             },

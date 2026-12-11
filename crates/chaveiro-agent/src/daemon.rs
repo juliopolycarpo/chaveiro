@@ -265,6 +265,16 @@ impl DaemonState {
             .map_or(VaultConfig::DEFAULT_SYNC_INTERVAL, |vault| vault.sync_interval)
     }
 
+    /// How long the daemon waits between two looks at whether `vault` should sync: the
+    /// configured interval, or a short one for a source that says cheaply whether it
+    /// changed.
+    fn vault_sync_look_interval(&self, vault: &OpenVault) -> Duration {
+        match vault.service.newer_copy_watch() {
+            Some(_) => crate::vault::WATCHED_SOURCE_LOOK_INTERVAL,
+            None => self.vault_sync_interval(),
+        }
+    }
+
     /// How long an unlocked vault may go unused before it locks, by the configuration in
     /// effect. `None` never locks it for that.
     fn vault_lock_after(&self) -> Option<Duration> {
@@ -959,7 +969,7 @@ impl Daemon {
                 .name("vault-sync".to_owned())
                 .spawn(move || {
                     let Some(vault) = &syncer.vault else { return };
-                    while sync_is_due(&sync_wake, syncer.vault_sync_interval()) {
+                    while sync_is_due(&sync_wake, syncer.vault_sync_look_interval(vault)) {
                         commands::sync_unattended(vault);
                     }
                 })
@@ -1123,7 +1133,9 @@ pub(crate) mod tests {
 
     use super::*;
     use crate::test_support::scripted_prompter;
-    use crate::vault::tests::{FakeVaultAccount, MASTER_PASSWORD};
+    use crate::vault::tests::{
+        FakeNewerCopyWatch, FakeVaultAccount, MASTER_PASSWORD, ReadOnlyFakeAccount,
+    };
 
     /// A daemon environment in a temporary directory: its own endpoints, a copy of one
     /// encrypted key fixture and a configuration that names the scripted prompter.
@@ -1693,6 +1705,41 @@ pub(crate) mod tests {
 
         drop(ask);
         assert!(!sync_is_due(&wake, never), "(no vault left to ask): expected the loop to end");
+    }
+
+    #[test]
+    fn a_vault_that_watches_its_source_reads_it_again_when_it_changes_and_not_before() {
+        let config = format!("{}{KEEPASS_VAULT_SECTION}", config_with_key("work"));
+        let sandbox = Sandbox::new("vault-watched-source", &config);
+        let account =
+            FakeVaultAccount::locked().with_key("item-1", "deploy", KeyPolicy::vault_default());
+        let server = account.server();
+        let watch = Arc::new(FakeNewerCopyWatch::default());
+        let daemon = start_with_vault(
+            &sandbox,
+            "deny",
+            ReadOnlyFakeAccount::new(account).watched_by(&watch),
+        );
+        let served = || -> Vec<String> {
+            daemon.agent().statuses().into_iter().map(|key| key.name).collect()
+        };
+        let vault = daemon.state.vault.as_ref().unwrap();
+        assert_eq!(
+            daemon.state.vault_sync_look_interval(vault),
+            crate::vault::WATCHED_SOURCE_LOOK_INTERVAL
+        );
+
+        // Unlocked, and the source as it was read: the watch is asked and nothing is read.
+        vault.service.prove_password(MASTER_PASSWORD).unwrap();
+        eventually("a look at the source after the unlock", || watch.looks() >= 1);
+        assert_eq!(server.fetches(), 0);
+        assert_eq!(served(), ["work", "deploy"]);
+
+        // Another program replaced the key in the source.
+        server.hold_only_the_rsa_key("item-2", "backup", KeyPolicy::vault_default());
+        watch.announce_a_newer_copy();
+        eventually("the keys of the newer copy", || served() == ["work", "backup"]);
+        assert_eq!(server.fetches(), 1);
     }
 
     #[test]

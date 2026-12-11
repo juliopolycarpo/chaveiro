@@ -1321,7 +1321,7 @@ mod tests {
         // One answer in the script, for the unlock at the end: a refusal that asked the
         // user first would use it up.
         let script = format!("secret:{MASTER_PASSWORD}");
-        let account = ReadOnlyFakeAccount(account_with_a_key());
+        let account = ReadOnlyFakeAccount::new(account_with_a_key());
         let _daemon = start_with_vault(&sandbox, &script, account);
         let mut control = sandbox.control();
 

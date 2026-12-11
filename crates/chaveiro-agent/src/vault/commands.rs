@@ -75,7 +75,12 @@ pub(crate) fn status_of(daemon: &DaemonState, vault: &OpenVault) -> VaultStatus 
         login_required,
         reason,
         ssh_keys: u32::try_from(ssh_keys).unwrap_or(u32::MAX),
-        synced_seconds_ago: vault.service.last_sync().map(|synced| now.saturating_sub(synced)),
+        // A source that follows its file by itself has no sync to be behind on.
+        synced_seconds_ago: capabilities
+            .sync
+            .then(|| vault.service.last_sync())
+            .flatten()
+            .map(|synced| now.saturating_sub(synced)),
         sync_problem: vault.service.sync_problem(),
         configured_email: daemon.vault_email(),
         cli_gate: Some(daemon.vault_cli_gate().to_string()),
@@ -268,10 +273,15 @@ pub(crate) fn sync(state: &DaemonState) -> Result<VaultStatus, ControlError> {
 /// an unlocked vault whose session the server still accepts, and reports to the daemon's
 /// log; `vault-status` shows a failure until a sync works.
 pub(crate) fn sync_unattended(vault: &OpenVault) {
-    if !vault.service.capabilities().sync {
+    let watch = vault.service.newer_copy_watch();
+    if watch.is_none() && !vault.service.capabilities().sync {
         return;
     }
     if !matches!(vault.service.state(), VaultState::Unlocked { login_required: false, .. }) {
+        return;
+    }
+    // Asked last: the watch reports a change once, and only an unlocked vault can use it.
+    if watch.is_some_and(|watch| !watch.has_newer_copy()) {
         return;
     }
     match vault.service.sync() {

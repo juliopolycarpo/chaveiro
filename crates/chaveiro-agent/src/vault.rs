@@ -999,6 +999,28 @@ pub trait VaultSync {
     /// Checks what the network half of a sync brought back and makes it the vault.
     /// Returns warnings as [`VaultAccount::unlock`] does.
     fn finish_sync(&mut self, fetched: FetchedVault) -> Result<Vec<VaultWarning>, SyncError>;
+
+    /// The look at whether there is a newer copy, for a source where looking costs next
+    /// to nothing: a file. The daemon then looks every [`WATCHED_SOURCE_LOOK_INTERVAL`]
+    /// and syncs when there is one, and nobody is offered a sync to ask for. `None` is
+    /// the default: only a sync can tell, as with a server, so one runs every
+    /// `sync_interval` and when someone asks.
+    fn newer_copy_watch(&self) -> Option<Arc<dyn NewerCopyWatch>> {
+        None
+    }
+}
+
+/// How often the daemon asks a [`NewerCopyWatch`]. Reading a file's metadata is cheap,
+/// and a key added with another program should be served within a breath.
+pub const WATCHED_SOURCE_LOOK_INTERVAL: Duration = Duration::from_secs(2);
+
+/// A look at whether a vault's source holds a newer copy than the one in memory. It runs
+/// without the account, so a file on a share that stopped answering holds nothing up.
+pub trait NewerCopyWatch: Send + Sync {
+    /// Whether the source changed since the account last read it, or since this last
+    /// said so. One change is reported once: a copy that cannot be read is not read again
+    /// every few seconds, only when it changes again.
+    fn has_newer_copy(&self) -> bool;
 }
 
 /// What a vault that changes its items adds.
@@ -1074,7 +1096,8 @@ pub trait VaultQuickUnlocking {
 pub struct VaultCapabilities {
     /// It logs in to a server and out of it: [`VaultLogin`].
     pub login: bool,
-    /// It brings a newer copy from elsewhere: [`VaultSync`].
+    /// It brings a newer copy when asked: [`VaultSync`] without a
+    /// [`VaultSync::newer_copy_watch`], which syncs by itself and takes no requests.
     pub sync: bool,
     /// It changes items: [`VaultWriting`].
     pub write: bool,
@@ -1087,7 +1110,7 @@ impl VaultCapabilities {
     fn of(account: &mut dyn VaultAccount) -> Self {
         Self {
             login: account.login_capability().is_some(),
-            sync: account.sync_capability().is_some(),
+            sync: account.sync_capability().is_some_and(|sync| sync.newer_copy_watch().is_none()),
             write: account.write_capability().is_some(),
             quick_unlock: account.quick_unlock_capability().is_some(),
         }
@@ -1200,6 +1223,9 @@ pub struct VaultService {
     password_since_start: std::sync::atomic::AtomicBool,
     /// What the account's source can do besides being unlocked and read.
     capabilities: VaultCapabilities,
+    /// The source's look at whether it holds a newer copy, asked for once as the
+    /// capabilities are.
+    newer_copy_watch: Option<Arc<dyn NewerCopyWatch>>,
 }
 
 impl fmt::Debug for VaultService {
@@ -1229,6 +1255,7 @@ impl VaultService {
         namespace: &str,
     ) -> Arc<Self> {
         let capabilities = VaultCapabilities::of(account.as_mut());
+        let newer_copy_watch = account.sync_capability().and_then(|sync| sync.newer_copy_watch());
         // A store that failed at open is the first thing a sync would run into.
         let sync_problem = account.login_capability().and_then(|login| login.token_store_problem());
         Arc::new(Self {
@@ -1246,7 +1273,15 @@ impl VaultService {
             certificates: Mutex::new(BTreeMap::new()),
             password_since_start: std::sync::atomic::AtomicBool::new(false),
             capabilities,
+            newer_copy_watch,
         })
+    }
+
+    /// The source's own look at whether it holds a newer copy, when it has one; see
+    /// [`VaultSync::newer_copy_watch`].
+    #[must_use]
+    pub fn newer_copy_watch(&self) -> Option<&dyn NewerCopyWatch> {
+        self.newer_copy_watch.as_deref()
     }
 
     /// What the vault's source can do besides being unlocked and read: what the clients
@@ -4079,43 +4114,102 @@ pub(crate) mod tests {
 
     /// A vault that is only unlocked and read, as a database file is: every answer comes
     /// from the fake account inside, and no capability is handed out.
-    pub(crate) struct ReadOnlyFakeAccount(pub(crate) FakeVaultAccount);
+    pub(crate) struct ReadOnlyFakeAccount {
+        account: FakeVaultAccount,
+        /// With one, the account syncs by itself as a watched file does.
+        watch: Option<Arc<FakeNewerCopyWatch>>,
+    }
+
+    impl ReadOnlyFakeAccount {
+        pub(crate) fn new(account: FakeVaultAccount) -> Self {
+            Self { account, watch: None }
+        }
+
+        /// The same vault, which `watch` says when to read again.
+        pub(crate) fn watched_by(mut self, watch: &Arc<FakeNewerCopyWatch>) -> Self {
+            self.watch = Some(Arc::clone(watch));
+            self
+        }
+    }
+
+    /// A [`NewerCopyWatch`] a test sets: it reports a newer copy once each time one is
+    /// announced, and counts how often it was asked.
+    #[derive(Debug, Default)]
+    pub(crate) struct FakeNewerCopyWatch {
+        newer: AtomicBool,
+        looks: AtomicU32,
+    }
+
+    impl FakeNewerCopyWatch {
+        pub(crate) fn announce_a_newer_copy(&self) {
+            self.newer.store(true, Ordering::Relaxed);
+        }
+
+        pub(crate) fn looks(&self) -> u32 {
+            self.looks.load(Ordering::Relaxed)
+        }
+    }
+
+    impl NewerCopyWatch for FakeNewerCopyWatch {
+        fn has_newer_copy(&self) -> bool {
+            self.looks.fetch_add(1, Ordering::Relaxed);
+            self.newer.swap(false, Ordering::Relaxed)
+        }
+    }
+
+    impl VaultSync for ReadOnlyFakeAccount {
+        fn last_sync(&self) -> Option<u64> {
+            self.account.last_sync()
+        }
+
+        fn start_sync(&mut self) -> Result<VaultFetch, SyncError> {
+            self.account.start_sync()
+        }
+
+        fn finish_sync(&mut self, fetched: FetchedVault) -> Result<Vec<VaultWarning>, SyncError> {
+            self.account.finish_sync(fetched)
+        }
+
+        fn newer_copy_watch(&self) -> Option<Arc<dyn NewerCopyWatch>> {
+            self.watch.clone().map(|watch| watch as Arc<dyn NewerCopyWatch>)
+        }
+    }
 
     impl VaultAccount for ReadOnlyFakeAccount {
         fn state(&self) -> VaultState {
-            self.0.state()
+            self.account.state()
         }
 
         fn ssh_keys(&self) -> Vec<VaultSshKey> {
-            self.0.ssh_keys()
+            self.account.ssh_keys()
         }
 
         fn unlock(&mut self, password: &str) -> Result<Vec<VaultWarning>, VaultError> {
-            self.0.unlock(password)
+            self.account.unlock(password)
         }
 
         fn verify_password(&self, password: &str) -> Result<(), VaultError> {
-            self.0.verify_password(password)
+            self.account.verify_password(password)
         }
 
         fn lock(&mut self) {
-            self.0.lock();
+            self.account.lock();
         }
 
         fn ssh_private_key(&self, item_id: &str) -> Result<SecretBytes, VaultError> {
-            self.0.ssh_private_key(item_id)
+            self.account.ssh_private_key(item_id)
         }
 
         fn items(&self) -> Result<Vec<VaultItem>, VaultError> {
-            self.0.items()
+            self.account.items()
         }
 
         fn trashed_items(&self) -> Result<Vec<VaultItem>, VaultError> {
-            self.0.trashed_items()
+            self.account.trashed_items()
         }
 
         fn trashed_ssh_key(&self, item_id: &str) -> Result<Option<VaultSshKey>, VaultError> {
-            self.0.trashed_ssh_key(item_id)
+            self.account.trashed_ssh_key(item_id)
         }
 
         fn reveal(
@@ -4124,13 +4218,17 @@ pub(crate) mod tests {
             field: SecretField,
             unix_seconds: u64,
         ) -> Result<Option<RevealedSecret>, VaultError> {
-            self.0.reveal(item_id, field, unix_seconds)
+            self.account.reveal(item_id, field, unix_seconds)
+        }
+
+        fn sync_capability(&mut self) -> Option<&mut dyn VaultSync> {
+            self.watch.is_some().then_some(self as &mut dyn VaultSync)
         }
     }
 
     fn read_only_service() -> Arc<VaultService> {
         let (changed, _changes) = mpsc::channel();
-        VaultService::new(Box::new(ReadOnlyFakeAccount(FakeVaultAccount::locked())), changed)
+        VaultService::new(Box::new(ReadOnlyFakeAccount::new(FakeVaultAccount::locked())), changed)
     }
 
     #[test]
@@ -4147,6 +4245,31 @@ pub(crate) mod tests {
         kept.take(vec![weak.clone()]);
         kept.locked();
         assert_eq!(kept.list(), [weak]);
+    }
+
+    #[test]
+    fn a_source_that_is_watched_syncs_by_itself_and_offers_no_sync() {
+        let watch = Arc::new(FakeNewerCopyWatch::default());
+        let account = FakeVaultAccount::locked();
+        let server = account.server();
+        let (changed, _changes) = mpsc::channel();
+        let service = VaultService::new(
+            Box::new(ReadOnlyFakeAccount::new(account).watched_by(&watch)),
+            changed,
+        );
+
+        assert!(!service.capabilities().sync, "(capabilities): expected no sync to ask for");
+        let held = service.newer_copy_watch().expect("the watch of the account");
+        assert!(!held.has_newer_copy());
+        watch.announce_a_newer_copy();
+        assert!(held.has_newer_copy());
+        assert!(!held.has_newer_copy(), "(watch): expected one change reported once");
+
+        // The sync itself is the account's, as for any source.
+        service.prove_password(MASTER_PASSWORD).unwrap();
+        service.sync().unwrap();
+        assert_eq!(server.fetches(), 1);
+        assert!(read_only_service().newer_copy_watch().is_none());
     }
 
     #[test]

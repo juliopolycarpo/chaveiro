@@ -20,12 +20,17 @@ const CREDENTIAL_INFIX: &str = "-quick-unlock-";
 /// Hex digits a derived namespace has after `chaveiro-`.
 const DERIVED_NAMESPACE_DIGITS: usize = 16;
 
+/// Hex digits of an account id: the only id the daemon makes (`chaveiro-vault`'s
+/// `credential_id`).
+const ACCOUNT_ID_DIGITS: usize = 16;
+
 /// What the command line and the window say on a system without quick unlock.
 pub const NOT_SUPPORTED: &str = "not supported on this system yet";
 
 /// The name of the system credential of the account whose id is `account_id`, in
 /// `namespace` (`chaveiro_platform::credentials::namespace`): `chaveiro-quick-unlock-<id>`
 /// for an install with no overrides, `chaveiro-<16 hex>-quick-unlock-<id>` for a sandbox.
+/// The id is 16 lowercase hex digits.
 #[must_use]
 pub fn credential_name(namespace: &str, account_id: &str) -> String {
     format!("{namespace}{CREDENTIAL_INFIX}{account_id}")
@@ -40,15 +45,18 @@ pub fn is_credential_name(name: &str) -> bool {
     let Some(after_app) = name.strip_prefix(LEGACY_NAMESPACE) else { return false };
     let after_namespace = after_app
         .strip_prefix('-')
-        .filter(|digits| {
-            digits.get(..DERIVED_NAMESPACE_DIGITS).is_some_and(|hex| {
-                hex.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-            })
-        })
+        .filter(|digits| digits.get(..DERIVED_NAMESPACE_DIGITS).is_some_and(is_lower_hex))
         .and_then(|digits| digits.get(DERIVED_NAMESPACE_DIGITS..))
         .filter(|rest| rest.starts_with(CREDENTIAL_INFIX))
         .unwrap_or(after_app);
-    after_namespace.strip_prefix(CREDENTIAL_INFIX).is_some_and(|id| !id.is_empty())
+    after_namespace
+        .strip_prefix(CREDENTIAL_INFIX)
+        .is_some_and(|id| id.len() == ACCOUNT_ID_DIGITS && is_lower_hex(id))
+}
+
+/// Whether `text` is lowercase hex digits only.
+fn is_lower_hex(text: &str) -> bool {
+    text.bytes().all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
 }
 
 /// `max_age` in words: `14 days`, `1 day`, `12 hours`, `90 minutes`. Rounded down to the
@@ -120,11 +128,10 @@ mod tests {
     fn the_dialog_accepts_the_names_of_both_kinds_of_namespace() {
         for namespace in [LEGACY_NAMESPACE, "chaveiro-0123456789abcdef"] {
             let name = credential_name(namespace, "1f2e3d4c5b6a7980");
-            assert!(is_credential_name(&name), "(name {name}): expected accepted");
-        }
-        // The names tests and request fixtures use.
-        for name in ["chaveiro-quick-unlock-example", "chaveiro-quick-unlock-a"] {
-            assert!(is_credential_name(name), "(name {name}): expected accepted");
+            assert!(
+                is_credential_name(&name),
+                "(is_credential_name {name:?}): expected true | received: false"
+            );
         }
     }
 
@@ -135,17 +142,30 @@ mod tests {
             "chaveiro",
             "chaveiro-quick-unlock-",
             "chaveiro-0123456789abcdef-quick-unlock-",
-            // Not 16 hex digits.
-            "chaveiro-0123456789abcde-quick-unlock-a",
-            "chaveiro-0123456789abcdeg-quick-unlock-a",
-            "chaveiro-0123456789ABCDEF-quick-unlock-a",
-            "chaveiro-sandbox-quick-unlock-a",
-            "chaveiro-0123456789abcdef0-quick-unlock-a",
-            "other-quick-unlock-a",
-            "mybank-0123456789abcdef-quick-unlock-a",
-            "chaveiro-0123456789abcdef-signing-a",
+            // The id is the 16 lowercase hex digits the daemon makes, nothing else.
+            "chaveiro-quick-unlock-example",
+            "chaveiro-quick-unlock-a",
+            "chaveiro-quick-unlock-1f2e3d4c5b6a798",
+            "chaveiro-quick-unlock-1f2e3d4c5b6a79800",
+            "chaveiro-quick-unlock-1F2E3D4C5B6A7980",
+            "chaveiro-quick-unlock-1f2e3d4c5b6a798g",
+            "chaveiro-quick-unlock-1f2e3d4c5b6a7980-x",
+            "chaveiro-0123456789abcdef-quick-unlock-a",
+            // The namespace is not 16 lowercase hex digits.
+            "chaveiro-0123456789abcde-quick-unlock-1f2e3d4c5b6a7980",
+            "chaveiro-0123456789abcdeg-quick-unlock-1f2e3d4c5b6a7980",
+            "chaveiro-0123456789ABCDEF-quick-unlock-1f2e3d4c5b6a7980",
+            "chaveiro-sandbox-quick-unlock-1f2e3d4c5b6a7980",
+            "chaveiro-0123456789abcdef0-quick-unlock-1f2e3d4c5b6a7980",
+            // Not chaveiro's.
+            "other-quick-unlock-1f2e3d4c5b6a7980",
+            "mybank-0123456789abcdef-quick-unlock-1f2e3d4c5b6a7980",
+            "chaveiro-0123456789abcdef-signing-1f2e3d4c5b6a7980",
         ] {
-            assert!(!is_credential_name(name), "(name {name:?}): expected refused");
+            assert!(
+                !is_credential_name(name),
+                "(is_credential_name {name:?}): expected false | received: true"
+            );
         }
     }
 

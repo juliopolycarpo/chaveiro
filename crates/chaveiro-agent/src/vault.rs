@@ -1095,37 +1095,41 @@ impl VaultCapabilities {
 }
 
 /// The warnings that hold for the account, out of what its logins, unlocks and syncs
-/// reported. A weak key derivation is reported by each of them, so the latest report is
-/// the truth about it. A change of key derivation is reported once, by the sync or login
-/// that took it, so it is kept until the vault is next locked: by then the user has had
-/// the unlocked session to see it.
+/// reported. Weak key derivation settings are reported by each of them, so the latest
+/// report is the truth about them. A change of key derivation is reported once, by the
+/// sync, login or unlock that met it, so it is kept until the vault is next locked: by
+/// then the user has had the unlocked session to see it.
 #[derive(Debug, Default)]
 struct KeptWarnings {
-    below_recommended: Option<VaultWarning>,
-    kdf_changed: bool,
+    /// What the latest report said holds.
+    standing: Vec<VaultWarning>,
+    /// What some report since the last lock said happened.
+    until_locked: Vec<VaultWarning>,
 }
 
 impl KeptWarnings {
     /// Takes in what one login, unlock or sync reported.
     fn take(&mut self, reported: Vec<VaultWarning>) {
-        self.below_recommended = None;
+        self.standing.clear();
         for warning in reported {
-            match warning {
-                VaultWarning::KdfChanged => self.kdf_changed = true,
-                other => self.below_recommended = Some(other),
+            let happened =
+                matches!(warning, VaultWarning::KdfChanged | VaultWarning::KdfWeakened { .. });
+            if !happened {
+                self.standing.push(warning);
+            } else if !self.until_locked.contains(&warning) {
+                self.until_locked.push(warning);
             }
         }
     }
 
-    /// Drops what has been seen: the change notice. A weak key derivation still holds.
-    const fn locked(&mut self) {
-        self.kdf_changed = false;
+    /// Drops what has been seen: the change notices. Weak settings still hold.
+    fn locked(&mut self) {
+        self.until_locked.clear();
     }
 
-    /// The warnings, the one that lasts first.
+    /// The warnings, the ones that last first.
     fn list(&self) -> Vec<VaultWarning> {
-        let changed = self.kdf_changed.then_some(VaultWarning::KdfChanged);
-        self.below_recommended.iter().cloned().chain(changed).collect()
+        self.standing.iter().chain(&self.until_locked).cloned().collect()
     }
 }
 
@@ -4127,6 +4131,22 @@ pub(crate) mod tests {
     fn read_only_service() -> Arc<VaultService> {
         let (changed, _changes) = mpsc::channel();
         VaultService::new(Box::new(ReadOnlyFakeAccount(FakeVaultAccount::locked())), changed)
+    }
+
+    #[test]
+    fn warnings_that_hold_follow_the_latest_report_and_notices_last_until_a_lock() {
+        let weak = VaultWarning::KdfWeak { settings: "AES-KDF with 60000 rounds".into() };
+        let weakened = VaultWarning::KdfWeakened { before: "a".into(), now: "b".into() };
+        let mut kept = KeptWarnings::default();
+        kept.take(vec![weak.clone(), weakened.clone(), VaultWarning::KdfChanged]);
+        assert_eq!(kept.list(), [weak.clone(), weakened.clone(), VaultWarning::KdfChanged]);
+        // A report that repeats a notice does not double it; one without the weakness
+        // says the weakness is gone.
+        kept.take(vec![VaultWarning::KdfChanged]);
+        assert_eq!(kept.list(), [weakened, VaultWarning::KdfChanged]);
+        kept.take(vec![weak.clone()]);
+        kept.locked();
+        assert_eq!(kept.list(), [weak]);
     }
 
     #[test]

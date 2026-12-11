@@ -894,6 +894,20 @@ pub enum VaultWarning {
     /// The server's key derivation settings changed and this device took them. Reported
     /// until the vault is next locked or logged out.
     KdfChanged,
+    /// A database file derives its key with settings weaker than recommended. It holds
+    /// until they are raised with the client that writes the file.
+    KdfWeak {
+        /// The settings in words, such as `AES-KDF with 60000 rounds`.
+        settings: String,
+    },
+    /// A database file derives its key with weaker settings than when this device last
+    /// opened it. Reported until the vault is next locked.
+    KdfWeakened {
+        /// The settings this device saw before, in words.
+        before: String,
+        /// The settings the file has now, in words.
+        now: String,
+    },
     /// A warning from a newer daemon.
     #[serde(other)]
     Other,
@@ -910,6 +924,16 @@ impl fmt::Display for VaultWarning {
             ),
             Self::KdfChanged => f.write_str(
                 "the server's key derivation settings changed, and this device now uses them",
+            ),
+            Self::KdfWeak { settings } => write!(
+                f,
+                "the database's key is derived with {settings}, weaker than recommended; raise \
+                 it in the database's security settings with your KeePass client"
+            ),
+            Self::KdfWeakened { before, now } => write!(
+                f,
+                "the database's key derivation went from {before} to {now}, which is weaker; \
+                 if you did not change it, someone else wrote the file"
             ),
             Self::Other => f.write_str("a warning this version of chaveiro does not know"),
         }
@@ -4013,6 +4037,32 @@ mod tests {
         assert_eq!(
             VaultKind::Other.to_string(),
             "of a kind this version of chaveiro does not know"
+        );
+    }
+
+    #[test]
+    fn the_warnings_of_a_database_file_name_its_settings() {
+        let weak = VaultWarning::KdfWeak { settings: "AES-KDF with 60000 rounds".into() };
+        assert_eq!(
+            serde_json::to_string(&weak).unwrap(),
+            "{\"warning\":\"kdf-weak\",\"settings\":\"AES-KDF with 60000 rounds\"}"
+        );
+        assert_eq!(
+            weak.to_string(),
+            "the database's key is derived with AES-KDF with 60000 rounds, weaker than \
+             recommended; raise it in the database's security settings with your KeePass client"
+        );
+        let weakened = VaultWarning::KdfWeakened {
+            before: "Argon2d with 20 iterations, 64 MiB and parallelism 2".into(),
+            now: "AES-KDF with 60000 rounds".into(),
+        };
+        let line = serde_json::to_string(&weakened).unwrap();
+        assert_eq!(serde_json::from_str::<VaultWarning>(&line).unwrap(), weakened);
+        assert_eq!(
+            weakened.to_string(),
+            "the database's key derivation went from Argon2d with 20 iterations, 64 MiB and \
+             parallelism 2 to AES-KDF with 60000 rounds, which is weaker; if you did not change \
+             it, someone else wrote the file"
         );
     }
 

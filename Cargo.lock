@@ -827,6 +827,7 @@ dependencies = [
 name = "chaveiro"
 version = "0.1.0"
 dependencies = [
+ "chaveiro-clipboard",
  "chaveiro-core",
  "chaveiro-passgen",
  "chaveiro-platform",
@@ -863,6 +864,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "chaveiro-clipboard"
+version = "0.1.0"
+dependencies = [
+ "arboard",
+ "windows-sys 0.101.0",
+ "zeroize",
+]
+
+[[package]]
 name = "chaveiro-core"
 version = "0.1.0"
 dependencies = [
@@ -877,7 +887,7 @@ dependencies = [
 name = "chaveiro-gui"
 version = "0.1.0"
 dependencies = [
- "arboard",
+ "chaveiro-clipboard",
  "chaveiro-core",
  "chaveiro-gui",
  "chaveiro-passgen",
@@ -889,7 +899,6 @@ dependencies = [
  "serde_json",
  "slint",
  "slint-build",
- "windows-sys 0.101.0",
  "zbus",
  "zeroize",
 ]

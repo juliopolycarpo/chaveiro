@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-//! Copying values, and taking secrets back off the clipboard.
+//! Copying values, and taking secrets back off the clipboard. The password manager window
+//! and `chaveiro vault get --copy` use it, so a secret copied from either carries the same
+//! hints and leaves the clipboard the same way.
 //!
 //! Slint offers no clipboard to an application: only its text fields copy and paste, with
 //! no way to mark a value as sensitive. [`SystemClipboard`] uses `arboard`, which Slint's
@@ -14,15 +16,15 @@
 //! - **Linux**: X11, which Wayland desktops also serve through XWayland. A secret carries
 //!   `x-kde-passwordManagerHint`, which KDE's Klipper and other history managers honour.
 //!   Whether the clipboard still holds it is told by comparing a keyed hash of the text.
-//!   The clipboard on X11 lives in the process that copied: it is gone when the window's
-//!   process ends, unless a clipboard manager takes it over first. Clearing writes an empty
+//!   The clipboard on X11 lives in the process that copied: it is gone when that process
+//!   ends, unless a clipboard manager takes it over first. Clearing writes an empty
 //!   text instead of giving the selection up: under WSLg, Weston takes a selection nobody
 //!   owns and offers the Windows clipboard's copy of the secret again, so giving it up
 //!   clears nothing, on either side.
 //!
 //! [`ClipboardWatch`] keeps the bookkeeping: what was copied, when it has to go, and whether
 //! it is still there to be taken away. Time is passed in, so tests run on a made-up clock.
-//! After clearing it checks that the secret is gone, so the window never reports a clear
+//! After clearing it checks that the secret is gone, so a program never reports a clear
 //! that did not happen.
 
 use std::hash::{BuildHasher, RandomState};
@@ -50,7 +52,7 @@ pub struct ClipboardMark {
 /// What a look at the clipboard found.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Holding {
-    /// The copy the window made.
+    /// The copy this program made.
     Ours,
     /// Something else, or nothing: not the secret.
     Other,
@@ -59,8 +61,19 @@ pub enum Holding {
     Unreadable,
 }
 
-/// A clipboard the window can copy to.
+/// A clipboard a program can copy to.
 pub trait SecretClipboard {
+    /// Whether the clipboard can be reached at all, checked before a secret is taken out
+    /// of the vault to be copied: a clipboard that opens only on the first copy would say
+    /// it cannot after the secret was released.
+    ///
+    /// # Errors
+    ///
+    /// The clipboard could not be opened; the message says why.
+    fn ready(&mut self) -> Result<(), String> {
+        Ok(())
+    }
+
     /// Puts `text` on the clipboard. `sensitive` asks the system to keep it out of
     /// clipboard history and synchronisation.
     ///
@@ -81,7 +94,7 @@ pub trait SecretClipboard {
     fn clear(&mut self) -> Result<(), String>;
 }
 
-/// The system clipboard. It is opened on the first copy: a window that copies nothing
+/// The system clipboard. It is opened on the first copy: a program that copies nothing
 /// never connects to it.
 pub struct SystemClipboard {
     clipboard: Option<arboard::Clipboard>,
@@ -146,6 +159,10 @@ fn put_sensitive(clipboard: &mut arboard::Clipboard, text: &str) -> Result<(), a
 }
 
 impl SecretClipboard for SystemClipboard {
+    fn ready(&mut self) -> Result<(), String> {
+        self.open().map(|_| ())
+    }
+
     fn put(&mut self, text: &str, sensitive: bool) -> Result<ClipboardMark, String> {
         let digest = self.digest(text);
         let clipboard = self.open()?;
@@ -217,7 +234,7 @@ pub enum ClearOutcome {
 /// without the answer.
 const READ_ATTEMPTS: u32 = 3;
 
-/// The pause between two reads. The reads run on the window's thread, so the whole wait
+/// The pause between two reads. The reads run on the caller's thread, so the whole wait
 /// stays under `READ_ATTEMPTS - 1` of these.
 const READ_PAUSE: Duration = Duration::from_millis(20);
 
@@ -285,7 +302,7 @@ impl ClipboardWatch {
     }
 
     /// Clears the clipboard now if it still holds the secret, whatever the time: the
-    /// window is going away. [`ClearOutcome::NotYet`] when there is nothing to clear.
+    /// program is going away. [`ClearOutcome::NotYet`] when there is nothing to clear.
     ///
     /// A clipboard that cannot be read, even after a few tries, is cleared anyway: the
     /// secret may well be on it, and leaving it there is worse than emptying a copy that
@@ -316,32 +333,32 @@ impl ClipboardWatch {
 
 /// A clipboard in memory, for tests: it keeps its text and counts changes the way the
 /// Windows clipboard does.
-#[cfg(test)]
+#[cfg(any(test, feature = "fake"))]
 #[derive(Debug, Default)]
-pub(crate) struct FakeClipboard {
+pub struct FakeClipboard {
     /// What it holds.
-    pub(crate) text: Option<String>,
+    pub text: Option<String>,
     /// Whether the last copy asked to be kept out of history.
-    pub(crate) sensitive: bool,
+    pub sensitive: bool,
     /// Bumped by every change.
-    pub(crate) sequence: u32,
+    pub sequence: u32,
     /// The error the next copy fails with.
-    pub(crate) fail_next: Option<String>,
+    pub fail_next: Option<String>,
     /// How many reads from now fail as unreadable, before they work.
-    pub(crate) unreadable_reads: u32,
+    pub unreadable_reads: u32,
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "fake"))]
 impl FakeClipboard {
     /// Another program copies `text`.
-    pub(crate) fn copied_elsewhere(&mut self, text: &str) {
+    pub fn copied_elsewhere(&mut self, text: &str) {
         self.text = Some(text.to_owned());
         self.sensitive = false;
         self.sequence += 1;
     }
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "fake"))]
 impl SecretClipboard for FakeClipboard {
     fn put(&mut self, text: &str, sensitive: bool) -> Result<ClipboardMark, String> {
         if let Some(message) = self.fail_next.take() {
@@ -553,6 +570,11 @@ mod tests {
             "(reads): expected {READ_ATTEMPTS} per look"
         );
         assert!(took < Duration::from_secs(1), "(reads): expected under 1 s | received: {took:?}");
+    }
+
+    #[test]
+    fn a_clipboard_is_ready_unless_it_says_otherwise() {
+        assert_eq!(FakeClipboard::default().ready(), Ok(()));
     }
 
     #[test]

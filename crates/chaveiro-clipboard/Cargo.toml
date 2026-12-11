@@ -1,0 +1,25 @@
+[package]
+name = "chaveiro-clipboard"
+description = "Copying a secret to the system clipboard with the sensitive-content hints, and taking it back off"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+# Slint's winit backend links it on every desktop system too, so the window adds no crate.
+arboard = { workspace = true }
+zeroize = { workspace = true }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true, features = ["Win32_System_DataExchange"] }
+
+[features]
+# `FakeClipboard`, a clipboard in memory, for the tests of the programs that copy. Their
+# tests turn it on; no program does.
+fake = []
+
+[lints]
+workspace = true

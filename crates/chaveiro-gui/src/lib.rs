@@ -25,7 +25,6 @@
 //! - [`activity`]: the audit records, the filter and the search over them.
 //! - [`rows`]: the item list as a Slint model that filters without copying.
 //! - [`fields`]: the fields of each kind of item.
-//! - [`clipboard`]: copying, and taking secrets back off the clipboard.
 //! - [`words`]: how times, keys, policies and refusals read.
 //! - [`policy_editor`]: the editor of a key's policy.
 //! - [`login_editor`]: the form that creates and edits a login.
@@ -35,7 +34,6 @@
 pub mod activity;
 pub mod arguments;
 pub mod catalog;
-pub mod clipboard;
 pub mod custom_fields;
 pub mod daemon;
 pub mod fields;

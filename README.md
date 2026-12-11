@@ -101,7 +101,7 @@ dialog:
 
 ```sh
 chaveiro vault list git
-chaveiro vault get GitHub totp
+chaveiro vault get GitHub totp --copy
 ```
 
 or in a window, with search as you type, new and edited logins, and the SSH keys beside
@@ -217,6 +217,7 @@ leftover and safe to delete.
 | `chaveiro-ssh` | The agent logic: keys, signing, origin classification, `known_hosts`. |
 | `chaveiro-vault` | The vault client: API, cryptography, item model, account state. |
 | `chaveiro-platform` | Paths, local IPC, memory pinning, process hardening, credentials. |
+| `chaveiro-clipboard` | Copying a secret with the sensitive-content hints, and clearing it. |
 | `chaveiro-proto` | The control channel between the daemon and its clients. |
 | `chaveiro-ssh-parse`, `chaveiro-peercred`, `chaveiro-session`, `chaveiro-prompt-proto`, `chaveiro-passgen`, `chaveiro-totp` | Reusable libraries: the ssh-agent wire format, the identity of a socket peer, session lock events, the prompter contract, the password generator, TOTP codes. |
 

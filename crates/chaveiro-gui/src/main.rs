@@ -18,9 +18,9 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use chaveiro_clipboard::SystemClipboard;
 use chaveiro_gui::activity::ActivityFilter;
 use chaveiro_gui::arguments::{self, Invocation, Scheme, TrayRequest};
-use chaveiro_gui::clipboard::SystemClipboard;
 use chaveiro_gui::custom_fields::CustomFieldView;
 use chaveiro_gui::daemon::{ControlDaemon, Daemon, Withdrawal};
 use chaveiro_gui::fields::FieldLook;

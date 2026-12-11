@@ -116,7 +116,9 @@ chaveiro vault list [<search>]
                              The items of the vault, without their secrets; --trash
                              lists the trash
 chaveiro vault get <item> [<field>]
-                             Print one field of an item: password unless named
+                             Print one field of an item: password unless named. A secret
+                             goes to a pipe or a file, and to a terminal only with --show;
+                             --copy puts it on the clipboard instead
 chaveiro vault add <name>    Save a new login, or with --type a note, card or identity;
                              the agent asks you to approve it
 chaveiro vault edit <item>   Change the fields given and keep the rest
@@ -574,15 +576,22 @@ GitHub  login  ana               0b9c1a6e
 github  login  ana@work.example  7f1e2d3c
 
 $ chaveiro vault get 0b9c1a6e
+chaveiro: (vault get): expected --show to print "password" on this terminal, or --copy to put it on the clipboard | received: neither, with standard output on a terminal; piped or redirected it prints without them
+
+$ chaveiro vault get 0b9c1a6e --show
 correct horse battery staple
 
-$ chaveiro vault get GitHub totp | wl-copy
+$ chaveiro vault get 0b9c1a6e | wl-copy   # a pipe needs neither flag
+
+$ chaveiro vault get GitHub totp --copy
 chaveiro: (vault item "GitHub"): expected one item | received: 2 of them; name one by its id:
   GitHub  ana  0b9c1a6e-5f43-4d0a-9c1e-2a7f3b8d4e10
   github  ana@work.example  7f1e2d3c-91aa-4c55-8e0f-62d1c0b7a3f4
 
-$ chaveiro vault get 0b9c1a6e totp | wl-copy
+$ chaveiro vault get 0b9c1a6e totp --copy
 The code is good for 17 more seconds.
+Copied the totp of GitHub. It leaves the clipboard in 30 s: this command waits until then, and Ctrl+C takes it off now.
+Cleared the clipboard.
 ```
 
 `chaveiro vault get <item> [<field>]` prints one field and a newline on standard output,
@@ -616,6 +625,49 @@ The private key of an SSH key item is never printed: it is used through `ssh`, u
 key's own gate. `private-key` is refused before any dialog opens. Each `vault get` is one
 entry of the audit log, printed or not, and one that printed counts as a use of the vault
 for [`lock_after`](configuration.md#vault).
+
+A secret printed on a terminal stays in its scrollback and in whatever records the session,
+so with standard output on a terminal `vault get` asks for `--show` before it prints one,
+and refuses with status 2 without it, before the agent is asked anything: no dialog opens
+and nothing is logged as read. `--show` also covers `--json`, which holds the value. The
+fields that are not secret, and any output that is piped or redirected, print as before.
+The check goes by the field's name, so a custom field called `username` on an item that has
+no user name counts as plain.
+
+##### Copying to the clipboard
+
+`--copy` puts the field on the clipboard instead of printing it, with the formats the
+[window](window.md#the-clipboard) uses and the same time: the secret leaves the clipboard
+after [`clipboard_clear`](configuration.md#vault) (30 seconds unless the configuration
+says otherwise), unless something else was copied since. It takes neither `--show` nor
+`--json`, and prints nothing on standard output. A field that is not secret is copied as it
+is and stays.
+
+The command is the one that clears the clipboard, so after a secret is copied it **stays
+running until the time is up**, says so on standard error, takes the secret off and ends.
+Ctrl+C, a closed terminal or `kill` take it off at once and end it with status 130. Put
+`&` after the command to get the shell back. That holds the same on every system. What
+differs is what the system does with the copy:
+
+- **Windows.** The copy carries the formats that keep it out of clipboard history (`Win+V`),
+  cloud clipboard sync and clipboard monitors that honour them. Whether the clipboard still
+  holds the secret is told by the system's sequence number.
+- **Linux.** The copy goes through X11, or XWayland under Wayland, and carries the hint
+  `x-kde-passwordManagerHint`, which KDE's Klipper honours; other clipboard managers may
+  keep it. An X11 selection lives in the process that owns it, so it is served only while
+  the command runs. A command that ends or is killed leaves a clipboard manager, if there
+  is one, with whatever it took; without one nothing is left.
+- **WSL.** As for the window: WSLg mirrors the copy to the Windows clipboard without the
+  hints, so it can land in `Win+V` history, and it clears there too. See
+  [the window's notes](window.md#the-clipboard).
+- **macOS.** The clipboard has no such hints here; the secret is copied as plain text and
+  cleared the same way.
+
+A command that is killed without a chance to clean up (`kill -9`, `taskkill /f`, a power
+cut) clears nothing: on Windows and WSL the secret stays on the clipboard until something
+else is copied, on X11 it goes with the process. Without a clipboard to copy to (no
+display), the command stops before it asks the agent for the field, so nothing is released
+that has nowhere to go.
 
 #### Writing items
 
@@ -842,9 +894,9 @@ agent is not the one beside it. These commands work whether or not the agent run
 | --- | --- |
 | 0 | Done. `stop` is 0 when the agent is not running too: it is stopped, as asked, and says "The agent is not running." |
 | 1 | The agent answered with an error, did not answer in time, or the answer could not be printed. A field `vault get` was refused leaves standard output empty. A question nobody could answer, with no dialog and no terminal, is this status too. `reload` is 1 when it loaded the file but problems remain; the report is on standard output. |
-| 2 | The command line was not understood. |
+| 2 | The command line was not understood, or `vault get` would print a secret on a terminal without `--show` or `--copy`. |
 | 3 | The agent is not running (every command but `stop`, and the ones that need no agent). |
-| 130 | Ended by Ctrl+C, or by another request to end, during a command that may ask in the terminal. |
+| 130 | Ended by Ctrl+C, or by another request to end, during a command that may ask in the terminal, or while `vault get --copy` waited to clear the clipboard. |
 
 ## The audit log
 

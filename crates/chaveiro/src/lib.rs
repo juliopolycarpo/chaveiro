@@ -5,7 +5,10 @@
 //! - [`api_key_input`]: reading a personal API key, never from the command line.
 //! - [`autostart`]: starting the agent at login, which needs no daemon.
 //! - [`cli`]: the command line.
+//! - [`copy`]: `vault get --copy`, a field on the clipboard and off it again.
 //! - [`force_stop`]: `stop --force`, which ends an agent that does not answer.
+//! - [`hardening`]: keeping the memory of a command that handles a secret out of dumps and
+//!   swap.
 //! - [`offers`]: what the vault's source can do, from its status.
 //! - [`password_input`]: reading the password of a login to write, never from the command
 //!   line.
@@ -18,7 +21,9 @@
 pub mod api_key_input;
 pub mod autostart;
 pub mod cli;
+pub mod copy;
 pub mod force_stop;
+pub mod hardening;
 pub mod offers;
 pub mod password_input;
 pub mod quick_unlock_input;

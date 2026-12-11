@@ -10,7 +10,8 @@ publish = false
 build = "build.rs"
 
 [dependencies]
-arboard = { workspace = true }
+# Copying a secret and taking it back off the clipboard.
+chaveiro-clipboard = { workspace = true }
 # The policy editor checks a draft with the agent's own parsers and loosening rules.
 chaveiro-core = { workspace = true }
 # The fixtures generate passwords with the agent's own generator, from the system's RNG.
@@ -33,9 +34,6 @@ zeroize = { workspace = true }
 [target.'cfg(all(unix, not(target_vendor = "apple"), not(target_os = "android")))'.dependencies]
 zbus = { workspace = true }
 
-[target.'cfg(windows)'.dependencies]
-windows-sys = { workspace = true, features = ["Win32_System_DataExchange"] }
-
 [features]
 # `--fixture`: the window on canned data, for screenshots and trying it without an agent.
 # Off by default, so release builds leave the fixture and its crates out.
@@ -45,6 +43,8 @@ fixtures = ["dep:chaveiro-passgen", "dep:getrandom", "dep:rand_core"]
 # The tests run the window and its model on the fixtures. This turns the feature on for
 # every test build, so a plain `cargo test` or `cargo nextest run` still runs them all.
 chaveiro-gui = { path = ".", features = ["fixtures"] }
+# The model's tests copy to a clipboard in memory.
+chaveiro-clipboard = { workspace = true, features = ["fake"] }
 
 [build-dependencies]
 slint-build = { workspace = true }

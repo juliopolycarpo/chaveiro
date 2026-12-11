@@ -34,6 +34,7 @@ multiple_unsafe_ops_per_block = "warn"
 
 [workspace.dependencies]
 # Workspace crates.
+chaveiro-clipboard = { path = "crates/chaveiro-clipboard", version = "0.1.0" }
 chaveiro-core = { path = "crates/chaveiro-core", version = "0.1.0" }
 chaveiro-kdbx = { path = "crates/chaveiro-kdbx", version = "0.1.0" }
 chaveiro-passgen = { path = "crates/chaveiro-passgen", version = "0.1.0" }
@@ -50,8 +51,9 @@ chaveiro-vault = { path = "crates/chaveiro-vault", version = "0.1.0" }
 # External crates. Features stay minimal; each crate turns on what it needs.
 aes = { version = "0.9.4", default-features = false }
 aes-gcm = { version = "0.11.1", default-features = false }
-# The clipboard of the password manager window. Slint's winit backend already links it on
-# every desktop system; its own clipboard API is not public.
+# The clipboard of the window and of `chaveiro vault get --copy`, through chaveiro-clipboard.
+# Slint's winit backend already links it on every desktop system; its own clipboard API is
+# not public.
 arboard = { version = "3.7.0", default-features = false }
 argon2 = { version = "0.6.0", default-features = false }
 base64 = { version = "0.23.1", default-features = false }

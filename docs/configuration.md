@@ -247,7 +247,9 @@ in the audit log with its reason: `user`, `idle`, or the event.
 
 `clipboard_clear` (`30s`) is how long a client keeps a copied secret on the clipboard. The
 agent copies nothing itself: it reports the setting in `vault-status`, and the
-[password manager window](window.md#the-clipboard) clears a copied secret after that long.
+[password manager window](window.md#the-clipboard) and
+[`chaveiro vault get --copy`](command-line.md#copying-to-the-clipboard) clear a copied
+secret after that long.
 
 ### A KeePass database
 

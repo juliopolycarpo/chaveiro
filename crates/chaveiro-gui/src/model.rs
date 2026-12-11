@@ -23,7 +23,6 @@ use chaveiro_proto::{
 
 use crate::activity::{ActivityFilter, ActivityLog};
 use crate::catalog::{Catalog, FolderFilter};
-use crate::clipboard::{CLEAR_AFTER, ClearOutcome, ClipboardWatch, SecretClipboard};
 use crate::custom_fields::CustomEdit;
 use crate::daemon::DaemonError;
 use crate::fields::{FieldLook, FieldSource, FieldSpec, fields_of, item_type_words};
@@ -38,6 +37,7 @@ use crate::view::{
 };
 use crate::words::{self, WriteKind};
 use crate::worker::{Event, FieldPurpose, ItemWrite, Job};
+use chaveiro_clipboard::{CLEAR_AFTER, ClearOutcome, ClipboardWatch, SecretClipboard};
 
 /// How long a revealed secret stays visible.
 pub const REVEAL_FOR: Duration = Duration::from_secs(20);

@@ -7,7 +7,6 @@ use std::rc::Rc;
 use chaveiro_proto::{ControlError, ErrorCode, PasswordRules, Request, VaultItemType};
 
 use super::*;
-use crate::clipboard::{ClipboardMark, FakeClipboard, Holding};
 use crate::custom_fields::CustomEdit;
 use crate::daemon::Daemon;
 use crate::fixture::{FixtureDaemon, Scenario};
@@ -15,6 +14,7 @@ use crate::login_editor::LoginEdit;
 use crate::view::{ActivityScreen, WritesView};
 use crate::worker::ItemWrite;
 use crate::worker::poll_once;
+use chaveiro_clipboard::{ClipboardMark, FakeClipboard, Holding};
 
 mod quick_unlock;
 mod read_only;

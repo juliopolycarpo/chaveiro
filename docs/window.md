@@ -393,7 +393,8 @@ moment is read again, up to three times within about 40 ms. If it still cannot b
 window clears it anyway, since the secret may be on it, and says so only when it could not
 read the clipboard afterwards either: "Cleared the clipboard but could not confirm it".
 User names, websites, public keys and
-fingerprints are not secrets and stay.
+fingerprints are not secrets and stay. [`chaveiro vault get --copy`](command-line.md#copying-to-the-clipboard)
+copies the same way and clears after the same time, and the notes below hold for it too.
 
 - **Windows.** A secret is copied with the formats that keep it out of clipboard history
   (`Win+V`), out of cloud clipboard sync, and out of clipboard monitors that honour

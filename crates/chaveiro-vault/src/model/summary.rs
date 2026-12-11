@@ -198,6 +198,10 @@ pub struct SshKeySummary {
     pub policy: KeyPolicy,
     /// The `chaveiro.*` fields as stored (name, value), for display.
     pub policy_fields: Vec<(String, String)>,
+    /// The SSH certificate line from the `chaveiro.certificate` custom field, when the item
+    /// has one. As stored: not parsed or checked here. The first such field counts; a second
+    /// one adds a warning.
+    pub certificate: Option<String>,
     /// The item belongs to an organization. Anyone with the organization key can write its
     /// fields, so they can only make [`Self::policy`] stricter than the default, never
     /// looser. A UI should show where the key comes from.

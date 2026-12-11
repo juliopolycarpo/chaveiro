@@ -22,6 +22,7 @@ use chaveiro_core::secret::SecretBytes;
 use chaveiro_prompt_proto as proto;
 pub use chaveiro_proto::VaultWarning;
 use chaveiro_ssh::agent::KeyEntry;
+use chaveiro_ssh::certificate::{CertificateReading, CertificateSource};
 use chaveiro_ssh::key::{
     KeySource, PublicKeyInfo, QuickUnlockOffer, QuickUnlockRefusal, StartedQuickUnlock,
     UnlockError, private_key_from_openssh_text,
@@ -819,6 +820,13 @@ pub trait VaultAccount: Send {
     /// The SSH key items, empty when logged out.
     fn ssh_keys(&self) -> Vec<VaultSshKey>;
 
+    /// The certificate line of each SSH key item that has a `chaveiro.certificate` field,
+    /// by item id. Custom fields are readable only while unlocked: empty otherwise. An
+    /// account with no such field says nothing, which is the default.
+    fn ssh_key_certificates(&self) -> BTreeMap<String, String> {
+        BTreeMap::new()
+    }
+
     /// Unlocks a locked vault with the master password, without the network. Returns
     /// what the account's key derivation warrants a warning for.
     fn unlock(&mut self, password: &str) -> Result<Vec<VaultWarning>, VaultError>;
@@ -1087,6 +1095,11 @@ pub struct VaultService {
     /// the device still holds them; their keys are not served until a sync applies and
     /// says what the server holds.
     trashed: Mutex<std::collections::BTreeSet<String>>,
+    /// The certificate line of each SSH key item, by id, as the vault showed it when it was
+    /// last unlocked. A locked vault lists its keys from a cleartext index that has no
+    /// custom fields, and a key that was offered with its certificate keeps being offered
+    /// after the vault locks. A logout clears it.
+    certificates: Mutex<BTreeMap<String, String>>,
     /// Whether the master password opened or proved the account since the agent started:
     /// `quick_unlock_after_restart = false` offers quick unlock only once it did.
     password_since_start: std::sync::atomic::AtomicBool,
@@ -1132,6 +1145,7 @@ impl VaultService {
             warnings: Mutex::new(KeptWarnings::default()),
             last_used: Mutex::new(Instant::now()),
             trashed: Mutex::new(std::collections::BTreeSet::new()),
+            certificates: Mutex::new(BTreeMap::new()),
             password_since_start: std::sync::atomic::AtomicBool::new(false),
         })
     }
@@ -1350,6 +1364,21 @@ impl VaultService {
         keys
     }
 
+    /// The certificate line of each SSH key item that has one, by item id: what the vault
+    /// holds while unlocked, and what it held when it was last unlocked while it is locked.
+    /// Nothing once logged out.
+    #[must_use]
+    pub fn ssh_key_certificates(&self) -> BTreeMap<String, String> {
+        let account = self.account();
+        let mut remembered = self.certificates.lock().unwrap_or_else(PoisonError::into_inner);
+        match account.state() {
+            VaultState::Unlocked { .. } => *remembered = account.ssh_key_certificates(),
+            VaultState::LoggedOut { .. } => remembered.clear(),
+            VaultState::Locked { .. } => {}
+        }
+        remembered.clone()
+    }
+
     /// Proves the master password: unlocks a locked vault, and checks the password against
     /// an unlocked one without changing it.
     pub fn prove_password(&self, password: &str) -> Result<(), VaultError> {
@@ -1511,6 +1540,11 @@ impl VaultService {
             requests.latest_reason = Some(reason.to_owned());
             drop(requests);
             let was_unlocked = account.state().is_unlocked();
+            if was_unlocked {
+                // The last chance to read the custom fields.
+                *self.certificates.lock().unwrap_or_else(PoisonError::into_inner) =
+                    account.ssh_key_certificates();
+            }
             account.lock();
             self.kept_warnings().locked();
             was_unlocked
@@ -1651,6 +1685,7 @@ impl VaultService {
     /// Removes the account from this device, as [`VaultAccount::logout`].
     pub fn logout(&self) -> Result<(), VaultError> {
         let result = self.account().logout();
+        self.certificates.lock().unwrap_or_else(PoisonError::into_inner).clear();
         self.set_sync_problem(None);
         *self.kept_warnings() = KeptWarnings::default();
         self.announce(VaultChange::Replaced);
@@ -1936,6 +1971,7 @@ pub fn load_vault_keys(
     items.sort_by(|one, other| {
         (one.name.to_lowercase(), &one.id).cmp(&(other.name.to_lowercase(), &other.id))
     });
+    let certificates = service.ssh_key_certificates();
     let mut loaded = LoadedKeys::default();
     // Which entry of the configuration claims each item, by item id.
     let mut claimed: BTreeMap<String, &chaveiro_core::config::KeyConfig> = BTreeMap::new();
@@ -2035,8 +2071,13 @@ pub fn load_vault_keys(
                 tighten,
                 quick_unlock: quick_unlock.cloned(),
             }),
+            // Read once: every change of the vault rebuilds the keys, so a certificate
+            // renewed in the item is picked up by the sync that brings it.
+            certificate: certificates.get(&item.id).map(|line| {
+                Box::new(CertificateReading::from_openssh_line(line, &public.blob))
+                    as Box<dyn CertificateSource>
+            }),
             public,
-            certificate: None,
         });
     }
     loaded
@@ -2085,6 +2126,7 @@ pub(crate) mod tests {
     use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
     use chaveiro_core::policy::{Gate, OriginRule, Retention};
+    use chaveiro_ssh::certificate::testing::{CertificateSpec, certificate_line_for_blob};
     use chaveiro_vault::model::{CustomField, CustomValue, FieldKind, LoginUri};
 
     use super::*;
@@ -2218,6 +2260,8 @@ pub(crate) mod tests {
         /// The age limit the enrolled quick unlock ran past: the next start finds it
         /// expired and turns it off.
         quick_unlock_expired: Option<u64>,
+        /// The `chaveiro.certificate` field of items, by id.
+        certificates: BTreeMap<String, String>,
         server: Arc<FakeVaultServer>,
     }
 
@@ -2679,8 +2723,16 @@ pub(crate) mod tests {
                 logouts: 0,
                 quick_unlock_enrolled: false,
                 quick_unlock_expired: None,
+                certificates: BTreeMap::new(),
                 server: Arc::new(FakeVaultServer::default()),
             }
+        }
+
+        /// The same account with `chaveiro.certificate` field `line` on item `id`, which
+        /// is only readable while the vault is unlocked.
+        pub(crate) fn with_certificate(mut self, id: &str, line: &str) -> Self {
+            self.certificates.insert(id.into(), line.into());
+            self
         }
 
         /// The server, to change what a sync finds after the account went into a service.
@@ -2860,6 +2912,14 @@ pub(crate) mod tests {
                     ..item.key.clone()
                 })
                 .collect()
+        }
+
+        fn ssh_key_certificates(&self) -> BTreeMap<String, String> {
+            if self.logged_in && self.unlocked {
+                self.certificates.clone()
+            } else {
+                BTreeMap::new()
+            }
         }
 
         fn unlock(&mut self, password: &str) -> Result<Vec<VaultWarning>, VaultError> {
@@ -4691,6 +4751,90 @@ pub(crate) mod tests {
         let unlocked = load_vault_keys(&service, &config, &[], None);
         assert_eq!(unlocked.entries[0].policy, strict_policy());
         assert!(unlocked.entries[0].source.is_ready());
+    }
+
+    /// A certificate line for the fixture key of `FakeVaultAccount::with_key`.
+    fn fixture_key_certificate(spec: &CertificateSpec) -> String {
+        let public = PublicKeyInfo::from_openssh_line(&fixture("id_ed25519_plain.pub")).unwrap();
+        certificate_line_for_blob(&public.blob, spec)
+    }
+
+    #[test]
+    fn the_certificate_of_a_vault_key_is_offered_and_outlives_a_lock() {
+        let line = fixture_key_certificate(&CertificateSpec {
+            key_id: "deploy cert".into(),
+            ..CertificateSpec::default()
+        });
+        let (service, _changes) = service(
+            FakeVaultAccount::locked()
+                .with_key("item-1", "deploy", strict_policy())
+                .with_certificate("item-1", &line),
+        );
+        let config = config(SERVER);
+
+        // Locked since the start: the custom fields cannot be read, so there is none yet.
+        let locked = load_vault_keys(&service, &config, &[], None);
+        assert!(locked.entries[0].certificate.is_none(), "(vault never unlocked)");
+
+        service.prove_password(MASTER_PASSWORD).unwrap();
+        let unlocked = load_vault_keys(&service, &config, &[], None);
+        let reading = unlocked.entries[0].certificate.as_ref().unwrap().current();
+        assert!(
+            matches!(&reading, CertificateReading::Found(found) if found.key_id == "deploy cert"),
+            "(unlocked vault): expected the certificate | received: {reading:?}"
+        );
+
+        // The key list is rebuilt from the cleartext index at each lock: the certificate
+        // read while unlocked stays with the key.
+        assert!(service.lock("test"));
+        let relocked = load_vault_keys(&service, &config, &[], None);
+        assert_eq!(
+            relocked.entries[0].certificate.as_ref().unwrap().current(),
+            reading,
+            "(locked again)"
+        );
+    }
+
+    #[test]
+    fn a_logout_forgets_the_certificates_of_the_vault() {
+        let line = fixture_key_certificate(&CertificateSpec::default());
+        let (service, _changes) = service(
+            FakeVaultAccount::locked()
+                .with_key("item-1", "deploy", strict_policy())
+                .with_certificate("item-1", &line),
+        );
+        service.prove_password(MASTER_PASSWORD).unwrap();
+        assert_eq!(service.ssh_key_certificates().len(), 1);
+
+        service.logout().unwrap();
+
+        assert!(
+            service.ssh_key_certificates().is_empty(),
+            "(after a logout): expected no certificate"
+        );
+    }
+
+    #[test]
+    fn a_vault_certificate_for_another_key_is_kept_as_unusable_and_the_key_is_served() {
+        let other = {
+            let public = PublicKeyInfo::from_openssh_line(&fixture("id_ecdsa_p256.pub")).unwrap();
+            certificate_line_for_blob(&public.blob, &CertificateSpec::default())
+        };
+        let (service, _changes) = service(
+            FakeVaultAccount::locked()
+                .with_key("item-1", "deploy", strict_policy())
+                .with_certificate("item-1", &other),
+        );
+        service.prove_password(MASTER_PASSWORD).unwrap();
+
+        let loaded = load_vault_keys(&service, &config(SERVER), &[], None);
+
+        assert!(loaded.problems.is_empty(), "received: {:?}", loaded.problems);
+        let reading = loaded.entries[0].certificate.as_ref().unwrap().current();
+        assert!(
+            matches!(&reading, CertificateReading::Unusable(reason) if reason.contains("SHA256:")),
+            "(certificate of another key): expected Unusable | received: {reading:?}"
+        );
     }
 
     #[test]

@@ -28,6 +28,17 @@ pub(crate) fn policy_setting(name: &str) -> Option<&str> {
     prefix.eq_ignore_ascii_case(POLICY_FIELD_PREFIX).then(|| name[prefix.len()..].trim())
 }
 
+/// The `chaveiro.*` field that holds the item's SSH certificate line instead of a policy
+/// setting, as `chaveiro.certificate`. It is read apart from the policy, so it neither
+/// counts as an unknown setting nor changes the policy.
+const CERTIFICATE_SETTING: &str = "certificate";
+
+/// Whether `setting`, the part of a field name that [`policy_setting`] returns, is the
+/// certificate field.
+pub(crate) fn is_certificate_setting(setting: &str) -> bool {
+    setting.eq_ignore_ascii_case(CERTIFICATE_SETTING)
+}
+
 /// Longest fixed retention a synced field may set. Longer durations parse (up to
 /// `u64::MAX` seconds) but mean nothing a user wants, and one large enough cannot be added
 /// to a clock reading; they become this cap. `session` is not a duration and stays allowed.
@@ -104,6 +115,9 @@ pub(crate) fn policy_from_fields(
         let Some(setting) = policy_setting(name) else {
             continue;
         };
+        if is_certificate_setting(setting) {
+            continue;
+        }
         if let Some(known) = SETTINGS.iter().find(|known| known.eq_ignore_ascii_case(setting)) {
             values.entry(*known).or_default().push(value.trim());
         } else {
@@ -430,6 +444,26 @@ mod tests {
                 )]
             );
         }
+    }
+
+    /// The certificate field sits among the `chaveiro.*` fields and is not a setting: it
+    /// must not turn the policy strict as a misspelled setting does.
+    #[test]
+    fn the_certificate_field_is_not_a_policy_setting_and_does_not_tighten_the_policy() {
+        for name in ["chaveiro.certificate", " Chaveiro.Certificate ", "CHAVEIRO.CERTIFICATE"] {
+            let (policy, warnings) = policy_from_fields(
+                &fields(&[
+                    (name, "ssh-ed25519-cert-v01@openssh.com AAAA"),
+                    ("chaveiro.gate", "none"),
+                ]),
+                false,
+            );
+            assert_eq!(policy.gate, Gate::None, "field {name:?}");
+            assert!(warnings.is_empty(), "field {name:?}: {warnings:?}");
+            assert!(is_certificate_setting(policy_setting(name).unwrap()), "field {name:?}");
+        }
+        assert!(!is_certificate_setting("certificates"), "(a longer name)");
+        assert!(!is_certificate_setting("gate"), "(another setting)");
     }
 
     #[test]

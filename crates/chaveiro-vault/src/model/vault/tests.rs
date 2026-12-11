@@ -521,6 +521,53 @@ fn ssh_policy_comes_from_custom_fields_with_warnings_for_bad_values() {
     assert_eq!(vault.reveal("ssh", SecretField::SshPrivateKey).unwrap().as_str(), PRIVATE_KEY);
 }
 
+#[test]
+fn the_certificate_field_is_kept_apart_from_the_policy_and_leaves_it_alone() {
+    let mut fixture = Fixture::new(false);
+    let line = "ssh-ed25519-cert-v01@openssh.com AAAAexample alice@example.com";
+    let item = ssh_item_with_fields(
+        &mut fixture,
+        &[("chaveiro.gate", "none"), (" Chaveiro.Certificate ", line)],
+    );
+    let vault = fixture.vault(vec![item]);
+    let summary = vault.item("ssh").unwrap();
+    let ssh = summary.ssh_key.as_ref().unwrap();
+
+    assert_eq!(ssh.certificate.as_deref(), Some(line), "(certificate field)");
+    assert_eq!(ssh.policy.gate, Gate::None, "(policy next to a certificate field)");
+    assert_eq!(
+        ssh.policy_fields,
+        [("chaveiro.gate".to_owned(), "none".to_owned())],
+        "(policy fields): expected the certificate left out"
+    );
+    assert!(summary.warnings.is_empty(), "received: {:?}", summary.warnings);
+}
+
+#[test]
+fn an_empty_certificate_field_is_no_certificate_and_a_second_one_is_reported() {
+    let mut fixture = Fixture::new(false);
+    let item = ssh_item_with_fields(&mut fixture, &[("chaveiro.certificate", "  ")]);
+    let vault = fixture.vault(vec![item]);
+    let summary = vault.item("ssh").unwrap();
+    assert_eq!(summary.ssh_key.as_ref().unwrap().certificate, None);
+    assert!(summary.warnings.is_empty(), "received: {:?}", summary.warnings);
+
+    let mut fixture = Fixture::new(false);
+    let item = ssh_item_with_fields(
+        &mut fixture,
+        &[("chaveiro.certificate", "first"), ("chaveiro.certificate", "second")],
+    );
+    let vault = fixture.vault(vec![item]);
+    let summary = vault.item("ssh").unwrap();
+    assert_eq!(summary.ssh_key.as_ref().unwrap().certificate.as_deref(), Some("first"));
+    assert_eq!(
+        summary.warnings,
+        [
+            "(chaveiro.certificate): expected one field of this name | received: 2; the first one is used"
+        ]
+    );
+}
+
 /// An SSH item with `fields` (plaintext name and value pairs), field-level.
 fn ssh_item_with_fields(fixture: &mut Fixture, fields: &[(&str, &str)]) -> Value {
     let fields: Vec<Value> = fields

@@ -3,6 +3,7 @@
 //! The real vault behind [`VaultAccount`]: the client of `chaveiro-vault`, its offline copy
 //! in the cache directory and its tokens in the system's credential store.
 
+use std::collections::BTreeMap;
 use std::path::Path;
 
 use chaveiro_core::secret::SecretBytes;
@@ -407,6 +408,20 @@ impl VaultAccount for ClientAccount {
                     .and_then(|item| item.ssh_key.as_ref())
                     .map(|ssh_key| ssh_key.policy.clone());
                 VaultSshKey { id: key.id, name: key.name, public_key: key.public_key, policy }
+            })
+            .collect()
+    }
+
+    fn ssh_key_certificates(&self) -> BTreeMap<String, String> {
+        let Some(vault) = self.account.vault() else {
+            return BTreeMap::new();
+        };
+        self.account
+            .ssh_keys()
+            .into_iter()
+            .filter_map(|key| {
+                let line = vault.item(&key.id)?.ssh_key.as_ref()?.certificate.clone()?;
+                Some((key.id, line))
             })
             .collect()
     }

@@ -15,7 +15,9 @@ use super::card::CardItem;
 use super::identity::IdentityItem;
 use super::login::{CustomField, CustomValue, LoginItem, LoginUri, UriMatch};
 use super::note::NoteItem;
-use super::policy::{no_looser_than_default, policy_from_fields, policy_setting};
+use super::policy::{
+    is_certificate_setting, no_looser_than_default, policy_from_fields, policy_setting,
+};
 use super::ssh::{check_fingerprint, check_public_key_line};
 use super::summary::{
     CardSummary, Collection, FieldKind, FieldSummary, Folder, IdentitySummary, ItemFormat,
@@ -876,6 +878,7 @@ fn fill<S: FieldText>(summary: &mut ItemSummary, view: &View<'_, S>, key: &Symme
                 fingerprint,
                 policy: chaveiro_core::policy::KeyPolicy::vault_default(),
                 policy_fields: Vec::new(),
+                certificate: None,
                 organization_owned: false,
             });
         }
@@ -888,6 +891,7 @@ fn fill<S: FieldText>(summary: &mut ItemSummary, view: &View<'_, S>, key: &Symme
         .collect();
 
     let mut policy_fields = Vec::new();
+    let mut certificates = Vec::new();
     // A field whose name or policy value does not decrypt may be a `chaveiro.*` field the
     // server damaged to drop a setting; the policy then takes its strict values.
     let mut damaged_policy = false;
@@ -900,9 +904,14 @@ fn fill<S: FieldText>(summary: &mut ItemSummary, view: &View<'_, S>, key: &Symme
             && policy_setting(&name).is_some()
             && kind != FieldKind::Linked
         {
-            // Policy values are configuration text, not secrets.
+            // Policy values are configuration text, not secrets, and neither is a
+            // certificate: it is the public half's signed copy.
             let value = read(&format!("field {index} ({name}) value"), field.value.as_ref());
-            policy_fields.push((name.clone(), value.unwrap_or_default()));
+            if policy_setting(&name).is_some_and(is_certificate_setting) {
+                certificates.extend(value.filter(|line| !line.trim().is_empty()));
+            } else {
+                policy_fields.push((name.clone(), value.unwrap_or_default()));
+            }
         }
         damaged_policy |= failures() > before;
         summary.fields.push(FieldSummary { name, kind });
@@ -926,6 +935,14 @@ fn fill<S: FieldText>(summary: &mut ItemSummary, view: &View<'_, S>, key: &Symme
         }
         ssh.policy = policy;
         ssh.policy_fields = policy_fields;
+        if certificates.len() > 1 {
+            summary.warnings.push(format!(
+                "(chaveiro.certificate): expected one field of this name | received: {}; the \
+                 first one is used",
+                certificates.len()
+            ));
+        }
+        ssh.certificate = certificates.into_iter().next();
         if failures() > 0 && !damaged_policy {
             summary.warnings.push(
                 "(policy): expected an item that decrypts completely | received: a partial item; \

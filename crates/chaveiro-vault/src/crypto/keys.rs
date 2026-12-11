@@ -352,6 +352,15 @@ impl SymmetricKey {
         Self { inner }
     }
 
+    /// The blob [`SymmetricKey::from_bytes`] reads back: the 64 key bytes of an
+    /// AES-CBC-HMAC key, or the padded COSE_Key. For a caller that carries its own secret
+    /// in a key (as a quick unlock envelope does) and needs the bytes again; wiped when
+    /// dropped.
+    #[must_use]
+    pub fn to_bytes(&self) -> Zeroizing<Vec<u8>> {
+        self.wrap_plaintext()
+    }
+
     /// Raw key bytes: 64 for AES-CBC-HMAC, 32 for COSE keys.
     pub(crate) fn material(&self) -> &[u8] {
         match &self.inner {
@@ -605,6 +614,24 @@ mod tests {
         assert_eq!(key.operations(), KeyOperations::ALL);
         // Writing it back gives the same bytes: the same label order and one pad byte.
         assert_eq!(key.wrap_plaintext().as_slice(), bytes.as_slice());
+    }
+
+    #[test]
+    fn to_bytes_gives_back_what_from_bytes_read() {
+        let cbc_hmac: Vec<u8> = (0..64u8).collect();
+        let key = SymmetricKey::from_bytes(&cbc_hmac).unwrap();
+        assert_eq!(
+            key.to_bytes().as_slice(),
+            cbc_hmac.as_slice(),
+            "(AES-CBC-HMAC key bytes): expected the 64 bytes it was made from"
+        );
+        let cose = b64_decode("t", v2::USER_KEY).unwrap();
+        let key = SymmetricKey::from_bytes(&cose).unwrap();
+        assert_eq!(
+            key.to_bytes().as_slice(),
+            cose.as_slice(),
+            "(COSE key bytes): expected the padded COSE_Key it was made from"
+        );
     }
 
     #[test]

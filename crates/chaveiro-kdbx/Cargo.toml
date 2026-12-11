@@ -15,7 +15,7 @@ test-support = []
 
 [dependencies]
 aes = { workspace = true, features = ["zeroize"] }
-argon2 = { workspace = true, features = ["alloc", "zeroize"] }
+argon2 = { workspace = true, features = ["alloc", "parallel", "zeroize"] }
 base64 = { workspace = true, features = ["alloc"] }
 cbc = { workspace = true, features = ["block-padding", "zeroize"] }
 chacha20 = { workspace = true, features = ["cipher", "zeroize"] }

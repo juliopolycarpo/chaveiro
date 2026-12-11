@@ -14,6 +14,7 @@
 //! - [`config_edit`]: a policy edit written into the configuration text, layout kept.
 //! - [`config_loosening`]: what a reload loosens beyond the policies of served keys.
 //! - [`engine`]: [`engine::decide`], the single place where "sign, ask or deny" is decided.
+//! - [`kdf`]: what a key derivation costs, and which costs a vault source accepts.
 //! - [`burst`]: grants behind "allow this process for 30 s".
 //! - [`refusal_pause`]: the short pause after the user refuses a dialog.
 //! - [`quick_unlock`]: the warning and the names quick unlock shares between its parts.
@@ -33,6 +34,7 @@ pub mod config_loosening;
 pub mod display_text;
 pub mod duration;
 pub mod engine;
+pub mod kdf;
 pub mod policy;
 pub mod policy_change;
 pub mod quick_unlock;

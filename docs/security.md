@@ -756,7 +756,8 @@ turn it on:
   Windows ties the key to your account and its name, not to chaveiro, so a program that
   runs as you can show the same Windows Hello prompt and, if you approve it, get the same
   signature, with which it could open the vault's copy on the device. Approve a Windows
-  Hello prompt only right after chaveiro asks. **Face recognition approves without a
+  Hello prompt only while chaveiro's banner shows above it (see
+  [the banner](#the-windows-hello-banner)). **Face recognition approves without a
   click**: while you sit at the camera, such a program can get the signature without you
   doing anything. The master password does not have this weakness: a program would have
   to trick you into typing it.
@@ -767,6 +768,18 @@ turn it on:
 
 Turning it on or off is in the audit log as `policy`, with the purpose `quick-unlock on` or
 `quick-unlock off`; turning it on records the approval `master-password`.
+
+### The Windows Hello banner
+
+The Windows Hello prompt carries no message of its own, so while a check waits, the approval
+dialog becomes a strip at the top of the screen that says what Windows Hello is about to
+approve and which program asked (see [the approval dialog](approval-dialog.md#windows-hello)).
+The strip is a usability cue, not a security boundary. Any program running as you can draw
+a window that looks the same, or ask Windows Hello for the key with no banner at all, and
+chaveiro cannot stop either. What you can rely on is the absence: **a Windows Hello prompt
+with no chaveiro banner above it was not asked for by chaveiro, so do not approve it.** The
+presence proves less. The program name is the one the agent read for the requesting
+process, so a name or an action you did not start is a reason to cancel.
 
 ## Dependencies
 

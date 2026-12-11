@@ -112,6 +112,38 @@ the dialog as the owner of the Windows Hello prompt. Windows still draws that pr
 process of its own and often leaves it behind the dialog without the keyboard; the dialog
 brings it forward, and touches no other window.
 
+While Windows Hello is up, the dialog is a banner. The Windows Hello prompt carries no
+message, so it cannot say who asked or why, and it opens centered over the dialog. The same
+window therefore becomes a slim strip at the top center of the monitor the prompt is on
+(the dialog's own until the prompt shows), a few pixels below the top of the work area, so
+a taskbar docked there stays clear. It reads, for example:
+
+```text
+chaveiro · Windows Hello unlocks the vault for git signing (ssh-keygen) · Cancel it to type the password
+```
+
+- The line says what Windows Hello approves (unlocking the vault, an SSH login with its host
+  when it is known, git or file signing, turning quick unlock on) and which program asked.
+  A request forwarded from another machine names that machine instead of the local `ssh`
+  that carries it. A long program or host name is cut in the middle, keeping its end, and a
+  line that still does not fit loses its last part first. The strip is 420 to 960 pixels
+  wide, as wide as its line needs.
+- The strip never asks for the keyboard: it opens without being activated, and a click on
+  its button does not activate it either. Windows Hello keeps the keys, so a PIN or a face
+  scan needs no click first. The cost is that the strip gets no keys once Windows Hello has
+  the keyboard, and a click cannot give it back: **Deny** on the strip works with the mouse,
+  while Esc goes to the prompt, where it cancels Windows Hello and brings the dialog back.
+- **Deny** stays on the strip and is held as described below: it does not close Windows
+  Hello's prompt, and the line changes to "Refused. Close the Windows Hello prompt to
+  finish."
+- When Windows Hello returns, for any answer (approved, cancelled, failed, a key that is
+  gone) or once a refusal goes through, the window gets back its title bar, its size and
+  its place. If the dialog had the keyboard before the strip, it takes it again: Windows
+  gives the keys to the program you were in when the prompt closes, and the password you
+  type next would go there.
+- Only Windows shows the banner, and so only there is there a Windows Hello check to wait
+  for.
+
 - A dialog that opens inactive does not start Windows Hello: with face recognition that
   would unlock with nobody looking at the dialog, and a PIN typed for it could go to
   another window. It opens on the password field with a **Use Windows Hello** button next
@@ -132,13 +164,13 @@ brings it forward, and touches no other window.
 - While Windows Hello is up, the dialog of a signature can stay open up to `prompt_timeout`
   plus two minutes, as an unlock's can, and `git` waits that long. The dialog of an SSH
   login stays open 110 s at most, so the login ends before `sshd` gives up on it at 120 s.
-- To type the master password instead, cancel the Windows Hello prompt; the dialog says so
-  under "Waiting for Windows Hello…", and shows the password field once the prompt is gone.
+- To type the master password instead, cancel the Windows Hello prompt; the banner says so,
+  and the dialog shows the password field once the prompt is gone.
   The dialog has no button for it: Windows answers when chaveiro cancels its prompt, but can
   leave the prompt on screen anyway, even after the dialog has exited.
 - For the same reason the dialog stays while the Windows Hello prompt is up. **Cancel**, Esc
-  and the window's close button are kept: the line changes to "Refused. Close the Windows
-  Hello prompt to finish." and stands out. Once the prompt is gone the dialog refuses,
+  and the window's close button are kept: the banner's line changes to "Refused. Close the
+  Windows Hello prompt to finish." and stands out. Once the prompt is gone the dialog refuses,
   even if Windows Hello was approved. If no Windows Hello prompt has been on screen for
   3 s while the dialog still waits for it, the refusal goes through anyway.
 - The time does not run out while the prompt is up. The deny button counts down only the

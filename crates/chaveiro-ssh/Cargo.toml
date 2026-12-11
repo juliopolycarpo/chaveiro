@@ -8,6 +8,10 @@ repository.workspace = true
 license.workspace = true
 publish = false
 
+[features]
+# Certificate fixtures for the tests of the crates that serve keys.
+test-support = []
+
 [dependencies]
 chaveiro-core = { workspace = true }
 chaveiro-prompt-proto = { workspace = true }

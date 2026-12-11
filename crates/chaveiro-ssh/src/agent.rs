@@ -7,7 +7,7 @@ use std::borrow::Cow;
 use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use chaveiro_core::audit::{AuditAction, AuditEvent, AuditOutcome, AuditProcess, AuditSink};
 use chaveiro_core::burst::{BurstGrants, Lineage, ProcessIdentity};
@@ -43,6 +43,12 @@ const MAX_SECRET_ATTEMPTS: u32 = 3;
 pub trait Clock: Send + Sync {
     /// The current instant.
     fn now(&self) -> Instant;
+
+    /// Seconds since the Unix epoch, to compare with the dates a certificate holds. A
+    /// clock set before 1970 reads as 0.
+    fn unix_now(&self) -> u64 {
+        SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |elapsed| elapsed.as_secs())
+    }
 }
 
 /// The real clock.

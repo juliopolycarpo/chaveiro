@@ -14,10 +14,10 @@ use chaveiro_platform::autostart::AutostartState;
 use chaveiro_platform::local_time::UtcOffsets;
 use chaveiro_platform::paths::{Endpoint, System};
 use chaveiro_proto::{
-    AuditAction, AuditOutcome, AuditRecord, DaemonStatus, Problem, SHORT_ITEM_ID_LENGTH, SshKey,
-    SshKeyCertificate, SshKeyCertificateState, SshKeyState, VaultItem, VaultItemType,
-    VaultLoginMethod, VaultQuickUnlock, VaultSshKeyCreated, VaultState, VaultStatus, VaultWritten,
-    local_time_words, parse_rfc3339_utc, utc_time_words,
+    AuditAction, AuditChainBreak, AuditChainProblem, AuditOutcome, AuditRecord, DaemonStatus,
+    Problem, SHORT_ITEM_ID_LENGTH, SshKey, SshKeyCertificate, SshKeyCertificateState, SshKeyState,
+    VaultItem, VaultItemType, VaultLoginMethod, VaultQuickUnlock, VaultSshKeyCreated, VaultState,
+    VaultStatus, VaultWritten, local_time_words, parse_rfc3339_utc, utc_time_words,
 };
 
 /// How to decorate the text.
@@ -720,6 +720,65 @@ pub fn audit_json_lines(records: &[AuditRecord]) -> String {
         .filter_map(|record| serde_json::to_string(record).ok())
         .map(|line| line + "\n")
         .collect()
+}
+
+/// How much of a hash the report shows: enough to find it in the system log, which has it
+/// whole, without a line of 64 digits.
+const SHOWN_HASH_DIGITS: usize = 16;
+
+fn shown_hash(hash: &str) -> String {
+    match hash.get(..SHOWN_HASH_DIGITS) {
+        Some(start) if hash.len() > SHOWN_HASH_DIGITS => format!("{start}..."),
+        _ => hash.to_owned(),
+    }
+}
+
+/// What `chaveiro log` says when the hash chain of the audit log breaks: one paragraph per
+/// place, naming the file and the line and the hash each side expected. Empty when the chain
+/// holds.
+#[must_use]
+pub fn audit_chain_report(style: Style, breaks: &[AuditChainBreak]) -> String {
+    if breaks.is_empty() {
+        return String::new();
+    }
+    let places = match breaks.len() {
+        1 => "1 place".to_owned(),
+        count => format!("{count} places"),
+    };
+    let mut out = style.paint(
+        Tone::Bad,
+        &format!(
+            "The audit log was changed after it was written: its hash chain breaks in {places}.\n"
+        ),
+    );
+    for found in breaks {
+        let at = match found.line {
+            Some(line) => format!("{} line {line}", found.file),
+            None => format!("{} end", found.file),
+        };
+        let expected = shown_hash(&found.expected);
+        let seen = found.found.as_deref().map_or_else(|| "none".to_owned(), shown_hash);
+        let what = match found.problem {
+            AuditChainProblem::Mismatch => format!(
+                "expected the hash of the line before it to be {expected} | received: {seen} \
+                 (the line before it was edited, or lines between them were removed)"
+            ),
+            AuditChainProblem::Missing => format!(
+                "expected the hash of the line before it to be {expected} | received: no hash \
+                 (cut out: the lines before it carry one)"
+            ),
+            AuditChainProblem::Tail => format!(
+                "expected the newest line to hash to {expected}, the one the agent wrote last | \
+                 received: {seen} (lines were cut off the end of the log, or it was replaced)"
+            ),
+            AuditChainProblem::Unknown => format!(
+                "expected {expected} | received: {seen} (a newer agent reports a problem this \
+                 chaveiro does not know)"
+            ),
+        };
+        out.push_str(&format!("  {at}: {what}\n"));
+    }
+    out
 }
 
 /// `chaveiro ssh lock`.
@@ -1746,6 +1805,48 @@ mod tests {
             ),
             "received: {lines}"
         );
+    }
+
+    fn chain_break(problem: AuditChainProblem, line: Option<u64>) -> AuditChainBreak {
+        AuditChainBreak {
+            file: "audit.jsonl.1".into(),
+            line,
+            problem,
+            expected: "3fa1c2d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90".into(),
+            found: Some("99be01aa77665544".into()),
+        }
+    }
+
+    #[test]
+    fn an_intact_chain_reports_nothing() {
+        assert_eq!(audit_chain_report(Style::PLAIN, &[]), "");
+    }
+
+    #[test]
+    fn a_broken_chain_names_the_line_the_file_and_the_hashes() {
+        let report = audit_chain_report(
+            Style::PLAIN,
+            &[
+                chain_break(AuditChainProblem::Mismatch, Some(12)),
+                chain_break(AuditChainProblem::Missing, Some(40)),
+                chain_break(AuditChainProblem::Tail, None),
+            ],
+        );
+        assert_eq!(
+            report,
+            "The audit log was changed after it was written: its hash chain breaks in 3 places.\n\
+             \x20 audit.jsonl.1 line 12: expected the hash of the line before it to be 3fa1c2d4e5f60718... | received: 99be01aa77665544 (the line before it was edited, or lines between them were removed)\n\
+             \x20 audit.jsonl.1 line 40: expected the hash of the line before it to be 3fa1c2d4e5f60718... | received: no hash (cut out: the lines before it carry one)\n\
+             \x20 audit.jsonl.1 end: expected the newest line to hash to 3fa1c2d4e5f60718..., the one the agent wrote last | received: 99be01aa77665544 (lines were cut off the end of the log, or it was replaced)\n"
+        );
+    }
+
+    #[test]
+    fn one_break_is_one_place_and_a_missing_hash_reads_as_none() {
+        let tail = AuditChainBreak { found: None, ..chain_break(AuditChainProblem::Tail, None) };
+        let report = audit_chain_report(Style::PLAIN, &[tail]);
+        assert!(report.contains("breaks in 1 place.\n"), "received: {report}");
+        assert!(report.contains("received: none ("), "received: {report}");
     }
 
     #[test]

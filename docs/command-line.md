@@ -138,7 +138,7 @@ chaveiro vault quick-unlock enable [--yes]
 chaveiro vault quick-unlock disable
                              Stop that and delete the Windows Hello key
 chaveiro gui                 Open the agent's password manager window, or bring it forward
-chaveiro log                 The latest entries of the audit log
+chaveiro log                 The latest entries of the audit log, and a check of its hash chain
 chaveiro reload              Read the configuration and the keys again
 chaveiro stop                Lock every key and stop the agent
 chaveiro stop --force        The same, and end the agent's process if it does not stop
@@ -206,6 +206,27 @@ TIME                      RESULT   WHAT  KEY    FOR                             
 moment, so records from before and after a change to summer time read correctly. Where the
 system cannot give an offset, the time is in UTC and ends in `UTC`. `chaveiro log --json`
 and the log file keep UTC.
+
+Besides the last entries, `chaveiro log` asks the agent to check the hash chain of the whole
+audit log, every file it keeps, so that an entry edited or removed by a program of yours
+shows ([why and how far](security.md#the-audit-log)). When the chain breaks, the entries are
+printed as usual and the report goes to standard error, so that `--json` stays a stream of
+entries, and the status is 1:
+
+```text
+$ chaveiro log -n 2
+...
+The audit log was changed after it was written: its hash chain breaks in 2 places.
+  audit.jsonl line 41: expected the hash of the line before it to be 3fa1c2d4e5f60718... | received: 99be01aa77665544... (the line before it was edited, or lines between them were removed)
+  audit.jsonl end: expected the newest line to hash to 7c0de1a29b4f6a13..., the one the agent wrote last | received: 3fa1c2d4e5f60718... (lines were cut off the end of the log, or it was replaced)
+```
+
+Each place names the file (`audit.jsonl`, or a rotated `audit.jsonl.1`), the line, the first
+16 hex digits of the hash that line should carry and the one it carries; the system log has
+the whole hash. A line that carries no hash after the chain began is reported as cut out, and
+an end that is not the line the agent wrote last as cut off. An agent started before the
+chain existed cannot check it, and `chaveiro log` says so and lists the entries. The check
+reads the whole log, so it takes a moment on a log near its 10 MiB per file.
 
 When a key has a certificate, `chaveiro ssh keys` adds a CERTIFICATE column (with `-` for a
 key that has none): its principals (`any user` for none) and `until <time>` (`no end` for one that does not
@@ -893,7 +914,7 @@ agent is not the one beside it. These commands work whether or not the agent run
 | Status | Meaning |
 | --- | --- |
 | 0 | Done. `stop` is 0 when the agent is not running too: it is stopped, as asked, and says "The agent is not running." |
-| 1 | The agent answered with an error, did not answer in time, or the answer could not be printed. A field `vault get` was refused leaves standard output empty. A question nobody could answer, with no dialog and no terminal, is this status too. `reload` is 1 when it loaded the file but problems remain; the report is on standard output. |
+| 1 | The agent answered with an error, did not answer in time, or the answer could not be printed. A field `vault get` was refused leaves standard output empty. A question nobody could answer, with no dialog and no terminal, is this status too. `reload` is 1 when it loaded the file but problems remain; the report is on standard output. `log` is 1 when the hash chain of the audit log breaks; the entries are on standard output and the report is on standard error. |
 | 2 | The command line was not understood, or `vault get` would print a secret on a terminal without `--show` or `--copy`. |
 | 3 | The agent is not running (every command but `stop`, and the ones that need no agent). |
 | 130 | Ended by Ctrl+C, or by another request to end, during a command that may ask in the terminal, or while `vault get --copy` waited to clear the clipboard. |
@@ -903,14 +924,18 @@ agent is not the one beside it. These commands work whether or not the agent run
 Every signature, field read, vault write, refusal, lock and unlock is one JSON line in `audit.jsonl`
 ([where](configuration.md#locations)). Entries carry names, fingerprints and hosts, never a
 secret. The file is rotated at 10 MiB; four files and 90 days are kept. The agent does not
-start when it cannot write the log.
+start when it cannot write the log. Each line also goes to the system log, where the
+programs you run cannot change it, and carries the hash of the line before it: see
+[The audit log](security.md#the-audit-log) for what that does and does not cover, and
+[`chaveiro log`](#chaveiro) for the check.
 
 ```json
-{"time":"2026-12-07T21:02:17.131Z","action":"sign","outcome":"allowed","subject":"infra","subject_id":"SHA256:ZanicJayWZmrKTySGA+rZVt8YOuq4TJc4IYi2SW99sc","purpose":"login deploy","host":"web1.example.com","origin":"local","approval":"passphrase","process":{"pid":79510,"name":"ssh","executable":"/usr/bin/ssh","ancestors":["git","bash"]}}
+{"time":"2026-12-07T21:02:17.131Z","action":"sign","outcome":"allowed","subject":"infra","subject_id":"SHA256:ZanicJayWZmrKTySGA+rZVt8YOuq4TJc4IYi2SW99sc","purpose":"login deploy","host":"web1.example.com","origin":"local","approval":"passphrase","process":{"pid":79510,"name":"ssh","executable":"/usr/bin/ssh","ancestors":["git","bash"]},"prev":"3fa1c2d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90"}
 ```
 
 | Field | Values |
 | --- | --- |
+| `prev` | The SHA-256 of the line before this one, 64 lowercase hex digits; zeros on the first line of a new log. Absent from lines written before the chain existed. Readers that do not know it ignore it. |
 | `action` | `sign`, `unlock`, `lock`, `login`, `logout`, `reveal` (a `vault get`), `write` (a `vault add`, `edit`, `rm` or `restore`), `mutate` (an `ssh-add` that tried to change the agent; always refused), `policy` (an edit of a key's policy from the window, or a `reload` that loosens: its `subject` names the loosened keys, and `settings` for loosened settings, and its `purpose` starts with `reload: `; or quick unlock turned on or off, with the `purpose` `quick-unlock on` or `quick-unlock off`) |
 | `outcome` | `allowed`, `denied` (you said no or did not answer), `refused` (a rule said no before you were asked), `failed` |
 | `reason` | Why, for anything but a plain success: `origin-not-allowed`, `user-denied`, `recently-denied` (refused without a dialog because you said no to the same request from the same process a few seconds before; a loop of retries leaves one such record per refusal), `timeout`, `wrong-secret`, `sha1-refused`, `agent-is-read-only`, `ssh-private-key`, `unknown-item`, `ambiguous-item`, `unknown-field`, `field-absent`, `gate-tightened` (a sync made the key's gate ask for the master password after Windows Hello unlocked the vault for the signature), `not-asked` (a client read a field on its own, such as the window's next TOTP code, and the gate or a locked vault would have opened a dialog), `config-changed` (a policy edit found the configuration file edited since the agent loaded it), `beyond-item` (a policy edit would loosen what the vault item allows), `invalid-policy`, ... A `lock` always says why: `user` (`chaveiro ssh lock`, `vault lock`, the window's Lock), `expired` (the time to stay unlocked ran out), `idle` (the vault went unused), `screen-lock`, `suspend`, `logout`, `agent-stopped`. One lock is one record: it names the key when it locked one, and no key when it locked several. A lock that found nothing unlocked is not recorded. |

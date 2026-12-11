@@ -21,6 +21,8 @@
 //! - [`display`]: finding the user's display from a daemon that started before the
 //!   graphical session.
 //! - [`screen`]: where a dialog belongs on the monitor the user is working on.
+//! - [`system_log`]: the journal and the Application event log, where the agent mirrors its
+//!   audit entries out of reach of the user's programs.
 //! - [`hello`]: Windows Hello, whose signature of a challenge is the key of quick unlock.
 //! - [`termination`]: hearing `SIGTERM`, Ctrl+C and a closing console in time to clean up.
 //! - [`terminal`]: reading a secret from the terminal a command runs in, without echo.
@@ -41,6 +43,7 @@ pub mod memory;
 pub mod paths;
 pub mod process;
 pub mod screen;
+pub mod system_log;
 pub mod terminal;
 pub mod termination;
 #[cfg(windows)]

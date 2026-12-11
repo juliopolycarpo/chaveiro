@@ -859,7 +859,9 @@ dependencies = [
  "chaveiro-vault",
  "getrandom 0.4.4",
  "rsa",
+ "serde",
  "serde_json",
+ "sha2",
  "zeroize",
 ]
 

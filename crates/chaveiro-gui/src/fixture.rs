@@ -2574,6 +2574,8 @@ impl FixtureDaemon {
                 Ok(Response::Reloaded { keys, problems: Vec::new() })
             }
             Request::AuditTail { limit } => Ok(self.audit_tail(*limit)),
+            // The fixture's records are made, not written in a chain: nothing to break.
+            Request::AuditVerify => Ok(Response::AuditChain { breaks: Vec::new() }),
             Request::VaultStatus => self.vault_status().map(Response::Vault),
             Request::VaultUnlock => self.unlock(),
             Request::VaultLock => {

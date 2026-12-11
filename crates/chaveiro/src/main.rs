@@ -360,6 +360,22 @@ fn main() -> ExitCode {
             }
         };
     }
+    if let Command::Log { lines, json } = command {
+        return match run::log(&mut client, style, lines, json) {
+            // The entries are the answer. What the check of the chain found goes beside it, on
+            // standard error so that `--json` stays a stream of entries, and the status says
+            // whether the log can be trusted.
+            Ok(logged) => {
+                let printed = print(&logged.listing);
+                eprint!("{}", logged.findings);
+                if logged.chain_broken { ExitCode::FAILURE } else { printed }
+            }
+            Err(failure) => {
+                eprintln!("chaveiro: {failure}");
+                ExitCode::FAILURE
+            }
+        };
+    }
     let outcome = match command {
         Command::VaultLoginApiKey { accept_kdf_change } => run::login_with_api_key(
             &mut client,

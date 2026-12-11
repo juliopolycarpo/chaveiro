@@ -26,10 +26,14 @@ It does not defend a machine that is already compromised at a higher privilege.
   iterations, which has nothing to compare with. Settings a sync or an accepted login
   takes, and PBKDF2 below the recommended iterations, are shown as warnings in
   `chaveiro vault` and the window.
+- A program of yours that erases or edits its own entries in the audit log: the hash chain
+  breaks at the next line, and each entry is also in the system log, which your programs
+  cannot rewrite ([how far that goes](#the-audit-log)).
 
 ## What it does not protect against
 
-- Root, or a compromised kernel, on your machine.
+- Root, or a compromised kernel, on your machine. Root can rewrite the audit log and the
+  system log copy alike.
 - A keylogger in your session. On X11 any program of yours can read the keyboard and click;
   Wayland and Windows make that harder, not impossible.
 - Someone who is allowed to read the agent's memory.
@@ -377,6 +381,57 @@ process list from the start; the bare option types it instead. And on Linux a pr
 is not dumpable hides its `/proc/<pid>/exe` and working directory from the rest of your
 programs, the agent included: the dialog and the audit record then name the command by its
 process name, without its path.
+
+## The audit log
+
+`audit.jsonl` is a file in your state directory, so any program running as you can edit it
+or delete lines from it: one that got a signature it should not have, or that loosened the
+configuration, could remove its own traces. Two measures make that show.
+
+**A hash chain.** Each line ends in `prev`, the SHA-256 of the line before it in lowercase
+hex, taken over the bytes of the line as written, `prev` of that line included. A line
+edited or removed breaks the next one. The chain goes on across rotated files. The first
+line of a new log carries a hash of zeros. A log written before the chain existed starts it
+at the first new line; from there on, a line without `prev` is a break. `chaveiro log` asks
+the agent to read every file it keeps and says where the chain breaks, with the file, the
+line and the hash it expected ([the command](command-line.md#the-audit-log)). The agent
+also keeps the hash of the line it wrote last, so lines cut off the end of the file show at
+the next entry it writes, and `chaveiro log` compares the end of the file with that hash.
+
+**A copy in the system log.** Each entry is also sent, as the line it is in the file and
+its hash, to a log that only an administrator can edit:
+
+| System | Where | How to read it |
+| --- | --- | --- |
+| Linux with systemd | The journal, identifier `chaveiro-audit`, through datagrams to `/run/systemd/journal/socket` in its native protocol. The fields `CHAVEIRO_ENTRY` and `CHAVEIRO_ENTRY_HASH` hold the line and its hash. Refused and failed entries have priority `warning`. | `journalctl -t chaveiro-audit` |
+| Windows | The Application event log, source `chaveiro-audit`, event 1000, as an information or a warning event. The source is not registered, which takes an administrator, so the Event Viewer says it cannot find the description and shows the text below: the summary, then the fields. | Event Viewer, Windows Logs, Application |
+| macOS | None. | |
+| Linux without the journal (WSL without systemd, a container) | None. | |
+
+Where there is no system log the agent says so once in its own log and goes on; the hash
+chain is all there is. A system log that stops taking entries is reported once, and does not
+stop a signature. The entries hold what the audit line holds: names, reasons, hosts and
+hashes, never a secret.
+
+What this covers: a program of yours that edits or deletes lines of the file is found by the
+chain, and the entries it removed are still in the system log. What it does not cover:
+
+- The hashes are not keyed, so a program that can write the file can also write every line
+  after the one it changed with a chain that holds. The system log is what catches that: its
+  copy of each hash does not change. `chaveiro log` does not read the system log yet; the
+  comparison is by hand.
+- The start of the log cannot be checked: nothing is left to compare its first line with,
+  and a rotation drops the oldest file the same way. Lines cut off the end are found only
+  while the agent that wrote them runs, or against the system log.
+- Root, an administrator, and a program of yours that has become one can rewrite the audit
+  file and the system log together, or clear the log. The journal also drops old entries on
+  its own, by the size and age limits in `journald.conf`.
+- A program of yours can write entries of its own into the journal under the same
+  identifier. journald records the sender's process and user from the kernel, so the
+  entries the agent wrote can be told from those (`journalctl -t chaveiro-audit -o verbose`
+  shows `_EXE`). On Windows any program of yours can report an event under the same source,
+  and nothing tells it from the agent's.
+- The window does not check the chain; `chaveiro log` does.
 
 ## The agent's window
 

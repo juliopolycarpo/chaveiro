@@ -1,17 +1,27 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 //! The audit log on disk: one JSON object per line, appended, rotated by size.
+//!
+//! Each line ends in a `prev` field with the hash of the line before it, and
+//! [`AuditLog::verify_chain`] reads the chain back.
 
 use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock, PoisonError};
 use std::time::{Duration, SystemTime};
 
-use chaveiro_core::audit::{AuditAction, AuditEvent, AuditOutcome, AuditRecord, AuditSink};
+use chaveiro_core::audit::{
+    AuditAction, AuditChainBreak, AuditChainProblem, AuditEvent, AuditOutcome, AuditRecord,
+    AuditSink,
+};
 use chaveiro_core::timestamp::rfc3339_utc;
+use chaveiro_platform::system_log::{Severity, SystemLog, SystemLogEntry};
+use serde::Serialize;
 
+use crate::audit_chain::{ChainChecker, GENESIS, line_hash};
 use crate::diagnostics;
 
 /// How much audit history is kept.
@@ -39,6 +49,28 @@ impl Default for AuditLimits {
 struct OpenLog {
     file: File,
     size: u64,
+    /// The hash of the line written last, which the next line carries as `prev`. Kept in
+    /// memory, not read back from the file: a line cut off the end of the file by someone
+    /// else then shows at the next one the agent writes.
+    head: String,
+}
+
+impl OpenLog {
+    /// Starts on the file at `path` again, after it was moved or emptied. The chain goes on.
+    fn reopen(&mut self, path: &Path) -> io::Result<()> {
+        let (file, size) = open_for_append(path)?;
+        self.file = file;
+        self.size = size;
+        Ok(())
+    }
+}
+
+/// A record as written: the record and the hash of the line before it.
+#[derive(Serialize)]
+struct ChainedRecord<'a> {
+    #[serde(flatten)]
+    record: &'a AuditRecord,
+    prev: &'a str,
 }
 
 /// Called after each record is written, to say that the log grew.
@@ -51,6 +83,11 @@ pub struct AuditLog {
     open: Mutex<OpenLog>,
     /// Set once, by whoever tells clients that the log grew.
     on_append: OnceLock<AppendListener>,
+    /// Where each line is copied to as it is written, out of reach of the user's programs.
+    mirror: Option<Box<dyn SystemLog>>,
+    /// The last copy failed. A system log that stays down is reported once, not at every
+    /// record.
+    mirror_failing: AtomicBool,
 }
 
 impl std::fmt::Debug for AuditLog {
@@ -58,26 +95,64 @@ impl std::fmt::Debug for AuditLog {
         f.debug_struct("AuditLog")
             .field("path", &self.path)
             .field("limits", &self.limits)
+            .field("mirror", &self.mirror.is_some())
             .finish_non_exhaustive()
     }
 }
 
 impl AuditLog {
     /// Opens the log at `path` for appending, creating it and its directory, readable by
-    /// the user only.
+    /// the user only. Nothing is copied to the system log.
     pub fn open(path: &Path, limits: AuditLimits) -> io::Result<Self> {
+        Self::open_mirrored(path, limits, None)
+    }
+
+    /// Like [`AuditLog::open`], copying every line written to `mirror`, if there is one.
+    pub fn open_mirrored(
+        path: &Path,
+        limits: AuditLimits,
+        mirror: Option<Box<dyn SystemLog>>,
+    ) -> io::Result<Self> {
         if let Some(directory) = path.parent() {
             create_private_directory(directory)?;
         }
-        let open = open_for_append(path)?;
-        let log = Self {
+        let (mut file, mut size) = open_for_append(path)?;
+        // A crash can leave the last line without its end. Without one here, the next record
+        // would be glued to it and neither would read.
+        if size > 0 && !ends_in_line_end(path)? {
+            file.write_all(b"\n")?;
+            size += 1;
+        }
+        let mut log = Self {
             path: path.to_owned(),
             limits,
-            open: Mutex::new(open),
+            open: Mutex::new(OpenLog { file, size, head: GENESIS.to_owned() }),
             on_append: OnceLock::new(),
+            mirror,
+            mirror_failing: AtomicBool::new(false),
         };
         log.delete_expired(SystemTime::now());
+        let head = log.head_on_disk()?;
+        log.open.get_mut().unwrap_or_else(PoisonError::into_inner).head = head;
         Ok(log)
+    }
+
+    /// The hash of the newest line in the files, [`GENESIS`] for a log with none: where the
+    /// chain goes on after the agent starts.
+    fn head_on_disk(&self) -> io::Result<String> {
+        let files = std::iter::once(self.path.clone())
+            .chain((1..=self.limits.rotated_files).map(|index| self.rotated_path(index)));
+        for path in files {
+            let mut file = match File::open(&path) {
+                Ok(file) => file,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(error),
+            };
+            if let Some(line) = last_lines(&mut file, 1)?.first() {
+                return Ok(line_hash(line));
+            }
+        }
+        Ok(GENESIS.to_owned())
     }
 
     /// Calls `listener` after every record written from now on, on the thread that wrote
@@ -90,24 +165,63 @@ impl AuditLog {
     /// Appends `event`, stamped with `time`.
     pub fn append(&self, event: &AuditEvent, time: SystemTime) -> io::Result<()> {
         let record = AuditRecord { time: rfc3339_utc(time), event: event.clone() };
-        let mut line = serde_json::to_vec(&record).map_err(io::Error::other)?;
-        line.push(b'\n');
-        let length = line.len() as u64;
 
         {
             let mut open = self.open.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut line = serde_json::to_vec(&ChainedRecord { record: &record, prev: &open.head })
+                .map_err(io::Error::other)?;
+            // The hash is of the line without its end, which is what a reader splits on.
+            let hash = line_hash(&line);
+            line.push(b'\n');
+            let length = line.len() as u64;
             if open.size > 0 && open.size + length > self.limits.max_file_bytes {
                 self.rotate(&mut open, time)?;
             }
             // One write per record: with the file in append mode the line lands whole.
             open.file.write_all(&line)?;
             open.size += length;
+            open.head.clone_from(&hash);
+            // Under the lock, so the system log hears the lines in the order the file does.
+            let json = line.strip_suffix(b"\n").unwrap_or(&line);
+            self.copy_to_system_log(event, &hash, &String::from_utf8_lossy(json));
         }
         // After the lock, so a listener that reads the log back does not wait for itself.
         if let Some(listener) = self.on_append.get() {
             listener();
         }
         Ok(())
+    }
+
+    /// Copies the line just written, whose hash is `hash`, to the system log. The copy is
+    /// best effort: the file has the line already, and a system log that is down must not
+    /// stop a signature.
+    fn copy_to_system_log(&self, event: &AuditEvent, hash: &str, json: &str) {
+        let Some(mirror) = &self.mirror else { return };
+        let message = system_log_message(event);
+        let fields = [
+            ("CHAVEIRO_ACTION", event.action.as_str()),
+            ("CHAVEIRO_OUTCOME", event.outcome.as_str()),
+            ("CHAVEIRO_ENTRY_HASH", hash),
+            ("CHAVEIRO_ENTRY", json),
+        ];
+        let severity = match event.outcome {
+            AuditOutcome::Allowed => Severity::Info,
+            AuditOutcome::Denied
+            | AuditOutcome::Refused
+            | AuditOutcome::Failed
+            | AuditOutcome::Unknown => Severity::Warning,
+        };
+        match mirror.write(&SystemLogEntry { severity, message: &message, fields: &fields }) {
+            Ok(()) => self.mirror_failing.store(false, Ordering::Relaxed),
+            Err(error) => {
+                if !self.mirror_failing.swap(true, Ordering::Relaxed) {
+                    diagnostics::warning(format_args!(
+                        "audit entry not copied to the system log (later ones are not \
+                         reported until one is): {error}"
+                    ));
+                }
+            }
+        }
     }
 
     fn rotated_path(&self, index: u32) -> PathBuf {
@@ -122,15 +236,14 @@ impl AuditLog {
             // Nothing is kept: start over in place. An append-only handle may not
             // truncate on Windows, so the file is emptied through a handle of its own.
             OpenOptions::new().write(true).truncate(true).open(&self.path)?;
-            *open = open_for_append(&self.path)?;
-            return Ok(());
+            return open.reopen(&self.path);
         }
         let _ = fs::remove_file(self.rotated_path(self.limits.rotated_files));
         for index in (1..self.limits.rotated_files).rev() {
             let _ = fs::rename(self.rotated_path(index), self.rotated_path(index + 1));
         }
         fs::rename(&self.path, self.rotated_path(1))?;
-        *open = open_for_append(&self.path)?;
+        open.reopen(&self.path)?;
         self.delete_expired(now);
         Ok(())
     }
@@ -180,6 +293,79 @@ impl AuditLog {
         records.drain(..excess);
         Ok(records)
     }
+
+    /// Reads every file kept, oldest first, and reports each place where a line does not
+    /// carry the hash of the one before it, and an end of the log that is not the line the
+    /// agent wrote last. The log is read whole, so this is for a person asking, not for
+    /// every client that follows the log.
+    ///
+    /// A log cut short at its start reads as intact: nothing is left to compare the first
+    /// line with, and the same happens when a rotation drops the oldest file. Likewise
+    /// the end can only be checked against what this process wrote.
+    pub fn verify_chain(&self) -> io::Result<Vec<AuditChainBreak>> {
+        // Keep new records out while reading, so a rotation cannot move a file mid-read and
+        // the end of the log is the one `head` names.
+        let open = self.open.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut checker = ChainChecker::default();
+        let mut breaks = Vec::new();
+        let files = (1..=self.limits.rotated_files)
+            .rev()
+            .map(|index| self.rotated_path(index))
+            .chain(std::iter::once(self.path.clone()));
+        for path in files {
+            let file = match File::open(&path) {
+                Ok(file) => file,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(error),
+            };
+            let name = file_name_of(&path);
+            let mut reader = BufReader::new(file);
+            let mut line = Vec::new();
+            let mut number = 0_u64;
+            loop {
+                line.clear();
+                if reader.read_until(b'\n', &mut line)? == 0 {
+                    break;
+                }
+                number += 1;
+                if line.last() == Some(&b'\n') {
+                    line.pop();
+                }
+                // The same lines `last_lines` skips, and the writer never hashed.
+                if !line.is_empty() {
+                    breaks.extend(checker.check(&name, number, &line));
+                }
+            }
+        }
+        let newest = checker.newest().unwrap_or(GENESIS);
+        if newest != open.head {
+            breaks.push(AuditChainBreak {
+                file: file_name_of(&self.path),
+                line: None,
+                problem: AuditChainProblem::Tail,
+                expected: open.head.clone(),
+                found: checker.newest().map(str::to_owned),
+            });
+        }
+        Ok(breaks)
+    }
+}
+
+/// The last component of `path`, for naming a file in a report.
+fn file_name_of(path: &Path) -> String {
+    path.file_name().map_or_else(String::new, |name| name.to_string_lossy().into_owned())
+}
+
+/// Whether the file at `path` is empty or ends in a line end.
+fn ends_in_line_end(path: &Path) -> io::Result<bool> {
+    let mut file = File::open(path)?;
+    if file.metadata()?.len() == 0 {
+        return Ok(true);
+    }
+    file.seek(SeekFrom::End(-1))?;
+    let mut last = [0_u8; 1];
+    file.read_exact(&mut last)?;
+    Ok(last == *b"\n")
 }
 
 /// How much of a file [`last_lines`] reads at a time, from its end backwards. A record
@@ -213,6 +399,22 @@ fn last_lines<F: Read + Seek>(file: &mut F, wanted: usize) -> io::Result<Vec<Vec
     lines.retain(|line| !line.is_empty());
     let excess = lines.len().saturating_sub(wanted);
     Ok(lines.into_iter().skip(excess).map(<[u8]>::to_vec).collect())
+}
+
+/// The line of the system log for `event`: `sign allowed work`, or with its reason,
+/// `sign refused work (origin-not-allowed)`. Names and reasons only, as in the audit file.
+fn system_log_message(event: &AuditEvent) -> String {
+    let mut message = format!("{} {}", event.action.as_str(), event.outcome.as_str());
+    if let Some(subject) = &event.subject {
+        message.push(' ');
+        message.push_str(subject);
+    }
+    if let Some(reason) = &event.reason {
+        message.push_str(" (");
+        message.push_str(reason);
+        message.push(')');
+    }
+    message
 }
 
 /// What to do about a signature refused because no dialog could open, for the daemon's
@@ -251,7 +453,8 @@ impl AuditSink for AuditLog {
     }
 }
 
-fn open_for_append(path: &Path) -> io::Result<OpenLog> {
+/// The file at `path` open for appending, and its size.
+fn open_for_append(path: &Path) -> io::Result<(File, u64)> {
     let mut options = OpenOptions::new();
     options.create(true).append(true);
     #[cfg(unix)]
@@ -261,7 +464,7 @@ fn open_for_append(path: &Path) -> io::Result<OpenLog> {
     }
     let file = options.open(path)?;
     let size = file.metadata()?.len();
-    Ok(OpenLog { file, size })
+    Ok((file, size))
 }
 
 #[cfg(unix)]
@@ -353,10 +556,285 @@ mod tests {
         log.append(&sign_event("home"), at(1_796_663_355)).unwrap();
 
         let text = fs::read_to_string(&temporary.path).unwrap();
+        let first = format!(
+            "{{\"time\":\"2026-12-07T17:09:14.000Z\",\"action\":\"sign\",\"outcome\":\"allowed\",\"subject\":\"work\",\"prev\":\"{GENESIS}\"}}"
+        );
+        // The second line names the first, so it carries the hash of the line above.
+        let second = format!(
+            "{{\"time\":\"2026-12-07T17:09:15.000Z\",\"action\":\"sign\",\"outcome\":\"allowed\",\"subject\":\"home\",\"prev\":\"{}\"}}",
+            line_hash(first.as_bytes())
+        );
+        assert_eq!(text, format!("{first}\n{second}\n"));
+    }
+
+    /// What a [`RecordingSystemLog`] was given.
+    #[derive(Debug, PartialEq, Eq)]
+    struct Mirrored {
+        severity: Severity,
+        message: String,
+        fields: Vec<(String, String)>,
+    }
+
+    impl Mirrored {
+        fn field(&self, name: &str) -> &str {
+            self.fields
+                .iter()
+                .find(|(field, _)| field == name)
+                .map_or("", |(_, value)| value.as_str())
+        }
+    }
+
+    /// A system log that keeps what it is given, for the test that wrote to it to read.
+    #[derive(Clone, Default)]
+    struct RecordingSystemLog(Arc<Mutex<Vec<Mirrored>>>);
+
+    impl SystemLog for RecordingSystemLog {
+        fn write(&self, entry: &SystemLogEntry<'_>) -> io::Result<()> {
+            self.0.lock().unwrap().push(Mirrored {
+                severity: entry.severity,
+                message: entry.message.to_owned(),
+                fields: entry
+                    .fields
+                    .iter()
+                    .map(|(name, value)| ((*name).to_owned(), (*value).to_owned()))
+                    .collect(),
+            });
+            Ok(())
+        }
+    }
+
+    /// A system log that refuses every entry, and counts the tries.
+    #[derive(Clone, Default)]
+    struct RefusingSystemLog(Arc<Mutex<u32>>);
+
+    impl SystemLog for RefusingSystemLog {
+        fn write(&self, _entry: &SystemLogEntry<'_>) -> io::Result<()> {
+            *self.0.lock().unwrap() += 1;
+            Err(io::Error::other("the system log is down"))
+        }
+    }
+
+    #[test]
+    fn each_line_is_copied_to_the_system_log_with_its_hash() {
+        let temporary = TemporaryLog::new("mirror");
+        let system_log = RecordingSystemLog::default();
+        let log = AuditLog::open_mirrored(
+            &temporary.path,
+            AuditLimits::default(),
+            Some(Box::new(system_log.clone())),
+        )
+        .unwrap();
+        log.append(&sign_event("work"), at(1)).unwrap();
+        let refused = AuditEvent {
+            subject: Some("home".to_owned()),
+            reason: Some("origin-not-allowed".to_owned()),
+            ..AuditEvent::new(AuditAction::Sign, AuditOutcome::Refused)
+        };
+        log.append(&refused, at(2)).unwrap();
+
+        let text = fs::read_to_string(&temporary.path).unwrap();
+        let lines: Vec<&str> = text.lines().collect();
+        let mirrored = system_log.0.lock().unwrap();
+        assert_eq!(mirrored.len(), 2, "(entries in the system log): received: {mirrored:?}");
+        for (entry, line) in mirrored.iter().zip(&lines) {
+            assert_eq!(entry.field("CHAVEIRO_ENTRY"), *line, "(copy of the line)");
+            assert_eq!(entry.field("CHAVEIRO_ENTRY_HASH"), line_hash(line.as_bytes()));
+        }
         assert_eq!(
-            text,
-            "{\"time\":\"2026-12-07T17:09:14.000Z\",\"action\":\"sign\",\"outcome\":\"allowed\",\"subject\":\"work\"}\n\
-             {\"time\":\"2026-12-07T17:09:15.000Z\",\"action\":\"sign\",\"outcome\":\"allowed\",\"subject\":\"home\"}\n"
+            (mirrored[0].severity, mirrored[0].message.as_str()),
+            (Severity::Info, "sign allowed work")
+        );
+        assert_eq!(
+            (mirrored[1].severity, mirrored[1].message.as_str()),
+            (Severity::Warning, "sign refused home (origin-not-allowed)")
+        );
+        assert_eq!(mirrored[1].field("CHAVEIRO_OUTCOME"), "refused");
+    }
+
+    #[test]
+    fn a_system_log_that_refuses_entries_does_not_stop_the_audit_file() {
+        let temporary = TemporaryLog::new("mirror-down");
+        let system_log = RefusingSystemLog::default();
+        let log = AuditLog::open_mirrored(
+            &temporary.path,
+            AuditLimits::default(),
+            Some(Box::new(system_log.clone())),
+        )
+        .unwrap();
+        log.append(&sign_event("one"), at(1)).unwrap();
+        log.append(&sign_event("two"), at(2)).unwrap();
+
+        assert_eq!(subjects(&log.recent(10).unwrap()), ["one", "two"]);
+        assert_eq!(
+            *system_log.0.lock().unwrap(),
+            2,
+            "(tries at the system log): expected one per record"
+        );
+        assert_eq!(log.verify_chain().unwrap(), []);
+    }
+
+    #[test]
+    fn the_message_names_the_action_outcome_subject_and_reason_and_nothing_else() {
+        let event = AuditEvent {
+            subject: Some("work".to_owned()),
+            subject_id: Some("SHA256:abc".to_owned()),
+            purpose: Some("login root".to_owned()),
+            host: Some("web1".to_owned()),
+            reason: Some("timeout".to_owned()),
+            ..AuditEvent::new(AuditAction::Reveal, AuditOutcome::Denied)
+        };
+        assert_eq!(system_log_message(&event), "reveal denied work (timeout)");
+        assert_eq!(
+            system_log_message(&AuditEvent::new(AuditAction::Lock, AuditOutcome::Allowed)),
+            "lock allowed"
+        );
+    }
+
+    fn rewrite_lines(path: &Path, change: impl FnOnce(&mut Vec<String>)) {
+        let mut lines: Vec<String> =
+            fs::read_to_string(path).unwrap().lines().map(str::to_owned).collect();
+        change(&mut lines);
+        fs::write(path, lines.iter().map(|line| format!("{line}\n")).collect::<String>()).unwrap();
+    }
+
+    fn log_of_five(label: &str) -> (TemporaryLog, AuditLog) {
+        let temporary = TemporaryLog::new(label);
+        let log = AuditLog::open(&temporary.path, AuditLimits::default()).unwrap();
+        for index in 0..5 {
+            log.append(&sign_event(&format!("key-{index}")), at(index)).unwrap();
+        }
+        (temporary, log)
+    }
+
+    #[test]
+    fn an_untouched_log_has_no_chain_break() {
+        let (_temporary, log) = log_of_five("chain-intact");
+        assert_eq!(log.verify_chain().unwrap(), []);
+        // An empty log has none either.
+        let empty = TemporaryLog::new("chain-empty");
+        let log = AuditLog::open(&empty.path, AuditLimits::default()).unwrap();
+        assert_eq!(log.verify_chain().unwrap(), []);
+    }
+
+    #[test]
+    fn an_edited_line_is_reported_at_the_line_after_it() {
+        let (temporary, log) = log_of_five("chain-edit");
+        rewrite_lines(&temporary.path, |lines| lines[1] = lines[1].replace("key-1", "key-9"));
+        let breaks = log.verify_chain().unwrap();
+        assert_eq!(breaks.len(), 1, "(breaks in a log with line 2 edited): received: {breaks:?}");
+        assert_eq!(
+            (breaks[0].file.as_str(), breaks[0].line, breaks[0].problem),
+            ("audit.jsonl", Some(3), AuditChainProblem::Mismatch)
+        );
+    }
+
+    #[test]
+    fn a_removed_line_is_reported_at_the_line_that_followed_it() {
+        let (temporary, log) = log_of_five("chain-remove");
+        rewrite_lines(&temporary.path, |lines| {
+            lines.remove(2);
+        });
+        let breaks = log.verify_chain().unwrap();
+        assert_eq!(breaks.len(), 1, "(breaks in a log with line 3 removed): received: {breaks:?}");
+        assert_eq!((breaks[0].line, breaks[0].problem), (Some(3), AuditChainProblem::Mismatch));
+    }
+
+    #[test]
+    fn lines_cut_off_the_end_are_reported_as_a_tail_break() {
+        let (temporary, log) = log_of_five("chain-tail");
+        rewrite_lines(&temporary.path, |lines| lines.truncate(3));
+        let breaks = log.verify_chain().unwrap();
+        assert_eq!(breaks.len(), 1, "(breaks in a log cut after line 3): received: {breaks:?}");
+        assert_eq!((breaks[0].line, breaks[0].problem), (None, AuditChainProblem::Tail));
+
+        // The next record the agent writes names the line that was cut, and shows it too.
+        log.append(&sign_event("after"), at(9)).unwrap();
+        let breaks = log.verify_chain().unwrap();
+        assert_eq!(
+            breaks.iter().map(|found| (found.line, found.problem)).collect::<Vec<_>>(),
+            [(Some(4), AuditChainProblem::Mismatch)]
+        );
+    }
+
+    #[test]
+    fn an_emptied_log_is_reported_as_a_tail_break() {
+        let (temporary, log) = log_of_five("chain-emptied");
+        fs::write(&temporary.path, b"").unwrap();
+        let breaks = log.verify_chain().unwrap();
+        assert_eq!(
+            breaks
+                .iter()
+                .map(|found| (found.line, found.problem, found.found.clone()))
+                .collect::<Vec<_>>(),
+            [(None, AuditChainProblem::Tail, None)]
+        );
+    }
+
+    #[test]
+    fn the_chain_runs_across_rotated_files_and_a_missing_one_breaks_it() {
+        let temporary = TemporaryLog::new("chain-rotate");
+        let limits =
+            AuditLimits { max_file_bytes: 400, rotated_files: 4, ..AuditLimits::default() };
+        let log = AuditLog::open(&temporary.path, limits).unwrap();
+        for index in 0..9 {
+            log.append(&sign_event(&format!("key-{index}")), at(index)).unwrap();
+        }
+        assert!(
+            fs::metadata(log.rotated_path(2)).is_ok(),
+            "(rotated files): expected at least two"
+        );
+        assert_eq!(log.verify_chain().unwrap(), []);
+
+        // The file in the middle goes: the first line of the one after it names a line that is gone.
+        fs::remove_file(log.rotated_path(2)).unwrap();
+        let breaks = log.verify_chain().unwrap();
+        assert_eq!(breaks.len(), 1, "received: {breaks:?}");
+        assert_eq!((breaks[0].file.as_str(), breaks[0].line), ("audit.jsonl.1", Some(1)));
+    }
+
+    #[test]
+    fn the_chain_goes_on_after_the_agent_restarts() {
+        let (temporary, log) = log_of_five("chain-restart");
+        drop(log);
+        let log = AuditLog::open(&temporary.path, AuditLimits::default()).unwrap();
+        log.append(&sign_event("six"), at(6)).unwrap();
+        assert_eq!(log.verify_chain().unwrap(), []);
+    }
+
+    #[test]
+    fn a_log_written_before_the_chain_existed_is_chained_from_the_next_record_on() {
+        let temporary = TemporaryLog::new("chain-legacy");
+        fs::create_dir_all(temporary.path.parent().unwrap()).unwrap();
+        let old = "{\"time\":\"2026-12-07T17:09:14.000Z\",\"action\":\"sign\",\"outcome\":\"allowed\",\"subject\":\"old\"}";
+        fs::write(&temporary.path, format!("{old}\n")).unwrap();
+        let log = AuditLog::open(&temporary.path, AuditLimits::default()).unwrap();
+        log.append(&sign_event("new"), at(1)).unwrap();
+
+        assert_eq!(log.verify_chain().unwrap(), []);
+        assert_eq!(subjects(&log.recent(10).unwrap()), ["old", "new"]);
+        let text = fs::read_to_string(&temporary.path).unwrap();
+        let chained = text.lines().nth(1).unwrap();
+        assert!(
+            chained.ends_with(&format!("\"prev\":\"{}\"}}", line_hash(old.as_bytes()))),
+            "(first chained line): expected it to carry the hash of the old line | received: {chained}"
+        );
+    }
+
+    #[test]
+    fn a_line_cut_short_by_a_crash_is_ended_before_the_next_record_goes_after_it() {
+        let (temporary, log) = log_of_five("chain-crash");
+        drop(log);
+        let mut file = OpenOptions::new().append(true).open(&temporary.path).unwrap();
+        file.write_all(b"{\"time\":\"2026-12-07T17:0").unwrap();
+        drop(file);
+
+        let log = AuditLog::open(&temporary.path, AuditLimits::default()).unwrap();
+        log.append(&sign_event("after-crash"), at(7)).unwrap();
+        assert_eq!(log.verify_chain().unwrap(), []);
+        assert_eq!(
+            subjects(&log.recent(10).unwrap()),
+            ["key-0", "key-1", "key-2", "key-3", "key-4", "after-crash"],
+            "(records after a crash): expected the new one on a line of its own"
         );
     }
 
@@ -389,8 +867,14 @@ mod tests {
         let unwritable = AuditLog {
             path: temporary.path.clone(),
             limits: AuditLimits::default(),
-            open: Mutex::new(OpenLog { file: File::open(&temporary.path).unwrap(), size: 0 }),
+            open: Mutex::new(OpenLog {
+                file: File::open(&temporary.path).unwrap(),
+                size: 0,
+                head: GENESIS.to_owned(),
+            }),
             on_append: OnceLock::new(),
+            mirror: None,
+            mirror_failing: AtomicBool::new(false),
         };
         let heard = Arc::new(Mutex::new(0_u32));
         let counter = Arc::clone(&heard);
@@ -427,9 +911,9 @@ mod tests {
     #[test]
     fn log_rotates_by_size_and_drops_the_oldest_file() {
         let temporary = TemporaryLog::new("rotate");
-        // Each record is 90 bytes; two fit in a file.
+        // Each record is 165 bytes with its `prev`; two fit in a file.
         let limits =
-            AuditLimits { max_file_bytes: 200, rotated_files: 2, ..AuditLimits::default() };
+            AuditLimits { max_file_bytes: 400, rotated_files: 2, ..AuditLimits::default() };
         let log = AuditLog::open(&temporary.path, limits).unwrap();
         for index in 0..7 {
             log.append(&sign_event(&format!("key-{index}")), at(index)).unwrap();
@@ -442,14 +926,14 @@ mod tests {
         );
         assert!(fs::metadata(log.rotated_path(2)).is_ok());
         assert!(fs::metadata(log.rotated_path(3)).is_err());
-        assert!(fs::metadata(&temporary.path).unwrap().len() <= 200);
+        assert!(fs::metadata(&temporary.path).unwrap().len() <= 400);
     }
 
     #[test]
     fn recent_returns_the_newest_records_across_files() {
         let temporary = TemporaryLog::new("recent");
         let limits =
-            AuditLimits { max_file_bytes: 200, rotated_files: 4, ..AuditLimits::default() };
+            AuditLimits { max_file_bytes: 400, rotated_files: 4, ..AuditLimits::default() };
         let log = AuditLog::open(&temporary.path, limits).unwrap();
         for index in 0..7 {
             log.append(&sign_event(&format!("key-{index}")), at(index)).unwrap();
@@ -519,7 +1003,7 @@ mod tests {
     fn keeping_no_rotated_files_starts_over_in_place() {
         let temporary = TemporaryLog::new("truncate");
         let limits =
-            AuditLimits { max_file_bytes: 200, rotated_files: 0, ..AuditLimits::default() };
+            AuditLimits { max_file_bytes: 400, rotated_files: 0, ..AuditLimits::default() };
         let log = AuditLog::open(&temporary.path, limits).unwrap();
         for index in 0..3 {
             log.append(&sign_event(&format!("key-{index}")), at(index)).unwrap();
@@ -531,7 +1015,7 @@ mod tests {
     fn rotated_files_past_the_age_limit_are_deleted() {
         let temporary = TemporaryLog::new("age");
         let limits = AuditLimits {
-            max_file_bytes: 200,
+            max_file_bytes: 400,
             rotated_files: 3,
             max_age: Duration::from_secs(3600),
         };

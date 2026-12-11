@@ -347,6 +347,10 @@ under it, the key's fingerprint or the item's id, the program's path and
 the programs it was started from, and under each plain word the name the log writes, which
 is what `chaveiro log` prints. The log holds names and ids, never a secret value.
 
+The window does not check that the log was left alone: each line carries the hash of the
+one before it, and `chaveiro log` is what reads the chain and reports a line edited or
+removed ([what it covers](security.md#the-audit-log)).
+
 The **Refused** choice beside the search lists everything that did not go through, with a
 count. The search reads keys, items, programs, hosts, origins and the words on screen, in
 any case, every word anywhere, in the window.

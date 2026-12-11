@@ -100,11 +100,21 @@ jobs:
 
   # The same tests as built for a release. Code that is wrong only when optimized, such as
   # a pointer left behind by a value the unoptimized build happens not to move, shows here.
+  # Compiling took nine of its ten minutes, so the build is split in two jobs per system:
+  # the window and the dialog, and the rest. Our crates get the same features either way.
   test-release:
+    name: test-release (${{ matrix.os }}, ${{ matrix.group.name }})
     strategy:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, windows-latest, macos-latest]
+        group:
+          - name: window and dialog
+            id: window
+            packages: -p chaveiro-gui -p chaveiro-prompt
+          - name: the rest
+            id: rest
+            packages: --workspace --exclude chaveiro-gui --exclude chaveiro-prompt
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     steps:
@@ -119,10 +129,13 @@ jobs:
       - if: runner.os == 'Linux'
         run: .github/scripts/apt-install.sh libfontconfig1-dev
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          # Each group builds other crates; one cache would be overwritten by the other.
+          key: ${{ matrix.group.id }}
       - uses: taiki-e/install-action@ba5e746c23a7afe3397118297613968c6e2d46e6 # v2.90.16
         with:
           tool: cargo-nextest
-      - run: cargo nextest run --workspace --locked --profile ci --release
+      - run: cargo nextest run ${{ matrix.group.packages }} --locked --profile ci --release
 
   deny:
     runs-on: ubuntu-latest

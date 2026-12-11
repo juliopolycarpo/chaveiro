@@ -1164,6 +1164,7 @@ impl Agent {
                         user: user.clone(),
                         host: names.first().cloned(),
                         host_key_fingerprint: host.as_ref().map(|host| host.fingerprint.clone()),
+                        certificate: None,
                     },
                     format!("login {user}"),
                     host.as_ref().map(|host| label(host, &names)),

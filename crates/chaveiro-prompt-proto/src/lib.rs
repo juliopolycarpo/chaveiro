@@ -308,6 +308,14 @@ pub enum Action {
         /// `SHA256:...` fingerprint of the server's host key, when the client sent it.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         host_key_fingerprint: Option<String>,
+        /// The SSH user certificate the login presents, when it logs in with one.
+        ///
+        /// Added in version 1 of the contract without a change of number, like
+        /// [`PromptRequest::quick_unlock`]: a prompter built before it fails to read a
+        /// request that carries it, which counts as a denial. A daemon therefore sends it
+        /// only to the prompter shipped in the same release.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        certificate: Option<LoginCertificate>,
     },
     /// Sign a file or message, as `ssh-keygen -Y sign` and git do.
     SshSignature {
@@ -439,6 +447,23 @@ pub enum Action {
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         password_after_restart: bool,
     },
+}
+
+/// The SSH user certificate an [`Action::SshLogin`] presents. The daemon has not verified
+/// the authority's signature, and the texts are whatever the authority wrote, so a prompter
+/// shows them as untrusted text.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+pub struct LoginCertificate {
+    /// The key id the authority gave the certificate.
+    pub key_id: String,
+    /// The user names the certificate is good for. Empty means any user.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub principals: Vec<String>,
+    /// When the certificate ends, in seconds since the Unix epoch. Absent for one that does
+    /// not end.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub valid_before: Option<u64>,
 }
 
 /// The item types of an [`Action::SaveItem`].
@@ -861,6 +886,7 @@ mod tests {
                 user: "root".into(),
                 host: Some("web1.example.com".into()),
                 host_key_fingerprint: Some("SHA256:host".into()),
+                certificate: None,
             },
             origin: Origin::Forwarded {
                 host: None,
@@ -1191,6 +1217,54 @@ mod tests {
         assert!(!json.contains("retention"), "received: {json}");
         assert!(!json.contains("burst"), "received: {json}");
         assert_eq!(serde_json::from_str::<PromptRequest>(&json).unwrap(), request);
+    }
+
+    #[test]
+    fn a_login_certificate_round_trips_and_a_login_without_one_does_not_write_it() {
+        let with_certificate = PromptRequest {
+            action: Action::SshLogin {
+                user: "deploy".into(),
+                host: None,
+                host_key_fingerprint: None,
+                certificate: Some(LoginCertificate {
+                    key_id: "alice@example.com".into(),
+                    principals: vec!["alice".into(), "deploy".into()],
+                    valid_before: Some(1_796_652_000),
+                }),
+            },
+            ..login_request()
+        };
+        let json = serde_json::to_string(&with_certificate).unwrap();
+        assert!(
+            json.contains(
+                r#""certificate":{"key-id":"alice@example.com","principals":["alice","deploy"],"valid-before":1796652000}"#
+            ),
+            "(request with a certificate): expected the kebab-case certificate object | received: {json}"
+        );
+        assert_eq!(serde_json::from_str::<PromptRequest>(&json).unwrap(), with_certificate);
+
+        let without = serde_json::to_string(&login_request()).unwrap();
+        assert!(
+            !without.contains("certificate"),
+            "(request without a certificate): expected no certificate field | received: {without}"
+        );
+        // A certificate for any user that never ends writes neither list nor date.
+        let open =
+            LoginCertificate { key_id: "ci".into(), principals: Vec::new(), valid_before: None };
+        assert_eq!(serde_json::to_string(&open).unwrap(), r#"{"key-id":"ci"}"#);
+        assert_eq!(serde_json::from_str::<LoginCertificate>(r#"{"key-id":"ci"}"#).unwrap(), open);
+    }
+
+    #[test]
+    fn a_login_certificate_with_a_field_nobody_defined_is_refused() {
+        let error = serde_json::from_str::<LoginCertificate>(r#"{"key-id":"ci","ca":"SHA256:x"}"#)
+            .unwrap_err()
+            .to_string();
+
+        assert!(
+            error.contains("unknown field `ca`"),
+            "(certificate with an extra field): expected it refused naming the field | received: {error}"
+        );
     }
 
     #[test]

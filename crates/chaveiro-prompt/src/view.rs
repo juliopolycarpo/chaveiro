@@ -5,12 +5,14 @@
 //! [`describe`] turns a request into everything the window shows. It is the only place
 //! that decides wording, so the text can be read and tested without opening a window.
 
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use chaveiro_core::display_text::without_disguises;
+use chaveiro_core::timestamp::local_time_words;
+use chaveiro_platform::local_time::{SystemUtcOffsets, UtcOffsets};
 use chaveiro_prompt_proto::{
-    Action, Ask, CodeSource, KeyPolicyChanges, KeySource, LoginChange, Origin, PolicyChange,
-    PolicySetting, Process, PromptRequest, Subject,
+    Action, Ask, CodeSource, KeyPolicyChanges, KeySource, LoginCertificate, LoginChange, Origin,
+    PolicyChange, PolicySetting, Process, PromptRequest, Subject,
 };
 
 /// The picture next to the headline.
@@ -301,6 +303,9 @@ pub fn describe_for_home(request: &PromptRequest, home: Option<&str>) -> PromptV
     if let Some(process) = &request.process {
         facts.push(process_fact(process, &request.origin));
         facts.extend(folder_fact(process, &request.origin, home));
+    }
+    if let Action::SshLogin { certificate: Some(certificate), .. } = &request.action {
+        facts.push(certificate_fact(certificate, unix_now(), &SystemUtcOffsets));
     }
     if let Action::SshLogin { host: None, host_key_fingerprint: Some(fingerprint), .. } =
         &request.action
@@ -836,6 +841,107 @@ fn folder_fact(process: &Process, origin: &Origin, home: Option<&str>) -> Option
     })
 }
 
+/// The most columns of the certificate line. It wraps to a second line of the list at most,
+/// like the folder line, with the end of the certificate's life always on it.
+const MAX_CERTIFICATE_COLUMNS: usize = 56;
+
+const CERTIFICATE_LABEL: &str = "Certificate";
+
+fn unix_now() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |elapsed| elapsed.as_secs())
+}
+
+/// The line about the certificate a login presents: `alice@example.com · alice, deploy ·
+/// until 18:40`, with the day before the time when it is not the day of `now`.
+///
+/// The key id and the principals are whatever the authority wrote, so they go through the
+/// same filter as a folder name, and are cut to fit [`MAX_CERTIFICATE_COLUMNS`] before the
+/// end of the validity, which is never cut: it is the part that says when this stops working.
+fn certificate_fact(certificate: &LoginCertificate, now: u64, offsets: &dyn UtcOffsets) -> Fact {
+    let key_id = without_disguises(&certificate.key_id);
+    let principals: Vec<String> = certificate
+        .principals
+        .iter()
+        .map(|principal| without_disguises(principal))
+        .filter(|principal| !principal.is_empty())
+        .collect();
+    let principals =
+        if principals.is_empty() { "any user".to_owned() } else { principals.join(", ") };
+    let until = match certificate.valid_before {
+        Some(end) => format!("until {}", clock_words(end, now, offsets)),
+        None => "no expiry".to_owned(),
+    };
+    Fact {
+        label: CERTIFICATE_LABEL,
+        value: certificate_line(&key_id, &principals, &until),
+        caution: false,
+    }
+}
+
+/// `18:40` for a moment on the day of `now`, `2026-12-12 18:40` for another day, in the
+/// user's local time. Without an offset from the system the time is UTC, and says so.
+fn clock_words(moment: u64, now: u64, offsets: &dyn UtcOffsets) -> String {
+    let offset = offsets.utc_offset_at(moment);
+    let day_and_time = |at: u64| {
+        let words = local_time_words(at, offset.unwrap_or(0));
+        // `2026-12-07 14:09:14 UTC-03:00`: the day, then the time to the minute.
+        (
+            words.get(..10).unwrap_or_default().to_owned(),
+            words.get(11..16).unwrap_or_default().to_owned(),
+        )
+    };
+    let (day, time) = day_and_time(moment);
+    let (today, _) = day_and_time(now);
+    let zone = if offset.is_none() { " UTC" } else { "" };
+    if day == today { format!("{time}{zone}") } else { format!("{day} {time}{zone}") }
+}
+
+/// `key_id · principals · until`, the first two cut so the whole fits the line: each keeps
+/// half of the room, and one that needs less gives the rest to the other.
+fn certificate_line(key_id: &str, principals: &str, until: &str) -> String {
+    const SEPARATOR: &str = " \u{b7} ";
+    let separator = width_of(SEPARATOR);
+    let room = MAX_CERTIFICATE_COLUMNS.saturating_sub(width_of(until) + separator);
+    if key_id.is_empty() {
+        return format!("{}{SEPARATOR}{until}", elide_end(principals, room));
+    }
+    let shared = room.saturating_sub(separator);
+    let half = shared / 2;
+    let (key_id_width, principals_width) = (width_of(key_id), width_of(principals));
+    let (key_id_room, principals_room) = if key_id_width <= half {
+        (key_id_width, shared - key_id_width)
+    } else if principals_width <= half {
+        (shared - principals_width, principals_width)
+    } else {
+        (shared - half, half)
+    };
+    format!(
+        "{}{SEPARATOR}{}{SEPARATOR}{until}",
+        elide_end(key_id, key_id_room),
+        elide_end(principals, principals_room)
+    )
+}
+
+/// `text` cut to `max` columns with an ellipsis in place of its end. A wide character that
+/// does not fit is left out, so the result is never wider than `max`, except for the
+/// ellipsis alone when `max` is 0.
+fn elide_end(text: &str, max: usize) -> String {
+    if width_of(text) <= max {
+        return text.to_owned();
+    }
+    let room = max.saturating_sub(1);
+    let mut kept = String::new();
+    let mut used = 0;
+    for character in text.chars() {
+        if used + columns(character) > room {
+            break;
+        }
+        kept.push(character);
+        used += columns(character);
+    }
+    format!("{kept}\u{2026}")
+}
+
 /// How many columns `character` takes on a line: two for a wide one, one otherwise. An
 /// approximation without a width table: the blocks of East Asian wide and fullwidth
 /// characters, Hangul syllables, and the emoji blocks. A narrow font and a wide character
@@ -1103,6 +1209,7 @@ mod tests {
                 user: "deploy".into(),
                 host: Some("bastion.example.com".into()),
                 host_key_fingerprint: Some("SHA256:host".into()),
+                certificate: None,
             },
             origin: Origin::Local,
             process: Some(Process {
@@ -1276,6 +1383,7 @@ mod tests {
             user: "deploy".into(),
             host: None,
             host_key_fingerprint: Some("SHA256:host".into()),
+            certificate: None,
         };
 
         let view = describe(&request);
@@ -1531,6 +1639,7 @@ mod tests {
                 user: "git".into(),
                 host: Some("github.com".into()),
                 host_key_fingerprint: None,
+                certificate: None,
             },
             Action::SshUnrecognized,
         ];
@@ -2775,6 +2884,202 @@ mod tests {
         assert!(
             checked > 5_000,
             "(walk): expected thousands of times checked | received: {checked}"
+        );
+    }
+
+    /// An offset the test names, so the clock of the machine does not matter.
+    struct FixedOffset(Option<i32>);
+
+    impl UtcOffsets for FixedOffset {
+        fn utc_offset_at(&self, _unix_seconds: u64) -> Option<i32> {
+            self.0
+        }
+    }
+
+    /// 2026-12-07 14:00:00 UTC, in seconds.
+    const NOON_ISH: u64 = 1_796_652_000;
+    const HOUR: u64 = 3_600;
+
+    fn certificate(
+        key_id: &str,
+        principals: &[&str],
+        valid_before: Option<u64>,
+    ) -> LoginCertificate {
+        LoginCertificate {
+            key_id: key_id.into(),
+            principals: principals.iter().map(|principal| (*principal).into()).collect(),
+            valid_before,
+        }
+    }
+
+    #[test]
+    fn a_certificate_ending_today_shows_the_time_and_one_ending_later_the_day_too() {
+        let offset = FixedOffset(Some(-3 * 3_600));
+        // 14:00 UTC is 11:00 in UTC-03:00; four hours on, 15:00.
+        let today =
+            certificate("alice@example.com", &["alice", "deploy"], Some(NOON_ISH + 4 * HOUR));
+        let tomorrow = certificate("alice@example.com", &["alice"], Some(NOON_ISH + 30 * HOUR));
+
+        assert_eq!(
+            certificate_fact(&today, NOON_ISH, &offset),
+            Fact {
+                label: "Certificate",
+                value: "alice@example.com · alice, deploy · until 15:00".into(),
+                caution: false
+            }
+        );
+        assert_eq!(
+            certificate_fact(&tomorrow, NOON_ISH, &offset).value,
+            "alice@example.com · alice · until 2026-12-08 17:00"
+        );
+    }
+
+    #[test]
+    fn the_day_is_the_users_day_not_utc() {
+        // 23:30 UTC on the 7th is 20:30 in UTC-03:00. An hour later it is the 8th in UTC
+        // and still the 7th for the user.
+        let late = 1_796_652_000 + 9 * HOUR + HOUR / 2;
+        let ends_after_utc_midnight = certificate("id", &["a"], Some(late + HOUR));
+        let behind = FixedOffset(Some(-3 * 3_600));
+        assert_eq!(
+            certificate_fact(&ends_after_utc_midnight, late, &behind).value,
+            "id · a · until 21:30",
+            "(three hours behind UTC)"
+        );
+        assert_eq!(
+            certificate_fact(&ends_after_utc_midnight, late, &FixedOffset(Some(0))).value,
+            "id · a · until 2026-12-08 00:30",
+            "(UTC)"
+        );
+    }
+
+    #[test]
+    fn without_an_offset_from_the_system_the_time_is_utc_and_says_so() {
+        let ends = certificate("id", &["a"], Some(NOON_ISH + HOUR));
+
+        assert_eq!(
+            certificate_fact(&ends, NOON_ISH, &FixedOffset(None)).value,
+            "id · a · until 15:00 UTC"
+        );
+    }
+
+    #[test]
+    fn a_certificate_that_does_not_end_says_so_and_one_for_any_user_says_that() {
+        let forever = certificate("ci", &[], None);
+
+        assert_eq!(
+            certificate_fact(&forever, NOON_ISH, &FixedOffset(Some(0))).value,
+            "ci · any user · no expiry"
+        );
+    }
+
+    #[test]
+    fn a_key_id_and_principals_cannot_reorder_or_break_the_line() {
+        // A right-to-left override, a line break and a zero-width space in each text.
+        let spoof = certificate(
+            "al\u{202E}ice\nroot\u{200B}",
+            &["ro\u{202E}ot", "dep\nloy", "\u{2066}"],
+            Some(NOON_ISH + HOUR),
+        );
+
+        let value = certificate_fact(&spoof, NOON_ISH, &FixedOffset(Some(0))).value;
+
+        assert_eq!(value, "aliceroot · root, deploy · until 15:00");
+        assert!(
+            !value.chars().any(chaveiro_core::display_text::is_hidden_in_display),
+            "(certificate line): expected no hidden characters | received: {value:?}"
+        );
+    }
+
+    #[test]
+    fn a_long_certificate_line_is_cut_before_its_end_and_never_loses_the_expiry() {
+        let offset = FixedOffset(Some(0));
+        let cases = [
+            ("k".repeat(300), vec!["p".repeat(300)]),
+            ("k".repeat(300), vec!["alice".to_owned()]),
+            ("alice@example.com".to_owned(), (0..40).map(|n| format!("user{n}")).collect()),
+            ("鍵".repeat(100), vec!["鍵".repeat(100)]),
+            (String::new(), vec!["p".repeat(300)]),
+        ];
+        for (key_id, principals) in cases {
+            let principals: Vec<&str> = principals.iter().map(String::as_str).collect();
+            let fact = certificate_fact(
+                &certificate(&key_id, &principals, Some(NOON_ISH + HOUR)),
+                NOON_ISH,
+                &offset,
+            );
+            assert!(
+                width_of(&fact.value) <= MAX_CERTIFICATE_COLUMNS,
+                "(certificate line of {} columns): expected at most {MAX_CERTIFICATE_COLUMNS} | received: {:?}",
+                width_of(&fact.value),
+                fact.value
+            );
+            assert!(
+                fact.value.ends_with(" · until 15:00"),
+                "(certificate line): expected the expiry kept | received: {:?}",
+                fact.value
+            );
+        }
+    }
+
+    #[test]
+    fn a_short_key_id_gives_the_room_it_does_not_use_to_the_principals() {
+        let line = certificate_line("ci", &"p".repeat(100), "until 15:00");
+
+        assert!(
+            line.starts_with("ci · ppp"),
+            "(line): expected the key id whole | received: {line:?}"
+        );
+        assert!(
+            width_of(&line) == MAX_CERTIFICATE_COLUMNS,
+            "(line width): expected {MAX_CERTIFICATE_COLUMNS} | received: {} in {line:?}",
+            width_of(&line)
+        );
+        assert!(
+            line.contains('\u{2026}'),
+            "(line): expected the principals cut | received: {line:?}"
+        );
+    }
+
+    #[test]
+    fn elide_end_keeps_the_start_and_never_passes_the_room() {
+        assert_eq!(elide_end("abcdef", 6), "abcdef");
+        assert_eq!(elide_end("abcdefg", 6), "abcde\u{2026}");
+        // A wide character that does not fit is left out.
+        assert_eq!(elide_end("ab鍵cd", 4), "ab\u{2026}");
+        assert_eq!(elide_end("abc", 0), "\u{2026}");
+    }
+
+    #[test]
+    fn the_certificate_line_is_on_the_dialog_after_who_asked_and_changes_nothing_else() {
+        let mut request = login_request();
+        request.action = Action::SshLogin {
+            user: "deploy".into(),
+            host: Some("bastion.example.com".into()),
+            host_key_fingerprint: Some("SHA256:host".into()),
+            // Far enough ahead that the clock of the machine does not change what it says.
+            certificate: Some(certificate("alice@example.com", &["alice"], None)),
+        };
+
+        let view = describe(&request);
+
+        let labels: Vec<&str> = view.facts.iter().map(|fact| fact.label).collect();
+        assert_eq!(labels, ["From", "Asked by", "Certificate"]);
+        assert_eq!(view.facts[2].value, "alice@example.com · alice · no expiry");
+        assert!(!view.facts[2].caution);
+        assert_eq!(view.emblem, Emblem::Key);
+        assert_eq!(view.headline, "Log in to bastion.example.com as deploy?");
+        assert_eq!(view.warning, "");
+    }
+
+    #[test]
+    fn a_login_without_a_certificate_has_no_certificate_line() {
+        let view = describe(&login_request());
+
+        assert!(
+            view.facts.iter().all(|fact| fact.label != "Certificate"),
+            "(facts of a login with no certificate): expected none labelled Certificate | received: {:?}",
+            view.facts
         );
     }
 }

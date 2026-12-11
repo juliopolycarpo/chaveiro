@@ -1825,6 +1825,71 @@ fn a_long_or_wide_folder_takes_at_most_one_line_more_than_a_short_one() {
     assert!(log.is_empty(), "(folder line): expected Slint to log nothing | received: {log:?}");
 }
 
+/// A certificate takes one line of the list when short and at most two however long or wide:
+/// the key id and the principals are cut to a fixed number of columns, so a certificate
+/// written by someone else cannot push the buttons down. Checked at the default height limit
+/// and at the two small-screen limits, as the folder is. The line counts depend on the
+/// machine's font, which is why this runs on Linux as well as on Windows.
+#[test]
+fn a_long_certificate_takes_at_most_one_line_more_than_a_short_one() {
+    use chaveiro_prompt_proto::{Action as RequestedAction, LoginCertificate};
+
+    let display = HeadlessDisplay::install().unwrap_or_else(|error| panic!("{error}"));
+    let limits = [
+        view::dialog_height_limit(None),
+        view::dialog_height_limit(Some(SMALL_SCREEN_WORK_AREA)),
+        view::dialog_height_limit(Some(0.0)),
+    ];
+    let file =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("requests").join("login-certificate.json");
+    let base =
+        read_request(Some(&file)).unwrap_or_else(|error| panic!("(login-certificate): {error}"));
+    let with_certificate = |certificate: Option<LoginCertificate>| {
+        let mut request = base.clone();
+        if let RequestedAction::SshLogin { certificate: slot, .. } = &mut request.action {
+            *slot = certificate;
+        }
+        request
+    };
+    let certificate = |key_id: String, principals: Vec<String>| LoginCertificate {
+        key_id,
+        principals,
+        valid_before: Some(4_107_542_400),
+    };
+    let height = |request: &PromptRequest, limit: f32| {
+        natural_height_of(&display, request, limit).unwrap_or_else(|error| panic!("{error}"))
+    };
+    for limit in limits {
+        let place = format!("(login-certificate, limit {limit} px)");
+        let without = height(&with_certificate(None), limit);
+        let short =
+            height(&with_certificate(Some(certificate("ci".into(), vec!["deploy".into()]))), limit);
+        assert!(
+            short > without + 4.0,
+            "{place}: expected the list to grow by a line | received: {without} px without, \
+             {short} px with a short certificate"
+        );
+        for (what, key_id, principals) in [
+            ("a long key id", "k".repeat(8000), vec!["deploy".to_owned()]),
+            ("wide characters", "\u{65e5}".repeat(4000), vec!["\u{65e5}".repeat(4000)]),
+            ("300 principals", "alice".to_owned(), (0..300).map(|n| format!("user{n}")).collect()),
+            ("a key id of words", "word ".repeat(2000), vec!["word ".repeat(2000)]),
+        ] {
+            let tall = height(&with_certificate(Some(certificate(key_id, principals))), limit);
+            assert!(
+                tall >= short && tall - short < 24.0,
+                "{place}: expected {what} to take at most one line more than a short \
+                 certificate | received: {short} px short, {tall} px long"
+            );
+        }
+    }
+    let log = display.take_log();
+    assert!(
+        log.is_empty(),
+        "(certificate line): expected Slint to log nothing | received: {log:?}"
+    );
+}
+
 /// Every example with a folder opens at each height limit with the folder in its list and
 /// the buttons inside the window, down to the 320 px floor.
 #[test]

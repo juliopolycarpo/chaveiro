@@ -66,6 +66,7 @@ fn requests_of_every_action(program: &str) -> Vec<(&'static str, PromptRequest, 
             user: "git".into(),
             host: host.map(str::to_owned),
             host_key_fingerprint: None,
+            certificate: None,
         };
         request
     };

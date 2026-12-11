@@ -265,6 +265,7 @@ mod tests {
             user: "git".into(),
             host: host.map(str::to_owned),
             host_key_fingerprint: None,
+            certificate: None,
         };
         request(action, Origin::Local, program)
     }

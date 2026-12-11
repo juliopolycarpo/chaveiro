@@ -1062,7 +1062,7 @@ fn local_login_shows_the_user_and_the_resolved_host() {
 
     let request = &harness.approver.requests()[0];
     assert_eq!(request.origin, proto::Origin::Local);
-    let proto::Action::SshLogin { user, host, host_key_fingerprint } = &request.action else {
+    let proto::Action::SshLogin { user, host, host_key_fingerprint, .. } = &request.action else {
         panic!("expected Action::SshLogin | received: {:?}", request.action);
     };
     assert_eq!((user.as_str(), host.as_deref()), ("deploy", Some("web1.example.com")));

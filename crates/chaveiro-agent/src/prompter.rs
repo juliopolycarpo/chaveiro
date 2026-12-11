@@ -765,6 +765,7 @@ mod tests {
                 user: "git".into(),
                 host: Some("github.com".into()),
                 host_key_fingerprint: None,
+                certificate: None,
             },
             timeout_ms: 90_000,
             ..request.clone()

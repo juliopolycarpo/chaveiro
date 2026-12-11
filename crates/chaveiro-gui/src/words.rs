@@ -234,8 +234,8 @@ pub fn refusal_words(doing: &str, error: &DaemonError) -> String {
             format!("Did not {doing}: {}.", not_approved_words(reason.as_deref(), message))
         }
         DaemonError::Refused(ControlError { code: ErrorCode::KdfChanged, message, .. }) => format!(
-            "{message}\nNothing was sent to the server. If you changed these settings in the web vault \
-             yourself, run `chaveiro vault login --accept-kdf-change`."
+            "{message}\nNothing was sent to the server. If your account uses these settings because \
+             you set them in the web vault, run `chaveiro vault login --accept-kdf-change`."
         ),
         DaemonError::Refused(ControlError { code: ErrorCode::UnknownRequest, .. }) => format!(
             "Could not {doing}: the agent is older than this window. Restart it: `chaveiro stop`, then start `chaveiro-agent`."

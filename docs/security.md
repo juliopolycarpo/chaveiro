@@ -18,8 +18,10 @@ It does not defend a machine that is already compromised at a higher privilege.
 - A vault left open: it locks after going unused, and on the session events you name.
 - A vault server that lies about key derivation to get a password hash that is cheap to
   guess: a login with weaker settings than this device knows is refused before anything is
-  sent. Settings a sync or an accepted login takes, and PBKDF2 below the recommended
-  iterations, are shown as warnings in `chaveiro vault` and the window.
+  sent, and so is a first login on this device with PBKDF2 below the recommended 600,000
+  iterations, which has nothing to compare with. Settings a sync or an accepted login
+  takes, and PBKDF2 below the recommended iterations, are shown as warnings in
+  `chaveiro vault` and the window.
 
 ## What it does not protect against
 

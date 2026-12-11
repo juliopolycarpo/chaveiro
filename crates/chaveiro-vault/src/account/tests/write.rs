@@ -67,7 +67,7 @@ pub(super) fn logged_in_with<'a>(harness: &'a Harness, extra: &[Value]) -> TestA
         .expect(Method::Post, TOKEN, 200, &tokens("access-1", Some("refresh-1")))
         .expect(Method::Get, SYNC, 200, &sync);
     let mut account = harness.open();
-    account.login_with_password(EMAIL, PASSWORD, None, KdfChange::RefuseWeaker).unwrap();
+    account.login_with_password(EMAIL, PASSWORD, None, FIRST_LOGIN).unwrap();
     account
 }
 

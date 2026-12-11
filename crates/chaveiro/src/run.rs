@@ -65,9 +65,10 @@ impl fmt::Display for Failure {
             Self::Call(error) => write!(f, "{error}"),
             Self::KdfChanged(refusal) => write!(
                 f,
-                "{refusal}\nNothing was sent to the server. If you changed these settings in the \
-                 web vault yourself, run `chaveiro vault login --accept-kdf-change`; if you did \
-                 not, the server may not be the one you think it is."
+                "{refusal}\nNothing was sent to the server. If your account uses these settings \
+                 because you set them in the web vault, run `chaveiro vault login \
+                 --accept-kdf-change`; if you did not, the server may not be the one you think \
+                 it is."
             ),
             Self::OlderAgent(refusal) => write!(
                 f,
@@ -1868,9 +1869,9 @@ mod tests {
         assert_eq!(
             result.unwrap_err().to_string(),
             "(server KDF): expected PBKDF2 600000 or stronger | received: PBKDF2 5000\n\
-             Nothing was sent to the server. If you changed these settings in the web vault \
-             yourself, run `chaveiro vault login --accept-kdf-change`; if you did not, the \
-             server may not be the one you think it is."
+             Nothing was sent to the server. If your account uses these settings because you \
+             set them in the web vault, run `chaveiro vault login --accept-kdf-change`; if you \
+             did not, the server may not be the one you think it is."
         );
     }
 

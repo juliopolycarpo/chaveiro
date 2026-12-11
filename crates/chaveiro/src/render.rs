@@ -14,8 +14,9 @@ use chaveiro_platform::local_time::UtcOffsets;
 use chaveiro_platform::paths::{Endpoint, System};
 use chaveiro_proto::{
     AuditAction, AuditOutcome, AuditRecord, DaemonStatus, Problem, SHORT_ITEM_ID_LENGTH, SshKey,
-    SshKeyState, VaultItem, VaultItemType, VaultLoginMethod, VaultQuickUnlock, VaultSshKeyCreated,
-    VaultState, VaultStatus, VaultWritten, local_time_words, parse_rfc3339_utc, utc_time_words,
+    SshKeyCertificate, SshKeyCertificateState, SshKeyState, VaultItem, VaultItemType,
+    VaultLoginMethod, VaultQuickUnlock, VaultSshKeyCreated, VaultState, VaultStatus, VaultWritten,
+    local_time_words, parse_rfc3339_utc, utc_time_words,
 };
 
 /// How to decorate the text.
@@ -478,7 +479,13 @@ pub fn keys_table(style: Style, keys: &[SshKey]) -> String {
     if keys.is_empty() {
         return no_keys_served(&NoKeys::NothingConfigured);
     }
-    let header = ["NAME", "TYPE", "STATE", "GATE", "RETAIN", "ORIGINS"];
+    // The column exists only when some key has a certificate, so a setup without any reads as
+    // it always did.
+    let with_certificates = keys.iter().any(|key| key.certificate.is_some());
+    let mut header = vec!["NAME", "TYPE", "STATE", "GATE", "RETAIN", "ORIGINS"];
+    if with_certificates {
+        header.push("CERTIFICATE");
+    }
     let mut rows =
         vec![header.iter().map(|title| ((*title).to_owned(), Some(Tone::Dim))).collect()];
     for key in keys {
@@ -495,16 +502,50 @@ pub fn keys_table(style: Style, keys: &[SshKey]) -> String {
                 ("unlocked".to_owned(), Tone::Good)
             }
         };
-        rows.push(vec![
+        let mut row = vec![
             (key.name.clone(), Some(Tone::Strong)),
             (key.algorithm.clone(), None),
             (state, Some(tone)),
             (key.policy.gate.clone(), None),
             (key.policy.retain.clone(), None),
             (key.policy.origins.join(", "), None),
-        ]);
+        ];
+        if with_certificates {
+            row.push(certificate_cell(key.certificate.as_ref()));
+        }
+        rows.push(row);
     }
     table(style, &rows)
+}
+
+/// What the CERTIFICATE column says of a key: who it is for and until when, or why the
+/// daemon does not offer it. A dash for a key without one.
+fn certificate_cell(certificate: Option<&SshKeyCertificate>) -> (String, Option<Tone>) {
+    let Some(certificate) = certificate else {
+        return ("-".to_owned(), Some(Tone::Dim));
+    };
+    let Some(details) = &certificate.details else {
+        return ("unusable".to_owned(), Some(Tone::Warning));
+    };
+    let who = if details.principals.is_empty() {
+        "any user".to_owned()
+    } else {
+        details.principals.join(",")
+    };
+    let end = |until: Option<u64>| until.map_or_else(|| "no end".to_owned(), utc_time_words);
+    match certificate.state {
+        SshKeyCertificateState::Offered => {
+            (format!("{who} until {}", end(details.valid_before)), Some(Tone::Good))
+        }
+        SshKeyCertificateState::Expired => {
+            (format!("{who} expired {}", end(details.valid_before)), Some(Tone::Warning))
+        }
+        SshKeyCertificateState::NotYetValid => {
+            (format!("{who} from {}", utc_time_words(details.valid_after)), Some(Tone::Warning))
+        }
+        // `Unusable`, and a state of a daemon newer than this client.
+        _ => ("unusable".to_owned(), Some(Tone::Warning)),
+    }
 }
 
 /// Why `chaveiro ssh keys` has no key to list, as far as the agent says.
@@ -824,7 +865,8 @@ mod tests {
     use std::path::PathBuf;
 
     use chaveiro_proto::{
-        AuditEvent, AuditProcess, ProblemKind, SshKeyPolicy, SshKeySource, VaultWarning,
+        AuditEvent, AuditProcess, ProblemKind, SshKeyCertificateDetails, SshKeyPolicy,
+        SshKeySource, VaultWarning,
     };
 
     use super::*;
@@ -848,6 +890,7 @@ mod tests {
                 burst: true,
             },
             policy_edit: None,
+            certificate: None,
         }
     }
 
@@ -1231,6 +1274,27 @@ mod tests {
     }
 
     #[test]
+    fn a_certificate_that_is_not_offered_is_listed_among_the_problems_of_the_status() {
+        let status_with = DaemonStatus {
+            problems: vec![Problem {
+                kind: Some(ProblemKind::Certificate),
+                subject: "work".into(),
+                message: "(certificate): expected one valid now | received: one that ended 2026-12-07 14:00:00 UTC (key id \"alice\", serial 7)".into(),
+            }],
+            ..sample_status()
+        };
+        assert!(
+            status(Style::PLAIN, &status_with).ends_with(
+                "\nproblems\n  work  (certificate): expected one valid now | received: one that ended 2026-12-07 14:00:00 UTC (key id \"alice\", serial 7)\n"
+            ),
+            "(status text)"
+        );
+        // Programs read the kind, which stays the same word.
+        let json = serde_json::to_string(&status_with.problems[0]).unwrap();
+        assert!(json.starts_with(r#"{"kind":"certificate","subject":"work""#), "received: {json}");
+    }
+
+    #[test]
     fn keys_are_aligned_in_columns() {
         let keys = [
             key(
@@ -1248,6 +1312,70 @@ mod tests {
              work         ED25519      unlocked 7h 52m  confirm  8h      local\n\
              deploy-prod  RSA 3072     locked           confirm  8h      local, forwarded:bastion\n\
              ci           ECDSA P-256  unlocked         confirm  8h      wsl\n"
+        );
+    }
+
+    fn certificate(
+        state: SshKeyCertificateState,
+        principals: &[&str],
+        valid_before: Option<u64>,
+    ) -> SshKeyCertificate {
+        SshKeyCertificate {
+            state,
+            problem: None,
+            details: Some(SshKeyCertificateDetails {
+                key_id: "alice@example.com".into(),
+                serial: 7,
+                principals: principals.iter().map(|principal| (*principal).to_owned()).collect(),
+                valid_after: 1_796_652_000,
+                valid_before,
+                authority: "SHA256:authority".into(),
+            }),
+        }
+    }
+
+    #[test]
+    fn a_certificate_column_appears_only_when_a_key_has_one() {
+        let plain = key("work", "ED25519", SshKeyState::Locked, &["local"]);
+        assert!(
+            !keys_table(Style::PLAIN, std::slice::from_ref(&plain)).contains("CERTIFICATE"),
+            "(keys with no certificate): expected the table as before"
+        );
+
+        let keys = [
+            SshKey {
+                certificate: Some(certificate(
+                    SshKeyCertificateState::Offered,
+                    &["alice", "deploy"],
+                    Some(1_796_738_400),
+                )),
+                ..key("laptop", "ED25519", SshKeyState::Locked, &["local"])
+            },
+            plain,
+            SshKey {
+                certificate: Some(certificate(
+                    SshKeyCertificateState::Expired,
+                    &[],
+                    Some(1_796_652_000),
+                )),
+                ..key("old", "ED25519", SshKeyState::Locked, &["local"])
+            },
+            SshKey {
+                certificate: Some(SshKeyCertificate {
+                    state: SshKeyCertificateState::Unusable,
+                    problem: Some("p".into()),
+                    details: None,
+                }),
+                ..key("bad", "ED25519", SshKeyState::Locked, &["local"])
+            },
+        ];
+        assert_eq!(
+            keys_table(Style::PLAIN, &keys),
+            "NAME    TYPE     STATE   GATE     RETAIN  ORIGINS  CERTIFICATE\n\
+             laptop  ED25519  locked  confirm  8h      local    alice,deploy until 2026-12-08 14:00:00 UTC\n\
+             work    ED25519  locked  confirm  8h      local    -\n\
+             old     ED25519  locked  confirm  8h      local    any user expired 2026-12-07 14:00:00 UTC\n\
+             bad     ED25519  locked  confirm  8h      local    unusable\n"
         );
     }
 

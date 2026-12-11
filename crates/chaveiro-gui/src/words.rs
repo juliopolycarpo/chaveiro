@@ -675,6 +675,7 @@ mod tests {
                 burst: true,
             },
             policy_edit: None,
+            certificate: None,
         }
     }
 

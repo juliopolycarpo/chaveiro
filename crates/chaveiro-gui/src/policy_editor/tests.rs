@@ -23,6 +23,7 @@ fn file_key() -> SshKey {
             burst: true,
         },
         policy_edit: Some(SshKeyPolicyEdit::default()),
+        certificate: None,
     }
 }
 

@@ -1753,6 +1753,7 @@ mod tests {
                 burst: true,
             },
             policy_edit: None,
+            certificate: None,
         }
     }
 
@@ -1875,6 +1876,8 @@ mod tests {
                 a_problem(Some(ProblemKind::Agent), "agent.prompter"),
                 a_problem(Some(ProblemKind::Agent), "vault.server"),
                 a_problem(Some(ProblemKind::Hardening), "hardening"),
+                // A certificate that is not offered leaves its key served.
+                a_problem(Some(ProblemKind::Certificate), "work"),
                 // A kind from an agent newer than this client is no key either.
                 a_problem(Some(ProblemKind::Other), "proxy"),
             ],

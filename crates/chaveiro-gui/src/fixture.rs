@@ -2423,6 +2423,7 @@ impl FixtureDaemon {
                     passphrase: Some(false),
                     policy,
                     policy_edit: None,
+                    certificate: None,
                 });
             }
             id

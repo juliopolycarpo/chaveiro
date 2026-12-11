@@ -14,19 +14,23 @@ use std::io;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use chaveiro_core::burst::ProcessIdentity;
+use chaveiro_core::display_text::without_disguises;
 use chaveiro_core::engine::{Prompter, Protection};
 use chaveiro_core::policy::{KeyPolicy, PromptMode, Retention};
-use chaveiro_core::timestamp::rfc3339_utc;
+use chaveiro_core::timestamp::{rfc3339_utc, utc_time_words};
 use chaveiro_platform::ipc::{Listener, Stream};
 use chaveiro_prompt_proto::KeySource;
 use chaveiro_proto::{
     ControlError, DaemonStatus, ErrorCode, Problem, ProblemKind, Request, Response, SshKey,
-    SshKeyPolicy, SshKeyPolicyEdit, SshKeySource, SshKeyState, VaultQuickUnlock, VaultStatus,
-    WipingBufReader, read_request, write_response,
+    SshKeyCertificate, SshKeyCertificateDetails, SshKeyCertificateState, SshKeyPolicy,
+    SshKeyPolicyEdit, SshKeySource, SshKeyState, VaultQuickUnlock, VaultStatus, WipingBufReader,
+    read_request, write_response,
 };
 use chaveiro_ssh::agent::{
-    Approver, KeyState, KeyStatus, KeyUnlockRefusal, KeyUnlocked, LOCKED_BY_USER, Requester,
+    Approver, CertificateStatus, KeyState, KeyStatus, KeyUnlockRefusal, KeyUnlocked,
+    LOCKED_BY_USER, Requester,
 };
+use chaveiro_ssh::certificate::Validity;
 
 use crate::acceptor::accept_each;
 use crate::daemon::{DaemonState, StopReason};
@@ -317,6 +321,69 @@ pub(crate) fn problems(keys: &[KeyProblem], hardening: Vec<String>) -> Vec<Probl
         .collect()
 }
 
+/// A key's certificate as the control channel shows it. The key id and the principals are
+/// the authority's text, so control and direction-changing characters are removed here,
+/// once, for every client that shows them.
+pub(crate) fn wire_certificate(status: &CertificateStatus) -> SshKeyCertificate {
+    let (certificate, validity) = match status {
+        CertificateStatus::Found { certificate, validity } => (certificate, validity),
+        CertificateStatus::Unusable { reason } => {
+            return SshKeyCertificate {
+                state: SshKeyCertificateState::Unusable,
+                problem: Some(reason.clone()),
+                details: None,
+            };
+        }
+    };
+    let key_id = without_disguises(&certificate.key_id);
+    let details = SshKeyCertificateDetails {
+        key_id: key_id.clone(),
+        serial: certificate.serial,
+        principals: certificate
+            .principals
+            .iter()
+            .map(|principal| without_disguises(principal))
+            .collect(),
+        valid_after: certificate.valid_after,
+        valid_before: (certificate.valid_before != u64::MAX).then_some(certificate.valid_before),
+        authority: certificate.authority.clone(),
+    };
+    let which = format!("key id {key_id:?}, serial {}", certificate.serial);
+    let (state, problem) = match validity {
+        Validity::Valid { .. } => (SshKeyCertificateState::Offered, None),
+        Validity::NotYetValid { from } => (
+            SshKeyCertificateState::NotYetValid,
+            Some(format!(
+                "(certificate): expected one valid now | received: one valid from {} ({which})",
+                utc_time_words(*from)
+            )),
+        ),
+        Validity::Expired { at } => (
+            SshKeyCertificateState::Expired,
+            Some(format!(
+                "(certificate): expected one valid now | received: one that ended {} ({which})",
+                utc_time_words(*at)
+            )),
+        ),
+    };
+    SshKeyCertificate { state, problem, details: Some(details) }
+}
+
+/// One problem for each key whose certificate is not offered. They are not in the problems
+/// of a reload: the key is served, and a reload that returns problems exits with a failure.
+fn certificate_problems(keys: &[KeyStatus]) -> Vec<Problem> {
+    keys.iter()
+        .filter_map(|key| {
+            let problem = wire_certificate(key.certificate.as_ref()?).problem?;
+            Some(Problem {
+                kind: Some(ProblemKind::Certificate),
+                subject: key.name.clone(),
+                message: problem,
+            })
+        })
+        .collect()
+}
+
 fn status(state: &DaemonState) -> DaemonStatus {
     let keys = state.agent.statuses();
     let paths = &state.options.paths;
@@ -337,7 +404,10 @@ fn status(state: &DaemonState) -> DaemonStatus {
         ),
         hardening: hardening::measures_in_effect(),
         vault: state.vault.as_ref().map(|vault| commands::status_of(state, vault)),
-        problems: problems(&state.problems(), hardening::problems()),
+        problems: problems(&state.problems(), hardening::problems())
+            .into_iter()
+            .chain(certificate_problems(&keys))
+            .collect(),
         // The daemon answers every request of the protocol crate it is built with.
         capabilities: Some(chaveiro_proto::capabilities()),
     }
@@ -546,6 +616,7 @@ pub(crate) fn ssh_key(status: &KeyStatus, policy_edit: SshKeyPolicyEdit) -> SshK
         passphrase: Some(status.protection == Protection::Passphrase),
         policy: wire_policy(&status.policy),
         policy_edit: Some(policy_edit),
+        certificate: status.certificate.as_ref().map(wire_certificate),
     }
 }
 
@@ -574,8 +645,11 @@ mod tests {
         TerminalCodeSource, TerminalSecret, TerminalSubject,
     };
 
+    use std::fs;
+
     use chaveiro_core::policy::{Gate, KeyPolicy};
     use chaveiro_proto::{VaultFieldValue, VaultItemType, VaultLoginMethod, VaultState};
+    use chaveiro_ssh::certificate::testing::{CertificateSpec, certificate_line_for_blob};
     use chaveiro_vault::model::{FieldKind, FieldSummary, SecretField};
 
     use super::*;
@@ -633,6 +707,109 @@ mod tests {
         assert_eq!(status.problems[0].kind, Some(ProblemKind::Key));
         // A test process is not hardened: the measures cannot be undone.
         assert_eq!(status.hardening, [] as [String; 0]);
+    }
+
+    /// Writes `spec` as the certificate beside the sandbox's key `id_ed25519`.
+    fn certify_sandbox_key(sandbox: &Sandbox, spec: &CertificateSpec) {
+        let config: chaveiro_core::config::Config =
+            "[keys.k]\npath = \"~/id_ed25519\"\n".parse().unwrap();
+        let blob = crate::keys::load_file_keys(&config, &sandbox.options.home).entries[0]
+            .public
+            .blob
+            .clone();
+        fs::write(
+            sandbox.options.home.join("id_ed25519-cert.pub"),
+            certificate_line_for_blob(&blob, spec),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn an_expired_certificate_is_a_problem_in_the_status_and_the_key_still_lists() {
+        let sandbox = Sandbox::new("control-certificate-expired", &config_with_key("work"));
+        certify_sandbox_key(
+            &sandbox,
+            &CertificateSpec {
+                key_id: "alice\u{202e}laptop".into(),
+                valid_before: 2_000,
+                ..CertificateSpec::default()
+            },
+        );
+        let _daemon = Daemon::start_with(&sandbox.options, scripted(PASSPHRASE_SCRIPT)).unwrap();
+        let mut control = sandbox.control();
+
+        let Response::Status(status) = control.call(&Request::Status).unwrap() else {
+            panic!("expected a status");
+        };
+        let problems: Vec<(Option<ProblemKind>, &str)> = status
+            .problems
+            .iter()
+            .map(|problem| (problem.kind, problem.subject.as_str()))
+            .collect();
+        assert_eq!(
+            problems,
+            [(Some(ProblemKind::Certificate), "work")],
+            "(status problems): expected one certificate problem for the key"
+        );
+        assert!(
+            status.problems[0].message.contains("one that ended 1970-01-01 00:33:20 UTC")
+                && status.problems[0].message.contains("\"alicelaptop\""),
+            "(message): expected the end and the key id without the direction mark | received: {}",
+            status.problems[0].message
+        );
+        assert_eq!(status.keys, 1, "(keys): the key stays served");
+
+        let Response::SshKeys { keys } = control.call(&Request::SshKeys).unwrap() else {
+            panic!("expected the keys");
+        };
+        let certificate = keys[0].certificate.as_ref().expect("(key): expected a certificate");
+        assert_eq!(certificate.state, SshKeyCertificateState::Expired);
+        let details = certificate.details.as_ref().expect("(certificate): expected details");
+        assert_eq!(
+            (details.serial, details.valid_before, details.principals.as_slice()),
+            (7, Some(2_000), ["alice".to_owned()].as_slice())
+        );
+    }
+
+    #[test]
+    fn a_reload_does_not_count_a_bad_certificate_as_a_problem() {
+        let sandbox = Sandbox::new("control-certificate-reload", &config_with_key("work"));
+        certify_sandbox_key(
+            &sandbox,
+            &CertificateSpec { valid_before: 2_000, ..CertificateSpec::default() },
+        );
+        let _daemon = Daemon::start_with(&sandbox.options, scripted(PASSPHRASE_SCRIPT)).unwrap();
+
+        let Response::Reloaded { keys, problems } =
+            sandbox.control().call(&Request::Reload).unwrap()
+        else {
+            panic!("expected the reload answer");
+        };
+
+        assert_eq!(keys, 1);
+        assert!(problems.is_empty(), "(reload problems): expected none | received: {problems:?}");
+    }
+
+    #[test]
+    fn a_valid_certificate_is_listed_with_its_details_and_no_problem() {
+        let sandbox = Sandbox::new("control-certificate-valid", &config_with_key("work"));
+        certify_sandbox_key(&sandbox, &CertificateSpec::default());
+        let _daemon = Daemon::start_with(&sandbox.options, scripted(PASSPHRASE_SCRIPT)).unwrap();
+        let mut control = sandbox.control();
+
+        let Response::Status(status) = control.call(&Request::Status).unwrap() else {
+            panic!("expected a status");
+        };
+        assert!(status.problems.is_empty(), "received: {:?}", status.problems);
+        let Response::SshKeys { keys } = control.call(&Request::SshKeys).unwrap() else {
+            panic!("expected the keys");
+        };
+        let certificate = keys[0].certificate.as_ref().expect("(key): expected a certificate");
+        assert_eq!(certificate.state, SshKeyCertificateState::Offered);
+        assert_eq!(certificate.problem, None);
+        let details = certificate.details.as_ref().unwrap();
+        assert_eq!(details.valid_before, None, "(forever): expected no end");
+        assert!(details.authority.starts_with("SHA256:"), "received: {}", details.authority);
     }
 
     #[test]
@@ -1132,7 +1309,7 @@ mod tests {
     }
 
     fn audit_lines(sandbox: &Sandbox) -> Vec<String> {
-        let audit = std::fs::read_to_string(sandbox.options.paths.audit_log()).unwrap_or_default();
+        let audit = fs::read_to_string(sandbox.options.paths.audit_log()).unwrap_or_default();
         audit.lines().map(str::to_owned).collect()
     }
 

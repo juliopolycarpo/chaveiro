@@ -1814,6 +1814,10 @@ pub enum ProblemKind {
     /// A setting a reload cannot change in a running daemon: the prompter program or the
     /// vault server. The daemon keeps what it started with until it is restarted.
     Agent,
+    /// A key's SSH user certificate that the daemon does not offer: expired, not yet valid,
+    /// for another key, a host certificate or a file that does not parse. The key itself is
+    /// served all the same. The subject is the key's name.
+    Certificate,
     /// A protection of the daemon's own process that did not apply.
     Hardening,
     /// A kind from a newer daemon that this build does not know.
@@ -1848,6 +1852,84 @@ pub struct SshKey {
     /// daemon that cannot edit policies: a client then offers no editing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub policy_edit: Option<SshKeyPolicyEdit>,
+    /// The key's SSH user certificate, when it has one or a certificate that cannot be used
+    /// was found. Absent for a key with none, and from a daemon older than the field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub certificate: Option<SshKeyCertificate>,
+}
+
+/// How long before a certificate ends a client starts to warn about it, in seconds.
+pub const CERTIFICATE_EXPIRY_WARNING_SECONDS: u64 = 24 * 60 * 60;
+
+/// A key's SSH user certificate, as the daemon read it. The daemon does not verify the
+/// authority's signature, and the texts are whatever the authority wrote: the daemon removes
+/// control and direction-changing characters from them, and a client still shows them as
+/// text it did not choose.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SshKeyCertificate {
+    /// Whether the daemon offers it.
+    pub state: SshKeyCertificateState,
+    /// Why the daemon does not offer it, for a state other than
+    /// [`SshKeyCertificateState::Offered`]: what was expected and what was found.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub problem: Option<String>,
+    /// What the certificate says. Absent when the daemon could not read one
+    /// ([`SshKeyCertificateState::Unusable`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub details: Option<SshKeyCertificateDetails>,
+}
+
+/// Whether the daemon offers a certificate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+#[non_exhaustive]
+pub enum SshKeyCertificateState {
+    /// Listed beside the key: it is for the key, for a user, and valid now.
+    Offered,
+    /// Its validity has ended.
+    Expired,
+    /// Its validity has not begun.
+    NotYetValid,
+    /// A certificate was named or found beside the key and cannot be used: it does not
+    /// parse, is for a host, is for another key, or the file is missing.
+    Unusable,
+    /// A state from a newer daemon that this build does not know.
+    #[serde(other)]
+    Other,
+}
+
+/// What a certificate says about itself.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SshKeyCertificateDetails {
+    /// The key id the authority gave it.
+    pub key_id: String,
+    /// The serial number.
+    pub serial: u64,
+    /// The user names it is good for. Empty means any user.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub principals: Vec<String>,
+    /// When it becomes valid, in seconds since the Unix epoch.
+    pub valid_after: u64,
+    /// When it stops being valid, in seconds since the Unix epoch. Absent for a certificate
+    /// that does not end.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub valid_before: Option<u64>,
+    /// `SHA256:...` fingerprint of the authority's public key.
+    pub authority: String,
+}
+
+impl SshKeyCertificate {
+    /// Whether the certificate is offered and ends within `seconds` of `now` (Unix time): the
+    /// moment a client starts to warn.
+    #[must_use]
+    pub fn ends_within(&self, now: u64, seconds: u64) -> bool {
+        self.state == SshKeyCertificateState::Offered
+            && self
+                .details
+                .as_ref()
+                .and_then(|details| details.valid_before)
+                .is_some_and(|end| end.saturating_sub(now) <= seconds)
+    }
 }
 
 /// What an edit of a key's policy may do.
@@ -3912,6 +3994,7 @@ mod tests {
                 burst: true,
             },
             policy_edit: None,
+            certificate: None,
         }
     }
 
@@ -3934,6 +4017,70 @@ mod tests {
             "(no editing): expected no field | received: {older}"
         );
         assert_eq!(serde_json::from_str::<SshKey>(&older).unwrap().policy_edit, None);
+    }
+
+    fn sample_certificate(
+        state: SshKeyCertificateState,
+        valid_before: Option<u64>,
+    ) -> SshKeyCertificate {
+        SshKeyCertificate {
+            state,
+            problem: None,
+            details: Some(SshKeyCertificateDetails {
+                key_id: "alice@example.com".into(),
+                serial: 7,
+                principals: vec!["alice".into(), "deploy".into()],
+                valid_after: 1_000,
+                valid_before,
+                authority: "SHA256:authority".into(),
+            }),
+        }
+    }
+
+    #[test]
+    fn a_key_with_a_certificate_round_trips_and_one_without_writes_no_field() {
+        let certified = SshKey {
+            certificate: Some(sample_certificate(SshKeyCertificateState::Offered, Some(5_000))),
+            ..sample_key()
+        };
+        let line = serde_json::to_string(&certified).unwrap();
+        assert!(
+            line.contains(r#""certificate":{"state":"offered","details":{"key_id":"alice@example.com","serial":7,"principals":["alice","deploy"],"valid_after":1000,"valid_before":5000,"authority":"SHA256:authority"}}"#),
+            "(wire form of a key with a certificate) | received: {line}"
+        );
+        assert_eq!(serde_json::from_str::<SshKey>(&line).unwrap(), certified);
+
+        let plain = serde_json::to_string(&sample_key()).unwrap();
+        assert!(
+            !plain.contains("certificate"),
+            "(key with none): expected no field | received: {plain}"
+        );
+        assert_eq!(serde_json::from_str::<SshKey>(&plain).unwrap().certificate, None);
+    }
+
+    #[test]
+    fn a_certificate_state_from_a_newer_daemon_reads_as_other() {
+        let read: SshKeyCertificate =
+            serde_json::from_str(r#"{"state":"revoked","problem":"p"}"#).unwrap();
+        assert_eq!(read.state, SshKeyCertificateState::Other, "received: {read:?}");
+        for (state, word) in [
+            (SshKeyCertificateState::NotYetValid, "not-yet-valid"),
+            (SshKeyCertificateState::Unusable, "unusable"),
+            (SshKeyCertificateState::Expired, "expired"),
+        ] {
+            assert_eq!(serde_json::to_string(&state).unwrap(), format!("\"{word}\""));
+        }
+    }
+
+    #[test]
+    fn a_certificate_warns_a_day_before_its_end_and_never_without_one() {
+        let day = CERTIFICATE_EXPIRY_WARNING_SECONDS;
+        let at = |valid_before| sample_certificate(SshKeyCertificateState::Offered, valid_before);
+        assert!(at(Some(10_000 + day)).ends_within(10_000, day), "(exactly a day left)");
+        assert!(!at(Some(10_001 + day)).ends_within(10_000, day), "(a day and a second left)");
+        assert!(!at(None).ends_within(10_000, day), "(no end)");
+        let expired = sample_certificate(SshKeyCertificateState::Expired, Some(5_000));
+        assert!(!expired.ends_within(10_000, day), "(expired: the state says it, not the warning)");
     }
 
     #[test]
@@ -3997,6 +4144,7 @@ mod tests {
             (ProblemKind::Key, "key"),
             (ProblemKind::Vault, "vault"),
             (ProblemKind::Agent, "agent"),
+            (ProblemKind::Certificate, "certificate"),
             (ProblemKind::Hardening, "hardening"),
         ];
         for (kind, word) in kinds {

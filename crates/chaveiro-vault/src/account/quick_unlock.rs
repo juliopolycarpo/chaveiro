@@ -757,6 +757,24 @@ mod tests {
         assert_ne!(account_binding(&moved), base, "(binding): expected length-prefixed fields");
     }
 
+    /// The digest and the credential id of `index()`, as the first release computed them.
+    /// An envelope on a user's machine opens only while the digest is the same, and the
+    /// system credential is found only while the id is: changing either one locks every
+    /// enrolled user out of quick unlock, so a change here is a format change.
+    #[test]
+    fn the_account_binding_and_credential_id_keep_their_released_values() {
+        let digest = crate::crypto::encoding::hex_encode(&account_binding(&index()));
+        assert_eq!(
+            digest, "6628655f6151e8e3aa992e0706212e80e667a76a423215e44cebbf0a7f24a0a6",
+            "(account binding of the fixture index): expected the released digest"
+        );
+        assert_eq!(
+            credential_id(&index()),
+            "530c6ed75aceb97d",
+            "(credential id of the fixture index): expected the released id"
+        );
+    }
+
     #[test]
     fn wrapping_key_depends_on_every_input() {
         let binding = [1u8; 32];

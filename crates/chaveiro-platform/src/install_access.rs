@@ -8,8 +8,8 @@
 //! `docs/security.md`). The answers here are the system's own, asked as the process that
 //! asks: the one the user's other programs share. They come from the operating system's
 //! access check for the process, on Unix by `faccessat` with the effective identity, on
-//! Windows by opening the object for the access, which checks the access list against the
-//! process's token without writing anything.
+//! Windows by `AccessCheck` of the object's access list against the process's token, which
+//! writes nothing and gives the same answer in an elevated process as in a limited one.
 
 use std::io;
 use std::path::Path;
@@ -83,17 +83,21 @@ mod imp {
 #[allow(unsafe_code)]
 mod imp {
     use std::io;
-    use std::os::windows::io::{FromRawHandle, OwnedHandle};
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
     use std::path::Path;
     use std::ptr;
 
-    use windows_sys::Win32::Foundation::{
-        ERROR_ACCESS_DENIED, ERROR_SHARING_VIOLATION, INVALID_HANDLE_VALUE,
+    use windows_sys::Win32::Foundation::HANDLE;
+    use windows_sys::Win32::Security::{
+        AccessCheck, DACL_SECURITY_INFORMATION, DuplicateToken, GENERIC_MAPPING,
+        GROUP_SECURITY_INFORMATION, GetFileSecurityW, OWNER_SECURITY_INFORMATION, PRIVILEGE_SET,
+        PSECURITY_DESCRIPTOR, SecurityImpersonation, TOKEN_DUPLICATE, TOKEN_QUERY,
     };
     use windows_sys::Win32::Storage::FileSystem::{
-        CreateFileW, FILE_FLAG_BACKUP_SEMANTICS, FILE_READ_DATA, FILE_SHARE_DELETE,
-        FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_WRITE_DATA, OPEN_EXISTING,
+        FILE_ALL_ACCESS, FILE_GENERIC_EXECUTE, FILE_GENERIC_READ, FILE_GENERIC_WRITE,
+        FILE_READ_DATA, FILE_WRITE_DATA,
     };
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 
     use crate::win32::{last_error, wide};
 
@@ -103,42 +107,118 @@ mod imp {
         Write,
     }
 
+    /// Asks the access check of the system what the access list of `path` grants this
+    /// process's token, the way the kernel would when the process opens it.
+    ///
+    /// The access list is read and checked, and the object is not opened. Opening it
+    /// with `FILE_FLAG_BACKUP_SEMANTICS`, which a directory needs, is no test of the
+    /// list: in an elevated process the flag was measured to open a file whose list
+    /// denies the write, where the same open without it fails with "access denied".
+    /// Opening without the flag cannot stand in either, since it cannot open a directory.
     pub(super) fn can(path: &Path, access: Access) -> io::Result<bool> {
-        let name = wide(&path.to_string_lossy());
+        // A missing path is `NotFound`, and a file with the read-only attribute cannot be
+        // opened for writing whatever its list says.
+        let metadata = std::fs::metadata(path)?;
+        if matches!(access, Access::Write)
+            && !metadata.is_dir()
+            && metadata.permissions().readonly()
+        {
+            return Ok(false);
+        }
         // `FILE_WRITE_DATA` is the right to change a file's content and, on a directory,
         // to add a file to it; `FILE_READ_DATA` the right to read the file or list the
-        // directory. Backup semantics let the call open a directory.
+        // directory.
         let wanted = match access {
             Access::Read => FILE_READ_DATA,
             Access::Write => FILE_WRITE_DATA,
         };
-        // SAFETY: `name` is a NUL-terminated UTF-16 string that outlives the call, and the
-        // other arguments are plain values or null, which the call allows.
-        let handle = unsafe {
-            CreateFileW(
-                name.as_ptr(),
+        let descriptor = security_descriptor_of(path)?;
+        let token = impersonation_token()?;
+        let mapping = GENERIC_MAPPING {
+            GenericRead: FILE_GENERIC_READ,
+            GenericWrite: FILE_GENERIC_WRITE,
+            GenericExecute: FILE_GENERIC_EXECUTE,
+            GenericAll: FILE_ALL_ACCESS,
+        };
+        let mut privileges = PRIVILEGE_SET::default();
+        let mut privileges_length = size_of::<PRIVILEGE_SET>() as u32;
+        let mut granted = 0_u32;
+        let mut allowed = 0;
+        // SAFETY: the descriptor is a self-relative security descriptor that the system
+        // wrote and that outlives the call; the token is an open impersonation token; every
+        // out-pointer is a writable value of the type the call documents.
+        let checked = unsafe {
+            AccessCheck(
+                descriptor.as_ptr().cast_mut().cast(),
+                token.as_raw_handle(),
                 wanted,
-                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                ptr::null(),
-                OPEN_EXISTING,
-                FILE_FLAG_BACKUP_SEMANTICS,
-                ptr::null_mut(),
+                &raw const mapping,
+                &raw mut privileges,
+                &raw mut privileges_length,
+                &raw mut granted,
+                &raw mut allowed,
             )
         };
-        if handle != INVALID_HANDLE_VALUE {
-            // SAFETY: the call returned a handle that nothing else owns; dropping it closes it.
-            drop(unsafe { OwnedHandle::from_raw_handle(handle) });
-            return Ok(true);
+        if checked == 0 {
+            return Err(last_error("AccessCheck"));
         }
-        // Read the code before `last_error` wraps it: the wrapped error keeps no code.
-        let code = io::Error::last_os_error().raw_os_error().map(i32::cast_unsigned);
-        match code {
-            Some(ERROR_ACCESS_DENIED) => Ok(false),
-            // The access list granted the access; another program has the file open in a
-            // way that shares no write, as a program does that is running.
-            Some(ERROR_SHARING_VIOLATION) => Ok(true),
-            _ => Err(last_error("CreateFileW")),
+        Ok(allowed != 0)
+    }
+
+    /// The owner, group and access list of `path`, as the system holds them. The buffer is
+    /// made of `u64` for the alignment a descriptor needs.
+    fn security_descriptor_of(path: &Path) -> io::Result<Vec<u64>> {
+        let name = wide(&path.to_string_lossy());
+        let requested =
+            OWNER_SECURITY_INFORMATION | GROUP_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION;
+        let mut needed = 0_u32;
+        // SAFETY: `name` is a NUL-terminated UTF-16 string; a null buffer of length 0 asks
+        // only for the size, which the call writes to `needed`.
+        unsafe { GetFileSecurityW(name.as_ptr(), requested, ptr::null_mut(), 0, &raw mut needed) };
+        if needed == 0 {
+            return Err(last_error("GetFileSecurityW(size)"));
         }
+        let mut buffer = vec![0_u64; (needed as usize).div_ceil(8)];
+        // SAFETY: the buffer holds at least `needed` writable bytes, which is the length
+        // passed, and the string is as above.
+        let read = unsafe {
+            GetFileSecurityW(
+                name.as_ptr(),
+                requested,
+                buffer.as_mut_ptr().cast::<core::ffi::c_void>() as PSECURITY_DESCRIPTOR,
+                needed,
+                &raw mut needed,
+            )
+        };
+        if read == 0 {
+            return Err(last_error("GetFileSecurityW"));
+        }
+        Ok(buffer)
+    }
+
+    /// A copy of this process's token that the access check accepts: it wants an
+    /// impersonation token, and the process has a primary one.
+    fn impersonation_token() -> io::Result<OwnedHandle> {
+        let mut primary: HANDLE = ptr::null_mut();
+        // SAFETY: the pseudo handle of the current process is always valid.
+        let process = unsafe { GetCurrentProcess() };
+        // SAFETY: `primary` is a writable handle slot.
+        let opened =
+            unsafe { OpenProcessToken(process, TOKEN_DUPLICATE | TOKEN_QUERY, &raw mut primary) };
+        if opened == 0 {
+            return Err(last_error("OpenProcessToken"));
+        }
+        // SAFETY: `OpenProcessToken` succeeded, so `primary` is an open handle this code owns.
+        let primary = unsafe { OwnedHandle::from_raw_handle(primary) };
+        let mut copy: HANDLE = ptr::null_mut();
+        // SAFETY: `primary` is an open token, and `copy` is a writable handle slot.
+        if unsafe { DuplicateToken(primary.as_raw_handle(), SecurityImpersonation, &raw mut copy) }
+            == 0
+        {
+            return Err(last_error("DuplicateToken"));
+        }
+        // SAFETY: `DuplicateToken` succeeded, so `copy` is an open handle this code owns.
+        Ok(unsafe { OwnedHandle::from_raw_handle(copy) })
     }
 }
 
@@ -234,5 +314,55 @@ mod tests {
         assert!(denied.status.success(), "(icacls): expected success | received: {denied:?}");
         assert!(!user_can_write(&file).unwrap(), "(deny write): expected no write access");
         assert!(user_can_read(&file).unwrap(), "(deny write): expected read access");
+    }
+
+    /// Regression test: the first version opened the object with backup semantics, which
+    /// an elevated process was measured to get for a directory and a file whose access list
+    /// denies the write, so the answer was "writable" in the very session that runs as
+    /// administrator.
+    #[cfg(windows)]
+    #[test]
+    fn an_access_list_that_denies_adding_files_to_a_directory_says_no() {
+        let sandbox = Sandbox::new("acl-directory");
+        let directory = sandbox.0.join("install");
+        fs::create_dir(&directory).unwrap();
+        assert!(
+            user_can_write(&directory).unwrap(),
+            "(before the deny): expected the directory to be writable"
+        );
+        let denied = std::process::Command::new("icacls")
+            .arg(&directory)
+            .args(["/deny", "*S-1-1-0:(WD)"])
+            .output()
+            .unwrap();
+        assert!(denied.status.success(), "(icacls): expected success | received: {denied:?}");
+        assert!(
+            !user_can_write(&directory).unwrap(),
+            "(deny add file on a directory): expected no write access"
+        );
+        assert!(
+            user_can_read(&directory).unwrap(),
+            "(deny add file on a directory): expected read access"
+        );
+    }
+
+    #[cfg(windows)]
+    #[allow(
+        clippy::permissions_set_readonly_false,
+        reason = "Windows only: this clears the read-only attribute, not a Unix mode"
+    )]
+    #[test]
+    fn a_read_only_file_is_not_writable_whatever_its_access_list_says() {
+        let sandbox = Sandbox::new("read-only");
+        let file = sandbox.0.join("file");
+        fs::write(&file, b"content").unwrap();
+        assert!(user_can_write(&file).unwrap(), "(before the attribute): expected write access");
+        let mut permissions = fs::metadata(&file).unwrap().permissions();
+        permissions.set_readonly(true);
+        fs::set_permissions(&file, permissions.clone()).unwrap();
+        let answer = user_can_write(&file);
+        permissions.set_readonly(false);
+        fs::set_permissions(&file, permissions).unwrap();
+        assert!(!answer.unwrap(), "(read-only attribute): expected no write access");
     }
 }

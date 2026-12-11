@@ -366,6 +366,36 @@ impl Paths {
         }
     }
 
+    /// The locations of a test: every directory under `directory` (`config`, `cache`,
+    /// `state` and `run`), the pipe prefix `unique` (Windows), and the credential namespace
+    /// [`credentials::test_namespace`]`(unique)`. Every test that starts a daemon, or builds
+    /// the paths of one, goes through this, so none can reach the credentials of the real
+    /// install: the namespace is never `chaveiro` and never `chaveiro-<16 hex>`, and what
+    /// a killed test leaves behind is recognised by [`credentials::TEST_NAMESPACE_PREFIX`].
+    ///
+    /// `unique` is unique to the test run, such as the name of its scratch directory.
+    ///
+    /// # Errors
+    ///
+    /// [`PathsError`] when `directory` is not absolute.
+    pub fn sandboxed(directory: &Path, unique: &str) -> Result<Self, PathsError> {
+        let text = |part: &str| directory.join(part).display().to_string().replace('\\', "/");
+        let environment = [
+            ("CHAVEIRO_CONFIG_DIR", text("config")),
+            ("CHAVEIRO_CACHE_DIR", text("cache")),
+            ("CHAVEIRO_STATE_DIR", text("state")),
+            ("CHAVEIRO_RUNTIME_DIR", text("run")),
+            ("CHAVEIRO_PIPE_PREFIX", unique.to_owned()),
+        ];
+        let mut paths = Self::resolve(
+            System::current(),
+            &|name| environment.iter().find(|(key, _)| *key == name).map(|(_, value)| value.into()),
+            "test",
+        )?;
+        paths.credential_namespace = credentials::test_namespace(unique);
+        Ok(paths)
+    }
+
     /// The configuration file.
     #[must_use]
     pub fn config_file(&self) -> PathBuf {
@@ -912,6 +942,50 @@ mod tests {
         if cfg!(windows) {
             assert_eq!(paths.wsl, Some(Endpoint::NamedPipe("sandbox-wsl".into())));
         }
+    }
+
+    /// Regression for issue #109: the paths a test builds for a daemon must name its
+    /// credentials in a test namespace of their own. With `chaveiro` they would be the user's
+    /// real entries, and with `chaveiro-<16 hex>` a leftover could not be told from a real
+    /// sandbox's.
+    #[test]
+    fn sandboxed_paths_name_their_credentials_in_a_test_namespace_of_their_own() {
+        let root = std::env::temp_dir().join("chaveiro-paths-sandboxed");
+        let first = Paths::sandboxed(&root.join("one"), "chaveiro-paths-one").unwrap();
+        let second = Paths::sandboxed(&root.join("two"), "chaveiro-paths-two").unwrap();
+        for paths in [&first, &second] {
+            assert!(
+                paths.credential_namespace.starts_with(credentials::TEST_NAMESPACE_PREFIX),
+                "(credential namespace of sandboxed paths): expected it to start with {} | \
+                 received: {}",
+                credentials::TEST_NAMESPACE_PREFIX,
+                paths.credential_namespace
+            );
+            assert_ne!(
+                paths.credential_namespace,
+                credentials::LEGACY_NAMESPACE,
+                "(credential namespace of sandboxed paths): expected not the legacy one"
+            );
+        }
+        assert_ne!(
+            first.credential_namespace, second.credential_namespace,
+            "(credential namespaces of two sandboxes): expected them to differ"
+        );
+        // Everything else resolves as the overrides say.
+        assert_eq!(first.state_dir, root.join("one").join("state"));
+        assert_eq!(first.cache_dir, root.join("one").join("cache"));
+        assert_eq!(first.config_file(), root.join("one").join("config").join("config.toml"));
+    }
+
+    #[test]
+    fn sandboxed_paths_of_a_relative_directory_are_an_error() {
+        let error = Paths::sandboxed(Path::new("relative/dir"), "x").unwrap_err();
+        assert!(
+            // Which directory is refused first depends on the system.
+            matches!(error, PathsError::Override { expected: "an absolute path", .. }),
+            "(sandboxed relative directory): expected an override refused as not absolute | \
+             received: {error:?}"
+        );
     }
 
     #[test]

@@ -303,8 +303,15 @@ impl KeychainStore {
     /// The store of the current user's items whose service is `namespace`. A second instance
     /// that moved its directories passes the namespace of its own
     /// ([`namespace`](super::namespace)), so it never meets the items of the real one.
+    ///
+    /// # Panics
+    ///
+    /// In a test run (see [`TEST_RUN_VARIABLE`](super::TEST_RUN_VARIABLE)) when `namespace`
+    /// is not a [`test_namespace`](super::test_namespace): tests never touch the items of
+    /// a real install.
     #[must_use]
     pub fn in_namespace(namespace: &str) -> Self {
+        super::refuse_real_namespace_in_a_test_run(namespace);
         Self { service: namespace.to_owned() }
     }
 
@@ -529,17 +536,22 @@ mod tests {
 
     #[test]
     fn entries_are_named_by_service_and_name() {
-        assert_eq!(KeychainStore::new().entry("api-key"), "chaveiro/api-key");
-        assert_eq!(KeychainStore::default().service, "chaveiro");
+        // `in_namespace` refuses a real namespace in a test run, so these stores are built
+        // as it builds them, minus the check.
+        let store = |service: &str| KeychainStore { service: service.to_owned() };
+        assert_eq!(store(LEGACY_NAMESPACE).entry("api-key"), "chaveiro/api-key");
         assert_eq!(
-            KeychainStore::in_namespace(LEGACY_NAMESPACE).service,
-            KeychainStore::new().service,
-            "(legacy namespace): expected the service of an install with no overrides"
-        );
-        assert_eq!(
-            KeychainStore::in_namespace("chaveiro-0123456789abcdef").entry("api-key"),
+            store("chaveiro-0123456789abcdef").entry("api-key"),
             "chaveiro-0123456789abcdef/api-key"
         );
+    }
+
+    /// Regression for issue #109: a test run refuses a store of any namespace that is not a
+    /// test one, before it touches an item.
+    #[test]
+    #[should_panic(expected = "expected one starting with chaveiro-test-")]
+    fn a_test_run_cannot_make_the_store_of_the_legacy_namespace() {
+        let _ = KeychainStore::in_namespace(LEGACY_NAMESPACE);
     }
 
     #[test]

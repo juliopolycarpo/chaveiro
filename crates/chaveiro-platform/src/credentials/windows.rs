@@ -15,14 +15,17 @@ use windows_sys::Win32::Foundation::{
     ERROR_NOT_FOUND, WAIT_ABANDONED, WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
 use windows_sys::Win32::Security::Credentials::{
-    CRED_PERSIST_LOCAL_MACHINE, CRED_TYPE_GENERIC, CREDENTIALW, CredDeleteW, CredFree, CredReadW,
-    CredWriteW,
+    CRED_PERSIST_LOCAL_MACHINE, CRED_TYPE_GENERIC, CREDENTIALW, CredDeleteW, CredEnumerateW,
+    CredFree, CredReadW, CredWriteW,
 };
 use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
 use windows_sys::Win32::System::Threading::{CreateMutexW, ReleaseMutex, WaitForSingleObject};
 use zeroize::Zeroize;
 
-use super::{CredentialStore, LEGACY_NAMESPACE, validate_name, validate_secret_length};
+use super::{
+    CredentialStore, LEGACY_NAMESPACE, refuse_real_namespace_in_a_test_run, validate_name,
+    validate_secret_length,
+};
 use crate::win32::{CurrentUser, SecurityDescriptor, last_error, wide};
 
 /// Between the namespace and the entry name in a target: `chaveiro/api-key`.
@@ -77,9 +80,16 @@ impl CredentialManagerStore {
     /// The store of the current user's credentials named `<namespace>/<name>`. A second
     /// instance that moved its directories passes the namespace of its own
     /// ([`namespace`](super::namespace)), so it never meets the credentials of the real one.
+    ///
+    /// # Panics
+    ///
+    /// In a test run (see [`TEST_RUN_VARIABLE`](super::TEST_RUN_VARIABLE)) when `namespace`
+    /// is not a [`test_namespace`](super::test_namespace): tests never touch the entries of
+    /// a real install.
     #[must_use]
     pub fn in_namespace(namespace: &str) -> Self {
-        Self { target_prefix: format!("{namespace}{TARGET_SEPARATOR}"), calls: &SYSTEM_CALLS }
+        refuse_real_namespace_in_a_test_run(namespace);
+        Self { target_prefix: target_prefix_of(namespace), calls: &SYSTEM_CALLS }
     }
 
     /// A store under another prefix, so tests never touch the application's credentials.
@@ -100,6 +110,11 @@ impl CredentialManagerStore {
         change()
         // `_held` releases the mutex here, before `mutex` closes the handle.
     }
+}
+
+/// What every target of `namespace` starts with: `<namespace>/`.
+fn target_prefix_of(namespace: &str) -> String {
+    format!("{namespace}{TARGET_SEPARATOR}")
 }
 
 impl Default for CredentialManagerStore {
@@ -216,22 +231,128 @@ impl CredentialStore for CredentialManagerStore {
     fn delete(&self, name: &str) -> io::Result<bool> {
         let target = self.target(name)?;
         Self::while_holding_the_write_mutex(|| {
-            let mut removed = false;
-            for _ in 0..CHANGE_ATTEMPTS {
-                removed |= (self.calls.delete)(&target)?;
-                // Read back: a delete can be undone by a write made at the same time.
-                if (self.calls.read)(&target)?.is_none() {
-                    return Ok(removed);
-                }
-            }
-            Err(io::Error::other(format!(
-                "(credential {}{name}): expected no entry after a delete | received: still \
-                 stored after {CHANGE_ATTEMPTS} deletes",
-                self.target_prefix
-            )))
+            delete_and_read_back(self.calls, &target, &format!("{}{name}", self.target_prefix))
         })
     }
 }
+
+/// Deletes `target` (shown as `shown` in an error) and reads it back, as many times as it
+/// takes up to [`CHANGE_ATTEMPTS`]. Returns whether there was an entry. The caller holds
+/// the write mutex.
+fn delete_and_read_back(calls: &CredentialCalls, target: &[u16], shown: &str) -> io::Result<bool> {
+    let mut removed = false;
+    for _ in 0..CHANGE_ATTEMPTS {
+        removed |= (calls.delete)(target)?;
+        // Read back: a delete can be undone by a write made at the same time.
+        if (calls.read)(target)?.is_none() {
+            return Ok(removed);
+        }
+    }
+    Err(io::Error::other(format!(
+        "(credential {shown}): expected no entry after a delete | received: still stored \
+         after {CHANGE_ATTEMPTS} deletes"
+    )))
+}
+
+/// Seconds between 1601-01-01, where a `FILETIME` starts, and the Unix epoch.
+const FILETIME_TO_UNIX_SECONDS: u64 = 11_644_473_600;
+
+/// The targets of the generic credentials that start with `prefix` and were last written
+/// more than `older_than` ago. Asks the system for `prefix*` only, never for the whole store.
+fn targets_with_prefix(prefix: &str, older_than: Duration) -> io::Result<Vec<String>> {
+    let filter = wide(&format!("{prefix}*"));
+    let mut count = 0_u32;
+    let mut found: *mut *mut CREDENTIALW = ptr::null_mut();
+    // SAFETY: `filter` is NUL-terminated and `count` and `found` are writable slots.
+    let ok = unsafe { CredEnumerateW(filter.as_ptr(), 0, &raw mut count, &raw mut found) };
+    if ok == 0 {
+        if last_error_is_not_found() {
+            return Ok(Vec::new());
+        }
+        return Err(last_error("CredEnumerateW"));
+    }
+    // 100 ns ticks since 1601 that count as old enough.
+    let now_ticks = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| (elapsed.as_secs() + FILETIME_TO_UNIX_SECONDS) * 10_000_000);
+    let newest_ticks = now_ticks.saturating_sub(older_than.as_secs() * 10_000_000);
+    // SAFETY: `CredEnumerateW` succeeded: `found` points to `count` valid pointers.
+    let entries = unsafe { std::slice::from_raw_parts(found, count as usize) };
+    let mut targets = Vec::new();
+    for &entry in entries {
+        // SAFETY: each entry is a valid CREDENTIALW until `CredFree` below.
+        let credential = unsafe { &*entry };
+        let written = (u64::from(credential.LastWritten.dwHighDateTime) << 32)
+            | u64::from(credential.LastWritten.dwLowDateTime);
+        if credential.Type != CRED_TYPE_GENERIC
+            || credential.TargetName.is_null()
+            || written > newest_ticks
+        {
+            continue;
+        }
+        let mut length = 0;
+        // SAFETY: `TargetName` is a NUL-terminated string, so every unit up to and
+        // including the NUL is readable.
+        while unsafe { *credential.TargetName.wrapping_add(length) } != 0 {
+            length += 1;
+        }
+        // SAFETY: the `length` units before the NUL are valid and not written meanwhile.
+        let name = unsafe { std::slice::from_raw_parts(credential.TargetName, length) };
+        // The filter is the system's wildcard; the delete is ours, so check the prefix again.
+        let target = String::from_utf16_lossy(name);
+        if target.starts_with(prefix) {
+            targets.push(target);
+        }
+    }
+    // SAFETY: `found` came from `CredEnumerateW` and is freed exactly once.
+    unsafe { CredFree(found.cast()) };
+    Ok(targets)
+}
+
+/// Deletes the generic credentials whose target starts with `prefix` and were last written
+/// more than `older_than` ago, and returns how many it deleted. `prefix` is a test
+/// namespace (`<namespace>/`) or the test marker: the callers in `credentials` pass nothing
+/// else. One listing, then one delete per entry it shows.
+pub(super) fn sweep(prefix: &str, older_than: Duration) -> io::Result<usize> {
+    let mut deleted = 0;
+    for target in targets_with_prefix(prefix, older_than)? {
+        let wide_target = wide(&target);
+        let removed = CredentialManagerStore::while_holding_the_write_mutex(|| {
+            delete_and_read_back(&SYSTEM_CALLS, &wide_target, &target)
+        })?;
+        deleted += usize::from(removed);
+    }
+    Ok(deleted)
+}
+
+/// Deletes every credential whose target starts with `prefix` (`<namespace>/`), written
+/// just now or not, and returns how many it deleted.
+///
+/// The listing lags a write by a moment, as a read after a change does: the CI runner's
+/// listed one of two entries written an instant before. So it lists again after a pause,
+/// until a pass finds nothing, and at most [`DELETE_PASSES`] times. A namespace is cleaned
+/// up when its test ends, so its entries are fresh; the hourly [`sweep`] has no such need.
+pub(super) fn delete_namespace(prefix: &str) -> io::Result<usize> {
+    let mut deleted = 0;
+    for pass in 0..DELETE_PASSES {
+        if pass > 0 {
+            std::thread::sleep(DELETE_PAUSE);
+        }
+        let found = sweep(prefix, Duration::ZERO)?;
+        if found == 0 && pass > 0 {
+            break;
+        }
+        deleted += found;
+    }
+    Ok(deleted)
+}
+
+/// Most listings [`delete_namespace`] makes.
+const DELETE_PASSES: usize = 4;
+
+/// Between two listings of [`delete_namespace`]: the first read after a change waits this
+/// long too.
+const DELETE_PAUSE: Duration = Duration::from_millis(300);
 
 /// A mutex the user's processes in this session share by name.
 struct NamedMutex {
@@ -776,22 +897,174 @@ mod tests {
         assert_eq!(blocked, io::ErrorKind::TimedOut, "(second owner): expected to wait");
     }
 
+    // The tests below never make a store for a real namespace: `in_namespace` refuses one in
+    // a test run, so they build the store of a real namespace from its prefix, which does
+    // no more than `in_namespace` does but the check.
+
     #[test]
     fn credential_manager_targets_carry_the_prefix() {
-        let target = CredentialManagerStore::new().target("api-key").unwrap();
+        let legacy =
+            CredentialManagerStore::with_target_prefix(&target_prefix_of(LEGACY_NAMESPACE));
+        let target = legacy.target("api-key").unwrap();
         assert_eq!(String::from_utf16_lossy(&target), "chaveiro/api-key\0");
-        assert_eq!(CredentialManagerStore::default().target_prefix, "chaveiro/");
     }
 
     #[test]
     fn a_namespace_names_the_targets_and_the_legacy_one_is_chaveiro() {
-        let store = CredentialManagerStore::in_namespace("chaveiro-0123456789abcdef");
+        let store = CredentialManagerStore::with_target_prefix(&target_prefix_of(
+            "chaveiro-0123456789abcdef",
+        ));
         let target = store.target("api-key").unwrap();
         assert_eq!(String::from_utf16_lossy(&target), "chaveiro-0123456789abcdef/api-key\0");
+        assert_eq!(target_prefix_of(LEGACY_NAMESPACE), "chaveiro/");
+    }
+
+    /// Regression for issue #109: sandboxed daemon runs and tests wrote vault tokens into
+    /// the user's own `chaveiro/` entries, and nothing stopped them. A test run now refuses
+    /// the store of any namespace that is not a test one, before it touches an entry.
+    #[test]
+    #[should_panic(expected = "expected one starting with chaveiro-test-")]
+    fn a_test_run_cannot_make_the_store_of_the_legacy_namespace() {
+        let _ = CredentialManagerStore::in_namespace(LEGACY_NAMESPACE);
+    }
+
+    #[test]
+    #[should_panic(expected = "received: \"chaveiro-0123456789abcdef\"")]
+    fn a_test_run_cannot_make_the_store_of_a_derived_namespace() {
+        let _ = CredentialManagerStore::in_namespace("chaveiro-0123456789abcdef");
+    }
+
+    const SESSION_NAME: &str = "vault.0123456789abcdef.session.0";
+
+    /// Two stores of namespaces of this test's own, written to: `(store, other)`, the first
+    /// with two entries and the second with one. The caller deletes them when it ends.
+    fn two_namespaces_with_entries(
+        label: &str,
+    ) -> (CredentialManagerStore, CredentialManagerStore) {
+        let store = CredentialManagerStore::in_namespace(
+            &crate::credentials::tests::unique_test_namespace(label),
+        );
+        let other = CredentialManagerStore::in_namespace(
+            &crate::credentials::tests::unique_test_namespace(&format!("{label}-neighbour")),
+        );
+        store.set(SESSION_NAME, b"token").unwrap();
+        store.set("api-key", b"key").unwrap();
+        other.set("api-key", b"kept").unwrap();
+        (store, other)
+    }
+
+    /// The entries of `store`'s namespace that are still there.
+    fn names_left(store: &CredentialManagerStore) -> Vec<&'static str> {
+        [SESSION_NAME, "api-key"]
+            .into_iter()
+            .filter(|name| store.get(name).unwrap().is_some())
+            .collect()
+    }
+
+    /// Calls `step` until it returns true, for at most ten seconds, and says whether it did.
+    /// Credential Manager lists an entry a moment after it was written, so one pass cannot
+    /// say what is there.
+    fn repeat_until(mut step: impl FnMut() -> bool) -> bool {
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while std::time::Instant::now() < deadline {
+            if step() {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        false
+    }
+
+    /// The sweep removes entries of the prefix it is given that are old enough, and no
+    /// others.
+    #[test]
+    fn the_sweep_spares_entries_younger_than_its_age_and_deletes_older_ones() {
+        let (store, other) = two_namespaces_with_entries("sweep");
+        let prefix = store.target_prefix.clone();
+        let _store = DeleteOnDrop { store: &store, name: SESSION_NAME };
+        let _store_key = DeleteOnDrop { store: &store, name: "api-key" };
+        let _other = DeleteOnDrop { store: &other, name: "api-key" };
+
+        // Written seconds ago: an hour-old threshold leaves them, whatever the listing shows.
+        let spared = sweep(&prefix, Duration::from_secs(3600)).unwrap();
         assert_eq!(
-            CredentialManagerStore::in_namespace(LEGACY_NAMESPACE).target_prefix,
-            CredentialManagerStore::new().target_prefix,
-            "(legacy namespace): expected the targets of an install with no overrides"
+            spared, 0,
+            "(entries deleted by a sweep of 1 hour): expected 0 | received: {spared}"
+        );
+        assert_eq!(
+            names_left(&store),
+            [SESSION_NAME, "api-key"],
+            "(entries of {prefix} after a sweep of 1 hour): expected both"
+        );
+
+        // With no age the sweep takes both, over as many listings as the system needs.
+        let mut deleted = 0;
+        let gone = repeat_until(|| {
+            deleted += sweep(&prefix, Duration::ZERO).unwrap();
+            names_left(&store).is_empty()
+        });
+        assert!(
+            gone,
+            "(entries of {prefix} within 10 s of sweeping): expected none | received: {:?}",
+            names_left(&store)
+        );
+        assert_eq!(deleted, 2, "(entries deleted by the sweeps): expected 2 | received: {deleted}");
+        assert_eq!(
+            other.get("api-key").unwrap().map(|secret| secret.expose().to_vec()),
+            Some(b"kept".to_vec()),
+            "(entry of the neighbour namespace after the sweeps): expected it untouched"
+        );
+    }
+
+    /// Deleting a namespace takes every entry of it, written just now, and no other
+    /// namespace's.
+    #[test]
+    fn deleting_a_test_namespace_removes_its_fresh_entries_and_no_others() {
+        let (store, other) = two_namespaces_with_entries("delete-namespace");
+        let _store = DeleteOnDrop { store: &store, name: SESSION_NAME };
+        let _store_key = DeleteOnDrop { store: &store, name: "api-key" };
+        let _other = DeleteOnDrop { store: &other, name: "api-key" };
+        let namespace = store.target_prefix.trim_end_matches('/').to_owned();
+
+        let first = crate::credentials::delete_test_namespace(&namespace).unwrap();
+        // A listing that lagged is made up for by the next call, never by a delete elsewhere.
+        let gone = repeat_until(|| {
+            crate::credentials::delete_test_namespace(&namespace).unwrap();
+            names_left(&store).is_empty()
+        });
+        assert!(
+            gone,
+            "(entries of {namespace} within 10 s of deleting it): expected none | received: {:?} \
+             after the first call deleted {first}",
+            names_left(&store)
+        );
+        assert_eq!(
+            other.get("api-key").unwrap().map(|secret| secret.expose().to_vec()),
+            Some(b"kept".to_vec()),
+            "(entry of the neighbour namespace after the delete): expected it untouched"
+        );
+    }
+
+    /// The hourly sweep of the leftovers of killed runs, as the tests call it, leaves what
+    /// was written a moment ago.
+    #[test]
+    fn sweeping_leftovers_with_a_long_age_leaves_a_fresh_test_entry() {
+        let (store, other) = two_namespaces_with_entries("leftovers");
+        let _store = DeleteOnDrop { store: &store, name: SESSION_NAME };
+        let _store_key = DeleteOnDrop { store: &store, name: "api-key" };
+        let _other = DeleteOnDrop { store: &other, name: "api-key" };
+
+        // A hundred years: no entry on any machine is older, so nothing of any run goes.
+        let century = Duration::from_secs(100 * 365 * 24 * 3600);
+        let deleted = crate::credentials::sweep_leftover_test_entries(century).unwrap();
+        assert_eq!(
+            deleted, 0,
+            "(entries deleted by sweeping those older than a century): expected 0"
+        );
+        assert_eq!(
+            names_left(&store),
+            [SESSION_NAME, "api-key"],
+            "(entries of a fresh test namespace after the leftover sweep): expected both"
         );
     }
 

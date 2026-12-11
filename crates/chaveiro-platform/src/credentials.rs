@@ -87,6 +87,87 @@ pub trait CredentialStore: Send + Sync {
 /// `chaveiro-quick-unlock-<id>`.
 pub const LEGACY_NAMESPACE: &str = chaveiro_core::quick_unlock::LEGACY_NAMESPACE;
 
+/// What every namespace a test uses starts with, and what a leftover entry of a killed
+/// test run is recognised by: Credential Manager targets `chaveiro-test-<label>/<name>`,
+/// Keychain service `chaveiro-test-<label>`, Windows Hello keys
+/// `chaveiro-test-<label>-quick-unlock-<id>`. A derived namespace is `chaveiro-` and 16
+/// hex digits, and `t` is no hex digit, so this never meets a real instance's names.
+pub const TEST_NAMESPACE_PREFIX: &str = "chaveiro-test-";
+
+/// Set to `1` to make a plain `cargo test` a test run, as nextest is one by itself
+/// (`NEXTEST_RUN_ID`). Only a debug build reads it; release binaries ignore it, so a stray
+/// variable cannot stop a real install from using its credentials.
+pub const TEST_RUN_VARIABLE: &str = "CHAVEIRO_TEST_RUN";
+
+/// The namespace for the test named `label`: [`TEST_NAMESPACE_PREFIX`] and `label` with
+/// anything but `[a-z0-9-]` made a `-` (a Windows Hello key name takes no more). `label`
+/// should be unique to the run, such as a process id with a start time or random digits.
+///
+/// The first call in a process also deletes, on Windows, the entries a killed test run left
+/// under `chaveiro-test-*` an hour ago or more ([`sweep_leftover_test_entries`]): a test
+/// killed on a timeout runs no cleanup, and every test that has a namespace of its own
+/// comes through here.
+#[must_use]
+pub fn test_namespace(label: &str) -> String {
+    sweep_leftovers_once();
+    let label: String = label
+        .chars()
+        .map(|c| c.to_ascii_lowercase())
+        .map(|c| if c.is_ascii_alphanumeric() || c == '-' { c } else { '-' })
+        .collect();
+    format!("{TEST_NAMESPACE_PREFIX}{label}")
+}
+
+/// A test run does not outlast this, so an entry older than it is a leftover and a younger
+/// one may belong to a run going on in another checkout.
+const LEFTOVER_AGE: std::time::Duration = std::time::Duration::from_secs(60 * 60);
+
+/// Sweeps the leftovers of killed test runs, once per process. A failed sweep changes
+/// nothing: the tests refuse a real namespace anyway.
+fn sweep_leftovers_once() {
+    static SWEPT: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+    SWEPT.get_or_init(|| {
+        let _ = sweep_leftover_test_entries(LEFTOVER_AGE);
+    });
+}
+
+/// Whether this process is part of a test run, which is when a credential store and
+/// Windows Hello refuse a name outside [`TEST_NAMESPACE_PREFIX`]: this crate's own unit
+/// tests, and in a debug build a process nextest started (`NEXTEST_RUN_ID`, which the
+/// daemons and programs its tests start inherit) or one that has [`TEST_RUN_VARIABLE`]
+/// set to `1`.
+///
+/// Release binaries ignore both variables, so a stray one cannot stop a real install from
+/// using its credentials. The `test-release` CI job therefore runs without this guard, and
+/// is kept apart from real credentials by `Paths::sandboxed` alone.
+pub(crate) fn is_test_run() -> bool {
+    cfg!(test)
+        || (cfg!(debug_assertions)
+            && (std::env::var_os("NEXTEST_RUN_ID").is_some()
+                || std::env::var_os(TEST_RUN_VARIABLE).is_some_and(|value| value == "1")))
+}
+
+/// What is wrong with using `namespace` in a run that is (`under_test`) or is not a test run.
+fn namespace_problem(namespace: &str, under_test: bool) -> Option<String> {
+    (under_test && !namespace.starts_with(TEST_NAMESPACE_PREFIX)).then(|| {
+        format!(
+            "(credential namespace): expected one starting with {TEST_NAMESPACE_PREFIX} in a \
+             test run | received: {namespace:?}, which would read, write and delete the entries \
+             of a real install; name the test's namespace with `test_namespace`"
+        )
+    })
+}
+
+/// Panics when this is a test run and `namespace` is not a test namespace. Called where a
+/// store for the user's own Credential Manager or Keychain is made, before any entry is
+/// touched.
+#[allow(clippy::panic, reason = "a test run that reaches a real install's entries must stop")]
+pub(crate) fn refuse_real_namespace_in_a_test_run(namespace: &str) {
+    if let Some(problem) = namespace_problem(namespace, is_test_run()) {
+        panic!("{problem}");
+    }
+}
+
 /// Hex digits of the hash a derived namespace carries.
 const NAMESPACE_DIGITS: usize = 16;
 
@@ -228,8 +309,15 @@ fn collapsed<'a>(parts: impl Iterator<Item = &'a str>, roots: usize) -> Vec<&'a 
 ///
 /// On macOS the files an earlier version wrote there move into the Keychain, one entry at
 /// a time, when each is first read.
+///
+/// # Panics
+///
+/// In a test run (see [`TEST_RUN_VARIABLE`]) when `namespace` is not a [`test_namespace`].
 #[must_use]
 pub fn default_store(state_dir: &Path, namespace: &str) -> Box<dyn CredentialStore> {
+    // Checked on every system, not only where the namespace names entries: a test that
+    // reaches the legacy namespace on Linux would on Windows write to the user's store.
+    refuse_real_namespace_in_a_test_run(namespace);
     #[cfg(windows)]
     {
         // Credential Manager keeps the secrets in the user profile, not the state directory.
@@ -247,6 +335,59 @@ pub fn default_store(state_dir: &Path, namespace: &str) -> Box<dyn CredentialSto
     {
         let _ = namespace;
         Box::new(FileCredentialStore::new(state_dir))
+    }
+}
+
+/// Deletes every entry of the test namespace `namespace` (see [`test_namespace`]) from the
+/// user's Credential Manager, whatever its name, and returns how many there were. A test
+/// calls it when it ends, passed or failed, so a name its code made and the test never
+/// heard of does not stay. The Keychain and the files under a state directory are left
+/// alone: the first is covered by the tests' own cleanup, the second goes with the directory.
+///
+/// # Errors
+///
+/// [`io::ErrorKind::InvalidInput`] when `namespace` is not a test namespace, so this can
+/// never delete a real install's entries, and the system's error when it cannot list or
+/// delete them.
+pub fn delete_test_namespace(namespace: &str) -> io::Result<usize> {
+    require_test_namespace(namespace)?;
+    #[cfg(windows)]
+    {
+        windows::delete_namespace(&format!("{namespace}/"))
+    }
+    #[cfg(not(windows))]
+    {
+        Ok(0)
+    }
+}
+
+/// Deletes the entries of every test namespace that nothing wrote to for `older_than`, and
+/// returns how many there were: what a test run killed on a timeout left behind, since a
+/// killed test runs no cleanup. The age keeps a run that is going on, in another checkout
+/// or in another process of this one, from losing its entries. One listing and one delete
+/// per entry: with an age in hours, an entry the listing misses is caught by a later run.
+/// Windows only (Credential Manager); elsewhere it does nothing.
+///
+/// # Errors
+///
+/// The system's error when it cannot list or delete the entries.
+pub fn sweep_leftover_test_entries(older_than: std::time::Duration) -> io::Result<usize> {
+    #[cfg(windows)]
+    {
+        windows::sweep(TEST_NAMESPACE_PREFIX, older_than)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = older_than;
+        Ok(0)
+    }
+}
+
+/// Refuses a namespace that does not start with [`TEST_NAMESPACE_PREFIX`].
+fn require_test_namespace(namespace: &str) -> io::Result<()> {
+    match namespace_problem(namespace, true) {
+        None => Ok(()),
+        Some(problem) => Err(io::Error::new(io::ErrorKind::InvalidInput, problem)),
     }
 }
 
@@ -373,8 +514,63 @@ pub(crate) mod tests {
 
     /// A namespace nothing but this test uses, so the store it names holds this test's
     /// entries only, on the systems where the user's own store is shared.
-    fn unique_test_namespace(label: &str) -> String {
-        format!("chaveiro-test-{}-{label}", unique_test_label())
+    pub(crate) fn unique_test_namespace(label: &str) -> String {
+        test_namespace(&format!("{}-{label}", unique_test_label()))
+    }
+
+    #[test]
+    fn a_test_namespace_carries_the_marker_and_a_hello_safe_label() {
+        assert_eq!(test_namespace("Daemon_7/x"), "chaveiro-test-daemon-7-x");
+        let derived = given(System::Windows, Some(r"C:\sandbox\state"), Some("sandbox"));
+        for real in [LEGACY_NAMESPACE, derived.as_str()] {
+            assert!(
+                !real.starts_with(TEST_NAMESPACE_PREFIX),
+                "(namespace {real}): expected it apart from the test marker | received: marked"
+            );
+        }
+    }
+
+    #[test]
+    fn a_test_run_refuses_every_namespace_but_a_test_one() {
+        let derived = given(System::Windows, Some(r"C:\sandbox\state"), Some("sandbox"));
+        for real in [LEGACY_NAMESPACE, derived.as_str(), "", "chaveiro-testing"] {
+            let problem = namespace_problem(real, true);
+            assert!(
+                problem
+                    .as_deref()
+                    .is_some_and(|text| text.contains(&format!("received: {real:?}"))),
+                "(namespace {real:?} in a test run): expected a problem naming it | received: \
+                 {problem:?}"
+            );
+        }
+        let own = test_namespace("mine");
+        assert_eq!(
+            namespace_problem(&own, true),
+            None,
+            "(namespace {own} in a test run): expected none"
+        );
+        // Outside a test run nothing changes: the real namespaces stay usable.
+        assert_eq!(namespace_problem(LEGACY_NAMESPACE, false), None);
+    }
+
+    #[test]
+    #[should_panic(expected = "expected one starting with chaveiro-test-")]
+    fn the_default_store_refuses_the_legacy_namespace_in_a_test() {
+        // The check comes before any store is made, so nothing is read or written.
+        let state_dir = file::tests::ScratchDirectory::new("default-store-legacy");
+        let _ = default_store(state_dir.path(), LEGACY_NAMESPACE);
+    }
+
+    #[test]
+    fn deleting_a_namespace_refuses_one_that_is_not_a_test_namespace() {
+        for real in [LEGACY_NAMESPACE, "chaveiro-0123456789abcdef"] {
+            let error = delete_test_namespace(real).unwrap_err();
+            assert_eq!(
+                error.kind(),
+                io::ErrorKind::InvalidInput,
+                "(delete_test_namespace {real}): expected InvalidInput | received: {error}"
+            );
+        }
     }
 
     #[test]

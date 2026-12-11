@@ -9,16 +9,46 @@
 
 use std::time::Duration;
 
-/// How the system credentials of quick unlock are named, before the account's id.
-pub const CREDENTIAL_PREFIX: &str = "chaveiro-quick-unlock-";
+/// The namespace of an install that sets none of the `CHAVEIRO_*` overrides: the one every
+/// earlier version used, so credentials already stored keep their names.
+/// `chaveiro_platform::credentials::LEGACY_NAMESPACE` is this same value.
+pub const LEGACY_NAMESPACE: &str = "chaveiro";
+
+/// Between a namespace and the account's id in the name of a system credential.
+const CREDENTIAL_INFIX: &str = "-quick-unlock-";
+
+/// Hex digits a derived namespace has after `chaveiro-`.
+const DERIVED_NAMESPACE_DIGITS: usize = 16;
 
 /// What the command line and the window say on a system without quick unlock.
 pub const NOT_SUPPORTED: &str = "not supported on this system yet";
 
-/// The name of the system credential of the account whose id is `account_id`.
+/// The name of the system credential of the account whose id is `account_id`, in
+/// `namespace` (`chaveiro_platform::credentials::namespace`): `chaveiro-quick-unlock-<id>`
+/// for an install with no overrides, `chaveiro-<16 hex>-quick-unlock-<id>` for a sandbox.
 #[must_use]
-pub fn credential_name(account_id: &str) -> String {
-    format!("{CREDENTIAL_PREFIX}{account_id}")
+pub fn credential_name(namespace: &str, account_id: &str) -> String {
+    format!("{namespace}{CREDENTIAL_INFIX}{account_id}")
+}
+
+/// Whether `name` has the shape [`credential_name`] gives, in the legacy namespace or a
+/// derived one. The dialog uses it to refuse the key of any program but chaveiro's: it
+/// checks the shape and not one namespace, so it needs no environment of its own, and a
+/// daemon and a dialog cannot disagree about a variable.
+#[must_use]
+pub fn is_credential_name(name: &str) -> bool {
+    let Some(after_app) = name.strip_prefix(LEGACY_NAMESPACE) else { return false };
+    let after_namespace = after_app
+        .strip_prefix('-')
+        .filter(|digits| {
+            digits.get(..DERIVED_NAMESPACE_DIGITS).is_some_and(|hex| {
+                hex.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+            })
+        })
+        .and_then(|digits| digits.get(DERIVED_NAMESPACE_DIGITS..))
+        .filter(|rest| rest.starts_with(CREDENTIAL_INFIX))
+        .unwrap_or(after_app);
+    after_namespace.strip_prefix(CREDENTIAL_INFIX).is_some_and(|id| !id.is_empty())
 }
 
 /// `max_age` in words: `14 days`, `1 day`, `12 hours`, `90 minutes`. Rounded down to the
@@ -71,8 +101,52 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_credential_name_starts_with_the_prefix() {
-        assert_eq!(credential_name("1f2e3d4c5b6a7980"), "chaveiro-quick-unlock-1f2e3d4c5b6a7980");
+    fn the_legacy_namespace_gives_the_names_earlier_versions_stored() {
+        assert_eq!(
+            credential_name(LEGACY_NAMESPACE, "1f2e3d4c5b6a7980"),
+            "chaveiro-quick-unlock-1f2e3d4c5b6a7980"
+        );
+    }
+
+    #[test]
+    fn a_derived_namespace_goes_before_the_infix() {
+        assert_eq!(
+            credential_name("chaveiro-0123456789abcdef", "1f2e3d4c5b6a7980"),
+            "chaveiro-0123456789abcdef-quick-unlock-1f2e3d4c5b6a7980"
+        );
+    }
+
+    #[test]
+    fn the_dialog_accepts_the_names_of_both_kinds_of_namespace() {
+        for namespace in [LEGACY_NAMESPACE, "chaveiro-0123456789abcdef"] {
+            let name = credential_name(namespace, "1f2e3d4c5b6a7980");
+            assert!(is_credential_name(&name), "(name {name}): expected accepted");
+        }
+        // The names tests and request fixtures use.
+        for name in ["chaveiro-quick-unlock-example", "chaveiro-quick-unlock-a"] {
+            assert!(is_credential_name(name), "(name {name}): expected accepted");
+        }
+    }
+
+    #[test]
+    fn the_dialog_refuses_a_name_that_is_not_chaveiros() {
+        for name in [
+            "",
+            "chaveiro",
+            "chaveiro-quick-unlock-",
+            "chaveiro-0123456789abcdef-quick-unlock-",
+            // Not 16 hex digits.
+            "chaveiro-0123456789abcde-quick-unlock-a",
+            "chaveiro-0123456789abcdeg-quick-unlock-a",
+            "chaveiro-0123456789ABCDEF-quick-unlock-a",
+            "chaveiro-sandbox-quick-unlock-a",
+            "chaveiro-0123456789abcdef0-quick-unlock-a",
+            "other-quick-unlock-a",
+            "mybank-0123456789abcdef-quick-unlock-a",
+            "chaveiro-0123456789abcdef-signing-a",
+        ] {
+            assert!(!is_credential_name(name), "(name {name:?}): expected refused");
+        }
     }
 
     #[test]

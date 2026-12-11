@@ -19,10 +19,9 @@ use chaveiro_core::secret::SecretBytes;
 use zeroize::Zeroize;
 
 use super::migrating::MigrationTarget;
-use super::{CredentialStore, MAX_SECRET_LENGTH, validate_name, validate_secret_length};
-
-/// The `kSecAttrService` of every item the application makes.
-const SERVICE: &str = "chaveiro";
+use super::{
+    CredentialStore, LEGACY_NAMESPACE, MAX_SECRET_LENGTH, validate_name, validate_secret_length,
+};
 
 type OSStatus = i32;
 type CFIndex = isize;
@@ -275,8 +274,9 @@ fn status_error(call: &str, entry: &str, status: OSStatus) -> io::Error {
     )
 }
 
-/// Secrets as generic passwords in the user's login Keychain: service `chaveiro` and the
-/// entry name as the account.
+/// Secrets as generic passwords in the user's login Keychain: service `chaveiro` (or the
+/// namespace of an instance that moved its directories, see [`namespace`](super::namespace))
+/// and the entry name as the account.
 ///
 /// Items ask for `kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly` and are marked not
 /// synchronizable. The accessibility class states intent only: the login keychain ignores
@@ -293,16 +293,19 @@ pub struct KeychainStore {
 }
 
 impl KeychainStore {
-    /// The store of the current user's `chaveiro` items.
+    /// The store of the current user's `chaveiro` items, those of an install that moved
+    /// nothing.
     #[must_use]
     pub fn new() -> Self {
-        Self { service: SERVICE.to_owned() }
+        Self::in_namespace(LEGACY_NAMESPACE)
     }
 
-    /// A store under another service, so tests never touch the application's items.
-    #[cfg(test)]
-    pub(super) fn with_service(service: &str) -> Self {
-        Self { service: service.to_owned() }
+    /// The store of the current user's items whose service is `namespace`. A second instance
+    /// that moved its directories passes the namespace of its own
+    /// ([`namespace`](super::namespace)), so it never meets the items of the real one.
+    #[must_use]
+    pub fn in_namespace(namespace: &str) -> Self {
+        Self { service: namespace.to_owned() }
     }
 
     /// `<service>/<name>`, how errors refer to an item.
@@ -452,7 +455,7 @@ mod tests {
 
     /// A store whose service no other test, run or the application uses.
     fn unique_store(label: &str) -> KeychainStore {
-        KeychainStore::with_service(&format!("chaveiro-test-{}-{label}", unique_test_label()))
+        KeychainStore::in_namespace(&format!("chaveiro-test-{}-{label}", unique_test_label()))
     }
 
     #[test]
@@ -515,7 +518,7 @@ mod tests {
         legacy.set("api-key", b"from a file").unwrap();
         let keychain = unique_store("migration");
         let _cleanup = DeleteOnDrop { store: &keychain, name: "api-key" };
-        let store = MigratingStore::new(KeychainStore::with_service(&keychain.service), legacy);
+        let store = MigratingStore::new(KeychainStore::in_namespace(&keychain.service), legacy);
         assert_eq!(store.get("api-key").unwrap().unwrap().expose(), b"from a file");
         assert_eq!(keychain.get("api-key").unwrap().unwrap().expose(), b"from a file");
         assert!(
@@ -527,7 +530,16 @@ mod tests {
     #[test]
     fn entries_are_named_by_service_and_name() {
         assert_eq!(KeychainStore::new().entry("api-key"), "chaveiro/api-key");
-        assert_eq!(KeychainStore::default().service, SERVICE);
+        assert_eq!(KeychainStore::default().service, "chaveiro");
+        assert_eq!(
+            KeychainStore::in_namespace(LEGACY_NAMESPACE).service,
+            KeychainStore::new().service,
+            "(legacy namespace): expected the service of an install with no overrides"
+        );
+        assert_eq!(
+            KeychainStore::in_namespace("chaveiro-0123456789abcdef").entry("api-key"),
+            "chaveiro-0123456789abcdef/api-key"
+        );
     }
 
     #[test]

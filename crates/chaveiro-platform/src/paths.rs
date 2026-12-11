@@ -9,9 +9,12 @@
 //! | --- | --- |
 //! | `CHAVEIRO_CONFIG_DIR` | `config.toml` |
 //! | `CHAVEIRO_CACHE_DIR` | the offline vault cache |
-//! | `CHAVEIRO_STATE_DIR` | the audit log |
+//! | `CHAVEIRO_STATE_DIR` | the audit log, and the name of the credentials in Credential Manager, the Keychain and Windows Hello |
 //! | `CHAVEIRO_RUNTIME_DIR` | the sockets (Unix) |
-//! | `CHAVEIRO_PIPE_PREFIX` | the pipe names (Windows) |
+//! | `CHAVEIRO_PIPE_PREFIX` | the pipe names (Windows), and the name of the credentials there |
+//!
+//! The two that name credentials do it through [`Paths::credential_namespace`], so a second
+//! instance does not share them with the real one.
 //!
 //! An override that is unset is not given, and the system's location applies. One that is
 //! set to anything other than an absolute path (for the prefix, non-empty text) is an error
@@ -24,6 +27,8 @@
 use std::ffi::OsString;
 use std::fmt;
 use std::path::{Path, PathBuf};
+
+use crate::credentials;
 
 const APP: &str = "chaveiro";
 
@@ -146,6 +151,10 @@ pub struct Paths {
     /// Where the WSL relay reaches the agent. Windows only: requests arriving here are
     /// classified as coming from WSL.
     pub wsl: Option<Endpoint>,
+    /// What the credentials in Credential Manager, the Keychain and Windows Hello are named
+    /// under: `chaveiro` unless `CHAVEIRO_STATE_DIR` or, on Windows, `CHAVEIRO_PIPE_PREFIX`
+    /// moves the instance, then a name of its own. See [`credentials::namespace`].
+    pub credential_namespace: String,
 }
 
 impl Paths {
@@ -203,6 +212,13 @@ impl Paths {
                 .ok_or(PathsError::Unset { location, tried })
         };
 
+        // Read as the override, not as the directory it resolves to: every arm below turns a
+        // bad one into an error before the namespace is used.
+        let state_override = variable("CHAVEIRO_STATE_DIR");
+        let namespace = |pipe_prefix: Option<&str>| {
+            credentials::namespace(system, state_override.as_deref(), pipe_prefix)
+        };
+
         match system {
             System::Linux => {
                 let home = absolute("HOME");
@@ -251,6 +267,7 @@ impl Paths {
                     agent: Endpoint::UnixSocket(runtime_dir.join("agent.sock")),
                     control: Endpoint::UnixSocket(runtime_dir.join("control.sock")),
                     wsl: None,
+                    credential_namespace: namespace(None),
                 })
             }
             System::MacOs => {
@@ -277,6 +294,7 @@ impl Paths {
                     agent: Endpoint::UnixSocket(runtime_dir.join("agent.sock")),
                     control: Endpoint::UnixSocket(runtime_dir.join("control.sock")),
                     wsl: None,
+                    credential_namespace: namespace(None),
                 })
             }
             System::Windows => {
@@ -285,10 +303,13 @@ impl Paths {
                 // Like the directories, only an unset prefix is "not given". An empty one or
                 // one that is not text is refused: dropping it would put the sandbox on the
                 // real pipes.
-                let prefix = match variable("CHAVEIRO_PIPE_PREFIX") {
-                    None => format!("{APP}-{}", pipe_name_part(user_id)),
+                let (prefix, prefix_override) = match variable("CHAVEIRO_PIPE_PREFIX") {
+                    None => (format!("{APP}-{}", pipe_name_part(user_id)), None),
                     Some(value) => match value.to_str().filter(|text| !text.is_empty()) {
-                        Some(text) => pipe_name_part(text),
+                        Some(text) => {
+                            let prefix = pipe_name_part(text);
+                            (prefix.clone(), Some(prefix))
+                        }
                         None => {
                             return Err(PathsError::Override {
                                 variable: "CHAVEIRO_PIPE_PREFIX",
@@ -317,6 +338,7 @@ impl Paths {
                     agent: Endpoint::NamedPipe(format!("{prefix}-agent")),
                     control: Endpoint::NamedPipe(format!("{prefix}-control")),
                     wsl: Some(Endpoint::NamedPipe(format!("{prefix}-wsl"))),
+                    credential_namespace: namespace(prefix_override.as_deref()),
                 })
             }
         }
@@ -680,6 +702,56 @@ mod tests {
                 not_text.to_string_lossy()
             )),
         );
+    }
+
+    #[test]
+    fn without_overrides_the_credentials_keep_the_names_of_earlier_versions() {
+        for Scenario { system, environment, .. } in scenarios() {
+            let paths = Paths::resolve(system, &lookup(environment), "1000").unwrap();
+            assert_eq!(paths.credential_namespace, "chaveiro", "({system:?})");
+        }
+        // The other overrides move files and sockets, not the user's credential stores.
+        let environment = [
+            ("APPDATA", r"C:\a"),
+            ("LOCALAPPDATA", r"C:\l"),
+            ("CHAVEIRO_CONFIG_DIR", r"C:\config"),
+            ("CHAVEIRO_CACHE_DIR", r"C:\cache"),
+        ];
+        let paths = Paths::resolve(System::Windows, &lookup(&environment), "ana").unwrap();
+        assert_eq!(paths.credential_namespace, "chaveiro");
+    }
+
+    #[test]
+    fn a_state_directory_override_gives_the_instance_a_namespace_of_its_own() {
+        let real = Paths::resolve(System::Linux, &lookup(&[("HOME", "/home/ana")]), "1000");
+        let sandbox = |state: &'static str| {
+            let environment = [("HOME", "/home/ana"), ("CHAVEIRO_STATE_DIR", state)];
+            Paths::resolve(System::MacOs, &lookup(&environment), "501").unwrap()
+        };
+        let (first, second) = (sandbox("/srv/one"), sandbox("/srv/two"));
+        assert_ne!(first.credential_namespace, second.credential_namespace);
+        assert_ne!(first.credential_namespace, real.unwrap().credential_namespace);
+        assert_eq!(first.credential_namespace, sandbox("/srv/one/").credential_namespace);
+    }
+
+    #[test]
+    fn on_windows_the_pipe_prefix_moves_the_credentials_too() {
+        let namespace = |prefix: Option<&'static str>| {
+            let mut environment = WINDOWS_ENVIRONMENT.to_vec();
+            environment.extend(prefix.map(|prefix| ("CHAVEIRO_PIPE_PREFIX", prefix)));
+            Paths::resolve(System::Windows, &lookup(&environment), "ana")
+                .unwrap()
+                .credential_namespace
+        };
+        assert_eq!(namespace(None), "chaveiro");
+        assert_ne!(namespace(Some("qu-e2e")), "chaveiro");
+        assert_ne!(namespace(Some("qu-e2e")), namespace(Some("other")));
+        // The pipes spell it the same, so the instance is the same.
+        assert_eq!(namespace(Some("QU E2E")), namespace(Some("qu_e2e")));
+        // Off Windows the prefix names no pipe, so it moves nothing.
+        let environment = [("HOME", "/home/ana"), ("CHAVEIRO_PIPE_PREFIX", "qu-e2e")];
+        let linux = Paths::resolve(System::Linux, &lookup(&environment), "1000").unwrap();
+        assert_eq!(linux.credential_namespace, "chaveiro");
     }
 
     #[test]

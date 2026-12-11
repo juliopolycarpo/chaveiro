@@ -999,6 +999,15 @@ mod tests {
             }
         }
 
+        /// The name the daemon gives the account's Windows Hello key: in the namespace of
+        /// this sandbox's directories.
+        fn credential(&self) -> String {
+            chaveiro_core::quick_unlock::credential_name(
+                &self.sandbox.options.paths.credential_namespace,
+                crate::vault::tests::FAKE_CREDENTIAL_ID,
+            )
+        }
+
         fn vault_state(&self) -> chaveiro_proto::VaultState {
             match self.call(&Request::VaultStatus) {
                 Response::Vault(status) => status.state,
@@ -1245,9 +1254,19 @@ mod tests {
         let shown = running.dialog.shown();
         let check = shown[0].quick_unlock.as_ref().expect("(unlock dialog): expected a check");
         assert_eq!(check.mode, prompt::QuickUnlockMode::Unlock);
-        assert_eq!(
-            check.credential,
-            chaveiro_core::quick_unlock::credential_name(crate::vault::tests::FAKE_CREDENTIAL_ID)
+        assert_eq!(check.credential, running.credential());
+        // A sandbox's key is the sandbox's own: the namespace its directories give it.
+        assert!(
+            check.credential.starts_with(&format!(
+                "{}-quick-unlock-",
+                running.sandbox.options.paths.credential_namespace
+            )) && check.credential
+                != chaveiro_core::quick_unlock::credential_name(
+                    chaveiro_core::quick_unlock::LEGACY_NAMESPACE,
+                    crate::vault::tests::FAKE_CREDENTIAL_ID
+                ),
+            "(sandbox credential): expected a name outside the real install's | received: {}",
+            check.credential
         );
         assert_eq!(check.challenge, STANDARD.encode(crate::vault::tests::FAKE_CHALLENGE));
         let audit = running.audit();
@@ -1417,19 +1436,12 @@ mod tests {
         );
         let held = running.quick_unlock(&Request::VaultQuickUnlockDisable);
         assert!(!held.enabled);
-        assert_eq!(
-            running.system.forgotten(),
-            [chaveiro_core::quick_unlock::credential_name(crate::vault::tests::FAKE_CREDENTIAL_ID)]
-        );
+        assert_eq!(running.system.forgotten(), [running.credential()]);
         // Off already: nothing more to record.
         running.quick_unlock(&Request::VaultQuickUnlockDisable);
         let off: Vec<_> =
             running.audit().into_iter().filter(|line| line.contains(QUICK_UNLOCK_OFF)).collect();
         assert_eq!(off.len(), 1, "(audit): expected one record | received: {off:?}");
-    }
-
-    fn credential() -> String {
-        chaveiro_core::quick_unlock::credential_name(crate::vault::tests::FAKE_CREDENTIAL_ID)
     }
 
     #[test]
@@ -1466,7 +1478,7 @@ mod tests {
         assert!(!running.quick_unlock(&Request::VaultQuickUnlockStatus).enabled);
         assert_eq!(
             running.system.forgotten(),
-            [credential()],
+            [running.credential()],
             "(unfinished first enrolment): expected the key it may have made deleted"
         );
     }
@@ -1481,7 +1493,7 @@ mod tests {
             &[DialogAnswer::Deny],
         );
         assert!(matches!(running.call(&Request::VaultQuickUnlockEnable), Response::Error(_)));
-        assert_eq!(running.system.forgotten(), [credential()], "(off before)");
+        assert_eq!(running.system.forgotten(), [running.credential()], "(off before)");
 
         // On before: the dialog reused the key the envelope opens with, which stays.
         let running = QuickDaemon::start(

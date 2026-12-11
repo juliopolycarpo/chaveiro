@@ -1055,6 +1055,8 @@ struct LockRequests {
 /// refresh token, which the server may rotate. No dialog is open while the turn is held:
 /// the handlers ask first, then write.
 pub struct VaultService {
+    /// What the quick unlock credential's name starts with: `Paths::credential_namespace`.
+    credential_namespace: String,
     account: Mutex<Box<dyn VaultAccount>>,
     /// Told after every change of state. Whoever listens rebuilds the key list, which
     /// carries the policy: it differs between a locked and an unlocked vault.
@@ -1100,9 +1102,26 @@ impl VaultService {
     /// Wraps `account`. What changed is sent on `changed` after each change of state.
     #[must_use]
     pub fn new(account: Box<dyn VaultAccount>, changed: mpsc::Sender<VaultChange>) -> Arc<Self> {
+        Self::in_credential_namespace(
+            account,
+            changed,
+            chaveiro_core::quick_unlock::LEGACY_NAMESPACE,
+        )
+    }
+
+    /// As [`VaultService::new`], with the quick unlock credential named in `namespace`
+    /// (`Paths::credential_namespace`) so an instance with directories of its own never
+    /// meets the Windows Hello key of the real one.
+    #[must_use]
+    pub fn in_credential_namespace(
+        account: Box<dyn VaultAccount>,
+        changed: mpsc::Sender<VaultChange>,
+        namespace: &str,
+    ) -> Arc<Self> {
         // A store that failed at open is the first thing a sync would run into.
         let sync_problem = account.token_store_problem();
         Arc::new(Self {
+            credential_namespace: namespace.to_owned(),
             account: Mutex::new(account),
             changed,
             sync_turn: Mutex::new(()),
@@ -1448,7 +1467,7 @@ impl VaultService {
     pub fn quick_unlock_credential(&self) -> Option<String> {
         self.account()
             .quick_unlock_credential_id()
-            .map(|id| chaveiro_core::quick_unlock::credential_name(&id))
+            .map(|id| chaveiro_core::quick_unlock::credential_name(&self.credential_namespace, &id))
     }
 
     /// Whether the master password opened or proved the account since this service
@@ -3546,6 +3565,22 @@ pub(crate) mod tests {
         assert!(!service.password_proved_since_start(), "(wrong password): expected not yet");
         service.prove_password(MASTER_PASSWORD).unwrap();
         assert!(service.password_proved_since_start());
+    }
+
+    #[test]
+    fn a_sandbox_names_the_credential_in_its_own_namespace() {
+        let (changed, _changes) = mpsc::channel();
+        let service = VaultService::in_credential_namespace(
+            Box::new(FakeVaultAccount::locked()),
+            changed,
+            "chaveiro-0123456789abcdef",
+        );
+        let name = service.quick_unlock_credential().unwrap();
+        assert_eq!(name, "chaveiro-0123456789abcdef-quick-unlock-0123456789abcdef");
+        assert!(
+            chaveiro_core::quick_unlock::is_credential_name(&name),
+            "(name {name}): expected the dialog to accept it"
+        );
     }
 
     #[test]

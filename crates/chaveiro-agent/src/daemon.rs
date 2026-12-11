@@ -473,13 +473,17 @@ fn open_vault(
         None => ClientAccount::open(
             &configured.server,
             &options.paths.cache_dir.join("vault"),
-            credentials::default_store(&options.paths.state_dir),
+            credentials::default_store(
+                &options.paths.state_dir,
+                &options.paths.credential_namespace,
+            ),
         )
         .map(|mut account| {
             // An envelope the account drops takes its system credential with it.
             let system = Arc::clone(&quick_unlock);
+            let namespace = options.paths.credential_namespace.clone();
             account.on_quick_unlock_dropped(Arc::new(move |id: &str| {
-                system.forget(&chaveiro_core::quick_unlock::credential_name(id));
+                system.forget(&chaveiro_core::quick_unlock::credential_name(&namespace, id));
             }));
             Box::new(account) as Box<dyn VaultAccount>
         }),
@@ -487,7 +491,11 @@ fn open_vault(
     match account {
         Ok(account) => {
             let (changed, changes) = mpsc::channel();
-            let service = VaultService::new(account, changed);
+            let service = VaultService::in_credential_namespace(
+                account,
+                changed,
+                &options.paths.credential_namespace,
+            );
             diagnostics::info(format_args!("vault {server}: {}", service.state()));
             VaultAtStart {
                 vault: Some(OpenVault { server, service, quick_unlock }),

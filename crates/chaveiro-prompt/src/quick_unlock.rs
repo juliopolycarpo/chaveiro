@@ -8,7 +8,7 @@
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
-use chaveiro_core::quick_unlock::CREDENTIAL_PREFIX;
+use chaveiro_core::quick_unlock::is_credential_name;
 use chaveiro_core::secret::SecretBytes;
 use chaveiro_platform::hello::{self, HelloCancel, HelloError};
 use chaveiro_prompt_proto::{QuickUnlock, QuickUnlockAnswer, QuickUnlockMode, Secret};
@@ -98,11 +98,12 @@ fn signature(
 ) -> Result<SecretBytes, HelloError> {
     let credential = check.credential.as_str();
     // The daemon names only keys of its own; a request for another program's key is not
-    // one it sent.
-    if !credential.starts_with(CREDENTIAL_PREFIX) {
+    // one it sent. The shape is checked, not one namespace: the daemon puts the name of its
+    // instance in the request, and the dialog needs no environment to agree with it.
+    if !is_credential_name(credential) {
         return Err(HelloError::Failed {
             reason: format!(
-                "(credential): expected a name starting {CREDENTIAL_PREFIX} | received: \
+                "(credential): expected chaveiro[-<16 hex>]-quick-unlock-<id> | received: \
                  {credential:?}"
             ),
         });
@@ -280,6 +281,67 @@ mod tests {
         assert_eq!(hello.windows(), [Some(42)], "(unlock): expected it signed over the dialog");
     }
 
+    /// The name the daemon puts in the request for the account `0123456789abcdef`, when the
+    /// program that resolved its directories read `environment`. The command line resolves
+    /// them the same way (`Paths::from_process_environment`), in a shell that may spell the
+    /// same override differently.
+    fn credential_for(environment: &[(&str, &str)]) -> String {
+        use std::ffi::OsString;
+
+        use chaveiro_platform::paths::{Paths, System};
+
+        let paths = Paths::resolve(
+            System::Windows,
+            &|name| {
+                environment.iter().find(|(key, _)| *key == name).map(|(_, v)| OsString::from(v))
+            },
+            "ana",
+        )
+        .unwrap();
+        chaveiro_core::quick_unlock::credential_name(
+            &paths.credential_namespace,
+            "0123456789abcdef",
+        )
+    }
+
+    const WINDOWS_PROFILE: [(&str, &str); 2] = [
+        ("APPDATA", r"C:\Users\ana\AppData\Roaming"),
+        ("LOCALAPPDATA", r"C:\Users\ana\AppData\Local"),
+    ];
+
+    #[test]
+    fn the_agent_the_command_line_and_the_dialog_agree_on_the_name_of_a_sandbox() {
+        let sandbox = |state: &'static str, prefix: &'static str| {
+            let mut environment = WINDOWS_PROFILE.to_vec();
+            environment.extend([("CHAVEIRO_STATE_DIR", state), ("CHAVEIRO_PIPE_PREFIX", prefix)]);
+            credential_for(&environment)
+        };
+        // The agent's environment, and a shell that wrote the same directory another way.
+        let agent = sandbox(r"C:\Sandbox\State", "qu-e2e");
+        let command_line = sandbox("c:/sandbox/state/", "QU-E2E");
+        assert_eq!(agent, command_line, "(agent and command line): expected one name");
+        assert!(
+            agent.starts_with("chaveiro-") && agent.ends_with("-quick-unlock-0123456789abcdef"),
+            "(sandbox name): expected chaveiro-<16 hex>-quick-unlock-<id> | received: {agent}"
+        );
+        assert_ne!(agent, credential_for(&WINDOWS_PROFILE), "(sandbox and real install)");
+        assert_eq!(credential_for(&WINDOWS_PROFILE), CREDENTIAL, "(no overrides): legacy name");
+
+        // The dialog opens, and on turning on makes, exactly the name the request carries.
+        let hello = FakeHello::with_key(&agent);
+        let request = QuickUnlock { credential: agent.clone(), ..check(QuickUnlockMode::Unlock) };
+        let answer = run(&hello, &request, None, &HelloCancel::new());
+        assert_eq!(signature_of(&answer).len(), 256, "(sandbox key): expected a signature");
+        // The real install's key is another credential: the sandbox's dialog never signs it.
+        let real = FakeHello::with_key(CREDENTIAL);
+        let answer = run(&real, &request, None, &HelloCancel::new());
+        assert!(
+            matches!(answer, QuickUnlockAnswer::CredentialGone { .. }),
+            "(sandbox request, real key only): expected CredentialGone | received: {answer:?}"
+        );
+        assert_eq!(real.counts(), (0, 0), "(real key): expected it never signed");
+    }
+
     #[test]
     fn an_unlock_without_the_key_says_it_is_gone_and_makes_none() {
         let hello = FakeHello::new();
@@ -421,7 +483,7 @@ mod tests {
         assert_eq!(
             answer,
             QuickUnlockAnswer::Failed {
-                reason: "(credential): expected a name starting chaveiro-quick-unlock- | \
+                reason: "(credential): expected chaveiro[-<16 hex>]-quick-unlock-<id> | \
                          received: \"someone-elses-key\""
                     .into()
             },

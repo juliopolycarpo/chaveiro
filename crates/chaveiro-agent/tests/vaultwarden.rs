@@ -172,7 +172,10 @@ impl Sandbox {
     /// this sandbox's cache directory.
     fn vault_tokens(&self) -> CredentialTokenStore {
         CredentialTokenStore::new(
-            credentials::default_store(&self.options.paths.state_dir),
+            credentials::default_store(
+                &self.options.paths.state_dir,
+                &self.options.paths.credential_namespace,
+            ),
             &self.options.paths.cache_dir.join("vault"),
         )
     }

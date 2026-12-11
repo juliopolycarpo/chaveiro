@@ -147,7 +147,9 @@ impl PromptRequest {
 pub struct QuickUnlock {
     /// Whether to use the credential or make it.
     pub mode: QuickUnlockMode,
-    /// The name of the system credential, such as `chaveiro-quick-unlock-1f2e3d4c5b6a7980`.
+    /// The name of the system credential, such as `chaveiro-quick-unlock-1f2e3d4c5b6a7980`,
+    /// or `chaveiro-<16 hex>-quick-unlock-1f2e3d4c5b6a7980` from an agent that runs with
+    /// directories of its own. A prompter uses the name as given.
     pub credential: String,
     /// The bytes to sign, in base64 (standard alphabet, with padding).
     pub challenge: String,

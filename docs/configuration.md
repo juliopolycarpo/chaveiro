@@ -253,13 +253,13 @@ written through it, and the link stays. On Linux a file another user owns is not
 The XDG variables are honoured on Linux. Each location can also be moved by itself, which is
 how a second instance runs beside the real one:
 
-| Variable | Moves |
-| --- | --- |
-| `CHAVEIRO_CONFIG_DIR` | `config.toml` |
-| `CHAVEIRO_STATE_DIR` | the audit log |
-| `CHAVEIRO_CACHE_DIR` | the vault cache |
-| `CHAVEIRO_RUNTIME_DIR` | the sockets (Linux, macOS) |
-| `CHAVEIRO_PIPE_PREFIX` | the pipe names (Windows) |
+| Variable | Moves | Also names the credentials apart |
+| --- | --- | --- |
+| `CHAVEIRO_CONFIG_DIR` | `config.toml` | no |
+| `CHAVEIRO_STATE_DIR` | the audit log | yes, on Windows and macOS |
+| `CHAVEIRO_CACHE_DIR` | the vault cache | no |
+| `CHAVEIRO_RUNTIME_DIR` | the sockets (Linux, macOS) | no |
+| `CHAVEIRO_PIPE_PREFIX` | the pipe names (Windows) | yes |
 
 A directory override must be an absolute path. A relative one is refused, and the program
 that read it stops without touching any file:
@@ -281,6 +281,36 @@ unset to get the usual location. `CHAVEIRO_PIPE_PREFIX` must be non-empty text, 
 
 The system variables (`HOME`, `APPDATA`, `LOCALAPPDATA`, `XDG_*`) are more lenient: an empty
 or relative value is skipped and the next source is used.
+
+### Credentials of a second instance
+
+The session tokens, the personal API key and the quick unlock envelope do not live in the
+directories above on Windows and macOS. Credential Manager and the login Keychain belong to
+your user, so every instance you run would share them, and a `chaveiro vault logout` in a
+sandbox would delete the real account's tokens. Windows Hello keys are shared the same way.
+So these names depend on the overrides:
+
+| What | No override | `CHAVEIRO_STATE_DIR` or `CHAVEIRO_PIPE_PREFIX` set |
+| --- | --- | --- |
+| Credential Manager (Windows) | `chaveiro/<name>` | `chaveiro-<16 hex>/<name>` |
+| Keychain service (macOS) | `chaveiro` | `chaveiro-<16 hex>` |
+| Windows Hello key (Windows) | `chaveiro-quick-unlock-<id>` | `chaveiro-<16 hex>-quick-unlock-<id>` |
+| Files (Linux) | `<state dir>/credentials/` | `<state dir>/credentials/`, in the overridden state directory |
+
+With neither variable set the names are the ones earlier versions used, so an existing
+install keeps its credentials and nothing moves. The 16 hex digits are a SHA-256 of the two
+overrides, so the same sandbox finds its credentials again on the next start, and two
+sandboxes with different state directories or prefixes never meet. The state directory is
+compared as written after dropping `.` parts and repeated or trailing separators, and on
+Windows ignoring case and the kind of slash; no symbolic link is followed, and the directory
+does not need to exist. `CHAVEIRO_PIPE_PREFIX` counts on Windows only. A sandbox that sets
+only `CHAVEIRO_CONFIG_DIR`, `CHAVEIRO_CACHE_DIR` or `CHAVEIRO_RUNTIME_DIR` still shares the
+real install's credentials on Windows and macOS: set `CHAVEIRO_STATE_DIR` too.
+
+A sandbox starts with no credentials of its own: `chaveiro vault login` in it creates
+them, and `chaveiro vault logout` removes only those. The credentials of a sandbox you
+delete stay in Credential Manager or the Keychain until you remove them there
+(`cmdkey /list:chaveiro-*` on Windows).
 
 On Linux, where `XDG_RUNTIME_DIR` is not set, as in a session that logind did not start (a
 cron job, `sudo -u`, a container, WSL without systemd), the sockets go to `/tmp/chaveiro-<uid>/`. The

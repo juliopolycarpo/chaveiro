@@ -590,7 +590,10 @@ mod tests {
         assert_eq!(check.mode, prompt::QuickUnlockMode::Unlock);
         assert_eq!(
             check.credential,
-            chaveiro_core::quick_unlock::credential_name(FAKE_CREDENTIAL_ID)
+            chaveiro_core::quick_unlock::credential_name(
+                chaveiro_core::quick_unlock::LEGACY_NAMESPACE,
+                FAKE_CREDENTIAL_ID
+            )
         );
         assert_eq!(check.challenge, STANDARD.encode(FAKE_CHALLENGE));
         // The pending unlock holds the turn: a second offer does not wait for it.

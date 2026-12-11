@@ -22,11 +22,11 @@ use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
 use windows_sys::Win32::System::Threading::{CreateMutexW, ReleaseMutex, WaitForSingleObject};
 use zeroize::Zeroize;
 
-use super::{CredentialStore, validate_name, validate_secret_length};
+use super::{CredentialStore, LEGACY_NAMESPACE, validate_name, validate_secret_length};
 use crate::win32::{CurrentUser, SecurityDescriptor, last_error, wide};
 
-/// Target names of the application's credentials start with this.
-const TARGET_PREFIX: &str = "chaveiro/";
+/// Between the namespace and the entry name in a target: `chaveiro/api-key`.
+const TARGET_SEPARATOR: &str = "/";
 
 /// Every chaveiro process holds this mutex while it changes Credential Manager, which
 /// loses writes and deletes that several processes make at once (issue #40). The user's
@@ -40,8 +40,9 @@ const WRITE_MUTEX_WAIT: Duration = Duration::from_secs(5);
 /// Writes or deletes of one entry before a change that does not read back is an error.
 const CHANGE_ATTEMPTS: usize = 3;
 
-/// Secrets as generic credentials named `chaveiro/<name>` in the user's Credential
-/// Manager, persisted on this machine only (`CRED_PERSIST_LOCAL_MACHINE`): a roaming
+/// Secrets as generic credentials named `<namespace>/<name>` (`chaveiro/<name>` unless the
+/// instance moved its directories, see [`namespace`](super::namespace)) in the user's
+/// Credential Manager, persisted on this machine only (`CRED_PERSIST_LOCAL_MACHINE`): a roaming
 /// profile does not carry them elsewhere.
 ///
 /// Every write and delete holds the per-user mutex `Local\chaveiro-credential-manager-<SID>`
@@ -66,10 +67,19 @@ static SYSTEM_CALLS: CredentialCalls =
     CredentialCalls { read: read_credential, write: write_credential, delete: delete_credential };
 
 impl CredentialManagerStore {
-    /// The store of the current user's `chaveiro/` credentials.
+    /// The store of the current user's `chaveiro/` credentials, those of an install that
+    /// moved nothing.
     #[must_use]
     pub fn new() -> Self {
-        Self { target_prefix: TARGET_PREFIX.to_owned(), calls: &SYSTEM_CALLS }
+        Self::in_namespace(LEGACY_NAMESPACE)
+    }
+
+    /// The store of the current user's credentials named `<namespace>/<name>`. A second
+    /// instance that moved its directories passes the namespace of its own
+    /// ([`namespace`](super::namespace)), so it never meets the credentials of the real one.
+    #[must_use]
+    pub fn in_namespace(namespace: &str) -> Self {
+        Self { target_prefix: format!("{namespace}{TARGET_SEPARATOR}"), calls: &SYSTEM_CALLS }
     }
 
     /// A store under another prefix, so tests never touch the application's credentials.
@@ -770,6 +780,38 @@ mod tests {
     fn credential_manager_targets_carry_the_prefix() {
         let target = CredentialManagerStore::new().target("api-key").unwrap();
         assert_eq!(String::from_utf16_lossy(&target), "chaveiro/api-key\0");
-        assert_eq!(CredentialManagerStore::default().target_prefix, TARGET_PREFIX);
+        assert_eq!(CredentialManagerStore::default().target_prefix, "chaveiro/");
+    }
+
+    #[test]
+    fn a_namespace_names_the_targets_and_the_legacy_one_is_chaveiro() {
+        let store = CredentialManagerStore::in_namespace("chaveiro-0123456789abcdef");
+        let target = store.target("api-key").unwrap();
+        assert_eq!(String::from_utf16_lossy(&target), "chaveiro-0123456789abcdef/api-key\0");
+        assert_eq!(
+            CredentialManagerStore::in_namespace(LEGACY_NAMESPACE).target_prefix,
+            CredentialManagerStore::new().target_prefix,
+            "(legacy namespace): expected the targets of an install with no overrides"
+        );
+    }
+
+    /// Two instances with different namespaces keep different entries under the same name.
+    /// The namespaces are this test's own, so only its entries are created and deleted.
+    #[test]
+    fn stores_of_different_namespaces_do_not_see_each_others_entries() {
+        let label = unique_test_label();
+        let first = CredentialManagerStore::in_namespace(&format!("chaveiro-test-{label}-first"));
+        let second = CredentialManagerStore::in_namespace(&format!("chaveiro-test-{label}-second"));
+        let _first = DeleteOnDrop { store: &first, name: "api-key" };
+        let _second = DeleteOnDrop { store: &second, name: "api-key" };
+
+        first.set("api-key", b"one").unwrap();
+        assert!(second.get("api-key").unwrap().is_none(), "(second namespace): expected None");
+        second.set("api-key", b"two").unwrap();
+        assert_eq!(first.get("api-key").unwrap().unwrap().expose(), b"one");
+        // A logout of one instance leaves the other's entry alone.
+        assert!(first.delete("api-key").unwrap(), "(first delete): expected true");
+        assert!(first.get("api-key").unwrap().is_none());
+        assert_eq!(second.get("api-key").unwrap().unwrap().expose(), b"two");
     }
 }

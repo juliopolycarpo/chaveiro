@@ -266,6 +266,9 @@ Some copies remain out of reach:
   through `SMAppService` replaces it once signing lands (#46, #48).
 - On macOS the few named secrets kept across restarts (the API key and the refresh token)
   are generic passwords in your login Keychain, service `chaveiro`, and no longer files.
+  An instance run with its own `CHAVEIRO_STATE_DIR` uses the service
+  `chaveiro-<16 hex>` instead ([how](configuration.md#credentials-of-a-second-instance)), so
+  a sandbox never reads, overwrites or deletes the real install's items.
   Each item asks for `AfterFirstUnlockThisDeviceOnly` and is marked not synchronizable,
   but the login keychain ignores the accessibility class: only the data protection
   keychain honours it, and that needs a signed binary with a keychain access group
@@ -499,7 +502,11 @@ dialog is open, the relay drops its connection to the agent and the dialog close
 - The session tokens are kept by Credential Manager on Windows, and in files only you can
   read on Linux. They let the agent sync; they do not open the vault, which takes the
   master password every time. On Windows each change is made under a per-user lock and
-  read back, so two agents writing at once cannot lose a token without an error.
+  read back, so two agents writing at once cannot lose a token without an error. The
+  entries are named `chaveiro/<name>`; an agent started with `CHAVEIRO_STATE_DIR` or
+  `CHAVEIRO_PIPE_PREFIX` set names them `chaveiro-<16 hex>/<name>`, so a sandbox neither
+  reads nor deletes the real install's tokens
+  ([how](configuration.md#credentials-of-a-second-instance)).
 - A [personal API key](command-line.md#logging-in-with-a-personal-api-key) is kept in the
   same place as the tokens, so the agent can open a new session when the old one ends.
   It is typed into `chaveiro` or piped to it, never a command argument, and crosses the
@@ -653,7 +660,9 @@ How it works:
 - Turning it on takes an unlocked vault and the master password, typed in the agent's own
   dialog, which first says what you give up (below). Windows Hello then makes a key pair
   for your Windows account, named `chaveiro-quick-unlock-<id>`, where the id is a hash of
-  the account and server, or reuses the one already there. The dialog has Windows Hello
+  the account and server (`chaveiro-<16 hex>-quick-unlock-<id>` in an agent started with
+  `CHAVEIRO_STATE_DIR` or `CHAVEIRO_PIPE_PREFIX`, so a sandbox has a key of its own), or
+  reuses the one already there. The dialog has Windows Hello
   sign a random 32-byte challenge twice and keeps the signature only if both match, so
   turning it on can show up to three Windows Hello prompts: the RSA signature Windows Hello makes
   is deterministic, so the same challenge always gives the same 256 bytes. The vault's
@@ -727,7 +736,8 @@ How it works:
 - Quick unlock is not offered in a remote desktop session, where Windows Hello cannot use
   the devices of the machine you sit at; nor with a prompter other than chaveiro's own,
   which would not know the request. Turning it off, logging out, and the server ending
-  the session delete the envelope and the Windows Hello key; the last two ask Windows to
+  the session delete the envelope and the Windows Hello key, only those of the agent's own
+  namespace; the last two ask Windows to
   delete the key even when there is no envelope, without a prompt. A Windows Hello key that is
   gone (deleted, or reset with a new PIN) turns quick unlock off at the next unlock.
 - The challenge travels to the dialog in its request and the signature comes back in its

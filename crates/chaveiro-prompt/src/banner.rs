@@ -22,6 +22,10 @@ use crate::view::{elide_keeping_end, program_name, width_of};
 /// uses; the headless tests measure it.
 pub const MAX_COLUMNS: usize = 104;
 
+/// The fewest columns a line is cut to, however narrow the display: enough for the lead and
+/// the verb.
+pub const MIN_COLUMNS: usize = 32;
+
 /// The most columns a program's name keeps before the line is measured: a program named at
 /// length is a name to recognise, not to read whole.
 const PROGRAM_COLUMNS: usize = 24;
@@ -83,6 +87,14 @@ impl Piece {
 /// cut.
 #[must_use]
 pub fn text(request: &PromptRequest, mode: QuickUnlockMode) -> String {
+    text_within(request, mode, MAX_COLUMNS)
+}
+
+/// Like [`text`], for a strip that holds `columns` columns, such as one on a narrow
+/// display: never more than [`MAX_COLUMNS`], never fewer than [`MIN_COLUMNS`].
+#[must_use]
+pub fn text_within(request: &PromptRequest, mode: QuickUnlockMode, columns: usize) -> String {
+    let columns = columns.clamp(MIN_COLUMNS, MAX_COLUMNS);
     let cancel = match mode {
         QuickUnlockMode::Unlock => CANCEL_FOR_PASSWORD,
         QuickUnlockMode::Enrol => CANCEL_TO_GO_BACK,
@@ -90,14 +102,14 @@ pub fn text(request: &PromptRequest, mode: QuickUnlockMode) -> String {
     let mut pieces = about(request, mode);
     let mut with_cancel = pieces.clone();
     with_cancel.push(Piece::words(cancel));
-    if total_width(&with_cancel) <= MAX_COLUMNS {
+    if total_width(&with_cancel) <= columns {
         return join(&with_cancel);
     }
-    if total_width(&pieces) <= MAX_COLUMNS {
+    if total_width(&pieces) <= columns {
         return join(&pieces);
     }
-    shrink_names(&mut pieces, MAX_COLUMNS);
-    cut_end(&join(&pieces), MAX_COLUMNS)
+    shrink_names(&mut pieces, columns);
+    cut_end(&join(&pieces), columns)
 }
 
 /// What the line says before its last part: Windows Hello, what it does, for which program.
@@ -259,6 +271,33 @@ mod tests {
 
     fn unlock_text(request: &PromptRequest) -> String {
         text(request, QuickUnlockMode::Unlock)
+    }
+
+    #[test]
+    fn a_narrow_strip_gets_a_line_cut_to_its_columns_within_the_limits() {
+        let request = signature("git", Some("ssh-keygen.exe"));
+        let whole = unlock_text(&request);
+        assert_eq!(
+            text_within(&request, QuickUnlockMode::Unlock, MAX_COLUMNS + 50),
+            whole,
+            "(more columns than the limit): expected the line of the limit"
+        );
+        for columns in [MIN_COLUMNS, 40, 64, 80] {
+            let line = text_within(&request, QuickUnlockMode::Unlock, columns);
+            assert!(
+                width_of(&line) <= columns,
+                "(strip of {columns} columns): expected a line of at most that many | received: \
+                 {} columns, {line:?}",
+                width_of(&line)
+            );
+        }
+        // Fewer columns than the floor are cut to the floor, not to nothing.
+        let floor = text_within(&request, QuickUnlockMode::Unlock, 3);
+        assert!(
+            width_of(&floor) <= MIN_COLUMNS && width_of(&floor) > 3,
+            "(strip of 3 columns): expected a line of the floor, {MIN_COLUMNS} columns | \
+             received: {floor:?}"
+        );
     }
 
     #[test]

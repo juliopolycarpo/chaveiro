@@ -1,0 +1,8 @@
+# Source text of chaveiro. Generated from the sources: do not edit. After changing text,
+# run `CHAVEIRO_UPDATE_CATALOGS=1 cargo test -p chaveiro-i18n --test catalogs`.
+msgid ""
+msgstr ""
+"Project-Id-Version: chaveiro\n"
+"MIME-Version: 1.0\n"
+"Content-Type: text/plain; charset=UTF-8\n"
+"Content-Transfer-Encoding: 8bit\n"

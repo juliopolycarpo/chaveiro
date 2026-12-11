@@ -18,6 +18,10 @@
 
 #![forbid(unsafe_code)]
 
+/// The translations of the dialog's text, Rust and Slint alike. `tr!` of this crate and of
+/// the executable reads it; the executable names it as `crate::CATALOG` too.
+pub static CATALOG: chaveiro_i18n::Catalog = chaveiro_i18n::catalog!("chaveiro-prompt");
+
 pub mod arguments;
 pub mod attention;
 pub mod banner;

@@ -31,6 +31,10 @@
 //! - [`item_editor`]: the form that creates and edits a secure note, a card or an identity.
 //! - [`custom_fields`]: the custom fields both forms edit.
 
+/// The translations of the window's text, Rust and Slint alike. `tr!` of this crate and of
+/// the executable reads it; the executable names it as `crate::CATALOG` too.
+pub static CATALOG: chaveiro_i18n::Catalog = chaveiro_i18n::catalog!("chaveiro-gui");
+
 pub mod activity;
 pub mod arguments;
 pub mod catalog;

@@ -36,6 +36,7 @@ multiple_unsafe_ops_per_block = "warn"
 # Workspace crates.
 chaveiro-clipboard = { path = "crates/chaveiro-clipboard", version = "0.1.0" }
 chaveiro-core = { path = "crates/chaveiro-core", version = "0.1.0" }
+chaveiro-i18n = { path = "crates/chaveiro-i18n", version = "0.1.0" }
 chaveiro-kdbx = { path = "crates/chaveiro-kdbx", version = "0.1.0" }
 chaveiro-passgen = { path = "crates/chaveiro-passgen", version = "0.1.0" }
 chaveiro-peercred ={ path = "crates/chaveiro-peercred", version = "0.1.0" }
@@ -98,6 +99,9 @@ slint = { version = "=1.19.1", default-features = false, features = [
     "compat-1-2",
 ] }
 slint-build = "=1.19.1"
+# The language of the system, for the catalogs. Slint's own bundled-translation selection
+# reads it too, so it is already in the build.
+sys-locale = "0.3.2"
 # No `dsa` and no `sk-` signing: both are outside the supported algorithms.
 ssh-key = { version = "0.7", default-features = false, features = [
     "std",

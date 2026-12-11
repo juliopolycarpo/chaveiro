@@ -12,6 +12,7 @@ publish = false
 # `vault get --copy`: the clipboard of the window, with the same hints and clearing.
 chaveiro-clipboard = { workspace = true }
 chaveiro-core = { workspace = true }
+chaveiro-i18n = { workspace = true, features = ["system"] }
 chaveiro-platform = { workspace = true }
 chaveiro-proto = { workspace = true }
 # Reads and decrypts a key file for `ssh import`, here, so that its passphrase never

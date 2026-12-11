@@ -18,6 +18,10 @@
 
 #![forbid(unsafe_code)]
 
+/// The translations of the command line's text. `tr!` of this crate and of the executable
+/// reads it; the executable names it as `crate::CATALOG` too.
+pub static CATALOG: chaveiro_i18n::Catalog = chaveiro_i18n::catalog!("chaveiro");
+
 pub mod api_key_input;
 pub mod autostart;
 pub mod cli;

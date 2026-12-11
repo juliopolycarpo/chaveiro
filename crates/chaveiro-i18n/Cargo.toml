@@ -1,0 +1,21 @@
+[package]
+name = "chaveiro-i18n"
+description = "Translated text for chaveiro: bundled gettext catalogs and the language they follow"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+# The user's language on Linux, Windows and macOS. Already in the build through Slint.
+sys-locale = { workspace = true, optional = true }
+
+[features]
+# `Language::from_system`, for the programs that follow the system's language. Off for
+# chaveiro-core, which reads no operating system state.
+system = ["dep:sys-locale"]
+
+[lints]
+workspace = true

@@ -114,28 +114,35 @@ brings it forward, and touches no other window.
 
 While Windows Hello is up, the dialog is a banner. The Windows Hello prompt carries no
 message, so it cannot say who asked or why, and it opens centered over the dialog. The same
-window therefore becomes a slim strip at the top center of the monitor the prompt is on
-(the dialog's own until the prompt shows), a few pixels below the top of the work area, so
-a taskbar docked there stays clear. It reads, for example:
+window therefore becomes a slim strip on the monitor the prompt is on, and keeps clear of
+the prompt. It reads, for example:
 
 ```text
 chaveiro · Windows Hello unlocks the vault for git signing (ssh-keygen) · Cancel it to type the password
 ```
 
+- The dialog keeps its size and place until the prompt is on screen: Windows centers the
+  prompt on the window it is asked over, so a strip placed earlier would end up under it.
+  Once the prompt shows, the strip goes to the top center of that monitor's work area, a few
+  pixels below its top edge so that a taskbar docked there stays clear. If the prompt
+  reaches that high, the strip goes just under the prompt instead; if the prompt fills the
+  area and nothing is clear, the strip stays at the top and the dialog writes a line about it
+  to standard error.
 - The line says what Windows Hello approves (unlocking the vault, an SSH login with its host
   when it is known, git or file signing, turning quick unlock on) and which program asked.
   A request forwarded from another machine names that machine instead of the local `ssh`
   that carries it. A long program or host name is cut in the middle, keeping its end, and a
   line that still does not fit loses its last part first. The strip is 420 to 960 pixels
-  wide, as wide as its line needs.
-- The strip never asks for the keyboard: it opens without being activated, and a click on
+  wide, as wide as its line needs, and never wider than the work area less a margin of 8
+  pixels on each side; on a narrow display the line is cut shorter to match.
+- The strip never asks for the keyboard: it is not activated when it appears, and a click on
   its button does not activate it either. Windows Hello keeps the keys, so a PIN or a face
-  scan needs no click first. The cost is that the strip gets no keys once Windows Hello has
-  the keyboard, and a click cannot give it back: **Deny** on the strip works with the mouse,
-  while Esc goes to the prompt, where it cancels Windows Hello and brings the dialog back.
-- **Deny** stays on the strip and is held as described below: it does not close Windows
-  Hello's prompt, and the line changes to "Refused. Close the Windows Hello prompt to
-  finish."
+  scan needs no click first. Since the prompt holds the keyboard, Esc while the strip is up
+  goes to Windows Hello and cancels it; the dialog then returns, and there Esc refuses as
+  usual. **Deny** on the strip refuses directly, with the mouse, without waiting for the
+  prompt to be cancelled.
+- **Deny** on the strip is held as described below: it does not close Windows Hello's
+  prompt, and the line changes to "Refused. Close the Windows Hello prompt to finish."
 - When Windows Hello returns, for any answer (approved, cancelled, failed, a key that is
   gone) or once a refusal goes through, the window gets back its title bar, its size and
   its place. If the dialog had the keyboard before the strip, it takes it again: Windows

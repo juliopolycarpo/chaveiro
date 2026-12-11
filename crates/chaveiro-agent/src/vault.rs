@@ -1613,6 +1613,12 @@ impl VaultService {
             let mut requests = self.lock_requests();
             requests.applied_by_login = None;
             if requests.count != lock_requests {
+                // As in `lock`: the login unlocked the account, and this is the last
+                // chance to read the custom fields before the lock hides them.
+                if account.state().is_unlocked() {
+                    *self.certificates.lock().unwrap_or_else(PoisonError::into_inner) =
+                        account.ssh_key_certificates();
+                }
                 account.lock();
                 requests.applied_by_login = requests.latest_reason.clone();
                 drop(requests);
@@ -4516,6 +4522,37 @@ pub(crate) mod tests {
             service.take_lock_applied_by_login(),
             None,
             "(no lock): expected none to record"
+        );
+    }
+
+    /// Regression (review of #111): the lock a login applies when one came in meanwhile
+    /// took the custom fields with it, and the certificates of the vault's keys were lost
+    /// until the next unlock.
+    #[test]
+    fn a_login_that_is_applied_locked_keeps_the_certificates_of_the_vault() {
+        let line = fixture_key_certificate(&CertificateSpec::default());
+        let account = FakeVaultAccount::locked()
+            .with_login_required()
+            .with_changed_kdf()
+            .with_key("item-1", "deploy", strict_policy())
+            .with_certificate("item-1", &line);
+        let server = account.server();
+        let (service, _changes) = service(account);
+
+        login_with_meanwhile(&service, &server, || {
+            service.lock("screen-lock");
+        })
+        .unwrap();
+
+        assert_eq!(
+            service.state(),
+            VaultState::Locked { email: "ana@example.com".into(), login_required: false },
+            "(after the login): expected the vault locked"
+        );
+        assert_eq!(
+            service.ssh_key_certificates().get("item-1"),
+            Some(&line),
+            "(locked by the login): expected the certificate of item-1 kept"
         );
     }
 

@@ -350,6 +350,48 @@ pub fn private_key_from_openssh_text(
     encode_private_key(&private_key)
 }
 
+/// What an OpenSSH private key held as text says about itself without a passphrase: its
+/// public half, which the format never encrypts, and whether the private half is
+/// encrypted. For a source that keeps keys as other programs wrote them, such as an
+/// attachment of a KeePass entry.
+///
+/// # Errors
+/// [`KeyError`] for text that is not an OpenSSH private key, or one of an algorithm the
+/// agent does not sign with.
+pub fn inspect_private_key_text(text: &str) -> Result<(PublicKeyInfo, bool), KeyError> {
+    let private_key = PrivateKey::from_openssh(text.trim().as_bytes())
+        .map_err(|error| KeyError::Malformed(format!("the text does not parse: {error}")))?;
+    ensure_supported(&private_key)?;
+    Ok((PublicKeyInfo::new(private_key.public_key())?, private_key.is_encrypted()))
+}
+
+/// The key in `text` as OpenSSH text with no passphrase of its own, which is what
+/// [`private_key_from_openssh_text`] takes. A key that is not encrypted comes back as it
+/// was read; `passphrase` opens one that is.
+///
+/// # Errors
+/// [`UnlockError::SecretRequired`] for an encrypted key and no passphrase,
+/// [`UnlockError::WrongSecret`] for a passphrase that does not open it, and
+/// [`UnlockError::Unavailable`] for text that is not a key.
+pub fn private_key_text_without_passphrase(
+    text: &str,
+    passphrase: Option<&str>,
+) -> Result<SecretBytes, UnlockError> {
+    let unavailable = |reason: String| UnlockError::Unavailable(reason);
+    let stored = PrivateKey::from_openssh(text.trim().as_bytes())
+        .map_err(|error| unavailable(format!("the stored private key does not parse: {error}")))?;
+    if !stored.is_encrypted() {
+        return Ok(SecretBytes::new(text.trim().as_bytes().to_vec()));
+    }
+    let passphrase = passphrase.ok_or(UnlockError::SecretRequired)?;
+    // As for a key file: the cipher and KDF parsed, so what fails here is the key check.
+    let opened = stored.decrypt(passphrase).map_err(|_| UnlockError::WrongSecret)?;
+    let plain = opened
+        .to_openssh(ssh_key::LineEnding::LF)
+        .map_err(|error| unavailable(format!("the key does not encode: {error}")))?;
+    Ok(SecretBytes::new(plain.as_bytes().to_vec()))
+}
+
 /// Serializes a decrypted key into the buffer the agent retains.
 pub(crate) fn encode_private_key(private_key: &PrivateKey) -> Result<SecretBytes, UnlockError> {
     let bytes = private_key
@@ -720,6 +762,57 @@ pub(crate) mod tests {
             }
             other => panic!("expected the key unavailable | received: {:?}", other.map(|_| ())),
         }
+    }
+
+    #[test]
+    fn a_private_key_held_as_text_shows_its_public_half_and_whether_it_is_encrypted() {
+        for (name, expected_encrypted) in [("id_ed25519", true), ("id_ed25519_plain", false)] {
+            let (public, encrypted) = inspect_private_key_text(&fixture_text(name)).unwrap();
+            assert_eq!(public.blob, fixture_public_blob(name), "{name}");
+            assert_eq!(encrypted, expected_encrypted, "{name}");
+        }
+        let error = inspect_private_key_text("-----BEGIN RSA PRIVATE KEY-----").unwrap_err();
+        assert!(
+            error.to_string().contains("the text does not parse"),
+            "(key text): expected a parse error | received: {error}"
+        );
+    }
+
+    #[test]
+    fn a_passphrase_opens_a_key_held_as_text_into_text_that_signs() {
+        let listed = fixture_public_blob("id_ed25519");
+        let plain =
+            private_key_text_without_passphrase(&fixture_text("id_ed25519"), Some(PASSPHRASE))
+                .unwrap();
+        let material =
+            private_key_from_openssh_text(std::str::from_utf8(plain.expose()).unwrap(), &listed)
+                .unwrap();
+        let from_file = {
+            let fixture = FixtureKey::new("id_ed25519");
+            let (source, _) = FileKeySource::open(&fixture.path, false).unwrap();
+            source.unlock(Some(PASSPHRASE)).unwrap()
+        };
+        assert_eq!(material.expose(), from_file.expose());
+
+        // A key with no passphrase comes back as it was, whatever passphrase is offered.
+        let text = fixture_text("id_ed25519_plain");
+        let same = private_key_text_without_passphrase(&text, Some("unused")).unwrap();
+        assert_eq!(same.expose(), text.trim().as_bytes());
+    }
+
+    #[test]
+    fn a_key_held_as_text_refuses_a_missing_or_wrong_passphrase_and_garbage() {
+        let text = fixture_text("id_ed25519");
+        let outcome = |passphrase| {
+            private_key_text_without_passphrase(&text, passphrase).map(|_| ()).unwrap_err()
+        };
+        assert!(matches!(outcome(None), UnlockError::SecretRequired));
+        assert!(matches!(outcome(Some("not it")), UnlockError::WrongSecret));
+        let garbage = private_key_text_without_passphrase("not a key", None).unwrap_err();
+        assert!(
+            matches!(&garbage, UnlockError::Unavailable(reason) if reason.contains("does not parse")),
+            "(key text): expected the key unavailable | received: {garbage}"
+        );
     }
 
     #[cfg(unix)]

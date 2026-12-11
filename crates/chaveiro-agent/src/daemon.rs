@@ -183,6 +183,10 @@ pub(crate) struct OpenVault {
     pub(crate) service: Arc<VaultService>,
     /// Where the credential of quick unlock lives.
     pub(crate) quick_unlock: Arc<dyn QuickUnlockSystem>,
+    /// Which store keeps the vault's tokens and keys, in the words `chaveiro status` shows
+    /// (`credentials::SelectedStore::description`). `None` when the vault's account came
+    /// from a replacement and uses no store.
+    pub(crate) credential_store: Option<String>,
 }
 
 /// What a running daemon is made of. The control channel works on this.
@@ -494,29 +498,36 @@ fn open_vault(
     };
     let quick_unlock: Arc<dyn QuickUnlockSystem> =
         quick_unlock_system.unwrap_or_else(|| Arc::new(WindowsHelloSystem));
+    // Set where an account is built on a store, to tell `chaveiro status` which one.
+    let mut credential_store: Option<String> = None;
     let account: Result<Box<dyn VaultAccount>, String> = match (replacement, &configured.source) {
         (Some(account), _) => Ok(account),
         (None, VaultSource::Bitwarden { server, .. }) => {
-            ClientAccount::open(
-                server,
-                &options.paths.cache_dir.join("vault"),
-                credentials::default_store(
-                    &options.paths.state_dir,
-                    &options.paths.credential_namespace,
-                ),
-            )
-            .map(|mut account| {
-                // An envelope the account drops takes its system credential with it.
-                account.on_quick_unlock_dropped(forget_in_namespace(
-                    Arc::clone(&quick_unlock),
-                    &options.paths.credential_namespace,
-                ));
-                Box::new(account) as Box<dyn VaultAccount>
-            })
-            .map_err(|error| error.to_string())
+            let selected = credentials::select_store(
+                &options.paths.state_dir,
+                &options.paths.credential_namespace,
+            );
+            credential_store = Some(selected.description);
+            ClientAccount::open(server, &options.paths.cache_dir.join("vault"), selected.store)
+                .map(|mut account| {
+                    // An envelope the account drops takes its system credential with it.
+                    account.on_quick_unlock_dropped(forget_in_namespace(
+                        Arc::clone(&quick_unlock),
+                        &options.paths.credential_namespace,
+                    ));
+                    Box::new(account) as Box<dyn VaultAccount>
+                })
+                .map_err(|error| error.to_string())
         }
         (None, VaultSource::KeePass { path, key_file, accept_weak_kdf }) => {
             let cache = options.paths.cache_dir.join("vault");
+            // Only the quick unlock envelope goes through the store; the database and its
+            // key file are the user's own files.
+            let selected = credentials::select_store(
+                &options.paths.state_dir,
+                &options.paths.credential_namespace,
+            );
+            credential_store = Some(selected.description);
             let account = KeePassAccount::open(
                 KeePassLocation {
                     database: expand_home(path, &options.home),
@@ -528,13 +539,7 @@ fn open_vault(
             // Entries of its own, so a database never reads the envelope an account left
             // in the same store.
             .with_quick_unlock(
-                Box::new(CredentialTokenStore::new(
-                    credentials::default_store(
-                        &options.paths.state_dir,
-                        &options.paths.credential_namespace,
-                    ),
-                    &cache.join("keepass"),
-                )),
+                Box::new(CredentialTokenStore::new(selected.store, &cache.join("keepass"))),
                 forget_in_namespace(Arc::clone(&quick_unlock), &options.paths.credential_namespace),
             );
             Ok(Box::new(account))
@@ -563,8 +568,11 @@ fn open_vault(
             {
                 diagnostics::info(format_args!("{note}"));
             }
+            if let Some(store) = &credential_store {
+                diagnostics::info(format_args!("vault {source}: secrets kept in {store}"));
+            }
             VaultAtStart {
-                vault: Some(OpenVault { source, kind, service, quick_unlock }),
+                vault: Some(OpenVault { source, kind, service, quick_unlock, credential_store }),
                 changes: Some(changes),
                 failure: None,
             }

@@ -404,6 +404,7 @@ fn status(state: &DaemonState) -> DaemonStatus {
         ),
         hardening: hardening::measures_in_effect(),
         vault: state.vault.as_ref().map(|vault| commands::status_of(state, vault)),
+        credential_store: state.vault.as_ref().and_then(|vault| vault.credential_store.clone()),
         problems: problems(&state.problems(), hardening::problems())
             .into_iter()
             .chain(certificate_problems(&keys))
@@ -708,6 +709,41 @@ mod tests {
         assert_eq!(status.problems[0].kind, Some(ProblemKind::Key));
         // A test process is not hardened: the measures cannot be undone.
         assert_eq!(status.hardening, [] as [String; 0]);
+    }
+
+    /// `chaveiro status` says which store keeps the vault's tokens. A test run keeps files,
+    /// and says why: the real session bus is never asked.
+    #[test]
+    fn status_says_which_store_keeps_the_vaults_secrets() {
+        use crate::daemon::Replacements;
+
+        let without_vault = Sandbox::new("control-store-none", "");
+        let _no_vault = Daemon::start_with(&without_vault.options, scripted("deny")).unwrap();
+        let Response::Status(status) = without_vault.control().call(&Request::Status).unwrap()
+        else {
+            panic!("expected a status");
+        };
+        assert_eq!(status.credential_store, None, "(daemon without a vault): expected no store");
+
+        let sandbox = Sandbox::new("control-store-files", VAULT_SECTION);
+        let replacements = Replacements { approver: headless(), ..Replacements::default() };
+        let _daemon = Daemon::start_replacing(&sandbox.options, replacements).unwrap();
+        let Response::Status(status) = sandbox.control().call(&Request::Status).unwrap() else {
+            panic!("expected a status");
+        };
+        let directory = sandbox.options.paths.state_dir.join("credentials");
+        let expected = if cfg!(windows) {
+            "Windows Credential Manager".to_owned()
+        } else if cfg!(target_os = "macos") {
+            "macOS login Keychain".to_owned()
+        } else {
+            format!("files in {} (not the Secret Service: this is a test run)", directory.display())
+        };
+        assert_eq!(
+            status.credential_store.as_deref(),
+            Some(expected.as_str()),
+            "(credential store of a vault on the real client)"
+        );
     }
 
     /// Writes `spec` as the certificate beside the sandbox's key `id_ed25519`.

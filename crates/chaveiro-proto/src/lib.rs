@@ -832,6 +832,65 @@ impl fmt::Display for VaultKind {
     }
 }
 
+/// Something only some vault sources can do, and the one wording of its refusal: the
+/// daemon answers with it, and a client that refuses first, before asking the user for
+/// anything, says the same words.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SourceOperation {
+    /// `vault-login` and `vault-login-api-key`.
+    LogIn,
+    /// `vault-logout`.
+    LogOut,
+    /// `vault-sync`.
+    Sync,
+    /// Every request that changes an item.
+    Write,
+    /// `vault-quick-unlock-enable`.
+    TurnQuickUnlockOn,
+}
+
+impl SourceOperation {
+    /// What the operation needs of the vault, and the operation, as the sentence says them.
+    const fn words(self) -> (&'static str, &'static str) {
+        const ACCOUNT_ON_A_SERVER: &str = "a vault with an account on a server";
+        match self {
+            Self::LogIn => (ACCOUNT_ON_A_SERVER, "log in"),
+            Self::LogOut => (ACCOUNT_ON_A_SERVER, "log out"),
+            Self::Sync => ("a vault with a newer copy elsewhere", "sync"),
+            Self::Write => ("a vault chaveiro changes", "write to it"),
+            Self::TurnQuickUnlockOn => {
+                ("a vault that seals its key under a system credential", "turn quick unlock on")
+            }
+        }
+    }
+
+    /// The [`ControlError::reason`] of the refusal.
+    #[must_use]
+    pub const fn refusal_reason(self) -> &'static str {
+        match self {
+            Self::Write => "read-only-vault",
+            Self::LogIn | Self::LogOut | Self::Sync | Self::TurnQuickUnlockOn => {
+                "unsupported-by-vault"
+            }
+        }
+    }
+
+    /// The sentence that refuses the operation for the vault at `source`, which is of
+    /// `kind`: `(vault <source>): expected <what it needs> to <operation> | received: <kind>`.
+    #[must_use]
+    pub fn refusal_message(self, source: &str, kind: VaultKind) -> String {
+        let (needed, operation) = self.words();
+        format!("(vault {source}): expected {needed} to {operation} | received: {kind}")
+    }
+
+    /// The refusal itself: [`ErrorCode::NotAllowed`], with the reason and the sentence.
+    #[must_use]
+    pub fn refusal(self, source: &str, kind: VaultKind) -> ControlError {
+        ControlError::new(ErrorCode::NotAllowed, self.refusal_message(source, kind))
+            .with_reason(self.refusal_reason())
+    }
+}
+
 /// What a vault's source can do besides being unlocked and read.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -4108,6 +4167,59 @@ mod tests {
         assert_eq!(
             (read.configured_email, read.cli_gate, read.clipboard_clear_seconds),
             (None, None, None)
+        );
+    }
+
+    #[test]
+    fn the_refusal_of_what_a_source_cannot_do_has_one_wording_and_a_reason_for_programs() {
+        let refusal = |operation: SourceOperation| {
+            let refusal = operation.refusal("~/work.kdbx", VaultKind::Keepass);
+            assert_eq!(refusal.code, ErrorCode::NotAllowed);
+            assert_eq!(
+                refusal.message,
+                operation.refusal_message("~/work.kdbx", VaultKind::Keepass)
+            );
+            (refusal.reason.unwrap(), refusal.message)
+        };
+        let kind = "received: a KeePass database file";
+        let on_a_server = "(vault ~/work.kdbx): expected a vault with an account on a server";
+        assert_eq!(
+            refusal(SourceOperation::LogIn),
+            ("unsupported-by-vault".to_owned(), format!("{on_a_server} to log in | {kind}"))
+        );
+        assert_eq!(
+            refusal(SourceOperation::LogOut),
+            ("unsupported-by-vault".to_owned(), format!("{on_a_server} to log out | {kind}"))
+        );
+        assert_eq!(
+            refusal(SourceOperation::Sync),
+            (
+                "unsupported-by-vault".to_owned(),
+                format!(
+                    "(vault ~/work.kdbx): expected a vault with a newer copy elsewhere to sync \
+                     | {kind}"
+                )
+            )
+        );
+        assert_eq!(
+            refusal(SourceOperation::Write),
+            (
+                "read-only-vault".to_owned(),
+                format!(
+                    "(vault ~/work.kdbx): expected a vault chaveiro changes to write to it | \
+                     {kind}"
+                )
+            )
+        );
+        assert_eq!(
+            refusal(SourceOperation::TurnQuickUnlockOn),
+            (
+                "unsupported-by-vault".to_owned(),
+                format!(
+                    "(vault ~/work.kdbx): expected a vault that seals its key under a system \
+                     credential to turn quick unlock on | {kind}"
+                )
+            )
         );
     }
 

@@ -99,6 +99,20 @@ pub struct AuditProcess {
     pub ancestors: Vec<String>,
 }
 
+/// The SSH user certificate a signature was made with, as the request named it.
+///
+/// The agent does not verify the certificate: these are the fields the client sent, and the
+/// text of `key_id` is whatever the certificate authority wrote.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AuditCertificate {
+    /// The key id the authority gave the certificate.
+    pub key_id: String,
+    /// The serial number.
+    pub serial: u64,
+    /// `SHA256:...` fingerprint of the authority's public key.
+    pub authority: String,
+}
+
 /// One audit record. The sink that writes it adds the timestamp.
 ///
 /// Records hold names, fingerprints and hosts in clear text, and never a secret: they are
@@ -139,6 +153,10 @@ pub struct AuditEvent {
     /// The requesting process.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub process: Option<AuditProcess>,
+    /// The certificate the request named, when the key was used through one: its key id,
+    /// serial and the authority that signed it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub certificate: Option<AuditCertificate>,
 }
 
 impl AuditEvent {
@@ -156,6 +174,7 @@ impl AuditEvent {
             origin: None,
             approval: None,
             process: None,
+            certificate: None,
         }
     }
 }
@@ -285,6 +304,29 @@ mod tests {
             r#"{"time":"2026-12-07T17:09:14.123Z","action":"sign","outcome":"allowed","subject":"work"}"#
         );
         assert_eq!(serde_json::from_str::<AuditRecord>(&json).unwrap(), record);
+    }
+
+    #[test]
+    fn a_signature_through_a_certificate_names_its_id_serial_and_authority() {
+        let event = AuditEvent {
+            subject: Some("work".into()),
+            certificate: Some(AuditCertificate {
+                key_id: "alice@example.com".into(),
+                serial: 42,
+                authority: "SHA256:ca".into(),
+            }),
+            ..AuditEvent::new(AuditAction::Sign, AuditOutcome::Allowed)
+        };
+        let json = serde_json::to_string(&event).unwrap();
+        assert_eq!(
+            json,
+            r#"{"action":"sign","outcome":"allowed","subject":"work","certificate":{"key_id":"alice@example.com","serial":42,"authority":"SHA256:ca"}}"#
+        );
+        assert_eq!(serde_json::from_str::<AuditEvent>(&json).unwrap(), event);
+
+        // A record written before certificates existed has none.
+        let older = r#"{"action":"sign","outcome":"allowed","subject":"work"}"#;
+        assert_eq!(serde_json::from_str::<AuditEvent>(older).unwrap().certificate, None);
     }
 
     #[test]

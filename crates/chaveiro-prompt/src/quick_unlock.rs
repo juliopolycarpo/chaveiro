@@ -10,29 +10,43 @@ use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use chaveiro_core::quick_unlock::is_credential_name;
 use chaveiro_core::secret::SecretBytes;
+use chaveiro_i18n::tr;
 use chaveiro_platform::hello::{self, HelloCancel, HelloError};
 use chaveiro_prompt_proto::{QuickUnlock, QuickUnlockAnswer, QuickUnlockMode, Secret};
 
 /// What the dialog shows while Windows Hello is up.
-pub const WAITING: &str = "Waiting for Windows Hello\u{2026}";
+#[must_use]
+pub fn waiting() -> &'static str {
+    tr!("Waiting for Windows Hello\u{2026}")
+}
 
-/// The line under [`WAITING`] in an unlock. The dialog cannot close Windows Hello's prompt
+/// The line under [`waiting`] in an unlock. The dialog cannot close Windows Hello's prompt
 /// for sure (issue 92), so the user does it, and the password field follows. It names the
 /// prompt's own Cancel button: the dialog's deny button says "Cancel" too.
-pub const CANCEL_FOR_PASSWORD: &str =
-    "Close the Windows Hello prompt (its Cancel button) to type the master password";
+#[must_use]
+pub fn cancel_for_password() -> &'static str {
+    tr!("Close the Windows Hello prompt (its Cancel button) to type the master password")
+}
 
-/// The line under [`WAITING`] while turning quick unlock on, where the password is typed
+/// The line under [`waiting`] while turning quick unlock on, where the password is typed
 /// already.
-pub const CANCEL_TO_GO_BACK: &str =
-    "Close the Windows Hello prompt (its Cancel button) to go back to the password";
+#[must_use]
+pub fn cancel_to_go_back() -> &'static str {
+    tr!("Close the Windows Hello prompt (its Cancel button) to go back to the password")
+}
 
-/// The line under [`WAITING`] once the user refused while Windows Hello is up: the dialog
+/// The line under [`waiting`] once the user refused while Windows Hello is up: the dialog
 /// refuses as soon as the prompt is gone, whatever Windows Hello answers.
-pub const REFUSED_WAITING: &str = "Refused. Close the Windows Hello prompt to finish.";
+#[must_use]
+pub fn refused_waiting() -> &'static str {
+    tr!("Refused. Close the Windows Hello prompt to finish.")
+}
 
 /// The button that starts Windows Hello in a dialog that opened inactive.
-pub const USE_HELLO: &str = "Use Windows Hello";
+#[must_use]
+pub fn use_hello() -> &'static str {
+    tr!("Use Windows Hello")
+}
 
 /// A key the system keeps, ready to sign.
 pub trait HelloKey {

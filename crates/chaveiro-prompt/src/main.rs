@@ -415,19 +415,19 @@ fn show_view(window: &PromptWindow, prompt_view: &PromptView, opened_active: boo
     // An unlock with Windows Hello opens on it when the window opens active, and the first
     // turn of the event loop starts it; otherwise, and always for the use of a key, it
     // opens on the password field, with a button that starts Windows Hello.
-    window.set_hello_status(quick_unlock::WAITING.into());
+    window.set_hello_status(quick_unlock::waiting().into());
     let opens_on_hello = prompt_view.opens_on_hello(opened_active);
     window.set_hello_waiting(opens_on_hello);
     if opens_on_hello {
-        window.set_hello_cancel_hint(quick_unlock::CANCEL_FOR_PASSWORD.into());
+        window.set_hello_cancel_hint(quick_unlock::cancel_for_password().into());
         // No key does anything while Windows Hello is up; the line above the buttons says
         // what to do.
         window.set_keys_hint(SharedString::new());
     }
     let offer = prompt_view.offers_hello_button(opened_active);
-    window.set_hello_offer_label(if offer { quick_unlock::USE_HELLO } else { "" }.into());
-    window.set_hold_hint(view::HOLD_HINT.into());
-    window.set_key_hold_hint(view::KEY_HOLD_HINT.into());
+    window.set_hello_offer_label(if offer { quick_unlock::use_hello() } else { "" }.into());
+    window.set_hold_hint(view::hold_hint().into());
+    window.set_key_hold_hint(view::key_hold_hint().into());
 }
 
 /// Reads the daemon's verdicts on a thread of their own and hands each to the window.
@@ -638,7 +638,7 @@ impl Dialog {
             return;
         }
         window.set_error(SharedString::new());
-        window.set_hello_cancel_hint(quick_unlock::CANCEL_TO_GO_BACK.into());
+        window.set_hello_cancel_hint(quick_unlock::cancel_to_go_back().into());
         window.set_hello_waiting(true);
         window.set_keys_hint(SharedString::new());
         self.run_check(window, hello, move |dialog, answer| {
@@ -685,7 +685,7 @@ impl Dialog {
             return;
         }
         window.set_hello_offer_label(SharedString::new());
-        window.set_hello_cancel_hint(quick_unlock::CANCEL_FOR_PASSWORD.into());
+        window.set_hello_cancel_hint(quick_unlock::cancel_for_password().into());
         window.set_hello_waiting(true);
         window.set_keys_hint(SharedString::new());
         self.run_check(&window, hello, move |dialog, answer| {
@@ -838,11 +838,11 @@ impl Dialog {
         }
         self.refusal().get_or_insert_with(Instant::now);
         if let Some(window) = self.window.upgrade() {
-            window.set_hello_cancel_hint(quick_unlock::REFUSED_WAITING.into());
+            window.set_hello_cancel_hint(quick_unlock::refused_waiting().into());
             window.set_hello_cancel_stressed(true);
             // The same words on the banner, which has no line of its own for them; the strip
             // is centered again for its shorter line.
-            self.banner.say(&window, quick_unlock::REFUSED_WAITING);
+            self.banner.say(&window, quick_unlock::refused_waiting());
         }
         true
     }

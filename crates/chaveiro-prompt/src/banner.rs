@@ -13,6 +13,7 @@
 //! that reads its own width.
 
 use chaveiro_core::display_text::without_disguises;
+use chaveiro_i18n::tr;
 use chaveiro_prompt_proto::{Action, Origin, PromptRequest, QuickUnlockMode};
 
 use crate::view::{elide_keeping_end, program_name, width_of};
@@ -36,15 +37,20 @@ const HOST_COLUMNS: usize = 32;
 /// A name shrinks to this many columns at the least when the line is still too long.
 const SMALLEST_NAME_COLUMNS: usize = 8;
 
-/// Who speaks, and for what, at the start of every line.
+/// Who speaks, at the start of every line: two product names, which stay as they are in
+/// every language. The words that follow carry the verb.
 const LEAD: &str = "chaveiro \u{b7} Windows Hello ";
 
 /// What the user does to leave Windows Hello for the password, as the last part of the line.
-const CANCEL_FOR_PASSWORD: &str = " \u{b7} Cancel it to type the password";
+fn cancel_for_password() -> String {
+    format!(" \u{b7} {}", tr!("Cancel it to type the password"))
+}
 
 /// What the user does to leave Windows Hello while turning quick unlock on, where the
 /// password is typed already.
-const CANCEL_TO_GO_BACK: &str = " \u{b7} Cancel it to go back";
+fn cancel_to_go_back() -> String {
+    format!(" \u{b7} {}", tr!("Cancel it to go back"))
+}
 
 /// A part of the line: words that stay, or a name that gives way when the line is too long.
 #[derive(Debug, Clone)]
@@ -96,8 +102,8 @@ pub fn text(request: &PromptRequest, mode: QuickUnlockMode) -> String {
 pub fn text_within(request: &PromptRequest, mode: QuickUnlockMode, columns: usize) -> String {
     let columns = columns.clamp(MIN_COLUMNS, MAX_COLUMNS);
     let cancel = match mode {
-        QuickUnlockMode::Unlock => CANCEL_FOR_PASSWORD,
-        QuickUnlockMode::Enrol => CANCEL_TO_GO_BACK,
+        QuickUnlockMode::Unlock => cancel_for_password(),
+        QuickUnlockMode::Enrol => cancel_to_go_back(),
     };
     let mut pieces = about(request, mode);
     let mut with_cancel = pieces.clone();
@@ -116,7 +122,7 @@ pub fn text_within(request: &PromptRequest, mode: QuickUnlockMode, columns: usiz
 fn about(request: &PromptRequest, mode: QuickUnlockMode) -> Vec<Piece> {
     let mut pieces = vec![Piece::words(LEAD)];
     match mode {
-        QuickUnlockMode::Enrol => pieces.push(Piece::words("turns on quick unlock")),
+        QuickUnlockMode::Enrol => pieces.push(Piece::words(tr!("turns on quick unlock"))),
         QuickUnlockMode::Unlock => pieces.extend(unlock_purpose(&request.action)),
     }
     let requester = requester(request);
@@ -128,24 +134,48 @@ fn about(request: &PromptRequest, mode: QuickUnlockMode) -> Vec<Piece> {
     pieces
 }
 
+/// Where a name goes in a message that carries one: the message is worded with this in
+/// place of the name, then cut in two around it, since the words that follow a name differ
+/// between languages.
+const NAME_MARK: &str = "\u{1}";
+
+/// The pieces of `text`, a message that holds [`NAME_MARK`], with `name` in its place.
+fn around_name(text: &str, name: Piece) -> Vec<Piece> {
+    let Some((before, after)) = text.split_once(NAME_MARK) else {
+        return vec![Piece::words(text)];
+    };
+    let mut pieces = Vec::new();
+    if !before.is_empty() {
+        pieces.push(Piece::words(before));
+    }
+    pieces.push(name);
+    if !after.is_empty() {
+        pieces.push(Piece::words(after));
+    }
+    pieces
+}
+
 /// What an unlock with Windows Hello is for: the vault alone, or the vault for the use of a
 /// key.
 fn unlock_purpose(action: &Action) -> Vec<Piece> {
-    let for_a_key = |purpose: &str| vec![Piece::words(format!("unlocks the vault for {purpose}"))];
+    let words = |text: &str| vec![Piece::words(text)];
     match action {
         Action::SshLogin { host, .. } => {
             match host.as_deref().and_then(|name| Piece::name(name, HOST_COLUMNS)) {
-                Some(host) => vec![Piece::words("unlocks the vault for an SSH login to "), host],
-                None => for_a_key("an SSH login"),
+                Some(host) => around_name(
+                    &tr!("unlocks the vault for an SSH login to {host}", host = NAME_MARK),
+                    host,
+                ),
+                None => words(tr!("unlocks the vault for an SSH login")),
             }
         }
         Action::SshSignature { namespace } => match namespace.as_str() {
-            "git" => for_a_key("git signing"),
-            "file" => for_a_key("file signing"),
-            _ => for_a_key("signing"),
+            "git" => words(tr!("unlocks the vault for git signing")),
+            "file" => words(tr!("unlocks the vault for file signing")),
+            _ => words(tr!("unlocks the vault for signing")),
         },
-        Action::SshUnrecognized => for_a_key("signing"),
-        _ => vec![Piece::words("unlocks the vault")],
+        Action::SshUnrecognized => words(tr!("unlocks the vault for signing")),
+        _ => words(tr!("unlocks the vault")),
     }
 }
 
@@ -156,8 +186,8 @@ fn requester(request: &PromptRequest) -> Vec<Piece> {
     match &request.origin {
         Origin::Forwarded { host, .. } => {
             match host.as_deref().and_then(|name| Piece::name(name, HOST_COLUMNS)) {
-                Some(host) => vec![Piece::words("forwarded from "), host],
-                None => vec![Piece::words("forwarded from an unknown host")],
+                Some(host) => around_name(&tr!("forwarded from {host}", host = NAME_MARK), host),
+                None => vec![Piece::words(tr!("forwarded from an unknown host"))],
             }
         }
         Origin::Local | Origin::Wsl { .. } | Origin::Container { .. } | Origin::Unknown => request
@@ -220,6 +250,7 @@ fn cut_end(text: &str, max: usize) -> String {
 
 #[cfg(test)]
 mod tests {
+    use chaveiro_i18n::Language;
     use chaveiro_prompt_proto::{Ask, KeySource, PROTOCOL_VERSION, Process, Subject};
 
     use super::*;
@@ -352,14 +383,12 @@ mod tests {
         ];
         for (what, request, expected) in cases {
             let line = unlock_text(&request);
+            let cancel = cancel_for_password();
             let expected = format!(
                 "chaveiro \u{b7} Windows Hello {expected}{}",
                 // Only a line that has room says how to leave Windows Hello.
-                if width_of(&format!(
-                    "chaveiro \u{b7} Windows Hello {expected}{CANCEL_FOR_PASSWORD}"
-                )) <= LIMIT
-                {
-                    CANCEL_FOR_PASSWORD
+                if width_of(&format!("chaveiro \u{b7} Windows Hello {expected}{cancel}")) <= LIMIT {
+                    cancel.as_str()
                 } else {
                     ""
                 }
@@ -471,8 +500,17 @@ mod tests {
         let long = "x".repeat(300);
         let capitals = "W".repeat(60);
         let names = ["", "a", "ssh.exe", &long, &wide, &capitals, ".exe"];
-        for program in names {
-            for host in [None, Some(""), Some("h"), Some(long.as_str()), Some(wide.as_str())] {
+        for language in Language::ALL {
+            chaveiro_i18n::with_language(language, || {
+                no_line_wider_than_the_limit(&names, &long, &wide, language);
+            });
+        }
+    }
+
+    /// Checks every request of the cases above in the language of the thread.
+    fn no_line_wider_than_the_limit(names: &[&str], long: &str, wide: &str, language: Language) {
+        for &program in names {
+            for host in [None, Some(""), Some("h"), Some(long), Some(wide)] {
                 for request in [
                     signature("git", Some(program)),
                     login(host, Some(program)),
@@ -491,13 +529,61 @@ mod tests {
                         let line = text(&request, mode);
                         assert!(
                             width_of(&line) <= LIMIT && !line.contains(['\n', '\r']),
-                            "(program {program:.20?}, host {host:.20?}, {mode:?}): expected one line of at most {LIMIT} columns | received: {} columns, {line:?}",
+                            "({}, program {program:.20?}, host {host:.20?}, {mode:?}): expected one line of at most {LIMIT} columns | received: {} columns, {line:?}",
+                            language.tag(),
                             width_of(&line)
                         );
                     }
                 }
             }
         }
+    }
+
+    #[test]
+    fn the_line_is_worded_in_portuguese_and_still_fits_its_columns() {
+        let forwarded = Origin::Forwarded {
+            host: Some("build.example.com".into()),
+            host_key_fingerprint: "SHA256:host".into(),
+            through: Vec::new(),
+        };
+        let cases = [
+            signature("git", Some("ssh-keygen.exe")),
+            signature("file", Some("ssh-keygen.exe")),
+            signature("mail", None),
+            login(Some("github.com"), Some("ssh.exe")),
+            login(None, Some("ssh.exe")),
+            request(Action::Unlock, Origin::Local, Some("chaveiro.exe")),
+            request(Action::SshUnrecognized, forwarded, Some("ssh.exe")),
+        ];
+        for request in &cases {
+            for mode in [QuickUnlockMode::Unlock, QuickUnlockMode::Enrol] {
+                let english =
+                    chaveiro_i18n::with_language(Language::English, || text(request, mode));
+                let portuguese =
+                    chaveiro_i18n::with_language(Language::BrazilianPortuguese, || {
+                        text(request, mode)
+                    });
+                assert_ne!(
+                    english, portuguese,
+                    "({mode:?}, {:?}): expected pt-BR to word the line | received: the English",
+                    request.action
+                );
+                assert!(
+                    width_of(&portuguese) <= LIMIT && !portuguese.contains(['\n', '\r']),
+                    "({mode:?}, {:?}): expected one line of at most {LIMIT} columns | received: {} columns, {portuguese:?}",
+                    request.action,
+                    width_of(&portuguese)
+                );
+            }
+        }
+        let line = chaveiro_i18n::with_language(Language::BrazilianPortuguese, || {
+            unlock_text(&signature("git", Some("ssh-keygen.exe")))
+        });
+        assert_eq!(
+            line,
+            "chaveiro \u{b7} Windows Hello desbloqueia o cofre para assinatura Git (ssh-keygen) \u{b7} Cancele e digite a senha",
+            "(git signature from ssh-keygen.exe, pt-BR)"
+        );
     }
 
     #[test]

@@ -30,9 +30,9 @@ use rsa::pkcs8::{EncodePrivateKey, EncodePublicKey};
 use serde_json::{Value, json};
 use zeroize::Zeroizing;
 
-/// The PBKDF2 iterations of every seeded account: above the client's minimum, low enough
-/// to keep the tests fast.
-pub(crate) const ITERATIONS: u32 = 100_000;
+/// The PBKDF2 iterations of every seeded account: the recommended count, the lowest a
+/// first login takes without asking.
+pub(crate) const ITERATIONS: u32 = 600_000;
 
 /// The server under test, or `None` with a note when the variable is unset.
 pub(crate) fn server_url() -> Option<String> {

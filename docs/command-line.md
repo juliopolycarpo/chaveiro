@@ -420,8 +420,10 @@ emails, or the code it emails to confirm a device it has not seen. Other second 
 
 A login is refused before anything is sent when the server offers weaker key derivation
 settings than this device knows for the account: a server that lies about them would get
-a password hash that is cheap to guess. `--accept-kdf-change` goes on, for the case where
-you changed them in the web vault yourself.
+a password hash that is cheap to guess. A first login on this device, with nothing to
+compare with, is refused the same way when the server offers PBKDF2 below the recommended
+600,000 iterations. `--accept-kdf-change` goes on, for the case where the account uses
+those settings because you set them in the web vault.
 
 ### A KeePass database
 

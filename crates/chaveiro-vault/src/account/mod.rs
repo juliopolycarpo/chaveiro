@@ -241,6 +241,14 @@ pub enum AccountError {
         /// The change came from a sync rather than a login.
         in_sync: bool,
     },
+    /// A login for an account this device does not know met KDF settings below the
+    /// recommended ones. Nothing was derived or sent: there is nothing to compare them
+    /// with, and a server that offers cheap settings gets a hash cheap to guess. Retry
+    /// with [`KdfChange::AcceptAny`] only if the account really uses them.
+    KdfWeakAtFirstLogin {
+        /// The settings the server offers.
+        offered: Kdf,
+    },
     /// The server's answer does not fit this account.
     Inconsistent {
         /// What.
@@ -331,6 +339,12 @@ impl fmt::Display for AccountError {
                      was changed on purpose"
                 )
             }
+            Self::KdfWeakAtFirstLogin { offered } => write!(
+                f,
+                "(server KDF): expected the recommended settings at a first login on this \
+                 device | received: {offered}; refused before deriving or sending the password \
+                 hash, accept them only if the account really uses them"
+            ),
             Self::Inconsistent { what, expected, received } => {
                 write!(f, "({what}): expected {expected} | received: {received}")
             }
@@ -1704,7 +1718,8 @@ impl<T> fmt::Debug for LoginTicket<T> {
 
 impl<T: HttpTransport> LoginTicket<T> {
     /// Prelogin, refused when it offers less than the minimum or, against what the device
-    /// held for the same email, a downgrade. Returns the KDF and the salt.
+    /// held for the same email, a downgrade; for an email the device does not know, below
+    /// the recommended settings. Returns the KDF and the salt.
     fn checked_prelogin(
         &self,
         email: &str,
@@ -1713,6 +1728,7 @@ impl<T: HttpTransport> LoginTicket<T> {
         let prelogin = self.client.prelogin(email)?;
         let salt = prelogin.salt.unwrap_or_else(|| email.to_owned());
         let known = known_kdf(self.known.as_ref(), |known| same_email(&known.email, email));
+        check_first_login_kdf(known.is_some(), prelogin.kdf, kdf_change)?;
         check_kdf_change(known, prelogin.kdf, &salt, kdf_change)?;
         // The prelogin KDF is the one that protects the hash on the wire.
         Ok((prelogin.kdf, salt))
@@ -1970,6 +1986,23 @@ fn check_kdf_change(
         }
         _ => Err(AccountError::KdfDowngrade { known, offered, salt_changed, in_sync: false }),
     }
+}
+
+/// Refuses `offered` below the recommended settings when the device knows no settings for
+/// the account, unless `kdf_change` accepts them. A known account that keeps its settings
+/// only gets the warning: the user saw it at the first login.
+///
+/// # Errors
+/// [`AccountError::KdfWeakAtFirstLogin`].
+fn check_first_login_kdf(
+    known: bool,
+    offered: Kdf,
+    kdf_change: KdfChange,
+) -> Result<(), AccountError> {
+    if !known && offered.is_below_recommended() && kdf_change == KdfChange::RefuseWeaker {
+        return Err(AccountError::KdfWeakAtFirstLogin { offered });
+    }
+    Ok(())
 }
 
 fn kdf_warnings(kdf: Kdf, changed: bool) -> Vec<AccountWarning> {

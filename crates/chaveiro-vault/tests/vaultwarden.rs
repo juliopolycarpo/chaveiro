@@ -123,7 +123,7 @@ fn password_login_reads_every_item_type_and_unlocks_offline() {
     let report = account
         .login_with_password(&seeded.email, &seeded.password, None, KdfChange::RefuseWeaker)
         .unwrap();
-    assert_eq!(report.warnings, [AccountWarning::KdfBelowRecommended { iterations: ITERATIONS }]);
+    assert_eq!(report.warnings, [], "(login warnings): expected none at {ITERATIONS} iterations");
     assert_eq!(
         account.status(),
         AccountStatus::Unlocked { email: seeded.email.clone(), login_required: false }
@@ -211,6 +211,30 @@ fn a_wrong_password_is_refused_by_the_server() {
         AccountError::Api(ApiError::WrongCredentials)
     );
     assert_eq!(account.status(), AccountStatus::LoggedOut { reason: None });
+}
+
+/// #87 against a real server: an account below the recommended settings is refused at the
+/// first login on a device, and logs in with a warning once the user accepts them.
+#[test]
+fn a_first_login_below_the_recommended_kdf_needs_accepting() {
+    let Some(url) = server_url() else { return };
+    let weak = 100_000;
+    let seeded = register_with_iterations(&url, weak);
+    let dir = TempDir::new();
+    let mut account = seeded.open(&dir);
+    let error = account
+        .login_with_password(&seeded.email, &seeded.password, None, KdfChange::RefuseWeaker)
+        .unwrap_err();
+    assert!(
+        matches!(error, AccountError::KdfWeakAtFirstLogin { .. }),
+        "(first login at {weak} iterations): expected it refused | received: {error}"
+    );
+    assert_eq!(account.status(), AccountStatus::LoggedOut { reason: None });
+
+    let report = account
+        .login_with_password(&seeded.email, &seeded.password, None, KdfChange::AcceptAny)
+        .unwrap();
+    assert_eq!(report.warnings, [AccountWarning::KdfBelowRecommended { iterations: weak }]);
 }
 
 /// The personal API key of `seeded`, as the web vault's "View API key" shows it.

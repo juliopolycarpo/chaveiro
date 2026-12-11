@@ -820,9 +820,10 @@ fn login_error(error: &AccountError) -> LoginError {
             LoginError::CodeRequired(CodeRequest::NewDevice)
         }
         AccountError::Api(ApiError::TwoFactorCodeRejected) => LoginError::WrongCode,
-        AccountError::KdfDowngrade { .. } | AccountError::KdfAlgorithmChanged { .. } => {
-            LoginError::KdfChanged(error.to_string())
-        }
+        // All three are answered the same way: a login that accepts the server's settings.
+        AccountError::KdfDowngrade { .. }
+        | AccountError::KdfAlgorithmChanged { .. }
+        | AccountError::KdfWeakAtFirstLogin { .. } => LoginError::KdfChanged(error.to_string()),
         other => LoginError::Unavailable(other.to_string()),
     }
 }
@@ -1271,6 +1272,11 @@ mod tests {
                     .into()
             )
         );
+        // Weak settings at a first login are accepted the way a downgrade is (#87).
+        let weak = AccountError::KdfWeakAtFirstLogin {
+            offered: chaveiro_vault::crypto::kdf::Kdf::Pbkdf2 { iterations: 5000 },
+        };
+        assert_eq!(login_error(&weak), LoginError::KdfChanged(weak.to_string()));
         // Anything the user cannot answer in a dialog is passed on in the client's words.
         let other = api(ApiError::Timeout);
         assert!(

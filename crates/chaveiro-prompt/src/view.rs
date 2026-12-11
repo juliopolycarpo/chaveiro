@@ -708,6 +708,7 @@ fn policy_value_words(setting: &str, value: &str) -> String {
             .map(|origin| match origin.as_str() {
                 "local" => "this computer".to_owned(),
                 "wsl" => "WSL".to_owned(),
+                "container" => "containers".to_owned(),
                 "unknown" => "clients that do not say".to_owned(),
                 other => other
                     .strip_prefix("forwarded:")
@@ -2393,6 +2394,21 @@ mod tests {
             ]
         );
         assert!(view.starts_on_deny(), "(loosening edit): expected Enter to cancel");
+    }
+
+    #[test]
+    fn a_policy_edit_that_lets_containers_in_says_containers() {
+        let view = describe(&policy_request(
+            Ask::Confirm,
+            vec![change("origins", "[local]", "[local, container]", true)],
+        ));
+
+        let answers = view.facts.iter().find(|fact| fact.label == "Answers");
+        assert_eq!(
+            answers.map(|fact| fact.value.as_str()),
+            Some("this computer → this computer, containers"),
+            "(origins of the edit): expected the container origin in words"
+        );
     }
 
     #[test]

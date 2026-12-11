@@ -130,6 +130,15 @@ the agent asks in the terminal there, as
 | Fedora, RHEL | `fontconfig libX11 libX11-xcb libXcursor libXi libxkbcommon libxkbcommon-x11 libwayland-client` |
 | Arch | `fontconfig libx11 libxcursor libxi libxkbcommon libxkbcommon-x11 wayland` |
 
+If you use a vault, the agent keeps its session tokens and API key in the Secret Service
+when a provider (GNOME Keyring, KWallet or KeePassXC) answers on your session bus and its
+default collection is unlocked. That needs no package from chaveiro and no setting: a
+desktop session has one. Without a provider, with no session bus (a server, a plain
+`ssh` login) or with a keyring still locked when the agent starts, the agent keeps them in
+files under `~/.local/state/chaveiro/credentials/` that only you can read, and does not
+ask the keyring to unlock. `chaveiro status` shows which store is in use.
+[The vault](security.md#the-vault) says what each protects.
+
 ## First run
 
 Create the folder and describe a key in the [configuration](configuration.md)
@@ -204,7 +213,7 @@ chaveiro-agent &        # or log out and in, with autostart enabled
 While the agent runs:
 
 ```sh
-chaveiro vault logout       # if you logged in: removes the session, API key and offline copy
+chaveiro vault logout       # if you logged in: removes the session, API key (from the keyring or the files) and offline copy
 chaveiro autostart disable
 chaveiro stop
 ```

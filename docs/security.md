@@ -536,14 +536,46 @@ dialog is open, the relay drops its connection to the agent and the dialog close
   where the master password dialog would open.
 - A private key of the vault is decrypted in the agent's memory when it is first used and
   dropped when the vault locks. It is never written to disk outside the encrypted copy.
-- The session tokens are kept by Credential Manager on Windows, and in files only you can
-  read on Linux. They let the agent sync; they do not open the vault, which takes the
+- The session tokens are kept by Credential Manager on Windows, in the login Keychain on
+  macOS, and on Linux in the Secret Service's default collection, or in files only you can
+  read when no provider can be used (next bullet). They let the agent sync; they
+  do not open the vault, which takes the
   master password every time. On Windows each change is made under a per-user lock and
   read back, so two agents writing at once cannot lose a token without an error. The
   entries are named `chaveiro/<name>`; an agent started with `CHAVEIRO_STATE_DIR` or
   `CHAVEIRO_PIPE_PREFIX` set names them `chaveiro-<16 hex>/<name>`, so a sandbox neither
   reads nor deletes the real install's tokens
   ([how](configuration.md#credentials-of-a-second-instance)).
+- On Linux the tokens, the API key and the quick unlock envelope of a KeePass database
+  are items of the Secret Service's default collection (`org.freedesktop.secrets` on the
+  session bus: GNOME Keyring, KWallet, KeePassXC) when a provider answers and the
+  collection can be used without a prompt. Each item is labelled `chaveiro: <name>` and
+  carries the attributes `application=chaveiro`, `name`, `namespace` (`chaveiro`, or
+  `chaveiro-<16 hex>` for an agent with its own `CHAVEIRO_STATE_DIR`) and
+  `xdg:schema=io.github.juliopolycarpo.chaveiro.Credential`, which is how Seahorse or
+  KWalletManager shows them as chaveiro's. The agent chooses when it starts, and
+  `chaveiro status` names the store on its `secrets` row. It keeps the files under
+  `<state dir>/credentials/` (0600 in a 0700 directory, not encrypted) when there is no
+  session bus, no provider, no `default` collection, or the collection is locked and only
+  a prompt would unlock it.
+  - The agent never shows a provider's prompt: it has no window to put it in, and a prompt
+    nobody answers would hold a request. A keyring that is still locked when the agent
+    starts (autologin that does not unlock it, a closed KeePassXC database) leaves the
+    agent on the files until its next start, and `chaveiro status` says why.
+  - Files an earlier version wrote move into the collection when each is first read, as on
+    macOS: the entry is added without overwriting one that is there, read back and
+    compared, and only then is the file deleted; if any step fails the file stays and the
+    error names the entry. An entry found in both places is read from the collection and
+    the file is deleted, so a login made on the files while the keyring was locked gives
+    way to the older one in the keyring. `chaveiro vault login` makes a new one.
+  - A collection that locks while the agent runs fails the calls that need it, with an
+    error that names the collection. The agent does not switch stores mid-run.
+  - The secrets cross the session bus unencrypted (the `plain` session algorithm), on a
+    socket only you can open. The store protects the copy at rest, in backups and in
+    dotfile syncs. It does not stop a program running as you while the collection is
+    unlocked: that program can ask the service for the items as the agent does.
+  - Test runs never reach the session bus. Linux has no quick unlock (it needs Windows
+    Hello), so nothing is stored for a KeePass database there.
 - A [personal API key](command-line.md#logging-in-with-a-personal-api-key) is kept in the
   same place as the tokens, so the agent can open a new session when the old one ends.
   It is typed into `chaveiro` or piped to it, never a command argument, and crosses the

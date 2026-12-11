@@ -517,6 +517,52 @@ fn a_key_file_opens_a_database_alone_or_with_the_password() {
 }
 
 #[test]
+fn a_derived_key_needs_a_password_in_the_key_and_differs_by_label_and_by_database_key() {
+    let scratch = Scratch::new("derived-key");
+    let label = b"label one";
+    let with_key_file = |key_file: &str| {
+        KeePassAccount::open(
+            KeePassLocation { key_file: Some(kdbx_fixture(key_file)), ..scratch.location() },
+            &scratch.cache(),
+        )
+    };
+
+    // Locked: nothing.
+    scratch.hold_fixture("kdbx3-password-and-keyfile.kdbx");
+    let mut account = with_key_file("fixture-v2.keyx");
+    assert!(account.derived_key(label).is_none(), "(locked database): expected no key");
+
+    // A password and a key file: the password is what no program of the user's has.
+    account.unlock(FIXTURE_PASSWORD).unwrap();
+    let key = account.derived_key(label).expect("(password and key file): expected a key");
+    assert_eq!(
+        account.derived_key(label).as_deref(),
+        Some(&*key),
+        "(same unlock, same label): expected the same key"
+    );
+    assert_ne!(
+        account.derived_key(b"label two").as_deref(),
+        Some(&*key),
+        "(another label): expected another key"
+    );
+    account.lock();
+    assert!(account.derived_key(label).is_none(), "(locked again): expected no key");
+
+    // The key file alone is a file the user's programs can read.
+    scratch.hold_fixture("kdbx3-keyfile-v2.kdbx");
+    let mut alone = with_key_file("fixture-v2.keyx");
+    alone.unlock("").unwrap();
+    assert!(alone.derived_key(label).is_none(), "(key file alone): expected no key");
+
+    // A password alone is a secret, and another database key gives another derived key.
+    scratch.hold_fixture("kdbx3-password.kdbx");
+    let mut password_only = scratch.account();
+    password_only.unlock(FIXTURE_PASSWORD).unwrap();
+    let other = password_only.derived_key(label).expect("(password alone): expected a key");
+    assert_ne!(*other, *key, "(another composite key): expected another derived key");
+}
+
+#[test]
 fn an_entry_carries_the_policy_and_the_certificate_of_its_key_in_chaveiro_strings() {
     let scratch = Scratch::new("policy");
     let mut writer = Kdbx4Writer::new();

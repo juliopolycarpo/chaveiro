@@ -719,6 +719,24 @@ where
         self.client.device()
     }
 
+    /// A 32-byte key that only a holder of the account's user key can derive, for whatever
+    /// the caller wants to authenticate: HKDF-SHA256 of the user key, with `label` as its
+    /// context. A label names one use and no other, so two uses share no key. `None` unless
+    /// the account is unlocked.
+    ///
+    /// The user key itself never leaves the account, and the same account gives the same
+    /// key on every unlock, so a record written under it can be checked after a restart.
+    #[must_use]
+    pub fn derived_key(&self, label: &[u8]) -> Option<Zeroizing<[u8; 32]>> {
+        let user_key = self.vault()?.account().user_key();
+        let mut key = Zeroizing::new([0u8; 32]);
+        // A 32-byte output is far below the HKDF limit, so this cannot fail.
+        hkdf::Hkdf::<sha2::Sha256>::new(None, user_key.material())
+            .expand(label, key.as_mut_slice())
+            .ok()?;
+        Some(key)
+    }
+
     /// The unlocked vault.
     #[must_use]
     pub fn vault(&self) -> Option<&Vault> {

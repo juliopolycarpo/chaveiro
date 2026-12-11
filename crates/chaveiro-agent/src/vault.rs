@@ -895,6 +895,16 @@ pub trait VaultAccount: Send {
     /// Drops the keys. Locking a vault that is not unlocked does nothing.
     fn lock(&mut self);
 
+    /// A 32-byte key for authenticating a record of the agent's own, which only whoever
+    /// can unlock this vault can derive: a one-way function of the account's secret key
+    /// with `label` as its context. `None` while locked, and for a source whose secrets a
+    /// program of the user's can read for itself (a database opened by a key file alone).
+    /// The same unlocked account gives the same key on every unlock.
+    fn derived_key(&self, label: &[u8]) -> Option<Zeroizing<[u8; 32]>> {
+        let _ = label;
+        None
+    }
+
     /// The private key of the SSH key item `item_id`, as the OpenSSH text the item stores.
     /// Needs an unlocked vault.
     fn ssh_private_key(&self, item_id: &str) -> Result<SecretBytes, VaultError>;
@@ -1507,6 +1517,13 @@ impl VaultService {
     #[must_use]
     pub fn state(&self) -> VaultState {
         self.account().state()
+    }
+
+    /// The key of [`VaultAccount::derived_key`] for `label`, when the vault is unlocked and
+    /// its source has one.
+    #[must_use]
+    pub fn derived_key(&self, label: &[u8]) -> Option<Zeroizing<[u8; 32]>> {
+        self.account().derived_key(label)
     }
 
     /// The SSH key items, less the ones moved to the trash since the latest sync.
@@ -3070,6 +3087,19 @@ pub(crate) mod tests {
     }
 
     impl VaultAccount for FakeVaultAccount {
+        /// A key that depends on the label only, while the fake is unlocked: a real account
+        /// derives it from its user key.
+        fn derived_key(&self, label: &[u8]) -> Option<Zeroizing<[u8; 32]>> {
+            if !self.unlocked {
+                return None;
+            }
+            let mut key = Zeroizing::new([0x5a_u8; 32]);
+            for (slot, byte) in key.iter_mut().zip(label) {
+                *slot ^= byte;
+            }
+            Some(key)
+        }
+
         fn state(&self) -> VaultState {
             match (self.logged_in, self.unlocked) {
                 (false, _) => VaultState::LoggedOut { reason: None },

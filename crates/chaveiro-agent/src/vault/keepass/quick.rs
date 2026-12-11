@@ -230,6 +230,9 @@ impl VaultQuickUnlocking for KeePassAccount {
                 .map_err(unavailable)?;
         }
         self.generation += 1;
+        // The envelope does not say what the key was made of. Without a key file it is the
+        // password alone; with one it may be the file alone, which is no secret.
+        self.password_in_key = self.location.key_file.is_none();
         Ok(self.take(file, key))
     }
 

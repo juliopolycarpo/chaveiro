@@ -69,6 +69,7 @@ pub fn load_file_keys(config: &Config, home: &Path) -> LoadedKeys {
                     policy: policy.clone(),
                     kind: proto::KeySource::File,
                     source: Box::new(source),
+                    certificate: None,
                 });
             }
             Err(error) => loaded.problems.push(problem(error.to_string())),

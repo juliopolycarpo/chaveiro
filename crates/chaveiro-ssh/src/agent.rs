@@ -9,7 +9,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use chaveiro_core::audit::{AuditAction, AuditEvent, AuditOutcome, AuditProcess, AuditSink};
+use chaveiro_core::audit::{
+    AuditAction, AuditCertificate, AuditEvent, AuditOutcome, AuditProcess, AuditSink,
+};
 use chaveiro_core::burst::{BurstGrants, Lineage, ProcessIdentity};
 use chaveiro_core::engine::{
     Ask, AskPlan, Decision, Material, Prompter, Protection, UseRequest, decide,
@@ -25,6 +27,9 @@ use chaveiro_ssh_parse::{
 };
 use zeroize::Zeroize;
 
+use crate::certificate::{
+    CertificateError, CertificateReading, CertificateSource, UserCertificate, Validity,
+};
 use crate::hosts::HostResolver;
 use crate::key::{KeySource, PublicKeyInfo, QuickUnlockOffer, QuickUnlockRefusal, UnlockError};
 use crate::origin::{Classified, HostKey, Purpose, Route, SessionBinds, Transport};
@@ -120,6 +125,9 @@ pub struct KeyEntry {
     pub kind: proto::KeySource,
     /// Where the private half comes from.
     pub source: Box<dyn KeySource>,
+    /// Where the key's SSH user certificate comes from, for a key that may have one. The
+    /// agent asks it each time identities are requested.
+    pub certificate: Option<Box<dyn CertificateSource>>,
 }
 
 impl fmt::Debug for KeyEntry {
@@ -255,6 +263,28 @@ pub struct KeyStatus {
     pub protection: Protection,
     /// The effective policy.
     pub policy: KeyPolicy,
+    /// The key's certificate, when it has one or one that cannot be used was found.
+    pub certificate: Option<CertificateStatus>,
+}
+
+/// What a key's certificate source holds, and whether the agent offers it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CertificateStatus {
+    /// A certificate for the key. It is offered when `validity` is
+    /// [`Validity::Valid`], and reported when it is not.
+    Found {
+        /// The certificate.
+        certificate: Arc<UserCertificate>,
+        /// Where the validity window stands now.
+        validity: Validity,
+    },
+    /// A certificate was configured or found beside the key, and cannot be used: a file
+    /// that does not parse, a host certificate, one for another key. The text says what was
+    /// expected and what was found.
+    Unusable {
+        /// Why.
+        reason: String,
+    },
 }
 
 /// A sign request that got no signature. The client only ever sees a failure; the reason
@@ -452,6 +482,34 @@ fn policy_in_effect(entry: &KeyEntry) -> Cow<'_, KeyPolicy> {
     entry.source.policy_now().map_or(Cow::Borrowed(&entry.policy), Cow::Owned)
 }
 
+/// What follows a key's name in the comment of its certificate in `ssh-add -l`, so the two
+/// identities of one key can be told apart.
+const CERTIFICATE_COMMENT_MARKER: &str = " [cert]";
+
+/// The certificate of `entry` that can be offered at `unix_now`: one for this key, a user
+/// certificate, inside its validity window. Anything else is no certificate, and the plain
+/// key is served all the same: a bad certificate never takes the key away.
+fn offered_certificate(entry: &KeyEntry, unix_now: u64) -> Option<Arc<UserCertificate>> {
+    match entry.certificate.as_ref()?.current() {
+        CertificateReading::Found(certificate) if certificate.validity_at(unix_now).is_valid() => {
+            Some(certificate)
+        }
+        _ => None,
+    }
+}
+
+/// What `entry`'s certificate source holds at `unix_now`, for the status.
+fn certificate_status(entry: &KeyEntry, unix_now: u64) -> Option<CertificateStatus> {
+    match entry.certificate.as_ref()?.current() {
+        CertificateReading::Absent => None,
+        CertificateReading::Found(certificate) => {
+            let validity = certificate.validity_at(unix_now);
+            Some(CertificateStatus::Found { certificate, validity })
+        }
+        CertificateReading::Unusable(reason) => Some(CertificateStatus::Unusable { reason }),
+    }
+}
+
 impl KeyEntry {
     /// The policy the agent would decide with if it served this entry now: what
     /// [`Agent::statuses`] reports for a served key.
@@ -601,7 +659,9 @@ impl Agent {
     #[must_use]
     pub fn statuses(&self) -> Vec<KeyStatus> {
         let now = self.clock.now();
-        self.state()
+        let unix_now = self.clock.unix_now();
+        let slots: Vec<(Arc<KeyEntry>, KeyState)> = self
+            .state()
             .slots
             .iter()
             .map(|slot| {
@@ -618,14 +678,20 @@ impl Agent {
                     _ if slot.entry.source.is_ready() => KeyState::Unlocked { remaining: None },
                     _ => KeyState::Locked,
                 };
-                KeyStatus {
-                    name: slot.entry.name.clone(),
-                    public: slot.entry.public.clone(),
-                    kind: slot.entry.kind,
-                    state,
-                    protection: slot.entry.source.protection(),
-                    policy: policy_in_effect(&slot.entry).into_owned(),
-                }
+                (Arc::clone(&slot.entry), state)
+            })
+            .collect();
+        // Outside the lock: a certificate source may stat or read a file.
+        slots
+            .into_iter()
+            .map(|(entry, state)| KeyStatus {
+                name: entry.name.clone(),
+                public: entry.public.clone(),
+                kind: entry.kind,
+                state,
+                protection: entry.source.protection(),
+                policy: policy_in_effect(&entry).into_owned(),
+                certificate: certificate_status(&entry, unix_now),
             })
             .collect()
     }
@@ -778,14 +844,28 @@ impl Agent {
         swept
     }
 
-    /// The identities to list, in configuration order.
+    /// The identities to list, in configuration order: each key, then the certificate that
+    /// can be offered with it, if there is one. A certificate that has expired, has not
+    /// started or cannot be used is left out, and the key is listed all the same.
+    ///
+    /// A certificate source is asked here, so a certificate file that was renewed is the one
+    /// listed. Asking costs one `stat` per key with a certificate file.
     #[must_use]
     pub fn identities(&self) -> Vec<(Vec<u8>, String)> {
-        self.state()
-            .slots
-            .iter()
-            .map(|slot| (slot.entry.public.blob.clone(), slot.entry.name.clone()))
-            .collect()
+        let entries: Vec<Arc<KeyEntry>> =
+            self.state().slots.iter().map(|slot| Arc::clone(&slot.entry)).collect();
+        let unix_now = self.clock.unix_now();
+        let mut identities = Vec::with_capacity(entries.len());
+        for entry in entries {
+            identities.push((entry.public.blob.clone(), entry.name.clone()));
+            if let Some(certificate) = offered_certificate(&entry, unix_now) {
+                identities.push((
+                    certificate.blob.clone(),
+                    format!("{}{CERTIFICATE_COMMENT_MARKER}", entry.name),
+                ));
+            }
+        }
+        identities
     }
 
     /// Opens the per-connection state for a client that just connected.
@@ -806,26 +886,61 @@ impl Agent {
         let mut event =
             AuditEvent { process, ..AuditEvent::new(AuditAction::Sign, AuditOutcome::Refused) };
 
-        // A certificate or FIDO key is named by a blob no listed key has; say why rather
-        // than "unknown key".
-        if let Ok(algorithm) = key_blob_algorithm(key_blob)
-            && (is_certificate_algorithm(algorithm) || is_security_key_algorithm(algorithm))
-        {
+        // A FIDO key is named by a blob no listed key has; say why rather than "unknown key".
+        let algorithm = key_blob_algorithm(key_blob).ok();
+        if algorithm.is_some_and(is_security_key_algorithm) {
             return Err(self.refuse(event, AuditOutcome::Refused, "unsupported-key-type"));
         }
+        // A certificate stands for the key it certifies: the signature is made with that key
+        // and checked against that key's policy. The certificate adds no permission, so it
+        // changes nothing below but what the dialog and the audit record say.
+        let certificate = if algorithm.is_some_and(is_certificate_algorithm) {
+            match UserCertificate::from_blob(key_blob) {
+                Ok(certificate) => Some(certificate),
+                // A host certificate is not something a login signs with.
+                Err(CertificateError::NotUserCertificate) => {
+                    return Err(self.refuse(event, AuditOutcome::Refused, "unsupported-key-type"));
+                }
+                Err(_) => return Err(self.refuse(event, AuditOutcome::Refused, "unknown-key")),
+            }
+        } else {
+            None
+        };
+        let listed_blob =
+            certificate.as_ref().map_or(key_blob, |certificate| &certificate.key_blob);
         let entry = self
             .state()
             .slots
             .iter()
-            .find(|slot| slot.entry.public.blob == key_blob)
+            .find(|slot| slot.entry.public.blob == listed_blob)
             .map(|slot| Arc::clone(&slot.entry));
         let Some(entry) = entry else {
             return Err(self.refuse(event, AuditOutcome::Refused, "unknown-key"));
         };
         event.subject = Some(entry.name.clone());
         event.subject_id = Some(entry.public.fingerprint.clone());
+        if let Some(certificate) = &certificate {
+            event.certificate = Some(AuditCertificate {
+                key_id: certificate.key_id.clone(),
+                serial: certificate.serial,
+                authority: certificate.authority.clone(),
+            });
+            // Never offered outside its window, and not signed for outside it either: the
+            // server would refuse the login, and the dialog would ask about one that cannot
+            // work.
+            let reason = match certificate.validity_at(self.clock.unix_now()) {
+                Validity::Valid { .. } => None,
+                Validity::NotYetValid { .. } => Some("certificate-not-yet-valid"),
+                Validity::Expired { .. } => Some("certificate-expired"),
+            };
+            if let Some(reason) = reason {
+                return Err(self.refuse(event, AuditOutcome::Refused, reason));
+            }
+        }
 
-        if is_rsa_key_blob(key_blob) && !flags.rsa_sha2_256() && !flags.rsa_sha2_512() {
+        // The key's own encoding says whether it is RSA: a certificate's names the
+        // certificate algorithm, and the signature is the plain key's.
+        if is_rsa_key_blob(listed_blob) && !flags.rsa_sha2_256() && !flags.rsa_sha2_512() {
             return Err(self.refuse(event, AuditOutcome::Refused, "sha1-refused"));
         }
 
@@ -841,7 +956,11 @@ impl Agent {
                 return Err(self.refuse(event, AuditOutcome::Refused, violation.as_str()));
             }
         };
-        let described = self.describe(&classified, context.requester.distribution.as_deref());
+        let described = self.describe(
+            &classified,
+            context.requester.distribution.as_deref(),
+            certificate.as_ref(),
+        );
         event.purpose = Some(described.purpose_label.clone());
         event.host.clone_from(&described.host_label);
         event.origin = Some(described.audit_origin.clone());
@@ -1100,8 +1219,14 @@ impl Agent {
         entry.source.ready()
     }
 
-    /// `distribution` is the WSL distribution the requester named, if any.
-    fn describe(&self, classified: &Classified, distribution: Option<&str>) -> Described {
+    /// `distribution` is the WSL distribution the requester named, if any. `certificate` is
+    /// the one a login presents, shown in its dialog.
+    fn describe(
+        &self,
+        classified: &Classified,
+        distribution: Option<&str>,
+        certificate: Option<&UserCertificate>,
+    ) -> Described {
         let label = |host: &HostKey, names: &[String]| {
             names.first().cloned().unwrap_or_else(|| host.fingerprint.clone())
         };
@@ -1164,7 +1289,12 @@ impl Agent {
                         user: user.clone(),
                         host: names.first().cloned(),
                         host_key_fingerprint: host.as_ref().map(|host| host.fingerprint.clone()),
-                        certificate: None,
+                        certificate: certificate.map(|certificate| proto::LoginCertificate {
+                            key_id: certificate.key_id.clone(),
+                            principals: certificate.principals.clone(),
+                            valid_before: (certificate.valid_before != u64::MAX)
+                                .then_some(certificate.valid_before),
+                        }),
                     },
                     format!("login {user}"),
                     host.as_ref().map(|host| label(host, &names)),

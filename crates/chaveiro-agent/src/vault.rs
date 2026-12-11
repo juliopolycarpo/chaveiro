@@ -2036,6 +2036,7 @@ pub fn load_vault_keys(
                 quick_unlock: quick_unlock.cloned(),
             }),
             public,
+            certificate: None,
         });
     }
     loaded

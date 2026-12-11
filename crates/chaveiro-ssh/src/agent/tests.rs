@@ -14,6 +14,7 @@ use signature::Verifier;
 use ssh_key::{PublicKey, Signature};
 
 use super::*;
+use crate::certificate::testing::{CertificateSpec, certificate_for, certificate_line};
 use crate::hosts::HostResolver;
 use crate::key::tests::{FixtureKey, PASSPHRASE, fixture_public_blob};
 use crate::key::{FileKeySource, StartedQuickUnlock};
@@ -229,23 +230,33 @@ impl AuditSink for RecordingAudit {
     }
 }
 
-/// A clock the test moves by hand.
+/// The Unix time every test clock starts at: 2026-12-07 14:00:00 UTC.
+const START_OF_TESTS: u64 = 1_796_652_000;
+
+/// A clock the test moves by hand. It moves the wall clock a certificate is judged by with
+/// the monotonic one.
 #[derive(Debug, Clone)]
-struct ManualClock(Arc<Mutex<Instant>>);
+struct ManualClock(Arc<Mutex<(Instant, u64)>>);
 
 impl ManualClock {
     fn new() -> Self {
-        Self(Arc::new(Mutex::new(Instant::now())))
+        Self(Arc::new(Mutex::new((Instant::now(), START_OF_TESTS))))
     }
 
     fn advance(&self, duration: Duration) {
-        *self.0.lock().unwrap() += duration;
+        let mut moment = self.0.lock().unwrap();
+        moment.0 += duration;
+        moment.1 += duration.as_secs();
     }
 }
 
 impl Clock for ManualClock {
     fn now(&self) -> Instant {
-        *self.0.lock().unwrap()
+        self.0.lock().unwrap().0
+    }
+
+    fn unix_now(&self) -> u64 {
+        self.0.lock().unwrap().1
     }
 }
 
@@ -313,6 +324,7 @@ impl Harness {
             policy,
             kind: proto::KeySource::File,
             source: Box::new(source),
+            certificate: None,
         }
     }
 
@@ -1028,13 +1040,21 @@ fn requests_that_can_never_be_signed_fail_without_a_dialog() {
     assert_eq!(event.reason.as_deref(), Some("sha1-refused"));
     assert_eq!(event.subject.as_deref(), Some("work"));
 
-    // Certificates and FIDO keys.
-    for algorithm in ["ssh-ed25519-cert-v01@openssh.com", "sk-ssh-ed25519@openssh.com"] {
+    // FIDO keys, and the certificates of FIDO keys.
+    for algorithm in ["sk-ssh-ed25519@openssh.com", "sk-ssh-ed25519-cert-v01@openssh.com"] {
         let mut key_blob = Vec::new();
         Writer::new(&mut key_blob).string(algorithm.as_bytes()).string(&[0; 32]);
         assert_failure(&call(&mut connection, sign_request(&key_blob, &data, 0)));
         assert_eq!(harness.audit.last().reason.as_deref(), Some("unsupported-key-type"));
     }
+
+    // A certificate that is not one: nothing is listed under it.
+    let mut not_a_certificate = Vec::new();
+    Writer::new(&mut not_a_certificate)
+        .string(b"ssh-ed25519-cert-v01@openssh.com")
+        .string(&[0; 32]);
+    assert_failure(&call(&mut connection, sign_request(&not_a_certificate, &data, 0)));
+    assert_eq!(harness.audit.last().reason.as_deref(), Some("unknown-key"));
 
     // Bytes that are no request at all.
     assert_failure(&call(&mut connection, vec![13, 0, 0]));
@@ -1877,6 +1897,7 @@ fn serve_sealed_vault_key(
             unlocked: Arc::clone(&unlocked),
             quick_unlock: hello.clone(),
         }),
+        certificate: None,
     }]);
     (harness, unlocked)
 }
@@ -1900,6 +1921,7 @@ fn an_entry_reports_the_policy_its_source_vouches_for_once_it_can() {
             unlocked: Arc::clone(&unlocked),
             quick_unlock: FakeVaultQuickUnlock::default(),
         }),
+        certificate: None,
     };
 
     assert_eq!(entry.policy_in_effect(), KeyPolicy::vault_default(), "(locked vault)");
@@ -3380,5 +3402,562 @@ fn windows_hello_unlocks_but_the_policy_it_reveals_still_refuses_the_path() {
         (refused.outcome, refused.reason.as_deref()),
         (AuditOutcome::Refused, Some("origin-not-allowed")),
         "(sign record): expected the revealed policy to refuse the local path"
+    );
+}
+
+// --- SSH user certificates ---
+
+/// A certificate source the test replaces by hand, as a renewed file would be.
+#[derive(Debug, Clone)]
+struct ScriptedCertificate(Arc<Mutex<CertificateReading>>);
+
+impl ScriptedCertificate {
+    fn holding(certificate: &Arc<UserCertificate>) -> Self {
+        Self(Arc::new(Mutex::new(CertificateReading::Found(Arc::clone(certificate)))))
+    }
+
+    fn holding_reading(reading: CertificateReading) -> Self {
+        Self(Arc::new(Mutex::new(reading)))
+    }
+
+    fn replace(&self, reading: CertificateReading) {
+        *self.0.lock().unwrap() = reading;
+    }
+}
+
+impl CertificateSource for ScriptedCertificate {
+    fn current(&self) -> CertificateReading {
+        self.0.lock().unwrap().clone()
+    }
+}
+
+/// The certificate `spec` describes for the public half of the fixture key `fixture`. The
+/// default window opens a thousand seconds before the tests start and closes an hour after.
+fn user_certificate(fixture: &str, spec: &CertificateSpec) -> Arc<UserCertificate> {
+    let subject = PublicKey::from_bytes(&fixture_public_blob(fixture)).unwrap();
+    let certificate = certificate_for(&subject, spec);
+    Arc::new(UserCertificate::from_blob(&certificate.to_bytes().unwrap()).unwrap())
+}
+
+fn an_hour_around_the_start() -> CertificateSpec {
+    CertificateSpec {
+        valid_after: START_OF_TESTS - 1_000,
+        valid_before: START_OF_TESTS + 3_600,
+        ..CertificateSpec::default()
+    }
+}
+
+impl Harness {
+    /// Serves the fixture key as `work`, with `certificate` as its certificate source.
+    fn with_certificate(
+        fixture_name: &str,
+        policy: KeyPolicy,
+        certificate: &ScriptedCertificate,
+    ) -> Self {
+        let mut harness = Self::new();
+        let entry = KeyEntry {
+            certificate: Some(Box::new(certificate.clone())),
+            ..harness.entry("work", fixture_name, policy)
+        };
+        harness.agent.replace_keys(vec![entry]);
+        harness
+    }
+}
+
+/// The identities a client asking now would be given, as (blob, comment).
+fn listed(harness: &Harness) -> Vec<(Vec<u8>, String)> {
+    let reply = call(&mut harness.local(), vec![11]);
+    let mut reader = Reader::new(&reply);
+    assert_eq!(reader.u8("type").unwrap(), IDENTITIES_ANSWER);
+    let count = reader.u32("count").unwrap();
+    let identities = (0..count)
+        .map(|_| {
+            let blob = reader.string("blob").unwrap().to_vec();
+            (blob, reader.utf8("comment").unwrap().to_owned())
+        })
+        .collect();
+    reader.finish("identities").unwrap();
+    identities
+}
+
+/// A connection from a local `ssh` that told the agent which server it is connected to, so
+/// its logins are classified as local ones.
+fn ssh_connection(harness: &Harness) -> Connection<'_> {
+    let mut connection = harness.agent.connect(Transport::Local, requester(7, "ssh", true));
+    let bind = extension_request(
+        "session-bind@openssh.com",
+        &bind_contents("host_ed25519", b"session-1", false),
+    );
+    assert_eq!(call(&mut connection, bind), [SUCCESS], "(session bind of the test connection)");
+    connection
+}
+
+/// The data a client signs to log in as `user` with the public key `key_blob`, named by
+/// `algorithm`: for a certificate, the certificate's own algorithm and blob.
+fn login_data_with(session_id: &[u8], user: &str, algorithm: &str, key_blob: &[u8]) -> Vec<u8> {
+    let mut data = Vec::new();
+    Writer::new(&mut data)
+        .string(session_id)
+        .u8(50)
+        .string(user.as_bytes())
+        .string(b"ssh-connection")
+        .string(b"publickey")
+        .boolean(true)
+        .string(algorithm.as_bytes())
+        .string(key_blob);
+    data
+}
+
+#[test]
+fn a_key_is_listed_with_its_valid_certificate_right_after_it() {
+    let certificate = user_certificate("id_ed25519", &an_hour_around_the_start());
+    let mut harness = Harness::new();
+    let with_certificate = KeyEntry {
+        certificate: Some(Box::new(ScriptedCertificate::holding(&certificate))),
+        ..harness.entry("work", "id_ed25519", policy(Gate::Confirm, Retention::Session))
+    };
+    let plain = harness.entry("legacy", "id_rsa", policy(Gate::Confirm, Retention::Session));
+    harness.agent.replace_keys(vec![with_certificate, plain]);
+
+    let identities = listed(&harness);
+
+    assert_eq!(
+        identities,
+        [
+            (ed25519(), "work".to_owned()),
+            (certificate.blob.clone(), "work [cert]".to_owned()),
+            (fixture_public_blob("id_rsa"), "legacy".to_owned()),
+        ],
+        "(identities): expected each key, a certificate right after its key, in configuration order"
+    );
+    assert_eq!(
+        harness.agent.identities(),
+        identities,
+        "(Agent::identities): expected what the protocol lists"
+    );
+    assert!(harness.approver.requests().is_empty(), "(listing): expected no dialog");
+}
+
+#[test]
+fn a_certificate_that_cannot_be_offered_leaves_the_key_listed_and_is_reported() {
+    let host = CertificateSpec {
+        cert_type: ssh_key::certificate::CertType::Host,
+        ..an_hour_around_the_start()
+    };
+    let cases: Vec<(&str, CertificateReading, &str)> = vec![
+        (
+            "expired",
+            CertificateReading::Found(user_certificate(
+                "id_ed25519",
+                &CertificateSpec {
+                    valid_after: START_OF_TESTS - 7_200,
+                    valid_before: START_OF_TESTS - 3_600,
+                    ..CertificateSpec::default()
+                },
+            )),
+            "expired",
+        ),
+        (
+            "not yet valid",
+            CertificateReading::Found(user_certificate(
+                "id_ed25519",
+                &CertificateSpec {
+                    valid_after: START_OF_TESTS + 60,
+                    valid_before: START_OF_TESTS + 3_600,
+                    ..CertificateSpec::default()
+                },
+            )),
+            "not yet valid",
+        ),
+        (
+            "of another key",
+            CertificateReading::from_openssh_line(
+                &certificate_line(
+                    &PublicKey::from_bytes(&fixture_public_blob("id_rsa")).unwrap(),
+                    &an_hour_around_the_start(),
+                ),
+                &ed25519(),
+            ),
+            "unusable",
+        ),
+        (
+            "for a host",
+            CertificateReading::from_openssh_line(
+                &certificate_line(&PublicKey::from_bytes(&ed25519()).unwrap(), &host),
+                &ed25519(),
+            ),
+            "unusable",
+        ),
+        ("unreadable", CertificateReading::Unusable("(certificate): garbage".into()), "unusable"),
+    ];
+    for (label, reading, expected_status) in cases {
+        let source = ScriptedCertificate::holding_reading(reading);
+        let harness = Harness::with_certificate(
+            "id_ed25519",
+            policy(Gate::Confirm, Retention::Session),
+            &source,
+        );
+
+        let identities = listed(&harness);
+
+        assert_eq!(
+            identities,
+            [(ed25519(), "work".to_owned())],
+            "(certificate {label}): expected only the plain key listed"
+        );
+        let status = match harness.agent.statuses()[0].certificate.clone() {
+            Some(CertificateStatus::Found { validity: Validity::Expired { .. }, .. }) => "expired",
+            Some(CertificateStatus::Found { validity: Validity::NotYetValid { .. }, .. }) => {
+                "not yet valid"
+            }
+            Some(CertificateStatus::Found { .. }) => "valid",
+            Some(CertificateStatus::Unusable { .. }) => "unusable",
+            None => "none",
+        };
+        assert_eq!(status, expected_status, "(status of a certificate {label})");
+    }
+}
+
+#[test]
+fn a_certificate_that_is_absent_is_no_status_and_no_identity() {
+    let source = ScriptedCertificate::holding_reading(CertificateReading::Absent);
+    let harness =
+        Harness::with_certificate("id_ed25519", policy(Gate::Confirm, Retention::Session), &source);
+
+    assert_eq!(listed(&harness), [(ed25519(), "work".to_owned())]);
+    assert_eq!(harness.agent.statuses()[0].certificate, None);
+}
+
+#[test]
+fn a_renewed_certificate_is_listed_on_the_next_request_with_no_reload() {
+    let first = user_certificate(
+        "id_ed25519",
+        &CertificateSpec { serial: 1, ..an_hour_around_the_start() },
+    );
+    let renewed = user_certificate(
+        "id_ed25519",
+        &CertificateSpec { serial: 2, ..an_hour_around_the_start() },
+    );
+    let source = ScriptedCertificate::holding(&first);
+    let harness =
+        Harness::with_certificate("id_ed25519", policy(Gate::Confirm, Retention::Session), &source);
+    assert_eq!(listed(&harness)[1].0, first.blob, "(before the renewal)");
+
+    source.replace(CertificateReading::Found(Arc::clone(&renewed)));
+
+    assert_eq!(listed(&harness)[1].0, renewed.blob, "(after the renewal)");
+
+    // And a file that is removed takes the certificate away with it.
+    source.replace(CertificateReading::Absent);
+    assert_eq!(listed(&harness).len(), 1, "(after the removal)");
+}
+
+#[test]
+fn a_certificate_stops_being_listed_when_its_time_runs_out() {
+    let certificate = user_certificate("id_ed25519", &an_hour_around_the_start());
+    let source = ScriptedCertificate::holding(&certificate);
+    let harness =
+        Harness::with_certificate("id_ed25519", policy(Gate::Confirm, Retention::Session), &source);
+    assert_eq!(listed(&harness).len(), 2, "(inside the window)");
+
+    harness.clock.advance(Duration::from_secs(3_599));
+    assert_eq!(listed(&harness).len(), 2, "(one second before the end)");
+
+    harness.clock.advance(Duration::from_secs(1));
+    assert_eq!(listed(&harness).len(), 1, "(at the end)");
+    assert!(
+        matches!(
+            harness.agent.statuses()[0].certificate,
+            Some(CertificateStatus::Found { validity: Validity::Expired { .. }, .. })
+        ),
+        "(status at the end): expected an expired certificate | received: {:?}",
+        harness.agent.statuses()[0].certificate
+    );
+}
+
+#[test]
+fn signing_with_a_certificate_signs_with_its_key_and_the_dialog_and_audit_name_it() {
+    let certificate = user_certificate(
+        "id_ed25519",
+        &CertificateSpec {
+            key_id: "alice laptop".into(),
+            serial: 42,
+            principals: vec!["alice".into(), "deploy".into()],
+            ..an_hour_around_the_start()
+        },
+    );
+    let source = ScriptedCertificate::holding(&certificate);
+    let harness =
+        Harness::with_certificate("id_ed25519", policy(Gate::Confirm, Retention::Session), &source);
+    let data = login_data_with(
+        b"session-1",
+        "deploy",
+        "ssh-ed25519-cert-v01@openssh.com",
+        &certificate.blob,
+    );
+    harness.approver.answer(Answer::secret(PASSPHRASE));
+
+    let reply = call(&mut ssh_connection(&harness), sign_request(&certificate.blob, &data, 0));
+
+    // The signature is the key's own: the server checks it against the key in the
+    // certificate.
+    assert_signed(&reply, &ed25519(), &data);
+    let request = &harness.approver.requests()[0];
+    let proto::Action::SshLogin { user, certificate: shown, .. } = &request.action else {
+        panic!("(dialog action): expected SshLogin | received: {:?}", request.action);
+    };
+    assert_eq!(user, "deploy");
+    assert_eq!(
+        shown,
+        &Some(proto::LoginCertificate {
+            key_id: "alice laptop".into(),
+            principals: vec!["alice".into(), "deploy".into()],
+            valid_before: Some(START_OF_TESTS + 3_600),
+        }),
+        "(certificate in the dialog)"
+    );
+    let event = harness.audit.last();
+    assert_eq!(event.outcome, AuditOutcome::Allowed);
+    assert_eq!(event.subject.as_deref(), Some("work"));
+    assert_eq!(
+        event.subject_id.as_deref(),
+        Some(harness.agent.statuses()[0].public.fingerprint.as_str())
+    );
+    assert_eq!(
+        event.certificate,
+        Some(AuditCertificate {
+            key_id: "alice laptop".into(),
+            serial: 42,
+            authority: certificate.authority.clone(),
+        }),
+        "(audit certificate)"
+    );
+    assert!(
+        certificate.authority.starts_with("SHA256:"),
+        "(authority): expected a SHA256 fingerprint | received: {}",
+        certificate.authority
+    );
+}
+
+#[test]
+fn a_signature_with_the_plain_key_records_no_certificate() {
+    let certificate = user_certificate("id_ed25519", &an_hour_around_the_start());
+    let source = ScriptedCertificate::holding(&certificate);
+    let harness =
+        Harness::with_certificate("id_ed25519", policy(Gate::Confirm, Retention::Session), &source);
+    let data = login_data_with(b"session-1", "deploy", "ssh-ed25519", &ed25519());
+    harness.approver.answer(Answer::secret(PASSPHRASE));
+
+    assert_signed(
+        &call(&mut ssh_connection(&harness), sign_request(&ed25519(), &data, 0)),
+        &ed25519(),
+        &data,
+    );
+
+    assert_eq!(harness.audit.last().certificate, None);
+    let request = &harness.approver.requests()[0];
+    assert!(
+        matches!(&request.action, proto::Action::SshLogin { certificate: None, .. }),
+        "(dialog action): expected a login with no certificate | received: {:?}",
+        request.action
+    );
+}
+
+#[test]
+fn the_gate_asks_for_a_certificate_login_as_it_does_for_the_key() {
+    let certificate = user_certificate("id_ed25519", &an_hour_around_the_start());
+    let source = ScriptedCertificate::holding(&certificate);
+    let harness =
+        Harness::with_certificate("id_ed25519", policy(Gate::Confirm, Retention::Session), &source);
+    let data = login_data_with(
+        b"session-1",
+        "deploy",
+        "ssh-ed25519-cert-v01@openssh.com",
+        &certificate.blob,
+    );
+    harness.approver.answer(Answer::deny());
+
+    assert_failure(&call(&mut ssh_connection(&harness), sign_request(&certificate.blob, &data, 0)));
+
+    let event = harness.audit.last();
+    assert_eq!(
+        (event.outcome, event.reason.as_deref()),
+        (AuditOutcome::Denied, Some("user-denied")),
+        "(denied dialog for a certificate login)"
+    );
+    assert_eq!(harness.approver.requests().len(), 1, "(dialogs): expected the gate to ask once");
+    assert!(event.certificate.is_some(), "(audit of a refusal): expected the certificate named");
+}
+
+#[test]
+fn a_certificate_of_a_key_that_is_not_served_is_an_unknown_key() {
+    let stranger = user_certificate("id_rsa", &an_hour_around_the_start());
+    let harness = Harness::with_key("id_ed25519", policy(Gate::Confirm, Retention::Session));
+    let data = login_data_with(
+        b"session-1",
+        "deploy",
+        "rsa-sha2-512-cert-v01@openssh.com",
+        &stranger.blob,
+    );
+
+    assert_failure(&call(&mut harness.local(), sign_request(&stranger.blob, &data, 4)));
+
+    assert_eq!(harness.audit.last().reason.as_deref(), Some("unknown-key"));
+    assert!(harness.approver.requests().is_empty(), "(dialogs): expected none");
+}
+
+#[test]
+fn a_certificate_outside_its_window_is_refused_without_a_dialog_and_audited() {
+    for (label, window, reason) in [
+        (
+            "expired",
+            CertificateSpec {
+                valid_after: START_OF_TESTS - 7_200,
+                valid_before: START_OF_TESTS - 1,
+                ..CertificateSpec::default()
+            },
+            "certificate-expired",
+        ),
+        (
+            "not yet valid",
+            CertificateSpec {
+                valid_after: START_OF_TESTS + 1,
+                valid_before: START_OF_TESTS + 7_200,
+                ..CertificateSpec::default()
+            },
+            "certificate-not-yet-valid",
+        ),
+    ] {
+        let certificate = user_certificate("id_ed25519", &window);
+        // The agent does not list it, but a client may hold the file and ask anyway.
+        let harness = Harness::with_key("id_ed25519", policy(Gate::Confirm, Retention::Session));
+        let data = login_data_with(
+            b"session-1",
+            "deploy",
+            "ssh-ed25519-cert-v01@openssh.com",
+            &certificate.blob,
+        );
+
+        assert_failure(&call(&mut harness.local(), sign_request(&certificate.blob, &data, 0)));
+
+        let event = harness.audit.last();
+        assert_eq!(event.reason.as_deref(), Some(reason), "(certificate {label}): audit reason");
+        assert_eq!(event.subject.as_deref(), Some("work"), "(certificate {label}): subject");
+        assert_eq!(
+            event.certificate.as_ref().map(|certificate| certificate.serial),
+            Some(7),
+            "(certificate {label}): serial in the audit"
+        );
+        assert!(
+            harness.approver.requests().is_empty(),
+            "(certificate {label}): expected no dialog"
+        );
+    }
+}
+
+#[test]
+fn a_host_certificate_is_not_signed_for() {
+    let host = CertificateSpec {
+        cert_type: ssh_key::certificate::CertType::Host,
+        ..an_hour_around_the_start()
+    };
+    let subject = PublicKey::from_bytes(&ed25519()).unwrap();
+    let blob = certificate_for(&subject, &host).to_bytes().unwrap();
+    let harness = Harness::with_key("id_ed25519", policy(Gate::Confirm, Retention::Session));
+
+    assert_failure(&call(&mut harness.local(), sign_request(&blob, b"anything", 0)));
+
+    assert_eq!(harness.audit.last().reason.as_deref(), Some("unsupported-key-type"));
+}
+
+#[test]
+fn an_rsa_certificate_keeps_the_sha2_rule_of_its_key() {
+    let certificate = user_certificate("id_rsa", &an_hour_around_the_start());
+    let source = ScriptedCertificate::holding(&certificate);
+    let harness =
+        Harness::with_certificate("id_rsa", policy(Gate::Confirm, Retention::Session), &source);
+    let data = login_data_with(
+        b"session-1",
+        "deploy",
+        "rsa-sha2-256-cert-v01@openssh.com",
+        &certificate.blob,
+    );
+
+    // Neither SHA-2 flag asks for SHA-1, certificate or not.
+    assert_failure(&call(&mut ssh_connection(&harness), sign_request(&certificate.blob, &data, 0)));
+    assert_eq!(harness.audit.last().reason.as_deref(), Some("sha1-refused"));
+
+    // With rsa-sha2-256 the key's plain SHA-256 signature is returned, which is what a
+    // server verifies against the key in the certificate.
+    harness.approver.answer(Answer::secret(PASSPHRASE));
+    let reply = call(&mut ssh_connection(&harness), sign_request(&certificate.blob, &data, 2));
+    assert_signed(&reply, &fixture_public_blob("id_rsa"), &data);
+    assert_eq!(harness.audit.last().outcome, AuditOutcome::Allowed);
+}
+
+#[test]
+fn a_certificate_login_bound_to_a_session_keeps_the_check_of_the_key_in_the_data() {
+    // The key in the signed data has to be the key the request names: with a certificate
+    // that is the certificate, not the key inside it.
+    let certificate = user_certificate("id_ed25519", &an_hour_around_the_start());
+    let source = ScriptedCertificate::holding(&certificate);
+    let hosts = StaticHosts::default().with("host_ed25519", &["web1.example.com"]);
+    let mut harness = Harness::with_hosts(hosts);
+    let entry = KeyEntry {
+        certificate: Some(Box::new(source)),
+        ..harness.entry("work", "id_ed25519", policy(Gate::Confirm, Retention::Session))
+    };
+    harness.agent.replace_keys(vec![entry]);
+    let mut connection = harness.agent.connect(Transport::Local, requester(7, "ssh", true));
+    let bind = extension_request(
+        "session-bind@openssh.com",
+        &bind_contents("host_ed25519", b"session-1", false),
+    );
+    assert_eq!(call(&mut connection, bind), [SUCCESS]);
+
+    // Signed data names the key inside; the request names the certificate.
+    let mismatched =
+        login_data(b"session-1", "deploy", &ed25519(), Some(&host_blob("host_ed25519")));
+    assert_failure(&call(&mut connection, sign_request(&certificate.blob, &mismatched, 0)));
+    assert_eq!(harness.audit.last().reason.as_deref(), Some("key-mismatch"));
+
+    let matching =
+        login_data(b"session-1", "deploy", &certificate.blob, Some(&host_blob("host_ed25519")));
+    harness.approver.answer(Answer::secret(PASSPHRASE));
+    assert_signed(
+        &call(&mut connection, sign_request(&certificate.blob, &matching, 0)),
+        &ed25519(),
+        &matching,
+    );
+    assert_eq!(harness.audit.last().host.as_deref(), Some("web1.example.com"));
+}
+
+#[test]
+fn identities_stay_fast_with_many_keys_and_certificates() {
+    let certificate = user_certificate("id_ed25519", &an_hour_around_the_start());
+    let source = ScriptedCertificate::holding(&certificate);
+    let mut harness = Harness::new();
+    let entries: Vec<KeyEntry> = (0..50)
+        .map(|index| KeyEntry {
+            certificate: Some(Box::new(source.clone())),
+            ..harness.entry(
+                &format!("key{index}"),
+                "id_ed25519_plain",
+                policy(Gate::Confirm, Retention::Session),
+            )
+        })
+        .collect();
+    harness.agent.replace_keys(entries);
+
+    let started = Instant::now();
+    for _ in 0..100 {
+        let _ = harness.agent.identities();
+    }
+    let elapsed = started.elapsed();
+
+    // Generous: it only has to catch a listing that parses or reads each time.
+    assert!(
+        elapsed < Duration::from_secs(2),
+        "(100 listings of 50 keys with certificates): expected under 2 s | received: {elapsed:?}"
     );
 }

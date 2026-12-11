@@ -121,20 +121,25 @@ impl ProcessApprover {
 
     /// `request` as this prompter can be sent it.
     ///
-    /// The working directory of the requesting process is a field that prompters from before
-    /// it was added refuse, and a refused request is a denial. The bundled prompter is built
-    /// with this daemon, so it knows the field; a program the user named is not known to
-    /// (it may be a replacement written for the contract as it was), so it gets the request
-    /// without the field and shows what it always showed.
+    /// The working directory of the requesting process and the certificate of a login are
+    /// fields that prompters from before they were added refuse, and a refused request is a
+    /// denial. The bundled prompter is built with this daemon, so it knows them; a program
+    /// the user named is not known to (it may be a replacement written for the contract as
+    /// it was), so it gets the request without them and shows what it always showed.
     fn request_for_program<'a>(&self, request: &'a PromptRequest) -> Cow<'a, PromptRequest> {
         let carries_directory =
             request.process.as_ref().is_some_and(|process| process.working_directory.is_some());
-        if self.bundled || !carries_directory {
+        let carries_certificate =
+            matches!(request.action, proto::Action::SshLogin { certificate: Some(_), .. });
+        if self.bundled || !(carries_directory || carries_certificate) {
             return Cow::Borrowed(request);
         }
         let mut withheld = request.clone();
         if let Some(process) = withheld.process.as_mut() {
             process.working_directory = None;
+        }
+        if let proto::Action::SshLogin { certificate, .. } = &mut withheld.action {
+            *certificate = None;
         }
         Cow::Owned(withheld)
     }
@@ -543,6 +548,46 @@ mod tests {
         assert_eq!(
             request.process.unwrap().working_directory.as_deref(),
             Some("/home/ana/chaveiro")
+        );
+    }
+
+    #[test]
+    fn only_the_bundled_prompter_is_sent_the_certificate_of_a_login() {
+        let mut request = signature_request_in_a_folder();
+        request.process.as_mut().unwrap().working_directory = None;
+        request.action = Action::SshLogin {
+            user: "deploy".into(),
+            host: None,
+            host_key_fingerprint: None,
+            certificate: Some(proto::LoginCertificate {
+                key_id: "alice@example.com".into(),
+                principals: vec!["alice".into()],
+                valid_before: None,
+            }),
+        };
+        let program = || {
+            ProcessApprover::with_display(
+                scripted_prompter(),
+                Box::new(|| DisplayEnvironment::Inherited),
+            )
+        };
+
+        let bundled = program().bundled();
+        assert!(
+            matches!(bundled.request_for_program(&request), Cow::Borrowed(_)),
+            "(bundled): expected the request as it is"
+        );
+
+        let named = program();
+        let sent = named.request_for_program(&request);
+        assert!(
+            matches!(&sent.action, Action::SshLogin { certificate: None, user, .. } if user == "deploy"),
+            "(named program): expected the login without its certificate | received: {:?}",
+            sent.action
+        );
+        assert!(
+            matches!(&request.action, Action::SshLogin { certificate: Some(_), .. }),
+            "(the request itself): expected it to keep the certificate"
         );
     }
 

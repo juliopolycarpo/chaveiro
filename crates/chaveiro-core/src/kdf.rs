@@ -302,6 +302,31 @@ impl KdfCost {
         }
     }
 
+    /// Checks every parameter against the maximums of `limits` alone, for a source that
+    /// lets its user accept settings below a minimum: what is too cheap to guess is the
+    /// user's to accept, and what would cost minutes or gigabytes never is.
+    ///
+    /// # Errors
+    /// The first parameter above its maximum.
+    pub fn exceeds(&self, limits: &KdfLimits) -> Result<(), KdfOutOfRange> {
+        // Raised to the minimums, only a maximum is left to be out of.
+        let raised = match *self {
+            Self::Pbkdf2 { iterations } => {
+                Self::Pbkdf2 { iterations: iterations.max(limits.pbkdf2_iterations.min) }
+            }
+            Self::Argon2 { variant, iterations, memory_kib, parallelism } => Self::Argon2 {
+                variant,
+                iterations: iterations.max(limits.argon2_iterations.min),
+                memory_kib: memory_kib.max(limits.argon2_memory_kib.min),
+                parallelism: parallelism.max(limits.argon2_parallelism.min),
+            },
+            Self::AesKdf { rounds } => {
+                Self::AesKdf { rounds: rounds.max(limits.aes_kdf_rounds.min) }
+            }
+        };
+        raised.validate(limits)
+    }
+
     /// The first parameter below the minimum of `limits`, if any: the settings a source
     /// reports apart from the ones that are merely out of range, because a key derived
     /// with them is cheap to guess.
@@ -417,6 +442,33 @@ mod tests {
 
     const fn argon2id(iterations: u64, mib: u64, parallelism: u64) -> KdfCost {
         argon(Argon2Variant::Id, iterations, mib, parallelism)
+    }
+
+    #[test]
+    fn only_a_maximum_is_exceeded_whatever_falls_short() {
+        let file = KdfLimits::FILE;
+        // Below the minimum in every parameter: short, and over nothing.
+        for cost in [KdfCost::AesKdf { rounds: 1 }, KdfCost::Pbkdf2 { iterations: 1 }] {
+            assert!(cost.shortfall(&file).is_some(), "{cost}");
+            assert_eq!(cost.exceeds(&file), Ok(()), "{cost}");
+        }
+        // Short in one parameter and over in another: the one over is named, as it is.
+        let lopsided = KdfCost::Argon2 {
+            variant: Argon2Variant::D,
+            iterations: 0,
+            memory_kib: 2048 * KIB_PER_MIB,
+            parallelism: 1,
+        };
+        assert!(lopsided.shortfall(&file).is_some());
+        assert_eq!(
+            lopsided.exceeds(&file).unwrap_err().to_string(),
+            "(Argon2d memory): expected 1 to 1024 MiB | received: 2048"
+        );
+        assert_eq!(
+            KdfCost::AesKdf { rounds: 2_000_000_000 }.exceeds(&file).unwrap_err().to_string(),
+            "(AES-KDF rounds): expected 60000 to 1000000000 | received: 2000000000"
+        );
+        assert_eq!(argon2id(3, 64, 4).exceeds(&file), Ok(()));
     }
 
     #[test]

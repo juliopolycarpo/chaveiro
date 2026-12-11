@@ -18,6 +18,8 @@
 //! - [`credentials`]: the few named secrets kept across restarts, in Credential Manager on
 //!   Windows and in private files elsewhere.
 //! - [`file_identity`]: telling a file replaced by a rename from the one it replaced.
+//! - [`helper_file`]: a helper program as one open file, to compare with what it was and to
+//!   start it from.
 //! - [`display`]: finding the user's display from a daemon that started before the
 //!   graphical session.
 //! - [`screen`]: where a dialog belongs on the monitor the user is working on.
@@ -37,6 +39,7 @@ pub mod credentials;
 pub mod display;
 pub mod file_identity;
 pub mod hello;
+pub mod helper_file;
 pub mod ipc;
 pub mod local_time;
 pub mod memory;

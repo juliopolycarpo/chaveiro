@@ -38,6 +38,23 @@ impl FileStamp {
     pub const fn length(&self) -> u64 {
         self.length
     }
+
+    /// What differs between this stamp and `later`, in words: `file`, `size` and
+    /// `modification time`. Empty when they are equal.
+    #[must_use]
+    pub fn differences(&self, later: &Self) -> Vec<&'static str> {
+        let mut differences = Vec::new();
+        if self.identity != later.identity {
+            differences.push("file");
+        }
+        if self.length != later.length {
+            differences.push("size");
+        }
+        if self.modified != later.modified {
+            differences.push("modification time");
+        }
+        differences
+    }
 }
 
 /// What names a file on its volume. Two open files with the same identity are the same
@@ -143,6 +160,44 @@ mod tests {
         let replaced = stamp();
         assert_eq!(replaced.length(), grown.length());
         assert_ne!(grown, replaced, "(stamp after a rename over it): expected another");
+        drop(held);
+        fs::remove_dir_all(&directory).unwrap();
+    }
+
+    #[test]
+    fn differences_name_what_changed_between_two_stamps() {
+        let directory = std::env::temp_dir()
+            .join(format!("chaveiro-test-stamp-differences-{}", std::process::id()));
+        fs::create_dir_all(&directory).unwrap();
+        let target = directory.join("target");
+        let stamp = || {
+            let file = fs::File::open(&target).unwrap();
+            FileStamp::of(&file, &file.metadata().unwrap())
+        };
+        fs::write(&target, b"same size").unwrap();
+        let first = stamp();
+        assert_eq!(first.differences(&stamp()), Vec::<&str>::new(), "(same file twice)");
+
+        // A longer file under the same name, written in place: the size changes, and the
+        // modification time moves unless the clock is too coarse to tell.
+        fs::write(&target, b"a good deal longer").unwrap();
+        let grown = first.differences(&stamp());
+        assert!(grown.contains(&"size"), "(after a write): expected `size` | received: {grown:?}");
+        assert!(!grown.contains(&"file"), "(after a write): the file is the same | {grown:?}");
+
+        // A replacement by rename is another file even with the old size and time.
+        let before = stamp();
+        let replacement = directory.join("replacement");
+        fs::write(&replacement, b"a good deal longer").unwrap();
+        let held = fs::File::options().write(true).open(&replacement).unwrap();
+        held.set_modified(fs::File::open(&target).unwrap().metadata().unwrap().modified().unwrap())
+            .unwrap();
+        fs::rename(&replacement, &target).unwrap();
+        assert_eq!(
+            before.differences(&stamp()),
+            ["file"],
+            "(after a rename over it): expected only the file to differ"
+        );
         drop(held);
         fs::remove_dir_all(&directory).unwrap();
     }

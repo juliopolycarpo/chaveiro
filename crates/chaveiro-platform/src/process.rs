@@ -16,10 +16,13 @@
 //! the security attributes this needs.
 
 use std::ffi::{OsStr, OsString};
+use std::fs::File;
 use std::io::{self, PipeReader, PipeWriter};
 use std::path::PathBuf;
 use std::process::{Child, Command, ExitStatus, Stdio};
 
+#[cfg(target_os = "linux")]
+mod descriptor;
 #[cfg(windows)]
 pub(crate) mod windows;
 
@@ -154,6 +157,10 @@ impl From<Child> for ChildProcess {
 /// inherited, on Unix `std` marks every descriptor close-on-exec.
 pub struct ChildRequest {
     program: PathBuf,
+    /// The open file to start instead of resolving `program` again; see
+    /// [`ChildRequest::executing_file`].
+    #[cfg(target_os = "linux")]
+    executable: Option<File>,
     arguments: Vec<OsString>,
     environment: Vec<(OsString, OsString)>,
     stdin: ChildStdio,
@@ -168,11 +175,41 @@ impl ChildRequest {
     pub fn new(program: impl Into<PathBuf>) -> Self {
         Self {
             program: program.into(),
+            #[cfg(target_os = "linux")]
+            executable: None,
             arguments: Vec::new(),
             environment: Vec::new(),
             stdin: ChildStdio::null(),
             stdout: ChildStdio::null(),
             stderr: ChildStdio::null(),
+        }
+    }
+
+    /// Starts `file`, an open program, and not the file `program` names when the child
+    /// starts: `program` is then only the name the child is given as its own.
+    ///
+    /// On Linux the kernel starts the file by its descriptor (`execveat` with
+    /// `AT_EMPTY_PATH`), so a program that was checked through `file` is the program that
+    /// runs even if another file takes its path in between. It works for a program the
+    /// kernel loads itself, such as an ELF executable; a script, which names an
+    /// interpreter to open it by a path, is refused. The file may be open without read
+    /// access (`O_PATH`).
+    ///
+    /// Elsewhere `file` is closed and the child starts from `program` by path, which can
+    /// name another file by then: the check and the start are two steps there.
+    ///
+    /// Only [`ChildRequest::spawn`] starts a child this way; the restricted spawn of
+    /// Windows, the one other system that has one, always starts by path.
+    #[must_use]
+    pub fn executing_file(self, file: File) -> Self {
+        #[cfg(target_os = "linux")]
+        {
+            Self { executable: Some(file), ..self }
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            drop(file);
+            self
         }
     }
 
@@ -235,6 +272,19 @@ impl ChildRequest {
     pub fn spawn(self) -> io::Result<ChildProcess> {
         let mut command = Command::new(&self.program);
         command.args(&self.arguments).envs(self.environment.iter().map(|(n, v)| (n, v)));
+        #[cfg(target_os = "linux")]
+        let started_by_descriptor = if let Some(file) = &self.executable {
+            descriptor::execute_from(
+                &mut command,
+                file,
+                self.program.as_os_str(),
+                &self.arguments,
+                &self.environment,
+            )?;
+            true
+        } else {
+            false
+        };
         command.stdin(self.stdin.into_stdio());
         command.stdout(self.stdout.into_stdio());
         command.stderr(self.stderr.into_stdio());
@@ -243,7 +293,22 @@ impl ChildRequest {
             use std::os::windows::process::CommandExt;
             command.creation_flags(windows::NO_CONSOLE_WINDOW);
         }
-        command.spawn().map(ChildProcess::from)
+        let spawned = command.spawn();
+        #[cfg(target_os = "linux")]
+        let spawned = spawned.map_err(|error| {
+            if !started_by_descriptor {
+                return error;
+            }
+            io::Error::new(
+                error.kind(),
+                format!(
+                    "(execveat {}): expected the kernel to start the open file | received: \
+                     {error} (a script cannot be started from a descriptor)",
+                    self.program.display()
+                ),
+            )
+        });
+        spawned.map(ChildProcess::from)
     }
 }
 
@@ -355,5 +420,116 @@ mod tests {
     #[test]
     fn unhardened_process_runs_work_as_usual() {
         assert_eq!(with_default_access(|| 6 * 7).unwrap(), 42);
+    }
+
+    /// What a child started from a descriptor can be told apart by.
+    #[cfg(target_os = "linux")]
+    mod from_a_descriptor {
+        use std::io::Read as _;
+        use std::os::unix::fs::PermissionsExt as _;
+
+        use super::*;
+
+        const SHELL: &str = "/bin/sh";
+
+        /// Runs `script` in the shell that `file` is open on, with a request whose program
+        /// path names nothing, and returns what it printed.
+        fn print_from(file: File, script: &str, variable: (&str, &str)) -> String {
+            let (output, child_output) = io::pipe().unwrap();
+            let mut child = ChildRequest::new("/nonexistent/chaveiro-program-name")
+                .args(["-c", script, "argument-zero-is-the-name"])
+                .envs([variable])
+                .stdout(child_output)
+                .executing_file(file)
+                .spawn()
+                .unwrap();
+            let mut printed = String::new();
+            let mut output = output;
+            output.read_to_string(&mut printed).unwrap();
+            let status = child.wait().unwrap();
+            assert!(status.success(), "(shell from a descriptor): expected success | {status}");
+            printed
+        }
+
+        #[test]
+        fn the_open_file_runs_and_the_path_is_not_looked_at() {
+            let shell = File::open(SHELL).unwrap();
+            // The request's program path is only the name the program is given, and no
+            // file is there to start by path.
+            let printed = print_from(
+                shell,
+                "echo \"$CHAVEIRO_DESCRIPTOR_TEST\"",
+                ("CHAVEIRO_DESCRIPTOR_TEST", "kept"),
+            );
+            assert_eq!(
+                printed, "kept\n",
+                "(environment of the child): expected the request's variable"
+            );
+        }
+
+        #[test]
+        fn a_file_open_without_read_access_runs_too() {
+            use std::os::unix::fs::OpenOptionsExt as _;
+
+            let reference =
+                File::options().read(true).custom_flags(libc::O_PATH).open(SHELL).unwrap();
+            let printed =
+                print_from(reference, "echo reference", ("CHAVEIRO_DESCRIPTOR_TEST", "x"));
+            assert_eq!(printed, "reference\n");
+        }
+
+        #[test]
+        fn a_replacement_of_the_path_after_the_open_does_not_run() {
+            let directory = std::env::temp_dir()
+                .join(format!("chaveiro-test-descriptor-swap-{}", std::process::id()));
+            std::fs::create_dir_all(&directory).unwrap();
+            let program = directory.join("helper");
+            std::fs::copy(SHELL, &program).unwrap();
+            let checked = File::open(&program).unwrap();
+
+            // Another program takes the path after the check: one that fails when run.
+            let decoy = directory.join("decoy");
+            std::fs::write(&decoy, b"#!/bin/sh\nexit 7\n").unwrap();
+            std::fs::set_permissions(&decoy, std::fs::Permissions::from_mode(0o755)).unwrap();
+            std::fs::rename(&decoy, &program).unwrap();
+
+            let status = ChildRequest::new(&program)
+                .args(["-c", "exit 0"])
+                .executing_file(checked)
+                .spawn()
+                .unwrap()
+                .wait()
+                .unwrap();
+            assert!(
+                status.success(),
+                "(program replaced after the open): expected the opened file to run | received: {status}"
+            );
+            // The same request without the descriptor runs what the path names now.
+            let by_path =
+                ChildRequest::new(&program).args(["-c", "exit 0"]).spawn().unwrap().wait().unwrap();
+            assert_eq!(by_path.code(), Some(7), "(control, started by path): expected the decoy");
+            std::fs::remove_dir_all(&directory).unwrap();
+        }
+
+        #[test]
+        fn a_script_is_refused_with_a_message_that_says_why() {
+            let directory = std::env::temp_dir()
+                .join(format!("chaveiro-test-descriptor-script-{}", std::process::id()));
+            std::fs::create_dir_all(&directory).unwrap();
+            let script = directory.join("script");
+            std::fs::write(&script, b"#!/bin/sh\nexit 0\n").unwrap();
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+            let error = ChildRequest::new(&script)
+                .executing_file(File::open(&script).unwrap())
+                .spawn()
+                .unwrap_err();
+            let message = error.to_string();
+            assert!(
+                message.starts_with("(execveat ") && message.contains("a script cannot be started"),
+                "(script from a descriptor): expected the refusal to name execveat and scripts | received: {message}"
+            );
+            std::fs::remove_dir_all(&directory).unwrap();
+        }
     }
 }

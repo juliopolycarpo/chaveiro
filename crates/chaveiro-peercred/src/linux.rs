@@ -11,6 +11,8 @@ use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 
+use crate::isolation::{Isolation, NamespaceKind};
+use crate::proc_namespaces::{self, ProcessFiles};
 use crate::proc_stat::{self, ProcStat};
 use crate::{Peer, PinStrength, ProcessInfo};
 
@@ -159,6 +161,40 @@ pub(crate) fn describe(process_id: u32) -> io::Result<ProcessInfo> {
         process_group_id: Some(stat.process_group_id),
         session_id: Some(stat.session_id),
     })
+}
+
+/// The `/proc` of the system this process runs on.
+struct SystemProcessFiles;
+
+impl ProcessFiles for SystemProcessFiles {
+    fn namespace_link(&self, process_id: u32, kind: NamespaceKind) -> io::Result<String> {
+        fs::read_link(format!("/proc/{process_id}/ns/{}", kind.name()))
+            .map(|target| target.to_string_lossy().into_owned())
+    }
+
+    fn cgroup(&self, process_id: u32) -> io::Result<String> {
+        fs::read_to_string(format!("/proc/{process_id}/cgroup"))
+    }
+}
+
+/// How the peer's namespaces compare with this process's, if the PID is still the peer's
+/// before and after the reads.
+pub(crate) fn isolation(pin: &Pin, process_id: u32) -> Isolation {
+    let exited = |when: &str| Isolation::Unreadable {
+        reason: format!(
+            "(peer process): expected PID {process_id} to be running {when} | received: exited"
+        ),
+    };
+    if !is_alive(pin, process_id) {
+        return exited("before its namespaces were read");
+    }
+    let found = proc_namespaces::compare(&SystemProcessFiles, std::process::id(), process_id);
+    // The links named whichever process held the PID when they were read. A peer that is
+    // still running now held it throughout.
+    if !is_alive(pin, process_id) {
+        return exited("after its namespaces were read");
+    }
+    found
 }
 
 /// The target of `/proc/<pid>/cwd`, if the PID still belongs to the process that started at
@@ -478,6 +514,81 @@ mod tests {
             read.to_string_lossy().ends_with(" (deleted)"),
             "(working directory): expected the ` (deleted)` suffix | received: {}",
             read.display()
+        );
+    }
+
+    #[test]
+    fn a_peer_in_this_process_shares_its_namespaces() {
+        let (server_end, _client_end) = UnixStream::pair().unwrap();
+        let peer = Peer::of_unix_stream(&server_end).unwrap();
+        assert_eq!(peer.isolation(), Isolation::Shared);
+    }
+
+    #[test]
+    fn a_peer_that_exited_has_unreadable_namespaces() {
+        // A live PID, as the namespaces of any process are readable: only the pin says that
+        // the process it names is gone.
+        let process_id = std::process::id();
+        let pin = pin_peer(process_id, PeerPidfd::PeerGone);
+        let Isolation::Unreadable { reason } = isolation(&pin, process_id) else {
+            panic!("expected Isolation::Unreadable for a peer that is gone | received: other");
+        };
+        assert!(
+            reason.contains(&format!("expected PID {process_id} to be running")),
+            "(reason): expected the PID and what was expected | received: {reason}"
+        );
+    }
+
+    /// A program that runs its command line in a new user namespace, when this system lets
+    /// the user make one: no root, no container runtime.
+    fn user_namespace_wrapper() -> Option<[&'static str; 2]> {
+        let wrapper = ["unshare", "-Ur"];
+        let works = std::process::Command::new(wrapper[0])
+            .args(&wrapper[1..])
+            .arg("true")
+            .status()
+            .is_ok_and(|status| status.success());
+        if !works {
+            eprintln!("skipped: `unshare -Ur` cannot make a user namespace on this system");
+        }
+        works.then_some(wrapper)
+    }
+
+    #[test]
+    fn a_peer_in_another_user_namespace_is_separate() {
+        const THIS_TEST: &str = "linux::tests::a_peer_in_another_user_namespace_is_separate";
+        if let Some(socket_path) = test_support::child_target() {
+            let _connection = UnixStream::connect(socket_path).unwrap();
+            test_support::hold_connection_until_stdin_closes();
+            return;
+        }
+        let Some(wrapper) = user_namespace_wrapper() else {
+            return;
+        };
+        let socket_path = std::env::temp_dir().join(test_support::unique_name("userns"));
+        let listener = UnixListener::bind(&socket_path).unwrap();
+        let mut child =
+            ConnectedChild::spawn_through(&wrapper, THIS_TEST, socket_path.to_str().unwrap());
+        let (server_end, _) = listener.accept().unwrap();
+        fs::remove_file(&socket_path).unwrap();
+
+        let peer = Peer::of_unix_stream(&server_end).unwrap();
+        let own_user_namespace = fs::read_link("/proc/self/ns/user").unwrap();
+        let peer_user_namespace = fs::read_link(format!("/proc/{}/ns/user", child.id())).unwrap();
+        let isolation = peer.isolation();
+        child.kill_and_reap();
+
+        let Isolation::Separate { namespaces, .. } = isolation else {
+            panic!(
+                "(isolation): expected Separate for a peer in a new user namespace | received: \
+                 {isolation:?}"
+            );
+        };
+        // Only the user namespace is new: `unshare -Ur` leaves the PID and mount ones.
+        assert_eq!(
+            namespaces.iter().map(ToString::to_string).collect::<Vec<_>>(),
+            [peer_user_namespace.to_string_lossy().into_owned()],
+            "(namespaces): expected the child's user namespace, which is not {own_user_namespace:?}"
         );
     }
 

@@ -35,8 +35,11 @@
 //! [`Peer::process`] returns a [`ProcessInfo`] snapshot only after checking it against the
 //! pinned identity, and fails once the peer has exited. [`ProcessInfo::ancestors`] walks the
 //! parent chain for process-tree policies, and [`ProcessInfo::working_directory`] reads where
-//! a process is working, on request. Other platforms compile, and every call there returns
-//! [`std::io::ErrorKind::Unsupported`].
+//! a process is working, on request. [`Peer::isolation`] tells a peer in another user, PID or
+//! mount namespace (a container) from one in this process's, and names the container when its
+//! cgroup does. Other platforms compile, and every call there returns
+//! [`std::io::ErrorKind::Unsupported`], except [`Peer::isolation`], which reports every peer as
+//! sharing the namespaces of this process.
 //!
 //! ```
 //! # #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -61,6 +64,7 @@
 use std::io;
 use std::path::PathBuf;
 
+mod isolation;
 #[cfg(target_os = "linux")]
 mod linux;
 #[cfg(target_os = "macos")]
@@ -71,6 +75,8 @@ mod macos;
 mod audit_token;
 #[cfg(any(target_os = "macos", test))]
 mod proc_args;
+#[cfg(any(target_os = "linux", test))]
+mod proc_namespaces;
 #[cfg(any(target_os = "linux", test))]
 mod proc_stat;
 // Two attributes, because clippy only treats a bare `cfg(test)` as test code.
@@ -83,6 +89,8 @@ mod unique_identity;
 mod unsupported;
 #[cfg(windows)]
 mod windows;
+
+pub use isolation::{Container, DifferingNamespace, Isolation, NamespaceKind};
 
 #[cfg(target_os = "linux")]
 use linux as sys;
@@ -173,6 +181,30 @@ impl Peer {
     /// another process, and with the underlying error if the process cannot be read.
     pub fn process(&self) -> io::Result<ProcessInfo> {
         sys::describe_pinned(&self.pin, self.process_id)
+    }
+
+    /// Whether the peer runs in the user, PID and mount namespaces of this process.
+    ///
+    /// A process in a container reaches a socket that was bind-mounted into it with the
+    /// credentials of an ordinary local client, and a rootless container maps its root to
+    /// the user who started it. What tells it apart is its namespaces. On Linux this
+    /// compares `/proc/<pid>/ns/{user,pid,mnt}` of the peer with this process's, and reads
+    /// the peer's cgroup to name the container when it can. The peer has to still be the
+    /// process that connected, before and after the reads.
+    ///
+    /// A peer whose namespaces cannot be read (it exited, `hidepid` hides it, or it is not
+    /// dumpable, which forbids following its links) is [`Isolation::Unreadable`], never
+    /// [`Isolation::Shared`]. Other platforms have no such namespaces and report
+    /// [`Isolation::Shared`].
+    pub fn isolation(&self) -> Isolation {
+        #[cfg(target_os = "linux")]
+        {
+            sys::isolation(&self.pin, self.process_id)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            Isolation::Shared
+        }
     }
 }
 

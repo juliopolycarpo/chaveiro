@@ -1,0 +1,152 @@
+<?xml version="1.0" encoding="utf-8" standalone="yes"?>
+<KeePassFile>
+	<Meta>
+		<Generator>chaveiro-kdbx fixture source</Generator>
+		<DatabaseName>Chaveiro fixture</DatabaseName>
+		<DatabaseDescription>Throwaway database for chaveiro-kdbx tests</DatabaseDescription>
+		<RecycleBinEnabled>True</RecycleBinEnabled>
+		<RecycleBinUUID>CQkJCQkJCQkJCQkJCQkJCQ==</RecycleBinUUID>
+	</Meta>
+	<Root>
+		<Group>
+			<UUID>AQEBAQEBAQEBAQEBAQEBAQ==</UUID>
+			<Name>Root</Name>
+			<Notes></Notes>
+			<IconID>48</IconID>
+			<Entry>
+				<UUID>AgICAgICAgICAgICAgICAg==</UUID>
+				<IconID>0</IconID>
+				<Tags>web;personal</Tags>
+				<Times>
+					<CreationTime>2024-01-02T03:04:05Z</CreationTime>
+					<LastModificationTime>2024-03-04T05:06:07Z</LastModificationTime>
+					<LastAccessTime>2024-03-04T05:06:07Z</LastAccessTime>
+					<ExpiryTime>2030-01-01T00:00:00Z</ExpiryTime>
+					<Expires>True</Expires>
+					<UsageCount>3</UsageCount>
+					<LocationChanged>2024-01-02T03:04:05Z</LocationChanged>
+				</Times>
+				<String><Key>Title</Key><Value>Example login</Value></String>
+				<String><Key>UserName</Key><Value>alice</Value></String>
+				<String><Key>Password</Key><Value ProtectInMemory="True">current-password-3</Value></String>
+				<String><Key>URL</Key><Value>https://example.com/login</Value></String>
+				<String><Key>Notes</Key><Value>first line
+second line with accents: ação, ünïcode &amp; &lt;markup&gt;</Value></String>
+				<String><Key>Security answer</Key><Value ProtectInMemory="True">first pet: Rex</Value></String>
+				<String><Key>Account ID</Key><Value>A-1234</Value></String>
+				<History>
+					<Entry>
+						<UUID>AgICAgICAgICAgICAgICAg==</UUID>
+						<IconID>0</IconID>
+						<Times>
+							<CreationTime>2024-01-02T03:04:05Z</CreationTime>
+							<LastModificationTime>2024-02-03T04:05:06Z</LastModificationTime>
+							<LastAccessTime>2024-02-03T04:05:06Z</LastAccessTime>
+							<ExpiryTime>2030-01-01T00:00:00Z</ExpiryTime>
+							<Expires>True</Expires>
+							<UsageCount>1</UsageCount>
+							<LocationChanged>2024-01-02T03:04:05Z</LocationChanged>
+						</Times>
+						<String><Key>Title</Key><Value>Example login</Value></String>
+						<String><Key>UserName</Key><Value>alice</Value></String>
+						<String><Key>Password</Key><Value ProtectInMemory="True">old-password-2</Value></String>
+						<String><Key>URL</Key><Value>https://example.com/login</Value></String>
+						<String><Key>Notes</Key><Value></Value></String>
+						<String><Key>Security answer</Key><Value ProtectInMemory="True">old answer</Value></String>
+					</Entry>
+					<Entry>
+						<UUID>AgICAgICAgICAgICAgICAg==</UUID>
+						<IconID>0</IconID>
+						<Times>
+							<CreationTime>2024-01-02T03:04:05Z</CreationTime>
+							<LastModificationTime>2024-01-02T03:04:05Z</LastModificationTime>
+							<LastAccessTime>2024-01-02T03:04:05Z</LastAccessTime>
+							<ExpiryTime>2030-01-01T00:00:00Z</ExpiryTime>
+							<Expires>True</Expires>
+							<UsageCount>0</UsageCount>
+							<LocationChanged>2024-01-02T03:04:05Z</LocationChanged>
+						</Times>
+						<String><Key>Title</Key><Value>Example login</Value></String>
+						<String><Key>UserName</Key><Value>alice</Value></String>
+						<String><Key>Password</Key><Value ProtectInMemory="True">oldest-password-1</Value></String>
+						<String><Key>URL</Key><Value></Value></String>
+						<String><Key>Notes</Key><Value></Value></String>
+					</Entry>
+				</History>
+			</Entry>
+			<Entry>
+				<UUID>AwMDAwMDAwMDAwMDAwMDAw==</UUID>
+				<IconID>0</IconID>
+				<Times>
+					<CreationTime>2024-05-06T07:08:09Z</CreationTime>
+					<LastModificationTime>2024-05-06T07:08:09Z</LastModificationTime>
+					<LastAccessTime>2024-05-06T07:08:09Z</LastAccessTime>
+					<ExpiryTime>2024-05-06T07:08:09Z</ExpiryTime>
+					<Expires>False</Expires>
+					<UsageCount>0</UsageCount>
+					<LocationChanged>2024-05-06T07:08:09Z</LocationChanged>
+				</Times>
+				<String><Key>Title</Key><Value>TOTP example</Value></String>
+				<String><Key>UserName</Key><Value>carol</Value></String>
+				<String><Key>Password</Key><Value ProtectInMemory="True">totp-account-password</Value></String>
+				<String><Key>URL</Key><Value>https://totp.example.org</Value></String>
+				<String><Key>Notes</Key><Value></Value></String>
+				<String><Key>otp</Key><Value ProtectInMemory="True">otpauth://totp/Example:carol?secret=JBSWY3DPEHPK3PXP&amp;issuer=Example&amp;period=30&amp;digits=6</Value></String>
+			</Entry>
+			<Group>
+				<UUID>BAQEBAQEBAQEBAQEBAQEBA==</UUID>
+				<Name>Work</Name>
+				<Notes></Notes>
+				<IconID>48</IconID>
+				<Group>
+					<UUID>BQUFBQUFBQUFBQUFBQUFBQ==</UUID>
+					<Name>Servers</Name>
+					<Notes></Notes>
+					<IconID>48</IconID>
+					<Entry>
+						<UUID>BgYGBgYGBgYGBgYGBgYGBg==</UUID>
+						<IconID>0</IconID>
+						<Times>
+							<CreationTime>2024-06-07T08:09:10Z</CreationTime>
+							<LastModificationTime>2024-06-07T08:09:10Z</LastModificationTime>
+							<LastAccessTime>2024-06-07T08:09:10Z</LastAccessTime>
+							<ExpiryTime>2024-06-07T08:09:10Z</ExpiryTime>
+							<Expires>False</Expires>
+							<UsageCount>0</UsageCount>
+							<LocationChanged>2024-06-07T08:09:10Z</LocationChanged>
+						</Times>
+						<String><Key>Title</Key><Value>Build server</Value></String>
+						<String><Key>UserName</Key><Value>root</Value></String>
+						<String><Key>Password</Key><Value ProtectInMemory="True">nested-group-password</Value></String>
+						<String><Key>URL</Key><Value>ssh://build.example.net</Value></String>
+						<String><Key>Notes</Key><Value></Value></String>
+					</Entry>
+				</Group>
+			</Group>
+			<Group>
+				<UUID>CQkJCQkJCQkJCQkJCQkJCQ==</UUID>
+				<Name>Recycle Bin</Name>
+				<Notes></Notes>
+				<IconID>43</IconID>
+				<Entry>
+					<UUID>BwcHBwcHBwcHBwcHBwcHBw==</UUID>
+					<IconID>0</IconID>
+					<Times>
+						<CreationTime>2024-07-08T09:10:11Z</CreationTime>
+						<LastModificationTime>2024-07-08T09:10:11Z</LastModificationTime>
+						<LastAccessTime>2024-07-08T09:10:11Z</LastAccessTime>
+						<ExpiryTime>2024-07-08T09:10:11Z</ExpiryTime>
+						<Expires>False</Expires>
+						<UsageCount>0</UsageCount>
+						<LocationChanged>2024-07-09T09:10:11Z</LocationChanged>
+					</Times>
+					<String><Key>Title</Key><Value>Deleted entry</Value></String>
+					<String><Key>UserName</Key><Value>dave</Value></String>
+					<String><Key>Password</Key><Value ProtectInMemory="True">deleted-password</Value></String>
+					<String><Key>URL</Key><Value></Value></String>
+					<String><Key>Notes</Key><Value></Value></String>
+				</Entry>
+			</Group>
+		</Group>
+	</Root>
+</KeePassFile>

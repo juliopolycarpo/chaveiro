@@ -36,7 +36,7 @@ use crate::keys::{
 };
 use crate::prompter::ProcessApprover;
 use crate::server::serve;
-use crate::vault::client::ClientAccount;
+use crate::vault::client::{ClientAccount, CredentialTokenStore};
 use crate::vault::keepass::{KeePassAccount, KeePassLocation};
 use crate::vault::quick_unlock::QuickUnlockSettings;
 use crate::vault::{
@@ -516,14 +516,28 @@ fn open_vault(
             .map_err(|error| error.to_string())
         }
         (None, VaultSource::KeePass { path, key_file, accept_weak_kdf }) => {
-            Ok(Box::new(KeePassAccount::open(
+            let cache = options.paths.cache_dir.join("vault");
+            let account = KeePassAccount::open(
                 KeePassLocation {
                     database: expand_home(path, &options.home),
                     key_file: key_file.as_deref().map(|file| expand_home(file, &options.home)),
                     accept_weak_kdf: *accept_weak_kdf,
                 },
-                &options.paths.cache_dir.join("vault"),
-            )))
+                &cache,
+            )
+            // Entries of its own, so a database never reads the envelope an account left
+            // in the same store.
+            .with_quick_unlock(
+                Box::new(CredentialTokenStore::new(
+                    credentials::default_store(
+                        &options.paths.state_dir,
+                        &options.paths.credential_namespace,
+                    ),
+                    &cache.join("keepass"),
+                )),
+                forget_in_namespace(Arc::clone(&quick_unlock), &options.paths.credential_namespace),
+            );
+            Ok(Box::new(account))
         }
     };
     match account {

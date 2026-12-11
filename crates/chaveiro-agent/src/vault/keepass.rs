@@ -35,11 +35,13 @@ use self::remembered::Remembered;
 use crate::diagnostics;
 use crate::vault::{
     FetchedVault, NewerCopyWatch, RevealedSecret, SyncError, VaultAccount, VaultError, VaultFetch,
-    VaultItem, VaultSshKey, VaultState, VaultSync, VaultWarning,
+    VaultItem, VaultQuickUnlocking, VaultSshKey, VaultState, VaultSync, VaultWarning,
 };
+use chaveiro_vault::account::{QuickUnlockForget, TokenStore};
 use std::collections::BTreeMap;
 
 mod entries;
+mod quick;
 mod remembered;
 
 /// The largest key file read. KeePass takes any file as a key file and hashes it; one
@@ -74,6 +76,8 @@ pub struct KeePassAccount {
     remembered: Remembered,
     watch: Arc<DatabaseWatch>,
     unlocked: Option<Unlocked>,
+    /// Where the quick unlock envelope is kept, for an account that offers quick unlock.
+    quick_unlock: Option<quick::QuickUnlockStore>,
     /// Counts the locks and unlocks, so a reload that comes back after one is not applied
     /// to another unlock than the one that started it.
     generation: u64,
@@ -100,7 +104,29 @@ impl KeePassAccount {
             |name| name.to_string_lossy().into_owned(),
         );
         let watch = Arc::new(DatabaseWatch::of(&location.database));
-        Self { location, name, remembered_file, remembered, watch, unlocked: None, generation: 0 }
+        Self {
+            location,
+            name,
+            remembered_file,
+            remembered,
+            watch,
+            unlocked: None,
+            quick_unlock: None,
+            generation: 0,
+        }
+    }
+
+    /// The same database, offering quick unlock: the envelope is kept in `tokens`, and
+    /// `forget` deletes the system credential of the id it is given when the account
+    /// drops an envelope by itself.
+    #[must_use]
+    pub fn with_quick_unlock(
+        mut self,
+        tokens: Box<dyn TokenStore>,
+        forget: QuickUnlockForget,
+    ) -> Self {
+        self.quick_unlock = Some(quick::QuickUnlockStore { tokens, forget });
+        self
     }
 
     /// What the header of the database at `database` says without a key: the format and
@@ -157,21 +183,24 @@ impl KeePassAccount {
             ))
         })
     }
+}
 
-    /// The composite keys `password` can mean, the likeliest first. A database opened by a
-    /// key file alone has no password in its key, and one opened by both may have an empty
-    /// one: an empty answer is tried as each.
-    fn candidate_keys(&self, password: &str) -> Result<Vec<CompositeKey>, VaultError> {
-        let key_file = self.location.key_file.as_deref().map(read_key_file).transpose()?;
-        let key_file = key_file.as_ref().map(|bytes| bytes.as_slice());
-        let invalid = |error: KdbxError| VaultError::Unavailable(error.to_string());
-        let mut keys = Vec::new();
-        if password.is_empty() && key_file.is_some() {
-            keys.push(CompositeKey::new(None, key_file).map_err(invalid)?);
-        }
-        keys.push(CompositeKey::new(Some(password), key_file).map_err(invalid)?);
-        Ok(keys)
+/// The composite keys `password` can mean for the database at `location`, the likeliest
+/// first. A database opened by a key file alone has no password in its key, and one opened
+/// by both may have an empty one: an empty answer is tried as each.
+fn candidate_keys(
+    location: &KeePassLocation,
+    password: &str,
+) -> Result<Vec<CompositeKey>, VaultError> {
+    let key_file = location.key_file.as_deref().map(read_key_file).transpose()?;
+    let key_file = key_file.as_ref().map(|bytes| bytes.as_slice());
+    let invalid = |error: KdbxError| VaultError::Unavailable(error.to_string());
+    let mut keys = Vec::new();
+    if password.is_empty() && key_file.is_some() {
+        keys.push(CompositeKey::new(None, key_file).map_err(invalid)?);
     }
+    keys.push(CompositeKey::new(Some(password), key_file).map_err(invalid)?);
+    Ok(keys)
 }
 
 impl VaultAccount for KeePassAccount {
@@ -229,11 +258,12 @@ impl VaultAccount for KeePassAccount {
         }
         let (bytes, stamp) =
             read_database_file(&self.location.database).map_err(VaultError::Unavailable)?;
-        let mut keys = self.candidate_keys(password)?.into_iter().peekable();
+        let mut keys = candidate_keys(&self.location, password)?.into_iter().peekable();
         while let Some(key) = keys.next() {
             match open_database(&self.location, &bytes, stamp, &key) {
                 Ok(opened) => {
                     self.generation += 1;
+                    self.password_proved(&key, true);
                     return Ok(self.take(opened, key));
                 }
                 // The other meaning of an empty password is still to try.
@@ -256,7 +286,7 @@ impl VaultAccount for KeePassAccount {
         // The key in memory opened the file, so a password that makes the same key is the
         // right one, and nothing has to be derived to know.
         let held = unlocked.key.expose_digest();
-        let same = self.candidate_keys(password)?.iter().any(|candidate| {
+        let same = candidate_keys(&self.location, password)?.iter().any(|candidate| {
             let differing = candidate
                 .expose_digest()
                 .iter()
@@ -264,7 +294,11 @@ impl VaultAccount for KeePassAccount {
                 .fold(0u8, |differing, (ours, theirs)| differing | (ours ^ theirs));
             differing == 0
         });
-        if same { Ok(()) } else { Err(VaultError::WrongPassword) }
+        if !same {
+            return Err(VaultError::WrongPassword);
+        }
+        self.password_proved(&unlocked.key, false);
+        Ok(())
     }
 
     fn lock(&mut self) {
@@ -300,6 +334,10 @@ impl VaultAccount for KeePassAccount {
 
     fn sync_capability(&mut self) -> Option<&mut dyn VaultSync> {
         Some(self)
+    }
+
+    fn quick_unlock_capability(&mut self) -> Option<&mut dyn VaultQuickUnlocking> {
+        self.quick_unlock.is_some().then_some(self as &mut dyn VaultQuickUnlocking)
     }
 }
 

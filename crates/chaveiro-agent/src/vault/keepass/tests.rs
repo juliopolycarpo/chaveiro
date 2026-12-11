@@ -725,3 +725,266 @@ fn a_database_is_described_by_its_header_alone() {
     let missing = KeePassAccount::describe_file(Path::new("/no/such/file.kdbx"), false);
     assert!(missing.unwrap_err().starts_with("(database /no/such/file.kdbx): expected a file"));
 }
+
+mod quick_unlock {
+    use std::sync::{Arc, Mutex};
+
+    use chaveiro_vault::account::{
+        FakeQuickUnlockProvider, MemoryTokenStore, ProviderContext, ProviderError,
+        QuickUnlockLimits, QuickUnlockStatus,
+    };
+
+    use super::*;
+    use crate::vault::{QuickUnlockFailure, VaultQuickUnlocking};
+
+    const LIMITS: QuickUnlockLimits =
+        QuickUnlockLimits { max_age_seconds: 3600, max_unlocks: None };
+
+    /// A database with quick unlock, the store its envelope is in, the system credential
+    /// and the ids of the credentials the account asked to have deleted.
+    struct QuickScratch {
+        scratch: Scratch,
+        tokens: &'static MemoryTokenStore,
+        provider: FakeQuickUnlockProvider,
+        forgotten: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl QuickScratch {
+        fn new(label: &str) -> Self {
+            let scratch = Scratch::new(label);
+            scratch.hold_fixture("kdbx4-aes-kdf-aes.kdbx");
+            Self {
+                scratch,
+                // Outlives the accounts of the test, which each box a reference to it.
+                tokens: Box::leak(Box::new(MemoryTokenStore::new())),
+                provider: FakeQuickUnlockProvider::new(),
+                forgotten: Arc::default(),
+            }
+        }
+
+        /// The account as the daemon opens it, over the same store each time.
+        fn account(&self) -> KeePassAccount {
+            let forgotten = Arc::clone(&self.forgotten);
+            self.scratch.account().with_quick_unlock(
+                Box::new(self.tokens),
+                Arc::new(move |id: &str| forgotten.lock().unwrap().push(id.to_owned())),
+            )
+        }
+
+        fn enable(
+            &self,
+            account: &mut KeePassAccount,
+            password: &str,
+        ) -> Result<(), QuickUnlockFailure> {
+            let enrolment = account.start_enable_quick_unlock()?;
+            let enrolled =
+                (enrolment.enrol)(password, &self.provider, &ProviderContext::default())?;
+            account.finish_enable_quick_unlock(enrolled)
+        }
+
+        fn quick_unlock(
+            &self,
+            account: &mut KeePassAccount,
+            limits: &QuickUnlockLimits,
+        ) -> Result<Vec<VaultWarning>, QuickUnlockFailure> {
+            let prompt = account.start_quick_unlock(limits)?;
+            let answer = (prompt.derive)(&self.provider, &ProviderContext::default());
+            account.finish_quick_unlock(answer)
+        }
+
+        fn enrolled(&self, account: &KeePassAccount) -> bool {
+            matches!(account.quick_unlock_status(&LIMITS), Ok(QuickUnlockStatus::Enrolled { .. }))
+        }
+    }
+
+    #[test]
+    fn a_database_offers_quick_unlock_only_when_it_has_somewhere_to_keep_the_envelope() {
+        let quick = QuickScratch::new("quick-capability");
+        assert!(quick.scratch.account().quick_unlock_capability().is_none());
+        let mut account = quick.account();
+        assert!(account.quick_unlock_capability().is_some());
+        assert_eq!(account.quick_unlock_status(&LIMITS), Ok(QuickUnlockStatus::NotEnrolled));
+        assert_eq!(quick.quick_unlock(&mut account, &LIMITS), Err(QuickUnlockFailure::NotEnrolled));
+        // Named after the path alone: the same id across runs, and none without a file.
+        let id = account.quick_unlock_credential_id().unwrap();
+        assert_eq!(quick.account().quick_unlock_credential_id(), Some(id));
+        fs::remove_file(quick.scratch.database()).unwrap();
+        assert_eq!(account.quick_unlock_credential_id(), None);
+        assert!(matches!(
+            account.start_enable_quick_unlock(),
+            Err(QuickUnlockFailure::Unavailable(_))
+        ));
+    }
+
+    #[test]
+    fn the_system_credential_unlocks_a_database_whose_password_was_proved() {
+        let quick = QuickScratch::new("quick-unlock");
+        let mut account = quick.account();
+
+        // The password is proved against the file before anything is sealed.
+        assert_eq!(quick.enable(&mut account, "not it"), Err(QuickUnlockFailure::WrongPassword));
+        assert_eq!(quick.provider.enrols(), 0, "(wrong password): expected no credential made");
+        quick.enable(&mut account, FIXTURE_PASSWORD).unwrap();
+        assert!(quick.enrolled(&account));
+        assert!(matches!(account.state(), VaultState::Locked { .. }));
+
+        let warnings = quick.quick_unlock(&mut account, &LIMITS).unwrap();
+        assert!(matches!(warnings.as_slice(), [VaultWarning::KdfWeak { .. }]));
+        assert_eq!(account.items().unwrap().len(), 5);
+        account.verify_password(FIXTURE_PASSWORD).unwrap();
+        // Unlocked: there is nothing for a prompt to open.
+        assert!(matches!(
+            account.start_quick_unlock(&LIMITS),
+            Err(QuickUnlockFailure::Unavailable(_))
+        ));
+
+        // After a restart of the daemon, and after the client saved the file again with
+        // new seeds: what is sealed is the key of the password, not of one save.
+        account.lock();
+        quick.scratch.hold_fixture("kdbx4-aes-kdf-aes-resaved.kdbx");
+        let mut restarted = quick.account();
+        quick.quick_unlock(&mut restarted, &LIMITS).unwrap();
+        assert_eq!(restarted.ssh_keys().len(), 2);
+        assert_eq!(*quick.forgotten.lock().unwrap(), [] as [String; 0]);
+    }
+
+    #[test]
+    fn a_prompt_that_is_cancelled_or_outlived_keeps_the_envelope_and_unlocks_nothing() {
+        let quick = QuickScratch::new("quick-kept");
+        let mut account = quick.account();
+        quick.enable(&mut account, FIXTURE_PASSWORD).unwrap();
+
+        quick.provider.fail_next_derive(ProviderError::Cancelled);
+        assert_eq!(quick.quick_unlock(&mut account, &LIMITS), Err(QuickUnlockFailure::Cancelled));
+        quick.provider.set_unavailable("no PIN set up");
+        assert!(matches!(
+            quick.quick_unlock(&mut account, &LIMITS),
+            Err(QuickUnlockFailure::Unavailable(_))
+        ));
+        quick.provider.set_available();
+
+        // The password was typed while the system prompt was open.
+        let prompt = account.start_quick_unlock(&LIMITS).unwrap();
+        let answer = (prompt.derive)(&quick.provider, &ProviderContext::default());
+        account.unlock(FIXTURE_PASSWORD).unwrap();
+        assert!(matches!(
+            account.finish_quick_unlock(answer),
+            Err(QuickUnlockFailure::Superseded(_))
+        ));
+        account.lock();
+
+        // The file cannot be read for now: the envelope is as good as it was.
+        let held = fs::read(quick.scratch.database()).unwrap();
+        let prompt = account.start_quick_unlock(&LIMITS).unwrap();
+        fs::remove_file(quick.scratch.database()).unwrap();
+        let answer = (prompt.derive)(&quick.provider, &ProviderContext::default());
+        fs::write(quick.scratch.database(), held).unwrap();
+        assert!(matches!(
+            account.finish_quick_unlock(answer),
+            Err(QuickUnlockFailure::Unavailable(_))
+        ));
+
+        assert!(quick.enrolled(&account));
+        assert_eq!(*quick.forgotten.lock().unwrap(), [] as [String; 0]);
+        quick.quick_unlock(&mut account, &LIMITS).unwrap();
+    }
+
+    #[test]
+    fn an_envelope_that_cannot_open_the_database_again_is_deleted_with_its_credential() {
+        let quick = QuickScratch::new("quick-dropped");
+        let mut account = quick.account();
+        let id = account.quick_unlock_credential_id().unwrap();
+        let dropped = |account: &KeePassAccount, what: &str| {
+            assert_eq!(
+                account.quick_unlock_status(&LIMITS),
+                Ok(QuickUnlockStatus::NotEnrolled),
+                "({what}): expected the envelope deleted"
+            );
+            let forgotten = std::mem::take(&mut *quick.forgotten.lock().unwrap());
+            assert_eq!(
+                forgotten,
+                std::slice::from_ref(&id),
+                "({what}): expected its credential deleted"
+            );
+        };
+
+        // The database was saved under another password.
+        quick.enable(&mut account, FIXTURE_PASSWORD).unwrap();
+        let other = Kdbx4Writer { kdf: WriterKdf::Aes { rounds: 60_000 }, ..Kdbx4Writer::new() };
+        quick
+            .scratch
+            .hold_bytes(&written_database(&other, vec![TestEntry::login(7, "n", "u", "p")]));
+        match quick.quick_unlock(&mut account, &LIMITS) {
+            Err(QuickUnlockFailure::Invalidated(reason)) => assert!(
+                reason
+                    .contains("no longer opens with the password quick unlock was turned on with"),
+                "received: {reason}"
+            ),
+            other => panic!("(quick unlock): expected it invalidated | received: {other:?}"),
+        }
+        dropped(&account, "another password");
+        assert!(matches!(account.state(), VaultState::Locked { .. }));
+
+        // Windows Hello was reset.
+        quick.enable(&mut account, WRITTEN_PASSWORD).unwrap();
+        quick.provider.lose_credential();
+        assert!(matches!(
+            quick.quick_unlock(&mut account, &LIMITS),
+            Err(QuickUnlockFailure::Invalidated(_))
+        ));
+        dropped(&account, "credential gone");
+
+        // One unlock allowed, and it was used.
+        let once = QuickUnlockLimits { max_unlocks: Some(1), ..LIMITS };
+        quick.enable(&mut account, WRITTEN_PASSWORD).unwrap();
+        quick.quick_unlock(&mut account, &once).unwrap();
+        account.lock();
+        assert!(matches!(
+            quick.quick_unlock(&mut account, &once),
+            Err(QuickUnlockFailure::Invalidated(_))
+        ));
+        dropped(&account, "count used up");
+        // Turned on again, it counts from nothing.
+        quick.enable(&mut account, WRITTEN_PASSWORD).unwrap();
+        quick.quick_unlock(&mut account, &once).unwrap();
+        account.lock();
+
+        // An envelope of the same store made for another database opens nothing here.
+        let elsewhere = QuickScratch { scratch: Scratch::new("quick-elsewhere"), ..quick };
+        elsewhere.scratch.hold_bytes(&fs::read(&account.location.database).unwrap());
+        let mut moved = elsewhere.account();
+        assert!(matches!(
+            elsewhere.quick_unlock(&mut moved, &LIMITS),
+            Err(QuickUnlockFailure::Invalidated(_))
+        ));
+        assert!(matches!(moved.state(), VaultState::Locked { .. }));
+    }
+
+    #[test]
+    fn turning_quick_unlock_off_deletes_the_envelope_and_discards_what_is_on_its_way() {
+        let quick = QuickScratch::new("quick-off");
+        let mut account = quick.account();
+        quick.enable(&mut account, FIXTURE_PASSWORD).unwrap();
+
+        let prompt = account.start_quick_unlock(&LIMITS).unwrap();
+        let answer = (prompt.derive)(&quick.provider, &ProviderContext::default());
+        let enrolment = account.start_enable_quick_unlock().unwrap();
+        let enrolled =
+            (enrolment.enrol)(FIXTURE_PASSWORD, &quick.provider, &ProviderContext::default())
+                .unwrap();
+        account.disable_quick_unlock(&quick.provider).unwrap();
+
+        assert_eq!(account.quick_unlock_status(&LIMITS), Ok(QuickUnlockStatus::NotEnrolled));
+        assert_eq!(quick.tokens.names(), [] as [String; 0]);
+        assert!(matches!(
+            account.finish_quick_unlock(answer),
+            Err(QuickUnlockFailure::Superseded(_))
+        ));
+        assert!(matches!(
+            account.finish_enable_quick_unlock(enrolled),
+            Err(QuickUnlockFailure::Superseded(_))
+        ));
+        assert!(matches!(account.state(), VaultState::Locked { .. }));
+        assert_eq!(account.quick_unlock_status(&LIMITS), Ok(QuickUnlockStatus::NotEnrolled));
+    }
+}

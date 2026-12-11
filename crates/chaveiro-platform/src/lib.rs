@@ -22,6 +22,7 @@
 //!   start it from.
 //! - [`install_access`]: whether the user's own programs can write or read a file or a
 //!   directory, to warn about an install they can swap programs in.
+//! - [`process_tracing`]: whether another program is attached to a process.
 //! - [`display`]: finding the user's display from a daemon that started before the
 //!   graphical session.
 //! - [`screen`]: where a dialog belongs on the monitor the user is working on.
@@ -48,6 +49,7 @@ pub mod local_time;
 pub mod memory;
 pub mod paths;
 pub mod process;
+pub mod process_tracing;
 pub mod screen;
 pub mod system_log;
 pub mod terminal;

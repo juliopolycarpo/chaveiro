@@ -861,6 +861,8 @@ dependencies = [
  "chaveiro-totp",
  "chaveiro-vault",
  "getrandom 0.4.4",
+ "hkdf",
+ "hmac",
  "rsa",
  "serde",
  "serde_json",

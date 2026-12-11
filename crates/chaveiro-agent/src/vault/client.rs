@@ -439,6 +439,10 @@ impl VaultAccount for ClientAccount {
         self.account.lock();
     }
 
+    fn derived_key(&self, label: &[u8]) -> Option<Zeroizing<[u8; 32]>> {
+        self.account.derived_key(label)
+    }
+
     fn ssh_private_key(&self, item_id: &str) -> Result<SecretBytes, VaultError> {
         let vault = self.account.vault().ok_or_else(|| {
             VaultError::Unavailable(

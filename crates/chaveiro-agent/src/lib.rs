@@ -27,6 +27,7 @@ mod acceptor;
 pub mod arguments;
 mod audit_chain;
 pub mod audit_log;
+mod baseline;
 pub mod check;
 mod control;
 pub mod daemon;

@@ -23,7 +23,7 @@ use chaveiro_vault::account::{
 
 use super::{
     KeePassAccount, KeePassLocation, OpenFailure, OpenedFile, candidate_keys, open_database,
-    read_database_file,
+    password_is_in_key, read_database_file,
 };
 use crate::vault::{
     QuickUnlockEnrolment, QuickUnlockFailure, QuickUnlockHandoff, QuickUnlockPrompt, VaultError,
@@ -230,6 +230,10 @@ impl VaultQuickUnlocking for KeePassAccount {
                 .map_err(unavailable)?;
         }
         self.generation += 1;
+        // The envelope does not say what the key was made of, so it is worked out from the
+        // key: one that is what an empty password gives, with or without the key file,
+        // holds no secret.
+        self.password_in_key = password_is_in_key(&self.location, &key);
         Ok(self.take(file, key))
     }
 

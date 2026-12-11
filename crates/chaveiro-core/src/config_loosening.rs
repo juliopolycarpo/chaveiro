@@ -120,17 +120,50 @@ pub fn new_key_changes(policy: &KeyPolicy) -> Vec<PolicyChange> {
 }
 
 /// The vault settings of a configuration, each at its default when the file leaves it out.
-struct VaultSettings {
-    cli_gate: Gate,
-    lock_after: Option<Duration>,
-    relock_on: BTreeSet<RelockEvent>,
-    clipboard_clear: Duration,
-    quick_unlock_max_age: Duration,
-    quick_unlock_after_restart: bool,
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VaultSettings {
+    /// `vault.cli_gate`.
+    pub cli_gate: Gate,
+    /// `vault.lock_after`; `None` is `never`.
+    pub lock_after: Option<Duration>,
+    /// `vault.relock_on`.
+    pub relock_on: BTreeSet<RelockEvent>,
+    /// `vault.clipboard_clear`.
+    pub clipboard_clear: Duration,
+    /// `vault.quick_unlock_max_age`.
+    pub quick_unlock_max_age: Duration,
+    /// `vault.quick_unlock_after_restart`.
+    pub quick_unlock_after_restart: bool,
 }
 
 impl VaultSettings {
-    fn of(config: &Config) -> Self {
+    /// The settings that are no looser than `approved` or `wanted`, by the ordering of the
+    /// table in the module docs. A tie in `cli_gate` keeps `approved`'s gate.
+    #[must_use]
+    pub fn stricter(approved: &Self, wanted: &Self) -> Self {
+        let cli_gate = if wanted.cli_gate.strictness() > approved.cli_gate.strictness() {
+            wanted.cli_gate
+        } else {
+            approved.cli_gate
+        };
+        Self {
+            cli_gate,
+            // `None` never locks: it is longer than any duration.
+            lock_after: match (approved.lock_after, wanted.lock_after) {
+                (Some(one), Some(other)) => Some(one.min(other)),
+                (one, other) => one.or(other),
+            },
+            relock_on: approved.relock_on.union(&wanted.relock_on).copied().collect(),
+            clipboard_clear: approved.clipboard_clear.min(wanted.clipboard_clear),
+            quick_unlock_max_age: approved.quick_unlock_max_age.min(wanted.quick_unlock_max_age),
+            quick_unlock_after_restart: approved.quick_unlock_after_restart
+                && wanted.quick_unlock_after_restart,
+        }
+    }
+
+    /// The vault settings `config` has, or the defaults when it has no `[vault]` section.
+    #[must_use]
+    pub fn of(config: &Config) -> Self {
         config.vault.as_ref().map_or_else(
             || Self {
                 cli_gate: Gate::Confirm,
@@ -149,6 +182,49 @@ impl VaultSettings {
                 quick_unlock_after_restart: vault.quick_unlock_after_restart,
             },
         )
+    }
+}
+
+/// The settings outside the keys that [`setting_changes`] compares, as one value: what a
+/// baseline of the configuration holds of them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SecuritySettings {
+    /// `agent.burst`.
+    pub burst: Duration,
+    /// The `[vault]` settings, at their defaults when there is no section.
+    pub vault: VaultSettings,
+}
+
+impl SecuritySettings {
+    /// What `config` sets.
+    #[must_use]
+    pub fn of(config: &Config) -> Self {
+        Self { burst: config.agent.burst, vault: VaultSettings::of(config) }
+    }
+
+    /// The settings no looser than `approved` or `wanted`.
+    #[must_use]
+    pub fn stricter(approved: &Self, wanted: &Self) -> Self {
+        Self {
+            burst: approved.burst.min(wanted.burst),
+            vault: VaultSettings::stricter(&approved.vault, &wanted.vault),
+        }
+    }
+
+    /// `config` with these settings in place of its own. A configuration with no `[vault]`
+    /// section keeps none: the settings of a vault that is not there change nothing.
+    #[must_use]
+    pub fn applied_to(&self, mut config: Config) -> Config {
+        config.agent.burst = self.burst;
+        if let Some(vault) = config.vault.as_mut() {
+            vault.cli_gate = self.vault.cli_gate;
+            vault.lock_after = self.vault.lock_after;
+            vault.relock_on.clone_from(&self.vault.relock_on);
+            vault.clipboard_clear = self.vault.clipboard_clear;
+            vault.quick_unlock_max_age = self.vault.quick_unlock_max_age;
+            vault.quick_unlock_after_restart = self.vault.quick_unlock_after_restart;
+        }
+        config
     }
 }
 
@@ -253,6 +329,71 @@ mod tests {
             changes(&off, VAULT),
             [("vault.quick_unlock_after_restart", "false".to_owned(), "true".to_owned(), true)]
         );
+    }
+
+    /// The stricter settings of two files differ from neither by a loosening, whichever way
+    /// round they come.
+    #[test]
+    fn the_stricter_settings_loosen_nothing_against_either_side() {
+        let strict = format!(
+            "[agent]\nburst = \"30s\"\n{VAULT}cli_gate = \"master\"\nlock_after = \"5m\"\n\
+             relock_on = [\"screen-lock\"]\nclipboard_clear = \"10s\"\n\
+             quick_unlock_max_age = \"1d\"\nquick_unlock_after_restart = false\n"
+        );
+        let loose = format!(
+            "[agent]\nburst = \"5m\"\n{VAULT}cli_gate = \"none\"\nlock_after = \"never\"\n\
+             relock_on = [\"suspend\"]\nclipboard_clear = \"5m\"\n\
+             quick_unlock_max_age = \"30d\"\nquick_unlock_after_restart = true\n"
+        );
+        for (approved, wanted) in [(&strict, &loose), (&loose, &strict), (&strict, &strict)] {
+            let (approved, wanted) = (config(approved), config(wanted));
+            let merged = SecuritySettings::stricter(
+                &SecuritySettings::of(&approved),
+                &SecuritySettings::of(&wanted),
+            )
+            .applied_to(wanted.clone());
+            for (side, original) in [("approved", &approved), ("wanted", &wanted)] {
+                let loosened: Vec<String> = setting_changes(original, &merged)
+                    .iter()
+                    .filter(|change| change.loosens)
+                    .map(ToString::to_string)
+                    .collect();
+                assert!(
+                    loosened.is_empty(),
+                    "(stricter settings against {side}): expected nothing loosened | received: {loosened:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn the_stricter_settings_take_each_value_from_whichever_side_asks_for_more() {
+        let approved = config(&format!(
+            "{VAULT}cli_gate = \"master\"\nlock_after = \"5m\"\nrelock_on = [\"screen-lock\"]\n"
+        ));
+        let wanted = config(&format!(
+            "[agent]\nburst = \"5m\"\n{VAULT}cli_gate = \"none\"\nlock_after = \"never\"\n\
+             relock_on = [\"suspend\"]\n"
+        ));
+        let merged = SecuritySettings::stricter(
+            &SecuritySettings::of(&approved),
+            &SecuritySettings::of(&wanted),
+        );
+        assert_eq!(merged.burst, config("").agent.burst, "(burst): the shorter one");
+        assert_eq!(merged.vault.cli_gate, Gate::Master);
+        assert_eq!(merged.vault.lock_after, Some(Duration::from_secs(300)));
+        assert_eq!(
+            merged.vault.relock_on,
+            BTreeSet::from([RelockEvent::ScreenLock, RelockEvent::Suspend])
+        );
+    }
+
+    #[test]
+    fn settings_applied_to_a_file_without_a_vault_section_add_none() {
+        let settings = SecuritySettings::of(&config(&format!("{VAULT}cli_gate = \"master\"\n")));
+        assert_eq!(settings.applied_to(config("")).vault, None);
+        let applied = settings.applied_to(config(VAULT));
+        assert_eq!(applied.vault.map(|vault| vault.cli_gate), Some(Gate::Master));
     }
 
     #[test]

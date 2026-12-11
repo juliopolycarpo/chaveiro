@@ -85,10 +85,11 @@ impl Loosening {
                 })
             })
             .collect();
-        let settings = setting_changes(&state.config_in_effect(), new)
+        let mut settings: Vec<SettingChange> = setting_changes(&state.config_in_effect(), new)
             .into_iter()
             .filter(|change| change.loosens)
             .collect();
+        settings.extend(prompter_change(state, new));
         Self { keys, settings }
     }
 
@@ -120,6 +121,24 @@ impl Loosening {
         let settings = self.settings.iter().map(ToString::to_string);
         format!("{RELOAD_PURPOSE_PREFIX}{}", keys.chain(settings).collect::<Vec<_>>().join("; "))
     }
+}
+
+/// A prompter the new file names that the user has not approved. It is a program that
+/// answers every question of the agent, so a file that names one is what a program of the
+/// user's would write to approve its own requests. Naming the bundled dialog, or the one
+/// approved, asks nothing.
+///
+/// It takes effect at the next start only: the daemon keeps the dialog it started with.
+/// Approving it is what lets the next start use it.
+fn prompter_change(state: &DaemonState, new: &Config) -> Option<SettingChange> {
+    let named = new.agent.prompter.as_ref()?;
+    let approved = state.baseline.approved_prompter();
+    (approved.as_ref() != Some(named)).then(|| SettingChange {
+        setting: "agent.prompter",
+        from: approved.unwrap_or_else(|| "the bundled dialog".to_owned()),
+        to: named.clone(),
+        loosens: true,
+    })
 }
 
 /// What the dialog of a loosening reload asks for. One secret, whatever the number of keys:

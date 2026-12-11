@@ -170,6 +170,45 @@ fn burst_loosens(old: &KeyPolicy, new: &KeyPolicy) -> bool {
     !old.burst && new.burst && old.gate != Gate::None && new.gate != Gate::None
 }
 
+/// The policy that asks for at least as much as `approved` and as `wanted`, setting by
+/// setting: the stricter gate, the shorter retentions, the events of both, the origins both
+/// allow, `gui-only` if either says so, and a burst only when both offer one.
+///
+/// It is what a restart serves until the user approves what the file loosens:
+/// `policy_changes(approved, &merged)` and `policy_changes(wanted, &merged)` list no
+/// loosening, with one exception. Two gates of the same strictness (`passphrase` and
+/// `master`) cannot both be kept, so `approved` wins, and the comparison of `wanted` with
+/// the result reports that gate as loosening, as it does for any swap between them.
+///
+/// Origins that no rule of both allows leave no origin at all: the key is served and no
+/// request is allowed to use it, which is the strictest thing a policy can say.
+#[must_use]
+pub fn stricter_policy(approved: &KeyPolicy, wanted: &KeyPolicy) -> KeyPolicy {
+    let gate = if wanted.gate.strictness() > approved.gate.strictness() {
+        wanted.gate
+    } else {
+        approved.gate
+    };
+    KeyPolicy {
+        gate,
+        retain: approved.retain.min(wanted.retain),
+        max_retain: approved.max_retain.min(wanted.max_retain),
+        relock_on: approved.relock_on.union(&wanted.relock_on).copied().collect(),
+        origins: approved
+            .origins
+            .iter()
+            .filter(|rule| wanted.origins.contains(rule))
+            .cloned()
+            .collect(),
+        prompt: if approved.prompt == PromptMode::GuiOnly || wanted.prompt == PromptMode::GuiOnly {
+            PromptMode::GuiOnly
+        } else {
+            PromptMode::Any
+        },
+        burst: approved.burst && wanted.burst,
+    }
+}
+
 /// True when both lists hold the same rules, in any order.
 #[must_use]
 pub fn same_origins(one: &[OriginRule], other: &[OriginRule]) -> bool {
@@ -502,6 +541,106 @@ mod tests {
             changes_line(&policy_changes(&old, &new)),
             "gate confirm → none; retain 8h → session; origins [local, wsl] → [local, wsl, forwarded:*.example.com]"
         );
+    }
+
+    /// Every edit of the table above, loosening or tightening, applied to the base policy
+    /// and set against it in both orders: whatever the pair, the result loosens neither.
+    #[test]
+    fn the_stricter_policy_loosens_nothing_against_either_side() {
+        type Edit = fn(&mut KeyPolicy);
+        let edits: Vec<(&str, Edit)> = vec![
+            ("gate none", |p| p.gate = Gate::None),
+            ("gate passphrase", |p| {
+                p.gate = Gate::Passphrase;
+                p.retain = Retention::Never;
+                p.max_retain = Retention::Never;
+            }),
+            ("retain session", |p| {
+                p.retain = Retention::Session;
+                p.max_retain = Retention::Session;
+            }),
+            ("retain 1h", |p| p.retain = Retention::For(Duration::from_secs(3600))),
+            ("relock − screen-lock", |p| {
+                p.relock_on.remove(&RelockEvent::ScreenLock);
+            }),
+            ("relock + suspend", |p| {
+                p.relock_on.insert(RelockEvent::Suspend);
+            }),
+            ("origins + unknown", |p| p.origins.push(OriginRule::Unknown)),
+            ("origins − wsl", |p| p.origins = vec![OriginRule::Local]),
+            ("origins swapped", |p| p.origins = vec![OriginRule::Local, OriginRule::Unknown]),
+            ("prompt any", |p| p.prompt = PromptMode::Any),
+            ("burst on", |p| p.burst = true),
+        ];
+        for (one_label, one_edit) in &edits {
+            for (other_label, other_edit) in &edits {
+                let (mut one, mut other) = (confirm_policy(), confirm_policy());
+                one_edit(&mut one);
+                other_edit(&mut other);
+                let merged = stricter_policy(&one, &other);
+                for (side, policy) in [("approved", &one), ("wanted", &other)] {
+                    let loosened: Vec<String> = policy_changes(policy, &merged)
+                        .iter()
+                        .filter(|change| change.loosens)
+                        .map(ToString::to_string)
+                        .collect();
+                    assert!(
+                        loosened.is_empty(),
+                        "(stricter of [{one_label}] and [{other_label}] against {side}): \
+                         expected nothing loosened | received: {loosened:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_stricter_policy_takes_each_setting_from_whichever_side_asks_for_more() {
+        let approved = KeyPolicy {
+            gate: Gate::Passphrase,
+            retain: Retention::Never,
+            max_retain: Retention::Never,
+            relock_on: BTreeSet::from([RelockEvent::ScreenLock]),
+            origins: rules(&["local", "wsl"]),
+            prompt: PromptMode::GuiOnly,
+            burst: false,
+        };
+        let wanted = KeyPolicy {
+            gate: Gate::None,
+            retain: Retention::Session,
+            max_retain: Retention::Session,
+            relock_on: BTreeSet::from([RelockEvent::Logout]),
+            origins: rules(&["wsl", "unknown"]),
+            prompt: PromptMode::Any,
+            burst: true,
+        };
+        assert_eq!(
+            stricter_policy(&approved, &wanted),
+            KeyPolicy {
+                gate: Gate::Passphrase,
+                retain: Retention::Never,
+                max_retain: Retention::Never,
+                relock_on: BTreeSet::from([RelockEvent::ScreenLock, RelockEvent::Logout]),
+                origins: rules(&["wsl"]),
+                prompt: PromptMode::GuiOnly,
+                burst: false,
+            }
+        );
+    }
+
+    #[test]
+    fn two_gates_of_the_same_strictness_keep_the_approved_one() {
+        let master = KeyPolicy { gate: Gate::Master, ..confirm_policy() };
+        let passphrase = KeyPolicy { gate: Gate::Passphrase, ..confirm_policy() };
+        assert_eq!(stricter_policy(&master, &passphrase).gate, Gate::Master);
+        assert_eq!(stricter_policy(&passphrase, &master).gate, Gate::Passphrase);
+    }
+
+    #[test]
+    fn origins_that_share_no_rule_leave_none_to_allow_a_request() {
+        let local = KeyPolicy { origins: rules(&["local"]), ..confirm_policy() };
+        let wsl = KeyPolicy { origins: rules(&["wsl"]), ..confirm_policy() };
+        assert_eq!(stricter_policy(&local, &wsl).origins, []);
     }
 
     #[test]

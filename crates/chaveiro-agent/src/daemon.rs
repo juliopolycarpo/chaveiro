@@ -14,9 +14,11 @@ use chaveiro_core::audit::AuditSink;
 use chaveiro_core::config::{
     Config, ConfigErrors, VaultConfig, VaultSource, WindowConfig, expand_home,
 };
+use chaveiro_core::engine::Protection;
 use chaveiro_core::policy::{Gate, RelockEvent};
 use chaveiro_i18n::{Language, LanguageCell};
 use chaveiro_platform::credentials;
+use chaveiro_platform::display::DisplayEnvironment;
 use chaveiro_platform::ipc::Listener;
 use chaveiro_platform::paths::{Endpoint, Paths};
 use chaveiro_platform::system_log::SystemLog;
@@ -30,7 +32,10 @@ use chaveiro_ssh::hosts::KnownHostsFiles;
 use chaveiro_ssh::origin::Transport;
 
 use crate::audit_log::{AuditLimits, AuditLog};
-use crate::control::serve_control;
+use crate::baseline::{
+    ApprovedPrompter, ConfigBaseline, KeyFileWatch, MacKey, Offer, SystemBaselineFile, VAULT_LABEL,
+};
+use crate::control::{Caller, serve_control};
 use crate::diagnostics;
 use crate::events::{EventHub, STOPPING_FLUSH};
 use crate::helpers::{HelperFiles, HelperGuard, SystemHelperFiles};
@@ -229,6 +234,25 @@ pub(crate) struct DaemonState {
     /// system's. Followed from the configuration in effect, so a reload changes it for the
     /// next dialog.
     language: Arc<LanguageCell>,
+    /// What the user last approved, which a start holds the file to. See [`crate::baseline`].
+    pub(crate) baseline: Arc<ConfigBaseline>,
+    /// Where the unlocks hand the keys that authenticate the baseline. Another thread takes
+    /// them from there: see [`DaemonState::offer_baseline_key`].
+    baseline_keys: Mutex<mpsc::Sender<MacKey>>,
+}
+
+/// What a key list is built to do with the baseline.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Serving {
+    /// The configuration is what the user approved, or what a reload just loaded: it
+    /// becomes the baseline, the prompter it names included.
+    Approved,
+    /// The configuration is what a policy edit just wrote: it becomes the baseline, and
+    /// the prompter stays the one approved, for the edit asked nothing about it.
+    Edited,
+    /// The configuration may not be: each key and setting is served as strictly as the
+    /// baseline holds it, and the baseline stays as it is.
+    HeldToBaseline,
 }
 
 impl DaemonState {
@@ -336,9 +360,60 @@ impl DaemonState {
     /// Makes `config`, read from `text`, the configuration in effect and tells the
     /// clients. Returns how many keys are served.
     pub(crate) fn load(&self, config: Config, text: Option<String>) -> usize {
-        let served = self.apply(config, text);
+        let served = self.apply(config, text, Serving::Approved);
         self.events.publish(&Event::Reloaded);
         served
+    }
+
+    /// As [`DaemonState::load`], for the text a policy edit wrote: it approves the policy it
+    /// changed, not the prompter the file names.
+    pub(crate) fn load_edited(&self, config: Config, text: Option<String>) -> usize {
+        let served = self.apply(config, text, Serving::Edited);
+        self.events.publish(&Event::Reloaded);
+        served
+    }
+
+    /// Whether the file loosens what is served and the user has not approved it yet: a
+    /// restart served the stricter of the file and the baseline. Loading the file as it is,
+    /// by an edit that starts from its text, would approve it unasked.
+    pub(crate) fn file_is_held_back(&self) -> bool {
+        self.baseline.is_held_back()
+    }
+
+    /// Takes a key an unlock produced, which authenticates the baseline or signs what the
+    /// user approved. Called from the thread that follows the unlocks.
+    fn offer_baseline_key(&self, key: MacKey) {
+        if self.baseline.offer(key) == Offer::Verified {
+            self.check_file_against_baseline();
+        }
+    }
+
+    /// Opens the reload dialog for a file that loosens the baseline just verified, with the
+    /// proof a reload asks for. Approved, the file is loaded and becomes the baseline; not,
+    /// the stricter configuration stays and the status says so.
+    fn check_file_against_baseline(&self) {
+        if !self.baseline.is_held_back() {
+            return;
+        }
+        let requester = chaveiro_ssh::agent::Requester::default();
+        let caller =
+            Caller { requester: &requester, hung_up: &|| false, terminal: None, window: false };
+        if let chaveiro_proto::Response::Error(refusal) =
+            crate::reload_approval::reload(self, &caller)
+        {
+            let first_line = refusal.message.lines().next().unwrap_or_default().to_owned();
+            self.baseline.refused(first_line);
+        }
+    }
+
+    /// Serves the keys the file names at start: the stricter of it and the baseline, until
+    /// an unlock verifies the baseline.
+    fn apply_at_start(&self, file: Config, text: Option<String>) {
+        let entries = self.keys_of(&file).entries;
+        self.baseline.begin_unrecorded(&file, &entries);
+        self.baseline.set_held_back(self.baseline.is_loosened_by(&file, &entries));
+        drop(entries);
+        self.apply(self.baseline.hold_back_config(file), text, Serving::HeldToBaseline);
     }
 
     /// The configuration in effect.
@@ -353,7 +428,7 @@ impl DaemonState {
 
     /// Makes `config`, read from `text`, the configuration in effect. Returns how many keys
     /// are served.
-    fn apply(&self, config: Config, text: Option<String>) -> usize {
+    fn apply(&self, config: Config, text: Option<String>, serving: Serving) -> usize {
         *self.config_text.lock().unwrap_or_else(PoisonError::into_inner) = text;
         self.language.set(Language::detect(config.agent.language));
         self.agent.set_settings(AgentSettings {
@@ -363,20 +438,26 @@ impl DaemonState {
         self.hosts.set_extra_candidates(forwarded_host_candidates(&config));
         let mut in_effect = self.config.lock().unwrap_or_else(PoisonError::into_inner);
         *in_effect = config;
-        self.serve_keys_of(&in_effect)
+        self.serve_keys_of(&in_effect, serving)
     }
 
     /// Builds the key list again from the configuration in effect, after the vault was
     /// unlocked, locked or synced: its keys and their policies depend on that.
     pub(crate) fn rebuild_keys(&self) -> usize {
         let in_effect = self.config.lock().unwrap_or_else(PoisonError::into_inner);
-        self.serve_keys_of(&in_effect)
+        self.serve_keys_of(&in_effect, Serving::HeldToBaseline)
     }
 
     /// Serves the keys `config` names and the ones the vault holds. The caller holds the
     /// configuration lock.
-    fn serve_keys_of(&self, config: &Config) -> usize {
+    fn serve_keys_of(&self, config: &Config, serving: Serving) -> usize {
         let mut loaded = self.keys_of(config);
+        match serving {
+            Serving::Approved => self.baseline.adopt(config, &loaded.entries),
+            Serving::Edited => self.baseline.adopt_edited(config, &loaded.entries),
+            Serving::HeldToBaseline => self.baseline.hold_back_entries(&mut loaded.entries),
+        }
+        self.offer_vault_key_to_baseline();
         loaded.problems.extend(self.fixed_at_start_problems(config));
         for problem in &loaded.problems {
             diagnostics::warning(format_args!("\"{}\": {}", problem.name, problem.message));
@@ -389,10 +470,38 @@ impl DaemonState {
         served
     }
 
+    /// Hands the baseline the key the unlocked vault derives for it. Every key list built
+    /// while the vault is unlocked comes by here, whichever way the vault was unlocked.
+    fn offer_vault_key_to_baseline(&self) {
+        let Some(vault) = &self.vault else { return };
+        if !vault.service.state().is_unlocked() {
+            return;
+        }
+        if let Some(derived) = vault.service.derived_key(VAULT_LABEL) {
+            let offered = MacKey::of_vault(&vault.source, derived);
+            // Nobody is listening once the daemon stops, and nothing is lost then.
+            let _ = self.baseline_keys.lock().unwrap_or_else(PoisonError::into_inner).send(offered);
+        }
+    }
+
     /// The keys `config` names and the ones the vault holds, as they stand now, without
     /// serving them.
     pub(crate) fn keys_of(&self, config: &Config) -> LoadedKeys {
         let mut loaded = load_file_keys(config, &self.options.home);
+        // A key file's passphrase unlock yields a key for the baseline.
+        let offers = self.baseline_keys.lock().unwrap_or_else(PoisonError::into_inner).clone();
+        loaded.entries = loaded
+            .entries
+            .into_iter()
+            .map(|mut entry| {
+                if entry.source.protection() == Protection::Passphrase {
+                    let fingerprint = entry.public.fingerprint.clone();
+                    entry.source =
+                        Box::new(KeyFileWatch::new(entry.source, &fingerprint, offers.clone()));
+                }
+                entry
+            })
+            .collect();
         if let Some(vault) = &self.vault {
             let quick_unlock = Arc::new(VaultKeyQuickUnlock {
                 system: Arc::clone(&vault.quick_unlock),
@@ -947,29 +1056,63 @@ impl Daemon {
         let helper_files: Arc<dyn HelperFiles> = Arc::new(SystemHelperFiles);
         let helper_audit = Arc::clone(&audit) as Arc<dyn AuditSink>;
         let mut helper_guards = Vec::new();
+
+        // The vault comes first: whether anything can authenticate a baseline depends on it.
+        let VaultAtStart { vault, changes: vault_changes, failure: vault_failure } =
+            open_vault(&config, options, vault_account, quick_unlock_system);
+        let can_authenticate = vault.is_some()
+            || load_file_keys(&config, &options.home)
+                .entries
+                .iter()
+                .any(|entry| entry.source.protection() == Protection::Passphrase);
+        let baseline = Arc::new(ConfigBaseline::start(
+            Box::new(SystemBaselineFile::at(&options.paths.config_baseline())),
+            Arc::clone(&helper_audit),
+            &config,
+            can_authenticate,
+        ));
+
+        let find_display: Option<Arc<dyn Fn() -> DisplayEnvironment + Send + Sync>> =
+            display_finder.map(Arc::from);
         let approver = approver.unwrap_or_else(|| {
-            if !prompter.is_file() {
-                diagnostics::warning(format_args!(
-                    "prompter {} not found: keys that need an approval will be refused",
-                    prompter.display()
-                ));
-            }
             // Only a prompter that is not the configured one is chaveiro's own.
-            let bundled = config.agent.prompter.is_none();
-            let guard = HelperGuard::record(
-                prompter.clone(),
-                Arc::clone(&helper_files),
-                Arc::clone(&helper_audit),
-            );
-            let guard = Arc::new(if bundled { guard.hardening_itself() } else { guard });
-            helper_guards.push(Arc::clone(&guard));
-            let approver = match display_finder {
-                Some(find_display) => ProcessApprover::with_display(prompter.clone(), find_display),
-                None => ProcessApprover::new(prompter.clone()),
+            let mut process_approver = |program: PathBuf, bundled: bool| {
+                if !program.is_file() {
+                    diagnostics::warning(format_args!(
+                        "prompter {} not found: keys that need an approval will be refused",
+                        program.display()
+                    ));
+                }
+                let guard = HelperGuard::record(
+                    program.clone(),
+                    Arc::clone(&helper_files),
+                    Arc::clone(&helper_audit),
+                );
+                let guard = Arc::new(if bundled { guard.hardening_itself() } else { guard });
+                helper_guards.push(Arc::clone(&guard));
+                let approver = match &find_display {
+                    Some(find) => {
+                        let find = Arc::clone(find);
+                        ProcessApprover::with_display(program, Box::new(move || find()))
+                    }
+                    None => ProcessApprover::new(program),
+                }
+                .guarded(guard)
+                .speaking(Arc::clone(&language));
+                if bundled { approver.bundled() } else { approver }
+            };
+            if config.agent.prompter.is_none() {
+                return Box::new(process_approver(prompter.clone(), true)) as Box<dyn Approver>;
             }
-            .guarded(guard)
-            .speaking(Arc::clone(&language));
-            Box::new(if bundled { approver.bundled() } else { approver })
+            // The program the file names is used once the baseline approves it; until
+            // then the bundled dialog asks, so a file that names another one at a restart
+            // is not what the first questions go to.
+            let bundled_program = prompter_program(&Config::default(), &options.home);
+            Box::new(ApprovedPrompter::new(
+                Box::new(process_approver(bundled_program, true)),
+                Box::new(process_approver(prompter.clone(), false)),
+                Arc::clone(&baseline),
+            ))
         });
         let mut window_guard = None;
         let window_launcher = window_launcher.unwrap_or_else(|| {
@@ -1007,9 +1150,6 @@ impl Daemon {
             Box::new(SystemClock),
         ));
 
-        let VaultAtStart { vault, changes: vault_changes, failure: vault_failure } =
-            open_vault(&config, options, vault_account, quick_unlock_system);
-
         let events = Arc::new(EventHub::default());
         let keys_events = Arc::clone(&events);
         agent.watch_keys(Arc::new(move || keys_events.publish(&Event::SshKeys)));
@@ -1019,6 +1159,7 @@ impl Daemon {
         audit.on_append(move || audit_events.publish(&Event::Audit));
 
         let (stop, stopped) = mpsc::channel();
+        let (baseline_keys, unlocked_keys) = mpsc::channel();
         let state = Arc::new(DaemonState {
             options: options.clone(),
             agent: Arc::clone(&agent),
@@ -1038,8 +1179,23 @@ impl Daemon {
             window,
             helper_guards,
             language,
+            baseline,
+            baseline_keys: Mutex::new(baseline_keys),
         });
-        state.apply(config, config_text);
+        // Follows the unlocks apart from the threads that unlock: what the baseline asks
+        // the user must not wait for a dialog that is open, and the dialog's unlock must
+        // not wait for the answer. It does not keep the daemon alive.
+        let follower = Arc::downgrade(&state);
+        thread::Builder::new()
+            .name("config-baseline".to_owned())
+            .spawn(move || {
+                for key in unlocked_keys {
+                    let Some(state) = follower.upgrade() else { return };
+                    state.offer_baseline_key(key);
+                }
+            })
+            .map_err(StartError::Thread)?;
+        state.apply_at_start(config, config_text);
         start_window_in_tray(&state);
 
         if let Some(changes) = vault_changes {

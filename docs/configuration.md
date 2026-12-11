@@ -46,8 +46,12 @@ password a policy edit would take. Tightening, adding a key with the defaults or
 and removing one load without a dialog. Changing a gate from `none` to `confirm` is
 tightening even though the `burst` default turns on with it: a burst only skips an approval
 that would otherwise be asked. A refused reload keeps the configuration in force
-and leaves the file as you wrote it. A restart loads the file without comparing it with
-anything. See [Reloading the configuration](security.md#reloading-the-configuration).
+and leaves the file as you wrote it. A restart serves the stricter of the file and what you
+last approved, which the agent keeps in `config-baseline.json` in its state directory
+(Linux: `~/.local/state/chaveiro`), until the first unlock checks that record; then it
+asks about what the file loosens, as a reload does. Do not edit or delete that file. See
+[Reloading the configuration](security.md#reloading-the-configuration) and
+[Restarting](security.md#restarting).
 
 ## Example
 
@@ -81,7 +85,7 @@ offered against their attempt limit, so put the ones you use most first.
 | --- | --- | --- |
 | `prompt_timeout` | `90s` | How long a dialog, or a question in the terminal, waits before it denies. Between `5s` and `110s`: `sshd` gives a login 120 s. A Windows Hello prompt holds it, for two minutes more at most, and for an SSH login only until 110 s in all, so the login still ends within those 120 s. |
 | `burst` | `30s` | How long "allow this process" lasts. At most `5m`. |
-| `prompter` | the bundled `chaveiro-prompt` | A program to run instead. It has to speak the [prompter contract](../crates/chaveiro-prompt-proto/README.md). Read at start only. |
+| `prompter` | the bundled `chaveiro-prompt` | A program to run instead. It has to speak the [prompter contract](../crates/chaveiro-prompt-proto/README.md). Read at start only. Once the agent keeps a [record of what you approved](security.md#restarting), a program is used only after an unlock has checked that the record names it; until then the bundled dialog asks. A reload that names a program you did not approve asks first. |
 | `language` | the system's | The language of the approval dialog, the window and the command line: `en` or `pt-BR`. Applies to the next dialog or window the agent starts; see [Language](#language). |
 
 ### Language

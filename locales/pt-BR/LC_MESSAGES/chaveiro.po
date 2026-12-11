@@ -366,6 +366,10 @@ msgid "config"
 msgstr "config"
 
 msgctxt "row label"
+msgid "baseline"
+msgstr "referência"
+
+msgctxt "row label"
 msgid "prompter"
 msgstr "diálogo"
 

@@ -1,0 +1,1233 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+use std::fs;
+use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
+
+use chaveiro_core::config::Config;
+use chaveiro_core::policy::{Gate, KeyPolicy};
+use chaveiro_platform::display::DisplayEnvironment;
+use chaveiro_proto::{ErrorCode, ProblemKind, Request, Response, SshKeyPolicy};
+use chaveiro_ssh::agent::Requester;
+use chaveiro_ssh::key::FileKeySource;
+
+use super::*;
+use crate::control::{Caller, respond};
+use crate::daemon::tests::{Sandbox, VAULT_SECTION};
+use crate::daemon::{Daemon, Replacements, StopReason};
+use crate::helpers::tests::CollectedAudit;
+use crate::keys::load_file_keys;
+use crate::test_support::{
+    DialogAnswer, PASSPHRASE, ScriptedDialog, TestDirectory, scripted_prompter,
+};
+use crate::vault::tests::{FakeVaultAccount, MASTER_PASSWORD};
+
+// ---------------------------------------------------------------------------------------
+// The baseline on its own, over a file kept in memory.
+// ---------------------------------------------------------------------------------------
+
+/// The baseline file, kept in memory: what a test reads back is what the baseline wrote.
+#[derive(Default)]
+struct MemoryBaselineFile {
+    text: Mutex<Option<String>>,
+    writes: AtomicUsize,
+}
+
+impl MemoryBaselineFile {
+    fn holding(text: &str) -> Arc<Self> {
+        let file = Self::default();
+        *file.text.lock().unwrap() = Some(text.to_owned());
+        Arc::new(file)
+    }
+
+    fn text(&self) -> Option<String> {
+        self.text.lock().unwrap().clone()
+    }
+}
+
+impl BaselineFile for Arc<MemoryBaselineFile> {
+    fn read(&self) -> io::Result<Option<String>> {
+        Ok(self.text())
+    }
+
+    fn replace(&self, text: &str) -> io::Result<()> {
+        self.writes.fetch_add(1, Ordering::SeqCst);
+        *self.text.lock().unwrap() = Some(text.to_owned());
+        Ok(())
+    }
+}
+
+/// A key file directory: the encrypted fixture key, readable by its owner only.
+fn key_directory(label: &str) -> TestDirectory {
+    let directory = TestDirectory::new(label);
+    let fixture =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../chaveiro-ssh/tests/fixtures/id_ed25519");
+    let copy = directory.path().join("id_ed25519");
+    fs::copy(fixture, &copy).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&copy, fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    directory
+}
+
+fn config_of(text: &str) -> Config {
+    text.parse().unwrap_or_else(|errors| panic!("(test configuration {text:?}): {errors}"))
+}
+
+fn work_key(gate: &str) -> String {
+    format!("[keys.work]\npath = \"~/id_ed25519\"\ngate = \"{gate}\"\n")
+}
+
+fn entries_of(directory: &TestDirectory, config: &Config) -> Vec<KeyEntry> {
+    let loaded = load_file_keys(config, directory.path());
+    assert!(loaded.problems.is_empty(), "(test keys): expected none | received: {loaded:?}");
+    loaded.entries
+}
+
+fn mac_key(id: &str, byte: u8) -> MacKey {
+    MacKey { id: id.to_owned(), bytes: Zeroizing::new([byte; 32]) }
+}
+
+fn baseline_over(
+    file: &Arc<MemoryBaselineFile>,
+    audit: &Arc<CollectedAudit>,
+    config: &Config,
+    can_authenticate: bool,
+) -> ConfigBaseline {
+    ConfigBaseline::start(
+        Box::new(Arc::clone(file)),
+        Arc::clone(audit) as Arc<dyn AuditSink>,
+        config,
+        can_authenticate,
+    )
+}
+
+/// A baseline that recorded `config_text` with the key `work` under `signer`, as the file
+/// the next start finds.
+fn recorded(
+    directory: &TestDirectory,
+    config_text: &str,
+    signer: MacKey,
+) -> Arc<MemoryBaselineFile> {
+    let file = Arc::new(MemoryBaselineFile::default());
+    let audit = Arc::new(CollectedAudit::default());
+    let config = config_of(config_text);
+    let baseline = baseline_over(&file, &audit, &config, true);
+    baseline.begin_unrecorded(&config, &entries_of(directory, &config));
+    assert_eq!(baseline.offer(signer), Offer::Recorded, "(recording): expected the key to sign");
+    file
+}
+
+#[test]
+fn what_one_run_records_the_next_start_verifies_with_the_same_key() {
+    let directory = key_directory("baseline-roundtrip");
+    let config_text = work_key("confirm");
+    let file = recorded(&directory, &config_text, mac_key("key-file:SHA256:work", 7));
+    let audit = Arc::new(CollectedAudit::default());
+
+    let next = baseline_over(&file, &audit, &config_of(&config_text), true);
+    let waiting = next.report();
+    assert!(!waiting.verified, "(before any unlock): expected unverified | received: {waiting:?}");
+    assert!(
+        waiting.detail.contains("waiting for the first unlock of the key file SHA256:work"),
+        "(before any unlock): expected what it waits for | received: {}",
+        waiting.detail
+    );
+    assert_eq!(next.offer(mac_key("key-file:SHA256:work", 7)), Offer::Verified);
+    let verified = next.report();
+    assert!(verified.verified, "(after the unlock): expected verified | received: {verified:?}");
+    assert_eq!(audit.events(), Vec::new(), "(audit): expected nothing for a baseline that matches");
+}
+
+#[test]
+fn an_older_baseline_put_back_authenticates_and_the_status_does_not_call_it_the_newest() {
+    let directory = key_directory("baseline-replay");
+    let key = || mac_key("key-file:SHA256:work", 7);
+    // A baseline from when the key asked for nothing, kept by a program of the user's.
+    let old = recorded(&directory, &work_key("none"), key());
+    let old_text = old.text().unwrap();
+    // The user tightened the key since; the program puts the old baseline back, with the
+    // old file, and restarts the agent.
+    let restored = MemoryBaselineFile::holding(&old_text);
+    let baseline = baseline_over(
+        &restored,
+        &Arc::new(CollectedAudit::default()),
+        &config_of(&work_key("none")),
+        true,
+    );
+
+    assert_eq!(baseline.offer(key()), Offer::Verified, "(replayed baseline): known to verify");
+
+    let report = baseline.report();
+    assert!(
+        report.detail.contains("the last baseline this device kept"),
+        "(status): expected the claim limited to what the device kept | received: {}",
+        report.detail
+    );
+}
+
+#[test]
+fn a_key_the_baseline_does_not_name_verifies_nothing() {
+    let directory = key_directory("baseline-other-key");
+    let config_text = work_key("confirm");
+    let file = recorded(&directory, &config_text, mac_key("key-file:SHA256:work", 7));
+    let next =
+        baseline_over(&file, &Arc::new(CollectedAudit::default()), &config_of(&config_text), true);
+
+    assert_eq!(next.offer(mac_key("vault:https://vault.example.com", 7)), Offer::Nothing);
+    assert!(!next.report().verified, "(another key unlocked): expected the baseline unverified");
+}
+
+#[test]
+fn a_baseline_whose_authentication_code_fails_is_tampering_and_is_reported_and_recorded() {
+    let directory = key_directory("baseline-tampered");
+    let config_text = work_key("confirm");
+    let file = recorded(&directory, &config_text, mac_key("key-file:SHA256:work", 7));
+    // A program of the user's rewrites what the baseline approves.
+    let forged = file.text().unwrap().replace("\"gate\": \"confirm\"", "\"gate\": \"none\"");
+    assert_ne!(Some(forged.clone()), file.text(), "(forgery): expected the text to change");
+    let file = MemoryBaselineFile::holding(&forged);
+    let audit = Arc::new(CollectedAudit::default());
+    let next = baseline_over(&file, &audit, &config_of(&config_text), true);
+
+    assert_eq!(next.offer(mac_key("key-file:SHA256:work", 7)), Offer::Tampered);
+
+    let report = next.report();
+    assert!(!report.verified, "(tampered): expected unverified | received: {report:?}");
+    assert!(
+        report.detail.contains("does not match its authentication code"),
+        "(tampered): expected the reason | received: {}",
+        report.detail
+    );
+    let problem = report.problem.expect("(tampered): expected a problem for the status");
+    assert_eq!(problem.kind, ProblemKind::Configuration);
+    let events = audit.events();
+    assert_eq!(events.len(), 1, "(audit): expected one record | received: {events:?}");
+    assert_eq!(events[0].action, AuditAction::Policy);
+    assert_eq!(events[0].reason.as_deref(), Some("baseline-mac"));
+    assert_eq!(file.writes.load(Ordering::SeqCst), 0, "(tampered): expected the file untouched");
+}
+
+#[test]
+fn a_baseline_signed_by_another_secret_under_the_same_name_is_tampering() {
+    let directory = key_directory("baseline-wrong-secret");
+    let config_text = work_key("confirm");
+    let file = recorded(&directory, &config_text, mac_key("key-file:SHA256:work", 7));
+    let audit = Arc::new(CollectedAudit::default());
+    let next = baseline_over(&file, &audit, &config_of(&config_text), true);
+
+    assert_eq!(next.offer(mac_key("key-file:SHA256:work", 8)), Offer::Tampered);
+}
+
+#[test]
+fn a_file_that_loosens_is_served_the_stricter_of_itself_and_the_baseline() {
+    let directory = key_directory("baseline-hold-back");
+    let approved_text = format!("[agent]\nburst = \"10s\"\n{}", work_key("passphrase"));
+    let file = recorded(&directory, &approved_text, mac_key("key-file:SHA256:work", 7));
+    // The file at restart: the key asks for nothing, "allow this process" lasts five minutes.
+    let loosened = config_of(&format!("[agent]\nburst = \"5m\"\n{}", work_key("none")));
+    let baseline = baseline_over(&file, &Arc::new(CollectedAudit::default()), &loosened, true);
+    let mut entries = entries_of(&directory, &loosened);
+
+    assert!(baseline.is_loosened_by(&loosened, &entries), "(loosened file): expected it noticed");
+    baseline.hold_back_entries(&mut entries);
+    let held = baseline.hold_back_config(loosened);
+
+    assert_eq!(
+        entries[0].policy.gate,
+        Gate::Passphrase,
+        "(served gate): expected the approved one"
+    );
+    assert_eq!(held.agent.burst, Duration::from_secs(10), "(served burst): expected the approved");
+}
+
+#[test]
+fn a_file_no_looser_than_the_baseline_is_served_as_it_says() {
+    let directory = key_directory("baseline-stricter-file");
+    let file = recorded(&directory, &work_key("confirm"), mac_key("key-file:SHA256:work", 7));
+    let stricter = config_of(&format!("[agent]\nburst = \"5s\"\n{}", work_key("passphrase")));
+    let baseline = baseline_over(&file, &Arc::new(CollectedAudit::default()), &stricter, true);
+    let mut entries = entries_of(&directory, &stricter);
+
+    assert!(!baseline.is_loosened_by(&stricter, &entries), "(stricter file): expected no hold");
+    baseline.hold_back_entries(&mut entries);
+
+    assert_eq!(entries[0].policy.gate, Gate::Passphrase);
+    assert_eq!(baseline.hold_back_config(stricter).agent.burst, Duration::from_secs(5));
+}
+
+#[test]
+fn a_key_the_baseline_does_not_know_is_held_to_what_a_new_entry_gets() {
+    let directory = key_directory("baseline-new-key");
+    // Approved with no key at all, so the file's key is one it has never seen.
+    let approved = config_of("[agent]\nburst = \"10s\"\n");
+    let file = Arc::new(MemoryBaselineFile::default());
+    let first = baseline_over(&file, &Arc::new(CollectedAudit::default()), &approved, true);
+    first.begin_unrecorded(&approved, &[]);
+    first.offer(mac_key("key-file:SHA256:work", 7));
+    let added = config_of(&work_key("none"));
+    let next = baseline_over(&file, &Arc::new(CollectedAudit::default()), &added, true);
+    let mut entries = entries_of(&directory, &added);
+
+    assert!(next.is_loosened_by(&added, &entries), "(added key): expected it held back");
+    next.hold_back_entries(&mut entries);
+
+    assert_eq!(entries[0].policy.gate, Gate::Confirm, "(new key's gate): expected the default");
+}
+
+#[test]
+fn without_a_key_to_authenticate_with_and_no_baseline_the_file_is_served_as_it_says() {
+    let directory = key_directory("baseline-nothing-to-verify");
+    let loosened = config_of(&work_key("none"));
+
+    // No key file with a passphrase and no vault: a baseline could never be checked.
+    let baseline = baseline_over(
+        &Arc::new(MemoryBaselineFile::default()),
+        &Arc::new(CollectedAudit::default()),
+        &loosened,
+        false,
+    );
+    let mut entries = entries_of(&directory, &loosened);
+    baseline.hold_back_entries(&mut entries);
+
+    assert_eq!(entries[0].policy.gate, Gate::None, "(nothing to hold to): expected the file");
+    assert!(!baseline.is_loosened_by(&loosened, &entries), "(nothing to hold to): no hold");
+    let report = baseline.report();
+    assert!(!report.verified);
+    assert!(
+        report.detail.contains("no key file with a passphrase and no vault"),
+        "(status): expected the reason | received: {}",
+        report.detail
+    );
+    assert_eq!(report.problem, None, "(status): expected no problem for a first run");
+    assert_eq!(baseline.offer(mac_key("key-file:SHA256:work", 7)), Offer::Nothing);
+}
+
+#[test]
+fn a_file_that_drops_every_secret_still_meets_the_stored_baseline_as_a_floor() {
+    let directory = key_directory("baseline-dropped-secrets");
+    let approved_text = format!("[agent]\nprompter = \"/opt/dialog\"\n{}", work_key("passphrase"));
+    let file = recorded(&directory, &approved_text, mac_key("key-file:SHA256:work", 7));
+    // The file at restart names no vault and its key has no passphrase to check against: what
+    // the agent serves could never authenticate the baseline. It also loosens the key and
+    // names another prompter.
+    let loosened = config_of(&format!("[agent]\nprompter = \"/tmp/theirs\"\n{}", work_key("none")));
+    let baseline = baseline_over(&file, &Arc::new(CollectedAudit::default()), &loosened, false);
+    let mut entries = entries_of(&directory, &loosened);
+
+    assert!(baseline.is_loosened_by(&loosened, &entries), "(loosened file): expected it noticed");
+    baseline.hold_back_entries(&mut entries);
+
+    assert_eq!(entries[0].policy.gate, Gate::Passphrase, "(served gate): expected the stored one");
+    assert!(!baseline.prompter_trusted(), "(prompter): expected it not believed");
+    let report = baseline.report();
+    assert!(!report.verified, "(status): expected unverified | received: {report:?}");
+    assert!(
+        report.detail.contains("no key file with a passphrase and no vault to authenticate it"),
+        "(status): expected the reason | received: {}",
+        report.detail
+    );
+    assert_eq!(
+        report.problem.map(|problem| problem.kind),
+        Some(ProblemKind::Configuration),
+        "(status): expected a configuration problem"
+    );
+    assert_eq!(baseline.offer(mac_key("key-file:SHA256:work", 7)), Offer::Nothing);
+    assert!(!baseline.report().verified, "(status after a key): expected it still unverified");
+
+    // What the user approves in a reload is what is in force from then on.
+    baseline.set_held_back(true);
+    baseline.adopt(&loosened, &entries_of(&directory, &loosened));
+    assert!(!baseline.is_held_back(), "(file after a reload): expected it no longer held back");
+    assert!(baseline.prompter_trusted(), "(prompter after a reload): expected it approved");
+}
+
+#[test]
+fn a_first_run_serves_the_file_says_so_and_records_at_the_first_unlock() {
+    let directory = key_directory("baseline-first-run");
+    let config = config_of(&work_key("none"));
+    let file = Arc::new(MemoryBaselineFile::default());
+    let baseline = baseline_over(&file, &Arc::new(CollectedAudit::default()), &config, true);
+    let entries = entries_of(&directory, &config);
+
+    let before = baseline.report();
+    assert!(!before.verified);
+    assert!(
+        before.detail.contains("no baseline of the configuration yet"),
+        "(first run): expected the reason | received: {}",
+        before.detail
+    );
+    baseline.begin_unrecorded(&config, &entries);
+    assert_eq!(file.text(), None, "(before an unlock): expected nothing written");
+
+    assert_eq!(baseline.offer(mac_key("key-file:SHA256:work", 7)), Offer::Recorded);
+    assert!(file.text().is_some(), "(after the unlock): expected the baseline written");
+    assert!(
+        baseline.report().detail.contains("recorded in this run"),
+        "(after the unlock): received: {}",
+        baseline.report().detail
+    );
+}
+
+#[test]
+fn a_baseline_that_cannot_be_read_is_reported_and_never_replaced_unasked() {
+    let directory = key_directory("baseline-unreadable");
+    let config = config_of(&work_key("none"));
+    let file = MemoryBaselineFile::holding("this is not a baseline");
+    let audit = Arc::new(CollectedAudit::default());
+    let baseline = baseline_over(&file, &audit, &config, true);
+    baseline.begin_unrecorded(&config, &entries_of(&directory, &config));
+
+    assert_eq!(baseline.offer(mac_key("key-file:SHA256:work", 7)), Offer::Nothing);
+
+    let report = baseline.report();
+    assert!(!report.verified);
+    assert_eq!(report.problem.map(|problem| problem.kind), Some(ProblemKind::Configuration));
+    assert_eq!(file.text().as_deref(), Some("this is not a baseline"), "(file): expected it kept");
+    let events = audit.events();
+    assert_eq!(events.len(), 1, "(audit): expected one record | received: {events:?}");
+    assert_eq!(events[0].reason.as_deref(), Some("baseline-unreadable"));
+}
+
+#[test]
+fn a_baseline_of_another_version_or_with_unknown_fields_is_not_read() {
+    let directory = key_directory("baseline-format");
+    let file = recorded(&directory, &work_key("confirm"), mac_key("key-file:SHA256:work", 7));
+    let text = file.text().unwrap();
+
+    let version = text.replace("\"version\": 1", "\"version\": 2");
+    let error = parse(&version).err().expect("(version 2): expected it refused");
+    assert!(error.contains("(baseline version): expected 1 | received: 2"), "received: {error}");
+
+    let extra = text.replacen('{', "{\"extra\": true,", 1);
+    assert!(parse(&extra).is_err(), "(unknown field): expected it refused");
+
+    let hex = text.replace("\"mac\": \"", "\"mac\": \"zz");
+    let error = parse(&hex).err().expect("(bad hexadecimal): expected it refused");
+    assert!(error.contains("(baseline mac)"), "received: {error}");
+
+    assert!(parse(&text).is_ok(), "(untouched): expected it read");
+}
+
+#[test]
+fn hexadecimal_round_trips_and_refuses_odd_input() {
+    let bytes = [0u8, 1, 0xab, 0xff];
+    assert_eq!(from_hex(&to_hex(&bytes)), Some(bytes.to_vec()));
+    assert_eq!(from_hex("abc"), None, "(odd length): expected none");
+    assert_eq!(from_hex("zz"), None, "(not hexadecimal): expected none");
+}
+
+#[test]
+fn what_the_user_approves_before_any_key_is_held_is_signed_by_the_next_key() {
+    let directory = key_directory("baseline-adopt-later");
+    let config = config_of(&work_key("confirm"));
+    let file = Arc::new(MemoryBaselineFile::default());
+    let baseline = baseline_over(&file, &Arc::new(CollectedAudit::default()), &config, true);
+
+    baseline.adopt(&config, &entries_of(&directory, &config));
+    assert_eq!(file.text(), None, "(no key held): expected nothing written yet");
+    assert!(baseline.report().detail.contains("recorded at the next unlock"));
+
+    assert_eq!(baseline.offer(mac_key("key-file:SHA256:work", 7)), Offer::Recorded);
+    assert!(file.text().is_some(), "(next unlock): expected the approved configuration written");
+}
+
+#[test]
+fn the_vault_key_signs_when_it_and_a_key_file_are_both_held() {
+    let directory = key_directory("baseline-vault-signs");
+    let config = config_of(&work_key("confirm"));
+    let file = Arc::new(MemoryBaselineFile::default());
+    let baseline = baseline_over(&file, &Arc::new(CollectedAudit::default()), &config, true);
+    let entries = entries_of(&directory, &config);
+    baseline.offer(mac_key("key-file:SHA256:aaa", 1));
+    baseline.offer(mac_key("vault:https://vault.example.com", 2));
+
+    baseline.adopt(&config, &entries);
+
+    let stored = parse(&file.text().unwrap()).unwrap();
+    assert_eq!(stored.mac_key, "vault:https://vault.example.com", "(signing key): expected vault");
+}
+
+#[test]
+fn among_key_files_the_one_whose_fingerprint_sorts_first_signs() {
+    let directory = key_directory("baseline-first-key-file");
+    let config = config_of(&work_key("confirm"));
+    let file = Arc::new(MemoryBaselineFile::default());
+    let baseline = baseline_over(&file, &Arc::new(CollectedAudit::default()), &config, true);
+    baseline.offer(mac_key("key-file:SHA256:zzz", 1));
+    baseline.offer(mac_key("key-file:SHA256:bbb", 2));
+
+    baseline.adopt(&config, &entries_of(&directory, &config));
+
+    let stored = parse(&file.text().unwrap()).unwrap();
+    assert_eq!(stored.mac_key, "key-file:SHA256:bbb", "(signing key): expected the first by name");
+}
+
+#[test]
+fn the_mac_key_is_in_neither_the_file_nor_the_audit_log_nor_a_debug_print() {
+    let directory = key_directory("baseline-no-key-leak");
+    let config = config_of(&work_key("confirm"));
+    let file = Arc::new(MemoryBaselineFile::default());
+    let audit = Arc::new(CollectedAudit::default());
+    let baseline = baseline_over(&file, &audit, &config, true);
+    baseline.begin_unrecorded(&config, &entries_of(&directory, &config));
+    let key = mac_key("key-file:SHA256:work", 0xA7);
+    let secret_hex = to_hex(key.bytes.as_slice());
+    let secret_base64 =
+        base64::Engine::encode(&base64::engine::general_purpose::STANDARD, *key.bytes);
+    let debugged = format!("{key:?}");
+    baseline.offer(key);
+    // A failed check is what writes to the audit log.
+    let forged = file.text().unwrap().replace("\"gate\": \"confirm\"", "\"gate\": \"none\"");
+    let next = baseline_over(&MemoryBaselineFile::holding(&forged), &audit, &config, true);
+    next.offer(mac_key("key-file:SHA256:work", 0xA7));
+
+    let written = file.text().unwrap();
+    let logged = format!("{:?}", audit.events());
+    for (where_, text) in [("file", &written), ("audit", &logged), ("debug", &debugged)] {
+        assert!(
+            !text.contains(&secret_hex) && !text.contains(&secret_base64),
+            "(MAC key in the {where_}): expected it absent | received: {text}"
+        );
+    }
+    assert!(debugged.contains("redacted"), "(debug print): expected a redaction | {debugged}");
+}
+
+#[test]
+fn a_refusal_of_the_loosened_file_is_said_in_the_status_once_verified() {
+    let directory = key_directory("baseline-refused");
+    let file = recorded(&directory, &work_key("confirm"), mac_key("key-file:SHA256:work", 7));
+    let config = config_of(&work_key("none"));
+    let baseline = baseline_over(&file, &Arc::new(CollectedAudit::default()), &config, true);
+    baseline.offer(mac_key("key-file:SHA256:work", 7));
+
+    baseline.refused("the user denied it".to_owned());
+
+    let report = baseline.report();
+    assert!(
+        report.detail.contains("the user denied it") && report.detail.contains("not loaded"),
+        "(refused): expected what happened | received: {}",
+        report.detail
+    );
+    assert_eq!(report.problem.map(|problem| problem.kind), Some(ProblemKind::Configuration));
+}
+
+#[test]
+fn a_prompter_is_used_only_once_the_baseline_approves_it() {
+    let directory = key_directory("baseline-prompter");
+    let first_run = config_of("[agent]\nprompter = \"/opt/dialog\"\n");
+    // No baseline: the file's prompter is used, as it was before the baseline.
+    let none = baseline_over(
+        &Arc::new(MemoryBaselineFile::default()),
+        &Arc::new(CollectedAudit::default()),
+        &first_run,
+        true,
+    );
+    assert!(none.prompter_trusted(), "(first run): expected the file's prompter");
+
+    // A baseline that approved this prompter: trusted once it verifies, not before.
+    let approved_text = format!("[agent]\nprompter = \"/opt/dialog\"\n{}", work_key("confirm"));
+    let file = recorded(&directory, &approved_text, mac_key("key-file:SHA256:work", 7));
+    let same = baseline_over(&file, &Arc::new(CollectedAudit::default()), &first_run, true);
+    assert!(!same.prompter_trusted(), "(before the unlock): expected the bundled dialog");
+    assert_eq!(same.offer(mac_key("key-file:SHA256:work", 7)), Offer::Verified);
+    assert!(same.prompter_trusted(), "(after the unlock): expected the approved prompter");
+
+    // A baseline that approved another one: never, until the user approves this one.
+    let swapped = config_of("[agent]\nprompter = \"/tmp/theirs\"\n");
+    let next = baseline_over(&file, &Arc::new(CollectedAudit::default()), &swapped, true);
+    next.offer(mac_key("key-file:SHA256:work", 7));
+    assert!(!next.prompter_trusted(), "(swapped prompter): expected the bundled dialog");
+    assert_eq!(next.approved_prompter().as_deref(), Some("/opt/dialog"));
+}
+
+#[test]
+fn a_file_naming_a_prompter_the_baseline_does_not_is_a_loosening_and_naming_none_is_not() {
+    let directory = key_directory("baseline-prompter-loosening");
+    let approved_text = format!("[agent]\nprompter = \"/opt/dialog\"\n{}", work_key("confirm"));
+    let file = recorded(&directory, &approved_text, mac_key("key-file:SHA256:work", 7));
+    let audit = Arc::new(CollectedAudit::default());
+    let same = config_of(&approved_text);
+    let swapped =
+        config_of(&format!("[agent]\nprompter = \"/tmp/theirs\"\n{}", work_key("confirm")));
+    let bundled = config_of(&work_key("confirm"));
+    let baseline = baseline_over(&file, &audit, &same, true);
+
+    for (file_says, expected) in [(&same, false), (&swapped, true), (&bundled, false)] {
+        let entries = entries_of(&directory, file_says);
+        assert_eq!(
+            baseline.is_loosened_by(file_says, &entries),
+            expected,
+            "(file naming {:?}): expected loosened: {expected}",
+            file_says.agent.prompter
+        );
+    }
+}
+
+#[test]
+fn a_policy_edit_keeps_the_approved_prompter_where_a_reload_takes_the_one_named() {
+    let directory = key_directory("baseline-edit-prompter");
+    let approved_text = format!("[agent]\nprompter = \"/opt/dialog\"\n{}", work_key("confirm"));
+    let file = recorded(&directory, &approved_text, mac_key("key-file:SHA256:work", 7));
+    let swapped_text = format!("[agent]\nprompter = \"/tmp/theirs\"\n{}", work_key("passphrase"));
+    let swapped = config_of(&swapped_text);
+    let baseline = baseline_over(&file, &Arc::new(CollectedAudit::default()), &swapped, true);
+    assert_eq!(baseline.offer(mac_key("key-file:SHA256:work", 7)), Offer::Verified);
+
+    baseline.adopt_edited(&swapped, &entries_of(&directory, &swapped));
+
+    assert_eq!(
+        baseline.approved_prompter().as_deref(),
+        Some("/opt/dialog"),
+        "(approved prompter after an edit): expected it unchanged"
+    );
+    assert!(!baseline.prompter_trusted(), "(prompter after an edit): expected it not trusted");
+    let written = file.text().unwrap();
+    assert!(
+        written.contains("/opt/dialog") && !written.contains("/tmp/theirs"),
+        "(baseline after an edit): expected the approved prompter alone | received: {written}"
+    );
+    assert!(
+        baseline.report().detail.contains("the dialog is the bundled chaveiro-prompt until then"),
+        "(status after an edit): expected the bundled dialog named | received: {}",
+        baseline.report().detail
+    );
+
+    baseline.adopt(&swapped, &entries_of(&directory, &swapped));
+
+    assert!(baseline.prompter_trusted(), "(prompter after a reload): expected it approved");
+    assert!(file.text().unwrap().contains("/tmp/theirs"), "(baseline after a reload): expected it");
+}
+
+/// An approver that counts the questions it was asked.
+struct CountingApprover(Arc<AtomicUsize>);
+
+impl Approver for CountingApprover {
+    fn available(&self) -> Prompter {
+        Prompter::Graphical
+    }
+
+    fn ask(
+        &self,
+        _request: &proto::PromptRequest,
+        _cancelled: &dyn Fn() -> bool,
+        _respond: &mut dyn FnMut(proto::PromptResponse) -> proto::Verdict,
+    ) -> AskOutcome {
+        self.0.fetch_add(1, Ordering::SeqCst);
+        AskOutcome::Answered
+    }
+}
+
+#[test]
+fn the_bundled_dialog_asks_until_the_baseline_approves_the_prompter_the_file_names() {
+    let directory = key_directory("baseline-prompter-routing");
+    let swapped = config_of("[agent]\nprompter = \"/tmp/theirs\"\n");
+    let approved_text = format!("[agent]\nprompter = \"/opt/dialog\"\n{}", work_key("confirm"));
+    let file = recorded(&directory, &approved_text, mac_key("key-file:SHA256:work", 7));
+    let baseline =
+        Arc::new(baseline_over(&file, &Arc::new(CollectedAudit::default()), &swapped, true));
+    let (bundled, named) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+    let dialog = ApprovedPrompter::new(
+        Box::new(CountingApprover(Arc::clone(&bundled))),
+        Box::new(CountingApprover(Arc::clone(&named))),
+        Arc::clone(&baseline),
+    );
+    let request = proto::PromptRequest {
+        version: proto::PROTOCOL_VERSION,
+        id: "1".to_owned(),
+        ask: proto::Ask::Confirm,
+        subject: proto::Subject::SshKey {
+            name: "work".to_owned(),
+            fingerprint: "SHA256:abc".to_owned(),
+            algorithm: "ED25519".to_owned(),
+            source: proto::KeySource::File,
+        },
+        action: proto::Action::Unlock,
+        origin: proto::Origin::Local,
+        process: None,
+        retention: None,
+        burst_seconds: None,
+        code_source: None,
+        quick_unlock: None,
+        quick_unlock_notice: None,
+        timeout_ms: 1000,
+    };
+
+    dialog.ask(&request, &|| false, &mut |_| proto::Verdict::Accepted);
+    baseline.offer(mac_key("key-file:SHA256:work", 7));
+    dialog.ask(&request, &|| false, &mut |_| proto::Verdict::Accepted);
+
+    assert_eq!(
+        (bundled.load(Ordering::SeqCst), named.load(Ordering::SeqCst)),
+        (2, 0),
+        "(questions asked of the bundled and of the named dialog): expected the swapped \
+         prompter never to be asked"
+    );
+}
+
+#[test]
+fn a_passphrase_unlock_of_a_key_file_hands_over_a_key_derived_from_it_only_on_success() {
+    let directory = key_directory("baseline-watch");
+    let (source, public) =
+        FileKeySource::open(&directory.path().join("id_ed25519"), false).unwrap();
+    let (offers, offered) = mpsc::channel();
+    let watched = KeyFileWatch::new(Box::new(source), &public.fingerprint, offers);
+
+    assert!(watched.unlock(Some("not the passphrase")).is_err());
+    assert!(offered.try_recv().is_err(), "(wrong passphrase): expected nothing handed over");
+
+    let key = watched.unlock(Some(PASSPHRASE)).unwrap();
+    let handed = offered.try_recv().expect("(right passphrase): expected a key handed over");
+    assert_eq!(handed.id, format!("key-file:{}", public.fingerprint));
+    let expected = MacKey::of_key_file(&public.fingerprint, key.expose()).unwrap();
+    assert_eq!(*handed.bytes, *expected.bytes, "(derived key): expected HKDF of the private key");
+    assert_ne!(
+        handed.bytes.as_slice(),
+        &key.expose()[..32.min(key.expose().len())],
+        "(derived key): expected it to differ from the private key itself"
+    );
+}
+
+// ---------------------------------------------------------------------------------------
+// A daemon that restarts.
+// ---------------------------------------------------------------------------------------
+
+const HEADER: &str = "[agent]\nprompter = \"{prompter}\"\n";
+
+/// The encrypted fixture key, `id_ed25519`, under `name` with `gate`.
+fn work_section(name: &str, gate: &str) -> String {
+    format!("\n[keys.{name}]\npath = \"~/id_ed25519\"\ngate = \"{gate}\"\n")
+}
+
+fn start(sandbox: &Sandbox, dialog: &ScriptedDialog) -> Daemon {
+    let replacements =
+        Replacements { approver: Some(Box::new(dialog.clone())), ..Replacements::default() };
+    Daemon::start_replacing(&sandbox.options, replacements).unwrap()
+}
+
+fn start_with_vault(
+    sandbox: &Sandbox,
+    dialog: &ScriptedDialog,
+    account: FakeVaultAccount,
+) -> Daemon {
+    let replacements = Replacements {
+        approver: Some(Box::new(dialog.clone())),
+        vault_account: Some(Box::new(account)),
+        ..Replacements::default()
+    };
+    Daemon::start_replacing(&sandbox.options, replacements).unwrap()
+}
+
+fn caller_response(daemon: &Daemon, request: &Request) -> Response {
+    let requester = Requester::default();
+    let caller =
+        Caller { requester: &requester, hung_up: &|| false, terminal: None, window: false };
+    respond(daemon.state(), request, &caller)
+}
+
+fn unlock_work(daemon: &Daemon) {
+    let response =
+        caller_response(daemon, &Request::SshUnlock { key: "work".into(), keep_for: None });
+    assert!(
+        matches!(response, Response::SshUnlocked { .. }),
+        "(unlock work): expected it unlocked | received: {response:?}"
+    );
+}
+
+fn stop(daemon: Daemon) {
+    daemon.stopper().stop(StopReason::Requested);
+    drop(daemon.wait());
+}
+
+fn status_of(daemon: &Daemon) -> chaveiro_proto::DaemonStatus {
+    match caller_response(daemon, &Request::Status) {
+        Response::Status(status) => *status,
+        other => panic!("(status): expected a status | received: {other:?}"),
+    }
+}
+
+fn gate_of(daemon: &Daemon, name: &str) -> String {
+    daemon
+        .state()
+        .agent
+        .statuses()
+        .iter()
+        .find(|key| key.name == name)
+        .map_or_else(|| "(not served)".to_owned(), |key| key.policy.gate.to_string())
+}
+
+/// Waits for what another thread of the daemon does after an unlock.
+fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !done() {
+        assert!(Instant::now() < deadline, "(waiting for {what}): expected it within 20 s");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+fn baseline_text(sandbox: &Sandbox) -> Option<String> {
+    fs::read_to_string(sandbox.options.paths.config_baseline()).ok()
+}
+
+/// A daemon that ran with `gate = "confirm"` on `work`, unlocked it, and stopped: what a
+/// first session leaves behind.
+fn after_a_first_session(label: &str) -> Sandbox {
+    let sandbox = Sandbox::new(label, &format!("{HEADER}{}", work_section("work", "confirm")));
+    let dialog = ScriptedDialog::answering(&[DialogAnswer::Secret(PASSPHRASE)]);
+    let first = start(&sandbox, &dialog);
+    unlock_work(&first);
+    wait_until("the baseline to be written", || baseline_text(&sandbox).is_some());
+    stop(first);
+    sandbox
+}
+
+#[test]
+fn a_loosened_file_at_restart_is_served_stricter_until_the_first_unlock_then_asked_about() {
+    let sandbox = after_a_first_session("baseline-restart-asks");
+    // While the agent was down, a program of the user's wrote `gate = "none"`.
+    sandbox.write_config(&format!("{HEADER}{}", work_section("work", "none")));
+    let dialog = ScriptedDialog::answering(&[
+        DialogAnswer::Secret(PASSPHRASE),
+        DialogAnswer::Secret(PASSPHRASE),
+    ]);
+    let second = start(&sandbox, &dialog);
+
+    assert_eq!(
+        gate_of(&second, "work"),
+        "confirm",
+        "(served before the unlock): expected stricter"
+    );
+    let waiting = status_of(&second).configuration.expect("(status): expected the standing");
+    assert!(!waiting.verified);
+    assert!(
+        waiting.detail.contains("waiting for the first unlock"),
+        "(status before the unlock): received: {}",
+        waiting.detail
+    );
+    assert_eq!(dialog.shown().len(), 0, "(before the unlock): expected no question");
+
+    unlock_work(&second);
+    wait_until("the reload dialog to be answered", || gate_of(&second, "work") == "none");
+
+    let shown = dialog.shown();
+    assert_eq!(
+        shown.len(),
+        2,
+        "(dialogs): expected the unlock then the reload | received: {shown:?}"
+    );
+    let proto::Action::ReloadConfiguration { keys, .. } = &shown[1].action else {
+        panic!("(second dialog): expected the reload | received: {:?}", shown[1].action);
+    };
+    assert_eq!(
+        keys.len(),
+        1,
+        "(reload dialog): expected the one loosened key | received: {keys:?}"
+    );
+    assert_eq!(keys[0].name, "work");
+    wait_until("the status to say verified", || {
+        status_of(&second).configuration.is_some_and(|standing| standing.verified)
+    });
+}
+
+#[test]
+fn a_refused_loosened_file_keeps_the_stricter_policy_and_the_status_says_so() {
+    let sandbox = after_a_first_session("baseline-restart-refused");
+    sandbox.write_config(&format!("{HEADER}{}", work_section("work", "none")));
+    let dialog = ScriptedDialog::answering(&[DialogAnswer::Secret(PASSPHRASE), DialogAnswer::Deny]);
+    let second = start(&sandbox, &dialog);
+
+    unlock_work(&second);
+    wait_until("the refusal to reach the status", || {
+        status_of(&second)
+            .configuration
+            .is_some_and(|standing| standing.detail.contains("not loaded"))
+    });
+
+    assert_eq!(
+        gate_of(&second, "work"),
+        "confirm",
+        "(served after the refusal): expected stricter"
+    );
+    let status = status_of(&second);
+    assert!(
+        status.problems.iter().any(|problem| problem.kind == Some(ProblemKind::Configuration)),
+        "(problems): expected the unapproved file listed | received: {:?}",
+        status.problems
+    );
+}
+
+#[test]
+fn a_policy_edit_is_refused_while_the_file_holds_what_nobody_approved() {
+    let sandbox = after_a_first_session("baseline-restart-edit");
+    sandbox.write_config(&format!("{HEADER}{}", work_section("work", "none")));
+    let dialog = ScriptedDialog::default();
+    let second = start(&sandbox, &dialog);
+    let wanted = SshKeyPolicy {
+        gate: "passphrase".into(),
+        retain: "never".into(),
+        max_retain: "never".into(),
+        ..crate::control::wire_policy(
+            &second.state().agent.statuses().iter().find(|key| key.name == "work").unwrap().policy,
+        )
+    };
+
+    let response =
+        caller_response(&second, &Request::SshSetPolicy { key: "work".into(), policy: wanted });
+
+    let Response::Error(error) = response else {
+        panic!("(edit): expected a refusal | received: {response:?}");
+    };
+    assert_eq!(
+        (error.code, error.reason.as_deref()),
+        (ErrorCode::Failed, Some("config-not-approved")),
+        "(edit): expected config-not-approved | received: {error:?}"
+    );
+    assert_eq!(dialog.shown().len(), 0, "(edit): expected no dialog for a refused edit");
+    assert!(
+        fs::read_to_string(&sandbox.options.config_file).unwrap().contains("\"none\""),
+        "(file): expected the user's file untouched"
+    );
+}
+
+/// What a program of the user's writes to be asked nothing: its own prompter, nothing else
+/// changed.
+const SWAPPED_PROMPTER_CONFIG: &str = "[agent]\nprompter = \"/tmp/theirs\"\n";
+
+/// The edit that tightens `work`: the one a program sends to get an approval it may then
+/// ride on.
+fn tightening_of_work(daemon: &Daemon) -> Request {
+    let served = daemon.state().agent.statuses();
+    let work = served.iter().find(|key| key.name == "work").expect("(work): expected it served");
+    Request::SshSetPolicy {
+        key: "work".into(),
+        policy: SshKeyPolicy {
+            gate: "passphrase".into(),
+            retain: "never".into(),
+            max_retain: "never".into(),
+            ..crate::control::wire_policy(&work.policy)
+        },
+    }
+}
+
+#[test]
+fn a_swapped_prompter_holds_the_file_back_and_a_policy_edit_cannot_approve_it() {
+    let sandbox = after_a_first_session("baseline-swapped-prompter-edit");
+    sandbox.write_config(&format!("{SWAPPED_PROMPTER_CONFIG}{}", work_section("work", "confirm")));
+    let dialog = ScriptedDialog::answering(&[DialogAnswer::Approve]);
+    let second = start(&sandbox, &dialog);
+
+    assert!(
+        second.state().file_is_held_back(),
+        "(file naming a prompter nobody approved): expected it held back"
+    );
+    let response = caller_response(&second, &tightening_of_work(&second));
+
+    let Response::Error(error) = response else {
+        panic!("(tightening edit): expected a refusal | received: {response:?}");
+    };
+    assert_eq!(
+        (error.code, error.reason.as_deref()),
+        (ErrorCode::Failed, Some("config-not-approved")),
+        "(tightening edit): expected config-not-approved | received: {error:?}"
+    );
+    assert_eq!(dialog.shown().len(), 0, "(tightening edit): expected no dialog to ride on");
+    assert!(!second.state().baseline.prompter_trusted(), "(prompter): expected it not trusted");
+    let written = baseline_text(&sandbox).unwrap();
+    assert!(
+        !written.contains("/tmp/theirs"),
+        "(baseline after the refused edit): expected the prompter absent | received: {written}"
+    );
+}
+
+#[test]
+fn the_first_unlock_asks_about_a_swapped_prompter_alone_and_a_refusal_keeps_it_out() {
+    let sandbox = after_a_first_session("baseline-swapped-prompter-unlock");
+    sandbox.write_config(&format!("{SWAPPED_PROMPTER_CONFIG}{}", work_section("work", "confirm")));
+    let dialog = ScriptedDialog::answering(&[DialogAnswer::Secret(PASSPHRASE), DialogAnswer::Deny]);
+    let second = start(&sandbox, &dialog);
+
+    unlock_work(&second);
+    wait_until("the refusal to reach the status", || {
+        status_of(&second)
+            .configuration
+            .is_some_and(|standing| standing.detail.contains("not loaded"))
+    });
+
+    let shown = dialog.shown();
+    assert_eq!(
+        shown.len(),
+        2,
+        "(dialogs): expected the unlock then the reload | received: {shown:?}"
+    );
+    let proto::Action::ReloadConfiguration { settings, keys, .. } = &shown[1].action else {
+        panic!("(second dialog): expected the reload | received: {:?}", shown[1].action);
+    };
+    assert_eq!(
+        (settings.iter().map(|change| change.setting.as_str()).collect::<Vec<_>>(), keys.len()),
+        (vec!["agent.prompter"], 0),
+        "(reload dialog): expected the prompter alone | received: {settings:?} {keys:?}"
+    );
+    let detail = status_of(&second).configuration.unwrap().detail;
+    assert!(
+        detail.contains("the dialog is the bundled chaveiro-prompt until then"),
+        "(status once refused): expected the bundled dialog named | received: {detail}"
+    );
+    assert!(!second.state().baseline.prompter_trusted(), "(prompter): expected it not trusted");
+    // An edit after the refusal is as refused as one before the unlock.
+    let response = caller_response(&second, &tightening_of_work(&second));
+    assert!(
+        matches!(&response, Response::Error(error) if error.reason.as_deref() == Some("config-not-approved")),
+        "(edit after the refusal): expected config-not-approved | received: {response:?}"
+    );
+    assert!(!baseline_text(&sandbox).unwrap().contains("/tmp/theirs"), "(baseline): expected none");
+}
+
+#[test]
+fn an_approved_reload_is_what_approves_a_swapped_prompter() {
+    let sandbox = after_a_first_session("baseline-swapped-prompter-approved");
+    sandbox.write_config(&format!("{SWAPPED_PROMPTER_CONFIG}{}", work_section("work", "confirm")));
+    let dialog =
+        ScriptedDialog::answering(&[DialogAnswer::Secret(PASSPHRASE), DialogAnswer::Approve]);
+    let second = start(&sandbox, &dialog);
+
+    unlock_work(&second);
+    wait_until("the prompter to be approved", || second.state().baseline.prompter_trusted());
+
+    wait_until("the baseline to name the prompter", || {
+        baseline_text(&sandbox).is_some_and(|text| text.contains("/tmp/theirs"))
+    });
+}
+
+#[test]
+fn a_tampered_baseline_is_reported_and_audited_and_the_stricter_set_stays() {
+    let sandbox = after_a_first_session("baseline-restart-tampered");
+    let text = baseline_text(&sandbox).unwrap();
+    let marker = "\"mac\": \"";
+    let at = text.find(marker).unwrap() + marker.len();
+    let flipped = if text.as_bytes()[at] == b'0' { "1" } else { "0" };
+    fs::write(
+        sandbox.options.paths.config_baseline(),
+        format!("{}{flipped}{}", &text[..at], &text[at + 1..]),
+    )
+    .unwrap();
+    sandbox.write_config(&format!("{HEADER}{}", work_section("work", "none")));
+    let dialog = ScriptedDialog::answering(&[DialogAnswer::Secret(PASSPHRASE)]);
+    let second = start(&sandbox, &dialog);
+
+    unlock_work(&second);
+    wait_until("the tampering to be reported", || {
+        status_of(&second)
+            .problems
+            .iter()
+            .any(|problem| problem.kind == Some(ProblemKind::Configuration))
+    });
+
+    let status = status_of(&second);
+    let standing = status.configuration.expect("(status): expected the standing");
+    assert!(!standing.verified);
+    assert!(
+        standing.detail.contains("does not match its authentication code"),
+        "(status): expected the reason | received: {}",
+        standing.detail
+    );
+    assert_eq!(gate_of(&second, "work"), "confirm", "(served gate): expected the stricter");
+    let audit = fs::read_to_string(sandbox.options.paths.audit_log()).unwrap();
+    assert!(
+        audit.contains("baseline-mac"),
+        "(audit log): expected an entry for the failed check | received: {audit}"
+    );
+}
+
+#[test]
+fn a_first_run_serves_the_file_and_records_the_baseline_without_the_key_in_it() {
+    let sandbox = Sandbox::new(
+        "baseline-first-run-daemon",
+        &format!("{HEADER}{}", work_section("work", "none")),
+    );
+    let dialog = ScriptedDialog::answering(&[DialogAnswer::Secret(PASSPHRASE)]);
+    let daemon = start(&sandbox, &dialog);
+
+    assert_eq!(gate_of(&daemon, "work"), "none", "(first run): expected the file as it says");
+    let standing = status_of(&daemon).configuration.expect("(status): expected the standing");
+    assert!(!standing.verified);
+    assert!(
+        standing.detail.contains("no baseline of the configuration yet"),
+        "(first run status): received: {}",
+        standing.detail
+    );
+    assert_eq!(baseline_text(&sandbox), None, "(before an unlock): expected no file");
+
+    unlock_work(&daemon);
+    wait_until("the baseline to be written", || baseline_text(&sandbox).is_some());
+
+    // The key the MAC uses, worked out here the way the agent does, appears nowhere.
+    let (source, public) = FileKeySource::open(&sandbox.key_file(), false).unwrap();
+    let private = source.unlock(Some(PASSPHRASE)).unwrap();
+    let derived = MacKey::of_key_file(&public.fingerprint, private.expose()).unwrap();
+    let written = baseline_text(&sandbox).unwrap();
+    let audit = fs::read_to_string(sandbox.options.paths.audit_log()).unwrap_or_default();
+    for (where_, text) in [("baseline file", &written), ("audit log", &audit)] {
+        assert!(
+            !text.contains(&to_hex(derived.bytes.as_slice())),
+            "(MAC key in the {where_}): expected it absent"
+        );
+    }
+    assert!(
+        written.contains(&format!("key-file:{}", public.fingerprint)),
+        "(baseline file): expected the name of the signing key | received: {written}"
+    );
+}
+
+#[test]
+fn keys_with_no_secret_and_no_vault_are_served_as_today_and_the_status_warns() {
+    let sandbox = Sandbox::new(
+        "baseline-no-secret",
+        &format!(
+            "{HEADER}[keys.plain]\npath = \"~/id_plain\"\nallow_unencrypted = true\ngate = \"none\"\n"
+        ),
+    );
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../chaveiro-ssh/tests/fixtures/id_ed25519_plain");
+    let copy = sandbox.options.home.join("id_plain");
+    fs::copy(fixture, &copy).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&copy, fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    let daemon = start(&sandbox, &ScriptedDialog::default());
+
+    let standing = status_of(&daemon).configuration.expect("(status): expected the standing");
+
+    assert!(!standing.verified);
+    assert!(
+        standing.detail.contains("no key file with a passphrase and no vault"),
+        "(status): expected the warning | received: {}",
+        standing.detail
+    );
+    assert_eq!(gate_of(&daemon, "plain"), "none", "(served gate): expected the file as today");
+    assert_eq!(baseline_text(&sandbox), None, "(no secret): expected no baseline written");
+}
+
+/// Writes a baseline file for the sandbox's configuration that approved `approved_config`
+/// and was signed with a key nobody here holds, as what a previous run left.
+fn leave_a_baseline(sandbox: &Sandbox, approved_config: &str) {
+    let config = config_of(&approved_config.replace("{prompter}", "approved-prompter"));
+    let entries = load_file_keys(&config, &sandbox.options.home).entries;
+    let text = seal(&mac_key("key-file:SHA256:work", 7), &Approved::of(&config, &entries)).unwrap();
+    let path = sandbox.options.paths.config_baseline();
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(path, text).unwrap();
+}
+
+#[test]
+fn a_prompter_swapped_while_the_agent_was_down_is_not_the_one_that_asks() {
+    let sandbox = Sandbox::new(
+        "baseline-swapped-prompter",
+        &format!("{HEADER}{}", work_section("work", "confirm")),
+    );
+    leave_a_baseline(&sandbox, &format!("{HEADER}{}", work_section("work", "confirm")));
+    // The daemon builds its own approver here, from the prompter the file names.
+    let daemon = Daemon::start_replacing(
+        &sandbox.options,
+        Replacements {
+            display_finder: Some(Box::new(|| DisplayEnvironment::Inherited)),
+            ..Replacements::default()
+        },
+    )
+    .unwrap();
+
+    assert!(
+        !daemon.state().baseline.prompter_trusted(),
+        "(prompter named by the file): expected it held back until the baseline is verified"
+    );
+    let standing = status_of(&daemon).configuration.expect("(status): expected the standing");
+    assert!(
+        standing.detail.contains("the dialog is the bundled chaveiro-prompt until then"),
+        "(status): expected the bundled dialog named | received: {}",
+        standing.detail
+    );
+    // The program the file names is the example prompter: it is not what asks.
+    assert!(scripted_prompter().is_file());
+}
+
+#[test]
+fn a_reload_that_names_a_prompter_nobody_approved_asks_first() {
+    let sandbox = Sandbox::new(
+        "baseline-reload-prompter",
+        &format!("{HEADER}{}", work_section("work", "confirm")),
+    );
+    let dialog = ScriptedDialog::answering(&[DialogAnswer::Secret(PASSPHRASE)]);
+    let daemon = start(&sandbox, &dialog);
+    sandbox.write_config(&format!(
+        "[agent]\nprompter = \"/tmp/theirs\"\n{}",
+        work_section("work", "confirm")
+    ));
+
+    let response = caller_response(&daemon, &Request::Reload);
+
+    assert!(matches!(response, Response::Reloaded { .. }), "received: {response:?}");
+    let shown = dialog.shown();
+    assert_eq!(shown.len(), 1, "(dialog): expected one question | received: {shown:?}");
+    let proto::Action::ReloadConfiguration { settings, .. } = &shown[0].action else {
+        panic!("(dialog): expected the reload | received: {:?}", shown[0].action);
+    };
+    assert_eq!(
+        settings.iter().map(|change| change.setting.as_str()).collect::<Vec<_>>(),
+        ["agent.prompter"],
+        "(settings asked about): expected the prompter | received: {settings:?}"
+    );
+    assert_eq!(daemon.state().baseline.approved_prompter().as_deref(), Some("/tmp/theirs"));
+}
+
+#[test]
+fn a_vault_unlock_authenticates_the_baseline_and_a_loosened_vault_setting_is_asked_about() {
+    let config = format!("{HEADER}{VAULT_SECTION}cli_gate = \"master\"\n");
+    let sandbox = Sandbox::new("baseline-vault", &config);
+    let account =
+        || FakeVaultAccount::locked().with_key("item-1", "deploy", KeyPolicy::vault_default());
+    let dialog = ScriptedDialog::answering(&[DialogAnswer::Secret(MASTER_PASSWORD)]);
+    let first = start_with_vault(&sandbox, &dialog, account());
+    let unlocked = caller_response(&first, &Request::VaultUnlock);
+    assert!(matches!(unlocked, Response::Vault(_)), "(vault unlock): received: {unlocked:?}");
+    wait_until("the baseline to be written", || baseline_text(&sandbox).is_some());
+    let written = baseline_text(&sandbox).unwrap();
+    assert!(
+        written.contains("\"mac_key\": \"vault:https://vault.example.com\""),
+        "(signing key): expected the vault's, which was unlocked | received: {written}"
+    );
+    stop(first);
+
+    // The file says the vault's CLI gate asks for less than it did.
+    sandbox.write_config(&format!("{HEADER}{VAULT_SECTION}cli_gate = \"confirm\"\n"));
+    let dialog = ScriptedDialog::answering(&[
+        DialogAnswer::Secret(MASTER_PASSWORD),
+        DialogAnswer::Secret(MASTER_PASSWORD),
+    ]);
+    let second = start_with_vault(&sandbox, &dialog, account());
+    assert_eq!(second.state().vault_cli_gate(), Gate::Master, "(before the unlock): stricter");
+
+    let unlocked = caller_response(&second, &Request::VaultUnlock);
+    assert!(matches!(unlocked, Response::Vault(_)), "(vault unlock): received: {unlocked:?}");
+    wait_until("the reload dialog to be answered", || {
+        second.state().vault_cli_gate() == Gate::Confirm
+    });
+
+    let shown = dialog.shown();
+    assert_eq!(
+        shown.len(),
+        2,
+        "(dialogs): expected the unlock then the reload | received: {shown:?}"
+    );
+    assert_eq!(shown[1].ask, proto::Ask::MasterPassword);
+    let proto::Action::ReloadConfiguration { settings, .. } = &shown[1].action else {
+        panic!("(second dialog): expected the reload | received: {:?}", shown[1].action);
+    };
+    assert_eq!(
+        settings.iter().map(|change| change.setting.as_str()).collect::<Vec<_>>(),
+        ["vault.cli_gate"]
+    );
+}

@@ -76,6 +76,10 @@ pub struct KeePassAccount {
     remembered: Remembered,
     watch: Arc<DatabaseWatch>,
     unlocked: Option<Unlocked>,
+    /// Whether the composite key of the current unlock holds a password, which no program of
+    /// the user's can read for itself. A database opened by its key file alone does not:
+    /// the file is the whole key, and [`VaultAccount::derived_key`] offers nothing then.
+    password_in_key: bool,
     /// Where the quick unlock envelope is kept, for an account that offers quick unlock.
     quick_unlock: Option<quick::QuickUnlockStore>,
     /// Counts the locks and unlocks, so a reload that comes back after one is not applied
@@ -111,6 +115,7 @@ impl KeePassAccount {
             remembered,
             watch,
             unlocked: None,
+            password_in_key: false,
             quick_unlock: None,
             generation: 0,
         }
@@ -203,6 +208,18 @@ fn candidate_keys(
     Ok(keys)
 }
 
+/// Whether `key`, which opened the database at `location`, was made with a password
+/// somebody has to know. The key of a database with no password, or of one opened by its key
+/// file alone, is a digest anyone who can read the file works out, and derives no secret.
+///
+/// False too when that cannot be told, because the key file does not read now: a key is
+/// derived only from what is known to be secret.
+fn password_is_in_key(location: &KeePassLocation, key: &CompositeKey) -> bool {
+    candidate_keys(location, "").is_ok_and(|without_one| {
+        without_one.iter().all(|candidate| candidate.expose_digest() != key.expose_digest())
+    })
+}
+
 impl VaultAccount for KeePassAccount {
     fn state(&self) -> VaultState {
         if self.unlocked.is_some() {
@@ -263,6 +280,8 @@ impl VaultAccount for KeePassAccount {
             match open_database(&self.location, &bytes, stamp, &key) {
                 Ok(opened) => {
                     self.generation += 1;
+                    // An empty password is no secret: it may have been tried as "none".
+                    self.password_in_key = !password.is_empty();
                     self.password_proved(&key, true);
                     return Ok(self.take(opened, key));
                 }
@@ -305,6 +324,16 @@ impl VaultAccount for KeePassAccount {
         if self.unlocked.take().is_some() {
             self.generation += 1;
         }
+    }
+
+    fn derived_key(&self, label: &[u8]) -> Option<Zeroizing<[u8; 32]>> {
+        let unlocked = self.unlocked.as_ref().filter(|_| self.password_in_key)?;
+        let mut key = Zeroizing::new([0u8; 32]);
+        // A 32-byte output is far below the HKDF limit, so this cannot fail.
+        hkdf::Hkdf::<sha2::Sha256>::new(None, unlocked.key.expose_digest())
+            .expand(label, key.as_mut_slice())
+            .ok()?;
+        Some(key)
     }
 
     fn ssh_private_key(&self, item_id: &str) -> Result<SecretBytes, VaultError> {

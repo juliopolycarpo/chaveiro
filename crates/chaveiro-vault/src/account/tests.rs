@@ -332,6 +332,40 @@ fn unlock_lists_ssh_keys_from_the_decrypted_vault_not_the_index() {
 }
 
 #[test]
+fn a_derived_key_comes_from_the_user_key_and_exists_only_while_unlocked() {
+    let harness = Harness::new("derived-key");
+    let mut account = harness.logged_in();
+
+    let first = account.derived_key(b"label one").expect("(unlocked account): expected a key");
+    assert_ne!(first.as_slice(), [0u8; 32], "(derived key): expected key bytes | received: zeros");
+    assert_eq!(
+        account.derived_key(b"label one").as_deref(),
+        Some(&*first),
+        "(same label twice): expected the same key"
+    );
+    assert_ne!(
+        account.derived_key(b"label two").as_deref(),
+        Some(&*first),
+        "(another label): expected another key"
+    );
+
+    account.lock();
+    assert!(account.derived_key(b"label one").is_none(), "(locked account): expected no key");
+
+    account.unlock(PASSWORD).unwrap();
+    assert_eq!(
+        account.derived_key(b"label one").as_deref(),
+        Some(&*first),
+        "(after an unlock): expected the key to be the same"
+    );
+    let user_key_bytes = account.vault().unwrap().account().user_key().material().to_vec();
+    assert!(
+        !first.windows(8).any(|window| user_key_bytes.windows(8).any(|bytes| bytes == window)),
+        "(derived key): expected no run of the user key's bytes"
+    );
+}
+
+#[test]
 fn check_password_proves_the_password_and_changes_nothing() {
     let harness = Harness::new("check-password");
     let mut account = harness.logged_in();

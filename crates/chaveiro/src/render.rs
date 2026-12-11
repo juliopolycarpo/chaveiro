@@ -180,6 +180,12 @@ pub fn status(style: Style, status: &DaemonStatus) -> String {
         rows.push((tr!("row label" => "wsl"), wsl.clone()));
     }
     rows.push((tr!("row label" => "config"), status.config_file.clone()));
+    // Whether the file in force is what the user approved: only a daemon with a baseline
+    // says.
+    if let Some(configuration) = &status.configuration {
+        let tone = if configuration.verified { Tone::Good } else { Tone::Warning };
+        rows.push((tr!("row label" => "baseline"), style.paint(tone, &configuration.detail)));
+    }
     rows.push((tr!("row label" => "prompter"), prompter));
     rows.push((tr!("row label" => "hardened"), hardening(style, &status.hardening)));
     if let Some(readable) = status.helpers_readable {
@@ -1147,8 +1153,8 @@ mod tests {
 
     use chaveiro_i18n::{Language, with_language};
     use chaveiro_proto::{
-        AuditEvent, AuditProcess, ProblemKind, SshKeyCertificateDetails, SshKeyPolicy,
-        SshKeySource, VaultWarning,
+        AuditEvent, AuditProcess, ConfigurationStatus, ProblemKind, SshKeyCertificateDetails,
+        SshKeyPolicy, SshKeySource, VaultWarning,
     };
 
     use super::*;
@@ -1194,6 +1200,7 @@ mod tests {
             helpers_readable: None,
             vault: None,
             credential_store: None,
+            configuration: None,
             problems: Vec::new(),
             capabilities: None,
         }
@@ -1575,6 +1582,48 @@ mod tests {
              \x20 config    /home/ana/.config/chaveiro/config.toml\n\
              \x20 prompter  /usr/bin/chaveiro-prompt\n\
              \x20 hardened  2 measures in effect\n"
+        );
+    }
+
+    #[test]
+    fn status_says_whether_the_configuration_was_verified_and_why_not() {
+        let unverified = DaemonStatus {
+            configuration: Some(ConfigurationStatus {
+                verified: false,
+                detail: "not verified: no baseline of the configuration yet".into(),
+            }),
+            ..sample_status()
+        };
+        let text = status(Style::PLAIN, &unverified);
+        assert!(
+            text.contains("  baseline  not verified: no baseline of the configuration yet\n"),
+            "(status of an unverified configuration): expected a baseline row with the reason | \
+             received:\n{text}"
+        );
+        let verified = DaemonStatus {
+            configuration: Some(ConfigurationStatus {
+                verified: true,
+                detail: "verified against the baseline at the first unlock".into(),
+            }),
+            ..sample_status()
+        };
+        assert!(
+            status(Style::PLAIN, &verified)
+                .contains("  baseline  verified against the baseline at the first unlock\n"),
+            "(status of a verified configuration): expected a baseline row"
+        );
+        // The label is translated; the detail is the agent's sentence and stays as sent.
+        let portuguese =
+            rendered_in(Language::BrazilianPortuguese, || status(Style::PLAIN, &unverified));
+        assert!(
+            portuguese
+                .contains("  referência  not verified: no baseline of the configuration yet\n"),
+            "(status, pt-BR): expected the translated label | received:\n{portuguese}"
+        );
+        // An older daemon says nothing, and the row is left out rather than guessed.
+        assert!(
+            !status(Style::PLAIN, &sample_status()).contains("baseline"),
+            "(status without the field): expected no baseline row"
         );
     }
 

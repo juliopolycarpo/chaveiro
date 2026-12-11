@@ -751,7 +751,7 @@ fn origin_fact(origin: &Origin) -> Fact {
 const SHOWN_ANCESTORS: usize = 3;
 
 /// A program name the way a person says it: `ssh-keygen.exe` is `ssh-keygen`.
-fn program_name(name: &str) -> &str {
+pub(crate) fn program_name(name: &str) -> &str {
     let stem = name.len().checked_sub(4).and_then(|cut| name.split_at_checked(cut));
     match stem {
         Some((stem, extension)) if !stem.is_empty() && extension.eq_ignore_ascii_case(".exe") => {
@@ -863,7 +863,7 @@ fn columns(character: char) -> usize {
 }
 
 /// The columns `text` takes, as [`columns`] counts them.
-fn width_of(text: &str) -> usize {
+pub(crate) fn width_of(text: &str) -> usize {
     text.chars().map(columns).sum()
 }
 
@@ -917,7 +917,7 @@ fn folder_line(path: &str, separator: char, suffix: &str) -> String {
 /// much of the end as of the start: the last folders of a path say more than the first. A
 /// wide character that does not fit the room is left out, so the result is never wider
 /// than `max`, except for the ellipsis alone when `max` is 0.
-fn elide_keeping_end(text: &str, max: usize) -> String {
+pub(crate) fn elide_keeping_end(text: &str, max: usize) -> String {
     if width_of(text) <= max {
         return text.to_owned();
     }

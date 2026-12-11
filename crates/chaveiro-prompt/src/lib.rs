@@ -10,6 +10,7 @@
 //! - [`view`]: the words the dialog shows for a request.
 //! - [`session`]: what each click, key and verdict leads to.
 //! - [`attention`]: whether the dialog may take the keyboard.
+//! - [`banner`]: the line the dialog shows while Windows Hello is up.
 //! - [`deadline`]: when it gives up on the user, and how Windows Hello holds that moment.
 //! - [`grace`]: the moment after it appears in which approving input is ignored.
 //! - [`quick_unlock`]: the Windows Hello check that unlocks the vault without the password.
@@ -19,6 +20,7 @@
 
 pub mod arguments;
 pub mod attention;
+pub mod banner;
 pub mod deadline;
 pub mod grace;
 pub mod quick_unlock;

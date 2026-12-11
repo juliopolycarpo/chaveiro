@@ -18,9 +18,10 @@ use std::fmt;
 use std::fs;
 use std::io::{self, Read as _};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, PoisonError};
-use std::time::SystemTime;
+use std::sync::{Arc, Mutex, PoisonError, TryLockError};
+use std::time::{Duration, Instant, SystemTime};
 
+use chaveiro_platform::file_identity::{self, FileIdentity};
 use ssh_key::{Certificate, HashAlg, PublicKey};
 
 /// Largest certificate file read. Certificates are well under 4 KiB; this is the size
@@ -279,16 +280,46 @@ impl CertificateSource for CertificateReading {
     }
 }
 
-/// What a file looked like when it was read: the two things that change when a certificate
-/// is renewed, and that a `stat` gives without opening the file.
+/// How often a file is looked at again. Asking for identities is the hot path of every
+/// `ssh` handshake, so the answer of the last look is reused for this long, per key. A
+/// renewed certificate is therefore offered within this time of the file changing.
+pub const RECHECK_INTERVAL: Duration = Duration::from_secs(2);
+
+/// How long a reading is trusted when the file looks unchanged. The stamp of a file is
+/// not proof: a copy that keeps times can have the same size and modification time, and a
+/// file system with coarse times cannot tell two writes in one tick apart. A reading this
+/// old is read again whatever the stamp says.
+pub const MAX_READING_AGE: Duration = Duration::from_secs(5 * 60);
+
+/// What a file looked like when it was read: what changes when a certificate is renewed,
+/// and that a look at the open file gives without reading it. The identity catches a file
+/// replaced by a rename that has the size and the modification time of the old one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct FileStamp {
     modified: Option<SystemTime>,
     length: u64,
+    identity: Option<FileIdentity>,
 }
 
-/// A certificate in a file, read again whenever the file's modification time or size
-/// changes. Asking is one `stat` while it has not.
+/// The outcome of the last look at a file.
+#[derive(Debug, Clone)]
+struct Look {
+    /// The stamp the reading was made under; none when the file could not be looked at.
+    stamp: Option<FileStamp>,
+    reading: CertificateReading,
+    /// When the file was last read.
+    read_at: Instant,
+    /// When the file was last looked at.
+    looked_at: Instant,
+}
+
+/// A certificate in a file, read again whenever the file changes.
+///
+/// The file is looked at (opened and its stamp taken) at most once per
+/// [`RECHECK_INTERVAL`], and the last look answers in between, so a path on a slow or hung
+/// mount costs one request a stall every few seconds and not every handshake. While one
+/// request is looking, the others are answered with the previous look instead of waiting
+/// for it; a stall of the system call itself stays with the request that made it.
 #[derive(Debug)]
 pub struct FileCertificate {
     path: PathBuf,
@@ -296,7 +327,11 @@ pub struct FileCertificate {
     /// Whether the user named the path. A convention path with no file is no certificate;
     /// a named one with no file is a mistake worth reporting.
     named: bool,
-    cached: Mutex<Option<(FileStamp, CertificateReading)>>,
+    recheck_every: Duration,
+    max_age: Duration,
+    latest: Mutex<Option<Look>>,
+    /// Held by the request that is looking at the file.
+    looking: Mutex<()>,
 }
 
 impl FileCertificate {
@@ -306,13 +341,34 @@ impl FileCertificate {
     pub fn beside(key_path: &Path, key_blob: Vec<u8>) -> Self {
         let mut path = key_path.as_os_str().to_owned();
         path.push(CERTIFICATE_FILE_SUFFIX);
-        Self { path: PathBuf::from(path), key_blob, named: false, cached: Mutex::new(None) }
+        Self::at(PathBuf::from(path), key_blob, false)
     }
 
     /// The certificate in `path`, which the user named.
     #[must_use]
     pub fn named(path: PathBuf, key_blob: Vec<u8>) -> Self {
-        Self { path, key_blob, named: true, cached: Mutex::new(None) }
+        Self::at(path, key_blob, true)
+    }
+
+    fn at(path: PathBuf, key_blob: Vec<u8>, named: bool) -> Self {
+        Self {
+            path,
+            key_blob,
+            named,
+            recheck_every: RECHECK_INTERVAL,
+            max_age: MAX_READING_AGE,
+            latest: Mutex::new(None),
+            looking: Mutex::new(()),
+        }
+    }
+
+    /// Looks at the file every `recheck_every` and reads it again when it is older than
+    /// `max_age`, instead of the defaults. Zero for either turns that wait off.
+    #[must_use]
+    pub fn with_timing(mut self, recheck_every: Duration, max_age: Duration) -> Self {
+        self.recheck_every = recheck_every;
+        self.max_age = max_age;
+        self
     }
 
     /// The file this reads.
@@ -321,7 +377,9 @@ impl FileCertificate {
         &self.path
     }
 
-    fn read(&self) -> Result<CertificateReading, CertificateError> {
+    /// Opens the file for reading, after checking what it is, and takes its stamp from
+    /// the open handle.
+    fn open(&self) -> Result<(fs::File, FileStamp), CertificateError> {
         let io_error = |error| CertificateError::Io { path: self.path.clone(), error };
         let metadata = fs::metadata(&self.path).map_err(io_error)?;
         // Opening a FIFO waits for a writer: only a regular file is opened, and the open
@@ -344,6 +402,16 @@ impl FileCertificate {
                 "a FIFO, socket, device or directory".to_owned(),
             ));
         }
+        let stamp = FileStamp {
+            modified: opened.modified().ok(),
+            length: opened.len(),
+            identity: file_identity::identity_of(&file).ok(),
+        };
+        Ok((file, stamp))
+    }
+
+    fn read(&self, file: fs::File) -> Result<CertificateReading, CertificateError> {
+        let io_error = |error| CertificateError::Io { path: self.path.clone(), error };
         let mut bytes = Vec::new();
         file.take(MAX_CERTIFICATE_FILE_SIZE + 1).read_to_end(&mut bytes).map_err(io_error)?;
         if u64::try_from(bytes.len()).is_ok_and(|read| read > MAX_CERTIFICATE_FILE_SIZE) {
@@ -355,40 +423,66 @@ impl FileCertificate {
         let line = text.lines().next().unwrap_or_default();
         Ok(CertificateReading::from_openssh_line(line, &self.key_blob))
     }
+
+    /// What the file holds now, reusing `previous` when the file is the one it read and
+    /// the reading is not too old.
+    fn look(&self, previous: Option<&Look>) -> Look {
+        let now = Instant::now();
+        let failed = |error: CertificateError| {
+            let reading = match &error {
+                CertificateError::Io { error, .. }
+                    if error.kind() == io::ErrorKind::NotFound && !self.named =>
+                {
+                    CertificateReading::Absent
+                }
+                _ => CertificateReading::Unusable(error.to_string()),
+            };
+            Look { stamp: None, reading, read_at: now, looked_at: now }
+        };
+        let (file, stamp) = match self.open() {
+            Ok(opened) => opened,
+            Err(error) => return failed(error),
+        };
+        if let Some(previous) = previous
+            && previous.stamp == Some(stamp)
+            && now.saturating_duration_since(previous.read_at) < self.max_age
+        {
+            return Look { looked_at: now, ..previous.clone() };
+        }
+        match self.read(file) {
+            Ok(reading) => Look { stamp: Some(stamp), reading, read_at: now, looked_at: now },
+            // Not kept as a reading of this stamp: the next look reads again.
+            Err(error) => failed(error),
+        }
+    }
 }
 
 impl CertificateSource for FileCertificate {
     fn current(&self) -> CertificateReading {
-        let mut cached = self.cached.lock().unwrap_or_else(PoisonError::into_inner);
-        let stamp = match fs::metadata(&self.path) {
-            Ok(metadata) => {
-                FileStamp { modified: metadata.modified().ok(), length: metadata.len() }
+        let previous = {
+            let latest = self.latest.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some(look) = latest.as_ref()
+                && look.looked_at.elapsed() < self.recheck_every
+            {
+                return look.reading.clone();
             }
-            Err(error) => {
-                *cached = None;
-                return if error.kind() == io::ErrorKind::NotFound && !self.named {
-                    CertificateReading::Absent
-                } else {
-                    CertificateReading::Unusable(
-                        CertificateError::Io { path: self.path.clone(), error }.to_string(),
-                    )
-                };
+            latest.clone()
+        };
+        let _turn = match self.looking.try_lock() {
+            Ok(turn) => turn,
+            Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
+            // Another request is looking: it may be stalled in the system, and this one
+            // does not wait for it.
+            Err(TryLockError::WouldBlock) => {
+                return previous.map_or_else(
+                    || CertificateReading::Unusable("the file is being looked at".to_owned()),
+                    |look| look.reading,
+                );
             }
         };
-        if let Some((read_at, reading)) = cached.as_ref()
-            && *read_at == stamp
-        {
-            return reading.clone();
-        }
-        let reading = match self.read() {
-            Ok(reading) => reading,
-            Err(error) => {
-                // Not kept: a read that failed is tried again on the next request.
-                *cached = None;
-                return CertificateReading::Unusable(error.to_string());
-            }
-        };
-        *cached = Some((stamp, reading.clone()));
+        let look = self.look(previous.as_ref());
+        let reading = look.reading.clone();
+        *self.latest.lock().unwrap_or_else(PoisonError::into_inner) = Some(look);
         reading
     }
 }
@@ -762,7 +856,9 @@ mod tests {
         let directory = Directory::new("missing");
         let key = directory.0.join("id_ed25519");
 
-        let beside = FileCertificate::beside(&key, subject_blob()).current();
+        let beside = FileCertificate::beside(&key, subject_blob())
+            .with_timing(Duration::ZERO, MAX_READING_AGE)
+            .current();
         let named =
             FileCertificate::named(directory.0.join("gone-cert.pub"), subject_blob()).current();
 
@@ -778,7 +874,8 @@ mod tests {
         let directory = Directory::new("renew");
         let key = directory.0.join("id_ed25519");
         let file = directory.0.join("id_ed25519-cert.pub");
-        let source = FileCertificate::beside(&key, subject_blob());
+        let source = FileCertificate::beside(&key, subject_blob())
+            .with_timing(Duration::ZERO, MAX_READING_AGE);
         let first = CertificateSpec { serial: 1, ..CertificateSpec::default() };
         fs::write(&file, certificate_line(&subject(), &first)).unwrap();
         let before = fs::metadata(&file).unwrap().modified().unwrap();
@@ -817,7 +914,8 @@ mod tests {
     fn a_removed_file_stops_the_certificate_and_a_restored_one_brings_it_back() {
         let directory = Directory::new("remove");
         let file = directory.0.join("id_ed25519-cert.pub");
-        let source = FileCertificate::beside(&directory.0.join("id_ed25519"), subject_blob());
+        let source = FileCertificate::beside(&directory.0.join("id_ed25519"), subject_blob())
+            .with_timing(Duration::ZERO, MAX_READING_AGE);
         fs::write(&file, certificate_line(&subject(), &CertificateSpec::default())).unwrap();
         assert_eq!(found_serial(&source.current()), 7, "(present)");
 
@@ -872,6 +970,102 @@ mod tests {
         let reading = FileCertificate::named(file, subject_blob()).current();
 
         assert_eq!(found_serial(&reading), 7);
+    }
+
+    /// A certificate line for `serial`; all of them have the same length.
+    fn line_for_serial(serial: u64) -> String {
+        certificate_line(&subject(), &CertificateSpec { serial, ..CertificateSpec::default() })
+    }
+
+    #[test]
+    fn a_file_replaced_by_a_rename_with_the_same_size_and_time_is_read_again() {
+        let directory = Directory::new("rename");
+        let file = directory.0.join("id_ed25519-cert.pub");
+        let source = FileCertificate::beside(&directory.0.join("id_ed25519"), subject_blob())
+            .with_timing(Duration::ZERO, MAX_READING_AGE);
+        fs::write(&file, line_for_serial(1)).unwrap();
+        let modified = fs::metadata(&file).unwrap().modified().unwrap();
+        assert_eq!(found_serial(&source.current()), 1, "(first read)");
+
+        // The renewed file is written elsewhere, given the time of the old one and moved
+        // over it, as a tool that keeps times does: the path, size and time all match.
+        let renewed = directory.0.join("renewed");
+        fs::write(&renewed, line_for_serial(2)).unwrap();
+        fs::File::options().write(true).open(&renewed).unwrap().set_modified(modified).unwrap();
+        fs::rename(&renewed, &file).unwrap();
+        let stamp = fs::metadata(&file).unwrap();
+        assert_eq!(
+            (stamp.len(), stamp.modified().unwrap()),
+            (line_for_serial(1).len() as u64, modified),
+            "(the replacement has the old size and time)"
+        );
+
+        assert_eq!(found_serial(&source.current()), 2, "(renamed over, same size and time)");
+    }
+
+    #[test]
+    fn a_reading_older_than_the_limit_is_read_again_whatever_the_stamp_says() {
+        let directory = Directory::new("age");
+        let file = directory.0.join("id_ed25519-cert.pub");
+        let aged = FileCertificate::beside(&directory.0.join("id_ed25519"), subject_blob())
+            .with_timing(Duration::ZERO, Duration::ZERO);
+        let fresh = FileCertificate::beside(&directory.0.join("id_ed25519"), subject_blob())
+            .with_timing(Duration::ZERO, MAX_READING_AGE);
+        fs::write(&file, line_for_serial(1)).unwrap();
+        let modified = fs::metadata(&file).unwrap().modified().unwrap();
+        assert_eq!(found_serial(&aged.current()), 1);
+        assert_eq!(found_serial(&fresh.current()), 1);
+
+        // Rewritten in place with the same size and time, which only the age can notice.
+        fs::write(&file, line_for_serial(2)).unwrap();
+        fs::File::options().write(true).open(&file).unwrap().set_modified(modified).unwrap();
+
+        assert_eq!(found_serial(&aged.current()), 2, "(reading past its age)");
+        assert_eq!(found_serial(&fresh.current()), 1, "(reading within its age)");
+    }
+
+    #[test]
+    fn the_file_is_not_looked_at_again_within_the_recheck_interval() {
+        let directory = Directory::new("interval");
+        let file = directory.0.join("id_ed25519-cert.pub");
+        let source = FileCertificate::beside(&directory.0.join("id_ed25519"), subject_blob());
+        fs::write(&file, line_for_serial(1)).unwrap();
+        assert_eq!(found_serial(&source.current()), 1, "(first read)");
+
+        // A new size and a removal are both unseen until the interval has passed.
+        fs::write(&file, format!("{} \n", line_for_serial(2))).unwrap();
+        assert_eq!(found_serial(&source.current()), 1, "(changed within the interval)");
+        fs::remove_file(&file).unwrap();
+        assert_eq!(found_serial(&source.current()), 1, "(removed within the interval)");
+        assert!(
+            RECHECK_INTERVAL <= Duration::from_secs(2),
+            "(recheck interval): expected a renewal to show within 2 s | received: {RECHECK_INTERVAL:?}"
+        );
+    }
+
+    #[test]
+    fn a_request_that_finds_another_looking_gets_the_previous_reading_and_does_not_wait() {
+        let directory = Directory::new("busy");
+        let file = directory.0.join("id_ed25519-cert.pub");
+        let source = FileCertificate::beside(&directory.0.join("id_ed25519"), subject_blob())
+            .with_timing(Duration::ZERO, MAX_READING_AGE);
+        fs::write(&file, line_for_serial(1)).unwrap();
+
+        // Stands in for a request stalled in the file system.
+        let stalled = source.looking.lock().unwrap();
+        let unseen = source.current();
+        drop(stalled);
+        assert!(
+            matches!(&unseen, CertificateReading::Unusable(reason) if reason.contains("being looked at")),
+            "(nothing read yet while another looks): expected Unusable | received: {unseen:?}"
+        );
+
+        assert_eq!(found_serial(&source.current()), 1, "(first read)");
+        fs::write(&file, format!("{} \n", line_for_serial(2))).unwrap();
+        let stalled = source.looking.lock().unwrap();
+        assert_eq!(found_serial(&source.current()), 1, "(previous reading while another looks)");
+        drop(stalled);
+        assert_eq!(found_serial(&source.current()), 2, "(after the other finished)");
     }
 
     #[test]

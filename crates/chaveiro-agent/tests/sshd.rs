@@ -44,6 +44,7 @@ use chaveiro_platform::paths::{Endpoint, Paths};
 use chaveiro_prompt_proto as prompt;
 use chaveiro_proto::{Client, Request, Response};
 use chaveiro_ssh::agent::{Approver, AskOutcome};
+use chaveiro_ssh::certificate::RECHECK_INTERVAL;
 use chaveiro_ssh::key::PublicKeyInfo;
 
 /// The variable that turns the logins on.
@@ -978,6 +979,12 @@ fn a_key_without_a_certificate_is_not_let_in_by_the_authority() {
     );
 }
 
+/// The agent looks at a certificate file at most once per interval, so a change is seen by
+/// the first request after it.
+fn wait_for_the_agent_to_look_again() {
+    thread::sleep(RECHECK_INTERVAL + Duration::from_millis(300));
+}
+
 #[test]
 fn an_expired_certificate_is_reported_and_a_renewed_file_is_picked_up_without_a_reload() {
     let Some(openssh) = OpenSsh::requested() else { return };
@@ -1004,6 +1011,7 @@ fn an_expired_certificate_is_reported_and_a_renewed_file_is_picked_up_without_a_
 
     // The authority issues a new certificate over the same file. No reload, no restart.
     setup.issue(&openssh, 2, "-5m:+1h");
+    wait_for_the_agent_to_look_again();
     let renewed = setup.log_in(&openssh);
     assert_logged_in("login after the renewal", &renewed, &setup);
     let signed = setup.sandbox.signature_record();
@@ -1020,6 +1028,7 @@ fn an_expired_certificate_is_reported_and_a_renewed_file_is_picked_up_without_a_
 
     // Removing the file takes the certificate away again.
     fs::remove_file(setup.certificate_file()).unwrap();
+    wait_for_the_agent_to_look_again();
     let removed = setup.log_in(&openssh);
     assert_turned_away("certificate removed", &removed, &setup.sshd);
 }

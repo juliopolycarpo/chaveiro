@@ -6,8 +6,39 @@
 //! replaced, as a copy that keeps times does. The file's identity differs: a device and an
 //! inode on Unix, a volume serial number and a file index on Windows.
 
-use std::fs::File;
+use std::fs::{File, Metadata};
 use std::io;
+use std::time::SystemTime;
+
+/// What an open file looked like at one moment: what changes when another program writes
+/// it, and that a look at the handle gives without reading the content. The identity
+/// catches a file replaced by a rename that has the size and the modification time of the
+/// old one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FileStamp {
+    modified: Option<SystemTime>,
+    length: u64,
+    identity: Option<FileIdentity>,
+}
+
+impl FileStamp {
+    /// The stamp of `file`, whose metadata is `metadata`. A system that cannot say when
+    /// the file changed, or which file it is, leaves that part out of the comparison.
+    #[must_use]
+    pub fn of(file: &File, metadata: &Metadata) -> Self {
+        Self {
+            modified: metadata.modified().ok(),
+            length: metadata.len(),
+            identity: identity_of(file).ok(),
+        }
+    }
+
+    /// The file's size in bytes.
+    #[must_use]
+    pub const fn length(&self) -> u64 {
+        self.length
+    }
+}
 
 /// What names a file on its volume. Two open files with the same identity are the same
 /// file; after a replacement by rename the path has a different one.
@@ -81,7 +112,40 @@ mod imp {
 mod tests {
     use std::fs;
 
-    use super::identity_of;
+    use super::{FileStamp, identity_of};
+
+    #[test]
+    fn a_stamp_changes_with_the_content_and_with_a_replacement_of_the_same_size() {
+        let directory =
+            std::env::temp_dir().join(format!("chaveiro-test-file-stamp-{}", std::process::id()));
+        fs::create_dir_all(&directory).unwrap();
+        let target = directory.join("target");
+        let stamp = || {
+            let file = fs::File::open(&target).unwrap();
+            FileStamp::of(&file, &file.metadata().unwrap())
+        };
+        fs::write(&target, b"same size").unwrap();
+        let first = stamp();
+        assert_eq!(first, stamp(), "(stamp of one file twice): expected equal");
+        assert_eq!(first.length(), 9);
+
+        fs::write(&target, b"longer than before").unwrap();
+        let grown = stamp();
+        assert_ne!(first, grown, "(stamp after a write): expected another");
+
+        // A replacement that keeps the size and the time is still another file.
+        let replacement = directory.join("replacement");
+        fs::write(&replacement, b"longer than BEFORE").unwrap();
+        let times = fs::File::open(&target).unwrap().metadata().unwrap().modified().unwrap();
+        let held = fs::File::options().write(true).open(&replacement).unwrap();
+        held.set_modified(times).unwrap();
+        fs::rename(&replacement, &target).unwrap();
+        let replaced = stamp();
+        assert_eq!(replaced.length(), grown.length());
+        assert_ne!(grown, replaced, "(stamp after a rename over it): expected another");
+        drop(held);
+        fs::remove_dir_all(&directory).unwrap();
+    }
 
     #[test]
     fn a_file_has_one_identity_and_a_replacement_by_rename_another() {

@@ -1858,6 +1858,7 @@ fn a_long_certificate_takes_at_most_one_line_more_than_a_short_one() {
         key_id,
         principals,
         valid_before: Some(4_107_542_400),
+        client_presented: false,
     };
     let height = |request: &PromptRequest, limit: f32| {
         natural_height_of(&display, request, limit).unwrap_or_else(|error| panic!("{error}"))

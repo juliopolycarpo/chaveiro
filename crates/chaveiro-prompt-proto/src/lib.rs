@@ -464,6 +464,10 @@ pub struct LoginCertificate {
     /// not end.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub valid_before: Option<u64>,
+    /// The certificate came from the client and is not the one chaveiro serves for the
+    /// key, as with a `CertificateFile` of `ssh`. Left out when it is the served one.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub client_presented: bool,
 }
 
 /// The item types of an [`Action::SaveItem`].
@@ -1230,6 +1234,7 @@ mod tests {
                     key_id: "alice@example.com".into(),
                     principals: vec!["alice".into(), "deploy".into()],
                     valid_before: Some(1_796_652_000),
+                    client_presented: false,
                 }),
             },
             ..login_request()
@@ -1249,10 +1254,25 @@ mod tests {
             "(request without a certificate): expected no certificate field | received: {without}"
         );
         // A certificate for any user that never ends writes neither list nor date.
-        let open =
-            LoginCertificate { key_id: "ci".into(), principals: Vec::new(), valid_before: None };
+        let open = LoginCertificate {
+            key_id: "ci".into(),
+            principals: Vec::new(),
+            valid_before: None,
+            client_presented: false,
+        };
         assert_eq!(serde_json::to_string(&open).unwrap(), r#"{"key-id":"ci"}"#);
         assert_eq!(serde_json::from_str::<LoginCertificate>(r#"{"key-id":"ci"}"#).unwrap(), open);
+        // One the client brought says so, and only then.
+        let presented = LoginCertificate { client_presented: true, ..open };
+        assert_eq!(
+            serde_json::to_string(&presented).unwrap(),
+            r#"{"key-id":"ci","client-presented":true}"#
+        );
+        assert_eq!(
+            serde_json::from_str::<LoginCertificate>(r#"{"key-id":"ci","client-presented":true}"#)
+                .unwrap(),
+            presented
+        );
     }
 
     #[test]

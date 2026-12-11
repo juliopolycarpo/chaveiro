@@ -563,6 +563,7 @@ mod tests {
                 key_id: "alice@example.com".into(),
                 principals: vec!["alice".into()],
                 valid_before: None,
+                client_presented: false,
             }),
         };
         let program = || {

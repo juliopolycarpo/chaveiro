@@ -111,6 +111,16 @@ pub struct AuditCertificate {
     pub serial: u64,
     /// `SHA256:...` fingerprint of the authority's public key.
     pub authority: String,
+    /// Whether this is the certificate the agent serves for the key. False for one the
+    /// client brought itself, such as a `CertificateFile` of `ssh`: the agent signed with
+    /// the key, and the certificate is only what the client says it is for.
+    #[serde(default = "configured_by_default")]
+    pub configured: bool,
+}
+
+/// A record without the field is from a time when only a served certificate could be named.
+const fn configured_by_default() -> bool {
+    true
 }
 
 /// One audit record. The sink that writes it adds the timestamp.
@@ -314,13 +324,14 @@ mod tests {
                 key_id: "alice@example.com".into(),
                 serial: 42,
                 authority: "SHA256:ca".into(),
+                configured: true,
             }),
             ..AuditEvent::new(AuditAction::Sign, AuditOutcome::Allowed)
         };
         let json = serde_json::to_string(&event).unwrap();
         assert_eq!(
             json,
-            r#"{"action":"sign","outcome":"allowed","subject":"work","certificate":{"key_id":"alice@example.com","serial":42,"authority":"SHA256:ca"}}"#
+            r#"{"action":"sign","outcome":"allowed","subject":"work","certificate":{"key_id":"alice@example.com","serial":42,"authority":"SHA256:ca","configured":true}}"#
         );
         assert_eq!(serde_json::from_str::<AuditEvent>(&json).unwrap(), event);
 

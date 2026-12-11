@@ -306,6 +306,13 @@ pub fn describe_for_home(request: &PromptRequest, home: Option<&str>) -> PromptV
     }
     if let Action::SshLogin { certificate: Some(certificate), .. } = &request.action {
         facts.push(certificate_fact(certificate, unix_now(), &SystemUtcOffsets));
+        if certificate.client_presented {
+            facts.push(Fact {
+                label: CERTIFICATE_SOURCE_LABEL,
+                value: "the client, not chaveiro".to_owned(),
+                caution: true,
+            });
+        }
     }
     if let Action::SshLogin { host: None, host_key_fingerprint: Some(fingerprint), .. } =
         &request.action
@@ -847,6 +854,9 @@ const MAX_CERTIFICATE_COLUMNS: usize = 56;
 
 const CERTIFICATE_LABEL: &str = "Certificate";
 
+/// Says who set up a certificate that is not the one chaveiro serves for the key.
+const CERTIFICATE_SOURCE_LABEL: &str = "Set up by";
+
 fn unix_now() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |elapsed| elapsed.as_secs())
 }
@@ -874,7 +884,8 @@ fn certificate_fact(certificate: &LoginCertificate, now: u64, offsets: &dyn UtcO
     Fact {
         label: CERTIFICATE_LABEL,
         value: certificate_line(&key_id, &principals, &until),
-        caution: false,
+        // A certificate the client brought is whatever the client says it is.
+        caution: certificate.client_presented,
     }
 }
 
@@ -2909,7 +2920,58 @@ mod tests {
             key_id: key_id.into(),
             principals: principals.iter().map(|principal| (*principal).into()).collect(),
             valid_before,
+            client_presented: false,
         }
+    }
+
+    #[test]
+    fn a_certificate_the_client_presented_is_marked_as_the_clients_and_not_chaveiros() {
+        let presented = LoginCertificate {
+            client_presented: true,
+            ..certificate("alice@example.com", &["alice"], None)
+        };
+        let mut request = login_request();
+        request.action = Action::SshLogin {
+            user: "deploy".into(),
+            host: None,
+            host_key_fingerprint: None,
+            certificate: Some(presented.clone()),
+        };
+
+        let view = describe(&request);
+
+        let facts: Vec<(&str, &str, bool)> = view
+            .facts
+            .iter()
+            .filter(|fact| fact.label == "Certificate" || fact.label == "Set up by")
+            .map(|fact| (fact.label, fact.value.as_str(), fact.caution))
+            .collect();
+        assert_eq!(
+            facts,
+            [
+                ("Certificate", "alice@example.com · alice · no expiry", true),
+                ("Set up by", "the client, not chaveiro", true),
+            ],
+            "(facts of a client-presented certificate)"
+        );
+        // The one chaveiro serves has neither the mark nor the second line.
+        let mut served = request.clone();
+        served.action = Action::SshLogin {
+            user: "deploy".into(),
+            host: None,
+            host_key_fingerprint: None,
+            certificate: Some(LoginCertificate { client_presented: false, ..presented }),
+        };
+        let served = describe(&served);
+        assert!(
+            served
+                .facts
+                .iter()
+                .all(|fact| fact.label != "Set up by"
+                    && (fact.label != "Certificate" || !fact.caution)),
+            "(facts of a served certificate): expected no caution | received: {:?}",
+            served.facts
+        );
     }
 
     #[test]

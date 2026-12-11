@@ -939,11 +939,22 @@ impl Agent {
         };
         event.subject = Some(entry.name.clone());
         event.subject_id = Some(entry.public.fingerprint.clone());
+        // The certificate is whatever the client put in the request or the data. It is the
+        // one chaveiro serves when it is the one the key's source holds; any other is the
+        // client's own (`CertificateFile` of `ssh`), which is not refused, since the
+        // signature is the key's either way, but is not shown as chaveiro's.
+        let configured = certificate.as_ref().is_none_or(|presented| {
+            matches!(
+                entry.certificate.as_ref().map(|source| source.current()),
+                Some(CertificateReading::Found(served)) if served.blob == presented.blob
+            )
+        });
         if let Some(certificate) = &certificate {
             event.certificate = Some(AuditCertificate {
                 key_id: certificate.key_id.clone(),
                 serial: certificate.serial,
                 authority: certificate.authority.clone(),
+                configured,
             });
             // Never offered outside its window, and not signed for outside it either: the
             // server would refuse the login, and the dialog would ask about one that cannot
@@ -980,7 +991,7 @@ impl Agent {
         let described = self.describe(
             &classified,
             context.requester.distribution.as_deref(),
-            certificate.as_ref(),
+            certificate.as_ref().map(|certificate| (certificate, configured)),
         );
         event.purpose = Some(described.purpose_label.clone());
         event.host.clone_from(&described.host_label);
@@ -1241,12 +1252,13 @@ impl Agent {
     }
 
     /// `distribution` is the WSL distribution the requester named, if any. `certificate` is
-    /// the one a login presents, shown in its dialog.
+    /// the one a login presents, shown in its dialog, and whether it is the one served for
+    /// the key.
     fn describe(
         &self,
         classified: &Classified,
         distribution: Option<&str>,
-        certificate: Option<&UserCertificate>,
+        certificate: Option<(&UserCertificate, bool)>,
     ) -> Described {
         let label = |host: &HostKey, names: &[String]| {
             names.first().cloned().unwrap_or_else(|| host.fingerprint.clone())
@@ -1310,11 +1322,14 @@ impl Agent {
                         user: user.clone(),
                         host: names.first().cloned(),
                         host_key_fingerprint: host.as_ref().map(|host| host.fingerprint.clone()),
-                        certificate: certificate.map(|certificate| proto::LoginCertificate {
-                            key_id: certificate.key_id.clone(),
-                            principals: certificate.principals.clone(),
-                            valid_before: (certificate.valid_before != u64::MAX)
-                                .then_some(certificate.valid_before),
+                        certificate: certificate.map(|(certificate, configured)| {
+                            proto::LoginCertificate {
+                                key_id: certificate.key_id.clone(),
+                                principals: certificate.principals.clone(),
+                                valid_before: (certificate.valid_before != u64::MAX)
+                                    .then_some(certificate.valid_before),
+                                client_presented: !configured,
+                            }
                         }),
                     },
                     format!("login {user}"),

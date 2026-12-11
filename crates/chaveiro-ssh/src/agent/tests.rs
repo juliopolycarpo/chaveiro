@@ -3714,6 +3714,7 @@ fn signing_with_a_certificate_signs_with_its_key_and_the_dialog_and_audit_name_i
             key_id: "alice laptop".into(),
             principals: vec!["alice".into(), "deploy".into()],
             valid_before: Some(START_OF_TESTS + 3_600),
+            client_presented: false,
         }),
         "(certificate in the dialog)"
     );
@@ -3730,6 +3731,7 @@ fn signing_with_a_certificate_signs_with_its_key_and_the_dialog_and_audit_name_i
             key_id: "alice laptop".into(),
             serial: 42,
             authority: certificate.authority.clone(),
+            configured: true,
         }),
         "(audit certificate)"
     );
@@ -3794,6 +3796,83 @@ fn a_request_for_one_key_whose_data_names_the_certificate_of_another_is_a_key_mi
 
     assert_eq!(harness.audit.last().reason.as_deref(), Some("key-mismatch"));
     assert!(harness.approver.requests().is_empty(), "(dialogs): expected none");
+}
+
+#[test]
+fn a_certificate_the_client_brings_is_signed_for_and_shown_as_the_clients_own() {
+    // `CertificateFile` of `ssh`: the agent serves another certificate, or none, and the
+    // client presents one of its own for the same key. The signature is the key's either
+    // way, so it is not refused, but nothing calls it chaveiro's.
+    let brought = user_certificate(
+        "id_ed25519",
+        &CertificateSpec { key_id: "brought".into(), serial: 9, ..an_hour_around_the_start() },
+    );
+    let served = user_certificate(
+        "id_ed25519",
+        &CertificateSpec { key_id: "served".into(), serial: 8, ..an_hour_around_the_start() },
+    );
+    let data =
+        login_data_with(b"session-1", "deploy", "ssh-ed25519-cert-v01@openssh.com", &brought.blob);
+    for (what, source) in [
+        ("another certificate served", ScriptedCertificate::holding(&served)),
+        ("no certificate served", ScriptedCertificate::holding_reading(CertificateReading::Absent)),
+    ] {
+        let harness = Harness::with_certificate(
+            "id_ed25519",
+            policy(Gate::Confirm, Retention::Session),
+            &source,
+        );
+        harness.approver.answer(Answer::secret(PASSPHRASE));
+
+        let reply = call(&mut ssh_connection(&harness), sign_request(&ed25519(), &data, 0));
+
+        assert_signed(&reply, &ed25519(), &data);
+        let request = &harness.approver.requests()[0];
+        assert!(
+            matches!(&request.action, proto::Action::SshLogin { certificate: Some(shown), .. } if shown.client_presented && shown.key_id == "brought"),
+            "({what}, dialog): expected the certificate marked as client-presented | received: {:?}",
+            request.action
+        );
+        let recorded = harness.audit.last().certificate;
+        assert_eq!(
+            recorded.map(|certificate| (certificate.serial, certificate.configured)),
+            Some((9, false)),
+            "({what}, audit): expected serial 9 and not configured"
+        );
+    }
+}
+
+#[test]
+fn a_certificate_the_agent_serves_is_not_marked_as_client_presented() {
+    let certificate = user_certificate("id_ed25519", &an_hour_around_the_start());
+    let source = ScriptedCertificate::holding(&certificate);
+    let harness =
+        Harness::with_certificate("id_ed25519", policy(Gate::Confirm, Retention::Session), &source);
+    let data = login_data_with(
+        b"session-1",
+        "deploy",
+        "ssh-ed25519-cert-v01@openssh.com",
+        &certificate.blob,
+    );
+    harness.approver.answer(Answer::secret(PASSPHRASE));
+
+    assert_signed(
+        &call(&mut ssh_connection(&harness), sign_request(&ed25519(), &data, 0)),
+        &ed25519(),
+        &data,
+    );
+
+    let request = &harness.approver.requests()[0];
+    assert!(
+        matches!(&request.action, proto::Action::SshLogin { certificate: Some(shown), .. } if !shown.client_presented),
+        "(dialog): expected a served certificate | received: {:?}",
+        request.action
+    );
+    assert_eq!(
+        harness.audit.last().certificate.map(|certificate| certificate.configured),
+        Some(true),
+        "(audit configured)"
+    );
 }
 
 #[test]

@@ -463,9 +463,15 @@ fn a_master_password_change_invalidates_the_envelope() {
     let provider = FakeQuickUnlockProvider::new();
     let mut account = harness.logged_in();
     account.enable_quick_unlock(PASSWORD, &provider, &context()).unwrap();
-    harness.remote.borrow_mut().set_iterations(600_000);
+    harness.remote.borrow_mut().set_iterations(STRONGER_ITERATIONS);
     harness.server.expect(Method::Get, SYNC, 200, &harness.remote().sync());
-    assert_eq!(account.sync().unwrap().warnings, [AccountWarning::KdfChanged]);
+    assert_eq!(
+        account.sync().unwrap().warnings,
+        [
+            AccountWarning::KdfBelowRecommended { iterations: STRONGER_ITERATIONS },
+            AccountWarning::KdfChanged,
+        ]
+    );
     account.lock();
     let error = quick_error(account.quick_unlock(&provider, &limits(), &context()).unwrap_err());
     assert!(

@@ -149,6 +149,10 @@ fn kdf_wire(kdf: Kdf) -> (u8, u32, Option<u32>, Option<u32>) {
     }
 }
 
+/// PBKDF2 iterations above the test account's 5,000, for tests that only need settings
+/// stronger than those. The recommended 600,000 took seconds to derive in each test.
+const STRONGER_ITERATIONS: u32 = 10_000;
+
 /// What a first login of the test account passes. Its PBKDF2 count is below the
 /// recommended one to keep tests fast, which a first login refuses unless accepted; with
 /// no settings known on the device, accepting changes nothing else.
@@ -472,13 +476,23 @@ fn a_security_stamp_change_ends_the_session_and_locks() {
 fn a_kdf_change_is_reported_and_the_next_offline_unlock_uses_it() {
     let harness = Harness::new("kdf");
     let mut account = harness.logged_in();
-    harness.remote.borrow_mut().set_iterations(600_000);
+    harness.remote.borrow_mut().set_iterations(STRONGER_ITERATIONS);
     harness.server.expect(Method::Get, SYNC, 200, &harness.remote().sync());
     let report = account.sync().unwrap();
-    assert_eq!(report.warnings, [AccountWarning::KdfChanged]);
+    assert_eq!(
+        report.warnings,
+        [
+            AccountWarning::KdfBelowRecommended { iterations: STRONGER_ITERATIONS },
+            AccountWarning::KdfChanged,
+        ]
+    );
     account.lock();
+    // Unlocked with the new settings: the change is not reported again.
     let report = account.unlock(PASSWORD).unwrap();
-    assert!(report.warnings.is_empty(), "{:?}", report.warnings);
+    assert_eq!(
+        report.warnings,
+        [AccountWarning::KdfBelowRecommended { iterations: STRONGER_ITERATIONS }]
+    );
     assert_eq!(account.status(), unlocked(false));
 }
 
@@ -560,7 +574,7 @@ fn a_known_account_that_keeps_its_weak_kdf_logs_in_again_with_a_warning() {
 fn a_weaker_prelogin_kdf_than_the_cached_one_is_refused_before_the_hash_is_sent() {
     let harness = Harness::new("kdf-downgrade");
     let mut account = harness.logged_in();
-    harness.remote.borrow_mut().set_iterations(600_000);
+    harness.remote.borrow_mut().set_iterations(STRONGER_ITERATIONS);
     harness.server.expect(Method::Get, SYNC, 200, &harness.remote().sync());
     account.sync().unwrap();
     let sent_before = harness.server.requests().len();
@@ -571,7 +585,7 @@ fn a_weaker_prelogin_kdf_than_the_cached_one_is_refused_before_the_hash_is_sent(
     assert_eq!(
         error,
         AccountError::KdfDowngrade {
-            known: Kdf::Pbkdf2 { iterations: 600_000 },
+            known: Kdf::Pbkdf2 { iterations: STRONGER_ITERATIONS },
             offered: Kdf::Pbkdf2 { iterations: 5000 },
             salt_changed: false,
             in_sync: false,
@@ -579,7 +593,7 @@ fn a_weaker_prelogin_kdf_than_the_cached_one_is_refused_before_the_hash_is_sent(
     );
     assert_eq!(
         error.to_string(),
-        "(server KDF): expected PBKDF2-SHA256 with 600000 iterations or stronger, with the \
+        "(server KDF): expected PBKDF2-SHA256 with 10000 iterations or stronger, with the \
          cached salt | received: PBKDF2-SHA256 with 5000 iterations; refused, accept the \
          change only if the account's KDF was changed on purpose"
     );
@@ -627,11 +641,17 @@ fn another_salt_is_refused_unless_the_change_is_accepted() {
 fn a_stronger_kdf_at_login_is_accepted_and_reported() {
     let harness = Harness::new("kdf-upgrade");
     let mut account = harness.logged_in();
-    harness.remote.borrow_mut().set_iterations(600_000);
+    harness.remote.borrow_mut().set_iterations(STRONGER_ITERATIONS);
     harness.script_password_login("access-2");
     let report =
         account.login_with_password(EMAIL, PASSWORD, None, KdfChange::RefuseWeaker).unwrap();
-    assert_eq!(report.warnings, [AccountWarning::KdfChanged]);
+    assert_eq!(
+        report.warnings,
+        [
+            AccountWarning::KdfBelowRecommended { iterations: STRONGER_ITERATIONS },
+            AccountWarning::KdfChanged,
+        ]
+    );
 }
 
 /// Regression: when prelogin and sync named different KDFs, the client re-derived with the
@@ -639,7 +659,7 @@ fn a_stronger_kdf_at_login_is_accepted_and_reported() {
 #[test]
 fn a_sync_kdf_other_than_the_prelogin_one_fails_the_login() {
     let harness = Harness::new("kdf-two-answers");
-    harness.remote.borrow_mut().set_iterations(600_000);
+    harness.remote.borrow_mut().set_iterations(STRONGER_ITERATIONS);
     harness
         .server
         .expect(Method::Post, PRELOGIN, 200, &prelogin_answer(5000, None))
@@ -650,7 +670,7 @@ fn a_sync_kdf_other_than_the_prelogin_one_fails_the_login() {
     assert_eq!(
         error.to_string(),
         "(sync KDF): expected the KDF and salt prelogin offered (PBKDF2-SHA256 with 5000 \
-         iterations) | received: PBKDF2-SHA256 with 600000 iterations; the server gave two \
+         iterations) | received: PBKDF2-SHA256 with 10000 iterations; the server gave two \
          different answers"
     );
     assert_eq!(account.status(), AccountStatus::LoggedOut { reason: None });
@@ -659,7 +679,7 @@ fn a_sync_kdf_other_than_the_prelogin_one_fails_the_login() {
 #[test]
 fn a_sync_with_a_weaker_kdf_is_refused_and_leaves_the_cache() {
     let harness = Harness::new("kdf-sync-downgrade");
-    harness.remote.borrow_mut().set_iterations(600_000);
+    harness.remote.borrow_mut().set_iterations(STRONGER_ITERATIONS);
     let mut account = harness.logged_in();
     harness.remote.borrow_mut().set_iterations(5000);
     harness.server.expect(Method::Get, SYNC, 200, &harness.remote().sync());
@@ -667,14 +687,14 @@ fn a_sync_with_a_weaker_kdf_is_refused_and_leaves_the_cache() {
     assert_eq!(
         error,
         AccountError::KdfDowngrade {
-            known: Kdf::Pbkdf2 { iterations: 600_000 },
+            known: Kdf::Pbkdf2 { iterations: STRONGER_ITERATIONS },
             offered: Kdf::Pbkdf2 { iterations: 5000 },
             salt_changed: false,
             in_sync: true,
         }
     );
     let index = CacheDir::open(&harness.dir.0).unwrap().load().unwrap().0;
-    assert_eq!(index.kdf.iterations, 600_000);
+    assert_eq!(index.kdf.iterations, STRONGER_ITERATIONS);
 }
 
 /// Regression: a sync refused a weaker KDF with a message that said to accept the change,
@@ -682,14 +702,14 @@ fn a_sync_with_a_weaker_kdf_is_refused_and_leaves_the_cache() {
 #[test]
 fn a_sync_kdf_downgrade_asks_for_a_new_login() {
     let harness = Harness::new("kdf-sync-login");
-    harness.remote.borrow_mut().set_iterations(600_000);
+    harness.remote.borrow_mut().set_iterations(STRONGER_ITERATIONS);
     let mut account = harness.logged_in();
     harness.remote.borrow_mut().set_iterations(5000);
     harness.server.expect(Method::Get, SYNC, 200, &harness.remote().sync());
     let error = account.sync().unwrap_err();
     assert_eq!(
         error.to_string(),
-        "(server KDF): expected PBKDF2-SHA256 with 600000 iterations or stronger, with the \
+        "(server KDF): expected PBKDF2-SHA256 with 10000 iterations or stronger, with the \
          cached salt | received: PBKDF2-SHA256 with 5000 iterations; refused, log in again to \
          accept it only if the account's KDF was changed on purpose"
     );
@@ -879,7 +899,7 @@ fn check_security_state_refuses_an_older_state_and_none_once_one_was_verified() 
 #[test]
 fn another_kdf_algorithm_at_login_is_refused_unless_the_change_is_accepted() {
     let harness = Harness::new("kdf-algorithm-login");
-    harness.remote.borrow_mut().set_iterations(600_000);
+    harness.remote.borrow_mut().set_iterations(STRONGER_ITERATIONS);
     let mut account = harness.logged_in();
     let sent_before = harness.server.requests().len();
     harness.server.expect(Method::Post, PRELOGIN, 200, &prelogin_answer_for(ARGON2ID, None));
@@ -888,14 +908,14 @@ fn another_kdf_algorithm_at_login_is_refused_unless_the_change_is_accepted() {
     assert_eq!(
         error,
         AccountError::KdfAlgorithmChanged {
-            known: Kdf::Pbkdf2 { iterations: 600_000 },
+            known: Kdf::Pbkdf2 { iterations: STRONGER_ITERATIONS },
             offered: ARGON2ID,
             in_sync: false,
         }
     );
     assert_eq!(
         error.to_string(),
-        "(server KDF algorithm): expected PBKDF2-SHA256 with 600000 iterations | received: \
+        "(server KDF algorithm): expected PBKDF2-SHA256 with 10000 iterations | received: \
          Argon2id with 2 iterations, 16 MiB and parallelism 1; refused, another algorithm is \
          not comparable; retry the login accepting any KDF change to accept it, only if the \
          account's KDF was changed on purpose"
@@ -914,7 +934,7 @@ fn another_kdf_algorithm_at_login_is_refused_unless_the_change_is_accepted() {
 #[test]
 fn another_kdf_algorithm_in_a_sync_is_refused_and_requires_a_login() {
     let harness = Harness::new("kdf-algorithm-sync");
-    harness.remote.borrow_mut().set_iterations(600_000);
+    harness.remote.borrow_mut().set_iterations(STRONGER_ITERATIONS);
     let mut account = harness.logged_in();
     harness.remote.borrow_mut().set_kdf(ARGON2ID);
     harness.server.expect(Method::Get, SYNC, 200, &harness.remote().sync());
@@ -922,7 +942,7 @@ fn another_kdf_algorithm_in_a_sync_is_refused_and_requires_a_login() {
     assert_eq!(
         error,
         AccountError::KdfAlgorithmChanged {
-            known: Kdf::Pbkdf2 { iterations: 600_000 },
+            known: Kdf::Pbkdf2 { iterations: STRONGER_ITERATIONS },
             offered: ARGON2ID,
             in_sync: true,
         }
@@ -930,7 +950,7 @@ fn another_kdf_algorithm_in_a_sync_is_refused_and_requires_a_login() {
     assert!(error.to_string().contains("; log in again to accept it, only if"), "{error}");
     assert_eq!(account.status(), unlocked(true));
     let index = CacheDir::open(&harness.dir.0).unwrap().load().unwrap().0;
-    assert_eq!(index.kdf.to_kdf().unwrap(), Kdf::Pbkdf2 { iterations: 600_000 });
+    assert_eq!(index.kdf.to_kdf().unwrap(), Kdf::Pbkdf2 { iterations: STRONGER_ITERATIONS });
 }
 
 /// Regression: a sync could rename the cached email under the same security stamp; the
@@ -939,7 +959,7 @@ fn another_kdf_algorithm_in_a_sync_is_refused_and_requires_a_login() {
 #[test]
 fn a_sync_with_another_email_is_refused_and_the_downgrade_check_still_applies() {
     let harness = Harness::new("sync-email");
-    harness.remote.borrow_mut().set_iterations(600_000);
+    harness.remote.borrow_mut().set_iterations(STRONGER_ITERATIONS);
     let mut account = harness.logged_in();
     harness.remote.borrow_mut().profile_email = "mallory@example.com".into();
     harness.server.expect(Method::Get, SYNC, 200, &harness.remote().sync());
@@ -978,7 +998,7 @@ fn a_sync_email_differing_only_in_case_and_blanks_is_the_same_email() {
 #[test]
 fn an_api_key_login_refuses_a_weaker_sync_kdf_than_the_cached_one() {
     let harness = Harness::new("apikey-kdf-downgrade");
-    harness.remote.borrow_mut().set_iterations(600_000);
+    harness.remote.borrow_mut().set_iterations(STRONGER_ITERATIONS);
     let mut account = harness.logged_in();
     harness.remote.borrow_mut().set_iterations(5000);
     harness.server.expect(Method::Post, TOKEN, 200, &tokens("access-2", None)).expect(
@@ -992,14 +1012,14 @@ fn an_api_key_login_refuses_a_weaker_sync_kdf_than_the_cached_one() {
     assert_eq!(
         error,
         AccountError::KdfDowngrade {
-            known: Kdf::Pbkdf2 { iterations: 600_000 },
+            known: Kdf::Pbkdf2 { iterations: STRONGER_ITERATIONS },
             offered: Kdf::Pbkdf2 { iterations: 5000 },
             salt_changed: false,
             in_sync: false,
         }
     );
     let index = CacheDir::open(&harness.dir.0).unwrap().load().unwrap().0;
-    assert_eq!(index.kdf.iterations, 600_000, "the cache keeps the stronger KDF");
+    assert_eq!(index.kdf.iterations, STRONGER_ITERATIONS, "the cache keeps the stronger KDF");
 }
 
 /// Regression: the session was written into a fixed 4096-byte buffer; a larger session

@@ -479,11 +479,48 @@ A program running as you can still:
   synthetic input to other programs; the accessibility bus remains.
 - **Ask for the window.** Any client may send `open-window`. What starts is the program
   beside the agent. If that directory is writable by you, as `~/.cargo/bin` is, a program
-  running as you can put another `chaveiro-gui` there, and the agent will trust it as the
-  window. It could put another `chaveiro-prompt` there as well, which approves everything,
-  or another `chaveiro-agent`: the trust in the window adds nothing to what a writable
-  install directory already gives away. Install to a directory only an administrator can
-  write when this matters.
+  running as you can put another `chaveiro-gui` there before the agent starts, and the
+  agent will trust it as the window. It could put another `chaveiro-prompt` there as well,
+  which approves everything, or another `chaveiro-agent`: the trust in the window adds
+  nothing to what a writable install directory already gives away. Install to a directory
+  only an administrator can write when this matters. `chaveiro-agent --check` and
+  `chaveiro status` say when the directory, or one of the programs in it, is writable by
+  you; on Windows that is an access list that grants your account the right to write, and
+  on Linux and macOS the mode and owner, as the kernel applies them to the agent's own
+  process. See [Replacing a program after the start](#replacing-a-program-after-the-start)
+  for what the agent does about a swap after it has started.
+
+### Replacing a program after the start
+
+When the agent starts it records `chaveiro-prompt`, `chaveiro-gui` and the `prompter` the
+configuration names, if one: which file each is (device and inode, or volume and file
+index), its size, its modification time and its SHA-256. Before each launch it opens the
+file once and compares. A program that changed, that was not there at the start or that is
+gone is not started. The launch fails with the reason, the audit log gets an entry with
+the action `helper`, the outcome `refused` and the reason `helper-changed`, and `chaveiro
+status` lists a problem of the kind `helper` until the agent restarts. After an upgrade that replaces
+the programs, stop the agent and start the new one: it records them again.
+
+The content is hashed at every launch. The modification time is not trusted on its own:
+whoever can write a file can set it back.
+
+A configured `prompter` is checked the same way. It is your own choice of program, and the
+agent starts what you named without a second opinion about which program that is. What the
+check protects is the content at the path you chose: a prompter that something else
+replaced would approve whatever it was asked, so a swap is as harmful there as for
+`chaveiro-prompt`. The cost is that editing your own prompter while the agent runs needs a
+restart.
+
+On Linux the file that was compared is the file that runs: the agent opens it once and
+starts it with `execveat` on that descriptor, so a replacement of the path between the check
+and the start changes nothing. This does not cover a program that is written in place,
+without being replaced, between the hash and the start: the descriptor is the same file,
+which now has other content. A script (a file that begins with `#!`) cannot be started
+from a descriptor, since the kernel then looks for the interpreter by a path that no longer
+exists, so it is checked and then started by its path, with the gap that leaves. On Windows
+and macOS the program is checked and then started by its path, so a replacement in the
+short time between the two is not caught; a directory that only an administrator can write
+closes it, and the warnings above say when yours is not.
 - **Get in before the hardening**, on Linux. Between the `exec` of `chaveiro-gui` and its
   first lines, its process can be dumped and traced like any of yours: `exec` resets the
   flag `PR_SET_DUMPABLE` cleared in the agent, so the child does not inherit it. A program

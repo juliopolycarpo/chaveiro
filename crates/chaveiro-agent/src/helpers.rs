@@ -101,10 +101,7 @@ impl HelperGuard {
         files: Arc<dyn HelperFiles>,
         audit: Arc<dyn AuditSink>,
     ) -> Self {
-        let name = program.file_name().map_or_else(
-            || program.display().to_string(),
-            |name| name.to_string_lossy().into_owned(),
-        );
+        let name = file_name_of(&program);
         let baseline = match files.open(&program) {
             Ok(opened) => Some(opened.fingerprint),
             Err(error) => {
@@ -124,6 +121,12 @@ impl HelperGuard {
     #[must_use]
     pub fn name(&self) -> &str {
         &self.name
+    }
+
+    /// The program's path.
+    #[must_use]
+    pub fn program(&self) -> &Path {
+        &self.program
     }
 
     /// Opens the program for a launch, and checks it against the record.
@@ -216,6 +219,98 @@ impl HelperGuard {
     }
 }
 
+/// What the user's own programs can do to a file or a directory. The system asks its
+/// access check; a test gives the answers it needs.
+pub trait InstallAccess: Send + Sync {
+    /// Whether the user's programs can write `path`: change a file, or add and remove the
+    /// entries of a directory.
+    ///
+    /// # Errors
+    ///
+    /// Why the check could not be made, such as `NotFound` for a path that is not there.
+    fn can_write(&self, path: &Path) -> io::Result<bool>;
+}
+
+/// Asks the system's own access check.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct SystemInstallAccess;
+
+impl InstallAccess for SystemInstallAccess {
+    fn can_write(&self, path: &Path) -> io::Result<bool> {
+        chaveiro_platform::install_access::user_can_write(path)
+    }
+}
+
+/// A reason to doubt the install: what is writable by the user's own programs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InstallWarning {
+    /// What is writable: `install directory`, or the file name of a program.
+    pub subject: String,
+    /// Why it matters.
+    pub message: String,
+}
+
+impl From<InstallWarning> for Problem {
+    fn from(warning: InstallWarning) -> Self {
+        Self { kind: Some(ProblemKind::Helper), subject: warning.subject, message: warning.message }
+    }
+}
+
+/// The directories of `programs` and the programs themselves that the user's own programs
+/// can write. A program in a writable directory can be replaced whatever its own mode is,
+/// and a writable program can be rewritten in a directory that is not. A path that is not
+/// there, or that cannot be checked, is left out: a missing program is reported where it
+/// is started.
+#[must_use]
+pub fn install_warnings(access: &dyn InstallAccess, programs: &[PathBuf]) -> Vec<InstallWarning> {
+    let mut warnings = Vec::new();
+    let mut directories: Vec<&Path> = Vec::new();
+    for program in programs {
+        if let Some(directory) = program.parent()
+            && !directories.contains(&directory)
+        {
+            directories.push(directory);
+        }
+    }
+    for directory in directories {
+        if !access.can_write(directory).unwrap_or(false) {
+            continue;
+        }
+        let names: Vec<String> = programs
+            .iter()
+            .filter(|program| program.parent() == Some(directory))
+            .map(|program| file_name_of(program))
+            .collect();
+        warnings.push(InstallWarning {
+            subject: "install directory".to_owned(),
+            message: format!(
+                "{} can be written by your programs, so one of them can replace {}; install \
+                 to a directory only an administrator can write",
+                directory.display(),
+                names.join(" and ")
+            ),
+        });
+    }
+    for program in programs {
+        if access.can_write(program).unwrap_or(false) {
+            warnings.push(InstallWarning {
+                subject: file_name_of(program),
+                message: format!(
+                    "{} can be written by your programs, so one of them can change what it does",
+                    program.display()
+                ),
+            });
+        }
+    }
+    warnings
+}
+
+/// The file name of `path`, or all of it when it has none.
+fn file_name_of(path: &Path) -> String {
+    path.file_name()
+        .map_or_else(|| path.display().to_string(), |name| name.to_string_lossy().into_owned())
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use std::collections::HashMap;
@@ -224,12 +319,15 @@ pub(crate) mod tests {
     use super::*;
     use crate::test_support::TestDirectory;
 
+    /// What a fake path holds: its fingerprint, the stamp a look sees, and whether it is a
+    /// script; or the error that opening it gives.
+    type FakeProgram = Result<(HelperFingerprint, FileStamp, bool), io::ErrorKind>;
+
     /// A file system of named programs: each path has the fingerprint a test gave it, or
     /// the error a test chose. Nothing is read from disk.
     #[derive(Default)]
     pub(crate) struct FakeHelperFiles {
-        programs:
-            Mutex<HashMap<PathBuf, Result<(HelperFingerprint, FileStamp, bool), io::ErrorKind>>>,
+        programs: Mutex<HashMap<PathBuf, FakeProgram>>,
     }
 
     impl FakeHelperFiles {
@@ -465,6 +563,120 @@ pub(crate) mod tests {
         files.fails(&program, io::ErrorKind::NotFound);
         let gone = guard.problem().expect("(removed): expected a problem");
         assert!(gone.message.starts_with("it is gone"), "(removed): {}", gone.message);
+    }
+
+    /// What the user's programs can write, by path. A path not listed is not there.
+    #[derive(Default)]
+    pub(crate) struct FakeInstallAccess(Mutex<HashMap<PathBuf, io::Result<bool>>>);
+
+    impl FakeInstallAccess {
+        pub(crate) fn writable(&self, path: &str, writable: bool) {
+            self.0.lock().unwrap().insert(PathBuf::from(path), Ok(writable));
+        }
+
+        pub(crate) fn unreadable_answer(&self, path: &str) {
+            self.0.lock().unwrap().insert(
+                PathBuf::from(path),
+                Err(io::Error::new(io::ErrorKind::PermissionDenied, "(fake): chosen by the test")),
+            );
+        }
+    }
+
+    impl InstallAccess for FakeInstallAccess {
+        fn can_write(&self, path: &Path) -> io::Result<bool> {
+            match self.0.lock().unwrap().get(path) {
+                Some(Ok(writable)) => Ok(*writable),
+                Some(Err(error)) => Err(io::Error::new(error.kind(), error.to_string())),
+                None => Err(io::Error::new(io::ErrorKind::NotFound, "(fake): no such path")),
+            }
+        }
+    }
+
+    fn two_programs() -> Vec<PathBuf> {
+        vec![
+            PathBuf::from("/opt/chaveiro/chaveiro-prompt"),
+            PathBuf::from("/opt/chaveiro/chaveiro-gui"),
+        ]
+    }
+
+    #[test]
+    fn an_install_only_an_administrator_can_write_has_no_warning() {
+        let access = FakeInstallAccess::default();
+        access.writable("/opt/chaveiro", false);
+        access.writable("/opt/chaveiro/chaveiro-prompt", false);
+        access.writable("/opt/chaveiro/chaveiro-gui", false);
+        assert_eq!(install_warnings(&access, &two_programs()), []);
+    }
+
+    #[test]
+    fn a_writable_directory_is_one_warning_that_names_the_programs_in_it() {
+        let access = FakeInstallAccess::default();
+        access.writable("/opt/chaveiro", true);
+        access.writable("/opt/chaveiro/chaveiro-prompt", false);
+        access.writable("/opt/chaveiro/chaveiro-gui", false);
+        let warnings = install_warnings(&access, &two_programs());
+        assert_eq!(warnings.len(), 1, "(writable directory): expected one warning: {warnings:?}");
+        assert_eq!(warnings[0].subject, "install directory");
+        assert!(
+            warnings[0].message.starts_with("/opt/chaveiro can be written by your programs")
+                && warnings[0].message.contains("replace chaveiro-prompt and chaveiro-gui"),
+            "(writable directory): expected the path and the programs | received: {}",
+            warnings[0].message
+        );
+    }
+
+    #[test]
+    fn a_writable_program_in_a_directory_that_is_not_is_its_own_warning() {
+        let access = FakeInstallAccess::default();
+        access.writable("/opt/chaveiro", false);
+        access.writable("/opt/chaveiro/chaveiro-prompt", false);
+        access.writable("/opt/chaveiro/chaveiro-gui", true);
+        let warnings = install_warnings(&access, &two_programs());
+        assert_eq!(
+            warnings.iter().map(|warning| warning.subject.as_str()).collect::<Vec<_>>(),
+            ["chaveiro-gui"],
+            "(writable program): expected one warning, about the program"
+        );
+    }
+
+    #[test]
+    fn a_path_that_is_missing_or_cannot_be_checked_is_not_a_warning() {
+        let access = FakeInstallAccess::default();
+        access.unreadable_answer("/opt/chaveiro");
+        assert_eq!(install_warnings(&access, &two_programs()), []);
+    }
+
+    #[test]
+    fn programs_in_two_directories_warn_once_per_writable_directory() {
+        let access = FakeInstallAccess::default();
+        access.writable("/opt/chaveiro", false);
+        access.writable("/home/ana/bin", true);
+        let programs = vec![
+            PathBuf::from("/opt/chaveiro/chaveiro-gui"),
+            PathBuf::from("/home/ana/bin/my-prompter"),
+        ];
+        let warnings = install_warnings(&access, &programs);
+        assert_eq!(warnings.len(), 1, "(one writable directory of two): {warnings:?}");
+        assert!(
+            warnings[0].message.contains("/home/ana/bin")
+                && warnings[0].message.contains("my-prompter"),
+            "(writable directory of the custom prompter): {}",
+            warnings[0].message
+        );
+    }
+
+    #[test]
+    fn the_system_finds_a_program_in_the_users_own_temporary_directory_writable() {
+        let directory = TestDirectory::new("install-real");
+        let program = directory.path().join("chaveiro-prompt");
+        fs::write(&program, b"program").unwrap();
+        let warnings = install_warnings(&SystemInstallAccess, std::slice::from_ref(&program));
+        let subjects: Vec<&str> = warnings.iter().map(|warning| warning.subject.as_str()).collect();
+        assert_eq!(
+            subjects,
+            ["install directory", "chaveiro-prompt"],
+            "(a directory and a file this process made): expected both to be writable"
+        );
     }
 
     #[test]

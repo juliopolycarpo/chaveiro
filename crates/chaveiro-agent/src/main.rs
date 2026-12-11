@@ -53,7 +53,10 @@ fn check(config_file: Option<PathBuf>) -> ExitCode {
     let report = match (Paths::from_process_environment(), std::env::home_dir()) {
         (Ok(paths), Some(home)) => {
             let config_file = config_file.unwrap_or_else(|| paths.config_file());
-            check::check_configuration(&config_file, &home, explicit)
+            let mut report = check::check_configuration(&config_file, &home, explicit);
+            // After the verdict's text, and not part of it: see `install_report`.
+            report.text.push_str(&check::install_report(&config_file, &home));
+            report
         }
         (Err(error), _) => check::Report { text: format!("{error}\n"), passed: false },
         (_, None) => check::Report {

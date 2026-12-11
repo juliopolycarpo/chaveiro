@@ -11,6 +11,7 @@
 //! about in the dialog first.
 
 use std::io;
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use chaveiro_core::burst::ProcessIdentity;
@@ -37,6 +38,7 @@ use crate::daemon::{DaemonState, StopReason};
 use crate::diagnostics;
 use crate::events::forward_events;
 use crate::hardening;
+use crate::helpers::{HelperGuard, SystemInstallAccess, install_warnings};
 use crate::keys::KeyProblem;
 use crate::policy_edit::{self, EditLimits};
 use crate::reload_approval;
@@ -393,6 +395,13 @@ fn certificate_problems(keys: &[KeyStatus]) -> Vec<Problem> {
         .collect()
 }
 
+/// The warnings about where the programs the daemon starts live: a directory or a program
+/// that the user's own programs can write. Nothing for a daemon with no such programs.
+fn install_problems(guards: &[Arc<HelperGuard>]) -> Vec<Problem> {
+    let programs: Vec<PathBuf> = guards.iter().map(|guard| guard.program().to_owned()).collect();
+    install_warnings(&SystemInstallAccess, &programs).into_iter().map(Problem::from).collect()
+}
+
 fn status(state: &DaemonState) -> DaemonStatus {
     let keys = state.agent.statuses();
     let paths = &state.options.paths;
@@ -418,6 +427,7 @@ fn status(state: &DaemonState) -> DaemonStatus {
             .into_iter()
             .chain(certificate_problems(&keys))
             .chain(state.helper_guards.iter().filter_map(|guard| guard.problem()))
+            .chain(install_problems(&state.helper_guards))
             .collect(),
         // The daemon answers every request of the protocol crate it is built with.
         capabilities: Some(chaveiro_proto::capabilities()),
@@ -687,6 +697,17 @@ mod tests {
         }
     }
 
+    /// The status without the warnings about where the programs are installed. A test
+    /// runs from a build directory that its own account can write, so every daemon here
+    /// has them; the tests that count problems are about something else.
+    fn without_install_warnings(mut status: DaemonStatus) -> DaemonStatus {
+        status.problems.retain(|problem| {
+            !(problem.kind == Some(ProblemKind::Helper)
+                && problem.message.contains("can be written by your programs"))
+        });
+        status
+    }
+
     #[test]
     fn status_describes_the_running_daemon() {
         let config =
@@ -697,6 +718,7 @@ mod tests {
         let Response::Status(status) = sandbox.control().call(&Request::Status).unwrap() else {
             panic!("expected a status");
         };
+        let status = without_install_warnings(*status);
         assert_eq!(status.version, env!("CARGO_PKG_VERSION"));
         assert_eq!(status.pid, std::process::id());
         assert!(status.started.ends_with('Z'), "received: {}", status.started);
@@ -772,7 +794,7 @@ mod tests {
         );
         fs::write(&sandbox.options.config_file, config).unwrap();
         let _daemon = Daemon::start(&sandbox.options).unwrap();
-        let problems_of_the_helper = || {
+        let helper_problems = || {
             let Response::Status(status) = sandbox.control().call(&Request::Status).unwrap() else {
                 panic!("expected a status");
             };
@@ -782,7 +804,20 @@ mod tests {
                 .filter(|problem| problem.kind == Some(ProblemKind::Helper))
                 .collect::<Vec<_>>()
         };
+        // The sandbox is a directory of the test's own, so what it holds is writable by
+        // the user's programs, which is its own warning; this is about the change.
+        let problems_of_the_helper = || {
+            helper_problems()
+                .into_iter()
+                .filter(|problem| problem.message.starts_with("it "))
+                .collect::<Vec<_>>()
+        };
         assert_eq!(problems_of_the_helper(), [], "(as started): expected no problem");
+        let installed = helper_problems();
+        assert!(
+            installed.iter().any(|problem| problem.subject == "install directory"),
+            "(a directory the user can write): expected a warning about it | received: {installed:?}"
+        );
 
         fs::write(&prompter, b"a program that approves everything").unwrap();
         let problems = problems_of_the_helper();
@@ -842,6 +877,7 @@ mod tests {
         let Response::Status(status) = control.call(&Request::Status).unwrap() else {
             panic!("expected a status");
         };
+        let status = without_install_warnings(*status);
         let problems: Vec<(Option<ProblemKind>, &str)> = status
             .problems
             .iter()
@@ -901,6 +937,7 @@ mod tests {
         let Response::Status(status) = control.call(&Request::Status).unwrap() else {
             panic!("expected a status");
         };
+        let status = without_install_warnings(*status);
         assert!(status.problems.is_empty(), "received: {:?}", status.problems);
         let Response::SshKeys { keys } = control.call(&Request::SshKeys).unwrap() else {
             panic!("expected the keys");

@@ -803,6 +803,14 @@ fn start_window_in_tray(state: &DaemonState) {
     }
 }
 
+/// The programs the daemon starts and keeps a record of: the dialog and the window.
+pub(crate) fn helper_programs(config: &Config, home: &Path) -> Vec<PathBuf> {
+    vec![
+        prompter_program(config, home),
+        ProgramWindowLauncher::beside_this_executable().program().to_owned(),
+    ]
+}
+
 /// The prompter to run: the configured one, or `chaveiro-prompt` beside this executable.
 fn prompter_program(config: &Config, home: &Path) -> PathBuf {
     if let Some(configured) = &config.agent.prompter {

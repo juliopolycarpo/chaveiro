@@ -287,7 +287,7 @@ with an agent older than key files sent whole.
   8 hours, the session, or a duration you type, such as `30m` or `1h30m`.
 - **Locks again on**: screen lock, suspend, log out.
 - **Answers requests from**: the origins, one per row, and a field to add one (`local`,
-  `wsl`, `unknown`, `forwarded:<host>`); a malformed one is named under the field.
+  `wsl`, `container`, `unknown`, `forwarded:<host>`); a malformed one is named under the field.
 - Whether the dialog alone may approve (never a terminal), and whether it offers a burst of
   uses for one process.
 

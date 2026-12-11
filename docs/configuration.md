@@ -203,6 +203,14 @@ A request from an origin that is not listed is refused before any dialog opens.
 | `forwarded:SHA256:<fingerprint>` | The same, by the fingerprint of the host key. |
 | `unknown` | A client that does not say which connection it signs for: OpenSSH older than 8.9, or another SSH implementation. Local cannot be told from forwarded for these. |
 | `wsl` | A program inside WSL, through the [relay](wsl.md). Weaker than `local`: see [Security](security.md#wsl). |
+| `container` | On Linux, a program in another user, PID or mount namespace than the agent's, such as a container that was handed the agent's socket. See [Security](security.md#containers). |
+
+A key that lists `local` does not answer a container: it has to list `container` as well, or
+instead. The same holds for a request that reaches the agent through a container and was
+forwarded from a remote host: the key needs the host's `forwarded:` rule and `container`. A
+program whose namespaces the agent cannot read (it exited before they were read, `/proc`
+hides the process, or the program is not dumpable) counts as a container, since nothing then
+shows it to be on this machine.
 
 The agent learns the origin from what `ssh` itself tells it (`session-bind@openssh.com`), not
 from the request. A forwarded request names the host key of the server it came through; the

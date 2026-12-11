@@ -10,8 +10,13 @@ gone a moment later.
   commit or tag?", "Reveal the password of “GitHub”?".
 - **The key**: its name, type and where it lives. For a field of the vault, the item and
   the field.
-- **From**: this computer, a WSL distribution (`WSL · Ubuntu`), or the host the request was
-  forwarded through.
+- **From**: this computer, a WSL distribution (`WSL · Ubuntu`), a container
+  (`Container · docker 3f2a9c1d4e5b · user:[4026532456]`: the runtime and the first 12
+  characters of the container id when its control group names one, and the first of the
+  program's namespaces that differs from the agent's; `Container · namespaces unreadable`
+  when neither could be read), or the host the request was forwarded through. The agent and
+  the bundled `chaveiro-prompt` have to be updated together for a container: an older
+  `chaveiro-prompt` refuses the request.
 - **Asked by**: the program that connected and up to three of the programs that started it
   (`ssh ← git ← code`). For a forwarded request the line reads **Carried by** and names the
   local `ssh`; the remote program is not visible to the agent. For a request from WSL it is
@@ -21,8 +26,8 @@ gone a moment later.
   `chaveiro · ~/projects/chaveiro`. A path under your home folder starts with `~`. Past 56
   columns (a wide character, such as CJK or an emoji, counts as two) the name is dropped and
   the path is cut in its middle, keeping more of its end. For WSL the Linux path is shown as
-  it is, with the distribution after it. SSH logins, forwarded requests and requests with
-  no known process have no such line. The program that asked names this folder, so treat it
+  it is, with the distribution after it. SSH logins, forwarded requests, requests from a
+  container and requests with no known process have no such line. The program that asked names this folder, so treat it
   as a hint and not as proof of the repository: see
   [security](security.md#the-folder-in-a-signature-dialog). The agent and the bundled
   `chaveiro-prompt` have to be updated together: an older `chaveiro-prompt` refuses a
@@ -40,7 +45,8 @@ gone a moment later.
   second line reads **Set up by** the client, not chaveiro. Approving it signs with the key under the
   key's own policy. The agent sends the line only to the `chaveiro-prompt` that ships with
   it: a program set in `agent.prompter` gets the request without it.
-- **A warning band** when the request is forwarded, when its origin cannot be told, or when
+- **A warning band** when the request is forwarded, comes from a container ("Allow it only
+  if you started it"), when its origin cannot be told, or when
   the data to sign is not something an SSH client produces.
 - For a policy edit, each setting that changes, before and after. For a reload of the
   configuration that [loosens something](security.md#reloading-the-configuration), the file,

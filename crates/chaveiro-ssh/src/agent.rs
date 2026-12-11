@@ -32,7 +32,7 @@ use crate::certificate::{
 };
 use crate::hosts::HostResolver;
 use crate::key::{KeySource, PublicKeyInfo, QuickUnlockOffer, QuickUnlockRefusal, UnlockError};
-use crate::origin::{Classified, HostKey, Purpose, Route, SessionBinds, Transport};
+use crate::origin::{Classified, HostKey, Purpose, Route, SessionBinds, Transport, Violation};
 use crate::sign::{SignError, is_rsa_key_blob, sign};
 
 mod question;
@@ -894,20 +894,40 @@ impl Agent {
         // A certificate stands for the key it certifies: the signature is made with that key
         // and checked against that key's policy. The certificate adds no permission, so it
         // changes nothing below but what the dialog and the audit record say.
-        let certificate = if algorithm.is_some_and(is_certificate_algorithm) {
-            match UserCertificate::from_blob(key_blob) {
-                Ok(certificate) => Some(certificate),
-                // A host certificate is not something a login signs with.
-                Err(CertificateError::NotUserCertificate) => {
-                    return Err(self.refuse(event, AuditOutcome::Refused, "unsupported-key-type"));
-                }
-                Err(_) => return Err(self.refuse(event, AuditOutcome::Refused, "unknown-key")),
+        //
+        // Clients differ in how they name it. Some ask to sign with the certificate's blob.
+        // OpenSSH asks to sign with the plain key and puts the certificate in the data it
+        // signs, which is where the login names the key the server will check. In both the
+        // data decides, so the certificate is read from whichever of the two carries it.
+        let sign_data = SignData::classify(data);
+        let certificate_blob = match &sign_data {
+            _ if algorithm.is_some_and(is_certificate_algorithm) => Some(key_blob),
+            SignData::UserAuth(login)
+                if key_blob_algorithm(login.key_blob).is_ok_and(is_certificate_algorithm) =>
+            {
+                Some(login.key_blob)
             }
-        } else {
-            None
+            _ => None,
+        };
+        let certificate = match certificate_blob.map(UserCertificate::from_blob) {
+            None => None,
+            Some(Ok(certificate)) => Some(certificate),
+            // A host certificate is not something a login signs with.
+            Some(Err(CertificateError::NotUserCertificate)) => {
+                return Err(self.refuse(event, AuditOutcome::Refused, "unsupported-key-type"));
+            }
+            Some(Err(_)) => return Err(self.refuse(event, AuditOutcome::Refused, "unknown-key")),
         };
         let listed_blob =
             certificate.as_ref().map_or(key_blob, |certificate| &certificate.key_blob);
+        // A request for one key whose data names the certificate of another would sign
+        // with the second key's policy under the first key's name.
+        if certificate_blob.is_some()
+            && certificate_blob != Some(key_blob)
+            && listed_blob != key_blob
+        {
+            return Err(self.refuse(event, AuditOutcome::Refused, Violation::KeyMismatch.as_str()));
+        }
         let entry = self
             .state()
             .slots
@@ -944,10 +964,11 @@ impl Agent {
             return Err(self.refuse(event, AuditOutcome::Refused, "sha1-refused"));
         }
 
-        let sign_data = SignData::classify(data);
+        // The key the data names is the one the request names, or the certificate that
+        // holds it: `classify` compares the two.
         let classified = match context.binds.classify(
             context.transport,
-            key_blob,
+            certificate_blob.unwrap_or(key_blob),
             &sign_data,
             context.requester.is_ssh_client,
         ) {

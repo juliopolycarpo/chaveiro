@@ -3740,6 +3740,62 @@ fn signing_with_a_certificate_signs_with_its_key_and_the_dialog_and_audit_name_i
 }
 
 #[test]
+fn a_request_for_the_plain_key_whose_data_names_its_certificate_is_a_certificate_login() {
+    // OpenSSH asks the agent to sign with the plain key, whatever identity it chose, and
+    // puts the certificate in the signed data.
+    let certificate = user_certificate(
+        "id_ed25519",
+        &CertificateSpec {
+            key_id: "alice laptop".into(),
+            serial: 42,
+            ..an_hour_around_the_start()
+        },
+    );
+    let source = ScriptedCertificate::holding(&certificate);
+    let harness =
+        Harness::with_certificate("id_ed25519", policy(Gate::Confirm, Retention::Session), &source);
+    let data = login_data_with(
+        b"session-1",
+        "deploy",
+        "ssh-ed25519-cert-v01@openssh.com",
+        &certificate.blob,
+    );
+    harness.approver.answer(Answer::secret(PASSPHRASE));
+
+    let reply = call(&mut ssh_connection(&harness), sign_request(&ed25519(), &data, 0));
+
+    assert_signed(&reply, &ed25519(), &data);
+    let request = &harness.approver.requests()[0];
+    assert!(
+        matches!(&request.action, proto::Action::SshLogin { certificate: Some(shown), .. } if shown.key_id == "alice laptop"),
+        "(dialog action): expected a login naming the certificate | received: {:?}",
+        request.action
+    );
+    assert_eq!(
+        harness.audit.last().certificate.as_ref().map(|certificate| certificate.serial),
+        Some(42),
+        "(audit certificate serial)"
+    );
+}
+
+#[test]
+fn a_request_for_one_key_whose_data_names_the_certificate_of_another_is_a_key_mismatch() {
+    let stranger = user_certificate("id_rsa", &an_hour_around_the_start());
+    let harness = Harness::with_key("id_ed25519", policy(Gate::Confirm, Retention::Session));
+    let data = login_data_with(
+        b"session-1",
+        "deploy",
+        "rsa-sha2-512-cert-v01@openssh.com",
+        &stranger.blob,
+    );
+
+    assert_failure(&call(&mut harness.local(), sign_request(&ed25519(), &data, 0)));
+
+    assert_eq!(harness.audit.last().reason.as_deref(), Some("key-mismatch"));
+    assert!(harness.approver.requests().is_empty(), "(dialogs): expected none");
+}
+
+#[test]
 fn a_signature_with_the_plain_key_records_no_certificate() {
     let certificate = user_certificate("id_ed25519", &an_hour_around_the_start());
     let source = ScriptedCertificate::holding(&certificate);
@@ -3897,8 +3953,8 @@ fn an_rsa_certificate_keeps_the_sha2_rule_of_its_key() {
 
 #[test]
 fn a_certificate_login_bound_to_a_session_keeps_the_check_of_the_key_in_the_data() {
-    // The key in the signed data has to be the key the request names: with a certificate
-    // that is the certificate, not the key inside it.
+    // The key in the signed data has to be the one the request names, or the certificate that
+    // holds it: a request for the certificate with the plain key in the data is a mismatch.
     let certificate = user_certificate("id_ed25519", &an_hour_around_the_start());
     let source = ScriptedCertificate::holding(&certificate);
     let hosts = StaticHosts::default().with("host_ed25519", &["web1.example.com"]);

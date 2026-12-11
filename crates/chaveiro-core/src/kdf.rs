@@ -162,7 +162,7 @@ impl KdfLimits {
     pub const FILE: Self = Self {
         pbkdf2_iterations: Self::SERVER.pbkdf2_iterations,
         pbkdf2_recommended_iterations: Self::SERVER.pbkdf2_recommended_iterations,
-        argon2_iterations: Bounds { min: 1, max: 4096 },
+        argon2_iterations: Bounds { min: 1, max: 1024 },
         argon2_memory_kib: Bounds { min: KIB_PER_MIB, max: 1024 * KIB_PER_MIB },
         argon2_parallelism: Bounds { min: 1, max: 64 },
         argon2_max_work_mib: 32 * 1024,
@@ -535,8 +535,8 @@ mod tests {
                 "(Argon2d memory): expected 1 to 1024 MiB | received: 1025",
             ),
             (
-                argon(Argon2Variant::D, 4097, 1, 2),
-                "(Argon2d iterations): expected 1 to 4096 | received: 4097",
+                argon(Argon2Variant::D, 1025, 1, 2),
+                "(Argon2d iterations): expected 1 to 1024 | received: 1025",
             ),
             (
                 argon(Argon2Variant::Id, 2, 64, 65),
@@ -554,7 +554,7 @@ mod tests {
                     memory_kib: u64::MAX,
                     parallelism: u64::MAX,
                 },
-                "(Argon2d iterations): expected 1 to 4096 | received: 18446744073709551615",
+                "(Argon2d iterations): expected 1 to 1024 | received: 18446744073709551615",
             ),
         ];
         for (cost, expected) in cases {

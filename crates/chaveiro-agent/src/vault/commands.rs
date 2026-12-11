@@ -75,12 +75,9 @@ pub(crate) fn status_of(daemon: &DaemonState, vault: &OpenVault) -> VaultStatus 
         login_required,
         reason,
         ssh_keys: u32::try_from(ssh_keys).unwrap_or(u32::MAX),
-        // A source that follows its file by itself has no sync to be behind on.
-        synced_seconds_ago: capabilities
-            .sync
-            .then(|| vault.service.last_sync())
-            .flatten()
-            .map(|synced| now.saturating_sub(synced)),
+        // Also for a source that follows its file by itself: a client tells from the age
+        // getting smaller that what it shows was read again.
+        synced_seconds_ago: vault.service.last_sync().map(|synced| now.saturating_sub(synced)),
         sync_problem: vault.service.sync_problem(),
         configured_email: daemon.vault_email(),
         cli_gate: Some(daemon.vault_cli_gate().to_string()),
@@ -208,13 +205,20 @@ pub(super) const ACCOUNT_ON_A_SERVER: &str = "a vault with an account on a serve
 
 /// The answer to a request that needs an account on this device, when there is none.
 pub(super) fn logged_out(vault: &OpenVault, wanted: &str) -> ControlError {
-    ControlError::new(
-        ErrorCode::VaultLoggedOut,
-        format!(
+    let message = match vault.service.state() {
+        // A source without a login is not logged out: it cannot be read, and says why.
+        VaultState::LoggedOut { reason: Some(reason) } if !vault.service.capabilities().login => {
+            format!(
+                "(vault {}): expected a vault that can be read to {wanted} | received: {reason}",
+                vault.source
+            )
+        }
+        _ => format!(
             "(vault {}): expected a logged-in account to {wanted} | received: logged out",
             vault.source
         ),
-    )
+    };
+    ControlError::new(ErrorCode::VaultLoggedOut, message)
 }
 
 /// The answer to a request for something the vault's source cannot do: `operation` needs
@@ -285,9 +289,16 @@ pub(crate) fn sync_unattended(vault: &OpenVault) {
         return;
     }
     match vault.service.sync() {
+        Ok(()) if watch.is_some() => {
+            diagnostics::info(format_args!("vault {}: changed, read again", vault.source));
+        }
         Ok(()) => diagnostics::info(format_args!("vault {}: synced", vault.source)),
         // The vault was locked or replaced meanwhile: there is nothing to report.
         Err(SyncError::Superseded(_)) => {}
+        Err(error) if watch.is_some() => diagnostics::warning(format_args!(
+            "vault {}: changed and not read again: {error}",
+            vault.source
+        )),
         Err(error) => {
             diagnostics::warning(format_args!("vault {}: sync failed: {error}", vault.source));
         }

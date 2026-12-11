@@ -549,7 +549,15 @@ fn open_vault(
                 &options.paths.credential_namespace,
             );
             let state = service.state();
-            diagnostics::info(format_args!("vault {source}: {state}"));
+            match &state {
+                // A source without a login is not logged out: it cannot be read.
+                crate::vault::VaultState::LoggedOut { reason: Some(reason) }
+                    if !service.capabilities().login =>
+                {
+                    diagnostics::warning(format_args!("vault {source}: unavailable ({reason})"));
+                }
+                state => diagnostics::info(format_args!("vault {source}: {state}")),
+            }
             if let Some(note) =
                 empty_namespace_note(&source, &options.paths.credential_namespace, &state)
             {
@@ -1759,7 +1767,11 @@ pub(crate) mod tests {
             chaveiro_proto::Response::Vault(status) => {
                 assert_eq!(status.state, chaveiro_proto::VaultState::Unlocked);
                 assert_eq!(status.account.as_deref(), Some("work.kdbx"));
-                assert_eq!(status.synced_seconds_ago, None);
+                assert!(
+                    status.synced_seconds_ago.is_some_and(|seconds| seconds < 60),
+                    "(age of the reading): expected the unlock's | received: {:?}",
+                    status.synced_seconds_ago
+                );
                 assert!(
                     matches!(
                         status.warnings.as_slice(),
@@ -1804,6 +1816,65 @@ pub(crate) mod tests {
             "(reload): expected the file read again | received: the reading of {read_before:?}"
         );
         assert_eq!(sign_a_file_with(&sandbox, &keys[2].0)[0], 14);
+    }
+
+    #[test]
+    fn a_database_that_is_not_there_is_unavailable_and_nobody_is_told_to_log_in() {
+        let config = format!("{}{KEEPASS_VAULT_SECTION}", config_with_key("work"));
+        let sandbox = Sandbox::new("keepass-missing", &config);
+        let replacements = Replacements {
+            approver: scripted("secret:fixture-password"),
+            vault_account: None,
+            window_launcher: None,
+            quick_unlock_system: None,
+        };
+        let _daemon = Daemon::start_replacing(&sandbox.options, replacements).unwrap();
+        let mut control = sandbox.control();
+
+        match control.call(&chaveiro_proto::Request::VaultStatus).unwrap() {
+            chaveiro_proto::Response::Vault(status) => {
+                assert_eq!(status.state, chaveiro_proto::VaultState::LoggedOut);
+                assert!(
+                    status.reason.as_deref().is_some_and(|reason| reason.starts_with("(database ")),
+                    "(reason): expected the file named | received: {:?}",
+                    status.reason
+                );
+                assert!(!status.supports.login && status.supports.quick_unlock);
+            }
+            other => panic!("(vault-status): expected the status | received: {other:?}"),
+        }
+        for request in [
+            chaveiro_proto::Request::VaultUnlock,
+            chaveiro_proto::Request::VaultItems { search: None, prompt: true },
+        ] {
+            match control.call(&request) {
+                Err(chaveiro_proto::CallError::Refused(error)) => {
+                    assert_eq!(error.code, chaveiro_proto::ErrorCode::VaultLoggedOut);
+                    assert!(
+                        error.message.contains("expected a vault that can be read to ")
+                            && error.message.contains("received: (database ")
+                            && !error.message.contains("logged"),
+                        "({}): expected the unread file named and no login | received: {}",
+                        request.name(),
+                        error.message
+                    );
+                }
+                other => panic!("({}): expected a refusal | received: {other:?}", request.name()),
+            }
+        }
+
+        // The file comes back: the next request finds it, with no restart.
+        let fixtures =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../chaveiro-kdbx/tests/fixtures");
+        fs::copy(fixtures.join("kdbx4-aes-kdf-aes.kdbx"), sandbox.options.home.join("work.kdbx"))
+            .unwrap();
+        match control.call(&chaveiro_proto::Request::VaultUnlock).unwrap() {
+            chaveiro_proto::Response::Vault(status) => {
+                assert_eq!(status.state, chaveiro_proto::VaultState::Unlocked);
+                assert_eq!(status.ssh_keys, 2);
+            }
+            other => panic!("(vault-unlock): expected the vault's status | received: {other:?}"),
+        }
     }
 
     #[test]

@@ -775,8 +775,9 @@ pub struct VaultStatus {
     pub reason: Option<String>,
     /// How many SSH keys of the vault the daemon serves.
     pub ssh_keys: u32,
-    /// Seconds since the copy on this device came from the server: the login or the
-    /// latest sync. Absent while logged out.
+    /// Seconds since what the daemon holds came from the vault's source: the login or the
+    /// latest sync of an account, the latest reading of a file. Absent while logged out,
+    /// and for a file while locked.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub synced_seconds_ago: Option<u64>,
     /// Why the latest sync brought nothing, when it did not. What is on this device

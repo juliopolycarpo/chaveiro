@@ -9,6 +9,7 @@
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 
+use chaveiro_i18n::Language;
 use chaveiro_platform::hello::HelloError;
 use chaveiro_prompt::deadline;
 use chaveiro_prompt_proto::Decision;
@@ -314,6 +315,24 @@ fn reading_gate_at_floor(
         failures.push(format!("{place}: expected Slint to log nothing | received: {message}"));
     }
     failures
+}
+
+/// The `@tr(...)` text of the window comes in the language of the process: the label a
+/// window starts with, before the dialog dresses it, is the catalog's.
+#[test]
+fn the_slint_text_follows_the_language_of_the_process() {
+    let display = HeadlessDisplay::install().unwrap_or_else(|error| panic!("{error}"));
+    for (language, expected) in
+        [(Language::English, "Deny"), (Language::BrazilianPortuguese, "Negar")]
+    {
+        let shown = chaveiro_i18n::with_language(language, || {
+            display.forget_windows();
+            let window = PromptWindow::new().unwrap_or_else(|error| panic!("{error}"));
+            chaveiro_prompt::select_slint_language();
+            window.get_deny_label().to_string()
+        });
+        assert_eq!(shown, expected, "(deny label in {})", language.tag());
+    }
 }
 
 /// A long caution list whose box the region above the buttons hides at the floor, and a

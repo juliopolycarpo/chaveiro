@@ -15,6 +15,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use chaveiro_core::burst::ProcessIdentity;
+use chaveiro_i18n::{LANGUAGE_VARIABLE, LanguageCell};
 use chaveiro_peercred::ProcessInfo;
 use chaveiro_platform::display;
 use chaveiro_platform::process::{ChildProcess, ChildRequest};
@@ -71,13 +72,15 @@ pub struct ProgramWindowLauncher {
     /// What the daemon recorded about the program at its start. Without it the program is
     /// started as it is found.
     guard: Option<Arc<HelperGuard>>,
+    /// The language each window is told to speak; see [`ProgramWindowLauncher::speaking`].
+    language: Arc<LanguageCell>,
 }
 
 impl ProgramWindowLauncher {
     /// Starts `program`.
     #[must_use]
-    pub const fn new(program: PathBuf) -> Self {
-        Self { program, guard: None }
+    pub fn new(program: PathBuf) -> Self {
+        Self { program, guard: None, language: Arc::new(LanguageCell::default()) }
     }
 
     /// Refuses to start the program when it is not what `guard` recorded, and starts the
@@ -92,6 +95,14 @@ impl ProgramWindowLauncher {
     #[must_use]
     pub fn program(&self) -> &Path {
         &self.program
+    }
+
+    /// Tells each window to speak the language in `language`, read when the window starts,
+    /// for the reasons given at `ProcessApprover::speaking`.
+    #[must_use]
+    pub fn speaking(mut self, language: Arc<LanguageCell>) -> Self {
+        self.language = language;
+        self
     }
 
     /// `chaveiro-gui` beside the running executable.
@@ -139,7 +150,8 @@ impl WindowLauncher for ProgramWindowLauncher {
         // graphical session tells the window where it is.
         let mut request = ChildRequest::new(&self.program)
             .args(start.arguments())
-            .envs(environment.variables().iter().map(|(name, value)| (name, value)));
+            .envs(environment.variables().iter().map(|(name, value)| (name, value)))
+            .envs([(LANGUAGE_VARIABLE, self.language.get().tag())]);
         if let Some(checked) = checked {
             request = request.executing_file(checked);
         }
@@ -567,6 +579,18 @@ pub(crate) mod tests {
 
         assert!(!slot.is_window(&requester_as(WINDOW)));
         assert_eq!(audit.events()[0].reason.as_deref(), Some("helper-unchecked"));
+    }
+
+    #[test]
+    fn the_window_launcher_follows_the_language_it_is_given() {
+        let chosen = Arc::new(LanguageCell::new(chaveiro_i18n::Language::English));
+        let launcher =
+            ProgramWindowLauncher::new(PathBuf::from("chaveiro-gui")).speaking(Arc::clone(&chosen));
+
+        chosen.set(chaveiro_i18n::Language::BrazilianPortuguese);
+
+        // `launch` passes this value as `CHAVEIRO_LANGUAGE`; it needs a display to run.
+        assert_eq!(launcher.language.get().tag(), "pt-BR");
     }
 
     #[test]

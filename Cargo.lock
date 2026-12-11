@@ -848,6 +848,7 @@ version = "0.1.0"
 dependencies = [
  "base64",
  "chaveiro-core",
+ "chaveiro-i18n",
  "chaveiro-kdbx",
  "chaveiro-peercred",
  "chaveiro-platform",
@@ -879,6 +880,7 @@ dependencies = [
 name = "chaveiro-core"
 version = "0.1.0"
 dependencies = [
+ "chaveiro-i18n",
  "serde",
  "serde_json",
  "toml",

@@ -82,6 +82,15 @@ offered against their attempt limit, so put the ones you use most first.
 | `prompt_timeout` | `90s` | How long a dialog, or a question in the terminal, waits before it denies. Between `5s` and `110s`: `sshd` gives a login 120 s. A Windows Hello prompt holds it, for two minutes more at most, and for an SSH login only until 110 s in all, so the login still ends within those 120 s. |
 | `burst` | `30s` | How long "allow this process" lasts. At most `5m`. |
 | `prompter` | the bundled `chaveiro-prompt` | A program to run instead. It has to speak the [prompter contract](../crates/chaveiro-prompt-proto/README.md). Read at start only. |
+| `language` | the system's | The language of the approval dialog, the window and the command line: `en` or `pt-BR`. Applies to the next dialog or window the agent starts; see [Language](#language). |
+
+### Language
+
+The dialog, the window and the command line come in English and Brazilian Portuguese. Without `language`, each program follows the system: `LANGUAGE`, `LC_ALL`, `LC_MESSAGES` and `LANG` on Linux, and the user's display language on Windows and macOS. A system language without a translation gets English, and so does any text a translation lacks. `pt` and `pt_PT` also give Brazilian Portuguese until there is a catalog of its own.
+
+`language` takes the same names (`pt-BR`, `pt_BR` and `en` all work) and wins over the system. The agent passes its choice to the dialog and the window it starts in the `CHAVEIRO_LANGUAGE` environment variable, so they speak the language the agent chose even when their own environment has no `LANG`, as under a systemd user service or the WSL bridge. A window that is already open keeps its language until it is closed. The `chaveiro` command follows `CHAVEIRO_LANGUAGE` when it is set, then the system.
+
+What stays in English whatever the language: `--json` output, the audit log, the protocol, and the diagnostic messages of the form `(context): expected … | received: …`. Scripts and bug reports do not depend on the reader's language.
 
 ## `[window]`
 

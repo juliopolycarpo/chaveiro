@@ -266,8 +266,8 @@ export component PromptWindow inherits Window {
     in property <[string]> retention-choices;
     in-out property <int> retention-index;
 
-    in property <string> approve-label: "Allow";
-    in property <string> deny-label: "Deny";
+    in property <string> approve-label: @tr("Allow");
+    in property <string> deny-label: @tr("Deny");
     // Empty when the request offers no burst allowance.
     in property <string> burst-label;
     // The same button's text while it would start Windows Hello: the dialog offers it and
@@ -813,7 +813,7 @@ export component PromptWindow inherits Window {
                 spacing: Theme.gap-tight + 2px;
 
                 Text {
-                    text: "Keep unlocked";
+                    text: @tr("Keep unlocked");
                     color: Theme.text;
                     font-size: Theme.secondary;
                     font-weight: 600;
@@ -822,7 +822,7 @@ export component PromptWindow inherits Window {
                 SegmentedChoice {
                     choices: root.retention-choices;
                     selected <=> root.retention-index;
-                    accessible-name: "Keep unlocked";
+                    accessible-name: @tr("Keep unlocked");
                 }
             }
 

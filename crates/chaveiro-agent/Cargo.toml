@@ -11,6 +11,8 @@ publish = false
 [dependencies]
 base64 = { workspace = true, features = ["alloc"] }
 chaveiro-core = { workspace = true }
+# The language the dialog and the window are told to speak.
+chaveiro-i18n = { workspace = true, features = ["system"] }
 chaveiro-kdbx = { workspace = true }
 chaveiro-peercred = { workspace = true }
 chaveiro-platform = { workspace = true }

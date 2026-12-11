@@ -132,8 +132,33 @@ impl Language {
     }
 }
 
-/// The language of the process, as an index into [`Language::ALL`].
-static PROCESS_LANGUAGE: AtomicUsize = AtomicUsize::new(0);
+/// A language that may change while the program runs, and is read from other threads: the
+/// language the agent chose, which it passes to each dialog and window it starts, and which
+/// a reload of its configuration can change.
+#[derive(Debug, Default)]
+pub struct LanguageCell(AtomicUsize);
+
+impl LanguageCell {
+    /// A cell holding `language`.
+    #[must_use]
+    pub const fn new(language: Language) -> Self {
+        Self(AtomicUsize::new(language.index()))
+    }
+
+    /// The language held.
+    #[must_use]
+    pub fn get(&self) -> Language {
+        Language::ALL.get(self.0.load(Ordering::Relaxed)).copied().unwrap_or(Language::English)
+    }
+
+    /// Replaces the language held.
+    pub fn set(&self, language: Language) {
+        self.0.store(language.index(), Ordering::Relaxed);
+    }
+}
+
+/// The language of the process.
+static PROCESS_LANGUAGE: LanguageCell = LanguageCell::new(Language::English);
 
 thread_local! {
     /// A language that only this thread uses, for tests that run in several languages.
@@ -144,18 +169,23 @@ thread_local! {
 /// else the one of the process.
 #[must_use]
 pub fn language() -> Language {
-    THREAD_LANGUAGE.with(Cell::get).unwrap_or_else(|| {
-        Language::ALL
-            .get(PROCESS_LANGUAGE.load(Ordering::Relaxed))
-            .copied()
-            .unwrap_or(Language::English)
-    })
+    THREAD_LANGUAGE.with(Cell::get).unwrap_or_else(|| PROCESS_LANGUAGE.get())
 }
 
 /// Sets the language of the whole process. A program calls it once, at startup, before it
 /// builds any text.
 pub fn set_language(language: Language) {
-    PROCESS_LANGUAGE.store(language.index(), Ordering::Relaxed);
+    PROCESS_LANGUAGE.set(language);
+}
+
+/// Picks the language of the process as [`Language::detect`] does and makes it the one the
+/// text comes in. A program calls it once, first thing, and returns the language for the
+/// parts that need to be told, such as Slint's translations.
+#[cfg(feature = "system")]
+pub fn use_detected_language(explicit: Option<Language>) -> Language {
+    let language = Language::detect(explicit);
+    set_language(language);
+    language
 }
 
 /// Runs `work` with the text of this thread in `language`, for a test of the wording in one
@@ -452,6 +482,17 @@ mod tests {
         // Portuguese counts zero as singular; English does not.
         assert_eq!(with_language(Language::BrazilianPortuguese, || days(0)), "{count} dia");
         assert_eq!(with_language(Language::BrazilianPortuguese, || days(2)), "{count} dias");
+    }
+
+    #[test]
+    fn a_language_cell_holds_the_last_language_set() {
+        let cell = LanguageCell::new(Language::English);
+        assert_eq!(cell.get(), Language::English);
+
+        cell.set(Language::BrazilianPortuguese);
+
+        assert_eq!(cell.get(), Language::BrazilianPortuguese);
+        assert_eq!(LanguageCell::default().get(), Language::English);
     }
 
     #[test]

@@ -15,6 +15,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use chaveiro_core::engine::Prompter;
+use chaveiro_i18n::{LANGUAGE_VARIABLE, LanguageCell};
 use chaveiro_platform::display::{self, DisplayEnvironment};
 use chaveiro_platform::process::{ChildProcess, ChildRequest, ChildStdio};
 use chaveiro_prompt_proto::{self as proto, PromptRequest, PromptResponse, Verdict};
@@ -60,6 +61,8 @@ pub struct ProcessApprover {
     guard: Option<Arc<HelperGuard>>,
     find_display: DisplayFinder,
     recent_display: Mutex<Option<(Instant, DisplayEnvironment)>>,
+    /// The language each dialog is told to speak; see [`ProcessApprover::speaking`].
+    language: Arc<LanguageCell>,
 }
 
 impl std::fmt::Debug for ProcessApprover {
@@ -85,6 +88,7 @@ impl ProcessApprover {
             guard: None,
             find_display,
             recent_display: Mutex::new(None),
+            language: Arc::new(LanguageCell::default()),
         }
     }
 
@@ -96,6 +100,17 @@ impl ProcessApprover {
     #[must_use]
     pub fn guarded(mut self, guard: Arc<HelperGuard>) -> Self {
         self.guard = Some(guard);
+        self
+    }
+
+    /// Tells each dialog to speak the language in `language`, read when the dialog starts.
+    ///
+    /// The dialog could find the system's language itself, but a daemon run by a systemd
+    /// user service has no `LANG`, and the configuration may name another language than
+    /// the system's: the daemon chose, so the dialog follows.
+    #[must_use]
+    pub fn speaking(mut self, language: Arc<LanguageCell>) -> Self {
+        self.language = language;
         self
     }
 
@@ -198,6 +213,7 @@ impl ProcessApprover {
             let mut request = ChildRequest::new(&self.program)
                 .args(&self.arguments)
                 .envs(display.variables().iter().map(|(name, value)| (name, value)))
+                .envs([(LANGUAGE_VARIABLE, self.language.get().tag())])
                 .stdin(child_input)
                 .stdout(child_output)
                 .stderr(ChildStdio::inherit());
@@ -439,6 +455,7 @@ fn reap_later(mut child: ChildProcess) {
 mod tests {
     use std::cell::Cell;
 
+    use chaveiro_i18n::Language;
     use chaveiro_prompt_proto::{Action, Ask, Decision, Origin, Subject};
 
     use super::*;
@@ -1103,6 +1120,44 @@ mod tests {
 
         assert_eq!(outcome, AskOutcome::Answered);
         assert_eq!(seen, [(Decision::Approve, Some("from-the-environment".to_owned()))]);
+    }
+
+    #[test]
+    fn the_dialog_is_told_the_language_the_daemon_chose() {
+        for language in Language::ALL {
+            let chosen = Arc::new(LanguageCell::new(language));
+            let approver = ProcessApprover::with_display(
+                scripted_prompter(),
+                Box::new(|| DisplayEnvironment::Inherited),
+            )
+            .speaking(chosen);
+
+            // The script exits without answering unless the variable holds the tag.
+            let script = format!("expect-language:{},approve", language.tag());
+            let (outcome, seen) =
+                ask_through(&approver, &script, 10_000, &|| false, |_| Verdict::Accepted);
+
+            assert_eq!(outcome, AskOutcome::Answered, "(language {})", language.tag());
+            assert_eq!(seen, [(Decision::Approve, None)], "(language {})", language.tag());
+        }
+    }
+
+    #[test]
+    fn the_language_is_read_each_time_a_dialog_starts() {
+        let chosen = Arc::new(LanguageCell::new(Language::English));
+        let approver = ProcessApprover::with_display(
+            scripted_prompter(),
+            Box::new(|| DisplayEnvironment::Inherited),
+        )
+        .speaking(Arc::clone(&chosen));
+        chosen.set(Language::BrazilianPortuguese);
+
+        let (outcome, _) =
+            ask_through(&approver, "expect-language:pt-BR,approve", 10_000, &|| false, |_| {
+                Verdict::Accepted
+            });
+
+        assert_eq!(outcome, AskOutcome::Answered);
     }
 
     #[test]

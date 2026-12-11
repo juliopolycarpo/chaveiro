@@ -150,8 +150,11 @@ fn ask(request_file: Option<&Path>) -> Result<(), String> {
         .map_err(|error| format!("(window backend): expected winit | received: {error}"))?;
     mark("backend");
 
+    // The daemon says which language to speak in the environment; without it, the system's.
+    chaveiro_i18n::use_detected_language(None);
     let window = PromptWindow::new()
         .map_err(|error| format!("(window): expected it to open | received: {error}"))?;
+    chaveiro_prompt::select_slint_language();
     mark("PromptWindow::new");
     let prompt_view = view::describe(&request);
     let work_area = screen::active_work_area();

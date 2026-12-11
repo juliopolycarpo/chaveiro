@@ -105,6 +105,8 @@ fn open(fixture: Option<&Path>, scheme: Option<Scheme>, tray: TrayRequest) -> Re
     // out of the reach of the user's other programs. The daemon starts the window with the
     // process and first thread already restricted; this covers the threads it starts later.
     let _hardening = harden_process(HardeningScope::Leaf);
+    // The daemon says which language to speak in the environment; without it, the system's.
+    chaveiro_i18n::use_detected_language(None);
 
     let daemon: Arc<dyn Daemon> = match fixture {
         #[cfg(feature = "fixtures")]
@@ -193,6 +195,7 @@ fn assemble(
 ) -> Result<(AppWindow, Rc<Shell>), String> {
     let window = AppWindow::new()
         .map_err(|error| format!("(window): expected it to open | received: {error}"))?;
+    chaveiro_gui::select_slint_language();
     window.on_starts_search(|typed| model::starts_search(&typed));
     let poller = Poller::start(Arc::clone(&daemon), Arc::clone(&sink), model.poll_cadence())?;
     let watcher = Watcher::start(Arc::clone(&daemon), Arc::clone(&sink))?;

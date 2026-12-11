@@ -15,6 +15,7 @@ use chaveiro_core::config::{
     Config, ConfigErrors, VaultConfig, VaultSource, WindowConfig, expand_home,
 };
 use chaveiro_core::policy::{Gate, RelockEvent};
+use chaveiro_i18n::{Language, LanguageCell};
 use chaveiro_platform::credentials;
 use chaveiro_platform::ipc::Listener;
 use chaveiro_platform::paths::{Endpoint, Paths};
@@ -224,6 +225,10 @@ pub(crate) struct DaemonState {
     /// What the daemon recorded about the programs it starts, which it started with: the
     /// dialog and the window, unless a test replaced them.
     pub(crate) helper_guards: Vec<Arc<HelperGuard>>,
+    /// The language the dialog and the window are told to speak: `[agent] language`, or the
+    /// system's. Followed from the configuration in effect, so a reload changes it for the
+    /// next dialog.
+    language: Arc<LanguageCell>,
 }
 
 impl DaemonState {
@@ -350,6 +355,7 @@ impl DaemonState {
     /// are served.
     fn apply(&self, config: Config, text: Option<String>) -> usize {
         *self.config_text.lock().unwrap_or_else(PoisonError::into_inner) = text;
+        self.language.set(Language::detect(config.agent.language));
         self.agent.set_settings(AgentSettings {
             prompt_timeout: config.agent.prompt_timeout,
             burst: config.agent.burst,
@@ -934,6 +940,7 @@ impl Daemon {
                 .map_err(|error| StartError::AuditLog { path: audit_path, error })?,
         );
 
+        let language = Arc::new(LanguageCell::new(Language::detect(config.agent.language)));
         let prompter = prompter_program(&config, &options.home);
         // What the programs the daemon starts are, recorded now: a dialog or a window that
         // is another file by the time it is started is refused.
@@ -960,12 +967,14 @@ impl Daemon {
                 Some(find_display) => ProcessApprover::with_display(prompter.clone(), find_display),
                 None => ProcessApprover::new(prompter.clone()),
             }
-            .guarded(guard);
+            .guarded(guard)
+            .speaking(Arc::clone(&language));
             Box::new(if bundled { approver.bundled() } else { approver })
         });
         let mut window_guard = None;
         let window_launcher = window_launcher.unwrap_or_else(|| {
-            let launcher = ProgramWindowLauncher::beside_this_executable();
+            let launcher =
+                ProgramWindowLauncher::beside_this_executable().speaking(Arc::clone(&language));
             let guard = Arc::new(
                 HelperGuard::record(
                     launcher.program().to_owned(),
@@ -1028,6 +1037,7 @@ impl Daemon {
             events,
             window,
             helper_guards,
+            language,
         });
         state.apply(config, config_text);
         start_window_in_tray(&state);

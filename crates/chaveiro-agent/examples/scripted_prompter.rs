@@ -15,6 +15,8 @@
 //! - `timeout`: wait out the request's timeout, then exit without answering
 //! - `exit:<code>`: exit with this status without answering
 //! - `garbage`: write a line that is not a response
+//! - `expect-language:<tag>`: no answer; exit with status 2 unless the daemon passed this
+//!   language in `CHAVEIRO_LANGUAGE`
 //!
 //! Each step may end in `+burst` to tick "allow this process", and `+retain=<value>` to
 //! pick a retention.
@@ -88,6 +90,13 @@ fn main() -> ExitCode {
                 let _ = output.flush();
                 // Stay until the daemon reacts, as a prompter that lost its way would.
                 let _ = input.by_ref().bytes().next();
+                return ExitCode::from(2);
+            }
+            Some(("expect-language", tag)) => {
+                // Not an answer: a check on what the daemon passed in the environment.
+                if std::env::var("CHAVEIRO_LANGUAGE").is_ok_and(|language| language == tag) {
+                    continue;
+                }
                 return ExitCode::from(2);
             }
             Some(("secret", text)) => response.secret = Some(Secret::new(text.to_owned())),

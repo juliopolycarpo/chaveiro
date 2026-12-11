@@ -35,6 +35,14 @@
 /// the executable reads it; the executable names it as `crate::CATALOG` too.
 pub static CATALOG: chaveiro_i18n::Catalog = chaveiro_i18n::catalog!("chaveiro-gui");
 
+/// Makes the `@tr(...)` text of the `.slint` files follow the language of the process
+/// (`chaveiro_i18n::language`). Slint can only switch once a component exists, so call it
+/// after creating the window and before showing it.
+pub fn select_slint_language() {
+    // Slint refuses only a language it did not bundle, and then keeps the English text.
+    let _ = slint::select_bundled_translation(chaveiro_i18n::language().tag());
+}
+
 pub mod activity;
 pub mod arguments;
 pub mod catalog;

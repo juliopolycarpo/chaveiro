@@ -6,3 +6,15 @@ msgstr ""
 "MIME-Version: 1.0\n"
 "Content-Type: text/plain; charset=UTF-8\n"
 "Content-Transfer-Encoding: 8bit\n"
+
+#: crates/chaveiro-prompt/ui/prompt.slint
+msgid "Allow"
+msgstr ""
+
+#: crates/chaveiro-prompt/ui/prompt.slint
+msgid "Deny"
+msgstr ""
+
+#: crates/chaveiro-prompt/ui/prompt.slint
+msgid "Keep unlocked"
+msgstr ""

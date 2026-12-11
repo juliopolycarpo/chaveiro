@@ -42,6 +42,11 @@ jobs:
       - run: cargo doc --workspace --no-deps --locked
         env:
           RUSTDOCFLAGS: -D warnings
+      # Fails when locales/*.pot is out of date with the tr!/@tr text in the code, or a
+      # translation is missing or lost a placeholder. The test job runs it too, on three
+      # systems; this one names the failure early and needs no tool beyond cargo.
+      # CHAVEIRO_UPDATE_CATALOGS=1 rewrites the templates.
+      - run: cargo test -p chaveiro-i18n --test catalogs --locked
 
   test:
     strategy:

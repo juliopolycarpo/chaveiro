@@ -19,8 +19,8 @@ use chaveiro_ssh::agent::{Judgement, Question, QuestionOutcome};
 use zeroize::Zeroizing;
 
 use super::commands::{
-    audit_outcome_of, not_answered, open_vault, record_lock_applied_by_login, status_of,
-    vault_event,
+    ACCOUNT_ON_A_SERVER, audit_outcome_of, not_answered, not_for_this_vault, open_vault,
+    record_lock_applied_by_login, status_of, vault_event,
 };
 use super::{ApiKey, CodeRequest, LoginCode, LoginError, VaultState};
 use crate::control::Caller;
@@ -104,7 +104,7 @@ fn converse(
             ask,
             subject: prompt::Subject::Vault {
                 account: email.to_owned(),
-                server: vault.server.clone(),
+                server: vault.source.clone(),
             },
             action: prompt::Action::Login,
             origin: prompt::Origin::Local,
@@ -192,6 +192,9 @@ pub(crate) fn login(
     accept_kdf_change: bool,
 ) -> Result<VaultStatus, ControlError> {
     let vault = open_vault(state)?;
+    if !vault.service.capabilities().login {
+        return Err(not_for_this_vault(vault, "log in", ACCOUNT_ON_A_SERVER));
+    }
     let email = account_to_log_in(state, vault, email)?;
     // A session the server still honours needs no new login; the dialogs would only
     // repeat what the device already has.
@@ -245,6 +248,9 @@ pub(crate) fn login_with_api_key(
     accept_kdf_change: bool,
 ) -> Result<VaultStatus, ControlError> {
     let vault = open_vault(state)?;
+    if !vault.service.capabilities().login {
+        return Err(not_for_this_vault(vault, "log in", ACCOUNT_ON_A_SERVER));
+    }
     let key = ApiKey::new(client_id, client_secret)
         .map_err(|error| ControlError::new(ErrorCode::Malformed, error.to_string()))?;
     if matches!(
@@ -285,7 +291,7 @@ pub(crate) fn login_with_api_key(
     let kdf_changed = Cell::new(false);
     let question = Question {
         ask: prompt::Ask::MasterPassword,
-        subject: prompt::Subject::Vault { account: email.clone(), server: vault.server.clone() },
+        subject: prompt::Subject::Vault { account: email.clone(), server: vault.source.clone() },
         action: prompt::Action::Login,
         origin: prompt::Origin::Local,
         process: caller.requester.process.clone(),

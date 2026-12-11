@@ -918,6 +918,8 @@ mod tests {
     fn sample_vault(state: VaultState) -> VaultStatus {
         VaultStatus {
             server: "https://vault.example.com".into(),
+            kind: chaveiro_proto::VaultKind::Bitwarden,
+            supports: chaveiro_proto::VaultSupport::default(),
             state,
             account: (state != VaultState::LoggedOut).then(|| "ana@example.com".into()),
             login_required: false,

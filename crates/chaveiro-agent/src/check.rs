@@ -12,6 +12,7 @@ use std::fmt::Write as _;
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use chaveiro_core::config::VaultSource;
 use chaveiro_core::display_text::without_disguises;
 use chaveiro_core::timestamp::utc_time_words;
 use chaveiro_ssh::agent::KeyEntry;
@@ -95,10 +96,15 @@ pub fn check_configuration(config_file: &Path, home: &Path, explicit: bool) -> R
         }
     }
     if let Some(vault) = &config.vault {
+        // A check reaches no server and asks for no password.
+        let untouched = match vault.source {
+            VaultSource::Bitwarden { .. } => "contacted",
+            VaultSource::KeePass { .. } => "opened",
+        };
         let _ = writeln!(
             report,
-            "The vault {} was not contacted: its keys are not checked.",
-            vault.server
+            "The vault {} was not {untouched}: its keys are not checked.",
+            vault.source.label()
         );
     }
     Report { text: report, passed: loaded.problems.is_empty() }
@@ -293,6 +299,21 @@ mod tests {
             report.text.ends_with(
                 "The vault https://vault.example.com was not contacted: its keys are not checked.\n"
             ),
+            "received: {}",
+            report.text
+        );
+    }
+
+    #[test]
+    fn a_keepass_vault_is_named_as_not_opened() {
+        let scratch = Scratch::new("keepass-vault", &[]);
+        let file = scratch.config("[vault]\nkind = \"keepass\"\npath = \"~/work.kdbx\"\n");
+
+        let report = scratch.check(&file, false);
+
+        assert!(report.passed, "received: {}", report.text);
+        assert!(
+            report.text.contains("The vault ~/work.kdbx was not opened: its keys are not checked."),
             "received: {}",
             report.text
         );

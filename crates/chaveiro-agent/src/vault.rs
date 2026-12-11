@@ -4073,149 +4073,80 @@ pub(crate) mod tests {
         assert_eq!(service.quick_unlock_status(&limits), Ok(QuickUnlockStatus::NotEnrolled));
     }
 
-    #[test]
-    fn an_account_without_quick_unlock_refuses_it_by_default() {
-        // The defaults of the trait, which accounts other than the client's rely on.
-        struct Plain(FakeVaultAccount);
-        impl VaultAccount for Plain {
-            fn state(&self) -> VaultState {
-                self.0.state()
-            }
+    /// A vault that is only unlocked and read, as a database file is: every answer comes
+    /// from the fake account inside, and no capability is handed out.
+    pub(crate) struct ReadOnlyFakeAccount(pub(crate) FakeVaultAccount);
 
-            fn ssh_keys(&self) -> Vec<VaultSshKey> {
-                self.0.ssh_keys()
-            }
-
-            fn unlock(&mut self, password: &str) -> Result<Vec<VaultWarning>, VaultError> {
-                self.0.unlock(password)
-            }
-
-            fn verify_password(&self, password: &str) -> Result<(), VaultError> {
-                self.0.verify_password(password)
-            }
-
-            fn lock(&mut self) {
-                self.0.lock();
-            }
-
-            fn ssh_private_key(&self, item_id: &str) -> Result<SecretBytes, VaultError> {
-                self.0.ssh_private_key(item_id)
-            }
-
-            fn items(&self) -> Result<Vec<VaultItem>, VaultError> {
-                self.0.items()
-            }
-
-            fn trashed_items(&self) -> Result<Vec<VaultItem>, VaultError> {
-                self.0.trashed_items()
-            }
-
-            fn trashed_ssh_key(&self, item_id: &str) -> Result<Option<VaultSshKey>, VaultError> {
-                self.0.trashed_ssh_key(item_id)
-            }
-
-            fn reveal(
-                &self,
-                item_id: &str,
-                field: SecretField,
-                unix_seconds: u64,
-            ) -> Result<Option<RevealedSecret>, VaultError> {
-                self.0.reveal(item_id, field, unix_seconds)
-            }
-
-            fn login_capability(&mut self) -> Option<&mut dyn VaultLogin> {
-                Some(self)
-            }
-
-            fn sync_capability(&mut self) -> Option<&mut dyn VaultSync> {
-                Some(self)
-            }
-
-            fn write_capability(&mut self) -> Option<&mut dyn VaultWriting> {
-                Some(self)
-            }
+    impl VaultAccount for ReadOnlyFakeAccount {
+        fn state(&self) -> VaultState {
+            self.0.state()
         }
 
-        impl VaultLogin for Plain {
-            fn start_login(
-                &self,
-                email: &str,
-                password: &str,
-                code: Option<&LoginCode>,
-                accept_kdf_change: bool,
-            ) -> Result<LoginStep<FetchedLogin>, LoginError> {
-                self.0.start_login(email, password, code, accept_kdf_change)
-            }
-
-            fn finish_login(
-                &mut self,
-                fetched: FetchedLogin,
-            ) -> Result<Vec<VaultWarning>, LoginError> {
-                self.0.finish_login(fetched)
-            }
-
-            fn start_login_email(
-                &self,
-                email: &str,
-                password: &str,
-                accept_kdf_change: bool,
-            ) -> Result<LoginStep<Result<(), LoginError>>, LoginError> {
-                self.0.start_login_email(email, password, accept_kdf_change)
-            }
-
-            fn start_api_key_login(
-                &self,
-                key: ApiKey,
-            ) -> Result<LoginStep<Result<PendingApiKeyLogin, LoginError>>, LoginError> {
-                self.0.start_api_key_login(key)
-            }
-
-            fn login_method(&self) -> Option<LoginMethod> {
-                self.0.login_method()
-            }
-
-            fn token_store_problem(&self) -> Option<String> {
-                self.0.token_store_problem()
-            }
-
-            fn logout(&mut self) -> Result<(), VaultError> {
-                self.0.logout()
-            }
+        fn ssh_keys(&self) -> Vec<VaultSshKey> {
+            self.0.ssh_keys()
         }
 
-        impl VaultSync for Plain {
-            fn last_sync(&self) -> Option<u64> {
-                self.0.last_sync()
-            }
-
-            fn start_sync(&mut self) -> Result<VaultFetch, SyncError> {
-                self.0.start_sync()
-            }
-
-            fn finish_sync(
-                &mut self,
-                fetched: FetchedVault,
-            ) -> Result<Vec<VaultWarning>, SyncError> {
-                self.0.finish_sync(fetched)
-            }
+        fn unlock(&mut self, password: &str) -> Result<Vec<VaultWarning>, VaultError> {
+            self.0.unlock(password)
         }
 
-        impl VaultWriting for Plain {
-            fn editable_item(&self, item_id: &str) -> Result<EditableItem, VaultError> {
-                self.0.editable_item(item_id)
-            }
-
-            fn start_write(&mut self, write: VaultWrite<'_>) -> Result<WriteSend, WriteError> {
-                self.0.start_write(write)
-            }
-
-            fn finish_write(&mut self, sent: SentWrite) -> Result<WriteDone, WriteError> {
-                self.0.finish_write(sent)
-            }
+        fn verify_password(&self, password: &str) -> Result<(), VaultError> {
+            self.0.verify_password(password)
         }
-        let provider = chaveiro_vault::account::FakeQuickUnlockProvider::new();
+
+        fn lock(&mut self) {
+            self.0.lock();
+        }
+
+        fn ssh_private_key(&self, item_id: &str) -> Result<SecretBytes, VaultError> {
+            self.0.ssh_private_key(item_id)
+        }
+
+        fn items(&self) -> Result<Vec<VaultItem>, VaultError> {
+            self.0.items()
+        }
+
+        fn trashed_items(&self) -> Result<Vec<VaultItem>, VaultError> {
+            self.0.trashed_items()
+        }
+
+        fn trashed_ssh_key(&self, item_id: &str) -> Result<Option<VaultSshKey>, VaultError> {
+            self.0.trashed_ssh_key(item_id)
+        }
+
+        fn reveal(
+            &self,
+            item_id: &str,
+            field: SecretField,
+            unix_seconds: u64,
+        ) -> Result<Option<RevealedSecret>, VaultError> {
+            self.0.reveal(item_id, field, unix_seconds)
+        }
+    }
+
+    fn read_only_service() -> Arc<VaultService> {
         let (changed, _changes) = mpsc::channel();
-        let service = VaultService::new(Box::new(Plain(FakeVaultAccount::locked())), changed);
+        VaultService::new(Box::new(ReadOnlyFakeAccount(FakeVaultAccount::locked())), changed)
+    }
+
+    #[test]
+    fn a_service_reports_the_capabilities_of_its_account() {
+        let (changed, _changes) = mpsc::channel();
+        let full = VaultService::new(Box::new(FakeVaultAccount::locked()), changed);
+        assert_eq!(
+            full.capabilities(),
+            VaultCapabilities { login: true, sync: true, write: true, quick_unlock: true }
+        );
+        assert_eq!(
+            read_only_service().capabilities(),
+            VaultCapabilities { login: false, sync: false, write: false, quick_unlock: false }
+        );
+    }
+
+    #[test]
+    fn an_account_without_quick_unlock_refuses_it() {
+        let provider = chaveiro_vault::account::FakeQuickUnlockProvider::new();
+        let service = read_only_service();
         let refused =
             service.quick_unlock(&provider, &QuickUnlockLimits::default(), &quick_context());
         assert_eq!(
@@ -4227,10 +4158,70 @@ pub(crate) mod tests {
         );
         assert_eq!(provider.derives(), 0);
         assert_eq!(
+            service.start_enable_quick_unlock().map(|_| ()),
+            Err(QuickUnlockFailure::Unavailable(
+                "(quick unlock): expected an account that supports it | received: this account"
+                    .into()
+            ))
+        );
+        assert_eq!(
             service.quick_unlock_status(&QuickUnlockLimits::default()),
             Ok(QuickUnlockStatus::NotEnrolled)
         );
         assert!(service.disable_quick_unlock(&provider).is_ok());
+        assert_eq!(service.quick_unlock_credential(), None);
+    }
+
+    #[test]
+    fn an_account_without_a_login_refuses_to_log_in_and_out() {
+        let service = read_only_service();
+        let no_login = "(vault login): expected a vault with an account on a server | received: \
+                        one that has none, such as a database file; unlock it instead";
+        assert_eq!(
+            service.login("ana@example.com", MASTER_PASSWORD, None, false),
+            Err(LoginError::Unavailable(no_login.into()))
+        );
+        assert_eq!(
+            service.send_login_email("ana@example.com", MASTER_PASSWORD, false),
+            Err(LoginError::Unavailable(no_login.into()))
+        );
+        assert_eq!(service.logout(), Err(VaultError::Unavailable(no_login.into())));
+        assert_eq!(service.login_method(), None);
+        // The password still opens it: unlocking is not a login.
+        service.prove_password(MASTER_PASSWORD).unwrap();
+        assert!(service.state().is_unlocked());
+    }
+
+    #[test]
+    fn an_account_without_a_sync_or_writes_refuses_them() {
+        let service = read_only_service();
+        service.prove_password(MASTER_PASSWORD).unwrap();
+        assert_eq!(
+            service.sync(),
+            Err(SyncError::Unavailable(
+                "(vault sync): expected a vault with a newer copy to bring | received: one that \
+                 has no other copy"
+                    .into()
+            ))
+        );
+        assert_eq!(service.last_sync(), None);
+        let read_only = "(vault write): expected a vault chaveiro changes | received: one it \
+                         only reads, such as a KeePass database; change it with your KeePass \
+                         client";
+        assert_eq!(
+            service.write(&PlannedWrite::Trash { id: "item-1" }),
+            Err(WriteError::Refused(read_only.into()))
+        );
+        assert_eq!(
+            service.editable_item("item-1").map(|_| ()),
+            Err(VaultError::Unavailable(read_only.into()))
+        );
+        // Refused locked too, before anything says "unlock first".
+        service.lock("user");
+        assert_eq!(
+            service.write(&PlannedWrite::Trash { id: "item-1" }),
+            Err(WriteError::Refused(read_only.into()))
+        );
     }
 
     #[test]

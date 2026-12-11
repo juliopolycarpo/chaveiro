@@ -750,8 +750,17 @@ pub fn capabilities() -> Vec<String> {
 /// The vault as the daemon holds it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VaultStatus {
-    /// The server the vault lives on.
+    /// Where the vault comes from: the server's URL, or the path of the database file.
+    /// Named `server` since before there was a second kind.
     pub server: String,
+    /// What kind of source that is. A daemon older than the field has only the first.
+    #[serde(default)]
+    pub kind: VaultKind,
+    /// What the source can do besides being unlocked and read. A client offers a login,
+    /// a sync, an edit or quick unlock only where it says so. From a daemon older than
+    /// the field it says all of them, which is what such a daemon's only source does.
+    #[serde(default)]
+    pub supports: VaultSupport,
     /// Logged out, locked or unlocked.
     pub state: VaultState,
     /// The account, usually an email address. Absent while logged out.
@@ -795,6 +804,53 @@ pub struct VaultStatus {
     /// nothing, and from a daemon older than the field.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<VaultWarning>,
+}
+
+/// The kinds of source a vault comes from.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum VaultKind {
+    /// An account on a server that speaks the Bitwarden client API.
+    #[default]
+    Bitwarden,
+    /// A KeePass database file (KDBX).
+    Keepass,
+    /// A kind from a newer daemon.
+    #[serde(other)]
+    Other,
+}
+
+/// The kind in words that finish "the vault is ...".
+impl fmt::Display for VaultKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Bitwarden => "an account on a Bitwarden server",
+            Self::Keepass => "a KeePass database file",
+            Self::Other => "of a kind this version of chaveiro does not know",
+        })
+    }
+}
+
+/// What a vault's source can do besides being unlocked and read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct VaultSupport {
+    /// It has an account to log in to and out of.
+    pub login: bool,
+    /// It brings a newer copy on request: a sync with a server.
+    pub sync: bool,
+    /// Its items can be created, edited, trashed and restored.
+    pub write: bool,
+    /// It can be unlocked with quick unlock, where the device offers it.
+    pub quick_unlock: bool,
+}
+
+/// Everything: what the first kind of source does, and what a daemon older than the field
+/// means by saying nothing.
+impl Default for VaultSupport {
+    fn default() -> Self {
+        Self { login: true, sync: true, write: true, quick_unlock: true }
+    }
 }
 
 /// Quick unlock on this device, for the account the daemon's vault holds.
@@ -3863,6 +3919,8 @@ mod tests {
     fn sample_vault() -> VaultStatus {
         VaultStatus {
             server: "https://vault.example.com".into(),
+            kind: VaultKind::Bitwarden,
+            supports: VaultSupport::default(),
             state: VaultState::Locked,
             account: Some("ana@example.com".into()),
             login_required: false,
@@ -3906,6 +3964,55 @@ mod tests {
         assert_eq!(
             serde_json::from_str::<VaultStatus>(newer).unwrap().warnings,
             [VaultWarning::Other]
+        );
+    }
+
+    #[test]
+    fn a_vault_status_says_what_kind_of_source_it_is_and_what_it_can_do() {
+        let file = VaultStatus {
+            server: "~/work.kdbx".into(),
+            kind: VaultKind::Keepass,
+            supports: VaultSupport { login: false, sync: false, write: false, quick_unlock: true },
+            account: None,
+            ..sample_vault()
+        };
+        let line = serde_json::to_string(&file).unwrap();
+        assert_eq!(
+            line,
+            "{\"server\":\"~/work.kdbx\",\"kind\":\"keepass\",\"supports\":{\"login\":false,\
+             \"sync\":false,\"write\":false,\"quick_unlock\":true},\"state\":\"locked\",\
+             \"login_required\":false,\"ssh_keys\":2}"
+        );
+        assert_eq!(serde_json::from_str::<VaultStatus>(&line).unwrap(), file);
+
+        // A daemon older than the fields has one kind of vault, which does everything.
+        let old = "{\"server\":\"https://vault.example.com\",\"state\":\"locked\",\"ssh_keys\":2}";
+        let old: VaultStatus = serde_json::from_str(old).unwrap();
+        assert_eq!(old.kind, VaultKind::Bitwarden);
+        assert_eq!(
+            old.supports,
+            VaultSupport { login: true, sync: true, write: true, quick_unlock: true }
+        );
+
+        // A newer daemon may have a kind and a capability this client does not know, and
+        // may leave one out: what it leaves out, it has.
+        let newer = "{\"server\":\"x\",\"kind\":\"something-new\",\"supports\":{\"sync\":false,\
+                     \"share\":true},\"state\":\"locked\",\"ssh_keys\":0}";
+        let newer: VaultStatus = serde_json::from_str(newer).unwrap();
+        assert_eq!(newer.kind, VaultKind::Other);
+        assert_eq!(
+            newer.supports,
+            VaultSupport { login: true, sync: false, write: true, quick_unlock: true }
+        );
+    }
+
+    #[test]
+    fn a_vault_kind_finishes_the_sentence_the_vault_is() {
+        assert_eq!(VaultKind::Bitwarden.to_string(), "an account on a Bitwarden server");
+        assert_eq!(VaultKind::Keepass.to_string(), "a KeePass database file");
+        assert_eq!(
+            VaultKind::Other.to_string(),
+            "of a kind this version of chaveiro does not know"
         );
     }
 
@@ -4336,8 +4443,10 @@ mod tests {
         write_response(&mut line, &Response::Vault(sample_vault())).unwrap();
         assert_eq!(
             String::from_utf8(line).unwrap(),
-            "{\"response\":\"vault\",\"server\":\"https://vault.example.com\",\"state\":\"locked\",\
-             \"account\":\"ana@example.com\",\"login_required\":false,\"ssh_keys\":2}\n"
+            "{\"response\":\"vault\",\"server\":\"https://vault.example.com\",\
+             \"kind\":\"bitwarden\",\"supports\":{\"login\":true,\"sync\":true,\"write\":true,\
+             \"quick_unlock\":true},\"state\":\"locked\",\"account\":\"ana@example.com\",\
+             \"login_required\":false,\"ssh_keys\":2}\n"
         );
     }
 

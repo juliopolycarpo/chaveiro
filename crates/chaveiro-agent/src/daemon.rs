@@ -10,7 +10,9 @@ use std::sync::{Arc, Mutex, PoisonError, mpsc};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
-use chaveiro_core::config::{Config, ConfigErrors, VaultConfig, WindowConfig, expand_home};
+use chaveiro_core::config::{
+    Config, ConfigErrors, VaultConfig, VaultSource, WindowConfig, expand_home,
+};
 use chaveiro_core::policy::{Gate, RelockEvent};
 use chaveiro_platform::credentials;
 use chaveiro_platform::ipc::Listener;
@@ -172,8 +174,11 @@ impl fmt::Display for StopReason {
 
 /// The vault the daemon opened at start.
 pub(crate) struct OpenVault {
-    /// The server it belongs to, as the configuration named it then.
-    pub(crate) server: String,
+    /// What names it: the server's URL or the path of the database file, as the
+    /// configuration wrote it then.
+    pub(crate) source: String,
+    /// What kind of source it comes from.
+    pub(crate) kind: chaveiro_proto::VaultKind,
     pub(crate) service: Arc<VaultService>,
     /// Where the credential of quick unlock lives.
     pub(crate) quick_unlock: Arc<dyn QuickUnlockSystem>,
@@ -219,7 +224,7 @@ impl DaemonState {
     /// The account the configuration in effect names for the vault.
     pub(crate) fn vault_email(&self) -> Option<String> {
         let config = self.config.lock().unwrap_or_else(PoisonError::into_inner);
-        config.vault.as_ref().and_then(|vault| vault.email.clone())
+        config.vault.as_ref().and_then(|vault| vault.source.email().map(str::to_owned))
     }
 
     /// What a secret field read over the control channel requires, by the configuration
@@ -366,7 +371,7 @@ impl DaemonState {
                 system: Arc::clone(&vault.quick_unlock),
                 settings: QuickUnlockSettings::of(config),
                 audit: Arc::clone(&self.audit) as Arc<dyn chaveiro_core::audit::AuditSink>,
-                server: vault.server.clone(),
+                server: vault.source.clone(),
             });
             let from_vault =
                 load_vault_keys(&vault.service, config, &loaded.entries, Some(&quick_unlock));
@@ -395,16 +400,21 @@ impl DaemonState {
         if let Some(failure) = &self.vault_failure {
             problems.push(failure.problem.clone());
         }
-        let configured = config.vault.as_ref().map(|vault| vault.server.as_str());
+        let configured = config.vault.as_ref().map(|vault| vault.source.label());
         let at_start = self
             .vault
             .as_ref()
-            .map(|vault| vault.server.as_str())
-            .or_else(|| self.vault_failure.as_ref().map(|failure| failure.server.as_str()));
+            .map(|vault| vault.source.as_str())
+            .or_else(|| self.vault_failure.as_ref().map(|failure| failure.source.as_str()));
         if configured != at_start {
             problems.push(KeyProblem {
                 kind: ProblemKind::Agent,
-                name: "vault.server".to_owned(),
+                // The setting that names the source the file now asks for.
+                name: match config.vault.as_ref().map(|vault| &vault.source) {
+                    Some(VaultSource::KeePass { .. }) => "vault.path",
+                    Some(VaultSource::Bitwarden { .. }) | None => "vault.server",
+                }
+                .to_owned(),
                 message: format!(
                     "changed to {}; the daemon keeps {} until it is restarted",
                     configured.unwrap_or("no vault"),
@@ -418,7 +428,8 @@ impl DaemonState {
 
 /// A configured vault that could not be opened at start.
 struct VaultFailure {
-    server: String,
+    /// What names the vault that did not open, as [`OpenVault::source`].
+    source: String,
     problem: KeyProblem,
 }
 
@@ -465,27 +476,37 @@ fn open_vault(
     quick_unlock_system: Option<Arc<dyn QuickUnlockSystem>>,
 ) -> VaultAtStart {
     let Some(configured) = &config.vault else { return VaultAtStart::default() };
-    let server = configured.server.clone();
+    let source = configured.source.label().to_owned();
+    let kind = match configured.source {
+        VaultSource::Bitwarden { .. } => chaveiro_proto::VaultKind::Bitwarden,
+        VaultSource::KeePass { .. } => chaveiro_proto::VaultKind::Keepass,
+    };
     let quick_unlock: Arc<dyn QuickUnlockSystem> =
         quick_unlock_system.unwrap_or_else(|| Arc::new(WindowsHelloSystem));
-    let account: Result<Box<dyn VaultAccount>, _> = match replacement {
-        Some(account) => Ok(account),
-        None => ClientAccount::open(
-            &configured.server,
-            &options.paths.cache_dir.join("vault"),
-            credentials::default_store(
-                &options.paths.state_dir,
-                &options.paths.credential_namespace,
-            ),
-        )
-        .map(|mut account| {
-            // An envelope the account drops takes its system credential with it.
-            account.on_quick_unlock_dropped(forget_in_namespace(
-                Arc::clone(&quick_unlock),
-                &options.paths.credential_namespace,
-            ));
-            Box::new(account) as Box<dyn VaultAccount>
-        }),
+    let account: Result<Box<dyn VaultAccount>, String> = match (replacement, &configured.source) {
+        (Some(account), _) => Ok(account),
+        (None, VaultSource::Bitwarden { server, .. }) => {
+            ClientAccount::open(
+                server,
+                &options.paths.cache_dir.join("vault"),
+                credentials::default_store(
+                    &options.paths.state_dir,
+                    &options.paths.credential_namespace,
+                ),
+            )
+            .map(|mut account| {
+                // An envelope the account drops takes its system credential with it.
+                account.on_quick_unlock_dropped(forget_in_namespace(
+                    Arc::clone(&quick_unlock),
+                    &options.paths.credential_namespace,
+                ));
+                Box::new(account) as Box<dyn VaultAccount>
+            })
+            .map_err(|error| error.to_string())
+        }
+        (None, VaultSource::KeePass { .. }) => {
+            Err("a KeePass database; this build does not read them yet".to_owned())
+        }
     };
     match account {
         Ok(account) => {
@@ -496,23 +517,23 @@ fn open_vault(
                 &options.paths.credential_namespace,
             );
             let state = service.state();
-            diagnostics::info(format_args!("vault {server}: {state}"));
+            diagnostics::info(format_args!("vault {source}: {state}"));
             if let Some(note) =
-                empty_namespace_note(&server, &options.paths.credential_namespace, &state)
+                empty_namespace_note(&source, &options.paths.credential_namespace, &state)
             {
                 diagnostics::info(format_args!("{note}"));
             }
             VaultAtStart {
-                vault: Some(OpenVault { server, service, quick_unlock }),
+                vault: Some(OpenVault { source, kind, service, quick_unlock }),
                 changes: Some(changes),
                 failure: None,
             }
         }
         Err(error) => {
-            let message = format!("(vault {server}): expected to open it | received: {error}");
+            let message = format!("(vault {source}): expected to open it | received: {error}");
             let problem =
                 KeyProblem { kind: ProblemKind::Vault, name: "vault".to_owned(), message };
-            VaultAtStart { failure: Some(VaultFailure { server, problem }), ..Default::default() }
+            VaultAtStart { failure: Some(VaultFailure { source, problem }), ..Default::default() }
         }
     }
 }
@@ -1387,11 +1408,15 @@ pub(crate) mod tests {
 
     pub(crate) const VAULT_SECTION: &str = "\n[vault]\nserver = \"https://vault.example.com\"\n";
 
+    /// A `[vault]` that is a database file. The tests put an account in its place.
+    pub(crate) const KEEPASS_VAULT_SECTION: &str =
+        "\n[vault]\nkind = \"keepass\"\npath = \"~/work.kdbx\"\n";
+
     /// Starts a daemon whose vault is `account` and whose prompter follows `script`.
     pub(crate) fn start_with_vault(
         sandbox: &Sandbox,
         script: &str,
-        account: FakeVaultAccount,
+        account: impl VaultAccount + 'static,
     ) -> Daemon {
         start_with_vault_and_window(sandbox, script, account, None)
     }
@@ -1400,7 +1425,7 @@ pub(crate) mod tests {
     pub(crate) fn start_with_vault_and_window(
         sandbox: &Sandbox,
         script: &str,
-        account: FakeVaultAccount,
+        account: impl VaultAccount + 'static,
         window_launcher: Option<Box<dyn WindowLauncher>>,
     ) -> Daemon {
         let replacements = Replacements {

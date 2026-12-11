@@ -1313,48 +1313,90 @@ fn a_hover_hint_does_not_outlive_the_button_it_named() {
     assert!(logged.is_empty(), "(hint): expected Slint to log nothing | received: {logged:?}");
 }
 
-/// One test for every fixture: Slint's platform is set once per thread, and one walk
-/// keeps the whole run to a few seconds.
-#[test]
-fn every_screen_renders_on_every_fixture() {
+/// Walks every screen of the fixture `name` and fails with all that went wrong on the way.
+fn every_screen_renders_on_fixture(name: &str) {
     let display = HeadlessDisplay::install().unwrap_or_else(|error| panic!("{error}"));
-    let mut failures = Vec::new();
-    for directory in fixture_directories() {
-        let name = directory.file_name().unwrap_or_default().to_string_lossy().into_owned();
-        let Some(steps) = walk_for(&name) else {
-            failures.push(format!(
-                "(fixture {name}): expected a walk for it in walk_for | received: none"
-            ));
-            continue;
-        };
-        enter(format!("(fixture {name}, opening)"));
-        let outcome = catch_unwind(AssertUnwindSafe(|| {
-            let window = FixtureWindow::open(&display, &directory)?;
-            let mut found = window.walk(&steps)?;
-            if name == "vault" {
-                // The typing check follows the New menu on purpose: keys must reach a form
-                // this window opens after the menu has been opened and closed, as they do
-                // in the real window (checked by hand on the vault fixture).
-                found.extend(window.new_menu_by_keyboard()?);
-                found.extend(window.typed_value_moves_with_its_field()?);
-            }
-            Ok::<_, String>(found)
-        }));
-        match outcome {
-            Ok(Ok(found)) => failures.extend(found),
-            Ok(Err(error)) => failures.push(error),
-            // Slint's state after a panic cannot be trusted: stop here.
-            Err(payload) => {
-                failures.push(format!(
-                    "{}: expected no panic | received: {}",
-                    PLACE.with_borrow(Clone::clone),
-                    panic_text(payload.as_ref())
-                ));
-                break;
-            }
+    let directory = Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures").join(name);
+    let steps = walk_for(name).unwrap_or_else(|| {
+        panic!("(fixture {name}): expected a walk for it in walk_for | received: none")
+    });
+    enter(format!("(fixture {name}, opening)"));
+    let outcome = catch_unwind(AssertUnwindSafe(|| {
+        let window = FixtureWindow::open(&display, &directory)?;
+        let mut found = window.walk(&steps)?;
+        if name == "vault" {
+            // The typing check follows the New menu on purpose: keys must reach a form
+            // this window opens after the menu has been opened and closed, as they do
+            // in the real window (checked by hand on the vault fixture).
+            found.extend(window.new_menu_by_keyboard()?);
+            found.extend(window.typed_value_moves_with_its_field()?);
         }
-    }
+        Ok::<_, String>(found)
+    }));
+    let failures = match outcome {
+        Ok(Ok(found)) => found,
+        Ok(Err(error)) => vec![error],
+        Err(payload) => vec![format!(
+            "{}: expected no panic | received: {}",
+            PLACE.with_borrow(Clone::clone),
+            panic_text(payload.as_ref())
+        )],
+    };
     assert!(failures.is_empty(), "{} failures:\n{}", failures.len(), failures.join("\n"));
+}
+
+/// One test for each fixture, so nextest runs them side by side, each in a process of its
+/// own: one test walking all of them took 16 to over 20 s. The list of names lets a test
+/// check that no fixture directory is left without one.
+macro_rules! every_screen_renders_on {
+    ($($test:ident => $fixture:literal),* $(,)?) => {
+        $(
+            #[test]
+            fn $test() {
+                every_screen_renders_on_fixture($fixture);
+            }
+        )*
+        const FIXTURES_WITH_A_RENDER_TEST: &[&str] = &[$($fixture),*];
+    };
+}
+
+every_screen_renders_on! {
+    every_screen_renders_on_absent => "absent",
+    every_screen_renders_on_certificates => "certificates",
+    every_screen_renders_on_keepass => "keepass",
+    every_screen_renders_on_keepass_locked => "keepass-locked",
+    every_screen_renders_on_keepass_missing => "keepass-missing",
+    every_screen_renders_on_large => "large",
+    every_screen_renders_on_locked => "locked",
+    every_screen_renders_on_logged_out => "logged-out",
+    every_screen_renders_on_no_vault => "no-vault",
+    every_screen_renders_on_old_agent => "old-agent",
+    every_screen_renders_on_old_item_types => "old-item-types",
+    every_screen_renders_on_policy_denied => "policy-denied",
+    every_screen_renders_on_quick_unlock => "quick-unlock",
+    every_screen_renders_on_quick_unlock_unavailable => "quick-unlock-unavailable",
+    every_screen_renders_on_sync_problem => "sync-problem",
+    every_screen_renders_on_vault => "vault",
+    every_screen_renders_on_write_denied => "write-denied",
+}
+
+#[test]
+fn every_fixture_has_a_render_test_and_a_walk() {
+    let directories: Vec<String> = fixture_directories()
+        .iter()
+        .map(|directory| directory.file_name().unwrap_or_default().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(
+        directories, FIXTURES_WITH_A_RENDER_TEST,
+        "(render tests): expected one per fixture directory, in order | received: the \
+         directories on the left, the tests on the right"
+    );
+    let without_a_walk: Vec<&String> =
+        directories.iter().filter(|name| walk_for(name).is_none()).collect();
+    assert!(
+        without_a_walk.is_empty(),
+        "(walks): expected one for every fixture in walk_for | received: none for {without_a_walk:?}"
+    );
 }
 
 /// The `vault` fixture's daemon behind a link that takes `latency` to answer, noting each

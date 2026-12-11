@@ -25,4 +25,16 @@ EOF
 fi
 
 sudo apt-get update
+# Marks what the install is about to change in the library directory.
+installed_after=$(mktemp)
 sudo apt-get install --yes --no-install-recommends "$@"
+
+# yeslogic-fontconfig-sys says `rerun-if-changed=/usr/lib/<multiarch>`, and cargo scans that
+# directory for anything newer than its last run. The install above touches it, so its
+# build script, and Slint's font stack after it, ran again in every job despite a full cache
+# hit. The libraries are linked by name, so dating back what the install changed alters no
+# build output.
+# The multiarch triple: x86_64-linux-gnu or aarch64-linux-gnu on the runners.
+libdir=/usr/lib/$(uname -m)-linux-gnu
+sudo find "$libdir" -newer "$installed_after" -exec touch -h -d '2000-01-01T00:00:00Z' {} +
+rm -f "$installed_after"

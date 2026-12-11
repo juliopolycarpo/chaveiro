@@ -154,8 +154,12 @@ fn real_windows_hello_banner_shows_above_the_prompt_and_gives_the_dialog_back() 
     eprintln!(
         "\n(1/3) A chaveiro dialog opens. If it shows a \"Use Windows Hello\" button, press it.\n\
          Check, while Windows Hello is up:\n\
-         \x20 - a slim strip at the top center of the screen reads \"chaveiro \u{b7} Windows Hello\n\
-         \x20   unlocks the vault ({REQUESTER}) \u{b7} Cancel it to type the password\", and the dialog is gone\n\
+         \x20 - the dialog stays as it is until the Windows Hello prompt appears, then shrinks to a\n\
+         \x20   slim strip that reads \"chaveiro \u{b7} Windows Hello unlocks the vault ({REQUESTER})\n\
+         \x20   \u{b7} Cancel it to type the password\"\n\
+         \x20 - OVERLAP: the prompt does not cover the strip. The whole strip stays in view, at the top\n\
+         \x20   of the screen above the prompt (or just below the prompt if the prompt reaches the top)\n\
+         \x20 - the strip is on the monitor that has the prompt (try it with the dialog on another monitor)\n\
          \x20 - the strip does not take the keyboard: you can type your PIN, or look at the camera,\n\
          \x20   with no click first\n\
          Then approve Windows Hello."
@@ -174,7 +178,8 @@ fn real_windows_hello_banner_shows_above_the_prompt_and_gives_the_dialog_back() 
 
     eprintln!(
         "\n(2/3) The dialog opens again (press \"Use Windows Hello\" if it shows). When the strip\n\
-         shows, press Cancel on the Windows Hello prompt. Check that the dialog comes back where it\n\
+         shows, press Esc on the Windows Hello prompt (it holds the keyboard and Esc cancels it).\n\
+         Check that the dialog comes back where it\n\
          was, as a normal window with a title bar and the password field, and that typing goes into\n\
          the field with no click first. Then press its Deny button."
     );
@@ -201,9 +206,10 @@ fn real_windows_hello_banner_shows_above_the_prompt_and_gives_the_dialog_back() 
 
     eprintln!(
         "\n(3/3) The dialog opens once more (press \"Use Windows Hello\" if it shows). When the\n\
-         strip shows, click the Deny button on the strip itself with the mouse. The strip should\n\
-         then read \"Refused. Close the Windows Hello prompt to finish.\" and the prompt should\n\
-         still be usable. Press Cancel on the prompt (or close it)."
+         strip shows (and the prompt does not cover it), click the Deny button on the strip itself\n\
+         with the mouse. The strip should then read \"Refused. Close the Windows Hello prompt to\n\
+         finish.\", stay in view and centered, and the prompt should still be usable (you can still\n\
+         type a PIN into it). Press Cancel on the prompt (or close it)."
     );
     let mut dialog = Dialog::start(&name);
     let response = dialog.next_response("clicking Deny on the strip");

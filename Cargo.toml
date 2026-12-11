@@ -55,11 +55,19 @@ arboard = { version = "3.7.0", default-features = false }
 argon2 = { version = "0.6.0", default-features = false }
 base64 = { version = "0.23.1", default-features = false }
 cbc = { version = "0.2.1", default-features = false }
+# ChaCha20 of the KDBX outer cipher and inner stream. Already in the lockfile through Slint's
+# dependencies; on the same `cipher` 0.5 as `aes` and `cbc`.
+chacha20 = { version = "0.10.2", default-features = false }
+# The gzip trailer of a KDBX payload is checked against this CRC-32. Already in the lockfile.
+crc32fast = { version = "1.5.6", default-features = false }
 getrandom = { version = "0.4.4", default-features = false }
 hkdf = { version = "0.13.0", default-features = false }
 hmac = { version = "0.13.0", default-features = false }
 lexopt = "0.3.2"
 libc = "0.2.191"
+# Inflates the gzip payload of a KDBX file; the container is parsed in chaveiro-kdbx. Already
+# in the lockfile as flate2's backend (0.9.1).
+miniz_oxide = { version = "0.9.1", default-features = false }
 # Verifies the ML-DSA-44 signatures of new-format accounts. Already in the lockfile as an
 # optional dependency of ssh-key.
 ml-dsa = { version = "0.1.2", default-features = false }
@@ -67,6 +75,8 @@ pbkdf2 = { version = "0.13.0", default-features = false }
 rand_core = { version = "0.10.1", default-features = false }
 rsa = { version = "0.10.0", default-features = false }
 rustls = { version = "0.23.48", default-features = false }
+# The KDBX 3.x inner stream (protected values). RustCrypto, on `cipher` 0.5.
+salsa20 = { version = "0.11.0", default-features = false }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 sha1 = { version = "0.11.0", default-features = false }
@@ -99,6 +109,8 @@ toml = { version = "1.2", default-features = false, features = ["std", "parse", 
 # Rewrites the configuration file in place, keeping its comments and layout. Already in
 # the build through Slint's compiler; it adds no crate.
 toml_edit = { version = "0.25.21", default-features = false, features = ["parse", "display"] }
+# One of the three KDBX outer ciphers. RustCrypto, on `cipher` 0.5.
+twofish = { version = "0.8.0", default-features = false }
 ureq = { version = "3.6.0", default-features = false }
 # WinRT for Windows Hello (`KeyCredentialManager`), which `windows-sys` does not cover.
 # Both are already in the Windows build through Slint; pinned to those versions so the

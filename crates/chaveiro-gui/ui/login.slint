@@ -46,9 +46,9 @@ export component SecretLine inherits HorizontalLayout {
     // An icon only, so the input keeps its room at the window's narrowest.
     if root.can-clear: FlatButton {
         icon: Icons.close;
-        label: "Remove";
+        label: @tr("Remove");
         show-label: false;
-        spoken: "Remove the \{root.label}";
+        spoken: @tr("Remove the {}", root.label);
         enabled: root.enabled;
         clicked => {
             root.clear();
@@ -71,7 +71,7 @@ component GeneratorPanel inherits Rectangle {
             spacing: Theme.gap;
 
             Text {
-                text: "Length";
+                text: @tr("Length");
                 color: Theme.muted;
                 font-size: Theme.caption;
                 vertical-alignment: center;
@@ -83,7 +83,7 @@ component GeneratorPanel inherits Rectangle {
                 maximum: 128;
                 value: App.generator-length;
                 enabled: root.enabled;
-                accessible-label: "Password length";
+                accessible-label: @tr("Password length");
                 edited(value) => {
                     Actions.generator-length(value);
                 }
@@ -101,8 +101,8 @@ component GeneratorPanel inherits Rectangle {
 
             FlatButton {
                 icon: Icons.dice;
-                label: "Again";
-                spoken: "Generate another password";
+                label: @tr("Again");
+                spoken: @tr("Generate another password");
                 enabled: root.enabled && !App.generating;
                 clicked => {
                     Actions.regenerate();
@@ -200,7 +200,7 @@ export component FormFooter inherits Rectangle {
                 horizontal-stretch: 1;
                 // While waiting the box above says what to answer, and Withdraw shows Esc:
                 // the spinner alone says the form waits.
-                text: App.form-waiting ? "" : "Enter saves · Esc cancels";
+                text: App.form-waiting ? "" : @tr("Enter saves · Esc cancels");
                 color: App.form-waiting ? Theme.text : Theme.faint;
                 font-size: Theme.caption;
                 vertical-alignment: center;
@@ -209,10 +209,10 @@ export component FormFooter inherits Rectangle {
 
             FlatButton {
                 icon: Icons.close;
-                label: App.form-waiting ? "Withdraw" : "Cancel";
+                label: App.form-waiting ? @tr("Withdraw") : @tr("Cancel");
                 // The line beside it names Esc, except while the form waits.
                 hint: App.form-waiting ? "Esc" : "";
-                spoken: App.form-waiting ? "Withdraw the request and close the dialog" : "Cancel";
+                spoken: App.form-waiting ? @tr("Withdraw the request and close the dialog") : @tr("Cancel");
                 clicked => {
                     Actions.form-cancel();
                 }
@@ -220,7 +220,7 @@ export component FormFooter inherits Rectangle {
 
             FlatButton {
                 icon: Icons.key;
-                label: "Save";
+                label: @tr("Save");
                 emphasized: true;
                 enabled: App.form-can-save;
                 clicked => {
@@ -281,7 +281,7 @@ export component LoginForm inherits Rectangle {
                         }
 
                         EditorCheck {
-                            text: "Favorite";
+                            text: @tr("Favorite");
                             checked: App.form-favorite;
                             enabled: root.open-for-edits;
                             toggled(on) => {
@@ -292,19 +292,19 @@ export component LoginForm inherits Rectangle {
 
                     // Said once here, so each secret's placeholder can be one word.
                     if App.form-editing: Text {
-                        text: "Secrets show as Unchanged: type to replace one, or × to empty it.";
+                        text: @tr("Secrets show as Unchanged: type to replace one, or × to empty it.");
                         color: Theme.muted;
                         font-size: Theme.caption;
                         wrap: word-wrap;
                     }
 
                     Setting {
-                        title: "NAME";
+                        title: @tr("NAME");
                         name := FormLine {
                             text <=> App.form-name;
                             enabled: root.open-for-edits;
-                            placeholder-text: "Shown in the list";
-                            accessible-label: "Name";
+                            placeholder-text: @tr("Shown in the list");
+                            accessible-label: @tr("Name");
                             edited(text) => {
                                 Actions.form-text("name", -1, text);
                             }
@@ -312,12 +312,12 @@ export component LoginForm inherits Rectangle {
                     }
 
                     Setting {
-                        title: "USER NAME";
+                        title: @tr("USER NAME");
                         FormLine {
                             text <=> App.form-username;
                             enabled: root.open-for-edits;
-                            placeholder-text: "Optional";
-                            accessible-label: "User name";
+                            placeholder-text: @tr("Optional");
+                            accessible-label: @tr("User name");
                             edited(text) => {
                                 Actions.form-text("username", -1, text);
                             }
@@ -325,12 +325,12 @@ export component LoginForm inherits Rectangle {
                     }
 
                     Setting {
-                        title: "PASSWORD";
+                        title: @tr("PASSWORD");
 
                         SecretLine {
                             text <=> App.form-password;
                             placeholder: App.form-password-placeholder;
-                            label: "password";
+                            label: @tr("password");
                             hidden: !App.form-password-shown;
                             can-clear: App.form-can-clear-password;
                             enabled: root.open-for-edits;
@@ -343,9 +343,9 @@ export component LoginForm inherits Rectangle {
 
                             FlatButton {
                                 icon: App.form-password-shown ? Icons.eye-off : Icons.eye;
-                                label: App.form-password-shown ? "Hide" : "Show";
+                                label: App.form-password-shown ? @tr("Hide") : @tr("Show");
                                 show-label: false;
-                                spoken: App.form-password-shown ? "Hide the password" : "Show the password";
+                                spoken: App.form-password-shown ? @tr("Hide the password") : @tr("Show the password");
                                 clicked => {
                                     Actions.form-toggle("show-password", 0, !App.form-password-shown);
                                 }
@@ -353,7 +353,7 @@ export component LoginForm inherits Rectangle {
 
                             FlatButton {
                                 icon: Icons.dice;
-                                label: "Generate";
+                                label: @tr("Generate");
                                 hint: "Ctrl+G";
                                 enabled: root.open-for-edits;
                                 clicked => {
@@ -368,11 +368,11 @@ export component LoginForm inherits Rectangle {
                     }
 
                     Setting {
-                        title: "ONE-TIME CODE (TOTP)";
+                        title: @tr("ONE-TIME CODE (TOTP)");
                         SecretLine {
                             text <=> App.form-totp;
                             placeholder: App.form-totp-placeholder;
-                            label: "TOTP secret";
+                            label: @tr("TOTP secret");
                             can-clear: App.form-can-clear-totp;
                             enabled: root.open-for-edits;
                             edited(text) => {
@@ -385,7 +385,7 @@ export component LoginForm inherits Rectangle {
                     }
 
                     Setting {
-                        title: "WEBSITES";
+                        title: @tr("WEBSITES");
 
                         for uri[index] in App.form-uris: HorizontalLayout {
                             spacing: Theme.gap-tight;
@@ -393,16 +393,16 @@ export component LoginForm inherits Rectangle {
                                 text: uri;
                                 enabled: root.open-for-edits;
                                 placeholder-text: "https://example.com";
-                                accessible-label: "Website \{index + 1}";
+                                accessible-label: @tr("Website {}", index + 1);
                                 edited(text) => {
                                     Actions.form-text("uri", index, text);
                                 }
                             }
                             FlatButton {
                                 icon: Icons.close;
-                                label: "Remove";
+                                label: @tr("Remove");
                                 show-label: false;
-                                spoken: "Remove website \{index + 1}";
+                                spoken: @tr("Remove website {}", index + 1);
                                 enabled: root.open-for-edits;
                                 clicked => {
                                     Actions.form-remove("uri", index);
@@ -414,7 +414,7 @@ export component LoginForm inherits Rectangle {
                             alignment: start;
                             FlatButton {
                                 icon: Icons.plus;
-                                label: "Add a website";
+                                label: @tr("Add a website");
                                 enabled: root.open-for-edits;
                                 clicked => {
                                     Actions.form-add("uri");
@@ -424,7 +424,7 @@ export component LoginForm inherits Rectangle {
                     }
 
                     Setting {
-                        title: "NOTES";
+                        title: @tr("NOTES");
 
                         HorizontalLayout {
                             spacing: Theme.gap-tight;
@@ -435,7 +435,7 @@ export component LoginForm inherits Rectangle {
                                 enabled: root.open-for-edits;
                                 placeholder-text: App.form-notes-placeholder;
                                 wrap: word-wrap;
-                                accessible-label: "Notes";
+                                accessible-label: @tr("Notes");
                                 edited(text) => {
                                     Actions.form-text("notes", -1, text);
                                 }
@@ -449,9 +449,9 @@ export component LoginForm inherits Rectangle {
                                 alignment: start;
                                 FlatButton {
                                     icon: Icons.close;
-                                    label: "Remove";
+                                    label: @tr("Remove");
                                     show-label: false;
-                                    spoken: "Remove the notes";
+                                    spoken: @tr("Remove the notes");
                                     enabled: root.open-for-edits;
                                     clicked => {
                                         Actions.form-clear("notes");

@@ -7,6 +7,7 @@
 //! already carries (a login's user name and URIs, an SSH key's fingerprint) are shown
 //! from it; every other value is fetched when the user asks for it, and not before.
 
+use chaveiro_i18n::tr;
 use chaveiro_proto::VaultItemType;
 
 /// Where a field's value comes from.
@@ -38,8 +39,6 @@ pub enum FieldLook {
 pub struct FieldSpec {
     /// The name `vault-get` takes.
     pub name: &'static str,
-    /// The label the pane shows.
-    pub label: &'static str,
     /// Whether the daemon guards the value with `cli_gate`. A secret is masked until it
     /// is revealed, hides again by itself, and leaves the clipboard after a while.
     pub secret: bool,
@@ -49,61 +48,70 @@ pub struct FieldSpec {
     pub look: FieldLook,
 }
 
-const fn secret(name: &'static str, label: &'static str, look: FieldLook) -> FieldSpec {
-    FieldSpec { name, label, secret: true, source: FieldSource::Daemon, look }
+impl FieldSpec {
+    /// The label the pane shows, in the language in use. A field of a name the window does
+    /// not know is labelled with the name.
+    #[must_use]
+    pub fn label(&self) -> &'static str {
+        match self.name {
+            "username" => tr!("User name"),
+            "password" => tr!("Password"),
+            "totp" => tr!("One-time code"),
+            "uri" => tr!("Website"),
+            "notes" => tr!("Notes"),
+            "card-number" => tr!("Card number"),
+            "card-code" => tr!("Security code"),
+            "ssn" => tr!("Social security number"),
+            "passport-number" => tr!("Passport number"),
+            "license-number" => tr!("Licence number"),
+            "account-number" => tr!("Account number"),
+            "pin" => tr!("PIN"),
+            "fingerprint" => tr!("Fingerprint"),
+            "public-key" => tr!("Public key"),
+            other => other,
+        }
+    }
 }
 
-const NOTES: FieldSpec = secret("notes", "Notes", FieldLook::Notes);
+const fn secret(name: &'static str, look: FieldLook) -> FieldSpec {
+    FieldSpec { name, secret: true, source: FieldSource::Daemon, look }
+}
+
+const NOTES: FieldSpec = secret("notes", FieldLook::Notes);
 
 const LOGIN: [FieldSpec; 5] = [
     FieldSpec {
         name: "username",
-        label: "User name",
         secret: false,
         source: FieldSource::Subtitle,
         look: FieldLook::Text,
     },
-    secret("password", "Password", FieldLook::Code),
-    secret("totp", "One-time code", FieldLook::Totp),
-    FieldSpec {
-        name: "uri",
-        label: "Website",
-        secret: false,
-        source: FieldSource::Uris,
-        look: FieldLook::Text,
-    },
+    secret("password", FieldLook::Code),
+    secret("totp", FieldLook::Totp),
+    FieldSpec { name: "uri", secret: false, source: FieldSource::Uris, look: FieldLook::Text },
     NOTES,
 ];
 
-const CARD: [FieldSpec; 3] = [
-    secret("card-number", "Card number", FieldLook::Code),
-    secret("card-code", "Security code", FieldLook::Code),
-    NOTES,
-];
+const CARD: [FieldSpec; 3] =
+    [secret("card-number", FieldLook::Code), secret("card-code", FieldLook::Code), NOTES];
 
 const IDENTITY: [FieldSpec; 4] = [
-    secret("ssn", "Social security number", FieldLook::Code),
-    secret("passport-number", "Passport number", FieldLook::Code),
-    secret("license-number", "Licence number", FieldLook::Code),
+    secret("ssn", FieldLook::Code),
+    secret("passport-number", FieldLook::Code),
+    secret("license-number", FieldLook::Code),
     NOTES,
 ];
 
-const BANK_ACCOUNT: [FieldSpec; 3] = [
-    secret("account-number", "Account number", FieldLook::Code),
-    secret("pin", "PIN", FieldLook::Code),
-    NOTES,
-];
+const BANK_ACCOUNT: [FieldSpec; 3] =
+    [secret("account-number", FieldLook::Code), secret("pin", FieldLook::Code), NOTES];
 
-const DRIVERS_LICENSE: [FieldSpec; 2] =
-    [secret("license-number", "Licence number", FieldLook::Code), NOTES];
+const DRIVERS_LICENSE: [FieldSpec; 2] = [secret("license-number", FieldLook::Code), NOTES];
 
-const PASSPORT: [FieldSpec; 2] =
-    [secret("passport-number", "Passport number", FieldLook::Code), NOTES];
+const PASSPORT: [FieldSpec; 2] = [secret("passport-number", FieldLook::Code), NOTES];
 
 const SSH_KEY: [FieldSpec; 3] = [
     FieldSpec {
         name: "fingerprint",
-        label: "Fingerprint",
         secret: false,
         source: FieldSource::Subtitle,
         look: FieldLook::Code,
@@ -111,7 +119,6 @@ const SSH_KEY: [FieldSpec; 3] = [
     // Not a secret, but not in the list either: fetched when asked, without a dialog.
     FieldSpec {
         name: "public-key",
-        label: "Public key",
         secret: false,
         source: FieldSource::Daemon,
         look: FieldLook::Code,
@@ -138,17 +145,17 @@ pub const fn fields_of(item_type: VaultItemType) -> &'static [FieldSpec] {
 
 /// The kind of item in a word or two, for the detail pane.
 #[must_use]
-pub const fn item_type_words(item_type: VaultItemType) -> &'static str {
+pub fn item_type_words(item_type: VaultItemType) -> &'static str {
     match item_type {
-        VaultItemType::Login => "Login",
-        VaultItemType::SecureNote => "Note",
-        VaultItemType::Card => "Card",
-        VaultItemType::Identity => "Identity",
-        VaultItemType::SshKey => "SSH key",
-        VaultItemType::BankAccount => "Bank account",
-        VaultItemType::DriversLicense => "Driver's licence",
-        VaultItemType::Passport => "Passport",
-        VaultItemType::Other => "Item",
+        VaultItemType::Login => tr!("Login"),
+        VaultItemType::SecureNote => tr!("Note"),
+        VaultItemType::Card => tr!("Card"),
+        VaultItemType::Identity => tr!("Identity"),
+        VaultItemType::SshKey => tr!("SSH key"),
+        VaultItemType::BankAccount => tr!("Bank account"),
+        VaultItemType::DriversLicense => tr!("Driver's licence"),
+        VaultItemType::Passport => tr!("Passport"),
+        VaultItemType::Other => tr!("Item"),
     }
 }
 

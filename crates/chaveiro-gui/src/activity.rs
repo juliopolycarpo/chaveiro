@@ -14,6 +14,7 @@
 use std::sync::Arc;
 use std::time::UNIX_EPOCH;
 
+use chaveiro_i18n::tr;
 use chaveiro_platform::local_time::{SystemUtcOffsets, UtcOffsets};
 use chaveiro_proto::{AuditAction, AuditOutcome, AuditRecord, Response, parse_rfc3339_utc};
 
@@ -77,6 +78,7 @@ impl Entry {
         };
         note(event.action.as_str());
         note(event.outcome.as_str());
+        note(outcome_word(event.outcome));
         // What a person reads in the row is searchable too: "forwarded", "dialog".
         note(&words::activity_title(event));
         note(&words::how_words(event));
@@ -241,9 +243,9 @@ impl ActivityLog {
                 // `fresh` stays as `begin_fetch` left it: false again if the log grew
                 // while this answer was on its way.
             }
-            Ok(_) => self.failed_with("The agent answered with something else.".to_owned()),
+            Ok(_) => self.failed_with(tr!("The agent answered with something else.").to_owned()),
             Err(error) => {
-                self.failed_with(words::refusal_words("read the activity log", &error));
+                self.failed_with(words::refusal_words(tr!("read the activity log"), &error));
             }
         }
     }
@@ -432,22 +434,28 @@ impl ActivityLog {
     /// The line shown where the list has nothing to list.
     fn empty_text(&self) -> String {
         if self.entries.is_empty() {
-            return "Nothing has used your keys or vault since the agent started keeping this log."
-                .to_owned();
+            return tr!(
+                "Nothing has used your keys or vault since the agent started keeping this log."
+            )
+            .to_owned();
         }
         if !self.visible.is_empty() {
             return String::new();
         }
         match (self.filter, self.query.trim()) {
-            (ActivityFilter::Refused, "") => "Nothing was refused in what is loaded.".to_owned(),
+            (ActivityFilter::Refused, "") => {
+                tr!("Nothing was refused in what is loaded.").to_owned()
+            }
             (ActivityFilter::Refused, query) => {
-                format!(
-                    "No refused record matches “{query}”. Search looks at keys, items, programs and hosts."
+                tr!(
+                    "No refused record matches “{query}”. Search looks at keys, items, programs and hosts.",
+                    query = query
                 )
             }
             (ActivityFilter::All, query) => {
-                format!(
-                    "No record matches “{query}”. Search looks at keys, items, programs and hosts."
+                tr!(
+                    "No record matches “{query}”. Search looks at keys, items, programs and hosts.",
+                    query = query
                 )
             }
         }
@@ -490,22 +498,26 @@ fn row_of(entry: &Entry, now_unix: u64, offsets: &dyn UtcOffsets) -> ActivityRow
 fn outcome_label(outcome: AuditOutcome) -> String {
     match outcome {
         AuditOutcome::Allowed => String::new(),
-        other => capitalized(other.as_str()),
+        other => outcome_word(other).to_owned(),
     }
 }
 
-fn capitalized(word: &str) -> String {
-    let mut characters = word.chars();
-    characters
-        .next()
-        .map(|first| first.to_uppercase().chain(characters).collect())
-        .unwrap_or_default()
+/// The outcome as a capitalized word, in the language in use. The log itself keeps the
+/// English `as_str` form.
+fn outcome_word(outcome: AuditOutcome) -> &'static str {
+    match outcome {
+        AuditOutcome::Allowed => tr!("outcome" => "Allowed"),
+        AuditOutcome::Refused => tr!("outcome" => "Refused"),
+        AuditOutcome::Denied => tr!("outcome" => "Denied"),
+        AuditOutcome::Failed => tr!("outcome" => "Failed"),
+        AuditOutcome::Unknown => tr!("outcome" => "Unknown"),
+    }
 }
 
 fn detail_of(entry: &Entry, now_unix: u64, offsets: &dyn UtcOffsets) -> ActivityDetailView {
     let event = &entry.record.event;
     let mut facts = Vec::new();
-    let mut fact = |label: &str, value: String, note: String, mono: bool| {
+    let mut fact = |label: &'static str, value: String, note: String, mono: bool| {
         if !value.is_empty() {
             facts.push(ActivityFact { label: label.to_owned(), value, note, mono });
         }
@@ -529,13 +541,18 @@ fn detail_of(entry: &Entry, now_unix: u64, offsets: &dyn UtcOffsets) -> Activity
         },
         None => (entry.record.time.clone(), String::new()),
     };
-    fact("When", when, exact, false);
-    fact("Result", capitalized(event.outcome.as_str()), String::new(), false);
+    fact(tr!("activity detail" => "When"), when, exact, false);
+    fact(
+        tr!("activity detail" => "Result"),
+        outcome_word(event.outcome).to_owned(),
+        String::new(),
+        false,
+    );
     // An allowed use says how it was approved; anything else says why not.
     if event.outcome == AuditOutcome::Allowed {
         let approval = event.approval.as_deref();
         fact(
-            "Approval",
+            tr!("activity detail" => "Approval"),
             approval.map(words::approval_words).unwrap_or_default(),
             approval
                 .filter(|raw| words::approval_words(raw) != *raw)
@@ -546,45 +563,77 @@ fn detail_of(entry: &Entry, now_unix: u64, offsets: &dyn UtcOffsets) -> Activity
     }
     let reason = event.reason.as_deref();
     fact(
-        if event.outcome == AuditOutcome::Allowed { "Because" } else { "Reason" },
+        if event.outcome == AuditOutcome::Allowed {
+            tr!("activity detail" => "Because")
+        } else {
+            tr!("activity detail" => "Reason")
+        },
         reason.map(words::reason_words).unwrap_or_default(),
         reason.filter(|raw| words::reason_words(raw) != *raw).unwrap_or_default().to_owned(),
         false,
     );
     let quick_unlock = words::quick_unlock_turned(event).is_some();
     let subject_label = match event.action {
-        AuditAction::Policy if quick_unlock => "Account",
-        AuditAction::Sign | AuditAction::Policy => "Key",
-        AuditAction::Reveal => "Item",
-        _ => "Subject",
+        AuditAction::Policy if quick_unlock => tr!("activity detail" => "Account"),
+        AuditAction::Sign | AuditAction::Policy => tr!("activity detail" => "Key"),
+        AuditAction::Reveal => tr!("activity detail" => "Item"),
+        _ => tr!("activity detail" => "Subject"),
     };
     fact(subject_label, event.subject.clone().unwrap_or_default(), String::new(), false);
-    let id_label = if event.action == AuditAction::Reveal { "Item id" } else { "Fingerprint" };
+    let id_label = if event.action == AuditAction::Reveal {
+        tr!("activity detail" => "Item id")
+    } else {
+        tr!("activity detail" => "Fingerprint")
+    };
     fact(id_label, event.subject_id.clone().unwrap_or_default(), String::new(), true);
     if event.action == AuditAction::Reveal {
         let field = event.purpose.as_deref();
         fact(
-            "Field",
+            tr!("activity detail" => "Field"),
             field.map(words::field_words).unwrap_or_default(),
             field.unwrap_or_default().to_owned(),
             false,
         );
     } else if !quick_unlock {
-        let label = if event.action == AuditAction::Policy { "Changes" } else { "For" };
+        let label = if event.action == AuditAction::Policy {
+            tr!("activity detail" => "Changes")
+        } else {
+            tr!("activity detail" => "For")
+        };
         fact(label, event.purpose.clone().unwrap_or_default(), String::new(), false);
     }
-    fact("Host", event.host.clone().unwrap_or_default(), String::new(), false);
+    fact(
+        tr!("activity detail" => "Host"),
+        event.host.clone().unwrap_or_default(),
+        String::new(),
+        false,
+    );
     let origin = event.origin.as_deref();
     fact(
-        "From",
+        tr!("activity detail" => "From"),
         origin.map(words::origin_words).unwrap_or_default(),
         origin.filter(|raw| words::origin_words(raw) != *raw).unwrap_or_default().to_owned(),
         false,
     );
     if let Some(process) = &event.process {
-        fact("Program", format!("{} ({})", process.name, process.pid), String::new(), false);
-        fact("Path", process.executable.clone().unwrap_or_default(), String::new(), true);
-        fact("Started from", process.ancestors.join(", "), String::new(), false);
+        fact(
+            tr!("activity detail" => "Program"),
+            format!("{} ({})", process.name, process.pid),
+            String::new(),
+            false,
+        );
+        fact(
+            tr!("activity detail" => "Path"),
+            process.executable.clone().unwrap_or_default(),
+            String::new(),
+            true,
+        );
+        fact(
+            tr!("activity detail" => "Started from"),
+            process.ancestors.join(", "),
+            String::new(),
+            false,
+        );
     }
     ActivityDetailView {
         title: words::activity_title(event),

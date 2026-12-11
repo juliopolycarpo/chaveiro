@@ -14,6 +14,7 @@ build = "build.rs"
 chaveiro-clipboard = { workspace = true }
 # The policy editor checks a draft with the agent's own parsers and loosening rules.
 chaveiro-core = { workspace = true }
+chaveiro-i18n = { workspace = true, features = ["system"] }
 # The fixtures generate passwords with the agent's own generator, from the system's RNG.
 chaveiro-passgen = { workspace = true, optional = true }
 chaveiro-platform = { workspace = true }

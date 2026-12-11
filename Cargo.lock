@@ -829,6 +829,7 @@ version = "0.1.0"
 dependencies = [
  "chaveiro-clipboard",
  "chaveiro-core",
+ "chaveiro-i18n",
  "chaveiro-passgen",
  "chaveiro-platform",
  "chaveiro-proto",
@@ -838,6 +839,7 @@ dependencies = [
  "rand_core",
  "serde",
  "serde_json",
+ "toml",
  "zeroize",
 ]
 
@@ -847,6 +849,7 @@ version = "0.1.0"
 dependencies = [
  "base64",
  "chaveiro-core",
+ "chaveiro-i18n",
  "chaveiro-kdbx",
  "chaveiro-peercred",
  "chaveiro-platform",
@@ -878,6 +881,7 @@ dependencies = [
 name = "chaveiro-core"
 version = "0.1.0"
 dependencies = [
+ "chaveiro-i18n",
  "serde",
  "serde_json",
  "toml",
@@ -892,6 +896,7 @@ dependencies = [
  "chaveiro-clipboard",
  "chaveiro-core",
  "chaveiro-gui",
+ "chaveiro-i18n",
  "chaveiro-passgen",
  "chaveiro-platform",
  "chaveiro-proto",
@@ -903,6 +908,13 @@ dependencies = [
  "slint-build",
  "zbus",
  "zeroize",
+]
+
+[[package]]
+name = "chaveiro-i18n"
+version = "0.1.0"
+dependencies = [
+ "sys-locale",
 ]
 
 [[package]]
@@ -961,6 +973,7 @@ version = "0.1.0"
 dependencies = [
  "base64",
  "chaveiro-core",
+ "chaveiro-i18n",
  "chaveiro-peercred",
  "chaveiro-platform",
  "chaveiro-prompt-proto",

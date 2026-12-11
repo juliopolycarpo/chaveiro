@@ -9,6 +9,7 @@
 //! - [`force_stop`]: `stop --force`, which ends an agent that does not answer.
 //! - [`hardening`]: keeping the memory of a command that handles a secret out of dumps and
 //!   swap.
+//! - [`language`]: the language of the command, from the configuration or the system.
 //! - [`offers`]: what the vault's source can do, from its status.
 //! - [`password_input`]: reading the password of a login to write, never from the command
 //!   line.
@@ -18,12 +19,17 @@
 
 #![forbid(unsafe_code)]
 
+/// The translations of the command line's text. `tr!` of this crate and of the executable
+/// reads it; the executable names it as `crate::CATALOG` too.
+pub static CATALOG: chaveiro_i18n::Catalog = chaveiro_i18n::catalog!("chaveiro");
+
 pub mod api_key_input;
 pub mod autostart;
 pub mod cli;
 pub mod copy;
 pub mod force_stop;
 pub mod hardening;
+pub mod language;
 pub mod offers;
 pub mod password_input;
 pub mod quick_unlock_input;

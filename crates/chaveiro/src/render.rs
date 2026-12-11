@@ -10,6 +10,7 @@ use std::path::Path;
 use std::time::UNIX_EPOCH;
 
 use crate::offers::VaultOffers;
+use chaveiro_i18n::{tr, trn};
 use chaveiro_platform::autostart::AutostartState;
 use chaveiro_platform::local_time::UtcOffsets;
 use chaveiro_platform::paths::{Endpoint, System};
@@ -57,17 +58,28 @@ impl Style {
     }
 }
 
-/// A span of time in at most two units: `45s`, `12m`, `3h 12m`, `2d 4h`.
+/// A span of time in at most two units: `45s`, `12m`, `3h 12m`, `2d 4h`; in Portuguese the
+/// minutes read `min`.
 #[must_use]
 pub fn human_duration(seconds: u64) -> String {
     let (days, hours, minutes) = (seconds / 86_400, seconds % 86_400 / 3600, seconds % 3600 / 60);
     match (days, hours, minutes) {
-        (0, 0, 0) => format!("{seconds}s"),
-        (0, 0, minutes) => format!("{minutes}m"),
-        (0, hours, 0) => format!("{hours}h"),
-        (0, hours, minutes) => format!("{hours}h {minutes}m"),
-        (days, 0, _) => format!("{days}d"),
-        (days, hours, _) => format!("{days}d {hours}h"),
+        (0, 0, 0) => tr!("{seconds}s", seconds = seconds),
+        (0, 0, minutes) => tr!("{minutes}m", minutes = minutes),
+        (0, hours, 0) => tr!("{hours}h", hours = hours),
+        (0, hours, minutes) => tr!("{hours}h {minutes}m", hours = hours, minutes = minutes),
+        (days, 0, _) => tr!("{days}d", days = days),
+        (days, hours, _) => tr!("{days}d {hours}h", days = days, hours = hours),
+    }
+}
+
+/// Writes `rows` as indented `label  value` lines. The labels are padded to the widest,
+/// and to 8 at least, which is as wide as the English ones: a translation with a longer
+/// label widens the column and does not run into its value.
+fn write_rows(out: &mut String, style: Style, rows: &[(&str, String)]) {
+    let width = rows.iter().map(|(label, _)| label.chars().count()).max().unwrap_or(0).max(8);
+    for (label, value) in rows {
+        let _ = writeln!(out, "  {}  {value}", style.paint(Tone::Dim, &format!("{label:<width$}")));
     }
 }
 
@@ -106,7 +118,7 @@ fn problems_section(style: Style, problems: &[Problem]) -> String {
     if problems.is_empty() {
         return String::new();
     }
-    let mut out = format!("\n{}\n", style.paint(Tone::Warning, "problems"));
+    let mut out = format!("\n{}\n", style.paint(Tone::Warning, tr!("problems")));
     for problem in problems {
         let _ =
             writeln!(out, "  {}  {}", style.paint(Tone::Strong, &problem.subject), problem.message);
@@ -117,17 +129,19 @@ fn problems_section(style: Style, problems: &[Problem]) -> String {
 /// `chaveiro status`.
 #[must_use]
 pub fn status(style: Style, status: &DaemonStatus) -> String {
-    let mut out = format!(
-        "{} {} · pid {} · up {}\n",
-        style.paint(Tone::Strong, "chaveiro-agent"),
-        status.version,
-        status.pid,
-        human_duration(status.uptime_seconds),
+    let mut out = tr!(
+        "{agent} {version} · pid {pid} · up {uptime}\n",
+        agent = style.paint(Tone::Strong, "chaveiro-agent"),
+        version = status.version,
+        pid = status.pid,
+        uptime = human_duration(status.uptime_seconds),
     );
     let keys = match (status.keys, status.unlocked_keys) {
-        (0, _) => "none served".to_owned(),
-        (served, 0) => format!("{served} served, all locked"),
-        (served, unlocked) => format!("{served} served, {unlocked} unlocked"),
+        (0, _) => tr!("none served").to_owned(),
+        (served, 0) => tr!("{served} served, all locked", served = served),
+        (served, unlocked) => {
+            tr!("{served} served, {unlocked} unlocked", served = served, unlocked = unlocked)
+        }
     };
     let prompter = if status.prompter_available {
         status.prompter.clone()
@@ -137,62 +151,77 @@ pub fn status(style: Style, status: &DaemonStatus) -> String {
             status.prompter,
             style.paint(
                 Tone::Warning,
-                "(no dialog can open: signatures that need an approval are refused; \
-                 `chaveiro ssh unlock <key>` asks in this terminal, and a key with \
-                 gate = \"none\" then signs unattended)"
+                tr!("(no dialog can open: signatures that need an approval are refused; \
+                     `chaveiro ssh unlock <key>` asks in this terminal, and a key with \
+                     gate = \"none\" then signs unattended)")
             )
         )
     };
-    let mut rows = vec![("keys", keys)];
+    let mut rows = vec![(tr!("row label" => "keys"), keys)];
     if let Some(vault) = &status.vault {
         let (state, tone) = vault_state_word(vault);
         let whose = match (VaultOffers::of(vault).kind_name(), &vault.account) {
             // A file is named by its path: its account is only the file's name.
             (Some(kind), _) => format!("{kind} {}", vault.server),
-            (None, Some(account)) => format!("{account} at {}", vault.server),
+            (None, Some(account)) => {
+                tr!("{account} at {server}", account = account, server = vault.server)
+            }
             (None, None) => vault.server.clone(),
         };
-        rows.push(("vault", format!("{} · {whose}", style.paint(tone, state))));
+        rows.push((tr!("row label" => "vault"), format!("{} · {whose}", style.paint(tone, state))));
     }
     // Where the vault's tokens, API key and quick unlock key are kept: the one thing a
     // person who stores secrets in a keyring asks of the status.
     if let Some(store) = &status.credential_store {
-        rows.push(("secrets", store.clone()));
+        rows.push((tr!("row label" => "secrets"), store.clone()));
     }
-    rows.push(("agent", status.agent_endpoint.clone()));
+    rows.push((tr!("row label" => "agent"), status.agent_endpoint.clone()));
     if let Some(wsl) = &status.wsl_endpoint {
-        rows.push(("wsl", wsl.clone()));
+        rows.push((tr!("row label" => "wsl"), wsl.clone()));
     }
-    rows.push(("config", status.config_file.clone()));
-    rows.push(("prompter", prompter));
-    rows.push(("hardened", hardening(style, &status.hardening)));
+    rows.push((tr!("row label" => "config"), status.config_file.clone()));
+    rows.push((tr!("row label" => "prompter"), prompter));
+    rows.push((tr!("row label" => "hardened"), hardening(style, &status.hardening)));
     if let Some(readable) = status.helpers_readable {
-        rows.push(("helpers", helpers_readable_words(style, readable)));
+        rows.push((tr!("row label" => "helpers"), helpers_readable_words(style, readable)));
     }
-    for (label, value) in rows {
-        let _ = writeln!(out, "  {}  {value}", style.paint(Tone::Dim, &format!("{label:<8}")));
-    }
+    write_rows(&mut out, style, &rows);
     out.push_str(&problems_section(style, &status.problems));
     out
 }
 
-const fn vault_state_word(vault: &VaultStatus) -> (&'static str, Tone) {
+fn vault_state_word(vault: &VaultStatus) -> (&'static str, Tone) {
     match vault.state {
         // Nobody can log in to a file that is missing: it is not "logged out".
         VaultState::LoggedOut if VaultOffers::of(vault).unavailable() => {
-            ("unavailable", Tone::Warning)
+            (tr!("vault state" => "unavailable"), Tone::Warning)
         }
-        VaultState::LoggedOut => ("logged out", Tone::Warning),
-        VaultState::Locked => ("locked", Tone::Dim),
-        VaultState::Unlocked => ("unlocked", Tone::Good),
+        VaultState::LoggedOut => (tr!("vault state" => "logged out"), Tone::Warning),
+        VaultState::Locked => (tr!("vault state" => "locked"), Tone::Dim),
+        VaultState::Unlocked => (tr!("vault state" => "unlocked"), Tone::Good),
     }
 }
 
+/// `3 SSH keys`, for a sentence about the vault.
 fn ssh_keys_of_the_vault(count: u32) -> String {
     match count {
-        0 => "no SSH keys".to_owned(),
-        1 => "1 SSH key".to_owned(),
-        count => format!("{count} SSH keys"),
+        0 => tr!("no SSH keys").to_owned(),
+        count => trn!("{count} SSH key", "{count} SSH keys", u64::from(count), count = count),
+    }
+}
+
+/// `3 SSH keys served`, for the line of `vault status`.
+fn ssh_keys_served(count: u32) -> String {
+    match count {
+        0 => tr!("no SSH keys served").to_owned(),
+        count => {
+            trn!(
+                "{count} SSH key served",
+                "{count} SSH keys served",
+                u64::from(count),
+                count = count
+            )
+        }
     }
 }
 
@@ -201,57 +230,74 @@ fn ssh_keys_of_the_vault(count: u32) -> String {
 pub fn vault_status(style: Style, vault: &VaultStatus) -> String {
     let (state, tone) = vault_state_word(vault);
     let offers = VaultOffers::of(vault);
-    let mut rows = vec![("state", style.paint(tone, state))];
+    let mut rows = vec![(tr!("row label" => "state"), style.paint(tone, state))];
     if let Some(source) = offers.source_words() {
-        rows.push(("source", source));
+        rows.push((tr!("row label" => "source"), source));
     }
     // Only a source with an account has one to show, a login to describe and a sync to
     // report on; a file's account is its name, which the heading carries.
     if offers.login()
         && let Some(account) = &vault.account
     {
-        rows.push(("account", account.clone()));
+        rows.push((tr!("row label" => "account"), account.clone()));
     }
     if offers.login()
         && let Some(method) = vault.login_method
     {
-        rows.push(("login", login_method_words(method).to_owned()));
+        rows.push((tr!("row label" => "login"), login_method_words(method).to_owned()));
     }
     if let Some(reason) = &vault.reason {
-        rows.push(("why", reason.clone()));
+        rows.push((tr!("row label" => "why"), reason.clone()));
     }
-    rows.push(("ssh keys", format!("{} served", ssh_keys_of_the_vault(vault.ssh_keys))));
+    rows.push((tr!("row label" => "ssh keys"), ssh_keys_served(vault.ssh_keys)));
     if offers.sync() {
         if let Some(seconds) = vault.synced_seconds_ago {
-            rows.push(("synced", format!("{} ago", human_duration(seconds))));
+            rows.push((
+                tr!("row label" => "synced"),
+                tr!("{age} ago", age = human_duration(seconds)),
+            ));
         }
         if vault.login_required {
             rows.push((
-                "sync",
-                style.paint(Tone::Warning, "the server wants a new login before it syncs again"),
+                tr!("row label" => "sync"),
+                style.paint(
+                    Tone::Warning,
+                    tr!("the server wants a new login before it syncs again"),
+                ),
             ));
         } else if let Some(problem) = &vault.sync_problem {
             // The copy on the device stays usable, so this is a warning and not an error.
-            rows.push(("sync", style.paint(Tone::Warning, &format!("failed: {problem}"))));
+            rows.push((
+                tr!("row label" => "sync"),
+                style.paint(Tone::Warning, &tr!("failed: {problem}", problem = problem)),
+            ));
         }
     }
     // A file is read, not synced, and by the agent itself when it changes.
     if !offers.sync() && !offers.login() {
         if let Some(seconds) = vault.synced_seconds_ago {
-            rows.push(("read", format!("{} ago", human_duration(seconds))));
+            rows.push((
+                tr!("row label" => "read"),
+                tr!("{age} ago", age = human_duration(seconds)),
+            ));
         }
         if let Some(problem) = &vault.sync_problem {
             // What was read before stays usable, so this is a warning and not an error.
-            rows.push(("reload", style.paint(Tone::Warning, &format!("failed: {problem}"))));
+            rows.push((
+                tr!("row label" => "reload"),
+                style.paint(Tone::Warning, &tr!("failed: {problem}", problem = problem)),
+            ));
         }
     }
     for warning in &vault.warnings {
-        rows.push(("warning", style.paint(Tone::Warning, &warning.to_string())));
+        // The warning is the agent's own sentence, in English.
+        rows.push((
+            tr!("row label" => "warning"),
+            style.paint(Tone::Warning, &warning.to_string()),
+        ));
     }
-    let mut out = format!("{} {}\n", style.paint(Tone::Strong, "vault"), vault.server);
-    for (label, value) in rows {
-        let _ = writeln!(out, "  {}  {value}", style.paint(Tone::Dim, &format!("{label:<8}")));
-    }
+    let mut out = format!("{} {}\n", style.paint(Tone::Strong, tr!("vault")), vault.server);
+    write_rows(&mut out, style, &rows);
     out
 }
 
@@ -259,10 +305,14 @@ pub fn vault_status(style: Style, vault: &VaultStatus) -> String {
 #[must_use]
 pub fn vault_unlocked(vault: &VaultStatus, now: bool) -> String {
     if !now {
-        return "The vault is already unlocked.\n".to_owned();
+        return tr!("The vault is already unlocked.\n").to_owned();
     }
     let account = vault.account.as_deref().unwrap_or(&vault.server);
-    format!("Vault unlocked: {account}, {} at hand.\n", ssh_keys_of_the_vault(vault.ssh_keys))
+    tr!(
+        "Vault unlocked: {account}, {keys} at hand.\n",
+        account = account,
+        keys = ssh_keys_of_the_vault(vault.ssh_keys)
+    )
 }
 
 /// `chaveiro vault login`. `now` says whether this command logged in.
@@ -270,13 +320,17 @@ pub fn vault_unlocked(vault: &VaultStatus, now: bool) -> String {
 pub fn vault_logged_in(vault: &VaultStatus, now: bool) -> String {
     let account = vault.account.as_deref().unwrap_or(&vault.server);
     match (now, vault.state) {
-        (true, _) => format!(
-            "Logged in as {account}: the vault is unlocked, {} at hand.\n",
-            ssh_keys_of_the_vault(vault.ssh_keys)
+        (true, _) => tr!(
+            "Logged in as {account}: the vault is unlocked, {keys} at hand.\n",
+            account = account,
+            keys = ssh_keys_of_the_vault(vault.ssh_keys)
         ),
-        (false, VaultState::Unlocked) => format!("Already logged in as {account}.\n"),
-        (false, VaultState::Locked | VaultState::LoggedOut) => format!(
-            "Already logged in as {account}. The vault is locked; `chaveiro vault unlock` opens it.\n"
+        (false, VaultState::Unlocked) => {
+            tr!("Already logged in as {account}.\n", account = account)
+        }
+        (false, VaultState::Locked | VaultState::LoggedOut) => tr!(
+            "Already logged in as {account}. The vault is locked; `chaveiro vault unlock` opens it.\n",
+            account = account
         ),
     }
 }
@@ -285,55 +339,56 @@ pub fn vault_logged_in(vault: &VaultStatus, now: bool) -> String {
 #[must_use]
 pub fn quick_unlock_status(style: Style, held: &VaultQuickUnlock) -> String {
     let (state, tone) = match (held.enabled, &held.unusable) {
-        (false, _) => ("off", Tone::Dim),
-        (true, Some(_)) => ("on, unusable", Tone::Warning),
-        (true, None) => ("on", Tone::Good),
+        (false, _) => (tr!("quick unlock state" => "off"), Tone::Dim),
+        (true, Some(_)) => (tr!("quick unlock state" => "on, unusable"), Tone::Warning),
+        (true, None) => (tr!("quick unlock state" => "on"), Tone::Good),
     };
-    let mut rows = vec![("state", style.paint(tone, state))];
+    let mut rows = vec![(tr!("row label" => "state"), style.paint(tone, state))];
     if let Some(reason) = &held.unusable {
-        rows.push(("why", reason.clone()));
+        rows.push((tr!("row label" => "why"), reason.clone()));
     }
     if let Some(seconds) = held.expires_in_seconds {
         rows.push((
-            "expires",
-            format!("in {}; then it is off until turned on", human_duration(seconds)),
+            tr!("row label" => "expires"),
+            tr!("in {time}; then it is off until turned on", time = human_duration(seconds)),
         ));
     }
     if held.needs_password_first {
-        rows.push(("password", "needed once since the agent started".to_owned()));
+        rows.push((
+            tr!("row label" => "password"),
+            tr!("needed once since the agent started").to_owned(),
+        ));
     }
-    rows.push(("max age", human_duration(held.max_age_seconds)));
+    rows.push((tr!("row label" => "max age"), human_duration(held.max_age_seconds)));
     match &held.unavailable {
-        Some(reason) => rows.push(("here", style.paint(Tone::Warning, reason))),
-        None => rows.push(("here", "Windows Hello is ready".to_owned())),
+        Some(reason) => rows.push((tr!("row label" => "here"), style.paint(Tone::Warning, reason))),
+        None => rows.push((tr!("row label" => "here"), tr!("Windows Hello is ready").to_owned())),
     }
-    let mut out = format!("{}\n", style.paint(Tone::Strong, "quick unlock"));
-    for (label, value) in rows {
-        let _ = writeln!(out, "  {}  {value}", style.paint(Tone::Dim, &format!("{label:<8}")));
-    }
+    let mut out = format!("{}\n", style.paint(Tone::Strong, tr!("quick unlock")));
+    write_rows(&mut out, style, &rows);
     out
 }
 
 /// `chaveiro vault quick-unlock enable`, once the agent turned it on.
 #[must_use]
 pub fn quick_unlock_enabled(held: &VaultQuickUnlock) -> String {
-    format!(
-        "Quick unlock is on: the vault unlocks with Windows Hello. It turns off in {}; turn it \
+    tr!(
+        "Quick unlock is on: the vault unlocks with Windows Hello. It turns off in {time}; turn it \
          on again with the master password.\n",
-        human_duration(held.expires_in_seconds.unwrap_or(held.max_age_seconds))
+        time = human_duration(held.expires_in_seconds.unwrap_or(held.max_age_seconds))
     )
 }
 
 /// `chaveiro vault quick-unlock disable`.
 #[must_use]
 pub fn quick_unlock_disabled() -> String {
-    "Quick unlock is off and its Windows Hello key is deleted.\n".to_owned()
+    tr!("Quick unlock is off and its Windows Hello key is deleted.\n").to_owned()
 }
 
 /// `chaveiro vault sync`.
 #[must_use]
 pub fn vault_synced(vault: &VaultStatus) -> String {
-    format!("Vault synced: {} at hand.\n", ssh_keys_of_the_vault(vault.ssh_keys))
+    tr!("Vault synced: {keys} at hand.\n", keys = ssh_keys_of_the_vault(vault.ssh_keys))
 }
 
 /// What a write did, for [`vault_written`].
@@ -356,30 +411,50 @@ pub fn vault_written(written: Written, answer: &VaultWritten, generated: bool) -
     let short_id: String = answer.item_id.chars().take(SHORT_ITEM_ID_LENGTH).collect();
     let item = &answer.item;
     let mut text = match written {
-        Written::Created(kind) => format!("Saved the new {kind} {item} ({short_id})."),
-        Written::Edited => format!("Saved the changes to {item} ({short_id})."),
-        Written::Trashed => format!(
-            "Moved {item} ({short_id}) to the trash; `chaveiro vault restore {short_id}` brings \
-             it back."
+        Written::Created(kind) => tr!(
+            "Saved the new {kind} {item} ({short_id}).",
+            kind = kind,
+            item = item,
+            short_id = short_id
         ),
-        Written::Restored => format!("Brought {item} ({short_id}) back from the trash."),
+        Written::Edited => {
+            tr!("Saved the changes to {item} ({short_id}).", item = item, short_id = short_id)
+        }
+        // The command is a placeholder: the catalog check refuses a message that names one
+        // argument twice, and the command is not translated anyway.
+        Written::Trashed => tr!(
+            "Moved {item} ({short_id}) to the trash; `{restore_command}` brings it back.",
+            item = item,
+            short_id = short_id,
+            restore_command = format!("chaveiro vault restore {short_id}")
+        ),
+        Written::Restored => {
+            tr!(
+                "Brought {item} ({short_id}) back from the trash.",
+                item = item,
+                short_id = short_id
+            )
+        }
     };
     match (generated, &answer.sync_problem) {
-        (true, None) => text.push_str(&format!(
-            " Its password was generated: `chaveiro vault get {short_id}` prints it."
+        (true, None) => text.push_str(&tr!(
+            " Its password was generated: `chaveiro vault get {short_id}` prints it.",
+            short_id = short_id
         )),
         // `vault get` reads this device's copy, which does not hold the password yet.
-        (true, Some(_)) => text.push_str(&format!(
+        (true, Some(_)) => text.push_str(&tr!(
             " Its password was generated: run `chaveiro vault sync`, then `chaveiro vault get \
-             {short_id}` prints it."
+             {short_id}` prints it.",
+            short_id = short_id
         )),
         (false, _) => {}
     }
     text.push('\n');
     if let Some(problem) = &answer.sync_problem {
-        text.push_str(&format!(
+        text.push_str(&tr!(
             "The server has it, but this device does not show it yet: {problem}. \
-             `chaveiro vault sync` brings it.\n"
+             `chaveiro vault sync` brings it.\n",
+            problem = problem
         ));
     }
     text
@@ -391,18 +466,27 @@ pub fn vault_written(written: Written, answer: &VaultWritten, generated: bool) -
 pub fn ssh_key_created(answer: &VaultSshKeyCreated) -> String {
     let short_id: String = answer.item_id.chars().take(SHORT_ITEM_ID_LENGTH).collect();
     let VaultSshKeyCreated { item, algorithm, fingerprint, .. } = answer;
-    let mut text = format!("Saved the new {algorithm} key {item} ({short_id}), {fingerprint}.\n");
+    let mut text = tr!(
+        "Saved the new {algorithm} key {item} ({short_id}), {fingerprint}.\n",
+        algorithm = algorithm,
+        item = item,
+        short_id = short_id,
+        fingerprint = fingerprint
+    );
     match (&answer.sync_problem, answer.served) {
-        (_, true) => text.push_str("The agent serves it now. Its public key:\n"),
+        (_, true) => text.push_str(tr!("The agent serves it now. Its public key:\n")),
         // The agent serves what this device's copy holds, which lacks the key yet.
-        (Some(problem), false) => text.push_str(&format!(
+        (Some(problem), false) => text.push_str(&tr!(
             "The server has it, but this device does not show it yet: {problem}. \
-             `chaveiro vault sync` brings it, and the agent serves it then. Its public key:\n"
+             `chaveiro vault sync` brings it, and the agent serves it then. Its public key:\n",
+            problem = problem
         )),
-        (None, false) => text.push_str(&format!(
-            "The agent does not serve it: {}. Its public key:\n",
-            answer.not_served.as_deref().unwrap_or("`chaveiro status` says why")
-        )),
+        (None, false) => {
+            // The agent's own reason, or this program's pointer to where it is told.
+            let why =
+                answer.not_served.as_deref().unwrap_or_else(|| tr!("`chaveiro status` says why"));
+            text.push_str(&tr!("The agent does not serve it: {why}. Its public key:\n", why = why));
+        }
     }
     text.push_str(&answer.public_key);
     text.push('\n');
@@ -412,16 +496,17 @@ pub fn ssh_key_created(answer: &VaultSshKeyCreated) -> String {
 /// `chaveiro vault logout`.
 #[must_use]
 pub fn vault_logged_out() -> String {
-    "Logged out: the account's offline copy, session and API key are off this device.\n".to_owned()
+    tr!("Logged out: the account's offline copy, session and API key are off this device.\n")
+        .to_owned()
 }
 
 /// How the session was opened, as `vault status` says it.
-const fn login_method_words(method: VaultLoginMethod) -> &'static str {
+fn login_method_words(method: VaultLoginMethod) -> &'static str {
     match method {
-        VaultLoginMethod::Password => "email and master password",
-        VaultLoginMethod::ApiKey => "personal API key, kept to renew the session",
+        VaultLoginMethod::Password => tr!("email and master password"),
+        VaultLoginMethod::ApiKey => tr!("personal API key, kept to renew the session"),
         // A newer agent's method: this chaveiro has no words for it.
-        VaultLoginMethod::Other => "another method",
+        VaultLoginMethod::Other => tr!("another method"),
     }
 }
 
@@ -429,9 +514,9 @@ const fn login_method_words(method: VaultLoginMethod) -> &'static str {
 #[must_use]
 pub fn window_opened(already: bool) -> String {
     if already {
-        "The window is open already; the agent brought it forward.\n".to_owned()
+        tr!("The window is open already; the agent brought it forward.\n").to_owned()
     } else {
-        "The agent opened its window.\n".to_owned()
+        tr!("The agent opened its window.\n").to_owned()
     }
 }
 
@@ -440,25 +525,27 @@ pub fn window_opened(already: bool) -> String {
 pub fn vault_locked(vault: &VaultStatus) -> String {
     match vault.state {
         VaultState::LoggedOut if VaultOffers::of(vault).unavailable() => {
-            "The vault is unavailable: there is nothing to lock.\n".to_owned()
+            tr!("The vault is unavailable: there is nothing to lock.\n").to_owned()
         }
-        VaultState::LoggedOut => "No account is logged in: there is nothing to lock.\n".to_owned(),
-        VaultState::Locked | VaultState::Unlocked => "The vault is locked.\n".to_owned(),
+        VaultState::LoggedOut => {
+            tr!("No account is logged in: there is nothing to lock.\n").to_owned()
+        }
+        VaultState::Locked | VaultState::Unlocked => tr!("The vault is locked.\n").to_owned(),
     }
 }
 
 /// A vault item's kind, in a word or two.
-const fn item_type_words(item_type: VaultItemType) -> &'static str {
+fn item_type_words(item_type: VaultItemType) -> &'static str {
     match item_type {
-        VaultItemType::Login => "login",
-        VaultItemType::SecureNote => "note",
-        VaultItemType::Card => "card",
-        VaultItemType::Identity => "identity",
-        VaultItemType::SshKey => "ssh key",
-        VaultItemType::BankAccount => "bank account",
-        VaultItemType::DriversLicense => "licence",
-        VaultItemType::Passport => "passport",
-        VaultItemType::Other => "other",
+        VaultItemType::Login => tr!("item type" => "login"),
+        VaultItemType::SecureNote => tr!("item type" => "note"),
+        VaultItemType::Card => tr!("item type" => "card"),
+        VaultItemType::Identity => tr!("item type" => "identity"),
+        VaultItemType::SshKey => tr!("item type" => "ssh key"),
+        VaultItemType::BankAccount => tr!("item type" => "bank account"),
+        VaultItemType::DriversLicense => tr!("item type" => "licence"),
+        VaultItemType::Passport => tr!("item type" => "passport"),
+        VaultItemType::Other => tr!("item type" => "other"),
     }
 }
 
@@ -467,8 +554,10 @@ const fn item_type_words(item_type: VaultItemType) -> &'static str {
 pub fn vault_items(style: Style, items: &[VaultItem], search: Option<&str>) -> String {
     if items.is_empty() {
         return match search {
-            Some(search) => format!("No item of the vault matches \"{search}\".\n"),
-            None => "The vault has no items.\n".to_owned(),
+            Some(search) => {
+                tr!("No item of the vault matches \"{search}\".\n", search = search)
+            }
+            None => tr!("The vault has no items.\n").to_owned(),
         };
     }
     items_table(style, items)
@@ -480,8 +569,10 @@ pub fn vault_items(style: Style, items: &[VaultItem], search: Option<&str>) -> S
 pub fn trashed_items(style: Style, items: &[VaultItem], search: Option<&str>) -> String {
     if items.is_empty() {
         return match search {
-            Some(search) => format!("No item in the trash matches \"{search}\".\n"),
-            None => "The trash is empty.\n".to_owned(),
+            Some(search) => {
+                tr!("No item in the trash matches \"{search}\".\n", search = search)
+            }
+            None => tr!("The trash is empty.\n").to_owned(),
         };
     }
     items_table(style, items)
@@ -489,7 +580,12 @@ pub fn trashed_items(style: Style, items: &[VaultItem], search: Option<&str>) ->
 
 /// The table of `items`, with the id cut to the length `vault get` still takes.
 fn items_table(style: Style, items: &[VaultItem]) -> String {
-    let header = ["NAME", "TYPE", "SUBTITLE", "ID"];
+    let header = [
+        tr!("column title" => "NAME"),
+        tr!("column title" => "TYPE"),
+        tr!("column title" => "SUBTITLE"),
+        tr!("column title" => "ID"),
+    ];
     let mut rows =
         vec![header.iter().map(|title| ((*title).to_owned(), Some(Tone::Dim))).collect()];
     for item in items {
@@ -507,9 +603,14 @@ fn items_table(style: Style, items: &[VaultItem]) -> String {
 /// How much of the daemon's self-protection is in effect. The names are in `--json`.
 fn hardening(style: Style, measures: &[String]) -> String {
     match measures.len() {
-        0 => style.paint(Tone::Warning, "no (other programs of yours can read the agent's memory)"),
-        1 => "1 measure in effect".to_owned(),
-        count => format!("{count} measures in effect"),
+        0 => style
+            .paint(Tone::Warning, tr!("no (other programs of yours can read the agent's memory)")),
+        count => trn!(
+            "{count} measure in effect",
+            "{count} measures in effect",
+            count as u64,
+            count = count
+        ),
     }
 }
 
@@ -518,9 +619,9 @@ fn hardening(style: Style, measures: &[String]) -> String {
 /// install is readable, so that is information, not a warning.
 fn helpers_readable_words(style: Style, readable: bool) -> String {
     if readable {
-        "readable by your programs (open to attach to until they harden themselves)".to_owned()
+        tr!("readable by your programs (open to attach to until they harden themselves)").to_owned()
     } else {
-        style.paint(Tone::Good, "not readable by your programs (started non-dumpable)")
+        style.paint(Tone::Good, tr!("not readable by your programs (started non-dumpable)"))
     }
 }
 
@@ -533,9 +634,16 @@ pub fn keys_table(style: Style, keys: &[SshKey]) -> String {
     // The column exists only when some key has a certificate, so a setup without any reads as
     // it always did.
     let with_certificates = keys.iter().any(|key| key.certificate.is_some());
-    let mut header = vec!["NAME", "TYPE", "STATE", "GATE", "RETAIN", "ORIGINS"];
+    let mut header = vec![
+        tr!("column title" => "NAME"),
+        tr!("column title" => "TYPE"),
+        tr!("column title" => "STATE"),
+        tr!("column title" => "GATE"),
+        tr!("column title" => "RETAIN"),
+        tr!("column title" => "ORIGINS"),
+    ];
     if with_certificates {
-        header.push("CERTIFICATE");
+        header.push(tr!("column title" => "CERTIFICATE"));
     }
     let mut rows =
         vec![header.iter().map(|title| ((*title).to_owned(), Some(Tone::Dim))).collect()];
@@ -543,14 +651,14 @@ pub fn keys_table(style: Style, keys: &[SshKey]) -> String {
         let (state, tone) = match key.state {
             // Nothing locks a key file without a passphrase: the agent just has not read it.
             SshKeyState::Locked if key.passphrase == Some(false) => {
-                ("no passphrase".to_owned(), Tone::Dim)
+                (tr!("no passphrase").to_owned(), Tone::Dim)
             }
-            SshKeyState::Locked => ("locked".to_owned(), Tone::Dim),
+            SshKeyState::Locked => (tr!("key state" => "locked").to_owned(), Tone::Dim),
             SshKeyState::Unlocked { remaining_seconds: Some(seconds) } => {
-                (format!("unlocked {}", human_duration(seconds)), Tone::Good)
+                (tr!("unlocked {time}", time = human_duration(seconds)), Tone::Good)
             }
             SshKeyState::Unlocked { remaining_seconds: None } => {
-                ("unlocked".to_owned(), Tone::Good)
+                (tr!("key state" => "unlocked").to_owned(), Tone::Good)
             }
         };
         let mut row = vec![
@@ -576,26 +684,28 @@ fn certificate_cell(certificate: Option<&SshKeyCertificate>) -> (String, Option<
         return ("-".to_owned(), Some(Tone::Dim));
     };
     let Some(details) = &certificate.details else {
-        return ("unusable".to_owned(), Some(Tone::Warning));
+        return (tr!("certificate" => "unusable").to_owned(), Some(Tone::Warning));
     };
     let who = if details.principals.is_empty() {
-        "any user".to_owned()
+        tr!("any user").to_owned()
     } else {
         details.principals.join(",")
     };
-    let end = |until: Option<u64>| until.map_or_else(|| "no end".to_owned(), utc_time_words);
+    let end = |until: Option<u64>| until.map_or_else(|| tr!("no end").to_owned(), utc_time_words);
     match certificate.state {
         SshKeyCertificateState::Offered => {
-            (format!("{who} until {}", end(details.valid_before)), Some(Tone::Good))
+            (tr!("{who} until {end}", who = who, end = end(details.valid_before)), Some(Tone::Good))
         }
-        SshKeyCertificateState::Expired => {
-            (format!("{who} expired {}", end(details.valid_before)), Some(Tone::Warning))
-        }
-        SshKeyCertificateState::NotYetValid => {
-            (format!("{who} from {}", utc_time_words(details.valid_after)), Some(Tone::Warning))
-        }
+        SshKeyCertificateState::Expired => (
+            tr!("{who} expired {end}", who = who, end = end(details.valid_before)),
+            Some(Tone::Warning),
+        ),
+        SshKeyCertificateState::NotYetValid => (
+            tr!("{who} from {start}", who = who, start = utc_time_words(details.valid_after)),
+            Some(Tone::Warning),
+        ),
         // `Unusable`, and a state of a daemon newer than this client.
-        _ => ("unusable".to_owned(), Some(Tone::Warning)),
+        _ => (tr!("certificate" => "unusable").to_owned(), Some(Tone::Warning)),
     }
 }
 
@@ -618,26 +728,31 @@ pub enum NoKeys {
 #[must_use]
 pub fn no_keys_served(why: &NoKeys) -> String {
     match why {
-        NoKeys::NothingConfigured => "No SSH keys are served. Add one to the configuration \
-              file as [keys.<name>] with a path, then run `chaveiro reload`. `chaveiro \
-              status` shows where the file is.\n"
-            .to_owned(),
-        NoKeys::Failed(1) => "No SSH keys are served: the agent reported 1 problem loading the \
-              configured keys. `chaveiro status` shows it.\n"
-            .to_owned(),
-        NoKeys::Failed(problems) => format!(
-            "No SSH keys are served: the agent reported {problems} problems loading the \
-             configured keys. `chaveiro status` shows them.\n"
+        NoKeys::NothingConfigured => tr!("No SSH keys are served. Add one to the configuration \
+             file as [keys.<name>] with a path, then run `chaveiro reload`. `chaveiro \
+             status` shows where the file is.\n")
+        .to_owned(),
+        NoKeys::Failed(problems) => trn!(
+            "No SSH keys are served: the agent reported {count} problem loading the \
+             configured keys. `chaveiro status` shows it.\n",
+            "No SSH keys are served: the agent reported {count} problems loading the \
+             configured keys. `chaveiro status` shows them.\n",
+            *problems as u64,
+            count = problems
         ),
-        NoKeys::VaultLocked => "No SSH keys are served yet: the vault is locked, and its keys \
-              appear once it is unlocked. Run `chaveiro vault unlock`.\n"
-            .to_owned(),
-        NoKeys::VaultLoggedOut => "No SSH keys are served yet: nobody is logged in to the \
-              vault, and its keys appear after a login. Run `chaveiro vault login`.\n"
-            .to_owned(),
-        NoKeys::VaultUnavailable => "No SSH keys are served yet: the vault is unavailable, and \
-              its keys appear once the agent can read it. `chaveiro vault` says why.\n"
-            .to_owned(),
+        NoKeys::VaultLocked => {
+            tr!("No SSH keys are served yet: the vault is locked, and its keys \
+             appear once it is unlocked. Run `chaveiro vault unlock`.\n")
+            .to_owned()
+        }
+        NoKeys::VaultLoggedOut => tr!("No SSH keys are served yet: nobody is logged in to the \
+             vault, and its keys appear after a login. Run `chaveiro vault login`.\n")
+        .to_owned(),
+        NoKeys::VaultUnavailable => {
+            tr!("No SSH keys are served yet: the vault is unavailable, and \
+             its keys appear once the agent can read it. `chaveiro vault` says why.\n")
+            .to_owned()
+        }
     }
 }
 
@@ -680,16 +795,27 @@ fn short_time(time: &str, offsets: &dyn UtcOffsets) -> String {
 #[must_use]
 pub fn audit_table(style: Style, records: &[AuditRecord], offsets: &dyn UtcOffsets) -> String {
     if records.is_empty() {
-        return "The audit log is empty.\n".to_owned();
+        return tr!("The audit log is empty.\n").to_owned();
     }
-    let header = ["TIME", "RESULT", "WHAT", "KEY", "FOR", "FROM", "HOW", "BY"];
+    let header = [
+        tr!("column title" => "TIME"),
+        tr!("column title" => "RESULT"),
+        tr!("column title" => "WHAT"),
+        tr!("column title" => "KEY"),
+        tr!("column title" => "FOR"),
+        tr!("column title" => "FROM"),
+        tr!("column title" => "HOW"),
+        tr!("column title" => "BY"),
+    ];
     let mut rows =
         vec![header.iter().map(|title| ((*title).to_owned(), Some(Tone::Dim))).collect()];
     for record in records {
         let event = &record.event;
         let (outcome, tone) = outcome_word(event.outcome);
         let purpose = match (&event.purpose, &event.host) {
-            (Some(purpose), Some(host)) => format!("{purpose} at {host}"),
+            (Some(purpose), Some(host)) => {
+                tr!("{purpose} at {host}", purpose = purpose, host = host)
+            }
             (Some(purpose), None) => purpose.clone(),
             (None, Some(host)) => host.clone(),
             (None, None) => "-".to_owned(),
@@ -719,8 +845,8 @@ pub fn audit_table(style: Style, records: &[AuditRecord], offsets: &dyn UtcOffse
     if refused_for_want_of_a_dialog {
         out.push_str(&style.paint(
             Tone::Dim,
-            "\nno-prompter: no dialog could open. `chaveiro ssh unlock <key>` asks for the \
-             passphrase in a terminal; a key with gate = \"none\" then signs unattended.\n",
+            tr!("\nno-prompter: no dialog could open. `chaveiro ssh unlock <key>` asks for the \
+                 passphrase in a terminal; a key with gate = \"none\" then signs unattended.\n"),
         ));
     }
     out
@@ -755,16 +881,17 @@ pub fn audit_chain_report(style: Style, breaks: &[AuditChainBreak]) -> String {
     if breaks.is_empty() {
         return String::new();
     }
-    let places = match breaks.len() {
-        1 => "1 place".to_owned(),
-        count => format!("{count} places"),
-    };
-    let mut out = style.paint(
-        Tone::Bad,
-        &format!(
-            "The audit log was changed after it was written: its hash chain breaks in {places}.\n"
-        ),
+    // Only this sentence is worded for the reader's language. The line under it for each
+    // break has the form of a diagnostic, `expected … | received: …`, which stays English
+    // whatever the language (see docs/configuration.md#language), with the file, the line
+    // and the hashes a bug report needs.
+    let headline = trn!(
+        "The audit log was changed after it was written: its hash chain breaks in {count} place.",
+        "The audit log was changed after it was written: its hash chain breaks in {count} places.",
+        breaks.len() as u64,
+        count = breaks.len()
     );
+    let mut out = style.paint(Tone::Bad, &format!("{headline}\n"));
     for found in breaks {
         let at = match found.line {
             Some(line) => format!("{} line {line}", found.file),
@@ -799,11 +926,15 @@ pub fn audit_chain_report(style: Style, breaks: &[AuditChainBreak]) -> String {
 #[must_use]
 pub fn locked(key: Option<&str>, locked: u32) -> String {
     match (key, locked) {
-        (Some(key), 0) => format!("{key} was already locked.\n"),
-        (Some(key), _) => format!("Locked {key}.\n"),
-        (None, 0) => "No key was unlocked.\n".to_owned(),
-        (None, 1) => "Locked 1 key.\n".to_owned(),
-        (None, locked) => format!("Locked {locked} keys.\n"),
+        (Some(key), 0) => tr!("{key} was already locked.\n", key = key),
+        (Some(key), _) => tr!("Locked {key}.\n", key = key),
+        (None, 0) => tr!("No key was unlocked.\n").to_owned(),
+        (None, locked) => trn!(
+            "Locked {count} key.\n",
+            "Locked {count} keys.\n",
+            u64::from(locked),
+            count = locked
+        ),
     }
 }
 
@@ -811,30 +942,38 @@ pub fn locked(key: Option<&str>, locked: u32) -> String {
 #[must_use]
 pub fn ssh_unlocked(key: &str, already: bool, remaining_seconds: Option<u64>) -> String {
     match (already, remaining_seconds) {
-        (true, Some(seconds)) => {
-            format!("{key} was already unlocked, for {} more.\n", human_duration(seconds))
-        }
-        (true, None) => format!("{key} was already unlocked, until it is locked.\n"),
-        (false, Some(0)) => format!(
+        (true, Some(seconds)) => tr!(
+            "{key} was already unlocked, for {time} more.\n",
+            key = key,
+            time = human_duration(seconds)
+        ),
+        (true, None) => tr!("{key} was already unlocked, until it is locked.\n", key = key),
+        (false, Some(0)) => tr!(
             "The passphrase of {key} was right, but the dialog chose to keep it for no time: \
-             it is locked again.\n"
+             it is locked again.\n",
+            key = key
         ),
         (false, Some(seconds)) => {
-            format!("Unlocked {key} for {}.\n", human_duration(seconds))
+            tr!("Unlocked {key} for {time}.\n", key = key, time = human_duration(seconds))
         }
-        (false, None) => format!("Unlocked {key} until it is locked.\n"),
+        (false, None) => tr!("Unlocked {key} until it is locked.\n", key = key),
     }
 }
 
 /// `chaveiro reload`.
 #[must_use]
 pub fn reloaded(style: Style, keys: u32, problems: &[Problem]) -> String {
-    let served = match keys {
-        0 => "no keys".to_owned(),
-        1 => "1 key".to_owned(),
-        keys => format!("{keys} keys"),
-    };
-    format!("Configuration reloaded: {served} served.\n{}", problems_section(style, problems))
+    let problems = problems_section(style, problems);
+    match keys {
+        0 => tr!("Configuration reloaded: no keys served.\n{problems}", problems = problems),
+        keys => trn!(
+            "Configuration reloaded: {count} key served.\n{problems}",
+            "Configuration reloaded: {count} keys served.\n{problems}",
+            u64::from(keys),
+            count = keys,
+            problems = problems
+        ),
+    }
 }
 
 /// `chaveiro autostart`: whether the agent starts at login. `agent` is the agent beside
@@ -843,16 +982,16 @@ pub fn reloaded(style: Style, keys: u32, problems: &[Problem]) -> String {
 pub fn autostart_status(state: &AutostartState, agent: Option<&Path>) -> String {
     match (state, agent) {
         (AutostartState::NotRegistered, _) => {
-            "The agent does not start at login. Enable it with `chaveiro autostart enable`.\n"
+            tr!("The agent does not start at login. Enable it with `chaveiro autostart enable`.\n")
                 .to_owned()
         }
-        (AutostartState::Registered { program }, Some(agent)) if program != agent => format!(
-            "The agent starts at login from {}, not from {}.\nRun `chaveiro autostart enable` to start this one instead.\n",
-            program.display(),
-            agent.display(),
+        (AutostartState::Registered { program }, Some(agent)) if program != agent => tr!(
+            "The agent starts at login from {program}, not from {agent}.\nRun `chaveiro autostart enable` to start this one instead.\n",
+            program = program.display(),
+            agent = agent.display(),
         ),
         (AutostartState::Registered { program }, _) => {
-            format!("The agent starts at login ({}).\n", program.display())
+            tr!("The agent starts at login ({program}).\n", program = program.display())
         }
     }
 }
@@ -861,10 +1000,12 @@ pub fn autostart_status(state: &AutostartState, agent: Option<&Path>) -> String 
 #[must_use]
 pub fn autostart_enabled(running: bool) -> String {
     if running {
-        "The agent starts at login, and is running now.\n".to_owned()
+        tr!("The agent starts at login, and is running now.\n").to_owned()
     } else {
-        "The agent starts at login, but it has not answered yet. `chaveiro status` shows whether it started.\n"
-            .to_owned()
+        tr!(
+            "The agent starts at login, but it has not answered yet. `chaveiro status` shows whether it started.\n"
+        )
+        .to_owned()
     }
 }
 
@@ -872,18 +1013,22 @@ pub fn autostart_enabled(running: bool) -> String {
 /// macOS over SSH while nobody is logged in at the screen.
 #[must_use]
 pub fn autostart_enabled_at_next_login() -> String {
-    "The agent is registered and starts at your next login. There is no login session to start it in now.\n"
-        .to_owned()
+    tr!(
+        "The agent is registered and starts at your next login. There is no login session to start it in now.\n"
+    )
+    .to_owned()
 }
 
 /// `chaveiro autostart disable`. `was_registered` says whether anything was removed.
 #[must_use]
 pub fn autostart_disabled(was_registered: bool) -> String {
     if was_registered {
-        "The agent no longer starts at login. A running agent keeps running until `chaveiro stop`.\n"
-            .to_owned()
+        tr!(
+            "The agent no longer starts at login. A running agent keeps running until `chaveiro stop`.\n"
+        )
+        .to_owned()
     } else {
-        "The agent did not start at login; nothing changed.\n".to_owned()
+        tr!("The agent did not start at login; nothing changed.\n").to_owned()
     }
 }
 
@@ -908,26 +1053,36 @@ pub fn agent_not_running(
     log_file: &Path,
     endpoint_override: Option<(&str, &str)>,
 ) -> String {
-    let mut out = format!("the agent is not running (nothing listens on {control}).\n");
-    out.push_str("Start it with `chaveiro-agent`");
+    let mut out =
+        tr!("the agent is not running (nothing listens on {control}).\n", control = control);
+    // The Linux sentences differ from the others in a clause, so each has its own message:
+    // a translation can then order its words as the language wants.
     if system == System::Linux {
-        out.push_str(
-            ", or with `systemctl --user start chaveiro-agent` once `chaveiro autostart enable` \
-             has installed its service",
-        );
+        out.push_str(tr!(
+            "Start it with `chaveiro-agent`, or with `systemctl --user start chaveiro-agent` \
+             once `chaveiro autostart enable` has installed its service.\n"
+        ));
+        out.push_str(&tr!(
+            "If it stops at once, its errors are in {log_file} and in `journalctl --user -u \
+             chaveiro-agent`. `chaveiro-agent --check` validates the configuration without \
+             starting it.",
+            log_file = log_file.display()
+        ));
+    } else {
+        out.push_str(tr!("Start it with `chaveiro-agent`.\n"));
+        out.push_str(&tr!(
+            "If it stops at once, its errors are in {log_file}. `chaveiro-agent --check` \
+             validates the configuration without starting it.",
+            log_file = log_file.display()
+        ));
     }
-    out.push_str(".\n");
-    let _ = write!(out, "If it stops at once, its errors are in {}", log_file.display());
-    if system == System::Linux {
-        out.push_str(" and in `journalctl --user -u chaveiro-agent`");
-    }
-    out.push_str(". `chaveiro-agent --check` validates the configuration without starting it.");
     if let Some((name, value)) = endpoint_override {
-        let _ = write!(
-            out,
+        out.push_str(&tr!(
             "\n{name} is set in this shell ({value}), so this looked for the agent started with \
-             it. Unset it to reach an agent started without."
-        );
+             it. Unset it to reach an agent started without.",
+            name = name,
+            value = value
+        ));
     }
     out
 }
@@ -938,13 +1093,15 @@ pub fn ssh_setup(style: Style, agent: &Endpoint) -> String {
     let identity_agent = agent.identity_agent();
     let mut out = format!(
         "{}\n\n    Host *\n        IdentityAgent {identity_agent}\n\n",
-        style.paint(Tone::Strong, "Add to ~/.ssh/config, above any other Host block:"),
+        style.paint(Tone::Strong, tr!("Add to ~/.ssh/config, above any other Host block:")),
     );
     // `ssh-add` and every program built on its library read SSH_AUTH_SOCK alone: for
     // them IdentityAgent does not exist, and `ssh-add -l` lists another agent's keys.
     let environment = style.paint(
         Tone::Strong,
-        "ssh-add and other programs that only read the environment ignore IdentityAgent. For them:",
+        tr!(
+            "ssh-add and other programs that only read the environment ignore IdentityAgent. For them:"
+        ),
     );
     match agent {
         Endpoint::UnixSocket(path) => {
@@ -953,12 +1110,15 @@ pub fn ssh_setup(style: Style, agent: &Endpoint) -> String {
         Endpoint::NamedPipe(name) => {
             let _ = write!(
                 out,
-                "{environment}\n\n    setx SSH_AUTH_SOCK \\\\.\\pipe\\{name}\n\nsetx only reaches terminals opened after it: open a new one.\n\n{}\n\n    git config --global core.sshCommand C:/Windows/System32/OpenSSH/ssh.exe\n    git config --global gpg.ssh.program C:/Windows/System32/OpenSSH/ssh-keygen.exe\n",
+                "{environment}\n\n    setx SSH_AUTH_SOCK \\\\.\\pipe\\{name}\n\n{}\n\n{}\n\n    git config --global core.sshCommand C:/Windows/System32/OpenSSH/ssh.exe\n    git config --global gpg.ssh.program C:/Windows/System32/OpenSSH/ssh-keygen.exe\n",
+                tr!("setx only reaches terminals opened after it: open a new one."),
                 // Two settings: git signs commits with ssh-keygen, which the first one
                 // does not cover.
                 style.paint(
                     Tone::Strong,
-                    "Git for Windows ships its own ssh and ssh-keygen, which cannot open a pipe. Make git use the Windows ones:"
+                    tr!(
+                        "Git for Windows ships its own ssh and ssh-keygen, which cannot open a pipe. Make git use the Windows ones:"
+                    )
                 ),
             );
         }
@@ -968,10 +1128,16 @@ pub fn ssh_setup(style: Style, agent: &Endpoint) -> String {
     // instead of one filled in: this command needs no agent to run.
     let _ = write!(
         out,
-        "\n{}\n\n    git config --global gpg.format ssh\n    git config --global user.signingkey \"key::ssh-ed25519 AAAA...\"\n\nwith one line of `chaveiro ssh keys --public` instead of the example. `git commit -S` then signs with the agent.\n",
-        style.paint(Tone::Strong, "To sign git commits with a key the agent serves:"),
+        "\n{}\n\n    git config --global gpg.format ssh\n    git config --global user.signingkey \"key::ssh-ed25519 AAAA...\"\n\n{}\n",
+        style.paint(Tone::Strong, tr!("To sign git commits with a key the agent serves:")),
+        tr!(
+            "with one line of `chaveiro ssh keys --public` instead of the example. `git commit -S` then signs with the agent."
+        ),
     );
-    out.push_str("\nThen, with SSH_AUTH_SOCK set, `ssh-add -l` lists the keys the agent serves.\n");
+    out.push('\n');
+    out.push_str(tr!(
+        "Then, with SSH_AUTH_SOCK set, `ssh-add -l` lists the keys the agent serves.\n"
+    ));
     out
 }
 
@@ -979,6 +1145,7 @@ pub fn ssh_setup(style: Style, agent: &Endpoint) -> String {
 mod tests {
     use std::path::PathBuf;
 
+    use chaveiro_i18n::{Language, with_language};
     use chaveiro_proto::{
         AuditEvent, AuditProcess, ProblemKind, SshKeyCertificateDetails, SshKeyPolicy,
         SshKeySource, VaultWarning,
@@ -2176,5 +2343,381 @@ mod tests {
             trashed_items(Style::PLAIN, &items, None),
             vault_items(Style::PLAIN, &items, None)
         );
+    }
+
+    /// Renders `output` in `language`, the way the process would after startup.
+    fn rendered_in(language: Language, output: impl FnOnce() -> String) -> String {
+        with_language(language, output)
+    }
+
+    /// Asserts that `output` differs between the languages that have a catalog, and that each
+    /// text still carries every `fill`: the user's data the sentence is built around.
+    fn assert_translated_around(what: &str, fill: &[&str], output: impl Fn() -> String) {
+        let english = rendered_in(Language::English, &output);
+        for language in Language::ALL {
+            let text = rendered_in(language, &output);
+            for value in fill {
+                assert!(
+                    text.contains(value),
+                    "({what}, {tag}): expected {value:?} in the text | received:\n{text}",
+                    tag = language.tag()
+                );
+            }
+            assert!(
+                !text.contains('{') || english.contains('{'),
+                "({what}, {tag}): expected every placeholder filled | received:\n{text}",
+                tag = language.tag()
+            );
+            if language != Language::English {
+                assert_ne!(
+                    text,
+                    english,
+                    "({what}, {tag}): expected words that differ from English | received the same",
+                    tag = language.tag()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn the_rows_of_the_credential_store_and_the_helpers_read_in_each_language() {
+        let status_with = DaemonStatus {
+            credential_store: Some("Secret Service, collection \"Login\"".into()),
+            helpers_readable: Some(true),
+            ..sample_status()
+        };
+        assert_translated_around(
+            "status with a store and readable helpers",
+            &["Secret Service, collection \"Login\""],
+            || status(Style::PLAIN, &status_with),
+        );
+        let sealed = DaemonStatus { helpers_readable: Some(false), ..sample_status() };
+        assert_translated_around("status with sealed helpers", &[], || {
+            helpers_readable_words(Style::PLAIN, false)
+        });
+        assert_translated_around("status row of sealed helpers", &[], || {
+            status(Style::PLAIN, &sealed)
+        });
+    }
+
+    #[test]
+    fn the_headline_of_a_broken_chain_counts_places_in_each_language() {
+        let place = || chain_break(AuditChainProblem::Mismatch, Some(12));
+        for (places, headline) in [(1, "se rompe em 1 ponto."), (2, "se rompe em 2 pontos.")] {
+            let breaks: Vec<_> = (0..places).map(|_| place()).collect();
+            let report = rendered_in(Language::BrazilianPortuguese, || {
+                audit_chain_report(Style::PLAIN, &breaks)
+            });
+            assert!(
+                report.lines().next().is_some_and(|first| first.ends_with(headline)),
+                "(breaks {places}): expected a first line ending in {headline:?} | received:\n{report}"
+            );
+            // The line under it is a diagnostic, English in every language.
+            assert!(
+                report.contains("expected the hash of the line before it to be"),
+                "(breaks {places}): expected the diagnostic line unchanged | received:\n{report}"
+            );
+        }
+    }
+
+    #[test]
+    fn durations_in_portuguese_spell_minutes_the_brazilian_way() {
+        let cases =
+            [(45, "45s"), (60, "1min"), (11_520, "3h 12min"), (3600, "1h"), (187_200, "2d 4h")];
+        for (seconds, expected) in cases {
+            assert_eq!(
+                rendered_in(Language::BrazilianPortuguese, || human_duration(seconds)),
+                expected,
+                "seconds {seconds}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_status_reads_in_each_language_around_the_same_facts() {
+        let with_vault =
+            DaemonStatus { vault: Some(sample_vault(VaultState::Unlocked)), ..sample_status() };
+        assert_translated_around(
+            "status",
+            &["0.1.0", "4242", "3h 12", "/usr/bin/chaveiro-prompt", "ana@example.com"],
+            || status(Style::PLAIN, &with_vault),
+        );
+        let portuguese =
+            rendered_in(Language::BrazilianPortuguese, || status(Style::PLAIN, &with_vault));
+        assert!(
+            portuguese.starts_with("chaveiro-agent 0.1.0 · pid 4242 · ativo há 3h 12min\n"),
+            "(status, pt-BR): expected the heading in Portuguese | received:\n{portuguese}"
+        );
+        assert!(
+            portuguese.contains("  chaves    servidas: 2, desbloqueadas: 1\n"),
+            "(status, pt-BR): expected the keys row | received:\n{portuguese}"
+        );
+        assert!(
+            portuguese.contains(
+                "  cofre     desbloqueado · ana@example.com em https://vault.example.com\n"
+            ),
+            "(status, pt-BR): expected the vault row | received:\n{portuguese}"
+        );
+    }
+
+    #[test]
+    fn rows_stay_aligned_when_a_label_is_wider_than_the_default() {
+        let mut out = String::new();
+        write_rows(
+            &mut out,
+            Style::PLAIN,
+            &[("estado", "bloqueado".to_owned()), ("sincronização", "agora".to_owned())],
+        );
+        assert_eq!(out, "  estado         bloqueado\n  sincronização  agora\n");
+    }
+
+    #[test]
+    fn the_vault_in_each_language_names_its_state_and_account() {
+        let vault = sample_vault(VaultState::Locked);
+        assert_translated_around(
+            "vault status",
+            &["https://vault.example.com", "ana@example.com"],
+            || vault_status(Style::PLAIN, &vault),
+        );
+        assert_translated_around("vault unlocked", &["ana@example.com"], || {
+            vault_unlocked(&vault, true)
+        });
+        assert_translated_around("vault already unlocked", &[], || vault_unlocked(&vault, false));
+        assert_translated_around("vault logged in", &["ana@example.com"], || {
+            vault_logged_in(&vault, true)
+        });
+        assert_translated_around("vault already logged in", &["ana@example.com"], || {
+            vault_logged_in(&vault, false)
+        });
+        assert_translated_around("vault locked", &[], || vault_locked(&vault));
+        assert_translated_around("vault synced", &[], || vault_synced(&vault));
+        assert_translated_around("vault logged out", &[], vault_logged_out);
+        assert_translated_around("window opened", &[], || window_opened(true));
+        assert_translated_around("window opened now", &[], || window_opened(false));
+        let portuguese =
+            rendered_in(Language::BrazilianPortuguese, || vault_status(Style::PLAIN, &vault));
+        assert_eq!(
+            portuguese,
+            "cofre https://vault.example.com\n\
+             \x20 estado      bloqueado\n\
+             \x20 conta       ana@example.com\n\
+             \x20 chaves ssh  2 chaves SSH servidas\n"
+        );
+    }
+
+    #[test]
+    fn what_was_written_in_the_vault_is_said_in_each_language() {
+        let answer = VaultWritten {
+            item: "Mail".into(),
+            item_id: "3f1c2a9e-77aa-4c3e-9b0e-1d2c3b4a5f60".into(),
+            sync_problem: None,
+        };
+        for (what, written, generated) in [
+            ("created", Written::Created("login"), true),
+            ("edited", Written::Edited, false),
+            ("trashed", Written::Trashed, false),
+            ("restored", Written::Restored, false),
+        ] {
+            assert_translated_around(what, &["Mail", "3f1c2a9e"], || {
+                vault_written(written, &answer, generated)
+            });
+        }
+        assert_eq!(
+            rendered_in(Language::BrazilianPortuguese, || vault_written(
+                Written::Trashed,
+                &answer,
+                false
+            )),
+            "Movido para a lixeira: Mail (3f1c2a9e); `chaveiro vault restore 3f1c2a9e` o restaura.\n"
+        );
+    }
+
+    #[test]
+    fn a_new_ssh_key_says_whether_the_agent_serves_it_in_each_language() {
+        let answer =
+            |sync_problem: Option<&str>, served, not_served: Option<&str>| VaultSshKeyCreated {
+                item: "deploy".into(),
+                item_id: "7f1e2d3c-0000-4000-8000-000000000001".into(),
+                public_key: "ssh-ed25519 AAAA deploy".into(),
+                fingerprint: "SHA256:xyz".into(),
+                algorithm: "ED25519".into(),
+                sync_problem: sync_problem.map(str::to_owned),
+                served,
+                not_served: not_served.map(str::to_owned),
+            };
+        let cases = [
+            ("served", answer(None, true, None)),
+            ("not synced", answer(Some("offline"), false, None)),
+            ("not served, with a reason", answer(None, false, Some("another key is the same"))),
+            ("not served, no reason", answer(None, false, None)),
+        ];
+        for (what, created) in cases {
+            assert_translated_around(
+                what,
+                &["deploy", "7f1e2d3c", "SHA256:xyz", "ssh-ed25519 AAAA deploy\n"],
+                || ssh_key_created(&created),
+            );
+        }
+        // The pointer used when the agent gives no reason is translated like the rest.
+        let text = rendered_in(Language::BrazilianPortuguese, || {
+            ssh_key_created(&answer(None, false, None))
+        });
+        assert!(
+            text.contains("O agente não a serve: `chaveiro status` diz por quê."),
+            "(not served, pt-BR): expected the pointer in Portuguese | received:\n{text}"
+        );
+    }
+
+    #[test]
+    fn plural_messages_follow_the_count_in_each_language() {
+        let portuguese =
+            |work: &dyn Fn() -> String| rendered_in(Language::BrazilianPortuguese, work);
+        assert_eq!(portuguese(&|| locked(None, 0)), "Nenhuma chave estava desbloqueada.\n");
+        assert_eq!(portuguese(&|| locked(None, 1)), "1 chave bloqueada.\n");
+        assert_eq!(portuguese(&|| locked(None, 3)), "3 chaves bloqueadas.\n");
+        assert_eq!(portuguese(&|| locked(Some("work"), 1)), "Chave bloqueada: work.\n");
+        assert_eq!(portuguese(&|| locked(Some("work"), 0)), "work já estava bloqueada.\n");
+        assert_eq!(
+            portuguese(&|| reloaded(Style::PLAIN, 1, &[])),
+            "Configuração recarregada: 1 chave servida.\n"
+        );
+        assert_eq!(
+            portuguese(&|| reloaded(Style::PLAIN, 2, &[])),
+            "Configuração recarregada: 2 chaves servidas.\n"
+        );
+        assert_eq!(
+            portuguese(&|| reloaded(Style::PLAIN, 0, &[])),
+            "Configuração recarregada: nenhuma chave servida.\n"
+        );
+        assert_eq!(
+            portuguese(&|| ssh_unlocked("work", true, Some(5400))),
+            "work já estava desbloqueada, por mais 1h 30min.\n"
+        );
+        assert_eq!(
+            portuguese(&|| ssh_unlocked("work", false, None)),
+            "work desbloqueada até ser bloqueada.\n"
+        );
+    }
+
+    #[test]
+    fn the_tables_in_each_language_keep_their_columns() {
+        let keys = [
+            key(
+                "work",
+                "ED25519",
+                SshKeyState::Unlocked { remaining_seconds: Some(28_320) },
+                &["local"],
+            ),
+            key("deploy-prod", "RSA 3072", SshKeyState::Locked, &["local"]),
+        ];
+        assert_translated_around(
+            "keys table",
+            &["work", "deploy-prod", "ED25519", "7h 52"],
+            || keys_table(Style::PLAIN, &keys),
+        );
+        let table = rendered_in(Language::BrazilianPortuguese, || keys_table(Style::PLAIN, &keys));
+        assert_eq!(
+            table,
+            "NOME         TIPO      ESTADO                 CONTROLE  MANTER  ORIGENS\n\
+             work         ED25519   desbloqueada 7h 52min  confirm   8h      local\n\
+             deploy-prod  RSA 3072  bloqueada              confirm   8h      local\n"
+        );
+    }
+
+    #[test]
+    fn the_audit_log_in_each_language_translates_the_frame_and_not_the_records() {
+        assert_translated_around(
+            "audit table",
+            &["work", "sign", "allowed", "refused", "origin-not-allowed"],
+            || audit_table(Style::PLAIN, &records(), &SummerTimeAtSix),
+        );
+        assert_translated_around("empty audit log", &[], || {
+            audit_table(Style::PLAIN, &[], &SummerTimeAtSix)
+        });
+        let portuguese = rendered_in(Language::BrazilianPortuguese, || {
+            audit_table(Style::PLAIN, &records(), &SummerTimeAtSix)
+        });
+        let header = portuguese.lines().next().unwrap_or_default();
+        for title in ["HORA", "RESULTADO", "AÇÃO", "CHAVE", "PARA", "DE", "COMO", "POR"] {
+            assert!(
+                header.contains(title),
+                "(audit header, pt-BR): expected {title:?} | received: {header}"
+            );
+        }
+        assert!(
+            portuguese.contains("login tester em [localhost]:2222"),
+            "(audit row, pt-BR): expected the purpose and host joined in Portuguese | received:\n{portuguese}"
+        );
+    }
+
+    #[test]
+    fn what_the_agent_missing_says_in_each_language_keeps_the_commands() {
+        let control = Endpoint::UnixSocket(PathBuf::from("/run/user/1000/chaveiro/control.sock"));
+        let log = Path::new("/home/ana/agent.log");
+        assert_translated_around(
+            "agent not running",
+            &[
+                "/run/user/1000/chaveiro/control.sock",
+                "/home/ana/agent.log",
+                "chaveiro-agent --check",
+            ],
+            || agent_not_running(System::Linux, &control, log, None),
+        );
+        let pipe = Endpoint::NamedPipe("chaveiro-ana-agent".into());
+        assert_translated_around(
+            "ssh setup",
+            &["IdentityAgent //./pipe/chaveiro-ana-agent", "git config --global gpg.format ssh"],
+            || ssh_setup(Style::PLAIN, &pipe),
+        );
+        assert_translated_around("no keys", &["chaveiro reload"], || {
+            no_keys_served(&NoKeys::NothingConfigured)
+        });
+        for (what, why) in [
+            ("no keys, failed", NoKeys::Failed(2)),
+            ("no keys, locked vault", NoKeys::VaultLocked),
+            ("no keys, logged out vault", NoKeys::VaultLoggedOut),
+            ("no keys, unavailable vault", NoKeys::VaultUnavailable),
+        ] {
+            assert_translated_around(what, &["chaveiro"], || no_keys_served(&why));
+        }
+    }
+
+    #[test]
+    fn autostart_in_each_language_names_the_programs() {
+        let here = PathBuf::from("/opt/chaveiro/chaveiro-agent");
+        let registered = AutostartState::Registered { program: here.clone() };
+        assert_translated_around("autostart status", &["/opt/chaveiro/chaveiro-agent"], || {
+            autostart_status(&registered, Some(&here))
+        });
+        assert_translated_around(
+            "autostart moved",
+            &["/opt/chaveiro/chaveiro-agent", "/usr/bin/chaveiro-agent"],
+            || autostart_status(&registered, Some(Path::new("/usr/bin/chaveiro-agent"))),
+        );
+        assert_translated_around("autostart enabled", &[], || autostart_enabled(true));
+        assert_translated_around("autostart disabled", &[], || autostart_disabled(true));
+    }
+
+    #[test]
+    fn json_output_is_the_same_in_each_language() {
+        let with_vault =
+            DaemonStatus { vault: Some(sample_vault(VaultState::Unlocked)), ..sample_status() };
+        let rendered = |language| {
+            rendered_in(language, || {
+                let status = serde_json::to_string_pretty(&with_vault).unwrap_or_default();
+                let log = audit_json_lines(&records());
+                format!("{status}\n{log}")
+            })
+        };
+        let english = rendered(Language::English);
+        assert!(english.contains("\"version\": \"0.1.0\""), "received:\n{english}");
+        for language in Language::ALL {
+            assert_eq!(
+                rendered(language),
+                english,
+                "(json, {tag}): expected the English bytes | received different",
+                tag = language.tag()
+            );
+        }
     }
 }

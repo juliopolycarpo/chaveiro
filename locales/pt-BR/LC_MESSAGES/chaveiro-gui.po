@@ -1,0 +1,2165 @@
+# Translation of chaveiro-gui into pt-BR.
+msgid ""
+msgstr ""
+"Project-Id-Version: chaveiro-gui\n"
+"Language: pt-BR\n"
+"MIME-Version: 1.0\n"
+"Content-Type: text/plain; charset=UTF-8\n"
+"Content-Transfer-Encoding: 8bit\n"
+"Plural-Forms: nplurals=2; plural=(n > 1);\n"
+
+msgid "The agent answered with something else."
+msgstr "O agente respondeu com outra coisa."
+
+msgid "read the activity log"
+msgstr "ler o registro de atividade"
+
+msgid "Nothing has used your keys or vault since the agent started keeping this log."
+msgstr "Nada usou suas chaves ou seu cofre desde que o agente começou a manter este registro."
+
+msgid "Nothing was refused in what is loaded."
+msgstr "Nada foi recusado no que está carregado."
+
+msgid "No refused record matches “{query}”. Search looks at keys, items, programs and hosts."
+msgstr "Nenhum registro recusado corresponde a “{query}”. A busca olha chaves, itens, programas e hosts."
+
+msgid "No record matches “{query}”. Search looks at keys, items, programs and hosts."
+msgstr "Nenhum registro corresponde a “{query}”. A busca olha chaves, itens, programas e hosts."
+
+msgctxt "outcome"
+msgid "Allowed"
+msgstr "Permitido"
+
+msgctxt "outcome"
+msgid "Refused"
+msgstr "Recusado"
+
+msgctxt "outcome"
+msgid "Denied"
+msgstr "Negado"
+
+msgctxt "outcome"
+msgid "Failed"
+msgstr "Falhou"
+
+msgctxt "outcome"
+msgid "Unknown"
+msgstr "Desconhecido"
+
+msgctxt "activity detail"
+msgid "When"
+msgstr "Quando"
+
+msgctxt "activity detail"
+msgid "Result"
+msgstr "Resultado"
+
+msgctxt "activity detail"
+msgid "Approval"
+msgstr "Aprovação"
+
+msgctxt "activity detail"
+msgid "Because"
+msgstr "Porque"
+
+msgctxt "activity detail"
+msgid "Reason"
+msgstr "Motivo"
+
+msgctxt "activity detail"
+msgid "Account"
+msgstr "Conta"
+
+msgctxt "activity detail"
+msgid "Key"
+msgstr "Chave"
+
+msgctxt "activity detail"
+msgid "Item"
+msgstr "Item"
+
+msgctxt "activity detail"
+msgid "Subject"
+msgstr "Objeto"
+
+msgctxt "activity detail"
+msgid "Item id"
+msgstr "ID do item"
+
+msgctxt "activity detail"
+msgid "Fingerprint"
+msgstr "Impressão digital"
+
+msgctxt "activity detail"
+msgid "Field"
+msgstr "Campo"
+
+msgctxt "activity detail"
+msgid "Changes"
+msgstr "Alterações"
+
+msgctxt "activity detail"
+msgid "For"
+msgstr "Para"
+
+msgctxt "activity detail"
+msgid "Host"
+msgstr "Host"
+
+msgctxt "activity detail"
+msgid "From"
+msgstr "De"
+
+msgctxt "activity detail"
+msgid "Program"
+msgstr "Programa"
+
+msgctxt "activity detail"
+msgid "Path"
+msgstr "Caminho"
+
+msgctxt "activity detail"
+msgid "Started from"
+msgstr "Iniciado a partir de"
+
+msgid "chaveiro-gui: the password manager window of chaveiro\n\nShows the vault's items and the SSH keys of the running chaveiro-agent. Passwords are\ntyped in the agent's own dialog, never in this window.\n\nUsage: chaveiro-gui [--fixture <dir>] [--scheme light|dark] [--tray [--hidden]]\n\nOptions:\n"
+msgstr "chaveiro-gui: a janela do gerenciador de senhas do chaveiro\n\nMostra os itens do cofre e as chaves SSH do chaveiro-agent em execução. As senhas são\ndigitadas no diálogo do próprio agente, nunca nesta janela.\n\nUso: chaveiro-gui [--fixture <dir>] [--scheme light|dark] [--tray [--hidden]]\n\nOpções:\n"
+
+msgid "  --fixture <dir>        Show canned data from a fixture directory instead of the agent;\n                         see crates/chaveiro-gui/fixtures\n"
+msgstr "  --fixture <dir>        Mostrar dados prontos de um diretório de fixture em vez do agente;\n                         veja crates/chaveiro-gui/fixtures\n"
+
+msgid "  --fixture <dir>        Not in this build: build with --features fixtures to show\n                         canned data from crates/chaveiro-gui/fixtures\n"
+msgstr "  --fixture <dir>        Indisponível nesta versão: compile com --features fixtures para mostrar\n                         dados prontos de crates/chaveiro-gui/fixtures\n"
+
+msgid "  --scheme light|dark    Use this color scheme instead of the system's\n  --tray                 Put an icon in the tray; closing the window hides it there.\n                         The agent passes it to the window it starts\n  --hidden               Start hidden in the tray (with --tray)\n  -V, --version          Print the version\n  -h, --help             Print this help\n"
+msgstr "  --scheme light|dark    Usar este esquema de cores em vez do do sistema\n  --tray                 Colocar um ícone na bandeja do sistema; fechar a janela a oculta ali.\n                         O agente passa esta opção à janela que ele inicia\n  --hidden               Iniciar oculta na bandeja do sistema (com --tray)\n  -V, --version          Mostrar a versão\n  -h, --help             Mostrar esta ajuda\n"
+
+msgid "Text"
+msgstr "Texto"
+
+msgid "Hidden"
+msgstr "Oculto"
+
+msgid "Checkbox"
+msgstr "Caixa de seleção"
+
+msgid "Linked"
+msgstr "Vinculado"
+
+msgid "Unknown kind"
+msgstr "Tipo desconhecido"
+
+msgid "Unchanged"
+msgstr "Inalterado"
+
+msgid "On"
+msgstr "Ativado"
+
+msgid "Off"
+msgstr "Desativado"
+
+msgid "(custom field {number}): expected a name | received: an empty one"
+msgstr "(campo personalizado {number}): esperado um nome | recebido: um nome vazio"
+
+msgid "(custom field {number}): expected a name of its own | received: {name}, already used"
+msgstr "(campo personalizado {number}): esperado um nome próprio | recebido: {name}, já usado"
+
+msgid "(custom field order): expected the fields after the save, each once: {expected} | received: {received}"
+msgstr "(ordem dos campos personalizados): esperados os campos depois de salvar, cada um uma vez: {expected} | recebido: {received}"
+
+msgid "(custom field {number}): expected a name one custom field has | received: {count} fields named {name}; change them in the web vault"
+msgstr "(campo personalizado {number}): esperado um nome que um só campo personalizado tenha | recebido: {count} campos chamados {name}; altere-os no cofre web"
+
+msgid "(removed custom field {removed}): expected a name one custom field has | received: {count} fields named {name}; change them in the web vault"
+msgstr "(campo personalizado removido {removed}): esperado um nome que um só campo personalizado tenha | recebido: {count} campos chamados {name}; altere-os no cofre web"
+
+msgid "Linked field"
+msgstr "Campo vinculado"
+
+msgid "Web vault only"
+msgstr "Só no cofre web"
+
+msgid "Value"
+msgstr "Valor"
+
+msgid "Not set"
+msgstr "Não definido"
+
+msgid "{error}; if the agent hangs, `chaveiro stop --force` ends it"
+msgstr "{error}; se o agente travar, `chaveiro stop --force` o encerra"
+
+msgid "User name"
+msgstr "Nome de usuário"
+
+msgid "Password"
+msgstr "Senha"
+
+msgid "One-time code"
+msgstr "Código de uso único"
+
+msgid "Website"
+msgstr "Site"
+
+msgid "Notes"
+msgstr "Notas"
+
+msgid "Card number"
+msgstr "Número do cartão"
+
+msgid "Security code"
+msgstr "Código de segurança"
+
+msgid "Social security number"
+msgstr "Número do seguro social"
+
+msgid "Passport number"
+msgstr "Número do passaporte"
+
+msgid "Licence number"
+msgstr "Número da licença"
+
+msgid "Account number"
+msgstr "Número da conta"
+
+msgid "PIN"
+msgstr "PIN"
+
+msgid "Fingerprint"
+msgstr "Impressão digital"
+
+msgid "Public key"
+msgstr "Chave pública"
+
+msgid "Login"
+msgstr "Login"
+
+msgid "Note"
+msgstr "Nota"
+
+msgid "Card"
+msgstr "Cartão"
+
+msgid "Identity"
+msgstr "Identidade"
+
+msgid "SSH key"
+msgstr "Chave SSH"
+
+msgid "Bank account"
+msgstr "Conta bancária"
+
+msgid "Driver's licence"
+msgstr "Carteira de motorista"
+
+msgid "Passport"
+msgstr "Passaporte"
+
+msgid "Item"
+msgstr "Item"
+
+msgid "Optional"
+msgstr "Opcional"
+
+msgid "The note's text"
+msgstr "O texto da nota"
+
+msgid "Digits only"
+msgstr "Somente dígitos"
+
+msgid "1 to 12"
+msgstr "1 a 12"
+
+msgid "Four digits, as 2031"
+msgstr "Quatro dígitos, como 2031"
+
+msgid "Cardholder name"
+msgstr "Nome do titular"
+
+msgid "Brand"
+msgstr "Bandeira"
+
+msgid "Number"
+msgstr "Número"
+
+msgid "Expiry month"
+msgstr "Mês de validade"
+
+msgid "Expiry year"
+msgstr "Ano de validade"
+
+msgctxt "honorific"
+msgid "Title"
+msgstr "Tratamento"
+
+msgid "First name"
+msgstr "Nome"
+
+msgid "Middle name"
+msgstr "Nome do meio"
+
+msgid "Last name"
+msgstr "Sobrenome"
+
+msgid "Company"
+msgstr "Empresa"
+
+msgid "Email"
+msgstr "E-mail"
+
+msgid "Phone"
+msgstr "Telefone"
+
+msgid "Address line 1"
+msgstr "Endereço, linha 1"
+
+msgid "Address line 2"
+msgstr "Endereço, linha 2"
+
+msgid "Address line 3"
+msgstr "Endereço, linha 3"
+
+msgid "City or town"
+msgstr "Cidade"
+
+msgid "State or province"
+msgstr "Estado ou província"
+
+msgid "Postal code"
+msgstr "Código postal"
+
+msgid "Country"
+msgstr "País"
+
+msgid "Name"
+msgstr "Nome"
+
+msgid "Contact"
+msgstr "Contato"
+
+msgid "Address"
+msgstr "Endereço"
+
+msgid "IDs"
+msgstr "Documentos"
+
+msgctxt "card brand"
+msgid "Other"
+msgstr "Outra"
+
+msgid "Mr"
+msgstr "Sr."
+
+msgid "Mrs"
+msgstr "Sra."
+
+msgid "Ms"
+msgstr "Srta."
+
+msgid "Dr"
+msgstr "Dr(a)."
+
+msgid "(name): expected a name for the secure note | received: an empty one"
+msgstr "(nome): esperado um nome para a nota segura | recebido: um nome vazio"
+
+msgid "(name): expected a name for the card | received: an empty one"
+msgstr "(nome): esperado um nome para o cartão | recebido: um nome vazio"
+
+msgid "(name): expected a name for the identity | received: an empty one"
+msgstr "(nome): esperado um nome para a identidade | recebido: um nome vazio"
+
+msgid "Removed on save"
+msgstr "Será removido"
+
+msgid "None"
+msgstr "Nenhum"
+
+msgid "Save changes to: {changes}."
+msgstr "Salvar alterações em: {changes}."
+
+msgid "Save adds this secure note to the vault."
+msgstr "Salvar adiciona esta nota segura ao cofre."
+
+msgid "Save adds this card to the vault."
+msgstr "Salvar adiciona este cartão ao cofre."
+
+msgid "Save adds this identity to the vault."
+msgstr "Salvar adiciona esta identidade ao cofre."
+
+msgid "Nothing changed yet."
+msgstr "Nada foi alterado ainda."
+
+msgid "Give the secure note a name to save it."
+msgstr "Dê um nome à nota segura para salvá-la."
+
+msgid "Give the card a name to save it."
+msgstr "Dê um nome ao cartão para salvá-lo."
+
+msgid "Give the identity a name to save it."
+msgstr "Dê um nome à identidade para salvá-la."
+
+msgid "Edit {item}"
+msgstr "Editar {item}"
+
+msgid "New secure note"
+msgstr "Nova nota segura"
+
+msgid "New card"
+msgstr "Novo cartão"
+
+msgid "New identity"
+msgstr "Nova identidade"
+
+msgid "(card number): expected digits only | received: other characters"
+msgstr "(número do cartão): esperado somente dígitos | recebido: outros caracteres"
+
+msgid "(card number): expected a matching check digit | received: one that does not match; look for a typo"
+msgstr "(número do cartão): esperado um dígito verificador correspondente | recebido: um que não corresponde; procure um erro de digitação"
+
+msgid "(expiry month): expected 1 to 12 | received: {typed}"
+msgstr "(mês de validade): esperado de 1 a 12 | recebido: {typed}"
+
+msgid "(expiry year): expected four digits, as 2031 | received: {typed}"
+msgstr "(ano de validade): esperado quatro dígitos, como 2031 | recebido: {typed}"
+
+msgid "Generate a new key"
+msgstr "Gerar uma nova chave"
+
+msgid "Import a key file"
+msgstr "Importar um arquivo de chave"
+
+msgid "(name): expected a name for the new key | received: an empty one"
+msgstr "(nome): esperado um nome para a nova chave | recebido: um nome vazio"
+
+msgid "Not created: the key file has a passphrase. Type it under Passphrase."
+msgstr "Não criada: o arquivo de chave tem uma frase secreta. Digite-a em Frase secreta."
+
+msgid "Not created: the passphrase does not decrypt the key file. Type it again."
+msgstr "Não criada: a frase secreta não descriptografa o arquivo de chave. Digite-a novamente."
+
+msgid "Withdrawn: the dialog closes and no key is made. If it was approved a moment before, the key was made and the list shows it."
+msgstr "Retirada: o diálogo fecha e nenhuma chave é criada. Se ele foi aprovado um instante antes, a chave foi criada e a lista a mostra."
+
+msgid "Name the key to create it."
+msgstr "Dê um nome à chave para criá-la."
+
+msgid "Create asks the agent to generate an Ed25519 key named {name} and keep it in the vault."
+msgstr "Criar pede ao agente que gere uma chave Ed25519 chamada {name} e a mantenha no cofre."
+
+msgid "Give the full path of a private key file."
+msgstr "Informe o caminho completo de um arquivo de chave privada."
+
+msgid "Create sends the file and its passphrase to the agent, which decrypts it and keeps it in the vault. It is named after the key's comment, else the file."
+msgstr "Criar envia o arquivo e a frase secreta ao agente, que o descriptografa e o mantém no cofre. O nome vem do comentário da chave ou, se não houver, do arquivo."
+
+msgid "Create sends the file and its passphrase to the agent, which decrypts it and keeps it in the vault, named {name}."
+msgstr "Criar envia o arquivo e a frase secreta ao agente, que o descriptografa e o mantém no cofre com o nome {name}."
+
+msgid "This agent is older than the window and cannot import a key file from here; restart it with the new version."
+msgstr "Este agente é mais antigo que a janela e não pode importar um arquivo de chave daqui; reinicie-o com a nova versão."
+
+msgid "The key's comment, else the file's name"
+msgstr "O comentário da chave ou o nome do arquivo"
+
+msgid "Shown in the vault and the key list"
+msgstr "Exibido no cofre e na lista de chaves"
+
+msgid "(key file): expected the full path of a private key file | received: an empty one"
+msgstr "(arquivo de chave): esperado o caminho completo de um arquivo de chave privada | recebido: vazio"
+
+msgid "(key file): expected a full path, such as {example} | received: {path}"
+msgstr "(arquivo de chave): esperado um caminho completo, como {example} | recebido: {path}"
+
+msgid "The agent serves it now."
+msgstr "O agente a oferece agora."
+
+msgid "The agent does not serve it yet: {why}."
+msgstr "O agente ainda não a oferece: {why}."
+
+msgid "The agent does not serve it yet."
+msgstr "O agente ainda não a oferece."
+
+msgid "{served} The sync after it did not go through: {problem}"
+msgstr "{served} A sincronização depois disso não foi concluída: {problem}"
+
+msgid "Created {item}"
+msgstr "Chave criada: {item}"
+
+msgid "(key file {path}): expected a readable private key file | received: {error}"
+msgstr "(arquivo de chave {path}): esperado um arquivo de chave privada legível | recebido: {error}"
+
+msgid "a FIFO, socket, device or directory, not a regular file"
+msgstr "um FIFO, soquete, dispositivo ou diretório, não um arquivo comum"
+
+msgid "{size} bytes, more than the {limit} byte limit"
+msgstr "{size} bytes, mais que o limite de {limit} bytes"
+
+msgid "mode {mode}, readable by other users; `chmod 600 {path}` first"
+msgstr "modo {mode}, legível por outros usuários; execute `chmod 600 {path}` antes"
+
+msgid "bytes that are not text, so not an OpenSSH private key"
+msgstr "bytes que não são texto, portanto não é uma chave privada OpenSSH"
+
+msgid "Avoid look-alikes"
+msgstr "Evitar caracteres parecidos"
+
+msgid "(name): expected a name for the login | received: an empty one"
+msgstr "(nome): esperado um nome para o login | recebido: um nome vazio"
+
+msgid "Save adds this login to the vault."
+msgstr "Salvar adiciona este login ao cofre."
+
+msgid "Give the login a name to save it."
+msgstr "Dê um nome ao login para salvá-lo."
+
+msgid "Type or generate"
+msgstr "Digite ou gere"
+
+msgid "Base32 secret or otpauth:// URI"
+msgstr "Segredo Base32 ou otpauth://"
+
+msgid "New login"
+msgstr "Novo login"
+
+msgid "(password rules): expected at least one of a–z, A–Z, 0–9, symbols | received: none"
+msgstr "(regras da senha): esperado pelo menos um entre a–z, A–Z, 0–9, símbolos | recebido: nenhum"
+
+msgid "{rest} and {last}"
+msgstr "{rest} e {last}"
+
+msgctxt "changed field"
+msgid "name"
+msgstr "nome"
+
+msgctxt "changed field"
+msgid "user name"
+msgstr "nome de usuário"
+
+msgctxt "changed field"
+msgid "password"
+msgstr "senha"
+
+msgctxt "changed field"
+msgid "websites"
+msgstr "sites"
+
+msgctxt "changed field"
+msgid "one-time code"
+msgstr "código de uso único"
+
+msgctxt "changed field"
+msgid "notes"
+msgstr "notas"
+
+msgctxt "changed field"
+msgid "favorite"
+msgstr "favorito"
+
+msgctxt "changed field"
+msgid "cardholder"
+msgstr "titular"
+
+msgctxt "changed field"
+msgid "brand"
+msgstr "bandeira"
+
+msgctxt "changed field"
+msgid "card number"
+msgstr "número do cartão"
+
+msgctxt "changed field"
+msgid "expiry month"
+msgstr "mês de validade"
+
+msgctxt "changed field"
+msgid "expiry year"
+msgstr "ano de validade"
+
+msgctxt "changed field"
+msgid "security code"
+msgstr "código de segurança"
+
+msgctxt "changed field"
+msgid "title"
+msgstr "tratamento"
+
+msgctxt "changed field"
+msgid "first name"
+msgstr "primeiro nome"
+
+msgctxt "changed field"
+msgid "middle name"
+msgstr "nome do meio"
+
+msgctxt "changed field"
+msgid "last name"
+msgstr "sobrenome"
+
+msgctxt "changed field"
+msgid "company"
+msgstr "empresa"
+
+msgctxt "changed field"
+msgid "email"
+msgstr "e-mail"
+
+msgctxt "changed field"
+msgid "phone"
+msgstr "telefone"
+
+msgctxt "changed field"
+msgid "social security number"
+msgstr "número do seguro social"
+
+msgctxt "changed field"
+msgid "passport number"
+msgstr "número do passaporte"
+
+msgctxt "changed field"
+msgid "license number"
+msgstr "número da licença"
+
+msgctxt "changed field"
+msgid "address line 1"
+msgstr "endereço, linha 1"
+
+msgctxt "changed field"
+msgid "address line 2"
+msgstr "endereço, linha 2"
+
+msgctxt "changed field"
+msgid "address line 3"
+msgstr "endereço, linha 3"
+
+msgctxt "changed field"
+msgid "city"
+msgstr "cidade"
+
+msgctxt "changed field"
+msgid "state"
+msgstr "estado"
+
+msgctxt "changed field"
+msgid "postal code"
+msgstr "código postal"
+
+msgctxt "changed field"
+msgid "country"
+msgstr "país"
+
+msgctxt "changed field"
+msgid "custom field order"
+msgstr "ordem dos campos personalizados"
+
+msgid "This agent is older than the window and cannot change the vault. Restart it with the new version to create and edit logins here."
+msgstr "Este agente é mais antigo que a janela e não pode alterar o cofre. Reinicie-o com a nova versão para criar e editar logins aqui."
+
+msgid "Only logins can be changed here; change other kinds in the web vault."
+msgstr "Só logins podem ser alterados aqui; altere os outros tipos no cofre web."
+
+msgid "Only logins, secure notes, cards and identities can be changed here; change other kinds in the web vault."
+msgstr "Só logins, notas seguras, cartões e identidades podem ser alterados aqui; altere os outros tipos no cofre web."
+
+msgid "This item is in the trash: restore it to change it."
+msgstr "Este item está na lixeira: restaure-o para alterá-lo."
+
+msgid "This item could not be read; change it in the web vault."
+msgstr "Não foi possível ler este item; altere-o no cofre web."
+
+msgid "list the items"
+msgstr "listar os itens"
+
+msgid "{name} was already locked."
+msgstr "A chave {name} já estava bloqueada."
+
+msgid "Locked {name}."
+msgstr "Chave {name} bloqueada."
+
+msgid "Every key was already locked."
+msgstr "Todas as chaves já estavam bloqueadas."
+
+msgid "Locked {count} key."
+msgid_plural "Locked {count} keys."
+msgstr[0] "{count} chave bloqueada."
+msgstr[1] "{count} chaves bloqueadas."
+
+msgid "lock"
+msgstr "bloquear"
+
+msgid "Quick unlock is on. It turns off in {left}; turn it on again then."
+msgstr "O desbloqueio rápido está ativado. Ele desativa em {left}; ative-o de novo depois."
+
+msgid "Quick unlock is on."
+msgstr "O desbloqueio rápido está ativado."
+
+msgid "Quick unlock is off."
+msgstr "O desbloqueio rápido está desativado."
+
+msgid "turn quick unlock on"
+msgstr "ativar o desbloqueio rápido"
+
+msgid "turn quick unlock off"
+msgstr "desativar o desbloqueio rápido"
+
+msgid "Quick unlock: on"
+msgstr "Desbloqueio rápido: ativado"
+
+msgid "Quick unlock: off"
+msgstr "Desbloqueio rápido: desativado"
+
+msgid "{name} was already unlocked."
+msgstr "A chave {name} já estava desbloqueada."
+
+msgid "Unlocked {name} for {left}."
+msgstr "Chave {name} desbloqueada por {left}."
+
+msgid "Unlocked {name}."
+msgstr "Chave {name} desbloqueada."
+
+msgid "unlock {name}"
+msgstr "desbloquear {name}"
+
+msgid "The policy of {served} already said that."
+msgstr "A política de {served} já dizia isso."
+
+msgid "Saved the policy of {served}."
+msgstr "Política de {served} salva."
+
+msgid "Not saved: the dialog was not approved. The configuration is unchanged."
+msgstr "Não salvo: o diálogo não foi aprovado. A configuração não mudou."
+
+msgid "This agent is too old to edit policies; update it."
+msgstr "Este agente é antigo demais para editar políticas; atualize-o."
+
+msgid "save the policy of {name}"
+msgstr "salvar a política de {name}"
+
+msgid "This agent is older than the window and cannot create SSH keys. Restart it with the new version to create or import one here."
+msgstr "Este agente é mais antigo que a janela e não pode criar chaves SSH. Reinicie-o com a nova versão para criar ou importar uma aqui."
+
+msgid "Unlock the vault to create or import an SSH key."
+msgstr "Desbloqueie o cofre para criar ou importar uma chave SSH."
+
+msgid "New keys go to the vault, and the agent has none configured."
+msgstr "As chaves novas vão para o cofre, e o agente não tem nenhum configurado."
+
+msgid "Created {name}."
+msgstr "{name} criada."
+
+msgid "the agent answered with something else"
+msgstr "o agente respondeu com outra coisa"
+
+msgid "generate a password"
+msgstr "gerar uma senha"
+
+msgid "The agent will not change this item here: {reason}"
+msgstr "O agente não vai alterar este item aqui: {reason}"
+
+msgid "The agent will not move this item to the trash here: {reason}"
+msgstr "O agente não vai mover este item para a lixeira aqui: {reason}"
+
+msgid "The agent will not change or trash this item here: {reason}"
+msgstr "O agente não vai alterar este item nem movê-lo para a lixeira aqui: {reason}"
+
+msgid "Withdrawn: the dialog closes and nothing is saved. If it was approved a moment before, the change went through and the list shows it."
+msgstr "Retirado: o diálogo fecha e nada é salvo. Se ele foi aprovado um instante antes, a alteração foi feita e a lista a mostra."
+
+msgid "Withdrawn: nothing restored."
+msgstr "Retirado: nada foi restaurado."
+
+msgid "Withdrawn: nothing moved to the trash."
+msgstr "Retirado: nada foi movido para a lixeira."
+
+msgid "list the trash"
+msgstr "listar a lixeira"
+
+msgid "The server took the change to {name}, but this device shows it only after the next sync: {problem}"
+msgstr "O servidor aceitou a alteração em {name}, mas este dispositivo só a mostra depois da próxima sincronização: {problem}"
+
+msgid "Moved {name} to the trash; Trash in the list's filter can restore it."
+msgstr "{name} movido para a lixeira; Lixeira, no filtro da lista, pode restaurá-lo."
+
+msgid "Moved {name} to the trash; the web vault can restore it."
+msgstr "{name} movido para a lixeira; o cofre web pode restaurá-lo."
+
+msgid "Restored {name}."
+msgstr "{name} restaurado."
+
+msgid "Saved {name}."
+msgstr "{name} salvo."
+
+msgid "the item"
+msgstr "o item"
+
+msgid "Type the master password in the chaveiro dialog to restore {name}…"
+msgstr "Digite a senha mestra no diálogo do chaveiro para restaurar {name}…"
+
+msgid "Type the master password in the chaveiro dialog to move {name} to the trash…"
+msgstr "Digite a senha mestra no diálogo do chaveiro para mover {name} para a lixeira…"
+
+msgid "Approve in the chaveiro dialog to restore {name}…"
+msgstr "Aprove no diálogo do chaveiro para restaurar {name}…"
+
+msgid "Approve in the chaveiro dialog to move {name} to the trash…"
+msgstr "Aprove no diálogo do chaveiro para mover {name} para a lixeira…"
+
+msgid "Type the master password in the chaveiro dialog to save…"
+msgstr "Digite a senha mestra no diálogo do chaveiro para salvar…"
+
+msgid "Approve in the chaveiro dialog to save…"
+msgstr "Aprove no diálogo do chaveiro para salvar…"
+
+msgid "log in"
+msgstr "entrar"
+
+msgid "unlock"
+msgstr "desbloquear"
+
+msgid "sync"
+msgstr "sincronizar"
+
+msgid "Synced."
+msgstr "Sincronizado."
+
+msgid "The agent knows no email for this vault. Type the account's email."
+msgstr "O agente não conhece nenhum e-mail para este cofre. Digite o e-mail da conta."
+
+msgid "value"
+msgstr "valor"
+
+msgid "Not set on this item."
+msgstr "Não definido neste item."
+
+msgid "show it"
+msgstr "mostrar o valor"
+
+msgid "read it"
+msgstr "ler o valor"
+
+msgid "Copied {label}"
+msgstr "Copiado: {label}"
+
+msgid "Could not copy: {message}"
+msgstr "Não foi possível copiar: {message}"
+
+msgid "Type the account's email first."
+msgstr "Digite primeiro o e-mail da conta."
+
+msgid "No {label} on this item"
+msgstr "Sem {label} neste item"
+
+msgid "fingerprint"
+msgstr "impressão digital"
+
+msgid "public key"
+msgstr "chave pública"
+
+msgid "authorized_keys line"
+msgstr "linha de authorized_keys"
+
+msgid "Clipboard cleared"
+msgstr "Área de transferência limpa"
+
+msgid "Could not clear the clipboard: {message}"
+msgstr "Não foi possível limpar a área de transferência: {message}"
+
+msgid "Cleared the clipboard but could not confirm it: {message}"
+msgstr "A área de transferência foi limpa, mas não foi possível confirmar: {message}"
+
+msgid "The agent is not running"
+msgstr "O agente não está em execução"
+
+msgid "Start chaveiro-agent, or run “chaveiro autostart enable” to start it at every login. This window finds it by itself.\nLooked for it at {endpoint}."
+msgstr "Inicie o chaveiro-agent ou execute “chaveiro autostart enable” para iniciá-lo a cada login. Esta janela o encontra sozinha.\nProcurado em {endpoint}."
+
+msgid "The agent does not answer"
+msgstr "O agente não responde"
+
+msgid "It is running, and has been silent for a while. If it stays that way, end it from a terminal and start it again:\nchaveiro stop --force"
+msgstr "Ele está em execução, mas não responde há algum tempo. Se continuar assim, encerre-o por um terminal e inicie-o de novo:\nchaveiro stop --force"
+
+msgid "Waiting for its answer"
+msgstr "Aguardando a resposta dele"
+
+msgid "{error}\nThis window keeps trying."
+msgstr "{error}\nEsta janela continua tentando."
+
+msgid "Agent not answering"
+msgstr "Agente não responde"
+
+msgid "Agent not running"
+msgstr "Agente parado"
+
+msgid "Agent {version} running"
+msgstr "Agente {version} em execução"
+
+msgid "Looking for the agent"
+msgstr "Procurando o agente"
+
+msgid "No vault configured"
+msgstr "Sem cofre configurado"
+
+msgid "The agent cannot show its dialog, so requests that need an approval are refused."
+msgstr "O agente não consegue mostrar o diálogo, então as solicitações que precisam de aprovação são recusadas."
+
+msgid "The server wants a new login before it syncs again."
+msgstr "O servidor quer um novo login antes de sincronizar de novo."
+
+msgid "Add a [vault] section with the server's address to {config_file}, then restart the agent."
+msgstr "Adicione uma seção [vault] com o endereço do servidor em {config_file} e reinicie o agente."
+
+msgid "Log in to your vault"
+msgstr "Entre no seu cofre"
+
+msgid "The agent asks for the master password in its own dialog; this window never sees it."
+msgstr "O agente pede a senha mestra em um diálogo próprio; esta janela nunca a vê."
+
+msgid "{reason}. The agent asks for the master password in its own dialog."
+msgstr "{reason}. O agente pede a senha mestra em um diálogo próprio."
+
+msgid "{reason}. The agent reads the file again when it changes."
+msgstr "{reason}. O agente lê o arquivo de novo quando ele muda."
+
+msgid "The agent cannot read the file."
+msgstr "O agente não consegue ler o arquivo."
+
+msgid "The vault is locked"
+msgstr "O cofre está bloqueado"
+
+msgid "The agent asks for Windows Hello in its own dialog, or for the master password; this window never sees it."
+msgstr "O agente pede o Windows Hello em um diálogo próprio, ou a senha mestra; esta janela nunca a vê."
+
+msgid "Confirm with Windows Hello in the chaveiro dialog."
+msgstr "Confirme com o Windows Hello no diálogo do chaveiro."
+
+msgid "Type the master password in the chaveiro dialog."
+msgstr "Digite a senha mestra no diálogo do chaveiro."
+
+msgid "Syncing with the server…"
+msgstr "Sincronizando com o servidor…"
+
+msgid "Locking…"
+msgstr "Bloqueando…"
+
+msgid "Type the master password in the chaveiro dialog, then confirm with Windows Hello."
+msgstr "Digite a senha mestra no diálogo do chaveiro e, depois, confirme com o Windows Hello."
+
+msgid "Turning quick unlock off…"
+msgstr "Desativando o desbloqueio rápido…"
+
+msgid "Reading the trash…"
+msgstr "Lendo a lixeira…"
+
+msgid "The trash is empty."
+msgstr "A lixeira está vazia."
+
+msgid "Nothing in the trash matches “{query}”."
+msgstr "Nada na lixeira corresponde a “{query}”."
+
+msgid "The vault has no items. New login (Ctrl+N) adds one."
+msgstr "O cofre não tem itens. Novo login (Ctrl+N) adiciona um."
+
+msgid "The vault has no items. Add some in the web vault; they show up after the next sync."
+msgstr "O cofre não tem itens. Adicione alguns no cofre web; eles aparecem depois da próxima sincronização."
+
+msgid "No item matches “{query}”. Search looks at names, user names and websites."
+msgstr "Nenhum item corresponde a “{query}”. A busca olha nomes, nomes de usuário e sites."
+
+msgid "No item in {folder} matches “{query}”. Search looks at names, user names and websites."
+msgstr "Nenhum item em {folder} corresponde a “{query}”. A busca olha nomes, nomes de usuário e sites."
+
+msgid "No item outside the folders matches “{query}”. Search looks at names, user names and websites."
+msgstr "Nenhum item fora das pastas corresponde a “{query}”. A busca olha nomes, nomes de usuário e sites."
+
+msgid "All items"
+msgstr "Todos os itens"
+
+msgid "No folder"
+msgstr "Sem pasta"
+
+msgid "Trash"
+msgstr "Lixeira"
+
+msgid "Loading…"
+msgstr "Carregando…"
+
+msgid "Type the master password in the chaveiro dialog…"
+msgstr "Digite a senha mestra no diálogo do chaveiro…"
+
+msgid "Waiting for approval in the chaveiro dialog…"
+msgstr "Aguardando aprovação no diálogo do chaveiro…"
+
+msgid "Answer the chaveiro dialog to unlock {name}."
+msgstr "Responda ao diálogo do chaveiro para desbloquear {name}."
+
+msgid "Answer the chaveiro dialog to create the key."
+msgstr "Responda ao diálogo do chaveiro para criar a chave."
+
+msgid "Answer the chaveiro dialog to save the policy of {name}."
+msgstr "Responda ao diálogo do chaveiro para salvar a política de {name}."
+
+msgid "Connecting to the agent"
+msgstr "Conectando ao agente"
+
+msgid "Vault unlocked"
+msgstr "Cofre desbloqueado"
+
+msgid "Vault locked"
+msgstr "Cofre bloqueado"
+
+msgid "Vault unavailable"
+msgstr "Cofre indisponível"
+
+msgid "Vault logged out"
+msgstr "Cofre desconectado"
+
+msgid "no key unlocked"
+msgstr "nenhuma chave desbloqueada"
+
+msgid "{count} key unlocked"
+msgid_plural "{count} keys unlocked"
+msgstr[0] "{count} chave desbloqueada"
+msgstr[1] "{count} chaves desbloqueadas"
+
+msgid "No vault or keys"
+msgstr "Nenhum cofre ou chave"
+
+msgid "Copied {label} · clears in {seconds} s"
+msgstr "Copiado: {label} · limpa em {seconds} s"
+
+msgid "reload failed"
+msgstr "recarga falhou"
+
+msgid "sync failed"
+msgstr "sincronização falhou"
+
+msgid "(name could not be read)"
+msgstr "(não foi possível ler o nome)"
+
+msgid "Checking again every few seconds"
+msgstr "Verificando de novo a cada poucos segundos"
+
+msgid "Not loaded"
+msgstr "Não carregado"
+
+msgid "The database is unavailable"
+msgstr "O banco de dados está indisponível"
+
+msgid "The vault is unavailable"
+msgstr "O cofre está indisponível"
+
+msgid "The database has no items. This window only reads it."
+msgstr "O banco de dados não tem itens. Esta janela só o lê."
+
+msgid "The vault has no items. This window only reads it."
+msgstr "O cofre não tem itens. Esta janela só o lê."
+
+msgid "KeePass database"
+msgstr "Banco de dados KeePass"
+
+msgid "KeePass database {server}"
+msgstr "Banco de dados KeePass {server}"
+
+msgid "expected a new origin | received: {text}, already listed"
+msgstr "esperada uma origem nova | recebido: {text}, já listada"
+
+msgid "expected an origin the vault item allows | received: {text}"
+msgstr "esperada uma origem que o item do cofre permite | recebido: {text}"
+
+msgid "({setting}): expected at most what the vault item allows, {allowed} | received: {received}"
+msgstr "({setting}): esperado no máximo o que o item do cofre permite, {allowed} | recebido: {received}"
+
+msgid "Custom"
+msgstr "Personalizado"
+
+msgid "Only in the dialog, never a terminal"
+msgstr "Somente no diálogo, nunca em um terminal"
+
+msgid "Offer “allow this process” for a burst of uses"
+msgstr "Oferecer “permitir este processo” para uma rajada de usos"
+
+msgid "No approval"
+msgstr "Sem aprovação"
+
+msgid "Confirm"
+msgstr "Confirmar"
+
+msgid "Passphrase"
+msgstr "Frase secreta"
+
+msgid "Master password"
+msgstr "Senha mestra"
+
+msgid "Any allowed program signs without a dialog."
+msgstr "Qualquer programa permitido assina sem um diálogo."
+
+msgid "A click in the dialog, then kept for a while."
+msgstr "Um clique no diálogo; a aprovação é mantida por um tempo."
+
+msgid "The key's passphrase on every use; nothing is kept."
+msgstr "A frase secreta da chave a cada uso; nada é mantido."
+
+msgid "The vault's master password on every use; nothing is kept."
+msgstr "A senha mestra do cofre a cada uso; nada é mantido."
+
+msgid "no approval"
+msgstr "sem aprovação"
+
+msgid "one click per use"
+msgstr "um clique por uso"
+
+msgid "passphrase every use"
+msgstr "frase secreta a cada uso"
+
+msgid "master password every use"
+msgstr "senha mestra a cada uso"
+
+msgctxt "retention"
+msgid "Never"
+msgstr "Nunca"
+
+msgctxt "retention"
+msgid "Session"
+msgstr "Sessão"
+
+msgid "15 min"
+msgstr "15 min"
+
+msgid "1 hour"
+msgstr "1 hora"
+
+msgid "8 hours"
+msgstr "8 horas"
+
+msgid "Screen lock"
+msgstr "Bloqueio de tela"
+
+msgid "Suspend"
+msgstr "Suspensão"
+
+msgctxt "relock event"
+msgid "Log out"
+msgstr "Sair da sessão"
+
+msgid "Approval: {from} → {to}"
+msgstr "Aprovação: {from} → {to}"
+
+msgid "Kept for: {from} → {to}"
+msgstr "Mantida por: {from} → {to}"
+
+msgid "At most: {from} → {to}"
+msgstr "No máximo: {from} → {to}"
+
+msgid "Locks on: {from} → {to}"
+msgstr "Bloqueia em: {from} → {to}"
+
+msgid "Answers: {from} → {to}"
+msgstr "Responde a: {from} → {to}"
+
+msgid "Dialog: {from} → {to}"
+msgstr "Diálogo: {from} → {to}"
+
+msgid "Burst: {from} → {to}"
+msgstr "Rajada: {from} → {to}"
+
+msgid "nothing kept unlocked"
+msgstr "nada mantido desbloqueado"
+
+msgid "kept for the session"
+msgstr "mantida durante a sessão"
+
+msgid "kept {duration}"
+msgstr "mantida por {duration}"
+
+msgid "The vault item allows at most: {gate}, {kept}, from {origins}. Looser choices are off."
+msgstr "O item do cofre permite no máximo: {gate}, {kept}, de {origins}. As escolhas mais permissivas ficam desativadas."
+
+msgid "{seconds}s"
+msgstr "{seconds}s"
+
+msgid "{minutes}m"
+msgstr "{minutes} min"
+
+msgid "{hours}h"
+msgstr "{hours}h"
+
+msgid "{hours}h {minutes}m"
+msgstr "{hours}h {minutes} min"
+
+msgid "{days}d"
+msgstr "{days}d"
+
+msgid "{days}d {hours}h"
+msgstr "{days}d {hours}h"
+
+msgid "synced just now"
+msgstr "sincronizado agora há pouco"
+
+msgid "synced {age} ago"
+msgstr "sincronizado há {age}"
+
+msgid "No passphrase"
+msgstr "Sem frase secreta"
+
+msgid "Locked"
+msgstr "Bloqueada"
+
+msgid "Unlocked · {left} left"
+msgstr "Desbloqueada · restam {left}"
+
+msgid "Unlocked"
+msgstr "Desbloqueada"
+
+msgid "One click per use"
+msgstr "Um clique por uso"
+
+msgid "Passphrase every use"
+msgstr "Frase secreta a cada uso"
+
+msgid "Master password every use"
+msgstr "Senha mestra a cada uso"
+
+msgid "never kept unlocked"
+msgstr "nunca mantida desbloqueada"
+
+msgid "kept unlocked until logout"
+msgstr "mantida desbloqueada até sair da sessão"
+
+msgid "kept unlocked {duration}"
+msgstr "mantida desbloqueada por {duration}"
+
+msgid "{algorithm} · key file"
+msgstr "{algorithm} · arquivo de chave"
+
+msgid "{algorithm} · vault"
+msgstr "{algorithm} · cofre"
+
+msgid "{policy} · locks on {events}"
+msgstr "{policy} · bloqueia em {events}"
+
+msgid "nowhere"
+msgstr "lugar nenhum"
+
+msgid "it cannot be read"
+msgstr "não é possível ler"
+
+msgid "Certificate not offered: {why}"
+msgstr "Certificado não oferecido: {why}"
+
+msgid "any user"
+msgstr "qualquer usuário"
+
+msgid "no expiry"
+msgstr "sem validade"
+
+msgid "expires in {left}"
+msgstr "expira em {left}"
+
+msgid "expired {ago} ago, not offered"
+msgstr "expirou há {ago}, não oferecido"
+
+msgid "valid in {wait}, not offered yet"
+msgstr "válido em {wait}, ainda não oferecido"
+
+msgid "not offered"
+msgstr "não oferecido"
+
+msgid "Certificate · {who} · {when}"
+msgstr "Certificado · {who} · {when}"
+
+msgid "Quick unlock cannot be turned on here: {reason}."
+msgstr "Não é possível ativar o desbloqueio rápido aqui: {reason}."
+
+msgid "Unlock the vault to turn quick unlock on."
+msgstr "Desbloqueie o cofre para ativar o desbloqueio rápido."
+
+msgid "A click turns quick unlock on: the vault then unlocks with Windows Hello. The agent's dialog asks for the master password first."
+msgstr "Um clique ativa o desbloqueio rápido: o cofre passa a desbloquear com o Windows Hello. Antes, o diálogo do agente pede a senha mestra."
+
+msgid "Windows Hello cannot run here: {reason}. A click turns quick unlock off."
+msgstr "O Windows Hello não pode ser executado aqui: {reason}. Um clique desativa o desbloqueio rápido."
+
+msgid "Windows Hello will not unlock the vault: {reason}. The next unlock takes the master password. A click turns quick unlock off."
+msgstr "O Windows Hello não vai desbloquear o cofre: {reason}. O próximo desbloqueio exige a senha mestra. Um clique desativa o desbloqueio rápido."
+
+msgid "The agent restarted: the master password unlocks the vault once, then Windows Hello does. A click turns quick unlock off."
+msgstr "O agente foi reiniciado: a senha mestra desbloqueia o cofre uma vez e, depois, o Windows Hello volta a desbloqueá-lo. Um clique desativa o desbloqueio rápido."
+
+msgid "The vault unlocks with Windows Hello until quick unlock turns off in {left}. A click turns quick unlock off."
+msgstr "O cofre desbloqueia com o Windows Hello até o desbloqueio rápido se desativar, em {left}. Um clique desativa o desbloqueio rápido."
+
+msgid "The vault unlocks with Windows Hello. A click turns quick unlock off."
+msgstr "O cofre desbloqueia com o Windows Hello. Um clique desativa o desbloqueio rápido."
+
+msgid "Could not {doing}: the agent is not running."
+msgstr "Não foi possível {doing}: o agente não está em execução."
+
+msgid "Did not {doing}: {why}."
+msgstr "Não foi possível {doing}: {why}."
+
+msgid "{message}\nNothing was sent to the server. If your account uses these settings because you set them in the web vault, run `chaveiro vault login --accept-kdf-change`."
+msgstr "{message}\nNada foi enviado ao servidor. Se sua conta usa essas configurações porque você as definiu no cofre web, execute `chaveiro vault login --accept-kdf-change`."
+
+msgid "Could not {doing}: the agent is older than this window. Restart it: `chaveiro stop`, then start `chaveiro-agent`."
+msgstr "Não foi possível {doing}: o agente é mais antigo que esta janela. Reinicie-o: `chaveiro stop` e, depois, inicie `chaveiro-agent`."
+
+msgid "Could not {doing}: {message}"
+msgstr "Não foi possível {doing}: {message}"
+
+msgid "the dialog timed out"
+msgstr "o diálogo expirou"
+
+msgid "the password was wrong too many times"
+msgstr "a senha foi digitada errada vezes demais"
+
+msgid "the agent could not show its dialog"
+msgstr "o agente não conseguiu mostrar o diálogo"
+
+msgid "the request was cancelled"
+msgstr "a solicitação foi cancelada"
+
+msgid "it needs an approval in the agent's dialog"
+msgstr "é preciso aprovar no diálogo do agente"
+
+msgid "the same request was refused a moment ago; try again shortly"
+msgstr "a mesma solicitação foi recusada há instantes; tente de novo daqui a pouco"
+
+msgid "the dialog was closed without approving"
+msgstr "o diálogo foi fechado sem aprovar"
+
+msgid "just now"
+msgstr "agora há pouco"
+
+msgid "{minutes}m ago"
+msgstr "há {minutes} min"
+
+msgid "{hours}h ago"
+msgstr "há {hours}h"
+
+msgid "{days}d ago"
+msgstr "há {days}d"
+
+msgid "Local"
+msgstr "Local"
+
+msgid "WSL"
+msgstr "WSL"
+
+msgid "Container"
+msgstr "Contêiner"
+
+msgid "Container, namespaces unreadable"
+msgstr "Contêiner, namespaces ilegíveis"
+
+msgid "Unknown origin"
+msgstr "Origem desconhecida"
+
+msgid "WSL {distribution}"
+msgstr "WSL {distribution}"
+
+msgid "Forwarded from {host}"
+msgstr "Encaminhado de {host}"
+
+msgid "Container {detail}"
+msgstr "Contêiner {detail}"
+
+msgid "No approval needed"
+msgstr "Aprovação desnecessária"
+
+msgid "Approved in the dialog"
+msgstr "Aprovado no diálogo"
+
+msgid "Passphrase typed in the dialog"
+msgstr "Frase secreta digitada no diálogo"
+
+msgid "Master password typed in the dialog"
+msgstr "Senha mestra digitada no diálogo"
+
+msgid "Master password and login code typed"
+msgstr "Senha mestra e código de login digitados"
+
+msgid "Covered by an earlier approval"
+msgstr "Coberto por uma aprovação anterior"
+
+msgid "Approved by a click in this window"
+msgstr "Aprovado com um clique nesta janela"
+
+msgid "Confirmed with Windows Hello"
+msgstr "Confirmado com o Windows Hello"
+
+msgid "The key does not allow requests from there"
+msgstr "A chave não aceita solicitações de lá"
+
+msgid "You said no in the dialog"
+msgstr "Você negou no diálogo"
+
+msgid "You said no to the same request a moment before"
+msgstr "Você negou a mesma solicitação há instantes"
+
+msgid "No answer in time"
+msgstr "Sem resposta a tempo"
+
+msgid "Cancelled"
+msgstr "Cancelado"
+
+msgid "Wrong secret too many times"
+msgstr "Segredo errado vezes demais"
+
+msgid "Wrong secret"
+msgstr "Segredo errado"
+
+msgid "A secret was needed"
+msgstr "Era preciso um segredo"
+
+msgid "No dialog could open"
+msgstr "Nenhum diálogo pôde ser aberto"
+
+msgid "The dialog failed"
+msgstr "O diálogo falhou"
+
+msgid "The dialog was not available"
+msgstr "O diálogo não estava disponível"
+
+msgid "SHA-1 signatures are refused"
+msgstr "Assinaturas SHA-1 são recusadas"
+
+msgid "No such key"
+msgstr "Chave inexistente"
+
+msgid "The key type is not supported"
+msgstr "O tipo da chave não é compatível"
+
+msgid "The key file is damaged"
+msgstr "O arquivo da chave está danificado"
+
+msgid "The key changed on disk"
+msgstr "A chave mudou no disco"
+
+msgid "The key was not available"
+msgstr "A chave não estava disponível"
+
+msgid "Signing failed"
+msgstr "A assinatura falhou"
+
+msgid "The agent does not add or remove keys"
+msgstr "O agente não adiciona nem remove chaves"
+
+msgid "A private key is not released this way"
+msgstr "Uma chave privada não é liberada dessa forma"
+
+msgid "No such item"
+msgstr "Item inexistente"
+
+msgid "More than one item has that name"
+msgstr "Mais de um item tem esse nome"
+
+msgid "No such field"
+msgstr "Campo inexistente"
+
+msgid "The item has no value there"
+msgstr "O item não tem valor ali"
+
+msgid "Needs an approval in the agent's dialog"
+msgstr "Precisa de aprovação no diálogo do agente"
+
+msgid "The key lives in the vault"
+msgstr "A chave está no cofre"
+
+msgid "The key has no passphrase"
+msgstr "A chave não tem frase secreta"
+
+msgid "The key's policy keeps nothing unlocked"
+msgstr "A política da chave não mantém nada desbloqueado"
+
+msgid "The key's policy allows only the dialog"
+msgstr "A política da chave permite apenas o diálogo"
+
+msgid "Screen locked"
+msgstr "Tela bloqueada"
+
+msgid "Computer suspended"
+msgstr "Computador suspenso"
+
+msgid "Unused for a while"
+msgstr "Sem uso por um tempo"
+
+msgid "Logged out of the session"
+msgstr "Sessão encerrada"
+
+msgid "Locked by you"
+msgstr "Bloqueada por você"
+
+msgid "Its time to stay unlocked ran out"
+msgstr "O tempo de desbloqueio acabou"
+
+msgid "The agent stopped"
+msgstr "O agente parou"
+
+msgid "The program changed since the agent started"
+msgstr "O programa mudou desde que o agente iniciou"
+
+msgid "Another program is attached to it"
+msgstr "Outro programa está anexado a ele"
+
+msgid "The agent could not tell whether a program is attached to it"
+msgstr "O agente não conseguiu saber se há um programa anexado a ele"
+
+msgid "The configuration changed on disk meanwhile"
+msgstr "A configuração mudou no disco nesse meio-tempo"
+
+msgid "The vault item allows less than that"
+msgstr "O item do cofre permite menos que isso"
+
+msgid "The policy is not one the configuration accepts"
+msgstr "A política não é uma que a configuração aceita"
+
+msgid "The configuration could not be written"
+msgstr "Não foi possível gravar a configuração"
+
+msgid "Sign with {key}"
+msgstr "Assinar com {key}"
+
+msgid "Sign"
+msgstr "Assinar"
+
+msgid "{field} of {item}"
+msgstr "{field} de {item}"
+
+msgid "Reveal {item}"
+msgstr "Revelar {item}"
+
+msgid "Reveal a field"
+msgstr "Revelar um campo"
+
+msgid "Unlock {name}"
+msgstr "Desbloquear {name}"
+
+msgid "Unlock"
+msgstr "Desbloquear"
+
+msgid "Lock {name}"
+msgstr "Bloquear {name}"
+
+msgid "Lock the keys"
+msgstr "Bloquear as chaves"
+
+msgid "Log in as {account}"
+msgstr "Entrar como {account}"
+
+msgid "Log in"
+msgstr "Entrar"
+
+msgid "Log out {account}"
+msgstr "Sair de {account}"
+
+msgid "Log out"
+msgstr "Sair"
+
+msgid "Change the agent's keys"
+msgstr "Alterar as chaves do agente"
+
+msgid "Turn quick unlock on"
+msgstr "Ativar o desbloqueio rápido"
+
+msgid "Turn quick unlock off"
+msgstr "Desativar o desbloqueio rápido"
+
+msgid "Load a configuration that loosens {keys}"
+msgstr "Carregar uma configuração que afrouxa {keys}"
+
+msgid "Edit the policy of {key}"
+msgstr "Editar a política de {key}"
+
+msgid "Edit a key's policy"
+msgstr "Editar a política de uma chave"
+
+msgid "Create {item}"
+msgstr "Criar {item}"
+
+msgid "Move {item} to the trash"
+msgstr "Mover {item} para a lixeira"
+
+msgid "Change the vault"
+msgstr "Alterar o cofre"
+
+msgid "Refuse {program}"
+msgstr "Recusar {program}"
+
+msgid "Refuse a helper program"
+msgstr "Recusar um programa auxiliar"
+
+msgid "Something newer with {subject}"
+msgstr "Algo mais novo com {subject}"
+
+msgid "Something this window does not know"
+msgstr "Algo que esta janela não conhece"
+
+msgid "{purpose} at {host}"
+msgstr "{purpose} em {host}"
+
+msgid "Not saved"
+msgstr "Não salvo"
+
+msgid "Not moved to the trash"
+msgstr "Não movido para a lixeira"
+
+msgid "Not restored"
+msgstr "Não restaurado"
+
+msgid "Not created"
+msgstr "Não criada"
+
+msgid "save again"
+msgstr "salvar novamente"
+
+msgid "try again"
+msgstr "tentar novamente"
+
+msgid "create it again"
+msgstr "criá-la novamente"
+
+msgid "save"
+msgstr "salvar"
+
+msgid "move it to the trash"
+msgstr "mover para a lixeira"
+
+msgid "restore it"
+msgstr "restaurar"
+
+msgid "create the key"
+msgstr "criar a chave"
+
+msgid "{not_done}: denied in the dialog."
+msgstr "{not_done}: negado no diálogo."
+
+msgid "{not_done}: the request was withdrawn."
+msgstr "{not_done}: a solicitação foi retirada."
+
+msgid "{not_done}: {why}. Nothing changed; {again} to ask once more."
+msgstr "{not_done}: {why}. Nada mudou; você pode {again} para pedir mais uma vez."
+
+msgid "The agent is older than this window and cannot change the vault. Restart it: `chaveiro stop`, then start `chaveiro-agent`."
+msgstr "O agente é mais antigo que esta janela e não pode alterar o cofre. Reinicie-o: `chaveiro stop` e, depois, inicie `chaveiro-agent`."
+
+msgid "{not_done}: the vault is locked. Unlock it, then {again}."
+msgstr "{not_done}: o cofre está bloqueado. Desbloqueie-o antes de {again}."
+
+msgid "{not_done}: no account is logged in on this device. Log in, then {again}."
+msgstr "{not_done}: nenhuma conta está conectada neste dispositivo. Entre antes de {again}."
+
+msgid "{not_done}: the item changed on another device since the last sync. Sync (Ctrl+R) to bring the newer version, then make the change again."
+msgstr "{not_done}: o item mudou em outro dispositivo desde a última sincronização. Sincronize (Ctrl+R) para trazer a versão mais nova e, depois, faça a alteração de novo."
+
+msgid "{not_done}: the item is no longer in the vault. Sync (Ctrl+R) to see what is left."
+msgstr "{not_done}: o item não está mais no cofre. Sincronize (Ctrl+R) para ver o que restou."
+
+msgid "{not_done}: the server wants a new login. Log in again, then {again}."
+msgstr "{not_done}: o servidor pede um novo login. Entre de novo antes de {again}."
+
+msgid "{not_done}: the account cannot change this item here.\n{message}"
+msgstr "{not_done}: a conta não pode alterar este item aqui.\n{message}"
+
+msgid "{not_done}: the server did not answer. If it may have taken the change, sync (Ctrl+R) and look before you {again}.\n{message}"
+msgstr "{not_done}: o servidor não respondeu. Se ele pode ter aceitado a alteração, sincronize (Ctrl+R) e confira antes de {again}.\n{message}"
+
+msgid "{not_done}: {message}"
+msgstr "{not_done}: {message}"
+
+msgid "{}, allowed, {}"
+msgstr "{}, permitido, {}"
+
+msgid "{}, {}, {}"
+msgstr "{}, {}, {}"
+
+msgid "{}. {}"
+msgstr "{}. {}"
+
+msgid "{}: {}"
+msgstr "{}: {}"
+
+msgid "Close"
+msgstr "Fechar"
+
+msgid "{n} record"
+msgid_plural "{n} records"
+msgstr[0] "{n} registro"
+msgstr[1] "{n} registros"
+
+msgid "{} of {} records"
+msgstr "{} de {} registros"
+
+msgid "Search keys, items, programs, hosts   Ctrl+F"
+msgstr "Buscar chave, item, programa, host   Ctrl+F"
+
+msgid "Search the activity"
+msgstr "Buscar na atividade"
+
+msgid "All"
+msgstr "Todos"
+
+msgid "Refused"
+msgstr "Recusados"
+
+msgid "Refused · {}"
+msgstr "Recusados · {}"
+
+msgid "Refresh"
+msgstr "Atualizar"
+
+msgid "{} · only the newest; older ones are in the log file, or `chaveiro log -n 5000`"
+msgstr "{} · só os mais recentes; os mais antigos estão no arquivo de registro, ou em `chaveiro log -n 5000`"
+
+msgid "Activity records"
+msgstr "Registros de atividade"
+
+msgid "↑ ↓ move between records · Esc closes the detail · Ctrl+F searches"
+msgstr "↑ ↓ navegar entre registros · Esc fecha o detalhe · Ctrl+F busca"
+
+msgid "↑ ↓ choose a record · Enter opens it · Ctrl+F searches · Ctrl+R reads the log again"
+msgstr "↑ ↓ escolher um registro · Enter abre · Ctrl+F busca · Ctrl+R lê o registro de novo"
+
+msgid "Reading the activity log…"
+msgstr "Lendo o registro de atividade…"
+
+msgid "The activity log could not be read"
+msgstr "Não foi possível ler o registro de atividade"
+
+msgid "Try again"
+msgstr "Tentar de novo"
+
+msgid "No activity yet"
+msgstr "Nenhuma atividade ainda"
+
+msgid "{}, {}"
+msgstr "{}, {}"
+
+msgid "Vault"
+msgstr "Cofre"
+
+msgid "SSH keys"
+msgstr "Chaves SSH"
+
+msgid "Activity"
+msgstr "Atividade"
+
+msgid "Show what the agent reports as not working"
+msgstr "Mostrar o que o agente informa que não está funcionando"
+
+msgid "{n} problem"
+msgid_plural "{n} problems"
+msgstr[0] "{n} problema"
+msgstr[1] "{n} problemas"
+
+msgid "Move up"
+msgstr "Mover para cima"
+
+msgid "Move {} up"
+msgstr "Mover {} para cima"
+
+msgid "Move down"
+msgstr "Mover para baixo"
+
+msgid "Move {} down"
+msgstr "Mover {} para baixo"
+
+msgid "Name of custom field {}"
+msgstr "Nome do campo personalizado {}"
+
+msgid "Value of custom field {}"
+msgstr "Valor do campo personalizado {}"
+
+msgid "Value of {}"
+msgstr "Valor de {}"
+
+msgid "custom field {}"
+msgstr "campo personalizado {}"
+
+msgid "Remove"
+msgstr "Remover"
+
+msgid "Remove custom field {}"
+msgstr "Remover campo personalizado {}"
+
+msgid "Remove {}"
+msgstr "Remover {}"
+
+msgid "Custom field {}"
+msgstr "Campo personalizado {}"
+
+msgid "{} field: listed only; change it in the web vault."
+msgstr "Campo de tipo {}: apenas listado; altere-o no cofre web."
+
+msgid "{} field"
+msgstr "Campo de tipo {}"
+
+msgid "Kind"
+msgstr "Tipo"
+
+msgid "CUSTOM FIELDS"
+msgstr "CAMPOS PERSONALIZADOS"
+
+msgid "A field the item has keeps its name and kind; type a value, or pick On or Off, to replace it."
+msgstr "Um campo que o item já tem mantém o nome e o tipo; digite um valor, ou escolha Ativado ou Desativado, para substituí-lo."
+
+msgid "Add a field"
+msgstr "Adicionar um campo"
+
+msgid "Remove the {}"
+msgstr "Remover {}"
+
+msgid "Favorite"
+msgstr "Favorito"
+
+msgid "Values the list does not show read Unchanged: type to replace one, or × to empty a secret."
+msgstr "Os valores que a lista não mostra aparecem como Inalterado: digite para substituir um, ou use × para esvaziar um segredo."
+
+msgid "NAME"
+msgstr "NOME"
+
+msgid "Shown in the list"
+msgstr "Exibido na lista"
+
+msgid "{}. {}. From {}. {}"
+msgstr "{}. {}. De {}. {}"
+
+msgid "{}. {}. From {}"
+msgstr "{}. {}. De {}"
+
+msgid "Copy the public key of {}"
+msgstr "Copiar a chave pública de {}"
+
+msgid "Copy the fingerprint of {}"
+msgstr "Copiar a impressão digital de {}"
+
+msgid "Lock"
+msgstr "Bloquear"
+
+msgid "Lock {}"
+msgstr "Bloquear {}"
+
+msgid "Waiting for the dialog…"
+msgstr "Aguardando o diálogo…"
+
+msgid "Waiting for the dialog to unlock {}"
+msgstr "Aguardando o diálogo para desbloquear {}"
+
+msgid "Unlock {}"
+msgstr "Desbloquear {}"
+
+msgid "Edit policy"
+msgstr "Editar política"
+
+msgid "Edit the policy of {}"
+msgstr "Editar a política de {}"
+
+msgid "Policy: {}."
+msgstr "Política: {}."
+
+msgid "{n} key served by the agent"
+msgid_plural "{n} keys served by the agent"
+msgstr[0] "{n} chave oferecida pelo agente"
+msgstr[1] "{n} chaves oferecidas pelo agente"
+
+msgid "New key"
+msgstr "Nova chave"
+
+msgid "New SSH key: generate one or import a key file"
+msgstr "Nova chave SSH: gerar uma ou importar um arquivo de chave"
+
+msgid "Lock all"
+msgstr "Bloquear tudo"
+
+msgid "The agent serves no SSH keys yet. Use New key to generate or import one, add a [keys.<name>] table to its configuration, or keep keys in the vault."
+msgstr "O agente ainda não oferece nenhuma chave SSH. Use Nova chave para gerar ou importar uma, adicione uma tabela [keys.<name>] à configuração do agente, ou guarde chaves no cofre."
+
+msgid "The agent serves no SSH keys yet. Add a [keys.<name>] table to its configuration, or keep keys in the vault."
+msgstr "O agente ainda não oferece nenhuma chave SSH. Adicione uma tabela [keys.<name>] à configuração do agente, ou guarde chaves no cofre."
+
+msgid "↑ ↓ choose a key · Enter copies its public key · Shift+Enter its fingerprint"
+msgstr "↑ ↓ escolher uma chave · Enter copia a chave pública · Shift+Enter, a impressão digital"
+
+msgid "Space unlocks it"
+msgstr "Espaço desbloqueia"
+
+msgid "Delete locks it · E edits its policy"
+msgstr "Delete bloqueia · E edita a política"
+
+msgid "N new key"
+msgstr "N nova chave"
+
+msgid "Length"
+msgstr "Tamanho"
+
+msgid "Password length"
+msgstr "Tamanho da senha"
+
+msgid "Again"
+msgstr "Outra"
+
+msgid "Generate another password"
+msgstr "Gerar outra senha"
+
+msgid "Enter saves · Esc cancels"
+msgstr "Enter salva · Esc cancela"
+
+msgid "Withdraw"
+msgstr "Retirar"
+
+msgid "Cancel"
+msgstr "Cancelar"
+
+msgid "Withdraw the request and close the dialog"
+msgstr "Retirar a solicitação e fechar o diálogo"
+
+msgid "Save"
+msgstr "Salvar"
+
+msgid "Secrets show as Unchanged: type to replace one, or × to empty it."
+msgstr "Os segredos aparecem como Inalterado: digite para substituir um, ou use × para esvaziá-lo."
+
+msgid "USER NAME"
+msgstr "NOME DE USUÁRIO"
+
+msgid "PASSWORD"
+msgstr "SENHA"
+
+msgid "password"
+msgstr "senha"
+
+msgid "Hide"
+msgstr "Ocultar"
+
+msgid "Show"
+msgstr "Mostrar"
+
+msgid "Hide the password"
+msgstr "Ocultar a senha"
+
+msgid "Show the password"
+msgstr "Mostrar a senha"
+
+msgid "Generate"
+msgstr "Gerar"
+
+msgid "ONE-TIME CODE (TOTP)"
+msgstr "CÓDIGO DE USO ÚNICO (TOTP)"
+
+msgid "TOTP secret"
+msgstr "segredo TOTP"
+
+msgid "WEBSITES"
+msgstr "SITES"
+
+msgid "Website {}"
+msgstr "Site {}"
+
+msgid "Remove website {}"
+msgstr "Remover site {}"
+
+msgid "Add a website"
+msgstr "Adicionar um site"
+
+msgid "NOTES"
+msgstr "NOTAS"
+
+msgid "Remove the notes"
+msgstr "Remover as notas"
+
+msgid "AUTHORIZED_KEYS LINE"
+msgstr "LINHA DO AUTHORIZED_KEYS"
+
+msgid "Copy"
+msgstr "Copiar"
+
+msgid "Copy the authorized_keys line"
+msgstr "Copiar a linha do authorized_keys"
+
+msgid "NEW SSH KEY"
+msgstr "NOVA CHAVE SSH"
+
+msgid "The key goes to the vault and the agent serves it from there."
+msgstr "A chave vai para o cofre e o agente a oferece a partir dele."
+
+msgid "KEY FILE"
+msgstr "ARQUIVO DE CHAVE"
+
+msgid "Its full path. The window reads it and the agent decrypts it."
+msgstr "O caminho completo. A janela lê o arquivo e o agente o descriptografa."
+
+msgid "Path of the key file"
+msgstr "Caminho do arquivo de chave"
+
+msgid "PASSPHRASE"
+msgstr "FRASE SECRETA"
+
+msgid "Only if the file has one. It goes to the agent with the file, never to the vault."
+msgstr "Só se o arquivo tiver uma. Ela vai para o agente junto com o arquivo, nunca para o cofre."
+
+msgctxt "passphrase"
+msgid "None"
+msgstr "Nenhuma"
+
+msgid "Passphrase of the key file"
+msgstr "Frase secreta do arquivo de chave"
+
+msgid "Name of the new key"
+msgstr "Nome da nova chave"
+
+msgid "POLICY"
+msgstr "POLÍTICA"
+
+msgid "The vault default is chosen; change what this key needs."
+msgstr "O padrão do cofre está escolhido; mude o que esta chave exige."
+
+msgid "▲ {} (looser than the default)"
+msgstr "▲ {} (mais frouxa que o padrão)"
+
+msgid "Approve the new key in the chaveiro dialog…"
+msgstr "Aprove a nova chave no diálogo do chaveiro…"
+
+msgid "Escape closes"
+msgstr "Esc fecha"
+
+msgid "Enter creates · Escape cancels"
+msgstr "Enter cria · Esc cancela"
+
+msgid "Create"
+msgstr "Criar"
+
+msgid "A duration such as 30m, 2h or 1h30m"
+msgstr "Uma duração como 30m, 2h ou 1h30m"
+
+msgid "APPROVAL"
+msgstr "APROVAÇÃO"
+
+msgid "KEPT UNLOCKED FOR"
+msgstr "MANTIDA DESBLOQUEADA POR"
+
+msgid "AT MOST, WHEN ASKED FOR LONGER"
+msgstr "NO MÁXIMO, SE PEDIREM MAIS"
+
+msgid "LOCKS AGAIN ON"
+msgstr "BLOQUEIA DE NOVO QUANDO"
+
+msgid "ANSWERS REQUESTS FROM"
+msgstr "RESPONDE A SOLICITAÇÕES DE"
+
+msgid "local, wsl, container, unknown or forwarded:<host>"
+msgstr "local, wsl, container, unknown ou forwarded:<host>"
+
+msgid "Add"
+msgstr "Adicionar"
+
+msgid "Policy of {}"
+msgstr "Política de {}"
+
+msgid "▲ {} (looser)"
+msgstr "▲ {} (mais frouxa)"
+
+msgid "This loosens the key: the agent will ask for its passphrase or the master password."
+msgstr "Isto afrouxa a chave: o agente pedirá a frase secreta dela ou a senha mestra."
+
+msgid "Answer the chaveiro dialog…"
+msgstr "Responda ao diálogo do chaveiro…"
+
+msgid "Enter saves · Escape cancels · Page Up and Page Down scroll"
+msgstr "Enter salva · Esc cancela · Page Up e Page Down rolam"
+
+msgid "chaveiro · {}"
+msgstr "chaveiro · {}"
+
+msgid "Open chaveiro"
+msgstr "Abrir chaveiro"
+
+msgid "Quit window (the agent keeps running)"
+msgstr "Fechar a janela (o agente continua em execução)"
+
+msgid "{}, favorite"
+msgstr "{}, favorito"
+
+msgid "{}, hidden"
+msgstr "{}, oculto"
+
+msgid "Hide {}"
+msgstr "Ocultar {}"
+
+msgid "Show {}"
+msgstr "Mostrar {}"
+
+msgid "Copy {}"
+msgstr "Copiar {}"
+
+msgid "{} · {}"
+msgstr "{} · {}"
+
+msgid "Restore"
+msgstr "Restaurar"
+
+msgid "Restore {} from the trash"
+msgstr "Restaurar {} da lixeira"
+
+msgid "Edit"
+msgstr "Editar"
+
+msgid "Edit {}"
+msgstr "Editar {}"
+
+msgid "Move {} to the trash"
+msgstr "Mover {} para a lixeira"
+
+msgid "Secure note"
+msgstr "Nota segura"
+
+msgid "More new items"
+msgstr "Mais itens novos"
+
+msgid "New: login, secure note, card or identity"
+msgstr "Novo: login, nota segura, cartão ou identidade"
+
+msgid "New item"
+msgstr "Novo item"
+
+msgid "{n} item"
+msgid_plural "{n} items"
+msgstr[0] "{n} item"
+msgstr[1] "{n} itens"
+
+msgid "{} of {n} item"
+msgid_plural "{} of {n} items"
+msgstr[0] "{} de {n} item"
+msgstr[1] "{} de {n} itens"
+
+msgid "{} in the trash"
+msgstr "{} na lixeira"
+
+msgid "{} of {} in the trash"
+msgstr "{} de {} na lixeira"
+
+msgid "Search {n} item"
+msgid_plural "Search {n} items"
+msgstr[0] "Buscar {n} item"
+msgstr[1] "Buscar {n} itens"
+
+msgid "Search the vault"
+msgstr "Buscar no cofre"
+
+msgid "Folder"
+msgstr "Pasta"
+
+msgid "Syncing"
+msgstr "Sincronizando"
+
+msgid "Sync"
+msgstr "Sincronizar"
+
+msgid "Vault items"
+msgstr "Itens do cofre"
+
+msgid "Reading the vault…"
+msgstr "Lendo o cofre…"
+
+msgid "Looking for the agent…"
+msgstr "Procurando o agente…"
+
+msgid "Account email"
+msgstr "E-mail da conta"

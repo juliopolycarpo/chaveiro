@@ -5,6 +5,7 @@
 use std::ffi::OsString;
 
 use chaveiro_core::policy::Retention;
+use chaveiro_i18n::tr;
 use chaveiro_proto::{
     PasswordRules, SecretText, SshKeyMaterial, VaultCard, VaultCardChanges, VaultCustomField,
     VaultIdentity, VaultIdentityChanges, VaultIdentityFields, VaultLogin, VaultLoginChanges,
@@ -13,158 +14,282 @@ use chaveiro_proto::{
 use lexopt::prelude::*;
 use zeroize::Zeroizing;
 
-/// The usage text.
-pub const USAGE: &str = "\
-chaveiro: talk to the chaveiro agent
+/// The column where the description of a command or an option starts in [`usage`].
+const USAGE_DESCRIPTION_COLUMN: usize = 22;
 
-Usage: chaveiro <command> [options]
+/// One command or option of the usage text: its `name` as written in the first column,
+/// with its indent, and its `description`, whose lines are separated by `\n`.
+///
+/// The description sits at [`USAGE_DESCRIPTION_COLUMN`] after the name, or on the next
+/// line when the name leaves no room for two spaces. The layout is made here and not in
+/// the translated text, so that a translation cannot break the columns: it only chooses
+/// where its lines end.
+fn push_usage_entry(out: &mut String, name: &str, description: &str) {
+    let indent = " ".repeat(USAGE_DESCRIPTION_COLUMN);
+    let mut lines = description.lines();
+    if name.chars().count() + 2 <= USAGE_DESCRIPTION_COLUMN {
+        out.push_str(&format!("{name:<USAGE_DESCRIPTION_COLUMN$}"));
+    } else {
+        out.push_str(name);
+        out.push('\n');
+        out.push_str(&indent);
+    }
+    out.push_str(lines.next().unwrap_or_default());
+    out.push('\n');
+    for line in lines {
+        out.push_str(&indent);
+        out.push_str(line);
+        out.push('\n');
+    }
+}
 
-Commands:
-  status              How the agent is doing: endpoints, keys, problems
-  ssh keys            The SSH keys with their state and policy
-  ssh status          The same as ssh keys
-  ssh lock [<key>]    Lock one SSH key, or all of them
-  ssh unlock <key>    Unlock an SSH key now and keep it as its policy allows; the
-                      agent asks for the passphrase
-  ssh new <name>      Make a new Ed25519 key in the vault, approved in the agent's
-                      dialog, and serve it now. RSA and ECDSA keys are imported instead
-  ssh import <file>   Save an OpenSSH private key file in the vault and serve it now.
-                      An encrypted file is decrypted here, its passphrase typed without
-                      echo; the vault keeps the key under its own encryption
-  ssh setup           How to point ssh at the agent
-  vault               How the vault is doing: account, state, keys
-  vault status        The same as vault
-  vault unlock        Unlock the vault; the agent asks for the master password
-  vault lock          Lock the vault and every key it holds
-  vault sync          Bring the vault from the server now
-  vault list [<search>]
-                      The items of the vault, without their secrets; with --trash,
-                      the items in the trash
-  vault get <item> [<field>]
-                      Print one field of an item: password unless named. A secret
-                      field is printed to a pipe or a file, and to a terminal only
-                      with --show; --copy puts it on the clipboard instead
-  vault add <name>    Save a new login; the agent asks you to approve it. The password
-                      is typed here without echo, unless given by --password-stdin or
-                      --generate. With --type, a secure note, card or identity
-  vault edit <item>   Change the fields given and keep the rest; asks as vault add.
-                      An item other than a login needs its --type
-  vault rm <item>     Move an item to the trash
-  vault restore <item>
-                      Bring an item back from the trash; asks as vault add
-  vault generate      Print a new random password; needs no agent
-  vault login [<email>]
-                      Log in on this device; the agent asks for the master password
-  vault login --api-key
-                      Log in with the account's personal API key, typed here or given
-                      as two lines on standard input; no second step is asked, the
-                      master password still is
-  vault logout        Remove the account, its session and API key from this device
-  vault quick-unlock  Whether the vault unlocks with Windows Hello, and why not
-  vault quick-unlock enable
-                      Unlock the vault with Windows Hello from now on; it turns off at
-                      quick_unlock_max_age. Says what that gives up and asks first;
-                      the agent then asks for the master password. Windows only
-  vault quick-unlock disable
-                      Stop it and delete the Windows Hello key
-  gui                 Open the agent's password manager window, or bring it forward
-  log                 The latest entries of the audit log
-  reload              Read the configuration and the keys again
-  stop                Lock every key and stop the agent
-  stop --force        The same, and end the agent's process if it does not answer
-                      within 5s, or is still running 10s after it said it stops
-  autostart           Whether the agent starts at login
-  autostart enable    Start the agent at login, and now
-  autostart disable   Stop starting it at login (a running agent keeps running)
-
-The agent asks in its dialog. With no graphical session it asks in this terminal
-instead, for a passphrase, the master password or a login code.
-
-A KeePass database is read only and has no account: vault login, logout, sync, add,
-edit, rm, restore, ssh new and ssh import need an account on a server. The agent reads
-the file again by itself when it changes.
-
-Options:
-      --json          Print machine-readable JSON (status, ssh keys, ssh new, ssh import,
-                      vault, vault quick-unlock, vault list, vault get, vault add,
-                      vault edit, vault rm, vault restore, log)
-      --yes           Turn quick unlock on without asking here (vault quick-unlock
-                      enable); the agent's dialog still asks
-      --trash         List the items in the trash (vault list)
-      --copy          Put the field on the clipboard, out of its history where the
-                      system allows, instead of printing it; the command then waits
-                      and takes it off after clipboard_clear (vault get)
-      --show          Print a secret field although standard output is a terminal,
-                      where it stays in the scrollback (vault get)
-      --type <type>   What vault add saves or vault edit changes: login (the default),
-                      note, card or identity. For ssh new, the type of the key
-      --username <name>, --uri <uri>, --notes <text>
-                      Fields of the login (vault add, vault edit). --uri repeats; in
-                      an edit it replaces the list, and an empty value clears a field.
-                      --notes goes with every type, and with ssh new and ssh import;
-                      in vault add and vault edit, --notes alone, or followed by
-                      another option, is typed here without echo
-      --cardholder <name>, --brand <brand>, --exp-month <month>, --exp-year <year>
-                      Fields of the card (--type card)
-      --number[=<number>], --code[=<code>]
-                      The card number and security code, typed here without echo
-                      unless given (--type card)
-      --identity <field=value>
-                      A field of the identity; repeats (--type identity). The fields:
-                      title, first-name, middle-name, last-name, address1, address2,
-                      address3, city, state, postal-code, country, company, email,
-                      phone, ssn, username, passport-number, license-number. ssn,
-                      passport-number and license-number named alone are typed here
-                      without echo
-      --totp[=<secret>]
-                      The TOTP secret, base32 or an otpauth:// URI, typed here without
-                      echo unless given (vault add, vault edit)
-      --field <name=value>, --hidden-field <name[=value]>
-                      A custom field, shown or hidden; repeats (vault add, vault edit).
-                      A hidden field named alone is typed here without echo; in an
-                      edit a field keeps its kind. Values given as options show in the
-                      process list
-      --remove-field <name>
-                      Remove a custom field (vault edit)
-      --field-order <name>
-                      The custom fields in their new order, one option per field,
-                      each once, new ones included (vault edit)
-      --name <name>   Rename the item (vault edit), or name the new key (ssh import;
-                      default: the key's comment, else the file name)
-      --favorite, --no-favorite
-                      Mark the item as a favorite, or not (vault add, vault edit;
-                      --favorite also ssh new, ssh import)
-                      --field, --hidden-field, --remove-field, --field-order, --name
-                      and the favorite flags go with every type
-      --password      Type a new password (vault edit; vault add asks unless told
-                      otherwise)
-      --password-stdin
-                      Read the password from the first line of standard input
-                      (vault add, vault edit)
-      --generate[=<rules>]
-                      Make the password, to rules such as 32,no-symbols,avoid-ambiguous
-                      (vault add, vault edit)
-      --length <n>, --no-lowercase, --no-uppercase, --no-digits, --no-symbols,
-      --avoid-ambiguous
-                      Password rules (vault generate, --generate); by default 20
-                      characters of all four classes
-      --public        Print the public keys as authorized_keys lines (ssh keys)
-      --gate <gate>, --retain <time>, --max-retain <time>, --origins <list>,
-      --relock-on <list>, --prompt <prompter>, --burst, --no-burst
-                      The new key's policy, saved in its item as chaveiro.* fields and
-                      read as the configuration reads them (ssh new, ssh import); a
-                      list is comma-separated
-  -n, --lines <n>     How many log entries to show (log; default 20)
-      --for <time>    Keep the key unlocked this long at most: 15m, 8h, session
-                      (ssh unlock; default: as its policy says)
-      --accept-kdf-change
-                      Log in although the server offers weaker key derivation
-                      settings than this device knows (vault login)
-      --api-key       Log in with a personal API key instead of the email (vault login)
-      --force         End the agent's process if it does not stop when asked (stop)
-  -V, --version       Print the version
-  -h, --help          Print this help
-";
+/// The usage text, in the language of the process.
+#[must_use]
+pub fn usage() -> String {
+    let mut out = String::new();
+    out.push_str(tr!("chaveiro: talk to the chaveiro agent"));
+    out.push_str("\n\n");
+    out.push_str(tr!("Usage: chaveiro <command> [options]"));
+    out.push_str("\n\n");
+    out.push_str(tr!("Commands:"));
+    out.push('\n');
+    let commands = [
+        ("  status", tr!("How the agent is doing: endpoints, keys, problems")),
+        ("  ssh keys", tr!("The SSH keys with their state and policy")),
+        ("  ssh status", tr!("The same as ssh keys")),
+        ("  ssh lock [<key>]", tr!("Lock one SSH key, or all of them")),
+        (
+            "  ssh unlock <key>",
+            tr!("Unlock an SSH key now and keep it as its policy allows; the\n\
+                 agent asks for the passphrase"),
+        ),
+        (
+            "  ssh new <name>",
+            tr!("Make a new Ed25519 key in the vault, approved in the agent's\n\
+                 dialog, and serve it now. RSA and ECDSA keys are imported instead"),
+        ),
+        (
+            "  ssh import <file>",
+            tr!("Save an OpenSSH private key file in the vault and serve it now.\n\
+                 An encrypted file is decrypted here, its passphrase typed without\n\
+                 echo; the vault keeps the key under its own encryption"),
+        ),
+        ("  ssh setup", tr!("How to point ssh at the agent")),
+        ("  vault", tr!("How the vault is doing: account, state, keys")),
+        ("  vault status", tr!("The same as vault")),
+        ("  vault unlock", tr!("Unlock the vault; the agent asks for the master password")),
+        ("  vault lock", tr!("Lock the vault and every key it holds")),
+        ("  vault sync", tr!("Bring the vault from the server now")),
+        (
+            "  vault list [<search>]",
+            tr!("The items of the vault, without their secrets; with --trash,\n\
+                 the items in the trash"),
+        ),
+        (
+            "  vault get <item> [<field>]",
+            tr!("Print one field of an item: password unless named. A secret\n\
+                 field is printed to a pipe or a file, and to a terminal only\n\
+                 with --show; --copy puts it on the clipboard instead"),
+        ),
+        (
+            "  vault add <name>",
+            tr!("Save a new login; the agent asks you to approve it. The password\n\
+                 is typed here without echo, unless given by --password-stdin or\n\
+                 --generate. With --type, a secure note, card or identity"),
+        ),
+        (
+            "  vault edit <item>",
+            tr!("Change the fields given and keep the rest; asks as vault add.\n\
+                 An item other than a login needs its --type"),
+        ),
+        ("  vault rm <item>", tr!("Move an item to the trash")),
+        ("  vault restore <item>", tr!("Bring an item back from the trash; asks as vault add")),
+        ("  vault generate", tr!("Print a new random password; needs no agent")),
+        (
+            "  vault login [<email>]",
+            tr!("Log in on this device; the agent asks for the master password"),
+        ),
+        (
+            "  vault login --api-key",
+            tr!("Log in with the account's personal API key, typed here or given\n\
+                 as two lines on standard input; no second step is asked, the\n\
+                 master password still is"),
+        ),
+        ("  vault logout", tr!("Remove the account, its session and API key from this device")),
+        ("  vault quick-unlock", tr!("Whether the vault unlocks with Windows Hello, and why not")),
+        (
+            "  vault quick-unlock enable",
+            tr!("Unlock the vault with Windows Hello from now on; it turns off at\n\
+                 quick_unlock_max_age. Says what that gives up and asks first;\n\
+                 the agent then asks for the master password. Windows only"),
+        ),
+        ("  vault quick-unlock disable", tr!("Stop it and delete the Windows Hello key")),
+        ("  gui", tr!("Open the agent's password manager window, or bring it forward")),
+        ("  log", tr!("The latest entries of the audit log")),
+        ("  reload", tr!("Read the configuration and the keys again")),
+        ("  stop", tr!("Lock every key and stop the agent")),
+        (
+            "  stop --force",
+            tr!("The same, and end the agent's process if it does not answer\n\
+                 within 5s, or is still running 10s after it said it stops"),
+        ),
+        ("  autostart", tr!("Whether the agent starts at login")),
+        ("  autostart enable", tr!("Start the agent at login, and now")),
+        ("  autostart disable", tr!("Stop starting it at login (a running agent keeps running)")),
+    ];
+    for (name, description) in commands {
+        push_usage_entry(&mut out, name, description);
+    }
+    out.push('\n');
+    out.push_str(tr!(
+        "The agent asks in its dialog. With no graphical session it asks in this terminal\n\
+         instead, for a passphrase, the master password or a login code."
+    ));
+    out.push_str("\n\n");
+    out.push_str(tr!(
+        "A KeePass database is read only and has no account: vault login, logout, sync, add,\n\
+         edit, rm, restore, ssh new and ssh import need an account on a server. The agent reads\n\
+         the file again by itself when it changes."
+    ));
+    out.push_str("\n\n");
+    out.push_str(tr!("Options:"));
+    out.push('\n');
+    let options = [
+        (
+            "      --json",
+            tr!("Print machine-readable JSON (status, ssh keys, ssh new, ssh import,\n\
+                 vault, vault quick-unlock, vault list, vault get, vault add,\n\
+                 vault edit, vault rm, vault restore, log)"),
+        ),
+        (
+            "      --yes",
+            tr!("Turn quick unlock on without asking here (vault quick-unlock\n\
+                 enable); the agent's dialog still asks"),
+        ),
+        ("      --trash", tr!("List the items in the trash (vault list)")),
+        (
+            "      --copy",
+            tr!("Put the field on the clipboard, out of its history where the\n\
+                 system allows, instead of printing it; the command then waits\n\
+                 and takes it off after clipboard_clear (vault get)"),
+        ),
+        (
+            "      --show",
+            tr!("Print a secret field although standard output is a terminal,\n\
+                 where it stays in the scrollback (vault get)"),
+        ),
+        (
+            "      --type <type>",
+            tr!("What vault add saves or vault edit changes: login (the default),\n\
+                 note, card or identity. For ssh new, the type of the key"),
+        ),
+        (
+            "      --username <name>, --uri <uri>, --notes <text>",
+            tr!("Fields of the login (vault add, vault edit). --uri repeats; in\n\
+                 an edit it replaces the list, and an empty value clears a field.\n\
+                 --notes goes with every type, and with ssh new and ssh import;\n\
+                 in vault add and vault edit, --notes alone, or followed by\n\
+                 another option, is typed here without echo"),
+        ),
+        (
+            "      --cardholder <name>, --brand <brand>, --exp-month <month>, --exp-year <year>",
+            tr!("Fields of the card (--type card)"),
+        ),
+        (
+            "      --number[=<number>], --code[=<code>]",
+            tr!("The card number and security code, typed here without echo\n\
+                 unless given (--type card)"),
+        ),
+        (
+            "      --identity <field=value>",
+            tr!("A field of the identity; repeats (--type identity). The fields:\n\
+                 title, first-name, middle-name, last-name, address1, address2,\n\
+                 address3, city, state, postal-code, country, company, email,\n\
+                 phone, ssn, username, passport-number, license-number. ssn,\n\
+                 passport-number and license-number named alone are typed here\n\
+                 without echo"),
+        ),
+        (
+            "      --totp[=<secret>]",
+            tr!("The TOTP secret, base32 or an otpauth:// URI, typed here without\n\
+                 echo unless given (vault add, vault edit)"),
+        ),
+        (
+            "      --field <name=value>, --hidden-field <name[=value]>",
+            tr!("A custom field, shown or hidden; repeats (vault add, vault edit).\n\
+                 A hidden field named alone is typed here without echo; in an\n\
+                 edit a field keeps its kind. Values given as options show in the\n\
+                 process list"),
+        ),
+        ("      --remove-field <name>", tr!("Remove a custom field (vault edit)")),
+        (
+            "      --field-order <name>",
+            tr!("The custom fields in their new order, one option per field,\n\
+                 each once, new ones included (vault edit)"),
+        ),
+        (
+            "      --name <name>",
+            tr!("Rename the item (vault edit), or name the new key (ssh import;\n\
+                 default: the key's comment, else the file name)"),
+        ),
+        (
+            "      --favorite, --no-favorite",
+            tr!("Mark the item as a favorite, or not (vault add, vault edit;\n\
+                 --favorite also ssh new, ssh import)\n\
+                 --field, --hidden-field, --remove-field, --field-order, --name\n\
+                 and the favorite flags go with every type"),
+        ),
+        (
+            "      --password",
+            tr!("Type a new password (vault edit; vault add asks unless told\n\
+                 otherwise)"),
+        ),
+        (
+            "      --password-stdin",
+            tr!("Read the password from the first line of standard input\n\
+                 (vault add, vault edit)"),
+        ),
+        (
+            "      --generate[=<rules>]",
+            tr!("Make the password, to rules such as 32,no-symbols,avoid-ambiguous\n\
+                 (vault add, vault edit)"),
+        ),
+        (
+            "      --length <n>, --no-lowercase, --no-uppercase, --no-digits, --no-symbols,\n      --avoid-ambiguous",
+            tr!("Password rules (vault generate, --generate); by default 20\n\
+                 characters of all four classes"),
+        ),
+        ("      --public", tr!("Print the public keys as authorized_keys lines (ssh keys)")),
+        (
+            "      --gate <gate>, --retain <time>, --max-retain <time>, --origins <list>,\n      --relock-on <list>, --prompt <prompter>, --burst, --no-burst",
+            tr!("The new key's policy, saved in its item as chaveiro.* fields and\n\
+                 read as the configuration reads them (ssh new, ssh import); a\n\
+                 list is comma-separated"),
+        ),
+        ("  -n, --lines <n>", tr!("How many log entries to show (log; default 20)")),
+        (
+            "      --for <time>",
+            tr!("Keep the key unlocked this long at most: 15m, 8h, session\n\
+                 (ssh unlock; default: as its policy says)"),
+        ),
+        (
+            "      --accept-kdf-change",
+            tr!("Log in although the server offers weaker key derivation\n\
+                 settings than this device knows (vault login)"),
+        ),
+        (
+            "      --api-key",
+            tr!("Log in with a personal API key instead of the email (vault login)"),
+        ),
+        ("      --force", tr!("End the agent's process if it does not stop when asked (stop)")),
+        ("  -V, --version", tr!("Print the version")),
+        ("  -h, --help", tr!("Print this help")),
+    ];
+    for (name, description) in options {
+        push_usage_entry(&mut out, name, description);
+    }
+    out
+}
 
 /// How many log entries `chaveiro log` shows unless told otherwise.
 pub const DEFAULT_LOG_LINES: u32 = 20;
@@ -552,13 +677,24 @@ impl IdentitySecret {
         }
     }
 
-    /// What the field holds, as a prompt names it.
+    /// What the field holds, in English, as an error message names it.
     #[must_use]
     pub const fn label(self) -> &'static str {
         match self {
             Self::Ssn => "Social security number",
             Self::PassportNumber => "Passport number",
             Self::LicenseNumber => "License number",
+        }
+    }
+
+    /// The question that asks for the value of the field of the item named `item`, in the
+    /// language of the process.
+    #[must_use]
+    pub fn prompt(self, item: &str) -> String {
+        match self {
+            Self::Ssn => tr!("Social security number for {item}: ", item = item),
+            Self::PassportNumber => tr!("Passport number for {item}: ", item = item),
+            Self::LicenseNumber => tr!("License number for {item}: ", item = item),
         }
     }
 
@@ -1796,6 +1932,8 @@ fn keep_for_time(text: &str) -> Result<String, String> {
 
 #[cfg(test)]
 mod tests {
+    use chaveiro_i18n::{Language, with_language};
+
     use super::*;
 
     fn parse_all(arguments: &[&str]) -> Result<Command, String> {
@@ -2196,17 +2334,20 @@ mod tests {
         .chain(RULE_OPTIONS)
         .chain(SSH_KEY_OPTIONS)
         {
-            assert!(USAGE.contains(word), "usage lacks {word}");
+            // The names of commands and options are not translated.
+            for language in Language::ALL {
+                let text = with_language(language, usage);
+                assert!(text.contains(word), "usage in {} lacks {word}", language.tag());
+            }
         }
     }
 
     /// The column where every description in the Commands and Options blocks starts.
     const DESCRIPTION_COLUMN: usize = 22;
 
-    /// The lines of the usage block that starts with `heading` and ends at a blank line.
-    fn usage_block(heading: &str) -> Vec<&'static str> {
-        USAGE
-            .lines()
+    /// The lines of `text` in the block that starts with `heading` and ends at a blank line.
+    fn usage_block<'a>(text: &'a str, heading: &str) -> Vec<&'a str> {
+        text.lines()
             .skip_while(|line| *line != heading)
             .skip(1)
             .take_while(|line| !line.is_empty())
@@ -2285,15 +2426,94 @@ mod tests {
 
     #[test]
     fn usage_descriptions_line_up_at_one_column() {
-        for heading in ["Commands:", "Options:"] {
-            let lines = usage_block(heading);
-            assert!(
-                lines.len() > 10,
-                "({heading}): expected a block of lines | received: {lines:?}"
-            );
-            let problems = usage_layout_problems(&lines);
-            assert!(problems.is_empty(), "({heading}) layout:\n{}", problems.join("\n"));
+        for language in Language::ALL {
+            let (text, headings) =
+                with_language(language, || (usage(), [tr!("Commands:"), tr!("Options:")]));
+            for heading in headings {
+                let lines = usage_block(&text, heading);
+                assert!(
+                    lines.len() > 10,
+                    "({} {heading}): expected a block of lines | received: {lines:?}",
+                    language.tag()
+                );
+                let problems = usage_layout_problems(&lines);
+                assert!(
+                    problems.is_empty(),
+                    "({} {heading}) layout:\n{}",
+                    language.tag(),
+                    problems.join("\n")
+                );
+            }
         }
+    }
+
+    #[test]
+    fn the_english_usage_keeps_its_layout() {
+        let text = with_language(Language::English, usage);
+
+        assert!(text.starts_with(
+            "chaveiro: talk to the chaveiro agent\n\nUsage: chaveiro <command> [options]\n\nCommands:\n  status              How the agent is doing: endpoints, keys, problems\n"
+        ), "{text}");
+        // A name that leaves no room for the description puts it on the next line.
+        assert!(text.contains(
+            "  vault list [<search>]\n                      The items of the vault, without their secrets; with --trash,\n                      the items in the trash\n"
+        ), "{text}");
+        assert!(
+            text.ends_with(
+                "  -V, --version       Print the version\n  -h, --help          Print this help\n"
+            ),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn the_usage_in_portuguese_is_translated_and_keeps_the_names() {
+        let english = with_language(Language::English, usage);
+        let portuguese = with_language(Language::BrazilianPortuguese, usage);
+
+        assert_ne!(english, portuguese);
+        assert!(portuguese.contains("\nComandos:\n"), "{portuguese}");
+        assert!(portuguese.contains("\nOpções:\n"), "{portuguese}");
+        // The command and option names stay as the user types them.
+        assert!(portuguese.contains("  ssh unlock <key>    "), "{portuguese}");
+        assert!(portuguese.contains("      --json          "), "{portuguese}");
+        // No English description is left behind: each description line has a translation.
+        assert!(!portuguese.contains("Print this help"), "{portuguese}");
+        assert!(!portuguese.contains("How the agent is doing"), "{portuguese}");
+    }
+
+    #[test]
+    fn a_description_of_the_usage_lays_out_in_the_column_whatever_its_words() {
+        let mut out = String::new();
+        push_usage_entry(&mut out, "  go", "one\ntwo");
+        push_usage_entry(&mut out, "  a name too long for the column", "three");
+
+        assert_eq!(
+            out,
+            "  go                  one\n                      two\n  a name too long for the column\n                      three\n"
+        );
+    }
+
+    #[test]
+    fn the_prompt_for_an_identity_secret_names_the_item_in_each_language() {
+        for language in Language::ALL {
+            for secret in
+                [IdentitySecret::Ssn, IdentitySecret::PassportNumber, IdentitySecret::LicenseNumber]
+            {
+                let prompt = with_language(language, || secret.prompt("Ana"));
+                assert!(
+                    prompt.contains("Ana") && prompt.ends_with(": "),
+                    "({} {}): expected the item name and a colon | received: {prompt:?}",
+                    language.tag(),
+                    secret.name()
+                );
+            }
+        }
+        let english = with_language(Language::English, || IdentitySecret::Ssn.prompt("Ana"));
+        let portuguese =
+            with_language(Language::BrazilianPortuguese, || IdentitySecret::Ssn.prompt("Ana"));
+        assert_eq!(english, "Social security number for Ana: ");
+        assert_ne!(english, portuguese);
     }
 
     #[test]

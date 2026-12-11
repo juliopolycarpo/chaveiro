@@ -6,6 +6,8 @@
 use std::ffi::OsString;
 use std::path::PathBuf;
 
+use chaveiro_i18n::tr;
+
 /// Whether this build has the fixture mode, the `fixtures` feature.
 pub const FIXTURES_BUILT: bool = cfg!(feature = "fixtures");
 
@@ -13,8 +15,10 @@ pub const FIXTURES_BUILT: bool = cfg!(feature = "fixtures");
 pub const FIXTURES_MISSING: &str = "(--fixture): expected a build with the fixtures feature | received: a build without it; build with --features fixtures";
 
 /// The usage text, up to the `--fixture` option, which reads differently in a build without
-/// the fixture mode.
-const USAGE_HEAD: &str = "\
+/// the fixture mode. The option names and the column they start in stay as they are in
+/// every language; only the descriptions are translated.
+fn usage_head() -> &'static str {
+    tr!("\
 chaveiro-gui: the password manager window of chaveiro
 
 Shows the vault's items and the SSH keys of the running chaveiro-agent. Passwords are
@@ -23,28 +27,34 @@ typed in the agent's own dialog, never in this window.
 Usage: chaveiro-gui [--fixture <dir>] [--scheme light|dark] [--tray [--hidden]]
 
 Options:
-";
+")
+}
 
-const FIXTURE_OPTION_BUILT: &str = "\
-  --fixture <dir>        Show canned data from a fixture directory instead of the agent;
+fn usage_fixture_option(fixtures_built: bool) -> &'static str {
+    if fixtures_built {
+        // These literals start on the line of the quote: after a `\` line end Rust drops the
+        // next line's indent, and the options are indented by two spaces.
+        tr!("  --fixture <dir>        Show canned data from a fixture directory instead of the agent;
                          see crates/chaveiro-gui/fixtures
-";
-
-const FIXTURE_OPTION_MISSING: &str = "\
-  --fixture <dir>        Not in this build: build with --features fixtures to show
+")
+    } else {
+        tr!("  --fixture <dir>        Not in this build: build with --features fixtures to show
                          canned data from crates/chaveiro-gui/fixtures
-";
+")
+    }
+}
 
-const USAGE_TAIL: &str = "\
-  --scheme light|dark    Use this color scheme instead of the system's
+fn usage_tail() -> &'static str {
+    tr!("  --scheme light|dark    Use this color scheme instead of the system's
   --tray                 Put an icon in the tray; closing the window hides it there.
                          The agent passes it to the window it starts
   --hidden               Start hidden in the tray (with --tray)
   -V, --version          Print the version
   -h, --help             Print this help
-";
+")
+}
 
-/// The usage text of this build.
+/// The usage text of this build, in the language in use.
 #[must_use]
 pub fn usage() -> String {
     usage_for(FIXTURES_BUILT)
@@ -52,8 +62,7 @@ pub fn usage() -> String {
 
 /// The usage text of a build with or without the fixture mode.
 fn usage_for(fixtures_built: bool) -> String {
-    let fixture_option = if fixtures_built { FIXTURE_OPTION_BUILT } else { FIXTURE_OPTION_MISSING };
-    format!("{USAGE_HEAD}{fixture_option}{USAGE_TAIL}")
+    format!("{}{}{}", usage_head(), usage_fixture_option(fixtures_built), usage_tail())
 }
 
 /// A color scheme forced from the command line.
@@ -308,5 +317,51 @@ mod tests {
                 tray: TrayRequest::Shown
             })
         );
+    }
+
+    #[test]
+    fn the_english_usage_indents_every_option_by_two_spaces() {
+        let usage = usage_for(true);
+        for option in ["--fixture", "--scheme", "--tray", "--hidden", "-V, --version", "-h, --help"]
+        {
+            assert!(
+                usage.lines().any(|line| line.starts_with(&format!("  {option}"))),
+                "(usage): expected a line starting with two spaces and {option} | received:\n{usage}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_usage_in_portuguese_describes_the_options_and_keeps_their_names() {
+        chaveiro_i18n::with_language(chaveiro_i18n::Language::BrazilianPortuguese, || {
+            for fixtures_built in [true, false] {
+                let usage = usage_for(fixtures_built);
+                assert_ne!(
+                    usage,
+                    chaveiro_i18n::with_language(chaveiro_i18n::Language::English, || usage_for(
+                        fixtures_built
+                    )),
+                    "(usage, fixtures built: {fixtures_built}): expected Portuguese text"
+                );
+                assert!(usage.contains("Uso: chaveiro-gui"), "(usage): expected `Uso:` | {usage}");
+                for option in [
+                    "--fixture <dir>",
+                    "--scheme light|dark",
+                    "--tray",
+                    "--hidden",
+                    "-V, --version",
+                    "-h, --help",
+                ] {
+                    assert!(
+                        usage.lines().any(|line| line.starts_with(&format!("  {option}"))),
+                        "(usage, fixtures built: {fixtures_built}): expected a line starting with two spaces and {option} | received:\n{usage}"
+                    );
+                }
+            }
+            assert!(
+                usage_for(false).contains("compile com --features fixtures"),
+                "(usage, fixtures missing): expected the feature to build with, in Portuguese"
+            );
+        });
     }
 }

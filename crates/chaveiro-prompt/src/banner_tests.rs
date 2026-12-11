@@ -29,7 +29,7 @@ struct Strip {
 /// Draws a strip that says `text` and measures it. Slint logs nothing while it does.
 fn measure_strip(display: &HeadlessDisplay, text: &str) -> Result<Strip, String> {
     display.forget_windows();
-    let window = PromptWindow::new()
+    let window = new_window()
         .map_err(|error| format!("(strip): expected the window to open | received: {error}"))?;
     window.set_banner_text(text.into());
     window.set_banner_shown(true);
@@ -401,7 +401,7 @@ fn a_refusal_is_said_on_the_strip_and_the_strip_is_centered_and_marked_again() {
     let line = opened.window.get_banner_text().to_string();
     assert_eq!(
         (opened.window.get_banner_shown(), line.as_str()),
-        (true, quick_unlock::REFUSED_WAITING),
+        (true, quick_unlock::refused_waiting()),
         "(refused before the prompt, then the prompt shows): expected the strip saying so | \
          received: {line:?}"
     );
@@ -720,7 +720,7 @@ fn a_refusal_made_on_the_strip_wins_and_the_strip_says_so() {
                 opened.window.get_banner_deny_enabled(),
                 decisions_sent(&opened).0.len(),
             );
-            let expected = (true, quick_unlock::REFUSED_WAITING.to_owned(), true, 0);
+            let expected = (true, quick_unlock::refused_waiting().to_owned(), true, 0);
             if kept != expected {
                 failures.push(format!(
                     "{place}: expected (strip, its line, deny enabled, answers) = {expected:?} | \
@@ -771,7 +771,7 @@ fn a_click_on_the_strips_deny_button_refuses() {
     let line = opened.window.get_banner_text().to_string();
     assert_eq!(
         line,
-        quick_unlock::REFUSED_WAITING,
+        quick_unlock::refused_waiting(),
         "(click at {at:?} on a strip {width} px wide): expected the refusal kept and said | \
          received: {line:?}"
     );
@@ -795,7 +795,7 @@ fn without_a_desktop_that_shows_banners_the_dialog_stays_as_it_is() {
         state.no_activate_asks.len(),
         opened.window.get_hello_cancel_hint().to_string(),
     );
-    let expected = (false, 460.0, 0, 0, quick_unlock::REFUSED_WAITING.to_owned());
+    let expected = (false, 460.0, 0, 0, quick_unlock::refused_waiting().to_owned());
     assert_eq!(
         seen, expected,
         "(request {name}, no banners on this desktop): expected (strip, width, moves, marks, \

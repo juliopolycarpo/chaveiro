@@ -9,10 +9,11 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use chaveiro_core::display_text::without_disguises;
 use chaveiro_core::timestamp::local_time_words;
+use chaveiro_i18n::{tr, trn};
 use chaveiro_platform::local_time::{SystemUtcOffsets, UtcOffsets};
 use chaveiro_prompt_proto::{
-    Action, Ask, CodeSource, KeyPolicyChanges, KeySource, LoginCertificate, LoginChange, Origin,
-    PolicyChange, PolicySetting, Process, PromptRequest, Subject,
+    Action, Ask, CodeSource, ItemKind, KeyPolicyChanges, KeySource, LoginCertificate, LoginChange,
+    Origin, PolicyChange, PolicySetting, Process, PromptRequest, Subject,
 };
 
 /// The picture next to the headline.
@@ -153,7 +154,7 @@ impl PromptView {
     /// disabled.
     #[must_use]
     pub fn read_to_end_hint(&self) -> String {
-        format!("Scroll to the end of the list to enable {}.", self.approve_label)
+        tr!("Scroll to the end of the list to enable {button}.", button = self.approve_label)
     }
 
     /// The muted line under the buttons that says what the keys do where the keyboard
@@ -161,25 +162,37 @@ impl PromptView {
     /// button, or on the approving button or the password field.
     #[must_use]
     pub fn keyboard_hint(&self, on_list: bool) -> String {
+        // The button words are verbs in the infinitive in every language of the catalog, so
+        // lowercased they read after "to" ("para").
         let decline = self.decline_label.to_lowercase();
         if on_list {
-            format!("End shows the rest \u{b7} Esc to {decline}")
+            tr!("End shows the rest \u{b7} Esc to {decline}", decline = decline)
         } else if self.starts_on_deny() {
             // Enter presses the deny button the keyboard starts on.
-            format!("Enter or Esc to {decline}")
+            tr!("Enter or Esc to {decline}", decline = decline)
         } else {
-            format!("Enter to {} \u{b7} Esc to {decline}", self.approve_label.to_lowercase())
+            tr!(
+                "Enter to {approve} \u{b7} Esc to {decline}",
+                approve = self.approve_label.to_lowercase(),
+                decline = decline
+            )
         }
     }
 }
 
 /// What the line under the buttons says while approving input is held back; see
 /// [`crate::grace`].
-pub const HOLD_HINT: &str = "Held for a moment, so a stray key or click can\u{2019}t answer";
+#[must_use]
+pub fn hold_hint() -> &'static str {
+    tr!("Held for a moment, so a stray key or click can\u{2019}t answer")
+}
 
 /// What it says while only keys are held, after the window is activated again or while
 /// someone is typing: a click answers at once then.
-pub const KEY_HOLD_HINT: &str = "Keys held for a moment, so a stray key can\u{2019}t answer";
+#[must_use]
+pub fn key_hold_hint() -> &'static str {
+    tr!("Keys held for a moment, so a stray key can\u{2019}t answer")
+}
 
 /// The tallest the dialog may be, in logical pixels, when the system does not say how much
 /// room the screen has. It fits a 1366 x 768 screen with a taskbar.
@@ -228,16 +241,52 @@ impl ListReading {
     }
 }
 
-const FORWARDED_WARNING: &str = "This request comes from another machine through agent forwarding. Allow it only if you started it.";
-const UNKNOWN_ORIGIN_WARNING: &str =
-    "The client did not say where this request comes from. It may come from another machine.";
-const CONTAINER_WARNING: &str = "This request comes from inside a container, not from a program on this computer. Allow it only if you started it.";
-const UNRECOGNIZED_WARNING: &str =
-    "This is neither a login nor a file signature. Deny it unless you know what is asking.";
-const LOOSENING_WARNING: &str = "This change makes the key ask for less or answer more places. Save it only if you are changing this key's policy yourself, now.";
-const LOOSE_RESTORED_KEY_WARNING: &str = "Once restored, this key asks for less or answers more places than a vault key does by default. Restore it only if you are bringing it back yourself, now.";
-const LOOSE_NEW_KEY_WARNING: &str = "This key will ask for less or answer more places than a vault key does by default. Save it only if you are creating this key yourself, now.";
-const RELOAD_WARNING: &str = "The configuration file was edited, and it makes these keys or settings ask for less or answer more places. Load it only if you edited it yourself, now. Cancel keeps the configuration in force.";
+// The warnings are part of the security model: a translation keeps every condition and
+// consequence of the English sentence, and the pt-BR catalog says they await review by a
+// native speaker.
+fn forwarded_warning() -> &'static str {
+    tr!(
+        "This request comes from another machine through agent forwarding. Allow it only if you started it."
+    )
+}
+
+fn unknown_origin_warning() -> &'static str {
+    tr!("The client did not say where this request comes from. It may come from another machine.")
+}
+
+fn container_warning() -> &'static str {
+    tr!(
+        "This request comes from inside a container, not from a program on this computer. Allow it only if you started it."
+    )
+}
+
+fn unrecognized_warning() -> &'static str {
+    tr!("This is neither a login nor a file signature. Deny it unless you know what is asking.")
+}
+
+fn loosening_warning() -> &'static str {
+    tr!(
+        "This change makes the key ask for less or answer more places. Save it only if you are changing this key's policy yourself, now."
+    )
+}
+
+fn loose_restored_key_warning() -> &'static str {
+    tr!(
+        "Once restored, this key asks for less or answers more places than a vault key does by default. Restore it only if you are bringing it back yourself, now."
+    )
+}
+
+fn loose_new_key_warning() -> &'static str {
+    tr!(
+        "This key will ask for less or answer more places than a vault key does by default. Save it only if you are creating this key yourself, now."
+    )
+}
+
+fn reload_warning() -> &'static str {
+    tr!(
+        "The configuration file was edited, and it makes these keys or settings ask for less or answer more places. Load it only if you edited it yourself, now. Cancel keeps the configuration in force."
+    )
+}
 
 /// Describes `request` in the words the window shows.
 #[must_use]
@@ -286,8 +335,8 @@ pub fn describe_for_home(request: &PromptRequest, home: Option<&str>) -> PromptV
             // After a key's changes, settings would read as that key's: a line of their
             // own opens them. Alone, the headline already says what they are.
             .chain((!keys.is_empty() && !settings.is_empty()).then_some(Fact {
-                label: "Settings",
-                value: "the agent and the vault".into(),
+                label: tr!("Settings"),
+                value: tr!("the agent and the vault").into(),
                 caution: false,
             }))
             .chain(settings.iter().map(policy_change_fact))
@@ -312,8 +361,8 @@ pub fn describe_for_home(request: &PromptRequest, home: Option<&str>) -> PromptV
         facts.push(certificate_fact(certificate, unix_now(), &SystemUtcOffsets));
         if certificate.client_presented {
             facts.push(Fact {
-                label: CERTIFICATE_SOURCE_LABEL,
-                value: "the client, not chaveiro".to_owned(),
+                label: certificate_source_label(),
+                value: tr!("the client, not chaveiro").to_owned(),
                 caution: true,
             });
         }
@@ -321,7 +370,7 @@ pub fn describe_for_home(request: &PromptRequest, home: Option<&str>) -> PromptV
     if let Action::SshLogin { host: None, host_key_fingerprint: Some(fingerprint), .. } =
         &request.action
     {
-        facts.push(Fact { label: "Server key", value: fingerprint.clone(), caution: false });
+        facts.push(Fact { label: tr!("Server key"), value: fingerprint.clone(), caution: false });
     }
 
     let (retention, retention_default) = retention_options(request);
@@ -348,19 +397,19 @@ pub fn describe_for_home(request: &PromptRequest, home: Option<&str>) -> PromptV
         // The verb of the headline, so the button answers the question it asks. No
         // catch-all: a new kind of request names its own.
         approve_label: match request.action {
-            Action::SshLogin { .. } => "Log in",
-            Action::SshSignature { .. } | Action::SshUnrecognized => "Sign",
-            Action::Unlock => "Unlock",
-            Action::Login => "Log in",
-            Action::Reveal => "Reveal",
-            Action::ChangePolicy { .. } => "Save",
-            Action::ReloadConfiguration { .. } => "Load",
+            Action::SshLogin { .. } => tr!("Log in"),
+            Action::SshSignature { .. } | Action::SshUnrecognized => tr!("Sign"),
+            Action::Unlock => tr!("Unlock"),
+            Action::Login => tr!("Log in"),
+            Action::Reveal => tr!("Reveal"),
+            Action::ChangePolicy { .. } => tr!("Save"),
+            Action::ReloadConfiguration { .. } => tr!("Load"),
             Action::SaveLogin { .. } | Action::SaveSshKey { .. } | Action::SaveItem { .. } => {
-                "Save"
+                tr!("Save")
             }
-            Action::TrashItem => "Move to trash",
-            Action::RestoreItem | Action::RestoreSshKey { .. } => "Restore",
-            Action::EnableQuickUnlock { .. } => "Turn on",
+            Action::TrashItem => tr!("Move to trash"),
+            Action::RestoreItem | Action::RestoreSshKey { .. } => tr!("Restore"),
+            Action::EnableQuickUnlock { .. } => tr!("Turn on"),
         },
         decline_label: decline_label(&request.action),
         offers_hello: request
@@ -368,21 +417,41 @@ pub fn describe_for_home(request: &PromptRequest, home: Option<&str>) -> PromptV
             .as_ref()
             .is_some_and(|check| check.mode == chaveiro_prompt_proto::QuickUnlockMode::Unlock),
         hello_starts_unpressed: matches!(request.action, Action::Unlock),
-        burst_label: burst_allowance(request).map(|allowance| format!("Allow {allowance}")),
-        burst_hello_label: burst_allowance(request)
-            .filter(|_| burst_starts_hello(request))
-            .map(|allowance| format!("Windows Hello \u{b7} allow {allowance}")),
+        burst_label: burst_label(request),
+        burst_hello_label: burst_hello_label(request).filter(|_| burst_starts_hello(request)),
     }
 }
 
-/// What the burst button allows, after its verb: "ssh for 30 s", or "for 30 s" when the
-/// request names no process. `None` when the request offers no burst.
-fn burst_allowance(request: &PromptRequest) -> Option<String> {
+/// The text of the burst button: "Allow ssh for 30 s", or "Allow for 30 s" when the request
+/// names no process. `None` when the request offers no burst. Whole sentences, not an
+/// allowance glued to a verb: the order of the words differs between languages.
+fn burst_label(request: &PromptRequest) -> Option<String> {
     request.burst_seconds.map(|seconds| {
         let span = human_span(u64::from(seconds), "s");
         match &request.process {
-            Some(process) => format!("{} for {span}", program_name(&process.name)),
-            None => format!("for {span}"),
+            Some(process) => {
+                tr!(
+                    "Allow {program} for {span}",
+                    program = program_name(&process.name),
+                    span = span
+                )
+            }
+            None => tr!("Allow for {span}", span = span),
+        }
+    })
+}
+
+/// The text of the same button while pressing it starts Windows Hello.
+fn burst_hello_label(request: &PromptRequest) -> Option<String> {
+    request.burst_seconds.map(|seconds| {
+        let span = human_span(u64::from(seconds), "s");
+        match &request.process {
+            Some(process) => tr!(
+                "Windows Hello \u{b7} allow {program} for {span}",
+                program = program_name(&process.name),
+                span = span
+            ),
+            None => tr!("Windows Hello \u{b7} allow for {span}", span = span),
         }
     })
 }
@@ -399,108 +468,214 @@ fn burst_starts_hello(request: &PromptRequest) -> bool {
 
 fn headline(action: &Action, subject: &Subject) -> String {
     match action {
-        Action::SshLogin { user, host: Some(host), .. } => format!("Log in to {host} as {user}?"),
+        Action::SshLogin { user, host: Some(host), .. } => {
+            tr!("Log in to {host} as {user}?", host = host, user = user)
+        }
         Action::SshLogin { user, host: None, .. } => {
-            format!("Log in to an unknown server as {user}?")
+            tr!("Log in to an unknown server as {user}?", user = user)
         }
         Action::SshSignature { namespace } => match namespace.as_str() {
-            "git" => "Sign a Git commit or tag?".into(),
-            "file" => "Sign a file?".into(),
-            other => format!("Sign data for \u{201c}{other}\u{201d}?"),
+            "git" => tr!("Sign a Git commit or tag?").into(),
+            "file" => tr!("Sign a file?").into(),
+            other => tr!("Sign data for \u{201c}{namespace}\u{201d}?", namespace = other),
         },
-        Action::SshUnrecognized => "Sign unrecognized data?".into(),
+        Action::SshUnrecognized => tr!("Sign unrecognized data?").into(),
         // An item's name is whatever its owner typed, so it is set apart from the sentence.
         Action::Reveal => match subject {
-            Subject::SshKey { name, .. } => format!("Reveal the private key {name}?"),
-            Subject::VaultField { item, field } => {
-                format!("Reveal the {field} of \u{201c}{item}\u{201d}?")
+            Subject::SshKey { name, .. } => tr!("Reveal the private key {name}?", name = name),
+            Subject::VaultField { item, field } => tr!(
+                "Reveal {field} of \u{201c}{item}\u{201d}?",
+                field = field_words(field).with_article,
+                item = item
+            ),
+            Subject::VaultItem { item } => tr!("Reveal \u{201c}{item}\u{201d}?", item = item),
+            Subject::Vault { .. } | Subject::Configuration { .. } => {
+                tr!("Reveal the vault?").into()
             }
-            Subject::VaultItem { item } => format!("Reveal \u{201c}{item}\u{201d}?"),
-            Subject::Vault { .. } | Subject::Configuration { .. } => "Reveal the vault?".into(),
         },
         Action::Unlock => match subject {
-            Subject::SshKey { name, .. } => format!("Unlock the key {name}?"),
+            Subject::SshKey { name, .. } => tr!("Unlock the key {name}?", name = name),
             Subject::VaultField { item, .. } | Subject::VaultItem { item } => {
-                format!("Unlock {item}?")
+                tr!("Unlock {item}?", item = item)
             }
-            Subject::Vault { .. } | Subject::Configuration { .. } => "Unlock the vault?".into(),
+            Subject::Vault { .. } | Subject::Configuration { .. } => {
+                tr!("Unlock the vault?").into()
+            }
         },
         Action::Login => match subject {
-            Subject::Vault { server, .. } => format!("Log in to {server}?"),
+            Subject::Vault { server, .. } => tr!("Log in to {server}?", server = server),
             Subject::SshKey { .. }
             | Subject::VaultField { .. }
             | Subject::VaultItem { .. }
-            | Subject::Configuration { .. } => "Log in?".into(),
+            | Subject::Configuration { .. } => tr!("Log in?").into(),
         },
         Action::ChangePolicy { .. } => match subject {
-            Subject::SshKey { name, .. } => format!("Change the policy of {name}?"),
+            Subject::SshKey { name, .. } => tr!("Change the policy of {name}?", name = name),
             Subject::VaultField { .. }
             | Subject::VaultItem { .. }
             | Subject::Vault { .. }
-            | Subject::Configuration { .. } => "Change a policy?".into(),
+            | Subject::Configuration { .. } => tr!("Change a policy?").into(),
         },
-        Action::SaveLogin { new, .. } => save_headline("login", *new, subject),
-        Action::SaveItem { kind, new, .. } => save_headline(kind.words(), *new, subject),
+        Action::SaveLogin { new, .. } => save_headline(SavedKind::Login, *new, subject),
+        Action::SaveItem { kind, new, .. } => save_headline(SavedKind::of(*kind), *new, subject),
         Action::RestoreItem => match subject {
             Subject::VaultItem { item } | Subject::VaultField { item, .. } => {
-                format!("Restore \u{201c}{item}\u{201d} from the trash?")
+                tr!("Restore \u{201c}{item}\u{201d} from the trash?", item = item)
             }
             Subject::SshKey { .. } | Subject::Vault { .. } | Subject::Configuration { .. } => {
-                "Restore an item from the trash?".into()
+                tr!("Restore an item from the trash?").into()
             }
         },
         // Once restored the key signs again, under its policy: the headline says so.
         Action::RestoreSshKey { .. } => match subject {
-            Subject::VaultItem { item } | Subject::VaultField { item, .. } => format!(
-                "Restore the SSH key \u{201c}{item}\u{201d} from the trash and serve it again?"
+            Subject::VaultItem { item } | Subject::VaultField { item, .. } => tr!(
+                "Restore the SSH key \u{201c}{item}\u{201d} from the trash and serve it again?",
+                item = item
             ),
             Subject::SshKey { .. } | Subject::Vault { .. } | Subject::Configuration { .. } => {
-                "Restore an SSH key from the trash and serve it again?".into()
+                tr!("Restore an SSH key from the trash and serve it again?").into()
             }
         },
         Action::SaveSshKey { .. } => match subject {
             Subject::VaultItem { item } | Subject::VaultField { item, .. } => {
-                format!("Save the new SSH key \u{201c}{item}\u{201d}?")
+                tr!("Save the new SSH key \u{201c}{item}\u{201d}?", item = item)
             }
             Subject::SshKey { .. } | Subject::Vault { .. } | Subject::Configuration { .. } => {
-                "Save a new SSH key?".into()
+                tr!("Save a new SSH key?").into()
             }
         },
         Action::TrashItem => match subject {
             Subject::VaultItem { item } | Subject::VaultField { item, .. } => {
-                format!("Move \u{201c}{item}\u{201d} to the trash?")
+                tr!("Move \u{201c}{item}\u{201d} to the trash?", item = item)
             }
             Subject::SshKey { .. } | Subject::Vault { .. } | Subject::Configuration { .. } => {
-                "Move an item to the trash?".into()
+                tr!("Move an item to the trash?").into()
             }
         },
         Action::ReloadConfiguration { keys, settings, .. } => {
             match (keys.as_slice(), settings.is_empty()) {
-                ([key], true) => format!("Load a configuration that loosens {}?", key.name),
-                ([], false) => "Load a configuration that loosens the agent's settings?".into(),
-                _ => "Load a configuration that loosens several keys or settings?".into(),
+                ([key], true) => {
+                    tr!("Load a configuration that loosens {key}?", key = key.name)
+                }
+                ([], false) => {
+                    tr!("Load a configuration that loosens the agent's settings?").into()
+                }
+                _ => tr!("Load a configuration that loosens several keys or settings?").into(),
             }
         }
-        Action::EnableQuickUnlock { .. } => "Turn on quick unlock with Windows Hello?".into(),
+        Action::EnableQuickUnlock { .. } => tr!("Turn on quick unlock with Windows Hello?").into(),
     }
 }
 
-/// The headline of a save of an item of `kind` (`login`, `card`): "Save the new card
-/// “Visa”?", "Save the changes to card “Visa”?".
-fn save_headline(kind: &str, new: bool, subject: &Subject) -> String {
-    let item = match subject {
-        Subject::VaultItem { item } | Subject::VaultField { item, .. } => {
-            format!(" \u{201c}{item}\u{201d}")
+/// What a save writes: a login or one of the other kinds of item. Each has its own
+/// sentences, since the words around the kind agree with its gender in some languages.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SavedKind {
+    Login,
+    SecureNote,
+    Card,
+    Identity,
+}
+
+impl SavedKind {
+    fn of(kind: ItemKind) -> Self {
+        match kind {
+            ItemKind::SecureNote => Self::SecureNote,
+            ItemKind::Card => Self::Card,
+            ItemKind::Identity => Self::Identity,
         }
-        Subject::SshKey { .. } | Subject::Vault { .. } | Subject::Configuration { .. } => {
-            String::new()
+    }
+}
+
+/// The headline of a save of an item of `kind`: "Save the new card “Visa”?", "Save the
+/// changes to card “Visa”?". The item is named when the request names it.
+fn save_headline(kind: SavedKind, new: bool, subject: &Subject) -> String {
+    let item = match subject {
+        Subject::VaultItem { item } | Subject::VaultField { item, .. } => Some(item.as_str()),
+        Subject::SshKey { .. } | Subject::Vault { .. } | Subject::Configuration { .. } => None,
+    };
+    match (kind, new, item) {
+        (SavedKind::Login, true, Some(item)) => {
+            tr!("Save the new login \u{201c}{item}\u{201d}?", item = item)
+        }
+        (SavedKind::Login, true, None) => tr!("Save the new login?").into(),
+        (SavedKind::Login, false, Some(item)) => {
+            tr!("Save the changes to login \u{201c}{item}\u{201d}?", item = item)
+        }
+        (SavedKind::Login, false, None) => tr!("Save the changes to login?").into(),
+        (SavedKind::SecureNote, true, Some(item)) => {
+            tr!("Save the new secure note \u{201c}{item}\u{201d}?", item = item)
+        }
+        (SavedKind::SecureNote, true, None) => tr!("Save the new secure note?").into(),
+        (SavedKind::SecureNote, false, Some(item)) => {
+            tr!("Save the changes to secure note \u{201c}{item}\u{201d}?", item = item)
+        }
+        (SavedKind::SecureNote, false, None) => tr!("Save the changes to secure note?").into(),
+        (SavedKind::Card, true, Some(item)) => {
+            tr!("Save the new card \u{201c}{item}\u{201d}?", item = item)
+        }
+        (SavedKind::Card, true, None) => tr!("Save the new card?").into(),
+        (SavedKind::Card, false, Some(item)) => {
+            tr!("Save the changes to card \u{201c}{item}\u{201d}?", item = item)
+        }
+        (SavedKind::Card, false, None) => tr!("Save the changes to card?").into(),
+        (SavedKind::Identity, true, Some(item)) => {
+            tr!("Save the new identity \u{201c}{item}\u{201d}?", item = item)
+        }
+        (SavedKind::Identity, true, None) => tr!("Save the new identity?").into(),
+        (SavedKind::Identity, false, Some(item)) => {
+            tr!("Save the changes to identity \u{201c}{item}\u{201d}?", item = item)
+        }
+        (SavedKind::Identity, false, None) => tr!("Save the changes to identity?").into(),
+    }
+}
+
+/// A field of a vault item named for a headline and for the subject line: the noun alone
+/// (`password`) and with its article (`the password`). The article is part of the
+/// translation because it agrees with the noun in some languages.
+struct FieldWords {
+    bare: String,
+    with_article: String,
+}
+
+/// How a field of a vault item reads. The daemon names the fields it knows in English
+/// (`password`, `TOTP code`, `field “Region”`); those are put in the language of the
+/// dialog, and a name this version does not know is shown as it came.
+fn field_words(field: &str) -> FieldWords {
+    let (bare, with_article) = match field {
+        "user name" => (tr!("user name"), tr!("the user name")),
+        "URIs" => (tr!("URIs"), tr!("the URIs")),
+        "password" => (tr!("password"), tr!("the password")),
+        "TOTP code" => (tr!("TOTP code"), tr!("the TOTP code")),
+        "card number" => (tr!("card number"), tr!("the card number")),
+        "card security code" => (tr!("card security code"), tr!("the card security code")),
+        "social security number" => {
+            (tr!("social security number"), tr!("the social security number"))
+        }
+        "passport number" => (tr!("passport number"), tr!("the passport number")),
+        "licence number" => (tr!("licence number"), tr!("the licence number")),
+        "account number" => (tr!("account number"), tr!("the account number")),
+        "PIN" => (tr!("PIN"), tr!("the PIN")),
+        "public key" => (tr!("public key"), tr!("the public key")),
+        "fingerprint" => (tr!("fingerprint"), tr!("the fingerprint")),
+        "notes" => (tr!("notes"), tr!("the notes")),
+        other => {
+            return match other
+                .strip_prefix("field \u{201c}")
+                .and_then(|rest| rest.strip_suffix('\u{201d}'))
+            {
+                Some(name) => FieldWords {
+                    bare: tr!("field \u{201c}{name}\u{201d}", name = name),
+                    with_article: tr!("the field \u{201c}{name}\u{201d}", name = name),
+                },
+                None => FieldWords {
+                    bare: other.to_owned(),
+                    with_article: tr!("the {field}", field = other),
+                },
+            };
         }
     };
-    if new {
-        format!("Save the new {kind}{item}?")
-    } else {
-        format!("Save the changes to {kind}{item}?")
-    }
+    FieldWords { bare: bare.to_owned(), with_article: with_article.to_owned() }
 }
 
 /// The word on the button that refuses. Unlocking, logging in, editing a policy and
@@ -512,8 +687,8 @@ fn decline_label(action: &Action) -> &'static str {
         | Action::Login
         | Action::ChangePolicy { .. }
         | Action::ReloadConfiguration { .. }
-        | Action::EnableQuickUnlock { .. } => "Cancel",
-        _ => "Deny",
+        | Action::EnableQuickUnlock { .. } => tr!("Cancel"),
+        _ => tr!("Deny"),
     }
 }
 
@@ -534,46 +709,55 @@ fn login_change_facts(changes: &[LoginChange]) -> Vec<Fact> {
     let mut kinds = Vec::new();
     for change in changes {
         match change {
+            // What the daemon says about a field (`hidden field pin, now shown`) is its own
+            // wording and is shown as it came; see the notes on `LoginChange::Named`.
             LoginChange::FieldKind { what, caution } => {
-                kinds.push(Fact { label: "Field", value: what.clone(), caution: *caution });
+                kinds.push(Fact { label: tr!("Field"), value: what.clone(), caution: *caution });
             }
-            LoginChange::Rename { name } => lines.push(fact("Name", quoted(name))),
+            LoginChange::Rename { name } => lines.push(fact(tr!("Name"), quoted(name))),
             LoginChange::Username { username: Some(username) } => {
-                lines.push(fact("User name", quoted(username)));
+                lines.push(fact(tr!("User name"), quoted(username)));
             }
             LoginChange::Username { username: None } => {
-                lines.push(fact("User name", "removed".into()));
+                lines.push(fact(tr!("User name"), tr!("removed").into()));
             }
             LoginChange::UriAdded { uri } => {
-                lines.push(fact("Add URI", elide_middle(uri, MAX_URI_CHARS)));
+                lines.push(fact(tr!("Add URI"), elide_middle(uri, MAX_URI_CHARS)));
             }
             LoginChange::UriRemoved { uri } => {
-                lines.push(fact("Remove URI", elide_middle(uri, MAX_URI_CHARS)));
+                lines.push(fact(tr!("Remove URI"), elide_middle(uri, MAX_URI_CHARS)));
             }
             LoginChange::Named { what } => named.push(what.as_str()),
-            LoginChange::Brand { brand } => lines.push(fact("Brand", quoted_or_removed(brand))),
+            LoginChange::Brand { brand } => {
+                lines.push(fact(tr!("Brand"), quoted_or_removed(brand)));
+            }
             LoginChange::CardNumber { last_four: Some(last_four) } => {
-                lines.push(fact("Number", format!("ending {last_four}")));
+                lines.push(fact(tr!("Number"), tr!("ending {last_four}", last_four = last_four)));
             }
             LoginChange::CardNumber { last_four: None } => {
-                lines.push(fact("Number", "removed".into()));
+                lines.push(fact(tr!("Number"), tr!("removed").into()));
             }
             LoginChange::Expiry { expiry } => {
-                lines.push(fact("Expires", expiry.clone().unwrap_or_else(|| "removed".into())));
+                lines.push(fact(
+                    tr!("Expires"),
+                    expiry.clone().unwrap_or_else(|| tr!("removed").into()),
+                ));
             }
             LoginChange::PersonName { name } => {
-                lines.push(fact("Person", quoted_or_removed(name)));
+                lines.push(fact(tr!("Person"), quoted_or_removed(name)));
             }
-            LoginChange::Email { email } => lines.push(fact("Email", quoted_or_removed(email))),
+            LoginChange::Email { email } => {
+                lines.push(fact(tr!("Email"), quoted_or_removed(email)));
+            }
         }
     }
     let hidden = lines.len().saturating_sub(MAX_CHANGE_LINES);
     lines.truncate(MAX_CHANGE_LINES);
     if hidden > 0 {
-        lines.push(fact("", format!("and {hidden} more")));
+        lines.push(fact("", tr!("and {hidden} more", hidden = hidden)));
     }
     if !named.is_empty() {
-        lines.push(fact("Also", named.join(", ")));
+        lines.push(fact(tr!("Also"), named.join(", ")));
     }
     kinds.extend(lines);
     kinds
@@ -586,7 +770,7 @@ fn quoted(text: &str) -> String {
 
 /// `text` quoted, or `removed` for a value a change takes away.
 fn quoted_or_removed(text: &Option<String>) -> String {
-    text.as_deref().map_or_else(|| "removed".into(), quoted)
+    text.as_deref().map_or_else(|| tr!("removed").into(), quoted)
 }
 
 /// `text` cut to `max` characters by replacing its middle with an ellipsis: both the host
@@ -605,30 +789,38 @@ fn elide_middle(text: &str, max: usize) -> String {
 }
 
 fn reloaded_key_fact(key: &KeyPolicyChanges) -> Fact {
-    let place = match key.source {
-        KeySource::File => "key file",
-        KeySource::Vault => "vault",
+    let name = &key.name;
+    let value = match (&key.source, key.added) {
+        (KeySource::File, true) => {
+            tr!("{name} \u{b7} key file \u{b7} new, compared with the defaults", name = name)
+        }
+        (KeySource::File, false) => tr!("{name} \u{b7} key file", name = name),
+        (KeySource::Vault, true) => {
+            tr!("{name} \u{b7} vault \u{b7} new, compared with the defaults", name = name)
+        }
+        (KeySource::Vault, false) => tr!("{name} \u{b7} vault", name = name),
     };
-    let value = if key.added {
-        format!("{} \u{b7} {place} \u{b7} new, compared with the defaults", key.name)
-    } else {
-        format!("{} \u{b7} {place}", key.name)
-    };
-    Fact { label: "Key", value, caution: false }
+    Fact { label: tr!("Key"), value, caution: false }
 }
 
 /// One setting of a policy edit: what it was and what it becomes, in words. A loosening
 /// change is marked.
 fn policy_change_fact(change: &PolicyChange) -> Fact {
-    let label = setting_label(&change.setting);
+    let known_label = setting_label(&change.setting);
     let value = format!(
         "{} \u{2192} {}",
         policy_value_words(&change.setting, &change.from),
         policy_value_words(&change.setting, &change.to)
     );
-    // A setting the dialog does not know is named, so the line is never a bare value.
-    let value = if label == "Setting" { format!("{}: {value}", change.setting) } else { value };
-    Fact { label, value, caution: change.loosens }
+    match known_label {
+        Some(label) => Fact { label, value, caution: change.loosens },
+        // A setting the dialog does not know is named, so the line is never a bare value.
+        None => Fact {
+            label: tr!("Setting"),
+            value: format!("{}: {value}", change.setting),
+            caution: change.loosens,
+        },
+    }
 }
 
 /// What a new SSH key is: its type, its fingerprint, then its policy in words, a line per
@@ -640,38 +832,53 @@ fn ssh_key_facts(
 ) -> Vec<Fact> {
     let fact = |label, value| Fact { label, value, caution: false };
     let mut facts = vec![
-        fact("Type", algorithm.to_owned()),
+        fact(tr!("Type"), algorithm.to_owned()),
         fact(
-            "Fingerprint",
-            fingerprint.map_or_else(|| "made when you save".to_owned(), str::to_owned),
+            tr!("Fingerprint"),
+            fingerprint.map_or_else(|| tr!("made when you save").into(), str::to_owned),
         ),
     ];
     for setting in policy {
-        let label = setting_label(&setting.setting);
         let words = policy_value_words(&setting.setting, &setting.value);
-        let value =
-            if label == "Setting" { format!("{}: {words}", setting.setting) } else { words };
-        facts.push(Fact { label, value, caution: setting.caution });
+        facts.push(match setting_label(&setting.setting) {
+            Some(label) => Fact { label, value: words, caution: setting.caution },
+            None => Fact {
+                label: tr!("Setting"),
+                value: format!("{}: {words}", setting.setting),
+                caution: setting.caution,
+            },
+        });
     }
     facts
 }
 
-/// The label of a policy setting's line.
-fn setting_label(setting: &str) -> &'static str {
-    match setting {
-        "gate" => "Approval",
-        "retain" => "Kept for",
-        "max_retain" => "At most",
-        "relock_on" => "Locks on",
-        "origins" => "Answers",
-        "prompt" => "Dialog",
-        "burst" => "Burst",
-        "agent.burst" => "Burst lasts",
-        "vault.cli_gate" => "Vault reads",
-        "vault.lock_after" => "Vault idle",
-        "vault.relock_on" => "Vault locks",
-        "vault.clipboard_clear" => "Clipboard",
-        _ => "Setting",
+/// The label of a policy setting's line; `None` for a setting the dialog does not know.
+fn setting_label(setting: &str) -> Option<&'static str> {
+    Some(match setting {
+        "gate" => tr!("Approval"),
+        "retain" => tr!("Kept for"),
+        "max_retain" => tr!("At most"),
+        "relock_on" => tr!("Locks on"),
+        "origins" => tr!("Answers"),
+        "prompt" => tr!("Dialog"),
+        "burst" => tr!("Burst"),
+        "agent.burst" => tr!("Burst lasts"),
+        "vault.cli_gate" => tr!("Vault reads"),
+        "vault.lock_after" => tr!("Vault idle"),
+        "vault.relock_on" => tr!("Vault locks"),
+        "vault.clipboard_clear" => tr!("Clipboard"),
+        _ => return None,
+    })
+}
+
+/// A session event that locks the vault or the key, in words. An event this version does
+/// not know is shown as it came, with its dashes taken out.
+fn relock_event_words(event: &str) -> String {
+    match event {
+        "screen-lock" => tr!("screen lock").into(),
+        "suspend" => tr!("suspend").into(),
+        "logout" => tr!("logout").into(),
+        other => other.replace('-', " "),
     }
 }
 
@@ -688,53 +895,61 @@ fn policy_value_words(setting: &str, value: &str) -> String {
             .collect()
     };
     match (setting, value) {
-        ("gate" | "vault.cli_gate", "none") => "no approval".into(),
-        ("gate" | "vault.cli_gate", "confirm") => "one click per use".into(),
-        ("gate", "passphrase") => "passphrase every use".into(),
-        ("gate" | "vault.cli_gate", "master") => "master password every use".into(),
-        ("retain" | "max_retain", "never") => "not kept unlocked".into(),
-        ("retain" | "max_retain", "session") => "until logout".into(),
-        ("vault.lock_after", "never") => "never locks".into(),
+        ("gate" | "vault.cli_gate", "none") => tr!("no approval").into(),
+        ("gate" | "vault.cli_gate", "confirm") => tr!("one click per use").into(),
+        ("gate", "passphrase") => tr!("passphrase every use").into(),
+        ("gate" | "vault.cli_gate", "master") => tr!("master password every use").into(),
+        ("retain" | "max_retain", "never") => tr!("not kept unlocked").into(),
+        ("retain" | "max_retain", "session") => tr!("until logout").into(),
+        ("vault.lock_after", "never") => tr!("never locks").into(),
         (
             "retain" | "max_retain" | "agent.burst" | "vault.lock_after" | "vault.clipboard_clear",
             duration,
         ) => retention_label(duration),
         ("relock_on" | "vault.relock_on", events) => {
             let events = list(events);
-            if events.is_empty() { "nothing".into() } else { events.join(", ").replace('-', " ") }
+            if events.is_empty() {
+                tr!("nothing").into()
+            } else {
+                events.iter().map(|event| relock_event_words(event)).collect::<Vec<_>>().join(", ")
+            }
         }
         ("origins", origins) => list(origins)
             .iter()
             .map(|origin| match origin.as_str() {
-                "local" => "this computer".to_owned(),
+                "local" => tr!("this computer").to_owned(),
                 "wsl" => "WSL".to_owned(),
-                "container" => "containers".to_owned(),
-                "unknown" => "clients that do not say".to_owned(),
-                other => other
-                    .strip_prefix("forwarded:")
-                    .map_or_else(|| other.to_owned(), |host| format!("forwarded from {host}")),
+                "container" => tr!("containers").to_owned(),
+                "unknown" => tr!("clients that do not say").to_owned(),
+                other => other.strip_prefix("forwarded:").map_or_else(
+                    || other.to_owned(),
+                    |host| tr!("forwarded from {host}", host = host),
+                ),
             })
             .collect::<Vec<_>>()
             .join(", "),
-        ("prompt", "gui-only") => "dialog only".into(),
-        ("prompt", "any") => "dialog or terminal".into(),
-        ("burst", "true") => "offered".into(),
-        ("burst", "false") => "not offered".into(),
+        ("prompt", "gui-only") => tr!("dialog only").into(),
+        ("prompt", "any") => tr!("dialog or terminal").into(),
+        ("burst", "true") => tr!("offered").into(),
+        ("burst", "false") => tr!("not offered").into(),
         (_, other) => other.to_owned(),
     }
 }
 
 fn subject_line(subject: &Subject) -> String {
     match subject {
-        Subject::SshKey { name, algorithm, source, .. } => {
-            let place = match source {
-                KeySource::File => "key file",
-                KeySource::Vault => "vault",
-            };
-            format!("{name} \u{b7} {algorithm} \u{b7} {place}")
+        Subject::SshKey { name, algorithm, source, .. } => match source {
+            KeySource::File => {
+                tr!("{name} \u{b7} {algorithm} \u{b7} key file", name = name, algorithm = algorithm)
+            }
+            KeySource::Vault => {
+                tr!("{name} \u{b7} {algorithm} \u{b7} vault", name = name, algorithm = algorithm)
+            }
+        },
+        Subject::VaultField { item, field } => {
+            format!("{item} \u{b7} {}", field_words(field).bare)
         }
-        Subject::VaultField { item, field } => format!("{item} \u{b7} {field}"),
-        Subject::VaultItem { item } => format!("{item} \u{b7} vault"),
+        Subject::VaultItem { item } => tr!("{item} \u{b7} vault", item = item),
         Subject::Vault { account, server } => format!("{account} \u{b7} {server}"),
         Subject::Configuration { path } => path.clone(),
     }
@@ -742,25 +957,29 @@ fn subject_line(subject: &Subject) -> String {
 
 fn origin_fact(origin: &Origin) -> Fact {
     let (value, caution) = match origin {
-        Origin::Local => ("This computer".to_owned(), false),
+        Origin::Local => (tr!("This computer").to_owned(), false),
         Origin::Wsl { distribution: Some(distribution) } => {
             (format!("WSL \u{b7} {distribution}"), false)
         }
         Origin::Wsl { distribution: None } => ("WSL".to_owned(), false),
         Origin::Container { container, namespace } => (container_text(container, namespace), true),
         Origin::Forwarded { host, host_key_fingerprint, through } => {
-            let host = host
-                .as_deref()
-                .map_or_else(|| format!("Unknown host {host_key_fingerprint}"), ToOwned::to_owned);
+            let host = host.as_deref().map_or_else(
+                || tr!("Unknown host {fingerprint}", fingerprint = host_key_fingerprint),
+                ToOwned::to_owned,
+            );
             if through.is_empty() {
                 (host, true)
             } else {
-                (format!("{host}, through {}", through.join(" \u{203a} ")), true)
+                (
+                    tr!("{host}, through {chain}", host = host, chain = through.join(" \u{203a} ")),
+                    true,
+                )
             }
         }
-        Origin::Unknown => ("Unknown".to_owned(), true),
+        Origin::Unknown => (tr!("Unknown").to_owned(), true),
     };
-    Fact { label: "From", value, caution }
+    Fact { label: tr!("From"), value, caution }
 }
 
 /// What the dialog says of the container a request came from: its name and the namespace
@@ -769,10 +988,14 @@ fn origin_fact(origin: &Origin) -> Fact {
 fn container_text(container: &Option<String>, namespace: &Option<String>) -> String {
     match (container, namespace) {
         (Some(container), Some(namespace)) => {
-            format!("Container \u{b7} {container} \u{b7} {namespace}")
+            tr!(
+                "Container \u{b7} {container} \u{b7} {namespace}",
+                container = container,
+                namespace = namespace
+            )
         }
-        (Some(only), None) | (None, Some(only)) => format!("Container \u{b7} {only}"),
-        (None, None) => "Container \u{b7} namespaces unreadable".to_owned(),
+        (Some(only), None) | (None, Some(only)) => tr!("Container \u{b7} {only}", only = only),
+        (None, None) => tr!("Container \u{b7} namespaces unreadable").to_owned(),
     }
 }
 
@@ -794,7 +1017,7 @@ pub(crate) fn program_name(name: &str) -> &str {
 
 fn process_fact(process: &Process, origin: &Origin) -> Fact {
     let requester = program_name(&process.name);
-    let mut value = format!("{requester} (pid {})", process.pid);
+    let mut value = tr!("{requester} (pid {pid})", requester = requester, pid = process.pid);
     // A shell that starts itself again adds nothing to the picture.
     let mut chain: Vec<&str> = process.ancestors.iter().map(|name| program_name(name)).collect();
     chain.dedup();
@@ -810,13 +1033,19 @@ fn process_fact(process: &Process, origin: &Origin) -> Fact {
     }
     // For a forwarded request the process on this machine is only the ssh client that
     // carries it; the program that asked runs on the other host.
-    let label = if matches!(origin, Origin::Forwarded { .. }) { "Carried by" } else { "Asked by" };
+    let label = if matches!(origin, Origin::Forwarded { .. }) {
+        tr!("Carried by")
+    } else {
+        tr!("Asked by")
+    };
     Fact { label, value, caution: false }
 }
 
 /// The label of the folder line. It says where the process works, as the process reports it,
 /// and not "repository" or "project": nothing here checks that the folder is either.
-const FOLDER_LABEL: &str = "Working in";
+fn folder_label() -> &'static str {
+    tr!("Working in")
+}
 
 /// The most columns of the folder line, where a narrow character takes one and a wide one
 /// (CJK, fullwidth, emoji) two. A typical path under `~` fits one line of the dialog's
@@ -863,7 +1092,7 @@ fn folder_fact(process: &Process, origin: &Origin, home: Option<&str>) -> Option
             format!(" ({})", elide_middle(&name, MAX_FOLDER_DISTRIBUTION_CHARS))
         });
     Some(Fact {
-        label: FOLDER_LABEL,
+        label: folder_label(),
         value: folder_line(&shown, separator, &suffix),
         caution: false,
     })
@@ -873,10 +1102,14 @@ fn folder_fact(process: &Process, origin: &Origin, home: Option<&str>) -> Option
 /// like the folder line, with the end of the certificate's life always on it.
 const MAX_CERTIFICATE_COLUMNS: usize = 56;
 
-const CERTIFICATE_LABEL: &str = "Certificate";
+fn certificate_label() -> &'static str {
+    tr!("Certificate")
+}
 
 /// Says who set up a certificate that is not the one chaveiro serves for the key.
-const CERTIFICATE_SOURCE_LABEL: &str = "Set up by";
+fn certificate_source_label() -> &'static str {
+    tr!("Set up by")
+}
 
 fn unix_now() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |elapsed| elapsed.as_secs())
@@ -897,13 +1130,13 @@ fn certificate_fact(certificate: &LoginCertificate, now: u64, offsets: &dyn UtcO
         .filter(|principal| !principal.is_empty())
         .collect();
     let principals =
-        if principals.is_empty() { "any user".to_owned() } else { principals.join(", ") };
+        if principals.is_empty() { tr!("any user").to_owned() } else { principals.join(", ") };
     let until = match certificate.valid_before {
-        Some(end) => format!("until {}", clock_words(end, now, offsets)),
-        None => "no expiry".to_owned(),
+        Some(end) => tr!("until {moment}", moment = clock_words(end, now, offsets)),
+        None => tr!("no expiry").to_owned(),
     };
     Fact {
-        label: CERTIFICATE_LABEL,
+        label: certificate_label(),
         value: certificate_line(&key_id, &principals, &until),
         // A certificate the client brought is whatever the client says it is.
         caution: certificate.client_presented,
@@ -1086,34 +1319,74 @@ pub(crate) fn elide_keeping_end(text: &str, max: usize) -> String {
 
 fn warning(origin: &Origin, action: &Action, unrecognized: bool, loosening: bool) -> String {
     let about_origin = match origin {
-        Origin::Forwarded { .. } => Some(FORWARDED_WARNING),
-        Origin::Unknown => Some(UNKNOWN_ORIGIN_WARNING),
-        Origin::Container { .. } => Some(CONTAINER_WARNING),
+        Origin::Forwarded { .. } => Some(forwarded_warning()),
+        Origin::Unknown => Some(unknown_origin_warning()),
+        Origin::Container { .. } => Some(container_warning()),
         Origin::Local | Origin::Wsl { .. } => None,
     };
     let about_action = if unrecognized {
-        Some(UNRECOGNIZED_WARNING)
+        Some(unrecognized_warning())
     } else if matches!(action, Action::ReloadConfiguration { .. }) {
-        Some(RELOAD_WARNING)
+        Some(reload_warning())
     } else if let Action::EnableQuickUnlock { max_age_seconds, password_after_restart } = action {
-        // What the user gives up, in the words the command line and the window use too.
-        let lines = chaveiro_core::quick_unlock::warning(
-            Duration::from_secs(*max_age_seconds),
-            !*password_after_restart,
-        );
-        return lines
+        // What the user gives up. The English is the text the command line and the window
+        // show too (`chaveiro_core::quick_unlock::warning`); here it is worded from the
+        // same facts, so the dialog can say it in its own language.
+        return quick_unlock_warning(*max_age_seconds, *password_after_restart)
             .into_iter()
             .chain(about_origin.map(str::to_owned))
             .collect::<Vec<_>>()
             .join(" ");
     } else if matches!(action, Action::SaveSshKey { .. }) {
-        loosening.then_some(LOOSE_NEW_KEY_WARNING)
+        loosening.then_some(loose_new_key_warning())
     } else if matches!(action, Action::RestoreSshKey { .. }) {
-        loosening.then_some(LOOSE_RESTORED_KEY_WARNING)
+        loosening.then_some(loose_restored_key_warning())
     } else {
-        loosening.then_some(LOOSENING_WARNING)
+        loosening.then_some(loosening_warning())
     };
     about_action.into_iter().chain(about_origin).collect::<Vec<_>>().join(" ")
+}
+
+/// The three sentences the dialog shows before quick unlock is turned on. `after_restart`
+/// is `quick_unlock_after_restart`: when it is off, the last sentence adds that a restart
+/// needs the password first.
+fn quick_unlock_warning(max_age_seconds: u64, password_after_restart: bool) -> [String; 3] {
+    let age = quick_unlock_age(max_age_seconds);
+    [
+        tr!("Your Windows PIN also unlocks the vault.").to_owned(),
+        tr!(
+            "Any program you run can ask Windows Hello for the key; a face needs no click. Approve only while chaveiro's banner shows."
+        )
+        .to_owned(),
+        // `password_after_restart` is the opposite of `quick_unlock_after_restart`.
+        if password_after_restart {
+            tr!(
+                "It turns off after {age} and at logout until turned on again, and a restart needs the password first.",
+                age = age
+            )
+        } else {
+            tr!("It turns off after {age} and at logout until turned on again.", age = age)
+        },
+    ]
+}
+
+/// How long quick unlock lasts, in words: `14 days`, `1 day`, `12 hours`, `90 minutes`.
+/// Rounded down to the largest unit that fits at least once.
+fn quick_unlock_age(max_age_seconds: u64) -> String {
+    match max_age_seconds {
+        86_400.. => {
+            let days = max_age_seconds / 86_400;
+            trn!("{amount} day", "{amount} days", days, amount = days)
+        }
+        3600.. => {
+            let hours = max_age_seconds / 3600;
+            trn!("{amount} hour", "{amount} hours", hours, amount = hours)
+        }
+        _ => {
+            let minutes = max_age_seconds / 60;
+            trn!("{amount} minute", "{amount} minutes", minutes, amount = minutes)
+        }
+    }
 }
 
 fn secret_label(request: &PromptRequest) -> Option<String> {
@@ -1124,24 +1397,26 @@ fn secret_label(request: &PromptRequest) -> Option<String> {
             | (
                 Subject::Configuration { .. },
                 Action::ReloadConfiguration { passphrase_of: Some(name), .. },
-            ) => format!("Passphrase for {name}"),
-            _ => "Passphrase".to_owned(),
+            ) => tr!("Passphrase for {name}", name = name),
+            _ => tr!("Passphrase").to_owned(),
         }),
         Ask::MasterPassword => Some(match &request.subject {
-            Subject::Vault { account, .. } => format!("Master password for {account}"),
+            Subject::Vault { account, .. } => {
+                tr!("Master password for {account}", account = account)
+            }
             Subject::SshKey { .. }
             | Subject::VaultField { .. }
             | Subject::VaultItem { .. }
-            | Subject::Configuration { .. } => "Master password".to_owned(),
+            | Subject::Configuration { .. } => tr!("Master password").to_owned(),
         }),
         Ask::Code => Some(match &request.code_source {
-            Some(CodeSource::Authenticator) => "Code from your authenticator app".to_owned(),
+            Some(CodeSource::Authenticator) => tr!("Code from your authenticator app").to_owned(),
             Some(CodeSource::Email { address: Some(address) }) => {
-                format!("Code sent to {address}")
+                tr!("Code sent to {address}", address = address)
             }
-            Some(CodeSource::Email { address: None }) => "Code sent to your email".to_owned(),
-            Some(CodeSource::NewDevice) => "Code from the email about a new device".to_owned(),
-            None => "Code".to_owned(),
+            Some(CodeSource::Email { address: None }) => tr!("Code sent to your email").to_owned(),
+            Some(CodeSource::NewDevice) => tr!("Code from the email about a new device").to_owned(),
+            None => tr!("Code").to_owned(),
         }),
     }
 }
@@ -1164,8 +1439,8 @@ fn retention_options(request: &PromptRequest) -> (Vec<RetentionOption>, usize) {
 #[must_use]
 pub fn retention_label(value: &str) -> String {
     match value {
-        "never" => return "Just once".to_owned(),
-        "session" => return "Until locked".to_owned(),
+        "never" => return tr!("Just once").to_owned(),
+        "session" => return tr!("Until locked").to_owned(),
         _ => {}
     }
     let digits = value.trim_end_matches(|unit: char| unit.is_ascii_alphabetic());
@@ -1178,12 +1453,11 @@ pub fn retention_label(value: &str) -> String {
 
 /// `amount` of `unit` (`s`, `m`, `h` or `d`) as short text: `30 s`, `15 min`, `1 hour`.
 fn human_span(amount: u64, unit: &str) -> String {
-    let plural = if amount == 1 { "" } else { "s" };
     match unit {
-        "s" => format!("{amount} s"),
-        "m" => format!("{amount} min"),
-        "h" => format!("{amount} hour{plural}"),
-        _ => format!("{amount} day{plural}"),
+        "s" => tr!("{amount} s", amount = amount),
+        "m" => tr!("{amount} min", amount = amount),
+        "h" => trn!("{amount} hour", "{amount} hours", amount, amount = amount),
+        _ => trn!("{amount} day", "{amount} days", amount, amount = amount),
     }
 }
 
@@ -1193,7 +1467,7 @@ fn human_span(amount: u64, unit: &str) -> String {
 #[must_use]
 pub fn deny_label(word: &str, remaining_seconds: u64) -> String {
     if remaining_seconds <= COUNTDOWN_SECONDS {
-        format!("{word} \u{b7} {remaining_seconds} s")
+        tr!("{word} \u{b7} {seconds} s", word = word, seconds = remaining_seconds)
     } else {
         word.to_owned()
     }
@@ -1354,7 +1628,7 @@ mod tests {
         let view = describe(&request);
 
         assert_eq!(view.emblem, Emblem::Caution);
-        assert_eq!(view.warning, FORWARDED_WARNING);
+        assert_eq!(view.warning, forwarded_warning());
         assert_eq!(
             view.facts.first(),
             Some(&Fact {
@@ -1391,7 +1665,7 @@ mod tests {
         let view = describe(&request);
 
         assert_eq!(view.emblem, Emblem::Caution);
-        assert_eq!(view.warning, UNKNOWN_ORIGIN_WARNING);
+        assert_eq!(view.warning, unknown_origin_warning());
     }
 
     #[test]
@@ -1430,7 +1704,7 @@ mod tests {
             let from = view.facts.first().expect("expected the origin fact first | received: none");
             assert_eq!((from.label, from.value.as_str(), from.caution), ("From", shown, true));
             assert_eq!(view.emblem, Emblem::Caution, "(origin {shown})");
-            assert_eq!(view.warning, CONTAINER_WARNING, "(origin {shown})");
+            assert_eq!(view.warning, container_warning(), "(origin {shown})");
         }
     }
 
@@ -1446,7 +1720,7 @@ mod tests {
         let view = describe(&request);
 
         assert!(
-            view.facts.iter().all(|fact| fact.label != FOLDER_LABEL),
+            view.facts.iter().all(|fact| fact.label != folder_label()),
             "(facts): expected no folder line for a container | received: {:?}",
             view.facts
         );
@@ -1494,7 +1768,7 @@ mod tests {
 
         assert_eq!(view.headline, "Sign unrecognized data?");
         assert_eq!(view.emblem, Emblem::Caution);
-        assert_eq!(view.warning, UNRECOGNIZED_WARNING);
+        assert_eq!(view.warning, unrecognized_warning());
     }
 
     #[test]
@@ -1505,7 +1779,7 @@ mod tests {
 
         assert_eq!(
             describe(&request).warning,
-            format!("{UNRECOGNIZED_WARNING} {UNKNOWN_ORIGIN_WARNING}")
+            format!("{} {}", unrecognized_warning(), unknown_origin_warning())
         );
     }
 
@@ -1875,7 +2149,7 @@ mod tests {
         // Looser than the default: read before saving, so Enter denies.
         assert_eq!(view.emblem, Emblem::Caution);
         assert!(view.starts_on_deny());
-        assert_eq!(view.warning, LOOSE_NEW_KEY_WARNING);
+        assert_eq!(view.warning, loose_new_key_warning());
         let cautioned: Vec<&str> =
             view.facts.iter().filter(|fact| fact.caution).map(|fact| fact.label).collect();
         assert_eq!(cautioned, ["Approval", "Answers"]);
@@ -1967,7 +2241,7 @@ mod tests {
         // Regression: a gate-none key went back into service after one plain click.
         assert_eq!(view.emblem, Emblem::Caution);
         assert!(view.starts_on_deny());
-        assert_eq!(view.warning, LOOSE_RESTORED_KEY_WARNING);
+        assert_eq!(view.warning, loose_restored_key_warning());
         assert_eq!(
             change_lines(&view),
             [
@@ -1994,7 +2268,7 @@ mod tests {
         let mut request = vault_write_request(
             Ask::Confirm,
             Action::SaveItem {
-                kind: chaveiro_prompt_proto::ItemKind::Card,
+                kind: ItemKind::Card,
                 new: true,
                 changes: vec![
                     LoginChange::Brand { brand: Some("Visa".into()) },
@@ -2022,7 +2296,7 @@ mod tests {
     #[test]
     fn saving_an_identity_or_note_shows_its_kind_and_what_is_removed() {
         let identity = Action::SaveItem {
-            kind: chaveiro_prompt_proto::ItemKind::Identity,
+            kind: ItemKind::Identity,
             new: false,
             changes: vec![
                 LoginChange::PersonName { name: Some("Dr Ana Silva".into()) },
@@ -2046,11 +2320,7 @@ mod tests {
                 ("Also", "SSN"),
             ]
         );
-        let note = Action::SaveItem {
-            kind: chaveiro_prompt_proto::ItemKind::SecureNote,
-            new: true,
-            changes: Vec::new(),
-        };
+        let note = Action::SaveItem { kind: ItemKind::SecureNote, new: true, changes: Vec::new() };
         let mut request = vault_write_request(Ask::Confirm, note);
         request.subject = Subject::Configuration { path: "chaveiro.toml".into() };
         assert_eq!(describe(&request).headline, "Save the new secure note?");
@@ -2379,7 +2649,7 @@ mod tests {
         ));
 
         assert_eq!(view.emblem, Emblem::Caution);
-        assert_eq!(view.warning, LOOSENING_WARNING);
+        assert_eq!(view.warning, loosening_warning());
         let lines: Vec<(&str, &str, bool)> =
             view.facts.iter().map(|fact| (fact.label, fact.value.as_str(), fact.caution)).collect();
         assert_eq!(
@@ -2482,7 +2752,7 @@ mod tests {
         assert_eq!(view.headline, "Load a configuration that loosens several keys or settings?");
         assert_eq!(view.subject, "C:\\Users\\ana\\chaveiro\\config.toml");
         assert_eq!(view.emblem, Emblem::Caution);
-        assert_eq!(view.warning, RELOAD_WARNING);
+        assert_eq!(view.warning, reload_warning());
         let lines: Vec<(&str, &str, bool)> =
             view.facts.iter().map(|fact| (fact.label, fact.value.as_str(), fact.caution)).collect();
         assert_eq!(
@@ -2672,7 +2942,7 @@ mod tests {
         describe_for_home(request, home)
             .facts
             .into_iter()
-            .find(|fact| fact.label == FOLDER_LABEL)
+            .find(|fact| fact.label == folder_label())
             .map(|fact| fact.value)
     }
 
@@ -2694,7 +2964,7 @@ mod tests {
         // A hint changes neither the emblem, the warning nor where the keyboard starts.
         assert_eq!((view.emblem, view.warning.as_str()), (Emblem::Key, ""));
         assert!(!view.starts_on_deny());
-        assert!(!FOLDER_LABEL.to_lowercase().contains("repo"), "(label): it is not checked");
+        assert!(!folder_label().to_lowercase().contains("repo"), "(label): it is not checked");
     }
 
     #[test]
@@ -3222,6 +3492,262 @@ mod tests {
             view.facts.iter().all(|fact| fact.label != "Certificate"),
             "(facts of a login with no certificate): expected none labelled Certificate | received: {:?}",
             view.facts
+        );
+    }
+
+    /// Runs `work` with the language of the thread set to `language`.
+    fn speaking<R>(language: chaveiro_i18n::Language, work: impl FnOnce() -> R) -> R {
+        chaveiro_i18n::with_language(language, work)
+    }
+
+    #[test]
+    fn a_container_request_is_worded_in_portuguese_and_keeps_its_caution() {
+        use chaveiro_i18n::Language::BrazilianPortuguese;
+        let mut request = login_request();
+        for (container, namespace, shown) in [
+            (
+                Some("docker 3f2a9c1d4e5b"),
+                Some("user:[4026532456]"),
+                "Contêiner \u{b7} docker 3f2a9c1d4e5b \u{b7} user:[4026532456]",
+            ),
+            (Some("podman 0a1b2c3d4e5f"), None, "Contêiner \u{b7} podman 0a1b2c3d4e5f"),
+            (None, Some("pid:[4026532999]"), "Contêiner \u{b7} pid:[4026532999]"),
+            (None, None, "Contêiner \u{b7} namespaces ilegíveis"),
+        ] {
+            request.origin = Origin::Container {
+                container: container.map(Into::into),
+                namespace: namespace.map(Into::into),
+            };
+            let view = speaking(BrazilianPortuguese, || describe(&request));
+            let from = view.facts.first().expect("expected the origin fact first | received: none");
+            assert_eq!((from.label, from.value.as_str(), from.caution), ("Origem", shown, true));
+            assert_eq!(view.emblem, Emblem::Caution, "(origin {shown})");
+            // The warning keeps both halves of the English one: where it comes from, and the
+            // condition under which to allow it.
+            assert_eq!(
+                view.warning,
+                "Esta solicitação vem de dentro de um contêiner, não de um programa deste \
+                 computador. Permita somente se foi você quem a iniciou.",
+                "(origin {shown})"
+            );
+        }
+        let answers =
+            speaking(BrazilianPortuguese, || policy_value_words("origins", "[local, container]"));
+        assert_eq!(answers, "este computador, contêineres");
+    }
+
+    #[test]
+    fn a_span_is_counted_in_the_words_of_the_language() {
+        use chaveiro_i18n::Language::{BrazilianPortuguese, English};
+        let spans = [("30s", "30 s", "30 s"), ("15m", "15 min", "15 min")];
+        for (value, english, portuguese) in spans {
+            assert_eq!(speaking(English, || retention_label(value)), english, "(en {value})");
+            assert_eq!(
+                speaking(BrazilianPortuguese, || retention_label(value)),
+                portuguese,
+                "(pt-BR {value})"
+            );
+        }
+        let counted = [
+            ("1h", "1 hour", "1 hora"),
+            ("2h", "2 hours", "2 horas"),
+            ("1d", "1 day", "1 dia"),
+            ("14d", "14 days", "14 dias"),
+        ];
+        for (value, english, portuguese) in counted {
+            assert_eq!(speaking(English, || retention_label(value)), english, "(en {value})");
+            assert_eq!(
+                speaking(BrazilianPortuguese, || retention_label(value)),
+                portuguese,
+                "(pt-BR {value})"
+            );
+        }
+        assert_eq!(
+            speaking(BrazilianPortuguese, || retention_label("never")),
+            "Só desta vez",
+            "(pt-BR never)"
+        );
+    }
+
+    #[test]
+    fn the_quick_unlock_age_is_the_largest_whole_unit() {
+        use chaveiro_i18n::Language::{BrazilianPortuguese, English};
+        let ages = [
+            (86_400, "1 day", "1 dia"),
+            (1_209_600, "14 days", "14 dias"),
+            (43_200, "12 hours", "12 horas"),
+            (5_400, "1 hour", "1 hora"),
+            (3_600, "1 hour", "1 hora"),
+            (3_540, "59 minutes", "59 minutos"),
+            (60, "1 minute", "1 minuto"),
+        ];
+        for (seconds, english, portuguese) in ages {
+            assert_eq!(speaking(English, || quick_unlock_age(seconds)), english, "(en {seconds})");
+            assert_eq!(
+                speaking(BrazilianPortuguese, || quick_unlock_age(seconds)),
+                portuguese,
+                "(pt-BR {seconds})"
+            );
+        }
+    }
+
+    #[test]
+    fn the_quick_unlock_warning_keeps_every_consequence_in_both_languages() {
+        use chaveiro_i18n::Language::{BrazilianPortuguese, English};
+        let with_restart = speaking(BrazilianPortuguese, || quick_unlock_warning(1_209_600, true));
+        let without_restart =
+            speaking(BrazilianPortuguese, || quick_unlock_warning(1_209_600, false));
+        // The first two sentences do not depend on the restart; the third says it only when
+        // the password comes first after one.
+        assert_eq!(with_restart[..2], without_restart[..2], "(pt-BR, first sentences)");
+        assert!(
+            with_restart[2].contains("14 dias") && with_restart[2].contains("reiniciar"),
+            "(pt-BR, password after a restart): expected the age and the restart | received: {:?}",
+            with_restart[2]
+        );
+        assert!(
+            without_restart[2].contains("14 dias") && !without_restart[2].contains("reiniciar"),
+            "(pt-BR, no password after a restart): expected the age and no restart | received: {:?}",
+            without_restart[2]
+        );
+        // The English is the text the command line and the window show too.
+        for password_after_restart in [true, false] {
+            let dialog =
+                speaking(English, || quick_unlock_warning(1_209_600, password_after_restart));
+            let shared = chaveiro_core::quick_unlock::warning(
+                Duration::from_secs(1_209_600),
+                !password_after_restart,
+            );
+            assert_eq!(dialog, shared, "(en, password after restart {password_after_restart})");
+        }
+    }
+
+    #[test]
+    fn every_kind_of_save_has_its_own_headline_in_both_languages() {
+        use chaveiro_i18n::Language::{BrazilianPortuguese, English};
+        let item = Subject::VaultItem { item: "Visa".into() };
+        let none = Subject::Vault { account: "ana".into(), server: "vault.example.com".into() };
+        let kinds = [
+            (SavedKind::Login, "login", "login"),
+            (SavedKind::SecureNote, "secure note", "nota segura"),
+            (SavedKind::Card, "card", "cartão"),
+            (SavedKind::Identity, "identity", "identidade"),
+        ];
+        for (kind, english, portuguese) in kinds {
+            for new in [true, false] {
+                let said = |language, subject: &Subject| {
+                    speaking(language, || save_headline(kind, new, subject))
+                };
+                let (en_named, pt_named) = (said(English, &item), said(BrazilianPortuguese, &item));
+                let (en_bare, pt_bare) = (said(English, &none), said(BrazilianPortuguese, &none));
+                assert!(
+                    en_named.contains(english) && en_named.contains("\u{201c}Visa\u{201d}"),
+                    "(en {kind:?}, new {new}): expected the kind and the name | received: {en_named:?}"
+                );
+                assert!(
+                    pt_named.contains(portuguese) && pt_named.contains("\u{201c}Visa\u{201d}"),
+                    "(pt-BR {kind:?}, new {new}): expected the kind and the name | received: {pt_named:?}"
+                );
+                assert!(
+                    en_bare.contains(english) && !en_bare.contains("Visa"),
+                    "(en {kind:?}, new {new}): expected the kind alone | received: {en_bare:?}"
+                );
+                assert!(
+                    pt_bare.contains(portuguese) && !pt_bare.contains("Visa"),
+                    "(pt-BR {kind:?}, new {new}): expected the kind alone | received: {pt_bare:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_vault_field_reads_with_and_without_its_article() {
+        use chaveiro_i18n::Language::{BrazilianPortuguese, English};
+        let cases = [
+            ("password", "password", "the password", "senha", "a senha"),
+            (
+                "card number",
+                "card number",
+                "the card number",
+                "número do cartão",
+                "o número do cartão",
+            ),
+            (
+                "field \u{201c}Region\u{201d}",
+                "field \u{201c}Region\u{201d}",
+                "the field \u{201c}Region\u{201d}",
+                "campo \u{201c}Region\u{201d}",
+                "o campo \u{201c}Region\u{201d}",
+            ),
+            (
+                "something new",
+                "something new",
+                "the something new",
+                "something new",
+                "o something new",
+            ),
+        ];
+        for (field, english_bare, english_article, portuguese_bare, portuguese_article) in cases {
+            let english = speaking(English, || field_words(field));
+            let portuguese = speaking(BrazilianPortuguese, || field_words(field));
+            assert_eq!(
+                (english.bare, english.with_article),
+                (english_bare.to_owned(), english_article.to_owned()),
+                "(en {field:?})"
+            );
+            assert_eq!(
+                (portuguese.bare, portuguese.with_article),
+                (portuguese_bare.to_owned(), portuguese_article.to_owned()),
+                "(pt-BR {field:?})"
+            );
+        }
+    }
+
+    #[test]
+    fn a_setting_the_dialog_does_not_know_has_no_label_of_its_own() {
+        assert_eq!(setting_label("gate"), Some("Approval"), "(known setting)");
+        assert_eq!(setting_label("vault.clipboard_clear"), Some("Clipboard"), "(known setting)");
+        assert_eq!(setting_label("mystery"), None, "(unknown setting)");
+        let sentence = |language| {
+            speaking(language, || {
+                ["screen-lock", "suspend", "logout", "tilt-the-laptop"]
+                    .map(relock_event_words)
+                    .join(", ")
+            })
+        };
+        assert_eq!(
+            sentence(chaveiro_i18n::Language::English),
+            "screen lock, suspend, logout, tilt the laptop"
+        );
+        assert_eq!(
+            sentence(chaveiro_i18n::Language::BrazilianPortuguese),
+            "bloqueio de tela, suspensão, saída da sessão, tilt the laptop"
+        );
+    }
+
+    #[test]
+    fn the_hold_hints_and_the_countdown_follow_the_language() {
+        use chaveiro_i18n::Language::{BrazilianPortuguese, English};
+        assert_eq!(
+            speaking(English, hold_hint),
+            "Held for a moment, so a stray key or click can\u{2019}t answer"
+        );
+        assert_ne!(speaking(BrazilianPortuguese, hold_hint), speaking(English, hold_hint));
+        assert_ne!(speaking(BrazilianPortuguese, key_hold_hint), speaking(English, key_hold_hint));
+        assert_eq!(speaking(BrazilianPortuguese, || deny_label("Negar", 9)), "Negar \u{b7} 9 s");
+        assert_eq!(speaking(BrazilianPortuguese, || deny_label("Negar", 100)), "Negar");
+    }
+
+    #[test]
+    fn the_keys_hint_names_the_buttons_in_the_language_of_the_dialog() {
+        use chaveiro_i18n::Language::BrazilianPortuguese;
+        let view = describe(&login_request());
+        let hint =
+            speaking(BrazilianPortuguese, || describe(&login_request()).keyboard_hint(false));
+        assert_eq!(view.decline_label, "Deny", "(English labels)");
+        assert!(
+            hint.contains("Enter para") && hint.contains("Esc para negar"),
+            "(pt-BR keys hint): expected the verbs of the buttons after para | received: {hint:?}"
         );
     }
 }

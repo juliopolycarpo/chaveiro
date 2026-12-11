@@ -301,3 +301,151 @@ fn a_new_key_starts_from_the_vault_default_and_sends_only_what_differs() {
     editor.hold(false);
     assert!(!editor.view().waiting);
 }
+
+/// Runs `work` with the window's text in Brazilian Portuguese.
+fn in_portuguese<T>(work: impl FnOnce() -> T) -> T {
+    chaveiro_i18n::with_language(chaveiro_i18n::Language::BrazilianPortuguese, work)
+}
+
+fn labels(choices: &[ChoiceView]) -> Vec<&str> {
+    choices.iter().map(|choice| choice.label.as_str()).collect()
+}
+
+#[test]
+fn the_choices_of_the_editor_are_in_portuguese() {
+    in_portuguese(|| {
+        let view = editor(&file_key()).view();
+        assert_eq!(labels(&view.gates), ["Sem aprovação", "Confirmar", "Frase secreta"]);
+        let explanations: Vec<&str> =
+            view.gates.iter().map(|gate| gate.explanation.as_str()).collect();
+        assert_eq!(
+            explanations,
+            [
+                "Qualquer programa permitido assina sem um diálogo.",
+                "Um clique no diálogo; a aprovação é mantida por um tempo.",
+                "A frase secreta da chave a cada uso; nada é mantido.",
+            ]
+        );
+        let kept = ["Nunca", "15 min", "1 hora", "8 horas", "Sessão", "Personalizado"];
+        assert_eq!(labels(&view.retain), kept);
+        assert_eq!(labels(&view.max_retain), kept);
+        assert_eq!(labels(&view.relock), ["Bloqueio de tela", "Suspensão", "Sair da sessão"]);
+        assert_eq!(view.gui_only.label, "Somente no diálogo, nunca em um terminal");
+        assert_eq!(view.burst.label, "Oferecer “permitir este processo” para uma rajada de usos");
+
+        let vault = editor(&vault_key()).view();
+        assert_eq!(vault.gates[2].label, "Senha mestra");
+        assert_eq!(
+            vault.gates[2].explanation,
+            "A senha mestra do cofre a cada uso; nada é mantido."
+        );
+    });
+}
+
+#[test]
+fn every_choice_of_the_editor_differs_from_its_english_in_portuguese() {
+    for key in [file_key(), vault_key()] {
+        let english = editor(&key).view();
+        let portuguese = in_portuguese(|| editor(&key).view());
+        let all = |view: &PolicyEditorView| -> Vec<String> {
+            [&view.gates, &view.retain, &view.max_retain, &view.relock]
+                .into_iter()
+                .flatten()
+                .map(|choice| format!("{}|{}", choice.label, choice.explanation))
+                .chain([view.gui_only.label.clone(), view.burst.label.clone()])
+                .collect()
+        };
+        for (en, pt) in all(&english).iter().zip(&all(&portuguese)) {
+            // Only the 15 minute preset is spelled alike in both languages.
+            if en != "15 min|" {
+                assert_ne!(en, pt, "({:?}): expected Portuguese wording", key.name);
+            }
+        }
+    }
+}
+
+#[test]
+fn the_summary_of_a_change_is_in_portuguese_and_still_marks_a_loosening() {
+    in_portuguese(|| {
+        let mut tightening = editor(&file_key());
+        tightening.apply(PolicyEdit::Retain(2));
+        assert_eq!(
+            tightening.view().summary,
+            [SummaryLine { text: "Mantida por: 8 horas → 1 hora".into(), loosens: false }]
+        );
+
+        let mut loosening = editor(&file_key());
+        loosening.apply(PolicyEdit::Gate(0));
+        let view = loosening.view();
+        assert_eq!(
+            view.summary,
+            [SummaryLine {
+                text: "Aprovação: um clique por uso → sem aprovação".into(),
+                loosens: true
+            }]
+        );
+        assert!(view.loosens);
+
+        let mut open = editor(&open_key());
+        open.apply(PolicyEdit::Gate(1));
+        open.apply(PolicyEdit::Burst(true));
+        let lines: Vec<String> = open.view().summary.into_iter().map(|line| line.text).collect();
+        assert_eq!(lines, ["Aprovação: sem aprovação → um clique por uso", "Rajada: false → true"]);
+    });
+}
+
+#[test]
+fn the_ceiling_and_what_goes_past_it_are_worded_in_portuguese() {
+    in_portuguese(|| {
+        let mut editor = editor(&vault_key());
+        assert_eq!(
+            editor.view().ceiling,
+            "O item do cofre permite no máximo: um clique por uso, mantida por 8 horas, de local. As escolhas mais permissivas ficam desativadas."
+        );
+        editor.apply(PolicyEdit::MaxRetain(RETENTION_PRESETS.len()));
+        editor.apply(PolicyEdit::MaxRetainText("12h".into()));
+        let problems = editor.view().problems;
+        assert!(
+            problems
+                .contains("esperado no máximo o que o item do cofre permite, 8h | recebido: 12h"),
+            "(max_retain 12h past 8h): expected the problem in Portuguese | received: {problems}"
+        );
+        assert!(!editor.view().can_save);
+
+        let mut origins = self::editor(&vault_key());
+        origins.apply(PolicyEdit::OriginText("wsl".into()));
+        assert_eq!(
+            origins.view().origin_problem,
+            "esperada uma origem que o item do cofre permite | recebido: \"wsl\""
+        );
+        let mut listed = self::editor(&file_key());
+        listed.apply(PolicyEdit::OriginText("local".into()));
+        assert_eq!(
+            listed.view().origin_problem,
+            "esperada uma origem nova | recebido: \"local\", já listada"
+        );
+    });
+}
+
+#[test]
+fn a_ceiling_that_keeps_nothing_or_the_session_reads_in_portuguese() {
+    in_portuguese(|| {
+        for (retain, kept) in
+            [("never", "nada mantido desbloqueado"), ("session", "mantida durante a sessão")]
+        {
+            let carried = SshKeyPolicy {
+                retain: retain.into(),
+                max_retain: retain.into(),
+                burst: false,
+                ..file_key().policy
+            };
+            let key = SshKey {
+                policy: carried.clone(),
+                policy_edit: Some(SshKeyPolicyEdit { ceiling: Some(carried), blocked: None }),
+                ..vault_key()
+            };
+            let ceiling = editor(&key).view().ceiling;
+            assert!(ceiling.contains(kept), "({retain}): expected {kept:?} | received: {ceiling}");
+        }
+    });
+}

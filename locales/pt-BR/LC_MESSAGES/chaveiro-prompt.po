@@ -1,0 +1,680 @@
+# Translation of chaveiro-prompt into pt-BR.
+# Review pending: the warnings of the approval dialog (the sentences that tell the
+# user what a request or a change gives up) await review by a native speaker.
+msgid ""
+msgstr ""
+"Project-Id-Version: chaveiro-prompt\n"
+"Language: pt-BR\n"
+"MIME-Version: 1.0\n"
+"Content-Type: text/plain; charset=UTF-8\n"
+"Content-Transfer-Encoding: 8bit\n"
+"Plural-Forms: nplurals=2; plural=(n > 1);\n"
+
+msgid "Cancel it to type the password"
+msgstr "Cancele e digite a senha"
+
+msgid "Cancel it to go back"
+msgstr "Cancele para voltar"
+
+msgid "turns on quick unlock"
+msgstr "ativa o desbloqueio rápido"
+
+msgid "unlocks the vault for an SSH login to {host}"
+msgstr "desbloqueia o cofre para login SSH em {host}"
+
+msgid "unlocks the vault for an SSH login"
+msgstr "desbloqueia o cofre para login SSH"
+
+msgid "unlocks the vault for git signing"
+msgstr "desbloqueia o cofre para assinatura Git"
+
+msgid "unlocks the vault for file signing"
+msgstr "desbloqueia o cofre para assinar arquivo"
+
+msgid "unlocks the vault for signing"
+msgstr "desbloqueia o cofre para assinar"
+
+msgid "unlocks the vault"
+msgstr "desbloqueia o cofre"
+
+msgid "forwarded from {host}"
+msgstr "encaminhado de {host}"
+
+msgid "forwarded from an unknown host"
+msgstr "encaminhado de um host desconhecido"
+
+msgid "Waiting for Windows Hello…"
+msgstr "Aguardando o Windows Hello…"
+
+msgid "Close the Windows Hello prompt (its Cancel button) to type the master password"
+msgstr "Feche a janela do Windows Hello (botão Cancelar) para digitar a senha mestra"
+
+msgid "Close the Windows Hello prompt (its Cancel button) to go back to the password"
+msgstr "Feche a janela do Windows Hello (botão Cancelar) para voltar à senha"
+
+msgid "Refused. Close the Windows Hello prompt to finish."
+msgstr "Recusado. Feche a janela do Windows Hello para concluir."
+
+msgid "Use Windows Hello"
+msgstr "Usar o Windows Hello"
+
+msgid "Scroll to the end of the list to enable {button}."
+msgstr "Role até o fim da lista para habilitar {button}."
+
+msgid "End shows the rest · Esc to {decline}"
+msgstr "End mostra o restante · Esc para {decline}"
+
+msgid "Enter or Esc to {decline}"
+msgstr "Enter ou Esc para {decline}"
+
+msgid "Enter to {approve} · Esc to {decline}"
+msgstr "Enter para {approve} · Esc para {decline}"
+
+msgid "Held for a moment, so a stray key or click can’t answer"
+msgstr "Bloqueado um instante contra clique ou tecla acidental"
+
+msgid "Keys held for a moment, so a stray key can’t answer"
+msgstr "Teclas bloqueadas um instante contra tecla acidental"
+
+msgid "This request comes from another machine through agent forwarding. Allow it only if you started it."
+msgstr "Esta solicitação vem de outra máquina por encaminhamento do agente. Permita somente se foi você quem a iniciou."
+
+msgid "The client did not say where this request comes from. It may come from another machine."
+msgstr "O cliente não informou de onde vem esta solicitação. Ela pode vir de outra máquina."
+
+msgid "This request comes from inside a container, not from a program on this computer. Allow it only if you started it."
+msgstr "Esta solicitação vem de dentro de um contêiner, não de um programa deste computador. Permita somente se foi você quem a iniciou."
+
+msgid "This is neither a login nor a file signature. Deny it unless you know what is asking."
+msgstr "Isto não é nem um login nem uma assinatura de arquivo. Negue, a menos que você saiba quem ou o que está pedindo."
+
+msgid "This change makes the key ask for less or answer more places. Save it only if you are changing this key's policy yourself, now."
+msgstr "Esta alteração faz a chave pedir menos aprovação ou responder em mais lugares. Salve somente se você mesmo estiver alterando a política desta chave, agora."
+
+msgid "Once restored, this key asks for less or answers more places than a vault key does by default. Restore it only if you are bringing it back yourself, now."
+msgstr "Depois de restaurada, esta chave pede menos aprovação ou responde em mais lugares do que uma chave do cofre por padrão. Restaure somente se você mesmo estiver trazendo-a de volta, agora."
+
+msgid "This key will ask for less or answer more places than a vault key does by default. Save it only if you are creating this key yourself, now."
+msgstr "Esta chave vai pedir menos aprovação ou responder em mais lugares do que uma chave do cofre por padrão. Salve somente se você mesmo estiver criando esta chave, agora."
+
+msgid "The configuration file was edited, and it makes these keys or settings ask for less or answer more places. Load it only if you edited it yourself, now. Cancel keeps the configuration in force."
+msgstr "O arquivo de configuração foi editado e faz estas chaves ou configurações pedirem menos aprovação ou responderem em mais lugares. Carregue somente se você mesmo o editou, agora. Cancelar mantém a configuração em vigor."
+
+msgid "Settings"
+msgstr "Ajustes"
+
+msgid "the agent and the vault"
+msgstr "o agente e o cofre"
+
+msgid "the client, not chaveiro"
+msgstr "o cliente, não o chaveiro"
+
+msgid "Server key"
+msgstr "Chave do servidor"
+
+msgid "Log in"
+msgstr "Entrar"
+
+msgid "Sign"
+msgstr "Assinar"
+
+msgid "Unlock"
+msgstr "Desbloquear"
+
+msgid "Reveal"
+msgstr "Revelar"
+
+msgid "Save"
+msgstr "Salvar"
+
+msgid "Load"
+msgstr "Carregar"
+
+msgid "Move to trash"
+msgstr "Mover para a lixeira"
+
+msgid "Restore"
+msgstr "Restaurar"
+
+msgid "Turn on"
+msgstr "Ativar"
+
+msgid "Allow {program} for {span}"
+msgstr "Permitir {program} por {span}"
+
+msgid "Allow for {span}"
+msgstr "Permitir por {span}"
+
+msgid "Windows Hello · allow {program} for {span}"
+msgstr "Windows Hello · permitir {program} por {span}"
+
+msgid "Windows Hello · allow for {span}"
+msgstr "Windows Hello · permitir por {span}"
+
+msgid "Log in to {host} as {user}?"
+msgstr "Entrar em {host} como {user}?"
+
+msgid "Log in to an unknown server as {user}?"
+msgstr "Entrar em um servidor desconhecido como {user}?"
+
+msgid "Sign a Git commit or tag?"
+msgstr "Assinar um commit ou uma tag do Git?"
+
+msgid "Sign a file?"
+msgstr "Assinar um arquivo?"
+
+msgid "Sign data for “{namespace}”?"
+msgstr "Assinar dados para “{namespace}”?"
+
+msgid "Sign unrecognized data?"
+msgstr "Assinar dados não reconhecidos?"
+
+msgid "Reveal the private key {name}?"
+msgstr "Revelar a chave privada {name}?"
+
+msgid "Reveal {field} of “{item}”?"
+msgstr "Revelar {field} de “{item}”?"
+
+msgid "Reveal “{item}”?"
+msgstr "Revelar “{item}”?"
+
+msgid "Reveal the vault?"
+msgstr "Revelar o cofre?"
+
+msgid "Unlock the key {name}?"
+msgstr "Desbloquear a chave {name}?"
+
+msgid "Unlock {item}?"
+msgstr "Desbloquear {item}?"
+
+msgid "Unlock the vault?"
+msgstr "Desbloquear o cofre?"
+
+msgid "Log in to {server}?"
+msgstr "Entrar em {server}?"
+
+msgid "Log in?"
+msgstr "Entrar?"
+
+msgid "Change the policy of {name}?"
+msgstr "Alterar a política de {name}?"
+
+msgid "Change a policy?"
+msgstr "Alterar uma política?"
+
+msgid "Restore “{item}” from the trash?"
+msgstr "Restaurar “{item}” da lixeira?"
+
+msgid "Restore an item from the trash?"
+msgstr "Restaurar um item da lixeira?"
+
+msgid "Restore the SSH key “{item}” from the trash and serve it again?"
+msgstr "Restaurar a chave SSH “{item}” da lixeira e voltar a fornecê-la?"
+
+msgid "Restore an SSH key from the trash and serve it again?"
+msgstr "Restaurar uma chave SSH da lixeira e voltar a fornecê-la?"
+
+msgid "Save the new SSH key “{item}”?"
+msgstr "Salvar a nova chave SSH “{item}”?"
+
+msgid "Save a new SSH key?"
+msgstr "Salvar uma nova chave SSH?"
+
+msgid "Move “{item}” to the trash?"
+msgstr "Mover “{item}” para a lixeira?"
+
+msgid "Move an item to the trash?"
+msgstr "Mover um item para a lixeira?"
+
+msgid "Load a configuration that loosens {key}?"
+msgstr "Carregar uma configuração que afrouxa {key}?"
+
+msgid "Load a configuration that loosens the agent's settings?"
+msgstr "Carregar uma configuração que afrouxa as configurações do agente?"
+
+msgid "Load a configuration that loosens several keys or settings?"
+msgstr "Carregar uma configuração que afrouxa várias chaves ou configurações?"
+
+msgid "Turn on quick unlock with Windows Hello?"
+msgstr "Ativar desbloqueio por Windows Hello?"
+
+msgid "Save the new login “{item}”?"
+msgstr "Salvar o novo login “{item}”?"
+
+msgid "Save the new login?"
+msgstr "Salvar o novo login?"
+
+msgid "Save the changes to login “{item}”?"
+msgstr "Salvar as alterações no login “{item}”?"
+
+msgid "Save the changes to login?"
+msgstr "Salvar as alterações no login?"
+
+msgid "Save the new secure note “{item}”?"
+msgstr "Salvar a nova nota segura “{item}”?"
+
+msgid "Save the new secure note?"
+msgstr "Salvar a nova nota segura?"
+
+msgid "Save the changes to secure note “{item}”?"
+msgstr "Salvar as alterações na nota segura “{item}”?"
+
+msgid "Save the changes to secure note?"
+msgstr "Salvar as alterações na nota segura?"
+
+msgid "Save the new card “{item}”?"
+msgstr "Salvar o novo cartão “{item}”?"
+
+msgid "Save the new card?"
+msgstr "Salvar o novo cartão?"
+
+msgid "Save the changes to card “{item}”?"
+msgstr "Salvar as alterações no cartão “{item}”?"
+
+msgid "Save the changes to card?"
+msgstr "Salvar as alterações no cartão?"
+
+msgid "Save the new identity “{item}”?"
+msgstr "Salvar a nova identidade “{item}”?"
+
+msgid "Save the new identity?"
+msgstr "Salvar a nova identidade?"
+
+msgid "Save the changes to identity “{item}”?"
+msgstr "Salvar as alterações na identidade “{item}”?"
+
+msgid "Save the changes to identity?"
+msgstr "Salvar as alterações na identidade?"
+
+msgid "user name"
+msgstr "nome de usuário"
+
+msgid "the user name"
+msgstr "o nome de usuário"
+
+msgid "URIs"
+msgstr "URIs"
+
+msgid "the URIs"
+msgstr "os URIs"
+
+msgid "password"
+msgstr "senha"
+
+msgid "the password"
+msgstr "a senha"
+
+msgid "TOTP code"
+msgstr "código TOTP"
+
+msgid "the TOTP code"
+msgstr "o código TOTP"
+
+msgid "card number"
+msgstr "número do cartão"
+
+msgid "the card number"
+msgstr "o número do cartão"
+
+msgid "card security code"
+msgstr "código de segurança do cartão"
+
+msgid "the card security code"
+msgstr "o código de segurança do cartão"
+
+msgid "social security number"
+msgstr "número do seguro social"
+
+msgid "the social security number"
+msgstr "o número do seguro social"
+
+msgid "passport number"
+msgstr "número do passaporte"
+
+msgid "the passport number"
+msgstr "o número do passaporte"
+
+msgid "licence number"
+msgstr "número da carteira de motorista"
+
+msgid "the licence number"
+msgstr "o número da carteira de motorista"
+
+msgid "account number"
+msgstr "número da conta"
+
+msgid "the account number"
+msgstr "o número da conta"
+
+msgid "PIN"
+msgstr "PIN"
+
+msgid "the PIN"
+msgstr "o PIN"
+
+msgid "public key"
+msgstr "chave pública"
+
+msgid "the public key"
+msgstr "a chave pública"
+
+msgid "fingerprint"
+msgstr "impressão digital"
+
+msgid "the fingerprint"
+msgstr "a impressão digital"
+
+msgid "notes"
+msgstr "notas"
+
+msgid "the notes"
+msgstr "as notas"
+
+msgid "field “{name}”"
+msgstr "campo “{name}”"
+
+msgid "the field “{name}”"
+msgstr "o campo “{name}”"
+
+msgid "the {field}"
+msgstr "o {field}"
+
+msgid "Cancel"
+msgstr "Cancelar"
+
+msgid "Deny"
+msgstr "Negar"
+
+msgid "Field"
+msgstr "Campo"
+
+msgid "Name"
+msgstr "Nome"
+
+msgid "User name"
+msgstr "Nome de usuário"
+
+msgid "removed"
+msgstr "removido"
+
+msgid "Add URI"
+msgstr "Adicionar URI"
+
+msgid "Remove URI"
+msgstr "Remover URI"
+
+msgid "Brand"
+msgstr "Bandeira"
+
+msgid "Number"
+msgstr "Número"
+
+msgid "ending {last_four}"
+msgstr "final {last_four}"
+
+msgid "Expires"
+msgstr "Validade"
+
+msgid "Person"
+msgstr "Pessoa"
+
+msgid "Email"
+msgstr "E-mail"
+
+msgid "and {hidden} more"
+msgstr "e mais {hidden}"
+
+msgid "Also"
+msgstr "Também"
+
+msgid "{name} · key file · new, compared with the defaults"
+msgstr "{name} · arquivo de chave · nova, em relação aos padrões"
+
+msgid "{name} · key file"
+msgstr "{name} · arquivo de chave"
+
+msgid "{name} · vault · new, compared with the defaults"
+msgstr "{name} · cofre · nova, em relação aos padrões"
+
+msgid "{name} · vault"
+msgstr "{name} · cofre"
+
+msgid "Key"
+msgstr "Chave"
+
+msgid "Setting"
+msgstr "Ajuste"
+
+msgid "Type"
+msgstr "Tipo"
+
+msgid "Fingerprint"
+msgstr "Impressão digital"
+
+msgid "made when you save"
+msgstr "gerada ao salvar"
+
+msgid "Approval"
+msgstr "Aprovação"
+
+msgid "Kept for"
+msgstr "Mantida por"
+
+msgid "At most"
+msgstr "No máximo"
+
+msgid "Locks on"
+msgstr "Bloqueia em"
+
+msgid "Answers"
+msgstr "Responde em"
+
+msgid "Dialog"
+msgstr "Diálogo"
+
+msgid "Burst"
+msgstr "Rajada"
+
+msgid "Burst lasts"
+msgstr "Duração da rajada"
+
+msgid "Vault reads"
+msgstr "Leituras do cofre"
+
+msgid "Vault idle"
+msgstr "Cofre ocioso"
+
+msgid "Vault locks"
+msgstr "Cofre bloqueia em"
+
+msgid "Clipboard"
+msgstr "Área de transferência"
+
+msgid "screen lock"
+msgstr "bloqueio de tela"
+
+msgid "suspend"
+msgstr "suspensão"
+
+msgid "logout"
+msgstr "saída da sessão"
+
+msgid "no approval"
+msgstr "sem aprovação"
+
+msgid "one click per use"
+msgstr "um clique por uso"
+
+msgid "passphrase every use"
+msgstr "frase secreta a cada uso"
+
+msgid "master password every use"
+msgstr "senha mestra a cada uso"
+
+msgid "not kept unlocked"
+msgstr "não mantida desbloqueada"
+
+msgid "until logout"
+msgstr "até sair da sessão"
+
+msgid "never locks"
+msgstr "nunca bloqueia"
+
+msgid "nothing"
+msgstr "nada"
+
+msgid "this computer"
+msgstr "este computador"
+
+msgid "containers"
+msgstr "contêineres"
+
+msgid "clients that do not say"
+msgstr "clientes que não informam"
+
+msgid "dialog only"
+msgstr "somente diálogo"
+
+msgid "dialog or terminal"
+msgstr "diálogo ou terminal"
+
+msgid "offered"
+msgstr "oferecida"
+
+msgid "not offered"
+msgstr "não oferecida"
+
+msgid "{name} · {algorithm} · key file"
+msgstr "{name} · {algorithm} · arquivo de chave"
+
+msgid "{name} · {algorithm} · vault"
+msgstr "{name} · {algorithm} · cofre"
+
+msgid "{item} · vault"
+msgstr "{item} · cofre"
+
+msgid "This computer"
+msgstr "Este computador"
+
+msgid "Unknown host {fingerprint}"
+msgstr "Host desconhecido {fingerprint}"
+
+msgid "{host}, through {chain}"
+msgstr "{host}, via {chain}"
+
+msgid "Unknown"
+msgstr "Desconhecida"
+
+msgid "From"
+msgstr "Origem"
+
+msgid "Container · {container} · {namespace}"
+msgstr "Contêiner · {container} · {namespace}"
+
+msgid "Container · {only}"
+msgstr "Contêiner · {only}"
+
+msgid "Container · namespaces unreadable"
+msgstr "Contêiner · namespaces ilegíveis"
+
+msgid "{requester} (pid {pid})"
+msgstr "{requester} (pid {pid})"
+
+msgid "Carried by"
+msgstr "Via"
+
+msgid "Asked by"
+msgstr "Pedida por"
+
+msgid "Working in"
+msgstr "Pasta atual"
+
+msgid "Certificate"
+msgstr "Certificado"
+
+msgid "Set up by"
+msgstr "Definido por"
+
+msgid "any user"
+msgstr "qualquer usuário"
+
+msgid "until {moment}"
+msgstr "até {moment}"
+
+msgid "no expiry"
+msgstr "sem validade"
+
+msgid "Your Windows PIN also unlocks the vault."
+msgstr "Seu PIN do Windows também desbloqueia o cofre."
+
+msgid "Any program you run can ask Windows Hello for the key; a face needs no click. Approve only while chaveiro's banner shows."
+msgstr "Qualquer programa que você execute pode pedir a chave ao Windows Hello; rosto dispensa clique. Aprove só enquanto a faixa do chaveiro aparecer."
+
+msgid "It turns off after {age} and at logout until turned on again, and a restart needs the password first."
+msgstr "Desativa-se após {age} e ao sair da sessão, até ser ativado de novo, e reiniciar exige a senha primeiro."
+
+msgid "It turns off after {age} and at logout until turned on again."
+msgstr "Desativa-se após {age} e ao sair da sessão, até ser ativado de novo."
+
+msgid "{amount} day"
+msgid_plural "{amount} days"
+msgstr[0] "{amount} dia"
+msgstr[1] "{amount} dias"
+
+msgid "{amount} hour"
+msgid_plural "{amount} hours"
+msgstr[0] "{amount} hora"
+msgstr[1] "{amount} horas"
+
+msgid "{amount} minute"
+msgid_plural "{amount} minutes"
+msgstr[0] "{amount} minuto"
+msgstr[1] "{amount} minutos"
+
+msgid "Passphrase for {name}"
+msgstr "Frase secreta de {name}"
+
+msgid "Passphrase"
+msgstr "Frase secreta"
+
+msgid "Master password for {account}"
+msgstr "Senha mestra de {account}"
+
+msgid "Master password"
+msgstr "Senha mestra"
+
+msgid "Code from your authenticator app"
+msgstr "Código do seu aplicativo autenticador"
+
+msgid "Code sent to {address}"
+msgstr "Código enviado para {address}"
+
+msgid "Code sent to your email"
+msgstr "Código enviado para o seu e-mail"
+
+msgid "Code from the email about a new device"
+msgstr "Código do e-mail sobre um novo dispositivo"
+
+msgid "Code"
+msgstr "Código"
+
+msgid "Just once"
+msgstr "Só desta vez"
+
+msgid "Until locked"
+msgstr "Até bloquear"
+
+msgid "{amount} s"
+msgstr "{amount} s"
+
+msgid "{amount} min"
+msgstr "{amount} min"
+
+msgid "{word} · {seconds} s"
+msgstr "{word} · {seconds} s"
+
+msgid "Allow"
+msgstr "Permitir"
+
+msgid "Keep unlocked"
+msgstr "Manter desbloqueada"

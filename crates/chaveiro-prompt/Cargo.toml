@@ -13,6 +13,7 @@ build = "build.rs"
 # The Windows Hello challenge and signature travel as base64.
 base64 = { workspace = true, features = ["alloc"] }
 chaveiro-core = { workspace = true }
+chaveiro-i18n = { workspace = true, features = ["system"] }
 chaveiro-peercred = { workspace = true }
 chaveiro-platform = { workspace = true }
 chaveiro-prompt-proto = { workspace = true }

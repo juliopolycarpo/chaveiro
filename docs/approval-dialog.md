@@ -226,6 +226,20 @@ chaveiro · Windows Hello unlocks the vault for git signing (ssh-keygen) · Canc
 Only the bundled dialog is sent the check: a prompter named by `agent.prompter` never sees
 it, and asks for the master password as before.
 
+## Language
+
+The dialog speaks English or Brazilian Portuguese. The agent tells it which with the
+`CHAVEIRO_LANGUAGE` environment variable, from the `language` of the
+[`[agent]` table](configuration.md#language) or, without one, from the system. Started by
+hand, the dialog follows `CHAVEIRO_LANGUAGE` when it is set and the system otherwise.
+
+Everything the dialog words itself is translated: the question, the buttons, the lines of
+the list, the warnings and the Windows Hello banner. The sentences that come from the agent
+stay in English: the description of what a vault edit changes in a custom field, the notice
+that quick unlock turned itself off, and the reason an answer was refused. The warnings
+that say what a request or a change gives up are translated carefully, but the Portuguese
+ones have not been reviewed by a native speaker yet.
+
 ## Trying it without an agent
 
 `chaveiro-prompt --request <file>` shows the dialog for a request read from a file and

@@ -38,11 +38,14 @@ component FactRow inherits HorizontalLayout {
 
     spacing: Theme.gap-wide;
 
+    // A label that does not fit the column wraps at its spaces, so it never runs under the
+    // value: a label in another language is longer than the English one.
     Text {
-        width: 76px;
+        width: 84px;
         text: root.fact.label;
         color: Theme.muted;
         font-size: Theme.secondary;
+        wrap: word-wrap;
     }
 
     Text {
@@ -266,8 +269,8 @@ export component PromptWindow inherits Window {
     in property <[string]> retention-choices;
     in-out property <int> retention-index;
 
-    in property <string> approve-label: "Allow";
-    in property <string> deny-label: "Deny";
+    in property <string> approve-label: @tr("Allow");
+    in property <string> deny-label: @tr("Deny");
     // Empty when the request offers no burst allowance.
     in property <string> burst-label;
     // The same button's text while it would start Windows Hello: the dialog offers it and
@@ -655,7 +658,13 @@ export component PromptWindow inherits Window {
                         background: Theme.caution-wash;
 
                         HorizontalLayout {
-                            padding: 12px;
+                            // Less above and below than at the sides: a warning in
+                            // Portuguese wraps to a line more than the English one, and the
+                            // 4 px give it back.
+                            padding-left: 12px;
+                            padding-right: 12px;
+                            padding-top: 10px;
+                            padding-bottom: 10px;
                             Text {
                                 text: root.warning;
                                 color: Theme.caution;
@@ -670,10 +679,12 @@ export component PromptWindow inherits Window {
                     // limit; the list then scrolls inside it.
                     list-box := Rectangle {
                         vertical-stretch: 1;
-                        // A few lines stay in view however short the window gets. Low enough
-                        // that the longest example still fits a small laptop screen without
-                        // the region above scrolling.
-                        min-height: min(facts-view.preferred-height, 80px);
+                        // A few lines stay in view however short the window gets: a short list
+                        // whole, a long one at least 64 px of it. Low enough that the longest
+                        // example still fits a small laptop screen without the region above
+                        // scrolling, in every language: a warning in Portuguese wraps to a
+                        // line more than the English one.
+                        min-height: facts-view.preferred-height <= 80px ? facts-view.preferred-height : 64px;
                         border-radius: Theme.radius;
                         background: Theme.raised;
                         border-width: list-scope.has-focus ? 2px : 1px;
@@ -813,7 +824,7 @@ export component PromptWindow inherits Window {
                 spacing: Theme.gap-tight + 2px;
 
                 Text {
-                    text: "Keep unlocked";
+                    text: @tr("Keep unlocked");
                     color: Theme.text;
                     font-size: Theme.secondary;
                     font-weight: 600;
@@ -822,7 +833,7 @@ export component PromptWindow inherits Window {
                 SegmentedChoice {
                     choices: root.retention-choices;
                     selected <=> root.retention-index;
-                    accessible-name: "Keep unlocked";
+                    accessible-name: @tr("Keep unlocked");
                 }
             }
 

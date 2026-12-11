@@ -9,6 +9,7 @@
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 
+use chaveiro_i18n::Language;
 use chaveiro_platform::hello::HelloError;
 use chaveiro_prompt::deadline;
 use chaveiro_prompt_proto::Decision;
@@ -20,6 +21,15 @@ use super::*;
 
 #[path = "banner_tests.rs"]
 mod banner_tests;
+
+/// A window with its Slint text in the language the test thread speaks. Slint picks a
+/// language of its own from the system when a window is created, so a test that does not say
+/// would read the language of the machine it runs on.
+fn new_window() -> Result<PromptWindow, slint::PlatformError> {
+    let window = PromptWindow::new()?;
+    chaveiro_prompt::select_slint_language();
+    Ok(window)
+}
 
 fn request_files() -> Vec<PathBuf> {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("requests");
@@ -84,7 +94,7 @@ fn render_view(
     opened_active: bool,
 ) -> Vec<String> {
     display.forget_windows();
-    let window = match PromptWindow::new() {
+    let window = match new_window() {
         Ok(window) => window,
         Err(error) => {
             return vec![format!("{place}: expected the window to open | received: {error}")];
@@ -143,8 +153,8 @@ fn render_view(
 fn controls_in_view(window: &PromptWindow, prompt_view: &PromptView, place: &str) -> Vec<String> {
     let mut failures = Vec::new();
     let states = [
-        ("during the hold", false, false, view::HOLD_HINT.to_owned(), false),
-        ("with only keys held", true, false, view::KEY_HOLD_HINT.to_owned(), false),
+        ("during the hold", false, false, view::hold_hint().to_owned(), false),
+        ("with only keys held", true, false, view::key_hold_hint().to_owned(), false),
         ("after the hold", true, true, prompt_view.keyboard_hint(false), false),
         ("after the hold, on the list", true, true, prompt_view.keyboard_hint(true), true),
     ];
@@ -207,7 +217,7 @@ fn open_armed_as(
     let place = format!("(request {name}, limit {height_limit} px)");
     let request = example_request(name)?;
     display.forget_windows();
-    let window = PromptWindow::new()
+    let window = new_window()
         .map_err(|error| format!("{place}: expected the window to open | received: {error}"))?;
     let prompt_view = view::describe(&request);
     dress(&window, &prompt_view, height_limit, opened_active);
@@ -316,16 +326,38 @@ fn reading_gate_at_floor(
     failures
 }
 
+/// The `@tr(...)` text of the window comes in the language of the process: the label a
+/// window starts with, before the dialog dresses it, is the catalog's.
+#[test]
+fn the_slint_text_follows_the_language_of_the_process() {
+    let display = HeadlessDisplay::install().unwrap_or_else(|error| panic!("{error}"));
+    for (language, expected) in
+        [(Language::English, "Deny"), (Language::BrazilianPortuguese, "Negar")]
+    {
+        let shown = chaveiro_i18n::with_language(language, || {
+            display.forget_windows();
+            let window = new_window().unwrap_or_else(|error| panic!("{error}"));
+            chaveiro_prompt::select_slint_language();
+            window.get_deny_label().to_string()
+        });
+        assert_eq!(shown, expected, "(deny label in {})", language.tag());
+    }
+}
+
 /// A long caution list whose box the region above the buttons hides at the floor, and a
 /// short one that fits its own box but is hidden the same way: neither may be approved
 /// before its end has been on screen.
 #[test]
 fn reading_gate_holds_at_the_smallest_height_limit() {
     let display = HeadlessDisplay::install().unwrap_or_else(|error| panic!("{error}"));
-    let failures: Vec<String> = [("reload-loosen.json", true), ("policy-loosen-short.json", false)]
-        .into_iter()
-        .flat_map(|(name, scrolls_in_box)| reading_gate_at_floor(&display, name, scrolls_in_box))
-        .collect();
+    let failures = in_each_language(|| {
+        [("reload-loosen.json", true), ("policy-loosen-short.json", false)]
+            .into_iter()
+            .flat_map(|(name, scrolls_in_box)| {
+                reading_gate_at_floor(&display, name, scrolls_in_box)
+            })
+            .collect()
+    });
     assert!(failures.is_empty(), "{} failures:\n{}", failures.len(), failures.join("\n"));
 }
 
@@ -338,13 +370,20 @@ fn reading_gate_holds_at_the_smallest_height_limit() {
 #[test]
 fn caution_dialogs_open_on_their_question_at_the_smallest_height_limit() {
     let display = HeadlessDisplay::install().unwrap_or_else(|error| panic!("{error}"));
+    let failures = in_each_language(|| caution_dialog_failures(&display));
+    assert!(failures.is_empty(), "{} failures:\n{}", failures.len(), failures.join("\n"));
+}
+
+/// What the caution dialogs get wrong at the smallest height limit, in the language of the
+/// thread.
+fn caution_dialog_failures(display: &HeadlessDisplay) -> Vec<String> {
     let limit = view::dialog_height_limit(Some(0.0));
     let mut failures = Vec::new();
     let mut checked = Vec::new();
     for file in request_files() {
         let name = file.file_name().unwrap_or_default().to_string_lossy().into_owned();
         let place = format!("(request {name}, limit {limit} px) as it opens");
-        let (window, prompt_view) = match open_armed(&display, &name, limit) {
+        let (window, prompt_view) = match open_armed(display, &name, limit) {
             Ok(opened) => opened,
             Err(error) => {
                 failures.push(error);
@@ -390,7 +429,7 @@ fn caution_dialogs_open_on_their_question_at_the_smallest_height_limit() {
             ));
         }
     }
-    assert!(failures.is_empty(), "{} failures:\n{}", failures.len(), failures.join("\n"));
+    failures
 }
 
 /// On a screen of common size, a caution request without a password field whose list
@@ -437,8 +476,8 @@ fn an_unlock_with_windows_hello_opens_on_it_with_the_line_to_cancel_it() {
         true,
         false,
         false,
-        quick_unlock::WAITING.to_owned(),
-        quick_unlock::CANCEL_FOR_PASSWORD.to_owned(),
+        quick_unlock::waiting().to_owned(),
+        quick_unlock::cancel_for_password().to_owned(),
         String::new(),
     );
     assert_eq!(
@@ -460,28 +499,34 @@ fn an_unlock_with_windows_hello_opens_on_it_with_the_line_to_cancel_it() {
 #[test]
 fn the_windows_hello_lines_fit_when_they_stand_out() {
     let display = HeadlessDisplay::install().unwrap_or_else(|error| panic!("{error}"));
+    let failures = in_each_language(|| windows_hello_line_failures(&display));
+    assert!(failures.is_empty(), "{} failures:\n{}", failures.len(), failures.join("\n"));
+}
+
+/// What the Windows Hello lines get wrong in the language of the thread.
+fn windows_hello_line_failures(display: &HeadlessDisplay) -> Vec<String> {
     let limits = [
         view::dialog_height_limit(None),
         view::dialog_height_limit(Some(SMALL_SCREEN_WORK_AREA)),
         view::dialog_height_limit(Some(0.0)),
     ];
     let modes = [
-        ("vault-quick-unlock.json", quick_unlock::CANCEL_FOR_PASSWORD),
-        ("vault-enable-quick-unlock.json", quick_unlock::CANCEL_TO_GO_BACK),
+        ("vault-quick-unlock.json", quick_unlock::cancel_for_password()),
+        ("vault-enable-quick-unlock.json", quick_unlock::cancel_to_go_back()),
     ];
     let mut failures = Vec::new();
     for (name, first_line) in modes {
-        for line in [first_line, quick_unlock::REFUSED_WAITING] {
+        for line in [first_line, quick_unlock::refused_waiting()] {
             for limit in limits {
                 let place = format!("(request {name}, limit {limit} px, line {line:?})");
-                let (window, _, _) = match open_armed_as(&display, name, limit, true) {
+                let (window, _, _) = match open_armed_as(display, name, limit, true) {
                     Ok(opened) => opened,
                     Err(error) => {
                         failures.push(error);
                         continue;
                     }
                 };
-                window.set_hello_status(quick_unlock::WAITING.into());
+                window.set_hello_status(quick_unlock::waiting().into());
                 window.set_hello_cancel_hint(line.into());
                 window.set_hello_cancel_stressed(true);
                 window.set_hello_waiting(true);
@@ -519,7 +564,7 @@ fn the_windows_hello_lines_fit_when_they_stand_out() {
             }
         }
     }
-    assert!(failures.is_empty(), "{} failures:\n{}", failures.len(), failures.join("\n"));
+    failures
 }
 
 /// Turning quick unlock on opens on the password field, with the warning, and no
@@ -1127,7 +1172,7 @@ fn the_quick_unlock_notice_shows_until_the_agent_says_something_newer() {
     for opened_active in [true, false] {
         let place = format!("(request {with_check} with a notice, opened active {opened_active})");
         display.forget_windows();
-        let window = PromptWindow::new().unwrap_or_else(|error| panic!("{place}: {error}"));
+        let window = new_window().unwrap_or_else(|error| panic!("{place}: {error}"));
         let prompt_view = view::describe(&request);
         dress(&window, &prompt_view, view::dialog_height_limit(None), opened_active);
         window.show().unwrap_or_else(|error| panic!("{place}: {error}"));
@@ -1230,7 +1275,7 @@ fn a_refusal_while_windows_hello_is_up_wins_over_its_answer() {
             refuse(&opened);
             refuse(&opened);
             let state = (hello_state(&opened), opened.window.get_hello_cancel_hint().to_string());
-            let expected = ((true, true, true, 0), quick_unlock::REFUSED_WAITING.to_owned());
+            let expected = ((true, true, true, 0), quick_unlock::refused_waiting().to_owned());
             if state != expected {
                 failures.push(format!(
                     "{place}: expected ((waiting, line stands out, visible, answers), line) = \
@@ -1634,7 +1679,7 @@ fn turning_quick_unlock_on_refused_while_windows_hello_is_up_sends_only_the_refu
     );
     assert_eq!(
         line,
-        (quick_unlock::CANCEL_TO_GO_BACK.to_owned(), false),
+        (quick_unlock::cancel_to_go_back().to_owned(), false),
         "{place} while Windows Hello is up: (line, stands out)"
     );
     opened.window.invoke_deny();
@@ -1643,7 +1688,7 @@ fn turning_quick_unlock_on_refused_while_windows_hello_is_up_sends_only_the_refu
         opened.window.get_hello_cancel_hint().to_string(),
         opened.window.get_approve_enabled(),
     );
-    let expected = ((true, true, true, 0), quick_unlock::REFUSED_WAITING.to_owned(), false);
+    let expected = ((true, true, true, 0), quick_unlock::refused_waiting().to_owned(), false);
     assert_eq!(
         waiting, expected,
         "{place} denied while Windows Hello is up: ((waiting, line stands out, visible, \
@@ -1752,8 +1797,8 @@ fn natural_height_of(
     height_limit: f32,
 ) -> Result<f32, String> {
     display.forget_windows();
-    let window = PromptWindow::new()
-        .map_err(|error| format!("expected the window to open | received: {error}"))?;
+    let window =
+        new_window().map_err(|error| format!("expected the window to open | received: {error}"))?;
     // No home folder: the line reads the same on every machine that runs the tests.
     let prompt_view = view::describe_for_home(request, None);
     dress(&window, &prompt_view, height_limit, true);
@@ -1959,6 +2004,12 @@ fn whole_pixels_rounds_up() {
 #[test]
 fn every_request_renders() {
     let display = HeadlessDisplay::install().unwrap_or_else(|error| panic!("{error}"));
+    let failures = in_each_language(|| every_request_failures(&display));
+    assert!(failures.is_empty(), "{} failures:\n{}", failures.len(), failures.join("\n"));
+}
+
+/// What drawing every example request gets wrong, in the language of the thread.
+fn every_request_failures(display: &HeadlessDisplay) -> Vec<String> {
     let mut failures = Vec::new();
     // The last is the floor a tiny work area gets: the buttons must still fit (issue 67).
     let limits = [
@@ -1969,7 +2020,7 @@ fn every_request_renders() {
     'requests: for file in request_files() {
         let name = file.file_name().unwrap_or_default().to_string_lossy().into_owned();
         for limit in limits {
-            match catch_unwind(AssertUnwindSafe(|| render_request(&display, &file, &name, limit))) {
+            match catch_unwind(AssertUnwindSafe(|| render_request(display, &file, &name, limit))) {
                 Ok(found) => failures.extend(found),
                 // Slint's state after a panic cannot be trusted: stop here.
                 Err(payload) => {
@@ -1982,6 +2033,72 @@ fn every_request_renders() {
                         .push(format!("(request {name}): expected no panic | received: {text}"));
                     break 'requests;
                 }
+            }
+        }
+    }
+    failures
+}
+
+/// Runs `work` once in each language of the catalogs, with the Slint text and the Rust text
+/// in that language, and returns every failure it names, each led by the language.
+fn in_each_language(work: impl Fn() -> Vec<String>) -> Vec<String> {
+    Language::ALL
+        .into_iter()
+        .flat_map(|language| {
+            chaveiro_i18n::with_language(language, &work)
+                .into_iter()
+                .map(move |failure| format!("[{}] {failure}", language.tag()))
+        })
+        .collect()
+}
+
+/// Every example is worded differently in pt-BR: its headline, buttons, warning and the
+/// label of each line. An entry missing from the catalog falls back to English, and this is
+/// the test that notices.
+#[test]
+fn every_example_request_is_worded_in_portuguese() {
+    let mut failures = Vec::new();
+    for file in request_files() {
+        let name = file.file_name().unwrap_or_default().to_string_lossy().into_owned();
+        let request = read_request(Some(&file)).unwrap_or_else(|error| panic!("({name}): {error}"));
+        let english = chaveiro_i18n::with_language(Language::English, || {
+            view::describe_for_home(&request, None)
+        });
+        let portuguese = chaveiro_i18n::with_language(Language::BrazilianPortuguese, || {
+            view::describe_for_home(&request, None)
+        });
+        let same = |what: &str, english: &str, portuguese: &str| {
+            (english == portuguese).then(|| {
+                format!(
+                    "(request {name}, {what}): expected pt-BR to differ from English | \
+                     received: {english:?} in both"
+                )
+            })
+        };
+        failures.extend(same("approve button", english.approve_label, portuguese.approve_label));
+        failures.extend(same("deny button", english.decline_label, portuguese.decline_label));
+        // Most requests carry no warning, in either language.
+        if !english.warning.is_empty() {
+            failures.extend(same("warning", &english.warning, &portuguese.warning));
+        }
+        failures.extend(same("headline", &english.headline, &portuguese.headline));
+        if english.facts.len() != portuguese.facts.len() {
+            failures.push(format!(
+                "(request {name}, facts): expected as many lines in pt-BR as in English | \
+                 received: {} and {}",
+                english.facts.len(),
+                portuguese.facts.len()
+            ));
+        }
+        for (fact_english, fact_portuguese) in english.facts.iter().zip(&portuguese.facts) {
+            // A label that is a product or a term the same in both languages.
+            let identical_label_is_fine = ["PIN", "Email"].contains(&fact_english.label);
+            if fact_english.label == fact_portuguese.label && !identical_label_is_fine {
+                failures.push(format!(
+                    "(request {name}, line {:?}): expected pt-BR to word the label | received: \
+                     the English",
+                    fact_english.label
+                ));
             }
         }
     }

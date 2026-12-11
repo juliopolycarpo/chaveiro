@@ -73,6 +73,9 @@ mod headless_tests;
 const EXIT_USAGE: u8 = 2;
 
 fn main() -> ExitCode {
+    // Before the command line is read: `--help` and the usage after a refused argument speak
+    // the language too. The daemon says which in the environment; without it, the system's.
+    chaveiro_i18n::use_detected_language(None);
     match arguments::parse(std::env::args_os().skip(1)) {
         Ok(Invocation::Help) => {
             print!("{}", arguments::usage());
@@ -193,6 +196,7 @@ fn assemble(
 ) -> Result<(AppWindow, Rc<Shell>), String> {
     let window = AppWindow::new()
         .map_err(|error| format!("(window): expected it to open | received: {error}"))?;
+    chaveiro_gui::select_slint_language();
     window.on_starts_search(|typed| model::starts_search(&typed));
     let poller = Poller::start(Arc::clone(&daemon), Arc::clone(&sink), model.poll_cadence())?;
     let watcher = Watcher::start(Arc::clone(&daemon), Arc::clone(&sink))?;

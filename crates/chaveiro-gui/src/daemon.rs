@@ -10,6 +10,7 @@ use std::fmt;
 use std::io;
 use std::sync::{Arc, Mutex, PoisonError};
 
+use chaveiro_i18n::tr;
 use chaveiro_platform::ipc::Stream;
 use chaveiro_platform::paths::Endpoint;
 use chaveiro_proto::{
@@ -298,8 +299,10 @@ fn connect_error(endpoint: &Endpoint, error: &io::Error) -> DaemonError {
             DaemonError::NotRunning { endpoint: endpoint.to_string() }
         }
         // The error names the endpoint and the wait.
-        io::ErrorKind::TimedOut => DaemonError::NoAnswer(format!(
-            "{error}; if the agent hangs, `chaveiro stop --force` ends it"
+        // The error text is the system's, in its own language; the hint after it is ours.
+        io::ErrorKind::TimedOut => DaemonError::NoAnswer(tr!(
+            "{error}; if the agent hangs, `chaveiro stop --force` ends it",
+            error = error
         )),
         _ => DaemonError::Failed(format!(
             "(control endpoint {endpoint}): expected to connect | received: {error}"
@@ -363,6 +366,23 @@ mod tests {
                     .to_owned()
             ),
             "(connect timed out): expected the agent taken for one that does not answer"
+        );
+    }
+
+    #[test]
+    fn the_hint_after_a_connect_timeout_speaks_portuguese() {
+        let busy = io::Error::new(io::ErrorKind::TimedOut, "every pipe instance busy");
+        let error =
+            chaveiro_i18n::with_language(chaveiro_i18n::Language::BrazilianPortuguese, || {
+                connect_error(&missing_endpoint(), &busy)
+            });
+        assert_eq!(
+            error,
+            DaemonError::NoAnswer(
+                "every pipe instance busy; se o agente travar, `chaveiro stop --force` o encerra"
+                    .to_owned()
+            ),
+            "(connect timed out, pt-BR): expected the system's text, then our hint in Portuguese"
         );
     }
 

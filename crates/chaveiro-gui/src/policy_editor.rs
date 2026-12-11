@@ -13,6 +13,7 @@ use std::str::FromStr;
 
 use chaveiro_core::policy::{Gate, KeyPolicy, OriginRule, Retention};
 use chaveiro_core::policy_change::{PolicyChange, PolicySetting, PolicyText, policy_changes};
+use chaveiro_i18n::tr;
 use chaveiro_proto::{SshKey, SshKeyPolicy, SshKeySource, VaultSshKeyPolicy};
 
 /// The retention presets, in the order the editor offers them; one more choice is a
@@ -424,12 +425,18 @@ impl PolicyEditor {
             Err(message) => return Some(message),
         };
         if self.origins.iter().any(|held| OriginRule::from_str(held).ok().as_ref() == Some(&rule)) {
-            return Some(format!("expected a new origin | received: {text:?}, already listed"));
+            return Some(tr!(
+                "expected a new origin | received: {text}, already listed",
+                text = format!("{text:?}")
+            ));
         }
         if let Some(ceiling) = &self.ceiling
             && !ceiling.origins.contains(&rule)
         {
-            return Some(format!("expected an origin the vault item allows | received: {text:?}"));
+            return Some(tr!(
+                "expected an origin the vault item allows | received: {text}",
+                text = format!("{text:?}")
+            ));
         }
         None
     }
@@ -457,9 +464,11 @@ impl PolicyEditor {
                 .into_iter()
                 .filter(|change| change.loosens)
                 .map(|change| {
-                    format!(
-                        "({}): expected at most what the vault item allows, {} | received: {}",
-                        change.setting, change.from, change.to
+                    tr!(
+                        "({setting}): expected at most what the vault item allows, {allowed} | received: {received}",
+                        setting = change.setting,
+                        allowed = change.from,
+                        received = change.to
                     )
                 })
                 .collect();
@@ -502,7 +511,7 @@ impl PolicyEditor {
             RETENTION_PRESETS
                 .iter()
                 .map(|preset| (retention_label(preset), self.retention_allowed(preset)))
-                .chain([("Custom".to_owned(), true)])
+                .chain([(tr!("Custom").to_owned(), true)])
                 .enumerate()
                 .map(|(index, (label, allowed))| ChoiceView {
                     label,
@@ -543,13 +552,13 @@ impl PolicyEditor {
             origin_text: self.origin_text.clone(),
             origin_problem: self.origin_problem().unwrap_or_default(),
             gui_only: ChoiceView {
-                label: "Only in the dialog, never a terminal".to_owned(),
+                label: tr!("Only in the dialog, never a terminal").to_owned(),
                 explanation: String::new(),
                 selected: self.gui_only,
                 enabled: !self.ceiling.as_ref().is_some_and(gui_only),
             },
             burst: ChoiceView {
-                label: "Offer \u{201c}allow this process\u{201d} for a burst of uses".to_owned(),
+                label: tr!("Offer “allow this process” for a burst of uses").to_owned(),
                 explanation: String::new(),
                 selected: self.burst,
                 enabled: self.burst_allowed() || self.burst,
@@ -590,24 +599,24 @@ fn gui_only(policy: &KeyPolicy) -> bool {
     policy.prompt == chaveiro_core::policy::PromptMode::GuiOnly
 }
 
-/// A gate's name in the editor.
+/// A gate's name in the editor, in the language in use.
 #[must_use]
 pub fn gate_label(gate: &str) -> &str {
     match gate {
-        "none" => "No approval",
-        "confirm" => "Confirm",
-        "passphrase" => "Passphrase",
-        "master" => "Master password",
+        "none" => tr!("No approval"),
+        "confirm" => tr!("Confirm"),
+        "passphrase" => tr!("Passphrase"),
+        "master" => tr!("Master password"),
         other => other,
     }
 }
 
 fn gate_explanation(gate: &str) -> &'static str {
     match gate {
-        "none" => "Any allowed program signs without a dialog.",
-        "confirm" => "A click in the dialog, then kept for a while.",
-        "passphrase" => "The key's passphrase on every use; nothing is kept.",
-        "master" => "The vault's master password on every use; nothing is kept.",
+        "none" => tr!("Any allowed program signs without a dialog."),
+        "confirm" => tr!("A click in the dialog, then kept for a while."),
+        "passphrase" => tr!("The key's passphrase on every use; nothing is kept."),
+        "master" => tr!("The vault's master password on every use; nothing is kept."),
         _ => "",
     }
 }
@@ -615,10 +624,10 @@ fn gate_explanation(gate: &str) -> &'static str {
 /// What a gate asks, as the summary says it.
 fn gate_words(gate: &str) -> &str {
     match gate {
-        "none" => "no approval",
-        "confirm" => "one click per use",
-        "passphrase" => "passphrase every use",
-        "master" => "master password every use",
+        "none" => tr!("no approval"),
+        "confirm" => tr!("one click per use"),
+        "passphrase" => tr!("passphrase every use"),
+        "master" => tr!("master password every use"),
         other => other,
     }
 }
@@ -627,53 +636,56 @@ fn gate_words(gate: &str) -> &str {
 #[must_use]
 pub fn retention_label(text: &str) -> String {
     match text {
-        "never" => "Never".to_owned(),
-        "session" => "Session".to_owned(),
-        "15m" => "15 min".to_owned(),
-        "1h" => "1 hour".to_owned(),
-        "8h" => "8 hours".to_owned(),
+        "never" => tr!("retention" => "Never").to_owned(),
+        "session" => tr!("retention" => "Session").to_owned(),
+        "15m" => tr!("15 min").to_owned(),
+        "1h" => tr!("1 hour").to_owned(),
+        "8h" => tr!("8 hours").to_owned(),
         other => other.to_owned(),
     }
 }
 
 fn relock_label(event: &str) -> &str {
     match event {
-        "screen-lock" => "Screen lock",
-        "suspend" => "Suspend",
-        "logout" => "Log out",
+        "screen-lock" => tr!("Screen lock"),
+        "suspend" => tr!("Suspend"),
+        "logout" => tr!("relock event" => "Log out"),
         other => other,
     }
 }
 
 fn summary_line(change: &PolicyChange) -> SummaryLine {
-    let (label, from, to) = match change.setting {
+    let (from, to) = (&change.from, &change.to);
+    let text = match change.setting {
         PolicySetting::Gate => {
-            ("Approval", gate_words(&change.from).to_owned(), gate_words(&change.to).to_owned())
+            tr!("Approval: {from} → {to}", from = gate_words(from), to = gate_words(to))
         }
         PolicySetting::Retain => {
-            ("Kept for", retention_label(&change.from), retention_label(&change.to))
+            tr!("Kept for: {from} → {to}", from = retention_label(from), to = retention_label(to))
         }
         PolicySetting::MaxRetain => {
-            ("At most", retention_label(&change.from), retention_label(&change.to))
+            tr!("At most: {from} → {to}", from = retention_label(from), to = retention_label(to))
         }
-        PolicySetting::RelockOn => ("Locks on", change.from.clone(), change.to.clone()),
-        PolicySetting::Origins => ("Answers", change.from.clone(), change.to.clone()),
-        PolicySetting::Prompt => ("Dialog", change.from.clone(), change.to.clone()),
-        PolicySetting::Burst => ("Burst", change.from.clone(), change.to.clone()),
+        // The values of these are the configuration's own words.
+        PolicySetting::RelockOn => tr!("Locks on: {from} → {to}", from = from, to = to),
+        PolicySetting::Origins => tr!("Answers: {from} → {to}", from = from, to = to),
+        PolicySetting::Prompt => tr!("Dialog: {from} → {to}", from = from, to = to),
+        PolicySetting::Burst => tr!("Burst: {from} → {to}", from = from, to = to),
     };
-    SummaryLine { text: format!("{label}: {from} → {to}"), loosens: change.loosens }
+    SummaryLine { text, loosens: change.loosens }
 }
 
 fn ceiling_words(ceiling: &KeyPolicy) -> String {
     let kept = match ceiling.max_retain.to_string().as_str() {
-        "never" => "nothing kept unlocked".to_owned(),
-        "session" => "kept for the session".to_owned(),
-        other => format!("kept {}", retention_label(other)),
+        "never" => tr!("nothing kept unlocked").to_owned(),
+        "session" => tr!("kept for the session").to_owned(),
+        other => tr!("kept {duration}", duration = retention_label(other)),
     };
-    format!(
-        "The vault item allows at most: {}, {kept}, from {}. Looser choices are off.",
-        gate_words(&ceiling.gate.to_string()),
-        ceiling.origins.iter().map(ToString::to_string).collect::<Vec<_>>().join(", ")
+    tr!(
+        "The vault item allows at most: {gate}, {kept}, from {origins}. Looser choices are off.",
+        gate = gate_words(&ceiling.gate.to_string()),
+        kept = kept,
+        origins = ceiling.origins.iter().map(ToString::to_string).collect::<Vec<_>>().join(", ")
     )
 }
 

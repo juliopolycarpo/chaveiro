@@ -13,6 +13,7 @@ use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::time::Duration;
 
+use chaveiro_i18n::Language;
 use serde::Deserialize;
 use toml::Spanned;
 
@@ -45,6 +46,8 @@ pub struct AgentConfig {
     pub burst: Duration,
     /// A prompter to run instead of the bundled one.
     pub prompter: Option<String>,
+    /// The language of the dialog and the window. `None` follows the system's.
+    pub language: Option<Language>,
 }
 
 impl AgentConfig {
@@ -61,6 +64,7 @@ impl Default for AgentConfig {
             prompt_timeout: Self::DEFAULT_PROMPT_TIMEOUT,
             burst: Self::DEFAULT_BURST,
             prompter: None,
+            language: None,
         }
     }
 }
@@ -323,6 +327,7 @@ struct RawAgent {
     prompt_timeout: Option<String>,
     burst: Option<String>,
     prompter: Option<String>,
+    language: Option<String>,
 }
 
 #[derive(Deserialize, Default)]
@@ -443,6 +448,18 @@ fn validate_agent(raw: RawAgent, problems: &mut Problems) -> AgentConfig {
         }
     }
     agent.prompter = raw.prompter.filter(|prompter| !prompter.is_empty());
+    if let Some(written) = raw.language {
+        match Language::from_tag(&written) {
+            Some(language) => agent.language = Some(language),
+            None => problems.add(
+                "agent.language",
+                format!(
+                    "expected one of {} | received: {written:?}",
+                    Language::ALL.map(|language| format!("{:?}", language.tag())).join(", ")
+                ),
+            ),
+        }
+    }
     agent
 }
 
@@ -1485,6 +1502,31 @@ prompt = "tty"
         let error =
             "[agent]\nburst = \"x\"\nprompt_timeout = \"y\"\n".parse::<Config>().unwrap_err();
         assert_eq!(error.to_string().lines().count(), 2);
+    }
+
+    #[test]
+    fn the_language_follows_the_system_unless_the_agent_table_names_one() {
+        let system: Config = "".parse().unwrap();
+        assert_eq!(system.agent.language, None, "(no language): expected the system's");
+
+        for (written, expected) in [
+            ("pt-BR", Language::BrazilianPortuguese),
+            ("pt_BR", Language::BrazilianPortuguese),
+            ("en", Language::English),
+        ] {
+            let config: Config = format!("[agent]\nlanguage = \"{written}\"\n").parse().unwrap();
+            assert_eq!(config.agent.language, Some(expected), "(language = {written:?})");
+        }
+    }
+
+    #[test]
+    fn a_language_without_a_catalog_is_reported_with_the_ones_there_are() {
+        let reported = errors("[agent]\nlanguage = \"fr\"\n");
+
+        assert_eq!(
+            reported,
+            ["(agent.language): expected one of \"en\", \"pt-BR\" | received: \"fr\""]
+        );
     }
 
     #[test]

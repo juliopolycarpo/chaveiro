@@ -6,6 +6,7 @@ use std::fmt;
 use std::io::{Read, Write};
 use std::path::Path;
 
+use chaveiro_i18n::{tr, trn};
 use chaveiro_passgen as generator;
 use chaveiro_proto::{
     CallError, Client, ControlError, DaemonGaveUp, ErrorCode, InputPending, PasswordRules, Problem,
@@ -69,18 +70,19 @@ impl fmt::Display for Failure {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Call(error) => write!(f, "{error}"),
-            Self::KdfChanged(refusal) => write!(
-                f,
+            // The refusal is the agent's sentence, in English; what follows is this program's.
+            Self::KdfChanged(refusal) => f.write_str(&tr!(
                 "{refusal}\nNothing was sent to the server. If your account uses these settings \
                  because you set them in the web vault, run `chaveiro vault login \
                  --accept-kdf-change`; if you did not, the server may not be the one you think \
-                 it is."
-            ),
-            Self::OlderAgent(refusal) => write!(
-                f,
+                 it is.",
+                refusal = refusal
+            )),
+            Self::OlderAgent(refusal) => f.write_str(&tr!(
                 "{refusal}\nThe agent is older than this chaveiro. Restart it to use this \
-                 command: `chaveiro stop`, then start `chaveiro-agent` again."
-            ),
+                 command: `chaveiro stop`, then start `chaveiro-agent` again.",
+                refusal = refusal
+            )),
             Self::UnexpectedAnswer { request } => write!(
                 f,
                 "(control response): expected the answer to \"{request}\" | received: an answer of another kind"
@@ -116,18 +118,26 @@ fn pretty_json<T: serde::Serialize>(value: &T) -> String {
 
 /// What `chaveiro vault unlock` says while the agent's dialog is open: the dialog may be
 /// behind other windows, and the command would look stuck.
-pub const UNLOCK_NOTICE: &str = "Type the master password in the chaveiro dialog.";
+#[must_use]
+pub fn unlock_notice() -> &'static str {
+    tr!("Type the master password in the chaveiro dialog.")
+}
 
 /// What `chaveiro vault login` says while the agent's dialogs are open.
-pub const LOGIN_NOTICE: &str = "Type the master password in the chaveiro dialog. \
-                                It asks for a code next if the account needs one.";
+#[must_use]
+pub fn login_notice() -> &'static str {
+    tr!("Type the master password in the chaveiro dialog. It asks for a code next if the account \
+         needs one.")
+}
 
 /// What `chaveiro reload` says before it asks: the agent opens its dialog only when the
 /// edit loosens something, and the command cannot know beforehand whether it does.
-pub const RELOAD_NOTICE: &str =
-    "If the edit loosens a key or a setting, approve it in the chaveiro dialog.";
+#[must_use]
+pub fn reload_notice() -> &'static str {
+    tr!("If the edit loosens a key or a setting, approve it in the chaveiro dialog.")
+}
 
-/// Whether [`RELOAD_NOTICE`] is worth printing for a reload of `config_file`: the file
+/// Whether [`reload_notice`] is worth printing for a reload of `config_file`: the file
 /// reads and parses, so the agent gets as far as asking. For a file that does not, the
 /// agent refuses at once and its error is all there is to read, so the notice would only
 /// point at a dialog that never opens.
@@ -140,7 +150,7 @@ pub fn reload_may_ask(config_file: &Path) -> bool {
     }
 }
 
-/// Whether to print [`RELOAD_NOTICE`] before a reload, judged on the file the agent says
+/// Whether to print [`reload_notice`] before a reload, judged on the file the agent says
 /// it reads: the one it was started with, which `--config` may have moved from the default.
 ///
 /// # Errors
@@ -195,9 +205,21 @@ pub struct Logged {
 }
 
 /// The note for an agent that started before the audit log was chained.
-const CHAIN_UNCHECKED_NOTE: &str = "The agent is older than the hash chain of the audit log, so \
-     the log was not checked for edits. Restart it to check: `chaveiro stop`, then start \
-     `chaveiro-agent` again.\n";
+fn chain_unchecked_note() -> &'static str {
+    tr!("The agent is older than the hash chain of the audit log, so \
+         the log was not checked for edits. Restart it to check: `chaveiro stop`, then start \
+         `chaveiro-agent` again.\n")
+}
+
+/// How long the code of a one-time field stays good, as the notice after `vault get`.
+fn code_lifetime_notice(seconds: u32) -> String {
+    trn!(
+        "The code is good for {seconds} more second.",
+        "The code is good for {seconds} more seconds.",
+        u64::from(seconds),
+        seconds = seconds
+    )
+}
 
 /// Reads the last `lines` entries of the audit log, and asks the agent to check the log's hash
 /// chain: a line edited or removed afterwards breaks it at the next line.
@@ -229,7 +251,7 @@ pub fn log<S: Read + Write + Sync>(
         Ok(_) => Err(Failure::UnexpectedAnswer { request: Request::AuditVerify.name() }),
         // The entries are good; only the check is not on offer.
         Err(Failure::OlderAgent(_)) => {
-            Ok(Logged { listing, findings: CHAIN_UNCHECKED_NOTE.to_owned(), chain_broken: false })
+            Ok(Logged { listing, findings: chain_unchecked_note().to_owned(), chain_broken: false })
         }
         Err(failure) => Err(failure),
     }
@@ -294,7 +316,7 @@ fn announce_a_locked_vault<S: Read + Write>(
     match client.call(&Request::VaultStatus)? {
         Response::Vault(vault) => {
             if vault.state == VaultState::Locked && the_dialog_asks(client, offers_terminal)? {
-                notice(UNLOCK_NOTICE);
+                notice(unlock_notice());
             }
             Ok(())
         }
@@ -361,7 +383,7 @@ fn announce_a_locked_key<S: Read + Write>(
     let locked =
         keys.iter().any(|served| served.name == key && served.state == SshKeyState::Locked);
     if locked && the_dialog_asks(client, offers_terminal)? {
-        notice(&format!("Type the passphrase of {key} in the chaveiro dialog."));
+        notice(&tr!("Type the passphrase of {key} in the chaveiro dialog.", key = key));
     }
     Ok(())
 }
@@ -436,13 +458,13 @@ pub fn fetch_field_to_copy<S: Read + Write + Sync>(
         return Err(Failure::UnexpectedAnswer { request: "vault-status" });
     };
     if vault.state == VaultState::Locked && the_dialog_asks(client, offers_terminal)? {
-        notice(UNLOCK_NOTICE);
+        notice(unlock_notice());
     }
     let request = Request::VaultGet { item: item.clone(), field: field.clone(), prompt: true };
     match send(client, &request, terminal)? {
         Response::VaultField(released) => {
             if let Some(seconds) = released.seconds_remaining {
-                notice(&format!("The code is good for {seconds} more seconds."));
+                notice(&code_lifetime_notice(seconds));
             }
             Ok(FieldToCopy { field: released, keep_for_seconds: vault.clipboard_clear_seconds })
         }
@@ -473,8 +495,10 @@ fn send<S: Read + Write + Sync>(
 }
 
 /// What `chaveiro vault login --api-key` says while the agent's dialog is open.
-pub const API_KEY_LOGIN_NOTICE: &str =
-    "Once the server takes the key, type the master password in the chaveiro dialog.";
+#[must_use]
+pub fn api_key_login_notice() -> &'static str {
+    tr!("Once the server takes the key, type the master password in the chaveiro dialog.")
+}
 
 /// Carries out `chaveiro vault login --api-key`: asks the daemon whether a login is due,
 /// and only then calls `read_key` for the key and sends it. The answer and the rest work
@@ -502,7 +526,7 @@ pub fn login_with_api_key<S: Read + Write + Sync>(
     }
     let ApiKeyInput { client_id, client_secret } = read_key().map_err(Failure::ApiKeyInput)?;
     if the_dialog_asks(client, terminal.is_some())? {
-        notice(API_KEY_LOGIN_NOTICE);
+        notice(api_key_login_notice());
     }
     let request = Request::VaultLoginApiKey { client_id, client_secret, accept_kdf_change };
     match send(client, &request, terminal)? {
@@ -512,7 +536,10 @@ pub fn login_with_api_key<S: Read + Write + Sync>(
 }
 
 /// What `chaveiro vault add`, `edit` and `rm` say while the agent's dialog is open.
-pub const WRITE_NOTICE: &str = "Approve the change in the chaveiro dialog.";
+#[must_use]
+pub fn write_notice() -> &'static str {
+    tr!("Approve the change in the chaveiro dialog.")
+}
 
 /// A new random password made to `rules`, here: `vault generate` needs no agent.
 ///
@@ -572,20 +599,24 @@ fn read_asked(
     set: &mut dyn FnMut(&AskedSecret, SecretText),
 ) -> Result<(), Failure> {
     for secret in asked {
+        // The prompt is for the person at the terminal; `what` names the secret in an error
+        // message, which stays English.
         let (prompt, what) = match secret {
-            AskedSecret::Totp => (format!("TOTP secret for {item}: "), "TOTP secret".to_owned()),
+            AskedSecret::Totp => {
+                (tr!("TOTP secret for {item}: ", item = item), "TOTP secret".to_owned())
+            }
             AskedSecret::HiddenField { name, .. } => (
-                format!("Value of hidden field {name} for {item}: "),
+                tr!("Value of hidden field {name} for {item}: ", name = name, item = item),
                 format!("hidden field {name}"),
             ),
-            AskedSecret::CardNumber => (format!("Card number for {item}: "), "card number".into()),
+            AskedSecret::CardNumber => {
+                (tr!("Card number for {item}: ", item = item), "card number".into())
+            }
             AskedSecret::CardCode => {
-                (format!("Security code for {item}: "), "security code".to_owned())
+                (tr!("Security code for {item}: ", item = item), "security code".to_owned())
             }
-            AskedSecret::IdentityField(field) => {
-                (format!("{} for {item}: ", field.label()), field.label().to_lowercase())
-            }
-            AskedSecret::Notes => (format!("Notes for {item}: "), "notes".to_owned()),
+            AskedSecret::IdentityField(field) => (field.prompt(item), field.label().to_lowercase()),
+            AskedSecret::Notes => (tr!("Notes for {item}: ", item = item), "notes".to_owned()),
         };
         // Without a terminal to type in, say how to give this secret instead.
         let typed = read_hidden(&prompt, &what).map_err(|error| {
@@ -760,7 +791,10 @@ fn check_orders_fields<S: Read + Write>(client: &mut Client<S>) -> Result<(), Fa
 }
 
 /// What `chaveiro ssh new` and `ssh import` say while the agent's dialog is open.
-pub const NEW_KEY_NOTICE: &str = "Approve the new key in the chaveiro dialog.";
+#[must_use]
+pub fn new_key_notice() -> &'static str {
+    tr!("Approve the new key in the chaveiro dialog.")
+}
 
 /// Reads the private key file `file` for `ssh import`, asking `read_hidden` for its
 /// passphrase when it is encrypted, and decrypts it here: the agent gets the key
@@ -773,7 +807,7 @@ pub fn read_key_file(file: &str, read_hidden: ReadHiddenValue<'_>) -> Result<New
     let key_file = KeyFile::read(Path::new(file))
         .map_err(|error| Failure::KeyInput(format!("(ssh import {file}) {error}")))?;
     let passphrase = if key_file.is_encrypted() {
-        let typed = read_hidden(&format!("Passphrase for {file}: "), "passphrase")
+        let typed = read_hidden(&tr!("Passphrase for {file}: ", file = file), "passphrase")
             .map_err(Failure::KeyInput)?;
         Some(typed)
     } else {
@@ -840,7 +874,7 @@ pub fn create_ssh_key<S: Read + Write + Sync>(
         _ => return Err(Failure::NotForTheDaemon),
     };
     if the_dialog_asks(client, terminal.is_some())? {
-        notice(NEW_KEY_NOTICE);
+        notice(new_key_notice());
     }
     let request = Request::VaultCreateSshKey { key };
     match send(client, &request, terminal)? {
@@ -897,7 +931,10 @@ pub fn write_to_vault<S: Read + Write + Sync>(
                 set_login_secret(Some(&mut login.totp), &mut login.notes, &mut login.fields);
             read_asked(asked, &name, read_hidden, &mut set)?;
             drop(set);
-            (Request::VaultCreateLogin { login }, render::Written::Created("login"))
+            (
+                Request::VaultCreateLogin { login },
+                render::Written::Created(tr!("kind of item" => "login")),
+            )
         }
         Command::VaultEdit { item, changes, password, asked, .. } => {
             let mut changes = changes.clone();
@@ -914,9 +951,9 @@ pub fn write_to_vault<S: Read + Write + Sync>(
         }
         Command::VaultAddItem { item, asked, .. } => {
             let kind = match item {
-                NewItem::Note(_) => "secure note",
-                NewItem::Card(_) => "card",
-                NewItem::Identity(_) => "identity",
+                NewItem::Note(_) => tr!("kind of item" => "secure note"),
+                NewItem::Card(_) => tr!("kind of item" => "card"),
+                NewItem::Identity(_) => tr!("kind of item" => "identity"),
             };
             (new_item_request(item, asked, read_hidden)?, render::Written::Created(kind))
         }
@@ -932,7 +969,7 @@ pub fn write_to_vault<S: Read + Write + Sync>(
         _ => return Err(Failure::NotForTheDaemon),
     };
     if the_dialog_asks(client, terminal.is_some())? {
-        notice(WRITE_NOTICE);
+        notice(write_notice());
     }
     match send(client, &request, terminal)? {
         Response::VaultWritten(answer) if json => Ok(Zeroizing::new(pretty_json(&answer))),
@@ -943,16 +980,11 @@ pub fn write_to_vault<S: Read + Write + Sync>(
     }
 }
 
-/// Sends what `command` needs to the daemon and returns the text to print, in a buffer
-/// that is wiped: for `vault get` it is a secret. `notice` is given what the user should
-/// read on the side: that a dialog is about to open, how long a code lasts. `terminal`,
-/// when there is one, answers what the agent asks in it.
-///
-/// # Errors
-///
 /// What `chaveiro vault quick-unlock enable` says while the agent's dialog is open.
-pub const QUICK_UNLOCK_NOTICE: &str =
-    "Type the master password in the chaveiro dialog, then pass Windows Hello.";
+#[must_use]
+pub fn quick_unlock_notice() -> &'static str {
+    tr!("Type the master password in the chaveiro dialog, then pass Windows Hello.")
+}
 
 /// Turns quick unlock on: fails early for a vault that does not offer it, reads what the
 /// agent holds, fails early where Windows Hello cannot run, has `confirm` show the warning and ask (`--yes` answers for it), then sends
@@ -990,13 +1022,20 @@ pub fn enable_quick_unlock<S: Read + Write + Sync>(
                 .to_owned(),
         ));
     }
-    notice(QUICK_UNLOCK_NOTICE);
+    notice(quick_unlock_notice());
     match send(client, &Request::VaultQuickUnlockEnable, None)? {
         Response::VaultQuickUnlock(held) => Ok(Zeroizing::new(render::quick_unlock_enabled(&held))),
         _ => Err(Failure::UnexpectedAnswer { request: "vault-quick-unlock-enable" }),
     }
 }
 
+/// Sends what `command` needs to the daemon and returns the text to print, in a buffer
+/// that is wiped: for `vault get` it is a secret. `notice` is given what the user should
+/// read on the side: that a dialog is about to open, how long a code lasts. `terminal`,
+/// when there is one, answers what the agent asks in it.
+///
+/// # Errors
+///
 /// See [`Failure`]. Commands that need no daemon (`help`, `ssh setup`, `autostart`) are
 /// [`Failure::NotForTheDaemon`]; the caller handles them before connecting.
 pub fn execute<S: Read + Write + Sync>(
@@ -1025,7 +1064,7 @@ pub fn execute<S: Read + Write + Sync>(
                 }
                 Response::Vault(vault) if vault.state == VaultState::Locked => {
                     if the_dialog_asks(client, offers_terminal)? {
-                        notice(UNLOCK_NOTICE);
+                        notice(unlock_notice());
                     }
                 }
                 // A file that cannot be read has nobody to log in to, and the daemon's
@@ -1060,7 +1099,7 @@ pub fn execute<S: Read + Write + Sync>(
             // Another account than the one on the device opens no dialog: the agent
             // answers that a logout comes first.
             if !session_is_good && the_dialog_asks(client, offers_terminal)? {
-                notice(LOGIN_NOTICE);
+                notice(login_notice());
             }
             Request::VaultLogin { email: email.clone(), accept_kdf_change: *accept_kdf_change }
         }
@@ -1169,12 +1208,12 @@ pub fn execute<S: Read + Write + Sync>(
         (Command::VaultGet { json: false, .. }, Response::VaultField(field)) => {
             // Standard output carries the value alone, so that it can be piped.
             if let Some(seconds) = field.seconds_remaining {
-                notice(&format!("The code is good for {seconds} more seconds."));
+                notice(&code_lifetime_notice(seconds));
             }
             return Ok(value_line(&field));
         }
         (Command::Stop, Response::Stopping) => {
-            "The agent locked its keys and is stopping.\n".to_owned()
+            tr!("The agent locked its keys and is stopping.\n").to_owned()
         }
         (Command::Gui, Response::WindowOpened { already }) => render::window_opened(already),
         _ => return Err(Failure::UnexpectedAnswer { request: request.name() }),
@@ -1186,6 +1225,7 @@ pub fn execute<S: Read + Write + Sync>(
 mod tests {
     use std::io::{self, Cursor};
 
+    use chaveiro_i18n::{Language, with_language};
     use chaveiro_proto::{
         AuditChainBreak, AuditChainProblem, ControlError, DaemonStatus, ErrorCode, Problem,
         SecretText, SshKey, SshKeyPolicy, SshKeySource, TerminalAction, TerminalSecret,
@@ -1438,7 +1478,7 @@ mod tests {
             sent,
             "{\"version\":1,\"request\":\"vault-status\"}\n{\"version\":1,\"request\":\"vault-items\",\"search\":\"git\"}\n"
         );
-        assert_eq!(notices, [UNLOCK_NOTICE]);
+        assert_eq!(notices, [unlock_notice()]);
 
         let unlocked = Response::Vault(sample_vault(VaultState::Unlocked));
         let json = Command::VaultList { search: None, trash: false, json: true };
@@ -1506,7 +1546,7 @@ mod tests {
         let locked = Response::Vault(sample_vault(VaultState::Locked));
         let (_, _, notices) =
             converse(&get("password", false), &[locked, sample_field("password", "x", None)]);
-        assert_eq!(notices, [UNLOCK_NOTICE]);
+        assert_eq!(notices, [unlock_notice()]);
     }
 
     fn vault_get_of(field: &str, json: bool, copy: bool, show: bool) -> Command {
@@ -1630,7 +1670,7 @@ mod tests {
             ],
         );
         assert_eq!(result.unwrap(), ("totp".to_owned(), "492039".to_owned(), None));
-        assert_eq!(notices, [UNLOCK_NOTICE, "The code is good for 17 more seconds."]);
+        assert_eq!(notices, [unlock_notice(), "The code is good for 17 more seconds."]);
     }
 
     #[test]
@@ -1769,7 +1809,7 @@ mod tests {
             true,
         );
         assert_eq!(asked, 1);
-        assert_eq!(notices, [QUICK_UNLOCK_NOTICE]);
+        assert_eq!(notices, [quick_unlock_notice()]);
         assert!(
             sent.contains("vault-quick-unlock-status")
                 && sent.contains("vault-quick-unlock-enable")
@@ -1841,7 +1881,7 @@ mod tests {
         assert_eq!(reads, 1);
         assert!(result.is_ok(), "{result:?}");
         // Without a terminal the dialog asks, and the user is told where to look.
-        assert_eq!(notices, [API_KEY_LOGIN_NOTICE]);
+        assert_eq!(notices, [api_key_login_notice()]);
         let request = sent.lines().nth(1).unwrap();
         assert!(request.contains("\"vault-login-api-key\""), "sent: {request}");
         assert!(request.contains(FixedApiKeyReader::CLIENT_SECRET), "the key goes to the agent");
@@ -2072,7 +2112,7 @@ mod tests {
             sent,
             "{\"version\":1,\"request\":\"vault-status\"}\n{\"version\":1,\"request\":\"vault-unlock\"}\n"
         );
-        assert_eq!(notices, [UNLOCK_NOTICE]);
+        assert_eq!(notices, [unlock_notice()]);
 
         // An unlocked vault opens no dialog: nothing more is asked of the daemon.
         let (result, sent, notices) = converse(&Command::VaultUnlock, &[unlocked]);
@@ -2087,7 +2127,7 @@ mod tests {
         ));
         let (result, _, notices) = converse(&Command::VaultUnlock, &[locked, refused]);
         assert!(result.unwrap_err().to_string().ends_with("the dialog was denied"));
-        assert_eq!(notices, [UNLOCK_NOTICE]);
+        assert_eq!(notices, [unlock_notice()]);
 
         // No account: the dialog would not open, so nothing announces one.
         let logged_out = Response::Vault(sample_vault(VaultState::LoggedOut));
@@ -2118,7 +2158,7 @@ mod tests {
             sent,
             "{\"version\":1,\"request\":\"vault-status\"}\n{\"version\":1,\"request\":\"vault-login\",\"email\":\"ana@example.com\"}\n"
         );
-        assert_eq!(notices, [LOGIN_NOTICE]);
+        assert_eq!(notices, [login_notice()]);
 
         // A good session, named in other letters or not named at all: nothing to do.
         for email in [None, Some("ANA@example.com ")] {
@@ -2139,7 +2179,7 @@ mod tests {
             sent.ends_with("{\"version\":1,\"request\":\"vault-login\"}\n"),
             "received: {sent}"
         );
-        assert_eq!(notices, [LOGIN_NOTICE]);
+        assert_eq!(notices, [login_notice()]);
 
         // Another account: the agent is asked, and says a logout comes first. No dialog
         // opens for that, so nothing announces one.
@@ -3076,7 +3116,7 @@ mod tests {
 
         assert_eq!(result.unwrap(), "Saved the new login Mail (3f1c2a9e).\n");
         assert_eq!(asked, [(PasswordSource::Prompt, "Mail".to_owned())]);
-        assert_eq!(notices, [WRITE_NOTICE]);
+        assert_eq!(notices, [write_notice()]);
         assert!(sent.contains(r#""request":"vault-create-login""#), "received: {sent}");
         assert!(sent.contains(r#""password":"correct horse""#), "received: {sent}");
     }
@@ -3292,7 +3332,7 @@ mod tests {
              AAAAC3NzaC1lZDI1NTE5AAAAIGtN3knaqS2yUOzTVnplbwOSc3uUmzcPBhy63wrecRcE\n"
         );
         assert!(prompts.is_empty());
-        assert_eq!(notices, [NEW_KEY_NOTICE]);
+        assert_eq!(notices, [new_key_notice()]);
         assert!(
             sent.contains(
                 r#""request":"vault-create-ssh-key","key":{"name":"laptop","material":{"generate":{"algorithm":"ed25519"}}"#
@@ -3412,5 +3452,106 @@ mod tests {
              received: 2"
         );
         assert_eq!(&*secret_line("abc"), "abc\n");
+    }
+
+    #[test]
+    fn the_notices_before_a_dialog_follow_the_language() {
+        type Notice = fn() -> &'static str;
+        let notices: [(&str, Notice); 7] = [
+            ("unlock", unlock_notice),
+            ("login", login_notice),
+            ("reload", reload_notice),
+            ("api key login", api_key_login_notice),
+            ("write", write_notice),
+            ("new key", new_key_notice),
+            ("quick unlock", quick_unlock_notice),
+        ];
+        for (name, notice) in notices {
+            let english = with_language(Language::English, notice);
+            assert!(!english.is_empty(), "(notice {name}): expected a sentence in English");
+            for language in Language::ALL {
+                let text = with_language(language, notice);
+                assert!(
+                    language == Language::English || text != english,
+                    "(notice {name}, {tag}): expected words that differ from English | received: {text:?}",
+                    tag = language.tag()
+                );
+            }
+        }
+        assert_eq!(
+            with_language(Language::BrazilianPortuguese, unlock_notice),
+            "Digite a senha mestra no diálogo do chaveiro."
+        );
+    }
+
+    #[test]
+    fn a_refusal_of_the_agent_keeps_its_words_and_the_advice_follows_the_language() {
+        let failure = Failure::OlderAgent(ControlError::new(
+            ErrorCode::UnknownRequest,
+            "(control): expected a newer agent | received: v1".to_owned(),
+        ));
+        let english = with_language(Language::English, || failure.to_string());
+        let portuguese = with_language(Language::BrazilianPortuguese, || failure.to_string());
+        assert!(
+            english.starts_with(
+                "(control): expected a newer agent | received: v1\nThe agent is older"
+            ),
+            "(English): expected the refusal then the advice | received: {english}"
+        );
+        assert!(
+            portuguese.starts_with(
+                "(control): expected a newer agent | received: v1\nO agente é mais antigo"
+            ),
+            "(pt-BR): expected the same refusal then the advice in Portuguese | received: {portuguese}"
+        );
+    }
+
+    #[test]
+    fn the_code_that_is_about_to_expire_counts_seconds_in_the_plural_of_each_language() {
+        let unlocked = Response::Vault(sample_vault(VaultState::Unlocked));
+        let get = Command::VaultGet {
+            item: "GitHub".into(),
+            field: "totp".into(),
+            json: false,
+            copy: false,
+            show: false,
+        };
+        let counts = [(1, "mais 1 segundo."), (2, "mais 2 segundos."), (30, "mais 30 segundos.")];
+        for (seconds, expected) in counts {
+            let code = sample_field("totp", "492039", Some(seconds));
+            let (_, _, notices) = with_language(Language::BrazilianPortuguese, || {
+                converse(&get, &[unlocked.clone(), code])
+            });
+            assert!(
+                notices.iter().any(|notice| notice.ends_with(expected)),
+                "(seconds {seconds}): expected a notice ending in {expected:?} | received: {notices:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn what_vault_get_prints_as_json_is_the_same_in_each_language() {
+        let unlocked = Response::Vault(sample_vault(VaultState::Unlocked));
+        let get = Command::VaultGet {
+            item: "GitHub".into(),
+            field: "totp".into(),
+            json: true,
+            copy: false,
+            show: false,
+        };
+        let printed = |language| {
+            let code = sample_field("totp", "492039", Some(17));
+            with_language(language, || converse(&get, &[unlocked.clone(), code]).0.unwrap())
+        };
+        let english = printed(Language::English);
+        assert!(english.contains("\"seconds_remaining\": 17"), "received: {english}");
+        for language in Language::ALL {
+            assert_eq!(
+                printed(language),
+                english,
+                "(vault get --json, {tag}): expected the English bytes | received different",
+                tag = language.tag()
+            );
+        }
     }
 }

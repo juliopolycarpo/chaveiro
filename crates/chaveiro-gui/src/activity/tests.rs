@@ -514,3 +514,113 @@ fn forgetting_keeps_the_filter_and_the_search_but_no_record() {
     assert!(log.wants_fetch());
     assert_eq!(log.view(BASE).screen, ActivityScreen::Loading);
 }
+
+/// Runs `work` with the process language set to Brazilian Portuguese.
+fn in_portuguese<R>(work: impl FnOnce() -> R) -> R {
+    chaveiro_i18n::with_language(chaveiro_i18n::Language::BrazilianPortuguese, work)
+}
+
+#[test]
+fn the_outcome_pill_and_the_detail_labels_read_in_portuguese() {
+    let event = AuditEvent {
+        reason: Some("user-denied".to_owned()),
+        ..signature("infra", AuditOutcome::Denied)
+    };
+    let (pill, labels, result) = in_portuguese(|| {
+        let mut log = loaded(vec![record(BASE, event.clone())]);
+        let pill = log.rows(BASE).remove(0).outcome;
+        log.open_detail();
+        let facts = log.view(BASE).detail.unwrap().facts;
+        let result = facts.iter().find(|fact| fact.label == "Resultado").map(|f| f.value.clone());
+        (pill, facts.into_iter().map(|fact| fact.label).collect::<Vec<_>>(), result)
+    });
+    assert_eq!(pill, "Negado", "(pill of a denied record in pt-BR)");
+    assert_eq!(
+        labels,
+        [
+            "Quando",
+            "Resultado",
+            "Motivo",
+            "Chave",
+            "Impressão digital",
+            "Para",
+            "Host",
+            "De",
+            "Programa",
+            "Caminho",
+            "Iniciado a partir de"
+        ],
+        "(facts of a denied signature in pt-BR)"
+    );
+    assert_eq!(result.as_deref(), Some("Negado"), "(the Result fact says the outcome in pt-BR)");
+}
+
+#[test]
+fn every_outcome_word_differs_between_the_languages() {
+    for outcome in [
+        AuditOutcome::Allowed,
+        AuditOutcome::Refused,
+        AuditOutcome::Denied,
+        AuditOutcome::Failed,
+        AuditOutcome::Unknown,
+    ] {
+        let english = outcome_word(outcome);
+        let portuguese = in_portuguese(|| outcome_word(outcome));
+        assert_ne!(
+            english, portuguese,
+            "(outcome {outcome:?}): expected a Portuguese word | received: {portuguese:?}"
+        );
+    }
+}
+
+#[test]
+fn the_search_finds_a_record_by_the_outcome_word_in_use() {
+    let found = in_portuguese(|| {
+        let mut log = loaded(vec![
+            record(BASE, signature("a", AuditOutcome::Refused)),
+            record(BASE + 1, signature("b", AuditOutcome::Allowed)),
+        ]);
+        log.set_query("recusado");
+        log.visible().len()
+    });
+    assert_eq!(found, 1, "(search for the pt-BR outcome word): expected the refused record only");
+}
+
+#[test]
+fn the_empty_lines_and_the_failed_read_speak_portuguese() {
+    let (nothing, none_refused, no_match, problem) = in_portuguese(|| {
+        let mut log = loaded(Vec::new());
+        let nothing = log.view(BASE).empty_text;
+        log.finished(Ok(Response::SshLocked { locked: 0 }));
+        let problem = log.view(BASE).problem;
+        let mut log = loaded(vec![record(BASE, signature("a", AuditOutcome::Allowed))]);
+        log.set_filter(ActivityFilter::Refused);
+        let none_refused = log.view(BASE).empty_text;
+        log.set_query("zzz");
+        (nothing, none_refused, log.view(BASE).empty_text, problem)
+    });
+    assert_eq!(
+        nothing,
+        "Nada usou suas chaves ou seu cofre desde que o agente começou a manter este registro."
+    );
+    assert_eq!(none_refused, "Nada foi recusado no que está carregado.");
+    assert_eq!(
+        no_match,
+        "Nenhum registro recusado corresponde a “zzz”. A busca olha chaves, itens, programas e hosts."
+    );
+    assert_eq!(problem, "O agente respondeu com outra coisa.");
+}
+
+#[test]
+fn a_refused_read_of_the_log_names_the_action_in_portuguese() {
+    let problem = in_portuguese(|| {
+        let mut log = ActivityLog::default();
+        log.begin_fetch();
+        log.finished(Err(DaemonError::NotRunning { endpoint: "e".to_owned() }));
+        log.view(BASE).problem
+    });
+    assert!(
+        problem.contains("ler o registro de atividade"),
+        "(read of the log, agent absent, pt-BR): expected the action in Portuguese | received: {problem}"
+    );
+}

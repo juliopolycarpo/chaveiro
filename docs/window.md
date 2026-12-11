@@ -465,6 +465,17 @@ it is and its state ("infra, Unlocked · 7h 59m left"), and a button on a line s
 acts on ("Lock infra"). A field on the screen is read with its value; a hidden one is only
 named.
 
+## Language
+
+The window comes in English and Brazilian Portuguese, in the language the agent chose
+when it started the window: `language` in the `[agent]` table, else the system's (see
+[Language](configuration.md#language)). Every label, hint, notice and state word is
+translated, and so are the sentences the window writes about a refusal, such as "the dialog
+timed out". What the agent itself wrote stays as it wrote it, in English: the reasons it
+gives in the problems list, a refusal's own message after the window's lead-in, the
+server's text on a failed sync, and the warnings about the server's key derivation. The
+audit log's contents and the `--json` output of the command line are never translated.
+
 ## When the agent is not running
 
 The window says so, how to start it, and where it looked. It keeps asking every few seconds

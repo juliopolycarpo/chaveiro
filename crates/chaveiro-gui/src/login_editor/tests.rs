@@ -349,6 +349,13 @@ const NARROW_WIDE_ROW: usize = 31;
 
 #[test]
 fn every_placeholder_fits_its_input_at_the_narrowest_window() {
+    // Portuguese runs longer than English: the same limits hold in each language.
+    for language in chaveiro_i18n::Language::ALL {
+        chaveiro_i18n::with_language(language, || placeholders_fit_the_narrowest_window(language));
+    }
+}
+
+fn placeholders_fit_the_narrowest_window(language: chaveiro_i18n::Language) {
     let mut new = LoginEditor::new_login();
     new.apply(LoginEdit::Custom(CustomEdit::Add));
     let mut cleared = edited();
@@ -366,13 +373,13 @@ fn every_placeholder_fits_its_input_at_the_narrowest_window() {
         for text in narrow {
             assert!(
                 text.chars().count() <= NARROW_PASSWORD_ROW,
-                "({case} form, password or custom value): expected at most {NARROW_PASSWORD_ROW} characters | received: {text:?}"
+                "({case} form in {language:?}, password or custom value): expected at most {NARROW_PASSWORD_ROW} characters | received: {text:?}"
             );
         }
         for text in [totp, notes] {
             assert!(
                 text.chars().count() <= NARROW_WIDE_ROW,
-                "({case} form, one-time code or notes): expected at most {NARROW_WIDE_ROW} characters | received: {text:?}"
+                "({case} form in {language:?}, one-time code or notes): expected at most {NARROW_WIDE_ROW} characters | received: {text:?}"
             );
         }
     }
@@ -403,4 +410,114 @@ fn the_windows_callback_names_read_as_edits() {
     assert_eq!(LoginEdit::row("uri", Some(-1)), None, "(negative index): expected none");
     assert_eq!(LoginEdit::row("custom", None), None, "(custom): the model routes it");
     assert_eq!(SecretSlot::named("notes"), Some(SecretSlot::Notes));
+}
+
+/// Runs `work` with the window's text in Brazilian Portuguese.
+fn in_portuguese<T>(work: impl FnOnce() -> T) -> T {
+    chaveiro_i18n::with_language(chaveiro_i18n::Language::BrazilianPortuguese, work)
+}
+
+#[test]
+fn the_login_form_speaks_portuguese() {
+    in_portuguese(|| {
+        let new = LoginEditor::new_login().view();
+        assert_eq!(new.title, "Novo login");
+        assert_eq!(new.summary, "Dê um nome ao login para salvá-lo.");
+        assert_eq!(
+            new.secret_placeholders,
+            ["Digite ou gere", "Segredo Base32 ou otpauth://", "Opcional"]
+        );
+        let classes: Vec<&str> =
+            new.generator_classes.iter().map(|class| class.label.as_str()).collect();
+        assert_eq!(classes, ["a–z", "A–Z", "0–9", "!@#$%^&*", "Evitar caracteres parecidos"]);
+
+        let mut editor = edited();
+        assert_eq!(editor.view().title, "Editar GitHub");
+        assert_eq!(editor.view().summary, "Nada foi alterado ainda.");
+        assert_eq!(editor.view().secret_placeholders[0], "Inalterado");
+        assert_eq!(editor.view().secret_placeholders[1], "Não definido");
+        editor.apply(LoginEdit::ClearSecret(SecretSlot::Password));
+        assert_eq!(editor.view().secret_placeholders[0], "Será removido");
+
+        editor.apply(LoginEdit::Name("GitHub pessoal".into()));
+        editor.apply(LoginEdit::Secret(SecretSlot::Totp, "JBSWY3DP".into()));
+        editor.apply(LoginEdit::Custom(CustomEdit::Value(0, "9999".into())));
+        assert_eq!(
+            editor.view().summary,
+            "Salvar alterações em: nome, senha, código de uso único e PIN."
+        );
+
+        let mut empty = LoginEditor::new_login();
+        empty.apply(LoginEdit::Name(" ".into()));
+        assert_eq!(
+            empty.view().problems,
+            "(nome): esperado um nome para o login | recebido: um nome vazio"
+        );
+        empty.apply(LoginEdit::Name("Mail".into()));
+        assert_eq!(empty.view().summary, "Salvar adiciona este login ao cofre.");
+    });
+}
+
+#[test]
+fn the_generator_problem_and_the_changed_fields_are_in_portuguese() {
+    in_portuguese(|| {
+        let mut editor = LoginEditor::new_login();
+        editor.apply(LoginEdit::Generator(true));
+        for class in 0..4 {
+            editor.apply(LoginEdit::GeneratorClass(class, false));
+        }
+        assert_eq!(
+            editor.view().generator_problem,
+            "(regras da senha): esperado pelo menos um entre a–z, A–Z, 0–9, símbolos | recebido: nenhum"
+        );
+        assert_eq!(changes_words(&["uri".to_owned()]), "sites");
+        assert_eq!(
+            changes_words(&["username".to_owned(), "totp".to_owned(), "notes".to_owned()]),
+            "nome de usuário, código de uso único e notas"
+        );
+        // A custom field's own name is the user's, and stays as typed.
+        assert_eq!(changes_words(&["my_pin".to_owned()]), "my pin");
+    });
+}
+
+#[test]
+fn every_word_of_a_change_has_a_portuguese_wording() {
+    let every_touched_name = [
+        "name",
+        "username",
+        "password",
+        "uri",
+        "totp",
+        "notes",
+        "favorite",
+        "cardholder_name",
+        "brand",
+        "number",
+        "exp_month",
+        "exp_year",
+        "code",
+        "title",
+        "first_name",
+        "middle_name",
+        "last_name",
+        "company",
+        "email",
+        "phone",
+        "ssn",
+        "passport_number",
+        "license_number",
+        "address1",
+        "address2",
+        "address3",
+        "city",
+        "state",
+        "postal_code",
+        "country",
+        "field_order",
+    ];
+    for name in every_touched_name {
+        let english = changes_words(&[name.to_owned()]);
+        let portuguese = in_portuguese(|| changes_words(&[name.to_owned()]));
+        assert_ne!(english, portuguese, "({name}): expected a Portuguese wording");
+    }
 }

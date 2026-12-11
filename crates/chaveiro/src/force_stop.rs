@@ -23,6 +23,7 @@ use std::sync::mpsc::{self, Receiver};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use chaveiro_i18n::tr;
 use chaveiro_platform::agent_process::{EndableProcess, Ending};
 use chaveiro_platform::ipc::Stream;
 use chaveiro_platform::paths::Endpoint;
@@ -313,37 +314,53 @@ fn end_the_only_agent<A: AgentAccess>(
 #[must_use]
 pub fn render_force_stop(outcome: &ForceStopOutcome, waits: &ForceStopWaits) -> String {
     let (process_id, ending, why) = match outcome {
-        ForceStopOutcome::NotRunning => return "The agent is not running.\n".to_owned(),
-        ForceStopOutcome::Stopped => return "The agent locked its keys and stopped.\n".to_owned(),
+        ForceStopOutcome::NotRunning => return tr!("The agent is not running.\n").to_owned(),
+        ForceStopOutcome::Stopped => {
+            return tr!("The agent locked its keys and stopped.\n").to_owned();
+        }
         ForceStopOutcome::Ended { process_id, ending, why } => (process_id, ending, why),
     };
+    // A clause that follows a colon in the sentences below, so each reads as its own
+    // sentence in a translation.
     let ended = match ending {
-        Ending::AlreadyExited => {
-            format!("its process, pid {process_id}, exited by itself meanwhile")
+        Ending::AlreadyExited => tr!(
+            "its process, pid {process_id}, exited by itself meanwhile",
+            process_id = process_id
+        ),
+        Ending::Terminated => tr!("ended its process, pid {process_id}", process_id = process_id),
+        Ending::ExitedOnSigterm => {
+            tr!("ended its process, pid {process_id}, with SIGTERM", process_id = process_id)
         }
-        Ending::Terminated => format!("ended its process, pid {process_id}"),
-        Ending::ExitedOnSigterm => format!("ended its process, pid {process_id}, with SIGTERM"),
-        Ending::Killed => format!(
-            "ended its process, pid {process_id}, with SIGKILL: it was still running {}s after SIGTERM",
-            waits.end.as_secs_f32()
+        Ending::Killed => tr!(
+            "ended its process, pid {process_id}, with SIGKILL: it was still running {seconds}s after SIGTERM",
+            process_id = process_id,
+            seconds = waits.end.as_secs_f32()
         ),
     };
     match why {
-        WhyEnded::StillRunningAfterStopping => format!(
-            "The agent said it was stopping and was still running {}s later: {ended}.\n",
-            waits.exit_after_stopping.as_secs_f32()
+        WhyEnded::StillRunningAfterStopping => tr!(
+            "The agent said it was stopping and was still running {seconds}s later: {ended}.\n",
+            seconds = waits.exit_after_stopping.as_secs_f32(),
+            ended = ended
         ),
-        WhyEnded::NoAnswer => format!(
-            "The agent did not answer within {}s: {ended}. Its keys went with it.\n",
-            waits.answer.as_secs_f32()
+        WhyEnded::NoAnswer => tr!(
+            "The agent did not answer within {seconds}s: {ended}. Its keys went with it.\n",
+            seconds = waits.answer.as_secs_f32(),
+            ended = ended
         ),
+        // The answer is the agent's own sentence, in English.
         WhyEnded::UnexpectedAnswer(answer) => {
-            format!("The agent did not take the stop request ({answer}): {ended}.\n")
+            tr!(
+                "The agent did not take the stop request ({answer}): {ended}.\n",
+                answer = answer,
+                ended = ended
+            )
         }
-        WhyEnded::ControlEndpointBusy => format!(
-            "The agent took no connection within {}s; it was the only chaveiro-agent of yours \
+        WhyEnded::ControlEndpointBusy => tr!(
+            "The agent took no connection within {seconds}s; it was the only chaveiro-agent of yours \
              from this install: {ended}. Its keys went with it.\n",
-            waits.answer.as_secs_f32()
+            seconds = waits.answer.as_secs_f32(),
+            ended = ended
         ),
     }
 }
@@ -431,6 +448,7 @@ mod tests {
     use std::rc::Rc;
     use std::sync::mpsc::Sender;
 
+    use chaveiro_i18n::{Language, with_language};
     use chaveiro_platform::ipc::Listener;
     use chaveiro_proto::write_response;
 
@@ -715,6 +733,51 @@ mod tests {
             );
         }
         assert_eq!(agent.calls(), ["end 400ms", "end 400ms"]);
+    }
+
+    #[test]
+    fn the_result_of_a_forced_stop_reads_in_each_language() {
+        let ended = |ending, why| ForceStopOutcome::Ended { process_id: 49, ending, why };
+        let outcomes = [
+            ForceStopOutcome::NotRunning,
+            ForceStopOutcome::Stopped,
+            ended(Ending::Terminated, WhyEnded::StillRunningAfterStopping),
+            ended(Ending::Killed, WhyEnded::NoAnswer),
+            ended(Ending::AlreadyExited, WhyEnded::UnexpectedAnswer("a refusal".into())),
+            ended(Ending::Terminated, WhyEnded::ControlEndpointBusy),
+        ];
+        for outcome in outcomes {
+            let english =
+                with_language(Language::English, || render_force_stop(&outcome, &TEST_WAITS));
+            for language in Language::ALL {
+                let text = with_language(language, || render_force_stop(&outcome, &TEST_WAITS));
+                assert!(
+                    !text.contains('{') && text.ends_with('\n'),
+                    "({tag}): expected a finished sentence with every placeholder filled | received: {text:?}",
+                    tag = language.tag()
+                );
+                if matches!(outcome, ForceStopOutcome::Ended { .. }) {
+                    assert!(
+                        text.contains("pid 49"),
+                        "({tag}): expected the process id | received: {text:?}",
+                        tag = language.tag()
+                    );
+                }
+                assert!(
+                    language == Language::English || text != english,
+                    "({tag}): expected words that differ from English | received: {text:?}",
+                    tag = language.tag()
+                );
+            }
+        }
+        assert_eq!(
+            with_language(Language::BrazilianPortuguese, || render_force_stop(
+                &ended(Ending::Killed, WhyEnded::NoAnswer),
+                &TEST_WAITS
+            )),
+            "O agente não respondeu em 0.2s: o processo dele, pid 49, foi encerrado com SIGKILL: \
+             continuava em execução 0.4s depois do SIGTERM. As chaves dele foram junto.\n"
+        );
     }
 
     #[test]

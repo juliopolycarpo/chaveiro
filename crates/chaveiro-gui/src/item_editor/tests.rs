@@ -519,3 +519,164 @@ fn a_custom_field_without_a_name_blocks_the_save_of_an_identity() {
     assert_eq!(view.problems, "(custom field 1): expected a name | received: an empty one");
     assert!(editor.save(1).is_none());
 }
+
+/// Runs `work` with the window's text in Brazilian Portuguese.
+fn in_portuguese<T>(work: impl FnOnce() -> T) -> T {
+    chaveiro_i18n::with_language(chaveiro_i18n::Language::BrazilianPortuguese, work)
+}
+
+#[test]
+fn every_label_group_and_placeholder_of_every_kind_differs_in_portuguese() {
+    for kind in ItemKind::ALL {
+        let english = ItemEditor::new_item(kind).view();
+        let portuguese = in_portuguese(|| ItemEditor::new_item(kind).view());
+        assert_eq!(english.fields.len(), portuguese.fields.len(), "({kind:?}): same fields");
+        for (en, pt) in english.fields.iter().zip(&portuguese.fields) {
+            assert_eq!(en.key, pt.key, "({kind:?}): expected the key to stay the protocol's");
+            assert_ne!(en.label, pt.label, "({kind:?}, {}): expected a Portuguese label", en.key);
+            assert_ne!(
+                en.placeholder, pt.placeholder,
+                "({kind:?}, {}): expected a Portuguese placeholder",
+                en.key
+            );
+            assert_eq!(
+                en.group.is_empty(),
+                pt.group.is_empty(),
+                "({kind:?}, {}): expected a heading in both or in none",
+                en.key
+            );
+            if !en.group.is_empty() {
+                assert_ne!(
+                    en.group, pt.group,
+                    "({kind:?}, {}): expected a Portuguese heading",
+                    en.key
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn a_card_form_in_portuguese_offers_translated_choices_and_stores_the_english_values() {
+    let mut editor = ItemEditor::new_item(ItemKind::Card);
+    let view = in_portuguese(|| editor.view());
+    assert_eq!(field(&view, "cardholder_name").label, "Nome do titular");
+    assert_eq!(field(&view, "cardholder_name").group, "Cartão");
+    assert_eq!(field(&view, "exp_month").label, "Mês de validade");
+    assert_eq!(field(&view, "number").placeholder, "Somente dígitos");
+    assert_eq!(field(&view, "exp_month").placeholder, "1 a 12");
+    let brands = &field(&view, "brand").choices;
+    assert_eq!(brands.first().map(String::as_str), Some("Nenhum"));
+    // Only "Other" is a word: the brands are names.
+    assert_eq!(brands[1], "Visa");
+    assert_eq!(brands[3], "American Express");
+    assert_eq!(brands.last().map(String::as_str), Some("Outra"));
+
+    editor.apply(ItemEdit::Name("Visa".into()));
+    editor.apply(ItemEdit::Choose(at(ItemKind::Card, "brand"), brands.len() - 1));
+    let Some(ItemWrite::CreateTyped(new)) = editor.save(1) else {
+        panic!("(save): expected a new card");
+    };
+    let TypedItem::Card(card) = *new else { panic!("(save): expected a card") };
+    assert_eq!(
+        card.brand.as_deref(),
+        Some("Other"),
+        "(brand): expected the stored value in English"
+    );
+}
+
+#[test]
+fn identity_titles_are_translated_and_stored_in_english() {
+    let mut editor = ItemEditor::new_item(ItemKind::Identity);
+    let titles = in_portuguese(|| field(&editor.view(), "title").choices.clone());
+    assert_eq!(titles, ["Nenhum", "Sr.", "Sra.", "Srta.", "Mx", "Dr(a)."]);
+    editor.apply(ItemEdit::Name("Ana".into()));
+    editor.apply(ItemEdit::Choose(at(ItemKind::Identity, "title"), 3));
+    let Some(ItemWrite::CreateTyped(new)) = editor.save(1) else {
+        panic!("(save): expected a new identity");
+    };
+    let TypedItem::Identity(identity) = *new else { panic!("(save): expected an identity") };
+    assert_eq!(identity.identity.title.as_deref(), Some("Ms"), "(title): expected English stored");
+}
+
+#[test]
+fn the_title_summary_and_problems_of_a_new_item_are_in_portuguese() {
+    in_portuguese(|| {
+        for (kind, title, summary, saves) in [
+            (
+                ItemKind::Note,
+                "Nova nota segura",
+                "Dê um nome à nota segura para salvá-la.",
+                "Salvar adiciona esta nota segura ao cofre.",
+            ),
+            (
+                ItemKind::Card,
+                "Novo cartão",
+                "Dê um nome ao cartão para salvá-lo.",
+                "Salvar adiciona este cartão ao cofre.",
+            ),
+            (
+                ItemKind::Identity,
+                "Nova identidade",
+                "Dê um nome à identidade para salvá-la.",
+                "Salvar adiciona esta identidade ao cofre.",
+            ),
+        ] {
+            let mut editor = ItemEditor::new_item(kind);
+            assert_eq!(editor.view().title, title);
+            assert_eq!(editor.view().summary, summary);
+            editor.apply(ItemEdit::Name(" ".into()));
+            assert!(
+                editor.view().problems.starts_with("(nome): esperado um nome para "),
+                "({kind:?}): expected the problem in Portuguese | received: {}",
+                editor.view().problems
+            );
+            editor.apply(ItemEdit::Name("Ana".into()));
+            assert_eq!(editor.view().summary, saves);
+        }
+    });
+}
+
+#[test]
+fn an_edit_in_portuguese_lists_what_changed_in_words() {
+    in_portuguese(|| {
+        let mut editor = ItemEditor::edit(&visa()).expect("(Visa): expected a form for a card");
+        assert_eq!(editor.view().title, "Editar Visa");
+        assert_eq!(editor.view().summary, "Nada foi alterado ainda.");
+        assert_eq!(field(&editor.view(), "number").placeholder, "Inalterado");
+        assert_eq!(field(&editor.view(), "notes").placeholder, "Não definido");
+        editor.apply(ItemEdit::Name("Cartão".into()));
+        typed(&mut editor, "exp_month", "3");
+        typed(&mut editor, "notes", "x");
+        assert_eq!(editor.view().summary, "Salvar alterações em: nome, mês de validade e notas.");
+        editor.apply(ItemEdit::Clear(at(ItemKind::Card, "code")));
+        assert_eq!(field(&editor.view(), "code").placeholder, "Será removido");
+    });
+}
+
+#[test]
+fn the_card_hints_are_in_portuguese_and_still_never_repeat_the_number() {
+    in_portuguese(|| {
+        let mut editor = ItemEditor::new_item(ItemKind::Card);
+        editor.apply(ItemEdit::Name("Card".into()));
+        typed(&mut editor, "number", "4111 1111");
+        assert_eq!(
+            field(&editor.view(), "number").hint,
+            "(número do cartão): esperado somente dígitos | recebido: outros caracteres"
+        );
+        typed(&mut editor, "number", "4111111111111112");
+        let hint = field(&editor.view(), "number").hint.clone();
+        assert!(hint.contains("dígito verificador"), "received: {hint:?}");
+        assert!(!hint.contains("4111"), "(hint): expected no digits of the number");
+        typed(&mut editor, "exp_month", "13");
+        assert_eq!(
+            field(&editor.view(), "exp_month").hint,
+            "(mês de validade): esperado de 1 a 12 | recebido: \"13\""
+        );
+        typed(&mut editor, "exp_year", "31");
+        assert_eq!(
+            field(&editor.view(), "exp_year").hint,
+            "(ano de validade): esperado quatro dígitos, como 2031 | recebido: \"31\""
+        );
+    });
+}

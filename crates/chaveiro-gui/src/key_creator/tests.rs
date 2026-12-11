@@ -201,3 +201,145 @@ fn a_path_must_be_full_and_the_windows_callback_names_read_as_edits() {
         "Some(Passphrase(<secret>))"
     );
 }
+
+/// Runs `work` with the window's text in Brazilian Portuguese.
+fn in_portuguese<T>(work: impl FnOnce() -> T) -> T {
+    chaveiro_i18n::with_language(chaveiro_i18n::Language::BrazilianPortuguese, work)
+}
+
+#[test]
+fn the_form_of_a_new_key_speaks_portuguese() {
+    in_portuguese(|| {
+        let mut creator = KeyCreator::new();
+        let view = creator.view();
+        let sources: Vec<&str> = view.sources.iter().map(|source| source.label.as_str()).collect();
+        assert_eq!(sources, ["Gerar uma nova chave", "Importar um arquivo de chave"]);
+        assert_eq!(view.summary, "Dê um nome à chave para criá-la.");
+        assert_eq!(view.name_placeholder, "Exibido no cofre e na lista de chaves");
+        creator.apply(NewKeyEdit::Name(" ".into()));
+        assert_eq!(
+            creator.view().problems,
+            "(nome): esperado um nome para a nova chave | recebido: um nome vazio"
+        );
+        creator.apply(NewKeyEdit::Name("deploy".into()));
+        assert_eq!(
+            creator.view().summary,
+            "Criar pede ao agente que gere uma chave Ed25519 chamada deploy e a mantenha no cofre."
+        );
+
+        creator.apply(NewKeyEdit::Source(1));
+        creator.apply(NewKeyEdit::Path(" ".into()));
+        let view = creator.view();
+        assert_eq!(view.name_placeholder, "O comentário da chave ou o nome do arquivo");
+        assert_eq!(view.summary, "Informe o caminho completo de um arquivo de chave privada.");
+        assert!(
+            view.problems.starts_with("(arquivo de chave): esperado o caminho completo de um"),
+            "(empty path): expected the problem in Portuguese | received: {}",
+            view.problems
+        );
+        creator.apply(NewKeyEdit::Path("keys/id".into()));
+        assert!(
+            creator.view().problems.contains("recebido: \"keys/id\""),
+            "(relative path): received: {}",
+            creator.view().problems
+        );
+    });
+}
+
+#[test]
+fn an_older_agent_and_a_withdrawn_create_are_explained_in_portuguese() {
+    in_portuguese(|| {
+        let older = KeyCreator::new().importing_files(false).view();
+        assert!(
+            older.sources[1].explanation.starts_with("Este agente é mais antigo que a janela"),
+            "(older agent): received: {}",
+            older.sources[1].explanation
+        );
+
+        let mut creator = KeyCreator::new();
+        creator.apply(NewKeyEdit::Name("deploy".into()));
+        creator.save(1);
+        creator.withdrawn();
+        let (tone, text) = creator.view().outcome.unwrap_or_default();
+        assert!(tone == Tone::Neutral && text.starts_with("Retirada:"), "{text}");
+    });
+}
+
+#[test]
+fn a_missing_or_wrong_passphrase_is_explained_in_portuguese() {
+    in_portuguese(|| {
+        let mut creator = KeyCreator::new();
+        let keys = OwnerOnlyKeys::new("key-creator-wrong-pt");
+        typed(
+            &mut creator,
+            vec![NewKeyEdit::Source(1), NewKeyEdit::Path(keys.fixture("id_ed25519"))],
+        );
+        for (received, said) in [
+            (
+                "one that does not decrypt it",
+                "Não criada: a frase secreta não descriptografa o arquivo de chave.",
+            ),
+            ("none", "Não criada: o arquivo de chave tem uma frase secreta."),
+        ] {
+            creator.save(1);
+            let wrong = ControlError::new(
+                ErrorCode::WrongPassphrase,
+                format!("(ssh import): expected the passphrase | received: {received}"),
+            )
+            .with_reason("wrong-passphrase");
+            creator.finished(Err(DaemonError::Refused(wrong)));
+            let (_, text) = creator.view().outcome.unwrap_or_default();
+            assert!(text.starts_with(said), "({received}): received: {text}");
+        }
+    });
+}
+
+#[test]
+fn the_answer_of_the_agent_is_worded_in_portuguese() {
+    in_portuguese(|| {
+        let mut creator = KeyCreator::new();
+        creator.apply(NewKeyEdit::Name("deploy".into()));
+        creator.save(1);
+        creator.finished(Ok(created("deploy", true, None)));
+        let shown = creator.view().created.expect("(created): expected the key shown");
+        assert_eq!(shown.title, "Chave criada: deploy");
+        assert_eq!(shown.served, "O agente a oferece agora.");
+
+        let mut shadowed = KeyCreator::new();
+        shadowed.apply(NewKeyEdit::Name("deploy".into()));
+        shadowed.save(2);
+        let mut made = created("deploy", false, Some("the same key as file key \"work\""));
+        made.sync_problem = Some("offline".into());
+        shadowed.finished(Ok(made));
+        let shown = shadowed.view().created.expect("(created): expected the key shown");
+        assert_eq!(
+            shown.served,
+            "O agente ainda não a oferece: the same key as file key \"work\". A sincronização depois disso não foi concluída: offline"
+        );
+    });
+}
+
+#[test]
+fn a_key_file_that_cannot_be_read_is_named_in_portuguese() {
+    in_portuguese(|| {
+        let keys = OwnerOnlyKeys::new("key-creator-read-pt");
+        let path = keys.fixture("id_ed25519");
+        let absent = format!("{path}-absent");
+        let unread = read_key_file(&absent).expect_err("(absent file)");
+        assert!(
+            unread.starts_with(&format!(
+                "(arquivo de chave {absent}): esperado um arquivo de chave privada legível"
+            )),
+            "{unread}"
+        );
+        let directory = Path::new(&path).parent().unwrap().display().to_string();
+        let folder = read_key_file(&directory).expect_err("(directory)");
+        assert!(folder.contains("não um arquivo comum"), "{folder}");
+        let large = keys.write("large", &vec![b'a'; 64 * 1024 + 1]);
+        let large = read_key_file(&large).expect_err("(too large)");
+        assert!(large.contains("mais que o limite de 65536 bytes"), "{large}");
+        let binary = keys.write("binary", &[0xff, 0xfe, 0x00, 0x01]);
+        let binary = read_key_file(&binary).expect_err("(not text)");
+        assert!(binary.contains("bytes que não são texto"), "{binary}");
+    });
+}

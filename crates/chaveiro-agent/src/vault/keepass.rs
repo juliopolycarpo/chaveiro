@@ -1,0 +1,587 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+//! A KeePass database file as the daemon's vault: read, and never written.
+//!
+//! The file is opened with its master password, a key file or both. Its key derivation
+//! settings are read from the header and judged before anything is derived
+//! ([`KdfLimits::FILE`]): above a maximum the file is refused, below a minimum it is
+//! refused unless the configuration accepts it (`accept_weak_kdf`), and under the
+//! recommendation it opens with a warning.
+//!
+//! While unlocked, the account keeps the entries and the *composite key*: the digest of
+//! the password and the key file. KeePass clients draw new seeds on every save, so the key
+//! the derivation gives opens one save only; the composite key opens the next one too,
+//! which is what lets the daemon follow the file ([`VaultSync`]) without asking again.
+//! Locking drops both.
+//!
+//! What only a server has is absent: there is no login, nothing is uploaded, and no
+//! request changes an entry. See [`entries`] for what an entry is here.
+
+use std::fs;
+use std::io::Read as _;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use chaveiro_core::kdf::{Argon2Variant, KdfComparison, KdfCost, KdfLimits};
+use chaveiro_core::secret::SecretBytes;
+use chaveiro_core::vault_item::SecretField;
+use chaveiro_kdbx::{CompositeKey, Database, Header, KdbxError, Kdf, ParseLimits, TransformLimits};
+use chaveiro_platform::file_identity::FileStamp;
+use zeroize::Zeroizing;
+
+use self::entries::ReadEntries;
+use self::remembered::Remembered;
+use crate::diagnostics;
+use crate::vault::{
+    FetchedVault, NewerCopyWatch, RevealedSecret, SyncError, VaultAccount, VaultError, VaultFetch,
+    VaultItem, VaultSshKey, VaultState, VaultSync, VaultWarning,
+};
+use std::collections::BTreeMap;
+
+mod entries;
+mod remembered;
+
+/// The largest key file read. KeePass takes any file as a key file and hashes it; one
+/// larger than this is a mistake in the configuration more likely than a key.
+const MAX_KEY_FILE_BYTES: u64 = 16 << 20;
+
+/// Where a database is and how the configuration says to open it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KeePassLocation {
+    /// The `.kdbx` file.
+    pub database: PathBuf,
+    /// The key file, when the database takes one.
+    pub key_file: Option<PathBuf>,
+    /// Open the database even when its key derivation is below the minimum.
+    pub accept_weak_kdf: bool,
+}
+
+/// What an unlocked database holds in memory. Everything in it is wiped when dropped.
+struct Unlocked {
+    key: CompositeKey,
+    entries: ReadEntries,
+    /// When the file was read, in Unix seconds.
+    read_at: u64,
+}
+
+/// One KeePass database file.
+pub struct KeePassAccount {
+    location: KeePassLocation,
+    /// What the status and the dialogs call the vault: the file's name.
+    name: String,
+    remembered_file: PathBuf,
+    remembered: Remembered,
+    watch: Arc<DatabaseWatch>,
+    unlocked: Option<Unlocked>,
+    /// Counts the locks and unlocks, so a reload that comes back after one is not applied
+    /// to another unlock than the one that started it.
+    generation: u64,
+}
+
+impl std::fmt::Debug for KeePassAccount {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("KeePassAccount")
+            .field("database", &self.location.database)
+            .field("unlocked", &self.unlocked.is_some())
+            .finish_non_exhaustive()
+    }
+}
+
+impl KeePassAccount {
+    /// The database at `location`, locked. Nothing is read but what the last unlock left
+    /// in `cache_directory`: a database that is not there yet is a state, not an error.
+    #[must_use]
+    pub fn open(location: KeePassLocation, cache_directory: &Path) -> Self {
+        let remembered_file = cache_directory.join(remembered::FILE_NAME);
+        let remembered = Remembered::load(&remembered_file, &location.database);
+        let name = location.database.file_name().map_or_else(
+            || location.database.display().to_string(),
+            |name| name.to_string_lossy().into_owned(),
+        );
+        let watch = Arc::new(DatabaseWatch::of(&location.database));
+        Self { location, name, remembered_file, remembered, watch, unlocked: None, generation: 0 }
+    }
+
+    /// What the header of the database at `database` says without a key: the format and
+    /// the key derivation, in words. For `chaveiro check`, which opens nothing.
+    ///
+    /// # Errors
+    /// Why the file cannot be read or is not a database chaveiro opens, in `expected |
+    /// received` words. Key derivation below the minimum is an error unless
+    /// `accept_weak_kdf`.
+    pub fn describe_file(database: &Path, accept_weak_kdf: bool) -> Result<String, String> {
+        let (bytes, _stamp) = read_database_file(database)?;
+        let header = Header::parse(&bytes).map_err(|error| in_database(database, &error))?;
+        let cost = accepted_cost(&header, accept_weak_kdf)
+            .map_err(|reason| format!("{reason}; in the database {}", database.display()))?;
+        let version = header.version();
+        let weak = match cost.weakness(&KdfLimits::FILE) {
+            Some(_) => ", weaker than recommended",
+            None => "",
+        };
+        Ok(format!("KDBX {}.{} with {cost}{weak}", version.major, version.minor))
+    }
+
+    /// Takes a database that was read and opened: its entries, and what there is to
+    /// remember and to warn about.
+    fn take(&mut self, opened: OpenedFile, key: CompositeKey) -> Vec<VaultWarning> {
+        let OpenedFile { entries, cost, stamp } = opened;
+        for note in entries.notes() {
+            diagnostics::warning(format_args!("vault {}: {note}", self.name));
+        }
+        let warnings = kdf_warnings(cost, self.remembered.kdf);
+        let remembered =
+            Remembered { kdf: Some(cost), keys: Remembered::keys_of(&entries.ssh_keys()) };
+        if remembered != self.remembered {
+            // Best effort: without the record a locked vault lists no keys, and the next
+            // unlock writes it again.
+            if let Err(error) = remembered.store(&self.remembered_file, &self.location.database) {
+                diagnostics::warning(format_args!(
+                    "vault {}: (key list {}): expected to write it | received: {error}",
+                    self.name,
+                    self.remembered_file.display()
+                ));
+            }
+            self.remembered = remembered;
+        }
+        self.watch.read(stamp);
+        self.unlocked = Some(Unlocked { key, entries, read_at: unix_now() });
+        warnings
+    }
+
+    fn entries(&self, what: &str) -> Result<&ReadEntries, VaultError> {
+        self.unlocked.as_ref().map(|unlocked| &unlocked.entries).ok_or_else(|| {
+            VaultError::Unavailable(format!(
+                "({what}): expected an unlocked vault | received: locked"
+            ))
+        })
+    }
+
+    /// The composite keys `password` can mean, the likeliest first. A database opened by a
+    /// key file alone has no password in its key, and one opened by both may have an empty
+    /// one: an empty answer is tried as each.
+    fn candidate_keys(&self, password: &str) -> Result<Vec<CompositeKey>, VaultError> {
+        let key_file = self.location.key_file.as_deref().map(read_key_file).transpose()?;
+        let key_file = key_file.as_ref().map(|bytes| bytes.as_slice());
+        let invalid = |error: KdbxError| VaultError::Unavailable(error.to_string());
+        let mut keys = Vec::new();
+        if password.is_empty() && key_file.is_some() {
+            keys.push(CompositeKey::new(None, key_file).map_err(invalid)?);
+        }
+        keys.push(CompositeKey::new(Some(password), key_file).map_err(invalid)?);
+        Ok(keys)
+    }
+}
+
+impl VaultAccount for KeePassAccount {
+    fn state(&self) -> VaultState {
+        if self.unlocked.is_some() {
+            return VaultState::Unlocked { email: self.name.clone(), login_required: false };
+        }
+        // A look at the file each time: it may be on a drive that was just plugged in.
+        match fs::metadata(&self.location.database) {
+            Ok(metadata) if metadata.is_file() => {
+                VaultState::Locked { email: self.name.clone(), login_required: false }
+            }
+            Ok(_) => VaultState::LoggedOut {
+                reason: Some(format!(
+                    "(database {}): expected a file | received: a directory or a device",
+                    self.location.database.display()
+                )),
+            },
+            Err(error) => VaultState::LoggedOut {
+                reason: Some(format!(
+                    "(database {}): expected a file that can be read | received: {error}",
+                    self.location.database.display()
+                )),
+            },
+        }
+    }
+
+    fn ssh_keys(&self) -> Vec<VaultSshKey> {
+        match &self.unlocked {
+            Some(unlocked) => unlocked.entries.ssh_keys(),
+            None if matches!(self.state(), VaultState::Locked { .. }) => self.remembered.ssh_keys(),
+            None => Vec::new(),
+        }
+    }
+
+    fn ssh_key_certificates(&self) -> BTreeMap<String, String> {
+        self.unlocked
+            .as_ref()
+            .map(|unlocked| unlocked.entries.ssh_key_certificates())
+            .unwrap_or_default()
+    }
+
+    fn ssh_key_problems(&self) -> BTreeMap<String, String> {
+        self.unlocked
+            .as_ref()
+            .map(|unlocked| unlocked.entries.ssh_key_problems())
+            .unwrap_or_default()
+    }
+
+    fn unlock(&mut self, password: &str) -> Result<Vec<VaultWarning>, VaultError> {
+        if self.unlocked.is_some() {
+            return Err(VaultError::Unavailable(
+                "(vault unlock): expected a locked vault | received: unlocked".to_owned(),
+            ));
+        }
+        let (bytes, stamp) =
+            read_database_file(&self.location.database).map_err(VaultError::Unavailable)?;
+        let mut keys = self.candidate_keys(password)?.into_iter().peekable();
+        while let Some(key) = keys.next() {
+            match open_database(&self.location, &bytes, stamp, &key) {
+                Ok(opened) => {
+                    self.generation += 1;
+                    return Ok(self.take(opened, key));
+                }
+                // The other meaning of an empty password is still to try.
+                Err(OpenFailure::WrongKey) if keys.peek().is_some() => {}
+                Err(OpenFailure::WrongKey) => return Err(VaultError::WrongPassword),
+                Err(OpenFailure::Unavailable(reason)) => {
+                    return Err(VaultError::Unavailable(reason));
+                }
+            }
+        }
+        Err(VaultError::WrongPassword)
+    }
+
+    fn verify_password(&self, password: &str) -> Result<(), VaultError> {
+        let Some(unlocked) = &self.unlocked else {
+            return Err(VaultError::Unavailable(
+                "(master password): expected an unlocked vault | received: locked".to_owned(),
+            ));
+        };
+        // The key in memory opened the file, so a password that makes the same key is the
+        // right one, and nothing has to be derived to know.
+        let held = unlocked.key.expose_digest();
+        let same = self.candidate_keys(password)?.iter().any(|candidate| {
+            let differing = candidate
+                .expose_digest()
+                .iter()
+                .zip(held)
+                .fold(0u8, |differing, (ours, theirs)| differing | (ours ^ theirs));
+            differing == 0
+        });
+        if same { Ok(()) } else { Err(VaultError::WrongPassword) }
+    }
+
+    fn lock(&mut self) {
+        if self.unlocked.take().is_some() {
+            self.generation += 1;
+        }
+    }
+
+    fn ssh_private_key(&self, item_id: &str) -> Result<SecretBytes, VaultError> {
+        self.entries("private key")?.ssh_private_key(item_id)
+    }
+
+    fn items(&self) -> Result<Vec<VaultItem>, VaultError> {
+        Ok(self.entries("vault items")?.items(false))
+    }
+
+    fn trashed_items(&self) -> Result<Vec<VaultItem>, VaultError> {
+        Ok(self.entries("vault trash")?.items(true))
+    }
+
+    fn trashed_ssh_key(&self, item_id: &str) -> Result<Option<VaultSshKey>, VaultError> {
+        Ok(self.entries("vault trash")?.trashed_ssh_key(item_id))
+    }
+
+    fn reveal(
+        &self,
+        item_id: &str,
+        field: SecretField,
+        unix_seconds: u64,
+    ) -> Result<Option<RevealedSecret>, VaultError> {
+        self.entries("vault field")?.reveal(item_id, field, unix_seconds)
+    }
+
+    fn sync_capability(&mut self) -> Option<&mut dyn VaultSync> {
+        Some(self)
+    }
+}
+
+/// What reading the file again brought back, for [`VaultSync::finish_sync`].
+struct Reread {
+    generation: u64,
+    key: CompositeKey,
+    outcome: Result<OpenedFile, OpenFailure>,
+}
+
+/// The "sync" of a database file is reading it again: another program saved it.
+impl VaultSync for KeePassAccount {
+    fn last_sync(&self) -> Option<u64> {
+        self.unlocked.as_ref().map(|unlocked| unlocked.read_at)
+    }
+
+    fn start_sync(&mut self) -> Result<VaultFetch, SyncError> {
+        let Some(unlocked) = &self.unlocked else {
+            return Err(SyncError::Superseded(
+                "(database reload): expected an unlocked vault | received: locked".to_owned(),
+            ));
+        };
+        let generation = self.generation;
+        let key = CompositeKey::from_digest(*unlocked.key.expose_digest());
+        let location = self.location.clone();
+        // Reading and deriving run without the account: a second for a large Argon2.
+        Ok(Box::new(move || {
+            let outcome = read_database_file(&location.database)
+                .map_err(OpenFailure::Unavailable)
+                .and_then(|(bytes, stamp)| open_database(&location, &bytes, stamp, &key));
+            FetchedVault::new(Reread { generation, key, outcome })
+        }))
+    }
+
+    fn finish_sync(&mut self, fetched: FetchedVault) -> Result<Vec<VaultWarning>, SyncError> {
+        let Some(Reread { generation, key, outcome }) = fetched.into_inner::<Reread>() else {
+            return Err(SyncError::Unavailable(
+                "(database reload): expected what this database read | received: the answer of \
+                 another vault"
+                    .to_owned(),
+            ));
+        };
+        if generation != self.generation || self.unlocked.is_none() {
+            return Err(SyncError::Superseded(
+                "(database reload): expected the vault as it was when the file was read | \
+                 received: locked or unlocked again since"
+                    .to_owned(),
+            ));
+        }
+        match outcome {
+            Ok(opened) => Ok(self.take(opened, key)),
+            Err(OpenFailure::WrongKey) => Err(SyncError::Unavailable(format!(
+                "(database {}): expected the file to open with the password that unlocked it | \
+                 received: a file saved under another password or key file; the entries read \
+                 before stay until the vault is locked, then unlock it with the new one",
+                self.location.database.display()
+            ))),
+            Err(OpenFailure::Unavailable(reason)) => Err(SyncError::Unavailable(reason)),
+        }
+    }
+
+    fn newer_copy_watch(&self) -> Option<Arc<dyn NewerCopyWatch>> {
+        Some(Arc::clone(&self.watch) as Arc<dyn NewerCopyWatch>)
+    }
+}
+
+/// The look at whether the database file changed since it was read.
+#[derive(Debug)]
+struct DatabaseWatch {
+    database: PathBuf,
+    /// The stamp of the file as last read, or as last reported changed.
+    seen: Mutex<Option<FileStamp>>,
+}
+
+impl DatabaseWatch {
+    fn of(database: &Path) -> Self {
+        Self { database: database.to_owned(), seen: Mutex::new(None) }
+    }
+
+    /// Notes that the file was read when it looked like `stamp`.
+    fn read(&self, stamp: FileStamp) {
+        *self.seen.lock().unwrap_or_else(PoisonError::into_inner) = Some(stamp);
+    }
+}
+
+impl NewerCopyWatch for DatabaseWatch {
+    fn has_newer_copy(&self) -> bool {
+        // A file that cannot be looked at now is not a newer copy: what was read stays.
+        let Some(now) = stamp_of(&self.database) else { return false };
+        let mut seen = self.seen.lock().unwrap_or_else(PoisonError::into_inner);
+        let changed = *seen != Some(now);
+        *seen = Some(now);
+        changed
+    }
+}
+
+fn stamp_of(database: &Path) -> Option<FileStamp> {
+    let file = fs::File::open(database).ok()?;
+    let metadata = file.metadata().ok()?;
+    Some(FileStamp::of(&file, &metadata))
+}
+
+fn unix_now() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |since| since.as_secs())
+}
+
+/// An error of the reader, with the file it is about.
+fn in_database(database: &Path, error: &KdbxError) -> String {
+    format!("{error}; in the database {}", database.display())
+}
+
+/// Reads the database file whole, and takes its stamp from the handle it was read
+/// through, so the stamp is of the bytes read and not of a file that replaced them.
+fn read_database_file(database: &Path) -> Result<(Vec<u8>, FileStamp), String> {
+    let unreadable = |error: std::io::Error| {
+        format!(
+            "(database {}): expected a file that can be read | received: {error}",
+            database.display()
+        )
+    };
+    let file = fs::File::open(database).map_err(unreadable)?;
+    let metadata = file.metadata().map_err(unreadable)?;
+    if !metadata.is_file() {
+        return Err(format!(
+            "(database {}): expected a file | received: a directory or a device",
+            database.display()
+        ));
+    }
+    let limit = ParseLimits::HARD.max_file_bytes as u64;
+    if metadata.len() > limit {
+        return Err(format!(
+            "(database {}): expected at most {limit} bytes | received: {}",
+            database.display(),
+            metadata.len()
+        ));
+    }
+    let stamp = FileStamp::of(&file, &metadata);
+    let mut bytes = Vec::new();
+    // One byte past the limit shows a file that grew since its size was read.
+    file.take(limit + 1).read_to_end(&mut bytes).map_err(unreadable)?;
+    Ok((bytes, stamp))
+}
+
+/// Reads the key file. Wiped when dropped: it is half of the key, or all of it.
+fn read_key_file(key_file: &Path) -> Result<Zeroizing<Vec<u8>>, VaultError> {
+    let unavailable = |received: String| {
+        VaultError::Unavailable(format!(
+            "(key file {}): expected a file of at most {MAX_KEY_FILE_BYTES} bytes | received: \
+             {received}",
+            key_file.display()
+        ))
+    };
+    let file = fs::File::open(key_file).map_err(|error| unavailable(error.to_string()))?;
+    let metadata = file.metadata().map_err(|error| unavailable(error.to_string()))?;
+    if !metadata.is_file() {
+        return Err(unavailable("a directory or a device".to_owned()));
+    }
+    if metadata.len() > MAX_KEY_FILE_BYTES {
+        return Err(unavailable(format!("{} bytes", metadata.len())));
+    }
+    let mut bytes = Zeroizing::new(Vec::new());
+    file.take(MAX_KEY_FILE_BYTES)
+        .read_to_end(&mut bytes)
+        .map_err(|error| unavailable(error.to_string()))?;
+    Ok(bytes)
+}
+
+/// The key derivation of a database as the shared limits measure it.
+fn cost_of(kdf: Kdf) -> Result<KdfCost, String> {
+    match kdf {
+        Kdf::AesKdf { rounds } => Ok(KdfCost::AesKdf { rounds }),
+        Kdf::Argon2 { variant, memory_bytes, iterations, parallelism, .. } => Ok(KdfCost::Argon2 {
+            variant: match variant {
+                chaveiro_kdbx::Argon2Variant::D => Argon2Variant::D,
+                chaveiro_kdbx::Argon2Variant::Id => Argon2Variant::Id,
+            },
+            iterations,
+            memory_kib: memory_bytes / 1024,
+            parallelism: u64::from(parallelism),
+        }),
+        other => Err(format!(
+            "(key derivation): expected AES-KDF, Argon2d or Argon2id | received: {other:?}"
+        )),
+    }
+}
+
+/// The key derivation cost of `header` when chaveiro runs it: never above a maximum,
+/// and below a minimum only when the configuration accepts that. Nothing is derived here.
+fn accepted_cost(header: &Header, accept_weak_kdf: bool) -> Result<KdfCost, String> {
+    let cost = cost_of(header.kdf())?;
+    cost.exceeds(&KdfLimits::FILE)
+        .map_err(|error| format!("{error}; a file that asks for this much is not opened"))?;
+    if let Some(shortfall) = cost.shortfall(&KdfLimits::FILE)
+        && !accept_weak_kdf
+    {
+        return Err(format!(
+            "{shortfall}; a key derived this cheaply is easy to guess: raise it in the \
+             database's security settings with your KeePass client, or set `accept_weak_kdf = \
+             true` under [vault] to open it as it is"
+        ));
+    }
+    Ok(cost)
+}
+
+/// The most the reader may spend on a derivation: the maximums of [`KdfLimits::FILE`],
+/// which [`accepted_cost`] already checked in the same units.
+fn transform_limits() -> TransformLimits {
+    let limits = KdfLimits::FILE;
+    TransformLimits {
+        max_aes_rounds: limits.aes_kdf_rounds.max,
+        max_argon2_memory_bytes: limits.argon2_memory_kib.max.saturating_mul(1024),
+        max_argon2_iterations: limits.argon2_iterations.max,
+        max_argon2_parallelism: u32::try_from(limits.argon2_parallelism.max).unwrap_or(u32::MAX),
+    }
+}
+
+/// A database file opened with a key.
+struct OpenedFile {
+    entries: ReadEntries,
+    cost: KdfCost,
+    stamp: FileStamp,
+}
+
+/// Why a database did not open.
+#[derive(Debug)]
+enum OpenFailure {
+    /// The key is not the one the file was saved under.
+    WrongKey,
+    /// Anything else, in `expected | received` words.
+    Unavailable(String),
+}
+
+/// Opens the database in `bytes` with `key`: judges the key derivation, runs it, checks
+/// the key and reads the entries.
+fn open_database(
+    location: &KeePassLocation,
+    bytes: &[u8],
+    stamp: FileStamp,
+    key: &CompositeKey,
+) -> Result<OpenedFile, OpenFailure> {
+    let failure = |error: KdbxError| {
+        if error.is_wrong_key() {
+            OpenFailure::WrongKey
+        } else {
+            OpenFailure::Unavailable(in_database(&location.database, &error))
+        }
+    };
+    let header = Header::parse(bytes).map_err(failure)?;
+    let cost = accepted_cost(&header, location.accept_weak_kdf).map_err(|reason| {
+        OpenFailure::Unavailable(format!(
+            "{reason}; in the database {}",
+            location.database.display()
+        ))
+    })?;
+    let transformed = header.transform(key, &transform_limits()).map_err(failure)?;
+    let database = Database::open(bytes, &header, &transformed).map_err(failure)?;
+    Ok(OpenedFile { entries: ReadEntries::new(database), cost, stamp })
+}
+
+/// What the key derivation of a database that just opened warrants a warning for:
+/// settings under the recommendation, and settings weaker than the last time.
+fn kdf_warnings(now: KdfCost, before: Option<KdfCost>) -> Vec<VaultWarning> {
+    let mut warnings = Vec::new();
+    if now.weakness(&KdfLimits::FILE).is_some() {
+        warnings.push(VaultWarning::KdfWeak { settings: now.to_string() });
+    }
+    let weakened = before.is_some_and(|before| match now.compare_with(&before) {
+        KdfComparison::Weaker => true,
+        // Argon2 has no common measure with AES-KDF, but going back to it is a step down
+        // by what a guess then costs on a graphics card.
+        KdfComparison::DifferentAlgorithm => {
+            matches!(now, KdfCost::AesKdf { .. }) && !matches!(before, KdfCost::AesKdf { .. })
+        }
+        KdfComparison::Same | KdfComparison::Stronger => false,
+    });
+    if let (true, Some(before)) = (weakened, before) {
+        warnings
+            .push(VaultWarning::KdfWeakened { before: before.to_string(), now: now.to_string() });
+    }
+    warnings
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, reason = "tests")]
+mod tests;

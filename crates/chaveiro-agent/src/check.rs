@@ -12,7 +12,7 @@ use std::fmt::Write as _;
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use chaveiro_core::config::VaultSource;
+use chaveiro_core::config::{VaultSource, expand_home};
 use chaveiro_core::display_text::without_disguises;
 use chaveiro_core::timestamp::utc_time_words;
 use chaveiro_ssh::agent::KeyEntry;
@@ -20,6 +20,7 @@ use chaveiro_ssh::certificate::{CertificateReading, Validity};
 
 use crate::daemon::{read_configuration_silently, require_config_file};
 use crate::keys::load_file_keys;
+use crate::vault::keepass::KeePassAccount;
 
 /// What `--check` found.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -95,11 +96,25 @@ pub fn check_configuration(config_file: &Path, home: &Path, explicit: bool) -> R
             let _ = writeln!(report, "  {line}");
         }
     }
+    let mut vault_passed = true;
     if let Some(vault) = &config.vault {
         // A check reaches no server and asks for no password.
-        let untouched = match vault.source {
+        let untouched = match &vault.source {
             VaultSource::Bitwarden { .. } => "contacted",
-            VaultSource::KeePass { .. } => "opened",
+            VaultSource::KeePass { path, accept_weak_kdf, .. } => {
+                // The header of a database says without a key whether it would open.
+                let database = expand_home(path, home);
+                match KeePassAccount::describe_file(&database, *accept_weak_kdf) {
+                    Ok(description) => {
+                        let _ = writeln!(report, "The database {path} is {description}.");
+                    }
+                    Err(problem) => {
+                        vault_passed = false;
+                        let _ = writeln!(report, "The database {path} would not open: {problem}");
+                    }
+                }
+                "opened"
+            }
         };
         let _ = writeln!(
             report,
@@ -107,7 +122,7 @@ pub fn check_configuration(config_file: &Path, home: &Path, explicit: bool) -> R
             vault.source.label()
         );
     }
-    Report { text: report, passed: loaded.problems.is_empty() }
+    Report { text: report, passed: loaded.problems.is_empty() && vault_passed }
 }
 
 fn unix_now() -> u64 {
@@ -305,18 +320,44 @@ mod tests {
     }
 
     #[test]
-    fn a_keepass_vault_is_named_as_not_opened() {
+    fn a_keepass_database_is_described_by_its_header_and_never_opened() {
         let scratch = Scratch::new("keepass-vault", &[]);
         let file = scratch.config("[vault]\nkind = \"keepass\"\npath = \"~/work.kdbx\"\n");
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../chaveiro-kdbx/tests/fixtures/kdbx4-argon2d-aes.kdbx");
+        fs::copy(fixture, scratch.0.join("work.kdbx")).unwrap();
 
         let report = scratch.check(&file, false);
 
         assert!(report.passed, "received: {}", report.text);
         assert!(
-            report.text.contains("The vault ~/work.kdbx was not opened: its keys are not checked."),
+            report.text.ends_with(
+                "The database ~/work.kdbx is KDBX 4.0 with Argon2d with 2 iterations, 2 MiB and \
+                 parallelism 2, weaker than recommended.\n\
+                 The vault ~/work.kdbx was not opened: its keys are not checked.\n"
+            ),
             "received: {}",
             report.text
         );
+    }
+
+    #[test]
+    fn a_keepass_database_that_would_not_open_fails_the_check() {
+        let scratch = Scratch::new("keepass-vault-missing", &[]);
+        let file = scratch.config("[vault]\nkind = \"keepass\"\npath = \"~/work.kdbx\"\n");
+
+        let missing = scratch.check(&file, false);
+        assert!(!missing.passed, "received: {}", missing.text);
+        assert!(
+            missing.text.contains("The database ~/work.kdbx would not open: (database "),
+            "received: {}",
+            missing.text
+        );
+
+        fs::write(scratch.0.join("work.kdbx"), b"not a database").unwrap();
+        let other = scratch.check(&file, false);
+        assert!(!other.passed, "received: {}", other.text);
+        assert!(other.text.contains("would not open: "), "received: {}", other.text);
     }
 
     /// The wire encoding of the public half of the key file `name` in the scratch folder.

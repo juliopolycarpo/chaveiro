@@ -37,6 +37,7 @@ use crate::keys::{
 use crate::prompter::ProcessApprover;
 use crate::server::serve;
 use crate::vault::client::ClientAccount;
+use crate::vault::keepass::{KeePassAccount, KeePassLocation};
 use crate::vault::quick_unlock::QuickUnlockSettings;
 use crate::vault::{
     QuickUnlockSystem, VaultAccount, VaultChange, VaultKeyQuickUnlock, VaultService,
@@ -514,8 +515,15 @@ fn open_vault(
             })
             .map_err(|error| error.to_string())
         }
-        (None, VaultSource::KeePass { .. }) => {
-            Err("a KeePass database; this build does not read them yet".to_owned())
+        (None, VaultSource::KeePass { path, key_file, accept_weak_kdf }) => {
+            Ok(Box::new(KeePassAccount::open(
+                KeePassLocation {
+                    database: expand_home(path, &options.home),
+                    key_file: key_file.as_deref().map(|file| expand_home(file, &options.home)),
+                    accept_weak_kdf: *accept_weak_kdf,
+                },
+                &options.paths.cache_dir.join("vault"),
+            )))
         }
     };
     match account {
@@ -1705,6 +1713,83 @@ pub(crate) mod tests {
 
         drop(ask);
         assert!(!sync_is_due(&wake, never), "(no vault left to ask): expected the loop to end");
+    }
+
+    #[test]
+    fn a_keepass_database_unlocks_and_its_keys_sign_through_the_agent() {
+        let config = format!("{}{KEEPASS_VAULT_SECTION}", config_with_key("work"));
+        let sandbox = Sandbox::new("keepass-sign", &config);
+        let fixtures =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../chaveiro-kdbx/tests/fixtures");
+        let database = sandbox.options.home.join("work.kdbx");
+        fs::copy(fixtures.join("kdbx4-aes-kdf-aes.kdbx"), &database).unwrap();
+        // No account in the vault's place: the daemon opens what the configuration names.
+        let replacements = Replacements {
+            approver: scripted("secret:fixture-password"),
+            vault_account: None,
+            window_launcher: None,
+            quick_unlock_system: None,
+        };
+        let daemon = Daemon::start_replacing(&sandbox.options, replacements).unwrap();
+        let vault = daemon.state.vault.as_ref().unwrap();
+        assert_eq!(vault.kind, chaveiro_proto::VaultKind::Keepass);
+        assert!(!vault.service.capabilities().login && !vault.service.capabilities().write);
+        let names = || -> Vec<String> {
+            listed_keys(&sandbox.request(&[11])).into_iter().map(|(_, name)| name).collect()
+        };
+        // Never unlocked on this device: the database says nothing of its keys yet.
+        assert_eq!(names(), ["work"]);
+
+        let mut control = sandbox.control();
+        match control.call(&chaveiro_proto::Request::VaultUnlock).unwrap() {
+            chaveiro_proto::Response::Vault(status) => {
+                assert_eq!(status.state, chaveiro_proto::VaultState::Unlocked);
+                assert_eq!(status.account.as_deref(), Some("work.kdbx"));
+                assert_eq!(status.synced_seconds_ago, None);
+                assert!(
+                    matches!(
+                        status.warnings.as_slice(),
+                        [chaveiro_proto::VaultWarning::KdfWeak { .. }]
+                    ),
+                    "(warnings): expected AES-KDF named weak | received: {:?}",
+                    status.warnings
+                );
+            }
+            other => panic!("(vault-unlock): expected the vault's status | received: {other:?}"),
+        }
+        eventually("the keys of the database", || {
+            names() == ["work", "Deploy key", "Encrypted deploy key"]
+        });
+
+        // Each key signs: the one whose attachment has a passphrase opens with the
+        // password of its entry, and nobody is asked for it.
+        let keys = listed_keys(&sandbox.request(&[11]));
+        for (blob, name) in keys.iter().skip(1) {
+            let reply = sign_a_file_with(&sandbox, blob);
+            assert_eq!(reply[0], 14, "({name}): expected SIGN_RESPONSE 14 | received: {reply:?}");
+        }
+
+        // Locked, the keys stay listed, and using one asks for the master password.
+        assert!(vault.service.lock("test"));
+        eventually("the keys locked", || {
+            daemon.agent().statuses().iter().skip(1).all(|key| key.state == KeyState::Locked)
+        });
+        assert_eq!(names(), ["work", "Deploy key", "Encrypted deploy key"]);
+        assert_eq!(sign_a_file_with(&sandbox, &keys[1].0)[0], 14);
+        assert!(vault.service.state().is_unlocked());
+
+        // KeePassXC saves the database again: the daemon reads it by itself, with the
+        // key it holds, and goes on serving.
+        fs::copy(fixtures.join("kdbx4-aes-kdf-aes-resaved.kdbx"), &database).unwrap();
+        let read_before = vault.service.last_sync();
+        thread::sleep(Duration::from_millis(1100));
+        commands::sync_unattended(vault);
+        assert_eq!(vault.service.sync_problem(), None);
+        assert!(
+            vault.service.last_sync() > read_before,
+            "(reload): expected the file read again | received: the reading of {read_before:?}"
+        );
+        assert_eq!(sign_a_file_with(&sandbox, &keys[2].0)[0], 14);
     }
 
     #[test]

@@ -845,6 +845,7 @@ version = "0.1.0"
 dependencies = [
  "base64",
  "chaveiro-core",
+ "chaveiro-kdbx",
  "chaveiro-peercred",
  "chaveiro-platform",
  "chaveiro-prompt-proto",
@@ -852,6 +853,7 @@ dependencies = [
  "chaveiro-session",
  "chaveiro-ssh",
  "chaveiro-ssh-parse",
+ "chaveiro-totp",
  "chaveiro-vault",
  "getrandom 0.4.4",
  "rsa",

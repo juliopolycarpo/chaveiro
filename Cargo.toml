@@ -35,6 +35,7 @@ multiple_unsafe_ops_per_block = "warn"
 [workspace.dependencies]
 # Workspace crates.
 chaveiro-core = { path = "crates/chaveiro-core", version = "0.1.0" }
+chaveiro-kdbx = { path = "crates/chaveiro-kdbx", version = "0.1.0" }
 chaveiro-passgen = { path = "crates/chaveiro-passgen", version = "0.1.0" }
 chaveiro-peercred ={ path = "crates/chaveiro-peercred", version = "0.1.0" }
 chaveiro-platform = { path = "crates/chaveiro-platform", version = "0.1.0" }

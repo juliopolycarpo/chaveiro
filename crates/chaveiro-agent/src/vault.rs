@@ -43,6 +43,7 @@ use crate::keys::{KeyProblem, LoadedKeys};
 pub mod client;
 pub(crate) mod commands;
 pub(crate) mod items;
+pub mod keepass;
 pub(crate) mod login;
 pub mod quick_unlock;
 pub(crate) mod write;
@@ -875,6 +876,15 @@ pub trait VaultAccount: Send {
         BTreeMap::new()
     }
 
+    /// Why each SSH key item that [`VaultAccount::ssh_keys`] lists without a public key
+    /// has none, by item id, when the source knows more than that it is missing: a key in
+    /// a format the agent does not read, a key kept outside the vault. In `expected |
+    /// received` words. An account that only ever misses the key itself says nothing,
+    /// which is the default.
+    fn ssh_key_problems(&self) -> BTreeMap<String, String> {
+        BTreeMap::new()
+    }
+
     /// Unlocks a locked vault with the master password, without the network. Returns
     /// what the account's key derivation warrants a warning for.
     fn unlock(&mut self, password: &str) -> Result<Vec<VaultWarning>, VaultError>;
@@ -1508,6 +1518,13 @@ impl VaultService {
         keys
     }
 
+    /// Why each SSH key item listed without a public key has none, when the source says;
+    /// see [`VaultAccount::ssh_key_problems`].
+    #[must_use]
+    pub fn ssh_key_problems(&self) -> BTreeMap<String, String> {
+        self.account().ssh_key_problems()
+    }
+
     /// The certificate line of each SSH key item that has one, by item id: what the vault
     /// holds while unlocked, and what it held when it was last unlocked while it is locked.
     /// Nothing once logged out.
@@ -2139,6 +2156,7 @@ pub fn load_vault_keys(
         (one.name.to_lowercase(), &one.id).cmp(&(other.name.to_lowercase(), &other.id))
     });
     let certificates = service.ssh_key_certificates();
+    let key_problems = service.ssh_key_problems();
     let mut loaded = LoadedKeys::default();
     // Which entry of the configuration claims each item, by item id.
     let mut claimed: BTreeMap<String, &chaveiro_core::config::KeyConfig> = BTreeMap::new();
@@ -2196,10 +2214,10 @@ pub fn load_vault_keys(
                 continue;
             }
             None => {
-                loaded.problems.push(problem(format!(
-                    "(vault item \"{}\"): expected a public key | received: none",
-                    item.name
-                )));
+                let reason = key_problems
+                    .get(&item.id)
+                    .map_or("expected a public key | received: none", String::as_str);
+                loaded.problems.push(problem(format!("(vault item \"{}\"): {reason}", item.name)));
                 continue;
             }
         };

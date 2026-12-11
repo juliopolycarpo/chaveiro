@@ -9,6 +9,7 @@ use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock, PoisonError};
 use std::time::{Duration, SystemTime};
 
@@ -17,6 +18,7 @@ use chaveiro_core::audit::{
     AuditSink,
 };
 use chaveiro_core::timestamp::rfc3339_utc;
+use chaveiro_platform::system_log::{Severity, SystemLog, SystemLogEntry};
 use serde::Serialize;
 
 use crate::audit_chain::{ChainChecker, GENESIS, line_hash};
@@ -81,6 +83,11 @@ pub struct AuditLog {
     open: Mutex<OpenLog>,
     /// Set once, by whoever tells clients that the log grew.
     on_append: OnceLock<AppendListener>,
+    /// Where each line is copied to as it is written, out of reach of the user's programs.
+    mirror: Option<Box<dyn SystemLog>>,
+    /// The last copy failed. A system log that stays down is reported once, not at every
+    /// record.
+    mirror_failing: AtomicBool,
 }
 
 impl std::fmt::Debug for AuditLog {
@@ -88,14 +95,24 @@ impl std::fmt::Debug for AuditLog {
         f.debug_struct("AuditLog")
             .field("path", &self.path)
             .field("limits", &self.limits)
+            .field("mirror", &self.mirror.is_some())
             .finish_non_exhaustive()
     }
 }
 
 impl AuditLog {
     /// Opens the log at `path` for appending, creating it and its directory, readable by
-    /// the user only.
+    /// the user only. Nothing is copied to the system log.
     pub fn open(path: &Path, limits: AuditLimits) -> io::Result<Self> {
+        Self::open_mirrored(path, limits, None)
+    }
+
+    /// Like [`AuditLog::open`], copying every line written to `mirror`, if there is one.
+    pub fn open_mirrored(
+        path: &Path,
+        limits: AuditLimits,
+        mirror: Option<Box<dyn SystemLog>>,
+    ) -> io::Result<Self> {
         if let Some(directory) = path.parent() {
             create_private_directory(directory)?;
         }
@@ -111,6 +128,8 @@ impl AuditLog {
             limits,
             open: Mutex::new(OpenLog { file, size, head: GENESIS.to_owned() }),
             on_append: OnceLock::new(),
+            mirror,
+            mirror_failing: AtomicBool::new(false),
         };
         log.delete_expired(SystemTime::now());
         let head = log.head_on_disk()?;
@@ -161,13 +180,48 @@ impl AuditLog {
             // One write per record: with the file in append mode the line lands whole.
             open.file.write_all(&line)?;
             open.size += length;
-            open.head = hash;
+            open.head.clone_from(&hash);
+            // Under the lock, so the system log hears the lines in the order the file does.
+            let json = line.strip_suffix(b"\n").unwrap_or(&line);
+            self.copy_to_system_log(event, &hash, &String::from_utf8_lossy(json));
         }
         // After the lock, so a listener that reads the log back does not wait for itself.
         if let Some(listener) = self.on_append.get() {
             listener();
         }
         Ok(())
+    }
+
+    /// Copies the line just written, whose hash is `hash`, to the system log. The copy is
+    /// best effort: the file has the line already, and a system log that is down must not
+    /// stop a signature.
+    fn copy_to_system_log(&self, event: &AuditEvent, hash: &str, json: &str) {
+        let Some(mirror) = &self.mirror else { return };
+        let message = system_log_message(event);
+        let fields = [
+            ("CHAVEIRO_ACTION", event.action.as_str()),
+            ("CHAVEIRO_OUTCOME", event.outcome.as_str()),
+            ("CHAVEIRO_ENTRY_HASH", hash),
+            ("CHAVEIRO_ENTRY", json),
+        ];
+        let severity = match event.outcome {
+            AuditOutcome::Allowed => Severity::Info,
+            AuditOutcome::Denied
+            | AuditOutcome::Refused
+            | AuditOutcome::Failed
+            | AuditOutcome::Unknown => Severity::Warning,
+        };
+        match mirror.write(&SystemLogEntry { severity, message: &message, fields: &fields }) {
+            Ok(()) => self.mirror_failing.store(false, Ordering::Relaxed),
+            Err(error) => {
+                if !self.mirror_failing.swap(true, Ordering::Relaxed) {
+                    diagnostics::warning(format_args!(
+                        "audit entry not copied to the system log (later ones are not \
+                         reported until one is): {error}"
+                    ));
+                }
+            }
+        }
     }
 
     fn rotated_path(&self, index: u32) -> PathBuf {
@@ -347,6 +401,22 @@ fn last_lines<F: Read + Seek>(file: &mut F, wanted: usize) -> io::Result<Vec<Vec
     Ok(lines.into_iter().skip(excess).map(<[u8]>::to_vec).collect())
 }
 
+/// The line of the system log for `event`: `sign allowed work`, or with its reason,
+/// `sign refused work (origin-not-allowed)`. Names and reasons only, as in the audit file.
+fn system_log_message(event: &AuditEvent) -> String {
+    let mut message = format!("{} {}", event.action.as_str(), event.outcome.as_str());
+    if let Some(subject) = &event.subject {
+        message.push(' ');
+        message.push_str(subject);
+    }
+    if let Some(reason) = &event.reason {
+        message.push_str(" (");
+        message.push_str(reason);
+        message.push(')');
+    }
+    message
+}
+
 /// What to do about a signature refused because no dialog could open, for the daemon's
 /// log: on a machine without a graphical session that is every signature with a locked
 /// key, and the audit reason alone does not say how to get one through.
@@ -495,6 +565,129 @@ mod tests {
             line_hash(first.as_bytes())
         );
         assert_eq!(text, format!("{first}\n{second}\n"));
+    }
+
+    /// What a [`RecordingSystemLog`] was given.
+    #[derive(Debug, PartialEq, Eq)]
+    struct Mirrored {
+        severity: Severity,
+        message: String,
+        fields: Vec<(String, String)>,
+    }
+
+    impl Mirrored {
+        fn field(&self, name: &str) -> &str {
+            self.fields
+                .iter()
+                .find(|(field, _)| field == name)
+                .map_or("", |(_, value)| value.as_str())
+        }
+    }
+
+    /// A system log that keeps what it is given, for the test that wrote to it to read.
+    #[derive(Clone, Default)]
+    struct RecordingSystemLog(Arc<Mutex<Vec<Mirrored>>>);
+
+    impl SystemLog for RecordingSystemLog {
+        fn write(&self, entry: &SystemLogEntry<'_>) -> io::Result<()> {
+            self.0.lock().unwrap().push(Mirrored {
+                severity: entry.severity,
+                message: entry.message.to_owned(),
+                fields: entry
+                    .fields
+                    .iter()
+                    .map(|(name, value)| ((*name).to_owned(), (*value).to_owned()))
+                    .collect(),
+            });
+            Ok(())
+        }
+    }
+
+    /// A system log that refuses every entry, and counts the tries.
+    #[derive(Clone, Default)]
+    struct RefusingSystemLog(Arc<Mutex<u32>>);
+
+    impl SystemLog for RefusingSystemLog {
+        fn write(&self, _entry: &SystemLogEntry<'_>) -> io::Result<()> {
+            *self.0.lock().unwrap() += 1;
+            Err(io::Error::other("the system log is down"))
+        }
+    }
+
+    #[test]
+    fn each_line_is_copied_to_the_system_log_with_its_hash() {
+        let temporary = TemporaryLog::new("mirror");
+        let system_log = RecordingSystemLog::default();
+        let log = AuditLog::open_mirrored(
+            &temporary.path,
+            AuditLimits::default(),
+            Some(Box::new(system_log.clone())),
+        )
+        .unwrap();
+        log.append(&sign_event("work"), at(1)).unwrap();
+        let refused = AuditEvent {
+            subject: Some("home".to_owned()),
+            reason: Some("origin-not-allowed".to_owned()),
+            ..AuditEvent::new(AuditAction::Sign, AuditOutcome::Refused)
+        };
+        log.append(&refused, at(2)).unwrap();
+
+        let text = fs::read_to_string(&temporary.path).unwrap();
+        let lines: Vec<&str> = text.lines().collect();
+        let mirrored = system_log.0.lock().unwrap();
+        assert_eq!(mirrored.len(), 2, "(entries in the system log): received: {mirrored:?}");
+        for (entry, line) in mirrored.iter().zip(&lines) {
+            assert_eq!(entry.field("CHAVEIRO_ENTRY"), *line, "(copy of the line)");
+            assert_eq!(entry.field("CHAVEIRO_ENTRY_HASH"), line_hash(line.as_bytes()));
+        }
+        assert_eq!(
+            (mirrored[0].severity, mirrored[0].message.as_str()),
+            (Severity::Info, "sign allowed work")
+        );
+        assert_eq!(
+            (mirrored[1].severity, mirrored[1].message.as_str()),
+            (Severity::Warning, "sign refused home (origin-not-allowed)")
+        );
+        assert_eq!(mirrored[1].field("CHAVEIRO_OUTCOME"), "refused");
+    }
+
+    #[test]
+    fn a_system_log_that_refuses_entries_does_not_stop_the_audit_file() {
+        let temporary = TemporaryLog::new("mirror-down");
+        let system_log = RefusingSystemLog::default();
+        let log = AuditLog::open_mirrored(
+            &temporary.path,
+            AuditLimits::default(),
+            Some(Box::new(system_log.clone())),
+        )
+        .unwrap();
+        log.append(&sign_event("one"), at(1)).unwrap();
+        log.append(&sign_event("two"), at(2)).unwrap();
+
+        assert_eq!(subjects(&log.recent(10).unwrap()), ["one", "two"]);
+        assert_eq!(
+            *system_log.0.lock().unwrap(),
+            2,
+            "(tries at the system log): expected one per record"
+        );
+        assert_eq!(log.verify_chain().unwrap(), []);
+    }
+
+    #[test]
+    fn the_message_names_the_action_outcome_subject_and_reason_and_nothing_else() {
+        let event = AuditEvent {
+            subject: Some("work".to_owned()),
+            subject_id: Some("SHA256:abc".to_owned()),
+            purpose: Some("login root".to_owned()),
+            host: Some("web1".to_owned()),
+            reason: Some("timeout".to_owned()),
+            ..AuditEvent::new(AuditAction::Reveal, AuditOutcome::Denied)
+        };
+        assert_eq!(system_log_message(&event), "reveal denied work (timeout)");
+        assert_eq!(
+            system_log_message(&AuditEvent::new(AuditAction::Lock, AuditOutcome::Allowed)),
+            "lock allowed"
+        );
     }
 
     fn rewrite_lines(path: &Path, change: impl FnOnce(&mut Vec<String>)) {
@@ -680,6 +873,8 @@ mod tests {
                 head: GENESIS.to_owned(),
             }),
             on_append: OnceLock::new(),
+            mirror: None,
+            mirror_failing: AtomicBool::new(false),
         };
         let heard = Arc::new(Mutex::new(0_u32));
         let counter = Arc::clone(&heard);

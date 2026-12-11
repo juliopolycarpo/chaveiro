@@ -3299,6 +3299,7 @@ mod tests {
                     vault_account: Some(Box::new(account)),
                     window_launcher: None,
                     quick_unlock_system: None,
+                    system_log: None,
                 };
                 let daemon = Daemon::start_replacing(&sandbox.options, replacements).unwrap();
                 Self { sandbox, daemon, dialog, server }

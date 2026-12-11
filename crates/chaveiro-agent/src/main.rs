@@ -10,17 +10,42 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use chaveiro_agent::arguments::{self, Invocation};
-use chaveiro_agent::daemon::{self, Daemon, Options, StartError, StopReason};
+use chaveiro_agent::daemon::{self, Daemon, Options, Replacements, StartError, StopReason};
 use chaveiro_agent::{check, diagnostics, hardening};
 use chaveiro_platform::console;
 use chaveiro_platform::memory::{HardeningScope, harden_process};
 use chaveiro_platform::paths::Paths;
+use chaveiro_platform::system_log::{self, SystemLog};
 use chaveiro_platform::termination;
 
 /// Exit status for a command line that was not understood.
 const EXIT_USAGE: u8 = 2;
 /// Exit status when another daemon is already serving this user.
 const EXIT_ALREADY_RUNNING: u8 = 3;
+
+/// The system log the audit entries are copied to. Not having one is normal (a Linux without
+/// a journal, macOS) and is said once; a system log that refuses the agent is a warning.
+fn open_system_log() -> Option<Box<dyn SystemLog>> {
+    match system_log::open("chaveiro-audit") {
+        Ok(Some(log)) => {
+            diagnostics::info(format_args!("audit entries are copied to the system log"));
+            Some(log)
+        }
+        Ok(None) => {
+            diagnostics::info(format_args!(
+                "no system log to copy audit entries to: the audit file cannot be checked \
+                 against a copy out of the user's reach"
+            ));
+            None
+        }
+        Err(error) => {
+            diagnostics::warning(format_args!(
+                "audit entries are not copied to the system log: {error}"
+            ));
+            None
+        }
+    }
+}
 
 /// Prints what `--check` found on standard output and ends with its verdict.
 fn check(config_file: Option<PathBuf>) -> ExitCode {
@@ -100,7 +125,8 @@ fn main() -> ExitCode {
     }
     let options =
         Options { config_file: config_file.unwrap_or_else(|| paths.config_file()), paths, home };
-    match Daemon::start(&options) {
+    let replacements = Replacements { system_log: open_system_log(), ..Replacements::default() };
+    match Daemon::start_replacing(&options, replacements) {
         Ok(daemon) => {
             // SIGTERM, Ctrl+C or a closing console end the daemon the way `chaveiro stop`
             // does: keys wiped, sockets removed.

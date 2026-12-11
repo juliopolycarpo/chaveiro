@@ -17,6 +17,7 @@ use chaveiro_core::policy::{Gate, RelockEvent};
 use chaveiro_platform::credentials;
 use chaveiro_platform::ipc::Listener;
 use chaveiro_platform::paths::{Endpoint, Paths};
+use chaveiro_platform::system_log::SystemLog;
 use chaveiro_platform::termination::Termination;
 use chaveiro_proto::{Event, ProblemKind};
 use chaveiro_session::{SessionEvent, SessionMonitor};
@@ -469,6 +470,9 @@ pub struct Replacements {
     pub window_launcher: Option<Box<dyn WindowLauncher>>,
     /// Holds the credential of quick unlock, instead of Windows Hello.
     pub quick_unlock_system: Option<Arc<dyn QuickUnlockSystem>>,
+    /// Where each audit entry is copied to, out of reach of the user's programs. None by
+    /// default, so that nothing but the agent program itself writes to the system's log.
+    pub system_log: Option<Box<dyn SystemLog>>,
 }
 
 impl fmt::Debug for Replacements {
@@ -478,6 +482,7 @@ impl fmt::Debug for Replacements {
             .field("vault_account", &self.vault_account.is_some())
             .field("window_launcher", &self.window_launcher.is_some())
             .field("quick_unlock_system", &self.quick_unlock_system.is_some())
+            .field("system_log", &self.system_log.is_some())
             .finish()
     }
 }
@@ -889,8 +894,13 @@ impl Daemon {
         options: &Options,
         replacements: Replacements,
     ) -> Result<Self, StartError> {
-        let Replacements { approver, vault_account, window_launcher, quick_unlock_system } =
-            replacements;
+        let Replacements {
+            approver,
+            vault_account,
+            window_launcher,
+            quick_unlock_system,
+            system_log,
+        } = replacements;
         let (config, config_text) = read_configuration(&options.config_file)?;
 
         // Bind first: it is what tells a second daemon from the first, before either
@@ -901,7 +911,7 @@ impl Daemon {
 
         let audit_path = options.paths.audit_log();
         let audit = Arc::new(
-            AuditLog::open(&audit_path, AuditLimits::default())
+            AuditLog::open_mirrored(&audit_path, AuditLimits::default(), system_log)
                 .map_err(|error| StartError::AuditLog { path: audit_path, error })?,
         );
 
@@ -1292,6 +1302,7 @@ pub(crate) mod tests {
             vault_account: Some(Box::new(account)),
             window_launcher: None,
             quick_unlock_system: None,
+            system_log: None,
         };
         Daemon::start_replacing(&sandbox.options, replacements).unwrap()
     }
@@ -1483,6 +1494,7 @@ pub(crate) mod tests {
             vault_account: Some(Box::new(account)),
             window_launcher,
             quick_unlock_system: None,
+            system_log: None,
         };
         Daemon::start_replacing(&sandbox.options, replacements).unwrap()
     }
@@ -1759,6 +1771,7 @@ pub(crate) mod tests {
             vault_account: None,
             window_launcher: None,
             quick_unlock_system: None,
+            system_log: None,
         };
         let daemon = Daemon::start_replacing(&sandbox.options, replacements).unwrap();
         let vault = daemon.state.vault.as_ref().unwrap();
@@ -1836,6 +1849,7 @@ pub(crate) mod tests {
             vault_account: None,
             window_launcher: None,
             quick_unlock_system: None,
+            system_log: None,
         };
         let _daemon = Daemon::start_replacing(&sandbox.options, replacements).unwrap();
         let mut control = sandbox.control();

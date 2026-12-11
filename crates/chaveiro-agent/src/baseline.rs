@@ -388,8 +388,14 @@ impl Approved {
     }
 
     /// Whether `config` and the key files `entries` serve for it ask for less than this
-    /// does: a setting or a policy that `stricter` would change.
+    /// does: a setting or a policy that `stricter` would change, or a prompter this does
+    /// not name. A prompter answers every question the agent asks, so one that was not
+    /// approved is the loosest change a file can make; naming none, the bundled dialog,
+    /// is never a loosening.
     fn is_loosened_by(&self, config: &Config, entries: &[KeyEntry]) -> bool {
+        if config.agent.prompter.is_some() && config.agent.prompter != self.agent.prompter {
+            return true;
+        }
         let Ok(approved) = self.settings() else { return false };
         let wanted = SecuritySettings::of(config);
         if SecuritySettings::stricter(&approved, &wanted) != wanted {
@@ -703,12 +709,29 @@ impl ConfigBaseline {
     }
 
     /// Takes `config` and the key files `entries` serve for it as what the user approved:
-    /// a reload that loosened nothing or that they allowed, or a policy edit. Written at
-    /// once when a key is held to sign it, else at the next unlock.
+    /// a reload that loosened nothing or that they allowed. The prompter it names is
+    /// approved with the rest, which is why a reload asks about one it has not seen.
+    /// Written at once when a key is held to sign it, else at the next unlock.
     pub(crate) fn adopt(&self, config: &Config, entries: &[KeyEntry]) {
         let mut inner = self.inner();
         inner.approved_prompter.clone_from(&config.agent.prompter);
-        inner.floor = Some(Approved::of(config, entries));
+        self.take_as_approved(inner, Approved::of(config, entries));
+    }
+
+    /// As [`ConfigBaseline::adopt`], for a policy edit. Its dialog shows the change to one
+    /// key and nothing about the prompter, so the edit approves none: the prompter stays
+    /// the one approved, in force and in what is signed, whatever `config` names.
+    pub(crate) fn adopt_edited(&self, config: &Config, entries: &[KeyEntry]) {
+        let inner = self.inner();
+        let mut approved = Approved::of(config, entries);
+        // The approved one, not the stored baseline's: that is not believed until its MAC
+        // matches, and signing it here would launder it.
+        approved.agent.prompter.clone_from(&inner.approved_prompter);
+        self.take_as_approved(inner, approved);
+    }
+
+    fn take_as_approved(&self, mut inner: MutexGuard<'_, Inner>, approved: Approved) {
+        inner.floor = Some(approved);
         inner.stored = None;
         inner.held_back = false;
         let written = self.write(&inner);
@@ -879,7 +902,7 @@ impl ConfigBaseline {
                 (false, detail.clone(), problem(&detail))
             }
             Standing::Verified => {
-                (true, "verified against the baseline at an unlock".to_owned(), None)
+                (true, format!("verified against the baseline at an unlock{bundled_note}"), None)
             }
             Standing::Recorded => (
                 false,

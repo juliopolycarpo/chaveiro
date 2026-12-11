@@ -473,6 +473,64 @@ fn a_prompter_is_used_only_once_the_baseline_approves_it() {
     assert_eq!(next.approved_prompter().as_deref(), Some("/opt/dialog"));
 }
 
+#[test]
+fn a_file_naming_a_prompter_the_baseline_does_not_is_a_loosening_and_naming_none_is_not() {
+    let directory = key_directory("baseline-prompter-loosening");
+    let approved_text = format!("[agent]\nprompter = \"/opt/dialog\"\n{}", work_key("confirm"));
+    let file = recorded(&directory, &approved_text, mac_key("key-file:SHA256:work", 7));
+    let audit = Arc::new(CollectedAudit::default());
+    let same = config_of(&approved_text);
+    let swapped =
+        config_of(&format!("[agent]\nprompter = \"/tmp/theirs\"\n{}", work_key("confirm")));
+    let bundled = config_of(&work_key("confirm"));
+    let baseline = baseline_over(&file, &audit, &same, true);
+
+    for (file_says, expected) in [(&same, false), (&swapped, true), (&bundled, false)] {
+        let entries = entries_of(&directory, file_says);
+        assert_eq!(
+            baseline.is_loosened_by(file_says, &entries),
+            expected,
+            "(file naming {:?}): expected loosened: {expected}",
+            file_says.agent.prompter
+        );
+    }
+}
+
+#[test]
+fn a_policy_edit_keeps_the_approved_prompter_where_a_reload_takes_the_one_named() {
+    let directory = key_directory("baseline-edit-prompter");
+    let approved_text = format!("[agent]\nprompter = \"/opt/dialog\"\n{}", work_key("confirm"));
+    let file = recorded(&directory, &approved_text, mac_key("key-file:SHA256:work", 7));
+    let swapped_text = format!("[agent]\nprompter = \"/tmp/theirs\"\n{}", work_key("passphrase"));
+    let swapped = config_of(&swapped_text);
+    let baseline = baseline_over(&file, &Arc::new(CollectedAudit::default()), &swapped, true);
+    assert_eq!(baseline.offer(mac_key("key-file:SHA256:work", 7)), Offer::Verified);
+
+    baseline.adopt_edited(&swapped, &entries_of(&directory, &swapped));
+
+    assert_eq!(
+        baseline.approved_prompter().as_deref(),
+        Some("/opt/dialog"),
+        "(approved prompter after an edit): expected it unchanged"
+    );
+    assert!(!baseline.prompter_trusted(), "(prompter after an edit): expected it not trusted");
+    let written = file.text().unwrap();
+    assert!(
+        written.contains("/opt/dialog") && !written.contains("/tmp/theirs"),
+        "(baseline after an edit): expected the approved prompter alone | received: {written}"
+    );
+    assert!(
+        baseline.report().detail.contains("the dialog is the bundled chaveiro-prompt until then"),
+        "(status after an edit): expected the bundled dialog named | received: {}",
+        baseline.report().detail
+    );
+
+    baseline.adopt(&swapped, &entries_of(&directory, &swapped));
+
+    assert!(baseline.prompter_trusted(), "(prompter after a reload): expected it approved");
+    assert!(file.text().unwrap().contains("/tmp/theirs"), "(baseline after a reload): expected it");
+}
+
 /// An approver that counts the questions it was asked.
 struct CountingApprover(Arc<AtomicUsize>);
 
@@ -761,6 +819,115 @@ fn a_policy_edit_is_refused_while_the_file_holds_what_nobody_approved() {
         fs::read_to_string(&sandbox.options.config_file).unwrap().contains("\"none\""),
         "(file): expected the user's file untouched"
     );
+}
+
+/// What a program of the user's writes to be asked nothing: its own prompter, nothing else
+/// changed.
+const SWAPPED_PROMPTER_CONFIG: &str = "[agent]\nprompter = \"/tmp/theirs\"\n";
+
+/// The edit that tightens `work`: the one a program sends to get an approval it may then
+/// ride on.
+fn tightening_of_work(daemon: &Daemon) -> Request {
+    let served = daemon.state().agent.statuses();
+    let work = served.iter().find(|key| key.name == "work").expect("(work): expected it served");
+    Request::SshSetPolicy {
+        key: "work".into(),
+        policy: SshKeyPolicy {
+            gate: "passphrase".into(),
+            retain: "never".into(),
+            max_retain: "never".into(),
+            ..crate::control::wire_policy(&work.policy)
+        },
+    }
+}
+
+#[test]
+fn a_swapped_prompter_holds_the_file_back_and_a_policy_edit_cannot_approve_it() {
+    let sandbox = after_a_first_session("baseline-swapped-prompter-edit");
+    sandbox.write_config(&format!("{SWAPPED_PROMPTER_CONFIG}{}", work_section("work", "confirm")));
+    let dialog = ScriptedDialog::answering(&[DialogAnswer::Approve]);
+    let second = start(&sandbox, &dialog);
+
+    assert!(
+        second.state().file_is_held_back(),
+        "(file naming a prompter nobody approved): expected it held back"
+    );
+    let response = caller_response(&second, &tightening_of_work(&second));
+
+    let Response::Error(error) = response else {
+        panic!("(tightening edit): expected a refusal | received: {response:?}");
+    };
+    assert_eq!(
+        (error.code, error.reason.as_deref()),
+        (ErrorCode::Failed, Some("config-not-approved")),
+        "(tightening edit): expected config-not-approved | received: {error:?}"
+    );
+    assert_eq!(dialog.shown().len(), 0, "(tightening edit): expected no dialog to ride on");
+    assert!(!second.state().baseline.prompter_trusted(), "(prompter): expected it not trusted");
+    let written = baseline_text(&sandbox).unwrap();
+    assert!(
+        !written.contains("/tmp/theirs"),
+        "(baseline after the refused edit): expected the prompter absent | received: {written}"
+    );
+}
+
+#[test]
+fn the_first_unlock_asks_about_a_swapped_prompter_alone_and_a_refusal_keeps_it_out() {
+    let sandbox = after_a_first_session("baseline-swapped-prompter-unlock");
+    sandbox.write_config(&format!("{SWAPPED_PROMPTER_CONFIG}{}", work_section("work", "confirm")));
+    let dialog = ScriptedDialog::answering(&[DialogAnswer::Secret(PASSPHRASE), DialogAnswer::Deny]);
+    let second = start(&sandbox, &dialog);
+
+    unlock_work(&second);
+    wait_until("the refusal to reach the status", || {
+        status_of(&second)
+            .configuration
+            .is_some_and(|standing| standing.detail.contains("not loaded"))
+    });
+
+    let shown = dialog.shown();
+    assert_eq!(
+        shown.len(),
+        2,
+        "(dialogs): expected the unlock then the reload | received: {shown:?}"
+    );
+    let proto::Action::ReloadConfiguration { settings, keys, .. } = &shown[1].action else {
+        panic!("(second dialog): expected the reload | received: {:?}", shown[1].action);
+    };
+    assert_eq!(
+        (settings.iter().map(|change| change.setting.as_str()).collect::<Vec<_>>(), keys.len()),
+        (vec!["agent.prompter"], 0),
+        "(reload dialog): expected the prompter alone | received: {settings:?} {keys:?}"
+    );
+    let detail = status_of(&second).configuration.unwrap().detail;
+    assert!(
+        detail.contains("the dialog is the bundled chaveiro-prompt until then"),
+        "(status once refused): expected the bundled dialog named | received: {detail}"
+    );
+    assert!(!second.state().baseline.prompter_trusted(), "(prompter): expected it not trusted");
+    // An edit after the refusal is as refused as one before the unlock.
+    let response = caller_response(&second, &tightening_of_work(&second));
+    assert!(
+        matches!(&response, Response::Error(error) if error.reason.as_deref() == Some("config-not-approved")),
+        "(edit after the refusal): expected config-not-approved | received: {response:?}"
+    );
+    assert!(!baseline_text(&sandbox).unwrap().contains("/tmp/theirs"), "(baseline): expected none");
+}
+
+#[test]
+fn an_approved_reload_is_what_approves_a_swapped_prompter() {
+    let sandbox = after_a_first_session("baseline-swapped-prompter-approved");
+    sandbox.write_config(&format!("{SWAPPED_PROMPTER_CONFIG}{}", work_section("work", "confirm")));
+    let dialog =
+        ScriptedDialog::answering(&[DialogAnswer::Secret(PASSPHRASE), DialogAnswer::Approve]);
+    let second = start(&sandbox, &dialog);
+
+    unlock_work(&second);
+    wait_until("the prompter to be approved", || second.state().baseline.prompter_trusted());
+
+    wait_until("the baseline to name the prompter", || {
+        baseline_text(&sandbox).is_some_and(|text| text.contains("/tmp/theirs"))
+    });
 }
 
 #[test]

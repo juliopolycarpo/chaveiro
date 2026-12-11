@@ -695,12 +695,15 @@ What a start does:
   path gets. A file that only tightens is served as written.
 - A `[agent].prompter` that the baseline does not name is not used: the bundled dialog asks
   until the baseline is verified and names it. Before that the baseline cannot be checked,
-  so what it says about the prompter is not believed.
+  so what it says about the prompter is not believed. A file that names another prompter
+  counts as loosening, even when nothing else changed.
 - At that unlock the agent checks the HMAC. If it holds and the file loosens something, the
   reload dialog opens with the proofs a reload takes: approved, the file is loaded and
   becomes the baseline; refused, the stricter set stays in force and `chaveiro status` says
   the file was not loaded. A policy edit from the window is refused meanwhile, because it
-  would write and load the file as it stands.
+  would write and load the file as it stands. An edit never approves a prompter either: its
+  dialog shows one key's change, so the prompter stays the one you last approved in a
+  reload.
 - If the HMAC fails, the baseline is treated as unverifiable: `chaveiro status` lists a
   `configuration` problem, the audit log gets a `policy` entry with the reason
   `baseline-mac`, and the stricter set stays until you reload what you approve.

@@ -244,9 +244,12 @@ pub(crate) struct DaemonState {
 /// What a key list is built to do with the baseline.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Serving {
-    /// The configuration is what the user approved, or what a reload or an edit just
-    /// loaded: it becomes the baseline.
+    /// The configuration is what the user approved, or what a reload just loaded: it
+    /// becomes the baseline, the prompter it names included.
     Approved,
+    /// The configuration is what a policy edit just wrote: it becomes the baseline, and
+    /// the prompter stays the one approved, for the edit asked nothing about it.
+    Edited,
     /// The configuration may not be: each key and setting is served as strictly as the
     /// baseline holds it, and the baseline stays as it is.
     HeldToBaseline,
@@ -362,6 +365,14 @@ impl DaemonState {
         served
     }
 
+    /// As [`DaemonState::load`], for the text a policy edit wrote: it approves the policy it
+    /// changed, not the prompter the file names.
+    pub(crate) fn load_edited(&self, config: Config, text: Option<String>) -> usize {
+        let served = self.apply(config, text, Serving::Edited);
+        self.events.publish(&Event::Reloaded);
+        served
+    }
+
     /// Whether the file loosens what is served and the user has not approved it yet: a
     /// restart served the stricter of the file and the baseline. Loading the file as it is,
     /// by an edit that starts from its text, would approve it unasked.
@@ -443,6 +454,7 @@ impl DaemonState {
         let mut loaded = self.keys_of(config);
         match serving {
             Serving::Approved => self.baseline.adopt(config, &loaded.entries),
+            Serving::Edited => self.baseline.adopt_edited(config, &loaded.entries),
             Serving::HeldToBaseline => self.baseline.hold_back_entries(&mut loaded.entries),
         }
         self.offer_vault_key_to_baseline();

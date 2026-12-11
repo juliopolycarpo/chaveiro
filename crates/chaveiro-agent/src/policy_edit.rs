@@ -268,7 +268,7 @@ fn edit(
             format!("({path}): the edit was written, and the agent could not load it: {errors}"),
         )
     })?;
-    state.load(config, Some(rewrite.text));
+    state.load_edited(config, Some(rewrite.text));
     let fingerprint = &status.public.fingerprint;
     state
         .agent

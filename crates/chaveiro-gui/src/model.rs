@@ -2650,7 +2650,7 @@ impl AppModel {
             connection: self.connection_view(),
             footer: self.footer_view(),
             vault: self.vault_view(now),
-            keys: self.keys_view(now),
+            keys: self.keys_view(now, unix_seconds(wall)),
             activity: self.activity.view(unix_seconds(wall)),
             toast: self.toast_view(now),
         }
@@ -2914,28 +2914,34 @@ impl AppModel {
         })
     }
 
-    fn keys_view(&self, now: Instant) -> KeysView {
+    fn keys_view(&self, now: Instant, unix_now: u64) -> KeysView {
         KeysView {
             rows: self
                 .keys
                 .iter()
-                .map(|key| KeyView {
-                    name: key.name.clone(),
-                    origin: words::key_origin_words(key),
-                    fingerprint: key.fingerprint.clone(),
-                    unlocked: matches!(key.state, SshKeyState::Unlocked { .. }),
-                    unlocking: self.key_unlocking.as_deref() == Some(key.name.as_str()),
-                    can_unlock: can_unlock(key),
-                    state: words::key_state_words(key),
-                    policy: words::policy_words(key),
-                    origins: words::origins_words(key),
-                    // An agent older than policy editing says nothing of it.
-                    editable: key.policy_edit.is_some(),
-                    edit_blocked: key
-                        .policy_edit
-                        .as_ref()
-                        .and_then(|edit| edit.blocked.clone())
-                        .unwrap_or_default(),
+                .map(|key| {
+                    let (certificate, certificate_tone) =
+                        words::certificate_words(key, unix_now).unwrap_or_default();
+                    KeyView {
+                        certificate,
+                        certificate_tone,
+                        name: key.name.clone(),
+                        origin: words::key_origin_words(key),
+                        fingerprint: key.fingerprint.clone(),
+                        unlocked: matches!(key.state, SshKeyState::Unlocked { .. }),
+                        unlocking: self.key_unlocking.as_deref() == Some(key.name.as_str()),
+                        can_unlock: can_unlock(key),
+                        state: words::key_state_words(key),
+                        policy: words::policy_words(key),
+                        origins: words::origins_words(key),
+                        // An agent older than policy editing says nothing of it.
+                        editable: key.policy_edit.is_some(),
+                        edit_blocked: key
+                            .policy_edit
+                            .as_ref()
+                            .and_then(|edit| edit.blocked.clone())
+                            .unwrap_or_default(),
+                    }
                 })
                 .collect(),
             editor: self.policy_editor.as_ref().and_then(|editor| {

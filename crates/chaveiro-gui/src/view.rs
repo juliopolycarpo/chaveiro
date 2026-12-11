@@ -291,6 +291,11 @@ pub struct KeyView {
     pub editable: bool,
     /// Why its policy cannot be edited now; empty when it can.
     pub edit_blocked: String,
+    /// Its certificate in one line; empty for a key with none, which then shows no line.
+    pub certificate: String,
+    /// How the certificate line reads: a caution when it ends within a day, has ended or
+    /// cannot be offered.
+    pub certificate_tone: Tone,
 }
 
 /// The SSH keys section.

@@ -1,0 +1,101 @@
+[
+  {
+    "name": "infra",
+    "fingerprint": "SHA256:ZanicJayWZmrKTySGA+rZVt8YOuq4TJc4IYi2SW99sc",
+    "algorithm": "ED25519",
+    "public_key": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAID98VNmPC5XoYnzOEwStCNn9c1JI4zioRBmkfGZ+VFqA ana@infra",
+    "source": "file",
+    "state": "unlocked",
+    "passphrase": true,
+    "remaining_seconds": 28740,
+    "policy": {
+      "gate": "confirm",
+      "retain": "8h",
+      "max_retain": "8h",
+      "relock_on": ["screen-lock", "suspend"],
+      "origins": ["local", "forwarded:*.example.com"],
+      "gui_only": false,
+      "burst": true
+    },
+    "certificate": {
+      "state": "offered",
+      "details": {
+        "key_id": "ana@example.com laptop",
+        "serial": 4012,
+        "principals": ["ana", "deploy", "backup", "admin", "ci-runner", "release-manager", "on-call-engineer", "database-operator"],
+        "valid_after": 1700000000,
+        "authority": "SHA256:Hn3bV8cX1zL6kJ9gF2dS5aP0oI7uY4tR1eW8qM3nB6v"
+      }
+    }
+  },
+  {
+    "name": "git-signing",
+    "fingerprint": "SHA256:k3pF0x2qv8rJt4mWb9yLcE7uN1sA6dGhZiQoRlVnTwU",
+    "algorithm": "ECDSA P-256",
+    "public_key": "ecdsa-sha2-nistp256 AAAAE2VjZHNhLXNoYTItbmlzdHAyNTYAAAAIbmlzdHAyNTYAAABBBEy/KmjbSehG6SSy1L71TB4Ue7I4HVDHDhQtImrueyzpWkVDwrvsiodUjywPpULLXN8YzwhB/q1hzgn7upL93KM= ana@git",
+    "source": "file",
+    "state": "locked",
+    "passphrase": true,
+    "policy": {
+      "gate": "none",
+      "retain": "session",
+      "max_retain": "session",
+      "relock_on": ["logout"],
+      "origins": ["local", "wsl"],
+      "gui_only": false,
+      "burst": false
+    }
+  },
+  {
+    "name": "backup",
+    "fingerprint": "SHA256:Hn3bV8cX1zL6kJ9gF2dS5aP0oI7uY4tR1eW8qM3nB6v",
+    "algorithm": "ED25519",
+    "public_key": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIHn3bV8cX1zL6kJ9gF2dS5aP0oI7uY4tR1eW8qM3nB6v ana@backup",
+    "source": "file",
+    "state": "locked",
+    "passphrase": true,
+    "policy": {
+      "gate": "confirm",
+      "retain": "1h",
+      "max_retain": "8h",
+      "relock_on": ["screen-lock"],
+      "origins": ["local"],
+      "gui_only": false,
+      "burst": false
+    },
+    "certificate": {
+      "state": "expired",
+      "problem": "(certificate): expected one valid now | received: one that ended 2024-03-01 00:00:00 UTC (key id \"ana@example.com backup\", serial 3)",
+      "details": {
+        "key_id": "ana@example.com backup",
+        "serial": 3,
+        "principals": ["backup"],
+        "valid_after": 1700000000,
+        "valid_before": 1709251200,
+        "authority": "SHA256:Hn3bV8cX1zL6kJ9gF2dS5aP0oI7uY4tR1eW8qM3nB6v"
+      }
+    }
+  },
+  {
+    "name": "deploy",
+    "fingerprint": "SHA256:Qm7wE2rT9yU4iO1pA6sD3fG8hJ5kL0zX2cV7bN4mQwE",
+    "algorithm": "ED25519",
+    "public_key": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIJAk8rMdppHW/0a8n6LYvbL3J6VTPMaHqLDu+zVs8MAP deploy@vault",
+    "source": "vault",
+    "state": "locked",
+    "passphrase": false,
+    "policy": {
+      "gate": "master",
+      "retain": "never",
+      "max_retain": "never",
+      "relock_on": [],
+      "origins": ["local", "forwarded:[bastion.example.com]:2222"],
+      "gui_only": false,
+      "burst": false
+    },
+    "certificate": {
+      "state": "unusable",
+      "problem": "(certificate): expected a certificate for the key SHA256:Qm7wE2rT9yU4iO1pA6sD3fG8hJ5kL0zX2cV7bN4mQwE | received: one for the key SHA256:k3pF0x2qv8rJt4mWb9yLcE7uN1sA6dGhZiQoRlVnTwU"
+    }
+  }
+]

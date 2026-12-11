@@ -289,9 +289,8 @@ fn walk_for(name: &str) -> Option<Vec<Step>> {
     match name {
         "vault" => Some(typed_walk()),
         // The forms of the other kinds are not offered; the login ones are.
-        "large" | "policy-denied" | "sync-problem" | "write-denied" | "old-item-types" => {
-            Some(UNLOCKED_WALK.to_vec())
-        }
+        "large" | "policy-denied" | "sync-problem" | "write-denied" | "old-item-types"
+        | "certificates" => Some(UNLOCKED_WALK.to_vec()),
         "old-agent" => Some(old_agent_walk()),
         "locked" => Some(closed_walk("locked", |app| app.get_screen() == ui::Screen::Locked)),
         "logged-out" => {
@@ -1456,6 +1455,58 @@ fn the_quick_unlock_toggle_turns_it_on_and_off_in_the_toolbar() {
         "Quick unlock is off.",
         "(after turning it off): expected the footer to say so"
     );
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// A key with a certificate shows one more line, in a caution tone when the certificate
+/// cannot be offered; a key without one shows nothing more. Each row is drawn at every
+/// width of the window with nothing logged by Slint.
+#[test]
+fn a_key_card_shows_its_certificate_and_a_key_without_one_shows_no_line() {
+    let display = HeadlessDisplay::install().unwrap_or_else(|error| panic!("{error}"));
+    let directory = Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures/certificates");
+    let window =
+        FixtureWindow::open(&display, &directory).unwrap_or_else(|error| panic!("{error}"));
+    window
+        .settle("vault list", |app| {
+            app.get_screen() == ui::Screen::Unlocked && app.get_item_count() > 0
+        })
+        .unwrap_or_else(|error| panic!("{error}"));
+    window.window.global::<Actions>().invoke_show_section(ui::Section::Keys);
+    window
+        .settle("ssh keys", |app| app.get_keys().row_count() > 0)
+        .unwrap_or_else(|error| panic!("{error}"));
+
+    let rows = window.window.global::<App>().get_keys();
+    let line = |name: &str| {
+        (0..rows.row_count())
+            .filter_map(|row| rows.row_data(row))
+            .find(|key| key.name == name)
+            .map(|key| (key.certificate.to_string(), key.certificate_tone))
+            .unwrap_or_else(|| panic!("(fixture certificates): expected the key {name}"))
+    };
+    let (infra, infra_tone) = line("infra");
+    assert!(
+        infra.starts_with("Certificate · ana, deploy, backup") && infra.ends_with("… · no expiry"),
+        "(infra): expected the principals cut with an ellipsis, no expiry | received: {infra:?}"
+    );
+    assert_eq!(infra_tone, ui::Tone::Neutral, "(infra tone)");
+    let (backup, backup_tone) = line("backup");
+    assert!(
+        backup.starts_with("Certificate · backup · expired ")
+            && backup.ends_with(" ago, not offered"),
+        "(backup): expected an expired certificate | received: {backup:?}"
+    );
+    assert_eq!(backup_tone, ui::Tone::Caution, "(backup tone)");
+    let (deploy, deploy_tone) = line("deploy");
+    assert!(
+        deploy.starts_with("Certificate not offered: (certificate): expected"),
+        "(deploy): expected the reason | received: {deploy:?}"
+    );
+    assert_eq!(deploy_tone, ui::Tone::Caution, "(deploy tone)");
+    assert_eq!(line("git-signing").0, "", "(key without a certificate): expected no line");
+
+    let failures = window.render_widths("ssh keys with certificates");
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 

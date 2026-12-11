@@ -59,6 +59,9 @@ export struct KeyRow {
     editable: bool,
     // Why the policy cannot be edited now; empty when it can.
     edit-blocked: string,
+    // The certificate in one line; empty for a key with none, which shows no line.
+    certificate: string,
+    certificate-tone: Tone,
 }
 
 // One choice of the policy editor: a segment or a toggle.

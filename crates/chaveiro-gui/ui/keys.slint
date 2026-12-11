@@ -23,7 +23,7 @@ component KeyCard inherits Rectangle {
     // the rest on request; the buttons below say which key they act on.
     accessible-role: list-item;
     accessible-label: "\{root.key.name}, \{root.key.state}";
-    accessible-description: "\{root.key.origin}. \{root.key.policy}. From \{root.key.origins}";
+    accessible-description: "\{root.key.origin}. \{root.key.policy}. From \{root.key.origins}" + (root.key.certificate != "" ? ". " + root.key.certificate : "");
     accessible-item-selected: root.active;
 
     // The arrows can move the keyboard to a card below the fold: the list follows it.
@@ -100,6 +100,14 @@ component KeyCard inherits Rectangle {
             Text {
                 text: root.key.origins;
                 color: Theme.muted;
+                font-size: Theme.secondary;
+                wrap: word-wrap;
+            }
+
+            // Only a key with a certificate has this line: the others look as they did.
+            if root.key.certificate != "": Text {
+                text: root.key.certificate;
+                color: root.key.certificate-tone == Tone.neutral ? Theme.muted : Tones.color(root.key.certificate-tone);
                 font-size: Theme.secondary;
                 wrap: word-wrap;
             }

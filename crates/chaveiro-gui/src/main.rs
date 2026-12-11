@@ -1239,6 +1239,8 @@ fn key_row(key: &view::KeyView) -> ui::KeyRow {
         origins: key.origins.as_str().into(),
         editable: key.editable,
         edit_blocked: key.edit_blocked.as_str().into(),
+        certificate: key.certificate.as_str().into(),
+        certificate_tone: tone(key.certificate_tone),
     }
 }
 

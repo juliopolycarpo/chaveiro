@@ -4,8 +4,9 @@
 //! the refusals a person can act on.
 
 use chaveiro_proto::{
-    AuditAction, AuditEvent, AuditOutcome, ControlError, ErrorCode, SshKey, SshKeySource,
-    SshKeyState, VaultItemType, VaultQuickUnlock, local_time_words, utc_time_words,
+    AuditAction, AuditEvent, AuditOutcome, CERTIFICATE_EXPIRY_WARNING_SECONDS, ControlError,
+    ErrorCode, SshKey, SshKeyCertificateState, SshKeySource, SshKeyState, VaultItemType,
+    VaultQuickUnlock, local_time_words, utc_time_words,
 };
 
 use crate::daemon::DaemonError;
@@ -99,6 +100,67 @@ pub fn policy_words(key: &SshKey) -> String {
 #[must_use]
 pub fn origins_words(key: &SshKey) -> String {
     if key.policy.origins.is_empty() { "nowhere".to_owned() } else { key.policy.origins.join(", ") }
+}
+
+/// The most characters of a certificate's principals a key card shows.
+const MAX_PRINCIPAL_CHARACTERS: usize = 48;
+
+/// The line a key card shows for its certificate, and how loud it is, at `now` (Unix
+/// time). `None` for a key without one: the card then has no such line.
+///
+/// A certificate that ends within a day, has ended, has not begun or cannot be used reads
+/// as a caution; one in good standing as plain text. The times are spans from now, so no
+/// time zone is involved. The principals come filtered by the daemon and are shortened
+/// here.
+#[must_use]
+pub fn certificate_words(key: &SshKey, now: u64) -> Option<(String, Tone)> {
+    let certificate = key.certificate.as_ref()?;
+    let Some(details) = &certificate.details else {
+        let why = certificate.problem.as_deref().unwrap_or("it cannot be read");
+        return Some((format!("Certificate not offered: {why}"), Tone::Caution));
+    };
+    let who = if details.principals.is_empty() {
+        "any user".to_owned()
+    } else {
+        elide(&details.principals.join(", "), MAX_PRINCIPAL_CHARACTERS)
+    };
+    let (when, tone) = match (certificate.state, details.valid_before) {
+        (SshKeyCertificateState::Offered, None) => ("no expiry".to_owned(), Tone::Neutral),
+        (SshKeyCertificateState::Offered, Some(end)) => {
+            let left = end.saturating_sub(now);
+            let tone = if certificate.ends_within(now, CERTIFICATE_EXPIRY_WARNING_SECONDS) {
+                Tone::Caution
+            } else {
+                Tone::Neutral
+            };
+            (format!("expires in {}", human_duration(left)), tone)
+        }
+        (SshKeyCertificateState::Expired, end) => {
+            let ago = end.map_or(0, |end| now.saturating_sub(end));
+            (format!("expired {} ago, not offered", human_duration(ago)), Tone::Caution)
+        }
+        (SshKeyCertificateState::NotYetValid, _) => (
+            format!(
+                "valid in {}, not offered yet",
+                human_duration(details.valid_after.saturating_sub(now))
+            ),
+            Tone::Caution,
+        ),
+        // A state a newer agent reports: the agent's own problem text is all there is.
+        _ => {
+            (certificate.problem.clone().unwrap_or_else(|| "not offered".to_owned()), Tone::Caution)
+        }
+    };
+    Some((format!("Certificate · {who} · {when}"), tone))
+}
+
+/// `text` cut to at most `max` characters, ending in an ellipsis when it was cut.
+fn elide(text: &str, max: usize) -> String {
+    if text.chars().count() <= max {
+        return text.to_owned();
+    }
+    let kept: String = text.chars().take(max.saturating_sub(1)).collect();
+    format!("{}…", kept.trim_end())
 }
 
 /// What the quick unlock toggle does, or why it does nothing, for its hover hint: `held`
@@ -713,6 +775,119 @@ mod tests {
         };
         assert_eq!(key_origin_words(&vault_key), "ED25519 · vault");
         assert_eq!(origins_words(&vault_key), "nowhere");
+    }
+
+    const NOW: u64 = 1_796_652_000;
+
+    fn certified(
+        state: SshKeyCertificateState,
+        principals: &[&str],
+        valid_after: u64,
+        valid_before: Option<u64>,
+    ) -> SshKey {
+        SshKey {
+            certificate: Some(chaveiro_proto::SshKeyCertificate {
+                state,
+                problem: None,
+                details: Some(chaveiro_proto::SshKeyCertificateDetails {
+                    key_id: "alice@example.com".into(),
+                    serial: 7,
+                    principals: principals.iter().map(|name| (*name).to_owned()).collect(),
+                    valid_after,
+                    valid_before,
+                    authority: "SHA256:authority".into(),
+                }),
+            }),
+            ..sample_key()
+        }
+    }
+
+    #[test]
+    fn a_key_without_a_certificate_has_no_certificate_line() {
+        assert_eq!(certificate_words(&sample_key(), NOW), None);
+    }
+
+    #[test]
+    fn a_certificate_in_good_standing_reads_plain_and_one_ending_within_a_day_warns() {
+        let offered = |end| {
+            certificate_words(
+                &certified(SshKeyCertificateState::Offered, &["alice", "deploy"], 0, end),
+                NOW,
+            )
+        };
+        assert_eq!(
+            offered(Some(NOW + 3 * 86_400 + 4 * 3600)),
+            Some(("Certificate · alice, deploy · expires in 3d 4h".to_owned(), Tone::Neutral))
+        );
+        assert_eq!(
+            offered(None),
+            Some(("Certificate · alice, deploy · no expiry".to_owned(), Tone::Neutral))
+        );
+        // The line is plain up to a second beyond a day, and warns from a day.
+        assert_eq!(offered(Some(NOW + 86_401)).unwrap().1, Tone::Neutral, "(a day and a second)");
+        assert_eq!(
+            offered(Some(NOW + 86_400)),
+            Some(("Certificate · alice, deploy · expires in 1d".to_owned(), Tone::Caution))
+        );
+        assert_eq!(
+            offered(Some(NOW + 5_400)).unwrap().0,
+            "Certificate · alice, deploy · expires in 1h 30m"
+        );
+    }
+
+    #[test]
+    fn a_lapsed_or_future_certificate_warns_and_says_it_is_not_offered() {
+        let expired = certified(SshKeyCertificateState::Expired, &[], 0, Some(NOW - 7_200));
+        assert_eq!(
+            certificate_words(&expired, NOW),
+            Some((
+                "Certificate · any user · expired 2h ago, not offered".to_owned(),
+                Tone::Caution
+            ))
+        );
+        let future = certified(
+            SshKeyCertificateState::NotYetValid,
+            &["alice"],
+            NOW + 600,
+            Some(NOW + 9_000),
+        );
+        assert_eq!(
+            certificate_words(&future, NOW),
+            Some(("Certificate · alice · valid in 10m, not offered yet".to_owned(), Tone::Caution))
+        );
+    }
+
+    #[test]
+    fn an_unusable_certificate_shows_the_reason_the_agent_gave() {
+        let key = SshKey {
+            certificate: Some(chaveiro_proto::SshKeyCertificate {
+                state: SshKeyCertificateState::Unusable,
+                problem: Some("(certificate file): expected one for this key".into()),
+                details: None,
+            }),
+            ..sample_key()
+        };
+        assert_eq!(
+            certificate_words(&key, NOW),
+            Some((
+                "Certificate not offered: (certificate file): expected one for this key".to_owned(),
+                Tone::Caution
+            ))
+        );
+    }
+
+    #[test]
+    fn many_principals_are_cut_short_with_an_ellipsis() {
+        let names: Vec<String> = (0..30).map(|number| format!("user{number}")).collect();
+        let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+        let key = certified(SshKeyCertificateState::Offered, &refs, 0, None);
+
+        let (line, _) = certificate_words(&key, NOW).unwrap();
+
+        let who = line.trim_start_matches("Certificate · ").trim_end_matches(" · no expiry");
+        assert!(who.chars().count() <= MAX_PRINCIPAL_CHARACTERS, "(principals): received: {who}");
+        assert!(who.ends_with('…'), "(principals): expected an ellipsis | received: {who}");
+        assert_eq!(elide("short", 48), "short");
     }
 
     #[test]

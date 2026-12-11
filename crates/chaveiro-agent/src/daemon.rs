@@ -10,6 +10,7 @@ use std::sync::{Arc, Mutex, PoisonError, mpsc};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
+use chaveiro_core::audit::AuditSink;
 use chaveiro_core::config::{
     Config, ConfigErrors, VaultConfig, VaultSource, WindowConfig, expand_home,
 };
@@ -31,6 +32,7 @@ use crate::audit_log::{AuditLimits, AuditLog};
 use crate::control::serve_control;
 use crate::diagnostics;
 use crate::events::{EventHub, STOPPING_FLUSH};
+use crate::helpers::{HelperFiles, HelperGuard, SystemHelperFiles};
 use crate::keys::{
     KeyProblem, LoadedKeys, forwarded_host_candidates, in_configured_order, known_hosts_paths,
     load_file_keys,
@@ -219,6 +221,9 @@ pub(crate) struct DaemonState {
     pub(crate) events: Arc<EventHub>,
     /// The daemon's own window, when it started one.
     pub(crate) window: WindowSlot,
+    /// What the daemon recorded about the programs it starts, which it started with: the
+    /// dialog and the window, unless a test replaced them.
+    pub(crate) helper_guards: Vec<Arc<HelperGuard>>,
 }
 
 impl DaemonState {
@@ -386,7 +391,7 @@ impl DaemonState {
             let quick_unlock = Arc::new(VaultKeyQuickUnlock {
                 system: Arc::clone(&vault.quick_unlock),
                 settings: QuickUnlockSettings::of(config),
-                audit: Arc::clone(&self.audit) as Arc<dyn chaveiro_core::audit::AuditSink>,
+                audit: Arc::clone(&self.audit) as Arc<dyn AuditSink>,
                 server: vault.source.clone(),
             });
             let from_vault =
@@ -916,6 +921,11 @@ impl Daemon {
         );
 
         let prompter = prompter_program(&config, &options.home);
+        // What the programs the daemon starts are, recorded now: a dialog or a window that
+        // is another file by the time it is started is refused.
+        let helper_files: Arc<dyn HelperFiles> = Arc::new(SystemHelperFiles);
+        let helper_audit = Arc::clone(&audit) as Arc<dyn AuditSink>;
+        let mut helper_guards = Vec::new();
         let approver = approver.unwrap_or_else(|| {
             if !prompter.is_file() {
                 diagnostics::warning(format_args!(
@@ -923,9 +933,25 @@ impl Daemon {
                     prompter.display()
                 ));
             }
-            let approver = ProcessApprover::new(prompter.clone());
+            let guard = Arc::new(HelperGuard::record(
+                prompter.clone(),
+                Arc::clone(&helper_files),
+                Arc::clone(&helper_audit),
+            ));
+            helper_guards.push(Arc::clone(&guard));
+            let approver = ProcessApprover::new(prompter.clone()).guarded(guard);
             // Only a prompter that is not the configured one is chaveiro's own.
             Box::new(if config.agent.prompter.is_none() { approver.bundled() } else { approver })
+        });
+        let window_launcher = window_launcher.unwrap_or_else(|| {
+            let launcher = ProgramWindowLauncher::beside_this_executable();
+            let guard = Arc::new(HelperGuard::record(
+                launcher.program().to_owned(),
+                Arc::clone(&helper_files),
+                Arc::clone(&helper_audit),
+            ));
+            helper_guards.push(Arc::clone(&guard));
+            Box::new(launcher.guarded(guard))
         });
         let hosts = Arc::new(KnownHostsFiles::new(
             known_hosts_paths(&options.home),
@@ -971,10 +997,8 @@ impl Daemon {
             started_at: Instant::now(),
             stop: Mutex::new(stop),
             events,
-            window: WindowSlot::new(
-                window_launcher
-                    .unwrap_or_else(|| Box::new(ProgramWindowLauncher::beside_this_executable())),
-            ),
+            window: WindowSlot::new(window_launcher),
+            helper_guards,
         });
         state.apply(config, config_text);
         start_window_in_tray(&state);

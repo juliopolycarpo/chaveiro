@@ -1981,6 +1981,9 @@ pub enum ProblemKind {
     Certificate,
     /// A protection of the daemon's own process that did not apply.
     Hardening,
+    /// A program the daemon starts, the dialog or the window, that it will not start: it
+    /// changed since the daemon started. The subject is the program's file name.
+    Helper,
     /// A kind from a newer daemon that this build does not know.
     #[serde(other)]
     Other,
@@ -4440,6 +4443,7 @@ mod tests {
             (ProblemKind::Agent, "agent"),
             (ProblemKind::Certificate, "certificate"),
             (ProblemKind::Hardening, "hardening"),
+            (ProblemKind::Helper, "helper"),
         ];
         for (kind, word) in kinds {
             let problem = Problem { kind: Some(kind), subject: "s".into(), message: "m".into() };

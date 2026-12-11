@@ -63,9 +63,18 @@ impl HelperFingerprint {
 pub struct OpenHelper {
     file: File,
     fingerprint: HelperFingerprint,
+    is_script: bool,
 }
 
 impl OpenHelper {
+    /// Whether the file starts with `#!`. The kernel starts such a file through its
+    /// interpreter, which opens it by a path, so it cannot be started from a descriptor
+    /// ([`ChildRequest::executing_file`](crate::process::ChildRequest::executing_file)).
+    #[must_use]
+    pub const fn is_script(&self) -> bool {
+        self.is_script
+    }
+
     /// What the file was when it was opened.
     #[must_use]
     pub const fn fingerprint(&self) -> &HelperFingerprint {
@@ -100,7 +109,7 @@ pub fn open_helper(path: &Path) -> io::Result<OpenHelper> {
     let metadata = file.metadata()?;
     require_regular_file(path, &metadata)?;
     let before = FileStamp::of(&file, &metadata);
-    let sha256 = hash_content(&mut file)?;
+    let (sha256, is_script) = hash_content(&mut file)?;
     let after_metadata = file.metadata()?;
     let after = FileStamp::of(&file, &after_metadata);
     if before != after {
@@ -114,22 +123,58 @@ pub fn open_helper(path: &Path) -> io::Result<OpenHelper> {
             ),
         ));
     }
-    Ok(OpenHelper { file, fingerprint: HelperFingerprint { stamp: after, sha256: Some(sha256) } })
+    Ok(OpenHelper {
+        file,
+        fingerprint: HelperFingerprint { stamp: after, sha256: Some(sha256) },
+        is_script,
+    })
+}
+
+/// The stamp of the program at `path`, from one open of it and no read of its content: what
+/// [`open_helper`] gives apart from the hash. For a look that must be cheap, such as the
+/// one a status report makes.
+///
+/// # Errors
+///
+/// As [`open_helper`], except for the changes while the content is read.
+pub fn look_at_helper(path: &Path) -> io::Result<FileStamp> {
+    let file = match File::open(path) {
+        Ok(file) => file,
+        #[cfg(target_os = "linux")]
+        Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
+            open_reference(path, error)?
+        }
+        Err(error) => return Err(error),
+    };
+    let metadata = file.metadata()?;
+    require_regular_file(path, &metadata)?;
+    Ok(FileStamp::of(&file, &metadata))
 }
 
 /// A file the user can run and not read: its stamp, and no content.
 #[cfg(target_os = "linux")]
 fn open_unreadable(path: &Path, refused: io::Error) -> io::Result<OpenHelper> {
-    use std::os::unix::fs::OpenOptionsExt;
-
-    // Only a reference to the file: no read, no write, and it needs no permission on the
-    // file itself. The first error stays the one to report when this fails too.
-    let file =
-        File::options().read(true).custom_flags(libc::O_PATH).open(path).map_err(|_| refused)?;
+    let file = open_reference(path, refused)?;
     let metadata = file.metadata()?;
     require_regular_file(path, &metadata)?;
     let stamp = FileStamp::of(&file, &metadata);
-    Ok(OpenHelper { file, fingerprint: HelperFingerprint { stamp, sha256: None } })
+    // Its first bytes were not read; a program the user cannot read is a program of the
+    // system's own, not a wrapper script someone put together.
+    Ok(OpenHelper {
+        file,
+        fingerprint: HelperFingerprint { stamp, sha256: None },
+        is_script: false,
+    })
+}
+
+/// Only a reference to the file: no read, no write, and it needs no permission on the
+/// file itself. `refused`, the error of the plain open, stays the one to report when this
+/// fails too.
+#[cfg(target_os = "linux")]
+fn open_reference(path: &Path, refused: io::Error) -> io::Result<File> {
+    use std::os::unix::fs::OpenOptionsExt;
+
+    File::options().read(true).custom_flags(libc::O_PATH).open(path).map_err(|_| refused)
 }
 
 fn require_regular_file(path: &Path, metadata: &std::fs::Metadata) -> io::Result<()> {
@@ -142,18 +187,28 @@ fn require_regular_file(path: &Path, metadata: &std::fs::Metadata) -> io::Result
     ))
 }
 
-fn hash_content(file: &mut File) -> io::Result<[u8; 32]> {
+/// The SHA-256 of what is left of `file`, and whether it starts with `#!`.
+fn hash_content(file: &mut File) -> io::Result<([u8; 32], bool)> {
     let mut hash = Sha256::new();
     let mut chunk = vec![0_u8; 64 * 1024];
+    let mut first = true;
+    let mut script = false;
     loop {
         match file.read(&mut chunk) {
             Ok(0) => break,
-            Ok(read) => hash.update(chunk.get(..read).unwrap_or_default()),
+            Ok(read) => {
+                let read = chunk.get(..read).unwrap_or_default();
+                if first {
+                    script = read.starts_with(b"#!");
+                    first = false;
+                }
+                hash.update(read);
+            }
             Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
             Err(error) => return Err(error),
         }
     }
-    Ok(hash.finalize().into())
+    Ok((hash.finalize().into(), script))
 }
 
 #[cfg(test)]
@@ -241,6 +296,34 @@ mod tests {
             differences.contains(&"file") && differences.contains(&"content"),
             "(rename over it): expected `file` and `content` | received: {differences:?}"
         );
+    }
+
+    #[test]
+    fn a_file_that_starts_with_an_interpreter_line_is_a_script() {
+        let sandbox = Sandbox::new("script");
+        let script = sandbox.file("script", b"#!/bin/sh\nexit 0\n");
+        let program = sandbox.file("program", b"\x7fELF and the rest");
+        assert!(open_helper(&script).unwrap().is_script(), "(`#!` first): expected a script");
+        assert!(!open_helper(&program).unwrap().is_script(), "(`ELF` first): expected a program");
+    }
+
+    #[test]
+    fn a_look_gives_the_stamp_the_fingerprint_holds() {
+        let sandbox = Sandbox::new("look");
+        let path = sandbox.file("helper", b"program");
+        let fingerprint = fingerprint_of(&path);
+        assert_eq!(
+            fingerprint.stamp().differences(&look_at_helper(&path).unwrap()),
+            Vec::<&str>::new(),
+            "(look at an unchanged helper): expected the stamp of its fingerprint"
+        );
+        sandbox.file("helper", b"a longer program");
+        assert!(
+            fingerprint.stamp().differences(&look_at_helper(&path).unwrap()).contains(&"size"),
+            "(look after a write): expected the size to differ"
+        );
+        let error = look_at_helper(&sandbox.0.join("absent")).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::NotFound, "(look at a missing helper): {error}");
     }
 
     #[test]

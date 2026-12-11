@@ -130,7 +130,7 @@ const fn kind_of(action: AuditAction) -> ActivityKind {
         AuditAction::Reveal | AuditAction::Write => ActivityKind::Reveal,
         AuditAction::Unlock | AuditAction::Lock | AuditAction::Policy => ActivityKind::Lock,
         AuditAction::Login | AuditAction::Logout => ActivityKind::Account,
-        AuditAction::Mutate | AuditAction::Unknown => ActivityKind::Caution,
+        AuditAction::Mutate | AuditAction::Helper | AuditAction::Unknown => ActivityKind::Caution,
     }
 }
 

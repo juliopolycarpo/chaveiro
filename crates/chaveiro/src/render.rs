@@ -1870,6 +1870,7 @@ mod tests {
             (AuditAction::Mutate, "mutate"),
             (AuditAction::Policy, "policy"),
             (AuditAction::Write, "write"),
+            (AuditAction::Helper, "helper"),
             (AuditAction::Unknown, "unknown"),
         ];
         for (action, word) in actions {

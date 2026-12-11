@@ -17,6 +17,8 @@
 //! - [`diagnostics`]: the daemon's own log.
 //! - [`vault`]: the vault account and the SSH keys it holds.
 //! - [`hardening`]: keeping the daemon's memory to itself.
+//! - [`helpers`]: refusing to start a dialog or a window program that changed since the
+//!   daemon started.
 //! - [`arguments`]: the command line.
 
 #![forbid(unsafe_code)]
@@ -31,6 +33,7 @@ pub mod daemon;
 pub mod diagnostics;
 mod events;
 pub mod hardening;
+pub mod helpers;
 pub mod keys;
 mod policy_edit;
 pub mod prompter;

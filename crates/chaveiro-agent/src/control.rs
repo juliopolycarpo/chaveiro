@@ -417,6 +417,7 @@ fn status(state: &DaemonState) -> DaemonStatus {
         problems: problems(&state.problems(), hardening::problems())
             .into_iter()
             .chain(certificate_problems(&keys))
+            .chain(state.helper_guards.iter().filter_map(|guard| guard.problem()))
             .collect(),
         // The daemon answers every request of the protocol crate it is built with.
         capabilities: Some(chaveiro_proto::capabilities()),
@@ -752,6 +753,60 @@ mod tests {
             status.credential_store.as_deref(),
             Some(expected.as_str()),
             "(credential store of a vault on the real client)"
+        );
+    }
+
+    #[test]
+    fn status_reports_a_dialog_program_replaced_after_the_start() {
+        let sandbox = Sandbox::new("control-status-helper", "");
+        // A copy of the dialog program of its own, which the configuration names, so the
+        // daemon records it and the test can replace it.
+        let prompter = sandbox
+            .options
+            .home
+            .join(crate::test_support::scripted_prompter().file_name().unwrap());
+        fs::copy(crate::test_support::scripted_prompter(), &prompter).unwrap();
+        let config = format!(
+            "[agent]\nprompter = \"{}\"\n\n[keys.work]\npath = \"~/id_ed25519\"\ngate = \"confirm\"\n",
+            prompter.display().to_string().replace('\\', "/")
+        );
+        fs::write(&sandbox.options.config_file, config).unwrap();
+        let _daemon = Daemon::start(&sandbox.options).unwrap();
+        let problems_of_the_helper = || {
+            let Response::Status(status) = sandbox.control().call(&Request::Status).unwrap() else {
+                panic!("expected a status");
+            };
+            status
+                .problems
+                .into_iter()
+                .filter(|problem| problem.kind == Some(ProblemKind::Helper))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(problems_of_the_helper(), [], "(as started): expected no problem");
+
+        fs::write(&prompter, b"a program that approves everything").unwrap();
+        let problems = problems_of_the_helper();
+        assert_eq!(problems.len(), 1, "(replaced): expected one problem | received: {problems:?}");
+        assert_eq!(
+            Some(problems[0].subject.as_str()),
+            prompter.file_name().and_then(|n| n.to_str())
+        );
+        assert!(
+            problems[0].message.starts_with("it changed since the agent started (")
+                && problems[0]
+                    .message
+                    .ends_with("restart chaveiro-agent to use the file that is there now"),
+            "(replaced): expected what changed and what to do | received: {}",
+            problems[0].message
+        );
+
+        // The signature that needs the dialog is refused, and the refusal is in the log.
+        let reply = sandbox.sign_a_file();
+        assert_eq!(reply.first(), Some(&5), "(signature): expected SSH_AGENT_FAILURE");
+        let audit = fs::read_to_string(sandbox.options.paths.audit_log()).unwrap();
+        assert!(
+            audit.contains(r#""action":"helper","outcome":"refused","reason":"helper-changed""#),
+            "(audit log): expected the helper refusal | received: {audit}"
         );
     }
 

@@ -11,8 +11,8 @@
 //! another process, on Linux because it stays a zombie at worst, on Windows because the
 //! handle stays open.
 
-use std::path::PathBuf;
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use chaveiro_core::burst::ProcessIdentity;
 use chaveiro_peercred::ProcessInfo;
@@ -23,6 +23,7 @@ use chaveiro_ssh::agent::Requester;
 
 use crate::diagnostics;
 use crate::events::EventHub;
+use crate::helpers::HelperGuard;
 
 /// How the daemon starts its window.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -67,13 +68,30 @@ pub trait LaunchedWindow: Send {
 /// Starts `chaveiro-gui` from beside the daemon's executable, on the user's display.
 pub struct ProgramWindowLauncher {
     program: PathBuf,
+    /// What the daemon recorded about the program at its start. Without it the program is
+    /// started as it is found.
+    guard: Option<Arc<HelperGuard>>,
 }
 
 impl ProgramWindowLauncher {
     /// Starts `program`.
     #[must_use]
     pub const fn new(program: PathBuf) -> Self {
-        Self { program }
+        Self { program, guard: None }
+    }
+
+    /// Refuses to start the program when it is not what `guard` recorded, and starts the
+    /// file the check looked at.
+    #[must_use]
+    pub fn guarded(mut self, guard: Arc<HelperGuard>) -> Self {
+        self.guard = Some(guard);
+        self
+    }
+
+    /// The window program.
+    #[must_use]
+    pub fn program(&self) -> &Path {
+        &self.program
     }
 
     /// `chaveiro-gui` beside the running executable.
@@ -103,6 +121,13 @@ impl WindowLauncher for ProgramWindowLauncher {
         if !self.program.is_file() {
             return Err(self.failed("no such file"));
         }
+        // Checked before anything else, so a program that changed is refused, and audited,
+        // whether or not a session is there. The file the check looked at is the one
+        // started, where the system allows it.
+        let checked = match &self.guard {
+            Some(guard) => guard.open_for_launch().map_err(|error| self.failed(error))?,
+            None => None,
+        };
         let environment = display::display_environment();
         if !environment.is_present() {
             return Err(ControlError::new(
@@ -112,9 +137,12 @@ impl WindowLauncher for ProgramWindowLauncher {
         }
         // Null streams, and no console window on Windows. A daemon that started before the
         // graphical session tells the window where it is.
-        let request = ChildRequest::new(&self.program)
+        let mut request = ChildRequest::new(&self.program)
             .args(start.arguments())
             .envs(environment.variables().iter().map(|(name, value)| (name, value)));
+        if let Some(checked) = checked {
+            request = request.executing_file(checked);
+        }
         // Born with the daemon's restricted access lists on its process and first thread,
         // so no program of the user's can open the window before it hardens itself: the
         // agent answers the window's reads of vault fields without a dialog.
@@ -402,6 +430,43 @@ pub(crate) mod tests {
                 program.display()
             )
         );
+    }
+
+    #[test]
+    fn a_window_program_that_changed_since_the_start_is_refused_and_audited() {
+        use chaveiro_core::audit::AuditSink;
+
+        use crate::helpers::tests::CollectedAudit;
+        use crate::helpers::{HelperGuard, SystemHelperFiles};
+        use crate::test_support::TestDirectory;
+
+        let directory = TestDirectory::new("window-changed");
+        let program = directory.path().join("chaveiro-gui");
+        std::fs::write(&program, b"window A").unwrap();
+        let audit = Arc::new(CollectedAudit::default());
+        let guard = Arc::new(HelperGuard::record(
+            program.clone(),
+            Arc::new(SystemHelperFiles),
+            Arc::clone(&audit) as Arc<dyn AuditSink>,
+        ));
+        let launcher = ProgramWindowLauncher::new(program.clone()).guarded(Arc::clone(&guard));
+
+        // Swapped after the start. The launch stops at the check, before it asks for a
+        // session or starts anything: the file is not a program that could run.
+        std::fs::write(&program, b"window B").unwrap();
+        let refused = launcher.launch(WindowStart::default()).map(|_| ()).unwrap_err();
+        assert_eq!(refused.code, ErrorCode::Failed);
+        assert!(
+            refused.message.starts_with(&format!(
+                "(window {}): expected the window program to start | received: it changed since \
+                 the agent started (",
+                program.display()
+            )),
+            "(swapped window program): expected the refusal to say so | received: {}",
+            refused.message
+        );
+        assert_eq!(audit.events().len(), 1, "(swapped window program): expected one audit entry");
+        assert!(guard.problem().is_some(), "(swapped window program): expected a status problem");
     }
 
     #[test]

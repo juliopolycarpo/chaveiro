@@ -15,7 +15,7 @@
 //! Locking drops both.
 //!
 //! What only a server has is absent: there is no login, nothing is uploaded, and no
-//! request changes an entry. See [`entries`] for what an entry is here.
+//! request changes an entry. See `entries` for what an entry is here.
 
 use std::fs;
 use std::io::Read as _;

@@ -4,9 +4,9 @@
 
 use chaveiro_core::burst::{Lineage, ProcessIdentity};
 use chaveiro_core::wsl_hello::{Hello, HelloProcess};
-use chaveiro_peercred::{Peer, ProcessInfo};
+use chaveiro_peercred::{Isolation, Peer, ProcessInfo};
 use chaveiro_prompt_proto::Process;
-use chaveiro_ssh::agent::{DirectorySource, Requester, WorkingDirectory};
+use chaveiro_ssh::agent::{ContainerPeer, DirectorySource, Requester, WorkingDirectory};
 
 /// How many ancestors are read. Enough to reach the terminal or the editor behind a
 /// `git` that started `ssh`, and short enough to show.
@@ -15,14 +15,51 @@ const ANCESTOR_LIMIT: usize = 8;
 /// Describes the peer of an accepted connection. A peer that already exited, or that
 /// cannot be read, is an anonymous requester: it still gets its dialog, without a process
 /// line and without the burst option.
+///
+/// A peer in other namespaces than the agent's carries [`Requester::container`], whether or
+/// not its process could be read.
 #[must_use]
 pub fn requester_of(peer: &Peer) -> Requester {
+    let container = container_of(&peer.isolation());
     match peer.process() {
         Ok(process) => {
             let ancestors = process.ancestors(ANCESTOR_LIMIT);
-            describe(&process, &ancestors)
+            Requester { container, ..describe(&process, &ancestors) }
         }
-        Err(_) => Requester::default(),
+        Err(_) => Requester { container, ..Requester::default() },
+    }
+}
+
+/// The requester of a client the system could not identify.
+///
+/// On Linux that includes a client whose PID this PID namespace cannot name, which is in
+/// another namespace than the agent's: it is as much a container request as one whose links
+/// were read. Elsewhere nothing says where it runs, as before.
+#[must_use]
+pub fn unidentified_requester() -> Requester {
+    Requester {
+        container: cfg!(target_os = "linux").then(ContainerPeer::default),
+        ..Requester::default()
+    }
+}
+
+/// What the agent knows of a peer in other namespaces, or `None` for one in its own.
+///
+/// A peer whose namespaces could not be read (it exited, `hidepid` hides it, it is not
+/// dumpable) is not shown to be on the host, and `local` is the origin of a program that is.
+/// It is treated as a container, which only a key that allows `container` answers. The
+/// price is that a program that forbids being inspected is refused where a local key is
+/// expected; the other way round, one in a container could pass for local by hiding itself.
+fn container_of(isolation: &Isolation) -> Option<ContainerPeer> {
+    match isolation {
+        Isolation::Shared => None,
+        Isolation::Separate { namespaces, container } => Some(ContainerPeer {
+            name: container.as_ref().map(ToString::to_string),
+            namespace: namespaces.first().map(ToString::to_string),
+        }),
+        Isolation::Unreadable { .. } => Some(ContainerPeer::default()),
+        // A kind of result a newer peercred reports: unknown is not shown to be local.
+        _ => Some(ContainerPeer::default()),
     }
 }
 
@@ -50,6 +87,7 @@ pub fn describe(process: &ProcessInfo, ancestors: &[ProcessInfo]) -> Requester {
         // directory, while a shell or an editor above it may sit in another folder, and
         // showing that one would present a guess as the repository.
         working_directory: Some(WorkingDirectory::from_source(ProcessDirectory(process.clone()))),
+        container: None,
     }
 }
 
@@ -94,6 +132,9 @@ pub fn requester_from_hello(hello: &Hello) -> Requester {
         is_ssh_client: is_ssh_client_name(&process.name),
         distribution: hello.distribution.clone(),
         working_directory: process.working_directory.clone().map(WorkingDirectory::claimed),
+        // What the relay's hello claims is bounded by the `wsl` origin the key allowed
+        // anyway; Linux namespaces do not describe a process of another system.
+        container: None,
     }
 }
 
@@ -107,6 +148,10 @@ fn is_ssh_client_name(name: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use std::path::PathBuf;
+
+    use chaveiro_peercred::{Container, DifferingNamespace, NamespaceKind};
+    use chaveiro_platform::ipc::{Listener, Stream};
+    use chaveiro_platform::paths::Endpoint;
 
     use super::*;
 
@@ -233,22 +278,104 @@ mod tests {
         assert!(!describe(&process(30, "ssh-keygen"), &[]).is_ssh_client);
     }
 
+    fn separate(namespaces: &[(NamespaceKind, u64)], container: Option<Container>) -> Isolation {
+        Isolation::Separate {
+            namespaces: namespaces
+                .iter()
+                .map(|&(kind, inode)| DifferingNamespace { kind, inode })
+                .collect(),
+            container,
+        }
+    }
+
+    #[test]
+    fn a_peer_in_the_agents_namespaces_is_not_a_container_request() {
+        assert_eq!(container_of(&Isolation::Shared), None);
+    }
+
+    #[test]
+    fn a_peer_in_other_namespaces_names_its_container_and_its_first_differing_namespace() {
+        let docker = Container {
+            runtime: "docker",
+            id: "3f2a9c1d4e5b6a7988c0d1e2f3a4b5c6d7e8f9a0b1c2d3e4f5a6b7c8d9e0f1a2".to_owned(),
+        };
+        let isolation = separate(
+            &[(NamespaceKind::User, 4_026_532_456), (NamespaceKind::Mount, 4_026_532_457)],
+            Some(docker),
+        );
+        assert_eq!(
+            container_of(&isolation),
+            Some(ContainerPeer {
+                name: Some("docker 3f2a9c1d4e5b".to_owned()),
+                namespace: Some("user:[4026532456]".to_owned()),
+            })
+        );
+        // A runtime this build does not know leaves the container unnamed, not the peer local.
+        assert_eq!(
+            container_of(&separate(&[(NamespaceKind::Pid, 7)], None)),
+            Some(ContainerPeer { name: None, namespace: Some("pid:[7]".to_owned()) })
+        );
+    }
+
+    #[test]
+    fn a_peer_whose_namespaces_could_not_be_read_is_a_container_request_with_nothing_to_show() {
+        let unreadable = Isolation::Unreadable {
+            reason: "(/proc/9/ns/user): expected the namespace of the peer | received: denied"
+                .to_owned(),
+        };
+        assert_eq!(container_of(&unreadable), Some(ContainerPeer::default()));
+    }
+
+    #[test]
+    fn a_client_the_system_could_not_identify_is_a_container_request_only_on_linux() {
+        let requester = unidentified_requester();
+        assert_eq!(requester.process, None);
+        assert_eq!(
+            requester.container,
+            cfg!(target_os = "linux").then(ContainerPeer::default),
+            "(unidentified client): expected a container request on Linux, none elsewhere"
+        );
+    }
+
+    /// A connection this process makes to itself: the accepted end is `server`. The socket
+    /// directory is removed when it is dropped.
+    struct SelfConnection {
+        endpoint: Endpoint,
+        server: Stream,
+        _client: Stream,
+        _listener: Listener,
+    }
+
+    impl SelfConnection {
+        fn open(label: &str) -> Self {
+            let name = format!("chaveiro-agent-test-{label}-{}", std::process::id());
+            let endpoint = if cfg!(windows) {
+                Endpoint::NamedPipe(name)
+            } else {
+                Endpoint::UnixSocket(std::env::temp_dir().join(name).join("test.sock"))
+            };
+            let listener = Listener::bind(&endpoint).unwrap();
+            let client = Stream::connect(&endpoint).unwrap();
+            let server = listener.accept().unwrap();
+            Self { endpoint, server, _client: client, _listener: listener }
+        }
+    }
+
+    impl Drop for SelfConnection {
+        fn drop(&mut self) {
+            if let Endpoint::UnixSocket(path) = &self.endpoint {
+                // The listener is dropped after this, and removes its socket file: the
+                // directory is what is left.
+                let _ = std::fs::remove_file(path);
+                let _ = std::fs::remove_dir_all(path.parent().unwrap());
+            }
+        }
+    }
+
     #[test]
     fn this_process_is_described_through_a_real_connection() {
-        use chaveiro_platform::ipc::{Listener, Stream};
-        use chaveiro_platform::paths::Endpoint;
-
-        let name = format!("chaveiro-agent-test-requester-{}", std::process::id());
-        let endpoint = if cfg!(windows) {
-            Endpoint::NamedPipe(name)
-        } else {
-            Endpoint::UnixSocket(std::env::temp_dir().join(name).join("test.sock"))
-        };
-        let listener = Listener::bind(&endpoint).unwrap();
-        let _client = Stream::connect(&endpoint).unwrap();
-        let server = listener.accept().unwrap();
-
-        let requester = requester_of(&server.peer().unwrap());
+        let connection = SelfConnection::open("requester");
+        let requester = requester_of(&connection.server.peer().unwrap());
         let shown =
             requester.process.expect("expected this process to be readable | received: none");
         assert_eq!(shown.pid, std::process::id());
@@ -265,9 +392,6 @@ mod tests {
             std::env::current_dir().unwrap().canonicalize().unwrap(),
             "(folder): expected this process's current directory"
         );
-        if let Endpoint::UnixSocket(path) = &endpoint {
-            drop(listener);
-            let _ = std::fs::remove_dir_all(path.parent().unwrap());
-        }
+        assert_eq!(requester.container, None, "(container): expected none for a peer on the host");
     }
 }

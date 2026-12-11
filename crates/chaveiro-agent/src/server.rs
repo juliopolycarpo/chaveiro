@@ -13,7 +13,7 @@ use chaveiro_ssh_parse::read_frame;
 
 use crate::acceptor::accept_each;
 use crate::diagnostics;
-use crate::requester::{requester_from_hello, requester_of};
+use crate::requester::{requester_from_hello, requester_of, unidentified_requester};
 
 /// Connections served at once. `ssh -A` holds one per forwarded session, so the limit is
 /// generous.
@@ -35,9 +35,7 @@ fn serve_connection(mut stream: Stream, transport: Transport, agent: &Agent) {
     // Whether `body` already holds the first request, read while looking for a hello.
     let (requester, mut first_request_read) = match transport {
         // Identify the peer before anything else: the record is taken at connect time.
-        Transport::Local => {
-            (stream.peer().map_or_else(|_| Requester::default(), |peer| requester_of(&peer)), false)
-        }
+        Transport::Local => (identify_local_client(&stream), false),
         // The peer of this pipe is the relay; the client is the one its hello names.
         Transport::Wsl => match wsl_requester(&mut stream, &mut body) {
             Some(found) => found,
@@ -54,6 +52,13 @@ fn serve_connection(mut stream: Stream, transport: Transport, agent: &Agent) {
             break;
         }
     }
+}
+
+/// Describes the client of an accepted connection to the agent's own socket. A client the
+/// system cannot identify is not taken for a program on this computer: see
+/// [`unidentified_requester`].
+fn identify_local_client(stream: &Stream) -> Requester {
+    stream.peer().map_or_else(|_| unidentified_requester(), |peer| requester_of(&peer))
 }
 
 /// Reads the first frame of a connection on the WSL pipe.
@@ -257,6 +262,125 @@ mod tests {
         let record = last_audit_record(&sandbox);
         assert!(record.contains(r#""origin":"wsl""#), "received: {record}");
         assert!(!record.contains(r#""process""#), "received: {record}");
+    }
+
+    /// What a signature from `ssh-keygen -Y sign` through the agent socket came to.
+    #[cfg(target_os = "linux")]
+    struct KeygenRun {
+        signed: bool,
+        stderr: String,
+    }
+
+    /// Runs `ssh-keygen -Y sign` for the sandbox's key against its agent socket, in a new
+    /// user namespace when `wrapper` is `["unshare", "-Ur"]`: the process a rootless
+    /// container starts, with the user's own uid. `None` where `ssh-keygen` is missing.
+    #[cfg(target_os = "linux")]
+    fn keygen_sign(sandbox: &Sandbox, wrapper: &[&str]) -> Option<KeygenRun> {
+        use std::process::{Command, Stdio};
+
+        let Endpoint::UnixSocket(socket) = &sandbox.options.paths.agent else {
+            panic!("(agent endpoint): expected a Unix socket on Linux");
+        };
+        // The agent holds the private half: `-U` reads only the public half from the file.
+        let public_key = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../chaveiro-ssh/tests/fixtures/id_ed25519.pub");
+        let mut command = match wrapper.split_first() {
+            Some((program, arguments)) => {
+                let mut command = Command::new(program);
+                command.args(arguments).arg("ssh-keygen");
+                command
+            }
+            None => Command::new("ssh-keygen"),
+        };
+        let mut child = command
+            .args(["-Y", "sign", "-n", "git", "-U", "-f"])
+            .arg(public_key)
+            // The only agent this process may reach: a test never meets the user's own.
+            .env("SSH_AUTH_SOCK", socket)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .ok()?;
+        child.stdin.take()?.write_all(b"data to sign\n").ok()?;
+        let output = child.wait_with_output().ok()?;
+        Some(KeygenRun {
+            signed: output.status.success(),
+            stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+        })
+    }
+
+    /// Whether `unshare -Ur` can make a user namespace here, with no root and no runtime.
+    #[cfg(target_os = "linux")]
+    fn user_namespaces_are_available() -> bool {
+        std::process::Command::new("unshare")
+            .args(["-Ur", "true"])
+            .status()
+            .is_ok_and(|status| status.success())
+    }
+
+    /// A real client in a user namespace of its own, which is what a rootless container's
+    /// process is: the same uid as the agent's, another namespace. It is a `container`
+    /// request, which a key allows only when its `origins` name it.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn a_client_in_another_user_namespace_is_a_container_request() {
+        const LOCAL_ONLY: &str = "[keys.work]\npath = \"~/id_ed25519\"\ngate = \"confirm\"\n";
+        const CONTAINER: &str =
+            "[keys.work]\npath = \"~/id_ed25519\"\ngate = \"confirm\"\norigins = [\"container\"]\n";
+        if !user_namespaces_are_available() {
+            eprintln!("skipped: `unshare -Ur` cannot make a user namespace on this system");
+            return;
+        }
+
+        // A key that allows `local` only refuses it, without a dialog.
+        let sandbox = Sandbox::new("container-refused", LOCAL_ONLY);
+        let approver = RecordingApprover::default();
+        let _daemon =
+            Daemon::start_with(&sandbox.options, Some(Box::new(approver.clone()))).unwrap();
+        let Some(run) = keygen_sign(&sandbox, &["unshare", "-Ur"]) else {
+            eprintln!("skipped: ssh-keygen is not installed");
+            return;
+        };
+        assert!(
+            !run.signed,
+            "(signature): expected a refusal for a client in another user namespace | \
+             received: signed; stderr {:?}",
+            run.stderr
+        );
+        assert!(approver.shown().is_empty(), "(dialog): expected none | received a dialog");
+        let record = last_audit_record(&sandbox);
+        assert!(record.contains(r#""reason":"origin-not-allowed""#), "received: {record}");
+        assert!(record.contains(r#""origin":"container:user:["#), "received: {record}");
+
+        // The same client signs once the key names the origin, and the dialog says where from.
+        let sandbox = Sandbox::new("container-allowed", CONTAINER);
+        let approver = RecordingApprover::default();
+        let _daemon =
+            Daemon::start_with(&sandbox.options, Some(Box::new(approver.clone()))).unwrap();
+        let run = keygen_sign(&sandbox, &["unshare", "-Ur"])
+            .expect("expected ssh-keygen to run, as it did a moment ago");
+        assert!(
+            run.signed,
+            "(signature): expected one | received: refused; stderr {:?}",
+            run.stderr
+        );
+        let shown = approver.shown();
+        assert_eq!(shown.len(), 1, "received: {shown:?}");
+        let proto::Origin::Container { namespace: Some(namespace), .. } = &shown[0].origin else {
+            panic!("(origin): expected a container with its namespace | received: {:?}", shown[0]);
+        };
+        assert!(namespace.starts_with("user:["), "(namespace): received: {namespace}");
+        assert!(last_audit_record(&sandbox).contains(r#""outcome":"allowed""#));
+
+        // A client on the host is not a container request: this key does not answer it.
+        let run = keygen_sign(&sandbox, &[]).unwrap();
+        assert!(
+            !run.signed,
+            "(signature): expected a refusal of a host client by a key that allows only \
+             container | received: signed"
+        );
+        assert!(last_audit_record(&sandbox).contains(r#""reason":"origin-not-allowed""#));
     }
 
     #[test]

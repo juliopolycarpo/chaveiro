@@ -155,6 +155,37 @@ pub struct Requester {
     /// Where the process says it works, for the dialog of a signature. Read only when such a
     /// dialog opens, so a login never pays for it.
     pub working_directory: Option<WorkingDirectory>,
+    /// Set when the process is not shown to share the agent's namespaces: it runs in a
+    /// container, or its namespaces could not be read. It then is a `container` request
+    /// whatever else the route says.
+    pub container: Option<ContainerPeer>,
+}
+
+/// What is known of a requester that is not in the agent's namespaces.
+///
+/// Both parts are empty for a process whose namespaces could not be read: it exited, `hidepid`
+/// hides it, or it is not dumpable. Nothing then shows it to be on the host, so it is treated
+/// as in a container rather than as local.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ContainerPeer {
+    /// The container its cgroup names, as its runtime does: `docker 3f2a9c1d4e5b`.
+    pub name: Option<String>,
+    /// The first of its namespaces that is not the agent's, as the kernel names it:
+    /// `user:[4026532456]`.
+    pub namespace: Option<String>,
+}
+
+impl ContainerPeer {
+    /// What follows `container:` in the audit log: the container, else the namespace, else
+    /// `unreadable`. The container's runtime and ID are joined by `-`, as systemd names the
+    /// scope they run in, so the label stays one word.
+    fn audit_detail(&self) -> String {
+        match (&self.name, &self.namespace) {
+            (Some(name), _) => name.replace(' ', "-"),
+            (None, Some(namespace)) => namespace.clone(),
+            (None, None) => "unreadable".to_owned(),
+        }
+    }
 }
 
 /// Where a [`WorkingDirectory`] gets its text. An implementation reads from the operating
@@ -991,6 +1022,7 @@ impl Agent {
         let described = self.describe(
             &classified,
             context.requester.distribution.as_deref(),
+            context.requester.container.as_ref(),
             certificate.as_ref().map(|certificate| (certificate, configured)),
         );
         event.purpose = Some(described.purpose_label.clone());
@@ -1251,13 +1283,14 @@ impl Agent {
         entry.source.ready()
     }
 
-    /// `distribution` is the WSL distribution the requester named, if any. `certificate` is
-    /// the one a login presents, shown in its dialog, and whether it is the one served for
-    /// the key.
+    /// `distribution` is the WSL distribution the requester named, if any. `container` is
+    /// set for a requester outside the agent's namespaces. `certificate` is the one a login
+    /// presents, shown in its dialog, and whether it is the one served for the key.
     fn describe(
         &self,
         classified: &Classified,
         distribution: Option<&str>,
+        container: Option<&ContainerPeer>,
         certificate: Option<(&UserCertificate, bool)>,
     ) -> Described {
         let label = |host: &HostKey, names: &[String]| {
@@ -1274,7 +1307,7 @@ impl Agent {
             )
         };
 
-        let (origin, required_origins, prompt_origin) = match &classified.route {
+        let (mut origin, mut required_origins, mut prompt_origin) = match &classified.route {
             Route::Direct(Transport::Local) => {
                 (Origin::Local, vec![Origin::Local], proto::Origin::Local)
             }
@@ -1313,6 +1346,22 @@ impl Agent {
                 (origin, required, prompt_origin)
             }
         };
+        // A requester outside the agent's namespaces is in a container whatever its binds
+        // say: they say which host a login goes to, not where the process runs. A key has to
+        // allow `container` for it, and `local` does not stand in. Through forwarding, the
+        // container carries the request of a host, which stays the origin shown: both the
+        // hops and the container have to be allowed, as with a request relayed from WSL.
+        if let Some(peer) = container {
+            required_origins.retain(|required| *required != Origin::Local);
+            required_origins.insert(0, Origin::Container);
+            if !matches!(classified.route, Route::Forwarded { .. }) {
+                origin = Origin::Container;
+                prompt_origin = proto::Origin::Container {
+                    container: peer.name.clone(),
+                    namespace: peer.namespace.clone(),
+                };
+            }
+        }
 
         let (action, purpose_label, host_label) = match &classified.purpose {
             Purpose::Login { user, host, .. } => {
@@ -1345,8 +1394,9 @@ impl Agent {
                 (proto::Action::SshUnrecognized, "unrecognized".to_owned(), None)
             }
         };
-        let audit_origin = match (&origin, distribution) {
-            (Origin::Wsl, Some(distribution)) => format!("wsl:{distribution}"),
+        let audit_origin = match (&origin, distribution, container) {
+            (Origin::Wsl, Some(distribution), _) => format!("wsl:{distribution}"),
+            (Origin::Container, _, Some(peer)) => format!("container:{}", peer.audit_detail()),
             _ => origin.label(),
         };
         Described {

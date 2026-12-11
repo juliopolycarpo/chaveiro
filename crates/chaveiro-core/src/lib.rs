@@ -9,6 +9,7 @@
 //!
 //! - [`config`]: the TOML file and its validation.
 //! - [`policy`]: gate, retention, origins and how a local entry tightens a synced policy.
+//! - [`synced_policy`]: the policy an SSH key item carries in its `chaveiro.*` custom fields.
 //! - [`policy_change`]: what a policy edit changes, and whether it loosens the key.
 //! - [`config_edit`]: a policy edit written into the configuration text, layout kept.
 //! - [`config_loosening`]: what a reload loosens beyond the policies of served keys.
@@ -37,5 +38,6 @@ pub mod policy_change;
 pub mod quick_unlock;
 pub mod refusal_pause;
 pub mod secret;
+pub mod synced_policy;
 pub mod timestamp;
 pub mod wsl_hello;

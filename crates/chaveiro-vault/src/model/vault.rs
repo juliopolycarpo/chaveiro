@@ -15,9 +15,6 @@ use super::card::CardItem;
 use super::identity::IdentityItem;
 use super::login::{CustomField, CustomValue, LoginItem, LoginUri, UriMatch};
 use super::note::NoteItem;
-use super::policy::{
-    is_certificate_setting, no_looser_than_default, policy_from_fields, policy_setting,
-};
 use super::ssh::{check_fingerprint, check_public_key_line};
 use super::summary::{
     CardSummary, Collection, FieldKind, FieldSummary, Folder, IdentitySummary, ItemFormat,
@@ -30,6 +27,9 @@ use crate::crypto::cipher::{ItemKey, item_key, open_sealed_blob, owner_key};
 use crate::crypto::keys::SymmetricKey;
 use crate::crypto::totp::Totp;
 use crate::crypto::unlock::{AccountVersion, UnlockedAccount, decrypt_organization_key};
+use chaveiro_core::synced_policy::{
+    is_certificate_setting, no_looser_than_default, policy_from_fields, policy_setting,
+};
 
 /// An item's fields, wherever they are stored.
 struct View<'a, S> {

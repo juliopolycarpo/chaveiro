@@ -224,10 +224,14 @@ fn headless_signature_hint(event: &AuditEvent) -> Option<String> {
         && event.reason.as_deref() == Some("no-prompter");
     let key = event.subject.as_deref()?;
     refused_for_want_of_a_dialog.then(|| {
+        // The record does not say where the key is kept, so both ways are given: the one
+        // for a key file is refused for a vault key, and the other way round.
         format!(
-            "signature with key {key:?} refused: no dialog can open. `chaveiro ssh unlock {key}` \
-             asks for its passphrase in a terminal, and with gate = \"none\" the key then signs \
-             without asking until its retention ends"
+            "signature with key {key:?} refused: no dialog can open. A key file: `chaveiro ssh \
+             unlock {key}` asks for its passphrase in a terminal, and with gate = \"none\" the \
+             key then signs without asking until its retention ends. A key of the vault: \
+             `chaveiro vault unlock` asks for the master password in a terminal, and the key \
+             signs without asking when its item says `chaveiro.gate` = `none`"
         )
     })
 }
@@ -290,6 +294,12 @@ mod tests {
         let hint = headless_signature_hint(&refused("no-prompter")).unwrap();
         assert!(hint.contains("`chaveiro ssh unlock work`"), "received: {hint}");
         assert!(hint.contains("gate = \"none\""), "received: {hint}");
+        // `ssh unlock` refuses a key of the vault: that one is told its own way.
+        assert!(
+            hint.contains("A key of the vault: `chaveiro vault unlock`")
+                && hint.contains("`chaveiro.gate` = `none`"),
+            "(hint): expected the way for a vault key | received: {hint}"
+        );
 
         for other in [
             refused("origin-not-allowed"),

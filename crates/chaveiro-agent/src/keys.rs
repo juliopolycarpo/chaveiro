@@ -45,7 +45,9 @@ pub struct LoadedKeys {
 pub fn load_file_keys(config: &Config, home: &Path) -> LoadedKeys {
     let mut loaded = LoadedKeys::default();
     for key in &config.keys {
-        let KeySource::File { path, policy, allow_unencrypted } = &key.source else { continue };
+        let KeySource::File { path, policy, allow_unencrypted, .. } = &key.source else {
+            continue;
+        };
         let path = expand_home(path, home);
         let problem = |message: String| KeyProblem::key(key.name.clone(), message);
         match FileKeySource::open(&path, *allow_unencrypted) {

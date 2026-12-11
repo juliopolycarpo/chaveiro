@@ -148,6 +148,10 @@ pub enum KeySource {
         policy: KeyPolicy,
         /// Accept the file even when it is not passphrase-encrypted.
         allow_unencrypted: bool,
+        /// Where the key's SSH user certificate is, as written: an absolute path or one
+        /// starting with `~/`. `None` leaves it to the OpenSSH convention: the file
+        /// `<path>-cert.pub` beside the key, when there is one.
+        certificate: Option<String>,
     },
     /// An SSH key item in the vault. The synced policy comes from the item; this entry can
     /// only tighten it.
@@ -239,6 +243,21 @@ pub fn expand_home(path: &str, home: &Path) -> PathBuf {
     }
 }
 
+/// Checks the `certificate` setting of a key file: an absolute path, or one that starts
+/// with `~` and so names a place under the home folder. A relative path would depend on the
+/// directory the agent was started from, which nobody chooses.
+fn certificate_location(location: &str) -> Result<(), String> {
+    let starts_in_home =
+        location == "~" || location.starts_with("~/") || location.starts_with("~\\");
+    if location.is_empty() || (!starts_in_home && !Path::new(location).is_absolute()) {
+        return Err(format!(
+            "expected an absolute path to a certificate file, or one starting with ~/ | \
+             received: {location:?}"
+        ));
+    }
+    Ok(())
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawConfig {
@@ -294,6 +313,7 @@ struct RawKey {
     prompt: Option<String>,
     allow_unencrypted: Option<bool>,
     burst: Option<bool>,
+    certificate: Option<String>,
 }
 
 #[derive(Default)]
@@ -567,6 +587,12 @@ fn validate_key(location: &str, raw: RawKey, problems: &mut Problems) -> Option<
                 return None;
             };
             let allow_unencrypted = raw.allow_unencrypted.unwrap_or(false);
+            let certificate = raw.certificate.and_then(|certificate| {
+                certificate_location(&certificate)
+                    .map(|()| certificate)
+                    .map_err(|message| problems.add(at("certificate"), message))
+                    .ok()
+            });
             let policy = file_key_policy(
                 location,
                 FilePolicyInput {
@@ -581,11 +607,18 @@ fn validate_key(location: &str, raw: RawKey, problems: &mut Problems) -> Option<
                 allow_unencrypted,
                 problems,
             );
-            Some(KeySource::File { path, policy, allow_unencrypted })
+            Some(KeySource::File { path, policy, allow_unencrypted, certificate })
         }
         "vault" => {
             if raw.path.is_some() {
                 problems.add(at("path"), "expected no path on a vault key | received: a value");
+            }
+            if raw.certificate.is_some() {
+                problems.add(
+                    at("certificate"),
+                    "expected this field only on a file key | received: a value; a vault key's \
+                     certificate is the item's chaveiro.certificate custom field",
+                );
             }
             if raw.allow_unencrypted.is_some() {
                 problems.add(
@@ -1088,6 +1121,57 @@ prompt = "tty"
         assert!(
             reported[0].starts_with(
                 "(keys.ci.gate): expected none | confirm with allow_unencrypted = true"
+            ),
+            "received: {}",
+            reported[0]
+        );
+    }
+
+    #[test]
+    fn a_file_key_may_name_its_certificate_by_an_absolute_or_home_path() {
+        let absolute = std::env::temp_dir().join("work-cert.pub");
+        for certificate in [absolute.to_str().unwrap(), "~/certs/work-cert.pub", "~"] {
+            let text = format!("[keys.work]\npath = \"a\"\ncertificate = {certificate:?}\n");
+            let config: Config = text.parse().unwrap_or_else(|errors| {
+                panic!("(certificate {certificate:?}): expected it accepted | received: {errors}")
+            });
+            let KeySource::File { certificate: read, .. } = &config.keys[0].source else {
+                panic!("expected a file key | received: {:?}", config.keys[0].source);
+            };
+            assert_eq!(read.as_deref(), Some(certificate), "(certificate {certificate:?})");
+        }
+        let bare: Config = "[keys.work]\npath = \"a\"\n".parse().unwrap();
+        assert!(
+            matches!(bare.keys[0].source, KeySource::File { certificate: None, .. }),
+            "(no certificate setting): expected None | received: {:?}",
+            bare.keys[0].source
+        );
+    }
+
+    #[test]
+    fn a_certificate_path_that_is_relative_or_empty_is_refused() {
+        for (written, shown) in [("certs/work-cert.pub", "\"certs/work-cert.pub\""), ("", "\"\"")] {
+            let reported =
+                errors(&format!("[keys.work]\npath = \"a\"\ncertificate = {written:?}\n"));
+            assert_eq!(
+                reported,
+                [format!(
+                    "(keys.work.certificate): expected an absolute path to a certificate file, \
+                     or one starting with ~/ | received: {shown}"
+                )]
+            );
+        }
+    }
+
+    #[test]
+    fn a_vault_key_takes_no_certificate_setting() {
+        let reported = errors(
+            "[keys.a]\nsource = \"vault\"\nitem = \"GitHub\"\ncertificate = \"/tmp/a-cert.pub\"\n",
+        );
+        assert_eq!(reported.len(), 1, "received: {reported:?}");
+        assert!(
+            reported[0].starts_with(
+                "(keys.a.certificate): expected this field only on a file key | received: a value"
             ),
             "received: {}",
             reported[0]

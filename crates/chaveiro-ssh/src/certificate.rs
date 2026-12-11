@@ -477,6 +477,20 @@ pub mod testing {
     pub fn certificate_line(subject: &PublicKey, spec: &CertificateSpec) -> String {
         certificate_for(subject, spec).to_openssh().unwrap()
     }
+
+    /// The line of a `-cert.pub` file for the key whose wire encoding is `key_blob`, which
+    /// is how a served key is known to the crates that serve keys.
+    ///
+    /// # Panics
+    ///
+    /// When `key_blob` is not a public key.
+    #[must_use]
+    pub fn certificate_line_for_blob(key_blob: &[u8], spec: &CertificateSpec) -> String {
+        let subject = PublicKey::from_bytes(key_blob).unwrap_or_else(|error| {
+            panic!("(key blob): expected a public key | received: {error}")
+        });
+        certificate_line(&subject, spec)
+    }
 }
 
 #[cfg(test)]

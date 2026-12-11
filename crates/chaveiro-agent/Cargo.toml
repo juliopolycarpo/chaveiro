@@ -24,6 +24,8 @@ zeroize = { workspace = true }
 
 # For the seeding of the tests against a real Vaultwarden, shared with chaveiro-vault.
 [dev-dependencies]
+# Certificates made from fixed seeds, for the tests of the keys that carry one.
+chaveiro-ssh = { workspace = true, features = ["test-support"] }
 getrandom = { workspace = true, features = ["sys_rng"] }
 rsa = { workspace = true, features = ["std", "encoding"] }
 

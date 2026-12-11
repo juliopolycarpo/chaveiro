@@ -10,6 +10,12 @@
 
 use std::fmt::Write as _;
 use std::path::Path;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use chaveiro_core::display_text::without_disguises;
+use chaveiro_core::timestamp::utc_time_words;
+use chaveiro_ssh::agent::KeyEntry;
+use chaveiro_ssh::certificate::{CertificateReading, Validity};
 
 use crate::daemon::{read_configuration_silently, require_config_file};
 use crate::keys::load_file_keys;
@@ -79,6 +85,15 @@ pub fn check_configuration(config_file: &Path, home: &Path, explicit: bool) -> R
         }
         report
     };
+    let certificates = certificate_lines(&loaded.entries, unix_now());
+    if !certificates.is_empty() {
+        // Not part of the verdict: a key whose certificate cannot be offered is served
+        // without it, which is what the agent does at any time.
+        report.push_str("Certificates:\n");
+        for line in certificates {
+            let _ = writeln!(report, "  {line}");
+        }
+    }
     if let Some(vault) = &config.vault {
         let _ = writeln!(
             report,
@@ -87,6 +102,51 @@ pub fn check_configuration(config_file: &Path, home: &Path, explicit: bool) -> R
         );
     }
     Report { text: report, passed: loaded.problems.is_empty() }
+}
+
+fn unix_now() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |elapsed| elapsed.as_secs())
+}
+
+/// One line for each key that has a certificate or a certificate file that cannot be used,
+/// saying whether the agent would offer it at `now` (Unix time). The key id is the
+/// authority's text, so it is cleaned before it reaches a terminal.
+fn certificate_lines(entries: &[KeyEntry], now: u64) -> Vec<String> {
+    entries
+        .iter()
+        .filter_map(|entry| {
+            let reading = entry.certificate.as_ref()?.current();
+            let what = match reading {
+                CertificateReading::Absent => return None,
+                CertificateReading::Unusable(reason) => format!("not offered: {reason}"),
+                CertificateReading::Found(certificate) => {
+                    let shown = format!(
+                        "{:?}, serial {}",
+                        without_disguises(&certificate.key_id),
+                        certificate.serial
+                    );
+                    match certificate.validity_at(now) {
+                        Validity::Valid { until: Some(until) } => {
+                            format!("offered until {} ({shown})", utc_time_words(until))
+                        }
+                        Validity::Valid { until: None } => {
+                            format!("offered, with no end date ({shown})")
+                        }
+                        Validity::NotYetValid { from } => {
+                            format!(
+                                "not offered: not valid before {} ({shown})",
+                                utc_time_words(from)
+                            )
+                        }
+                        Validity::Expired { at } => {
+                            format!("not offered: expired {} ({shown})", utc_time_words(at))
+                        }
+                    }
+                }
+            };
+            Some(format!("{}  {what}", entry.name))
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -236,6 +296,103 @@ mod tests {
             "received: {}",
             report.text
         );
+    }
+
+    /// The wire encoding of the public half of the key file `name` in the scratch folder.
+    fn key_blob(scratch: &Scratch, name: &str) -> Vec<u8> {
+        let config = format!("[keys.k]\npath = \"~/{name}\"\n").parse().unwrap();
+        load_file_keys(&config, &scratch.0).entries[0].public.blob.clone()
+    }
+
+    #[test]
+    fn a_certificate_beside_a_key_is_listed_as_offered_with_its_end() {
+        use chaveiro_ssh::certificate::testing::{CertificateSpec, certificate_line_for_blob};
+
+        let scratch = Scratch::new("cert-offered", &["id_ed25519"]);
+        let file = scratch.config("[keys.work]\npath = \"~/id_ed25519\"\n");
+        let spec = CertificateSpec {
+            key_id: "alice\u{1b}[2Jlaptop".into(),
+            serial: 12,
+            valid_before: 4_107_542_400,
+            ..CertificateSpec::default()
+        };
+        fs::write(
+            scratch.0.join("id_ed25519-cert.pub"),
+            certificate_line_for_blob(&key_blob(&scratch, "id_ed25519"), &spec),
+        )
+        .unwrap();
+
+        let report = scratch.check(&file, false);
+
+        assert!(report.passed, "received: {}", report.text);
+        assert!(
+            report.text.contains(
+                "Certificates:\n  work  offered until 2100-03-01 00:00:00 UTC (\"alice[2Jlaptop\", serial 12)\n"
+            ),
+            "(report): expected the certificate with the escape character removed | received: {:?}",
+            report.text
+        );
+    }
+
+    #[test]
+    fn a_certificate_that_cannot_be_offered_is_reported_and_does_not_fail_the_check() {
+        use chaveiro_ssh::certificate::testing::{CertificateSpec, certificate_line_for_blob};
+
+        let scratch = Scratch::new("cert-not-offered", &["id_ed25519", "id_rsa", "id_ecdsa_p256"]);
+        let file = scratch.config(
+            "[keys.expired]\npath = \"~/id_ed25519\"\n\n\
+             [keys.future]\npath = \"~/id_rsa\"\n\n\
+             [keys.missing]\npath = \"~/id_ecdsa_p256\"\ncertificate = \"~/gone-cert.pub\"\n",
+        );
+        let expired = CertificateSpec { valid_before: 2_000, ..CertificateSpec::default() };
+        let future = CertificateSpec { valid_after: 4_107_542_400, ..CertificateSpec::default() };
+        fs::write(
+            scratch.0.join("id_ed25519-cert.pub"),
+            certificate_line_for_blob(&key_blob(&scratch, "id_ed25519"), &expired),
+        )
+        .unwrap();
+        fs::write(
+            scratch.0.join("id_rsa-cert.pub"),
+            certificate_line_for_blob(&key_blob(&scratch, "id_rsa"), &future),
+        )
+        .unwrap();
+
+        let report = scratch.check(&file, false);
+
+        assert!(
+            report.passed,
+            "(verdict): a bad certificate keeps the key | received: {}",
+            report.text
+        );
+        for expected in [
+            "  expired  not offered: expired 1970-01-01 00:33:20 UTC (\"alice@example.com\", serial 7)\n",
+            "  future  not offered: not valid before 2100-03-01 00:00:00 UTC (\"alice@example.com\", serial 7)\n",
+            "  missing  not offered: (certificate file ",
+        ] {
+            assert!(
+                report.text.contains(expected),
+                "(report): expected {expected:?} | received: {:?}",
+                report.text
+            );
+        }
+        assert!(
+            report.text.starts_with(&format!(
+                "The configuration {} is valid: 3 keys would be served.\n",
+                file.display()
+            )),
+            "(report): expected the keys counted as before | received: {:?}",
+            report.text
+        );
+    }
+
+    #[test]
+    fn a_configuration_without_certificates_says_nothing_about_them() {
+        let scratch = Scratch::new("cert-none", &["id_ed25519"]);
+        let file = scratch.config("[keys.work]\npath = \"~/id_ed25519\"\n");
+
+        let report = scratch.check(&file, false);
+
+        assert!(!report.text.contains("Certificates"), "received: {}", report.text);
     }
 
     #[test]

@@ -8,6 +8,7 @@ use chaveiro_core::config::{Config, KeySource, expand_home};
 use chaveiro_prompt_proto as proto;
 use chaveiro_proto::ProblemKind;
 use chaveiro_ssh::agent::KeyEntry;
+use chaveiro_ssh::certificate::FileCertificate;
 use chaveiro_ssh::key::FileKeySource;
 
 /// Something the agent reports as a problem in its status: a configured key it cannot
@@ -45,7 +46,7 @@ pub struct LoadedKeys {
 pub fn load_file_keys(config: &Config, home: &Path) -> LoadedKeys {
     let mut loaded = LoadedKeys::default();
     for key in &config.keys {
-        let KeySource::File { path, policy, allow_unencrypted, .. } = &key.source else {
+        let KeySource::File { path, policy, allow_unencrypted, certificate } = &key.source else {
             continue;
         };
         let path = expand_home(path, home);
@@ -63,13 +64,21 @@ pub fn load_file_keys(config: &Config, home: &Path) -> LoadedKeys {
                     )));
                     continue;
                 }
+                // The setting names the file; without it the OpenSSH convention does, and a
+                // file that is not there is simply no certificate.
+                let certificate_file = match certificate {
+                    Some(named) => {
+                        FileCertificate::named(expand_home(named, home), public.blob.clone())
+                    }
+                    None => FileCertificate::beside(&path, public.blob.clone()),
+                };
                 loaded.entries.push(KeyEntry {
                     name: key.name.clone(),
                     public,
                     policy: policy.clone(),
                     kind: proto::KeySource::File,
                     source: Box::new(source),
-                    certificate: None,
+                    certificate: Some(Box::new(certificate_file)),
                 });
             }
             Err(error) => loaded.problems.push(problem(error.to_string())),
@@ -129,6 +138,9 @@ pub fn forwarded_host_candidates(config: &Config) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use std::fs;
+
+    use chaveiro_ssh::certificate::testing::{CertificateSpec, certificate_line_for_blob};
+    use chaveiro_ssh::certificate::{CertificateReading, UserCertificate};
 
     use super::*;
 
@@ -247,6 +259,108 @@ mod tests {
             loaded.problems[0].message.contains("the key of \"first\""),
             "received: {}",
             loaded.problems[0].message
+        );
+    }
+
+    fn certificate_of(entry: &KeyEntry) -> CertificateReading {
+        entry
+            .certificate
+            .as_ref()
+            .unwrap_or_else(|| panic!("(entry {}): expected a certificate source", entry.name))
+            .current()
+    }
+
+    fn found(reading: &CertificateReading) -> &UserCertificate {
+        match reading {
+            CertificateReading::Found(certificate) => certificate,
+            other => panic!("(certificate reading): expected Found | received: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn the_certificate_beside_a_key_file_is_served_with_it_and_no_file_means_none() {
+        let keys = KeyDirectory::new("beside", &["id_ed25519", "id_ed25519_plain"]);
+        let config = config(
+            "[keys.work]\npath = \"~/id_ed25519\"\n\n[keys.plain]\npath = \"~/id_ed25519_plain\"\nallow_unencrypted = true\n",
+        );
+        let work_blob = load_file_keys(&config, &keys.0).entries[0].public.blob.clone();
+        let spec = CertificateSpec { key_id: "work cert".into(), ..CertificateSpec::default() };
+        fs::write(keys.0.join("id_ed25519-cert.pub"), certificate_line_for_blob(&work_blob, &spec))
+            .unwrap();
+
+        let loaded = load_file_keys(&config, &keys.0);
+
+        assert!(loaded.problems.is_empty(), "received: {:?}", loaded.problems);
+        assert_eq!(found(&certificate_of(&loaded.entries[0])).key_id, "work cert");
+        assert_eq!(
+            certificate_of(&loaded.entries[1]),
+            CertificateReading::Absent,
+            "(key with no -cert.pub beside it)"
+        );
+    }
+
+    #[test]
+    fn the_certificate_setting_names_the_file_and_beats_the_convention() {
+        let keys = KeyDirectory::new("named", &["id_ed25519"]);
+        let config =
+            config("[keys.work]\npath = \"~/id_ed25519\"\ncertificate = \"~/issued/work.pub\"\n");
+        let blob = load_file_keys(&config, &keys.0).entries[0].public.blob.clone();
+        fs::create_dir_all(keys.0.join("issued")).unwrap();
+        let named = CertificateSpec { key_id: "named".into(), ..CertificateSpec::default() };
+        let beside = CertificateSpec { key_id: "beside".into(), ..CertificateSpec::default() };
+        fs::write(keys.0.join("issued/work.pub"), certificate_line_for_blob(&blob, &named))
+            .unwrap();
+        fs::write(keys.0.join("id_ed25519-cert.pub"), certificate_line_for_blob(&blob, &beside))
+            .unwrap();
+
+        let loaded = load_file_keys(&config, &keys.0);
+
+        assert_eq!(
+            found(&certificate_of(&loaded.entries[0])).key_id,
+            "named",
+            "(certificate setting against the file beside the key)"
+        );
+    }
+
+    #[test]
+    fn a_named_certificate_that_is_missing_is_reported_and_the_key_is_still_served() {
+        let keys = KeyDirectory::new("named-missing", &["id_ed25519"]);
+        let config =
+            config("[keys.work]\npath = \"~/id_ed25519\"\ncertificate = \"~/gone-cert.pub\"\n");
+
+        let loaded = load_file_keys(&config, &keys.0);
+
+        assert!(loaded.problems.is_empty(), "(problems): a bad certificate is not a key problem");
+        assert_eq!(loaded.entries.len(), 1, "(entries): expected the plain key served");
+        let reading = certificate_of(&loaded.entries[0]);
+        assert!(
+            matches!(&reading, CertificateReading::Unusable(reason) if reason.contains("gone-cert.pub")),
+            "(missing named certificate): expected Unusable naming the file | received: {reading:?}"
+        );
+    }
+
+    #[test]
+    fn a_certificate_of_another_key_beside_a_key_file_is_unusable_and_not_offered() {
+        let keys = KeyDirectory::new("other", &["id_ed25519", "id_ed25519_plain"]);
+        let config = config("[keys.work]\npath = \"~/id_ed25519\"\n");
+        let other_blob = {
+            let other = self::config(
+                "[keys.other]\npath = \"~/id_ed25519_plain\"\nallow_unencrypted = true\n",
+            );
+            load_file_keys(&other, &keys.0).entries[0].public.blob.clone()
+        };
+        fs::write(
+            keys.0.join("id_ed25519-cert.pub"),
+            certificate_line_for_blob(&other_blob, &CertificateSpec::default()),
+        )
+        .unwrap();
+
+        let loaded = load_file_keys(&config, &keys.0);
+
+        let reading = certificate_of(&loaded.entries[0]);
+        assert!(
+            matches!(&reading, CertificateReading::Unusable(reason) if reason.contains("one for the key SHA256:")),
+            "(certificate of another key): expected Unusable | received: {reading:?}"
         );
     }
 

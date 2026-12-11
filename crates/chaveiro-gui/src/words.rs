@@ -3,6 +3,7 @@
 //! The window's wording for what the daemon reports: times, key states, policies, and
 //! the refusals a person can act on.
 
+use chaveiro_i18n::tr;
 use chaveiro_proto::{
     AuditAction, AuditEvent, AuditOutcome, CERTIFICATE_EXPIRY_WARNING_SECONDS, ControlError,
     ErrorCode, SshKey, SshKeyCertificateState, SshKeySource, SshKeyState, VaultItemType,
@@ -14,17 +15,17 @@ use crate::fields::fields_of;
 use crate::view::Tone;
 
 /// A span of time in at most two units: `45s`, `12m`, `3h 12m`, `2d 4h`, as the command
-/// line writes it.
+/// line writes it. The unit letters follow the language (`12 min` in Portuguese).
 #[must_use]
 pub fn human_duration(seconds: u64) -> String {
     let (days, hours, minutes) = (seconds / 86_400, seconds % 86_400 / 3600, seconds % 3600 / 60);
     match (days, hours, minutes) {
-        (0, 0, 0) => format!("{seconds}s"),
-        (0, 0, minutes) => format!("{minutes}m"),
-        (0, hours, 0) => format!("{hours}h"),
-        (0, hours, minutes) => format!("{hours}h {minutes}m"),
-        (days, 0, _) => format!("{days}d"),
-        (days, hours, _) => format!("{days}d {hours}h"),
+        (0, 0, 0) => tr!("{seconds}s", seconds = seconds),
+        (0, 0, minutes) => tr!("{minutes}m", minutes = minutes),
+        (0, hours, 0) => tr!("{hours}h", hours = hours),
+        (0, hours, minutes) => tr!("{hours}h {minutes}m", hours = hours, minutes = minutes),
+        (days, 0, _) => tr!("{days}d", days = days),
+        (days, hours, _) => tr!("{days}d {hours}h", days = days, hours = hours),
     }
 }
 
@@ -32,9 +33,9 @@ pub fn human_duration(seconds: u64) -> String {
 #[must_use]
 pub fn synced_words(seconds_ago: u64) -> String {
     if seconds_ago < 60 {
-        "synced just now".to_owned()
+        tr!("synced just now").to_owned()
     } else {
-        format!("synced {} ago", human_duration(seconds_ago))
+        tr!("synced {age} ago", age = human_duration(seconds_ago))
     }
 }
 
@@ -43,12 +44,12 @@ pub fn synced_words(seconds_ago: u64) -> String {
 pub fn key_state_words(key: &SshKey) -> String {
     match key.state {
         // Nothing locks a key file without a passphrase: the agent just has not read it.
-        SshKeyState::Locked if key.passphrase == Some(false) => "No passphrase".to_owned(),
-        SshKeyState::Locked => "Locked".to_owned(),
+        SshKeyState::Locked if key.passphrase == Some(false) => tr!("No passphrase").to_owned(),
+        SshKeyState::Locked => tr!("Locked").to_owned(),
         SshKeyState::Unlocked { remaining_seconds: Some(seconds) } => {
-            format!("Unlocked · {} left", human_duration(seconds))
+            tr!("Unlocked · {left} left", left = human_duration(seconds))
         }
-        SshKeyState::Unlocked { remaining_seconds: None } => "Unlocked".to_owned(),
+        SshKeyState::Unlocked { remaining_seconds: None } => tr!("Unlocked").to_owned(),
     }
 }
 
@@ -56,10 +57,10 @@ pub fn key_state_words(key: &SshKey) -> String {
 #[must_use]
 pub fn gate_words(gate: &str) -> String {
     match gate {
-        "none" => "No approval".to_owned(),
-        "confirm" => "One click per use".to_owned(),
-        "passphrase" => "Passphrase every use".to_owned(),
-        "master" => "Master password every use".to_owned(),
+        "none" => tr!("No approval").to_owned(),
+        "confirm" => tr!("One click per use").to_owned(),
+        "passphrase" => tr!("Passphrase every use").to_owned(),
+        "master" => tr!("Master password every use").to_owned(),
         other => other.to_owned(),
     }
 }
@@ -68,38 +69,45 @@ pub fn gate_words(gate: &str) -> String {
 #[must_use]
 pub fn retention_words(retain: &str) -> String {
     match retain {
-        "never" => "never kept unlocked".to_owned(),
-        "session" => "kept unlocked until logout".to_owned(),
-        duration => format!("kept unlocked {duration}"),
+        "never" => tr!("never kept unlocked").to_owned(),
+        "session" => tr!("kept unlocked until logout").to_owned(),
+        duration => tr!("kept unlocked {duration}", duration = duration),
     }
 }
 
 /// The line under a key's name: its algorithm and where it lives.
 #[must_use]
 pub fn key_origin_words(key: &SshKey) -> String {
-    let source = match key.source {
-        SshKeySource::File => "key file",
-        SshKeySource::Vault => "vault",
-    };
-    format!("{} · {source}", key.algorithm)
+    match key.source {
+        SshKeySource::File => tr!("{algorithm} · key file", algorithm = key.algorithm),
+        SshKeySource::Vault => tr!("{algorithm} · vault", algorithm = key.algorithm),
+    }
 }
 
 /// The policy of a key in one line: "One click per use · kept unlocked 8h".
 #[must_use]
 pub fn policy_words(key: &SshKey) -> String {
-    let mut words =
+    let words =
         format!("{} · {}", gate_words(&key.policy.gate), retention_words(&key.policy.retain));
-    if !key.policy.relock_on.is_empty() {
-        words.push_str(" · locks on ");
-        words.push_str(&key.policy.relock_on.join(", "));
+    if key.policy.relock_on.is_empty() {
+        words
+    } else {
+        tr!(
+            "{policy} · locks on {events}",
+            policy = words,
+            events = key.policy.relock_on.join(", ")
+        )
     }
-    words
 }
 
 /// Where requests for a key may come from: "local, forwarded:*.example.com".
 #[must_use]
 pub fn origins_words(key: &SshKey) -> String {
-    if key.policy.origins.is_empty() { "nowhere".to_owned() } else { key.policy.origins.join(", ") }
+    if key.policy.origins.is_empty() {
+        tr!("nowhere").to_owned()
+    } else {
+        key.policy.origins.join(", ")
+    }
 }
 
 /// The most characters of a certificate's principals a key card shows.
@@ -116,16 +124,17 @@ const MAX_PRINCIPAL_CHARACTERS: usize = 48;
 pub fn certificate_words(key: &SshKey, now: u64) -> Option<(String, Tone)> {
     let certificate = key.certificate.as_ref()?;
     let Some(details) = &certificate.details else {
-        let why = certificate.problem.as_deref().unwrap_or("it cannot be read");
-        return Some((format!("Certificate not offered: {why}"), Tone::Caution));
+        // The agent's own problem text stays as it sent it.
+        let why = certificate.problem.as_deref().unwrap_or_else(|| tr!("it cannot be read"));
+        return Some((tr!("Certificate not offered: {why}", why = why), Tone::Caution));
     };
     let who = if details.principals.is_empty() {
-        "any user".to_owned()
+        tr!("any user").to_owned()
     } else {
         elide(&details.principals.join(", "), MAX_PRINCIPAL_CHARACTERS)
     };
     let (when, tone) = match (certificate.state, details.valid_before) {
-        (SshKeyCertificateState::Offered, None) => ("no expiry".to_owned(), Tone::Neutral),
+        (SshKeyCertificateState::Offered, None) => (tr!("no expiry").to_owned(), Tone::Neutral),
         (SshKeyCertificateState::Offered, Some(end)) => {
             let left = end.saturating_sub(now);
             let tone = if certificate.ends_within(now, CERTIFICATE_EXPIRY_WARNING_SECONDS) {
@@ -133,25 +142,26 @@ pub fn certificate_words(key: &SshKey, now: u64) -> Option<(String, Tone)> {
             } else {
                 Tone::Neutral
             };
-            (format!("expires in {}", human_duration(left)), tone)
+            (tr!("expires in {left}", left = human_duration(left)), tone)
         }
         (SshKeyCertificateState::Expired, end) => {
             let ago = end.map_or(0, |end| now.saturating_sub(end));
-            (format!("expired {} ago, not offered", human_duration(ago)), Tone::Caution)
+            (tr!("expired {ago} ago, not offered", ago = human_duration(ago)), Tone::Caution)
         }
         (SshKeyCertificateState::NotYetValid, _) => (
-            format!(
-                "valid in {}, not offered yet",
-                human_duration(details.valid_after.saturating_sub(now))
+            tr!(
+                "valid in {wait}, not offered yet",
+                wait = human_duration(details.valid_after.saturating_sub(now))
             ),
             Tone::Caution,
         ),
         // A state a newer agent reports: the agent's own problem text is all there is.
-        _ => {
-            (certificate.problem.clone().unwrap_or_else(|| "not offered".to_owned()), Tone::Caution)
-        }
+        _ => (
+            certificate.problem.clone().unwrap_or_else(|| tr!("not offered").to_owned()),
+            Tone::Caution,
+        ),
     };
-    Some((format!("Certificate · {who} · {when}"), tone))
+    Some((tr!("Certificate · {who} · {when}", who = who, when = when), tone))
 }
 
 /// `text` cut to at most `max` characters, ending in an ellipsis when it was cut.
@@ -167,39 +177,49 @@ fn elide(text: &str, max: usize) -> String {
 /// as the agent reports it, with the vault `unlocked` or not.
 #[must_use]
 pub fn quick_unlock_words(held: &VaultQuickUnlock, unlocked: bool) -> String {
-    const TURNS_OFF: &str = "A click turns quick unlock off.";
     let unavailable = held.unavailable.as_deref().map(plain_reason);
     if !held.enabled {
         return match (unavailable, unlocked) {
-            (Some(reason), _) => format!("Quick unlock cannot be turned on here: {reason}."),
-            (None, false) => "Unlock the vault to turn quick unlock on.".to_owned(),
-            (None, true) => "A click turns quick unlock on: the vault then unlocks with Windows \
-                 Hello. The agent's dialog asks for the master password first."
-                .to_owned(),
+            (Some(reason), _) => {
+                tr!("Quick unlock cannot be turned on here: {reason}.", reason = reason)
+            }
+            (None, false) => tr!("Unlock the vault to turn quick unlock on.").to_owned(),
+            (None, true) => tr!(
+                "A click turns quick unlock on: the vault then unlocks with Windows Hello. The \
+                 agent's dialog asks for the master password first."
+            )
+            .to_owned(),
         };
     }
     if let Some(reason) = unavailable {
-        return format!("Windows Hello cannot run here: {reason}. {TURNS_OFF}");
+        return tr!(
+            "Windows Hello cannot run here: {reason}. A click turns quick unlock off.",
+            reason = reason
+        );
     }
     if let Some(reason) = held.unusable.as_deref().map(plain_reason) {
-        return format!(
+        return tr!(
             "Windows Hello will not unlock the vault: {reason}. The next unlock takes the master \
-             password. {TURNS_OFF}"
+             password. A click turns quick unlock off.",
+            reason = reason
         );
     }
     if held.needs_password_first {
-        return format!(
+        return tr!(
             "The agent restarted: the master password unlocks the vault once, then Windows Hello \
-             does. {TURNS_OFF}"
-        );
+             does. A click turns quick unlock off."
+        )
+        .to_owned();
     }
     match held.expires_in_seconds {
-        Some(seconds) => format!(
-            "The vault unlocks with Windows Hello until quick unlock turns off in {}. \
-             {TURNS_OFF}",
-            human_duration(seconds)
+        Some(seconds) => tr!(
+            "The vault unlocks with Windows Hello until quick unlock turns off in {left}. A click \
+             turns quick unlock off.",
+            left = human_duration(seconds)
         ),
-        None => format!("The vault unlocks with Windows Hello. {TURNS_OFF}"),
+        None => {
+            tr!("The vault unlocks with Windows Hello. A click turns quick unlock off.").to_owned()
+        }
     }
 }
 
@@ -226,23 +246,37 @@ pub fn quick_unlock_turned(event: &AuditEvent) -> Option<bool> {
 
 /// What a refused vault action means for the person who asked, with the daemon's own
 /// words when there is nothing better to say.
+///
+/// `doing` is the action as a verb phrase in the language in use (`unlock work`, in
+/// Portuguese `desbloquear work`), the part of the sentence after "could not". The agent's
+/// own `message` stays as it sent it, in English.
 #[must_use]
 pub fn refusal_words(doing: &str, error: &DaemonError) -> String {
     match error {
-        DaemonError::NotRunning { .. } => format!("Could not {doing}: the agent is not running."),
-        DaemonError::Refused(ControlError { code: ErrorCode::NotApproved, message, reason }) => {
-            format!("Did not {doing}: {}.", not_approved_words(reason.as_deref(), message))
+        DaemonError::NotRunning { .. } => {
+            tr!("Could not {doing}: the agent is not running.", doing = doing)
         }
-        DaemonError::Refused(ControlError { code: ErrorCode::KdfChanged, message, .. }) => format!(
+        DaemonError::Refused(ControlError { code: ErrorCode::NotApproved, message, reason }) => {
+            tr!(
+                "Did not {doing}: {why}.",
+                doing = doing,
+                why = not_approved_words(reason.as_deref(), message)
+            )
+        }
+        DaemonError::Refused(ControlError { code: ErrorCode::KdfChanged, message, .. }) => tr!(
             "{message}\nNothing was sent to the server. If your account uses these settings because \
-             you set them in the web vault, run `chaveiro vault login --accept-kdf-change`."
+             you set them in the web vault, run `chaveiro vault login --accept-kdf-change`.",
+            message = message
         ),
-        DaemonError::Refused(ControlError { code: ErrorCode::UnknownRequest, .. }) => format!(
-            "Could not {doing}: the agent is older than this window. Restart it: `chaveiro stop`, then start `chaveiro-agent`."
+        DaemonError::Refused(ControlError { code: ErrorCode::UnknownRequest, .. }) => tr!(
+            "Could not {doing}: the agent is older than this window. Restart it: `chaveiro stop`, then start `chaveiro-agent`.",
+            doing = doing
         ),
         DaemonError::Refused(ControlError { message, .. })
         | DaemonError::NoAnswer(message)
-        | DaemonError::Failed(message) => format!("Could not {doing}: {message}"),
+        | DaemonError::Failed(message) => {
+            tr!("Could not {doing}: {message}", doing = doing, message = message)
+        }
     }
 }
 
@@ -250,19 +284,21 @@ pub fn refusal_words(doing: &str, error: &DaemonError) -> String {
 /// sends none, and its message is read instead.
 fn not_approved_words(reason: Option<&str>, message: &str) -> &'static str {
     match reason {
-        Some("timeout") => "the dialog timed out",
-        Some("too-many-attempts") => "the password was wrong too many times",
-        Some("no-prompter") => "the agent could not show its dialog",
-        Some("cancelled") => "the request was cancelled",
-        Some("not-asked") => "it needs an approval in the agent's dialog",
-        Some("recently-denied") => "the same request was refused a moment ago; try again shortly",
-        Some(_) => "the dialog was closed without approving",
-        None if message.contains("timed out") || message.contains("no answer in time") => {
-            "the dialog timed out"
+        Some("timeout") => tr!("the dialog timed out"),
+        Some("too-many-attempts") => tr!("the password was wrong too many times"),
+        Some("no-prompter") => tr!("the agent could not show its dialog"),
+        Some("cancelled") => tr!("the request was cancelled"),
+        Some("not-asked") => tr!("it needs an approval in the agent's dialog"),
+        Some("recently-denied") => {
+            tr!("the same request was refused a moment ago; try again shortly")
         }
-        None if message.contains("too many") => "the password was wrong too many times",
-        None if message.contains("no way to ask") => "the agent could not show its dialog",
-        None => "the dialog was closed without approving",
+        Some(_) => tr!("the dialog was closed without approving"),
+        None if message.contains("timed out") || message.contains("no answer in time") => {
+            tr!("the dialog timed out")
+        }
+        None if message.contains("too many") => tr!("the password was wrong too many times"),
+        None if message.contains("no way to ask") => tr!("the agent could not show its dialog"),
+        None => tr!("the dialog was closed without approving"),
     }
 }
 
@@ -272,10 +308,10 @@ fn not_approved_words(reason: Option<&str>, message: &str) -> &'static str {
 pub fn ago_words(seconds_ago: u64) -> Option<String> {
     const TWO_WEEKS: u64 = 14 * 86_400;
     match seconds_ago {
-        0..60 => Some("just now".to_owned()),
-        60..3600 => Some(format!("{}m ago", seconds_ago / 60)),
-        3600..86_400 => Some(format!("{}h ago", seconds_ago / 3600)),
-        86_400..TWO_WEEKS => Some(format!("{}d ago", seconds_ago / 86_400)),
+        0..60 => Some(tr!("just now").to_owned()),
+        60..3600 => Some(tr!("{minutes}m ago", minutes = seconds_ago / 60)),
+        3600..86_400 => Some(tr!("{hours}h ago", hours = seconds_ago / 3600)),
+        86_400..TWO_WEEKS => Some(tr!("{days}d ago", days = seconds_ago / 86_400)),
         _ => None,
     }
 }
@@ -315,7 +351,7 @@ pub fn field_words(name: &str) -> String {
         .into_iter()
         .flat_map(|item_type| fields_of(item_type).iter())
         .find(|spec| spec.name == name)
-        .map_or_else(|| name.to_owned(), |spec| spec.label.to_owned())
+        .map_or_else(|| name.to_owned(), |spec| spec.label().to_owned())
 }
 
 /// Where a request came from, in words: `Local`, `WSL Ubuntu-24.04`, `Forwarded from
@@ -324,21 +360,25 @@ pub fn field_words(name: &str) -> String {
 #[must_use]
 pub fn origin_words(origin: &str) -> String {
     match origin {
-        "local" => "Local".to_owned(),
-        "wsl" => "WSL".to_owned(),
-        "container" => "Container".to_owned(),
-        "container:unreadable" => "Container, namespaces unreadable".to_owned(),
-        "unknown" => "Unknown origin".to_owned(),
+        "local" => tr!("Local").to_owned(),
+        "wsl" => tr!("WSL").to_owned(),
+        "container" => tr!("Container").to_owned(),
+        "container:unreadable" => tr!("Container, namespaces unreadable").to_owned(),
+        "unknown" => tr!("Unknown origin").to_owned(),
         other => match (
             other.strip_prefix("wsl:"),
             other.strip_prefix("forwarded:"),
             other.strip_prefix("container:"),
         ) {
             (Some(distribution), _, _) if !distribution.is_empty() => {
-                format!("WSL {distribution}")
+                tr!("WSL {distribution}", distribution = distribution)
             }
-            (_, Some(host), _) if !host.is_empty() => format!("Forwarded from {host}"),
-            (_, _, Some(detail)) if !detail.is_empty() => format!("Container {detail}"),
+            (_, Some(host), _) if !host.is_empty() => {
+                tr!("Forwarded from {host}", host = host)
+            }
+            (_, _, Some(detail)) if !detail.is_empty() => {
+                tr!("Container {detail}", detail = detail)
+            }
             _ => other.to_owned(),
         },
     }
@@ -349,16 +389,17 @@ pub fn origin_words(origin: &str) -> String {
 #[must_use]
 pub fn approval_words(approval: &str) -> String {
     match approval {
-        "none" => "No approval needed".to_owned(),
-        "confirm" => "Approved in the dialog".to_owned(),
-        "passphrase" => "Passphrase typed in the dialog".to_owned(),
-        "master-password" => "Master password typed in the dialog".to_owned(),
-        "master-password+code" => "Master password and login code typed".to_owned(),
-        "burst" => "Covered by an earlier approval".to_owned(),
-        "window" => "Approved by a click in this window".to_owned(),
-        "quick-unlock" => "Confirmed with Windows Hello".to_owned(),
-        other => other.to_owned(),
+        "none" => tr!("No approval needed"),
+        "confirm" => tr!("Approved in the dialog"),
+        "passphrase" => tr!("Passphrase typed in the dialog"),
+        "master-password" => tr!("Master password typed in the dialog"),
+        "master-password+code" => tr!("Master password and login code typed"),
+        "burst" => tr!("Covered by an earlier approval"),
+        "window" => tr!("Approved by a click in this window"),
+        "quick-unlock" => tr!("Confirmed with Windows Hello"),
+        other => other,
     }
+    .to_owned()
 }
 
 /// Why a request was refused or did not go through, in words. A reason the window does not
@@ -366,50 +407,50 @@ pub fn approval_words(approval: &str) -> String {
 #[must_use]
 pub fn reason_words(reason: &str) -> String {
     match reason {
-        "origin-not-allowed" => "The key does not allow requests from there",
-        "user-denied" => "You said no in the dialog",
-        "recently-denied" => "You said no to the same request a moment before",
-        "timeout" => "No answer in time",
-        "cancelled" => "Cancelled",
-        "too-many-attempts" => "Wrong secret too many times",
-        "wrong-secret" => "Wrong secret",
-        "secret-required" => "A secret was needed",
-        "no-prompter" => "No dialog could open",
-        "prompter-protocol" | "prompter-failed" => "The dialog failed",
-        "unavailable" => "The dialog was not available",
-        "sha1-refused" => "SHA-1 signatures are refused",
-        "unknown-key" => "No such key",
-        "unsupported-key-type" => "The key type is not supported",
-        "corrupt-key" => "The key file is damaged",
-        "key-changed" => "The key changed on disk",
-        "key-unavailable" => "The key was not available",
-        "sign-failed" => "Signing failed",
-        "agent-is-read-only" => "The agent does not add or remove keys",
-        "ssh-private-key" => "A private key is not released this way",
-        "unknown-item" => "No such item",
-        "ambiguous-item" => "More than one item has that name",
-        "unknown-field" => "No such field",
-        "field-absent" => "The item has no value there",
-        "not-asked" => "Needs an approval in the agent's dialog",
-        "vault-key" => "The key lives in the vault",
-        "unprotected" => "The key has no passphrase",
-        "retains-nothing" => "The key's policy keeps nothing unlocked",
-        "gui-only" => "The key's policy allows only the dialog",
-        "screen-lock" => "Screen locked",
-        "suspend" => "Computer suspended",
-        "idle" => "Unused for a while",
-        "logout" => "Logged out of the session",
-        "user" => "Locked by you",
-        "expired" => "Its time to stay unlocked ran out",
-        "agent-stopped" => "The agent stopped",
-        "helper-changed" => "The program changed since the agent started",
-        "helper-traced" => "Another program is attached to it",
-        "helper-unchecked" => "The agent could not tell whether a program is attached to it",
-        "config-changed" => "The configuration changed on disk meanwhile",
-        "beyond-item" => "The vault item allows less than that",
-        "invalid-policy" => "The policy is not one the configuration accepts",
-        "config-unwritable" => "The configuration could not be written",
-        other => return other.to_owned(),
+        "origin-not-allowed" => tr!("The key does not allow requests from there"),
+        "user-denied" => tr!("You said no in the dialog"),
+        "recently-denied" => tr!("You said no to the same request a moment before"),
+        "timeout" => tr!("No answer in time"),
+        "cancelled" => tr!("Cancelled"),
+        "too-many-attempts" => tr!("Wrong secret too many times"),
+        "wrong-secret" => tr!("Wrong secret"),
+        "secret-required" => tr!("A secret was needed"),
+        "no-prompter" => tr!("No dialog could open"),
+        "prompter-protocol" | "prompter-failed" => tr!("The dialog failed"),
+        "unavailable" => tr!("The dialog was not available"),
+        "sha1-refused" => tr!("SHA-1 signatures are refused"),
+        "unknown-key" => tr!("No such key"),
+        "unsupported-key-type" => tr!("The key type is not supported"),
+        "corrupt-key" => tr!("The key file is damaged"),
+        "key-changed" => tr!("The key changed on disk"),
+        "key-unavailable" => tr!("The key was not available"),
+        "sign-failed" => tr!("Signing failed"),
+        "agent-is-read-only" => tr!("The agent does not add or remove keys"),
+        "ssh-private-key" => tr!("A private key is not released this way"),
+        "unknown-item" => tr!("No such item"),
+        "ambiguous-item" => tr!("More than one item has that name"),
+        "unknown-field" => tr!("No such field"),
+        "field-absent" => tr!("The item has no value there"),
+        "not-asked" => tr!("Needs an approval in the agent's dialog"),
+        "vault-key" => tr!("The key lives in the vault"),
+        "unprotected" => tr!("The key has no passphrase"),
+        "retains-nothing" => tr!("The key's policy keeps nothing unlocked"),
+        "gui-only" => tr!("The key's policy allows only the dialog"),
+        "screen-lock" => tr!("Screen locked"),
+        "suspend" => tr!("Computer suspended"),
+        "idle" => tr!("Unused for a while"),
+        "logout" => tr!("Logged out of the session"),
+        "user" => tr!("Locked by you"),
+        "expired" => tr!("Its time to stay unlocked ran out"),
+        "agent-stopped" => tr!("The agent stopped"),
+        "helper-changed" => tr!("The program changed since the agent started"),
+        "helper-traced" => tr!("Another program is attached to it"),
+        "helper-unchecked" => tr!("The agent could not tell whether a program is attached to it"),
+        "config-changed" => tr!("The configuration changed on disk meanwhile"),
+        "beyond-item" => tr!("The vault item allows less than that"),
+        "invalid-policy" => tr!("The policy is not one the configuration accepts"),
+        "config-unwritable" => tr!("The configuration could not be written"),
+        other => other,
     }
     .to_owned()
 }
@@ -431,28 +472,28 @@ pub fn how_words(event: &AuditEvent) -> String {
 pub fn activity_title(event: &AuditEvent) -> String {
     let subject = event.subject.as_deref().filter(|subject| !subject.is_empty());
     match (event.action, subject) {
-        (AuditAction::Sign, Some(key)) => format!("Sign with {key}"),
-        (AuditAction::Sign, None) => "Sign".to_owned(),
+        (AuditAction::Sign, Some(key)) => tr!("Sign with {key}", key = key),
+        (AuditAction::Sign, None) => tr!("Sign").to_owned(),
         (AuditAction::Reveal, Some(item)) => match event.purpose.as_deref() {
-            Some(field) => format!("{} of {item}", field_words(field)),
-            None => format!("Reveal {item}"),
+            Some(field) => tr!("{field} of {item}", field = field_words(field), item = item),
+            None => tr!("Reveal {item}", item = item),
         },
-        (AuditAction::Reveal, None) => "Reveal a field".to_owned(),
-        (AuditAction::Unlock, Some(name)) => format!("Unlock {name}"),
-        (AuditAction::Unlock, None) => "Unlock".to_owned(),
-        (AuditAction::Lock, Some(name)) => format!("Lock {name}"),
-        (AuditAction::Lock, None) => "Lock the keys".to_owned(),
-        (AuditAction::Login, Some(account)) => format!("Log in as {account}"),
-        (AuditAction::Login, None) => "Log in".to_owned(),
-        (AuditAction::Logout, Some(account)) => format!("Log out {account}"),
-        (AuditAction::Logout, None) => "Log out".to_owned(),
-        (AuditAction::Mutate, _) => "Change the agent's keys".to_owned(),
+        (AuditAction::Reveal, None) => tr!("Reveal a field").to_owned(),
+        (AuditAction::Unlock, Some(name)) => tr!("Unlock {name}", name = name),
+        (AuditAction::Unlock, None) => tr!("Unlock").to_owned(),
+        (AuditAction::Lock, Some(name)) => tr!("Lock {name}", name = name),
+        (AuditAction::Lock, None) => tr!("Lock the keys").to_owned(),
+        (AuditAction::Login, Some(account)) => tr!("Log in as {account}", account = account),
+        (AuditAction::Login, None) => tr!("Log in").to_owned(),
+        (AuditAction::Logout, Some(account)) => tr!("Log out {account}", account = account),
+        (AuditAction::Logout, None) => tr!("Log out").to_owned(),
+        (AuditAction::Mutate, _) => tr!("Change the agent's keys").to_owned(),
         // The subject of these is the account, not a key.
         (AuditAction::Policy, _) if quick_unlock_turned(event) == Some(true) => {
-            "Turn quick unlock on".to_owned()
+            tr!("Turn quick unlock on").to_owned()
         }
         (AuditAction::Policy, _) if quick_unlock_turned(event) == Some(false) => {
-            "Turn quick unlock off".to_owned()
+            tr!("Turn quick unlock off").to_owned()
         }
         // A loosening reload names every key it loosened, and `settings` for the rest.
         (AuditAction::Policy, Some(keys))
@@ -460,21 +501,23 @@ pub fn activity_title(event: &AuditEvent) -> String {
                 purpose.starts_with(chaveiro_core::config_loosening::RELOAD_PURPOSE_PREFIX)
             }) =>
         {
-            format!("Load a configuration that loosens {keys}")
+            tr!("Load a configuration that loosens {keys}", keys = keys)
         }
-        (AuditAction::Policy, Some(key)) => format!("Edit the policy of {key}"),
-        (AuditAction::Policy, None) => "Edit a key's policy".to_owned(),
+        (AuditAction::Policy, Some(key)) => tr!("Edit the policy of {key}", key = key),
+        (AuditAction::Policy, None) => tr!("Edit a key's policy").to_owned(),
         (AuditAction::Write, Some(item)) => match event.purpose.as_deref() {
-            Some("create") => format!("Create {item}"),
-            Some("trash") => format!("Move {item} to the trash"),
-            _ => format!("Edit {item}"),
+            Some("create") => tr!("Create {item}", item = item),
+            Some("trash") => tr!("Move {item} to the trash", item = item),
+            _ => tr!("Edit {item}", item = item),
         },
-        (AuditAction::Write, None) => "Change the vault".to_owned(),
-        (AuditAction::Helper, Some(program)) => format!("Refuse {program}"),
-        (AuditAction::Helper, None) => "Refuse a helper program".to_owned(),
+        (AuditAction::Write, None) => tr!("Change the vault").to_owned(),
+        (AuditAction::Helper, Some(program)) => tr!("Refuse {program}", program = program),
+        (AuditAction::Helper, None) => tr!("Refuse a helper program").to_owned(),
         // Written by a newer agent: what it did has no words here.
-        (AuditAction::Unknown, Some(subject)) => format!("Something newer with {subject}"),
-        (AuditAction::Unknown, None) => "Something this window does not know".to_owned(),
+        (AuditAction::Unknown, Some(subject)) => {
+            tr!("Something newer with {subject}", subject = subject)
+        }
+        (AuditAction::Unknown, None) => tr!("Something this window does not know").to_owned(),
     }
 }
 
@@ -483,7 +526,9 @@ pub fn activity_title(event: &AuditEvent) -> String {
 #[must_use]
 pub fn purpose_words(purpose: Option<&str>, host: Option<&str>) -> Option<String> {
     match (purpose, host) {
-        (Some(purpose), Some(host)) => Some(format!("{purpose} at {host}")),
+        (Some(purpose), Some(host)) => {
+            Some(tr!("{purpose} at {host}", purpose = purpose, host = host))
+        }
         (Some(text), None) | (None, Some(text)) => Some(text.to_owned()),
         (None, None) => None,
     }
@@ -517,83 +562,111 @@ pub enum WriteKind {
 #[must_use]
 pub fn write_failure_words(kind: WriteKind, error: &DaemonError) -> (Tone, String) {
     let not_done = match kind {
-        WriteKind::Save => "Not saved",
-        WriteKind::Trash => "Not moved to the trash",
-        WriteKind::Restore => "Not restored",
-        WriteKind::NewKey => "Not created",
+        WriteKind::Save => tr!("Not saved"),
+        WriteKind::Trash => tr!("Not moved to the trash"),
+        WriteKind::Restore => tr!("Not restored"),
+        WriteKind::NewKey => tr!("Not created"),
     };
+    // The action as the verb phrase after "before you" and "then": an infinitive in
+    // Portuguese.
     let again = match kind {
-        WriteKind::Save => "save again",
-        WriteKind::Trash | WriteKind::Restore => "try again",
-        WriteKind::NewKey => "create it again",
+        WriteKind::Save => tr!("save again"),
+        WriteKind::Trash | WriteKind::Restore => tr!("try again"),
+        WriteKind::NewKey => tr!("create it again"),
     };
     let DaemonError::Refused(refusal) = error else {
         let doing = match kind {
-            WriteKind::Save => "save",
-            WriteKind::Trash => "move it to the trash",
-            WriteKind::Restore => "restore it",
-            WriteKind::NewKey => "create the key",
+            WriteKind::Save => tr!("save"),
+            WriteKind::Trash => tr!("move it to the trash"),
+            WriteKind::Restore => tr!("restore it"),
+            WriteKind::NewKey => tr!("create the key"),
         };
         return (Tone::Danger, refusal_words(doing, error));
     };
     let reason = refusal.reason.as_deref();
     match (refusal.code, reason) {
         (ErrorCode::NotApproved, Some("user-denied") | None) => {
-            (Tone::Neutral, format!("{not_done}: denied in the dialog."))
+            (Tone::Neutral, tr!("{not_done}: denied in the dialog.", not_done = not_done))
         }
         (ErrorCode::NotApproved, Some("cancelled")) => {
-            (Tone::Neutral, format!("{not_done}: the request was withdrawn."))
+            (Tone::Neutral, tr!("{not_done}: the request was withdrawn.", not_done = not_done))
         }
         (ErrorCode::NotApproved, Some(reason)) => (
             Tone::Neutral,
-            format!(
-                "{not_done}: {}. Nothing changed; {again} to ask once more.",
-                not_approved_words(Some(reason), &refusal.message)
+            tr!(
+                "{not_done}: {why}. Nothing changed; {again} to ask once more.",
+                not_done = not_done,
+                why = not_approved_words(Some(reason), &refusal.message),
+                again = again
             ),
         ),
         (ErrorCode::UnknownRequest, _) => (
             Tone::Caution,
-            "The agent is older than this window and cannot change the vault. Restart it: \
-             `chaveiro stop`, then start `chaveiro-agent`."
-                .to_owned(),
+            tr!("The agent is older than this window and cannot change the vault. Restart it: \
+                 `chaveiro stop`, then start `chaveiro-agent`.")
+            .to_owned(),
         ),
-        (ErrorCode::VaultLocked, _) => {
-            (Tone::Caution, format!("{not_done}: the vault is locked. Unlock it, then {again}."))
-        }
+        (ErrorCode::VaultLocked, _) => (
+            Tone::Caution,
+            tr!(
+                "{not_done}: the vault is locked. Unlock it, then {again}.",
+                not_done = not_done,
+                again = again
+            ),
+        ),
         (ErrorCode::VaultLoggedOut, _) => (
             Tone::Caution,
-            format!("{not_done}: no account is logged in on this device. Log in, then {again}."),
+            tr!(
+                "{not_done}: no account is logged in on this device. Log in, then {again}.",
+                not_done = not_done,
+                again = again
+            ),
         ),
         (_, Some("conflict")) => (
             Tone::Caution,
-            format!(
+            tr!(
                 "{not_done}: the item changed on another device since the last sync. Sync \
-                 (Ctrl+R) to bring the newer version, then make the change again."
+                 (Ctrl+R) to bring the newer version, then make the change again.",
+                not_done = not_done
             ),
         ),
         (_, Some("item-missing" | "unknown-item")) => (
             Tone::Caution,
-            format!(
-                "{not_done}: the item is no longer in the vault. Sync (Ctrl+R) to see what is left."
+            tr!(
+                "{not_done}: the item is no longer in the vault. Sync (Ctrl+R) to see what is left.",
+                not_done = not_done
             ),
         ),
         (_, Some("login-required")) => (
             Tone::Caution,
-            format!("{not_done}: the server wants a new login. Log in again, then {again}."),
+            tr!(
+                "{not_done}: the server wants a new login. Log in again, then {again}.",
+                not_done = not_done,
+                again = again
+            ),
         ),
         (_, Some("refused" | "not-a-login")) => (
             Tone::Caution,
-            format!("{not_done}: the account cannot change this item here.\n{}", refusal.message),
+            tr!(
+                "{not_done}: the account cannot change this item here.\n{message}",
+                not_done = not_done,
+                message = refusal.message
+            ),
         ),
         (_, Some("unavailable")) => (
             Tone::Danger,
-            format!(
+            tr!(
                 "{not_done}: the server did not answer. If it may have taken the change, sync \
-                 (Ctrl+R) and look before you {again}.\n{}",
-                refusal.message
+                 (Ctrl+R) and look before you {again}.\n{message}",
+                not_done = not_done,
+                again = again,
+                message = refusal.message
             ),
         ),
-        _ => (Tone::Danger, format!("{not_done}: {}", refusal.message)),
+        _ => (
+            Tone::Danger,
+            tr!("{not_done}: {message}", not_done = not_done, message = refusal.message),
+        ),
     }
 }
 
@@ -1362,6 +1435,205 @@ mod tests {
                 quick_unlock_words(&held, unlocked),
                 expected,
                 "(quick unlock hint, {what}): expected the sentence for that state"
+            );
+        }
+    }
+
+    /// Runs `work` in Brazilian Portuguese, for the tests of the translated wording.
+    fn in_portuguese<R>(work: impl FnOnce() -> R) -> R {
+        chaveiro_i18n::with_language(chaveiro_i18n::Language::BrazilianPortuguese, work)
+    }
+
+    #[test]
+    fn times_and_key_states_read_in_portuguese_with_its_unit_names() {
+        in_portuguese(|| {
+            assert_eq!(human_duration(45), "45s");
+            assert_eq!(human_duration(720), "12 min");
+            assert_eq!(human_duration(11_520), "3h 12 min");
+            assert_eq!(human_duration(187_200), "2d 4h");
+            assert_eq!(synced_words(5), "sincronizado agora há pouco");
+            assert_eq!(synced_words(300), "sincronizado há 5 min");
+            assert_eq!(ago_words(7_200).as_deref(), Some("há 2h"));
+            assert_eq!(ago_words(30).as_deref(), Some("agora há pouco"));
+            let key = sample_key();
+            assert_eq!(
+                key_state_words(&SshKey {
+                    state: SshKeyState::Unlocked { remaining_seconds: Some(28_740) },
+                    ..sample_key()
+                }),
+                "Desbloqueada · restam 7h 59 min"
+            );
+            assert_eq!(key_origin_words(&key), "ED25519 · arquivo de chave");
+            assert_eq!(
+                policy_words(&key),
+                "Um clique por uso · mantida desbloqueada por 8h · bloqueia em screen-lock"
+            );
+            assert_eq!(
+                certificate_words(
+                    &certified(SshKeyCertificateState::Expired, &[], 0, Some(NOW - 7_200)),
+                    NOW
+                )
+                .map(|(line, _)| line)
+                .as_deref(),
+                Some("Certificado · qualquer usuário · expirou há 2h, não oferecido")
+            );
+        });
+    }
+
+    #[test]
+    fn refusals_and_write_failures_read_in_portuguese_and_keep_the_agents_own_sentence() {
+        in_portuguese(|| {
+            assert_eq!(
+                refusal_words("desbloquear", &DaemonError::NotRunning { endpoint: "e".into() }),
+                "Não foi possível desbloquear: o agente não está em execução."
+            );
+            let with_reason = DaemonError::Refused(
+                ControlError::new(ErrorCode::NotApproved, "x").with_reason("timeout"),
+            );
+            assert_eq!(
+                refusal_words("mostrar", &with_reason),
+                "Não foi possível mostrar: o diálogo expirou."
+            );
+            // The agent's sentence is not ours to translate: it passes through.
+            assert_eq!(
+                refusal_words("sincronizar", &DaemonError::Failed("offline".into())),
+                "Não foi possível sincronizar: offline"
+            );
+            let (tone, text) = write_failure_words(
+                WriteKind::Save,
+                &refused(ErrorCode::VaultLocked, Some("vault-locked")),
+            );
+            assert_eq!(tone, Tone::Caution);
+            assert_eq!(
+                text,
+                "Não salvo: o cofre está bloqueado. Desbloqueie-o antes de salvar novamente."
+            );
+            let (_, denied) = write_failure_words(
+                WriteKind::NewKey,
+                &refused(ErrorCode::NotApproved, Some("user-denied")),
+            );
+            assert_eq!(denied, "Não criada: negado no diálogo.");
+        });
+    }
+
+    #[test]
+    fn records_read_in_portuguese_as_a_title_and_how_it_went() {
+        in_portuguese(|| {
+            let signed = AuditEvent {
+                subject: Some("infra".into()),
+                approval: Some("confirm".into()),
+                ..event_of(AuditAction::Sign, AuditOutcome::Allowed)
+            };
+            assert_eq!(activity_title(&signed), "Assinar com infra");
+            assert_eq!(how_words(&signed), "Aprovado no diálogo");
+            let revealed = AuditEvent {
+                subject: Some("GitHub".into()),
+                purpose: Some("totp".into()),
+                ..event_of(AuditAction::Reveal, AuditOutcome::Allowed)
+            };
+            assert_eq!(activity_title(&revealed), "Código de uso único de GitHub");
+            assert_eq!(
+                origin_words("forwarded:bastion.example.com"),
+                "Encaminhado de bastion.example.com"
+            );
+            assert_eq!(field_words("password"), "Senha");
+            assert_eq!(reason_words("screen-lock"), "Tela bloqueada");
+            // A word the window does not know passes through in every language.
+            assert_eq!(reason_words("from-the-future"), "from-the-future");
+        });
+    }
+
+    #[test]
+    fn a_container_origin_and_a_refused_helper_read_in_portuguese() {
+        in_portuguese(|| {
+            for (origin, expected) in [
+                ("container", "Contêiner"),
+                ("container:docker-3f2a9c1d4e5b", "Contêiner docker-3f2a9c1d4e5b"),
+                ("container:unreadable", "Contêiner, namespaces ilegíveis"),
+                // Not translated: what the window does not know is shown as written.
+                ("container:", "container:"),
+            ] {
+                assert_eq!(origin_words(origin), expected, "(origin {origin})");
+            }
+            let swapped = AuditEvent {
+                subject: Some("chaveiro-prompt".into()),
+                ..event_of(AuditAction::Helper, AuditOutcome::Refused)
+            };
+            assert_eq!(activity_title(&swapped), "Recusar chaveiro-prompt");
+            assert_eq!(
+                activity_title(&event_of(AuditAction::Helper, AuditOutcome::Refused)),
+                "Recusar um programa auxiliar"
+            );
+        });
+    }
+
+    #[test]
+    fn every_reason_and_approval_has_a_portuguese_wording_that_differs_from_english() {
+        let reasons = [
+            "origin-not-allowed",
+            "user-denied",
+            "recently-denied",
+            "timeout",
+            "cancelled",
+            "too-many-attempts",
+            "secret-required",
+            "no-prompter",
+            "prompter-failed",
+            "unavailable",
+            "sha1-refused",
+            "unknown-key",
+            "unsupported-key-type",
+            "corrupt-key",
+            "key-changed",
+            "key-unavailable",
+            "sign-failed",
+            "agent-is-read-only",
+            "ssh-private-key",
+            "unknown-item",
+            "ambiguous-item",
+            "unknown-field",
+            "field-absent",
+            "not-asked",
+            "vault-key",
+            "unprotected",
+            "retains-nothing",
+            "gui-only",
+            "screen-lock",
+            "suspend",
+            "idle",
+            "logout",
+            "user",
+            "expired",
+            "agent-stopped",
+            "helper-changed",
+            "helper-traced",
+            "helper-unchecked",
+            "config-changed",
+            "beyond-item",
+            "invalid-policy",
+            "config-unwritable",
+        ];
+        for reason in reasons {
+            assert_ne!(
+                in_portuguese(|| reason_words(reason)),
+                reason_words(reason),
+                "(reason {reason}): expected a Portuguese wording | received: the English one"
+            );
+        }
+        for approval in [
+            "none",
+            "confirm",
+            "passphrase",
+            "master-password",
+            "master-password+code",
+            "burst",
+            "window",
+            "quick-unlock",
+        ] {
+            assert_ne!(
+                in_portuguese(|| approval_words(approval)),
+                approval_words(approval),
+                "(approval {approval}): expected a Portuguese wording | received: the English one"
             );
         }
     }

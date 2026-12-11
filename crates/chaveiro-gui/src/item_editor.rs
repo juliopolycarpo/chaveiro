@@ -23,6 +23,7 @@
 
 use std::fmt;
 
+use chaveiro_i18n::tr;
 use chaveiro_proto::{
     SecretText, VaultCard, VaultCardChanges, VaultIdentity, VaultIdentityChanges,
     VaultIdentityFields, VaultItem, VaultItemType, VaultNote, VaultNoteChanges,
@@ -76,16 +77,6 @@ impl ItemKind {
         }
     }
 
-    /// What it is called in a sentence.
-    #[must_use]
-    pub const fn noun(self) -> &'static str {
-        match self {
-            Self::Note => "secure note",
-            Self::Card => "card",
-            Self::Identity => "identity",
-        }
-    }
-
     /// The request that creates one, as the agent's capabilities list it.
     #[must_use]
     pub const fn create_request(self) -> &'static str {
@@ -124,8 +115,9 @@ pub enum Input {
     Line,
     /// Several lines.
     Lines,
-    /// One of these, each as `(stored value, label)`; none is a choice too.
-    Choice(&'static [(&'static str, &'static str)]),
+    /// One of these, each as the value the vault stores; the label shown is
+    /// [`choice_label`]. None is a choice too.
+    Choice(&'static [&'static str]),
 }
 
 /// The light check a field's value gets: a hint under the input, never a reason to refuse
@@ -150,29 +142,120 @@ pub struct FieldSpec {
     /// The name `vault-items` lists it by among the filled fields, for a secret; `None`
     /// for a field the list says nothing of.
     pub listed: Option<&'static str>,
-    /// Its label.
-    pub label: &'static str,
-    /// The group it heads, for the first field of a group; empty otherwise.
+    /// The group it heads, for the first field of a group; empty otherwise. The name is the
+    /// English one, as an identifier; [`FieldSpec::heading`] gives the words shown.
     pub group: &'static str,
     /// How it is typed.
     pub input: Input,
     /// Typed blind and sent as a [`SecretText`].
     pub secret: bool,
     /// What its empty input says on a new item.
-    pub placeholder: &'static str,
+    pub placeholder: Placeholder,
     /// The check its value gets.
     pub check: Check,
 }
 
-const fn field(key: &'static str, label: &'static str) -> FieldSpec {
+/// What the empty input of a field says on a new item.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Placeholder {
+    /// The field may stay empty.
+    Optional,
+    /// The text of a secure note.
+    NoteText,
+    /// A card number.
+    DigitsOnly,
+    /// An expiry month.
+    MonthRange,
+    /// An expiry year.
+    FourDigitYear,
+}
+
+impl Placeholder {
+    /// The words, in the language in use.
+    #[must_use]
+    pub fn words(self) -> &'static str {
+        match self {
+            Self::Optional => tr!("Optional"),
+            Self::NoteText => tr!("The note's text"),
+            Self::DigitsOnly => tr!("Digits only"),
+            Self::MonthRange => tr!("1 to 12"),
+            Self::FourDigitYear => tr!("Four digits, as 2031"),
+        }
+    }
+}
+
+impl FieldSpec {
+    /// Its label, in the language in use.
+    #[must_use]
+    pub fn label(&self) -> &'static str {
+        match self.key {
+            "notes" => tr!("Notes"),
+            "cardholder_name" => tr!("Cardholder name"),
+            "brand" => tr!("Brand"),
+            "number" => tr!("Number"),
+            "exp_month" => tr!("Expiry month"),
+            "exp_year" => tr!("Expiry year"),
+            "code" => tr!("Security code"),
+            "title" => tr!("honorific" => "Title"),
+            "first_name" => tr!("First name"),
+            "middle_name" => tr!("Middle name"),
+            "last_name" => tr!("Last name"),
+            "username" => tr!("User name"),
+            "company" => tr!("Company"),
+            "email" => tr!("Email"),
+            "phone" => tr!("Phone"),
+            "address1" => tr!("Address line 1"),
+            "address2" => tr!("Address line 2"),
+            "address3" => tr!("Address line 3"),
+            "city" => tr!("City or town"),
+            "state" => tr!("State or province"),
+            "postal_code" => tr!("Postal code"),
+            "country" => tr!("Country"),
+            "ssn" => tr!("Social security number"),
+            "passport_number" => tr!("Passport number"),
+            "license_number" => tr!("Licence number"),
+            other => other,
+        }
+    }
+
+    /// The heading of the group it heads, in the language in use; empty for a field inside
+    /// a group.
+    #[must_use]
+    pub fn heading(&self) -> &'static str {
+        match self.group {
+            "Card" => tr!("Card"),
+            "Notes" => tr!("Notes"),
+            "Name" => tr!("Name"),
+            "Contact" => tr!("Contact"),
+            "Address" => tr!("Address"),
+            "IDs" => tr!("IDs"),
+            other => other,
+        }
+    }
+}
+
+/// What a choice is called in the form: a card brand or a title, as stored, in words.
+#[must_use]
+pub fn choice_label(stored: &'static str) -> &'static str {
+    match stored {
+        "Amex" => "American Express",
+        "Other" => tr!("card brand" => "Other"),
+        "Mr" => tr!("Mr"),
+        "Mrs" => tr!("Mrs"),
+        "Ms" => tr!("Ms"),
+        "Dr" => tr!("Dr"),
+        other => other,
+    }
+}
+
+const fn field(key: &'static str) -> FieldSpec {
     FieldSpec {
         key,
         listed: None,
-        label,
         group: "",
         input: Input::Line,
         secret: false,
-        placeholder: "Optional",
+        placeholder: Placeholder::Optional,
         check: Check::None,
     }
 }
@@ -185,66 +268,61 @@ const fn secret(spec: FieldSpec, listed: &'static str) -> FieldSpec {
     FieldSpec { secret: true, listed: Some(listed), ..spec }
 }
 
-const fn hinted(spec: FieldSpec, placeholder: &'static str, check: Check) -> FieldSpec {
+const fn hinted(spec: FieldSpec, placeholder: Placeholder, check: Check) -> FieldSpec {
     FieldSpec { placeholder, check, ..spec }
 }
 
 /// The notes every type carries, which the agent guards as a secret.
-const NOTES: FieldSpec =
-    secret(FieldSpec { input: Input::Lines, ..field("notes", "Notes") }, "notes");
+const NOTES: FieldSpec = secret(FieldSpec { input: Input::Lines, ..field("notes") }, "notes");
 
 /// The card brands the official clients offer, as they store them.
-pub const CARD_BRANDS: [(&str, &str); 10] = [
-    ("Visa", "Visa"),
-    ("Mastercard", "Mastercard"),
-    ("Amex", "American Express"),
-    ("Discover", "Discover"),
-    ("Diners Club", "Diners Club"),
-    ("JCB", "JCB"),
-    ("Maestro", "Maestro"),
-    ("UnionPay", "UnionPay"),
-    ("RuPay", "RuPay"),
-    ("Other", "Other"),
+pub const CARD_BRANDS: [&str; 10] = [
+    "Visa",
+    "Mastercard",
+    "Amex",
+    "Discover",
+    "Diners Club",
+    "JCB",
+    "Maestro",
+    "UnionPay",
+    "RuPay",
+    "Other",
 ];
 
 /// The titles the official clients offer an identity.
-pub const IDENTITY_TITLES: [(&str, &str); 5] =
-    [("Mr", "Mr"), ("Mrs", "Mrs"), ("Ms", "Ms"), ("Mx", "Mx"), ("Dr", "Dr")];
+pub const IDENTITY_TITLES: [&str; 5] = ["Mr", "Mrs", "Ms", "Mx", "Dr"];
 
-const NOTE_FIELDS: [FieldSpec; 1] = [FieldSpec { placeholder: "The note's text", ..NOTES }];
+const NOTE_FIELDS: [FieldSpec; 1] = [FieldSpec { placeholder: Placeholder::NoteText, ..NOTES }];
 
 const CARD_FIELDS: [FieldSpec; 7] = [
-    heading(field("cardholder_name", "Cardholder name"), "Card"),
-    FieldSpec { input: Input::Choice(&CARD_BRANDS), ..field("brand", "Brand") },
-    hinted(secret(field("number", "Number"), "card-number"), "Digits only", Check::CardNumber),
-    hinted(field("exp_month", "Expiry month"), "1 to 12", Check::Month),
-    hinted(field("exp_year", "Expiry year"), "Four digits, as 2031", Check::Year),
-    secret(field("code", "Security code"), "card-code"),
+    heading(field("cardholder_name"), "Card"),
+    FieldSpec { input: Input::Choice(&CARD_BRANDS), ..field("brand") },
+    hinted(secret(field("number"), "card-number"), Placeholder::DigitsOnly, Check::CardNumber),
+    hinted(field("exp_month"), Placeholder::MonthRange, Check::Month),
+    hinted(field("exp_year"), Placeholder::FourDigitYear, Check::Year),
+    secret(field("code"), "card-code"),
     heading(NOTES, "Notes"),
 ];
 
 const IDENTITY_FIELDS: [FieldSpec; 19] = [
-    heading(
-        FieldSpec { input: Input::Choice(&IDENTITY_TITLES), ..field("title", "Title") },
-        "Name",
-    ),
-    field("first_name", "First name"),
-    field("middle_name", "Middle name"),
-    field("last_name", "Last name"),
-    field("username", "User name"),
-    field("company", "Company"),
-    heading(field("email", "Email"), "Contact"),
-    field("phone", "Phone"),
-    heading(field("address1", "Address line 1"), "Address"),
-    field("address2", "Address line 2"),
-    field("address3", "Address line 3"),
-    field("city", "City or town"),
-    field("state", "State or province"),
-    field("postal_code", "Postal code"),
-    field("country", "Country"),
-    heading(secret(field("ssn", "Social security number"), "ssn"), "IDs"),
-    secret(field("passport_number", "Passport number"), "passport-number"),
-    secret(field("license_number", "Licence number"), "license-number"),
+    heading(FieldSpec { input: Input::Choice(&IDENTITY_TITLES), ..field("title") }, "Name"),
+    field("first_name"),
+    field("middle_name"),
+    field("last_name"),
+    field("username"),
+    field("company"),
+    heading(field("email"), "Contact"),
+    field("phone"),
+    heading(field("address1"), "Address"),
+    field("address2"),
+    field("address3"),
+    field("city"),
+    field("state"),
+    field("postal_code"),
+    field("country"),
+    heading(secret(field("ssn"), "ssn"), "IDs"),
+    secret(field("passport_number"), "passport-number"),
+    secret(field("license_number"), "license-number"),
     heading(NOTES, "Notes"),
 ];
 
@@ -485,8 +563,8 @@ fn known(original: &str) -> Value {
 }
 
 /// Whether `value` is a value the item holds that none of `offered` stores.
-fn unoffered(offered: &[(&str, &str)], value: &str) -> bool {
-    !value.is_empty() && offered.iter().all(|(stored, _)| *stored != value)
+fn unoffered(offered: &[&str], value: &str) -> bool {
+    !value.is_empty() && offered.iter().all(|stored| *stored != value)
 }
 
 /// The value of the plain field `key` of `item` as the list carries it: `Some` of the value,
@@ -513,7 +591,7 @@ fn listed_brand(subtitle: Option<&str>) -> Option<&'static str> {
     let subtitle = subtitle?;
     // The last digits follow the brand; a card without a brand lists them alone.
     let brand = subtitle.split(", *").next().filter(|brand| !brand.starts_with('*'))?;
-    CARD_BRANDS.iter().map(|(stored, _)| *stored).find(|stored| *stored == brand)
+    CARD_BRANDS.iter().copied().find(|stored| *stored == brand)
 }
 
 impl ItemEditor {
@@ -645,7 +723,7 @@ impl ItemEditor {
                 let stored = match choice.checked_sub(1) {
                     None => String::new(),
                     Some(at) => match choices.get(at) {
-                        Some((stored, _)) => (*stored).to_owned(),
+                        Some(stored) => (*stored).to_owned(),
                         // Past them, the item's own value, when the list offers it not.
                         None => match self.values.get(index) {
                             Some(Value::Known { original, .. })
@@ -677,10 +755,20 @@ impl ItemEditor {
     fn problems(&self) -> Vec<String> {
         let mut problems = Vec::new();
         if self.name_touched && self.name.trim().is_empty() {
-            problems.push(format!(
-                "(name): expected a name for the {} | received: an empty one",
-                self.kind.noun()
-            ));
+            problems.push(
+                match self.kind {
+                    ItemKind::Note => {
+                        tr!("(name): expected a name for the secure note | received: an empty one")
+                    }
+                    ItemKind::Card => {
+                        tr!("(name): expected a name for the card | received: an empty one")
+                    }
+                    ItemKind::Identity => {
+                        tr!("(name): expected a name for the identity | received: an empty one")
+                    }
+                }
+                .to_owned(),
+            );
         }
         problems.extend(self.custom.problems());
         problems
@@ -834,24 +922,27 @@ impl ItemEditor {
     /// One field as the window shows it.
     fn field_view(&self, spec: &FieldSpec, value: &Value) -> ItemFieldView {
         let blind = |unchanged: &str| match value {
-            Value::Blind(Secret::Cleared) => "Removed on save".to_owned(),
+            Value::Blind(Secret::Cleared) => tr!("Removed on save").to_owned(),
             _ => unchanged.to_owned(),
         };
         let placeholder = match (value, &self.original) {
-            (Value::Known { .. }, None) => spec.placeholder.to_owned(),
-            (Value::Known { .. }, Some(_)) => "Not set".to_owned(),
+            (Value::Known { .. }, None) => spec.placeholder.words().to_owned(),
+            (Value::Known { .. }, Some(_)) => tr!("Not set").to_owned(),
             // A secret the list names as empty; any other field the list does not carry.
-            (Value::Blind(_), _) if spec.listed.is_some() && !self.holds(spec) => blind("Not set"),
-            (Value::Blind(_), _) => blind("Unchanged"),
+            (Value::Blind(_), _) if spec.listed.is_some() && !self.holds(spec) => {
+                blind(tr!("Not set"))
+            }
+            (Value::Blind(_), _) => blind(tr!("Unchanged")),
         };
         let (choices, choice) = match spec.input {
             Input::Choice(offered) => {
                 let first = match value {
-                    Value::Blind(_) => "Unchanged",
-                    Value::Known { .. } => "None",
+                    Value::Blind(_) => tr!("Unchanged"),
+                    Value::Known { .. } => tr!("None"),
                 };
                 let mut labels = vec![first.to_owned()];
-                labels.extend(offered.iter().map(|(_, label)| (*label).to_owned()));
+                labels
+                    .extend(offered.iter().copied().map(|stored| choice_label(stored).to_owned()));
                 // A value the item holds that the list does not offer, typed in another
                 // client: shown last, as stored, so that keeping it is a choice too.
                 if let Value::Known { original, .. } = value
@@ -860,7 +951,7 @@ impl ItemEditor {
                     labels.push(original.clone());
                 }
                 let typed = value.typed().unwrap_or_default();
-                let chosen = offered.iter().position(|(stored, _)| *stored == typed);
+                let chosen = offered.iter().position(|stored| *stored == typed);
                 let kept = (labels.len() > offered.len() + 1
                     && labels.last().is_some_and(|last| last == typed))
                 .then_some(offered.len() + 1);
@@ -870,8 +961,8 @@ impl ItemEditor {
         };
         ItemFieldView {
             key: spec.key.to_owned(),
-            group: spec.group.to_owned(),
-            label: spec.label.to_owned(),
+            group: spec.heading().to_owned(),
+            label: spec.label().to_owned(),
             value: value.shown(),
             placeholder,
             secret: spec.secret && spec.input == Input::Line,
@@ -887,21 +978,30 @@ impl ItemEditor {
     #[must_use]
     pub fn view(&self) -> ItemEditorView {
         let write = self.write();
-        let noun = self.kind.noun();
         let summary = match (&write, &self.original) {
             (Some(ItemWrite::EditTyped { changes, .. }), _) => {
-                format!("Save changes to: {}.", changes_words(&changes.touched()))
+                tr!("Save changes to: {changes}.", changes = changes_words(&changes.touched()))
             }
-            (Some(_), _) => format!("Save adds this {noun} to the vault."),
-            (None, Some(_)) => "Nothing changed yet.".to_owned(),
-            (None, None) => format!("Give the {noun} a name to save it."),
+            (Some(_), _) => match self.kind {
+                ItemKind::Note => tr!("Save adds this secure note to the vault.").to_owned(),
+                ItemKind::Card => tr!("Save adds this card to the vault.").to_owned(),
+                ItemKind::Identity => tr!("Save adds this identity to the vault.").to_owned(),
+            },
+            (None, Some(_)) => tr!("Nothing changed yet.").to_owned(),
+            (None, None) => match self.kind {
+                ItemKind::Note => tr!("Give the secure note a name to save it.").to_owned(),
+                ItemKind::Card => tr!("Give the card a name to save it.").to_owned(),
+                ItemKind::Identity => tr!("Give the identity a name to save it.").to_owned(),
+            },
         };
         let waiting = self.waiting_write().is_some();
         ItemEditorView {
             kind: self.kind,
-            title: match &self.original {
-                Some(original) => format!("Edit {}", original.name),
-                None => format!("New {noun}"),
+            title: match (&self.original, self.kind) {
+                (Some(original), _) => tr!("Edit {item}", item = original.name),
+                (None, ItemKind::Note) => tr!("New secure note").to_owned(),
+                (None, ItemKind::Card) => tr!("New card").to_owned(),
+                (None, ItemKind::Identity) => tr!("New identity").to_owned(),
             },
             editing: self.original.is_some(),
             name: self.name.clone(),
@@ -952,12 +1052,16 @@ fn check_hint(spec: &FieldSpec, typed: &str) -> Option<String> {
         Check::None => None,
         Check::CardNumber => {
             if !typed.bytes().all(|byte| byte.is_ascii_digit()) {
-                Some("(card number): expected digits only | received: other characters".to_owned())
+                Some(
+                    tr!("(card number): expected digits only | received: other characters")
+                        .to_owned(),
+                )
             } else if typed.len() >= 12 && !luhn_valid(typed) {
                 Some(
-                    "(card number): expected a matching check digit | received: one that does \
-                     not match; look for a typo"
-                        .to_owned(),
+                    tr!(
+                        "(card number): expected a matching check digit | received: one that does not match; look for a typo"
+                    )
+                    .to_owned(),
                 )
             } else {
                 None
@@ -965,12 +1069,18 @@ fn check_hint(spec: &FieldSpec, typed: &str) -> Option<String> {
         }
         Check::Month => match typed.parse::<u8>() {
             Ok(1..=12) => None,
-            _ => Some(format!("(expiry month): expected 1 to 12 | received: {typed:?}")),
+            _ => Some(tr!(
+                "(expiry month): expected 1 to 12 | received: {typed}",
+                typed = format!("{typed:?}")
+            )),
         },
         Check::Year => {
             let four_digits = typed.len() == 4 && typed.bytes().all(|byte| byte.is_ascii_digit());
             (!four_digits).then(|| {
-                format!("(expiry year): expected four digits, as 2031 | received: {typed:?}")
+                tr!(
+                    "(expiry year): expected four digits, as 2031 | received: {typed}",
+                    typed = format!("{typed:?}")
+                )
             })
         }
     }

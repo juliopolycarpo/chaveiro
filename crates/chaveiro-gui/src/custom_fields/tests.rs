@@ -329,3 +329,84 @@ fn debug_names_an_edit_and_a_field_but_never_a_typed_value() {
     assert!(!printed.contains("9876"), "(debug): expected no value | received: {printed}");
     assert!(printed.contains("PIN"), "(debug): expected the field's name | received: {printed}");
 }
+
+/// Runs `work` with the window's text in Brazilian Portuguese.
+fn in_portuguese<T>(work: impl FnOnce() -> T) -> T {
+    chaveiro_i18n::with_language(chaveiro_i18n::Language::BrazilianPortuguese, work)
+}
+
+fn labels(choices: &[ChoiceView]) -> Vec<&str> {
+    choices.iter().map(|choice| choice.label.as_str()).collect()
+}
+
+#[test]
+fn the_kinds_states_and_placeholders_of_the_fields_are_in_portuguese() {
+    in_portuguese(|| {
+        let mut fields = CustomFields::listed(&visa()).taking_kinds(true);
+        fields.apply(CustomEdit::Add);
+        fields.apply(CustomEdit::Kind(3, 2));
+        let views = fields.views(false);
+
+        let kinds: Vec<_> = views.iter().map(|field| field.kind_label.as_str()).collect();
+        assert_eq!(kinds, ["Oculto", "Caixa de seleção", "Vinculado", ""]);
+        let placeholders: Vec<_> = views.iter().map(|field| field.placeholder.as_str()).collect();
+        assert_eq!(placeholders, ["Inalterado", "Inalterado", "Campo vinculado", "Valor"]);
+        assert_eq!(labels(&views[1].states), ["Inalterado", "Ativado", "Desativado"]);
+        assert_eq!(labels(&views[3].states), ["Desativado", "Ativado"]);
+        assert_eq!(labels(&views[3].kinds), ["Texto", "Oculto", "Caixa de seleção"]);
+    });
+}
+
+#[test]
+fn a_field_the_web_vault_owns_and_an_unset_one_read_in_portuguese() {
+    in_portuguese(|| {
+        let item = VaultItem {
+            filled_fields: Some(Vec::new()),
+            custom_fields: Some(vec![
+                VaultFieldSummary { name: "PIN".into(), kind: VaultFieldKind::Hidden },
+                VaultFieldSummary { name: "tag".into(), kind: VaultFieldKind::Other },
+            ]),
+            ..visa()
+        };
+        let views = CustomFields::listed(&item).views(false);
+        assert_eq!(views[0].placeholder, "Não definido");
+        assert_eq!(views[1].placeholder, "Só no cofre web");
+        assert_eq!(views[1].kind_label, "Tipo desconhecido");
+    });
+}
+
+#[test]
+fn the_problems_of_the_fields_are_in_portuguese() {
+    in_portuguese(|| {
+        let mut fields = CustomFields::listed(&visa());
+        fields.apply(CustomEdit::Add);
+        fields.apply(CustomEdit::Name(3, "PIN".into()));
+        fields.apply(CustomEdit::Add);
+        fields.apply(CustomEdit::Value(4, "v".into()));
+        assert_eq!(
+            fields.problems(),
+            [
+                "(campo personalizado 4): esperado um nome próprio | recebido: \"PIN\", já usado",
+                "(campo personalizado 5): esperado um nome | recebido: um nome vazio",
+            ]
+        );
+
+        let item = VaultItem {
+            custom_fields: Some(vec![
+                VaultFieldSummary { name: "code".into(), kind: VaultFieldKind::Text },
+                VaultFieldSummary { name: "code".into(), kind: VaultFieldKind::Text },
+            ]),
+            ..visa()
+        };
+        let mut fields = CustomFields::listed(&item);
+        fields.apply(CustomEdit::Value(0, "x".into()));
+        fields.apply(CustomEdit::Remove(1));
+        assert_eq!(
+            fields.problems(),
+            [
+                "(campo personalizado 1): esperado um nome que um só campo personalizado tenha | recebido: 2 campos chamados \"code\"; altere-os no cofre web",
+                "(campo personalizado removido \"code\"): esperado um nome que um só campo personalizado tenha | recebido: 2 campos chamados \"code\"; altere-os no cofre web",
+            ]
+        );
+    });
+}

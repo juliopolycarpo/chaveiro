@@ -6,7 +6,7 @@
 
 export component TrayIcon inherits SystemTrayIcon {
     // "Vault unlocked · 2 keys unlocked", or why there is nothing to say.
-    in property <string> status: "Connecting to the agent";
+    in property <string> status: @tr("Connecting to the agent");
     // The vault or a key is unlocked: the icon opens its lock, and "Lock all" can act.
     in property <bool> anything-unlocked;
 
@@ -16,7 +16,7 @@ export component TrayIcon inherits SystemTrayIcon {
 
     // Each icon carries its own tile, so it reads on light and dark taskbars alike.
     icon: root.anything-unlocked ? @image-url("@chaveiro/icons/tray-unlocked.svg") : @image-url("@chaveiro/icons/tray-locked.svg");
-    tooltip: "chaveiro · " + root.status;
+    tooltip: @tr("chaveiro · {}", root.status);
     title: "chaveiro";
 
     clicked => {
@@ -25,7 +25,7 @@ export component TrayIcon inherits SystemTrayIcon {
 
     Menu {
         MenuItem {
-            title: "Open chaveiro";
+            title: @tr("Open chaveiro");
             activated => {
                 root.open-window();
             }
@@ -39,7 +39,7 @@ export component TrayIcon inherits SystemTrayIcon {
         MenuSeparator { }
 
         MenuItem {
-            title: "Lock all";
+            title: @tr("Lock all");
             enabled: root.anything-unlocked;
             activated => {
                 root.lock-everything();
@@ -49,7 +49,7 @@ export component TrayIcon inherits SystemTrayIcon {
         MenuSeparator { }
 
         MenuItem {
-            title: "Quit window (the agent keeps running)";
+            title: @tr("Quit window (the agent keeps running)");
             activated => {
                 root.quit-window();
             }

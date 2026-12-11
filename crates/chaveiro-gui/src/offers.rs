@@ -8,6 +8,7 @@
 //! capability the source lacks is not a passing block with a reason: its controls are not
 //! shown, and its keys do nothing.
 
+use chaveiro_i18n::tr;
 use chaveiro_proto::{VaultKind, VaultState, VaultStatus, VaultSupport};
 
 /// What the vault's source offers. Without a vault, and for an agent older than the flags,
@@ -60,13 +61,28 @@ impl VaultOffers {
         matches!(self.state, Some(VaultState::LoggedOut)) && !self.login()
     }
 
-    /// The vault in a few words for a heading: "The vault", or "The database".
+    /// The heading of the screen for a source that cannot be opened: "The database is
+    /// unavailable", or "The vault is unavailable". A whole sentence for each kind, so a
+    /// language can inflect the noun.
     #[must_use]
-    pub const fn noun(self) -> &'static str {
+    pub fn unavailable_heading(self) -> String {
         match self.kind {
-            VaultKind::Keepass => "database",
-            VaultKind::Bitwarden | VaultKind::Other => "vault",
+            VaultKind::Keepass => tr!("The database is unavailable"),
+            VaultKind::Bitwarden | VaultKind::Other => tr!("The vault is unavailable"),
         }
+        .to_owned()
+    }
+
+    /// What the empty list says of a source that is only read.
+    #[must_use]
+    pub fn read_only_empty_words(self) -> String {
+        match self.kind {
+            VaultKind::Keepass => tr!("The database has no items. This window only reads it."),
+            VaultKind::Bitwarden | VaultKind::Other => {
+                tr!("The vault has no items. This window only reads it.")
+            }
+        }
+        .to_owned()
     }
 
     /// The source, short, for the line under the footer's vault state; empty for the account
@@ -76,8 +92,9 @@ impl VaultOffers {
         match self.kind {
             VaultKind::Bitwarden => String::new(),
             VaultKind::Keepass => match &vault.account {
+                // The product's name and the file, the same in every language.
                 Some(file) => format!("KeePass · {file}"),
-                None => "KeePass database".to_owned(),
+                None => tr!("KeePass database").to_owned(),
             },
             VaultKind::Other => String::new(),
         }
@@ -89,7 +106,7 @@ impl VaultOffers {
 #[must_use]
 pub fn source_line(vault: &VaultStatus) -> String {
     match vault.kind {
-        VaultKind::Keepass => format!("KeePass database {}", vault.server),
+        VaultKind::Keepass => tr!("KeePass database {server}", server = vault.server),
         VaultKind::Bitwarden | VaultKind::Other => match &vault.account {
             Some(account) => format!("{account} · {}", vault.server),
             None => vault.server.clone(),
@@ -148,7 +165,11 @@ mod tests {
             "(offers of a database): expected none | received: {offers:?}"
         );
         assert!(!offers.unavailable(), "(locked database): expected it available");
-        assert_eq!(offers.noun(), "database");
+        assert_eq!(offers.unavailable_heading(), "The database is unavailable");
+        assert_eq!(
+            offers.read_only_empty_words(),
+            "The database has no items. This window only reads it."
+        );
 
         let missing = status(VaultKind::Keepass, READ_ONLY, VaultState::LoggedOut);
         assert!(VaultOffers::of(Some(&missing)).unavailable());
@@ -160,6 +181,26 @@ mod tests {
         let vault = status(VaultKind::Keepass, sealing, VaultState::Unlocked);
         let offers = VaultOffers::of(Some(&vault));
         assert!(offers.quick_unlock() && !offers.write() && !offers.login());
+    }
+
+    #[test]
+    fn the_source_reads_in_portuguese_as_a_whole_sentence_for_each_kind() {
+        use chaveiro_i18n::{Language, with_language};
+
+        let database = status(VaultKind::Keepass, READ_ONLY, VaultState::Locked);
+        let account = status(VaultKind::Bitwarden, VaultSupport::default(), VaultState::Locked);
+        with_language(Language::BrazilianPortuguese, || {
+            let of_database = VaultOffers::of(Some(&database));
+            let of_account = VaultOffers::of(Some(&account));
+            assert_eq!(of_database.unavailable_heading(), "O banco de dados está indisponível");
+            assert_eq!(of_account.unavailable_heading(), "O cofre está indisponível");
+            assert_eq!(
+                of_database.read_only_empty_words(),
+                "O banco de dados não tem itens. Esta janela só o lê."
+            );
+            assert_eq!(source_line(&database), "Banco de dados KeePass ~/work.kdbx");
+            assert_eq!(of_database.footer_detail(&database), "KeePass · work.kdbx");
+        });
     }
 
     #[test]

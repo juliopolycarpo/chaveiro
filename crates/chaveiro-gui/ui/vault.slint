@@ -25,7 +25,7 @@ component ItemListRow inherits Rectangle {
 
     height: 52px;
     accessible-role: list-item;
-    accessible-label: root.item.favorite ? "\{root.item.name}, favorite" : root.item.name;
+    accessible-label: root.item.favorite ? @tr("{}, favorite", root.item.name) : root.item.name;
     accessible-description: root.item.subtitle;
     accessible-item-selected: root.selected;
 
@@ -224,7 +224,7 @@ component FieldLine inherits Rectangle {
                     overflow: elide;
                     // A value on the screen is read out as it is seen; a hidden one is
                     // only named, never its mask.
-                    accessible-label: root.field.shown ? "\{root.field.label}: \{root.field.value}" : "\{root.field.label}, hidden";
+                    accessible-label: root.field.shown ? @tr("{}: {}", root.field.label, root.field.value) : @tr("{}, hidden", root.field.label);
                 }
 
                 if !root.field.waiting && root.field.note != "": Text {
@@ -252,7 +252,7 @@ component FieldLine inherits Rectangle {
                 alignment: center;
                 FlatButton {
                     icon: root.field.shown ? Icons.eye-off : Icons.eye;
-                    label: root.field.shown ? "Hide \{root.field.label}" : "Show \{root.field.label}";
+                    label: root.field.shown ? @tr("Hide {}", root.field.label) : @tr("Show {}", root.field.label);
                     show-label: false;
                     enabled: !root.field.waiting;
                     // The detail is one stop for Tab: arrows choose the field, and Space
@@ -268,7 +268,7 @@ component FieldLine inherits Rectangle {
                 alignment: center;
                 FlatButton {
                     icon: Icons.copy;
-                    label: "Copy \{root.field.label}";
+                    label: @tr("Copy {}", root.field.label);
                     show-label: false;
                     enabled: !root.field.waiting;
                     tab-stop: false;
@@ -381,7 +381,7 @@ component DetailPane inherits Rectangle {
                         }
 
                         Text {
-                            text: App.detail-subtitle == "" ? App.detail-kind-words : "\{App.detail-kind-words} · \{App.detail-subtitle}";
+                            text: App.detail-subtitle == "" ? App.detail-kind-words : @tr("{} · {}", App.detail-kind-words, App.detail-subtitle);
                             color: Theme.muted;
                             font-size: Theme.secondary;
                             overflow: elide;
@@ -394,11 +394,11 @@ component DetailPane inherits Rectangle {
                         alignment: center;
                         FlatButton {
                             icon: Icons.restore;
-                            label: "Restore";
+                            label: @tr("Restore");
                             hint: "Ctrl+Shift+R";
                             show-label: true;
                             enabled: App.can-restore;
-                            spoken: "Restore \{App.detail-name} from the trash";
+                            spoken: @tr("Restore {} from the trash", App.detail-name);
                             clicked => {
                                 Actions.restore-item();
                             }
@@ -413,21 +413,21 @@ component DetailPane inherits Rectangle {
                             spacing: Theme.gap-tight;
                             FlatButton {
                                 icon: Icons.pencil;
-                                label: "Edit";
+                                label: @tr("Edit");
                                 hint: "Ctrl+E";
                                 enabled: App.can-edit;
-                                spoken: "Edit \{App.detail-name}";
+                                spoken: @tr("Edit {}", App.detail-name);
                                 clicked => {
                                     Actions.edit-item();
                                 }
                             }
                             FlatButton {
                                 icon: Icons.trash;
-                                label: "Trash";
+                                label: @tr("Trash");
                                 show-label: root.width > 560px;
                                 hint: "Del";
                                 enabled: App.can-trash;
-                                spoken: "Move \{App.detail-name} to the trash";
+                                spoken: @tr("Move {} to the trash", App.detail-name);
                                 clicked => {
                                     Actions.trash-item();
                                 }
@@ -454,8 +454,8 @@ component DetailPane inherits Rectangle {
                     }
                     FlatButton {
                         icon: Icons.close;
-                        label: "Withdraw";
-                        spoken: "Withdraw the request and close the dialog";
+                        label: @tr("Withdraw");
+                        spoken: @tr("Withdraw the request and close the dialog");
                         clicked => {
                             Actions.withdraw-write();
                         }
@@ -568,7 +568,7 @@ export component ListFooterProbe inherits Window {
 component QuickUnlockToggle inherits FlatButton {
     icon: Icons.fingerprint;
     label: App.quick-unlock-label;
-    tip: self.show-label ? App.quick-unlock-tip : App.quick-unlock-label + ". " + App.quick-unlock-tip;
+    tip: self.show-label ? App.quick-unlock-tip : @tr("{}. {}", App.quick-unlock-label, App.quick-unlock-tip);
     toggle: true;
     on: App.quick-unlock-on;
     emphasized: App.quick-unlock-on;
@@ -606,10 +606,10 @@ component NewItemMenu inherits VerticalLayout {
 
     // The entries of the New menu, in order: Login, Secure note, Card, Identity.
     property <[{label: string, hint: string, enabled: bool}]> new-entries: [
-        { label: "Login", hint: "Ctrl+N", enabled: App.can-create },
-        { label: "Secure note", hint: "", enabled: App.can-create-note },
-        { label: "Card", hint: "", enabled: App.can-create-card },
-        { label: "Identity", hint: "", enabled: App.can-create-identity },
+        { label: @tr("Login"), hint: "Ctrl+N", enabled: App.can-create },
+        { label: @tr("Secure note"), hint: "", enabled: App.can-create-note },
+        { label: @tr("Card"), hint: "", enabled: App.can-create-card },
+        { label: @tr("Identity"), hint: "", enabled: App.can-create-identity },
     ];
 
     pure function new-entry-enabled(index: int) -> bool {
@@ -649,11 +649,11 @@ component NewItemMenu inherits VerticalLayout {
 
         FlatButton {
             icon: Icons.plus;
-            label: "New login";
+            label: @tr("New login");
             // At the window's narrowest, the icon alone leaves Lock in sight.
             // The list's width follows the window's, and is no layout's output.
             show-label: root.list-width > 260px;
-            spoken: "New login";
+            spoken: @tr("New login");
             hint: "Ctrl+N";
             enabled: App.can-create;
             clicked => {
@@ -666,9 +666,9 @@ component NewItemMenu inherits VerticalLayout {
         Rectangle {
             more := FlatButton {
                 icon: Icons.chevron-down;
-                label: "More new items";
+                label: @tr("More new items");
                 show-label: false;
-                spoken: "New: login, secure note, card or identity";
+                spoken: @tr("New: login, secure note, card or identity");
                 enabled: App.can-create;
                 clicked => {
                     new-menu.show();
@@ -733,7 +733,7 @@ component NewItemMenu inherits VerticalLayout {
                         spacing: 2px;
                         // Qualified: `list` is also the item list's id here.
                         accessible-role: AccessibleRole.list;
-                        accessible-label: "New item";
+                        accessible-label: @tr("New item");
 
                         for entry[index] in root.new-entries: Rectangle {
                             height: 30px;
@@ -790,6 +790,10 @@ component UnlockedVault inherits VerticalLayout {
     property <int> new-menu-requests: UiState.new-menu-requests;
     property <int> selected-row: App.selected-row;
     property <bool> form-open: App.form-open;
+    // The footer's counts: all the items, or how many of them the search leaves. The
+    // plural follows the total, as "2 of 1" cannot happen.
+    property <string> item-counts: App.visible-count == App.item-count ? @tr("{n} item" | "{n} items" % App.item-count) : @tr("{} of {n} item" | "{} of {n} items" % App.item-count, App.visible-count);
+    property <string> trash-counts: App.visible-count == App.item-count ? @tr("{} in the trash", App.item-count) : @tr("{} of {} in the trash", App.visible-count, App.item-count);
 
     // The keyboard goes back to the search when the form closes.
     changed form-open => {
@@ -834,6 +838,10 @@ component UnlockedVault inherits VerticalLayout {
 
         search := LineEdit {
             horizontal-stretch: 1;
+            // Below the stock minimum: the buttons beside it have longer words in some
+            // languages, and at 800 px the box gives way to them instead of pushing the
+            // toolbar, and the detail beside it, past the window's edge.
+            min-width: 100px;
             // The text lives in the model: this box is built anew with each section and
             // each unlock, and has to show what still filters the list.
             text <=> App.search-text;
@@ -841,9 +849,9 @@ component UnlockedVault inherits VerticalLayout {
             // "Ctrl+" reads as a mistake. The shortcut is in the docs either way. The
             // test is on the list's width, which the window sets: the box's own width
             // follows its placeholder, and reading it here is a binding loop.
-            property <string> items: App.item-count == 1 ? "Search 1 item" : "Search \{App.item-count} items";
+            property <string> items: @tr("Search {n} item" | "Search {n} items" % App.item-count);
             placeholder-text: root.list-width >= 300px ? self.items + "   Ctrl+F" : self.items;
-            accessible-label: "Search the vault";
+            accessible-label: @tr("Search the vault");
             edited(text) => {
                 Actions.search(text);
             }
@@ -881,7 +889,7 @@ component UnlockedVault inherits VerticalLayout {
             width: 150px;
             model: App.folder-choices;
             current-index <=> App.folder-choice;
-            accessible-label: "Folder";
+            accessible-label: @tr("Folder");
             selected => {
                 Actions.choose-folder(self.current-index);
             }
@@ -908,7 +916,7 @@ component UnlockedVault inherits VerticalLayout {
             alignment: center;
             FlatButton {
                 icon: Icons.sync;
-                label: App.syncing ? "Syncing" : "Sync";
+                label: App.syncing ? @tr("Syncing") : @tr("Sync");
                 // At the window's narrowest the New menu's arrow takes the hints' room.
                 hint: root.list-width > 260px ? "Ctrl+R" : "";
                 enabled: !App.busy;
@@ -922,7 +930,7 @@ component UnlockedVault inherits VerticalLayout {
             alignment: center;
             FlatButton {
                 icon: Icons.vault;
-                label: "Lock";
+                label: @tr("Lock");
                 hint: root.list-width > 260px ? "Ctrl+L" : "";
                 enabled: !App.busy;
                 clicked => {
@@ -935,7 +943,7 @@ component UnlockedVault inherits VerticalLayout {
     // One quiet line: how many items, how fresh, and what the last action did.
     ListFooter {
         height: 26px;
-        counts: App.trash-shown ? (App.visible-count == App.item-count ? "\{App.item-count} in the trash" : "\{App.visible-count} of \{App.item-count} in the trash") : (App.visible-count == App.item-count ? "\{App.item-count} items" : "\{App.visible-count} of \{App.item-count} items") + (App.sync-words == "" ? "" : " · \{App.sync-words}");
+        counts: App.trash-shown ? root.trash-counts : App.sync-words == "" ? root.item-counts : @tr("{} · {}", root.item-counts, App.sync-words);
         busy: App.busy;
         message: App.busy ? App.busy-text : App.notice;
         message-color: App.busy ? Theme.muted : Tones.color(App.notice-tone);
@@ -953,7 +961,7 @@ component UnlockedVault inherits VerticalLayout {
             width: root.list-width;
 
             list := ListView {
-                accessible-label: "Vault items";
+                accessible-label: @tr("Vault items");
                 for row[index] in App.rows: ItemListRow {
                     item: row;
                     selected: index == App.selected-row;
@@ -1034,7 +1042,7 @@ export component VaultPane inherits Rectangle {
                 indeterminate: true;
             }
             Text {
-                text: App.screen == Screen.loading ? "Reading the vault…" : "Looking for the agent…";
+                text: App.screen == Screen.loading ? @tr("Reading the vault…") : @tr("Looking for the agent…");
                 color: Theme.muted;
                 font-size: Theme.secondary;
                 vertical-alignment: center;
@@ -1057,7 +1065,7 @@ export component VaultPane inherits Rectangle {
         HorizontalLayout {
             alignment: center;
             unlock-button := Button {
-                text: App.busy ? "Waiting for the dialog…" : "Unlock";
+                text: App.busy ? @tr("Waiting for the dialog…") : @tr("Unlock");
                 primary: true;
                 enabled: !App.busy;
                 clicked => {
@@ -1100,12 +1108,12 @@ export component VaultPane inherits Rectangle {
         icon: Icons.vault;
         heading: App.heading;
         explanation: App.explanation;
-        detail: App.account == "" ? App.server : "\{App.account} · \{App.server}";
+        detail: App.account == "" ? App.server : @tr("{} · {}", App.account, App.server);
 
         if App.ask-email: LineEdit {
-            placeholder-text: "Account email";
+            placeholder-text: @tr("Account email");
             input-type: text;
-            accessible-label: "Account email";
+            accessible-label: @tr("Account email");
             enabled: !App.busy;
             init => {
                 self.focus();
@@ -1121,7 +1129,7 @@ export component VaultPane inherits Rectangle {
         HorizontalLayout {
             alignment: center;
             Button {
-                text: App.busy ? "Waiting for the dialog…" : "Log in";
+                text: App.busy ? @tr("Waiting for the dialog…") : @tr("Log in");
                 primary: true;
                 enabled: !App.busy;
                 clicked => {

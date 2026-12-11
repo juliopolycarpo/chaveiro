@@ -36,8 +36,8 @@ component ActivityListRow inherits Rectangle {
 
     height: 58px;
     accessible-role: list-item;
-    accessible-label: "\{root.record.title}, \{root.record.outcome == "" ? "allowed" : root.record.outcome}, \{root.record.when}";
-    accessible-description: root.record.how == "" ? root.record.context : "\{root.record.how}. \{root.record.context}";
+    accessible-label: root.record.outcome == "" ? @tr("{}, allowed, {}", root.record.title, root.record.when) : @tr("{}, {}, {}", root.record.title, root.record.outcome, root.record.when);
+    accessible-description: root.record.how == "" ? root.record.context : @tr("{}. {}", root.record.how, root.record.context);
     accessible-item-selected: root.selected;
 
     Rectangle {
@@ -212,7 +212,7 @@ component FactLine inherits Rectangle {
             font-family: root.fact.mono ? Theme.mono : "";
             font-size: root.fact.mono ? Theme.secondary : Theme.body;
             wrap: root.fact.mono ? char-wrap : word-wrap;
-            accessible-label: "\{root.fact.label}: \{root.fact.value}";
+            accessible-label: @tr("{}: {}", root.fact.label, root.fact.value);
         }
 
         if root.fact.note != "": Text {
@@ -273,7 +273,7 @@ component ActivityDetail inherits Rectangle {
                     alignment: start;
                     FlatButton {
                         icon: Icons.close;
-                        label: "Close";
+                        label: @tr("Close");
                         show-label: false;
                         clicked => {
                             root.close();
@@ -307,6 +307,10 @@ component ActivityList inherits VerticalLayout {
     in property <length> detail-width;
     property <int> search-requests: UiState.search-requests;
     property <int> selected-row: App.activity-selected;
+    // How many records the list holds, or how many of the total a search leaves.
+    property <string> count-text: App.activity-visible == App.activity-total
+        ? @tr("{n} record" | "{n} records" % App.activity-total)
+        : @tr("{} of {} records", App.activity-visible, App.activity-total);
 
     changed search-requests => {
         if (UiState.pending-text != "") {
@@ -335,8 +339,8 @@ component ActivityList inherits VerticalLayout {
 
         search := LineEdit {
             horizontal-stretch: 1;
-            placeholder-text: "Search keys, items, programs, hosts   Ctrl+F";
-            accessible-label: "Search the activity";
+            placeholder-text: @tr("Search keys, items, programs, hosts   Ctrl+F");
+            accessible-label: @tr("Search the activity");
             edited(text) => {
                 Actions.activity-search(text);
             }
@@ -389,7 +393,7 @@ component ActivityList inherits VerticalLayout {
                     spacing: 2px;
 
                     FilterChoice {
-                        label: "All";
+                        label: @tr("All");
                         selected: !App.activity-refused-only;
                         clicked => {
                             Actions.activity-filter(false);
@@ -397,7 +401,7 @@ component ActivityList inherits VerticalLayout {
                     }
 
                     FilterChoice {
-                        label: App.activity-refused == 0 ? "Refused" : "Refused · \{App.activity-refused}";
+                        label: App.activity-refused == 0 ? @tr("Refused") : @tr("Refused · {}", App.activity-refused);
                         selected: App.activity-refused-only;
                         clicked => {
                             Actions.activity-filter(true);
@@ -411,7 +415,7 @@ component ActivityList inherits VerticalLayout {
             alignment: center;
             FlatButton {
                 icon: Icons.sync;
-                label: "Refresh";
+                label: @tr("Refresh");
                 hint: "Ctrl+R";
                 clicked => {
                     Actions.refresh-activity();
@@ -429,8 +433,7 @@ component ActivityList inherits VerticalLayout {
 
         Text {
             horizontal-stretch: 1;
-            text: (App.activity-visible == App.activity-total ? (App.activity-total == 1 ? "1 record" : "\{App.activity-total} records") : "\{App.activity-visible} of \{App.activity-total} records")
-                + (App.activity-older ? " · only the newest; older ones are in the log file, or `chaveiro log -n 5000`" : "");
+            text: App.activity-older ? @tr("{} · only the newest; older ones are in the log file, or `chaveiro log -n 5000`", root.count-text) : root.count-text;
             color: Theme.faint;
             font-size: Theme.caption;
             vertical-alignment: center;
@@ -450,7 +453,7 @@ component ActivityList inherits VerticalLayout {
             horizontal-stretch: 1;
 
             list := ListView {
-                accessible-label: "Activity records";
+                accessible-label: @tr("Activity records");
                 for row[index] in App.activity-rows: ActivityListRow {
                     record: row;
                     selected: index == App.activity-selected;
@@ -493,7 +496,7 @@ component ActivityList inherits VerticalLayout {
         height: 32px;
 
         Text {
-            text: App.activity-detail-open ? "↑ ↓ move between records · Esc closes the detail · Ctrl+F searches" : "↑ ↓ choose a record · Enter opens it · Ctrl+F searches · Ctrl+R reads the log again";
+            text: App.activity-detail-open ? @tr("↑ ↓ move between records · Esc closes the detail · Ctrl+F searches") : @tr("↑ ↓ choose a record · Enter opens it · Ctrl+F searches · Ctrl+R reads the log again");
             color: Theme.faint;
             font-size: Theme.caption;
             vertical-alignment: center;
@@ -517,7 +520,7 @@ export component ActivityPane inherits Rectangle {
                 indeterminate: true;
             }
             Text {
-                text: "Reading the activity log…";
+                text: @tr("Reading the activity log…");
                 color: Theme.muted;
                 font-size: Theme.secondary;
                 vertical-alignment: center;
@@ -528,13 +531,13 @@ export component ActivityPane inherits Rectangle {
     if App.activity-screen == ActivityScreen.failed: StatePanel {
         icon: Icons.activity;
         caution: true;
-        heading: "The activity log could not be read";
+        heading: @tr("The activity log could not be read");
         explanation: App.activity-problem;
 
         HorizontalLayout {
             alignment: center;
             Button {
-                text: "Try again";
+                text: @tr("Try again");
                 primary: true;
                 clicked => {
                     Actions.refresh-activity();
@@ -548,7 +551,7 @@ export component ActivityPane inherits Rectangle {
 
     if App.activity-screen == ActivityScreen.empty: StatePanel {
         icon: Icons.activity;
-        heading: "No activity yet";
+        heading: @tr("No activity yet");
         explanation: App.activity-empty-text;
     }
 

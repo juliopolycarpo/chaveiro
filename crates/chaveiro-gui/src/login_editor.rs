@@ -14,6 +14,7 @@
 
 use std::fmt;
 
+use chaveiro_i18n::tr;
 use chaveiro_proto::{
     PasswordRules, SecretText, VaultItem, VaultItemType, VaultLogin, VaultLoginChanges,
 };
@@ -53,8 +54,11 @@ impl SecretSlot {
     }
 }
 
-/// The classes of the generator, in the order its panel shows them.
-pub const GENERATOR_CLASSES: [&str; 5] = ["a–z", "A–Z", "0–9", "!@#$%^&*", "Avoid look-alikes"];
+/// The classes of the generator, in the order its panel shows them, in the language in use.
+#[must_use]
+pub fn generator_classes() -> [&'static str; 5] {
+    ["a–z", "A–Z", "0–9", "!@#$%^&*", tr!("Avoid look-alikes")]
+}
 
 /// What the user changes in the form.
 #[derive(Clone, PartialEq, Eq)]
@@ -83,7 +87,7 @@ pub enum LoginEdit {
     Generator(bool),
     /// The generated length.
     GeneratorLength(u32),
-    /// A class of [`GENERATOR_CLASSES`], on or off.
+    /// A class of [`generator_classes`], on or off.
     GeneratorClass(usize, bool),
     /// Generates again with the same rules.
     Regenerate,
@@ -281,7 +285,7 @@ pub struct LoginEditorView {
     pub generator_open: bool,
     /// Its length.
     pub generator_length: u32,
-    /// Its classes, as [`GENERATOR_CLASSES`].
+    /// Its classes, as [`generator_classes`].
     pub generator_classes: Vec<ChoiceView>,
     /// A password is on its way.
     pub generating: bool,
@@ -570,8 +574,9 @@ impl LoginEditor {
     fn problems(&self) -> Vec<String> {
         let mut problems = Vec::new();
         if self.name_touched && self.name.trim().is_empty() {
-            problems
-                .push("(name): expected a name for the login | received: an empty one".to_owned());
+            problems.push(
+                tr!("(name): expected a name for the login | received: an empty one").to_owned(),
+            );
         }
         problems.extend(self.custom.problems());
         problems
@@ -653,23 +658,23 @@ impl LoginEditor {
         let write = self.write();
         let summary = match (&write, &self.original) {
             (Some(ItemWrite::Edit { changes, .. }), _) => {
-                format!("Save changes to: {}.", changes_words(&changes.touched()))
+                tr!("Save changes to: {changes}.", changes = changes_words(&changes.touched()))
             }
-            (Some(_), _) => "Save adds this login to the vault.".to_owned(),
-            (None, Some(_)) => "Nothing changed yet.".to_owned(),
-            (None, None) => "Give the login a name to save it.".to_owned(),
+            (Some(_), _) => tr!("Save adds this login to the vault.").to_owned(),
+            (None, Some(_)) => tr!("Nothing changed yet.").to_owned(),
+            (None, None) => tr!("Give the login a name to save it.").to_owned(),
         };
         let placeholder = |slot: SecretSlot| -> String {
             match (self.secret(slot), &self.original) {
                 // Short enough for the password row at the window's narrowest; the form
                 // says once, under its title, that typing replaces an unchanged secret.
-                (Secret::Cleared, _) => "Removed on save".to_owned(),
-                (_, Some(_)) if self.holds(slot.field()) => "Unchanged".to_owned(),
-                (_, Some(_)) => "Not set".to_owned(),
+                (Secret::Cleared, _) => tr!("Removed on save").to_owned(),
+                (_, Some(_)) if self.holds(slot.field()) => tr!("Unchanged").to_owned(),
+                (_, Some(_)) => tr!("Not set").to_owned(),
                 (_, None) => match slot {
-                    SecretSlot::Password => "Type or generate".to_owned(),
-                    SecretSlot::Totp => "Base32 secret or otpauth:// URI".to_owned(),
-                    SecretSlot::Notes => "Optional".to_owned(),
+                    SecretSlot::Password => tr!("Type or generate").to_owned(),
+                    SecretSlot::Totp => tr!("Base32 secret or otpauth:// URI").to_owned(),
+                    SecretSlot::Notes => tr!("Optional").to_owned(),
                 },
             }
         };
@@ -680,8 +685,8 @@ impl LoginEditor {
         let waiting = self.waiting_write().is_some();
         LoginEditorView {
             title: match &self.original {
-                Some(original) => format!("Edit {}", original.name),
-                None => "New login".to_owned(),
+                Some(original) => tr!("Edit {item}", item = original.name),
+                None => tr!("New login").to_owned(),
             },
             editing: self.original.is_some(),
             name: self.name.clone(),
@@ -696,7 +701,7 @@ impl LoginEditor {
             custom: self.custom.views(waiting),
             generator_open: generator.is_some(),
             generator_length: rules.length,
-            generator_classes: GENERATOR_CLASSES
+            generator_classes: generator_classes()
                 .iter()
                 .zip(classes)
                 .map(|(label, selected)| ChoiceView {
@@ -729,7 +734,7 @@ impl LoginEditor {
 fn rules_problem(rules: &PasswordRules) -> Option<String> {
     let classes = [rules.lowercase, rules.uppercase, rules.digits, rules.symbols];
     (!classes.contains(&true)).then(|| {
-        "(password rules): expected at least one of a–z, A–Z, 0–9, symbols | received: none"
+        tr!("(password rules): expected at least one of a–z, A–Z, 0–9, symbols | received: none")
             .to_owned()
     })
 }
@@ -749,30 +754,56 @@ fn rules_to_generate(generator: &mut Generator) -> Option<PasswordRules> {
 pub(crate) fn changes_words(touched: &[String]) -> String {
     let words: Vec<String> = touched
         .iter()
-        .map(|name| match name.as_str() {
-            "username" => "user name".to_owned(),
-            "uri" => "websites".to_owned(),
-            "totp" => "one-time code".to_owned(),
-            "notes" => "notes".to_owned(),
-            "cardholder_name" => "cardholder".to_owned(),
-            "number" => "card number".to_owned(),
-            "exp_month" => "expiry month".to_owned(),
-            "exp_year" => "expiry year".to_owned(),
-            "code" => "security code".to_owned(),
-            "ssn" => "social security number".to_owned(),
-            "address1" => "address line 1".to_owned(),
-            "address2" => "address line 2".to_owned(),
-            "address3" => "address line 3".to_owned(),
-            "field_order" => "custom field order".to_owned(),
-            // first_name, passport_number and the like read as words with spaces.
-            other => other.replace('_', " "),
+        .map(|name| match changed_field_words(name) {
+            Some(words) => words.to_owned(),
+            // A custom field's own name, or one of a type's with no words of its own.
+            None => name.replace('_', " "),
         })
         .collect();
     match words.as_slice() {
         [] => String::new(),
         [one] => one.clone(),
-        [rest @ .., last] => format!("{} and {last}", rest.join(", ")),
+        [rest @ .., last] => tr!("{rest} and {last}", rest = rest.join(", "), last = last),
     }
+}
+
+/// A field of the changes' `touched`, in the words of "Save changes to: ...", in the
+/// language in use; `None` for a name the window has no words for.
+fn changed_field_words(name: &str) -> Option<&'static str> {
+    Some(match name {
+        "name" => tr!("changed field" => "name"),
+        "username" => tr!("changed field" => "user name"),
+        "password" => tr!("changed field" => "password"),
+        "uri" => tr!("changed field" => "websites"),
+        "totp" => tr!("changed field" => "one-time code"),
+        "notes" => tr!("changed field" => "notes"),
+        "favorite" => tr!("changed field" => "favorite"),
+        "cardholder_name" => tr!("changed field" => "cardholder"),
+        "brand" => tr!("changed field" => "brand"),
+        "number" => tr!("changed field" => "card number"),
+        "exp_month" => tr!("changed field" => "expiry month"),
+        "exp_year" => tr!("changed field" => "expiry year"),
+        "code" => tr!("changed field" => "security code"),
+        "title" => tr!("changed field" => "title"),
+        "first_name" => tr!("changed field" => "first name"),
+        "middle_name" => tr!("changed field" => "middle name"),
+        "last_name" => tr!("changed field" => "last name"),
+        "company" => tr!("changed field" => "company"),
+        "email" => tr!("changed field" => "email"),
+        "phone" => tr!("changed field" => "phone"),
+        "ssn" => tr!("changed field" => "social security number"),
+        "passport_number" => tr!("changed field" => "passport number"),
+        "license_number" => tr!("changed field" => "license number"),
+        "address1" => tr!("changed field" => "address line 1"),
+        "address2" => tr!("changed field" => "address line 2"),
+        "address3" => tr!("changed field" => "address line 3"),
+        "city" => tr!("changed field" => "city"),
+        "state" => tr!("changed field" => "state"),
+        "postal_code" => tr!("changed field" => "postal code"),
+        "country" => tr!("changed field" => "country"),
+        "field_order" => tr!("changed field" => "custom field order"),
+        _ => return None,
+    })
 }
 
 #[cfg(test)]

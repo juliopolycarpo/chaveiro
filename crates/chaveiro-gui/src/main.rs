@@ -73,6 +73,9 @@ mod headless_tests;
 const EXIT_USAGE: u8 = 2;
 
 fn main() -> ExitCode {
+    // Before the command line is read: `--help` and the usage after a refused argument speak
+    // the language too. The daemon says which in the environment; without it, the system's.
+    chaveiro_i18n::use_detected_language(None);
     match arguments::parse(std::env::args_os().skip(1)) {
         Ok(Invocation::Help) => {
             print!("{}", arguments::usage());
@@ -105,8 +108,6 @@ fn open(fixture: Option<&Path>, scheme: Option<Scheme>, tray: TrayRequest) -> Re
     // out of the reach of the user's other programs. The daemon starts the window with the
     // process and first thread already restricted; this covers the threads it starts later.
     let _hardening = harden_process(HardeningScope::Leaf);
-    // The daemon says which language to speak in the environment; without it, the system's.
-    chaveiro_i18n::use_detected_language(None);
 
     let daemon: Arc<dyn Daemon> = match fixture {
         #[cfg(feature = "fixtures")]

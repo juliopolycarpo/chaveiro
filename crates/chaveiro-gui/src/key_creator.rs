@@ -18,6 +18,7 @@
 
 use std::path::Path;
 
+use chaveiro_i18n::tr;
 use chaveiro_proto::{ErrorCode, SecretText, VaultSshKeyCreated};
 use zeroize::Zeroizing;
 
@@ -27,13 +28,16 @@ use crate::view::Tone;
 use crate::words::{self, WriteKind};
 use crate::worker::{NewKeyJob, NewKeySource};
 
-/// The sources the form offers, in order.
-pub const KEY_SOURCES: [&str; 2] = ["Generate a new key", "Import a key file"];
+/// The sources the form offers, in order, in the language in use.
+#[must_use]
+pub fn key_sources() -> [&'static str; 2] {
+    [tr!("Generate a new key"), tr!("Import a key file")]
+}
 
 /// What the user changes in the form.
 #[derive(Clone, PartialEq, Eq)]
 pub enum NewKeyEdit {
-    /// The source at this index of [`KEY_SOURCES`].
+    /// The source at this index of [`key_sources`].
     Source(usize),
     /// The item's name.
     Name(String),
@@ -107,7 +111,7 @@ pub struct CreatedKeyView {
 /// The form as the window shows it. `Debug` leaves the passphrase out.
 #[derive(Clone, PartialEq, Eq)]
 pub struct KeyCreatorView {
-    /// [`KEY_SOURCES`], the chosen one selected.
+    /// [`key_sources`], the chosen one selected.
     pub sources: Vec<ChoiceView>,
     /// The form imports a file.
     pub import: bool,
@@ -247,7 +251,7 @@ impl KeyCreator {
         }
         match edit {
             NewKeyEdit::Source(index) => {
-                if index < KEY_SOURCES.len() && (index == 0 || self.imports_files) {
+                if index < key_sources().len() && (index == 0 || self.imports_files) {
                     self.import = index == 1;
                 }
             }
@@ -270,7 +274,7 @@ impl KeyCreator {
         let mut problems = Vec::new();
         if !self.import && (self.name_touched || all) && self.name.trim().is_empty() {
             problems.push(
-                "(name): expected a name for the new key | received: an empty one".to_owned(),
+                tr!("(name): expected a name for the new key | received: an empty one").to_owned(),
             );
         }
         if self.import && (self.path_touched || all) {
@@ -313,9 +317,9 @@ impl KeyCreator {
             // No dialog opened: the passphrase is typed again.
             Err(DaemonError::Refused(refusal)) if refusal.code == ErrorCode::WrongPassphrase => {
                 let text = if refusal.message.contains("received: none") {
-                    "Not created: the key file has a passphrase. Type it under Passphrase."
+                    tr!("Not created: the key file has a passphrase. Type it under Passphrase.")
                 } else {
-                    "Not created: the passphrase does not decrypt the key file. Type it again."
+                    tr!("Not created: the passphrase does not decrypt the key file. Type it again.")
                 };
                 Phase::Outcome { tone: Tone::Caution, text: text.to_owned() }
             }
@@ -331,9 +335,10 @@ impl KeyCreator {
         self.policy.hold(false);
         self.phase = Phase::Outcome {
             tone: Tone::Neutral,
-            text: "Withdrawn: the dialog closes and no key is made. If it was approved a moment \
-                   before, the key was made and the list shows it."
-                .to_owned(),
+            text: tr!(
+                "Withdrawn: the dialog closes and no key is made. If it was approved a moment before, the key was made and the list shows it."
+            )
+            .to_owned(),
         };
     }
 
@@ -344,33 +349,34 @@ impl KeyCreator {
         let problems = self.problems(false);
         let ready = self.problems(true).is_empty();
         let summary = match (self.import, self.name.trim()) {
-            (false, "") => "Name the key to create it.".to_owned(),
-            (false, name) => format!(
-                "Create asks the agent to generate an Ed25519 key named {name} and keep it in \
-                 the vault."
+            (false, "") => tr!("Name the key to create it.").to_owned(),
+            (false, name) => tr!(
+                "Create asks the agent to generate an Ed25519 key named {name} and keep it in the vault.",
+                name = name
             ),
             (true, _) if path_problem(self.path.trim()).is_some() => {
-                "Give the full path of a private key file.".to_owned()
+                tr!("Give the full path of a private key file.").to_owned()
             }
-            (true, "") => "Create sends the file and its passphrase to the agent, which decrypts \
-                           it and keeps it in the vault. It is named after the key's comment, \
-                           else the file."
-                .to_owned(),
-            (true, name) => format!(
-                "Create sends the file and its passphrase to the agent, which decrypts it and \
-                 keeps it in the vault, named {name}."
+            (true, "") => tr!(
+                "Create sends the file and its passphrase to the agent, which decrypts it and keeps it in the vault. It is named after the key's comment, else the file."
+            )
+            .to_owned(),
+            (true, name) => tr!(
+                "Create sends the file and its passphrase to the agent, which decrypts it and keeps it in the vault, named {name}.",
+                name = name
             ),
         };
         KeyCreatorView {
-            sources: KEY_SOURCES
+            sources: key_sources()
                 .iter()
                 .enumerate()
                 .map(|(index, label)| ChoiceView {
                     label: (*label).to_owned(),
                     explanation: if index == 1 && !self.imports_files {
-                        "This agent is older than the window and cannot import a key file \
-                         from here; restart it with the new version."
-                            .to_owned()
+                        tr!(
+                            "This agent is older than the window and cannot import a key file from here; restart it with the new version."
+                        )
+                        .to_owned()
                     } else {
                         String::new()
                     },
@@ -381,9 +387,9 @@ impl KeyCreator {
             import: self.import,
             name: self.name.clone(),
             name_placeholder: if self.import {
-                "The key's comment, else the file's name".to_owned()
+                tr!("The key's comment, else the file's name").to_owned()
             } else {
-                "Shown in the vault and the key list".to_owned()
+                tr!("Shown in the vault and the key list").to_owned()
             },
             path: self.path.clone(),
             path_placeholder: PATH_EXAMPLE.to_owned(),
@@ -410,29 +416,41 @@ impl KeyCreator {
 fn path_problem(path: &str) -> Option<String> {
     if path.is_empty() {
         return Some(
-            "(key file): expected the full path of a private key file | received: an empty one"
-                .to_owned(),
+            tr!(
+                "(key file): expected the full path of a private key file | received: an empty one"
+            )
+            .to_owned(),
         );
     }
     // A relative path would be read from wherever the window was started.
     (!Path::new(path).is_absolute()).then(|| {
-        format!("(key file): expected a full path, such as {PATH_EXAMPLE} | received: {path:?}")
+        tr!(
+            "(key file): expected a full path, such as {example} | received: {path}",
+            example = PATH_EXAMPLE,
+            path = format!("{path:?}")
+        )
     })
 }
 
 /// What the form says of the key made.
 fn created_view(created: &VaultSshKeyCreated) -> CreatedKeyView {
     let (served, served_tone) = match (&created.not_served, created.served) {
-        (_, true) => ("The agent serves it now.".to_owned(), Tone::Good),
-        (Some(why), false) => (format!("The agent does not serve it yet: {why}."), Tone::Caution),
-        (None, false) => ("The agent does not serve it yet.".to_owned(), Tone::Caution),
+        (_, true) => (tr!("The agent serves it now.").to_owned(), Tone::Good),
+        (Some(why), false) => {
+            (tr!("The agent does not serve it yet: {why}.", why = why), Tone::Caution)
+        }
+        (None, false) => (tr!("The agent does not serve it yet.").to_owned(), Tone::Caution),
     };
     let served = match &created.sync_problem {
-        Some(problem) => format!("{served} The sync after it did not go through: {problem}"),
+        Some(problem) => tr!(
+            "{served} The sync after it did not go through: {problem}",
+            served = served,
+            problem = problem
+        ),
         None => served,
     };
     CreatedKeyView {
-        title: format!("Created {}", created.item),
+        title: tr!("Created {item}", item = created.item),
         authorized_key: created.public_key.clone(),
         fingerprint: format!("{} · {}", created.algorithm, created.fingerprint),
         served,
@@ -455,11 +473,20 @@ pub const MAX_KEY_FILE_SIZE: u64 = 64 * 1024;
 pub fn read_key_file(path: &str) -> Result<SecretText, String> {
     use std::io::Read as _;
     let failed = |error: &dyn std::fmt::Display| {
-        format!("(key file {path}): expected a readable private key file | received: {error}")
+        tr!(
+            "(key file {path}): expected a readable private key file | received: {error}",
+            path = path,
+            error = error
+        )
     };
-    let not_a_file = || failed(&"a FIFO, socket, device or directory, not a regular file");
-    let too_large =
-        |size: u64| failed(&format!("{size} bytes, more than the {MAX_KEY_FILE_SIZE} byte limit"));
+    let not_a_file = || failed(&tr!("a FIFO, socket, device or directory, not a regular file"));
+    let too_large = |size: u64| {
+        failed(&tr!(
+            "{size} bytes, more than the {limit} byte limit",
+            size = size,
+            limit = MAX_KEY_FILE_SIZE
+        ))
+    };
     let metadata = std::fs::metadata(path).map_err(|error| failed(&error))?;
     if !metadata.is_file() {
         return Err(not_a_file());
@@ -472,8 +499,10 @@ pub fn read_key_file(path: &str) -> Result<SecretText, String> {
         use std::os::unix::fs::PermissionsExt;
         let mode = metadata.permissions().mode() & 0o7777;
         if mode & 0o077 != 0 {
-            return Err(failed(&format!(
-                "mode {mode:o}, readable by other users; `chmod 600 {path}` first"
+            return Err(failed(&tr!(
+                "mode {mode}, readable by other users; `chmod 600 {path}` first",
+                mode = format!("{mode:o}"),
+                path = path
             )));
         }
     }
@@ -492,7 +521,7 @@ pub fn read_key_file(path: &str) -> Result<SecretText, String> {
     }
     // An OpenSSH private key is ASCII; anything else is not one, and not worth sending.
     let text = std::str::from_utf8(&bytes)
-        .map_err(|_| failed(&"bytes that are not text, so not an OpenSSH private key"))?;
+        .map_err(|_| failed(&tr!("bytes that are not text, so not an OpenSSH private key")))?;
     Ok(SecretText::new(text.to_owned()))
 }
 

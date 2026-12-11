@@ -104,7 +104,7 @@ component StatusLine inherits HorizontalLayout {
             font-size: Theme.caption;
             overflow: elide;
             // Read as one sentence; the line under it is not announced again.
-            accessible-label: root.detail == "" ? root.text : "\{root.text}, \{root.detail}";
+            accessible-label: root.detail == "" ? root.text : @tr("{}, {}", root.text, root.detail);
         }
 
         if root.detail != "": Text {
@@ -146,7 +146,7 @@ component Sidebar inherits Rectangle {
 
         NavItem {
             icon: Icons.vault;
-            label: "Vault";
+            label: @tr("Vault");
             count: App.screen == Screen.unlocked ? "\{App.vault-item-count}" : "";
             hint: "Ctrl+1";
             selected: App.section == Section.vault;
@@ -157,7 +157,7 @@ component Sidebar inherits Rectangle {
 
         NavItem {
             icon: Icons.key;
-            label: "SSH keys";
+            label: @tr("SSH keys");
             count: App.agent-down ? "" : "\{App.keys.length}";
             hint: "Ctrl+2";
             selected: App.section == Section.keys;
@@ -168,7 +168,7 @@ component Sidebar inherits Rectangle {
 
         NavItem {
             icon: Icons.activity;
-            label: "Activity";
+            label: @tr("Activity");
             hint: "Ctrl+3";
             selected: App.section == Section.activity;
             clicked => {
@@ -185,7 +185,7 @@ component Sidebar inherits Rectangle {
             border-radius: 6px;
             background: problems-touch.has-hover ? Theme.caution-wash : transparent;
             accessible-role: button;
-            accessible-label: "Show what the agent reports as not working";
+            accessible-label: @tr("Show what the agent reports as not working");
 
             HorizontalLayout {
                 padding-left: 6px;
@@ -203,7 +203,7 @@ component Sidebar inherits Rectangle {
                 }
 
                 Text {
-                    text: App.problems.length == 1 ? "1 problem" : "\{App.problems.length} problems";
+                    text: @tr("{n} problem" | "{n} problems" % App.problems.length);
                     color: Theme.caution;
                     font-size: Theme.caption;
                     font-weight: 600;

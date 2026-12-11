@@ -6,3 +6,2852 @@ msgstr ""
 "MIME-Version: 1.0\n"
 "Content-Type: text/plain; charset=UTF-8\n"
 "Content-Transfer-Encoding: 8bit\n"
+
+#: crates/chaveiro-gui/src/activity.rs crates/chaveiro-gui/src/model.rs
+msgid "The agent answered with something else."
+msgstr ""
+
+#: crates/chaveiro-gui/src/activity.rs
+msgid "read the activity log"
+msgstr ""
+
+#: crates/chaveiro-gui/src/activity.rs
+msgid "Nothing has used your keys or vault since the agent started keeping this log."
+msgstr ""
+
+#: crates/chaveiro-gui/src/activity.rs
+msgid "Nothing was refused in what is loaded."
+msgstr ""
+
+#: crates/chaveiro-gui/src/activity.rs
+msgid "No refused record matches “{query}”. Search looks at keys, items, programs and hosts."
+msgstr ""
+
+#: crates/chaveiro-gui/src/activity.rs
+msgid "No record matches “{query}”. Search looks at keys, items, programs and hosts."
+msgstr ""
+
+#: crates/chaveiro-gui/src/activity.rs
+msgctxt "outcome"
+msgid "Allowed"
+msgstr ""
+
+#: crates/chaveiro-gui/src/activity.rs
+msgctxt "outcome"
+msgid "Refused"
+msgstr ""
+
+#: crates/chaveiro-gui/src/activity.rs
+msgctxt "outcome"
+msgid "Denied"
+msgstr ""
+
+#: crates/chaveiro-gui/src/activity.rs
+msgctxt "outcome"
+msgid "Failed"
+msgstr ""
+
+#: crates/chaveiro-gui/src/activity.rs
+msgctxt "outcome"
+msgid "Unknown"
+msgstr ""
+
+#: crates/chaveiro-gui/src/activity.rs
+msgctxt "activity detail"
+msgid "When"
+msgstr ""
+
+#: crates/chaveiro-gui/src/activity.rs
+msgctxt "activity detail"
+msgid "Result"
+msgstr ""
+
+#: crates/chaveiro-gui/src/activity.rs
+msgctxt "activity detail"
+msgid "Approval"
+msgstr ""
+
+#: crates/chaveiro-gui/src/activity.rs
+msgctxt "activity detail"
+msgid "Because"
+msgstr ""
+
+#: crates/chaveiro-gui/src/activity.rs
+msgctxt "activity detail"
+msgid "Reason"
+msgstr ""
+
+#: crates/chaveiro-gui/src/activity.rs
+msgctxt "activity detail"
+msgid "Account"
+msgstr ""
+
+#: crates/chaveiro-gui/src/activity.rs
+msgctxt "activity detail"
+msgid "Key"
+msgstr ""
+
+#: crates/chaveiro-gui/src/activity.rs
+msgctxt "activity detail"
+msgid "Item"
+msgstr ""
+
+#: crates/chaveiro-gui/src/activity.rs
+msgctxt "activity detail"
+msgid "Subject"
+msgstr ""
+
+#: crates/chaveiro-gui/src/activity.rs
+msgctxt "activity detail"
+msgid "Item id"
+msgstr ""
+
+#: crates/chaveiro-gui/src/activity.rs
+msgctxt "activity detail"
+msgid "Fingerprint"
+msgstr ""
+
+#: crates/chaveiro-gui/src/activity.rs
+msgctxt "activity detail"
+msgid "Field"
+msgstr ""
+
+#: crates/chaveiro-gui/src/activity.rs
+msgctxt "activity detail"
+msgid "Changes"
+msgstr ""
+
+#: crates/chaveiro-gui/src/activity.rs
+msgctxt "activity detail"
+msgid "For"
+msgstr ""
+
+#: crates/chaveiro-gui/src/activity.rs
+msgctxt "activity detail"
+msgid "Host"
+msgstr ""
+
+#: crates/chaveiro-gui/src/activity.rs
+msgctxt "activity detail"
+msgid "From"
+msgstr ""
+
+#: crates/chaveiro-gui/src/activity.rs
+msgctxt "activity detail"
+msgid "Program"
+msgstr ""
+
+#: crates/chaveiro-gui/src/activity.rs
+msgctxt "activity detail"
+msgid "Path"
+msgstr ""
+
+#: crates/chaveiro-gui/src/activity.rs
+msgctxt "activity detail"
+msgid "Started from"
+msgstr ""
+
+#: crates/chaveiro-gui/src/arguments.rs
+msgid "chaveiro-gui: the password manager window of chaveiro\n\nShows the vault's items and the SSH keys of the running chaveiro-agent. Passwords are\ntyped in the agent's own dialog, never in this window.\n\nUsage: chaveiro-gui [--fixture <dir>] [--scheme light|dark] [--tray [--hidden]]\n\nOptions:\n"
+msgstr ""
+
+#: crates/chaveiro-gui/src/arguments.rs
+msgid "  --fixture <dir>        Show canned data from a fixture directory instead of the agent;\n                         see crates/chaveiro-gui/fixtures\n"
+msgstr ""
+
+#: crates/chaveiro-gui/src/arguments.rs
+msgid "  --fixture <dir>        Not in this build: build with --features fixtures to show\n                         canned data from crates/chaveiro-gui/fixtures\n"
+msgstr ""
+
+#: crates/chaveiro-gui/src/arguments.rs
+msgid "  --scheme light|dark    Use this color scheme instead of the system's\n  --tray                 Put an icon in the tray; closing the window hides it there.\n                         The agent passes it to the window it starts\n  --hidden               Start hidden in the tray (with --tray)\n  -V, --version          Print the version\n  -h, --help             Print this help\n"
+msgstr ""
+
+#: crates/chaveiro-gui/src/custom_fields.rs
+msgid "Text"
+msgstr ""
+
+#: crates/chaveiro-gui/src/custom_fields.rs
+msgid "Hidden"
+msgstr ""
+
+#: crates/chaveiro-gui/src/custom_fields.rs
+msgid "Checkbox"
+msgstr ""
+
+#: crates/chaveiro-gui/src/custom_fields.rs
+msgid "Linked"
+msgstr ""
+
+#: crates/chaveiro-gui/src/custom_fields.rs
+msgid "Unknown kind"
+msgstr ""
+
+#: crates/chaveiro-gui/src/custom_fields.rs crates/chaveiro-gui/src/item_editor.rs crates/chaveiro-gui/src/login_editor.rs
+msgid "Unchanged"
+msgstr ""
+
+#: crates/chaveiro-gui/src/custom_fields.rs
+msgid "On"
+msgstr ""
+
+#: crates/chaveiro-gui/src/custom_fields.rs
+msgid "Off"
+msgstr ""
+
+#: crates/chaveiro-gui/src/custom_fields.rs
+msgid "(custom field {number}): expected a name | received: an empty one"
+msgstr ""
+
+#: crates/chaveiro-gui/src/custom_fields.rs
+msgid "(custom field {number}): expected a name of its own | received: {name}, already used"
+msgstr ""
+
+#: crates/chaveiro-gui/src/custom_fields.rs
+msgid "(custom field order): expected the fields after the save, each once: {expected} | received: {received}"
+msgstr ""
+
+#: crates/chaveiro-gui/src/custom_fields.rs
+msgid "(custom field {number}): expected a name one custom field has | received: {count} fields named {name}; change them in the web vault"
+msgstr ""
+
+#: crates/chaveiro-gui/src/custom_fields.rs
+msgid "(removed custom field {removed}): expected a name one custom field has | received: {count} fields named {name}; change them in the web vault"
+msgstr ""
+
+#: crates/chaveiro-gui/src/custom_fields.rs
+msgid "Linked field"
+msgstr ""
+
+#: crates/chaveiro-gui/src/custom_fields.rs
+msgid "Web vault only"
+msgstr ""
+
+#: crates/chaveiro-gui/src/custom_fields.rs
+msgid "Value"
+msgstr ""
+
+#: crates/chaveiro-gui/src/custom_fields.rs crates/chaveiro-gui/src/item_editor.rs crates/chaveiro-gui/src/login_editor.rs crates/chaveiro-gui/src/model.rs
+msgid "Not set"
+msgstr ""
+
+#: crates/chaveiro-gui/src/daemon.rs
+msgid "{error}; if the agent hangs, `chaveiro stop --force` ends it"
+msgstr ""
+
+#: crates/chaveiro-gui/src/fields.rs crates/chaveiro-gui/src/item_editor.rs crates/chaveiro-gui/ui/login.slint
+msgid "User name"
+msgstr ""
+
+#: crates/chaveiro-gui/src/fields.rs
+msgid "Password"
+msgstr ""
+
+#: crates/chaveiro-gui/src/fields.rs
+msgid "One-time code"
+msgstr ""
+
+#: crates/chaveiro-gui/src/fields.rs
+msgid "Website"
+msgstr ""
+
+#: crates/chaveiro-gui/src/fields.rs crates/chaveiro-gui/src/item_editor.rs crates/chaveiro-gui/ui/login.slint
+msgid "Notes"
+msgstr ""
+
+#: crates/chaveiro-gui/src/fields.rs
+msgid "Card number"
+msgstr ""
+
+#: crates/chaveiro-gui/src/fields.rs crates/chaveiro-gui/src/item_editor.rs
+msgid "Security code"
+msgstr ""
+
+#: crates/chaveiro-gui/src/fields.rs crates/chaveiro-gui/src/item_editor.rs
+msgid "Social security number"
+msgstr ""
+
+#: crates/chaveiro-gui/src/fields.rs crates/chaveiro-gui/src/item_editor.rs
+msgid "Passport number"
+msgstr ""
+
+#: crates/chaveiro-gui/src/fields.rs crates/chaveiro-gui/src/item_editor.rs
+msgid "Licence number"
+msgstr ""
+
+#: crates/chaveiro-gui/src/fields.rs
+msgid "Account number"
+msgstr ""
+
+#: crates/chaveiro-gui/src/fields.rs
+msgid "PIN"
+msgstr ""
+
+#: crates/chaveiro-gui/src/fields.rs crates/chaveiro-gui/ui/keys.slint
+msgid "Fingerprint"
+msgstr ""
+
+#: crates/chaveiro-gui/src/fields.rs crates/chaveiro-gui/ui/keys.slint
+msgid "Public key"
+msgstr ""
+
+#: crates/chaveiro-gui/src/fields.rs crates/chaveiro-gui/ui/vault.slint
+msgid "Login"
+msgstr ""
+
+#: crates/chaveiro-gui/src/fields.rs
+msgid "Note"
+msgstr ""
+
+#: crates/chaveiro-gui/src/fields.rs crates/chaveiro-gui/src/item_editor.rs crates/chaveiro-gui/ui/vault.slint
+msgid "Card"
+msgstr ""
+
+#: crates/chaveiro-gui/src/fields.rs crates/chaveiro-gui/ui/vault.slint
+msgid "Identity"
+msgstr ""
+
+#: crates/chaveiro-gui/src/fields.rs
+msgid "SSH key"
+msgstr ""
+
+#: crates/chaveiro-gui/src/fields.rs
+msgid "Bank account"
+msgstr ""
+
+#: crates/chaveiro-gui/src/fields.rs
+msgid "Driver's licence"
+msgstr ""
+
+#: crates/chaveiro-gui/src/fields.rs
+msgid "Passport"
+msgstr ""
+
+#: crates/chaveiro-gui/src/fields.rs
+msgid "Item"
+msgstr ""
+
+#: crates/chaveiro-gui/src/item_editor.rs crates/chaveiro-gui/src/login_editor.rs crates/chaveiro-gui/ui/login.slint
+msgid "Optional"
+msgstr ""
+
+#: crates/chaveiro-gui/src/item_editor.rs
+msgid "The note's text"
+msgstr ""
+
+#: crates/chaveiro-gui/src/item_editor.rs
+msgid "Digits only"
+msgstr ""
+
+#: crates/chaveiro-gui/src/item_editor.rs
+msgid "1 to 12"
+msgstr ""
+
+#: crates/chaveiro-gui/src/item_editor.rs
+msgid "Four digits, as 2031"
+msgstr ""
+
+#: crates/chaveiro-gui/src/item_editor.rs
+msgid "Cardholder name"
+msgstr ""
+
+#: crates/chaveiro-gui/src/item_editor.rs
+msgid "Brand"
+msgstr ""
+
+#: crates/chaveiro-gui/src/item_editor.rs
+msgid "Number"
+msgstr ""
+
+#: crates/chaveiro-gui/src/item_editor.rs
+msgid "Expiry month"
+msgstr ""
+
+#: crates/chaveiro-gui/src/item_editor.rs
+msgid "Expiry year"
+msgstr ""
+
+#: crates/chaveiro-gui/src/item_editor.rs
+msgctxt "honorific"
+msgid "Title"
+msgstr ""
+
+#: crates/chaveiro-gui/src/item_editor.rs
+msgid "First name"
+msgstr ""
+
+#: crates/chaveiro-gui/src/item_editor.rs
+msgid "Middle name"
+msgstr ""
+
+#: crates/chaveiro-gui/src/item_editor.rs
+msgid "Last name"
+msgstr ""
+
+#: crates/chaveiro-gui/src/item_editor.rs
+msgid "Company"
+msgstr ""
+
+#: crates/chaveiro-gui/src/item_editor.rs
+msgid "Email"
+msgstr ""
+
+#: crates/chaveiro-gui/src/item_editor.rs
+msgid "Phone"
+msgstr ""
+
+#: crates/chaveiro-gui/src/item_editor.rs
+msgid "Address line 1"
+msgstr ""
+
+#: crates/chaveiro-gui/src/item_editor.rs
+msgid "Address line 2"
+msgstr ""
+
+#: crates/chaveiro-gui/src/item_editor.rs
+msgid "Address line 3"
+msgstr ""
+
+#: crates/chaveiro-gui/src/item_editor.rs
+msgid "City or town"
+msgstr ""
+
+#: crates/chaveiro-gui/src/item_editor.rs
+msgid "State or province"
+msgstr ""
+
+#: crates/chaveiro-gui/src/item_editor.rs
+msgid "Postal code"
+msgstr ""
+
+#: crates/chaveiro-gui/src/item_editor.rs
+msgid "Country"
+msgstr ""
+
+#: crates/chaveiro-gui/src/item_editor.rs crates/chaveiro-gui/ui/form.slint crates/chaveiro-gui/ui/item.slint crates/chaveiro-gui/ui/login.slint
+msgid "Name"
+msgstr ""
+
+#: crates/chaveiro-gui/src/item_editor.rs
+msgid "Contact"
+msgstr ""
+
+#: crates/chaveiro-gui/src/item_editor.rs
+msgid "Address"
+msgstr ""
+
+#: crates/chaveiro-gui/src/item_editor.rs
+msgid "IDs"
+msgstr ""
+
+#: crates/chaveiro-gui/src/item_editor.rs
+msgctxt "card brand"
+msgid "Other"
+msgstr ""
+
+#: crates/chaveiro-gui/src/item_editor.rs
+msgid "Mr"
+msgstr ""
+
+#: crates/chaveiro-gui/src/item_editor.rs
+msgid "Mrs"
+msgstr ""
+
+#: crates/chaveiro-gui/src/item_editor.rs
+msgid "Ms"
+msgstr ""
+
+#: crates/chaveiro-gui/src/item_editor.rs
+msgid "Dr"
+msgstr ""
+
+#: crates/chaveiro-gui/src/item_editor.rs
+msgid "(name): expected a name for the secure note | received: an empty one"
+msgstr ""
+
+#: crates/chaveiro-gui/src/item_editor.rs
+msgid "(name): expected a name for the card | received: an empty one"
+msgstr ""
+
+#: crates/chaveiro-gui/src/item_editor.rs
+msgid "(name): expected a name for the identity | received: an empty one"
+msgstr ""
+
+#: crates/chaveiro-gui/src/item_editor.rs crates/chaveiro-gui/src/login_editor.rs
+msgid "Removed on save"
+msgstr ""
+
+#: crates/chaveiro-gui/src/item_editor.rs
+msgid "None"
+msgstr ""
+
+#: crates/chaveiro-gui/src/item_editor.rs crates/chaveiro-gui/src/login_editor.rs
+msgid "Save changes to: {changes}."
+msgstr ""
+
+#: crates/chaveiro-gui/src/item_editor.rs
+msgid "Save adds this secure note to the vault."
+msgstr ""
+
+#: crates/chaveiro-gui/src/item_editor.rs
+msgid "Save adds this card to the vault."
+msgstr ""
+
+#: crates/chaveiro-gui/src/item_editor.rs
+msgid "Save adds this identity to the vault."
+msgstr ""
+
+#: crates/chaveiro-gui/src/item_editor.rs crates/chaveiro-gui/src/login_editor.rs crates/chaveiro-gui/ui/policy.slint
+msgid "Nothing changed yet."
+msgstr ""
+
+#: crates/chaveiro-gui/src/item_editor.rs
+msgid "Give the secure note a name to save it."
+msgstr ""
+
+#: crates/chaveiro-gui/src/item_editor.rs
+msgid "Give the card a name to save it."
+msgstr ""
+
+#: crates/chaveiro-gui/src/item_editor.rs
+msgid "Give the identity a name to save it."
+msgstr ""
+
+#: crates/chaveiro-gui/src/item_editor.rs crates/chaveiro-gui/src/login_editor.rs crates/chaveiro-gui/src/words.rs
+msgid "Edit {item}"
+msgstr ""
+
+#: crates/chaveiro-gui/src/item_editor.rs
+msgid "New secure note"
+msgstr ""
+
+#: crates/chaveiro-gui/src/item_editor.rs
+msgid "New card"
+msgstr ""
+
+#: crates/chaveiro-gui/src/item_editor.rs
+msgid "New identity"
+msgstr ""
+
+#: crates/chaveiro-gui/src/item_editor.rs
+msgid "(card number): expected digits only | received: other characters"
+msgstr ""
+
+#: crates/chaveiro-gui/src/item_editor.rs
+msgid "(card number): expected a matching check digit | received: one that does not match; look for a typo"
+msgstr ""
+
+#: crates/chaveiro-gui/src/item_editor.rs
+msgid "(expiry month): expected 1 to 12 | received: {typed}"
+msgstr ""
+
+#: crates/chaveiro-gui/src/item_editor.rs
+msgid "(expiry year): expected four digits, as 2031 | received: {typed}"
+msgstr ""
+
+#: crates/chaveiro-gui/src/key_creator.rs
+msgid "Generate a new key"
+msgstr ""
+
+#: crates/chaveiro-gui/src/key_creator.rs
+msgid "Import a key file"
+msgstr ""
+
+#: crates/chaveiro-gui/src/key_creator.rs
+msgid "(name): expected a name for the new key | received: an empty one"
+msgstr ""
+
+#: crates/chaveiro-gui/src/key_creator.rs
+msgid "Not created: the key file has a passphrase. Type it under Passphrase."
+msgstr ""
+
+#: crates/chaveiro-gui/src/key_creator.rs
+msgid "Not created: the passphrase does not decrypt the key file. Type it again."
+msgstr ""
+
+#: crates/chaveiro-gui/src/key_creator.rs
+msgid "Withdrawn: the dialog closes and no key is made. If it was approved a moment before, the key was made and the list shows it."
+msgstr ""
+
+#: crates/chaveiro-gui/src/key_creator.rs
+msgid "Name the key to create it."
+msgstr ""
+
+#: crates/chaveiro-gui/src/key_creator.rs
+msgid "Create asks the agent to generate an Ed25519 key named {name} and keep it in the vault."
+msgstr ""
+
+#: crates/chaveiro-gui/src/key_creator.rs
+msgid "Give the full path of a private key file."
+msgstr ""
+
+#: crates/chaveiro-gui/src/key_creator.rs
+msgid "Create sends the file and its passphrase to the agent, which decrypts it and keeps it in the vault. It is named after the key's comment, else the file."
+msgstr ""
+
+#: crates/chaveiro-gui/src/key_creator.rs
+msgid "Create sends the file and its passphrase to the agent, which decrypts it and keeps it in the vault, named {name}."
+msgstr ""
+
+#: crates/chaveiro-gui/src/key_creator.rs
+msgid "This agent is older than the window and cannot import a key file from here; restart it with the new version."
+msgstr ""
+
+#: crates/chaveiro-gui/src/key_creator.rs
+msgid "The key's comment, else the file's name"
+msgstr ""
+
+#: crates/chaveiro-gui/src/key_creator.rs
+msgid "Shown in the vault and the key list"
+msgstr ""
+
+#: crates/chaveiro-gui/src/key_creator.rs
+msgid "(key file): expected the full path of a private key file | received: an empty one"
+msgstr ""
+
+#: crates/chaveiro-gui/src/key_creator.rs
+msgid "(key file): expected a full path, such as {example} | received: {path}"
+msgstr ""
+
+#: crates/chaveiro-gui/src/key_creator.rs
+msgid "The agent serves it now."
+msgstr ""
+
+#: crates/chaveiro-gui/src/key_creator.rs
+msgid "The agent does not serve it yet: {why}."
+msgstr ""
+
+#: crates/chaveiro-gui/src/key_creator.rs
+msgid "The agent does not serve it yet."
+msgstr ""
+
+#: crates/chaveiro-gui/src/key_creator.rs
+msgid "{served} The sync after it did not go through: {problem}"
+msgstr ""
+
+#: crates/chaveiro-gui/src/key_creator.rs
+msgid "Created {item}"
+msgstr ""
+
+#: crates/chaveiro-gui/src/key_creator.rs
+msgid "(key file {path}): expected a readable private key file | received: {error}"
+msgstr ""
+
+#: crates/chaveiro-gui/src/key_creator.rs
+msgid "a FIFO, socket, device or directory, not a regular file"
+msgstr ""
+
+#: crates/chaveiro-gui/src/key_creator.rs
+msgid "{size} bytes, more than the {limit} byte limit"
+msgstr ""
+
+#: crates/chaveiro-gui/src/key_creator.rs
+msgid "mode {mode}, readable by other users; `chmod 600 {path}` first"
+msgstr ""
+
+#: crates/chaveiro-gui/src/key_creator.rs
+msgid "bytes that are not text, so not an OpenSSH private key"
+msgstr ""
+
+#: crates/chaveiro-gui/src/login_editor.rs
+msgid "Avoid look-alikes"
+msgstr ""
+
+#: crates/chaveiro-gui/src/login_editor.rs
+msgid "(name): expected a name for the login | received: an empty one"
+msgstr ""
+
+#: crates/chaveiro-gui/src/login_editor.rs
+msgid "Save adds this login to the vault."
+msgstr ""
+
+#: crates/chaveiro-gui/src/login_editor.rs
+msgid "Give the login a name to save it."
+msgstr ""
+
+#: crates/chaveiro-gui/src/login_editor.rs
+msgid "Type or generate"
+msgstr ""
+
+#: crates/chaveiro-gui/src/login_editor.rs
+msgid "Base32 secret or otpauth:// URI"
+msgstr ""
+
+#: crates/chaveiro-gui/src/login_editor.rs crates/chaveiro-gui/ui/vault.slint
+msgid "New login"
+msgstr ""
+
+#: crates/chaveiro-gui/src/login_editor.rs
+msgid "(password rules): expected at least one of a–z, A–Z, 0–9, symbols | received: none"
+msgstr ""
+
+#: crates/chaveiro-gui/src/login_editor.rs
+msgid "{rest} and {last}"
+msgstr ""
+
+#: crates/chaveiro-gui/src/login_editor.rs
+msgctxt "changed field"
+msgid "name"
+msgstr ""
+
+#: crates/chaveiro-gui/src/login_editor.rs
+msgctxt "changed field"
+msgid "user name"
+msgstr ""
+
+#: crates/chaveiro-gui/src/login_editor.rs
+msgctxt "changed field"
+msgid "password"
+msgstr ""
+
+#: crates/chaveiro-gui/src/login_editor.rs
+msgctxt "changed field"
+msgid "websites"
+msgstr ""
+
+#: crates/chaveiro-gui/src/login_editor.rs
+msgctxt "changed field"
+msgid "one-time code"
+msgstr ""
+
+#: crates/chaveiro-gui/src/login_editor.rs
+msgctxt "changed field"
+msgid "notes"
+msgstr ""
+
+#: crates/chaveiro-gui/src/login_editor.rs
+msgctxt "changed field"
+msgid "favorite"
+msgstr ""
+
+#: crates/chaveiro-gui/src/login_editor.rs
+msgctxt "changed field"
+msgid "cardholder"
+msgstr ""
+
+#: crates/chaveiro-gui/src/login_editor.rs
+msgctxt "changed field"
+msgid "brand"
+msgstr ""
+
+#: crates/chaveiro-gui/src/login_editor.rs
+msgctxt "changed field"
+msgid "card number"
+msgstr ""
+
+#: crates/chaveiro-gui/src/login_editor.rs
+msgctxt "changed field"
+msgid "expiry month"
+msgstr ""
+
+#: crates/chaveiro-gui/src/login_editor.rs
+msgctxt "changed field"
+msgid "expiry year"
+msgstr ""
+
+#: crates/chaveiro-gui/src/login_editor.rs
+msgctxt "changed field"
+msgid "security code"
+msgstr ""
+
+#: crates/chaveiro-gui/src/login_editor.rs
+msgctxt "changed field"
+msgid "title"
+msgstr ""
+
+#: crates/chaveiro-gui/src/login_editor.rs
+msgctxt "changed field"
+msgid "first name"
+msgstr ""
+
+#: crates/chaveiro-gui/src/login_editor.rs
+msgctxt "changed field"
+msgid "middle name"
+msgstr ""
+
+#: crates/chaveiro-gui/src/login_editor.rs
+msgctxt "changed field"
+msgid "last name"
+msgstr ""
+
+#: crates/chaveiro-gui/src/login_editor.rs
+msgctxt "changed field"
+msgid "company"
+msgstr ""
+
+#: crates/chaveiro-gui/src/login_editor.rs
+msgctxt "changed field"
+msgid "email"
+msgstr ""
+
+#: crates/chaveiro-gui/src/login_editor.rs
+msgctxt "changed field"
+msgid "phone"
+msgstr ""
+
+#: crates/chaveiro-gui/src/login_editor.rs
+msgctxt "changed field"
+msgid "social security number"
+msgstr ""
+
+#: crates/chaveiro-gui/src/login_editor.rs
+msgctxt "changed field"
+msgid "passport number"
+msgstr ""
+
+#: crates/chaveiro-gui/src/login_editor.rs
+msgctxt "changed field"
+msgid "license number"
+msgstr ""
+
+#: crates/chaveiro-gui/src/login_editor.rs
+msgctxt "changed field"
+msgid "address line 1"
+msgstr ""
+
+#: crates/chaveiro-gui/src/login_editor.rs
+msgctxt "changed field"
+msgid "address line 2"
+msgstr ""
+
+#: crates/chaveiro-gui/src/login_editor.rs
+msgctxt "changed field"
+msgid "address line 3"
+msgstr ""
+
+#: crates/chaveiro-gui/src/login_editor.rs
+msgctxt "changed field"
+msgid "city"
+msgstr ""
+
+#: crates/chaveiro-gui/src/login_editor.rs
+msgctxt "changed field"
+msgid "state"
+msgstr ""
+
+#: crates/chaveiro-gui/src/login_editor.rs
+msgctxt "changed field"
+msgid "postal code"
+msgstr ""
+
+#: crates/chaveiro-gui/src/login_editor.rs
+msgctxt "changed field"
+msgid "country"
+msgstr ""
+
+#: crates/chaveiro-gui/src/login_editor.rs
+msgctxt "changed field"
+msgid "custom field order"
+msgstr ""
+
+#: crates/chaveiro-gui/src/model.rs
+msgid "This agent is older than the window and cannot change the vault. Restart it with the new version to create and edit logins here."
+msgstr ""
+
+#: crates/chaveiro-gui/src/model.rs
+msgid "Only logins can be changed here; change other kinds in the web vault."
+msgstr ""
+
+#: crates/chaveiro-gui/src/model.rs
+msgid "Only logins, secure notes, cards and identities can be changed here; change other kinds in the web vault."
+msgstr ""
+
+#: crates/chaveiro-gui/src/model.rs
+msgid "This item is in the trash: restore it to change it."
+msgstr ""
+
+#: crates/chaveiro-gui/src/model.rs
+msgid "This item could not be read; change it in the web vault."
+msgstr ""
+
+#: crates/chaveiro-gui/src/model.rs
+msgid "list the items"
+msgstr ""
+
+#: crates/chaveiro-gui/src/model.rs
+msgid "{name} was already locked."
+msgstr ""
+
+#: crates/chaveiro-gui/src/model.rs
+msgid "Locked {name}."
+msgstr ""
+
+#: crates/chaveiro-gui/src/model.rs
+msgid "Every key was already locked."
+msgstr ""
+
+#: crates/chaveiro-gui/src/model.rs
+msgid "Locked {count} key."
+msgid_plural "Locked {count} keys."
+msgstr[0] ""
+msgstr[1] ""
+
+#: crates/chaveiro-gui/src/model.rs
+msgid "lock"
+msgstr ""
+
+#: crates/chaveiro-gui/src/model.rs
+msgid "Quick unlock is on. It turns off in {left}; turn it on again then."
+msgstr ""
+
+#: crates/chaveiro-gui/src/model.rs
+msgid "Quick unlock is on."
+msgstr ""
+
+#: crates/chaveiro-gui/src/model.rs
+msgid "Quick unlock is off."
+msgstr ""
+
+#: crates/chaveiro-gui/src/model.rs
+msgid "turn quick unlock on"
+msgstr ""
+
+#: crates/chaveiro-gui/src/model.rs
+msgid "turn quick unlock off"
+msgstr ""
+
+#: crates/chaveiro-gui/src/model.rs
+msgid "Quick unlock: on"
+msgstr ""
+
+#: crates/chaveiro-gui/src/model.rs
+msgid "Quick unlock: off"
+msgstr ""
+
+#: crates/chaveiro-gui/src/model.rs
+msgid "{name} was already unlocked."
+msgstr ""
+
+#: crates/chaveiro-gui/src/model.rs
+msgid "Unlocked {name} for {left}."
+msgstr ""
+
+#: crates/chaveiro-gui/src/model.rs
+msgid "Unlocked {name}."
+msgstr ""
+
+#: crates/chaveiro-gui/src/model.rs
+msgid "unlock {name}"
+msgstr ""
+
+#: crates/chaveiro-gui/src/model.rs
+msgid "The policy of {served} already said that."
+msgstr ""
+
+#: crates/chaveiro-gui/src/model.rs
+msgid "Saved the policy of {served}."
+msgstr ""
+
+#: crates/chaveiro-gui/src/model.rs
+msgid "Not saved: the dialog was not approved. The configuration is unchanged."
+msgstr ""
+
+#: crates/chaveiro-gui/src/model.rs
+msgid "This agent is too old to edit policies; update it."
+msgstr ""
+
+#: crates/chaveiro-gui/src/model.rs
+msgid "save the policy of {name}"
+msgstr ""
+
+#: crates/chaveiro-gui/src/model.rs
+msgid "This agent is older than the window and cannot create SSH keys. Restart it with the new version to create or import one here."
+msgstr ""
+
+#: crates/chaveiro-gui/src/model.rs
+msgid "Unlock the vault to create or import an SSH key."
+msgstr ""
+
+#: crates/chaveiro-gui/src/model.rs
+msgid "New keys go to the vault, and the agent has none configured."
+msgstr ""
+
+#: crates/chaveiro-gui/src/model.rs
+msgid "Created {name}."
+msgstr ""
+
+#: crates/chaveiro-gui/src/model.rs
+msgid "the agent answered with something else"
+msgstr ""
+
+#: crates/chaveiro-gui/src/model.rs
+msgid "generate a password"
+msgstr ""
+
+#: crates/chaveiro-gui/src/model.rs
+msgid "The agent will not change this item here: {reason}"
+msgstr ""
+
+#: crates/chaveiro-gui/src/model.rs
+msgid "The agent will not move this item to the trash here: {reason}"
+msgstr ""
+
+#: crates/chaveiro-gui/src/model.rs
+msgid "The agent will not change or trash this item here: {reason}"
+msgstr ""
+
+#: crates/chaveiro-gui/src/model.rs
+msgid "Withdrawn: the dialog closes and nothing is saved. If it was approved a moment before, the change went through and the list shows it."
+msgstr ""
+
+#: crates/chaveiro-gui/src/model.rs
+msgid "Withdrawn: nothing restored."
+msgstr ""
+
+#: crates/chaveiro-gui/src/model.rs
+msgid "Withdrawn: nothing moved to the trash."
+msgstr ""
+
+#: crates/chaveiro-gui/src/model.rs
+msgid "list the trash"
+msgstr ""
+
+#: crates/chaveiro-gui/src/model.rs
+msgid "The server took the change to {name}, but this device shows it only after the next sync: {problem}"
+msgstr ""
+
+#: crates/chaveiro-gui/src/model.rs
+msgid "Moved {name} to the trash; Trash in the list's filter can restore it."
+msgstr ""
+
+#: crates/chaveiro-gui/src/model.rs
+msgid "Moved {name} to the trash; the web vault can restore it."
+msgstr ""
+
+#: crates/chaveiro-gui/src/model.rs
+msgid "Restored {name}."
+msgstr ""
+
+#: crates/chaveiro-gui/src/model.rs
+msgid "Saved {name}."
+msgstr ""
+
+#: crates/chaveiro-gui/src/model.rs
+msgid "the item"
+msgstr ""
+
+#: crates/chaveiro-gui/src/model.rs
+msgid "Type the master password in the chaveiro dialog to restore {name}…"
+msgstr ""
+
+#: crates/chaveiro-gui/src/model.rs
+msgid "Type the master password in the chaveiro dialog to move {name} to the trash…"
+msgstr ""
+
+#: crates/chaveiro-gui/src/model.rs
+msgid "Approve in the chaveiro dialog to restore {name}…"
+msgstr ""
+
+#: crates/chaveiro-gui/src/model.rs
+msgid "Approve in the chaveiro dialog to move {name} to the trash…"
+msgstr ""
+
+#: crates/chaveiro-gui/src/model.rs
+msgid "Type the master password in the chaveiro dialog to save…"
+msgstr ""
+
+#: crates/chaveiro-gui/src/model.rs
+msgid "Approve in the chaveiro dialog to save…"
+msgstr ""
+
+#: crates/chaveiro-gui/src/model.rs
+msgid "log in"
+msgstr ""
+
+#: crates/chaveiro-gui/src/model.rs
+msgid "unlock"
+msgstr ""
+
+#: crates/chaveiro-gui/src/model.rs
+msgid "sync"
+msgstr ""
+
+#: crates/chaveiro-gui/src/model.rs
+msgid "Synced."
+msgstr ""
+
+#: crates/chaveiro-gui/src/model.rs
+msgid "The agent knows no email for this vault. Type the account's email."
+msgstr ""
+
+#: crates/chaveiro-gui/src/model.rs
+msgid "value"
+msgstr ""
+
+#: crates/chaveiro-gui/src/model.rs
+msgid "Not set on this item."
+msgstr ""
+
+#: crates/chaveiro-gui/src/model.rs
+msgid "show it"
+msgstr ""
+
+#: crates/chaveiro-gui/src/model.rs
+msgid "read it"
+msgstr ""
+
+#: crates/chaveiro-gui/src/model.rs
+msgid "Copied {label}"
+msgstr ""
+
+#: crates/chaveiro-gui/src/model.rs
+msgid "Could not copy: {message}"
+msgstr ""
+
+#: crates/chaveiro-gui/src/model.rs
+msgid "Type the account's email first."
+msgstr ""
+
+#: crates/chaveiro-gui/src/model.rs
+msgid "No {label} on this item"
+msgstr ""
+
+#: crates/chaveiro-gui/src/model.rs
+msgid "fingerprint"
+msgstr ""
+
+#: crates/chaveiro-gui/src/model.rs
+msgid "public key"
+msgstr ""
+
+#: crates/chaveiro-gui/src/model.rs
+msgid "authorized_keys line"
+msgstr ""
+
+#: crates/chaveiro-gui/src/model.rs
+msgid "Clipboard cleared"
+msgstr ""
+
+#: crates/chaveiro-gui/src/model.rs
+msgid "Could not clear the clipboard: {message}"
+msgstr ""
+
+#: crates/chaveiro-gui/src/model.rs
+msgid "Cleared the clipboard but could not confirm it: {message}"
+msgstr ""
+
+#: crates/chaveiro-gui/src/model.rs
+msgid "The agent is not running"
+msgstr ""
+
+#: crates/chaveiro-gui/src/model.rs
+msgid "Start chaveiro-agent, or run “chaveiro autostart enable” to start it at every login. This window finds it by itself.\nLooked for it at {endpoint}."
+msgstr ""
+
+#: crates/chaveiro-gui/src/model.rs
+msgid "The agent does not answer"
+msgstr ""
+
+#: crates/chaveiro-gui/src/model.rs
+msgid "It is running, and has been silent for a while. If it stays that way, end it from a terminal and start it again:\nchaveiro stop --force"
+msgstr ""
+
+#: crates/chaveiro-gui/src/model.rs
+msgid "Waiting for its answer"
+msgstr ""
+
+#: crates/chaveiro-gui/src/model.rs
+msgid "{error}\nThis window keeps trying."
+msgstr ""
+
+#: crates/chaveiro-gui/src/model.rs
+msgid "Agent not answering"
+msgstr ""
+
+#: crates/chaveiro-gui/src/model.rs
+msgid "Agent not running"
+msgstr ""
+
+#: crates/chaveiro-gui/src/model.rs
+msgid "Agent {version} running"
+msgstr ""
+
+#: crates/chaveiro-gui/src/model.rs
+msgid "Looking for the agent"
+msgstr ""
+
+#: crates/chaveiro-gui/src/model.rs
+msgid "No vault configured"
+msgstr ""
+
+#: crates/chaveiro-gui/src/model.rs
+msgid "The agent cannot show its dialog, so requests that need an approval are refused."
+msgstr ""
+
+#: crates/chaveiro-gui/src/model.rs
+msgid "The server wants a new login before it syncs again."
+msgstr ""
+
+#: crates/chaveiro-gui/src/model.rs
+msgid "Add a [vault] section with the server's address to {config_file}, then restart the agent."
+msgstr ""
+
+#: crates/chaveiro-gui/src/model.rs
+msgid "Log in to your vault"
+msgstr ""
+
+#: crates/chaveiro-gui/src/model.rs
+msgid "The agent asks for the master password in its own dialog; this window never sees it."
+msgstr ""
+
+#: crates/chaveiro-gui/src/model.rs
+msgid "{reason}. The agent asks for the master password in its own dialog."
+msgstr ""
+
+#: crates/chaveiro-gui/src/model.rs
+msgid "{reason}. The agent reads the file again when it changes."
+msgstr ""
+
+#: crates/chaveiro-gui/src/model.rs
+msgid "The agent cannot read the file."
+msgstr ""
+
+#: crates/chaveiro-gui/src/model.rs
+msgid "The vault is locked"
+msgstr ""
+
+#: crates/chaveiro-gui/src/model.rs
+msgid "The agent asks for Windows Hello in its own dialog, or for the master password; this window never sees it."
+msgstr ""
+
+#: crates/chaveiro-gui/src/model.rs
+msgid "Confirm with Windows Hello in the chaveiro dialog."
+msgstr ""
+
+#: crates/chaveiro-gui/src/model.rs
+msgid "Type the master password in the chaveiro dialog."
+msgstr ""
+
+#: crates/chaveiro-gui/src/model.rs
+msgid "Syncing with the server…"
+msgstr ""
+
+#: crates/chaveiro-gui/src/model.rs
+msgid "Locking…"
+msgstr ""
+
+#: crates/chaveiro-gui/src/model.rs
+msgid "Type the master password in the chaveiro dialog, then confirm with Windows Hello."
+msgstr ""
+
+#: crates/chaveiro-gui/src/model.rs
+msgid "Turning quick unlock off…"
+msgstr ""
+
+#: crates/chaveiro-gui/src/model.rs
+msgid "Reading the trash…"
+msgstr ""
+
+#: crates/chaveiro-gui/src/model.rs
+msgid "The trash is empty."
+msgstr ""
+
+#: crates/chaveiro-gui/src/model.rs
+msgid "Nothing in the trash matches “{query}”."
+msgstr ""
+
+#: crates/chaveiro-gui/src/model.rs
+msgid "The vault has no items. New login (Ctrl+N) adds one."
+msgstr ""
+
+#: crates/chaveiro-gui/src/model.rs
+msgid "The vault has no items. Add some in the web vault; they show up after the next sync."
+msgstr ""
+
+#: crates/chaveiro-gui/src/model.rs
+msgid "No item matches “{query}”. Search looks at names, user names and websites."
+msgstr ""
+
+#: crates/chaveiro-gui/src/model.rs
+msgid "No item in {folder} matches “{query}”. Search looks at names, user names and websites."
+msgstr ""
+
+#: crates/chaveiro-gui/src/model.rs
+msgid "No item outside the folders matches “{query}”. Search looks at names, user names and websites."
+msgstr ""
+
+#: crates/chaveiro-gui/src/model.rs
+msgid "All items"
+msgstr ""
+
+#: crates/chaveiro-gui/src/model.rs
+msgid "No folder"
+msgstr ""
+
+#: crates/chaveiro-gui/src/model.rs crates/chaveiro-gui/ui/vault.slint
+msgid "Trash"
+msgstr ""
+
+#: crates/chaveiro-gui/src/model.rs
+msgid "Loading…"
+msgstr ""
+
+#: crates/chaveiro-gui/src/model.rs
+msgid "Type the master password in the chaveiro dialog…"
+msgstr ""
+
+#: crates/chaveiro-gui/src/model.rs
+msgid "Waiting for approval in the chaveiro dialog…"
+msgstr ""
+
+#: crates/chaveiro-gui/src/model.rs
+msgid "Answer the chaveiro dialog to unlock {name}."
+msgstr ""
+
+#: crates/chaveiro-gui/src/model.rs
+msgid "Answer the chaveiro dialog to create the key."
+msgstr ""
+
+#: crates/chaveiro-gui/src/model.rs
+msgid "Answer the chaveiro dialog to save the policy of {name}."
+msgstr ""
+
+#: crates/chaveiro-gui/src/model.rs crates/chaveiro-gui/ui/tray.slint
+msgid "Connecting to the agent"
+msgstr ""
+
+#: crates/chaveiro-gui/src/model.rs
+msgid "Vault unlocked"
+msgstr ""
+
+#: crates/chaveiro-gui/src/model.rs
+msgid "Vault locked"
+msgstr ""
+
+#: crates/chaveiro-gui/src/model.rs
+msgid "Vault unavailable"
+msgstr ""
+
+#: crates/chaveiro-gui/src/model.rs
+msgid "Vault logged out"
+msgstr ""
+
+#: crates/chaveiro-gui/src/model.rs
+msgid "no key unlocked"
+msgstr ""
+
+#: crates/chaveiro-gui/src/model.rs
+msgid "{count} key unlocked"
+msgid_plural "{count} keys unlocked"
+msgstr[0] ""
+msgstr[1] ""
+
+#: crates/chaveiro-gui/src/model.rs
+msgid "No vault or keys"
+msgstr ""
+
+#: crates/chaveiro-gui/src/model.rs
+msgid "Copied {label} · clears in {seconds} s"
+msgstr ""
+
+#: crates/chaveiro-gui/src/model.rs
+msgid "reload failed"
+msgstr ""
+
+#: crates/chaveiro-gui/src/model.rs
+msgid "sync failed"
+msgstr ""
+
+#: crates/chaveiro-gui/src/model.rs
+msgid "(name could not be read)"
+msgstr ""
+
+#: crates/chaveiro-gui/src/model.rs
+msgid "Checking again every few seconds"
+msgstr ""
+
+#: crates/chaveiro-gui/src/model.rs
+msgid "Not loaded"
+msgstr ""
+
+#: crates/chaveiro-gui/src/offers.rs
+msgid "The database is unavailable"
+msgstr ""
+
+#: crates/chaveiro-gui/src/offers.rs
+msgid "The vault is unavailable"
+msgstr ""
+
+#: crates/chaveiro-gui/src/offers.rs
+msgid "The database has no items. This window only reads it."
+msgstr ""
+
+#: crates/chaveiro-gui/src/offers.rs
+msgid "The vault has no items. This window only reads it."
+msgstr ""
+
+#: crates/chaveiro-gui/src/offers.rs
+msgid "KeePass database"
+msgstr ""
+
+#: crates/chaveiro-gui/src/offers.rs
+msgid "KeePass database {server}"
+msgstr ""
+
+#: crates/chaveiro-gui/src/policy_editor.rs
+msgid "expected a new origin | received: {text}, already listed"
+msgstr ""
+
+#: crates/chaveiro-gui/src/policy_editor.rs
+msgid "expected an origin the vault item allows | received: {text}"
+msgstr ""
+
+#: crates/chaveiro-gui/src/policy_editor.rs
+msgid "({setting}): expected at most what the vault item allows, {allowed} | received: {received}"
+msgstr ""
+
+#: crates/chaveiro-gui/src/policy_editor.rs
+msgid "Custom"
+msgstr ""
+
+#: crates/chaveiro-gui/src/policy_editor.rs
+msgid "Only in the dialog, never a terminal"
+msgstr ""
+
+#: crates/chaveiro-gui/src/policy_editor.rs
+msgid "Offer “allow this process” for a burst of uses"
+msgstr ""
+
+#: crates/chaveiro-gui/src/policy_editor.rs crates/chaveiro-gui/src/words.rs
+msgid "No approval"
+msgstr ""
+
+#: crates/chaveiro-gui/src/policy_editor.rs
+msgid "Confirm"
+msgstr ""
+
+#: crates/chaveiro-gui/src/policy_editor.rs
+msgid "Passphrase"
+msgstr ""
+
+#: crates/chaveiro-gui/src/policy_editor.rs
+msgid "Master password"
+msgstr ""
+
+#: crates/chaveiro-gui/src/policy_editor.rs
+msgid "Any allowed program signs without a dialog."
+msgstr ""
+
+#: crates/chaveiro-gui/src/policy_editor.rs
+msgid "A click in the dialog, then kept for a while."
+msgstr ""
+
+#: crates/chaveiro-gui/src/policy_editor.rs
+msgid "The key's passphrase on every use; nothing is kept."
+msgstr ""
+
+#: crates/chaveiro-gui/src/policy_editor.rs
+msgid "The vault's master password on every use; nothing is kept."
+msgstr ""
+
+#: crates/chaveiro-gui/src/policy_editor.rs
+msgid "no approval"
+msgstr ""
+
+#: crates/chaveiro-gui/src/policy_editor.rs
+msgid "one click per use"
+msgstr ""
+
+#: crates/chaveiro-gui/src/policy_editor.rs
+msgid "passphrase every use"
+msgstr ""
+
+#: crates/chaveiro-gui/src/policy_editor.rs
+msgid "master password every use"
+msgstr ""
+
+#: crates/chaveiro-gui/src/policy_editor.rs
+msgctxt "retention"
+msgid "Never"
+msgstr ""
+
+#: crates/chaveiro-gui/src/policy_editor.rs
+msgctxt "retention"
+msgid "Session"
+msgstr ""
+
+#: crates/chaveiro-gui/src/policy_editor.rs
+msgid "15 min"
+msgstr ""
+
+#: crates/chaveiro-gui/src/policy_editor.rs
+msgid "1 hour"
+msgstr ""
+
+#: crates/chaveiro-gui/src/policy_editor.rs
+msgid "8 hours"
+msgstr ""
+
+#: crates/chaveiro-gui/src/policy_editor.rs
+msgid "Screen lock"
+msgstr ""
+
+#: crates/chaveiro-gui/src/policy_editor.rs
+msgid "Suspend"
+msgstr ""
+
+#: crates/chaveiro-gui/src/policy_editor.rs
+msgctxt "relock event"
+msgid "Log out"
+msgstr ""
+
+#: crates/chaveiro-gui/src/policy_editor.rs
+msgid "Approval: {from} → {to}"
+msgstr ""
+
+#: crates/chaveiro-gui/src/policy_editor.rs
+msgid "Kept for: {from} → {to}"
+msgstr ""
+
+#: crates/chaveiro-gui/src/policy_editor.rs
+msgid "At most: {from} → {to}"
+msgstr ""
+
+#: crates/chaveiro-gui/src/policy_editor.rs
+msgid "Locks on: {from} → {to}"
+msgstr ""
+
+#: crates/chaveiro-gui/src/policy_editor.rs
+msgid "Answers: {from} → {to}"
+msgstr ""
+
+#: crates/chaveiro-gui/src/policy_editor.rs
+msgid "Dialog: {from} → {to}"
+msgstr ""
+
+#: crates/chaveiro-gui/src/policy_editor.rs
+msgid "Burst: {from} → {to}"
+msgstr ""
+
+#: crates/chaveiro-gui/src/policy_editor.rs
+msgid "nothing kept unlocked"
+msgstr ""
+
+#: crates/chaveiro-gui/src/policy_editor.rs
+msgid "kept for the session"
+msgstr ""
+
+#: crates/chaveiro-gui/src/policy_editor.rs
+msgid "kept {duration}"
+msgstr ""
+
+#: crates/chaveiro-gui/src/policy_editor.rs
+msgid "The vault item allows at most: {gate}, {kept}, from {origins}. Looser choices are off."
+msgstr ""
+
+#: crates/chaveiro-gui/src/words.rs
+msgid "{seconds}s"
+msgstr ""
+
+#: crates/chaveiro-gui/src/words.rs
+msgid "{minutes}m"
+msgstr ""
+
+#: crates/chaveiro-gui/src/words.rs
+msgid "{hours}h"
+msgstr ""
+
+#: crates/chaveiro-gui/src/words.rs
+msgid "{hours}h {minutes}m"
+msgstr ""
+
+#: crates/chaveiro-gui/src/words.rs
+msgid "{days}d"
+msgstr ""
+
+#: crates/chaveiro-gui/src/words.rs
+msgid "{days}d {hours}h"
+msgstr ""
+
+#: crates/chaveiro-gui/src/words.rs
+msgid "synced just now"
+msgstr ""
+
+#: crates/chaveiro-gui/src/words.rs
+msgid "synced {age} ago"
+msgstr ""
+
+#: crates/chaveiro-gui/src/words.rs
+msgid "No passphrase"
+msgstr ""
+
+#: crates/chaveiro-gui/src/words.rs
+msgid "Locked"
+msgstr ""
+
+#: crates/chaveiro-gui/src/words.rs
+msgid "Unlocked · {left} left"
+msgstr ""
+
+#: crates/chaveiro-gui/src/words.rs
+msgid "Unlocked"
+msgstr ""
+
+#: crates/chaveiro-gui/src/words.rs
+msgid "One click per use"
+msgstr ""
+
+#: crates/chaveiro-gui/src/words.rs
+msgid "Passphrase every use"
+msgstr ""
+
+#: crates/chaveiro-gui/src/words.rs
+msgid "Master password every use"
+msgstr ""
+
+#: crates/chaveiro-gui/src/words.rs
+msgid "never kept unlocked"
+msgstr ""
+
+#: crates/chaveiro-gui/src/words.rs
+msgid "kept unlocked until logout"
+msgstr ""
+
+#: crates/chaveiro-gui/src/words.rs
+msgid "kept unlocked {duration}"
+msgstr ""
+
+#: crates/chaveiro-gui/src/words.rs
+msgid "{algorithm} · key file"
+msgstr ""
+
+#: crates/chaveiro-gui/src/words.rs
+msgid "{algorithm} · vault"
+msgstr ""
+
+#: crates/chaveiro-gui/src/words.rs
+msgid "{policy} · locks on {events}"
+msgstr ""
+
+#: crates/chaveiro-gui/src/words.rs
+msgid "nowhere"
+msgstr ""
+
+#: crates/chaveiro-gui/src/words.rs
+msgid "it cannot be read"
+msgstr ""
+
+#: crates/chaveiro-gui/src/words.rs
+msgid "Certificate not offered: {why}"
+msgstr ""
+
+#: crates/chaveiro-gui/src/words.rs
+msgid "any user"
+msgstr ""
+
+#: crates/chaveiro-gui/src/words.rs
+msgid "no expiry"
+msgstr ""
+
+#: crates/chaveiro-gui/src/words.rs
+msgid "expires in {left}"
+msgstr ""
+
+#: crates/chaveiro-gui/src/words.rs
+msgid "expired {ago} ago, not offered"
+msgstr ""
+
+#: crates/chaveiro-gui/src/words.rs
+msgid "valid in {wait}, not offered yet"
+msgstr ""
+
+#: crates/chaveiro-gui/src/words.rs
+msgid "not offered"
+msgstr ""
+
+#: crates/chaveiro-gui/src/words.rs
+msgid "Certificate · {who} · {when}"
+msgstr ""
+
+#: crates/chaveiro-gui/src/words.rs
+msgid "Quick unlock cannot be turned on here: {reason}."
+msgstr ""
+
+#: crates/chaveiro-gui/src/words.rs
+msgid "Unlock the vault to turn quick unlock on."
+msgstr ""
+
+#: crates/chaveiro-gui/src/words.rs
+msgid "A click turns quick unlock on: the vault then unlocks with Windows Hello. The agent's dialog asks for the master password first."
+msgstr ""
+
+#: crates/chaveiro-gui/src/words.rs
+msgid "Windows Hello cannot run here: {reason}. A click turns quick unlock off."
+msgstr ""
+
+#: crates/chaveiro-gui/src/words.rs
+msgid "Windows Hello will not unlock the vault: {reason}. The next unlock takes the master password. A click turns quick unlock off."
+msgstr ""
+
+#: crates/chaveiro-gui/src/words.rs
+msgid "The agent restarted: the master password unlocks the vault once, then Windows Hello does. A click turns quick unlock off."
+msgstr ""
+
+#: crates/chaveiro-gui/src/words.rs
+msgid "The vault unlocks with Windows Hello until quick unlock turns off in {left}. A click turns quick unlock off."
+msgstr ""
+
+#: crates/chaveiro-gui/src/words.rs
+msgid "The vault unlocks with Windows Hello. A click turns quick unlock off."
+msgstr ""
+
+#: crates/chaveiro-gui/src/words.rs
+msgid "Could not {doing}: the agent is not running."
+msgstr ""
+
+#: crates/chaveiro-gui/src/words.rs
+msgid "Did not {doing}: {why}."
+msgstr ""
+
+#: crates/chaveiro-gui/src/words.rs
+msgid "{message}\nNothing was sent to the server. If your account uses these settings because you set them in the web vault, run `chaveiro vault login --accept-kdf-change`."
+msgstr ""
+
+#: crates/chaveiro-gui/src/words.rs
+msgid "Could not {doing}: the agent is older than this window. Restart it: `chaveiro stop`, then start `chaveiro-agent`."
+msgstr ""
+
+#: crates/chaveiro-gui/src/words.rs
+msgid "Could not {doing}: {message}"
+msgstr ""
+
+#: crates/chaveiro-gui/src/words.rs
+msgid "the dialog timed out"
+msgstr ""
+
+#: crates/chaveiro-gui/src/words.rs
+msgid "the password was wrong too many times"
+msgstr ""
+
+#: crates/chaveiro-gui/src/words.rs
+msgid "the agent could not show its dialog"
+msgstr ""
+
+#: crates/chaveiro-gui/src/words.rs
+msgid "the request was cancelled"
+msgstr ""
+
+#: crates/chaveiro-gui/src/words.rs
+msgid "it needs an approval in the agent's dialog"
+msgstr ""
+
+#: crates/chaveiro-gui/src/words.rs
+msgid "the same request was refused a moment ago; try again shortly"
+msgstr ""
+
+#: crates/chaveiro-gui/src/words.rs
+msgid "the dialog was closed without approving"
+msgstr ""
+
+#: crates/chaveiro-gui/src/words.rs
+msgid "just now"
+msgstr ""
+
+#: crates/chaveiro-gui/src/words.rs
+msgid "{minutes}m ago"
+msgstr ""
+
+#: crates/chaveiro-gui/src/words.rs
+msgid "{hours}h ago"
+msgstr ""
+
+#: crates/chaveiro-gui/src/words.rs
+msgid "{days}d ago"
+msgstr ""
+
+#: crates/chaveiro-gui/src/words.rs
+msgid "Local"
+msgstr ""
+
+#: crates/chaveiro-gui/src/words.rs
+msgid "WSL"
+msgstr ""
+
+#: crates/chaveiro-gui/src/words.rs
+msgid "Container"
+msgstr ""
+
+#: crates/chaveiro-gui/src/words.rs
+msgid "Container, namespaces unreadable"
+msgstr ""
+
+#: crates/chaveiro-gui/src/words.rs
+msgid "Unknown origin"
+msgstr ""
+
+#: crates/chaveiro-gui/src/words.rs
+msgid "WSL {distribution}"
+msgstr ""
+
+#: crates/chaveiro-gui/src/words.rs
+msgid "Forwarded from {host}"
+msgstr ""
+
+#: crates/chaveiro-gui/src/words.rs
+msgid "Container {detail}"
+msgstr ""
+
+#: crates/chaveiro-gui/src/words.rs
+msgid "No approval needed"
+msgstr ""
+
+#: crates/chaveiro-gui/src/words.rs
+msgid "Approved in the dialog"
+msgstr ""
+
+#: crates/chaveiro-gui/src/words.rs
+msgid "Passphrase typed in the dialog"
+msgstr ""
+
+#: crates/chaveiro-gui/src/words.rs
+msgid "Master password typed in the dialog"
+msgstr ""
+
+#: crates/chaveiro-gui/src/words.rs
+msgid "Master password and login code typed"
+msgstr ""
+
+#: crates/chaveiro-gui/src/words.rs
+msgid "Covered by an earlier approval"
+msgstr ""
+
+#: crates/chaveiro-gui/src/words.rs
+msgid "Approved by a click in this window"
+msgstr ""
+
+#: crates/chaveiro-gui/src/words.rs
+msgid "Confirmed with Windows Hello"
+msgstr ""
+
+#: crates/chaveiro-gui/src/words.rs
+msgid "The key does not allow requests from there"
+msgstr ""
+
+#: crates/chaveiro-gui/src/words.rs
+msgid "You said no in the dialog"
+msgstr ""
+
+#: crates/chaveiro-gui/src/words.rs
+msgid "You said no to the same request a moment before"
+msgstr ""
+
+#: crates/chaveiro-gui/src/words.rs
+msgid "No answer in time"
+msgstr ""
+
+#: crates/chaveiro-gui/src/words.rs
+msgid "Cancelled"
+msgstr ""
+
+#: crates/chaveiro-gui/src/words.rs
+msgid "Wrong secret too many times"
+msgstr ""
+
+#: crates/chaveiro-gui/src/words.rs
+msgid "Wrong secret"
+msgstr ""
+
+#: crates/chaveiro-gui/src/words.rs
+msgid "A secret was needed"
+msgstr ""
+
+#: crates/chaveiro-gui/src/words.rs
+msgid "No dialog could open"
+msgstr ""
+
+#: crates/chaveiro-gui/src/words.rs
+msgid "The dialog failed"
+msgstr ""
+
+#: crates/chaveiro-gui/src/words.rs
+msgid "The dialog was not available"
+msgstr ""
+
+#: crates/chaveiro-gui/src/words.rs
+msgid "SHA-1 signatures are refused"
+msgstr ""
+
+#: crates/chaveiro-gui/src/words.rs
+msgid "No such key"
+msgstr ""
+
+#: crates/chaveiro-gui/src/words.rs
+msgid "The key type is not supported"
+msgstr ""
+
+#: crates/chaveiro-gui/src/words.rs
+msgid "The key file is damaged"
+msgstr ""
+
+#: crates/chaveiro-gui/src/words.rs
+msgid "The key changed on disk"
+msgstr ""
+
+#: crates/chaveiro-gui/src/words.rs
+msgid "The key was not available"
+msgstr ""
+
+#: crates/chaveiro-gui/src/words.rs
+msgid "Signing failed"
+msgstr ""
+
+#: crates/chaveiro-gui/src/words.rs
+msgid "The agent does not add or remove keys"
+msgstr ""
+
+#: crates/chaveiro-gui/src/words.rs
+msgid "A private key is not released this way"
+msgstr ""
+
+#: crates/chaveiro-gui/src/words.rs
+msgid "No such item"
+msgstr ""
+
+#: crates/chaveiro-gui/src/words.rs
+msgid "More than one item has that name"
+msgstr ""
+
+#: crates/chaveiro-gui/src/words.rs
+msgid "No such field"
+msgstr ""
+
+#: crates/chaveiro-gui/src/words.rs
+msgid "The item has no value there"
+msgstr ""
+
+#: crates/chaveiro-gui/src/words.rs
+msgid "Needs an approval in the agent's dialog"
+msgstr ""
+
+#: crates/chaveiro-gui/src/words.rs
+msgid "The key lives in the vault"
+msgstr ""
+
+#: crates/chaveiro-gui/src/words.rs
+msgid "The key has no passphrase"
+msgstr ""
+
+#: crates/chaveiro-gui/src/words.rs
+msgid "The key's policy keeps nothing unlocked"
+msgstr ""
+
+#: crates/chaveiro-gui/src/words.rs
+msgid "The key's policy allows only the dialog"
+msgstr ""
+
+#: crates/chaveiro-gui/src/words.rs
+msgid "Screen locked"
+msgstr ""
+
+#: crates/chaveiro-gui/src/words.rs
+msgid "Computer suspended"
+msgstr ""
+
+#: crates/chaveiro-gui/src/words.rs
+msgid "Unused for a while"
+msgstr ""
+
+#: crates/chaveiro-gui/src/words.rs
+msgid "Logged out of the session"
+msgstr ""
+
+#: crates/chaveiro-gui/src/words.rs
+msgid "Locked by you"
+msgstr ""
+
+#: crates/chaveiro-gui/src/words.rs
+msgid "Its time to stay unlocked ran out"
+msgstr ""
+
+#: crates/chaveiro-gui/src/words.rs
+msgid "The agent stopped"
+msgstr ""
+
+#: crates/chaveiro-gui/src/words.rs
+msgid "The program changed since the agent started"
+msgstr ""
+
+#: crates/chaveiro-gui/src/words.rs
+msgid "Another program is attached to it"
+msgstr ""
+
+#: crates/chaveiro-gui/src/words.rs
+msgid "The agent could not tell whether a program is attached to it"
+msgstr ""
+
+#: crates/chaveiro-gui/src/words.rs
+msgid "The configuration changed on disk meanwhile"
+msgstr ""
+
+#: crates/chaveiro-gui/src/words.rs
+msgid "The vault item allows less than that"
+msgstr ""
+
+#: crates/chaveiro-gui/src/words.rs
+msgid "The policy is not one the configuration accepts"
+msgstr ""
+
+#: crates/chaveiro-gui/src/words.rs
+msgid "The configuration could not be written"
+msgstr ""
+
+#: crates/chaveiro-gui/src/words.rs
+msgid "Sign with {key}"
+msgstr ""
+
+#: crates/chaveiro-gui/src/words.rs
+msgid "Sign"
+msgstr ""
+
+#: crates/chaveiro-gui/src/words.rs
+msgid "{field} of {item}"
+msgstr ""
+
+#: crates/chaveiro-gui/src/words.rs
+msgid "Reveal {item}"
+msgstr ""
+
+#: crates/chaveiro-gui/src/words.rs
+msgid "Reveal a field"
+msgstr ""
+
+#: crates/chaveiro-gui/src/words.rs
+msgid "Unlock {name}"
+msgstr ""
+
+#: crates/chaveiro-gui/src/words.rs crates/chaveiro-gui/ui/keys.slint crates/chaveiro-gui/ui/vault.slint
+msgid "Unlock"
+msgstr ""
+
+#: crates/chaveiro-gui/src/words.rs
+msgid "Lock {name}"
+msgstr ""
+
+#: crates/chaveiro-gui/src/words.rs
+msgid "Lock the keys"
+msgstr ""
+
+#: crates/chaveiro-gui/src/words.rs
+msgid "Log in as {account}"
+msgstr ""
+
+#: crates/chaveiro-gui/src/words.rs crates/chaveiro-gui/ui/vault.slint
+msgid "Log in"
+msgstr ""
+
+#: crates/chaveiro-gui/src/words.rs
+msgid "Log out {account}"
+msgstr ""
+
+#: crates/chaveiro-gui/src/words.rs
+msgid "Log out"
+msgstr ""
+
+#: crates/chaveiro-gui/src/words.rs
+msgid "Change the agent's keys"
+msgstr ""
+
+#: crates/chaveiro-gui/src/words.rs
+msgid "Turn quick unlock on"
+msgstr ""
+
+#: crates/chaveiro-gui/src/words.rs
+msgid "Turn quick unlock off"
+msgstr ""
+
+#: crates/chaveiro-gui/src/words.rs
+msgid "Load a configuration that loosens {keys}"
+msgstr ""
+
+#: crates/chaveiro-gui/src/words.rs
+msgid "Edit the policy of {key}"
+msgstr ""
+
+#: crates/chaveiro-gui/src/words.rs
+msgid "Edit a key's policy"
+msgstr ""
+
+#: crates/chaveiro-gui/src/words.rs
+msgid "Create {item}"
+msgstr ""
+
+#: crates/chaveiro-gui/src/words.rs
+msgid "Move {item} to the trash"
+msgstr ""
+
+#: crates/chaveiro-gui/src/words.rs
+msgid "Change the vault"
+msgstr ""
+
+#: crates/chaveiro-gui/src/words.rs
+msgid "Refuse {program}"
+msgstr ""
+
+#: crates/chaveiro-gui/src/words.rs
+msgid "Refuse a helper program"
+msgstr ""
+
+#: crates/chaveiro-gui/src/words.rs
+msgid "Something newer with {subject}"
+msgstr ""
+
+#: crates/chaveiro-gui/src/words.rs
+msgid "Something this window does not know"
+msgstr ""
+
+#: crates/chaveiro-gui/src/words.rs
+msgid "{purpose} at {host}"
+msgstr ""
+
+#: crates/chaveiro-gui/src/words.rs
+msgid "Not saved"
+msgstr ""
+
+#: crates/chaveiro-gui/src/words.rs
+msgid "Not moved to the trash"
+msgstr ""
+
+#: crates/chaveiro-gui/src/words.rs
+msgid "Not restored"
+msgstr ""
+
+#: crates/chaveiro-gui/src/words.rs
+msgid "Not created"
+msgstr ""
+
+#: crates/chaveiro-gui/src/words.rs
+msgid "save again"
+msgstr ""
+
+#: crates/chaveiro-gui/src/words.rs
+msgid "try again"
+msgstr ""
+
+#: crates/chaveiro-gui/src/words.rs
+msgid "create it again"
+msgstr ""
+
+#: crates/chaveiro-gui/src/words.rs
+msgid "save"
+msgstr ""
+
+#: crates/chaveiro-gui/src/words.rs
+msgid "move it to the trash"
+msgstr ""
+
+#: crates/chaveiro-gui/src/words.rs
+msgid "restore it"
+msgstr ""
+
+#: crates/chaveiro-gui/src/words.rs
+msgid "create the key"
+msgstr ""
+
+#: crates/chaveiro-gui/src/words.rs
+msgid "{not_done}: denied in the dialog."
+msgstr ""
+
+#: crates/chaveiro-gui/src/words.rs
+msgid "{not_done}: the request was withdrawn."
+msgstr ""
+
+#: crates/chaveiro-gui/src/words.rs
+msgid "{not_done}: {why}. Nothing changed; {again} to ask once more."
+msgstr ""
+
+#: crates/chaveiro-gui/src/words.rs
+msgid "The agent is older than this window and cannot change the vault. Restart it: `chaveiro stop`, then start `chaveiro-agent`."
+msgstr ""
+
+#: crates/chaveiro-gui/src/words.rs
+msgid "{not_done}: the vault is locked. Unlock it, then {again}."
+msgstr ""
+
+#: crates/chaveiro-gui/src/words.rs
+msgid "{not_done}: no account is logged in on this device. Log in, then {again}."
+msgstr ""
+
+#: crates/chaveiro-gui/src/words.rs
+msgid "{not_done}: the item changed on another device since the last sync. Sync (Ctrl+R) to bring the newer version, then make the change again."
+msgstr ""
+
+#: crates/chaveiro-gui/src/words.rs
+msgid "{not_done}: the item is no longer in the vault. Sync (Ctrl+R) to see what is left."
+msgstr ""
+
+#: crates/chaveiro-gui/src/words.rs
+msgid "{not_done}: the server wants a new login. Log in again, then {again}."
+msgstr ""
+
+#: crates/chaveiro-gui/src/words.rs
+msgid "{not_done}: the account cannot change this item here.\n{message}"
+msgstr ""
+
+#: crates/chaveiro-gui/src/words.rs
+msgid "{not_done}: the server did not answer. If it may have taken the change, sync (Ctrl+R) and look before you {again}.\n{message}"
+msgstr ""
+
+#: crates/chaveiro-gui/src/words.rs
+msgid "{not_done}: {message}"
+msgstr ""
+
+#: crates/chaveiro-gui/ui/activity.slint
+msgid "{}, allowed, {}"
+msgstr ""
+
+#: crates/chaveiro-gui/ui/activity.slint
+msgid "{}, {}, {}"
+msgstr ""
+
+#: crates/chaveiro-gui/ui/activity.slint crates/chaveiro-gui/ui/vault.slint
+msgid "{}. {}"
+msgstr ""
+
+#: crates/chaveiro-gui/ui/activity.slint crates/chaveiro-gui/ui/vault.slint
+msgid "{}: {}"
+msgstr ""
+
+#: crates/chaveiro-gui/ui/activity.slint crates/chaveiro-gui/ui/newkey.slint
+msgid "Close"
+msgstr ""
+
+#: crates/chaveiro-gui/ui/activity.slint
+msgid "{n} record"
+msgid_plural "{n} records"
+msgstr[0] ""
+msgstr[1] ""
+
+#: crates/chaveiro-gui/ui/activity.slint
+msgid "{} of {} records"
+msgstr ""
+
+#: crates/chaveiro-gui/ui/activity.slint
+msgid "Search keys, items, programs, hosts   Ctrl+F"
+msgstr ""
+
+#: crates/chaveiro-gui/ui/activity.slint
+msgid "Search the activity"
+msgstr ""
+
+#: crates/chaveiro-gui/ui/activity.slint
+msgid "All"
+msgstr ""
+
+#: crates/chaveiro-gui/ui/activity.slint
+msgid "Refused"
+msgstr ""
+
+#: crates/chaveiro-gui/ui/activity.slint
+msgid "Refused · {}"
+msgstr ""
+
+#: crates/chaveiro-gui/ui/activity.slint
+msgid "Refresh"
+msgstr ""
+
+#: crates/chaveiro-gui/ui/activity.slint
+msgid "{} · only the newest; older ones are in the log file, or `chaveiro log -n 5000`"
+msgstr ""
+
+#: crates/chaveiro-gui/ui/activity.slint
+msgid "Activity records"
+msgstr ""
+
+#: crates/chaveiro-gui/ui/activity.slint
+msgid "↑ ↓ move between records · Esc closes the detail · Ctrl+F searches"
+msgstr ""
+
+#: crates/chaveiro-gui/ui/activity.slint
+msgid "↑ ↓ choose a record · Enter opens it · Ctrl+F searches · Ctrl+R reads the log again"
+msgstr ""
+
+#: crates/chaveiro-gui/ui/activity.slint
+msgid "Reading the activity log…"
+msgstr ""
+
+#: crates/chaveiro-gui/ui/activity.slint
+msgid "The activity log could not be read"
+msgstr ""
+
+#: crates/chaveiro-gui/ui/activity.slint
+msgid "Try again"
+msgstr ""
+
+#: crates/chaveiro-gui/ui/activity.slint
+msgid "No activity yet"
+msgstr ""
+
+#: crates/chaveiro-gui/ui/app.slint crates/chaveiro-gui/ui/keys.slint
+msgid "{}, {}"
+msgstr ""
+
+#: crates/chaveiro-gui/ui/app.slint
+msgid "Vault"
+msgstr ""
+
+#: crates/chaveiro-gui/ui/app.slint crates/chaveiro-gui/ui/keys.slint
+msgid "SSH keys"
+msgstr ""
+
+#: crates/chaveiro-gui/ui/app.slint
+msgid "Activity"
+msgstr ""
+
+#: crates/chaveiro-gui/ui/app.slint
+msgid "Show what the agent reports as not working"
+msgstr ""
+
+#: crates/chaveiro-gui/ui/app.slint
+msgid "{n} problem"
+msgid_plural "{n} problems"
+msgstr[0] ""
+msgstr[1] ""
+
+#: crates/chaveiro-gui/ui/form.slint
+msgid "Move up"
+msgstr ""
+
+#: crates/chaveiro-gui/ui/form.slint
+msgid "Move {} up"
+msgstr ""
+
+#: crates/chaveiro-gui/ui/form.slint
+msgid "Move down"
+msgstr ""
+
+#: crates/chaveiro-gui/ui/form.slint
+msgid "Move {} down"
+msgstr ""
+
+#: crates/chaveiro-gui/ui/form.slint
+msgid "Name of custom field {}"
+msgstr ""
+
+#: crates/chaveiro-gui/ui/form.slint
+msgid "Value of custom field {}"
+msgstr ""
+
+#: crates/chaveiro-gui/ui/form.slint
+msgid "Value of {}"
+msgstr ""
+
+#: crates/chaveiro-gui/ui/form.slint
+msgid "custom field {}"
+msgstr ""
+
+#: crates/chaveiro-gui/ui/form.slint crates/chaveiro-gui/ui/item.slint crates/chaveiro-gui/ui/login.slint
+msgid "Remove"
+msgstr ""
+
+#: crates/chaveiro-gui/ui/form.slint
+msgid "Remove custom field {}"
+msgstr ""
+
+#: crates/chaveiro-gui/ui/form.slint crates/chaveiro-gui/ui/policy.slint
+msgid "Remove {}"
+msgstr ""
+
+#: crates/chaveiro-gui/ui/form.slint
+msgid "Custom field {}"
+msgstr ""
+
+#: crates/chaveiro-gui/ui/form.slint
+msgid "{} field: listed only; change it in the web vault."
+msgstr ""
+
+#: crates/chaveiro-gui/ui/form.slint
+msgid "{} field"
+msgstr ""
+
+#: crates/chaveiro-gui/ui/form.slint
+msgid "Kind"
+msgstr ""
+
+#: crates/chaveiro-gui/ui/form.slint
+msgid "CUSTOM FIELDS"
+msgstr ""
+
+#: crates/chaveiro-gui/ui/form.slint
+msgid "A field the item has keeps its name and kind; type a value, or pick On or Off, to replace it."
+msgstr ""
+
+#: crates/chaveiro-gui/ui/form.slint
+msgid "Add a field"
+msgstr ""
+
+#: crates/chaveiro-gui/ui/item.slint crates/chaveiro-gui/ui/login.slint
+msgid "Remove the {}"
+msgstr ""
+
+#: crates/chaveiro-gui/ui/item.slint crates/chaveiro-gui/ui/login.slint
+msgid "Favorite"
+msgstr ""
+
+#: crates/chaveiro-gui/ui/item.slint
+msgid "Values the list does not show read Unchanged: type to replace one, or × to empty a secret."
+msgstr ""
+
+#: crates/chaveiro-gui/ui/item.slint crates/chaveiro-gui/ui/login.slint crates/chaveiro-gui/ui/newkey.slint
+msgid "NAME"
+msgstr ""
+
+#: crates/chaveiro-gui/ui/item.slint crates/chaveiro-gui/ui/login.slint
+msgid "Shown in the list"
+msgstr ""
+
+#: crates/chaveiro-gui/ui/keys.slint
+msgid "{}. {}. From {}. {}"
+msgstr ""
+
+#: crates/chaveiro-gui/ui/keys.slint
+msgid "{}. {}. From {}"
+msgstr ""
+
+#: crates/chaveiro-gui/ui/keys.slint
+msgid "Copy the public key of {}"
+msgstr ""
+
+#: crates/chaveiro-gui/ui/keys.slint
+msgid "Copy the fingerprint of {}"
+msgstr ""
+
+#: crates/chaveiro-gui/ui/keys.slint crates/chaveiro-gui/ui/vault.slint
+msgid "Lock"
+msgstr ""
+
+#: crates/chaveiro-gui/ui/keys.slint
+msgid "Lock {}"
+msgstr ""
+
+#: crates/chaveiro-gui/ui/keys.slint crates/chaveiro-gui/ui/vault.slint
+msgid "Waiting for the dialog…"
+msgstr ""
+
+#: crates/chaveiro-gui/ui/keys.slint
+msgid "Waiting for the dialog to unlock {}"
+msgstr ""
+
+#: crates/chaveiro-gui/ui/keys.slint
+msgid "Unlock {}"
+msgstr ""
+
+#: crates/chaveiro-gui/ui/keys.slint
+msgid "Edit policy"
+msgstr ""
+
+#: crates/chaveiro-gui/ui/keys.slint
+msgid "Edit the policy of {}"
+msgstr ""
+
+#: crates/chaveiro-gui/ui/keys.slint
+msgid "Policy: {}."
+msgstr ""
+
+#: crates/chaveiro-gui/ui/keys.slint
+msgid "{n} key served by the agent"
+msgid_plural "{n} keys served by the agent"
+msgstr[0] ""
+msgstr[1] ""
+
+#: crates/chaveiro-gui/ui/keys.slint
+msgid "New key"
+msgstr ""
+
+#: crates/chaveiro-gui/ui/keys.slint
+msgid "New SSH key: generate one or import a key file"
+msgstr ""
+
+#: crates/chaveiro-gui/ui/keys.slint crates/chaveiro-gui/ui/tray.slint
+msgid "Lock all"
+msgstr ""
+
+#: crates/chaveiro-gui/ui/keys.slint
+msgid "The agent serves no SSH keys yet. Use New key to generate or import one, add a [keys.<name>] table to its configuration, or keep keys in the vault."
+msgstr ""
+
+#: crates/chaveiro-gui/ui/keys.slint
+msgid "The agent serves no SSH keys yet. Add a [keys.<name>] table to its configuration, or keep keys in the vault."
+msgstr ""
+
+#: crates/chaveiro-gui/ui/keys.slint
+msgid "↑ ↓ choose a key · Enter copies its public key · Shift+Enter its fingerprint"
+msgstr ""
+
+#: crates/chaveiro-gui/ui/keys.slint
+msgid "Space unlocks it"
+msgstr ""
+
+#: crates/chaveiro-gui/ui/keys.slint
+msgid "Delete locks it · E edits its policy"
+msgstr ""
+
+#: crates/chaveiro-gui/ui/keys.slint
+msgid "N new key"
+msgstr ""
+
+#: crates/chaveiro-gui/ui/login.slint
+msgid "Length"
+msgstr ""
+
+#: crates/chaveiro-gui/ui/login.slint
+msgid "Password length"
+msgstr ""
+
+#: crates/chaveiro-gui/ui/login.slint
+msgid "Again"
+msgstr ""
+
+#: crates/chaveiro-gui/ui/login.slint
+msgid "Generate another password"
+msgstr ""
+
+#: crates/chaveiro-gui/ui/login.slint
+msgid "Enter saves · Esc cancels"
+msgstr ""
+
+#: crates/chaveiro-gui/ui/login.slint crates/chaveiro-gui/ui/newkey.slint crates/chaveiro-gui/ui/vault.slint
+msgid "Withdraw"
+msgstr ""
+
+#: crates/chaveiro-gui/ui/login.slint crates/chaveiro-gui/ui/newkey.slint crates/chaveiro-gui/ui/policy.slint
+msgid "Cancel"
+msgstr ""
+
+#: crates/chaveiro-gui/ui/login.slint crates/chaveiro-gui/ui/newkey.slint crates/chaveiro-gui/ui/vault.slint
+msgid "Withdraw the request and close the dialog"
+msgstr ""
+
+#: crates/chaveiro-gui/ui/login.slint crates/chaveiro-gui/ui/policy.slint
+msgid "Save"
+msgstr ""
+
+#: crates/chaveiro-gui/ui/login.slint
+msgid "Secrets show as Unchanged: type to replace one, or × to empty it."
+msgstr ""
+
+#: crates/chaveiro-gui/ui/login.slint
+msgid "USER NAME"
+msgstr ""
+
+#: crates/chaveiro-gui/ui/login.slint
+msgid "PASSWORD"
+msgstr ""
+
+#: crates/chaveiro-gui/ui/login.slint
+msgid "password"
+msgstr ""
+
+#: crates/chaveiro-gui/ui/login.slint
+msgid "Hide"
+msgstr ""
+
+#: crates/chaveiro-gui/ui/login.slint
+msgid "Show"
+msgstr ""
+
+#: crates/chaveiro-gui/ui/login.slint
+msgid "Hide the password"
+msgstr ""
+
+#: crates/chaveiro-gui/ui/login.slint
+msgid "Show the password"
+msgstr ""
+
+#: crates/chaveiro-gui/ui/login.slint
+msgid "Generate"
+msgstr ""
+
+#: crates/chaveiro-gui/ui/login.slint
+msgid "ONE-TIME CODE (TOTP)"
+msgstr ""
+
+#: crates/chaveiro-gui/ui/login.slint
+msgid "TOTP secret"
+msgstr ""
+
+#: crates/chaveiro-gui/ui/login.slint
+msgid "WEBSITES"
+msgstr ""
+
+#: crates/chaveiro-gui/ui/login.slint
+msgid "Website {}"
+msgstr ""
+
+#: crates/chaveiro-gui/ui/login.slint
+msgid "Remove website {}"
+msgstr ""
+
+#: crates/chaveiro-gui/ui/login.slint
+msgid "Add a website"
+msgstr ""
+
+#: crates/chaveiro-gui/ui/login.slint
+msgid "NOTES"
+msgstr ""
+
+#: crates/chaveiro-gui/ui/login.slint
+msgid "Remove the notes"
+msgstr ""
+
+#: crates/chaveiro-gui/ui/newkey.slint
+msgid "AUTHORIZED_KEYS LINE"
+msgstr ""
+
+#: crates/chaveiro-gui/ui/newkey.slint
+msgid "Copy"
+msgstr ""
+
+#: crates/chaveiro-gui/ui/newkey.slint
+msgid "Copy the authorized_keys line"
+msgstr ""
+
+#: crates/chaveiro-gui/ui/newkey.slint
+msgid "NEW SSH KEY"
+msgstr ""
+
+#: crates/chaveiro-gui/ui/newkey.slint
+msgid "The key goes to the vault and the agent serves it from there."
+msgstr ""
+
+#: crates/chaveiro-gui/ui/newkey.slint
+msgid "KEY FILE"
+msgstr ""
+
+#: crates/chaveiro-gui/ui/newkey.slint
+msgid "Its full path. The window reads it and the agent decrypts it."
+msgstr ""
+
+#: crates/chaveiro-gui/ui/newkey.slint
+msgid "Path of the key file"
+msgstr ""
+
+#: crates/chaveiro-gui/ui/newkey.slint
+msgid "PASSPHRASE"
+msgstr ""
+
+#: crates/chaveiro-gui/ui/newkey.slint
+msgid "Only if the file has one. It goes to the agent with the file, never to the vault."
+msgstr ""
+
+#: crates/chaveiro-gui/ui/newkey.slint
+msgctxt "passphrase"
+msgid "None"
+msgstr ""
+
+#: crates/chaveiro-gui/ui/newkey.slint
+msgid "Passphrase of the key file"
+msgstr ""
+
+#: crates/chaveiro-gui/ui/newkey.slint
+msgid "Name of the new key"
+msgstr ""
+
+#: crates/chaveiro-gui/ui/newkey.slint
+msgid "POLICY"
+msgstr ""
+
+#: crates/chaveiro-gui/ui/newkey.slint
+msgid "The vault default is chosen; change what this key needs."
+msgstr ""
+
+#: crates/chaveiro-gui/ui/newkey.slint
+msgid "▲ {} (looser than the default)"
+msgstr ""
+
+#: crates/chaveiro-gui/ui/newkey.slint
+msgid "Approve the new key in the chaveiro dialog…"
+msgstr ""
+
+#: crates/chaveiro-gui/ui/newkey.slint
+msgid "Escape closes"
+msgstr ""
+
+#: crates/chaveiro-gui/ui/newkey.slint
+msgid "Enter creates · Escape cancels"
+msgstr ""
+
+#: crates/chaveiro-gui/ui/newkey.slint
+msgid "Create"
+msgstr ""
+
+#: crates/chaveiro-gui/ui/policy.slint
+msgid "A duration such as 30m, 2h or 1h30m"
+msgstr ""
+
+#: crates/chaveiro-gui/ui/policy.slint
+msgid "APPROVAL"
+msgstr ""
+
+#: crates/chaveiro-gui/ui/policy.slint
+msgid "KEPT UNLOCKED FOR"
+msgstr ""
+
+#: crates/chaveiro-gui/ui/policy.slint
+msgid "AT MOST, WHEN ASKED FOR LONGER"
+msgstr ""
+
+#: crates/chaveiro-gui/ui/policy.slint
+msgid "LOCKS AGAIN ON"
+msgstr ""
+
+#: crates/chaveiro-gui/ui/policy.slint
+msgid "ANSWERS REQUESTS FROM"
+msgstr ""
+
+#: crates/chaveiro-gui/ui/policy.slint
+msgid "local, wsl, container, unknown or forwarded:<host>"
+msgstr ""
+
+#: crates/chaveiro-gui/ui/policy.slint
+msgid "Add"
+msgstr ""
+
+#: crates/chaveiro-gui/ui/policy.slint
+msgid "Policy of {}"
+msgstr ""
+
+#: crates/chaveiro-gui/ui/policy.slint
+msgid "▲ {} (looser)"
+msgstr ""
+
+#: crates/chaveiro-gui/ui/policy.slint
+msgid "This loosens the key: the agent will ask for its passphrase or the master password."
+msgstr ""
+
+#: crates/chaveiro-gui/ui/policy.slint
+msgid "Answer the chaveiro dialog…"
+msgstr ""
+
+#: crates/chaveiro-gui/ui/policy.slint
+msgid "Enter saves · Escape cancels · Page Up and Page Down scroll"
+msgstr ""
+
+#: crates/chaveiro-gui/ui/tray.slint
+msgid "chaveiro · {}"
+msgstr ""
+
+#: crates/chaveiro-gui/ui/tray.slint
+msgid "Open chaveiro"
+msgstr ""
+
+#: crates/chaveiro-gui/ui/tray.slint
+msgid "Quit window (the agent keeps running)"
+msgstr ""
+
+#: crates/chaveiro-gui/ui/vault.slint
+msgid "{}, favorite"
+msgstr ""
+
+#: crates/chaveiro-gui/ui/vault.slint
+msgid "{}, hidden"
+msgstr ""
+
+#: crates/chaveiro-gui/ui/vault.slint
+msgid "Hide {}"
+msgstr ""
+
+#: crates/chaveiro-gui/ui/vault.slint
+msgid "Show {}"
+msgstr ""
+
+#: crates/chaveiro-gui/ui/vault.slint
+msgid "Copy {}"
+msgstr ""
+
+#: crates/chaveiro-gui/ui/vault.slint
+msgid "{} · {}"
+msgstr ""
+
+#: crates/chaveiro-gui/ui/vault.slint
+msgid "Restore"
+msgstr ""
+
+#: crates/chaveiro-gui/ui/vault.slint
+msgid "Restore {} from the trash"
+msgstr ""
+
+#: crates/chaveiro-gui/ui/vault.slint
+msgid "Edit"
+msgstr ""
+
+#: crates/chaveiro-gui/ui/vault.slint
+msgid "Edit {}"
+msgstr ""
+
+#: crates/chaveiro-gui/ui/vault.slint
+msgid "Move {} to the trash"
+msgstr ""
+
+#: crates/chaveiro-gui/ui/vault.slint
+msgid "Secure note"
+msgstr ""
+
+#: crates/chaveiro-gui/ui/vault.slint
+msgid "More new items"
+msgstr ""
+
+#: crates/chaveiro-gui/ui/vault.slint
+msgid "New: login, secure note, card or identity"
+msgstr ""
+
+#: crates/chaveiro-gui/ui/vault.slint
+msgid "New item"
+msgstr ""
+
+#: crates/chaveiro-gui/ui/vault.slint
+msgid "{n} item"
+msgid_plural "{n} items"
+msgstr[0] ""
+msgstr[1] ""
+
+#: crates/chaveiro-gui/ui/vault.slint
+msgid "{} of {n} item"
+msgid_plural "{} of {n} items"
+msgstr[0] ""
+msgstr[1] ""
+
+#: crates/chaveiro-gui/ui/vault.slint
+msgid "{} in the trash"
+msgstr ""
+
+#: crates/chaveiro-gui/ui/vault.slint
+msgid "{} of {} in the trash"
+msgstr ""
+
+#: crates/chaveiro-gui/ui/vault.slint
+msgid "Search {n} item"
+msgid_plural "Search {n} items"
+msgstr[0] ""
+msgstr[1] ""
+
+#: crates/chaveiro-gui/ui/vault.slint
+msgid "Search the vault"
+msgstr ""
+
+#: crates/chaveiro-gui/ui/vault.slint
+msgid "Folder"
+msgstr ""
+
+#: crates/chaveiro-gui/ui/vault.slint
+msgid "Syncing"
+msgstr ""
+
+#: crates/chaveiro-gui/ui/vault.slint
+msgid "Sync"
+msgstr ""
+
+#: crates/chaveiro-gui/ui/vault.slint
+msgid "Vault items"
+msgstr ""
+
+#: crates/chaveiro-gui/ui/vault.slint
+msgid "Reading the vault…"
+msgstr ""
+
+#: crates/chaveiro-gui/ui/vault.slint
+msgid "Looking for the agent…"
+msgstr ""
+
+#: crates/chaveiro-gui/ui/vault.slint
+msgid "Account email"
+msgstr ""

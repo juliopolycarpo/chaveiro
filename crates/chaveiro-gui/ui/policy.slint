@@ -130,7 +130,7 @@ component RetentionChoice inherits VerticalLayout {
         // Always there, so that choosing "Custom" moves nothing.
         enabled: root.choices.length > 0 && root.choices[root.choices.length - 1].selected;
         text <=> root.typed;
-        placeholder-text: "A duration such as 30m, 2h or 1h30m";
+        placeholder-text: @tr("A duration such as 30m, 2h or 1h30m");
         edited(text) => {
             Actions.editor-text(root.setting, text);
         }
@@ -284,7 +284,7 @@ export component PolicyEditor inherits Rectangle {
             }
 
             Setting {
-                title: "APPROVAL";
+                title: @tr("APPROVAL");
                 note: App.editor-gate-note;
 
                 HorizontalLayout {
@@ -299,7 +299,7 @@ export component PolicyEditor inherits Rectangle {
             }
 
             Setting {
-                title: "KEPT UNLOCKED FOR";
+                title: @tr("KEPT UNLOCKED FOR");
                 retain := RetentionChoice {
                     choices: App.editor-retain;
                     typed <=> App.editor-retain-text;
@@ -308,7 +308,7 @@ export component PolicyEditor inherits Rectangle {
             }
 
             Setting {
-                title: "AT MOST, WHEN ASKED FOR LONGER";
+                title: @tr("AT MOST, WHEN ASKED FOR LONGER");
                 max-retain := RetentionChoice {
                     choices: App.editor-max-retain;
                     typed <=> App.editor-max-retain-text;
@@ -317,7 +317,7 @@ export component PolicyEditor inherits Rectangle {
             }
 
             Setting {
-                title: "LOCKS AGAIN ON";
+                title: @tr("LOCKS AGAIN ON");
                 HorizontalLayout {
                     spacing: Theme.gap-wide;
                     alignment: start;
@@ -333,7 +333,7 @@ export component PolicyEditor inherits Rectangle {
             }
 
             Setting {
-                title: "ANSWERS REQUESTS FROM";
+                title: @tr("ANSWERS REQUESTS FROM");
                 note: App.editor-origin-problem;
 
                 for origin[index] in App.editor-origins: HorizontalLayout {
@@ -349,7 +349,7 @@ export component PolicyEditor inherits Rectangle {
                     }
                     FlatButton {
                         icon: Icons.close;
-                        label: "Remove \{origin}";
+                        label: @tr("Remove {}", origin);
                         show-label: false;
                         clicked => {
                             Actions.editor-remove-origin(index);
@@ -362,7 +362,7 @@ export component PolicyEditor inherits Rectangle {
                     origin-edit := LineEdit {
                         horizontal-stretch: 1;
                         text <=> App.editor-origin-text;
-                        placeholder-text: "local, wsl, container, unknown or forwarded:<host>";
+                        placeholder-text: @tr("local, wsl, container, unknown or forwarded:<host>");
                         edited(text) => {
                             Actions.editor-text("origin", text);
                         }
@@ -378,7 +378,7 @@ export component PolicyEditor inherits Rectangle {
                     }
                     FlatButton {
                         icon: Icons.plug;
-                        label: "Add";
+                        label: @tr("Add");
                         enabled: App.editor-origin-text != "" && App.editor-origin-problem == "";
                         clicked => {
                             Actions.editor-add-origin();
@@ -442,7 +442,7 @@ export component PolicyEditorFooter inherits Rectangle {
                 // The list scrolls the card's own header out of sight when the settings
                 // are taller than the view: this says whose policy Save would change.
                 Text {
-                    text: "Policy of " + App.keys[App.editor-key].name;
+                    text: @tr("Policy of {}", App.keys[App.editor-key].name);
                     color: Theme.muted;
                     font-size: Theme.caption;
                     font-weight: 600;
@@ -457,7 +457,7 @@ export component PolicyEditorFooter inherits Rectangle {
                 }
 
                 if App.editor-problems == "" && App.editor-summary.length == 0: Text {
-                    text: "Nothing changed yet.";
+                    text: @tr("Nothing changed yet.");
                     color: Theme.faint;
                     font-size: Theme.secondary;
                 }
@@ -465,7 +465,7 @@ export component PolicyEditorFooter inherits Rectangle {
                 if App.editor-problems == "": VerticalLayout {
                     spacing: 2px;
                     for line in App.editor-summary: Text {
-                        text: line.loosens ? "▲ " + line.text + " (looser)" : "▼ " + line.text;
+                        text: line.loosens ? @tr("▲ {} (looser)", line.text) : "▼ " + line.text;
                         color: line.loosens ? Theme.caution : Theme.text;
                         font-size: Theme.secondary;
                         font-weight: line.loosens ? 600 : 400;
@@ -474,7 +474,7 @@ export component PolicyEditorFooter inherits Rectangle {
                 }
 
                 if App.editor-loosens && App.editor-problems == "": Text {
-                    text: "This loosens the key: the agent will ask for its passphrase or the master password.";
+                    text: @tr("This loosens the key: the agent will ask for its passphrase or the master password.");
                     color: Theme.caution;
                     font-size: Theme.caption;
                     wrap: word-wrap;
@@ -501,7 +501,7 @@ export component PolicyEditorFooter inherits Rectangle {
 
             Text {
                 horizontal-stretch: 1;
-                text: App.editor-waiting ? "Answer the chaveiro dialog…" : "Enter saves · Escape cancels · Page Up and Page Down scroll";
+                text: App.editor-waiting ? @tr("Answer the chaveiro dialog…") : @tr("Enter saves · Escape cancels · Page Up and Page Down scroll");
                 color: App.editor-waiting ? Theme.text : Theme.faint;
                 font-size: Theme.caption;
                 vertical-alignment: center;
@@ -510,7 +510,7 @@ export component PolicyEditorFooter inherits Rectangle {
 
             FlatButton {
                 icon: Icons.close;
-                label: "Cancel";
+                label: @tr("Cancel");
                 enabled: !App.editor-waiting;
                 clicked => {
                     Actions.editor-cancel();
@@ -519,7 +519,7 @@ export component PolicyEditorFooter inherits Rectangle {
 
             FlatButton {
                 icon: Icons.key;
-                label: "Save";
+                label: @tr("Save");
                 emphasized: true;
                 enabled: App.editor-can-save;
                 clicked => {

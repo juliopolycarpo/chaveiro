@@ -78,9 +78,9 @@ component MoveButtons inherits HorizontalLayout {
 
     up := FlatButton {
         icon: Icons.arrow-up;
-        label: "Move up";
+        label: @tr("Move up");
         show-label: false;
-        spoken: "Move \{root.spoken-name} up";
+        spoken: @tr("Move {} up", root.spoken-name);
         enabled: root.enabled && root.field.can-move-up;
         clicked => {
             root.move(false);
@@ -89,9 +89,9 @@ component MoveButtons inherits HorizontalLayout {
 
     down := FlatButton {
         icon: Icons.arrow-down;
-        label: "Move down";
+        label: @tr("Move down");
         show-label: false;
-        spoken: "Move \{root.spoken-name} down";
+        spoken: @tr("Move {} down", root.spoken-name);
         enabled: root.enabled && root.field.can-move-down;
         clicked => {
             root.move(true);
@@ -120,8 +120,8 @@ component CustomLine inherits VerticalLayout {
             held: root.field.name;
             // The name of a field the item has stays: the agent finds the field by it.
             enabled: root.enabled && !root.field.existing;
-            placeholder-text: "Name";
-            accessible-label: "Name of custom field \{root.index + 1}";
+            placeholder-text: @tr("Name");
+            accessible-label: @tr("Name of custom field {}", root.index + 1);
             edited(text) => {
                 Actions.form-text("custom-name", root.index, text);
             }
@@ -138,7 +138,7 @@ component CustomLine inherits VerticalLayout {
             enabled: root.enabled && !root.field.read-only;
             placeholder-text: root.field.placeholder;
             input-type: root.field.hidden ? InputType.password : InputType.text;
-            accessible-label: root.field.name == "" ? "Value of custom field \{root.index + 1}" : "Value of \{root.field.name}";
+            accessible-label: root.field.name == "" ? @tr("Value of custom field {}", root.index + 1) : @tr("Value of {}", root.field.name);
             edited(text) => {
                 Actions.form-text("custom-value", root.index, text);
             }
@@ -148,7 +148,7 @@ component CustomLine inherits VerticalLayout {
             // Two icon-only buttons and the gap between them.
             width: 60px + Theme.gap-tight;
             field: root.field;
-            spoken-name: root.field.name == "" ? "custom field \{root.index + 1}" : root.field.name;
+            spoken-name: root.field.name == "" ? @tr("custom field {}", root.index + 1) : root.field.name;
             enabled: root.enabled;
             move(down) => {
                 Actions.form-move("custom", root.index, down);
@@ -159,9 +159,9 @@ component CustomLine inherits VerticalLayout {
             // The width of an icon-only button, set here so nothing else changes it.
             width: 30px;
             icon: Icons.close;
-            label: "Remove";
+            label: @tr("Remove");
             show-label: false;
-            spoken: root.field.name == "" ? "Remove custom field \{root.index + 1}" : "Remove \{root.field.name}";
+            spoken: root.field.name == "" ? @tr("Remove custom field {}", root.index + 1) : @tr("Remove {}", root.field.name);
             // A linked field is listed only: the agent would refuse to remove it.
             enabled: root.enabled && !root.field.read-only;
             clicked => {
@@ -175,7 +175,7 @@ component CustomLine inherits VerticalLayout {
     if root.field.checkbox: HorizontalLayout {
         spacing: Theme.gap-tight;
         accessible-role: groupbox;
-        accessible-label: root.field.name == "" ? "Custom field \{root.index + 1}" : root.field.name;
+        accessible-label: root.field.name == "" ? @tr("Custom field {}", root.index + 1) : root.field.name;
         for state[choice] in root.field.states: Segment {
             choice: state;
             picked => {
@@ -185,7 +185,7 @@ component CustomLine inherits VerticalLayout {
     }
 
     if root.field.kind-label != "": Text {
-        text: root.field.read-only ? "\{root.field.kind-label} field: listed only; change it in the web vault." : "\{root.field.kind-label} field";
+        text: root.field.read-only ? @tr("{} field: listed only; change it in the web vault.", root.field.kind-label) : @tr("{} field", root.field.kind-label);
         color: Theme.faint;
         font-size: Theme.caption;
         wrap: word-wrap;
@@ -195,7 +195,7 @@ component CustomLine inherits VerticalLayout {
         spacing: Theme.gap-tight;
 
         Text {
-            text: "Kind";
+            text: @tr("Kind");
             color: Theme.muted;
             font-size: Theme.caption;
             vertical-alignment: center;
@@ -228,8 +228,8 @@ export component CustomFields inherits VerticalLayout {
     in property <bool> enabled;
 
     Setting {
-        title: "CUSTOM FIELDS";
-        note: App.form-editing ? "A field the item has keeps its name and kind; type a value, or pick On or Off, to replace it." : "";
+        title: @tr("CUSTOM FIELDS");
+        note: App.form-editing ? @tr("A field the item has keeps its name and kind; type a value, or pick On or Off, to replace it.") : "";
 
         // Wider apart than the lines of one field, so a caption reads as its own field's
         // and not as a label of the next.
@@ -247,7 +247,7 @@ export component CustomFields inherits VerticalLayout {
             alignment: start;
             FlatButton {
                 icon: Icons.plus;
-                label: "Add a field";
+                label: @tr("Add a field");
                 enabled: root.enabled;
                 clicked => {
                     Actions.form-add("custom");

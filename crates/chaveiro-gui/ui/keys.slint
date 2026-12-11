@@ -22,8 +22,10 @@ component KeyCard inherits Rectangle {
     // One line of a list to a screen reader, which reads the key and its state first and
     // the rest on request; the buttons below say which key they act on.
     accessible-role: list-item;
-    accessible-label: "\{root.key.name}, \{root.key.state}";
-    accessible-description: "\{root.key.origin}. \{root.key.policy}. From \{root.key.origins}" + (root.key.certificate != "" ? ". " + root.key.certificate : "");
+    accessible-label: @tr("{}, {}", root.key.name, root.key.state);
+    accessible-description: root.key.certificate != ""
+        ? @tr("{}. {}. From {}. {}", root.key.origin, root.key.policy, root.key.origins, root.key.certificate)
+        : @tr("{}. {}. From {}", root.key.origin, root.key.policy, root.key.origins);
     accessible-item-selected: root.active;
 
     // The arrows can move the keyboard to a card below the fold: the list follows it.
@@ -121,8 +123,8 @@ component KeyCard inherits Rectangle {
             // and the pane's keys do what these buttons do, on the key the arrows chose.
             FlatButton {
                 icon: Icons.copy;
-                label: "Public key";
-                spoken: "Copy the public key of \{root.key.name}";
+                label: @tr("Public key");
+                spoken: @tr("Copy the public key of {}", root.key.name);
                 tab-stop: false;
                 clicked => {
                     Actions.copy-key(root.index, false);
@@ -131,8 +133,8 @@ component KeyCard inherits Rectangle {
 
             FlatButton {
                 icon: Icons.copy;
-                label: "Fingerprint";
-                spoken: "Copy the fingerprint of \{root.key.name}";
+                label: @tr("Fingerprint");
+                spoken: @tr("Copy the fingerprint of {}", root.key.name);
                 tab-stop: false;
                 clicked => {
                     Actions.copy-key(root.index, true);
@@ -141,8 +143,8 @@ component KeyCard inherits Rectangle {
 
             if root.key.unlocked: FlatButton {
                 icon: Icons.vault;
-                label: "Lock";
-                spoken: "Lock \{root.key.name}";
+                label: @tr("Lock");
+                spoken: @tr("Lock {}", root.key.name);
                 tab-stop: false;
                 clicked => {
                     Actions.lock-key(root.index);
@@ -151,8 +153,8 @@ component KeyCard inherits Rectangle {
 
             if root.key.can-unlock || root.key.unlocking: FlatButton {
                 icon: Icons.key;
-                label: root.key.unlocking ? "Waiting for the dialog…" : "Unlock";
-                spoken: root.key.unlocking ? "Waiting for the dialog to unlock \{root.key.name}" : "Unlock \{root.key.name}";
+                label: root.key.unlocking ? @tr("Waiting for the dialog…") : @tr("Unlock");
+                spoken: root.key.unlocking ? @tr("Waiting for the dialog to unlock {}", root.key.name) : @tr("Unlock {}", root.key.name);
                 enabled: !App.any-key-unlocking;
                 tab-stop: false;
                 clicked => {
@@ -172,8 +174,8 @@ component KeyCard inherits Rectangle {
             // An agent older than policy editing offers none.
             if root.key.editable && App.editor-key != root.index: FlatButton {
                 icon: Icons.sliders;
-                label: "Edit policy";
-                spoken: "Edit the policy of \{root.key.name}";
+                label: @tr("Edit policy");
+                spoken: @tr("Edit the policy of {}", root.key.name);
                 hint: "E";
                 enabled: root.key.edit-blocked == "" && !App.editor-waiting;
                 tab-stop: false;
@@ -184,7 +186,7 @@ component KeyCard inherits Rectangle {
         }
 
         if root.key.editable && root.key.edit-blocked != "": Text {
-            text: "Policy: " + root.key.edit-blocked + ".";
+            text: @tr("Policy: {}.", root.key.edit-blocked);
             color: Theme.faint;
             font-size: Theme.caption;
             wrap: word-wrap;
@@ -359,14 +361,14 @@ export component KeysPane inherits Rectangle {
                     spacing: 2px;
 
                     Text {
-                        text: "SSH keys";
+                        text: @tr("SSH keys");
                         color: Theme.text;
                         font-size: Theme.heading;
                         font-weight: 600;
                     }
 
                     Text {
-                        text: App.keys-notice != "" ? App.keys-notice : App.keys.length == 1 ? "1 key served by the agent" : "\{App.keys.length} keys served by the agent";
+                        text: App.keys-notice != "" ? App.keys-notice : @tr("{n} key served by the agent" | "{n} keys served by the agent" % App.keys.length);
                         color: App.keys-notice != "" ? Tones.color(App.keys-notice-tone) : Theme.muted;
                         font-size: Theme.secondary;
                         overflow: elide;
@@ -378,9 +380,9 @@ export component KeysPane inherits Rectangle {
                     alignment: center;
                     FlatButton {
                         icon: Icons.plus;
-                        label: "New key";
+                        label: @tr("New key");
                         hint: "N";
-                        spoken: "New SSH key: generate one or import a key file";
+                        spoken: @tr("New SSH key: generate one or import a key file");
                         enabled: App.newkey-can-open;
                         clicked => {
                             Actions.new-key();
@@ -392,7 +394,7 @@ export component KeysPane inherits Rectangle {
                     alignment: center;
                     FlatButton {
                         icon: Icons.vault;
-                        label: "Lock all";
+                        label: @tr("Lock all");
                         hint: "Ctrl+Shift+L";
                         enabled: App.any-key-unlocked;
                         clicked => {
@@ -441,7 +443,7 @@ export component KeysPane inherits Rectangle {
                         if !App.newkey-open: VerticalLayout {
                             // Spelled out: `list` alone is the scroll view above.
                             accessible-role: AccessibleRole.list;
-                            accessible-label: "SSH keys";
+                            accessible-label: @tr("SSH keys");
                             spacing: Theme.gap-medium;
 
                             for key[index] in App.keys: KeyCard {
@@ -458,7 +460,7 @@ export component KeysPane inherits Rectangle {
                     padding: Theme.gap-large;
 
                     Text {
-                        text: App.newkey-offered ? "The agent serves no SSH keys yet. Use New key to generate or import one, add a [keys.<name>] table to its configuration, or keep keys in the vault." : "The agent serves no SSH keys yet. Add a [keys.<name>] table to its configuration, or keep keys in the vault.";
+                        text: App.newkey-offered ? @tr("The agent serves no SSH keys yet. Use New key to generate or import one, add a [keys.<name>] table to its configuration, or keep keys in the vault.") : @tr("The agent serves no SSH keys yet. Add a [keys.<name>] table to its configuration, or keep keys in the vault.");
                         color: Theme.muted;
                         font-size: Theme.secondary;
                         horizontal-alignment: center;
@@ -479,8 +481,10 @@ export component KeysPane inherits Rectangle {
                 height: 32px;
 
                 Text {
-                    text: "↑ ↓ choose a key · Enter copies its public key · Shift+Enter its fingerprint"
-                        + (App.any-key-can-unlock ? " · Space unlocks it" : "") + " · Delete locks it · E edits its policy" + (App.newkey-offered ? " · N new key" : "");
+                    // Each clause is its own message and the middle dots only join them, so a
+                    // language can word each hint its own way.
+                    text: @tr("↑ ↓ choose a key · Enter copies its public key · Shift+Enter its fingerprint")
+                        + (App.any-key-can-unlock ? " · " + @tr("Space unlocks it") : "") + " · " + @tr("Delete locks it · E edits its policy") + (App.newkey-offered ? " · " + @tr("N new key") : "");
                     color: Theme.faint;
                     font-size: Theme.caption;
                     vertical-alignment: center;

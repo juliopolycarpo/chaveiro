@@ -18,6 +18,7 @@
 
 use std::fmt;
 
+use chaveiro_i18n::tr;
 use chaveiro_proto::{SecretText, VaultCustomField, VaultFieldKind, VaultItem};
 use zeroize::Zeroizing;
 
@@ -134,23 +135,30 @@ impl DraftKind {
         }
     }
 
-    /// The word the form shows beside a field of the item.
-    const fn label(self) -> &'static str {
+    /// The word the form shows beside a field of the item, in the language in use.
+    fn label(self) -> &'static str {
         match self {
-            Self::Text => "Text",
-            Self::Hidden => "Hidden",
-            Self::Checkbox => "Checkbox",
+            Self::Text => tr!("Text"),
+            Self::Hidden => tr!("Hidden"),
+            Self::Checkbox => tr!("Checkbox"),
             Self::Unlisted => "",
-            Self::ReadOnly(VaultFieldKind::Linked) => "Linked",
-            Self::ReadOnly(_) => "Unknown kind",
+            Self::ReadOnly(VaultFieldKind::Linked) => tr!("Linked"),
+            Self::ReadOnly(_) => tr!("Unknown kind"),
         }
     }
 }
 
 /// The kinds a new custom field may take, in the order the form offers them; the last
 /// only from an agent that takes a kind ([`chaveiro_proto::capability::FIELD_KIND`]).
-const NEW_FIELD_KINDS: [(DraftKind, &str); 3] =
-    [(DraftKind::Text, "Text"), (DraftKind::Hidden, "Hidden"), (DraftKind::Checkbox, "Checkbox")];
+const NEW_FIELD_KINDS: [DraftKind; 3] = [DraftKind::Text, DraftKind::Hidden, DraftKind::Checkbox];
+
+/// The field a problem of [`CustomFields::shared`] is about.
+enum Subject<'a> {
+    /// The field at this place in the form, counting from 1.
+    Field(usize),
+    /// A field of the item the user removed, by name.
+    Removed(&'a str),
+}
 
 /// One custom field of the form.
 #[derive(Clone, PartialEq, Eq)]
@@ -173,12 +181,13 @@ impl CustomDraft {
         Self { name, existing: true, filled, kind, value: Secret::Unchanged, checked: None }
     }
 
-    /// The states a checkbox offers: a field of the item may stay as it is.
-    fn states(&self) -> &'static [(Option<bool>, &'static str)] {
+    /// The states a checkbox offers, each with its words in the language in use: a field
+    /// of the item may stay as it is.
+    fn states(&self) -> Vec<(Option<bool>, &'static str)> {
         if self.existing {
-            &[(None, "Unchanged"), (Some(true), "On"), (Some(false), "Off")]
+            vec![(None, tr!("Unchanged")), (Some(true), tr!("On")), (Some(false), tr!("Off"))]
         } else {
-            &[(Some(false), "Off"), (Some(true), "On")]
+            vec![(Some(false), tr!("Off")), (Some(true), tr!("On"))]
         }
     }
 
@@ -356,7 +365,7 @@ impl CustomFields {
     }
 
     /// The kinds a new field may take with this agent.
-    fn offered_kinds(&self) -> &'static [(DraftKind, &'static str)] {
+    fn offered_kinds(&self) -> &'static [DraftKind] {
         if self.kinds_taken { &NEW_FIELD_KINDS } else { &NEW_FIELD_KINDS[..2] }
     }
 
@@ -392,7 +401,7 @@ impl CustomFields {
             CustomEdit::Kind(index, choice) => {
                 let offered = self.offered_kinds();
                 let field = self.drafts.get_mut(index).filter(|field| !field.existing);
-                if let (Some(field), Some((kind, _))) = (field, offered.get(choice)) {
+                if let (Some(field), Some(kind)) = (field, offered.get(choice)) {
                     field.kind = *kind;
                     // A checkbox starts off; text typed before stays for a switch back.
                     field.checked = (*kind == DraftKind::Checkbox).then_some(false);
@@ -436,9 +445,9 @@ impl CustomFields {
         for (index, field) in self.drafts.iter().enumerate() {
             let name = field.name.trim();
             if name.is_empty() && !matches!(field.value, Secret::Unchanged) {
-                problems.push(format!(
-                    "(custom field {}): expected a name | received: an empty one",
-                    index + 1
+                problems.push(tr!(
+                    "(custom field {number}): expected a name | received: an empty one",
+                    number = index + 1
                 ));
             // Only a new field must have a name of its own: an item may already hold two
             // fields of one name, which the form keeps and the edit leaves alone.
@@ -448,16 +457,17 @@ impl CustomFields {
                     field.name.trim() == name && (field.existing || other < index)
                 })
             {
-                problems.push(format!(
-                    "(custom field {}): expected a name of its own | received: {name:?}, already used",
-                    index + 1
+                problems.push(tr!(
+                    "(custom field {number}): expected a name of its own | received: {name}, already used",
+                    number = index + 1,
+                    name = format!("{name:?}")
                 ));
             } else if field.existing && field.changed() {
-                problems.extend(self.shared(&format!("custom field {}", index + 1), &field.name));
+                problems.extend(self.shared(Subject::Field(index + 1), &field.name));
             }
         }
         for name in &self.removed {
-            problems.extend(self.shared(&format!("removed custom field {name:?}"), name));
+            problems.extend(self.shared(Subject::Removed(name), name));
         }
         // An order the agent would refuse is not sent, so the fields would stay where they
         // were while the form shows them moved. Another problem above is usually the cause
@@ -468,11 +478,10 @@ impl CustomFields {
             let quoted = |names: &[String]| {
                 names.iter().map(|name| format!("{name:?}")).collect::<Vec<_>>().join(", ")
             };
-            problems.push(format!(
-                "(custom field order): expected the fields after the save, each once: {} | \
-                 received: {}",
-                quoted(&natural),
-                quoted(&shown)
+            problems.push(tr!(
+                "(custom field order): expected the fields after the save, each once: {expected} | received: {received}",
+                expected = quoted(&natural),
+                received = quoted(&shown)
             ));
         }
         problems
@@ -481,18 +490,27 @@ impl CustomFields {
     /// The problem with changing the field of the item named `name`, called `subject`,
     /// when other fields of the item that hold a value share that name. The agent names a
     /// field to change by its name, so it refuses one that does not say which field.
-    fn shared(&self, subject: &str, name: &str) -> Option<String> {
+    fn shared(&self, subject: Subject<'_>, name: &str) -> Option<String> {
         let count = self
             .listed
             .iter()
             .flatten()
             .filter(|(listed, linked)| !linked && listed == name)
             .count();
-        (count > 1).then(|| {
-            format!(
-                "({subject}): expected a name one custom field has | received: {count} fields \
-                 named {name:?}; change them in the web vault"
-            )
+        let name = format!("{name:?}");
+        (count > 1).then(|| match subject {
+            Subject::Field(number) => tr!(
+                "(custom field {number}): expected a name one custom field has | received: {count} fields named {name}; change them in the web vault",
+                number = number,
+                count = count,
+                name = name
+            ),
+            Subject::Removed(removed) => tr!(
+                "(removed custom field {removed}): expected a name one custom field has | received: {count} fields named {name}; change them in the web vault",
+                removed = format!("{removed:?}"),
+                count = count,
+                name = name
+            ),
         })
     }
 
@@ -606,11 +624,11 @@ impl CustomFields {
             value: field.value.shown(),
             placeholder: match field.kind {
                 // Short enough for the row at the window's narrowest, as the secrets'.
-                DraftKind::ReadOnly(VaultFieldKind::Linked) => "Linked field".to_owned(),
-                DraftKind::ReadOnly(_) => "Web vault only".to_owned(),
-                _ if !field.existing => "Value".to_owned(),
-                _ if field.filled => "Unchanged".to_owned(),
-                _ => "Not set".to_owned(),
+                DraftKind::ReadOnly(VaultFieldKind::Linked) => tr!("Linked field").to_owned(),
+                DraftKind::ReadOnly(_) => tr!("Web vault only").to_owned(),
+                _ if !field.existing => tr!("Value").to_owned(),
+                _ if field.filled => tr!("Unchanged").to_owned(),
+                _ => tr!("Not set").to_owned(),
             },
             existing: field.existing,
             hidden: field.kind == DraftKind::Hidden,
@@ -620,7 +638,7 @@ impl CustomFields {
             } else {
                 self.offered_kinds()
                     .iter()
-                    .map(|(kind, label)| choice(label, *kind == field.kind))
+                    .map(|kind| choice(kind.label(), *kind == field.kind))
                     .collect()
             },
             checkbox,

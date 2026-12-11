@@ -439,7 +439,11 @@ impl<'display> FixtureWindow<'display> {
     fn render_widths(&self, screen: &str) -> Vec<String> {
         let mut failures = Vec::new();
         for width in WIDTHS {
-            let place = format!("(fixture {}, screen {screen}, {width} px wide)", self.fixture);
+            let place = format!(
+                "(fixture {}, {}, screen {screen}, {width} px wide)",
+                self.fixture,
+                chaveiro_i18n::language().tag()
+            );
             enter(place.clone());
             match self.display.render(width, HEIGHT) {
                 Ok(frame) if frame.foreground_pixels == 0 => failures.push(format!(
@@ -769,8 +773,49 @@ fn panic_text(payload: &(dyn std::any::Any + Send)) -> String {
         .unwrap_or_else(|| "a panic without a message".to_owned())
 }
 
+/// The `@tr(...)` text of the window comes in the language in use: a text the catalog does
+/// not carry stays English, so each language is checked against what it must read.
+#[test]
+fn the_slint_text_of_the_window_follows_the_language_in_use() {
+    HeadlessDisplay::install().unwrap_or_else(|error| panic!("{error}"));
+    for (language, expected) in [
+        (chaveiro_i18n::Language::English, "Connecting to the agent"),
+        (chaveiro_i18n::Language::BrazilianPortuguese, "Conectando ao agente"),
+    ] {
+        let shown = chaveiro_i18n::with_language(language, || {
+            let tray = ui::TrayIcon::new().unwrap_or_else(|error| panic!("(tray icon): {error}"));
+            chaveiro_gui::select_slint_language();
+            tray.get_status().to_string()
+        });
+        assert_eq!(
+            shown,
+            expected,
+            "(tray status in {}): expected the catalog's text | received: {shown}",
+            language.tag()
+        );
+    }
+}
+
+/// Runs `work` once in each language of the catalogs, on this thread: the Rust text comes
+/// from the thread's language and the Slint text from the language the window or probe
+/// selects, so a probe calls `select_slint_language` after it is made. A failure names the
+/// language it failed in.
+fn in_each_language(work: fn()) {
+    for language in chaveiro_i18n::Language::ALL {
+        let outcome =
+            catch_unwind(AssertUnwindSafe(|| chaveiro_i18n::with_language(language, work)));
+        if let Err(payload) = outcome {
+            panic!("(in {}): {}", language.tag(), panic_text(payload.as_ref()));
+        }
+    }
+}
+
 #[test]
 fn the_field_cursor_stays_on_a_field_of_the_item_shown() {
+    in_each_language(the_field_cursor_stays_on_a_field_of_the_item_shown_in_one_language);
+}
+
+fn the_field_cursor_stays_on_a_field_of_the_item_shown_in_one_language() {
     let display = HeadlessDisplay::install().unwrap_or_else(|error| panic!("{error}"));
     let directory = Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures/vault");
     let window =
@@ -788,6 +833,7 @@ fn the_field_cursor_stays_on_a_field_of_the_item_shown() {
 /// The widths of the name and the value input of a custom field's row, `row_width` wide.
 fn custom_input_widths(row_width: u32, field: ui::CustomRow) -> Result<(f32, f32), String> {
     let line = ui::CustomLineProbe::new().map_err(|error| format!("(custom row): {error}"))?;
+    chaveiro_gui::select_slint_language();
     line.set_field(field);
     line.window().set_size(slint::PhysicalSize::new(row_width, 120));
     slint::platform::update_timers_and_animations();
@@ -799,6 +845,10 @@ fn custom_input_widths(row_width: u32, field: ui::CustomRow) -> Result<(f32, f32
 /// moved under the user's hands as they typed.
 #[test]
 fn custom_field_inputs_keep_their_widths_whatever_they_hold() {
+    in_each_language(custom_field_inputs_keep_their_widths_whatever_they_hold_in_one_language);
+}
+
+fn custom_field_inputs_keep_their_widths_whatever_they_hold_in_one_language() {
     HeadlessDisplay::install().unwrap_or_else(|error| panic!("{error}"));
     let long = "a long value that wants more room than its share of the row ".repeat(3);
     // The shapes a row takes: an item's field with arrows, a new field with none, and a
@@ -856,6 +906,12 @@ fn unlocked_vault_window(display: &HeadlessDisplay) -> FixtureWindow<'_> {
 
 #[test]
 fn the_search_box_holds_what_filters_the_list_after_a_section_switch() {
+    in_each_language(
+        the_search_box_holds_what_filters_the_list_after_a_section_switch_in_one_language,
+    );
+}
+
+fn the_search_box_holds_what_filters_the_list_after_a_section_switch_in_one_language() {
     let display = HeadlessDisplay::install().unwrap_or_else(|error| panic!("{error}"));
     let window = unlocked_vault_window(&display);
     let failures =
@@ -1015,6 +1071,7 @@ const SLACK: f32 = 0.5;
 fn footer_text_ends(width: f32, counts: &str, message: &str, busy: bool) -> (f32, f32) {
     let probe =
         ui::ListFooterProbe::new().unwrap_or_else(|error| panic!("(footer probe): {error}"));
+    chaveiro_gui::select_slint_language();
     probe.set_counts(counts.into());
     probe.set_message(message.into());
     probe.set_busy(busy);
@@ -1026,6 +1083,7 @@ fn footer_text_ends(width: f32, counts: &str, message: &str, busy: bool) -> (f32
 /// The size of a toast saying `text` in a place `room` wide.
 fn toast_size(text: &str, room: f32) -> (f32, f32) {
     let probe = ui::ToastProbe::new().unwrap_or_else(|error| panic!("(toast probe): {error}"));
+    chaveiro_gui::select_slint_language();
     probe.set_text(text.into());
     probe.set_room(room);
     probe.window().set_size(slint::PhysicalSize::new(room as u32, 200));
@@ -1042,6 +1100,12 @@ fn long_line(words: usize) -> String {
 /// however long they are, at the narrowest pane.
 #[test]
 fn the_footer_elides_a_long_text_instead_of_running_past_the_pane() {
+    in_each_language(
+        the_footer_elides_a_long_text_instead_of_running_past_the_pane_in_one_language,
+    );
+}
+
+fn the_footer_elides_a_long_text_instead_of_running_past_the_pane_in_one_language() {
     HeadlessDisplay::install().unwrap_or_else(|error| panic!("{error}"));
     let right_edge = MINIMUM_PANE_WIDTH - FOOTER_PADDING + SLACK;
     let long = long_line(60);
@@ -1071,6 +1135,12 @@ fn the_footer_elides_a_long_text_instead_of_running_past_the_pane() {
 /// A short toast is the pill it always was; a long one wraps inside the room it has.
 #[test]
 fn a_long_toast_wraps_inside_its_room_and_a_short_one_stays_a_pill() {
+    in_each_language(
+        a_long_toast_wraps_inside_its_room_and_a_short_one_stays_a_pill_in_one_language,
+    );
+}
+
+fn a_long_toast_wraps_inside_its_room_and_a_short_one_stays_a_pill_in_one_language() {
     HeadlessDisplay::install().unwrap_or_else(|error| panic!("{error}"));
     let short = "Copied password · clears in 20 s";
     let long = long_line(80);
@@ -1099,6 +1169,10 @@ fn a_long_toast_wraps_inside_its_room_and_a_short_one_stays_a_pill() {
 /// is not blank.
 #[test]
 fn a_long_toast_and_footer_render_at_the_minimum_window_size() {
+    in_each_language(a_long_toast_and_footer_render_at_the_minimum_window_size_in_one_language);
+}
+
+fn a_long_toast_and_footer_render_at_the_minimum_window_size_in_one_language() {
     let display = HeadlessDisplay::install().unwrap_or_else(|error| panic!("{error}"));
     let window = unlocked_vault_window(&display);
     let app = window.window.global::<App>();
@@ -1214,6 +1288,11 @@ fn hover_until_stops_on_the_wanted_picture_or_at_the_deadline() {
 /// An icon-only button names itself after a short hover, and the hint goes with the pointer.
 #[test]
 fn an_icon_only_button_names_itself_on_hover_and_the_hint_leaves_with_the_pointer() {
+    in_each_language(an_icon_only_button_names_itself_on_hover_and_the_hint_leaves_with_the_pointer_in_one_language);
+}
+
+fn an_icon_only_button_names_itself_on_hover_and_the_hint_leaves_with_the_pointer_in_one_language()
+{
     let display = HeadlessDisplay::install().unwrap_or_else(|error| panic!("{error}"));
     let window = unlocked_vault_window(&display);
     let app = window.window.global::<App>();
@@ -1263,6 +1342,10 @@ fn an_icon_only_button_names_itself_on_hover_and_the_hint_leaves_with_the_pointe
 /// that never had a hint draws it.
 #[test]
 fn a_hover_hint_does_not_outlive_the_button_it_named() {
+    in_each_language(a_hover_hint_does_not_outlive_the_button_it_named_in_one_language);
+}
+
+fn a_hover_hint_does_not_outlive_the_button_it_named_in_one_language() {
     let display = HeadlessDisplay::install().unwrap_or_else(|error| panic!("{error}"));
     let window = unlocked_vault_window(&display);
     let app = window.window.global::<App>();
@@ -1313,14 +1396,21 @@ fn a_hover_hint_does_not_outlive_the_button_it_named() {
     assert!(logged.is_empty(), "(hint): expected Slint to log nothing | received: {logged:?}");
 }
 
-/// Walks every screen of the fixture `name` and fails with all that went wrong on the way.
-fn every_screen_renders_on_fixture(name: &str) {
+/// Walks every screen of the fixture `name` in `language` and fails with all that went wrong
+/// on the way. The Rust text of the window comes from the thread's language and the Slint
+/// text from the language `assemble` selects when it builds the window, so the whole walk,
+/// window included, runs inside `with_language`.
+fn every_screen_renders_on_fixture(name: &str, language: chaveiro_i18n::Language) {
+    chaveiro_i18n::with_language(language, || walk_every_screen_of_fixture(name, language));
+}
+
+fn walk_every_screen_of_fixture(name: &str, language: chaveiro_i18n::Language) {
     let display = HeadlessDisplay::install().unwrap_or_else(|error| panic!("{error}"));
     let directory = Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures").join(name);
     let steps = walk_for(name).unwrap_or_else(|| {
         panic!("(fixture {name}): expected a walk for it in walk_for | received: none")
     });
-    enter(format!("(fixture {name}, opening)"));
+    enter(format!("(fixture {name}, {}, opening)", language.tag()));
     let outcome = catch_unwind(AssertUnwindSafe(|| {
         let window = FixtureWindow::open(&display, &directory)?;
         let mut found = window.walk(&steps)?;
@@ -1349,11 +1439,21 @@ fn every_screen_renders_on_fixture(name: &str) {
 /// own: one test walking all of them took 16 to over 20 s. The list of names lets a test
 /// check that no fixture directory is left without one.
 macro_rules! every_screen_renders_on {
-    ($($test:ident => $fixture:literal),* $(,)?) => {
+    ($($english:ident, $portuguese:ident => $fixture:literal),* $(,)?) => {
         $(
             #[test]
-            fn $test() {
-                every_screen_renders_on_fixture($fixture);
+            fn $english() {
+                every_screen_renders_on_fixture($fixture, chaveiro_i18n::Language::English);
+            }
+
+            // Portuguese runs longer than English: the same walk catches the layouts that
+            // overflow, and the texts of the catalog that break a screen.
+            #[test]
+            fn $portuguese() {
+                every_screen_renders_on_fixture(
+                    $fixture,
+                    chaveiro_i18n::Language::BrazilianPortuguese,
+                );
             }
         )*
         const FIXTURES_WITH_A_RENDER_TEST: &[&str] = &[$($fixture),*];
@@ -1361,23 +1461,23 @@ macro_rules! every_screen_renders_on {
 }
 
 every_screen_renders_on! {
-    every_screen_renders_on_absent => "absent",
-    every_screen_renders_on_certificates => "certificates",
-    every_screen_renders_on_keepass => "keepass",
-    every_screen_renders_on_keepass_locked => "keepass-locked",
-    every_screen_renders_on_keepass_missing => "keepass-missing",
-    every_screen_renders_on_large => "large",
-    every_screen_renders_on_locked => "locked",
-    every_screen_renders_on_logged_out => "logged-out",
-    every_screen_renders_on_no_vault => "no-vault",
-    every_screen_renders_on_old_agent => "old-agent",
-    every_screen_renders_on_old_item_types => "old-item-types",
-    every_screen_renders_on_policy_denied => "policy-denied",
-    every_screen_renders_on_quick_unlock => "quick-unlock",
-    every_screen_renders_on_quick_unlock_unavailable => "quick-unlock-unavailable",
-    every_screen_renders_on_sync_problem => "sync-problem",
-    every_screen_renders_on_vault => "vault",
-    every_screen_renders_on_write_denied => "write-denied",
+    every_screen_renders_on_absent, every_screen_renders_on_absent_in_portuguese => "absent",
+    every_screen_renders_on_certificates, every_screen_renders_on_certificates_in_portuguese => "certificates",
+    every_screen_renders_on_keepass, every_screen_renders_on_keepass_in_portuguese => "keepass",
+    every_screen_renders_on_keepass_locked, every_screen_renders_on_keepass_locked_in_portuguese => "keepass-locked",
+    every_screen_renders_on_keepass_missing, every_screen_renders_on_keepass_missing_in_portuguese => "keepass-missing",
+    every_screen_renders_on_large, every_screen_renders_on_large_in_portuguese => "large",
+    every_screen_renders_on_locked, every_screen_renders_on_locked_in_portuguese => "locked",
+    every_screen_renders_on_logged_out, every_screen_renders_on_logged_out_in_portuguese => "logged-out",
+    every_screen_renders_on_no_vault, every_screen_renders_on_no_vault_in_portuguese => "no-vault",
+    every_screen_renders_on_old_agent, every_screen_renders_on_old_agent_in_portuguese => "old-agent",
+    every_screen_renders_on_old_item_types, every_screen_renders_on_old_item_types_in_portuguese => "old-item-types",
+    every_screen_renders_on_policy_denied, every_screen_renders_on_policy_denied_in_portuguese => "policy-denied",
+    every_screen_renders_on_quick_unlock, every_screen_renders_on_quick_unlock_in_portuguese => "quick-unlock",
+    every_screen_renders_on_quick_unlock_unavailable, every_screen_renders_on_quick_unlock_unavailable_in_portuguese => "quick-unlock-unavailable",
+    every_screen_renders_on_sync_problem, every_screen_renders_on_sync_problem_in_portuguese => "sync-problem",
+    every_screen_renders_on_vault, every_screen_renders_on_vault_in_portuguese => "vault",
+    every_screen_renders_on_write_denied, every_screen_renders_on_write_denied_in_portuguese => "write-denied",
 }
 
 #[test]

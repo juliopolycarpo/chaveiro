@@ -15,6 +15,7 @@
 use std::collections::HashMap;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use chaveiro_i18n::{tr, trn};
 use chaveiro_proto::{
     DaemonStatus, ErrorCode, Event as DaemonEvent, PasswordRules, Response, SecretText, SshKey,
     SshKeySource, SshKeyState, VaultChange, VaultFieldValue, VaultItem, VaultItemType,
@@ -242,9 +243,11 @@ struct TrashListing {
     problem: Option<String>,
 }
 
-/// What the window says of an agent older than writes.
-const WRITES_UNSUPPORTED: &str = "This agent is older than the window and cannot change the \
-     vault. Restart it with the new version to create and edit logins here.";
+/// What the window says of an agent older than writes, in the language in use.
+fn writes_unsupported_words() -> &'static str {
+    tr!("This agent is older than the window and cannot change the vault. Restart it with the \
+         new version to create and edit logins here.")
+}
 
 /// Why a write is off.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -271,18 +274,18 @@ enum WriteBlock {
 
 impl WriteBlock {
     /// The words of a block that is not the agent's own reason.
-    const fn words(&self) -> &'static str {
+    fn words(&self) -> &'static str {
         match self {
-            Self::Unsupported => WRITES_UNSUPPORTED,
+            Self::Unsupported => writes_unsupported_words(),
             Self::NotALogin => {
-                "Only logins can be changed here; change other kinds in the web vault."
+                tr!("Only logins can be changed here; change other kinds in the web vault.")
             }
             Self::OtherKind => {
-                "Only logins, secure notes, cards and identities can be changed here; change \
-                 other kinds in the web vault."
+                tr!("Only logins, secure notes, cards and identities can be changed here; change \
+                     other kinds in the web vault.")
             }
-            Self::Trashed => "This item is in the trash: restore it to change it.",
-            Self::Unreadable => "This item could not be read; change it in the web vault.",
+            Self::Trashed => tr!("This item is in the trash: restore it to change it."),
+            Self::Unreadable => tr!("This item could not be read; change it in the web vault."),
             Self::Refused(_) | Self::Checking | Self::ReadOnly => "",
         }
     }
@@ -727,7 +730,8 @@ impl AppModel {
                     }
                     Ok(_) => {}
                     Err(error) => {
-                        self.items_problem = Some(words::refusal_words("list the items", &error))
+                        self.items_problem =
+                            Some(words::refusal_words(tr!("list the items"), &error));
                     }
                 }
                 Vec::new()
@@ -749,19 +753,23 @@ impl AppModel {
                     Ok(Response::SshLocked { locked }) => Notice::passing(
                         Tone::Good,
                         match (key.as_deref(), locked) {
-                            (Some(name), 0) => format!("{name} was already locked."),
-                            (Some(name), _) => format!("Locked {name}."),
-                            (None, 0) => "Every key was already locked.".to_owned(),
-                            (None, 1) => "Locked 1 key.".to_owned(),
-                            (None, count) => format!("Locked {count} keys."),
+                            (Some(name), 0) => tr!("{name} was already locked.", name = name),
+                            (Some(name), _) => tr!("Locked {name}.", name = name),
+                            (None, 0) => tr!("Every key was already locked.").to_owned(),
+                            (None, count) => {
+                                trn!(
+                                    "Locked {count} key.",
+                                    "Locked {count} keys.",
+                                    u64::from(count),
+                                    count = count
+                                )
+                            }
                         },
                         now,
                     ),
-                    Ok(_) => {
-                        Notice::lasting(Tone::Danger, "The agent answered with something else.")
-                    }
+                    Ok(_) => Notice::lasting(Tone::Danger, answered_otherwise_words()),
                     Err(error) => {
-                        Notice::lasting(Tone::Danger, words::refusal_words("lock", &error))
+                        Notice::lasting(Tone::Danger, words::refusal_words(tr!("lock"), &error))
                     }
                 });
                 vec![Effect::PollNow]
@@ -850,19 +858,19 @@ impl AppModel {
         let (tone, text) = match outcome {
             Ok(Response::VaultQuickUnlock(held)) => {
                 let text = match (held.enabled, held.expires_in_seconds) {
-                    (true, Some(seconds)) => format!(
-                        "Quick unlock is on. It turns off in {}; turn it on again then.",
-                        words::human_duration(seconds)
+                    (true, Some(seconds)) => tr!(
+                        "Quick unlock is on. It turns off in {left}; turn it on again then.",
+                        left = words::human_duration(seconds)
                     ),
-                    (true, None) => "Quick unlock is on.".to_owned(),
-                    (false, _) => "Quick unlock is off.".to_owned(),
+                    (true, None) => tr!("Quick unlock is on.").to_owned(),
+                    (false, _) => tr!("Quick unlock is off.").to_owned(),
                 };
                 self.vault_notice = Some(Notice::passing(Tone::Good, text, now));
                 self.quick_unlock = QuickUnlock::Known(held);
                 self.quick_unlock_read_under = self.vault_state();
                 return Vec::new();
             }
-            Ok(_) => (Tone::Danger, "The agent answered with something else.".to_owned()),
+            Ok(_) => (Tone::Danger, answered_otherwise_words().to_owned()),
             Err(error) => {
                 let tone = match &error {
                     DaemonError::Refused(refusal) if refusal.code == ErrorCode::NotApproved => {
@@ -874,7 +882,8 @@ impl AppModel {
                     }
                     _ => Tone::Danger,
                 };
-                let doing = if on { "turn quick unlock on" } else { "turn quick unlock off" };
+                let doing =
+                    if on { tr!("turn quick unlock on") } else { tr!("turn quick unlock off") };
                 (tone, words::refusal_words(doing, &error))
             }
         };
@@ -933,7 +942,8 @@ impl AppModel {
             shown: true,
             on: held.enabled,
             can_switch: self.quick_unlock_switch_to().is_some(),
-            label: if held.enabled { "Quick unlock: on" } else { "Quick unlock: off" }.to_owned(),
+            label: if held.enabled { tr!("Quick unlock: on") } else { tr!("Quick unlock: off") }
+                .to_owned(),
             tip: words::quick_unlock_words(held, state == VaultState::Unlocked),
         }
     }
@@ -1036,15 +1046,17 @@ impl AppModel {
                     key.state = SshKeyState::Unlocked { remaining_seconds };
                 }
                 let text = match (already, remaining_seconds) {
-                    (true, _) => format!("{name} was already unlocked."),
-                    (false, Some(seconds)) => {
-                        format!("Unlocked {name} for {}.", words::human_duration(seconds))
-                    }
-                    (false, None) => format!("Unlocked {name}."),
+                    (true, _) => tr!("{name} was already unlocked.", name = name),
+                    (false, Some(seconds)) => tr!(
+                        "Unlocked {name} for {left}.",
+                        name = name,
+                        left = words::human_duration(seconds)
+                    ),
+                    (false, None) => tr!("Unlocked {name}.", name = name),
                 };
                 Notice::passing(Tone::Good, text, now)
             }
-            Ok(_) => Notice::lasting(Tone::Danger, "The agent answered with something else."),
+            Ok(_) => Notice::lasting(Tone::Danger, answered_otherwise_words()),
             Err(error) => {
                 let tone = match &error {
                     DaemonError::Refused(refusal) if refusal.code == ErrorCode::NotApproved => {
@@ -1052,7 +1064,8 @@ impl AppModel {
                     }
                     _ => Tone::Danger,
                 };
-                Notice::lasting(tone, words::refusal_words(&format!("unlock {name}"), &error))
+                let doing = tr!("unlock {name}", name = name);
+                Notice::lasting(tone, words::refusal_words(&doing, &error))
             }
         });
         vec![Effect::PollNow]
@@ -1123,23 +1136,26 @@ impl AppModel {
                 }
                 self.policy_editor = None;
                 let text = if changes.is_empty() {
-                    format!("The policy of {served} already said that.")
+                    tr!("The policy of {served} already said that.", served = served)
                 } else {
-                    format!("Saved the policy of {served}.")
+                    tr!("Saved the policy of {served}.", served = served)
                 };
                 self.keys_notice = Some(Notice::passing(Tone::Good, text, now));
             }
-            Ok(_) => editor.failed("The agent answered with something else.".to_owned()),
+            Ok(_) => editor.failed(answered_otherwise_words().to_owned()),
             Err(error) => {
                 let text = match &error {
-                    DaemonError::Refused(refusal) if refusal.code == ErrorCode::NotApproved => {
+                    DaemonError::Refused(refusal) if refusal.code == ErrorCode::NotApproved => tr!(
                         "Not saved: the dialog was not approved. The configuration is unchanged."
-                            .to_owned()
-                    }
+                    )
+                    .to_owned(),
                     DaemonError::Refused(refusal) if refusal.code == ErrorCode::UnknownRequest => {
-                        "This agent is too old to edit policies; update it.".to_owned()
+                        tr!("This agent is too old to edit policies; update it.").to_owned()
                     }
-                    _ => words::refusal_words(&format!("save the policy of {name}"), &error),
+                    _ => {
+                        let doing = tr!("save the policy of {name}", name = name);
+                        words::refusal_words(&doing, &error)
+                    }
                 };
                 editor.failed(text);
             }
@@ -1176,15 +1192,15 @@ impl AppModel {
             || self.writes == Writes::Unsupported
             || self.capable("vault-create-ssh-key") == Some(false)
         {
-            return Some(
+            return Some(tr!(
                 "This agent is older than the window and cannot create SSH keys. Restart it \
-                 with the new version to create or import one here.",
-            );
+                 with the new version to create or import one here."
+            ));
         }
         match self.vault().map(|vault| vault.state) {
             Some(VaultState::Unlocked) => None,
-            Some(_) => Some("Unlock the vault to create or import an SSH key."),
-            None => Some("New keys go to the vault, and the agent has none configured."),
+            Some(_) => Some(tr!("Unlock the vault to create or import an SSH key.")),
+            None => Some(tr!("New keys go to the vault, and the agent has none configured.")),
         }
     }
 
@@ -1262,11 +1278,13 @@ impl AppModel {
             Ok(Response::VaultSshKeyCreated(created)) => {
                 // Said here too: a Create withdrawn a moment after its approval still made
                 // the key, and its form no longer waits for it.
-                let text = format!("Created {}.", created.item);
+                let text = tr!("Created {name}.", name = created.item);
                 self.keys_notice = Some(Notice::passing(Tone::Good, text, now));
                 Ok(created)
             }
-            Ok(_) => Err(DaemonError::Failed("the agent answered with something else".to_owned())),
+            Ok(_) => {
+                Err(DaemonError::Failed(tr!("the agent answered with something else").to_owned()))
+            }
             Err(error) => Err(error),
         };
         if let Some(creator) =
@@ -1327,13 +1345,13 @@ impl AppModel {
         match outcome {
             Ok(Response::GeneratedPassword { password }) => editor.generated(asked, &password),
             Ok(_) => {
-                editor.generation_failed(asked, "The agent answered with something else.".into());
+                editor.generation_failed(asked, answered_otherwise_words().into());
             }
             Err(error) => {
                 let text = if unsupported {
-                    WRITES_UNSUPPORTED.to_owned()
+                    writes_unsupported_words().to_owned()
                 } else {
-                    words::refusal_words("generate a password", &error)
+                    words::refusal_words(tr!("generate a password"), &error)
                 };
                 editor.generation_failed(asked, text);
             }
@@ -1385,28 +1403,26 @@ impl AppModel {
 
     /// Why the selected item, or anything, cannot be changed, in words; empty when it can.
     fn write_block_words(edit: Option<&WriteBlock>, trash: Option<&WriteBlock>) -> String {
-        let refused = |reason: &str, doing: &str| {
-            // The agent's reason ends by naming the web vault.
-            format!("The agent will not {doing} here: {reason}")
+        // The agent's reason ends by naming the web vault. Each refusal is a whole sentence,
+        // so a language can place the reason where it reads best.
+        let edit_refused = |reason: &str| {
+            tr!("The agent will not change this item here: {reason}", reason = reason)
+        };
+        let trash_refused = |reason: &str| {
+            tr!("The agent will not move this item to the trash here: {reason}", reason = reason)
         };
         match (edit, trash) {
             (None, None) => String::new(),
             (Some(WriteBlock::Refused(edit)), Some(WriteBlock::Refused(trash)))
                 if edit != trash =>
             {
-                format!(
-                    "{}\n{}",
-                    refused(edit, "change this item"),
-                    refused(trash, "move this item to the trash")
-                )
+                format!("{}\n{}", edit_refused(edit), trash_refused(trash))
             }
             (Some(WriteBlock::Refused(reason)), Some(_)) => {
-                refused(reason, "change or trash this item")
+                tr!("The agent will not change or trash this item here: {reason}", reason = reason)
             }
-            (Some(WriteBlock::Refused(reason)), None) => refused(reason, "change this item"),
-            (None, Some(WriteBlock::Refused(reason))) => {
-                refused(reason, "move this item to the trash")
-            }
+            (Some(WriteBlock::Refused(reason)), None) => edit_refused(reason),
+            (None, Some(WriteBlock::Refused(reason))) => trash_refused(reason),
             (Some(block), _) | (None, Some(block)) => block.words().to_owned(),
         }
     }
@@ -1623,17 +1639,17 @@ impl AppModel {
         if let Some(write) = self.form_waiting_write() {
             self.form_failed(
                 Tone::Neutral,
-                "Withdrawn: the dialog closes and nothing is saved. If it was approved a moment \
-                 before, the change went through and the list shows it."
-                    .to_owned(),
+                tr!("Withdrawn: the dialog closes and nothing is saved. If it was approved a \
+                     moment before, the change went through and the list shows it.")
+                .to_owned(),
             );
             return vec![Effect::Withdraw(write)];
         }
         if let Some(moving) = self.moving.take() {
             let text = if moving.restore {
-                "Withdrawn: nothing restored."
+                tr!("Withdrawn: nothing restored.")
             } else {
-                "Withdrawn: nothing moved to the trash."
+                tr!("Withdrawn: nothing moved to the trash.")
             };
             self.vault_notice = Some(Notice::lasting(Tone::Neutral, text));
             return vec![Effect::Withdraw(moving.write)];
@@ -1710,8 +1726,10 @@ impl AppModel {
                 self.catalog_generation += 1;
                 self.refilter();
             }
-            Ok(_) => trash.problem = Some("The agent answered with something else.".to_owned()),
-            Err(error) => trash.problem = Some(words::refusal_words("list the trash", &error)),
+            Ok(_) => trash.problem = Some(answered_otherwise_words().to_owned()),
+            Err(error) => {
+                trash.problem = Some(words::refusal_words(tr!("list the trash"), &error));
+            }
         }
     }
 
@@ -1839,12 +1857,9 @@ impl AppModel {
                     }
                 }
             }
-            Ok(_) => self.write_failed(
-                kind,
-                ours,
-                Tone::Danger,
-                "The agent answered with something else.".to_owned(),
-            ),
+            Ok(_) => {
+                self.write_failed(kind, ours, Tone::Danger, answered_otherwise_words().to_owned());
+            }
             Err(error) => {
                 if let DaemonError::Refused(refusal) = &error {
                     match refusal.reason.as_deref() {
@@ -1881,19 +1896,24 @@ impl AppModel {
         if let Some(problem) = &written.sync_problem {
             return Notice::lasting(
                 Tone::Caution,
-                format!(
+                tr!(
                     "The server took the change to {name}, but this device shows it only after \
-                     the next sync: {problem}"
+                     the next sync: {problem}",
+                    name = name,
+                    problem = problem
                 ),
             );
         }
         let text = match kind {
-            WriteKind::Trash if self.restores() => {
-                format!("Moved {name} to the trash; Trash in the list's filter can restore it.")
+            WriteKind::Trash if self.restores() => tr!(
+                "Moved {name} to the trash; Trash in the list's filter can restore it.",
+                name = name
+            ),
+            WriteKind::Trash => {
+                tr!("Moved {name} to the trash; the web vault can restore it.", name = name)
             }
-            WriteKind::Trash => format!("Moved {name} to the trash; the web vault can restore it."),
-            WriteKind::Restore => format!("Restored {name}."),
-            _ => format!("Saved {name}."),
+            WriteKind::Restore => tr!("Restored {name}.", name = name),
+            _ => tr!("Saved {name}.", name = name),
         };
         Notice::passing(Tone::Good, text, now)
     }
@@ -1912,25 +1932,37 @@ impl AppModel {
     /// What a write waits for in the daemon's dialog, in words.
     fn write_wait_words(&self) -> String {
         let master = self.vault().and_then(|vault| vault.cli_gate.as_deref()) == Some("master");
-        let answer = if master {
-            "Type the master password in the chaveiro dialog"
-        } else {
-            "Approve in the chaveiro dialog"
-        };
+        // One whole sentence for each answer and action, so no language has to glue pieces.
         match &self.moving {
             Some(moving) => {
                 let name = self
                     .catalog
                     .position_of(&moving.item_id)
                     .and_then(|index| self.catalog.get(index))
-                    .map_or_else(|| "the item".to_owned(), display_name);
-                if moving.restore {
-                    format!("{answer} to restore {name}…")
-                } else {
-                    format!("{answer} to move {name} to the trash…")
+                    .map_or_else(|| tr!("the item").to_owned(), display_name);
+                match (master, moving.restore) {
+                    (true, true) => tr!(
+                        "Type the master password in the chaveiro dialog to restore {name}…",
+                        name = name
+                    ),
+                    (true, false) => tr!(
+                        "Type the master password in the chaveiro dialog to move {name} to the \
+                         trash…",
+                        name = name
+                    ),
+                    (false, true) => {
+                        tr!("Approve in the chaveiro dialog to restore {name}…", name = name)
+                    }
+                    (false, false) => tr!(
+                        "Approve in the chaveiro dialog to move {name} to the trash…",
+                        name = name
+                    ),
                 }
             }
-            None => format!("{answer} to save…"),
+            None if master => {
+                tr!("Type the master password in the chaveiro dialog to save…").to_owned()
+            }
+            None => tr!("Approve in the chaveiro dialog to save…").to_owned(),
         }
     }
 
@@ -2041,15 +2073,15 @@ impl AppModel {
     ) -> Vec<Effect> {
         self.vault_action = None;
         let doing = match job {
-            Job::Login { .. } => "log in",
-            Job::Unlock => "unlock",
-            Job::Lock => "lock",
-            _ => "sync",
+            Job::Login { .. } => tr!("log in"),
+            Job::Unlock => tr!("unlock"),
+            Job::Lock => tr!("lock"),
+            _ => tr!("sync"),
         };
         match outcome {
             Ok(Response::Vault(vault)) => {
                 self.vault_notice = match job {
-                    Job::Sync => Some(Notice::passing(Tone::Good, "Synced.", now)),
+                    Job::Sync => Some(Notice::passing(Tone::Good, tr!("Synced."), now)),
                     _ => None,
                 };
                 if *job == Job::Sync && self.unlocked() {
@@ -2060,8 +2092,7 @@ impl AppModel {
                 }
             }
             Ok(_) => {
-                self.vault_notice =
-                    Some(Notice::lasting(Tone::Danger, "The agent answered with something else."));
+                self.vault_notice = Some(Notice::lasting(Tone::Danger, answered_otherwise_words()));
             }
             // A login that names no account, to a daemon that knows none: ask for it. Only
             // a daemon that does not report its settings gets this far without an email.
@@ -2072,7 +2103,7 @@ impl AppModel {
                 self.ask_email = true;
                 self.vault_notice = Some(Notice::lasting(
                     Tone::Caution,
-                    "The agent knows no email for this vault. Type the account's email.",
+                    tr!("The agent knows no email for this vault. Type the account's email."),
                 ));
             }
             Err(error) => {
@@ -2109,7 +2140,7 @@ impl AppModel {
             .flatten();
         match outcome {
             Ok(Response::VaultField(value)) => {
-                let label = spec.map_or("value", |spec| spec.label);
+                let label = spec.map_or(tr!("value"), |spec| spec.label());
                 let sensitive = spec.is_none_or(|spec| spec.secret);
                 if purpose == FieldPurpose::Copy {
                     self.copy_text(value.value.expose(), &label.to_lowercase(), sensitive, now);
@@ -2140,11 +2171,7 @@ impl AppModel {
                     }
                 }
             }
-            Ok(_) => self.fail_field(
-                selected_index,
-                Tone::Danger,
-                "The agent answered with something else.",
-            ),
+            Ok(_) => self.fail_field(selected_index, Tone::Danger, answered_otherwise_words()),
             // A refresh the daemon would have had to ask for: the code just goes, quietly.
             Err(DaemonError::Refused(refusal))
                 if refusal.reason.as_deref() == Some("not-asked") =>
@@ -2161,12 +2188,12 @@ impl AppModel {
                         if refusal.reason.as_deref() == Some("field-absent")
                             || refusal.message.ends_with("none stored") =>
                     {
-                        (Tone::Neutral, "Not set on this item.".to_owned())
+                        (Tone::Neutral, tr!("Not set on this item.").to_owned())
                     }
                     DaemonError::Refused(refusal) if refusal.code == ErrorCode::NotApproved => {
-                        (Tone::Neutral, words::refusal_words("show it", &error))
+                        (Tone::Neutral, words::refusal_words(tr!("show it"), &error))
                     }
-                    _ => (Tone::Danger, words::refusal_words("read it", &error)),
+                    _ => (Tone::Danger, words::refusal_words(tr!("read it"), &error)),
                 };
                 self.fail_field(selected_index, tone, &text);
                 if purpose == FieldPurpose::Copy && selected_index.is_none() {
@@ -2220,11 +2247,15 @@ impl AppModel {
             }
             Ok(_) => {
                 self.clipboard_watch.forget();
-                self.toast = Some(Notice::passing(Tone::Neutral, format!("Copied {label}"), now));
+                self.toast =
+                    Some(Notice::passing(Tone::Neutral, tr!("Copied {label}", label = label), now));
             }
             Err(message) => {
-                self.toast =
-                    Some(Notice::passing(Tone::Danger, format!("Could not copy: {message}"), now));
+                self.toast = Some(Notice::passing(
+                    Tone::Danger,
+                    tr!("Could not copy: {message}", message = message),
+                    now,
+                ));
             }
         }
     }
@@ -2394,7 +2425,7 @@ impl AppModel {
         let email = Some(email.trim().to_owned()).filter(|email| !email.is_empty());
         if self.ask_email && email.is_none() {
             self.vault_notice =
-                Some(Notice::lasting(Tone::Caution, "Type the account's email first."));
+                Some(Notice::lasting(Tone::Caution, tr!("Type the account's email first.")));
             return Vec::new();
         }
         self.start_vault_action(VaultAction::Login, Job::Login { email })
@@ -2460,7 +2491,7 @@ impl AppModel {
         if known_empty(&item, &spec) {
             // Only a shortcut gets here: the row has no buttons.
             if purpose == FieldPurpose::Copy {
-                let text = format!("No {} on this item", spec.label.to_lowercase());
+                let text = tr!("No {label} on this item", label = spec.label().to_lowercase());
                 self.toast = Some(Notice::passing(Tone::Neutral, text, now));
             }
             return Vec::new();
@@ -2477,7 +2508,7 @@ impl AppModel {
             {
                 // On screen already: no second request and no second dialog.
                 let text = value.clone();
-                self.copy_text(text.expose(), &spec.label.to_lowercase(), spec.secret, now);
+                self.copy_text(text.expose(), &spec.label().to_lowercase(), spec.secret, now);
                 return Vec::new();
             }
             _ => {}
@@ -2489,7 +2520,7 @@ impl AppModel {
                     _ => item.uris.join("\n"),
                 };
                 if purpose == FieldPurpose::Copy {
-                    self.copy_text(&text, &spec.label.to_lowercase(), false, now);
+                    self.copy_text(&text, &spec.label().to_lowercase(), false, now);
                 }
                 Vec::new()
             }
@@ -2541,9 +2572,9 @@ impl AppModel {
     pub fn copy_key(&mut self, index: usize, fingerprint: bool, now: Instant) {
         let Some(key) = self.keys.get(index) else { return };
         let (text, label) = if fingerprint {
-            (key.fingerprint.clone(), "fingerprint")
+            (key.fingerprint.clone(), tr!("fingerprint"))
         } else {
-            (key.public_key.clone(), "public key")
+            (key.public_key.clone(), tr!("public key"))
         };
         self.copy_text(&text, label, false, now);
     }
@@ -2554,7 +2585,7 @@ impl AppModel {
             return;
         };
         let line = line.to_owned();
-        self.copy_text(&line, "authorized_keys line", false, now);
+        self.copy_text(&line, tr!("authorized_keys line"), false, now);
     }
 
     // Time.
@@ -2585,19 +2616,22 @@ impl AppModel {
         }
         match self.clipboard_watch.tick(self.clipboard.as_mut(), now) {
             ClearOutcome::Cleared => {
-                self.toast = Some(Notice::passing(Tone::Neutral, "Clipboard cleared", now))
+                self.toast = Some(Notice::passing(Tone::Neutral, tr!("Clipboard cleared"), now))
             }
             ClearOutcome::Failed(message) => {
                 self.toast = Some(Notice::passing(
                     Tone::Danger,
-                    format!("Could not clear the clipboard: {message}"),
+                    tr!("Could not clear the clipboard: {message}", message = message),
                     now,
                 ));
             }
             ClearOutcome::Unconfirmed(message) => {
                 self.toast = Some(Notice::passing(
                     Tone::Danger,
-                    format!("Cleared the clipboard but could not confirm it: {message}"),
+                    tr!(
+                        "Cleared the clipboard but could not confirm it: {message}",
+                        message = message
+                    ),
                     now,
                 ));
             }
@@ -2695,53 +2729,54 @@ impl AppModel {
     }
 
     fn connection_view(&self) -> ConnectionView {
-        const CHECKING_AGAIN: &str = "Checking again every few seconds";
         match &self.connection {
             Connection::Connecting => ConnectionView::Connecting,
             Connection::Up => ConnectionView::Up,
             Connection::Down(DaemonError::NotRunning { endpoint }) => ConnectionView::Down {
-                title: "The agent is not running".to_owned(),
-                detail: format!(
-                    "Start chaveiro-agent, or run “chaveiro autostart enable” to start it at every login. This window finds it by itself.\nLooked for it at {endpoint}."
+                title: tr!("The agent is not running").to_owned(),
+                detail: tr!(
+                    "Start chaveiro-agent, or run “chaveiro autostart enable” to start it at every login. This window finds it by itself.\nLooked for it at {endpoint}.",
+                    endpoint = endpoint
                 ),
-                note: CHECKING_AGAIN.to_owned(),
+                note: checking_again_words().to_owned(),
             },
             // The poll keeps waiting on its connection: asking again would take another.
             // The error's own text is for a terminal; a person reading the window gets
             // what to do.
             Connection::Down(DaemonError::NoAnswer(_)) => ConnectionView::Down {
-                title: "The agent does not answer".to_owned(),
-                detail: "It is running, and has been silent for a while. If it stays that way, end it from a terminal and start it again:\nchaveiro stop --force"
+                title: tr!("The agent does not answer").to_owned(),
+                detail: tr!("It is running, and has been silent for a while. If it stays that way, end it from a terminal and start it again:\nchaveiro stop --force")
                     .to_owned(),
-                note: "Waiting for its answer".to_owned(),
+                note: tr!("Waiting for its answer").to_owned(),
             },
             Connection::Down(error) => ConnectionView::Down {
-                title: "The agent does not answer".to_owned(),
-                detail: format!("{error}\nThis window keeps trying."),
-                note: CHECKING_AGAIN.to_owned(),
+                title: tr!("The agent does not answer").to_owned(),
+                detail: tr!("{error}\nThis window keeps trying.", error = error),
+                note: checking_again_words().to_owned(),
             },
         }
     }
 
     /// The agent in a few words, for the footer and the tray, when it is out of reach.
-    const fn agent_down_words(&self) -> &'static str {
+    fn agent_down_words(&self) -> &'static str {
         match &self.connection {
-            Connection::Down(DaemonError::NoAnswer(_)) => "Agent not answering",
-            _ => "Agent not running",
+            Connection::Down(DaemonError::NoAnswer(_)) => tr!("Agent not answering"),
+            _ => tr!("Agent not running"),
         }
     }
 
     fn footer_view(&self) -> FooterView {
         let agent = match (&self.connection, &self.status) {
-            (Connection::Up, Some(status)) => {
-                FooterLine::of(Tone::Good, &format!("Agent {} running", status.version))
-            }
+            (Connection::Up, Some(status)) => FooterLine::of(
+                Tone::Good,
+                &tr!("Agent {version} running", version = status.version),
+            ),
             (Connection::Down(_), _) => FooterLine::of(Tone::Caution, self.agent_down_words()),
-            _ => FooterLine::of(Tone::Neutral, "Looking for the agent"),
+            _ => FooterLine::of(Tone::Neutral, tr!("Looking for the agent")),
         };
         let vault = match (&self.connection, self.vault()) {
             (Connection::Up, Some(vault)) => vault_footer(vault),
-            (Connection::Up, None) => FooterLine::of(Tone::Neutral, "No vault configured"),
+            (Connection::Up, None) => FooterLine::of(Tone::Neutral, tr!("No vault configured")),
             _ => FooterLine::default(),
         };
         let mut problems: Vec<(String, String)> = Vec::new();
@@ -2749,7 +2784,7 @@ impl AppModel {
             if !status.prompter_available {
                 problems.push((
                     "dialog".to_owned(),
-                    "The agent cannot show its dialog, so requests that need an approval are refused.".to_owned(),
+                    tr!("The agent cannot show its dialog, so requests that need an approval are refused.").to_owned(),
                 ));
             }
             if let Some(vault) = &status.vault {
@@ -2758,7 +2793,7 @@ impl AppModel {
                 if syncs && vault.login_required {
                     problems.push((
                         "vault".to_owned(),
-                        "The server wants a new login before it syncs again.".to_owned(),
+                        tr!("The server wants a new login before it syncs again.").to_owned(),
                     ));
                 } else if let Some(problem) = &vault.sync_problem {
                     // For a file: why its latest change was not read.
@@ -2803,83 +2838,94 @@ impl AppModel {
             self.status.as_ref().map(|status| status.config_file.clone()).unwrap_or_default();
         let (heading, explanation) = match screen {
             VaultScreen::NoVault => (
-                "No vault configured".to_owned(),
-                format!("Add a [vault] section with the server's address to {config_file}, then restart the agent."),
+                tr!("No vault configured").to_owned(),
+                tr!(
+                    "Add a [vault] section with the server's address to {config_file}, then restart the agent.",
+                    config_file = config_file
+                ),
             ),
             VaultScreen::LoggedOut => (
-                "Log in to your vault".to_owned(),
+                tr!("Log in to your vault").to_owned(),
                 vault.and_then(|vault| vault.reason.clone()).map_or_else(
-                    || "The agent asks for the master password in its own dialog; this window never sees it.".to_owned(),
-                    |reason| format!("{reason}. The agent asks for the master password in its own dialog."),
+                    || tr!("The agent asks for the master password in its own dialog; this window never sees it.").to_owned(),
+                    |reason| tr!("{reason}. The agent asks for the master password in its own dialog.", reason = reason),
                 ),
             ),
             VaultScreen::Unavailable => (
-                format!("The {} is unavailable", offers.noun()),
+                offers.unavailable_heading(),
                 // The reason is the daemon's, such as "the file does not exist".
                 match vault.and_then(|vault| vault.reason.as_deref()) {
-                    Some(reason) => capitalized(&format!(
-                        "{}. The agent reads the file again when it changes.",
-                        reason.trim_end_matches('.')
+                    Some(reason) => capitalized(&tr!(
+                        "{reason}. The agent reads the file again when it changes.",
+                        reason = reason.trim_end_matches('.')
                     ))
                     .unwrap_or_default(),
-                    None => "The agent cannot read the file.".to_owned(),
+                    None => tr!("The agent cannot read the file.").to_owned(),
                 },
             ),
             VaultScreen::Locked if self.unlocks_with_windows_hello() => (
-                "The vault is locked".to_owned(),
-                "The agent asks for Windows Hello in its own dialog, or for the master password; this window never sees it.".to_owned(),
+                tr!("The vault is locked").to_owned(),
+                tr!("The agent asks for Windows Hello in its own dialog, or for the master password; this window never sees it.").to_owned(),
             ),
             VaultScreen::Locked => (
-                "The vault is locked".to_owned(),
-                "The agent asks for the master password in its own dialog; this window never sees it.".to_owned(),
+                tr!("The vault is locked").to_owned(),
+                tr!("The agent asks for the master password in its own dialog; this window never sees it.").to_owned(),
             ),
             _ => (String::new(), String::new()),
         };
         let busy_text = match self.vault_action {
             Some(VaultAction::Unlock) if self.unlocks_with_windows_hello() => {
-                "Confirm with Windows Hello in the chaveiro dialog.".to_owned()
+                tr!("Confirm with Windows Hello in the chaveiro dialog.").to_owned()
             }
             Some(VaultAction::Login | VaultAction::Unlock) => {
-                "Type the master password in the chaveiro dialog.".to_owned()
+                tr!("Type the master password in the chaveiro dialog.").to_owned()
             }
-            Some(VaultAction::Sync) => "Syncing with the server…".to_owned(),
-            Some(VaultAction::Lock) => "Locking…".to_owned(),
-            Some(VaultAction::QuickUnlock(true)) => {
+            Some(VaultAction::Sync) => tr!("Syncing with the server…").to_owned(),
+            Some(VaultAction::Lock) => tr!("Locking…").to_owned(),
+            Some(VaultAction::QuickUnlock(true)) => tr!(
                 "Type the master password in the chaveiro dialog, then confirm with Windows Hello."
-                    .to_owned()
-            }
-            Some(VaultAction::QuickUnlock(false)) => "Turning quick unlock off…".to_owned(),
+            )
+            .to_owned(),
+            Some(VaultAction::QuickUnlock(false)) => tr!("Turning quick unlock off…").to_owned(),
             None => String::new(),
         };
         let empty_text = if let Some(trash) = &self.trash {
             match (&trash.problem, trash.loading) {
                 (Some(problem), _) => problem.clone(),
-                (None, true) => "Reading the trash…".to_owned(),
-                (None, false) if self.catalog.is_empty() => "The trash is empty.".to_owned(),
+                (None, true) => tr!("Reading the trash…").to_owned(),
+                (None, false) if self.catalog.is_empty() => tr!("The trash is empty.").to_owned(),
                 (None, false) if self.visible.is_empty() => {
-                    format!("Nothing in the trash matches “{}”.", self.query.trim())
+                    tr!("Nothing in the trash matches “{query}”.", query = self.query.trim())
                 }
                 (None, false) => String::new(),
             }
         } else if self.items_problem.is_some() {
             self.items_problem.clone().unwrap_or_default()
         } else if self.catalog.is_empty() && self.write_block(None, false).is_none() {
-            "The vault has no items. New login (Ctrl+N) adds one.".to_owned()
+            tr!("The vault has no items. New login (Ctrl+N) adds one.").to_owned()
         } else if self.catalog.is_empty() && !offers.write() {
-            format!("The {} has no items. This window only reads it.", offers.noun())
+            offers.read_only_empty_words()
         } else if self.catalog.is_empty() {
-            "The vault has no items. Add some in the web vault; they show up after the next sync."
+            tr!("The vault has no items. Add some in the web vault; they show up after the next sync.")
                 .to_owned()
         } else if self.visible.is_empty() {
-            let place = match &self.folder {
-                FolderFilter::All => String::new(),
-                FolderFilter::Named(name) => format!(" in {name}"),
-                FolderFilter::Unfiled => " outside the folders".to_owned(),
-            };
-            format!(
-                "No item{place} matches “{}”. Search looks at names, user names and websites.",
-                self.query.trim()
-            )
+            // One whole sentence for each place, so no language glues "in {name}" onto it.
+            let query = self.query.trim();
+            match &self.folder {
+                FolderFilter::All => tr!(
+                    "No item matches “{query}”. Search looks at names, user names and websites.",
+                    query = query
+                ),
+                FolderFilter::Named(name) => tr!(
+                    "No item in {folder} matches “{query}”. Search looks at names, user names and websites.",
+                    folder = name,
+                    query = query
+                ),
+                FolderFilter::Unfiled => tr!(
+                    "No item outside the folders matches “{query}”. Search looks at names, user names and websites.",
+                    query = query
+                ),
+            }
         } else {
             String::new()
         };
@@ -2893,13 +2939,13 @@ impl AppModel {
         let mut folder_choices: Vec<String> = choices
             .into_iter()
             .map(|choice| match choice {
-                FolderFilter::All => "All items".to_owned(),
+                FolderFilter::All => tr!("All items").to_owned(),
                 FolderFilter::Named(name) => name,
-                FolderFilter::Unfiled => "No folder".to_owned(),
+                FolderFilter::Unfiled => tr!("No folder").to_owned(),
             })
             .collect();
         if self.restores() {
-            folder_choices.push("Trash".to_owned());
+            folder_choices.push(tr!("Trash").to_owned());
         }
         VaultView {
             screen,
@@ -2954,9 +3000,9 @@ impl AppModel {
         let gate = self.vault().and_then(|vault| vault.cli_gate.as_deref());
         let window = self.watch == (Watch::Open { window: true });
         match (gate, window) {
-            (Some("none"), _) | (Some("confirm"), true) => "Loading…",
-            (Some("master"), _) => "Type the master password in the chaveiro dialog…",
-            _ => "Waiting for approval in the chaveiro dialog…",
+            (Some("none"), _) | (Some("confirm"), true) => tr!("Loading…"),
+            (Some("master"), _) => tr!("Type the master password in the chaveiro dialog…"),
+            _ => tr!("Waiting for approval in the chaveiro dialog…"),
         }
     }
 
@@ -3020,16 +3066,20 @@ impl AppModel {
             create_blocked: self.key_creation_block().unwrap_or_default().to_owned(),
             // While a dialog is up, the line says where the user is expected.
             notice: match (&self.key_unlocking, &self.policy_editor) {
-                (Some(name), _) => {
-                    Some((Tone::Neutral, format!("Answer the chaveiro dialog to unlock {name}.")))
-                }
+                (Some(name), _) => Some((
+                    Tone::Neutral,
+                    tr!("Answer the chaveiro dialog to unlock {name}.", name = name),
+                )),
                 (None, _) if self.key_creator_waiting() => Some((
                     Tone::Neutral,
-                    "Answer the chaveiro dialog to create the key.".to_owned(),
+                    tr!("Answer the chaveiro dialog to create the key.").to_owned(),
                 )),
                 (None, Some(editor)) if editor.phase() == &EditorPhase::Waiting => Some((
                     Tone::Neutral,
-                    format!("Answer the chaveiro dialog to save the policy of {}.", editor.key()),
+                    tr!(
+                        "Answer the chaveiro dialog to save the policy of {name}.",
+                        name = editor.key()
+                    ),
                 )),
                 (None, _) => self
                     .keys_notice
@@ -3048,28 +3098,37 @@ impl AppModel {
     #[must_use]
     pub fn tray_view(&self) -> TrayView {
         let status = match &self.connection {
-            Connection::Connecting => "Connecting to the agent".to_owned(),
+            Connection::Connecting => tr!("Connecting to the agent").to_owned(),
             Connection::Down(_) => self.agent_down_words().to_owned(),
             Connection::Up => {
+                // Each part is a whole phrase of its own, translated as one; only the
+                // middle dot between them is the window's.
                 let vault = self.vault_state().map(|state| match state {
-                    VaultState::Unlocked => "Vault unlocked".to_owned(),
-                    VaultState::Locked => "Vault locked".to_owned(),
+                    VaultState::Unlocked => tr!("Vault unlocked"),
+                    VaultState::Locked => tr!("Vault locked"),
                     VaultState::LoggedOut if self.offers().unavailable() => {
-                        "Vault unavailable".to_owned()
+                        tr!("Vault unavailable")
                     }
-                    VaultState::LoggedOut => "Vault logged out".to_owned(),
+                    VaultState::LoggedOut => tr!("Vault logged out"),
                 });
                 let keys = match (
                     self.keys.len(),
                     self.keys.iter().filter(|key| key_unlocked(key)).count(),
                 ) {
                     (0, _) => None,
-                    (_, 0) => Some("no key unlocked".to_owned()),
-                    (_, 1) => Some("1 key unlocked".to_owned()),
-                    (_, unlocked) => Some(format!("{unlocked} keys unlocked")),
+                    (_, 0) => Some(tr!("no key unlocked").to_owned()),
+                    (_, unlocked) => Some(trn!(
+                        "{count} key unlocked",
+                        "{count} keys unlocked",
+                        u64::try_from(unlocked).unwrap_or(u64::MAX),
+                        count = unlocked
+                    )),
                 };
-                let line = vault.into_iter().chain(keys).collect::<Vec<_>>().join(" · ");
-                capitalized(&line).unwrap_or_else(|| "No vault or keys".to_owned())
+                // The keys' part leads the line when there is no vault part: capital first.
+                let keys =
+                    if vault.is_some() { keys } else { keys.and_then(|keys| capitalized(&keys)) };
+                let line = vault.map(str::to_owned).into_iter().chain(keys).collect::<Vec<_>>();
+                if line.is_empty() { tr!("No vault or keys").to_owned() } else { line.join(" · ") }
             }
         };
         let anything_unlocked = self.connection == Connection::Up
@@ -3080,7 +3139,10 @@ impl AppModel {
 
     fn toast_view(&self, now: Instant) -> (Tone, String) {
         if let Some((label, seconds)) = self.clipboard_watch.countdown(now) {
-            return (Tone::Neutral, format!("Copied {label} · clears in {seconds} s"));
+            return (
+                Tone::Neutral,
+                tr!("Copied {label} · clears in {seconds} s", label = label, seconds = seconds),
+            );
         }
         self.toast
             .as_ref()
@@ -3139,27 +3201,29 @@ fn vault_footer(vault: &VaultStatus) -> FooterLine {
     // A source with no account says where it is read from, not how fresh a copy is.
     let source = offers.footer_detail(vault);
     match vault.state {
-        VaultState::LoggedOut if offers.unavailable() => {
-            FooterLine { tone: Tone::Caution, text: "Vault unavailable".to_owned(), detail: source }
-        }
-        VaultState::LoggedOut => FooterLine::of(Tone::Caution, "Vault logged out"),
+        VaultState::LoggedOut if offers.unavailable() => FooterLine {
+            tone: Tone::Caution,
+            text: tr!("Vault unavailable").to_owned(),
+            detail: source,
+        },
+        VaultState::LoggedOut => FooterLine::of(Tone::Caution, tr!("Vault logged out")),
         VaultState::Locked => {
-            FooterLine { tone: Tone::Neutral, text: "Vault locked".to_owned(), detail: source }
+            FooterLine { tone: Tone::Neutral, text: tr!("Vault locked").to_owned(), detail: source }
         }
         VaultState::Unlocked => {
             let troubled = vault.sync_problem.is_some() || (offers.sync() && vault.login_required);
             let freshness = if troubled && !offers.sync() {
-                "reload failed".to_owned()
+                tr!("reload failed").to_owned()
             } else if !offers.sync() {
                 source
             } else if troubled {
-                "sync failed".to_owned()
+                tr!("sync failed").to_owned()
             } else {
                 vault.synced_seconds_ago.map(words::synced_words).unwrap_or_default()
             };
             FooterLine {
                 tone: if troubled { Tone::Caution } else { Tone::Good },
-                text: "Vault unlocked".to_owned(),
+                text: tr!("Vault unlocked").to_owned(),
                 detail: freshness,
             }
         }
@@ -3169,7 +3233,21 @@ fn vault_footer(vault: &VaultStatus) -> FooterLine {
 /// An item's name, or what to call one whose name did not decrypt.
 #[must_use]
 pub fn display_name(item: &VaultItem) -> String {
-    if item.name.is_empty() { "(name could not be read)".to_owned() } else { item.name.clone() }
+    if item.name.is_empty() {
+        tr!("(name could not be read)").to_owned()
+    } else {
+        item.name.clone()
+    }
+}
+
+/// What every answer of the wrong shape says, from whichever request it came.
+fn answered_otherwise_words() -> &'static str {
+    tr!("The agent answered with something else.")
+}
+
+/// The note under the agent-down screen while the poll goes on.
+fn checking_again_words() -> &'static str {
+    tr!("Checking again every few seconds")
 }
 
 /// The keyboard shortcut that copies a field, if it has one.
@@ -3237,7 +3315,7 @@ fn field_view(
     };
     let mut view = FieldView {
         name: spec.name.to_owned(),
-        label: spec.label.to_owned(),
+        label: spec.label().to_owned(),
         value: String::new(),
         look: spec.look,
         secret: spec.secret,
@@ -3252,7 +3330,7 @@ fn field_view(
     };
     if known_empty(item, spec) {
         // Nothing to show or copy, so no buttons that would ask the daemon for nothing.
-        view.value = "Not set".to_owned();
+        view.value = tr!("Not set").to_owned();
         view.can_reveal = false;
         view.can_copy = false;
         view.shortcut.clear();
@@ -3266,7 +3344,7 @@ fn field_view(
     view.value = if spec.secret {
         "••••••••••".to_owned()
     } else {
-        "Not loaded".to_owned()
+        tr!("Not loaded").to_owned()
     };
     match state {
         FieldState::Idle => {}
@@ -3275,7 +3353,7 @@ fn field_view(
             if now.duration_since(*since) >= WAITING_NOTE_AFTER {
                 view.note = match (spec.secret, purpose) {
                     (true, _) => secret_wait.to_owned(),
-                    (false, _) => "Loading…".to_owned(),
+                    (false, _) => tr!("Loading…").to_owned(),
                 };
             }
         }

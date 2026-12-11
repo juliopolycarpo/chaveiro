@@ -214,12 +214,24 @@ leftover and safe to delete.
 | `chaveiro-gui` | The password manager window. |
 | `chaveiro-wsl` | The WSL relay: a listener inside WSL and a relay to the Windows agent. |
 | `chaveiro-core` | Policy, configuration, audit records. No I/O. |
+| `chaveiro-i18n` | The language catalogs: choosing the language, looking up text, and the test that keeps `locales/` current. |
 | `chaveiro-ssh` | The agent logic: keys, signing, origin classification, `known_hosts`. |
 | `chaveiro-vault` | The vault client: API, cryptography, item model, account state. |
 | `chaveiro-platform` | Paths, local IPC, memory pinning, process hardening, credentials. |
 | `chaveiro-clipboard` | Copying a secret with the sensitive-content hints, and clearing it. |
 | `chaveiro-proto` | The control channel between the daemon and its clients. |
 | `chaveiro-ssh-parse`, `chaveiro-peercred`, `chaveiro-session`, `chaveiro-prompt-proto`, `chaveiro-passgen`, `chaveiro-totp` | Reusable libraries: the ssh-agent wire format, the identity of a socket peer, session lock events, the prompter contract, the password generator, TOTP codes. |
+
+The text the dialog, the window and the command line show comes from gettext catalogs in
+`locales/`: one template (`<program>.pot`) and one `.po` file per language
+(`pt-BR/LC_MESSAGES/<program>.po`) for each of `chaveiro-prompt`, `chaveiro-gui` and `chaveiro`.
+English is the source text in the code (`tr!("…")` in Rust, `@tr("…")` in Slint) and the
+fallback. A test (`cargo test -p chaveiro-i18n --test catalogs`, part of the normal test
+run) fails when a template is out of date, a message is missing from a catalog, or a
+translation drops a placeholder. After changing text, run it with
+`CHAVEIRO_UPDATE_CATALOGS=1`: it rewrites the templates and adds the new messages, empty,
+to each `.po` for you to translate. A new language is a `Language` variant in
+`chaveiro-i18n`, with its plural rule, and a directory under `locales/`.
 
 Commits follow [Conventional Commits](https://www.conventionalcommits.org). One that
 fixes something users of a release were exposed to ends with a `Security:` footer saying

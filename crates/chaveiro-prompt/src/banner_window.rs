@@ -334,16 +334,11 @@ impl Banner {
         prompt: &ScreenRect,
     ) -> PhysicalPosition {
         let Some(monitor) = monitor else { return self.desktop.position_of(window) };
+        // A prompt window that fills the area leaves no clear place, and the strip stays on
+        // top of it at the top of the area. On Windows 11 that is the usual case: the
+        // "Credential Dialog Xaml Host" window covers the whole work area and draws its card
+        // in the middle, so the strip at the top stays readable above the card.
         let place = monitor.work.banner_place(window.get_banner_width(), HEIGHT, Some(prompt));
-        if !place.clear {
-            // A prompt that fills the area leaves nowhere to go: the strip stays on top of it
-            // at the top of the area, where the line can still be read.
-            eprintln!(
-                "chaveiro-prompt: (banner): expected a place clear of the Windows Hello prompt \
-                 at {prompt:?} | received: none, so the banner stays at the top of {:?}",
-                monitor.work
-            );
-        }
         let position = PhysicalPosition::new(place.x, place.y);
         self.desktop.move_to(window, position);
         position

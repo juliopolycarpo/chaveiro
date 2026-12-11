@@ -43,9 +43,11 @@ mod write;
 use cache::{CacheDir, CacheIndex, CacheProblem, CachedSshKey, FORMAT, uuid_v4};
 pub use quick_unlock::{
     Availability, CHALLENGE_LEN, DEFAULT_MAX_AGE_SECONDS, EnableQuickUnlockTicket,
-    EnabledQuickUnlock, FakeQuickUnlockProvider, MIN_SECRET_LEN, ProviderContext, ProviderError,
-    QuickUnlockAttempt, QuickUnlockError, QuickUnlockKeyProvider, QuickUnlockLimits,
-    QuickUnlockStatus, QuickUnlockTicket,
+    EnabledQuickUnlock, FakeQuickUnlockProvider, MIN_SECRET_LEN, OpenedQuickUnlockKey,
+    ProviderContext, ProviderError, QuickUnlockAttempt, QuickUnlockEnrolment, QuickUnlockEntries,
+    QuickUnlockError, QuickUnlockKeyProvider, QuickUnlockLimits, QuickUnlockOpenFailure,
+    QuickUnlockRefusal, QuickUnlockStatus, QuickUnlockTicket, QuickUnlockWording,
+    QuickUnlockWriteError, SealedQuickUnlockKey, source_binding, source_credential_id,
 };
 pub use token_store::{
     Clock, FailingTokenStore, ManualClock, MemoryTokenStore, SystemClock, TokenStore,

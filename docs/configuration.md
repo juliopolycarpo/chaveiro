@@ -301,9 +301,13 @@ With neither variable set the names are the ones earlier versions used, so an ex
 install keeps its credentials and nothing moves. The 16 hex digits are a SHA-256 of the two
 overrides, so the same sandbox finds its credentials again on the next start, and two
 sandboxes with different state directories or prefixes never meet. The state directory is
-compared as written after dropping `.` parts and repeated or trailing separators, and on
-Windows ignoring case and the kind of slash; no symbolic link is followed, and the directory
-does not need to exist. `CHAVEIRO_PIPE_PREFIX` counts on Windows only. A sandbox that sets
+compared after dropping `.` parts and repeated or trailing separators, folding `a/../b` to
+`b`, and on Windows ignoring case, the kind of slash and a `\\?\` prefix (`\\?\UNC\` is
+`\\`). macOS ignores case too, as its default volumes do; Linux does not. No symbolic link
+is followed and the directory does not need to exist. `CHAVEIRO_PIPE_PREFIX` counts on
+Windows only. An override that names what the system would pick anyway (the default state
+directory, or the default pipe prefix `chaveiro-<user>`) is no override: the credentials
+keep the names above. A sandbox that sets
 only `CHAVEIRO_CONFIG_DIR`, `CHAVEIRO_CACHE_DIR` or `CHAVEIRO_RUNTIME_DIR` still shares the
 real install's credentials on Windows and macOS: set `CHAVEIRO_STATE_DIR` too.
 

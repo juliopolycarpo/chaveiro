@@ -106,21 +106,29 @@ const NAMESPACE_DIGITS: usize = 16;
 /// The inputs are the overrides, not the directories they resolve to: the daemon, the
 /// command line and the dialog read the same variables, and a directory that does not exist
 /// yet (the daemon makes it at start) must not change the name once it does. The state
-/// directory is written in one form (no `.` parts, repeated or trailing separators, and on
-/// Windows lowercase with `\`), without asking the file system, so `C:/Sandbox/state/` and
-/// `c:\sandbox\state` are one instance. The pipe prefix is taken as
-/// [`Paths`](crate::paths::Paths) cleans it for the pipe names. Only Windows has a pipe
-/// prefix, and `pipe_prefix_override` is ignored elsewhere.
+/// directory is written in one form without asking the file system
+/// ([`normalized_directory`]), so `C:/Sandbox/state/` and `c:\sandbox\state` are one
+/// instance. The pipe prefix is taken as [`Paths`](crate::paths::Paths) cleans it for the
+/// pipe names. Only Windows has a pipe prefix, and it is ignored elsewhere.
+///
+/// An override that names what the system would pick anyway (`defaults`) is no override:
+/// an install that exported `CHAVEIRO_STATE_DIR` for its real directory before this
+/// existed keeps the names it stored under. A default that is not known (`None`) never
+/// matches.
 ///
 /// The names this produces are `[a-z0-9-]`, which Windows Hello keys need.
 #[must_use]
-pub fn namespace(
-    system: System,
-    state_dir_override: Option<&OsStr>,
-    pipe_prefix_override: Option<&str>,
-) -> String {
-    let pipe_prefix_override = pipe_prefix_override.filter(|_| system == System::Windows);
-    if state_dir_override.is_none() && pipe_prefix_override.is_none() {
+pub fn namespace(system: System, given: Overrides<'_>, defaults: Overrides<'_>) -> String {
+    let windows = system == System::Windows;
+    let state_dir = given.state_dir.filter(|directory| {
+        defaults.state_dir.is_none_or(|default| {
+            normalized_directory(system, directory) != normalized_directory(system, default)
+        })
+    });
+    let pipe_prefix = given
+        .pipe_prefix
+        .filter(|prefix| windows && defaults.pipe_prefix.is_none_or(|default| *prefix != default));
+    if state_dir.is_none() && pipe_prefix.is_none() {
         return LEGACY_NAMESPACE.to_owned();
     }
     let mut hash = Sha256::new();
@@ -128,8 +136,8 @@ pub fn namespace(
     hash.update(b"chaveiro credential namespace v1");
     // Length-prefixed, with a presence byte, so no pair of inputs can read as another.
     for field in [
-        state_dir_override.map(|directory| normalized_directory(system, directory)),
-        pipe_prefix_override.map(str::to_owned),
+        state_dir.map(|directory| normalized_directory(system, directory)),
+        pipe_prefix.map(str::to_owned),
     ] {
         match field {
             None => hash.update([0_u8]),
@@ -146,21 +154,69 @@ pub fn namespace(
     format!("{LEGACY_NAMESPACE}-{hex}")
 }
 
-/// `directory` with `.` parts and repeated and trailing separators dropped, and on Windows
-/// lowercase with `\` for `/`. Lexical on purpose: see [`namespace`].
+/// The two overrides a namespace depends on, or the values the system picks without them.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Overrides<'a> {
+    /// `CHAVEIRO_STATE_DIR`: the state directory.
+    pub state_dir: Option<&'a OsStr>,
+    /// `CHAVEIRO_PIPE_PREFIX` as the pipe names carry it (Windows only).
+    pub pipe_prefix: Option<&'a str>,
+}
+
+/// `directory` in one form for comparing, without asking the file system, so it holds
+/// before the directory exists and no symbolic link is followed:
+///
+/// - `.` parts and repeated and trailing separators are dropped, and `..` removes the part
+///   before it (never a drive or a share, and at a root it does nothing);
+/// - on Windows, `/` is `\`, the `\\?\` and `\\?\UNC\` prefixes go (the latter leaves the
+///   `\\` of a share), and case is folded, which the file system ignores;
+/// - on macOS case is folded too, as on the default (case-insensitive) volumes. A
+///   case-sensitive volume would call two such directories different, and they get one
+///   namespace; Linux compares case as it is.
 fn normalized_directory(system: System, directory: &OsStr) -> String {
-    let text = directory.to_string_lossy();
-    if system == System::Windows {
-        // A drive (`c:`) or a share (`server\share`) comes first, so the parts are never
-        // empty for the absolute path an override must be.
-        let is_separator = |c: char| c == '/' || c == '\\';
-        let parts: Vec<&str> =
-            text.split(is_separator).filter(|part| !part.is_empty() && *part != ".").collect();
-        return parts.join("\\").to_lowercase();
+    let lossy = directory.to_string_lossy();
+    let text = if system == System::Windows { without_verbatim_prefix(&lossy) } else { lossy };
+    let parts = if system == System::Windows {
+        // The drive is one root part, and a share is two: the server and its name.
+        let roots = if text.starts_with(r"\\") || text.starts_with("//") { 2 } else { 1 };
+        collapsed(text.split(['/', '\\']), roots)
+    } else {
+        collapsed(text.split('/'), 0)
+    };
+    match system {
+        System::Windows => parts.join("\\").to_lowercase(),
+        System::MacOs => format!("/{}", parts.join("/")).to_lowercase(),
+        System::Linux => format!("/{}", parts.join("/")),
     }
-    let parts: Vec<&str> =
-        text.split('/').filter(|part| !part.is_empty() && *part != ".").collect();
-    format!("/{}", parts.join("/"))
+}
+
+/// `text` without a `\\?\` prefix. `\\?\UNC\server\share` is `\\server\share`.
+fn without_verbatim_prefix(text: &str) -> std::borrow::Cow<'_, str> {
+    let Some(rest) = text.strip_prefix(r"\\?\") else { return text.into() };
+    match (rest.get(..4), rest.get(4..)) {
+        (Some(unc), Some(share)) if unc.eq_ignore_ascii_case(r"UNC\") => {
+            format!(r"\\{share}").into()
+        }
+        _ => rest.into(),
+    }
+}
+
+/// The parts of a path, without `.` and empty ones, with each `..` applied to the part
+/// before it unless that is one of the first `roots`.
+fn collapsed<'a>(parts: impl Iterator<Item = &'a str>, roots: usize) -> Vec<&'a str> {
+    let mut kept: Vec<&str> = Vec::new();
+    for part in parts {
+        match part {
+            "" | "." => {}
+            ".." => {
+                if kept.len() > roots {
+                    kept.pop();
+                }
+            }
+            other => kept.push(other),
+        }
+    }
+    kept
 }
 
 /// The store for this system: Credential Manager on Windows, the login Keychain on macOS
@@ -361,15 +417,33 @@ pub(crate) mod tests {
         OsStr::new(text)
     }
 
+    /// The namespace of `system` given these overrides and no known defaults.
+    fn given(system: System, state_dir: Option<&str>, pipe_prefix: Option<&str>) -> String {
+        namespace(
+            system,
+            Overrides { state_dir: state_dir.map(os), pipe_prefix },
+            Overrides::default(),
+        )
+    }
+
     #[test]
     fn no_override_gives_the_legacy_namespace_on_every_system() {
         for system in [System::Linux, System::MacOs, System::Windows] {
-            assert_eq!(namespace(system, None, None), "chaveiro", "({system:?})");
+            assert_eq!(
+                given(system, None, None),
+                "chaveiro",
+                "(namespace of {system:?} with no override): expected the legacy one"
+            );
         }
-        assert_eq!(LEGACY_NAMESPACE, "chaveiro");
+        assert_eq!(LEGACY_NAMESPACE, "chaveiro", "(LEGACY_NAMESPACE): expected chaveiro");
         // The pipe prefix means nothing off Windows, so setting it moves no credentials.
-        assert_eq!(namespace(System::Linux, None, Some("sandbox")), "chaveiro");
-        assert_eq!(namespace(System::MacOs, None, Some("sandbox")), "chaveiro");
+        for system in [System::Linux, System::MacOs] {
+            assert_eq!(
+                given(system, None, Some("sandbox")),
+                "chaveiro",
+                "(pipe prefix on {system:?}): expected the legacy namespace"
+            );
+        }
     }
 
     #[test]
@@ -381,7 +455,7 @@ pub(crate) mod tests {
             (System::Windows, None, Some("sandbox")),
             (System::Windows, Some(r"C:\sandbox\state"), Some("sandbox")),
         ] {
-            let found = namespace(system, state.map(os), prefix);
+            let found = given(system, state, prefix);
             let digits = found.strip_prefix("chaveiro-").unwrap_or_default();
             assert!(
                 digits.len() == 16
@@ -396,40 +470,171 @@ pub(crate) mod tests {
     fn the_namespace_is_pinned_so_a_sandbox_keeps_finding_its_credentials() {
         // A change here renames every sandbox's credentials: only do it on purpose.
         assert_eq!(
-            namespace(System::Windows, Some(os(r"C:\sandbox\state")), Some("sandbox")),
-            "chaveiro-f17d65b429037d5c"
+            given(System::Windows, Some(r"C:\sandbox\state"), Some("sandbox")),
+            "chaveiro-f17d65b429037d5c",
+            "(namespace of a pinned sandbox): expected the value earlier versions of this \
+             code gave"
         );
     }
 
     #[test]
     fn instances_that_differ_in_either_override_get_different_namespaces() {
-        let both = namespace(System::Windows, Some(os(r"C:\a")), Some("p"));
+        let both = given(System::Windows, Some(r"C:\a"), Some("p"));
         let others = [
-            namespace(System::Windows, Some(os(r"C:\b")), Some("p")),
-            namespace(System::Windows, Some(os(r"C:\a")), Some("q")),
-            namespace(System::Windows, Some(os(r"C:\a")), None),
-            namespace(System::Windows, None, Some("p")),
+            given(System::Windows, Some(r"C:\b"), Some("p")),
+            given(System::Windows, Some(r"C:\a"), Some("q")),
+            given(System::Windows, Some(r"C:\a"), None),
+            given(System::Windows, None, Some("p")),
         ];
         for other in &others {
-            assert_ne!(&both, other, "(namespaces): expected the two to differ");
+            assert_ne!(&both, other, "(namespaces): expected the two to differ | received: {both}");
         }
         // The state directory alone and the prefix alone never read as one another.
+        let (state_only, prefix_only) =
+            (given(System::Windows, Some("x"), None), given(System::Windows, None, Some("x")));
         assert_ne!(
-            namespace(System::Windows, Some(os("x")), None),
-            namespace(System::Windows, None, Some("x"))
+            state_only, prefix_only,
+            "(state directory x vs pipe prefix x): expected different namespaces"
+        );
+    }
+
+    /// `normalized_directory` of each input, per system.
+    #[test]
+    fn a_directory_is_compared_in_one_form() {
+        let cases: &[(System, &str, &str)] = &[
+            // Separators, `.` parts, repeats and the trailing one.
+            (System::Windows, r"C:\Sandbox\state", r"c:\sandbox\state"),
+            (System::Windows, "c:/sandbox/state/", r"c:\sandbox\state"),
+            (System::Windows, r"c:\sandbox\.\state\\", r"c:\sandbox\state"),
+            (System::Linux, "/srv//state/./", "/srv/state"),
+            (System::MacOs, "/Srv/State/", "/srv/state"),
+            // `..` removes the part before it, and stops at a root.
+            (System::Linux, "/srv/other/../state", "/srv/state"),
+            (System::Linux, "/srv/state/..", "/srv"),
+            (System::Linux, "/../srv", "/srv"),
+            (System::Windows, r"C:\sandbox\old\..\state", r"c:\sandbox\state"),
+            (System::Windows, r"C:\..\sandbox", r"c:\sandbox"),
+            (System::Windows, r"\\server\share\..\..\x", r"server\share\x"),
+            // Verbatim paths are the same directory as the plain ones.
+            (System::Windows, r"\\?\C:\Sandbox\state", r"c:\sandbox\state"),
+            (System::Windows, r"\\?\UNC\Server\Share\state", r"server\share\state"),
+            (System::Windows, r"\\?\unc\Server\Share\state", r"server\share\state"),
+            (System::Windows, r"\\Server\Share\state", r"server\share\state"),
+            // Case: folded where the file system is case-insensitive by default.
+            (System::Windows, r"C:\SANDBOX", r"c:\sandbox"),
+            (System::Linux, "/srv/State", "/srv/State"),
+        ];
+        for (system, text, expected) in cases {
+            assert_eq!(
+                normalized_directory(*system, os(text)),
+                *expected,
+                "(normalized {text:?} on {system:?}): expected {expected:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn case_counts_on_linux_and_not_on_windows_or_macos() {
+        let state = |system: System, text: &str| given(system, Some(text), None);
+        assert_ne!(
+            state(System::Linux, "/srv/State"),
+            state(System::Linux, "/srv/state"),
+            "(Linux, /srv/State vs /srv/state): expected different namespaces"
+        );
+        assert_eq!(
+            state(System::MacOs, "/srv/State"),
+            state(System::MacOs, "/srv/state"),
+            "(macOS, /srv/State vs /srv/state): expected one namespace"
+        );
+        assert_eq!(
+            state(System::Windows, r"C:\Srv\State"),
+            state(System::Windows, r"c:\srv\state"),
+            "(Windows, C:\\Srv\\State vs c:\\srv\\state): expected one namespace"
+        );
+        assert_ne!(
+            state(System::Windows, r"C:\sandbox\state"),
+            state(System::Windows, r"C:\sandbox\state2"),
+            "(Windows, state vs state2): expected different namespaces"
         );
     }
 
     #[test]
     fn the_same_directory_written_two_ways_is_one_namespace() {
-        let windows = |directory: &str| namespace(System::Windows, Some(os(directory)), None);
-        assert_eq!(windows(r"C:\Sandbox\state"), windows("c:/sandbox/state/"));
-        assert_eq!(windows(r"C:\Sandbox\state"), windows(r"c:\sandbox\.\state\\"));
-        let unix = |directory: &str| namespace(System::Linux, Some(os(directory)), None);
-        assert_eq!(unix("/srv/state"), unix("/srv//state/./"));
-        // Case counts on Unix, not on Windows.
-        assert_ne!(unix("/srv/State"), unix("/srv/state"));
-        assert_ne!(windows(r"C:\sandbox\state"), windows(r"C:\sandbox\state2"));
+        let windows = |directory: &str| given(System::Windows, Some(directory), None);
+        assert_eq!(
+            windows(r"C:\Sandbox\state"),
+            windows(r"\\?\c:/sandbox/./x/../state/"),
+            "(Windows, plain vs verbatim with dots): expected one namespace"
+        );
+    }
+
+    #[test]
+    fn an_override_that_names_the_default_is_no_override() {
+        // What `Paths` gives for a directory and a pipe prefix nobody overrode.
+        let defaults = |state_dir: &'static str, pipe_prefix: Option<&'static str>| Overrides {
+            state_dir: Some(os(state_dir)),
+            pipe_prefix,
+        };
+        let cases = [
+            // Each system's own default, written the way a shell might.
+            (System::Linux, "/home/ana/.local/state/chaveiro/", "/home/ana/.local/state/chaveiro"),
+            (System::MacOs, "/Users/ana/Library/Logs/chaveiro", "/Users/ana/Library/Logs/chaveiro"),
+            (
+                System::Windows,
+                "c:/users/ana/appdata/local/chaveiro",
+                r"C:\Users\Ana\AppData\Local\chaveiro",
+            ),
+        ];
+        for (system, given_directory, default_directory) in cases {
+            let found = namespace(
+                system,
+                Overrides { state_dir: Some(os(given_directory)), pipe_prefix: None },
+                defaults(default_directory, None),
+            );
+            assert_eq!(
+                found, "chaveiro",
+                "(state directory {given_directory} on {system:?} equal to its default): \
+                 expected the legacy namespace"
+            );
+        }
+        // The default pipe prefix, on Windows, with and without the directory.
+        let windows_defaults =
+            defaults(r"C:\Users\Ana\AppData\Local\chaveiro", Some("chaveiro-ana"));
+        let found = namespace(
+            System::Windows,
+            Overrides { state_dir: None, pipe_prefix: Some("chaveiro-ana") },
+            windows_defaults,
+        );
+        assert_eq!(
+            found, "chaveiro",
+            "(pipe prefix chaveiro-ana equal to its default): expected the legacy namespace"
+        );
+        // One override at its default and the other not: only the other counts.
+        let both = namespace(
+            System::Windows,
+            Overrides {
+                state_dir: Some(os(r"C:\Users\Ana\AppData\Local\chaveiro")),
+                pipe_prefix: Some("sandbox"),
+            },
+            windows_defaults,
+        );
+        assert_eq!(
+            both,
+            given(System::Windows, None, Some("sandbox")),
+            "(state directory at its default, pipe prefix not): expected the prefix alone to count"
+        );
+        // A directory other than the default, and an unknown default, are overrides.
+        let other = namespace(
+            System::Linux,
+            Overrides { state_dir: Some(os("/srv/state")), pipe_prefix: None },
+            defaults("/home/ana/.local/state/chaveiro", None),
+        );
+        assert_eq!(
+            other,
+            given(System::Linux, Some("/srv/state"), None),
+            "(state directory other than the default): expected a derived namespace"
+        );
+        assert_ne!(other, "chaveiro", "(state directory /srv/state): expected not legacy");
     }
 
     /// Deletes a credential when the test ends, passing or not.

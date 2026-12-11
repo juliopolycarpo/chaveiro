@@ -215,8 +215,26 @@ impl Paths {
         // Read as the override, not as the directory it resolves to: every arm below turns a
         // bad one into an error before the namespace is used.
         let state_override = variable("CHAVEIRO_STATE_DIR");
-        let namespace = |pipe_prefix: Option<&str>| {
-            credentials::namespace(system, state_override.as_deref(), pipe_prefix)
+        // What the state directory is without it: an override that names that very
+        // directory moves no credentials. Unknown when the environment lacks what the
+        // default needs, and then the override counts.
+        let default_state_dir = state_override.as_ref().and_then(|_| {
+            let without_overrides = |name: &str| match name {
+                "CHAVEIRO_STATE_DIR" | "CHAVEIRO_PIPE_PREFIX" => None,
+                other => variable(other),
+            };
+            Self::resolve(system, &without_overrides, user_id).ok().map(|paths| paths.state_dir)
+        });
+        // `pipe_prefix` and `default_prefix` are Windows only.
+        let namespace = |pipe_prefix: Option<&str>, default_prefix: Option<&str>| {
+            credentials::namespace(
+                system,
+                credentials::Overrides { state_dir: state_override.as_deref(), pipe_prefix },
+                credentials::Overrides {
+                    state_dir: default_state_dir.as_deref().map(Path::as_os_str),
+                    pipe_prefix: default_prefix,
+                },
+            )
         };
 
         match system {
@@ -267,7 +285,7 @@ impl Paths {
                     agent: Endpoint::UnixSocket(runtime_dir.join("agent.sock")),
                     control: Endpoint::UnixSocket(runtime_dir.join("control.sock")),
                     wsl: None,
-                    credential_namespace: namespace(None),
+                    credential_namespace: namespace(None, None),
                 })
             }
             System::MacOs => {
@@ -294,7 +312,7 @@ impl Paths {
                     agent: Endpoint::UnixSocket(runtime_dir.join("agent.sock")),
                     control: Endpoint::UnixSocket(runtime_dir.join("control.sock")),
                     wsl: None,
-                    credential_namespace: namespace(None),
+                    credential_namespace: namespace(None, None),
                 })
             }
             System::Windows => {
@@ -303,8 +321,9 @@ impl Paths {
                 // Like the directories, only an unset prefix is "not given". An empty one or
                 // one that is not text is refused: dropping it would put the sandbox on the
                 // real pipes.
+                let default_prefix = format!("{APP}-{}", pipe_name_part(user_id));
                 let (prefix, prefix_override) = match variable("CHAVEIRO_PIPE_PREFIX") {
-                    None => (format!("{APP}-{}", pipe_name_part(user_id)), None),
+                    None => (default_prefix.clone(), None),
                     Some(value) => match value.to_str().filter(|text| !text.is_empty()) {
                         Some(text) => {
                             let prefix = pipe_name_part(text);
@@ -338,7 +357,10 @@ impl Paths {
                     agent: Endpoint::NamedPipe(format!("{prefix}-agent")),
                     control: Endpoint::NamedPipe(format!("{prefix}-control")),
                     wsl: Some(Endpoint::NamedPipe(format!("{prefix}-wsl"))),
-                    credential_namespace: namespace(prefix_override.as_deref()),
+                    credential_namespace: namespace(
+                        prefix_override.as_deref(),
+                        Some(&default_prefix),
+                    ),
                 })
             }
         }
@@ -708,7 +730,10 @@ mod tests {
     fn without_overrides_the_credentials_keep_the_names_of_earlier_versions() {
         for Scenario { system, environment, .. } in scenarios() {
             let paths = Paths::resolve(system, &lookup(environment), "1000").unwrap();
-            assert_eq!(paths.credential_namespace, "chaveiro", "({system:?})");
+            assert_eq!(
+                paths.credential_namespace, "chaveiro",
+                "(namespace on {system:?} with no override): expected the legacy one"
+            );
         }
         // The other overrides move files and sockets, not the user's credential stores.
         let environment = [
@@ -718,7 +743,10 @@ mod tests {
             ("CHAVEIRO_CACHE_DIR", r"C:\cache"),
         ];
         let paths = Paths::resolve(System::Windows, &lookup(&environment), "ana").unwrap();
-        assert_eq!(paths.credential_namespace, "chaveiro");
+        assert_eq!(
+            paths.credential_namespace, "chaveiro",
+            "(namespace with only the config and cache overrides): expected the legacy one"
+        );
     }
 
     #[test]
@@ -729,9 +757,20 @@ mod tests {
             Paths::resolve(System::MacOs, &lookup(&environment), "501").unwrap()
         };
         let (first, second) = (sandbox("/srv/one"), sandbox("/srv/two"));
-        assert_ne!(first.credential_namespace, second.credential_namespace);
-        assert_ne!(first.credential_namespace, real.unwrap().credential_namespace);
-        assert_eq!(first.credential_namespace, sandbox("/srv/one/").credential_namespace);
+        assert_ne!(
+            first.credential_namespace, second.credential_namespace,
+            "(namespaces of /srv/one and /srv/two): expected different ones"
+        );
+        assert_ne!(
+            first.credential_namespace,
+            real.unwrap().credential_namespace,
+            "(namespaces of /srv/one and the real install): expected different ones"
+        );
+        assert_eq!(
+            first.credential_namespace,
+            sandbox("/srv/one/").credential_namespace,
+            "(namespaces of /srv/one and /srv/one/): expected one"
+        );
     }
 
     #[test]
@@ -743,15 +782,100 @@ mod tests {
                 .unwrap()
                 .credential_namespace
         };
-        assert_eq!(namespace(None), "chaveiro");
-        assert_ne!(namespace(Some("qu-e2e")), "chaveiro");
-        assert_ne!(namespace(Some("qu-e2e")), namespace(Some("other")));
+        assert_eq!(namespace(None), "chaveiro", "(no prefix): expected the legacy namespace");
+        assert_ne!(
+            namespace(Some("qu-e2e")),
+            "chaveiro",
+            "(prefix qu-e2e): expected a derived one"
+        );
+        assert_ne!(
+            namespace(Some("qu-e2e")),
+            namespace(Some("other")),
+            "(prefixes qu-e2e and other): expected different namespaces"
+        );
         // The pipes spell it the same, so the instance is the same.
-        assert_eq!(namespace(Some("QU E2E")), namespace(Some("qu_e2e")));
+        assert_eq!(
+            namespace(Some("QU E2E")),
+            namespace(Some("qu_e2e")),
+            "(prefixes QU E2E and qu_e2e): expected one namespace"
+        );
         // Off Windows the prefix names no pipe, so it moves nothing.
         let environment = [("HOME", "/home/ana"), ("CHAVEIRO_PIPE_PREFIX", "qu-e2e")];
         let linux = Paths::resolve(System::Linux, &lookup(&environment), "1000").unwrap();
-        assert_eq!(linux.credential_namespace, "chaveiro");
+        assert_eq!(
+            linux.credential_namespace, "chaveiro",
+            "(prefix on Linux): expected the legacy namespace"
+        );
+    }
+
+    /// An install that exports the override for the directory it already uses keeps the
+    /// names it stored its credentials under: the override changes nothing there.
+    #[test]
+    fn an_override_equal_to_the_default_keeps_the_legacy_namespace_on_each_system() {
+        /// A system, its environment, the `CHAVEIRO_STATE_DIR` to give it and the user.
+        type StateCase<'a> = (System, &'a [(&'a str, &'a str)], &'a str, &'a str);
+        let cases: [StateCase<'_>; 5] = [
+            (System::Linux, &[("HOME", "/home/ana")], "/home/ana/.local/state/chaveiro/", "1000"),
+            (
+                System::Linux,
+                &[("HOME", "/home/ana"), ("XDG_STATE_HOME", "/home/ana/xdg/state")],
+                "/home/ana/xdg/state/chaveiro",
+                "1000",
+            ),
+            (System::MacOs, &[("HOME", "/Users/ana")], "/Users/Ana/Library/Logs/chaveiro", "501"),
+            (System::Windows, WINDOWS_ENVIRONMENT, r"C:\L\chaveiro", "ana"),
+            (System::Windows, WINDOWS_ENVIRONMENT, "c:/l/./sandbox/../chaveiro/", "ana"),
+        ];
+        for (system, environment, state_dir, user) in cases {
+            // `resolve` joins with the host's separator, so the default of a system with
+            // the other kind of separator reads differently here than where it runs.
+            // `credentials::tests` covers each system's comparison on its own.
+            if cfg!(windows) != (system == System::Windows) {
+                continue;
+            }
+            let mut variables = environment.to_vec();
+            variables.push(("CHAVEIRO_STATE_DIR", state_dir));
+            let paths = Paths::resolve(system, &lookup(&variables), user).unwrap();
+            assert_eq!(
+                paths.credential_namespace, "chaveiro",
+                "(CHAVEIRO_STATE_DIR={state_dir} on {system:?}, which is its default): expected \
+                 the legacy namespace"
+            );
+        }
+        // The default pipe prefix is no override either, and the user name is cleaned the
+        // way the pipes clean it.
+        let environment = [
+            ("APPDATA", r"C:\a"),
+            ("LOCALAPPDATA", r"C:\l"),
+            ("CHAVEIRO_PIPE_PREFIX", "Chaveiro-Ana Souza"),
+        ];
+        let paths = Paths::resolve(System::Windows, &lookup(&environment), "Ana Souza").unwrap();
+        assert_eq!(
+            paths.agent,
+            Endpoint::NamedPipe("chaveiro-ana_souza-agent".into()),
+            "(pipe of prefix Chaveiro-Ana Souza): expected the default pipe of Ana Souza"
+        );
+        assert_eq!(
+            paths.credential_namespace, "chaveiro",
+            "(prefix Chaveiro-Ana Souza, the default of Ana Souza once cleaned): expected the \
+             legacy namespace"
+        );
+    }
+
+    #[test]
+    fn an_override_that_is_not_the_default_counts_even_when_the_default_is_unknown() {
+        // No HOME on Linux: the default state directory cannot be worked out, and the
+        // override is what settles it.
+        let environment = [
+            ("CHAVEIRO_CONFIG_DIR", "/srv/c"),
+            ("CHAVEIRO_CACHE_DIR", "/srv/k"),
+            ("CHAVEIRO_STATE_DIR", "/srv/s"),
+        ];
+        let paths = Paths::resolve(System::Linux, &lookup(&environment), "1000").unwrap();
+        assert_ne!(
+            paths.credential_namespace, "chaveiro",
+            "(CHAVEIRO_STATE_DIR=/srv/s with no default to compare): expected a derived namespace"
+        );
     }
 
     #[test]

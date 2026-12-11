@@ -659,6 +659,24 @@ pub enum Origin {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         distribution: Option<String>,
     },
+    /// A process on this machine in another user, PID or mount namespace than the daemon's,
+    /// such as one in a container that was handed the daemon's socket. Also a process whose
+    /// namespaces could not be read, which is not shown to be on the host.
+    ///
+    /// Added in version 1 of the contract without a change of number. [`Origin`] rejects a
+    /// type it does not know, so a prompter built before this one fails to read a request
+    /// that carries it, which counts as a denial. A daemon therefore sends it only to the
+    /// prompter shipped in the same release.
+    Container {
+        /// The container, as its runtime names it, when the process's cgroup says which:
+        /// `docker 3f2a9c1d4e5b`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        container: Option<String>,
+        /// The first of the process's namespaces that is not the daemon's, as the kernel
+        /// names it: `user:[4026532456]`. Absent when they could not be read.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        namespace: Option<String>,
+    },
     /// A remote host, through agent forwarding.
     Forwarded {
         /// Name of the host the requesting process runs on, when its key resolves.
@@ -949,6 +967,25 @@ mod tests {
                 expected,
                 "({place}): expected this many ms of hold past the timeout"
             );
+        }
+    }
+
+    #[test]
+    fn a_container_origin_has_a_stable_wire_form_and_its_parts_are_optional() {
+        let named = Origin::Container {
+            container: Some("docker 3f2a9c1d4e5b".into()),
+            namespace: Some("user:[4026532456]".into()),
+        };
+        let unreadable = Origin::Container { container: None, namespace: None };
+        for (origin, wire) in [
+            (
+                named,
+                r#"{"type":"container","container":"docker 3f2a9c1d4e5b","namespace":"user:[4026532456]"}"#,
+            ),
+            (unreadable, r#"{"type":"container"}"#),
+        ] {
+            assert_eq!(serde_json::to_string(&origin).unwrap(), wire, "(origin {origin:?})");
+            assert_eq!(serde_json::from_str::<Origin>(wire).unwrap(), origin, "(wire {wire})");
         }
     }
 

@@ -61,9 +61,10 @@ jobs:
       # one (/var/folders/...) is too long for the 104 bytes of `sun_path`.
       - if: runner.os == 'macOS'
         run: echo "TMPDIR=/tmp" >> "$GITHUB_ENV"
-      # OpenSSH for the sshd end-to-end tests below.
+      # OpenSSH for the sshd end-to-end tests below, and GNOME Keyring with a D-Bus daemon for
+      # the Secret Service tests.
       - if: runner.os == 'Linux'
-        run: .github/scripts/apt-install.sh libfontconfig1-dev openssh-client openssh-server
+        run: .github/scripts/apt-install.sh libfontconfig1-dev openssh-client openssh-server dbus gnome-keyring
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - uses: taiki-e/install-action@ba5e746c23a7afe3397118297613968c6e2d46e6 # v2.90.16
         with:
@@ -80,6 +81,15 @@ jobs:
         run: cargo nextest run --workspace --locked --profile ci -E 'binary_id(chaveiro-agent::sshd)'
         env:
           CHAVEIRO_TEST_SSHD: "1"
+      # Starts GNOME Keyring on a D-Bus session of its own, with every directory in a scratch
+      # folder and a bus that starts no service, and runs the Secret Service store against
+      # it: the contract, the item labels and attributes, a locked collection and the move of
+      # the files. It never reaches the runner's own session bus or keyrings.
+      - name: the Secret Service store against GNOME Keyring
+        if: runner.os == 'Linux'
+        run: cargo nextest run --workspace --locked --profile ci -E 'binary_id(chaveiro-platform) & test(/^credentials::secret_service::private_keyring::/)'
+        env:
+          CHAVEIRO_TEST_SECRET_SERVICE: "1"
       # Loads uniquely labelled scratch agents from scratch plists into the runner's
       # gui/<uid> session, checks `launchctl print` sees them, and boots them out; and asks
       # launchd about a gui domain with no session. It never touches ~/Library/LaunchAgents.

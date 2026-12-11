@@ -15,7 +15,7 @@ test-support = []
 
 [dependencies]
 aes = { workspace = true, features = ["zeroize"] }
-argon2 = { workspace = true, features = ["alloc", "zeroize"] }
+argon2 = { workspace = true, features = ["alloc", "parallel", "zeroize"] }
 base64 = { workspace = true, features = ["alloc"] }
 cbc = { workspace = true, features = ["block-padding", "zeroize"] }
 chacha20 = { workspace = true, features = ["cipher", "zeroize"] }
@@ -26,6 +26,10 @@ salsa20 = { workspace = true, features = ["zeroize"] }
 sha2 = { workspace = true }
 twofish = { workspace = true, features = ["zeroize"] }
 zeroize = { workspace = true, features = ["alloc"] }
+
+[[example]]
+name = "kdf_timing"
+required-features = ["test-support"]
 
 [lints]
 workspace = true

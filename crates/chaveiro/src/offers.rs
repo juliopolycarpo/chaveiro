@@ -7,16 +7,7 @@
 //! or the kind itself, and a command that would make the user type a secret first can ask
 //! whether the daemon will take the request at all.
 
-use chaveiro_proto::{VaultKind, VaultState, VaultStatus};
-
-/// What a login and a logout need of the vault, as the daemon words it.
-const ACCOUNT_ON_A_SERVER: &str = "a vault with an account on a server";
-
-/// What a write needs of the vault, as the daemon words it.
-const A_VAULT_THAT_CHANGES: &str = "a vault chaveiro changes";
-
-/// What quick unlock needs of the vault, as the daemon words it.
-const A_KEY_SEALED_BY_THE_SYSTEM: &str = "a vault that seals its key under a system credential";
+use chaveiro_proto::{SourceOperation, VaultKind, VaultState, VaultStatus};
 
 /// What the vault's source offers. A daemon older than the flags says everything, which is
 /// what its only source does.
@@ -92,35 +83,30 @@ impl<'v> VaultOffers<'v> {
         }
     }
 
-    /// The refusal of an operation the source cannot do, in the shape the daemon's own
-    /// refusal has, so that the user reads the same words whichever side said no:
-    /// `(vault <source>): expected <needed> to <operation> | received: <kind>`.
-    fn refusal(self, operation: &str, needed: &str) -> String {
-        format!(
-            "(vault {}): expected {needed} to {operation} | received: {}",
-            self.vault.server, self.vault.kind
-        )
+    /// The refusal of an operation the source cannot do, in the daemon's own words, so
+    /// that the user reads the same sentence whichever side said no.
+    fn refusal(self, operation: SourceOperation) -> String {
+        operation.refusal_message(&self.vault.server, self.vault.kind)
     }
 
     /// The refusal of `vault login` and `vault login --api-key`; `None` when the source
     /// has an account.
     #[must_use]
     pub fn login_refusal(self) -> Option<String> {
-        (!self.login()).then(|| self.refusal("log in", ACCOUNT_ON_A_SERVER))
+        (!self.login()).then(|| self.refusal(SourceOperation::LogIn))
     }
 
     /// The refusal of any write, `vault add` to `ssh import`; `None` when the source takes
     /// writes.
     #[must_use]
     pub fn write_refusal(self) -> Option<String> {
-        (!self.write()).then(|| self.refusal("write to it", A_VAULT_THAT_CHANGES))
+        (!self.write()).then(|| self.refusal(SourceOperation::Write))
     }
 
     /// The refusal of turning quick unlock on; `None` when the source seals its key.
     #[must_use]
     pub fn quick_unlock_refusal(self) -> Option<String> {
-        (!self.quick_unlock())
-            .then(|| self.refusal("turn quick unlock on", A_KEY_SEALED_BY_THE_SYSTEM))
+        (!self.quick_unlock()).then(|| self.refusal(SourceOperation::TurnQuickUnlockOn))
     }
 
     /// Why a source that [`Self::unavailable`] cannot be opened, in the house shape.

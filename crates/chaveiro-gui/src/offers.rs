@@ -60,15 +60,6 @@ impl VaultOffers {
         matches!(self.state, Some(VaultState::LoggedOut)) && !self.login()
     }
 
-    /// The secret that opens the vault, as a sentence names it.
-    #[must_use]
-    pub const fn secret_name(self) -> &'static str {
-        match self.kind {
-            VaultKind::Bitwarden | VaultKind::Other => "master password",
-            VaultKind::Keepass => "database password",
-        }
-    }
-
     /// The vault in a few words for a heading: "The vault", or "The database".
     #[must_use]
     pub const fn noun(self) -> &'static str {
@@ -157,7 +148,6 @@ mod tests {
             "(offers of a database): expected none | received: {offers:?}"
         );
         assert!(!offers.unavailable(), "(locked database): expected it available");
-        assert_eq!(offers.secret_name(), "database password");
         assert_eq!(offers.noun(), "database");
 
         let missing = status(VaultKind::Keepass, READ_ONLY, VaultState::LoggedOut);

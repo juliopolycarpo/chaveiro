@@ -2502,34 +2502,24 @@ impl FixtureDaemon {
     /// source, so a scenario that reaches one has found a control that should be absent.
     fn refused_by_source(&self, request: &Request) -> Option<DaemonError> {
         let vault = self.state().status.vault.clone()?;
-        let refused = |reason: &str, needed: &str, doing: &str| {
-            Some(refusal_for(
-                ErrorCode::NotAllowed,
-                reason,
-                format!(
-                    "(vault {}): expected {needed} to {doing} | received: {}",
-                    vault.server, vault.kind
-                ),
-            ))
+        let refused = |operation: chaveiro_proto::SourceOperation| {
+            Some(DaemonError::Refused(operation.refusal(&vault.server, vault.kind)))
         };
-        let on_a_server = "a vault with an account on a server";
         match request {
             Request::VaultLogin { .. } | Request::VaultLoginApiKey { .. }
                 if !vault.supports.login =>
             {
-                refused("unsupported-by-vault", on_a_server, "log in")
+                refused(chaveiro_proto::SourceOperation::LogIn)
             }
             Request::VaultLogout if !vault.supports.login => {
-                refused("unsupported-by-vault", on_a_server, "log out")
+                refused(chaveiro_proto::SourceOperation::LogOut)
             }
             Request::VaultSync if !vault.supports.sync => {
-                refused("unsupported-by-vault", "a vault with a newer copy elsewhere", "sync")
+                refused(chaveiro_proto::SourceOperation::Sync)
             }
-            Request::VaultQuickUnlockEnable if !vault.supports.quick_unlock => refused(
-                "unsupported-by-vault",
-                "a vault that seals its key under a system credential",
-                "turn quick unlock on",
-            ),
+            Request::VaultQuickUnlockEnable if !vault.supports.quick_unlock => {
+                refused(chaveiro_proto::SourceOperation::TurnQuickUnlockOn)
+            }
             Request::VaultCreateLogin { .. }
             | Request::VaultEditLogin { .. }
             | Request::VaultTrash { .. }
@@ -2543,7 +2533,7 @@ impl FixtureDaemon {
             | Request::VaultRestore { .. }
                 if !vault.supports.write =>
             {
-                refused("read-only-vault", "a vault chaveiro changes", "write to it")
+                refused(chaveiro_proto::SourceOperation::Write)
             }
             _ => None,
         }

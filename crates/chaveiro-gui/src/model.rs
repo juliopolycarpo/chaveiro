@@ -2827,17 +2827,11 @@ impl AppModel {
             ),
             VaultScreen::Locked if self.unlocks_with_windows_hello() => (
                 "The vault is locked".to_owned(),
-                format!(
-                    "The agent asks for Windows Hello in its own dialog, or for the {}; this window never sees it.",
-                    offers.secret_name()
-                ),
+                "The agent asks for Windows Hello in its own dialog, or for the master password; this window never sees it.".to_owned(),
             ),
             VaultScreen::Locked => (
                 "The vault is locked".to_owned(),
-                format!(
-                    "The agent asks for the {} in its own dialog; this window never sees it.",
-                    offers.secret_name()
-                ),
+                "The agent asks for the master password in its own dialog; this window never sees it.".to_owned(),
             ),
             _ => (String::new(), String::new()),
         };
@@ -2846,14 +2840,14 @@ impl AppModel {
                 "Confirm with Windows Hello in the chaveiro dialog.".to_owned()
             }
             Some(VaultAction::Login | VaultAction::Unlock) => {
-                format!("Type the {} in the chaveiro dialog.", offers.secret_name())
+                "Type the master password in the chaveiro dialog.".to_owned()
             }
             Some(VaultAction::Sync) => "Syncing with the server…".to_owned(),
             Some(VaultAction::Lock) => "Locking…".to_owned(),
-            Some(VaultAction::QuickUnlock(true)) => format!(
-                "Type the {} in the chaveiro dialog, then confirm with Windows Hello.",
-                offers.secret_name()
-            ),
+            Some(VaultAction::QuickUnlock(true)) => {
+                "Type the master password in the chaveiro dialog, then confirm with Windows Hello."
+                    .to_owned()
+            }
             Some(VaultAction::QuickUnlock(false)) => "Turning quick unlock off…".to_owned(),
             None => String::new(),
         };

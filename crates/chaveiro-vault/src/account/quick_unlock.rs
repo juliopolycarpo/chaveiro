@@ -350,7 +350,7 @@ impl fmt::Display for QuickUnlockError {
             ),
             Self::Superseded { received } => write!(
                 f,
-                "(quick unlock result): expected the account as the prompt found it | \
+                "(quick unlock result): expected the vault as the prompt found it | \
                  received: {received}; nothing applied, try again"
             ),
         }

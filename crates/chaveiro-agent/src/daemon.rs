@@ -1806,15 +1806,16 @@ pub(crate) mod tests {
 
         // KeePassXC saves the database again: the daemon reads it by itself, with the
         // key it holds, and goes on serving.
-        fs::copy(fixtures.join("kdbx4-aes-kdf-aes-resaved.kdbx"), &database).unwrap();
+        // The reading is dated to the second: the save comes in a later one. Whichever
+        // looks first reads the file, the daemon's own watch or the look asked for here.
         let read_before = vault.service.last_sync();
         thread::sleep(Duration::from_millis(1100));
-        commands::sync_unattended(vault);
+        fs::copy(fixtures.join("kdbx4-aes-kdf-aes-resaved.kdbx"), &database).unwrap();
+        eventually("the saved file read again", || {
+            commands::sync_unattended(vault);
+            vault.service.last_sync() > read_before
+        });
         assert_eq!(vault.service.sync_problem(), None);
-        assert!(
-            vault.service.last_sync() > read_before,
-            "(reload): expected the file read again | received: the reading of {read_before:?}"
-        );
         assert_eq!(sign_a_file_with(&sandbox, &keys[2].0)[0], 14);
     }
 

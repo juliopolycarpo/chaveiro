@@ -115,15 +115,15 @@ fn a_database_lists_its_items_and_keys_and_gives_a_field_up() {
 }
 
 #[test]
-fn a_locked_database_names_its_file_and_asks_for_the_database_password() {
+fn a_locked_database_names_its_file_and_asks_for_the_master_password_as_the_agent_does() {
     let (model, _, now) = database_model("keepass-locked");
     let vault = model.view(now).vault;
     assert_eq!(vault.screen, VaultScreen::Locked);
     assert_eq!(vault.source, "KeePass database ~/work.kdbx");
     assert!(
-        vault.explanation.contains("the database password")
-            && !vault.explanation.contains("master"),
-        "(locked database): expected the database password named | received: {:?}",
+        vault.explanation.contains("the master password"),
+        "(locked database): expected the password named as the agent's dialog names it | \
+         received: {:?}",
         vault.explanation
     );
     assert_eq!(model.view(now).footer.vault.detail, "KeePass · work.kdbx");

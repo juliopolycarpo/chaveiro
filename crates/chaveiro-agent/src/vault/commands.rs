@@ -200,9 +200,6 @@ pub(crate) fn judge_master_password(
     }
 }
 
-/// What a login and a logout need of the vault, for [`not_for_this_vault`].
-pub(super) const ACCOUNT_ON_A_SERVER: &str = "a vault with an account on a server";
-
 /// The answer to a request that needs an account on this device, when there is none.
 pub(super) fn logged_out(vault: &OpenVault, wanted: &str) -> ControlError {
     let message = match vault.service.state() {
@@ -221,24 +218,20 @@ pub(super) fn logged_out(vault: &OpenVault, wanted: &str) -> ControlError {
     ControlError::new(ErrorCode::VaultLoggedOut, message)
 }
 
-/// The answer to a request for something the vault's source cannot do: `operation` needs
-/// a vault that is `needed`. Nothing was asked of the user.
-pub(super) fn not_for_this_vault(vault: &OpenVault, operation: &str, needed: &str) -> ControlError {
-    ControlError::new(
-        ErrorCode::NotAllowed,
-        format!(
-            "(vault {}): expected {needed} to {operation} | received: {}",
-            vault.source, vault.kind
-        ),
-    )
-    .with_reason("unsupported-by-vault")
+/// The answer to a request for something the vault's source cannot do. Nothing was asked
+/// of the user.
+pub(super) fn not_for_this_vault(
+    vault: &OpenVault,
+    operation: chaveiro_proto::SourceOperation,
+) -> ControlError {
+    operation.refusal(&vault.source, vault.kind)
 }
 
 /// Answers `vault-sync`: brings the vault from the server and serves what it holds now.
 pub(crate) fn sync(state: &DaemonState) -> Result<VaultStatus, ControlError> {
     let vault = open_vault(state)?;
     if !vault.service.capabilities().sync {
-        return Err(not_for_this_vault(vault, "sync", "a vault with a newer copy elsewhere"));
+        return Err(not_for_this_vault(vault, chaveiro_proto::SourceOperation::Sync));
     }
     match vault.service.state() {
         VaultState::LoggedOut { .. } => return Err(logged_out(vault, "sync")),
@@ -513,11 +506,7 @@ pub(crate) fn enable_quick_unlock(
 ) -> Result<VaultQuickUnlock, ControlError> {
     let vault = open_vault(state)?;
     if !vault.service.capabilities().quick_unlock {
-        return Err(not_for_this_vault(
-            vault,
-            "turn quick unlock on",
-            "a vault that seals its key under a system credential",
-        ));
+        return Err(not_for_this_vault(vault, chaveiro_proto::SourceOperation::TurnQuickUnlockOn));
     }
     let account = match vault.service.state() {
         VaultState::Unlocked { email, .. } => email,
@@ -732,7 +721,7 @@ pub(crate) fn logout(
 ) -> Result<VaultStatus, ControlError> {
     let vault = open_vault(state)?;
     if !vault.service.capabilities().login {
-        return Err(not_for_this_vault(vault, "log out", ACCOUNT_ON_A_SERVER));
+        return Err(not_for_this_vault(vault, chaveiro_proto::SourceOperation::LogOut));
     }
     let account = match vault.service.state() {
         VaultState::LoggedOut { .. } => return Ok(status_of(state, vault)),

@@ -19,8 +19,8 @@ use chaveiro_ssh::agent::{Judgement, Question, QuestionOutcome};
 use zeroize::Zeroizing;
 
 use super::commands::{
-    ACCOUNT_ON_A_SERVER, audit_outcome_of, not_answered, not_for_this_vault, open_vault,
-    record_lock_applied_by_login, status_of, vault_event,
+    audit_outcome_of, not_answered, not_for_this_vault, open_vault, record_lock_applied_by_login,
+    status_of, vault_event,
 };
 use super::{ApiKey, CodeRequest, LoginCode, LoginError, VaultState};
 use crate::control::Caller;
@@ -193,7 +193,7 @@ pub(crate) fn login(
 ) -> Result<VaultStatus, ControlError> {
     let vault = open_vault(state)?;
     if !vault.service.capabilities().login {
-        return Err(not_for_this_vault(vault, "log in", ACCOUNT_ON_A_SERVER));
+        return Err(not_for_this_vault(vault, chaveiro_proto::SourceOperation::LogIn));
     }
     let email = account_to_log_in(state, vault, email)?;
     // A session the server still honours needs no new login; the dialogs would only
@@ -249,7 +249,7 @@ pub(crate) fn login_with_api_key(
 ) -> Result<VaultStatus, ControlError> {
     let vault = open_vault(state)?;
     if !vault.service.capabilities().login {
-        return Err(not_for_this_vault(vault, "log in", ACCOUNT_ON_A_SERVER));
+        return Err(not_for_this_vault(vault, chaveiro_proto::SourceOperation::LogIn));
     }
     let key = ApiKey::new(client_id, client_secret)
         .map_err(|error| ControlError::new(ErrorCode::Malformed, error.to_string()))?;

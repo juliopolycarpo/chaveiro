@@ -1561,8 +1561,8 @@ fn check_unlocked(vault: &OpenVault) -> Result<(), Refusal> {
     // Before the state: a vault that is only read says so locked or unlocked.
     if !vault.service.capabilities().write {
         return Err(Refusal {
-            reason: "read-only-vault",
-            error: not_for_this_vault(vault, "write to it", "a vault chaveiro changes"),
+            reason: chaveiro_proto::SourceOperation::Write.refusal_reason(),
+            error: not_for_this_vault(vault, chaveiro_proto::SourceOperation::Write),
         });
     }
     match vault.service.state() {

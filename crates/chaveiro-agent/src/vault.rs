@@ -348,7 +348,7 @@ impl fmt::Debug for QuickUnlockEnrolment {
 /// The failure of an account that has no quick unlock.
 fn quick_unlock_unsupported() -> QuickUnlockFailure {
     QuickUnlockFailure::Unavailable(
-        "(quick unlock): expected an account that supports it | received: this account".to_owned(),
+        "(quick unlock): expected a vault that supports it | received: this vault".to_owned(),
     )
 }
 
@@ -4313,16 +4313,14 @@ pub(crate) mod tests {
         assert_eq!(
             refused,
             Err(QuickUnlockFailure::Unavailable(
-                "(quick unlock): expected an account that supports it | received: this account"
-                    .into()
+                "(quick unlock): expected a vault that supports it | received: this vault".into()
             ))
         );
         assert_eq!(provider.derives(), 0);
         assert_eq!(
             service.start_enable_quick_unlock().map(|_| ()),
             Err(QuickUnlockFailure::Unavailable(
-                "(quick unlock): expected an account that supports it | received: this account"
-                    .into()
+                "(quick unlock): expected a vault that supports it | received: this vault".into()
             ))
         );
         assert_eq!(

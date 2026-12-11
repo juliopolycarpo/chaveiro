@@ -935,10 +935,12 @@ dependencies = [
  "chaveiro-core",
  "chaveiro-peercred",
  "libc",
+ "serde",
  "sha2",
  "windows",
  "windows-future",
  "windows-sys 0.101.0",
+ "zbus",
  "zeroize",
 ]
 

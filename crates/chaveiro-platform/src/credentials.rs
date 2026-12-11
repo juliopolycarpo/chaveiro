@@ -5,9 +5,12 @@
 //!
 //! On Windows the secrets go to Credential Manager (`CredentialManagerStore`), which
 //! encrypts them with the user's logon credentials; on macOS to the login Keychain
-//! (`KeychainStore`), with the files of earlier versions moved over on first use. Elsewhere
-//! they are files only the user can read ([`FileCredentialStore`]); the Secret Service over
-//! D-Bus is a later step.
+//! (`KeychainStore`), with the files of earlier versions moved over on first use. On Linux
+//! they go to the default collection of the Secret Service (GNOME Keyring, KWallet,
+//! KeePassXC) when a provider answers on the session bus and the collection can be used
+//! without a prompt, with the files moved over the same way. Where none does (no session
+//! bus, no provider, a collection that is locked and needs a prompt, a test run) they are
+//! files only the user can read ([`FileCredentialStore`]).
 //!
 //! Only the daemon writes credentials; the CLI and the GUI go through it. Credential
 //! Manager loses writes and deletes when several processes change it at once, which two
@@ -33,8 +36,16 @@ pub(crate) mod file;
 #[cfg(target_os = "macos")]
 mod keychain;
 // Built everywhere under test: its logic has no system calls, so Linux and Windows run it.
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(
+    target_os = "macos",
+    test,
+    all(unix, not(target_vendor = "apple"), not(target_os = "android"))
+))]
 mod migrating;
+// The Secret Service logic is built under test everywhere, like `migrating`; only the D-Bus
+// calls (`secret_service::bus`) need the desktop Unix systems that have `zbus`.
+#[cfg(any(test, all(unix, not(target_vendor = "apple"), not(target_os = "android"))))]
+mod secret_service;
 #[cfg(windows)]
 mod windows;
 
@@ -300,21 +311,57 @@ fn collapsed<'a>(parts: impl Iterator<Item = &'a str>, roots: usize) -> Vec<&'a 
     kept
 }
 
-/// The store for this system: Credential Manager on Windows, the login Keychain on macOS
-/// and files under `<state_dir>/credentials/` elsewhere.
+/// A [`CredentialStore`] and what to call it.
+pub struct SelectedStore {
+    /// The store.
+    pub store: Box<dyn CredentialStore>,
+    /// Which store it is, for `chaveiro status` and the daemon's log: `Windows Credential
+    /// Manager`, `macOS login Keychain`, `Secret Service, collection "Login"`, or the
+    /// files, with the reason the Secret Service was not used.
+    pub description: String,
+}
+
+impl std::fmt::Debug for SelectedStore {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.debug_struct("SelectedStore").field("description", &self.description).finish()
+    }
+}
+
+/// The store for this system: Credential Manager on Windows, the login Keychain on macOS,
+/// and on Linux the Secret Service when a provider offers a collection the agent can use,
+/// files under `<state_dir>/credentials/` otherwise. See [`select_store`].
+#[must_use]
+pub fn default_store(state_dir: &Path, namespace: &str) -> Box<dyn CredentialStore> {
+    select_store(state_dir, namespace).store
+}
+
+/// [`default_store`], with the words that say which store it is.
 ///
-/// `namespace` (see [`namespace`]) names the entries on Windows and macOS, where the
-/// stores belong to the user and not to the state directory. Files under `state_dir` are
-/// the instance's own already, so Linux ignores it.
+/// `namespace` (see [`namespace`]) names the entries on Windows, macOS and in the Secret
+/// Service, where the stores belong to the user and not to the state directory. Files
+/// under `state_dir` are the instance's own already, so they ignore it.
 ///
-/// On macOS the files an earlier version wrote there move into the Keychain, one entry at
-/// a time, when each is first read.
+/// The files an earlier version wrote under `state_dir` move into the Keychain on macOS and
+/// into the Secret Service on Linux, one entry at a time, when each is first read.
+///
+/// On Linux the Secret Service is used when, on the session bus, a provider answers for
+/// `org.freedesktop.secrets` and its `default` collection is unlocked or unlocks without
+/// a prompt. The agent never shows a provider's prompt: it has no window to put it in, and
+/// a prompt nobody answers would hold a request. A collection that is locked and needs
+/// one, no session bus, no provider and no `default` collection each leave the files, and
+/// the description says which. The choice is made here, once, and kept until the process
+/// ends, so a keyring unlocked later is used from the next start; entries stored in the
+/// files in between move into it then.
+///
+/// A test run, and any [`test_namespace`], never reaches the session bus: they keep files
+/// under `state_dir`, so a test cannot write to the keyring of whoever runs it, even in a
+/// release build, which does not tell a test run by its variables.
 ///
 /// # Panics
 ///
 /// In a test run (see [`TEST_RUN_VARIABLE`]) when `namespace` is not a [`test_namespace`].
 #[must_use]
-pub fn default_store(state_dir: &Path, namespace: &str) -> Box<dyn CredentialStore> {
+pub fn select_store(state_dir: &Path, namespace: &str) -> SelectedStore {
     // Checked on every system, not only where the namespace names entries: a test that
     // reaches the legacy namespace on Linux would on Windows write to the user's store.
     refuse_real_namespace_in_a_test_run(namespace);
@@ -322,19 +369,72 @@ pub fn default_store(state_dir: &Path, namespace: &str) -> Box<dyn CredentialSto
     {
         // Credential Manager keeps the secrets in the user profile, not the state directory.
         let _ = state_dir;
-        Box::new(CredentialManagerStore::in_namespace(namespace))
+        SelectedStore {
+            store: Box::new(CredentialManagerStore::in_namespace(namespace)),
+            description: "Windows Credential Manager".to_owned(),
+        }
     }
     #[cfg(target_os = "macos")]
     {
-        Box::new(migrating::MigratingStore::new(
-            KeychainStore::in_namespace(namespace),
-            FileCredentialStore::new(state_dir),
-        ))
+        SelectedStore {
+            store: Box::new(migrating::MigratingStore::new(
+                KeychainStore::in_namespace(namespace),
+                FileCredentialStore::new(state_dir),
+            )),
+            description: "macOS login Keychain".to_owned(),
+        }
     }
-    #[cfg(not(any(windows, target_os = "macos")))]
+    #[cfg(all(unix, not(target_vendor = "apple"), not(target_os = "android")))]
+    {
+        // A release build's test run is no `is_test_run`, but its namespace says it is one.
+        if is_test_run() || namespace.starts_with(TEST_NAMESPACE_PREFIX) {
+            return files_selected(state_dir, "this is a test run");
+        }
+        secret_service_or_files(secret_service::bus::BusCalls::session_bus(), state_dir, namespace)
+    }
+    #[cfg(not(any(
+        windows,
+        target_os = "macos",
+        all(unix, not(target_vendor = "apple"), not(target_os = "android"))
+    )))]
     {
         let _ = namespace;
-        Box::new(FileCredentialStore::new(state_dir))
+        files_selected(state_dir, "this system has no other store")
+    }
+}
+
+/// The files under `state_dir`, as the store, because of `reason`.
+#[cfg(any(test, not(any(windows, target_os = "macos")),))]
+fn files_selected(state_dir: &Path, reason: &str) -> SelectedStore {
+    SelectedStore {
+        store: Box::new(FileCredentialStore::new(state_dir)),
+        description: format!(
+            "files in {} (not the Secret Service: {reason})",
+            state_dir.join("credentials").display()
+        ),
+    }
+}
+
+/// The Secret Service behind `calls` with the files of earlier versions moving into it, or
+/// the files when it cannot be used.
+#[cfg(any(test, all(unix, not(target_vendor = "apple"), not(target_os = "android"))))]
+fn secret_service_or_files<Calls: secret_service::SecretServiceCalls + 'static>(
+    calls: Calls,
+    state_dir: &Path,
+    namespace: &str,
+) -> SelectedStore {
+    match secret_service::SecretServiceStore::open(calls, namespace) {
+        Ok(store) => {
+            let description = format!("Secret Service, collection {:?}", store.collection_label());
+            SelectedStore {
+                store: Box::new(migrating::MigratingStore::new(
+                    store,
+                    FileCredentialStore::new(state_dir),
+                )),
+                description,
+            }
+        }
+        Err(reason) => files_selected(state_dir, &reason),
     }
 }
 
@@ -583,6 +683,62 @@ pub(crate) mod tests {
         store.set(&name, b"kept").unwrap();
         assert_eq!(store.get(&name).unwrap().unwrap().expose(), b"kept");
         assert!(store.delete(&name).unwrap());
+    }
+
+    /// A test must never write to the keyring of whoever runs it.
+    #[cfg(all(unix, not(target_vendor = "apple"), not(target_os = "android")))]
+    #[test]
+    fn a_test_run_selects_the_files_and_does_not_reach_the_session_bus() {
+        let state_dir = file::tests::ScratchDirectory::new("select-test-run");
+        let selected = select_store(state_dir.path(), &unique_test_namespace("select"));
+        assert!(
+            selected.description.ends_with("(not the Secret Service: this is a test run)"),
+            "(description in a test run): expected the files and the reason | received: {}",
+            selected.description
+        );
+    }
+
+    #[test]
+    fn a_usable_secret_service_collection_is_the_store_and_takes_over_the_files() {
+        use secret_service::tests::FakeProvider;
+
+        let state_dir = file::tests::ScratchDirectory::new("select-secret-service");
+        FileCredentialStore::new(state_dir.path()).set("api-key", b"from a file").unwrap();
+        let provider = FakeProvider::new();
+        let selected =
+            secret_service_or_files(provider.clone(), state_dir.path(), &test_namespace("ss"));
+        assert_eq!(selected.description, "Secret Service, collection \"Login\"");
+        assert_eq!(selected.store.get("api-key").unwrap().unwrap().expose(), b"from a file");
+        assert_eq!(provider.items().len(), 1, "(items in the collection): expected the file moved");
+        assert!(
+            !state_dir.path().join("credentials").join("api-key").exists(),
+            "(old file): expected it removed after the move"
+        );
+    }
+
+    #[test]
+    fn files_are_the_store_when_the_secret_service_cannot_be_used_and_the_reason_is_said() {
+        use secret_service::tests::FakeProvider;
+
+        let state_dir = file::tests::ScratchDirectory::new("select-files");
+        let provider = FakeProvider::new();
+        {
+            let mut state = provider.state.lock().unwrap();
+            state.locked = true;
+            state.unlock_needs_prompt = true;
+        }
+        let selected = secret_service_or_files(provider, state_dir.path(), &test_namespace("fb"));
+        let directory = state_dir.path().join("credentials");
+        assert!(
+            selected.description.starts_with(&format!(
+                "files in {} (not the Secret Service: ",
+                directory.display()
+            )) && selected.description.contains("would unlock it only with a prompt"),
+            "(description of the fallback): expected the directory and the prompt | received: {}",
+            selected.description
+        );
+        selected.store.set("api-key", b"kept in a file").unwrap();
+        assert!(directory.join("api-key").exists(), "(file store): expected the secret in a file");
     }
 
     /// Where the stores are the user's own (Credential Manager, the Keychain), the state

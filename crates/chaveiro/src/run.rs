@@ -1984,6 +1984,7 @@ mod tests {
             unlocked_keys: 0,
             hardening: Vec::new(),
             vault: None,
+            credential_store: None,
             problems: Vec::new(),
             capabilities: None,
         }

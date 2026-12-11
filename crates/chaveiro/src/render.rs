@@ -154,6 +154,11 @@ pub fn status(style: Style, status: &DaemonStatus) -> String {
         };
         rows.push(("vault", format!("{} · {whose}", style.paint(tone, state))));
     }
+    // Where the vault's tokens, API key and quick unlock key are kept: the one thing a
+    // person who stores secrets in a keyring asks of the status.
+    if let Some(store) = &status.credential_store {
+        rows.push(("secrets", store.clone()));
+    }
     rows.push(("agent", status.agent_endpoint.clone()));
     if let Some(wsl) = &status.wsl_endpoint {
         rows.push(("wsl", wsl.clone()));
@@ -947,6 +952,7 @@ mod tests {
             unlocked_keys: 1,
             hardening: vec!["not_dumpable".into(), "core_size_zeroed".into()],
             vault: None,
+            credential_store: None,
             problems: Vec::new(),
             capabilities: None,
         }
@@ -1328,6 +1334,29 @@ mod tests {
              \x20 config    /home/ana/.config/chaveiro/config.toml\n\
              \x20 prompter  /usr/bin/chaveiro-prompt\n\
              \x20 hardened  2 measures in effect\n"
+        );
+    }
+
+    #[test]
+    fn status_says_where_the_vault_keeps_its_secrets() {
+        let with_keyring = DaemonStatus {
+            vault: Some(sample_vault(VaultState::Locked)),
+            credential_store: Some("Secret Service, collection \"Login\"".into()),
+            ..sample_status()
+        };
+        let text = status(Style::PLAIN, &with_keyring);
+        let row = "  secrets   Secret Service, collection \"Login\"\n";
+        let (vault, secrets, agent) =
+            (text.find("  vault "), text.find(row), text.find("  agent "));
+        assert!(
+            matches!((vault, secrets, agent), (Some(v), Some(s), Some(a)) if v < s && s < a),
+            "(status with a keyring): expected the store's row between the vault's and the \
+             agent's | received:\n{text}"
+        );
+        // No vault, no secrets to place: the row is left out.
+        assert!(
+            !status(Style::PLAIN, &sample_status()).contains("secrets"),
+            "(status without a vault): expected no row for the store"
         );
     }
 

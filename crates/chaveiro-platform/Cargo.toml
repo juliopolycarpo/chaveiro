@@ -18,6 +18,12 @@ zeroize = { workspace = true }
 [target.'cfg(unix)'.dependencies]
 libc = { workspace = true }
 
+[target.'cfg(all(unix, not(target_vendor = "apple"), not(target_os = "android")))'.dependencies]
+# The Secret Service store (`credentials::secret_service`) calls `org.freedesktop.secrets` over
+# the session bus. `serde` is the bound of `zbus`'s call bodies.
+serde = { workspace = true }
+zbus = { workspace = true }
+
 [target.'cfg(windows)'.dependencies]
 windows = { workspace = true, features = [
     "Foundation",

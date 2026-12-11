@@ -169,11 +169,17 @@ prints as text, carry the same `kind`. `status --json`
 prints the status after parsing it, so a `chaveiro` older than a kind prints `"kind":
 "other"` for it. An agent older than the field leaves `kind` out, and so does a `chaveiro`
 older than the field when it prints the status.
+With a vault, the `secrets` row (`credential_store` in `status --json`) says where its
+tokens and API key are kept: Windows Credential Manager, the macOS login Keychain, a Secret
+Service collection on Linux, or the files under the state directory with the reason the
+Secret Service was not used. An agent older than the field leaves it out.
 
 ```console
 $ chaveiro status
 chaveiro-agent 0.1.0 · pid 79497 · up 2h 14m
   keys      2 served, 1 unlocked
+  vault     unlocked · ana@example.com at https://vault.example.com
+  secrets   Secret Service, collection "Login"
   agent     /run/user/1000/chaveiro/agent.sock
   config    /home/ana/.config/chaveiro/config.toml
   prompter  /usr/bin/chaveiro-prompt

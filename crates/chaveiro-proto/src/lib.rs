@@ -712,6 +712,12 @@ pub struct DaemonStatus {
     /// The vault, when the daemon has one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub vault: Option<VaultStatus>,
+    /// Where the vault's tokens, API key and quick unlock key are kept, in words: Credential
+    /// Manager, the Keychain, the Secret Service collection, or the files under the state
+    /// directory with the reason the Secret Service was not used. Absent when the daemon
+    /// has no vault, and from a daemon older than the field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credential_store: Option<String>,
     /// What does not work: keys of the configuration that are not served, hardening
     /// measures that did not apply, secrets that could not be kept out of swap.
     pub problems: Vec<Problem>,
@@ -4399,6 +4405,7 @@ mod tests {
             unlocked_keys: 1,
             hardening: vec!["not_dumpable".into()],
             vault: Some(sample_vault()),
+            credential_store: Some("Secret Service, collection \"Login\"".into()),
             problems: vec![Problem {
                 kind: Some(ProblemKind::Key),
                 subject: "old".into(),
@@ -4619,6 +4626,18 @@ mod tests {
         status.as_object_mut().unwrap().remove("vault");
         let read: DaemonStatus = serde_json::from_value(status).unwrap();
         assert_eq!(read.vault, None);
+    }
+
+    #[test]
+    fn a_status_from_a_daemon_older_than_the_credential_store_reads_as_none() {
+        let mut status = serde_json::to_value(sample_status()).unwrap();
+        assert_eq!(status["credential_store"], "Secret Service, collection \"Login\"");
+        status.as_object_mut().unwrap().remove("credential_store");
+        let read: DaemonStatus = serde_json::from_value(status).unwrap();
+        assert_eq!(read.credential_store, None);
+        // And a status without one does not write the key.
+        let without = DaemonStatus { credential_store: None, ..sample_status() };
+        assert!(!serde_json::to_string(&without).unwrap().contains("credential_store"));
     }
 
     fn request_line(request: &Request) -> String {

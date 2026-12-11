@@ -861,6 +861,7 @@ mod tests {
             kind: chaveiro_proto::VaultKind::Bitwarden,
             service,
             quick_unlock: Arc::new(FakeQuickUnlockSystem::default()),
+            credential_store: None,
         }
     }
 

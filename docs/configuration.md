@@ -412,17 +412,20 @@ or relative value is skipped and the next source is used.
 ### Credentials of a second instance
 
 The session tokens, the personal API key and the quick unlock envelope do not live in the
-directories above on Windows and macOS. Credential Manager and the login Keychain belong to
-your user, so every instance you run would share them, and a `chaveiro vault logout` in a
-sandbox would delete the real account's tokens. Windows Hello keys are shared the same way.
-So these names depend on the overrides:
+directories above on Windows and macOS, nor on Linux when the Secret Service keeps them
+(`chaveiro status` shows which store is in use, on its `secrets` row). Credential Manager,
+the login Keychain and the Secret Service's default collection belong to your user, so every
+instance you run would share them, and a `chaveiro vault logout` in a sandbox would delete
+the real account's tokens. Windows Hello keys are shared the same way. So these names
+depend on the overrides:
 
 | What | No override | `CHAVEIRO_STATE_DIR` or `CHAVEIRO_PIPE_PREFIX` set |
 | --- | --- | --- |
 | Credential Manager (Windows) | `chaveiro/<name>` | `chaveiro-<16 hex>/<name>` |
 | Keychain service (macOS) | `chaveiro` | `chaveiro-<16 hex>` |
+| Secret Service attribute `namespace` (Linux) | `chaveiro` | `chaveiro-<16 hex>` |
 | Windows Hello key (Windows) | `chaveiro-quick-unlock-<id>` | `chaveiro-<16 hex>-quick-unlock-<id>` |
-| Files (Linux) | `<state dir>/credentials/` | `<state dir>/credentials/`, in the overridden state directory |
+| Files (Linux, without a Secret Service) | `<state dir>/credentials/` | `<state dir>/credentials/`, in the overridden state directory |
 
 With neither variable set the names are the ones earlier versions used, so an existing
 install keeps its credentials and nothing moves. The 16 hex digits are a SHA-256 of the two
@@ -436,7 +439,8 @@ Windows only. An override that names what the system would pick anyway (the defa
 directory, or the default pipe prefix `chaveiro-<user>`) is no override: the credentials
 keep the names above. A sandbox that sets
 only `CHAVEIRO_CONFIG_DIR`, `CHAVEIRO_CACHE_DIR` or `CHAVEIRO_RUNTIME_DIR` still shares the
-real install's credentials on Windows and macOS: set `CHAVEIRO_STATE_DIR` too.
+real install's credentials on Windows and macOS, and on Linux with a Secret Service: set
+`CHAVEIRO_STATE_DIR` too.
 
 A sandbox starts with no credentials of its own: `chaveiro vault login` in it creates
 them, and `chaveiro vault logout` removes only those, the Windows Hello key included (even
@@ -453,9 +457,11 @@ To clean up a sandbox you are done with, run `chaveiro vault quick-unlock disabl
 `chaveiro vault logout`) in it before deleting its directories: both delete the sandbox's
 Windows Hello key, `chaveiro-<16 hex>-quick-unlock-<id>`, which no other tool lists. What
 stays after you delete the directories without that are the Credential Manager entries
-`chaveiro-<16 hex>/...` and the Keychain items of service `chaveiro-<16 hex>`; remove them
-by hand (`cmdkey /list:chaveiro-*` then `cmdkey /delete:<target>` on Windows, Keychain
-Access or `security delete-generic-password -s chaveiro-<16 hex>` on macOS).
+`chaveiro-<16 hex>/...`, the Keychain items of service `chaveiro-<16 hex>` and the Secret
+Service items with `namespace` `chaveiro-<16 hex>`; remove them by hand (`cmdkey
+/list:chaveiro-*` then `cmdkey /delete:<target>` on Windows, Keychain Access or `security
+delete-generic-password -s chaveiro-<16 hex>` on macOS, Seahorse or `secret-tool clear
+application chaveiro namespace chaveiro-<16 hex> name <name>` on Linux).
 
 The test suite names its own credentials `chaveiro-test-<label>/<name>`, never `chaveiro/...`
 and never `chaveiro-<16 hex>/...`. An entry with the `chaveiro-test-` marker is a leftover

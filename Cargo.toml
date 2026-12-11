@@ -119,8 +119,9 @@ ureq = { version = "3.6.0", default-features = false }
 windows = { version = "=0.62.2", default-features = false, features = ["std"] }
 windows-future = { version = "=0.3.2", default-features = false, features = ["std"] }
 windows-sys = "0.101.0"
-# Already in the Linux build through Slint's tray (`ksni`); the window asks it whether a
-# tray host is there. `blocking-api` adds no crate.
+# Already in the Linux build through Slint's tray (`ksni`). The window asks it whether a
+# tray host is there, and the credential store calls the Secret Service over the session
+# bus. `blocking-api` adds no crate.
 zbus = { version = "5.19.0", default-features = false, features = ["async-io", "blocking-api"] }
 zeroize = "1.9"
 

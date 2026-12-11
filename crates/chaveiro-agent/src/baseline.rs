@@ -42,10 +42,13 @@
 //! ([`ConfigBaseline::offer`]). The daemon then compares the file with what is served, as
 //! a reload does, and asks the user about whatever it loosens.
 //!
-//! Without a baseline (a first run), or when nothing could ever authenticate one (no key
-//! file with a passphrase, no vault), the configuration is served as the file says. The
-//! first unlock records the configuration in force. `chaveiro status` says which of these
-//! applies.
+//! Without a baseline (a first run), or when there is none and nothing could ever
+//! authenticate one (no key file with a passphrase, no vault), the configuration is served
+//! as the file says. The first unlock records the configuration in force. A baseline that
+//! is there but could not be authenticated, because the file dropped the vault and the
+//! passphrases, still holds the file to what it says, as an unverified floor, and the
+//! prompter stays held back: the file decides whether a key could be found, so it cannot
+//! be what makes the baseline go away. `chaveiro status` says which of these applies.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -529,6 +532,10 @@ enum Standing {
     /// Nothing the agent serves could authenticate a baseline: no key file with a
     /// passphrase and no vault. As `NoBaseline`, with that said.
     NothingToVerifyWith,
+    /// A baseline is there and nothing the agent serves could authenticate it, so it holds
+    /// the file to what it says without being believed: the stricter of the two is served
+    /// until `chaveiro reload` loads what the user approves.
+    NoKeyForBaseline,
     /// A file is there and is not a baseline this build reads.
     Unusable(String),
     /// A baseline waits for the first unlock of the key it was signed with.
@@ -637,21 +644,29 @@ impl ConfigBaseline {
             })
             .and_then(|text| text.map(|text| parse(&text)).transpose());
         match read {
-            _ if !can_authenticate => inner.standing = Standing::NothingToVerifyWith,
+            Ok(None) if !can_authenticate => inner.standing = Standing::NothingToVerifyWith,
             Ok(None) => {}
             Ok(Some(stored)) => {
-                let what = match stored.mac_key.strip_prefix("key-file:") {
-                    Some(fingerprint) => stored.approved.key_name(fingerprint).map_or_else(
-                        || format!("the key file {fingerprint}"),
-                        |name| format!("the key {name}"),
-                    ),
-                    None => "the vault".to_owned(),
-                };
-                inner.standing = Standing::Waiting { key_id: stored.mac_key.clone(), what };
+                // Held to from the first moment and not believed until the MAC matches (see
+                // the module docs): a file can only make it stricter, never looser. That
+                // goes for a baseline nothing could ever check too: whether one can be is
+                // worked out from the file, so a file that drops the vault and the
+                // passphrases must not be what makes the baseline go away.
                 inner.floor = Some(stored.approved.clone());
-                // Not believed until the MAC matches: see the module docs.
                 inner.approved_prompter = None;
-                inner.stored = Some(stored);
+                if can_authenticate {
+                    let what = match stored.mac_key.strip_prefix("key-file:") {
+                        Some(fingerprint) => stored.approved.key_name(fingerprint).map_or_else(
+                            || format!("the key file {fingerprint}"),
+                            |name| format!("the key {name}"),
+                        ),
+                        None => "the vault".to_owned(),
+                    };
+                    inner.standing = Standing::Waiting { key_id: stored.mac_key.clone(), what };
+                    inner.stored = Some(stored);
+                } else {
+                    inner.standing = Standing::NoKeyForBaseline;
+                }
             }
             Err(why) => {
                 audit.record(AuditEvent {
@@ -740,6 +755,7 @@ impl ConfigBaseline {
             (Standing::Verified | Standing::Refused(_), true) => Standing::Verified,
             (_, true) => Standing::Recorded,
             (Standing::NothingToVerifyWith, false) => Standing::NothingToVerifyWith,
+            (Standing::NoKeyForBaseline, false) => Standing::NoKeyForBaseline,
             (_, false) => Standing::Unrecorded,
         };
     }
@@ -878,6 +894,15 @@ impl ConfigBaseline {
                     .to_owned(),
                 None,
             ),
+            Standing::NoKeyForBaseline => {
+                let detail = format!(
+                    "not verified: there is a baseline and no key file with a passphrase and no \
+                     vault to authenticate it with, so each key is served with the stricter of \
+                     the file and the baseline until `chaveiro reload` loads what you \
+                     approve{bundled_note}"
+                );
+                (false, detail.clone(), problem(&detail))
+            }
             Standing::Unusable(why) => {
                 let detail = format!(
                     "not verified: the baseline cannot be used, so the configuration is served \

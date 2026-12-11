@@ -707,10 +707,15 @@ What a start does:
 - If the HMAC fails, the baseline is treated as unverifiable: `chaveiro status` lists a
   `configuration` problem, the audit log gets a `policy` entry with the reason
   `baseline-mac`, and the stricter set stays until you reload what you approve.
-- With no baseline (a first run, or a deleted one), or when nothing could ever check one
-  (no key file with a passphrase and no vault), the file is served as written, as before,
+- With no baseline (a first run, or a deleted one), the file is served as written, as before,
   and `chaveiro status` says the configuration is not verified and why. A baseline that
   cannot be read is reported the same way and is not replaced until you approve something.
+- A baseline that is there while nothing could check it (the file names no vault and no key
+  file with a passphrase) still holds the file to what it says, as it does before the first
+  unlock: the stricter of the two is served, the prompter stays the bundled dialog, and
+  `chaveiro status` lists a `configuration` problem. `chaveiro reload` loads what you
+  approve. The file decides what the agent can check with, so it cannot be what makes the
+  baseline go away.
 
 What this still does not stop:
 
@@ -718,8 +723,8 @@ What this still does not stop:
   restarts the agent, gets the file loaded: with no usable baseline there is nothing to hold
   it to. It shows in `chaveiro status` (not verified, and why), and a garbled baseline is
   also a problem there, but nothing asks.
-- A first run, and a start where no key file has a passphrase and there is no vault, trust
-  the file as it stands: there is nothing to hold it to.
+- A first run, and a start with no baseline where no key file has a passphrase and there is
+  no vault, trust the file as it stands: there is nothing to hold it to.
 - Until the first unlock the baseline cannot be authenticated, so it is believed only for
   what cannot harm: it can make the agent stricter, never looser. A forged baseline that
   names the attacker's prompter does not get it used.

@@ -252,18 +252,22 @@ fn a_key_the_baseline_does_not_know_is_held_to_what_a_new_entry_gets() {
 }
 
 #[test]
-fn without_a_key_to_authenticate_with_the_file_is_served_as_it_says_and_the_status_says_why() {
+fn without_a_key_to_authenticate_with_and_no_baseline_the_file_is_served_as_it_says() {
     let directory = key_directory("baseline-nothing-to-verify");
-    let file = recorded(&directory, &work_key("passphrase"), mac_key("key-file:SHA256:work", 7));
     let loosened = config_of(&work_key("none"));
 
-    // No key file with a passphrase and no vault: the baseline could never be checked.
-    let baseline = baseline_over(&file, &Arc::new(CollectedAudit::default()), &loosened, false);
+    // No key file with a passphrase and no vault: a baseline could never be checked.
+    let baseline = baseline_over(
+        &Arc::new(MemoryBaselineFile::default()),
+        &Arc::new(CollectedAudit::default()),
+        &loosened,
+        false,
+    );
     let mut entries = entries_of(&directory, &loosened);
     baseline.hold_back_entries(&mut entries);
 
-    assert_eq!(entries[0].policy.gate, Gate::None, "(unverifiable baseline): expected the file");
-    assert!(!baseline.is_loosened_by(&loosened, &entries), "(unverifiable baseline): no hold");
+    assert_eq!(entries[0].policy.gate, Gate::None, "(nothing to hold to): expected the file");
+    assert!(!baseline.is_loosened_by(&loosened, &entries), "(nothing to hold to): no hold");
     let report = baseline.report();
     assert!(!report.verified);
     assert!(
@@ -271,7 +275,47 @@ fn without_a_key_to_authenticate_with_the_file_is_served_as_it_says_and_the_stat
         "(status): expected the reason | received: {}",
         report.detail
     );
+    assert_eq!(report.problem, None, "(status): expected no problem for a first run");
     assert_eq!(baseline.offer(mac_key("key-file:SHA256:work", 7)), Offer::Nothing);
+}
+
+#[test]
+fn a_file_that_drops_every_secret_still_meets_the_stored_baseline_as_a_floor() {
+    let directory = key_directory("baseline-dropped-secrets");
+    let approved_text = format!("[agent]\nprompter = \"/opt/dialog\"\n{}", work_key("passphrase"));
+    let file = recorded(&directory, &approved_text, mac_key("key-file:SHA256:work", 7));
+    // The file at restart names no vault and its key has no passphrase to check against: what
+    // the agent serves could never authenticate the baseline. It also loosens the key and
+    // names another prompter.
+    let loosened = config_of(&format!("[agent]\nprompter = \"/tmp/theirs\"\n{}", work_key("none")));
+    let baseline = baseline_over(&file, &Arc::new(CollectedAudit::default()), &loosened, false);
+    let mut entries = entries_of(&directory, &loosened);
+
+    assert!(baseline.is_loosened_by(&loosened, &entries), "(loosened file): expected it noticed");
+    baseline.hold_back_entries(&mut entries);
+
+    assert_eq!(entries[0].policy.gate, Gate::Passphrase, "(served gate): expected the stored one");
+    assert!(!baseline.prompter_trusted(), "(prompter): expected it not believed");
+    let report = baseline.report();
+    assert!(!report.verified, "(status): expected unverified | received: {report:?}");
+    assert!(
+        report.detail.contains("no key file with a passphrase and no vault to authenticate it"),
+        "(status): expected the reason | received: {}",
+        report.detail
+    );
+    assert_eq!(
+        report.problem.map(|problem| problem.kind),
+        Some(ProblemKind::Configuration),
+        "(status): expected a configuration problem"
+    );
+    assert_eq!(baseline.offer(mac_key("key-file:SHA256:work", 7)), Offer::Nothing);
+    assert!(!baseline.report().verified, "(status after a key): expected it still unverified");
+
+    // What the user approves in a reload is what is in force from then on.
+    baseline.set_held_back(true);
+    baseline.adopt(&loosened, &entries_of(&directory, &loosened));
+    assert!(!baseline.is_held_back(), "(file after a reload): expected it no longer held back");
+    assert!(baseline.prompter_trusted(), "(prompter after a reload): expected it approved");
 }
 
 #[test]

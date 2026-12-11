@@ -17,6 +17,11 @@ export CHAVEIRO_TEST_VAULTWARDEN_URL=http://127.0.0.1:8224
 cargo nextest run -p chaveiro-vault -p chaveiro-agent --test vaultwarden
 ```
 
+The daemon test keeps the tokens it stores in a `chaveiro-test-<label>` namespace of its
+own, and deletes them when it ends. A run killed before that leaves entries under the
+`chaveiro-test-` marker, which the next test run that makes a test namespace sweeps on
+Windows once they are an hour old.
+
 Stop it with `docker compose -f crates/chaveiro-vault/tests/vaultwarden/compose.yaml down`.
 
 ## The official client

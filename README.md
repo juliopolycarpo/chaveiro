@@ -183,6 +183,17 @@ Two suites need a server and skip without one: logins through the agent to a loc
 `sshd` ([how to run them](crates/chaveiro-agent/tests/sshd/README.md)) and the vault
 against Vaultwarden ([how to run them](crates/chaveiro-vault/tests/vaultwarden/README.md)).
 
+Tests never touch the credentials of a real install. A test that starts a daemon builds
+its paths with `Paths::sandboxed`, which names the credentials `chaveiro-test-<label>`
+(Credential Manager targets `chaveiro-test-<label>/<name>`). In a debug build under
+`cargo nextest` (which sets `NEXTEST_RUN_ID`, and the daemons the tests start inherit it),
+or with `CHAVEIRO_TEST_RUN=1` for a plain `cargo test`, every credential store and Windows
+Hello key refuses a name that does not start with `chaveiro-test-`. Release builds ignore
+both variables, so the `test-release` job relies on `Paths::sandboxed` alone. The first
+test namespace a process makes also deletes the entries a killed run left behind (Windows,
+an hour old at least), so any `chaveiro-test-*` entry in Credential Manager is a test
+leftover and safe to delete.
+
 | Crate | What it holds |
 | --- | --- |
 | `chaveiro-agent` | The daemon: connections, prompter, audit log, control channel. |

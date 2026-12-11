@@ -330,6 +330,20 @@ stays after you delete the directories without that are the Credential Manager e
 by hand (`cmdkey /list:chaveiro-*` then `cmdkey /delete:<target>` on Windows, Keychain
 Access or `security delete-generic-password -s chaveiro-<16 hex>` on macOS).
 
+The test suite names its own credentials `chaveiro-test-<label>/<name>`, never `chaveiro/...`
+and never `chaveiro-<16 hex>/...`. An entry with the `chaveiro-test-` marker is a leftover
+of a killed test run (the next test run that makes a test namespace, on Windows, deletes
+the ones an hour old or more) and is safe to delete. Earlier versions of the suite also
+left entries the marker does not cover, and nothing deletes those:
+
+- `chaveiro/vault.<16 hex>.session.0`, from test runs before the credentials were named
+  per instance;
+- `chaveiro-<16 hex>/vault.<16 hex>.session.0`, from test runs between that change and the
+  test namespace.
+
+An install keeps one session entry per vault cache directory, so a long list of them with
+different hashes is not your install's. Check which one is yours before deleting any.
+
 On Linux, where `XDG_RUNTIME_DIR` is not set, as in a session that logind did not start (a
 cron job, `sudo -u`, a container, WSL without systemd), the sockets go to `/tmp/chaveiro-<uid>/`. The
 agent creates that directory with mode 0700 and refuses one that someone else owns.

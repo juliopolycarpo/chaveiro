@@ -21,6 +21,7 @@ use crate::api_key_input::ApiKeyInput;
 use crate::cli::{
     AskedSecret, Command, ItemChanges, KeysFormat, NewItem, PasswordSource, QuickUnlockAction,
 };
+use crate::offers::VaultOffers;
 use crate::render::{self, Style};
 
 /// Why a command produced nothing to print.
@@ -45,8 +46,12 @@ pub enum Failure {
     ApiKeyInput(String),
     /// The password of a login to write could not be read or made; nothing was sent.
     PasswordInput(String),
-    /// A write needs an unlocked vault; the message says how to get one.
+    /// A write needs an unlocked vault, and a database file needs to be readable; the
+    /// message says how to get one.
     VaultNotReady(String),
+    /// The vault's source cannot do what the command asks (log in to a file, write to a
+    /// read-only database); nothing was typed or sent.
+    NotForThisVault(String),
     /// The key file to import could not be read or decrypted; nothing was sent.
     KeyInput(String),
     /// Quick unlock was not turned on before anything was sent: Windows Hello cannot run
@@ -79,6 +84,7 @@ impl fmt::Display for Failure {
             Self::ApiKeyInput(message)
             | Self::PasswordInput(message)
             | Self::VaultNotReady(message)
+            | Self::NotForThisVault(message)
             | Self::KeyInput(message)
             | Self::QuickUnlockNotAsked(message) => f.write_str(message),
         }
@@ -264,6 +270,9 @@ fn why_no_keys<S: Read + Write>(client: &mut Client<S>) -> Result<render::NoKeys
     let failed = failed_keys(&status.problems);
     Ok(match (failed, &status.vault) {
         (0, Some(vault)) if vault.state == VaultState::Locked => render::NoKeys::VaultLocked,
+        (0, Some(vault)) if VaultOffers::of(vault).unavailable() => {
+            render::NoKeys::VaultUnavailable
+        }
         (0, Some(vault)) if vault.state == VaultState::LoggedOut => render::NoKeys::VaultLoggedOut,
         (0, _) => render::NoKeys::NothingConfigured,
         (failed, _) => render::NoKeys::Failed(failed),
@@ -338,6 +347,10 @@ pub fn login_with_api_key<S: Read + Write + Sync>(
     let Response::Vault(vault) = client.call(&Request::VaultStatus)? else {
         return Err(Failure::UnexpectedAnswer { request: "vault-status" });
     };
+    // Nothing is read for a vault without an account: the key would be typed for a refusal.
+    if let Some(refusal) = VaultOffers::of(&vault).login_refusal() {
+        return Err(Failure::NotForThisVault(refusal));
+    }
     // Nothing is read while the session holds: the key would only be typed for nothing.
     if vault.state != VaultState::LoggedOut && !vault.login_required {
         return Ok(Zeroizing::new(render::vault_logged_in(&vault, false)));
@@ -561,9 +574,18 @@ fn check_vault_unlocked<S: Read + Write>(
     let Response::Vault(vault) = client.call(&Request::VaultStatus)? else {
         return Err(Failure::UnexpectedAnswer { request: "vault-status" });
     };
+    let offers = VaultOffers::of(&vault);
+    // Before the state: a vault that is only read says so, locked or not, and nothing is
+    // typed for a write it will refuse.
+    if let Some(refusal) = offers.write_refusal() {
+        return Err(Failure::NotForThisVault(refusal));
+    }
     let received = match vault.state {
         VaultState::Unlocked => return Ok(()),
         VaultState::Locked => "locked; `chaveiro vault unlock` first",
+        VaultState::LoggedOut if offers.unavailable() => {
+            return Err(Failure::VaultNotReady(offers.unavailable_words()));
+        }
         VaultState::LoggedOut => "logged out; `chaveiro vault login` first",
     };
     Err(Failure::VaultNotReady(format!(
@@ -787,8 +809,8 @@ pub fn write_to_vault<S: Read + Write + Sync>(
 pub const QUICK_UNLOCK_NOTICE: &str =
     "Type the master password in the chaveiro dialog, then pass Windows Hello.";
 
-/// Turns quick unlock on: reads what the agent holds, fails early where Windows Hello
-/// cannot run, has `confirm` show the warning and ask (`--yes` answers for it), then sends
+/// Turns quick unlock on: fails early for a vault that does not offer it, reads what the
+/// agent holds, fails early where Windows Hello cannot run, has `confirm` show the warning and ask (`--yes` answers for it), then sends
 /// the request, whose dialog asks for the master password.
 ///
 /// # Errors
@@ -800,6 +822,14 @@ pub fn enable_quick_unlock<S: Read + Write + Sync>(
     confirm: &mut dyn FnMut(&VaultQuickUnlock) -> Result<bool, String>,
     notice: &mut dyn FnMut(&str),
 ) -> Result<Zeroizing<String>, Failure> {
+    // Before the question at the terminal: a source that cannot seal its key would refuse
+    // the answer.
+    let Response::Vault(vault) = client.call(&Request::VaultStatus)? else {
+        return Err(Failure::UnexpectedAnswer { request: "vault-status" });
+    };
+    if let Some(refusal) = VaultOffers::of(&vault).quick_unlock_refusal() {
+        return Err(Failure::NotForThisVault(refusal));
+    }
     let held = match send(client, &Request::VaultQuickUnlockStatus, None)? {
         Response::VaultQuickUnlock(held) => held,
         _ => return Err(Failure::UnexpectedAnswer { request: "vault-quick-unlock-status" }),
@@ -853,6 +883,13 @@ pub fn execute<S: Read + Write + Sync>(
                         notice(UNLOCK_NOTICE);
                     }
                 }
+                // A file that cannot be read has nobody to log in to, and the daemon's
+                // "logged out" would point at a login that does not exist.
+                Response::Vault(vault) if VaultOffers::of(&vault).unavailable() => {
+                    return Err(Failure::VaultNotReady(
+                        VaultOffers::of(&vault).unavailable_words(),
+                    ));
+                }
                 // A logged-out vault: the unlock itself says what is missing.
                 Response::Vault(_) => {}
                 _ => return Err(Failure::UnexpectedAnswer { request: "vault-status" }),
@@ -864,6 +901,9 @@ pub fn execute<S: Read + Write + Sync>(
             let Response::Vault(vault) = client.call(&Request::VaultStatus)? else {
                 return Err(Failure::UnexpectedAnswer { request: "vault-status" });
             };
+            if let Some(refusal) = VaultOffers::of(&vault).login_refusal() {
+                return Err(Failure::NotForThisVault(refusal));
+            }
             let session_is_good = vault.state != VaultState::LoggedOut && !vault.login_required;
             let same_account = match (email, &vault.account) {
                 (Some(asked), Some(held)) => held.eq_ignore_ascii_case(asked.trim()),
@@ -1408,7 +1448,11 @@ mod tests {
         responses: &[Response],
         yes: bool,
     ) -> (Result<String, Failure>, String, Vec<String>, usize) {
-        let mut client = ScriptedDaemon::answering_each(responses);
+        // The command asks for the vault's status first, to refuse a source without quick
+        // unlock before it asks the user anything.
+        let mut script = vec![Response::Vault(sample_vault(VaultState::Unlocked))];
+        script.extend_from_slice(responses);
+        let mut client = ScriptedDaemon::answering_each(&script);
         let (mut notices, mut asked) = (Vec::new(), 0);
         let result = enable_quick_unlock(
             &mut client,
@@ -1536,6 +1580,170 @@ mod tests {
         assert!(
             !sent.contains("vault-login-api-key"),
             "(sent): expected no login | received: {sent}"
+        );
+    }
+
+    /// A KeePass database the daemon opens: read only, with nobody to log in to. Missing or
+    /// unreadable, it is logged out with a reason.
+    fn sample_database(state: VaultState) -> VaultStatus {
+        VaultStatus {
+            server: "~/work.kdbx".into(),
+            kind: chaveiro_proto::VaultKind::Keepass,
+            supports: chaveiro_proto::VaultSupport {
+                login: false,
+                sync: false,
+                write: false,
+                quick_unlock: false,
+            },
+            account: (state != VaultState::LoggedOut).then(|| "work.kdbx".into()),
+            reason: (state == VaultState::LoggedOut).then(|| "the file does not exist".into()),
+            ..sample_vault(state)
+        }
+    }
+
+    fn database(state: VaultState) -> Response {
+        Response::Vault(sample_database(state))
+    }
+
+    const NOT_WRITTEN_TO: &str = "(vault ~/work.kdbx): expected a vault chaveiro changes to \
+         write to it | received: a KeePass database file";
+
+    const NOT_LOGGED_IN_TO: &str = "(vault ~/work.kdbx): expected a vault with an account on a \
+         server to log in | received: a KeePass database file";
+
+    #[test]
+    fn a_database_is_written_to_by_nobody_and_no_secret_is_typed_for_it() {
+        let remove = Command::VaultRm { item: "Mail".into(), json: false };
+        let restore = Command::VaultRestore { item: "Mail".into(), json: false };
+        for state in [VaultState::Unlocked, VaultState::Locked] {
+            for command in [add_mail(PasswordSource::Prompt), remove.clone(), restore.clone()] {
+                let (result, sent, notices, asked) = converse_write(&command, &[database(state)]);
+                let failure = result.unwrap_err();
+                assert!(matches!(failure, Failure::NotForThisVault(_)), "received: {failure:?}");
+                assert_eq!(failure.to_string(), NOT_WRITTEN_TO, "({command:?}, {state:?})");
+                assert!(
+                    asked.is_empty() && notices.is_empty(),
+                    "(write to a database): expected nothing asked or announced | received: \
+                     {asked:?}, {notices:?}"
+                );
+                assert_eq!(
+                    sent.lines().count(),
+                    1,
+                    "(write to a database): expected only the status asked | received: {sent}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_key_is_not_made_or_imported_in_a_database_and_no_passphrase_is_typed() {
+        let new = crate::cli::parse(["ssh", "new", "laptop"].map(Into::into)).unwrap();
+        for command in [new, import("id_ed25519", None)] {
+            let (result, sent, notices, prompts) =
+                converse_new_key(&command, &[database(VaultState::Unlocked)], "unused");
+            assert_eq!(result.unwrap_err().to_string(), NOT_WRITTEN_TO, "({command:?})");
+            assert!(
+                prompts.is_empty() && notices.is_empty(),
+                "(key in a database): expected no prompt or notice | received: {prompts:?}, \
+                 {notices:?}"
+            );
+            assert_eq!(sent.lines().count(), 1, "(key in a database): received: {sent}");
+        }
+    }
+
+    #[test]
+    fn a_database_has_no_login_and_the_api_key_is_never_read_for_it() {
+        for state in [VaultState::LoggedOut, VaultState::Locked] {
+            let login = Command::VaultLogin { email: None, accept_kdf_change: false };
+            let (result, sent, _) = converse(&login, &[database(state)]);
+            assert_eq!(result.unwrap_err().to_string(), NOT_LOGGED_IN_TO, "({state:?})");
+            assert_eq!(sent.lines().count(), 1, "(login to a database): received: {sent}");
+
+            let (result, sent, notices, reads) = converse_api_key_login(&[database(state)]);
+            assert_eq!(result.unwrap_err().to_string(), NOT_LOGGED_IN_TO, "({state:?})");
+            assert_eq!(reads, 0, "(API key for a database): expected no read");
+            assert!(notices.is_empty());
+            assert_eq!(sent.lines().count(), 1, "(API key login to a database): {sent}");
+        }
+    }
+
+    #[test]
+    fn a_database_that_cannot_be_read_is_unavailable_and_unlock_says_why_without_asking() {
+        let (result, sent, notices) =
+            converse(&Command::VaultUnlock, &[database(VaultState::LoggedOut)]);
+        let failure = result.unwrap_err();
+        assert!(matches!(failure, Failure::VaultNotReady(_)), "received: {failure:?}");
+        assert_eq!(
+            failure.to_string(),
+            "(vault ~/work.kdbx): expected the database to be readable | received: the file \
+             does not exist"
+        );
+        assert!(notices.is_empty(), "(unlock): expected no dialog notice | received: {notices:?}");
+        assert_eq!(sent.lines().count(), 1, "(unlock): expected only the status | {sent}");
+
+        let (result, _, _) =
+            converse(&Command::VaultStatus { json: false }, &[database(VaultState::LoggedOut)]);
+        let text = result.unwrap();
+        assert!(
+            text.contains("state     unavailable")
+                && text.contains("why       the file does not exist"),
+            "(vault status of a missing file): expected unavailable and why | received: {text}"
+        );
+    }
+
+    #[test]
+    fn a_database_without_quick_unlock_is_refused_before_the_question_at_the_terminal() {
+        let mut client = ScriptedDaemon::answering(&database(VaultState::Unlocked));
+        let mut asked = 0;
+        let result = enable_quick_unlock(
+            &mut client,
+            &mut |_| {
+                asked += 1;
+                Ok(true)
+            },
+            &mut |_| {},
+        );
+        let failure = result.unwrap_err();
+        assert!(matches!(failure, Failure::NotForThisVault(_)), "received: {failure:?}");
+        assert_eq!(
+            failure.to_string(),
+            "(vault ~/work.kdbx): expected a vault that seals its key under a system credential \
+             to turn quick unlock on | received: a KeePass database file"
+        );
+        assert_eq!(asked, 0, "(quick unlock on a database): expected no question");
+        let sent = String::from_utf8(client.into_inner().received).unwrap();
+        assert!(!sent.contains("vault-quick-unlock"), "(sent): expected only the status: {sent}");
+    }
+
+    #[test]
+    fn the_daemons_refusal_of_a_sync_or_a_logout_reaches_the_user_unmangled() {
+        let message = "(vault ~/work.kdbx): expected a vault with a newer copy elsewhere to sync | \
+                       received: a KeePass database file";
+        let refused = Response::Error(
+            ControlError::new(ErrorCode::NotAllowed, message).with_reason("unsupported-by-vault"),
+        );
+        for command in [Command::VaultSync, Command::VaultLogout] {
+            let (result, _, _) = converse(&command, std::slice::from_ref(&refused));
+            let failure = result.unwrap_err();
+            assert!(matches!(failure, Failure::Call(CallError::Refused(_))), "{failure:?}");
+            assert_eq!(failure.to_string(), message, "({command:?})");
+        }
+    }
+
+    #[test]
+    fn no_keys_from_an_unreadable_database_does_not_offer_a_login() {
+        let unavailable = Response::Status(Box::new(DaemonStatus {
+            vault: Some(sample_database(VaultState::LoggedOut)),
+            ..sample_status()
+        }));
+        let (result, _, _) = converse(
+            &Command::SshKeys { format: KeysFormat::Table },
+            &[Response::SshKeys { keys: Vec::new() }, unavailable],
+        );
+        let text = result.unwrap();
+        assert!(
+            text.contains("the vault is unavailable") && !text.contains("vault login"),
+            "(ssh keys, database missing): expected no login hint | received: {text}"
         );
     }
 

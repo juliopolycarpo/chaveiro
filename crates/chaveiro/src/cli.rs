@@ -78,6 +78,10 @@ Commands:
 The agent asks in its dialog. With no graphical session it asks in this terminal
 instead, for a passphrase, the master password or a login code.
 
+A KeePass database is read only and has no account: vault login, logout, sync, add,
+edit, rm, restore, ssh new and ssh import need an account on a server. The agent reads
+the file again by itself when it changes.
+
 Options:
       --json          Print machine-readable JSON (status, ssh keys, ssh new, ssh import,
                       vault, vault quick-unlock, vault list, vault get, vault add,

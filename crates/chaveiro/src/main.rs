@@ -13,7 +13,7 @@ use chaveiro::password_input::{read_hidden_value, read_new_password, read_passwo
 use chaveiro::quick_unlock_input::{confirm_quick_unlock, warning_text};
 use chaveiro::render::{self, Style};
 use chaveiro::terminal_prompt::TerminalPrompter;
-use chaveiro::{autostart, force_stop, run};
+use chaveiro::{autostart, force_stop, hardening, run};
 use chaveiro_platform::ipc::Stream;
 use chaveiro_platform::paths::{Paths, System};
 use chaveiro_platform::terminal::{self, ControllingTerminal};
@@ -142,6 +142,10 @@ fn main() -> ExitCode {
             return ExitCode::from(EXIT_USAGE);
         }
     };
+    // The master password, a passphrase, a key or a released field passes through this
+    // process: keep it out of dumps and swap, and out of the reach of the user's other
+    // programs, before any of it is typed or read. Best effort, as for the agent.
+    let _hardening = hardening::harden_for(&command);
     match command {
         Command::Help => return print(cli::USAGE),
         Command::Version => return print(&format!("chaveiro {}\n", env!("CARGO_PKG_VERSION"))),

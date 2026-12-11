@@ -237,8 +237,8 @@ Some copies remain out of reach:
 - The bytes of the next line that were read along with the current one stay in the read
   buffer until that line is read.
 - The operating system keeps its own copy in the socket or pipe buffer until it is read,
-  and the allocator may keep freed memory around until it is reused. Memory of the
-  `chaveiro` command and the window is not pinned out of swap.
+  and the allocator may keep freed memory around until it is reused. Memory of the window
+  is not pinned out of swap; the [`chaveiro` command](#the-chaveiro-command) pins its own.
 
 ## The agent process
 
@@ -343,6 +343,32 @@ Some copies remain out of reach:
   channel, 4 of which may be event subscriptions. A request whose client hangs up closes
   its dialog. A subscriber whose connection stays full for 3 seconds because it stopped
   reading is disconnected, so it cannot hold a thread.
+
+## The chaveiro command
+
+A `chaveiro` command that handles a secret hardens itself as the agent, the dialog and the
+window do, once it has understood the command line: the master password or a passphrase
+typed in the terminal, the key `ssh import` decrypts here, the password `vault generate`
+makes and the fields `vault get` releases pass through it. These are `ssh unlock`,
+`ssh new`, `ssh import`, and `vault` with `unlock`, `login`, `list`, `get`, `add`, `edit`,
+`rm`, `restore` or `generate`. No core dump is written, and on Linux your other programs can
+neither trace the process nor read `/proc/<pid>/mem`; on Windows an access list on the
+process and its threads lets them only query, wait for and end it. The pages under its
+secrets are pinned out of swap and wiped when released, on a best effort basis: a pin the
+system refuses (a low `RLIMIT_MEMLOCK` on Linux) is not reported, and the secret is used
+all the same.
+
+The commands that hold no secret (`status`, `ssh keys`, `ssh lock`, `ssh setup`, `vault
+status`, `lock`, `sync`, `logout`, `quick-unlock`, `gui`, `log`, `reload`, `stop`, and
+`autostart`) run as they are. `autostart enable` starts the agent, which would inherit the
+restricted access list the command sets for itself on Windows.
+
+Two things stay open. The command line is in the process before it can harden itself, so
+an option that carries a secret (`--totp=<secret>`, `--hidden-field name=value`) is in the
+process list from the start; the bare option types it instead. And on Linux a process that
+is not dumpable hides its `/proc/<pid>/exe` and working directory from the rest of your
+programs, the agent included: the dialog and the audit record then name the command by its
+process name, without its path.
 
 ## The agent's window
 

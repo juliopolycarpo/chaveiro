@@ -53,3 +53,10 @@ pub mod tray;
 pub mod view;
 pub mod words;
 pub mod worker;
+
+// Checks that only read the `.slint` sources. As integration tests they made every test
+// build link the window's executable, with fat LTO in the release tests.
+#[cfg(test)]
+mod theme_contrast_tests;
+#[cfg(test)]
+mod ui_copy_tests;

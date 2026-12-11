@@ -265,7 +265,7 @@ what a client would pick) never open, with or without `accept_weak_kdf`: they wo
 keep the agent busy. Settings under the recommendation (AES-KDF, or Argon2 over less than
 16 MiB) open with a warning in `chaveiro vault` and the window. So do settings weaker
 than at the last unlock, once: if you did not change them, someone else wrote the file.
-[`chaveiro check`](command-line.md) reads the header and says whether the database would
+[`chaveiro-agent --check`](command-line.md) reads the header and says whether the database would
 open.
 
 While the vault is unlocked the agent reads the file again within a few seconds of a

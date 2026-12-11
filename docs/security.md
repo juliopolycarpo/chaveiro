@@ -489,44 +489,14 @@ A program running as you can still:
   on Linux and macOS the mode and owner, as the kernel applies them to the agent's own
   process. See [Replacing a program after the start](#replacing-a-program-after-the-start)
   for what the agent does about a swap after it has started.
-
-### Replacing a program after the start
-
-When the agent starts it records `chaveiro-prompt`, `chaveiro-gui` and the `prompter` the
-configuration names, if one: which file each is (device and inode, or volume and file
-index), its size, its modification time and its SHA-256. Before each launch it opens the
-file once and compares. A program that changed, that was not there at the start or that is
-gone is not started. The launch fails with the reason, the audit log gets an entry with
-the action `helper`, the outcome `refused` and the reason `helper-changed`, and `chaveiro
-status` lists a problem of the kind `helper` until the agent restarts. After an upgrade that replaces
-the programs, stop the agent and start the new one: it records them again.
-
-The content is hashed at every launch. The modification time is not trusted on its own:
-whoever can write a file can set it back.
-
-A configured `prompter` is checked the same way. It is your own choice of program, and the
-agent starts what you named without a second opinion about which program that is. What the
-check protects is the content at the path you chose: a prompter that something else
-replaced would approve whatever it was asked, so a swap is as harmful there as for
-`chaveiro-prompt`. The cost is that editing your own prompter while the agent runs needs a
-restart.
-
-On Linux the file that was compared is the file that runs: the agent opens it once and
-starts it with `execveat` on that descriptor, so a replacement of the path between the check
-and the start changes nothing. This does not cover a program that is written in place,
-without being replaced, between the hash and the start: the descriptor is the same file,
-which now has other content. A script (a file that begins with `#!`) cannot be started
-from a descriptor, since the kernel then looks for the interpreter by a path that no longer
-exists, so it is checked and then started by its path, with the gap that leaves. On Windows
-and macOS the program is checked and then started by its path, so a replacement in the
-short time between the two is not caught; a directory that only an administrator can write
-closes it, and the warnings above say when yours is not.
 - **Get in before the hardening**, on Linux. Between the `exec` of `chaveiro-gui` and its
   first lines, its process can be dumped and traced like any of yours: `exec` resets the
   flag `PR_SET_DUMPABLE` cleared in the agent, so the child does not inherit it. A program
   that wins that race can read its memory and then read fields as the window. The dialog
   has the same gap. With Yama's `ptrace_scope` at 1, the default on Ubuntu and Fedora,
-  only the agent could attach in that moment; with 0, any of your programs could. On
+  only the agent could attach in that moment; with 0, any of your programs could.
+  [Not letting you read the programs](#installing-the-programs-where-you-cannot-read-them)
+  closes it, and the agent refuses what a program attached in that moment says. On
   Windows there is no such moment for the process or its first thread: the agent creates
   both with the restricted access list, and the handle it keeps from that creation is the
   only one with more access. The objects the loader and the system make for the child
@@ -547,6 +517,83 @@ copied is taken off the clipboard on time, as when the window is open. The list 
 stays: names, user names and websites, which the window holds whenever the vault is
 unlocked. Hidden, the window holds the vault no longer than any client does: it forgets the
 items when the vault locks.
+
+### Replacing a program after the start
+
+When the agent starts it records `chaveiro-prompt`, `chaveiro-gui` and the `prompter` the
+configuration names, if one: which file each is (device and inode, or volume and file
+index), its size, its modification time and its SHA-256. Before each launch it opens the
+file once and compares. A program that changed, that was not there at the start or that is
+gone is not started. The launch fails with the reason, the audit log gets an entry with
+the action `helper`, the outcome `refused` and the reason `helper-changed`, and `chaveiro
+status` lists a problem of the kind `helper` until the agent restarts. After an upgrade
+that replaces the programs, stop the agent and start the new one: it records them again.
+
+The content is hashed at every launch. The modification time is not trusted on its own:
+whoever can write a file can set it back.
+
+A configured `prompter` is checked the same way. It is your own choice of program, and the
+agent starts what you named without a second opinion about which program that is. What the
+check protects is the content at the path you chose: a prompter that something else
+replaced would approve whatever it was asked, so a swap is as harmful there as for
+`chaveiro-prompt`. The cost is that editing your own prompter while the agent runs needs a
+restart.
+
+On Linux the file that was compared is the file that runs: the agent opens it once and
+starts it with `execveat` on that descriptor, so a replacement of the path between the check
+and the start changes nothing. This does not cover a program that is written in place,
+without being replaced, between the hash and the start: the descriptor is the same file,
+which now has other content. A script (a file that begins with `#!`) cannot be started
+from a descriptor: the kernel answers that the file is not found. So it is checked and
+then started by its path, with the gap that leaves. On Windows
+and macOS the program is checked and then started by its path, so a replacement in the
+short time between the two is not caught; a directory that only an administrator can write
+closes it, and the warnings above say when yours is not.
+
+### Installing the programs where you cannot read them
+
+On Linux a program that the user cannot read starts non-dumpable from its `exec`, so
+`chaveiro-prompt` and `chaveiro-gui` are closed to `ptrace` and to `/proc/<pid>/mem` and
+`environ` from the first instant and not from their first lines. The way to get it is an
+install that is executable but not readable by you, owned by root:
+
+```sh
+sudo install -o root -g root -m 0711 chaveiro-prompt chaveiro-gui /usr/local/libexec/chaveiro/
+```
+
+The agent finds the programs beside its own executable, so `chaveiro-agent` goes in the
+same directory; it and `chaveiro` stay at 0755, and only the two helpers are 0711. The
+directory must not be writable by you: `chaveiro-agent --check` warns when it is. A binary
+runs with the execute bit alone.
+
+What was verified, and how. On one machine, a WSL 2 kernel
+(`6.18.58.1-microsoft-standard-WSL2`) with `fs.suid_dumpable` at 0, a copy of `sleep` owned
+by root was started by an unprivileged user in two modes. At mode 0755 that user could read
+`/proc/<pid>/environ` and `/proc/<pid>/maps` of the process, and `gdb -p` attached to it
+with Yama's `ptrace_scope` set to 0. At mode 0711 it could read neither, and `gdb -p` could
+not attach. The mechanism is believed to be `would_dump` in `fs/exec.c`, which marks the
+process of a file its user cannot read as not dumpable; only the test above was run, on
+that kernel. With `fs.suid_dumpable` other than 0 the effect on this case is untested and
+not claimed.
+
+On Linux `chaveiro status` has a `helpers` line that says whether your programs can read
+the dialog and the window, so an install that was meant to be closed and is not shows. For
+a program the agent cannot read, what it compares at launch is the file's identity, size
+and modification time, since there is no content to hash. In a directory that only root
+can write, nobody else can replace the file, which is what that check is for.
+
+Where the install stays readable, the agent checks afterwards. A program that hardens
+itself is closed to new attachments by your other programs, so one that has a tracer when
+it answers was attached to before. The agent reads `TracerPid` in `/proc/<pid>/status`
+when the dialog's answer arrives, before it counts, and at each request of the window; a
+traced one is refused and an entry goes to the audit log with the action `helper`, the
+outcome `refused` and the reason `helper-traced`, naming the file. A window with a tracer
+is not taken for the window. The record is read for chaveiro's own programs only: a
+`prompter` you named is not hardened by chaveiro, so what is attached to it says nothing.
+If `/proc/<pid>/status` cannot be read the answer is refused as well, with the reason
+`helper-unchecked`. The kernel records the thread that attached, so the number in the entry
+may be a thread id. This does not see a program that attached, read and detached before the
+agent looked; the unreadable install above is what closes that.
 
 ## Editing a policy
 

@@ -89,8 +89,49 @@ pub struct HelperGuard {
     baseline: Option<HelperFingerprint>,
     files: Arc<dyn HelperFiles>,
     audit: Arc<dyn AuditSink>,
+    tracing: Arc<dyn ProcessTracing>,
+    /// Whether the program is chaveiro's own and hardens itself when it starts.
+    hardens_itself: bool,
     /// Why the last launch was refused, until a launch passes again.
     refused: Mutex<Option<String>>,
+}
+
+/// Who is attached to a process to read or change it. The system reads it from the kernel;
+/// a test gives the answers it needs.
+pub trait ProcessTracing: Send + Sync {
+    /// The process attached to `pid`, or `None` when there is none.
+    ///
+    /// # Errors
+    ///
+    /// Why the record could not be read, such as `NotFound` for a process that is gone.
+    fn tracer_of(&self, pid: u32) -> io::Result<Option<u32>>;
+}
+
+/// Reads the record of the kernel: `/proc/<pid>/status` on Linux. Elsewhere there is none,
+/// and no process is reported as attached to.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct SystemProcessTracing;
+
+impl ProcessTracing for SystemProcessTracing {
+    fn tracer_of(&self, pid: u32) -> io::Result<Option<u32>> {
+        chaveiro_platform::process_tracing::tracer_of(pid)
+    }
+}
+
+/// Why the answer of a helper that is running is not to be trusted.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TraceRefusal {
+    /// The reason for the audit log: `helper-traced`, or `helper-unchecked` when the record
+    /// could not be read, which counts against the helper as well.
+    pub reason: &'static str,
+    /// What was found.
+    pub purpose: String,
+}
+
+impl std::fmt::Display for TraceRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.purpose)
+    }
 }
 
 impl HelperGuard {
@@ -114,7 +155,74 @@ impl HelperGuard {
                 None
             }
         };
-        Self { program, name, baseline, files, audit, refused: Mutex::new(None) }
+        Self {
+            program,
+            name,
+            baseline,
+            files,
+            audit,
+            tracing: Arc::new(SystemProcessTracing),
+            hardens_itself: false,
+            refused: Mutex::new(None),
+        }
+    }
+
+    /// Says the program is chaveiro's own (`chaveiro-prompt`, `chaveiro-gui`), which
+    /// hardens itself when it starts. What is attached to it, and whether the user can
+    /// read it, then matter; for a program the user named they say nothing.
+    #[must_use]
+    pub fn hardening_itself(mut self) -> Self {
+        self.hardens_itself = true;
+        self
+    }
+
+    /// Whether the program hardens itself: see [`HelperGuard::hardening_itself`].
+    #[must_use]
+    pub fn hardens_itself(&self) -> bool {
+        self.hardens_itself
+    }
+
+    /// Reads who is attached to a running program from `tracing`, instead of the kernel.
+    #[must_use]
+    pub fn with_tracing(mut self, tracing: Arc<dyn ProcessTracing>) -> Self {
+        self.tracing = tracing;
+        self
+    }
+
+    /// Whether the running program `pid` has another program attached to it. Asked when it
+    /// has answered, which it does after it hardened itself: that closes the door to new
+    /// attachments by the user's other programs, so a tracer found then attached before,
+    /// and what the program says is not to be trusted. `None` when nothing is attached.
+    ///
+    /// A record that cannot be read refuses as well: the check is what the answer is
+    /// trusted on. Systems with no such record never refuse.
+    #[must_use]
+    pub fn trace_refusal(&self, pid: u32) -> Option<TraceRefusal> {
+        match self.tracing.tracer_of(pid) {
+            Ok(None) => None,
+            Ok(Some(tracer)) => Some(TraceRefusal {
+                reason: "helper-traced",
+                purpose: format!("attached to by process {tracer}"),
+            }),
+            Err(error) => Some(TraceRefusal {
+                reason: "helper-unchecked",
+                purpose: format!("could not read what is attached to process {pid}: {error}"),
+            }),
+        }
+    }
+
+    /// Writes the refusal of a running program to the audit log and to the log file.
+    pub fn audit_trace_refusal(&self, refusal: &TraceRefusal) {
+        diagnostics::error(format_args!(
+            "helper {}: its answer is not trusted: {refusal}",
+            self.program.display()
+        ));
+        self.audit.record(AuditEvent {
+            reason: Some(refusal.reason.to_owned()),
+            subject: Some(self.name.clone()),
+            purpose: Some(refusal.purpose.clone()),
+            ..AuditEvent::new(AuditAction::Helper, AuditOutcome::Refused)
+        });
     }
 
     /// The file name of the program.
@@ -229,6 +337,13 @@ pub trait InstallAccess: Send + Sync {
     ///
     /// Why the check could not be made, such as `NotFound` for a path that is not there.
     fn can_write(&self, path: &Path) -> io::Result<bool>;
+
+    /// Whether the user's programs can read the content of `path`.
+    ///
+    /// # Errors
+    ///
+    /// Why the check could not be made, such as `NotFound` for a path that is not there.
+    fn can_read(&self, path: &Path) -> io::Result<bool>;
 }
 
 /// Asks the system's own access check.
@@ -239,6 +354,22 @@ impl InstallAccess for SystemInstallAccess {
     fn can_write(&self, path: &Path) -> io::Result<bool> {
         chaveiro_platform::install_access::user_can_write(path)
     }
+
+    fn can_read(&self, path: &Path) -> io::Result<bool> {
+        chaveiro_platform::install_access::user_can_read(path)
+    }
+}
+
+/// Whether the user's programs can read the helpers in `programs`, which harden
+/// themselves when they start. On Linux the kernel starts a program the user cannot read
+/// as one that cannot be dumped or attached to from its exec; one the user can read is
+/// open to that until it has hardened itself (`docs/security.md`). `Some(true)` when any
+/// of them is readable, `Some(false)` when none is, `None` when none could be measured.
+#[must_use]
+pub fn helpers_readable(access: &dyn InstallAccess, programs: &[PathBuf]) -> Option<bool> {
+    let measured: Vec<bool> =
+        programs.iter().filter_map(|program| access.can_read(program).ok()).collect();
+    (!measured.is_empty()).then(|| measured.contains(&true))
 }
 
 /// A reason to doubt the install: what is writable by the user's own programs.
@@ -372,6 +503,100 @@ pub(crate) mod tests {
                 None => Err(io::Error::new(io::ErrorKind::NotFound, "(fake): no such program")),
             }
         }
+    }
+
+    /// What the kernel says about attachments to every process: one answer, or an error.
+    pub(crate) struct FakeProcessTracing {
+        answer: Result<Option<u32>, io::ErrorKind>,
+        asked: Mutex<Vec<u32>>,
+    }
+
+    impl FakeProcessTracing {
+        /// Nothing is attached to any process.
+        pub(crate) fn nothing_attached() -> Self {
+            Self { answer: Ok(None), asked: Mutex::new(Vec::new()) }
+        }
+
+        /// Process `tracer` is attached to every process.
+        pub(crate) fn attached_by(tracer: u32) -> Self {
+            Self { answer: Ok(Some(tracer)), asked: Mutex::new(Vec::new()) }
+        }
+
+        /// The record of every process cannot be read, for `kind`.
+        pub(crate) fn unreadable(kind: io::ErrorKind) -> Self {
+            Self { answer: Err(kind), asked: Mutex::new(Vec::new()) }
+        }
+
+        /// The processes that were asked about, in order.
+        pub(crate) fn asked(&self) -> Vec<u32> {
+            self.asked.lock().unwrap().clone()
+        }
+    }
+
+    impl ProcessTracing for FakeProcessTracing {
+        fn tracer_of(&self, pid: u32) -> io::Result<Option<u32>> {
+            self.asked.lock().unwrap().push(pid);
+            match self.answer {
+                Ok(tracer) => Ok(tracer),
+                Err(kind) => Err(io::Error::new(kind, "(fake): chosen by the test")),
+            }
+        }
+    }
+
+    #[test]
+    fn a_program_nothing_is_attached_to_is_trusted_and_nothing_is_audited() {
+        let files = Arc::new(FakeHelperFiles::default());
+        let audit = Arc::new(CollectedAudit::default());
+        let tracing = Arc::new(FakeProcessTracing::nothing_attached());
+        let guard = guard_over(&files, &audit, Path::new("/opt/chaveiro/chaveiro-prompt"))
+            .with_tracing(Arc::clone(&tracing) as Arc<dyn ProcessTracing>);
+
+        assert_eq!(guard.trace_refusal(31), None);
+        assert_eq!(tracing.asked(), [31], "(trace check): expected the process to be asked about");
+        assert_eq!(audit.events(), []);
+    }
+
+    #[test]
+    fn a_program_that_is_attached_to_is_refused_and_the_tracer_is_named() {
+        let files = Arc::new(FakeHelperFiles::default());
+        let audit = Arc::new(CollectedAudit::default());
+        let guard = guard_over(&files, &audit, Path::new("/opt/chaveiro/chaveiro-gui"))
+            .with_tracing(Arc::new(FakeProcessTracing::attached_by(777)));
+
+        let refusal = guard.trace_refusal(31).expect("(attached program): expected a refusal");
+        assert_eq!(refusal.reason, "helper-traced");
+        assert_eq!(refusal.purpose, "attached to by process 777");
+
+        // The check alone writes nothing: a caller that asks often audits once.
+        assert_eq!(audit.events(), []);
+        guard.audit_trace_refusal(&refusal);
+        let events = audit.events();
+        assert_eq!(events.len(), 1, "(refusal): expected one audit entry | received: {events:?}");
+        assert_eq!(
+            (events[0].action, events[0].outcome),
+            (AuditAction::Helper, AuditOutcome::Refused)
+        );
+        assert_eq!(events[0].reason.as_deref(), Some("helper-traced"));
+        assert_eq!(events[0].subject.as_deref(), Some("chaveiro-gui"));
+        assert_eq!(events[0].purpose.as_deref(), Some("attached to by process 777"));
+    }
+
+    #[test]
+    fn a_record_that_cannot_be_read_refuses_the_program_too() {
+        let files = Arc::new(FakeHelperFiles::default());
+        let audit = Arc::new(CollectedAudit::default());
+        let guard = guard_over(&files, &audit, Path::new("/opt/chaveiro/chaveiro-prompt"))
+            .with_tracing(Arc::new(FakeProcessTracing::unreadable(
+                io::ErrorKind::PermissionDenied,
+            )));
+
+        let refusal = guard.trace_refusal(31).expect("(unreadable record): expected a refusal");
+        assert_eq!(refusal.reason, "helper-unchecked");
+        assert!(
+            refusal.purpose.starts_with("could not read what is attached to process 31: "),
+            "(unreadable record): expected the process and the error | received: {}",
+            refusal.purpose
+        );
     }
 
     /// An audit sink that keeps what it is given.
@@ -565,31 +790,78 @@ pub(crate) mod tests {
         assert!(gone.message.starts_with("it is gone"), "(removed): {}", gone.message);
     }
 
-    /// What the user's programs can write, by path. A path not listed is not there.
+    /// What the user's programs can write and read, by path. A path not listed is not there.
     #[derive(Default)]
-    pub(crate) struct FakeInstallAccess(Mutex<HashMap<PathBuf, io::Result<bool>>>);
+    pub(crate) struct FakeInstallAccess {
+        writing: Mutex<HashMap<PathBuf, io::Result<bool>>>,
+        reading: Mutex<HashMap<PathBuf, io::Result<bool>>>,
+    }
 
     impl FakeInstallAccess {
         pub(crate) fn writable(&self, path: &str, writable: bool) {
-            self.0.lock().unwrap().insert(PathBuf::from(path), Ok(writable));
+            self.writing.lock().unwrap().insert(PathBuf::from(path), Ok(writable));
+        }
+
+        pub(crate) fn readable(&self, path: &str, readable: bool) {
+            self.reading.lock().unwrap().insert(PathBuf::from(path), Ok(readable));
         }
 
         pub(crate) fn unreadable_answer(&self, path: &str) {
-            self.0.lock().unwrap().insert(
-                PathBuf::from(path),
-                Err(io::Error::new(io::ErrorKind::PermissionDenied, "(fake): chosen by the test")),
-            );
+            let refused = || {
+                Err(io::Error::new(io::ErrorKind::PermissionDenied, "(fake): chosen by the test"))
+            };
+            self.writing.lock().unwrap().insert(PathBuf::from(path), refused());
+            self.reading.lock().unwrap().insert(PathBuf::from(path), refused());
+        }
+
+        fn answer(
+            table: &Mutex<HashMap<PathBuf, io::Result<bool>>>,
+            path: &Path,
+        ) -> io::Result<bool> {
+            match table.lock().unwrap().get(path) {
+                Some(Ok(allowed)) => Ok(*allowed),
+                Some(Err(error)) => Err(io::Error::new(error.kind(), error.to_string())),
+                None => Err(io::Error::new(io::ErrorKind::NotFound, "(fake): no such path")),
+            }
         }
     }
 
     impl InstallAccess for FakeInstallAccess {
         fn can_write(&self, path: &Path) -> io::Result<bool> {
-            match self.0.lock().unwrap().get(path) {
-                Some(Ok(writable)) => Ok(*writable),
-                Some(Err(error)) => Err(io::Error::new(error.kind(), error.to_string())),
-                None => Err(io::Error::new(io::ErrorKind::NotFound, "(fake): no such path")),
-            }
+            Self::answer(&self.writing, path)
         }
+
+        fn can_read(&self, path: &Path) -> io::Result<bool> {
+            Self::answer(&self.reading, path)
+        }
+    }
+
+    #[test]
+    fn installed_helpers_are_readable_when_any_of_them_is() {
+        let access = FakeInstallAccess::default();
+        access.readable("/opt/chaveiro/chaveiro-prompt", false);
+        access.readable("/opt/chaveiro/chaveiro-gui", true);
+        assert_eq!(helpers_readable(&access, &two_programs()), Some(true));
+    }
+
+    #[test]
+    fn installed_helpers_none_of_which_is_readable_say_so() {
+        let access = FakeInstallAccess::default();
+        access.readable("/opt/chaveiro/chaveiro-prompt", false);
+        access.readable("/opt/chaveiro/chaveiro-gui", false);
+        assert_eq!(helpers_readable(&access, &two_programs()), Some(false));
+    }
+
+    #[test]
+    fn helpers_that_cannot_be_measured_leave_the_question_open() {
+        let access = FakeInstallAccess::default();
+        // Not there, and one that errors: neither is a measurement.
+        access.unreadable_answer("/opt/chaveiro/chaveiro-gui");
+        assert_eq!(helpers_readable(&access, &two_programs()), None);
+        assert_eq!(helpers_readable(&access, &[]), None);
+        // One that was measured is enough to answer for those that were.
+        access.readable("/opt/chaveiro/chaveiro-prompt", false);
+        assert_eq!(helpers_readable(&access, &two_programs()), Some(false));
     }
 
     fn two_programs() -> Vec<PathBuf> {

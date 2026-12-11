@@ -160,6 +160,25 @@ impl ProcessApprover {
         Cow::Owned(withheld)
     }
 
+    /// Whether the dialog `pid` is one to take an answer from: nothing is attached to it.
+    /// The bundled dialog hardens itself before it asks anything, which keeps the user's
+    /// other programs from attaching afterwards; one that is attached is one that got in
+    /// first. A prompter the user named is not hardened by chaveiro and is not asked.
+    ///
+    /// # Errors
+    ///
+    /// The reason the answer is refused, after it was written to the audit log.
+    fn untraced(&self, pid: u32) -> Result<(), String> {
+        let Some(guard) = self.guard.as_ref().filter(|_| self.bundled) else { return Ok(()) };
+        let Some(refusal) = guard.trace_refusal(pid) else { return Ok(()) };
+        guard.audit_trace_refusal(&refusal);
+        Err(format!(
+            "(prompter {}): expected an answer from a dialog nothing is attached to | \
+             received: {refusal}",
+            self.program.display()
+        ))
+    }
+
     fn spawn(&self) -> io::Result<RunningPrompter> {
         // Checked first, so a program that changed is refused, and audited, whether or not
         // a display is there.
@@ -260,7 +279,9 @@ impl Approver for ProcessApprover {
 
         let responses = read_responses(stdout);
         let clock = Clock { started, timeout, patience: patience_for(&request) };
-        let outcome = converse(&responses, &mut stdin, clock, cancelled, respond);
+        let pid = child.id();
+        let outcome =
+            converse(&responses, &mut stdin, clock, cancelled, respond, &|| self.untraced(pid));
         // Closing stdin tells a prompter that is still open to exit.
         drop(stdin);
         match &outcome {
@@ -342,11 +363,17 @@ fn converse(
     clock: Clock,
     cancelled: &dyn Fn() -> bool,
     respond: &mut dyn FnMut(PromptResponse) -> Verdict,
+    trusted: &dyn Fn() -> Result<(), String>,
 ) -> AskOutcome {
     let Clock { started, timeout, patience } = clock;
     loop {
         match responses.recv_timeout(wait_before_looking(started.elapsed(), patience)) {
             Ok(Ok(response)) => {
+                // Asked here, with the answer in hand and before anything is done with it:
+                // this is where the dialog's word starts to count.
+                if let Err(reason) = trusted() {
+                    return AskOutcome::Failed(reason);
+                }
                 let verdict = respond(response);
                 // A prompter may exit right after its answer; its verdict then has no
                 // reader, and that is allowed.
@@ -541,6 +568,106 @@ mod tests {
         )
         .guarded(guard);
         (approver, program, audit)
+    }
+
+    /// A guarded copy of the scripted prompter whose attachments `tracing` tells, started
+    /// as the bundled dialog when `bundled`.
+    fn traced_copy_of_the_scripted_prompter(
+        directory: &crate::test_support::TestDirectory,
+        tracing: &Arc<crate::helpers::tests::FakeProcessTracing>,
+        bundled: bool,
+    ) -> (ProcessApprover, Arc<crate::helpers::tests::CollectedAudit>) {
+        use chaveiro_core::audit::AuditSink;
+
+        use crate::helpers::tests::CollectedAudit;
+        use crate::helpers::{HelperGuard, ProcessTracing, SystemHelperFiles};
+
+        let program = directory.path().join(scripted_prompter().file_name().unwrap());
+        std::fs::copy(scripted_prompter(), &program).unwrap();
+        let audit = Arc::new(CollectedAudit::default());
+        let guard = Arc::new(
+            HelperGuard::record(
+                program.clone(),
+                Arc::new(SystemHelperFiles),
+                Arc::clone(&audit) as Arc<dyn AuditSink>,
+            )
+            .with_tracing(Arc::clone(tracing) as Arc<dyn ProcessTracing>),
+        );
+        let approver =
+            ProcessApprover::with_display(program, Box::new(|| DisplayEnvironment::Inherited))
+                .guarded(guard);
+        (if bundled { approver.bundled() } else { approver }, audit)
+    }
+
+    #[test]
+    fn an_answer_from_a_dialog_with_a_program_attached_is_refused_and_audited() {
+        use crate::helpers::tests::FakeProcessTracing;
+
+        let directory = crate::test_support::TestDirectory::new("prompter-traced");
+        let tracing = Arc::new(FakeProcessTracing::attached_by(777));
+        let (approver, audit) = traced_copy_of_the_scripted_prompter(&directory, &tracing, true);
+
+        let (outcome, seen) =
+            ask_through(&approver, "secret:hunter2", 10_000, &|| false, |_| Verdict::Accepted);
+
+        let AskOutcome::Failed(reason) = outcome else {
+            panic!("(traced dialog): expected the dialog to fail | received: {outcome:?}");
+        };
+        assert!(
+            reason.ends_with("received: attached to by process 777"),
+            "(traced dialog): expected the tracer to be named | received: {reason}"
+        );
+        assert!(seen.is_empty(), "(traced dialog): expected no answer to count | {seen:?}");
+        let events = audit.events();
+        assert_eq!(events.len(), 1, "(traced dialog): expected one audit entry | {events:?}");
+        assert_eq!(events[0].reason.as_deref(), Some("helper-traced"));
+        assert_eq!(events[0].purpose.as_deref(), Some("attached to by process 777"));
+        assert_eq!(tracing.asked().len(), 1, "(traced dialog): expected one look");
+    }
+
+    #[test]
+    fn an_answer_from_a_dialog_whose_attachments_cannot_be_read_is_refused() {
+        use crate::helpers::tests::FakeProcessTracing;
+
+        let directory = crate::test_support::TestDirectory::new("prompter-unreadable");
+        let tracing = Arc::new(FakeProcessTracing::unreadable(io::ErrorKind::PermissionDenied));
+        let (approver, audit) = traced_copy_of_the_scripted_prompter(&directory, &tracing, true);
+
+        let (outcome, seen) =
+            ask_through(&approver, "approve", 10_000, &|| false, |_| Verdict::Accepted);
+
+        assert!(
+            matches!(outcome, AskOutcome::Failed(_)),
+            "(unreadable record): expected the dialog to fail | received: {outcome:?}"
+        );
+        assert!(seen.is_empty(), "(unreadable record): expected no answer to count | {seen:?}");
+        assert_eq!(audit.events()[0].reason.as_deref(), Some("helper-unchecked"));
+    }
+
+    #[test]
+    fn a_dialog_nothing_is_attached_to_answers_and_a_prompter_of_the_user_is_not_asked() {
+        use crate::helpers::tests::FakeProcessTracing;
+
+        let directory = crate::test_support::TestDirectory::new("prompter-untraced");
+        let clean = Arc::new(FakeProcessTracing::nothing_attached());
+        let (approver, audit) = traced_copy_of_the_scripted_prompter(&directory, &clean, true);
+        let (outcome, seen) =
+            ask_through(&approver, "secret:hunter2", 10_000, &|| false, |_| Verdict::Accepted);
+        assert_eq!(outcome, AskOutcome::Answered);
+        assert_eq!(seen, [(Decision::Approve, Some("hunter2".to_owned()))]);
+        assert_eq!(audit.events(), [], "(untraced dialog): expected no audit entry");
+        assert_eq!(clean.asked().len(), 1);
+
+        // A prompter the user named is not hardened by chaveiro, so what is attached to it
+        // says nothing: it is not asked, and a debugger on it does not refuse it.
+        let other = crate::test_support::TestDirectory::new("prompter-of-the-user");
+        let attached = Arc::new(FakeProcessTracing::attached_by(777));
+        let (approver, audit) = traced_copy_of_the_scripted_prompter(&other, &attached, false);
+        let (outcome, _) =
+            ask_through(&approver, "secret:hunter2", 10_000, &|| false, |_| Verdict::Accepted);
+        assert_eq!(outcome, AskOutcome::Answered);
+        assert_eq!(attached.asked(), [] as [u32; 0], "(prompter of the user): expected no look");
+        assert_eq!(audit.events(), []);
     }
 
     #[test]

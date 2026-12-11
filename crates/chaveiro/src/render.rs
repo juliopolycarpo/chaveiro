@@ -166,6 +166,9 @@ pub fn status(style: Style, status: &DaemonStatus) -> String {
     rows.push(("config", status.config_file.clone()));
     rows.push(("prompter", prompter));
     rows.push(("hardened", hardening(style, &status.hardening)));
+    if let Some(readable) = status.helpers_readable {
+        rows.push(("helpers", helpers_readable_words(style, readable)));
+    }
     for (label, value) in rows {
         let _ = writeln!(out, "  {}  {value}", style.paint(Tone::Dim, &format!("{label:<8}")));
     }
@@ -507,6 +510,17 @@ fn hardening(style: Style, measures: &[String]) -> String {
         0 => style.paint(Tone::Warning, "no (other programs of yours can read the agent's memory)"),
         1 => "1 measure in effect".to_owned(),
         count => format!("{count} measures in effect"),
+    }
+}
+
+/// Whether the dialog and window programs can be read by the user's programs, which on Linux
+/// decides whether they can be attached to before they harden themselves. The default
+/// install is readable, so that is information, not a warning.
+fn helpers_readable_words(style: Style, readable: bool) -> String {
+    if readable {
+        "readable by your programs (open to attach to until they harden themselves)".to_owned()
+    } else {
+        style.paint(Tone::Good, "not readable by your programs (started non-dumpable)")
     }
 }
 
@@ -1010,6 +1024,7 @@ mod tests {
             keys: 2,
             unlocked_keys: 1,
             hardening: vec!["not_dumpable".into(), "core_size_zeroed".into()],
+            helpers_readable: None,
             vault: None,
             credential_store: None,
             problems: Vec::new(),
@@ -1416,6 +1431,28 @@ mod tests {
         assert!(
             !status(Style::PLAIN, &sample_status()).contains("secrets"),
             "(status without a vault): expected no row for the store"
+        );
+    }
+
+    #[test]
+    fn status_says_whether_the_helpers_are_readable_only_when_it_is_known() {
+        let unknown = DaemonStatus { helpers_readable: None, ..sample_status() };
+        assert!(!status(Style::PLAIN, &unknown).contains("helpers"), "(not measured)");
+        let readable = DaemonStatus { helpers_readable: Some(true), ..sample_status() };
+        assert!(
+            status(Style::PLAIN, &readable).contains(
+                "\n  helpers   readable by your programs (open to attach to until they harden \
+                 themselves)\n"
+            ),
+            "(readable): received:\n{}",
+            status(Style::PLAIN, &readable)
+        );
+        let sealed = DaemonStatus { helpers_readable: Some(false), ..sample_status() };
+        assert!(
+            status(Style::PLAIN, &sealed)
+                .contains("\n  helpers   not readable by your programs (started non-dumpable)\n"),
+            "(not readable): received:\n{}",
+            status(Style::PLAIN, &sealed)
         );
     }
 

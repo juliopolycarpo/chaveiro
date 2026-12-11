@@ -100,6 +100,12 @@ tar -xzf chaveiro-<version>-x86_64-unknown-linux-gnu.tar.gz
 install -m 0755 chaveiro-<version>-x86_64-unknown-linux-gnu/chaveiro* ~/.local/bin/
 ```
 
+A directory that your own programs can write lets one of them replace the dialog or the
+window, which the agent trusts. `chaveiro-agent --check` and `chaveiro status` warn when
+yours is one. For an install that is closed on Linux, put the programs in a directory
+owned by root, with the two helpers executable but not readable by you; see
+[Installing the programs where you cannot read them](security.md#installing-the-programs-where-you-cannot-read-them).
+
 On macOS, the same with the macOS archive, in a directory on your `PATH` such as
 `~/.local/bin` (create it first if needed).
 

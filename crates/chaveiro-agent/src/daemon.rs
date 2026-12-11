@@ -941,26 +941,37 @@ impl Daemon {
                     prompter.display()
                 ));
             }
-            let guard = Arc::new(HelperGuard::record(
+            // Only a prompter that is not the configured one is chaveiro's own.
+            let bundled = config.agent.prompter.is_none();
+            let guard = HelperGuard::record(
                 prompter.clone(),
                 Arc::clone(&helper_files),
                 Arc::clone(&helper_audit),
-            ));
+            );
+            let guard = Arc::new(if bundled { guard.hardening_itself() } else { guard });
             helper_guards.push(Arc::clone(&guard));
             let approver = ProcessApprover::new(prompter.clone()).guarded(guard);
-            // Only a prompter that is not the configured one is chaveiro's own.
-            Box::new(if config.agent.prompter.is_none() { approver.bundled() } else { approver })
+            Box::new(if bundled { approver.bundled() } else { approver })
         });
+        let mut window_guard = None;
         let window_launcher = window_launcher.unwrap_or_else(|| {
             let launcher = ProgramWindowLauncher::beside_this_executable();
-            let guard = Arc::new(HelperGuard::record(
-                launcher.program().to_owned(),
-                Arc::clone(&helper_files),
-                Arc::clone(&helper_audit),
-            ));
+            let guard = Arc::new(
+                HelperGuard::record(
+                    launcher.program().to_owned(),
+                    Arc::clone(&helper_files),
+                    Arc::clone(&helper_audit),
+                )
+                .hardening_itself(),
+            );
             helper_guards.push(Arc::clone(&guard));
+            window_guard = Some(Arc::clone(&guard));
             Box::new(launcher.guarded(guard))
         });
+        let mut window = WindowSlot::new(window_launcher);
+        if let Some(guard) = window_guard {
+            window = window.watched_by(guard);
+        }
         let hosts = Arc::new(KnownHostsFiles::new(
             known_hosts_paths(&options.home),
             Some(options.home.join(".ssh").join("config")),
@@ -1005,7 +1016,7 @@ impl Daemon {
             started_at: Instant::now(),
             stop: Mutex::new(stop),
             events,
-            window: WindowSlot::new(window_launcher),
+            window,
             helper_guards,
         });
         state.apply(config, config_text);

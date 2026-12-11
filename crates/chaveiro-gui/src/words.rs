@@ -404,6 +404,7 @@ pub fn reason_words(reason: &str) -> String {
         "agent-stopped" => "The agent stopped",
         "helper-changed" => "The program changed since the agent started",
         "helper-traced" => "Another program is attached to it",
+        "helper-unchecked" => "The agent could not tell whether a program is attached to it",
         "config-changed" => "The configuration changed on disk meanwhile",
         "beyond-item" => "The vault item allows less than that",
         "invalid-policy" => "The policy is not one the configuration accepts",
@@ -1164,6 +1165,14 @@ mod tests {
         assert_eq!(
             (activity_title(&traced), how_words(&traced)),
             ("Refuse a helper program".to_owned(), "Another program is attached to it".to_owned())
+        );
+        let unchecked = AuditEvent {
+            reason: Some("helper-unchecked".into()),
+            ..event_of(AuditAction::Helper, AuditOutcome::Refused)
+        };
+        assert_eq!(
+            how_words(&unchecked),
+            "The agent could not tell whether a program is attached to it"
         );
         let newer = AuditEvent {
             subject: Some("work".into()),

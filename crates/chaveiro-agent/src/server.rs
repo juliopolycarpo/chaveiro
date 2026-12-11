@@ -6,7 +6,7 @@ use std::io::{self, Write};
 use std::sync::Arc;
 
 use chaveiro_core::wsl_hello::Hello;
-use chaveiro_platform::ipc::{Listener, Stream};
+use chaveiro_platform::ipc::{Listener, Stream, is_this_user};
 use chaveiro_ssh::agent::{Agent, Requester};
 use chaveiro_ssh::origin::Transport;
 use chaveiro_ssh_parse::read_frame;
@@ -35,7 +35,10 @@ fn serve_connection(mut stream: Stream, transport: Transport, agent: &Agent) {
     // Whether `body` already holds the first request, read while looking for a hello.
     let (requester, mut first_request_read) = match transport {
         // Identify the peer before anything else: the record is taken at connect time.
-        Transport::Local => (identify_local_client(&stream), false),
+        Transport::Local => match identify_local_client(&stream) {
+            Some(requester) => (requester, false),
+            None => return,
+        },
         // The peer of this pipe is the relay; the client is the one its hello names.
         Transport::Wsl => match wsl_requester(&mut stream, &mut body) {
             Some(found) => found,
@@ -54,11 +57,29 @@ fn serve_connection(mut stream: Stream, transport: Transport, agent: &Agent) {
     }
 }
 
-/// Describes the client of an accepted connection to the agent's own socket. A client the
-/// system cannot identify is not taken for a program on this computer: see
+/// Describes the client of an accepted connection to the agent's own socket, or `None` when
+/// it is not to be served: a client of another user than the agent's. A client the system
+/// cannot identify is not taken for a program on this computer: see
 /// [`unidentified_requester`].
-fn identify_local_client(stream: &Stream) -> Requester {
-    stream.peer().map_or_else(|_| unidentified_requester(), |peer| requester_of(&peer))
+///
+/// The socket's directory keeps other users out, but not root, and a socket handed to a
+/// container reaches it with whatever user the container maps. The user id the kernel
+/// recorded when the client connected is the second check. On Windows the pipe's access list
+/// names the current user alone and rejects remote clients, which is the whole of that check.
+fn identify_local_client(stream: &Stream) -> Option<Requester> {
+    let Ok(peer) = stream.peer() else {
+        return Some(unidentified_requester());
+    };
+    if !is_this_user(peer.user_id()) {
+        diagnostics::warning(format_args!(
+            "a connection to the agent was closed: expected a client of this user | \
+             received: user id {:?} (pid {})",
+            peer.user_id(),
+            peer.process_id()
+        ));
+        return None;
+    }
+    Some(requester_of(&peer))
 }
 
 /// Reads the first frame of a connection on the WSL pipe.

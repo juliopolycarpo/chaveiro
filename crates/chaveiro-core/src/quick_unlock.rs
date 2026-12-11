@@ -85,7 +85,7 @@ pub fn warning(max_age: Duration, after_restart: bool) -> [String; 3] {
     [
         "Your Windows PIN also unlocks the vault.".to_owned(),
         "Any program you run can ask Windows Hello for the key; a face needs no click. \
-         Approve only right after chaveiro asks."
+         Approve only while chaveiro's banner shows."
             .to_owned(),
         format!(
             "It turns off after {} and at logout until turned on again{restart}.",
@@ -196,7 +196,7 @@ mod tests {
         assert!(pin.contains("Windows PIN also unlocks the vault"), "received: {pin}");
         assert!(
             programs.contains("Any program you run")
-                && programs.contains("right after chaveiro asks")
+                && programs.contains("only while chaveiro's banner shows")
                 && programs.contains("a face needs no click"),
             "received: {programs}"
         );

@@ -411,7 +411,7 @@ Read [what quick unlock gives up](security.md#quick-unlock) before you turn it o
 $ chaveiro vault quick-unlock enable
 Quick unlock opens the vault with Windows Hello.
   - Your Windows PIN also unlocks the vault.
-  - Any program you run can ask Windows Hello for the key; a face needs no click. Approve only right after chaveiro asks.
+  - Any program you run can ask Windows Hello for the key; a face needs no click. Approve only while chaveiro's banner shows.
   - It turns off after 14 days and at logout until turned on again.
 Turn quick unlock on? [y/N] y
 Type the master password in the chaveiro dialog, then pass Windows Hello.

@@ -18,6 +18,15 @@ CHAVEIRO_TEST_SSHD=1 cargo nextest run -p chaveiro-agent --test sshd
 The package starts a system `sshd` on port 22, which the tests don't need:
 `sudo systemctl disable --now ssh.socket ssh.service` stops it.
 
+Certificates have their own tests. The `sshd` there trusts a throwaway authority
+(`TrustedUserCAKeys`) and has no `authorized_keys` line for the user key, so only a
+certificate that `ssh-keygen -s` issued, and that the agent offers, gets in. They log in
+with a certificate beside the key, with `IdentitiesOnly` and the certificate file as the
+identity, and with no certificate (turned away). They also check that an expired
+certificate is reported by `status` and refused, that a renewed file is picked up with no
+reload and a removed one stops working, and that a certificate valid for 8 seconds works
+and then stops while the agent keeps running, which makes that test last about 10 seconds.
+
 Each test runs its own `sshd -D -e` as you, on a free `127.0.0.1` port, with a host key
 from `ssh-keygen` and a configuration in a temporary directory. That `sshd` accepts one
 signature algorithm, so a signature of the wrong kind fails the login. Running as a

@@ -185,13 +185,21 @@ struct SshdSettings<'a> {
     authorized_keys: &'a Path,
     /// The only user let in.
     user: &'a str,
-    /// The only signature algorithm accepted for a public key login.
+    /// The only signature algorithm accepted for a public key login. A comma-separated
+    /// list when a certificate's own algorithm is accepted too.
     algorithm: &'a str,
+    /// The public key of a certificate authority whose user certificates let their holder
+    /// in, as `TrustedUserCAKeys`.
+    trusted_user_ca: Option<&'a Path>,
 }
 
 /// The configuration of an unprivileged `sshd` on `127.0.0.1:port`: public key logins
 /// only, with the one algorithm of `settings`, from an `authorized_keys` outside any home.
 fn sshd_config(port: u16, settings: &SshdSettings<'_>) -> String {
+    let trusted_user_ca = settings
+        .trusted_user_ca
+        .map(|authority| format!("TrustedUserCAKeys {}\n", authority.display()))
+        .unwrap_or_default();
     format!(
         "ListenAddress 127.0.0.1:{port}\n\
          HostKey {host_key}\n\
@@ -204,6 +212,7 @@ fn sshd_config(port: u16, settings: &SshdSettings<'_>) -> String {
          AuthenticationMethods publickey\n\
          PubkeyAuthentication yes\n\
          PubkeyAcceptedAlgorithms {algorithm}\n\
+         {trusted_user_ca}\
          PasswordAuthentication no\n\
          KbdInteractiveAuthentication no\n\
          UseDNS no\n\
@@ -233,6 +242,19 @@ impl Sshd {
         algorithm: &str,
         authorized_key: &str,
     ) -> Self {
+        Self::start_trusting(openssh, directory, user, algorithm, authorized_key, None)
+    }
+
+    /// As [`Sshd::start`], and also letting in the holder of a user certificate signed by
+    /// the authority whose public key is `trusted_user_ca`.
+    fn start_trusting(
+        openssh: &OpenSsh,
+        directory: &Path,
+        user: &str,
+        algorithm: &str,
+        authorized_key: &str,
+        trusted_user_ca: Option<&Path>,
+    ) -> Self {
         let host_key = directory.join("ssh_host_ed25519_key");
         let generated = run_with_deadline(
             Command::new(&openssh.keygen)
@@ -256,6 +278,7 @@ impl Sshd {
             authorized_keys: &authorized_keys,
             user,
             algorithm,
+            trusted_user_ca,
         };
 
         // The port is free when picked and may be taken before sshd binds it: then sshd
@@ -448,6 +471,11 @@ impl AgentSandbox {
             .unwrap_or_else(|error| panic!("(daemon): expected it to start | received: {error}"))
     }
 
+    /// The daemon's home directory, where the key files and their certificates are.
+    fn home(&self) -> &Path {
+        &self.options.home
+    }
+
     fn agent_socket(&self) -> &Path {
         match &self.options.paths.agent {
             Endpoint::UnixSocket(path) => path,
@@ -503,6 +531,19 @@ fn last_signature_with<'a>(records: &'a [AuditRecord], name: &str) -> Option<&'a
 
 // --- ssh ----------------------------------------------------------------------------------
 
+/// What `ssh` is told to offer.
+enum Offer<'a> {
+    /// The key whose public half is in a file, and nothing else the agent holds.
+    PublicKeyFile,
+    /// Whatever the agent lists, as a user with no `IdentityFile` and no `IdentitiesOnly`
+    /// gets. Only a file that does not exist is named as the identity, so that `ssh` does
+    /// not read the default keys of the real user.
+    EverythingTheAgentLists,
+    /// Only the identity whose file is the certificate, as a `Host` block with
+    /// `IdentityFile` and `IdentitiesOnly yes` names it.
+    CertificateFileOnly(&'a Path),
+}
+
 /// Runs `ssh -v` as `user` to the `sshd` on `port`, with only the key of `sandbox` from
 /// its agent and only `algorithm`, and has the server run `echo ok-<algorithm>`.
 fn log_in(
@@ -511,6 +552,18 @@ fn log_in(
     user: &str,
     port: u16,
     algorithm: &str,
+) -> Finished {
+    log_in_offering(openssh, sandbox, user, port, algorithm, &Offer::PublicKeyFile)
+}
+
+/// As [`log_in`], offering what `offer` says.
+fn log_in_offering(
+    openssh: &OpenSsh,
+    sandbox: &AgentSandbox,
+    user: &str,
+    port: u16,
+    algorithm: &str,
+    offer: &Offer<'_>,
 ) -> Finished {
     // `-o Name=value`, with a value that may be a path.
     let option = |name: &str, value: &OsStr| {
@@ -522,9 +575,22 @@ fn log_in(
     command
         .args(["-F", "none", "-v"])
         .arg("-o")
-        .arg(option("IdentityAgent", sandbox.agent_socket().as_os_str()))
-        .args(["-o", "IdentitiesOnly=yes", "-i"])
-        .arg(&sandbox.public_key_file)
+        .arg(option("IdentityAgent", sandbox.agent_socket().as_os_str()));
+    match offer {
+        Offer::PublicKeyFile => {
+            command.args(["-o", "IdentitiesOnly=yes", "-i"]).arg(&sandbox.public_key_file);
+        }
+        Offer::EverythingTheAgentLists => {
+            command.arg("-o").arg(option(
+                "IdentityFile",
+                sandbox.directory.join("no-such-identity").as_os_str(),
+            ));
+        }
+        Offer::CertificateFileOnly(certificate) => {
+            command.args(["-o", "IdentitiesOnly=yes", "-i"]).arg(certificate);
+        }
+    }
+    command
         .args([
             "-o",
             "StrictHostKeyChecking=no",
@@ -698,6 +764,291 @@ fn a_denied_dialog_fails_the_login() {
     );
 }
 
+// --- Certificates -------------------------------------------------------------------------
+
+/// What the certificate logins offer: the key and its certificate, both signed as ed25519.
+const CERTIFICATE_ALGORITHMS: &str = "ssh-ed25519,ssh-ed25519-cert-v01@openssh.com";
+
+/// The key id the tests' certificates carry, which sshd logs.
+const CERTIFICATE_KEY_ID: &str = "chaveiro-test-certificate";
+
+/// A throwaway certificate authority in `directory`, and the `sshd` that trusts it for the
+/// user: no `authorized_keys` line lets the plain key in, so only a certificate can.
+struct CertificateSetup {
+    sandbox: AgentSandbox,
+    user: String,
+    authority: PathBuf,
+    sshd: Sshd,
+}
+
+impl CertificateSetup {
+    /// The ed25519 fixture served by a daemon with `gate = "none"`, and an `sshd` that
+    /// trusts a new authority. No certificate exists yet.
+    fn start(openssh: &OpenSsh, label: &str) -> (Self, Daemon) {
+        let sandbox = AgentSandbox::new(label, "certified", "id_ed25519", "gate = \"none\"\n");
+        let user = current_user(&sandbox.directory);
+        let authority = sandbox.directory.join("authority");
+        let generated = run_with_deadline(
+            Command::new(&openssh.keygen)
+                .args(["-q", "-t", "ed25519", "-N", "", "-C", "chaveiro-test-authority", "-f"])
+                .arg(&authority),
+            &sandbox.directory,
+            "ssh-keygen-authority",
+            COMMAND_DEADLINE,
+        );
+        assert!(
+            generated.succeeded(),
+            "(ssh-keygen): expected an authority key at {} | received: {:?}, {}",
+            authority.display(),
+            generated.status,
+            generated.stderr
+        );
+        let authority_public = authority.with_extension("pub");
+        let sshd = Sshd::start_trusting(
+            openssh,
+            &sandbox.directory,
+            &user,
+            CERTIFICATE_ALGORITHMS,
+            // No line: the plain key must not be what lets the user in.
+            "",
+            Some(&authority_public),
+        );
+        let daemon = sandbox.start(ApprovesWithThePassphrase);
+        (Self { sandbox, user, authority, sshd }, daemon)
+    }
+
+    /// Writes a certificate for the sandbox's key beside the key file, where the agent looks
+    /// for it, signed by the authority for the current user and valid for `validity`
+    /// (`ssh-keygen -V`). A second call renews it in place.
+    fn issue(&self, openssh: &OpenSsh, serial: u64, validity: &str) {
+        let issued = run_with_deadline(
+            Command::new(&openssh.keygen)
+                .args(["-q", "-s"])
+                .arg(&self.authority)
+                .args(["-I", CERTIFICATE_KEY_ID, "-n", &self.user, "-z", &serial.to_string()])
+                .args(["-V", validity])
+                .arg(&self.sandbox.public_key_file),
+            &self.sandbox.directory,
+            "ssh-keygen-issue",
+            COMMAND_DEADLINE,
+        );
+        assert!(
+            issued.succeeded(),
+            "(ssh-keygen -s): expected a certificate for {} valid {validity} | received: {:?}, {}",
+            self.sandbox.public_key_file.display(),
+            issued.status,
+            issued.stderr
+        );
+    }
+
+    /// The certificate file the agent reads.
+    fn certificate_file(&self) -> PathBuf {
+        self.sandbox.home().join("id_ed25519-cert.pub")
+    }
+
+    /// A login as a user whose `ssh` takes whatever the agent lists.
+    fn log_in(&self, openssh: &OpenSsh) -> Finished {
+        self.log_in_offering(openssh, &Offer::EverythingTheAgentLists)
+    }
+
+    fn log_in_offering(&self, openssh: &OpenSsh, offer: &Offer<'_>) -> Finished {
+        log_in_offering(
+            openssh,
+            &self.sandbox,
+            &self.user,
+            self.sshd.port,
+            CERTIFICATE_ALGORITHMS,
+            offer,
+        )
+    }
+
+    /// The fingerprint of the authority's public key, as the agent and sshd write it.
+    fn authority_fingerprint(&self) -> String {
+        let line = fs::read_to_string(self.authority.with_extension("pub")).unwrap();
+        PublicKeyInfo::from_openssh_line(&line).unwrap().fingerprint
+    }
+
+    /// Whether the audit log holds a signature with this key.
+    fn has_signature_record(&self) -> bool {
+        last_signature_with(&self.sandbox.audit_tail(), &self.sandbox.name).is_some()
+    }
+
+    /// The status the daemon answers to `chaveiro status`.
+    fn status(&self) -> chaveiro_proto::DaemonStatus {
+        let mut control =
+            Client::new(Stream::connect(&self.sandbox.options.paths.control).unwrap());
+        match control.call(&Request::Status) {
+            Ok(Response::Status(status)) => *status,
+            other => panic!("(status): expected the daemon status | received: {other:?}"),
+        }
+    }
+}
+
+/// Fails the test unless the login was turned away, with the report that tells why not.
+fn assert_turned_away(what: &str, login: &Finished, sshd: &Sshd) {
+    assert!(
+        login.status.is_some()
+            && !login.succeeded()
+            && login.stderr.contains("Permission denied")
+            && !login.stdout.contains("ok-"),
+        "{}",
+        login_report(what, login, sshd)
+    );
+}
+
+/// Fails the test unless the login worked.
+fn assert_logged_in(what: &str, login: &Finished, setup: &CertificateSetup) {
+    let expected = format!("ok-{CERTIFICATE_ALGORITHMS}");
+    assert!(
+        login.succeeded() && login.stdout.trim() == expected,
+        "{}\n--- audit log:\n{:#?}",
+        login_report(&format!("{what}: expected exit 0 and {expected:?}"), login, &setup.sshd),
+        setup.sandbox.audit_tail()
+    );
+}
+
+#[test]
+fn a_certificate_beside_the_key_logs_in_where_the_plain_key_is_not_authorized() {
+    let Some(openssh) = OpenSsh::requested() else { return };
+    let (setup, _daemon) = CertificateSetup::start(&openssh, "certificate-login");
+    setup.issue(&openssh, 4242, "-5m:+1h");
+
+    let login = setup.log_in(&openssh);
+
+    assert_logged_in("login with a certificate and no authorized_keys line", &login, &setup);
+    let signed = setup.sandbox.signature_record();
+    let authority = setup.authority_fingerprint();
+    let recorded = signed.certificate.as_ref();
+    assert_eq!(
+        (
+            signed.outcome,
+            signed.subject_id.as_deref(),
+            recorded.map(|certificate| certificate.key_id.as_str()),
+            recorded.map(|certificate| certificate.serial),
+            recorded.map(|certificate| certificate.authority.as_str()),
+        ),
+        (
+            AuditOutcome::Allowed,
+            Some(setup.sandbox.fingerprint().as_str()),
+            Some(CERTIFICATE_KEY_ID),
+            Some(4242),
+            Some(authority.as_str()),
+        ),
+        "(audit): expected the signature with the key id, serial and authority of the certificate | received: {signed:?}"
+    );
+    // sshd accepted the certificate itself, not a line of authorized_keys.
+    let accepted = format!(
+        "Accepted certificate ID \"{CERTIFICATE_KEY_ID}\" (serial 4242) signed by ED25519 CA {authority}"
+    );
+    let log = setup.sshd.log();
+    assert!(
+        log.lines().any(|line| line.contains(&accepted)),
+        "(sshd log): expected {accepted:?} | received:\n{log}"
+    );
+    assert!(
+        setup.status().problems.is_empty(),
+        "(status problems): expected none for a valid certificate | received: {:?}",
+        setup.status().problems
+    );
+}
+
+#[test]
+fn identities_only_with_the_certificate_file_as_identity_offers_the_certificate() {
+    let Some(openssh) = OpenSsh::requested() else { return };
+    let (setup, _daemon) = CertificateSetup::start(&openssh, "certificate-identities-only");
+    setup.issue(&openssh, 77, "-5m:+1h");
+    let certificate_file = setup.certificate_file();
+
+    let login = setup.log_in_offering(&openssh, &Offer::CertificateFileOnly(&certificate_file));
+
+    assert_logged_in("IdentitiesOnly login with the certificate file as identity", &login, &setup);
+}
+
+#[test]
+fn a_key_without_a_certificate_is_not_let_in_by_the_authority() {
+    let Some(openssh) = OpenSsh::requested() else { return };
+    let (setup, _daemon) = CertificateSetup::start(&openssh, "certificate-none");
+
+    let login = setup.log_in(&openssh);
+
+    assert_turned_away("plain key, no certificate, no authorized_keys line", &login, &setup.sshd);
+    assert!(
+        !setup.has_signature_record(),
+        "(audit): expected no signature, since sshd turned the plain key away before asking for one"
+    );
+}
+
+#[test]
+fn an_expired_certificate_is_reported_and_a_renewed_file_is_picked_up_without_a_reload() {
+    let Some(openssh) = OpenSsh::requested() else { return };
+    let (setup, _daemon) = CertificateSetup::start(&openssh, "certificate-renewal");
+    setup.issue(&openssh, 1, "-2h:-1h");
+
+    let expired = setup.log_in(&openssh);
+
+    assert_turned_away("expired certificate", &expired, &setup.sshd);
+    let status = setup.status();
+    let kinds: Vec<_> =
+        status.problems.iter().map(|problem| (problem.kind, problem.subject.as_str())).collect();
+    assert_eq!(
+        kinds,
+        [(Some(chaveiro_proto::ProblemKind::Certificate), "certified")],
+        "(status): expected a certificate problem for the key | received: {:?}",
+        status.problems
+    );
+    assert!(
+        status.problems[0].message.contains(CERTIFICATE_KEY_ID),
+        "(status message): expected the key id | received: {}",
+        status.problems[0].message
+    );
+
+    // The authority issues a new certificate over the same file. No reload, no restart.
+    setup.issue(&openssh, 2, "-5m:+1h");
+    let renewed = setup.log_in(&openssh);
+    assert_logged_in("login after the renewal", &renewed, &setup);
+    let signed = setup.sandbox.signature_record();
+    assert_eq!(
+        signed.certificate.as_ref().map(|certificate| certificate.serial),
+        Some(2),
+        "(audit): expected the renewed certificate's serial | received: {signed:?}"
+    );
+    assert!(
+        setup.status().problems.is_empty(),
+        "(status problems after the renewal): expected none | received: {:?}",
+        setup.status().problems
+    );
+
+    // Removing the file takes the certificate away again.
+    fs::remove_file(setup.certificate_file()).unwrap();
+    let removed = setup.log_in(&openssh);
+    assert_turned_away("certificate removed", &removed, &setup.sshd);
+}
+
+#[test]
+fn a_certificate_stops_working_when_it_expires_while_the_agent_runs() {
+    let Some(openssh) = OpenSsh::requested() else { return };
+    let (setup, _daemon) = CertificateSetup::start(&openssh, "certificate-expiry");
+    setup.issue(&openssh, 9, "-5m:+8s");
+    let issued = Instant::now();
+
+    let before = setup.log_in(&openssh);
+    assert_logged_in("login while the certificate is valid", &before, &setup);
+
+    // ssh-keygen reads the clock before it signs, so the end is at most 8 s after `issued`.
+    thread::sleep(
+        (issued + Duration::from_millis(9_500)).saturating_duration_since(Instant::now()),
+    );
+    let after = setup.log_in(&openssh);
+    assert_turned_away("login after the certificate expired", &after, &setup.sshd);
+    let problems = setup.status().problems;
+    assert!(
+        problems
+            .iter()
+            .any(|problem| problem.kind == Some(chaveiro_proto::ProblemKind::Certificate)),
+        "(status): expected a certificate problem after the end | received: {problems:?}"
+    );
+}
+
 // --- The helpers' own tests, which need no OpenSSH ----------------------------------------
 
 /// A directory of its own under the temp dir for a helper test, removed on drop.
@@ -822,6 +1173,7 @@ fn the_sshd_configuration_accepts_one_user_and_one_algorithm() {
         authorized_keys: Path::new("/tmp/x/authorized_keys"),
         user: "ana",
         algorithm: "rsa-sha2-512",
+        trusted_user_ca: None,
     };
     let config = sshd_config(2222, &settings);
     for line in [
@@ -839,6 +1191,33 @@ fn the_sshd_configuration_accepts_one_user_and_one_algorithm() {
         assert!(
             config.lines().any(|written| written == line),
             "(sshd_config): expected the line {line:?} | received:\n{config}"
+        );
+    }
+}
+
+#[test]
+fn the_sshd_configuration_trusts_an_authority_only_when_asked() {
+    let settings = |trusted_user_ca| SshdSettings {
+        host_key: Path::new("/tmp/x/ssh_host_ed25519_key"),
+        authorized_keys: Path::new("/tmp/x/authorized_keys"),
+        user: "ana",
+        algorithm: CERTIFICATE_ALGORITHMS,
+        trusted_user_ca,
+    };
+
+    let without = sshd_config(2222, &settings(None));
+    assert!(
+        !without.contains("TrustedUserCAKeys"),
+        "(no authority): expected no TrustedUserCAKeys line | received:\n{without}"
+    );
+    let with = sshd_config(2222, &settings(Some(Path::new("/tmp/x/authority.pub"))));
+    for line in [
+        "TrustedUserCAKeys /tmp/x/authority.pub",
+        "PubkeyAcceptedAlgorithms ssh-ed25519,ssh-ed25519-cert-v01@openssh.com",
+    ] {
+        assert!(
+            with.lines().any(|written| written == line),
+            "(authority given): expected the line {line:?} | received:\n{with}"
         );
     }
 }

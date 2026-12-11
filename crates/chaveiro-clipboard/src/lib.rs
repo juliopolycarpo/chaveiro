@@ -63,6 +63,17 @@ pub enum Holding {
 
 /// A clipboard a program can copy to.
 pub trait SecretClipboard {
+    /// Whether the clipboard can be reached at all, checked before a secret is taken out
+    /// of the vault to be copied: a clipboard that opens only on the first copy would say
+    /// it cannot after the secret was released.
+    ///
+    /// # Errors
+    ///
+    /// The clipboard could not be opened; the message says why.
+    fn ready(&mut self) -> Result<(), String> {
+        Ok(())
+    }
+
     /// Puts `text` on the clipboard. `sensitive` asks the system to keep it out of
     /// clipboard history and synchronisation.
     ///
@@ -148,6 +159,10 @@ fn put_sensitive(clipboard: &mut arboard::Clipboard, text: &str) -> Result<(), a
 }
 
 impl SecretClipboard for SystemClipboard {
+    fn ready(&mut self) -> Result<(), String> {
+        self.open().map(|_| ())
+    }
+
     fn put(&mut self, text: &str, sensitive: bool) -> Result<ClipboardMark, String> {
         let digest = self.digest(text);
         let clipboard = self.open()?;
@@ -555,6 +570,11 @@ mod tests {
             "(reads): expected {READ_ATTEMPTS} per look"
         );
         assert!(took < Duration::from_secs(1), "(reads): expected under 1 s | received: {took:?}");
+    }
+
+    #[test]
+    fn a_clipboard_is_ready_unless_it_says_otherwise() {
+        assert_eq!(FakeClipboard::default().ready(), Ok(()));
     }
 
     #[test]

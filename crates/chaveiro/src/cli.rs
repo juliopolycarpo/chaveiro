@@ -41,7 +41,9 @@ Commands:
                       The items of the vault, without their secrets; with --trash,
                       the items in the trash
   vault get <item> [<field>]
-                      Print one field of an item: password unless named
+                      Print one field of an item: password unless named. A secret
+                      field is printed to a pipe or a file, and to a terminal only
+                      with --show; --copy puts it on the clipboard instead
   vault add <name>    Save a new login; the agent asks you to approve it. The password
                       is typed here without echo, unless given by --password-stdin or
                       --generate. With --type, a secure note, card or identity
@@ -89,6 +91,11 @@ Options:
       --yes           Turn quick unlock on without asking here (vault quick-unlock
                       enable); the agent's dialog still asks
       --trash         List the items in the trash (vault list)
+      --copy          Put the field on the clipboard, out of its history where the
+                      system allows, instead of printing it; the command then waits
+                      and takes it off after clipboard_clear (vault get)
+      --show          Print a secret field although standard output is a terminal,
+                      where it stays in the scrollback (vault get)
       --type <type>   What vault add saves or vault edit changes: login (the default),
                       note, card or identity. For ssh new, the type of the key
       --username <name>, --uri <uri>, --notes <text>
@@ -264,6 +271,10 @@ pub enum Command {
         field: String,
         /// Print JSON: the value with the item and, for a TOTP code, how long it lasts.
         json: bool,
+        /// `--copy`: put the value on the clipboard instead of printing it.
+        copy: bool,
+        /// `--show`: print a secret field although standard output is a terminal.
+        show: bool,
     },
     /// `chaveiro vault add <name>`.
     VaultAdd {
@@ -1532,6 +1543,7 @@ pub fn parse(arguments: impl IntoIterator<Item = OsString>) -> Result<Command, S
     let mut last_bare_secret: Option<AskedSecret> = None;
     let mut trash = false;
     let mut yes = false;
+    let (mut copy, mut show) = (false, false);
     while let Some(argument) = parser.next().map_err(|error| error.to_string())? {
         if let Some(secret) = &after_bare_secret
             && matches!(argument, Value(_))
@@ -1566,6 +1578,8 @@ pub fn parse(arguments: impl IntoIterator<Item = OsString>) -> Result<Command, S
             Long("force") => force = true,
             Long("trash") => trash = true,
             Long("yes") => yes = true,
+            Long("copy") => copy = true,
+            Long("show") => show = true,
             Short('n') | Long("lines") => {
                 let value = parser.value().map_err(|_| {
                     "(--lines): expected a number after it | received: nothing".to_owned()
@@ -1584,7 +1598,7 @@ pub fn parse(arguments: impl IntoIterator<Item = OsString>) -> Result<Command, S
             Value(word) => words.push(word.to_string_lossy().into_owned()),
             Short(_) | Long(_) => {
                 return Err(format!(
-                    "(option): expected --json | --public | --lines <n> | --for <time> | --accept-kdf-change | --api-key | --force | --trash | --yes | --version | --help, or one of vault add, edit and generate, or ssh new and import (see --help) | received: {}",
+                    "(option): expected --json | --public | --lines <n> | --for <time> | --accept-kdf-change | --api-key | --force | --trash | --yes | --copy | --show | --version | --help, or one of vault add, edit and generate, or ssh new and import (see --help) | received: {}",
                     argument.unexpected()
                 ));
             }
@@ -1649,14 +1663,8 @@ pub fn parse(arguments: impl IntoIterator<Item = OsString>) -> Result<Command, S
         ["vault", "list", search] => {
             Command::VaultList { search: Some((*search).to_owned()), trash, json }
         }
-        ["vault", "get", item] => Command::VaultGet {
-            item: (*item).to_owned(),
-            field: DEFAULT_VAULT_FIELD.to_owned(),
-            json,
-        },
-        ["vault", "get", item, field] => {
-            Command::VaultGet { item: (*item).to_owned(), field: (*field).to_owned(), json }
-        }
+        ["vault", "get", item] => vault_get(item, DEFAULT_VAULT_FIELD, json, copy, show)?,
+        ["vault", "get", item, field] => vault_get(item, field, json, copy, show)?,
         ["vault", "add" | "edit", _] => {
             // `--type` names the kind of item here, and the kind of key for `ssh new`.
             let item_type = ssh_key.take_item_type();
@@ -1749,7 +1757,30 @@ pub fn parse(arguments: impl IntoIterator<Item = OsString>) -> Result<Command, S
     if yes && !matches!(command, Command::VaultQuickUnlock(QuickUnlockAction::Enable { .. })) {
         return Err(option_misplaced("--yes", "vault quick-unlock enable", &words));
     }
+    for (given, option) in [(copy, "--copy"), (show, "--show")] {
+        if given && !matches!(command, Command::VaultGet { .. }) {
+            return Err(option_misplaced(option, "vault get", &words));
+        }
+    }
     Ok(command)
+}
+
+/// `vault get <item> <field>` with its options. `--copy` puts the value on the clipboard, so
+/// it takes neither `--json` nor `--show`, which are about printing.
+fn vault_get(
+    item: &str,
+    field: &str,
+    json: bool,
+    copy: bool,
+    show: bool,
+) -> Result<Command, String> {
+    if copy && (json || show) {
+        return Err(format!(
+            "(--copy, {}): expected one way to release the field | received: both",
+            if json { "--json" } else { "--show" }
+        ));
+    }
+    Ok(Command::VaultGet { item: item.to_owned(), field: field.to_owned(), json, copy, show })
 }
 
 /// The `--for` of `ssh unlock`, checked here so a typo is a usage error: a retention of
@@ -1777,6 +1808,8 @@ mod tests {
             item: item.into(),
             field: field.into(),
             json,
+            copy: false,
+            show: false,
         };
         let unlock = |keep_for: Option<&str>| Command::SshUnlock {
             key: "work".into(),
@@ -2019,6 +2052,41 @@ mod tests {
             parse_all(&["ssh", "unlock", "work", "--for"]).unwrap_err(),
             "(--for): expected a time after it | received: nothing"
         );
+    }
+
+    #[test]
+    fn vault_get_takes_copy_or_show_but_not_both_and_not_with_json() {
+        let get = |copy, show, json| Command::VaultGet {
+            item: "GitHub".into(),
+            field: "password".into(),
+            json,
+            copy,
+            show,
+        };
+        assert_eq!(parse_all(&["vault", "get", "GitHub", "--copy"]), Ok(get(true, false, false)));
+        assert_eq!(parse_all(&["vault", "get", "--show", "GitHub"]), Ok(get(false, true, false)));
+        assert_eq!(
+            parse_all(&["vault", "get", "GitHub", "--show", "--json"]),
+            Ok(get(false, true, true))
+        );
+        assert_eq!(
+            parse_all(&["vault", "get", "GitHub", "--copy", "--show"]).unwrap_err(),
+            "(--copy, --show): expected one way to release the field | received: both"
+        );
+        assert_eq!(
+            parse_all(&["vault", "get", "GitHub", "--copy", "--json"]).unwrap_err(),
+            "(--copy, --json): expected one way to release the field | received: both"
+        );
+    }
+
+    #[test]
+    fn copy_and_show_belong_to_vault_get() {
+        for option in ["--copy", "--show"] {
+            assert_eq!(
+                parse_all(&["vault", "list", option]).unwrap_err(),
+                format!("({option}): expected it with vault get | received: it with vault list")
+            );
+        }
     }
 
     #[test]

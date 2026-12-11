@@ -39,9 +39,15 @@ pub enum Failure {
         request: &'static str,
     },
     /// The command is not one [`execute`] carries out: a local one, `vault login
-    /// --api-key`, which [`login_with_api_key`] does, or a write, which
-    /// [`write_to_vault`] does.
+    /// --api-key`, which [`login_with_api_key`] does, a write, which [`write_to_vault`]
+    /// does, or `vault get --copy`, which [`fetch_field_to_copy`] does.
     NotForTheDaemon,
+    /// `vault get` of a secret field with standard output on a terminal, without `--show`
+    /// or `--copy`; nothing was sent.
+    SecretOnTerminal {
+        /// The field asked for, as typed.
+        field: String,
+    },
     /// The API key could not be read; the message names the half and why.
     ApiKeyInput(String),
     /// The password of a login to write could not be read or made; nothing was sent.
@@ -82,6 +88,12 @@ impl fmt::Display for Failure {
             Self::NotForTheDaemon => {
                 f.write_str("(command): expected one the agent carries out | received: a local one")
             }
+            Self::SecretOnTerminal { field } => write!(
+                f,
+                "(vault get): expected --show to print {field:?} on this terminal, or --copy to \
+                 put it on the clipboard | received: neither, with standard output on a \
+                 terminal; piped or redirected it prints without them"
+            ),
             Self::ApiKeyInput(message)
             | Self::PasswordInput(message)
             | Self::VaultNotReady(message)
@@ -304,6 +316,84 @@ fn announce_a_locked_key<S: Read + Write>(
 /// a reallocation left behind would not be wiped.
 fn value_line(field: &VaultFieldValue) -> Zeroizing<String> {
     secret_line(field.value.expose())
+}
+
+/// The fields `vault get` prints without asking the user first: the ones that are not
+/// secret. Every other field, a custom field included, follows `cli_gate` in the agent.
+/// The agent knows a field by its name in any case.
+const PLAIN_FIELDS: [&str; 4] = ["username", "uri", "public-key", "fingerprint"];
+
+/// Whether `field`, as `vault get` takes it, is not a secret.
+#[must_use]
+pub fn is_plain_field(field: &str) -> bool {
+    PLAIN_FIELDS.iter().any(|plain| plain.eq_ignore_ascii_case(field))
+}
+
+/// Refuses `command` before anything is sent when it would print a secret field on a
+/// terminal: what is printed there stays in the scrollback and in whatever records the
+/// session. `--show` says that is meant, `--copy` puts the field on the clipboard instead,
+/// and standard output that is piped or redirected needs neither. A field that is not
+/// secret prints anywhere.
+///
+/// # Errors
+/// [`Failure::SecretOnTerminal`], naming the field and the two ways out.
+pub fn refuse_a_secret_on_a_terminal(
+    command: &Command,
+    stdout_is_terminal: bool,
+) -> Result<(), Failure> {
+    match command {
+        Command::VaultGet { field, copy: false, show: false, .. }
+            if stdout_is_terminal && !is_plain_field(field) =>
+        {
+            Err(Failure::SecretOnTerminal { field: field.clone() })
+        }
+        _ => Ok(()),
+    }
+}
+
+/// A field `vault get --copy` released, with how long the clipboard may keep it.
+pub struct FieldToCopy {
+    /// The field and its value.
+    pub field: VaultFieldValue,
+    /// `clipboard_clear` of the agent's configuration, in seconds. `None` from an agent that
+    /// does not say.
+    pub keep_for_seconds: Option<u64>,
+}
+
+/// Carries out `vault get --copy` up to the field: the same requests as a `vault get` that
+/// prints, but the value is handed back instead of rendered, for the caller to put on the
+/// clipboard. The agent's status comes first, as for any command that may open a dialog,
+/// and gives the time the clipboard keeps a secret.
+///
+/// # Errors
+/// [`Failure::NotForTheDaemon`] for a command that is not `vault get --copy`; otherwise as
+/// [`execute`].
+pub fn fetch_field_to_copy<S: Read + Write + Sync>(
+    command: &Command,
+    client: &mut Client<S>,
+    notice: &mut dyn FnMut(&str),
+    terminal: Option<TerminalAnswerer<'_, S>>,
+) -> Result<FieldToCopy, Failure> {
+    let Command::VaultGet { item, field, copy: true, .. } = command else {
+        return Err(Failure::NotForTheDaemon);
+    };
+    let offers_terminal = terminal.is_some();
+    let Response::Vault(vault) = client.call(&Request::VaultStatus)? else {
+        return Err(Failure::UnexpectedAnswer { request: "vault-status" });
+    };
+    if vault.state == VaultState::Locked && the_dialog_asks(client, offers_terminal)? {
+        notice(UNLOCK_NOTICE);
+    }
+    let request = Request::VaultGet { item: item.clone(), field: field.clone(), prompt: true };
+    match send(client, &request, terminal)? {
+        Response::VaultField(released) => {
+            if let Some(seconds) = released.seconds_remaining {
+                notice(&format!("The code is good for {seconds} more seconds."));
+            }
+            Ok(FieldToCopy { field: released, keep_for_seconds: vault.clipboard_clear_seconds })
+        }
+        _ => Err(Failure::UnexpectedAnswer { request: request.name() }),
+    }
 }
 
 /// Sends `request`, answering the agent's questions in `terminal` when there is one, and
@@ -934,6 +1024,9 @@ pub fn execute<S: Read + Write + Sync>(
                 Request::VaultItems { search: search.clone(), prompt: true }
             }
         }
+        // The field goes to the clipboard, not to the text this returns: see
+        // `fetch_field_to_copy`.
+        Command::VaultGet { copy: true, .. } => return Err(Failure::NotForTheDaemon),
         Command::VaultGet { item, field, .. } => {
             announce_a_locked_vault(client, notice, offers_terminal)?;
             Request::VaultGet { item: item.clone(), field: field.clone(), prompt: true }
@@ -1329,6 +1422,8 @@ mod tests {
             item: "GitHub".into(),
             field: field.into(),
             json,
+            copy: false,
+            show: false,
         };
         let unlocked = Response::Vault(sample_vault(VaultState::Unlocked));
 
@@ -1363,6 +1458,154 @@ mod tests {
         let (_, _, notices) =
             converse(&get("password", false), &[locked, sample_field("password", "x", None)]);
         assert_eq!(notices, [UNLOCK_NOTICE]);
+    }
+
+    fn vault_get_of(field: &str, json: bool, copy: bool, show: bool) -> Command {
+        Command::VaultGet { item: "GitHub".into(), field: field.into(), json, copy, show }
+    }
+
+    #[test]
+    fn only_the_documented_plain_fields_are_plain_whatever_their_case() {
+        for plain in ["username", "uri", "public-key", "fingerprint", "Username", "URI"] {
+            assert!(is_plain_field(plain), "({plain:?}): expected a plain field");
+        }
+        for secret in ["password", "totp", "notes", "card-number", "pin", "Recovery code", ""] {
+            assert!(!is_plain_field(secret), "({secret:?}): expected a secret field");
+        }
+    }
+
+    #[test]
+    fn a_secret_is_not_printed_on_a_terminal_without_show() {
+        for field in ["password", "totp", "notes", "Recovery code"] {
+            let refused =
+                refuse_a_secret_on_a_terminal(&vault_get_of(field, false, false, false), true)
+                    .unwrap_err();
+            let message = refused.to_string();
+            assert!(
+                message.contains("--show") && message.contains("--copy") && message.contains(field),
+                "({field}): expected a refusal naming --show, --copy and the field | received: {message}"
+            );
+        }
+        // The same goes for the JSON form, which holds the value.
+        assert!(
+            refuse_a_secret_on_a_terminal(&vault_get_of("password", true, false, false), true)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn a_secret_prints_when_shown_copied_or_not_on_a_terminal() {
+        let allowed =
+            |command: Command, terminal| refuse_a_secret_on_a_terminal(&command, terminal).is_ok();
+        assert!(allowed(vault_get_of("password", false, false, true), true), "--show");
+        assert!(allowed(vault_get_of("password", false, true, false), true), "--copy");
+        assert!(allowed(vault_get_of("password", false, false, false), false), "a pipe");
+        assert!(allowed(vault_get_of("password", true, false, false), false), "a pipe, --json");
+    }
+
+    #[test]
+    fn a_plain_field_prints_on_a_terminal_as_before() {
+        for field in ["username", "uri", "public-key", "fingerprint"] {
+            assert!(
+                refuse_a_secret_on_a_terminal(&vault_get_of(field, false, false, false), true)
+                    .is_ok(),
+                "({field}): expected it to print on a terminal"
+            );
+        }
+    }
+
+    #[test]
+    fn other_commands_are_never_refused_for_a_terminal() {
+        assert!(refuse_a_secret_on_a_terminal(&Command::VaultUnlock, true).is_ok());
+        assert!(
+            refuse_a_secret_on_a_terminal(
+                &Command::VaultList { search: None, trash: false, json: false },
+                true
+            )
+            .is_ok()
+        );
+    }
+
+    /// A field to copy, as the tests compare it: its name, its value and how many seconds
+    /// the clipboard keeps it.
+    type FetchedForCopy = (String, String, Option<u64>);
+
+    /// Runs `fetch_field_to_copy` against `responses`. Returns the result, what the daemon was
+    /// sent and the notices.
+    fn fetch_for_copy(
+        command: &Command,
+        responses: &[Response],
+    ) -> (Result<FetchedForCopy, Failure>, String, Vec<String>) {
+        let mut client = ScriptedDaemon::answering_each(responses);
+        let mut notices = Vec::new();
+        let result = fetch_field_to_copy(
+            command,
+            &mut client,
+            &mut |text| notices.push(text.to_owned()),
+            None,
+        )
+        .map(|fetched| {
+            (
+                fetched.field.field.clone(),
+                fetched.field.value.expose().to_owned(),
+                fetched.keep_for_seconds,
+            )
+        });
+        (result, String::from_utf8(client.into_inner().received).unwrap(), notices)
+    }
+
+    #[test]
+    fn a_field_to_copy_comes_with_the_time_the_agent_keeps_it_on_the_clipboard() {
+        let vault =
+            VaultStatus { clipboard_clear_seconds: Some(45), ..sample_vault(VaultState::Unlocked) };
+        let (result, sent, notices) = fetch_for_copy(
+            &vault_get_of("password", false, true, false),
+            &[Response::Vault(vault), sample_field("password", "hunter2", None)],
+        );
+        assert_eq!(result.unwrap(), ("password".to_owned(), "hunter2".to_owned(), Some(45)));
+        assert_eq!(
+            sent,
+            "{\"version\":1,\"request\":\"vault-status\"}\n\
+             {\"version\":1,\"request\":\"vault-get\",\"item\":\"GitHub\",\"field\":\"password\"}\n"
+        );
+        assert!(notices.is_empty(), "received: {notices:?}");
+    }
+
+    #[test]
+    fn a_field_to_copy_announces_the_dialog_of_a_locked_vault_and_how_long_a_code_lasts() {
+        let (result, _, notices) = fetch_for_copy(
+            &vault_get_of("totp", false, true, false),
+            &[
+                Response::Vault(sample_vault(VaultState::Locked)),
+                sample_field("totp", "492039", Some(17)),
+            ],
+        );
+        assert_eq!(result.unwrap(), ("totp".to_owned(), "492039".to_owned(), None));
+        assert_eq!(notices, [UNLOCK_NOTICE, "The code is good for 17 more seconds."]);
+    }
+
+    #[test]
+    fn a_refused_field_to_copy_is_the_agents_refusal() {
+        let refusal = ControlError::new(ErrorCode::Failed, "(vault get): expected approval");
+        let (result, _, _) = fetch_for_copy(
+            &vault_get_of("password", false, true, false),
+            &[Response::Vault(sample_vault(VaultState::Unlocked)), Response::Error(refusal)],
+        );
+        assert_eq!(result.unwrap_err().to_string(), "(vault get): expected approval");
+    }
+
+    #[test]
+    fn only_vault_get_with_copy_is_fetched_to_copy() {
+        for command in [vault_get_of("password", false, false, false), Command::VaultUnlock] {
+            let (result, sent, _) = fetch_for_copy(&command, &[]);
+            assert!(
+                matches!(result, Err(Failure::NotForTheDaemon)) && sent.is_empty(),
+                "({command:?}): expected it refused before anything is sent | received: {sent}"
+            );
+        }
+        // And `execute` leaves a copy to it.
+        let (result, sent, _) = converse(&vault_get_of("password", false, true, false), &[]);
+        assert!(matches!(result, Err(Failure::NotForTheDaemon)) && sent.is_empty());
     }
 
     #[test]

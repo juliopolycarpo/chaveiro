@@ -353,15 +353,23 @@ makes and the fields `vault get` releases pass through it. These are `ssh unlock
 `ssh new`, `ssh import`, and `vault` with `unlock`, `login`, `list`, `get`, `add`, `edit`,
 `rm`, `restore` or `generate`. No core dump is written, and on Linux your other programs can
 neither trace the process nor read `/proc/<pid>/mem`; on Windows an access list on the
-process and its threads lets them only query, wait for and end it. The pages under its
-secrets are pinned out of swap and wiped when released, on a best effort basis: a pin the
-system refuses (a low `RLIMIT_MEMLOCK` on Linux) is not reported, and the secret is used
-all the same.
+process and its threads lets them only query, wait for and end it. The buffers that
+hold typed secrets are pinned out of swap and wiped when released, on a best effort basis:
+a pin the system refuses (a low `RLIMIT_MEMLOCK` on Linux) is not reported, and the secret is
+used all the same. A field `vault get` receives is wiped when dropped but not pinned.
 
 The commands that hold no secret (`status`, `ssh keys`, `ssh lock`, `ssh setup`, `vault
 status`, `lock`, `sync`, `logout`, `quick-unlock`, `gui`, `log`, `reload`, `stop`, and
 `autostart`) run as they are. `autostart enable` starts the agent, which would inherit the
 restricted access list the command sets for itself on Windows.
+
+On a terminal, `chaveiro vault get` does not print a secret field unless you pass `--show`:
+what a terminal shows stays in its scrollback and in whatever records the session. The
+refusal comes before the agent is asked, so no dialog opens and no read is logged.
+`--copy` puts the field on the clipboard instead, marked as sensitive, and clears it after
+`clipboard_clear` as the [window](#the-agents-window) does; the command stays running to
+do that. A `kill -9` leaves what was copied where it was. Piped or redirected output is
+printed as before: the program on the other end is yours to trust.
 
 Two things stay open. The command line is in the process before it can harden itself, so
 an option that carries a secret (`--totp=<secret>`, `--hidden-field name=value`) is in the

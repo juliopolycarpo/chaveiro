@@ -9,11 +9,13 @@ use std::process::ExitCode;
 
 use chaveiro::api_key_input::{ApiKeyInput, read_api_key_from_terminal, read_api_key_lines};
 use chaveiro::cli::{self, Command, PasswordSource, QuickUnlockAction};
+use chaveiro::copy::{self, CopyGuard, RealTime};
 use chaveiro::password_input::{read_hidden_value, read_new_password, read_password_line};
 use chaveiro::quick_unlock_input::{confirm_quick_unlock, warning_text};
 use chaveiro::render::{self, Style};
 use chaveiro::terminal_prompt::TerminalPrompter;
 use chaveiro::{autostart, force_stop, hardening, run};
+use chaveiro_clipboard::{ClearOutcome, SystemClipboard};
 use chaveiro_platform::ipc::Stream;
 use chaveiro_platform::paths::{Paths, System};
 use chaveiro_platform::terminal::{self, ControllingTerminal};
@@ -29,21 +31,41 @@ const EXIT_NOT_RUNNING: u8 = 3;
 /// Exit status after Ctrl+C or another request to end, as shells report `SIGINT`.
 const EXIT_INTERRUPTED: u8 = 130;
 
+/// Ends the program on Ctrl+C and the other requests to end, after what it has to put back:
+/// the terminal's echo, which a prompt may have turned off, and the clipboard, which a
+/// copied secret would otherwise stay on once nobody is left to clear it.
+///
+/// # Errors
+///
+/// The system refused the listener, or one is registered already.
+fn end_cleanly_on_termination(copied: CopyGuard) -> io::Result<()> {
+    on_termination(move |_| {
+        terminal::restore_after_termination();
+        match copied.clear_now() {
+            ClearOutcome::Failed(message) => eprintln!("\nchaveiro: {message}"),
+            ClearOutcome::Unconfirmed(message) => {
+                eprintln!("\nchaveiro: cleared the clipboard but could not confirm it: {message}");
+            }
+            ClearOutcome::NotYet | ClearOutcome::Cleared | ClearOutcome::Replaced => {}
+        }
+        // Letting go before exiting is part of clearing on X11: ending the process under
+        // the empty text it just set would let a clipboard bridge (WSLg) offer the secret
+        // again.
+        copied.release();
+        eprintln!();
+        std::process::exit(i32::from(EXIT_INTERRUPTED));
+    })
+}
+
 /// The terminal to answer the agent in, when `command` may be asked something and the
 /// program has a controlling terminal. Standard input does not matter: it may be a pipe.
+/// The caller makes sure Ctrl+C ends the program cleanly before it is used (see
+/// [`end_cleanly_on_termination`]).
 fn terminal_for(command: &Command) -> Option<TerminalPrompter<ControllingTerminal>> {
     if !run::may_ask_for_a_secret(command) {
         return None;
     }
     let device = ControllingTerminal::open().ok()?;
-    // Ctrl+C at a prompt ends the program from another thread, with echo still off:
-    // turn it back on first. Without that guarantee the terminal is not used at all.
-    on_termination(|_| {
-        terminal::restore_after_termination();
-        eprintln!();
-        std::process::exit(i32::from(EXIT_INTERRUPTED));
-    })
-    .ok()?;
     Some(TerminalPrompter::new(device))
 }
 
@@ -162,6 +184,13 @@ fn main() -> ExitCode {
         _ => {}
     }
 
+    // A secret on a terminal stays in its scrollback: say so before anything is asked of the
+    // agent, so that no dialog opens and no read is logged for a value that is not printed.
+    if let Err(failure) = run::refuse_a_secret_on_a_terminal(&command, io::stdout().is_terminal()) {
+        eprintln!("chaveiro: {failure}");
+        return ExitCode::from(EXIT_USAGE);
+    }
+
     let paths = match Paths::from_process_environment() {
         Ok(paths) => paths,
         Err(error) => {
@@ -245,6 +274,29 @@ fn main() -> ExitCode {
     // `vault get` is a value meant for a pipe.
     let mut notice = |text: &str| eprintln!("{text}");
     let mut prompter = terminal_for(&command);
+    // A copied secret is taken off the clipboard by this process, so Ctrl+C has to reach
+    // it; a prompt needs the same to put the terminal's echo back. Without that guarantee
+    // the terminal is not used at all, and a copy is not made.
+    let copying = matches!(command, Command::VaultGet { copy: true, .. });
+    let copied = CopyGuard::new(Box::new(SystemClipboard::new()));
+    if prompter.is_some() || copying {
+        let listening = end_cleanly_on_termination(copied.clone());
+        if let Err(error) = listening {
+            if copying {
+                eprintln!(
+                    "chaveiro: (termination): expected a listener, so that Ctrl+C takes the \
+                     copied secret off the clipboard | received: {error}"
+                );
+                return ExitCode::FAILURE;
+            }
+            prompter = None;
+        }
+    }
+    // A copy needs somewhere to go before a secret is taken out of the vault for it.
+    if copying && let Err(message) = copied.check_ready() {
+        eprintln!("chaveiro: {message}");
+        return ExitCode::FAILURE;
+    }
     let has_terminal = prompter.is_some();
     let mut answer = |ask: &TerminalAsk, gave_up: DaemonGaveUp<'_>| {
         prompter.as_mut().map_or(TerminalAnswer::Refused, |prompter| prompter.answer(ask, gave_up))
@@ -287,6 +339,23 @@ fn main() -> ExitCode {
             }
             Err(failure) => {
                 eprintln!("chaveiro: {failure}");
+                ExitCode::FAILURE
+            }
+        };
+    }
+    if copying {
+        let fetched = run::fetch_field_to_copy(&command, &mut client, &mut notice, terminal);
+        // The agent serves few connections at once: this one is not needed while the
+        // secret waits on the clipboard.
+        drop(client);
+        let copy = fetched
+            .map_err(|failure| failure.to_string())
+            .and_then(|fetched| copy::copy_field(&copied, &fetched, &mut notice, &mut RealTime));
+        copied.release();
+        return match copy {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(message) => {
+                eprintln!("chaveiro: {message}");
                 ExitCode::FAILURE
             }
         };

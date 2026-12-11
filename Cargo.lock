@@ -827,6 +827,7 @@ dependencies = [
 name = "chaveiro"
 version = "0.1.0"
 dependencies = [
+ "chaveiro-clipboard",
  "chaveiro-core",
  "chaveiro-passgen",
  "chaveiro-platform",

@@ -480,11 +480,10 @@ fn open_vault(
         )
         .map(|mut account| {
             // An envelope the account drops takes its system credential with it.
-            let system = Arc::clone(&quick_unlock);
-            let namespace = options.paths.credential_namespace.clone();
-            account.on_quick_unlock_dropped(Arc::new(move |id: &str| {
-                system.forget(&chaveiro_core::quick_unlock::credential_name(&namespace, id));
-            }));
+            account.on_quick_unlock_dropped(forget_in_namespace(
+                Arc::clone(&quick_unlock),
+                &options.paths.credential_namespace,
+            ));
             Box::new(account) as Box<dyn VaultAccount>
         }),
     };
@@ -496,7 +495,13 @@ fn open_vault(
                 changed,
                 &options.paths.credential_namespace,
             );
-            diagnostics::info(format_args!("vault {server}: {}", service.state()));
+            let state = service.state();
+            diagnostics::info(format_args!("vault {server}: {state}"));
+            if let Some(note) =
+                empty_namespace_note(&server, &options.paths.credential_namespace, &state)
+            {
+                diagnostics::info(format_args!("{note}"));
+            }
             VaultAtStart {
                 vault: Some(OpenVault { server, service, quick_unlock }),
                 changes: Some(changes),
@@ -510,6 +515,40 @@ fn open_vault(
             VaultAtStart { failure: Some(VaultFailure { server, problem }), ..Default::default() }
         }
     }
+}
+
+/// What an account that leaves does to its Windows Hello key: have `system` delete the key
+/// named `namespace` and the account's id, the key of this instance and no other.
+fn forget_in_namespace(
+    system: Arc<dyn QuickUnlockSystem>,
+    namespace: &str,
+) -> Arc<dyn Fn(&str) + Send + Sync> {
+    let namespace = namespace.to_owned();
+    Arc::new(move |id: &str| {
+        system.forget(&chaveiro_core::quick_unlock::credential_name(&namespace, id));
+    })
+}
+
+/// The one line the log gets when the agent starts in a credential namespace of its own
+/// (`CHAVEIRO_STATE_DIR` or `CHAVEIRO_PIPE_PREFIX` set) and finds no account there.
+///
+/// An install that set one of them before the namespace existed, with an override that is
+/// not its default directory, stored its session under `chaveiro`: nothing is lost, but
+/// nothing is found either, and without this line the logged-out state looks like a
+/// corrupt install.
+fn empty_namespace_note(
+    server: &str,
+    namespace: &str,
+    state: &crate::vault::VaultState,
+) -> Option<String> {
+    let derived = namespace != chaveiro_core::quick_unlock::LEGACY_NAMESPACE;
+    (derived && matches!(state, crate::vault::VaultState::LoggedOut { .. })).then(|| {
+        format!(
+            "vault {server}: no session under the credential namespace {namespace}, which \
+             CHAVEIRO_STATE_DIR or CHAVEIRO_PIPE_PREFIX selects; a session stored before \
+             they were set is under chaveiro, and `chaveiro vault login` starts one here"
+        )
+    })
 }
 
 /// Blocks until the vault should sync: `wake` asked for it, or `interval` passed since the
@@ -1228,6 +1267,54 @@ pub(crate) mod tests {
                 )
             })
             .collect()
+    }
+
+    #[test]
+    fn a_dropped_envelope_forgets_the_hello_key_of_its_own_namespace_only() {
+        use crate::vault::quick_unlock::fake::FakeQuickUnlockSystem;
+
+        let system = Arc::new(FakeQuickUnlockSystem::default());
+        let forget = forget_in_namespace(system.clone(), "chaveiro-f17d65b429037d5c");
+        forget("1f2e3d4c5b6a7980");
+        let legacy = forget_in_namespace(system.clone(), "chaveiro");
+        legacy("1f2e3d4c5b6a7980");
+        assert_eq!(
+            system.forgotten(),
+            [
+                "chaveiro-f17d65b429037d5c-quick-unlock-1f2e3d4c5b6a7980",
+                "chaveiro-quick-unlock-1f2e3d4c5b6a7980"
+            ],
+            "(forgotten keys): expected one per namespace, each in its own"
+        );
+    }
+
+    #[test]
+    fn a_sandbox_that_finds_no_session_says_which_namespace_it_looked_in() {
+        let logged_out = crate::vault::VaultState::LoggedOut { reason: None };
+        let locked = crate::vault::VaultState::Locked {
+            email: "ana@example.com".to_owned(),
+            login_required: false,
+        };
+        let note = empty_namespace_note(
+            "https://vault.example.com",
+            "chaveiro-f17d65b429037d5c",
+            &logged_out,
+        )
+        .expect("(note): expected a line for a derived namespace with no session");
+        assert!(
+            note.contains("chaveiro-f17d65b429037d5c") && note.contains("chaveiro vault login"),
+            "(note): expected the namespace and the login command | received: {note}"
+        );
+        assert_eq!(
+            empty_namespace_note("https://vault.example.com", "chaveiro", &logged_out),
+            None,
+            "(legacy namespace, logged out): expected no note"
+        );
+        assert_eq!(
+            empty_namespace_note("https://vault.example.com", "chaveiro-f17d65b429037d5c", &locked),
+            None,
+            "(derived namespace, session found): expected no note"
+        );
     }
 
     #[test]

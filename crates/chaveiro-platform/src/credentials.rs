@@ -107,7 +107,7 @@ const NAMESPACE_DIGITS: usize = 16;
 /// command line and the dialog read the same variables, and a directory that does not exist
 /// yet (the daemon makes it at start) must not change the name once it does. The state
 /// directory is written in one form without asking the file system
-/// ([`normalized_directory`]), so `C:/Sandbox/state/` and `c:\sandbox\state` are one
+/// (`normalized_directory`), so `C:/Sandbox/state/` and `c:\sandbox\state` are one
 /// instance. The pipe prefix is taken as [`Paths`](crate::paths::Paths) cleans it for the
 /// pipe names. Only Windows has a pipe prefix, and it is ignored elsewhere.
 ///

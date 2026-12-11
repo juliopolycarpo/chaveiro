@@ -312,9 +312,23 @@ only `CHAVEIRO_CONFIG_DIR`, `CHAVEIRO_CACHE_DIR` or `CHAVEIRO_RUNTIME_DIR` still
 real install's credentials on Windows and macOS: set `CHAVEIRO_STATE_DIR` too.
 
 A sandbox starts with no credentials of its own: `chaveiro vault login` in it creates
-them, and `chaveiro vault logout` removes only those. The credentials of a sandbox you
-delete stay in Credential Manager or the Keychain until you remove them there
-(`cmdkey /list:chaveiro-*` on Windows).
+them, and `chaveiro vault logout` removes only those, the Windows Hello key included (even
+when no quick unlock envelope exists).
+
+An install that already exported `CHAVEIRO_STATE_DIR` or `CHAVEIRO_PIPE_PREFIX` with a
+value other than the default, and ran a version before the credentials were named apart,
+stored its session under `chaveiro`. After the upgrade its agent looks under
+`chaveiro-<16 hex>`, finds nothing, and logs one line saying so (`vault <server>: no session
+under the credential namespace ...`). Nothing was deleted: `chaveiro vault login` starts a
+session in the new namespace, and unsetting the variables brings the old one back.
+
+To clean up a sandbox you are done with, run `chaveiro vault quick-unlock disable` (or
+`chaveiro vault logout`) in it before deleting its directories: both delete the sandbox's
+Windows Hello key, `chaveiro-<16 hex>-quick-unlock-<id>`, which no other tool lists. What
+stays after you delete the directories without that are the Credential Manager entries
+`chaveiro-<16 hex>/...` and the Keychain items of service `chaveiro-<16 hex>`; remove them
+by hand (`cmdkey /list:chaveiro-*` then `cmdkey /delete:<target>` on Windows, Keychain
+Access or `security delete-generic-password -s chaveiro-<16 hex>` on macOS).
 
 On Linux, where `XDG_RUNTIME_DIR` is not set, as in a session that logind did not start (a
 cron job, `sudo -u`, a container, WSL without systemd), the sockets go to `/tmp/chaveiro-<uid>/`. The

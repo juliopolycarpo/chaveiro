@@ -738,7 +738,10 @@ How it works:
   which would not know the request. Turning it off, logging out, and the server ending
   the session delete the envelope and the Windows Hello key, only those of the agent's own
   namespace; the last two ask Windows to
-  delete the key even when there is no envelope, without a prompt. A Windows Hello key that is
+  delete the key even when there is no envelope, without a prompt. A sandbox's key
+  (`chaveiro-<16 hex>-quick-unlock-<id>`) is deleted the same way by running
+  `chaveiro vault quick-unlock disable` or `chaveiro vault logout` in the sandbox before its
+  directories are removed. A Windows Hello key that is
   gone (deleted, or reset with a new PIN) turns quick unlock off at the next unlock.
 - The challenge travels to the dialog in its request and the signature comes back in its
   answer, over the dialog's pipes, like a typed password; both are wiped once used.

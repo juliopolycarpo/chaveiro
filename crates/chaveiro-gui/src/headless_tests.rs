@@ -847,6 +847,84 @@ fn the_search_box_holds_what_filters_the_list_after_a_section_switch() {
     );
 }
 
+/// A one-time code on screen moves once a second, when its seconds change, and is still in
+/// between: the easing of the bar under the number has settled within 300 ms of each tick.
+/// A 900 ms easing, as the bar once had, keeps an animation running for nine tenths of every
+/// second, and the window drawing a frame per refresh of the screen (about a tenth of a core
+/// on Windows, measured) for as long as the code is up.
+#[test]
+fn a_code_counting_down_is_still_between_its_seconds() {
+    let display = HeadlessDisplay::install().unwrap_or_else(|error| panic!("{error}"));
+    let directory = Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures/vault");
+    // Gate off, so the code comes without the fixture's dialog.
+    let daemon =
+        FixtureDaemon::with_scenario(&directory, |scenario| scenario.gate = Some("none".into()))
+            .unwrap_or_else(|error| panic!("{error}"));
+    let window = FixtureWindow::open_over(&display, "vault".to_owned(), Arc::new(daemon))
+        .unwrap_or_else(|error| panic!("{error}"));
+    window
+        .settle("vault list", |app| {
+            app.get_screen() == ui::Screen::Unlocked && app.get_item_count() > 0
+        })
+        .unwrap_or_else(|error| panic!("{error}"));
+    window.shell.search("fastmail");
+    let totp = window
+        .shell
+        .model
+        .borrow()
+        .view(Instant::now())
+        .vault
+        .detail
+        .and_then(|detail| detail.fields.iter().position(|field| field.name == "totp"))
+        .unwrap_or_else(|| panic!("(Fastmail): expected a one-time code field"));
+    window.shell.update(|model, now| model.field_action(totp, FieldPurpose::Reveal, now));
+    window
+        .settle("a code shown", |app| {
+            app.get_fields().iter().any(|field| field.shown && field.countdown >= 0)
+        })
+        .unwrap_or_else(|error| panic!("{error}"));
+
+    // Two ticks of the countdown, drawn as they come. The bar eases for 150 ms and a row's
+    // background for 100 ms after a refresh; what the bar's old 900 ms easing did was to
+    // still be moving between the ticks, so nothing may be moving once `SETTLED_AFTER` has
+    // passed since the seconds changed (counted from the frame that showed them, which is
+    // after the animation started).
+    const SETTLED_AFTER: Duration = Duration::from_millis(300);
+    let started = Instant::now();
+    let mut seconds_seen = std::collections::BTreeSet::new();
+    let (mut last_seconds, mut changed_at) = (None, started);
+    let mut frames_checked = 0;
+    while started.elapsed() < Duration::from_millis(2_300) {
+        window.pump(Duration::from_millis(40));
+        display.render(1040, 680).unwrap_or_else(|error| panic!("{error}"));
+        let countdown =
+            window.window.global::<App>().get_fields().iter().map(|field| field.countdown).max();
+        seconds_seen.extend(countdown);
+        if countdown != last_seconds {
+            (last_seconds, changed_at) = (countdown, Instant::now());
+        }
+        if changed_at.elapsed() >= SETTLED_AFTER {
+            frames_checked += 1;
+            assert!(
+                !window.window.window().has_active_animations(),
+                "(code at {countdown:?} s, {:?} after its seconds changed, {:?} after it was \
+                 shown): expected no animation running | received: one, which keeps the window \
+                 drawing every frame",
+                changed_at.elapsed(),
+                started.elapsed()
+            );
+        }
+    }
+    assert!(
+        frames_checked >= 5,
+        "(countdown over 2.3 s): expected 5 frames or more checked | received: {frames_checked}"
+    );
+    assert!(
+        seconds_seen.len() >= 2,
+        "(countdown over 2.3 s): expected the seconds to move on | received: {seconds_seen:?}"
+    );
+}
+
 /// The window's smallest size, from `min-width` and `min-height` in `ui/app.slint`.
 const MINIMUM_SIZE: (u32, u32) = (800, 480);
 

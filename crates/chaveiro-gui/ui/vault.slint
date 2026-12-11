@@ -135,7 +135,12 @@ component Countdown inherits VerticalLayout {
             height: parent.height;
             border-radius: 1.5px;
             background: root.ending ? Theme.caution : Theme.brass;
-            animate width { duration: 900ms; }
+            // The seconds change once a second, and the bar eases to each new width. The
+            // easing must stay short: it draws a frame per refresh of the screen while it
+            // runs, so 900 ms of it each second kept the window drawing for as long as the
+            // code was up (about a tenth of a core, measured). 150 ms is about a seventh of
+            // each second. A headless test checks that it has settled 300 ms after a tick.
+            animate width { duration: 150ms; easing: ease-out; }
         }
     }
 }

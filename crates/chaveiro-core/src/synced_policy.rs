@@ -410,7 +410,7 @@ mod tests {
                 "(chaveiro.burst): expected true | false | received: \"maybe\"; the strict value false applies",
                 "(chaveiro.gate): expected none | confirm | passphrase | master | received: \"strict\"; the strict value master applies",
                 "(chaveiro.max_retain): expected never | session | a duration such as 15m or 8h | received: \"a while\"; the strict value never applies",
-                "(chaveiro.origins): expected local | wsl | unknown | forwarded:<host pattern> | forwarded:SHA256:<fingerprint> | received: \"remote\"; the strict value local applies",
+                "(chaveiro.origins): expected local | wsl | container | unknown | forwarded:<host pattern> | forwarded:SHA256:<fingerprint> | received: \"remote\"; the strict value local applies",
                 "(chaveiro.prompt): expected any | gui-only | received: \"tty\"; the strict value gui-only applies",
                 "(chaveiro.relock_on): expected screen-lock | suspend | logout | received: \"lid-close\"; the strict value screen-lock,suspend,logout applies",
                 "(chaveiro.retain): expected never | session | a duration such as 15m or 8h | received: \"forever\"; the strict value never applies",

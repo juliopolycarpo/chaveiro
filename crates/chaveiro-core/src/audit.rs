@@ -152,8 +152,8 @@ pub struct AuditEvent {
     /// The host being logged in to, by name or fingerprint.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host: Option<String>,
-    /// Where the request came from: `local`, `wsl`, `wsl:<distribution>`, `unknown`,
-    /// `forwarded:<host>`.
+    /// Where the request came from: `local`, `wsl`, `wsl:<distribution>`, `container`,
+    /// `container:<container or namespace>`, `unknown`, `forwarded:<host>`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub origin: Option<String>,
     /// How the user approved: `none`, `confirm`, `passphrase`, `master-password`, `burst`,

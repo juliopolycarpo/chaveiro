@@ -1826,7 +1826,7 @@ pub struct VaultSshKeyPolicy {
     /// `screen-lock`, `suspend`, `logout`; empty for none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub relock_on: Option<Vec<String>>,
-    /// `local`, `wsl`, `unknown`, `forwarded:<host>`.
+    /// `local`, `wsl`, `container`, `unknown`, `forwarded:<host>`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub origins: Option<Vec<String>>,
     /// `any` or `gui-only`.
@@ -2126,7 +2126,7 @@ pub struct SshKeyPolicy {
     pub max_retain: String,
     /// Session events that lock the key: `screen-lock`, `suspend`, `logout`.
     pub relock_on: Vec<String>,
-    /// Where requests may come from: `local`, `wsl`, `forwarded:<host>`, `unknown`.
+    /// Where requests may come from: `local`, `wsl`, `container`, `forwarded:<host>`, `unknown`.
     pub origins: Vec<String>,
     /// Whether only a graphical prompter may approve.
     pub gui_only: bool,

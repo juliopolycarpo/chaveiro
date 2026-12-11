@@ -259,6 +259,7 @@ mod tests {
         let policy = policy(Gate::None, "session");
         for origin in [
             Origin::Wsl,
+            Origin::Container,
             Origin::Unknown,
             Origin::Forwarded { host_key_fingerprint: "SHA256:x".into(), host_names: vec![] },
         ] {

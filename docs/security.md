@@ -86,10 +86,41 @@ It is a hint and nothing more:
 Refused always:
 
 - RSA signatures with SHA-1 (`ssh-rsa`).
-- SSH certificates.
 - Changing the agent through the protocol: `ssh-add`, `ssh-add -d`, `ssh-add -x`. Keys come
   from the configuration only.
 - A fourth passphrase attempt in one dialog, or in one question in a terminal.
+
+### Certificates
+
+An SSH user certificate is a public key signed by an authority that a server trusts
+(`TrustedUserCAKeys`). The agent serves the certificate of a key
+([where it comes from](configuration.md#certificates)) and signs a login that names it, with
+the key's own signature and under the key's own policy. A certificate adds no permission:
+the gate, `origins`, retention, burst and the audit log judge the request as they would for
+the plain key, and the audit record also holds the certificate's key id, serial and the
+authority's fingerprint.
+
+- The agent trusts the files you give it. It does not check the authority's signature,
+  does not know which authorities a server trusts, and does not read a revocation list.
+  Whatever is in `<key>-cert.pub`, in the `certificate` setting or in the vault item's
+  `chaveiro.certificate` field is offered if it is for this key, a user certificate and
+  valid now. The server is what accepts or refuses the authority. Someone who can write
+  these files can make the agent offer a certificate, but cannot make it sign for a key it
+  does not hold, and cannot widen the policy of the key: the agent signs with the same key
+  whether a certificate is in the data or not.
+- A certificate that is expired, not yet valid, for another key or a host certificate is
+  not offered, and a request that names one is refused (`certificate-expired`,
+  `certificate-not-yet-valid`, `unsupported-key-type`, `key-mismatch`) without a dialog.
+  The plain key is served all the same: a bad certificate is a problem reported in
+  `chaveiro status` and the window, never a reason to refuse the key.
+- The certificate file has to be a regular file of at most 64 KiB, and a certificate that
+  does not parse, or has bytes after it, is unusable. Its key id and its principals are
+  text an authority wrote, so every place that shows them (the dialog, `chaveiro status`
+  and the window) drops control, line-separator and direction-changing characters first,
+  and the dialog cuts them to a fixed width.
+- The key id, principals and end of validity are sent to the dialog only for the bundled
+  `chaveiro-prompt`, the same as the folder. A program set in `agent.prompter` gets the
+  request without them.
 
 ### The dialog and the keyboard
 

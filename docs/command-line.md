@@ -58,6 +58,11 @@ would refuse or skip to standard output, and ends: nothing is served, no endpoin
 opened, and an agent that runs is not touched. Exit status 0 when there is nothing to
 report, 1 otherwise.
 
+It lists the [certificate](configuration.md#certificates) of each key file that has one, or
+a certificate file that cannot be used, under `Certificates:`, with whether the agent would
+offer it now. That changes neither the verdict nor the exit status, since the agent serves a
+key whose certificate it cannot offer.
+
 It checks the configuration and the key files, and nothing else: not whether the endpoint
 can be created, not whether another agent already runs (a start would then exit with
 status 3), not whether the audit log can be written, and not the vault, which it does not
@@ -149,9 +154,13 @@ and restarting it fixes that. `status --json` lists what the agent knows under
 `vault-field-kind` (custom field kinds in `vault list --json` and on new fields) and
 `vault-field-order` (`--field-order`). An agent older than that list leaves it out.
 Each entry of `problems` has a `kind`: `key` (a configured key or vault key that is not
-served), `vault` (the vault did not open), `agent` (a setting a reload could not apply) or
-`hardening`, besides its `subject` and `message`. A key can be named like any subject, so
-count by `kind`. The `problems` of the agent's answer to `reload`, which `chaveiro reload`
+served), `vault` (the vault did not open), `agent` (a setting a reload could not apply),
+`certificate` (a key's [SSH certificate](configuration.md#certificates) that the agent does
+not offer: expired, not yet valid, for another key, a host certificate or unreadable; the
+subject is the key, which is still served) or `hardening`, besides its `subject` and
+`message`. A key can be named like any subject, so count by `kind`. Certificate problems
+come from the keys as they stand, not from a reload, so `chaveiro reload` does not list
+them and does not exit with 1 for one. The `problems` of the agent's answer to `reload`, which `chaveiro reload`
 prints as text, carry the same `kind`. `status --json`
 prints the status after parsing it, so a `chaveiro` older than a kind prints `"kind":
 "other"` for it. An agent older than the field leaves `kind` out, and so does a `chaveiro`
@@ -168,6 +177,7 @@ chaveiro-agent 0.1.0 · pid 79497 · up 2h 14m
 
 problems
   old  (key file): expected a readable file at /home/ana/.ssh/id_old | received: No such file or directory (os error 2)
+  infra  (certificate): expected one valid now | received: one that ended 2026-12-07 14:00:00 UTC (key id "ana@example.com", serial 7)
 
 $ chaveiro ssh keys
 NAME    TYPE      STATE            GATE        RETAIN  ORIGINS
@@ -184,6 +194,16 @@ TIME                      RESULT   WHAT  KEY    FOR                             
 moment, so records from before and after a change to summer time read correctly. Where the
 system cannot give an offset, the time is in UTC and ends in `UTC`. `chaveiro log --json`
 and the log file keep UTC.
+
+When a key has a certificate, `chaveiro ssh keys` adds a CERTIFICATE column (with `-` for a
+key that has none): its principals (`any user` for none) and `until <time>` (`no end` for one that does not
+end), `expired <time>`, `from <time>` for one not yet valid, or `unusable`, with times in
+UTC. No key with a certificate, no column. `ssh keys --json`
+carries the same as a `certificate` object on the key: `state` (`offered`, `expired`,
+`not-yet-valid` or `unusable`), `problem`, and `details` with `key_id`, `serial`,
+`principals`, `valid_after`, `valid_before` (absent for one that does not end) and the
+authority's `authority` fingerprint. The texts the authority wrote have control and
+direction-changing characters removed.
 
 `chaveiro ssh keys --public` prints the public keys as `authorized_keys` lines. When no key
 is served, `ssh keys` asks the agent why: when configured keys failed to load it says how

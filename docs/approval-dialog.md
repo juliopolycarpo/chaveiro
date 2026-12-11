@@ -27,6 +27,17 @@ gone a moment later.
   [security](security.md#the-folder-in-a-signature-dialog). The agent and the bundled
   `chaveiro-prompt` have to be updated together: an older `chaveiro-prompt` refuses a
   request that carries the folder.
+- **Certificate**: on a login made with an [SSH certificate](configuration.md#certificates),
+  one line with its key id, its principals and its end, as `ana@example.com · ana, deploy ·
+  until 18:40`. The end reads `until 18:40` for today and `until 2026-12-12 18:40` for another
+  day, in local time (`UTC` is written when the system gives no offset), and `no expiry` for a
+  certificate that does not end. The line is at most 56 columns wide: the key id and the
+  principals are cut with an ellipsis to make room, and the end is never cut. All three are
+  text the authority wrote, so they pass through the same filter as the folder: control,
+  line-separator and direction-changing characters are dropped. The login's question, host and
+  user are as for a key with no certificate, and approving it signs with the key under the
+  key's own policy. The agent sends the line only to the `chaveiro-prompt` that ships with
+  it: a program set in `agent.prompter` gets the request without it.
 - **A warning band** when the request is forwarded, when its origin cannot be told, or when
   the data to sign is not something an SSH client produces.
 - For a policy edit, each setting that changes, before and after. For a reload of the

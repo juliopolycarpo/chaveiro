@@ -67,6 +67,13 @@ the stock prompter it ships with, and leaves it out for a program named in its
 configuration: the contract has no negotiation, and a prompter it cannot vouch for would
 refuse the request.
 
+An `ssh-login` may carry `certificate`, the SSH user certificate the login presents:
+`{"key-id":"ana@example.com","principals":["ana"],"valid-before":1797000000}`, with
+`valid-before` left out for one that does not end. The daemon has not checked the
+authority's signature, and the texts are whatever the authority wrote, so a prompter
+shows them as a hint and filters them like the other texts. Only the stock prompter gets
+the field, for the same reason as `working-directory`.
+
 A master password request may carry `quick-unlock`, the same way: only the stock prompter
 gets it. It names a system credential (Windows Hello on Windows) and a challenge to sign.
 In `unlock` mode the prompter signs at once and may answer without a password; in `enrol`

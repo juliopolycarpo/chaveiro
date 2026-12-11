@@ -108,6 +108,13 @@ key stays unlocked. A key whose gate asks for its secret at every use, one whose
 is `never`, a file without a passphrase (`allow_unencrypted`, nothing to unlock), and a
 vault key (which unlocks with the vault) have none.
 
+A key with an SSH [certificate](configuration.md#certificates) has one more line: its
+principals and when it ends (`Certificate · alice, deploy · expires in 3d 4h`, `no expiry`,
+or `any user` for a certificate with no principals). A certificate that has ended, has not
+begun, or cannot be used reads `expired 2h ago, not offered`, `valid in 10m, not offered
+yet` or `Certificate not offered: <why>`, and the line turns to the warning colour, as it
+does when the certificate ends within a day. A key with no certificate has no such line.
+
 ## Changing items
 
 **New login** opens a form in the item's place: name, user name, password, one-time code
@@ -486,6 +493,7 @@ state:
 | `old-item-types` | The `vault` fixture on an agent older than notes, cards, identities and the trash: logins only |
 | `locked`, `logged-out` | The vault locked; no account on the device and no email configured |
 | `sync-problem` | A sync that fails, and a key file the agent cannot read |
+| `certificates` | Four SSH keys: one with a valid certificate with many principals, one without a certificate, one with an expired certificate, one with a certificate that cannot be used |
 | `absent` | No agent |
 | `old-agent` | An agent older than events, which the window polls |
 | `no-vault` | An agent without a vault or keys, and without a way to show its dialog; its audit log is empty |

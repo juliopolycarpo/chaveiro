@@ -107,6 +107,7 @@ The name is yours: it is what the dialog, `chaveiro ssh keys` and the audit log 
 | `burst` | `true` for `confirm` | Whether the dialog offers "allow this process for 30 s". |
 | `prompt` | `any` | Where the passphrase may be typed. `any`: the dialog, or the terminal of [`chaveiro ssh unlock`](command-line.md#unlocking-a-key-ahead) when no dialog can open. `gui-only`: the dialog only, and a request is refused when no graphical session can show it. |
 | `allow_unencrypted` | `false` | Load a key file that has no passphrase. Logged as a warning; cannot be combined with `gate = "passphrase"`. |
+| `certificate` | `<path>-cert.pub` | The SSH user certificate of the key: an absolute path, or one starting with `~/`. Without it the agent uses `<path>-cert.pub` beside the key file, if that exists. See [Certificates](#certificates). A vault key takes none here. |
 
 The gate decides the default retention, and the three combinations are the profiles the
 defaults are built around:
@@ -118,6 +119,68 @@ defaults are built around:
 | `passphrase` | `never` (the only value accepted) | Passphrase on every use. The key exists decrypted only while it signs, and typing the passphrase is the approval. |
 
 Durations are written `30s`, `15m`, `8h`, `90d`, or combined as `1h30m`.
+
+### Certificates
+
+A key can carry an OpenSSH user certificate, the way `ssh-keygen -s` issues one. The agent
+then lists the certificate next to the key, and a server that trusts the authority
+(`TrustedUserCAKeys`) lets you in with no line for the key in `authorized_keys`.
+
+- **A key file** uses `<path>-cert.pub` beside it when that file exists, as `ssh` does for
+  an identity file: `~/.ssh/id_ed25519` gets `~/.ssh/id_ed25519-cert.pub`. The `certificate`
+  setting names another file, and then a missing file is reported.
+- **A vault key** takes the certificate line from a custom field of the item named
+  `chaveiro.certificate`, in the same place as its [policy](#vault-keys). Paste the
+  contents of the `-cert.pub` file. The field is read while the vault is unlocked, and the
+  agent keeps what it read across a lock, so the certificate stays on offer until a logout.
+  A second `chaveiro.certificate` field is ignored and warned about.
+
+```toml
+[keys.work]
+path = "~/.ssh/id_ed25519"
+certificate = "~/.ssh/work-cert.pub"   # optional: the default is ~/.ssh/id_ed25519-cert.pub
+```
+
+What the agent offers, and when:
+
+- A certificate is offered after its key in the list of identities, with the key's comment
+  and ` [cert]` added. Order is stable: each key, then its certificate.
+- It must be for this key, of type user (not host), and valid now: from `valid after`,
+  up to but not including `valid before`. The agent does not check the authority's
+  signature or whether the server trusts the authority: the server does, and refuses a
+  certificate it does not trust. See [security](security.md#certificates).
+- One that is expired, not valid yet, for another key, a host certificate or unreadable is
+  not offered. The key itself is served as before: a bad certificate never takes the key
+  away. `chaveiro status` lists it under `problems` with the kind `certificate`,
+  `chaveiro ssh keys` and the window show it, and `chaveiro-agent --check` reports it.
+- A file that changes is read again on the next request for identities: the agent
+  compares its modification time and size, and parses it only when they differ. Renewing
+  the file takes effect on the next `ssh`, with no `chaveiro reload` and no restart. A
+  certificate renewed in a vault item arrives with the next sync.
+- A signature made with a certificate is the signature of its key, under the same gate,
+  `origins`, retention, burst and audit rules: a certificate adds no permission. The audit
+  record also holds the certificate's key id, serial and the authority's fingerprint.
+
+With a certificate the agent lists two identities for the key, and `ssh` offers them in
+that order: the plain key, then the certificate. A server counts each offer against its
+`MaxAuthTries` (6 by default), so a client with many keys and certificates in the agent can
+run out of tries before it reaches the one that works, and a server that does not know the
+plain key spends a try on it before the certificate. To offer the certificate alone, name
+the certificate file as the identity and set `IdentitiesOnly`: `ssh` then offers only the
+agent identities that match the files it was given.
+
+```text
+Host build.example.com
+    IdentityAgent /run/user/1000/chaveiro/agent.sock
+    IdentityFile ~/.ssh/id_ed25519-cert.pub
+    IdentitiesOnly yes
+```
+
+A `.pub` file that holds the plain key matches the key only. The certificate is read from
+its own file here, so it has to be where `ssh` can read it; the agent holds the private
+key. The agent does not choose identities by host: that is up to the `Host` blocks of the
+client's configuration. A request to sign for a host certificate, or for a certificate
+outside its validity, is refused.
 
 ### Origins
 
@@ -176,6 +239,10 @@ above: `chaveiro.gate`, `chaveiro.retain`, `chaveiro.max_retain`, `chaveiro.relo
 `chaveiro.origins`, `chaveiro.prompt`, `chaveiro.burst`. An item with none of them asks
 for one click per use and signs for local requests only. Its strictest gate is `master`:
 the master password on every use.
+
+`chaveiro.certificate` shares the prefix and is not a setting: it holds the key's
+[certificate](#certificates) and changes no policy. Any other `chaveiro.*` field that is
+not a setting makes the policy strict.
 
 Each field is a text field holding the value as this file writes it, with a list
 comma-separated: `chaveiro.origins` = `local,wsl`. Add them in the web vault, or let

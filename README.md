@@ -137,6 +137,7 @@ The pictures show the sample data in `crates/chaveiro-gui/fixtures` and
 | Lock on screen lock, suspend, logout | logind | yes |
 | Start at login | systemd | yes |
 | SSH keys of a vault: login, offline unlock, sync, idle lock | yes | yes |
+| SSH user certificates: next to a key file or in a vault field, checked for validity, renewed without a reload | yes | yes |
 | Items of a vault on the command line: list, one field at a time | yes | yes |
 | WSL relay: `ssh` inside WSL 2 through the Windows agent | n/a | yes |
 | Password manager window: vault items, SSH keys, clipboard clearing | X11, XWayland | yes |

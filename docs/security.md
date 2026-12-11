@@ -108,8 +108,12 @@ authority's fingerprint.
   these files can make the agent offer a certificate, but cannot make it sign for a key it
   does not hold, and cannot widen the policy of the key: the agent signs with the same key
   whether a certificate is in the data or not.
-- A certificate that is expired, not yet valid, for another key or a host certificate is
-  not offered, and a request that names one is refused (`certificate-expired`,
+- A client can name a certificate the agent does not serve for the key. The agent does not
+  refuse it, because the signature is the key's own and a certificate adds no permission,
+  but the key id and principals are the client's words: the dialog marks them as set up by
+  the client, and the audit record says `configured: false`.
+- A certificate that is expired, not yet valid (more than 5 minutes before it opens), for
+  another key or a host certificate is not offered, and a request that names one is refused (`certificate-expired`,
   `certificate-not-yet-valid`, `unsupported-key-type`, `key-mismatch`) without a dialog.
   The plain key is served all the same: a bad certificate is a problem reported in
   `chaveiro status` and the window, never a reason to refuse the key.

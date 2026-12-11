@@ -145,18 +145,28 @@ What the agent offers, and when:
 
 - A certificate is offered after its key in the list of identities, with the key's comment
   and ` [cert]` added. Order is stable: each key, then its certificate.
-- It must be for this key, of type user (not host), and valid now: from `valid after`,
-  up to but not including `valid before`. The agent does not check the authority's
+- It must be for this key, of type user (not host), and valid now: from five minutes
+  before `valid after` (so a certificate from an authority whose clock runs a little ahead
+  of yours works at once) up to but not including `valid before`, which is exact: the
+  server enforces it, and offering one that just expired only spends a try. The agent does not check the authority's
   signature or whether the server trusts the authority: the server does, and refuses a
   certificate it does not trust. See [security](security.md#certificates).
 - One that is expired, not valid yet, for another key, a host certificate or unreadable is
   not offered. The key itself is served as before: a bad certificate never takes the key
   away. `chaveiro status` lists it under `problems` with the kind `certificate`,
   `chaveiro ssh keys` and the window show it, and `chaveiro-agent --check` reports it.
-- A file that changes is read again on the next request for identities: the agent
-  compares its modification time and size, and parses it only when they differ. Renewing
-  the file takes effect on the next `ssh`, with no `chaveiro reload` and no restart. A
+- A file that changes is read again: the agent looks at it when identities or a signature
+  are requested, at most once every 2 seconds per key, and reads it when its identity
+  (device and inode, or volume and file index on Windows), modification time or size
+  changed, or when the last reading is more than 5 minutes old. A certificate renewed over
+  the old file, even by a rename that keeps its size and time, is therefore offered within
+  about 2 seconds, with no `chaveiro reload` and no restart. A file on a mount that hangs
+  stalls the one request that looks at it, and the requests meanwhile use the last
+  reading. A
   certificate renewed in a vault item arrives with the next sync.
+- A client can bring a certificate of its own for the key (`CertificateFile` of `ssh`).
+  The agent signs for it, since the signature is the key's, but its dialog shows it as
+  set up by the client and not by chaveiro, and the audit record says `configured: false`.
 - A signature made with a certificate is the signature of its key, under the same gate,
   `origins`, retention, burst and audit rules: a certificate adds no permission. The audit
   record also holds the certificate's key id, serial and the authority's fingerprint.

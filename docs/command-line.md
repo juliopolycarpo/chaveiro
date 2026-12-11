@@ -823,6 +823,11 @@ start when it cannot write the log.
 | `approval` | `none`, `confirm`, `passphrase`, `master-password`, `master-password+code` (a login with a second step), `api-key+master-password` (a login with a personal API key), `quick-unlock` (an unlock approved by Windows Hello), `burst`, `window` (a field read in the agent's own window, where the click was the confirmation) |
 | `origin` | `local`, `wsl:<distribution>` (`wsl` from a relay that names none), `unknown`, `forwarded:<host>` |
 
+A `sign` entry for a login made with an SSH certificate has `certificate`: its `key_id`
+and `serial`, the `authority` fingerprint, and `configured`, which is false when the client
+brought a certificate chaveiro does not serve for the key. The agent did not check the
+authority's signature, and `key_id` is text the authority wrote.
+
 A `reveal` entry names the item in `subject`, its id in `subject_id` and the field in
 `purpose`; the value is never written.
 

@@ -35,7 +35,9 @@ gone a moment later.
   principals are cut with an ellipsis to make room, and the end is never cut. All three are
   text the authority wrote, so they pass through the same filter as the folder: control,
   line-separator and direction-changing characters are dropped. The login's question, host and
-  user are as for a key with no certificate, and approving it signs with the key under the
+  user are as for a key with no certificate. A certificate that chaveiro does not serve for
+  the key, one `ssh` brought with `CertificateFile`, is marked: the line is a warning and a
+  second line reads **Set up by** the client, not chaveiro. Approving it signs with the key under the
   key's own policy. The agent sends the line only to the `chaveiro-prompt` that ships with
   it: a program set in `agent.prompter` gets the request without it.
 - **A warning band** when the request is forwarded, when its origin cannot be told, or when

@@ -232,6 +232,34 @@ export component PromptWindow inherits Window {
     // The user pressed that button.
     callback use-hello();
 
+    // True while Windows Hello is up: the whole window is then a slim strip with one line,
+    // banner-text, and the deny button, and the host places it at the top of the monitor of
+    // Windows Hello's prompt. Windows Hello's prompt says nothing about who asked or why, so
+    // the strip does. The host words the line (in Rust, which also cuts it to length) and
+    // keeps the window from taking the keyboard from the prompt.
+    in property <bool> banner-shown;
+    in property <string> banner-text;
+    // The strip's size: as wide as its line needs within a range, and one height.
+    out property <length> banner-width: clamp(banner-label.preferred-width + root.banner-chrome, root.banner-min-width, root.banner-max-width);
+    out property <length> banner-height: 48px;
+    // True when the line shows whole, without an ellipsis, for the tests.
+    out property <bool> banner-text-fits: banner-label.preferred-width <= banner-label.width + 0.5px;
+    // How far the strip's controls reach past its width, for the tests: zero or less when
+    // they fit.
+    out property <length> banner-overflow: banner-deny.x + banner-deny.width + 8px - banner-row.width;
+    // The line and the button as they are drawn, for the tests.
+    out property <string> banner-line-shown: banner-label.text;
+    out property <string> banner-deny-label: banner-deny.text;
+    out property <bool> banner-deny-enabled: root.banner-shown && banner-deny.enabled;
+    // The strip's narrowest and widest: a line cut to the host's column limit fits the
+    // widest in the fonts the dialog uses; the narrowest keeps a short line from making a
+    // button with a stub of text beside it.
+    out property <length> banner-min-width: 420px;
+    out property <length> banner-max-width: 960px;
+    // What around the line takes room: the key, the button, the padding, the border and the
+    // gaps between them.
+    private property <length> banner-chrome: 180px;
+
     in property <[string]> retention-choices;
     in-out property <int> retention-index;
 
@@ -286,9 +314,10 @@ export component PromptWindow inherits Window {
     // Which part of the list is on screen: `visible` pixels from `offset` down, of `total`.
     callback list-moved(offset: length, visible: length, total: length);
 
-    // The size the window takes, for the host to place it before it is shown.
-    out property <length> natural-width: self.width;
-    out property <length> natural-height: min(content.preferred-height, root.height-limit);
+    // The size the window takes, for the host to place it before it is shown: the dialog's,
+    // or the strip's while Windows Hello is up.
+    out property <length> natural-width: root.banner-shown ? root.banner-width : 460px;
+    out property <length> natural-height: root.banner-shown ? root.banner-height : min(content.preferred-height, root.height-limit);
     // Where the last line of the dialog ends, for the tests to check it stays in the window.
     out property <length> controls-bottom: keys-line.absolute-position.y + keys-line.height;
     // True when the line under the buttons shows its whole text, without an ellipsis.
@@ -426,22 +455,93 @@ export component PromptWindow inherits Window {
     icon: @image-url("@chaveiro/icons/key.svg");
     background: Theme.surface;
     always-on-top: true;
+    // The strip has no title bar; the dialog has the system's.
+    no-frame: root.banner-shown;
     // A fixed size, as tall as the content up to the limit: the system then offers no
     // resize or maximize.
-    width: 460px;
-    height: min(content.preferred-height, root.height-limit);
+    width: root.natural-width;
+    height: root.natural-height;
     default-font-size: 14px;
     forward-focus: approve-button;
 
     // Starting Windows Hello removes the password field, or the button that started it,
     // and the keyboard goes with them: the dialog takes it back, so Escape still refuses.
     changed hello-waiting => {
-        if (root.hello-waiting) {
+        if (root.hello-waiting && !root.banner-shown) {
             scope.focus();
         }
     }
 
+    // The strip takes the keys of a window that has the keyboard, so Escape still refuses
+    // there. The dialog's keys wait while it is shown.
+    changed banner-shown => {
+        if (root.banner-shown) {
+            banner-scope.focus();
+        }
+    }
+
+    // The strip that takes the window's place while Windows Hello is up: one line and the
+    // button that refuses. The dialog below is hidden while it shows, and the strip answers
+    // no key but Escape.
+    banner-scope := FocusScope {
+        visible: root.banner-shown;
+        key-pressed(event) => {
+            if (event.text == Key.Escape) {
+                root.deny();
+                return accept;
+            }
+            reject
+        }
+
+        Rectangle {
+            background: Theme.surface;
+            border-width: 1px;
+            border-color: Theme.hairline;
+
+            banner-row := HorizontalLayout {
+                padding-left: 12px;
+                padding-right: 8px;
+                padding-top: 8px;
+                padding-bottom: 8px;
+                spacing: 10px;
+
+                VerticalLayout {
+                    alignment: center;
+                    Image {
+                        width: 18px;
+                        height: 18px;
+                        source: @image-url("@chaveiro/icons/key.svg");
+                        colorize: Theme.brass;
+                    }
+                }
+
+                // One line. The host cut it to fit the strip's widest; the ellipsis here is
+                // the last resort for letters wider than the host counted, and never reads
+                // this text's own width.
+                banner-label := Text {
+                    horizontal-stretch: 1;
+                    text: root.banner-text;
+                    color: root.hello-cancel-stressed ? Theme.caution : Theme.text;
+                    font-size: Theme.secondary;
+                    font-weight: root.hello-cancel-stressed ? 600 : 400;
+                    vertical-alignment: center;
+                    overflow: elide;
+                    accessible-role: text;
+                }
+
+                banner-deny := Button {
+                    width: 120px;
+                    text: root.deny-label;
+                    clicked => {
+                        root.deny();
+                    }
+                }
+            }
+        }
+    }
+
     scope := FocusScope {
+        visible: !root.banner-shown;
         // Escape denies from anywhere, as the deny button does: while Windows Hello is up,
         // the host waits instead. The focused control sees the key first, and none of them
         // uses it.

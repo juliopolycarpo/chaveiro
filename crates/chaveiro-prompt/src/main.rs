@@ -20,6 +20,7 @@ use chaveiro_platform::memory::{HardeningScope, harden_process};
 use chaveiro_platform::screen;
 use chaveiro_prompt::arguments::{self, Invocation};
 use chaveiro_prompt::attention;
+use chaveiro_prompt::banner as banner_words;
 use chaveiro_prompt::deadline::Deadline;
 use chaveiro_prompt::grace::{self, Grace, Input};
 use chaveiro_prompt::quick_unlock::{self, Checks, HelloSystem, WindowsHello};
@@ -55,6 +56,9 @@ mod ui {
 }
 
 use ui::PromptWindow;
+
+mod banner_window;
+use banner_window::{Banner, Desktop, FOLLOW_EVERY, Follow, SETTLE_LOOKS, SystemDesktop};
 
 // The display is chaveiro-gui's: both windows render headless the same way.
 #[cfg(test)]
@@ -471,6 +475,8 @@ struct Dialog {
     failure: Mutex<Option<String>>,
     /// The request's Windows Hello check, when it carries one.
     hello: Option<HelloRun>,
+    /// The window as a banner while Windows Hello is up; see [`banner_window`].
+    banner: Banner,
 }
 
 /// Work for the window's event loop, handed over from another thread.
@@ -488,12 +494,13 @@ type PromptLookup = Arc<dyn Fn() -> bool + Send + Sync>;
 const PROMPT_GONE_AFTER: Duration = Duration::from_secs(3);
 
 /// Where a request's Windows Hello check runs, how its result gets from the check's thread
-/// to the window's event loop, and how the dialog tells whether its prompt is on screen.
-/// The tests replace all three.
+/// to the window's event loop, how the dialog tells whether its prompt is on screen, and
+/// the desktop its banner is placed on. The tests replace all four.
 struct HelloSetup {
     system: Arc<dyn HelloSystem>,
     to_event_loop: ToEventLoop,
     prompt_on_screen: PromptLookup,
+    desktop: Arc<dyn Desktop>,
 }
 
 impl HelloSetup {
@@ -506,6 +513,7 @@ impl HelloSetup {
                 let _ = slint::invoke_from_event_loop(job);
             }),
             prompt_on_screen: Arc::new(hello::prompt_on_screen),
+            desktop: Arc::new(SystemDesktop),
         }
     }
 }
@@ -517,6 +525,8 @@ struct HelloRun {
     to_event_loop: ToEventLoop,
     prompt_on_screen: PromptLookup,
     checks: Mutex<Checks>,
+    /// What the banner says while this check runs.
+    banner_text: String,
 }
 
 impl HelloRun {
@@ -552,6 +562,7 @@ impl Dialog {
         deadline: Deadline,
         opened_active: bool,
     ) -> Arc<Self> {
+        let desktop = hello.desktop;
         Arc::new(Self {
             window: window.as_weak(),
             session: Mutex::new(session),
@@ -563,12 +574,14 @@ impl Dialog {
             starts_hello: prompt_view.opens_on_hello(opened_active),
             failure: Mutex::new(None),
             hello: request.quick_unlock.clone().map(|check| HelloRun {
+                banner_text: banner_words::text(request, check.mode),
                 check,
                 system: hello.system,
                 to_event_loop: hello.to_event_loop,
                 prompt_on_screen: hello.prompt_on_screen,
                 checks: Mutex::new(Checks::new()),
             }),
+            banner: Banner::new(desktop),
         })
     }
 
@@ -688,6 +701,9 @@ impl Dialog {
         };
         window.set_hello_cancel_stressed(false);
         self.show_time_left(left);
+        // Windows Hello's prompt says nothing about who asked or why: the dialog turns into
+        // a banner that does, until the check returns.
+        self.show_banner(window, hello);
         let owner = window_handle(window);
         let (check, system, to_event_loop, dialog) = (
             hello.check.clone(),
@@ -717,8 +733,43 @@ impl Dialog {
         }
     }
 
+    /// Turns the window into the banner of `hello`'s check, and keeps an eye on it while it
+    /// settles.
+    fn show_banner(self: &Arc<Self>, window: &PromptWindow, hello: &HelloRun) {
+        if self.banner.enter(window, &hello.banner_text, Instant::now()) {
+            self.follow_banner();
+        }
+    }
+
+    /// Looks at the banner again a moment from now, until it has settled: see
+    /// [`Banner::follow`]. A one-shot timer each time, so nothing runs once it is settled
+    /// or the dialog is gone.
+    fn follow_banner(self: &Arc<Self>) {
+        let dialog = Arc::downgrade(self);
+        Timer::single_shot(FOLLOW_EVERY, move || {
+            let Some(dialog) = dialog.upgrade() else { return };
+            let Some(window) = dialog.window.upgrade() else { return };
+            if dialog.banner.follow(&window, Instant::now()) == Follow::Again {
+                dialog.follow_banner();
+            }
+        });
+    }
+
+    /// Looks at the window a moment from now, `looks_left` times, to see it back where it was
+    /// before the banner: see [`Banner::settle`].
+    fn settle_banner(self: &Arc<Self>, looks_left: u32) {
+        let dialog = Arc::downgrade(self);
+        Timer::single_shot(FOLLOW_EVERY, move || {
+            let Some(dialog) = dialog.upgrade() else { return };
+            let Some(window) = dialog.window.upgrade() else { return };
+            if dialog.banner.settle(&window, looks_left) == Follow::Again {
+                dialog.settle_banner(looks_left - 1);
+            }
+        });
+    }
+
     fn check_ended(
-        &self,
+        self: &Arc<Self>,
         run: u64,
         answer: QuickUnlockAnswer,
         then: impl FnOnce(&Self, QuickUnlockAnswer),
@@ -728,9 +779,16 @@ impl Dialog {
             let mut checks = hello.checks();
             (checks.finished(run, answer), checks.pending())
         };
-        // Windows Hello is off the screen: the time runs again, with room to type.
+        // Windows Hello is off the screen: the time runs again, with room to type, and the
+        // banner gives the window back, whatever Windows Hello answered and a refusal
+        // included. `had_keyboard` is whether the dialog had the keyboard before it.
+        let mut had_keyboard = None;
         if !pending {
             self.deadline().release(Instant::now());
+            had_keyboard = self.window.upgrade().and_then(|window| self.banner.leave(&window));
+            if had_keyboard.is_some() {
+                self.settle_banner(SETTLE_LOOKS);
+            }
         }
         // The user refused while Windows Hello was up: whatever it answered, even a
         // signature, the answer is no.
@@ -742,6 +800,12 @@ impl Dialog {
         let Some(answer) = answer else { return };
         self.show_password_field();
         then(self, answer);
+        // Closing Windows Hello's prompt hands the keyboard to the program the user was in
+        // before, so a dialog that stays, with its password field, takes it back: the
+        // password is typed there, not into that program.
+        if let (Some(had_keyboard), Some(window)) = (had_keyboard, self.window.upgrade()) {
+            self.banner.regain_keyboard(&window, had_keyboard);
+        }
     }
 
     /// True while a Windows Hello check has not returned: its prompt may be on screen.
@@ -762,6 +826,8 @@ impl Dialog {
         if let Some(window) = self.window.upgrade() {
             window.set_hello_cancel_hint(quick_unlock::REFUSED_WAITING.into());
             window.set_hello_cancel_stressed(true);
+            // The same words on the banner, which has no line of its own for them.
+            window.set_banner_text(quick_unlock::REFUSED_WAITING.into());
         }
         true
     }

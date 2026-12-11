@@ -13,9 +13,13 @@ use chaveiro_platform::hello::HelloError;
 use chaveiro_prompt::deadline;
 use chaveiro_prompt_proto::Decision;
 
+use super::banner_window::fake::FakeDesktop;
 use super::headless_display::HeadlessDisplay;
 use super::hello_fake::FakeHello;
 use super::*;
+
+#[path = "banner_tests.rs"]
+mod banner_tests;
 
 fn request_files() -> Vec<PathBuf> {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("requests");
@@ -656,13 +660,25 @@ struct OpenDialog {
 
 /// The dialog for the example `name`, opened active or not, connected to its window, with
 /// `hello` as Windows Hello and its hold and its time starting at `shown_at`, past its
-/// first turn of the event loop.
+/// first turn of the event loop, on a desktop with one monitor.
 fn open_dialog(
     display: &HeadlessDisplay,
     name: &str,
     opened_active: bool,
     hello: &FakeHello,
     shown_at: Instant,
+) -> OpenDialog {
+    open_dialog_on(display, name, opened_active, hello, shown_at, FakeDesktop::default())
+}
+
+/// Like [`open_dialog`], on `desktop`, which the test keeps a handle on to read and change.
+fn open_dialog_on(
+    display: &HeadlessDisplay,
+    name: &str,
+    opened_active: bool,
+    hello: &FakeHello,
+    shown_at: Instant,
+    desktop: FakeDesktop,
 ) -> OpenDialog {
     let (window, prompt_view, request) =
         open_armed_as(display, name, view::dialog_height_limit(None), opened_active)
@@ -679,6 +695,7 @@ fn open_dialog(
             system: Arc::new(hello.clone()),
             to_event_loop: events.handle(),
             prompt_on_screen: prompt.lookup(),
+            desktop: Arc::new(desktop.clone()),
         },
         shown_at,
         Deadline::new(shown_at, timeout, Duration::from_millis(request.quick_unlock_extra_ms())),

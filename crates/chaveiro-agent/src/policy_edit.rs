@@ -95,6 +95,22 @@ impl Refused {
         Self { outcome, error: ControlError::new(code, message).with_reason(reason) }
     }
 
+    /// The file loosens what the user approved before the agent restarted, and nobody
+    /// approved that yet. An edit writes the file it read and loads it, which would load
+    /// those settings unasked.
+    fn file_not_approved(path: &str) -> Self {
+        Self::new(
+            AuditOutcome::Refused,
+            ErrorCode::Failed,
+            "config-not-approved",
+            format!(
+                "({path}): expected a configuration the user approved | received: a file that \
+                 loosens what was approved before the agent started; nothing was written. Run \
+                 `chaveiro reload` to be asked about it, then edit the policy again"
+            ),
+        )
+    }
+
     /// The file is not the one the agent loaded: someone else edited it.
     fn config_changed(path: &str) -> Self {
         Self::new(
@@ -187,6 +203,9 @@ fn edit(
     let before = read(&file)?;
     if before != state.config_text() {
         return Err(Refused::config_changed(&path));
+    }
+    if state.file_is_held_back() {
+        return Err(Refused::file_not_approved(&path));
     }
     let edited = match &vault {
         None => EditedKey::File { name },

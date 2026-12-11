@@ -2318,6 +2318,7 @@ mod tests {
             helpers_readable: None,
             vault: None,
             credential_store: None,
+            configuration: None,
             problems: Vec::new(),
             capabilities: None,
         }
@@ -2518,6 +2519,25 @@ mod tests {
         assert!(text.starts_with("chaveiro-agent 0.1.0 · pid 7 · up 1m\n"), "received: {text}");
         let json = run(&Command::Status { json: true }, &status).unwrap();
         assert_eq!(serde_json::from_str::<DaemonStatus>(&json).unwrap(), sample_status());
+
+        // The standing of the configuration is in the JSON as well as in the text.
+        let unverified = Response::Status(Box::new(DaemonStatus {
+            configuration: Some(chaveiro_proto::ConfigurationStatus {
+                verified: false,
+                detail: "not verified: no baseline of the configuration yet".into(),
+            }),
+            ..sample_status()
+        }));
+        let json = run(&Command::Status { json: true }, &unverified).unwrap();
+        assert!(
+            json.contains("\"verified\": false"),
+            "(status --json): expected the configuration standing | received: {json}"
+        );
+        let text = run(&Command::Status { json: false }, &unverified).unwrap();
+        assert!(
+            text.contains("baseline  not verified: no baseline of the configuration yet"),
+            "(status): expected the baseline row | received: {text}"
+        );
 
         assert_eq!(
             run(&Command::SshLock { key: None }, &Response::SshLocked { locked: 2 }).unwrap(),

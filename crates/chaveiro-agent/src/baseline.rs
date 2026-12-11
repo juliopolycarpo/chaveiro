@@ -1,0 +1,909 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+//! The baseline of the configuration: what the user last approved, kept where a restart
+//! reads it, and authenticated so that a program of the user's cannot rewrite it.
+//!
+//! A reload that loosens a key or a setting asks the user first. A start has nothing to
+//! compare with, so without a baseline a program that writes `gate = "none"` and ends the
+//! agent gets the looser file loaded unasked. The baseline is what a start compares with.
+//!
+//! # What it holds
+//!
+//! The name, fingerprint and policy of each key file served, the settings a reload
+//! compares (`agent.burst` and the `[vault]` settings) and `agent.prompter`. A vault key is
+//! not in it: its policy comes from its item, which the file can only tighten, and the
+//! vault is what the user's account protects.
+//!
+//! # How it is authenticated
+//!
+//! The file carries an HMAC-SHA256 over its content and the name of the key that made it.
+//! The key is derived (HKDF-SHA256, a label of its own for each use) from a secret a
+//! program of the user's cannot read for itself: the user key of the vault account, or the
+//! decrypted private key of a passphrase-protected key file. The derived key is kept in
+//! memory while the agent runs, so a baseline can be written after the vault locked
+//! again; it is never written, logged or sent, and the secret it comes from never leaves
+//! its owner.
+//!
+//! When several keys are held, the one that signs is the vault's if the vault was unlocked
+//! in this run, else the key file whose fingerprint sorts first among the ones unlocked.
+//! The baseline names the key it was signed with, so a start knows which unlock verifies
+//! it.
+//!
+//! # What a start does with it
+//!
+//! Nothing can be verified until a key is held, so at start the agent serves with the
+//! stricter of the file and the baseline ([`ConfigBaseline::hold_back_config`] and
+//! [`ConfigBaseline::hold_back_entries`]), and with the bundled dialog in place of a
+//! `[agent].prompter` the baseline does not name. A baseline nobody has authenticated yet
+//! can make the agent stricter, never looser, except for the prompter, which is why that
+//! one is held back apart.
+//!
+//! The first unlock that yields the key the baseline names verifies it
+//! ([`ConfigBaseline::offer`]). The daemon then compares the file with what is served, as
+//! a reload does, and asks the user about whatever it loosens.
+//!
+//! Without a baseline (a first run), or when nothing could ever authenticate one (no key
+//! file with a passphrase, no vault), the configuration is served as the file says. The
+//! first unlock records the configuration in force. `chaveiro status` says which of these
+//! applies.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
+use std::io;
+use std::path::Path;
+use std::sync::mpsc;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+
+use chaveiro_core::audit::{AuditAction, AuditEvent, AuditOutcome, AuditSink};
+use chaveiro_core::config::{Config, default_file_key_policy};
+use chaveiro_core::config_loosening::{SecuritySettings, VaultSettings};
+use chaveiro_core::duration::{format_duration, parse_duration};
+use chaveiro_core::engine::{Prompter, Protection};
+use chaveiro_core::policy::{Gate, KeyPolicy, OriginRule, PromptMode, RelockEvent};
+use chaveiro_core::policy_change::{PolicyText, stricter_policy};
+use chaveiro_core::secret::SecretBytes;
+use chaveiro_platform::config_file::ConfigFile;
+use chaveiro_prompt_proto as proto;
+use chaveiro_proto::ProblemKind;
+use chaveiro_ssh::agent::{Approver, AskOutcome, KeyEntry};
+use chaveiro_ssh::key::{KeySource, UnlockError};
+use hkdf::Hkdf;
+use hmac::{Hmac, KeyInit, Mac};
+use serde::{Deserialize, Serialize};
+use sha2::Sha256;
+use zeroize::Zeroizing;
+
+use crate::diagnostics;
+use crate::keys::KeyProblem;
+
+type HmacSha256 = Hmac<Sha256>;
+
+/// The version of the file's layout.
+const FORMAT_VERSION: u32 = 1;
+
+/// What the HKDF of a vault user key is told it makes: one use, no other.
+pub(crate) const VAULT_LABEL: &[u8] = b"chaveiro configuration baseline v1: vault user key";
+/// What the HKDF of a key file's private key is told it makes.
+const KEY_FILE_LABEL: &[u8] = b"chaveiro configuration baseline v1: key file";
+/// Starts what the MAC covers, so the same key cannot authenticate another kind of record.
+const MAC_CONTEXT: &[u8] = b"chaveiro configuration baseline v1 mac";
+
+/// The subject of the audit records about the baseline.
+const AUDIT_SUBJECT: &str = "configuration baseline";
+
+/// A key that authenticates the baseline, with the name the baseline records it by.
+pub(crate) struct MacKey {
+    /// `vault:<source>` or `key-file:<fingerprint>`. Not a secret.
+    id: String,
+    bytes: Zeroizing<[u8; 32]>,
+}
+
+impl fmt::Debug for MacKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MacKey").field("id", &self.id).field("bytes", &"<redacted>").finish()
+    }
+}
+
+impl MacKey {
+    /// The key of the vault named `source`, from what `VaultAccount::derived_key` gave for
+    /// [`VAULT_LABEL`].
+    pub(crate) fn of_vault(source: &str, derived: Zeroizing<[u8; 32]>) -> Self {
+        Self { id: format!("vault:{source}"), bytes: derived }
+    }
+
+    /// The key of the key file with `fingerprint`, from its decrypted private key.
+    pub(crate) fn of_key_file(fingerprint: &str, private_key: &[u8]) -> Option<Self> {
+        let mut bytes = Zeroizing::new([0u8; 32]);
+        // A 32-byte output is far below the HKDF limit, so this cannot fail.
+        Hkdf::<Sha256>::new(None, private_key).expand(KEY_FILE_LABEL, bytes.as_mut_slice()).ok()?;
+        Some(Self { id: format!("key-file:{fingerprint}"), bytes })
+    }
+
+    fn is_vault(&self) -> bool {
+        self.id.starts_with("vault:")
+    }
+}
+
+/// A key file's source that hands the key it derives to the baseline each time the
+/// passphrase unlocks it.
+///
+/// The derived key is sent to another thread: the unlock runs inside the dialog of a
+/// signature, which holds the agent's prompt turn, and whatever the baseline then asks the
+/// user must not wait for it.
+pub(crate) struct KeyFileWatch {
+    inner: Box<dyn KeySource>,
+    fingerprint: String,
+    derived: mpsc::Sender<MacKey>,
+}
+
+impl KeyFileWatch {
+    pub(crate) fn new(
+        inner: Box<dyn KeySource>,
+        fingerprint: &str,
+        derived: mpsc::Sender<MacKey>,
+    ) -> Self {
+        Self { inner, fingerprint: fingerprint.to_owned(), derived }
+    }
+}
+
+impl KeySource for KeyFileWatch {
+    fn protection(&self) -> Protection {
+        self.inner.protection()
+    }
+
+    fn ready(&self) -> Option<SecretBytes> {
+        self.inner.ready()
+    }
+
+    fn is_ready(&self) -> bool {
+        self.inner.is_ready()
+    }
+
+    fn unlock(&self, secret: Option<&str>) -> Result<SecretBytes, UnlockError> {
+        let key = self.inner.unlock(secret)?;
+        if let Some(derived) = MacKey::of_key_file(&self.fingerprint, key.expose()) {
+            // Nobody is listening once the daemon stops, and nothing is lost then.
+            let _ = self.derived.send(derived);
+        }
+        Ok(key)
+    }
+
+    fn policy_now(&self) -> Option<KeyPolicy> {
+        self.inner.policy_now()
+    }
+
+    fn origins_named_locally(&self) -> Vec<OriginRule> {
+        self.inner.origins_named_locally()
+    }
+}
+
+/// The dialog of the daemon while it is not known whether the file's `agent.prompter` is
+/// the one the user approved.
+///
+/// A program of the user's that swaps the prompter in the file between two starts gets its
+/// own program asked to approve every signature, so until the baseline says the file's
+/// prompter is the approved one, the bundled dialog asks instead.
+pub(crate) struct ApprovedPrompter {
+    bundled: Box<dyn Approver>,
+    named: Box<dyn Approver>,
+    baseline: Arc<ConfigBaseline>,
+}
+
+impl ApprovedPrompter {
+    pub(crate) fn new(
+        bundled: Box<dyn Approver>,
+        named: Box<dyn Approver>,
+        baseline: Arc<ConfigBaseline>,
+    ) -> Self {
+        Self { bundled, named, baseline }
+    }
+
+    fn in_use(&self) -> &dyn Approver {
+        if self.baseline.prompter_trusted() { &*self.named } else { &*self.bundled }
+    }
+}
+
+impl Approver for ApprovedPrompter {
+    fn available(&self) -> Prompter {
+        self.in_use().available()
+    }
+
+    fn ask(
+        &self,
+        request: &proto::PromptRequest,
+        cancelled: &dyn Fn() -> bool,
+        respond: &mut dyn FnMut(proto::PromptResponse) -> proto::Verdict,
+    ) -> AskOutcome {
+        self.in_use().ask(request, cancelled, respond)
+    }
+
+    fn runs_quick_unlock(&self) -> bool {
+        self.in_use().runs_quick_unlock()
+    }
+}
+
+/// One key file as the baseline records it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ApprovedKey {
+    name: String,
+    fingerprint: String,
+    policy: ApprovedPolicy,
+}
+
+/// A key's policy, each value in the configuration's own syntax.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ApprovedPolicy {
+    gate: String,
+    retain: String,
+    max_retain: String,
+    relock_on: Vec<String>,
+    origins: Vec<String>,
+    gui_only: bool,
+    burst: bool,
+}
+
+impl ApprovedPolicy {
+    fn of(policy: &KeyPolicy) -> Self {
+        Self {
+            gate: policy.gate.to_string(),
+            retain: policy.retain.to_string(),
+            max_retain: policy.max_retain.to_string(),
+            relock_on: policy.relock_on.iter().map(ToString::to_string).collect(),
+            origins: policy.origins.iter().map(ToString::to_string).collect(),
+            gui_only: policy.prompt == PromptMode::GuiOnly,
+            burst: policy.burst,
+        }
+    }
+
+    fn to_policy(&self, key: &str) -> Result<KeyPolicy, String> {
+        PolicyText {
+            gate: &self.gate,
+            retain: &self.retain,
+            max_retain: &self.max_retain,
+            relock_on: &self.relock_on,
+            origins: &self.origins,
+            gui_only: self.gui_only,
+            burst: self.burst,
+        }
+        .parse(key)
+        .map_err(|errors| errors.iter().map(ToString::to_string).collect::<Vec<_>>().join("; "))
+    }
+}
+
+/// `[agent]`: the settings a reload compares, and the prompter.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ApprovedAgent {
+    burst: String,
+    /// `agent.prompter` as the file wrote it; `None` is the bundled dialog.
+    prompter: Option<String>,
+}
+
+/// `[vault]`, each setting at its default when the file had no section.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ApprovedVault {
+    cli_gate: String,
+    lock_after: String,
+    relock_on: Vec<String>,
+    clipboard_clear: String,
+    quick_unlock_max_age: String,
+    quick_unlock_after_restart: bool,
+}
+
+impl ApprovedVault {
+    fn of(settings: &VaultSettings) -> Self {
+        Self {
+            cli_gate: settings.cli_gate.to_string(),
+            lock_after: settings.lock_after.map_or_else(|| "never".to_owned(), format_duration),
+            relock_on: settings.relock_on.iter().map(ToString::to_string).collect(),
+            clipboard_clear: format_duration(settings.clipboard_clear),
+            quick_unlock_max_age: format_duration(settings.quick_unlock_max_age),
+            quick_unlock_after_restart: settings.quick_unlock_after_restart,
+        }
+    }
+
+    fn to_settings(&self) -> Result<VaultSettings, String> {
+        let duration = |setting: &str, text: &str| {
+            parse_duration(text).map_err(|message| format!("(vault.{setting}): {message}"))
+        };
+        let mut relock_on = BTreeSet::new();
+        for event in &self.relock_on {
+            relock_on.insert(
+                event
+                    .parse::<RelockEvent>()
+                    .map_err(|message| format!("(vault.relock_on): {message}"))?,
+            );
+        }
+        Ok(VaultSettings {
+            cli_gate: self
+                .cli_gate
+                .parse::<Gate>()
+                .map_err(|message| format!("(vault.cli_gate): {message}"))?,
+            lock_after: match self.lock_after.as_str() {
+                "never" => None,
+                text => Some(duration("lock_after", text)?),
+            },
+            relock_on,
+            clipboard_clear: duration("clipboard_clear", &self.clipboard_clear)?,
+            quick_unlock_max_age: duration("quick_unlock_max_age", &self.quick_unlock_max_age)?,
+            quick_unlock_after_restart: self.quick_unlock_after_restart,
+        })
+    }
+}
+
+/// The security-relevant configuration the user approved.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Approved {
+    keys: Vec<ApprovedKey>,
+    agent: ApprovedAgent,
+    vault: ApprovedVault,
+}
+
+impl Approved {
+    /// What `config` says, with the key files `entries` serve for it. Vault keys are left
+    /// out.
+    pub(crate) fn of(config: &Config, entries: &[KeyEntry]) -> Self {
+        let settings = SecuritySettings::of(config);
+        Self {
+            keys: entries
+                .iter()
+                .filter(|entry| entry.kind == proto::KeySource::File)
+                .map(|entry| ApprovedKey {
+                    name: entry.name.clone(),
+                    fingerprint: entry.public.fingerprint.clone(),
+                    policy: ApprovedPolicy::of(&entry.policy),
+                })
+                .collect(),
+            agent: ApprovedAgent {
+                burst: format_duration(settings.burst),
+                prompter: config.agent.prompter.clone(),
+            },
+            vault: ApprovedVault::of(&settings.vault),
+        }
+    }
+
+    /// The settings outside the keys.
+    fn settings(&self) -> Result<SecuritySettings, String> {
+        let burst = parse_duration(&self.agent.burst)
+            .map_err(|message| format!("(agent.burst): {message}"))?;
+        Ok(SecuritySettings { burst, vault: self.vault.to_settings()? })
+    }
+
+    /// Whether every policy in it parses.
+    fn is_readable(&self) -> Result<(), String> {
+        self.settings()?;
+        for key in &self.keys {
+            key.policy.to_policy(&key.name)?;
+        }
+        Ok(())
+    }
+
+    /// The name of the key with `fingerprint`, as it was when approved.
+    fn key_name(&self, fingerprint: &str) -> Option<&str> {
+        self.keys.iter().find(|key| key.fingerprint == fingerprint).map(|key| key.name.as_str())
+    }
+
+    /// Whether `config` and the key files `entries` serve for it ask for less than this
+    /// does: a setting or a policy that `stricter` would change.
+    fn is_loosened_by(&self, config: &Config, entries: &[KeyEntry]) -> bool {
+        let Ok(approved) = self.settings() else { return false };
+        let wanted = SecuritySettings::of(config);
+        if SecuritySettings::stricter(&approved, &wanted) != wanted {
+            return true;
+        }
+        entries.iter().filter(|entry| entry.kind == proto::KeySource::File).any(|entry| {
+            let held = self.policy_for(&entry.public.fingerprint, &entry.name);
+            stricter_policy(&held, &entry.policy) != entry.policy
+        })
+    }
+
+    /// The policy this holds the key with `fingerprint` to: what was approved for it, or
+    /// what an entry that sets nothing but its path gets, for a key it does not know.
+    fn policy_for(&self, fingerprint: &str, name: &str) -> KeyPolicy {
+        self.keys
+            .iter()
+            .find(|key| key.fingerprint == fingerprint)
+            .and_then(|key| key.policy.to_policy(name).ok())
+            .unwrap_or_else(default_file_key_policy)
+    }
+}
+
+/// What the file holds.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StoredFile {
+    version: u32,
+    /// The key the MAC was made with.
+    mac_key: String,
+    approved: Approved,
+    /// Hexadecimal.
+    mac: String,
+}
+
+/// A baseline as read, not yet authenticated.
+struct Stored {
+    mac_key: String,
+    approved: Approved,
+    mac: Vec<u8>,
+}
+
+/// Reads the text of a baseline file, which is not authenticated yet.
+fn parse(text: &str) -> Result<Stored, String> {
+    let file: StoredFile = serde_json::from_str(text)
+        .map_err(|error| format!("(baseline): expected a baseline file | received: {error}"))?;
+    if file.version != FORMAT_VERSION {
+        return Err(format!(
+            "(baseline version): expected {FORMAT_VERSION} | received: {}",
+            file.version
+        ));
+    }
+    let mac = from_hex(&file.mac).ok_or_else(|| {
+        format!("(baseline mac): expected hexadecimal digits | received: {:?}", file.mac)
+    })?;
+    file.approved.is_readable()?;
+    Ok(Stored { mac_key: file.mac_key, approved: file.approved, mac })
+}
+
+/// The MAC of `approved` under `key`, ready to be finished or checked against a stored one.
+/// `mac_key_id` is the name the file gives the key, which the MAC covers.
+fn mac_of(key: &MacKey, mac_key_id: &str, approved: &Approved) -> Result<HmacSha256, String> {
+    let content = serde_json::to_vec(approved).map_err(|error| error.to_string())?;
+    let mut mac = HmacSha256::new_from_slice(key.bytes.as_slice())
+        .map_err(|error| format!("(baseline mac key): {error}"))?;
+    mac.update(MAC_CONTEXT);
+    // Length first, so the id and the content cannot run into each other.
+    mac.update(&(mac_key_id.len() as u64).to_be_bytes());
+    mac.update(mac_key_id.as_bytes());
+    mac.update(&content);
+    Ok(mac)
+}
+
+/// The text of the file for `approved` signed with `key`.
+fn seal(key: &MacKey, approved: &Approved) -> Result<String, String> {
+    let mac = mac_of(key, &key.id, approved)?.finalize().into_bytes();
+    serde_json::to_string_pretty(&StoredFile {
+        version: FORMAT_VERSION,
+        mac_key: key.id.clone(),
+        approved: approved.clone(),
+        mac: to_hex(&mac),
+    })
+    .map_err(|error| error.to_string())
+}
+
+fn to_hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+fn from_hex(text: &str) -> Option<Vec<u8>> {
+    if !text.len().is_multiple_of(2) {
+        return None;
+    }
+    (0..text.len() / 2)
+        .map(|index| u8::from_str_radix(text.get(2 * index..2 * index + 2)?, 16).ok())
+        .collect()
+}
+
+/// Where the baseline is kept.
+pub(crate) trait BaselineFile: Send + Sync {
+    /// The text of the file; `None` when there is none.
+    fn read(&self) -> io::Result<Option<String>>;
+    /// Replaces the file with `text`, all of it or none of it.
+    fn replace(&self, text: &str) -> io::Result<()>;
+}
+
+/// The file on disk, replaced the way the configuration file is.
+pub(crate) struct SystemBaselineFile(ConfigFile);
+
+impl SystemBaselineFile {
+    pub(crate) fn at(path: &Path) -> Self {
+        Self(ConfigFile::new(path))
+    }
+}
+
+impl BaselineFile for SystemBaselineFile {
+    fn read(&self) -> io::Result<Option<String>> {
+        self.0.read()
+    }
+
+    fn replace(&self, text: &str) -> io::Result<()> {
+        self.0.replace(text)
+    }
+}
+
+/// How much of the configuration the baseline vouches for right now.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Standing {
+    /// No baseline: the configuration is served as the file says, and the first unlock
+    /// records it.
+    NoBaseline,
+    /// Nothing the agent serves could authenticate a baseline: no key file with a
+    /// passphrase and no vault. As `NoBaseline`, with that said.
+    NothingToVerifyWith,
+    /// A file is there and is not a baseline this build reads.
+    Unusable(String),
+    /// A baseline waits for the first unlock of the key it was signed with.
+    Waiting {
+        /// The key the baseline names.
+        key_id: String,
+        /// That key in words: `the vault`, or the name of the key file.
+        what: String,
+    },
+    /// The baseline does not match its MAC.
+    Tampered {
+        /// The key the baseline names.
+        key_id: String,
+    },
+    /// The baseline matched its MAC at an unlock of this run.
+    Verified,
+    /// What this run recorded, with nothing before it to verify.
+    Recorded,
+    /// What the user approved is not written yet: no key is held to sign it with.
+    Unrecorded,
+    /// The baseline matched, the file loosens what it holds, and the user refused to load
+    /// it. The configuration in force is the stricter one.
+    Refused(String),
+}
+
+/// What the baseline says to `chaveiro status`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Report {
+    /// Whether the configuration in force was checked against an authenticated baseline.
+    pub(crate) verified: bool,
+    /// Why it was or was not, in words.
+    pub(crate) detail: String,
+    /// What to show among the problems, for a baseline that is wrong or a file the user
+    /// has not approved.
+    pub(crate) problem: Option<KeyProblem>,
+}
+
+/// What offering a key to the baseline came to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Offer {
+    /// The key changed nothing about what is vouched for.
+    Nothing,
+    /// The key authenticated the baseline: the file is now to be compared with it.
+    Verified,
+    /// The key signed what the user approved, which was waiting for a key.
+    Recorded,
+    /// The key does not authenticate the baseline.
+    Tampered,
+}
+
+struct Inner {
+    /// What the configuration in force is held to: the baseline as read at start, then
+    /// what each load the user approved set.
+    floor: Option<Approved>,
+    /// The baseline as read, until it is judged.
+    stored: Option<Stored>,
+    standing: Standing,
+    /// The keys held, by id.
+    keys: BTreeMap<String, MacKey>,
+    /// The prompter the configuration was last approved with: `None` is the bundled one.
+    approved_prompter: Option<String>,
+    /// True while the file loosens what is in force and the user has not approved it.
+    held_back: bool,
+    /// True while what `floor` holds is not on disk, for lack of a key.
+    unwritten: bool,
+}
+
+/// The baseline of the configuration and what a restart does with it. See the module docs.
+pub(crate) struct ConfigBaseline {
+    file: Box<dyn BaselineFile>,
+    audit: Arc<dyn AuditSink>,
+    /// `agent.prompter` as the file wrote it at start: the one that is used once approved.
+    started_prompter: Option<String>,
+    inner: Mutex<Inner>,
+}
+
+impl fmt::Debug for ConfigBaseline {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ConfigBaseline").finish_non_exhaustive()
+    }
+}
+
+impl ConfigBaseline {
+    /// Reads the baseline for an agent that starts with `config`. `can_authenticate` is
+    /// false when nothing the agent serves could ever authenticate one.
+    pub(crate) fn start(
+        file: Box<dyn BaselineFile>,
+        audit: Arc<dyn AuditSink>,
+        config: &Config,
+        can_authenticate: bool,
+    ) -> Self {
+        let started_prompter = config.agent.prompter.clone();
+        let mut inner = Inner {
+            floor: None,
+            stored: None,
+            standing: Standing::NoBaseline,
+            keys: BTreeMap::new(),
+            approved_prompter: started_prompter.clone(),
+            held_back: false,
+            unwritten: false,
+        };
+        let read = file
+            .read()
+            .map_err(|error| {
+                format!("(baseline): expected a file the agent may read | received: {error}")
+            })
+            .and_then(|text| text.map(|text| parse(&text)).transpose());
+        match read {
+            _ if !can_authenticate => inner.standing = Standing::NothingToVerifyWith,
+            Ok(None) => {}
+            Ok(Some(stored)) => {
+                let what = match stored.mac_key.strip_prefix("key-file:") {
+                    Some(fingerprint) => stored.approved.key_name(fingerprint).map_or_else(
+                        || format!("the key file {fingerprint}"),
+                        |name| format!("the key {name}"),
+                    ),
+                    None => "the vault".to_owned(),
+                };
+                inner.standing = Standing::Waiting { key_id: stored.mac_key.clone(), what };
+                inner.floor = Some(stored.approved.clone());
+                // Not believed until the MAC matches: see the module docs.
+                inner.approved_prompter = None;
+                inner.stored = Some(stored);
+            }
+            Err(why) => {
+                audit.record(AuditEvent {
+                    purpose: Some(why.clone()),
+                    reason: Some("baseline-unreadable".to_owned()),
+                    subject: Some(AUDIT_SUBJECT.to_owned()),
+                    ..AuditEvent::new(AuditAction::Policy, AuditOutcome::Refused)
+                });
+                inner.standing = Standing::Unusable(why);
+            }
+        }
+        Self { file, audit, started_prompter, inner: Mutex::new(inner) }
+    }
+
+    fn inner(&self) -> MutexGuard<'_, Inner> {
+        self.inner.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// `config` with the stricter of its settings and the baseline's. Unchanged when there
+    /// is no baseline to hold it to.
+    pub(crate) fn hold_back_config(&self, config: Config) -> Config {
+        let inner = self.inner();
+        let Some(Ok(approved)) = inner.floor.as_ref().map(Approved::settings) else {
+            return config;
+        };
+        SecuritySettings::stricter(&approved, &SecuritySettings::of(&config)).applied_to(config)
+    }
+
+    /// Holds each key file of `entries` to the policy the baseline records for it, or, for
+    /// a key it does not know, to what an entry that sets nothing but its path gets.
+    pub(crate) fn hold_back_entries(&self, entries: &mut [KeyEntry]) {
+        let inner = self.inner();
+        let Some(floor) = &inner.floor else { return };
+        for entry in entries.iter_mut().filter(|entry| entry.kind == proto::KeySource::File) {
+            let approved = floor.policy_for(&entry.public.fingerprint, &entry.name);
+            entry.policy = stricter_policy(&approved, &entry.policy);
+        }
+    }
+
+    /// Whether `config` and its key files `entries` ask for less than the baseline holds.
+    /// Always false without one.
+    pub(crate) fn is_loosened_by(&self, config: &Config, entries: &[KeyEntry]) -> bool {
+        self.inner().floor.as_ref().is_some_and(|floor| floor.is_loosened_by(config, entries))
+    }
+
+    /// At start, with no baseline to hold the file to: takes what the file says as what is
+    /// in force, to be recorded at the first unlock. With a baseline, or one that cannot be
+    /// read or used, nothing changes: the user has not approved anything yet.
+    pub(crate) fn begin_unrecorded(&self, config: &Config, entries: &[KeyEntry]) {
+        let mut inner = self.inner();
+        if inner.standing == Standing::NoBaseline {
+            inner.floor = Some(Approved::of(config, entries));
+            inner.unwritten = true;
+        }
+    }
+
+    /// Takes `config` and the key files `entries` serve for it as what the user approved:
+    /// a reload that loosened nothing or that they allowed, or a policy edit. Written at
+    /// once when a key is held to sign it, else at the next unlock.
+    pub(crate) fn adopt(&self, config: &Config, entries: &[KeyEntry]) {
+        let mut inner = self.inner();
+        inner.approved_prompter.clone_from(&config.agent.prompter);
+        inner.floor = Some(Approved::of(config, entries));
+        inner.stored = None;
+        inner.held_back = false;
+        let written = self.write(&inner);
+        inner.unwritten = !written;
+        inner.standing = match (&inner.standing, written) {
+            (Standing::Verified | Standing::Refused(_), true) => Standing::Verified,
+            (_, true) => Standing::Recorded,
+            (Standing::NothingToVerifyWith, false) => Standing::NothingToVerifyWith,
+            (_, false) => Standing::Unrecorded,
+        };
+    }
+
+    /// Signs the floor with the key that signs and writes it. False when there is no key
+    /// or the write failed.
+    fn write(&self, inner: &Inner) -> bool {
+        let Some(approved) = &inner.floor else { return false };
+        // The vault's key when there is one, else the first key file by fingerprint.
+        let Some(key) =
+            inner.keys.values().find(|key| key.is_vault()).or_else(|| inner.keys.values().next())
+        else {
+            return false;
+        };
+        let written = seal(key, approved)
+            .and_then(|text| self.file.replace(&text).map_err(|error| error.to_string()));
+        if let Err(why) = &written {
+            diagnostics::warning(format_args!(
+                "configuration baseline not written: (baseline): expected the file written | \
+                 received: {why}"
+            ));
+        }
+        written.is_ok()
+    }
+
+    /// Takes a key an unlock produced. It authenticates the baseline when it is the one
+    /// the baseline names; it signs what the user approved while no key was held.
+    pub(crate) fn offer(&self, key: MacKey) -> Offer {
+        let mut inner = self.inner();
+        let id = key.id.clone();
+        inner.keys.insert(id.clone(), key);
+        if inner.unwritten {
+            let written = self.write(&inner);
+            inner.unwritten = !written;
+            if written {
+                inner.standing = match inner.standing {
+                    Standing::Verified | Standing::Refused(_) => Standing::Verified,
+                    _ => Standing::Recorded,
+                };
+                return Offer::Recorded;
+            }
+            return Offer::Nothing;
+        }
+        let Standing::Waiting { key_id, .. } = &inner.standing else {
+            return Offer::Nothing;
+        };
+        if *key_id != id {
+            return Offer::Nothing;
+        }
+        let (Some(stored), Some(key)) = (&inner.stored, inner.keys.get(&id)) else {
+            return Offer::Nothing;
+        };
+        let matches = mac_of(key, &stored.mac_key, &stored.approved)
+            .is_ok_and(|mac| mac.verify_slice(&stored.mac).is_ok());
+        if matches {
+            inner.approved_prompter =
+                inner.floor.as_ref().and_then(|floor| floor.agent.prompter.clone());
+            inner.stored = None;
+            inner.standing = Standing::Verified;
+            Offer::Verified
+        } else {
+            self.audit.record(AuditEvent {
+                purpose: Some(format!(
+                    "the baseline names {id} and its authentication code does not match"
+                )),
+                reason: Some("baseline-mac".to_owned()),
+                subject: Some(AUDIT_SUBJECT.to_owned()),
+                ..AuditEvent::new(AuditAction::Policy, AuditOutcome::Refused)
+            });
+            inner.stored = None;
+            inner.standing = Standing::Tampered { key_id: id };
+            Offer::Tampered
+        }
+    }
+
+    /// Notes that the file loosens what the baseline holds and the user did not approve
+    /// loading it: `summary` says why, for the status.
+    pub(crate) fn refused(&self, summary: String) {
+        let mut inner = self.inner();
+        if inner.standing == Standing::Verified {
+            inner.standing = Standing::Refused(summary);
+        }
+    }
+
+    /// Whether the file loosens what is served and has not been approved.
+    pub(crate) fn is_held_back(&self) -> bool {
+        self.inner().held_back
+    }
+
+    /// Sets whether the file loosens what is served. [`ConfigBaseline::adopt`] clears it.
+    pub(crate) fn set_held_back(&self, held_back: bool) {
+        self.inner().held_back = held_back;
+    }
+
+    /// The prompter the user last approved: what the file may name without being asked.
+    /// `None` is the bundled dialog.
+    pub(crate) fn approved_prompter(&self) -> Option<String> {
+        self.inner().approved_prompter.clone()
+    }
+
+    /// Whether the prompter the file named at start may be used: it is the approved one,
+    /// or the file named none.
+    pub(crate) fn prompter_trusted(&self) -> bool {
+        self.started_prompter.is_none() || self.inner().approved_prompter == self.started_prompter
+    }
+
+    /// What to say about the baseline in the status.
+    pub(crate) fn report(&self) -> Report {
+        let inner = self.inner();
+        let bundled_note = if self.started_prompter.is_some()
+            && inner.approved_prompter != self.started_prompter
+        {
+            "; the dialog is the bundled chaveiro-prompt until then"
+        } else {
+            ""
+        };
+        let problem = |detail: &str| {
+            Some(KeyProblem {
+                kind: ProblemKind::Configuration,
+                name: "configuration".to_owned(),
+                message: detail.to_owned(),
+            })
+        };
+        let (verified, detail, problem) = match &inner.standing {
+            Standing::NoBaseline => (
+                false,
+                "not verified: there is no baseline of the configuration yet; the first unlock \
+                 records one"
+                    .to_owned(),
+                None,
+            ),
+            Standing::NothingToVerifyWith => (
+                false,
+                "not verified: no key file with a passphrase and no vault to authenticate a \
+                 baseline with; the configuration is served as the file says"
+                    .to_owned(),
+                None,
+            ),
+            Standing::Unusable(why) => {
+                let detail = format!(
+                    "not verified: the baseline cannot be used, so the configuration is served \
+                     as the file says: {why}"
+                );
+                (false, detail.clone(), problem(&detail))
+            }
+            Standing::Waiting { what, .. } => (
+                false,
+                format!(
+                    "not verified: waiting for the first unlock of {what}; until then each key \
+                     is served with the stricter of the file and the baseline{bundled_note}"
+                ),
+                None,
+            ),
+            Standing::Tampered { key_id } => {
+                let detail = format!(
+                    "not verified: the baseline does not match its authentication code ({key_id}), \
+                     so it or the key was changed; the stricter of the file and the baseline is \
+                     served until `chaveiro reload` loads what you approve{bundled_note}"
+                );
+                (false, detail.clone(), problem(&detail))
+            }
+            Standing::Verified => {
+                (true, "verified against the baseline at an unlock".to_owned(), None)
+            }
+            Standing::Recorded => (
+                false,
+                "not verified: the baseline was recorded in this run and checks the next start"
+                    .to_owned(),
+                None,
+            ),
+            Standing::Unrecorded => (
+                false,
+                "not verified: what you approved is recorded at the next unlock".to_owned(),
+                None,
+            ),
+            Standing::Refused(summary) => {
+                let detail = format!(
+                    "verified, but the file loosens what you approved ({summary}) and it was not \
+                     loaded, so the stricter configuration is served; `chaveiro reload` asks \
+                     again{bundled_note}"
+                );
+                (true, detail.clone(), problem(&detail))
+            }
+        };
+        Report { verified, detail, problem }
+    }
+}
+
+#[cfg(test)]
+mod tests;

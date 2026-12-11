@@ -419,6 +419,9 @@ fn helpers_readable_by_the_user(guards: &[Arc<HelperGuard>]) -> Option<bool> {
 fn status(state: &DaemonState) -> DaemonStatus {
     let keys = state.agent.statuses();
     let paths = &state.options.paths;
+    let baseline = state.baseline.report();
+    let mut key_problems = state.problems();
+    key_problems.extend(baseline.problem);
     DaemonStatus {
         version: env!("CARGO_PKG_VERSION").to_owned(),
         pid: std::process::id(),
@@ -438,7 +441,11 @@ fn status(state: &DaemonState) -> DaemonStatus {
         helpers_readable: helpers_readable_by_the_user(&state.helper_guards),
         vault: state.vault.as_ref().map(|vault| commands::status_of(state, vault)),
         credential_store: state.vault.as_ref().and_then(|vault| vault.credential_store.clone()),
-        problems: problems(&state.problems(), hardening::problems())
+        configuration: Some(chaveiro_proto::ConfigurationStatus {
+            verified: baseline.verified,
+            detail: baseline.detail,
+        }),
+        problems: problems(&key_problems, hardening::problems())
             .into_iter()
             .chain(certificate_problems(&keys))
             .chain(state.helper_guards.iter().filter_map(|guard| guard.problem()))
@@ -1479,7 +1486,8 @@ mod tests {
     #[test]
     fn reload_reports_a_prompter_change_that_needs_a_restart() {
         let sandbox = Sandbox::new("control-prompter", &config_with_key("work"));
-        let _daemon = Daemon::start(&sandbox.options).unwrap();
+        // A prompter nobody approved is asked about first, in the dialog that is running.
+        let _daemon = Daemon::start_with(&sandbox.options, scripted("approve")).unwrap();
         sandbox.write_config("[agent]\nprompter = \"~/another-prompter\"\n");
         let Response::Reloaded { keys, problems } =
             sandbox.control().call(&Request::Reload).unwrap()

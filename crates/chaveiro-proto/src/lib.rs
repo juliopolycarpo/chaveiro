@@ -740,6 +740,10 @@ pub struct DaemonStatus {
     /// has no vault, and from a daemon older than the field.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub credential_store: Option<String>,
+    /// Whether the configuration in force was checked against the baseline of what the user
+    /// approved. Absent from a daemon older than the field, which keeps no baseline.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub configuration: Option<ConfigurationStatus>,
     /// What does not work: keys of the configuration that are not served, hardening
     /// measures that did not apply, secrets that could not be kept out of swap.
     pub problems: Vec<Problem>,
@@ -749,6 +753,19 @@ pub struct DaemonStatus {
     /// [`ErrorCode::UnknownRequest`] as "not supported".
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub capabilities: Option<Vec<String>>,
+}
+
+/// Where the configuration in force stands against the baseline of what the user last
+/// approved. A restart loads the file, and only the baseline tells a file the user approved
+/// from one a program of theirs wrote while the daemon was down.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConfigurationStatus {
+    /// True when the baseline was authenticated at an unlock since the daemon started, and
+    /// the configuration in force is what it allows or what the user approved on top of it.
+    pub verified: bool,
+    /// Why, in words: what the daemon is waiting for, what it serves meanwhile, or what
+    /// was wrong with the baseline.
+    pub detail: String,
 }
 
 /// What a daemon can do besides answering a request, by the name
@@ -1991,6 +2008,10 @@ pub enum ProblemKind {
     /// A program the daemon starts, the dialog or the window, that it will not start: it
     /// changed since the daemon started. The subject is the program's file name.
     Helper,
+    /// The baseline the daemon holds the configuration to cannot be trusted or cannot be
+    /// read, or the file loosens it and the user has not approved that. The subject is
+    /// `configuration`.
+    Configuration,
     /// A kind from a newer daemon that this build does not know.
     #[serde(other)]
     Other,
@@ -4434,6 +4455,10 @@ mod tests {
             helpers_readable: Some(true),
             vault: Some(sample_vault()),
             credential_store: Some("Secret Service, collection \"Login\"".into()),
+            configuration: Some(ConfigurationStatus {
+                verified: true,
+                detail: "verified against the baseline at the first unlock".into(),
+            }),
             problems: vec![Problem {
                 kind: Some(ProblemKind::Key),
                 subject: "old".into(),
@@ -4441,6 +4466,24 @@ mod tests {
             }],
             capabilities: Some(capabilities()),
         }
+    }
+
+    #[test]
+    fn the_configuration_standing_is_read_back_and_an_old_daemon_says_nothing() {
+        let line = serde_json::to_string(&sample_status()).unwrap();
+        assert!(
+            line.contains(r#""configuration":{"verified":true,"detail":"verified against"#),
+            "(status json): expected the configuration standing | received: {line}"
+        );
+        let without =
+            serde_json::to_string(&DaemonStatus { configuration: None, ..sample_status() })
+                .unwrap();
+        assert!(
+            !without.contains("configuration"),
+            "(status json): expected no configuration field for None | received: {without}"
+        );
+        let read: DaemonStatus = serde_json::from_str(&without).unwrap();
+        assert_eq!(read.configuration, None);
     }
 
     #[test]
@@ -4452,6 +4495,7 @@ mod tests {
             (ProblemKind::Certificate, "certificate"),
             (ProblemKind::Hardening, "hardening"),
             (ProblemKind::Helper, "helper"),
+            (ProblemKind::Configuration, "configuration"),
         ];
         for (kind, word) in kinds {
             let problem = Problem { kind: Some(kind), subject: "s".into(), message: "m".into() };

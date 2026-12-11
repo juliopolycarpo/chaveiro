@@ -407,6 +407,13 @@ impl Paths {
     pub fn audit_log(&self) -> PathBuf {
         self.state_dir.join("audit.jsonl")
     }
+
+    /// The baseline of the configuration: what the user last approved, authenticated by a
+    /// key the agent holds only while a vault or a key file is unlocked.
+    #[must_use]
+    pub fn config_baseline(&self) -> PathBuf {
+        self.state_dir.join("config-baseline.json")
+    }
 }
 
 /// Whether `path` is absolute on `system`, whatever system this code runs on.
@@ -463,6 +470,10 @@ mod tests {
         assert_eq!(paths.state_dir, Path::new("/home/ana/.local/state/chaveiro"));
         assert_eq!(paths.config_file(), Path::new("/home/ana/.config/chaveiro/config.toml"));
         assert_eq!(paths.audit_log(), Path::new("/home/ana/.local/state/chaveiro/audit.jsonl"));
+        assert_eq!(
+            paths.config_baseline(),
+            Path::new("/home/ana/.local/state/chaveiro/config-baseline.json")
+        );
         // Without a session runtime directory the sockets go to a per-user directory.
         assert_eq!(paths.agent, Endpoint::UnixSocket("/tmp/chaveiro-1000/agent.sock".into()));
         assert_eq!(paths.control, Endpoint::UnixSocket("/tmp/chaveiro-1000/control.sock".into()));

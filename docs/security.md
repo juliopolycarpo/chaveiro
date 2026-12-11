@@ -661,14 +661,70 @@ anything:
 - Every reload that loosens is recorded once as `policy`, naming the keys (and `settings`),
   with its changes, how it was approved or why not.
 
+A file with a prompter nobody approved (`[agent].prompter` names a program other than the
+bundled dialog and other than the one last approved) is asked about the same way, as a
+loosening: the program answers every question the agent puts, so naming one is what a
+program of yours would write to approve its own requests. It takes effect at the next
+start only; approving it is what lets that start use it.
+
+### Restarting
+
+A restart has no running configuration to compare the file with, so the agent keeps one: a
+baseline of what you last approved, in `config-baseline.json` in the state directory. It
+holds, for each key file served, its name, fingerprint and policy; the `[agent].burst` and
+`[vault]` settings a reload compares; and `[agent].prompter`. It is written whenever the
+agent loads something you approved: a reload that loosened nothing or that you allowed, a
+policy edit from the window, and the first unlock of a start that found no baseline.
+
+A program running as you can write that file too, so it carries an HMAC-SHA256 over its
+content. The key is derived (HKDF-SHA256, with a label of its own) from a secret such a
+program cannot read for itself: the user key of the vault account while the vault is
+unlocked, or else the decrypted private key of a key file that has a passphrase, when its
+passphrase unlocks it. The derived key stays in the agent's memory for the run, so it can
+sign after the vault locks. It is never written, logged or sent. When more than one is
+held, the vault's signs; among key files the one whose fingerprint sorts first does. The
+baseline names which, so a start knows which unlock checks it. A KeePass database opened by
+a key file alone has no such secret and gives no key.
+
+What a start does:
+
+- Until an unlock yields the key the baseline names, each key is served with the stricter of
+  the file and the baseline, setting by setting (the gate that asks more, the shorter
+  retention, the union of `relock_on`, the origins both allow, the shorter burst and
+  `[vault]` times); a key the baseline does not know gets what an entry that sets only its
+  path gets. A file that only tightens is served as written.
+- A `[agent].prompter` that the baseline does not name is not used: the bundled dialog asks
+  until the baseline is verified and names it. Before that the baseline cannot be checked,
+  so what it says about the prompter is not believed.
+- At that unlock the agent checks the HMAC. If it holds and the file loosens something, the
+  reload dialog opens with the proofs a reload takes: approved, the file is loaded and
+  becomes the baseline; refused, the stricter set stays in force and `chaveiro status` says
+  the file was not loaded. A policy edit from the window is refused meanwhile, because it
+  would write and load the file as it stands.
+- If the HMAC fails, the baseline is treated as unverifiable: `chaveiro status` lists a
+  `configuration` problem, the audit log gets a `policy` entry with the reason
+  `baseline-mac`, and the stricter set stays until you reload what you approve.
+- With no baseline (a first run, or a deleted one), or when nothing could ever check one
+  (no key file with a passphrase and no vault), the file is served as written, as before,
+  and `chaveiro status` says the configuration is not verified and why. A baseline that
+  cannot be read is reported the same way and is not replaced until you approve something.
+
 What this still does not stop:
 
-- A restart loads the file with nothing to compare against. The agent keeps no record of
-  what it last approved anywhere a program running as you could not rewrite, so a looser
-  file written while the agent is stopped, or followed by a restart (`chaveiro stop`, a
-  logout, a crash), is loaded unasked.
+- A program running as you that deletes or garbles the baseline, and loosens the file, then
+  restarts the agent, gets the file loaded: with no usable baseline there is nothing to hold
+  it to. It shows in `chaveiro status` (not verified, and why), and a garbled baseline is
+  also a problem there, but nothing asks.
+- A first run, and a start where no key file has a passphrase and there is no vault, trust
+  the file as it stands: there is nothing to hold it to.
+- Until the first unlock the baseline cannot be authenticated, so it is believed only for
+  what cannot harm: it can make the agent stricter, never looser. A forged baseline that
+  names the attacker's prompter does not get it used.
+- The derived key sits in the agent's memory, with the keys the agent already holds there;
+  hardening protects both alike.
 - A vault key the agent did not serve before is not compared: its policy is bounded by
-  its vault item, which the file cannot loosen.
+  its vault item, which the file cannot loosen. A `tighten` that a vault key's entry in the
+  file drops is not in the baseline either.
 - `[agent].prompt_timeout` and `[window]` are not compared. A longer timeout keeps a dialog
   open longer but approves nothing; the window's tray settings decide no request.
 - A change to a key file on disk, such as a key with a passphrase replaced by one without,

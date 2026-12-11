@@ -1,0 +1,45 @@
+# Fuzz targets for the reader, run with cargo-fuzz on a nightly toolchain:
+#
+#     cargo +nightly fuzz run header -- -max_total_time=60
+#
+# from crates/chaveiro-kdbx. The fixtures make a good first corpus:
+#
+#     cargo +nightly fuzz run header fuzz/corpus/header tests/fixtures
+[package]
+name = "chaveiro-kdbx-fuzz"
+version = "0.0.0"
+edition = "2024"
+publish = false
+license = "GPL-3.0-or-later"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+chaveiro-kdbx = { path = ".." }
+libfuzzer-sys = "0.4"
+
+# A workspace of its own: the targets need a nightly compiler and a sanitizer, which the
+# application's workspace does not.
+[workspace]
+
+[[bin]]
+name = "header"
+path = "fuzz_targets/header.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "key_file"
+path = "fuzz_targets/key_file.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "keeagent_settings"
+path = "fuzz_targets/keeagent_settings.rs"
+test = false
+doc = false
+bench = false

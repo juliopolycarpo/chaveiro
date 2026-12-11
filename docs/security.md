@@ -690,9 +690,9 @@ When the vault is a KeePass database file, the above holds with these difference
 - The agent opens the file for reading and has no code that writes one. Every write
   request is refused before a dialog, by the daemon and again by the clients.
 - The file is parsed by chaveiro's own reader, which does no I/O, bounds every length it
-  reads (128 MiB for the file) and is tested against mutated files. In a KDBX 4 file
-  nothing past the header is parsed before the header's HMAC verifies, which needs the
-  right key.
+  reads (128 MiB for the file), and is tested against mutated files and fuzzed
+  (`crates/chaveiro-kdbx/fuzz`). In a KDBX 4 file nothing past the header is parsed
+  before the header's HMAC verifies, which needs the right key.
 - The key derivation settings come from the header, which the attacker who can write the
   file controls. They are checked before any derivation: settings beyond the maximum are
   refused, so a planted file cannot make the agent allocate gigabytes; settings below

@@ -37,7 +37,7 @@ use crate::keys::{
     KeyProblem, LoadedKeys, forwarded_host_candidates, in_configured_order, known_hosts_paths,
     load_file_keys,
 };
-use crate::prompter::ProcessApprover;
+use crate::prompter::{DisplayFinder, ProcessApprover};
 use crate::server::serve;
 use crate::vault::client::{ClientAccount, CredentialTokenStore};
 use crate::vault::keepass::{KeePassAccount, KeePassLocation};
@@ -478,11 +478,16 @@ pub struct Replacements {
     /// Where each audit entry is copied to, out of reach of the user's programs. None by
     /// default, so that nothing but the agent program itself writes to the system's log.
     pub system_log: Option<Box<dyn SystemLog>>,
+    /// Finds the user's display for the prompter program, instead of looking for the
+    /// session of this system. Without a display the dialog cannot open, and a request
+    /// that needs one is refused before the program is started.
+    pub display_finder: Option<DisplayFinder>,
 }
 
 impl fmt::Debug for Replacements {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Replacements")
+            .field("display_finder", &self.display_finder.is_some())
             .field("approver", &self.approver.is_some())
             .field("vault_account", &self.vault_account.is_some())
             .field("window_launcher", &self.window_launcher.is_some())
@@ -913,6 +918,7 @@ impl Daemon {
             window_launcher,
             quick_unlock_system,
             system_log,
+            display_finder,
         } = replacements;
         let (config, config_text) = read_configuration(&options.config_file)?;
 
@@ -950,7 +956,11 @@ impl Daemon {
             );
             let guard = Arc::new(if bundled { guard.hardening_itself() } else { guard });
             helper_guards.push(Arc::clone(&guard));
-            let approver = ProcessApprover::new(prompter.clone()).guarded(guard);
+            let approver = match display_finder {
+                Some(find_display) => ProcessApprover::with_display(prompter.clone(), find_display),
+                None => ProcessApprover::new(prompter.clone()),
+            }
+            .guarded(guard);
             Box::new(if bundled { approver.bundled() } else { approver })
         });
         let mut window_guard = None;
@@ -1346,6 +1356,7 @@ pub(crate) mod tests {
             window_launcher: None,
             quick_unlock_system: None,
             system_log: None,
+            display_finder: None,
         };
         Daemon::start_replacing(&sandbox.options, replacements).unwrap()
     }
@@ -1538,6 +1549,7 @@ pub(crate) mod tests {
             window_launcher,
             quick_unlock_system: None,
             system_log: None,
+            display_finder: None,
         };
         Daemon::start_replacing(&sandbox.options, replacements).unwrap()
     }
@@ -1815,6 +1827,7 @@ pub(crate) mod tests {
             window_launcher: None,
             quick_unlock_system: None,
             system_log: None,
+            display_finder: None,
         };
         let daemon = Daemon::start_replacing(&sandbox.options, replacements).unwrap();
         let vault = daemon.state.vault.as_ref().unwrap();
@@ -1893,6 +1906,7 @@ pub(crate) mod tests {
             window_launcher: None,
             quick_unlock_system: None,
             system_log: None,
+            display_finder: None,
         };
         let _daemon = Daemon::start_replacing(&sandbox.options, replacements).unwrap();
         let mut control = sandbox.control();

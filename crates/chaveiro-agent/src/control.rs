@@ -869,7 +869,16 @@ mod tests {
             prompter.display().to_string().replace('\\', "/")
         );
         fs::write(&sandbox.options.config_file, config).unwrap();
-        let _daemon = Daemon::start(&sandbox.options).unwrap();
+        // A display is named, as the session of a developer machine gives one: a runner
+        // without a display would refuse the signature as `no-prompter`, before the dialog
+        // program is looked at, and the test is about what is looked at.
+        let replacements = crate::daemon::Replacements {
+            display_finder: Some(Box::new(|| {
+                chaveiro_platform::display::DisplayEnvironment::Inherited
+            })),
+            ..Default::default()
+        };
+        let _daemon = Daemon::start_replacing(&sandbox.options, replacements).unwrap();
         let helper_problems = || {
             let Response::Status(status) = sandbox.control().call(&Request::Status).unwrap() else {
                 panic!("expected a status");

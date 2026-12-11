@@ -17,6 +17,8 @@
 //!   with the `fixtures` feature, which the tests turn on.
 //! - [`worker`]: polling and running requests off the window's thread.
 //! - [`model`]: the window's state and what each event, click and key does to it.
+//! - [`offers`]: what the vault's source can do, from its status, so that the window offers
+//!   nothing the source lacks.
 //! - [`minimized`]: whether the window is minimized, from what the windowing system sent.
 //! - [`view`]: what the window shows, as plain data.
 //! - [`catalog`]: the item list and the search over it.
@@ -44,6 +46,7 @@ pub mod key_creator;
 pub mod login_editor;
 pub mod minimized;
 pub mod model;
+pub mod offers;
 pub mod policy_editor;
 pub mod rows;
 pub mod tray;

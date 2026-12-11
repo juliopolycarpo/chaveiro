@@ -7,7 +7,9 @@
 //! each change with the events the daemon sends. Nothing is written back. The
 //! directories under `fixtures/` in this crate are the scenarios: a vault of some forty
 //! items, a locked and a logged-out one, a failing sync, an absent agent, and five
-//! thousand items for performance.
+//! thousand items for performance. The `keepass` scenarios are a read-only database file:
+//! the daemon refuses its login, logout, sync, quick unlock and every write with
+//! `not-allowed`, as the agent does for a source that lacks them.
 //!
 //! A scenario directory holds `fixture.json` ([`Scenario`]) and any of these files; a
 //! file it lacks is read from the directory its `base` names:
@@ -2493,6 +2495,60 @@ impl Daemon for FixtureDaemon {
 }
 
 impl FixtureDaemon {
+    /// The refusal the daemon gives a request its vault's source cannot do, in the words and
+    /// with the reasons of the agent's own: `unsupported-by-vault` for a login, a logout, a
+    /// sync and quick unlock, `read-only-vault` for a write, whatever the state of the vault.
+    /// `None` for a request the source takes. The window offers none of these for such a
+    /// source, so a scenario that reaches one has found a control that should be absent.
+    fn refused_by_source(&self, request: &Request) -> Option<DaemonError> {
+        let vault = self.state().status.vault.clone()?;
+        let refused = |reason: &str, needed: &str, doing: &str| {
+            Some(refusal_for(
+                ErrorCode::NotAllowed,
+                reason,
+                format!(
+                    "(vault {}): expected {needed} to {doing} | received: {}",
+                    vault.server, vault.kind
+                ),
+            ))
+        };
+        let on_a_server = "a vault with an account on a server";
+        match request {
+            Request::VaultLogin { .. } | Request::VaultLoginApiKey { .. }
+                if !vault.supports.login =>
+            {
+                refused("unsupported-by-vault", on_a_server, "log in")
+            }
+            Request::VaultLogout if !vault.supports.login => {
+                refused("unsupported-by-vault", on_a_server, "log out")
+            }
+            Request::VaultSync if !vault.supports.sync => {
+                refused("unsupported-by-vault", "a vault with a newer copy elsewhere", "sync")
+            }
+            Request::VaultQuickUnlockEnable if !vault.supports.quick_unlock => refused(
+                "unsupported-by-vault",
+                "a vault that seals its key under a system credential",
+                "turn quick unlock on",
+            ),
+            Request::VaultCreateLogin { .. }
+            | Request::VaultEditLogin { .. }
+            | Request::VaultTrash { .. }
+            | Request::VaultCreateSshKey { .. }
+            | Request::VaultCreateNote { .. }
+            | Request::VaultEditNote { .. }
+            | Request::VaultCreateCard { .. }
+            | Request::VaultEditCard { .. }
+            | Request::VaultCreateIdentity { .. }
+            | Request::VaultEditIdentity { .. }
+            | Request::VaultRestore { .. }
+                if !vault.supports.write =>
+            {
+                refused("read-only-vault", "a vault chaveiro changes", "write to it")
+            }
+            _ => None,
+        }
+    }
+
     /// The answer to `request`; a write's dialog ends early once `withdrawal` says so.
     fn answer(
         &self,
@@ -2500,6 +2556,9 @@ impl FixtureDaemon {
         withdrawal: Option<&Withdrawal>,
     ) -> Result<Response, DaemonError> {
         self.require_agent()?;
+        if let Some(refused) = self.refused_by_source(request) {
+            return Err(refused);
+        }
         match request {
             Request::Status => Ok(self.status()),
             Request::SshKeys => {
@@ -3479,6 +3538,67 @@ mod tests {
             Err(DaemonError::Refused(refusal)) => refusal,
             other => panic!("(write): expected a refusal | received: {other:?}"),
         }
+    }
+
+    #[test]
+    fn a_database_refuses_what_its_source_cannot_do_in_the_agents_words() {
+        let daemon = open("keepass");
+        let expect = |request: Request, reason: &str, message: &str| {
+            let refusal = refusal_of(daemon.call(&request));
+            assert_eq!(
+                (refusal.code, refusal.reason.as_deref(), refusal.message.as_str()),
+                (ErrorCode::NotAllowed, Some(reason), message),
+                "({})",
+                request.name()
+            );
+        };
+        let kind = "received: a KeePass database file";
+        let login = "a vault with an account on a server";
+        expect(
+            Request::VaultLogin { email: None, accept_kdf_change: false },
+            "unsupported-by-vault",
+            &format!("(vault ~/work.kdbx): expected {login} to log in | {kind}"),
+        );
+        expect(
+            Request::VaultLogout,
+            "unsupported-by-vault",
+            &format!("(vault ~/work.kdbx): expected {login} to log out | {kind}"),
+        );
+        expect(
+            Request::VaultSync,
+            "unsupported-by-vault",
+            &format!(
+                "(vault ~/work.kdbx): expected a vault with a newer copy elsewhere to sync | {kind}"
+            ),
+        );
+        expect(
+            Request::VaultQuickUnlockEnable,
+            "unsupported-by-vault",
+            &format!(
+                "(vault ~/work.kdbx): expected a vault that seals its key under a system \
+                 credential to turn quick unlock on | {kind}"
+            ),
+        );
+        expect(
+            Request::VaultTrash { item: "Intranet".into() },
+            "read-only-vault",
+            &format!(
+                "(vault ~/work.kdbx): expected a vault chaveiro changes to write to it | {kind}"
+            ),
+        );
+        // What a read-only source does take.
+        assert!(
+            daemon.call(&Request::VaultItems { search: None, prompt: false }).is_ok(),
+            "(vault-items): expected the listing of a database"
+        );
+        // An account has no such refusal.
+        assert!(
+            !matches!(
+                open("vault").call(&Request::VaultSync),
+                Err(DaemonError::Refused(ref refusal)) if refusal.code == ErrorCode::NotAllowed
+            ),
+            "(sync of an account): expected no refusal for the source"
+        );
     }
 
     #[test]

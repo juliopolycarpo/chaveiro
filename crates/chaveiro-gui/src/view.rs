@@ -88,6 +88,9 @@ pub enum VaultScreen {
     NoVault,
     /// No account on the device.
     LoggedOut,
+    /// A source without an account that cannot be opened, such as a database file that is
+    /// missing: nobody can log in to fix it, so the screen only says why.
+    Unavailable,
     /// Locked.
     Locked,
     /// Unlocked, the items on their way.
@@ -179,8 +182,13 @@ pub struct VaultView {
     pub explanation: String,
     /// The account, when the device holds one.
     pub account: String,
-    /// The server.
+    /// The server, or the path of the database file.
     pub server: String,
+    /// The source in full, for the locked and unavailable screens: "ana@example.com · server"
+    /// or "KeePass database ~/work.kdbx".
+    pub source: String,
+    /// The source has a copy elsewhere to sync: the Sync button is shown.
+    pub sync_offered: bool,
     /// Whether the login screen asks for the email.
     pub ask_email: bool,
     /// The vault action in flight.
@@ -245,6 +253,10 @@ pub struct QuickUnlockView {
 /// The buttons that write to the vault, and why one is off.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct WritesView {
+    /// The vault's source takes writes at all. A source that does not, such as a KeePass
+    /// database, gets no New menu, no Edit, no Trash and no Restore: they are absent, not
+    /// disabled with a reason.
+    pub offered: bool,
     /// "New login" may open the form.
     pub can_create: bool,
     /// The New menu may open the form of each [`crate::item_editor::ItemKind::ALL`], in
@@ -307,7 +319,10 @@ pub struct KeysView {
     pub editor: Option<(usize, crate::policy_editor::PolicyEditorView)>,
     /// The form of a new key, open above the list.
     pub creator: Option<crate::key_creator::KeyCreatorView>,
-    /// "New key" is offered.
+    /// The source takes new keys at all: "New key" is shown, and the empty list and the
+    /// footer hint name it. A source that does not, gets none of them.
+    pub create_offered: bool,
+    /// "New key" may be used now.
     pub can_create: bool,
     /// Why "New key" is off; empty when it is on.
     pub create_blocked: String,

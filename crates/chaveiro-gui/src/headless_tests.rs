@@ -264,6 +264,34 @@ fn old_agent_walk() -> Vec<Step> {
         .collect()
 }
 
+/// Every screen of an unlocked KeePass database: the list, an item, the keys and the log.
+/// The forms, the trash and the new key form are absent, so the walk has none.
+fn keepass_walk() -> Vec<Step> {
+    vec![
+        step("database list", nothing, |app| {
+            app.get_screen() == ui::Screen::Unlocked && app.get_item_count() > 0
+        }),
+        step(
+            "database detail",
+            |actions, app| actions.invoke_select_row(first_login(app)),
+            |app| app.get_has_detail(),
+        ),
+        step(
+            "ssh keys",
+            |actions, _| actions.invoke_show_section(ui::Section::Keys),
+            |app| app.get_section() == ui::Section::Keys && app.get_keys().row_count() == 2,
+        ),
+        step(
+            "activity",
+            |actions, _| actions.invoke_show_section(ui::Section::Activity),
+            |app| {
+                app.get_section() == ui::Section::Activity
+                    && app.get_activity_screen() != ui::ActivityScreen::Loading
+            },
+        ),
+    ]
+}
+
 /// The sections of a vault that is not open: its own screen, then the keys and the log.
 fn closed_walk(screen: &'static str, landing: fn(&App<'_>) -> bool) -> Vec<Step> {
     vec![
@@ -297,6 +325,13 @@ fn walk_for(name: &str) -> Option<Vec<Step>> {
             Some(closed_walk("logged out", |app| app.get_screen() == ui::Screen::LoggedOut))
         }
         "no-vault" => Some(closed_walk("no vault", |app| app.get_screen() == ui::Screen::NoVault)),
+        "keepass" => Some(keepass_walk()),
+        "keepass-locked" => {
+            Some(closed_walk("database locked", |app| app.get_screen() == ui::Screen::Locked))
+        }
+        "keepass-missing" => Some(closed_walk("database unavailable", |app| {
+            app.get_screen() == ui::Screen::Unavailable
+        })),
         // Locked with quick unlock on: the toggle under Unlock turns it off.
         "quick-unlock" => Some(closed_walk("locked, quick unlock on", |app| {
             app.get_screen() == ui::Screen::Locked
@@ -1333,9 +1368,19 @@ struct RecordingDaemon {
 
 impl RecordingDaemon {
     fn over_the_vault_fixture(latency: Duration) -> Arc<Self> {
-        let directory = Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures/vault");
+        Self::over_fixture("vault", |_| {}, latency)
+    }
+
+    /// Over the fixture `name`, as `adjust` changes its scenario.
+    fn over_fixture(
+        name: &str,
+        adjust: impl FnOnce(&mut chaveiro_gui::fixture::Scenario),
+        latency: Duration,
+    ) -> Arc<Self> {
+        let directory = Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures").join(name);
         Arc::new(Self {
-            inner: FixtureDaemon::open(&directory).unwrap_or_else(|error| panic!("{error}")),
+            inner: FixtureDaemon::with_scenario(&directory, adjust)
+                .unwrap_or_else(|error| panic!("{error}")),
             started: Instant::now(),
             latency,
             calls: std::sync::Mutex::default(),
@@ -1580,4 +1625,222 @@ fn the_quick_unlock_hint_shows_on_hover_whether_the_toggle_is_labelled_or_not() 
             .dispatch_event(slint::platform::WindowEvent::PointerMoved { position: away });
         render();
     }
+}
+
+/// What a KeePass database cannot do, as the requests that would ask for it.
+const DATABASE_REFUSES: [&str; 14] = [
+    "vault-login",
+    "vault-login-api-key",
+    "vault-logout",
+    "vault-sync",
+    "vault-quick-unlock-enable",
+    "vault-create-login",
+    "vault-edit-login",
+    "vault-trash",
+    "vault-restore",
+    "vault-create-note",
+    "vault-create-ssh-key",
+    "vault-trashed",
+    "vault-edit-note",
+    "vault-generate-password",
+];
+
+/// The window over the `keepass` fixture behind a recorder, its gate off so a secret comes
+/// without the fixture's dialog.
+fn database_window<'display>(
+    display: &'display HeadlessDisplay,
+    name: &str,
+) -> (FixtureWindow<'display>, Arc<RecordingDaemon>) {
+    let daemon = RecordingDaemon::over_fixture(
+        name,
+        |scenario| {
+            scenario.gate = Some("none".into());
+            scenario.dialog_ms = 0;
+        },
+        Duration::ZERO,
+    );
+    let window =
+        FixtureWindow::open_over(display, name.to_owned(), Arc::clone(&daemon) as Arc<dyn Daemon>)
+            .unwrap_or_else(|error| panic!("{error}"));
+    (window, daemon)
+}
+
+/// An unlocked database shows no way to write, sync, log in or turn quick unlock on, and
+/// what the window's controls and keys would call for them reaches the daemon as nothing.
+/// What it does offer works: a field is revealed, and the two keys are listed.
+#[test]
+fn an_unlocked_database_offers_no_write_sync_or_login_and_asks_the_daemon_for_none() {
+    let display = HeadlessDisplay::install().unwrap_or_else(|error| panic!("{error}"));
+    let (window, daemon) = database_window(&display, "keepass");
+    window
+        .settle("database list", |app| {
+            app.get_screen() == ui::Screen::Unlocked && app.get_item_count() == 5
+        })
+        .unwrap_or_else(|error| panic!("{error}"));
+    let app = window.window.global::<App>();
+    let actions = window.window.global::<Actions>();
+    let offered = |app: &App<'_>| {
+        [
+            ("writes", app.get_writes_offered()),
+            ("sync", app.get_sync_offered()),
+            ("new key", app.get_newkey_offered()),
+            ("trash", app.get_trash_offered()),
+            ("quick unlock", app.get_quick_unlock_shown()),
+            ("create", app.get_can_create()),
+        ]
+        .into_iter()
+        .filter(|(_, on)| *on)
+        .map(|(name, _)| name)
+        .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        offered(&app),
+        Vec::<&str>::new(),
+        "(database list): expected nothing offered that a database lacks"
+    );
+    // The same window draws, at every width, with the toolbar and the detail bare.
+    actions.invoke_select_row(first_login(&app));
+    window
+        .settle("database detail", |app| app.get_has_detail())
+        .unwrap_or_else(|error| panic!("{error}"));
+    assert!(
+        !app.get_can_edit() && !app.get_can_trash() && !app.get_can_restore(),
+        "(database detail): expected neither Edit, Trash nor Restore usable"
+    );
+    let failures = window.render_widths("database detail without writes");
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+
+    // Every control a person or a key binding could reach for what is absent.
+    actions.invoke_sync();
+    actions.invoke_login("".into());
+    actions.invoke_new_login();
+    actions.invoke_new_item("note".into());
+    actions.invoke_edit_item();
+    actions.invoke_trash_item();
+    actions.invoke_restore_item();
+    actions.invoke_show_trash(true);
+    actions.invoke_switch_quick_unlock();
+    actions.invoke_show_section(ui::Section::Keys);
+    window
+        .settle("ssh keys", |app| app.get_section() == ui::Section::Keys)
+        .unwrap_or_else(|error| panic!("{error}"));
+    actions.invoke_new_key();
+    window.type_text("n");
+    window.pump(Duration::from_millis(300));
+    assert!(
+        !app.get_form_open() && !app.get_trash_shown() && !app.get_newkey_open() && !app.get_busy(),
+        "(database, absent controls used): expected nothing opened or started | received: \
+         form {}, trash {}, new key {}, busy {}",
+        app.get_form_open(),
+        app.get_trash_shown(),
+        app.get_newkey_open(),
+        app.get_busy()
+    );
+    let names: Vec<&str> = daemon.requests().iter().map(|(_, name)| *name).collect();
+    let asked: Vec<&&str> = names.iter().filter(|name| DATABASE_REFUSES.contains(*name)).collect();
+    assert!(
+        asked.is_empty(),
+        "(database): expected none of {DATABASE_REFUSES:?} asked of the daemon | received: {asked:?}"
+    );
+    assert_eq!(
+        app.get_keys().row_count(),
+        2,
+        "(database keys): expected the two keys of the file listed"
+    );
+
+    // What a database does offer: a secret field is revealed.
+    actions.invoke_show_section(ui::Section::Vault);
+    window
+        .settle("vault section", |app| app.get_section() == ui::Section::Vault)
+        .unwrap_or_else(|error| panic!("{error}"));
+    let password = window
+        .shell
+        .model
+        .borrow()
+        .view(Instant::now())
+        .vault
+        .detail
+        .and_then(|detail| detail.fields.iter().position(|field| field.name == "password"))
+        .unwrap_or_else(|| panic!("(database detail): expected a password field"));
+    window.shell.update(|model, now| model.field_action(password, FieldPurpose::Reveal, now));
+    window
+        .settle("a password shown", |app| app.get_fields().iter().any(|field| field.shown))
+        .unwrap_or_else(|error| panic!("{error}"));
+}
+
+/// A locked database names itself and its password, offers no login, and unlocks; a file
+/// that is missing says why and offers neither a login nor an unlock.
+#[test]
+fn a_locked_database_names_its_source_and_a_missing_one_says_why_and_offers_no_login() {
+    let display = HeadlessDisplay::install().unwrap_or_else(|error| panic!("{error}"));
+    let (window, daemon) = database_window(&display, "keepass-locked");
+    window
+        .settle("database locked", |app| app.get_screen() == ui::Screen::Locked)
+        .unwrap_or_else(|error| panic!("{error}"));
+    let app = window.window.global::<App>();
+    assert_eq!(
+        (app.get_source().to_string(), app.get_explanation().contains("database password")),
+        ("KeePass database ~/work.kdbx".to_owned(), true),
+        "(locked database): expected its source and its password named | received: {:?}",
+        app.get_explanation()
+    );
+    assert!(!app.get_quick_unlock_shown(), "(locked database): expected no quick unlock toggle");
+    let failures = window.render_widths("database locked");
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+    window.window.global::<Actions>().invoke_unlock();
+    window
+        .settle("database unlocked", |app| {
+            app.get_screen() == ui::Screen::Unlocked && app.get_item_count() > 0
+        })
+        .unwrap_or_else(|error| panic!("{error}"));
+    drop(daemon);
+
+    let (window, daemon) = database_window(&display, "keepass-missing");
+    window
+        .settle("database unavailable", |app| app.get_screen() == ui::Screen::Unavailable)
+        .unwrap_or_else(|error| panic!("{error}"));
+    let app = window.window.global::<App>();
+    assert!(
+        app.get_heading().as_str() == "The database is unavailable"
+            && app.get_explanation().contains("The file does not exist"),
+        "(missing database): expected its heading and the daemon's reason | received: {:?}, {:?}",
+        app.get_heading(),
+        app.get_explanation()
+    );
+    let failures = window.render_widths("database unavailable");
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+    let actions = window.window.global::<Actions>();
+    actions.invoke_login("".into());
+    actions.invoke_unlock();
+    window.pump(Duration::from_millis(300));
+    let names: Vec<&str> = daemon.requests().iter().map(|(_, name)| *name).collect();
+    assert!(
+        !names.iter().any(|name| name.starts_with("vault-login") || *name == "vault-unlock"),
+        "(missing database): expected no login or unlock asked | received: {names:?}"
+    );
+    assert_eq!(app.get_screen(), ui::Screen::Unavailable);
+}
+
+/// The control of the test above: where the source takes keys, the plain `n` in the key
+/// list opens the form of a new key, so that its absence for a database is the doing of the
+/// source and not of a key the window never saw.
+#[test]
+fn the_n_key_opens_the_new_key_form_where_the_source_takes_keys() {
+    let display = HeadlessDisplay::install().unwrap_or_else(|error| panic!("{error}"));
+    let (window, _) = database_window(&display, "vault");
+    window
+        .settle("vault list", |app| {
+            app.get_screen() == ui::Screen::Unlocked && app.get_item_count() > 0
+        })
+        .unwrap_or_else(|error| panic!("{error}"));
+    window.window.global::<Actions>().invoke_show_section(ui::Section::Keys);
+    window
+        .settle("ssh keys", |app| app.get_section() == ui::Section::Keys)
+        .unwrap_or_else(|error| panic!("{error}"));
+    let app = window.window.global::<App>();
+    assert!(app.get_newkey_offered(), "(vault): expected New key offered");
+    window.type_text("n");
+    window
+        .settle("the new key form", |app| app.get_newkey_open())
+        .unwrap_or_else(|error| panic!("(plain n in the key list of the vault fixture): {error}"));
 }

@@ -438,7 +438,7 @@ export component AppWindow inherits Window {
             activated => {
                 if (App.section == Section.activity) {
                     Actions.refresh-activity();
-                } else {
+                } else if (App.sync-offered) {
                     Actions.sync();
                 }
             }

@@ -1,0 +1,38 @@
+[
+  {
+    "name": "deploy",
+    "fingerprint": "SHA256:Qm7wE2rT9yU4iO1pA6sD3fG8hJ5kL0zX2cV7bN4mQwE",
+    "algorithm": "ED25519",
+    "public_key": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIJAk8rMdppHW/0a8n6LYvbL3J6VTPMaHqLDu+zVs8MAP deploy@work",
+    "source": "vault",
+    "state": "unlocked",
+    "passphrase": false,
+    "policy": {
+      "gate": "confirm",
+      "retain": "session",
+      "max_retain": "session",
+      "relock_on": ["screen-lock"],
+      "origins": ["local"],
+      "gui_only": false,
+      "burst": true
+    }
+  },
+  {
+    "name": "backup host",
+    "fingerprint": "SHA256:Hn3bV8cX1zL6kJ9gF2dS5aP0oI7uY4tR1eW8qM3nB6v",
+    "algorithm": "ED25519",
+    "public_key": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIHn3bV8cX1zL6kJ9gF2dS5aP0oI7uY4tR1eW8qM3nB6v backup@work",
+    "source": "vault",
+    "state": "unlocked",
+    "passphrase": false,
+    "policy": {
+      "gate": "none",
+      "retain": "session",
+      "max_retain": "session",
+      "relock_on": [],
+      "origins": ["local", "wsl"],
+      "gui_only": false,
+      "burst": false
+    }
+  }
+]

@@ -1,0 +1,5 @@
+{
+  "base": "../keepass",
+  "vault_state": "locked",
+  "dialog_ms": 2500
+}

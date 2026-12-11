@@ -1,0 +1,197 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+//! A vault whose source is only read, as a KeePass database is: the window offers no login,
+//! sync, write or quick unlock for it, and the model does nothing when asked for one.
+
+use chaveiro_proto::{VaultKind, VaultSupport, VaultWarning};
+
+use super::*;
+
+/// A model that polled the fixture `name` and received its items.
+fn database_model(name: &str) -> (AppModel, SharedFakeClipboard, Instant) {
+    let (mut model, clipboard, now) = new_model();
+    let daemon = fixture(name);
+    let effects = beside_quick_unlock(model.apply(poll_once(&daemon), now));
+    if effects.contains(&Effect::Run(Job::FetchItems)) {
+        let items = daemon.call(&Request::VaultItems { search: None, prompt: true });
+        model.apply(Event::Finished { job: Job::FetchItems, outcome: items }, now);
+    }
+    (model, clipboard, now)
+}
+
+#[test]
+fn an_unlocked_database_offers_no_write_sync_login_or_quick_unlock() {
+    let (mut model, _, now) = database_model("keepass");
+    let view = model.view(now);
+    assert_eq!(view.vault.screen, VaultScreen::Unlocked);
+    assert_eq!(
+        (
+            view.vault.writes.offered,
+            view.vault.sync_offered,
+            view.vault.trash_offered,
+            view.keys.create_offered,
+            view.vault.quick_unlock.shown,
+        ),
+        (false, false, false, false, false),
+        "(unlocked database): expected writes, sync, trash, new key and quick unlock absent"
+    );
+    assert!(
+        !view.vault.writes.can_create
+            && view.vault.writes.can_create_kinds == [false; 3]
+            && view.vault.writes.blocked.is_empty(),
+        "(unlocked database): expected no New menu and no reason line | received: {:?}",
+        view.vault.writes
+    );
+    assert!(
+        view.vault.folder_choices.iter().all(|choice| choice != "Trash"),
+        "(unlocked database): expected no Trash among the folders | received: {:?}",
+        view.vault.folder_choices
+    );
+    assert!(
+        view.footer.problems.is_empty(),
+        "(unlocked database): expected nothing wrong in the footer | received: {:?}",
+        view.footer.problems
+    );
+    assert_eq!(
+        (view.footer.vault.text.as_str(), view.footer.vault.detail.as_str()),
+        ("Vault unlocked", "KeePass · work.kdbx")
+    );
+
+    // What the controls and keys call does nothing, and sends nothing.
+    let effects = [
+        model.sync(),
+        model.login(""),
+        model.show_trash(true),
+        model.restore_selected(),
+        model.trash_selected(),
+        model.switch_quick_unlock(),
+    ];
+    assert!(
+        effects.iter().all(Vec::is_empty),
+        "(database): expected no effect from sync, login, trash, restore or quick unlock | \
+         received: {effects:?}"
+    );
+    model.open_new_login();
+    model.open_new_item(ItemKind::Note);
+    model.open_edit();
+    model.open_key_creator();
+    let view = model.view(now);
+    assert!(
+        view.vault.editor.is_none()
+            && view.vault.item_editor.is_none()
+            && view.keys.creator.is_none()
+            && !view.vault.trash_shown,
+        "(database): expected no form, no key form and no trash opened"
+    );
+}
+
+#[test]
+fn a_database_lists_its_items_and_keys_and_gives_a_field_up() {
+    let (mut model, clipboard, now) = database_model("keepass");
+    assert_eq!(model.keys().len(), 2, "(database): expected the two keys of the file");
+    assert_eq!(model.view(now).vault.item_count, 5);
+    select_named(&mut model, "intranet");
+    fetch_field(
+        &mut model,
+        "password",
+        FieldPurpose::Copy,
+        "kp-intranet-Zr4!mQ8w",
+        None,
+        Duration::ZERO,
+        now,
+    );
+    assert_eq!(
+        (clipboard.text().as_deref(), clipboard.sensitive()),
+        (Some("kp-intranet-Zr4!mQ8w"), true),
+        "(copy of the password): expected it on the clipboard, marked secret"
+    );
+    let view = model.view(now);
+    let detail = view.vault.detail.expect("an item is selected");
+    assert!(
+        detail.fields.iter().any(|field| field.name == "totp"),
+        "(Intranet): expected a one-time code field | received: {:?}",
+        detail.fields.iter().map(|field| field.name.as_str()).collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn a_locked_database_names_its_file_and_asks_for_the_database_password() {
+    let (model, _, now) = database_model("keepass-locked");
+    let vault = model.view(now).vault;
+    assert_eq!(vault.screen, VaultScreen::Locked);
+    assert_eq!(vault.source, "KeePass database ~/work.kdbx");
+    assert!(
+        vault.explanation.contains("the database password")
+            && !vault.explanation.contains("master"),
+        "(locked database): expected the database password named | received: {:?}",
+        vault.explanation
+    );
+    assert_eq!(model.view(now).footer.vault.detail, "KeePass · work.kdbx");
+}
+
+#[test]
+fn a_database_that_cannot_be_read_is_unavailable_with_its_reason_and_has_no_login() {
+    let (mut model, _, now) = database_model("keepass-missing");
+    let view = model.view(now);
+    assert_eq!(view.vault.screen, VaultScreen::Unavailable);
+    assert_eq!(view.vault.heading, "The database is unavailable");
+    assert!(
+        view.vault.explanation.starts_with("The file does not exist."),
+        "(missing database): expected the daemon's reason first | received: {:?}",
+        view.vault.explanation
+    );
+    assert_eq!(view.footer.vault.text, "Vault unavailable");
+    assert_eq!(model.tray_view().status, "Vault unavailable");
+    assert!(model.login("").is_empty(), "(missing database): expected no login to start");
+    assert!(model.unlock().is_empty(), "(missing database): expected no unlock to start");
+}
+
+#[test]
+fn a_database_key_derivation_warning_shows_in_the_footer_beside_the_bitwarden_ones() {
+    let (mut model, _, now) = new_model();
+    let Event::Polled { mut status, keys, .. } = poll_once(&fixture("keepass")) else {
+        panic!("expected a poll")
+    };
+    let weak = VaultWarning::KdfWeak { settings: "AES-KDF with 60000 rounds".into() };
+    if let Some(vault) = &mut status.vault {
+        vault.warnings = vec![
+            weak.clone(),
+            VaultWarning::KdfWeakened { before: "Argon2id".into(), now: "AES-KDF".into() },
+        ];
+        // A daemon has no sync to fail or login to renew here; the window says nothing of
+        // either whatever it sends.
+        vault.login_required = true;
+        vault.sync_problem = Some("(server connection): expected an answer".into());
+    }
+    model.apply(Event::Polled { status, keys, items: None }, now);
+    let problems = model.view(now).footer.problems;
+    assert_eq!(
+        problems.len(),
+        2,
+        "(database with two warnings): expected both shown | received: {problems:?}"
+    );
+    assert!(
+        problems[0].1.starts_with(&sentence(&weak)[..20]),
+        "(first warning): expected the weak settings named | received: {:?}",
+        problems[0]
+    );
+}
+
+#[test]
+fn an_older_daemon_that_says_nothing_of_its_source_is_an_account_that_offers_everything() {
+    let (mut model, _, now) = new_model();
+    let Event::Polled { mut status, keys, .. } = poll_once(&fixture("vault")) else {
+        panic!("expected a poll")
+    };
+    if let Some(vault) = &mut status.vault {
+        // What an older daemon's status deserializes to: the defaults.
+        vault.kind = VaultKind::default();
+        vault.supports = VaultSupport::default();
+    }
+    model.apply(Event::Polled { status, keys, items: None }, now);
+    let view = model.view(now);
+    assert!(
+        view.vault.writes.offered && view.vault.sync_offered && view.keys.create_offered,
+        "(daemon without kind): expected writes, sync and new key offered"
+    );
+}

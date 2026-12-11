@@ -1,0 +1,7 @@
+[
+  {"id": "6e1a0c01-3b7d-4f20-8a11-c0d2e4f60a01", "name": "Intranet", "type": "login", "subtitle": "ana.souza", "uris": ["https://intranet.work.example"], "folder": "Work"},
+  {"id": "6e1a0c02-3b7d-4f20-8a11-c0d2e4f60a02", "name": "Payroll portal", "type": "login", "subtitle": "ana@work.example", "uris": ["https://payroll.work.example"], "folder": "Work"},
+  {"id": "6e1a0c03-3b7d-4f20-8a11-c0d2e4f60a03", "name": "Server room door code", "type": "secure-note", "folder": "Work"},
+  {"id": "6e1a0c04-3b7d-4f20-8a11-c0d2e4f60a04", "name": "deploy", "type": "ssh-key", "subtitle": "SHA256:Qm7wE2rT9yU4iO1pA6sD3fG8hJ5kL0zX2cV7bN4mQwE", "folder": "Work"},
+  {"id": "6e1a0c05-3b7d-4f20-8a11-c0d2e4f60a05", "name": "backup host", "type": "ssh-key", "subtitle": "SHA256:Hn3bV8cX1zL6kJ9gF2dS5aP0oI7uY4tR1eW8qM3nB6v", "folder": "Work"}
+]

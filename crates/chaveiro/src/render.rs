@@ -1612,6 +1612,14 @@ mod tests {
                 .contains("  baseline  verified against the baseline at the first unlock\n"),
             "(status of a verified configuration): expected a baseline row"
         );
+        // The label is translated; the detail is the agent's sentence and stays as sent.
+        let portuguese =
+            rendered_in(Language::BrazilianPortuguese, || status(Style::PLAIN, &unverified));
+        assert!(
+            portuguese
+                .contains("  referência  not verified: no baseline of the configuration yet\n"),
+            "(status, pt-BR): expected the translated label | received:\n{portuguese}"
+        );
         // An older daemon says nothing, and the row is left out rather than guessed.
         assert!(
             !status(Style::PLAIN, &sample_status()).contains("baseline"),

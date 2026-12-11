@@ -227,6 +227,16 @@ pub fn vault_status(style: Style, vault: &VaultStatus) -> String {
             rows.push(("sync", style.paint(Tone::Warning, &format!("failed: {problem}"))));
         }
     }
+    // A file is read, not synced, and by the agent itself when it changes.
+    if !offers.sync() && !offers.login() {
+        if let Some(seconds) = vault.synced_seconds_ago {
+            rows.push(("read", format!("{} ago", human_duration(seconds))));
+        }
+        if let Some(problem) = &vault.sync_problem {
+            // What was read before stays usable, so this is a warning and not an error.
+            rows.push(("reload", style.paint(Tone::Warning, &format!("failed: {problem}"))));
+        }
+    }
     for warning in &vault.warnings {
         rows.push(("warning", style.paint(Tone::Warning, &warning.to_string())));
     }
@@ -1019,9 +1029,9 @@ mod tests {
     }
 
     #[test]
-    fn vault_status_names_a_database_by_its_path_and_has_no_account_login_or_sync_lines() {
-        // Whatever an odd daemon sends about a login or a sync, a source without them shows
-        // none.
+    fn vault_status_names_a_database_by_its_path_and_says_when_it_was_read() {
+        // Whatever an odd daemon sends about a login, a source without one shows none; the
+        // age and the problem are the file's.
         let odd = VaultStatus {
             login_method: Some(VaultLoginMethod::Password),
             synced_seconds_ago: Some(60),
@@ -1036,6 +1046,8 @@ mod tests {
              \x20 state     unlocked\n\
              \x20 source    KeePass database, read only\n\
              \x20 ssh keys  2 SSH keys served\n\
+             \x20 read      1m ago\n\
+             \x20 reload    failed: offline\n\
              \x20 warning   the database's key is derived with AES-KDF with 60000 rounds, weaker \
              than recommended; raise it in the database's security settings with your KeePass \
              client\n"

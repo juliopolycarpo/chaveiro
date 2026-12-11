@@ -14,7 +14,7 @@
   "vault": {
     "server": "~/work.kdbx",
     "kind": "keepass",
-    "supports": {"login": false, "sync": false, "write": false, "quick_unlock": false},
+    "supports": {"login": false, "sync": false, "write": false, "quick_unlock": true},
     "state": "logged-out",
     "login_required": false,
     "reason": "the file does not exist",

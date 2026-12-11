@@ -2760,7 +2760,8 @@ impl AppModel {
                         "vault".to_owned(),
                         "The server wants a new login before it syncs again.".to_owned(),
                     ));
-                } else if let Some(problem) = vault.sync_problem.as_ref().filter(|_| syncs) {
+                } else if let Some(problem) = &vault.sync_problem {
+                    // For a file: why its latest change was not read.
                     problems.push(("sync".to_owned(), problem.clone()));
                 }
                 problems.extend(
@@ -2925,7 +2926,9 @@ impl AppModel {
                 .as_ref()
                 .filter(|notice| notice.live(now))
                 .map(|notice| (notice.tone, notice.text.clone())),
+            // Beside the Sync button, which a source that reads a file does not have.
             sync_words: vault
+                .filter(|_| self.offers().sync())
                 .and_then(|vault| vault.synced_seconds_ago)
                 .map(words::synced_words)
                 .unwrap_or_default(),
@@ -3150,8 +3153,10 @@ fn vault_footer(vault: &VaultStatus) -> FooterLine {
             FooterLine { tone: Tone::Neutral, text: "Vault locked".to_owned(), detail: source }
         }
         VaultState::Unlocked => {
-            let troubled = offers.sync() && (vault.sync_problem.is_some() || vault.login_required);
-            let freshness = if !offers.sync() {
+            let troubled = vault.sync_problem.is_some() || (offers.sync() && vault.login_required);
+            let freshness = if troubled && !offers.sync() {
+                "reload failed".to_owned()
+            } else if !offers.sync() {
                 source
             } else if troubled {
                 "sync failed".to_owned()

@@ -3572,24 +3572,20 @@ mod tests {
             ),
         );
         expect(
-            Request::VaultQuickUnlockEnable,
-            "unsupported-by-vault",
-            &format!(
-                "(vault ~/work.kdbx): expected a vault that seals its key under a system \
-                 credential to turn quick unlock on | {kind}"
-            ),
-        );
-        expect(
             Request::VaultTrash { item: "Intranet".into() },
             "read-only-vault",
             &format!(
                 "(vault ~/work.kdbx): expected a vault chaveiro changes to write to it | {kind}"
             ),
         );
-        // What a read-only source does take.
+        // What a read-only source does take: a listing, and quick unlock.
         assert!(
             daemon.call(&Request::VaultItems { search: None, prompt: false }).is_ok(),
             "(vault-items): expected the listing of a database"
+        );
+        assert!(
+            daemon.call(&Request::VaultQuickUnlockEnable).is_ok(),
+            "(vault-quick-unlock-enable): expected a database to seal its key"
         );
         // An account has no such refusal.
         assert!(

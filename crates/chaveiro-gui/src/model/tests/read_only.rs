@@ -147,7 +147,7 @@ fn a_database_that_cannot_be_read_is_unavailable_with_its_reason_and_has_no_logi
 }
 
 #[test]
-fn a_database_key_derivation_warning_shows_in_the_footer_beside_the_bitwarden_ones() {
+fn a_database_shows_its_key_derivation_warnings_and_why_a_change_was_not_read() {
     let (mut model, _, now) = new_model();
     let Event::Polled { mut status, keys, .. } = poll_once(&fixture("keepass")) else {
         panic!("expected a poll")
@@ -158,22 +158,32 @@ fn a_database_key_derivation_warning_shows_in_the_footer_beside_the_bitwarden_on
             weak.clone(),
             VaultWarning::KdfWeakened { before: "Argon2id".into(), now: "AES-KDF".into() },
         ];
-        // A daemon has no sync to fail or login to renew here; the window says nothing of
-        // either whatever it sends.
+        // There is no login to renew here, whatever a daemon sends; what it says of the
+        // file's latest change is shown.
         vault.login_required = true;
-        vault.sync_problem = Some("(server connection): expected an answer".into());
+        vault.sync_problem = Some("(database ~/work.kdbx): expected the key in memory".into());
     }
     model.apply(Event::Polled { status, keys, items: None }, now);
-    let problems = model.view(now).footer.problems;
+    let view = model.view(now);
+    let problems = view.footer.problems;
     assert_eq!(
         problems.len(),
-        2,
-        "(database with two warnings): expected both shown | received: {problems:?}"
+        3,
+        "(database with two warnings and a failed reload): expected the three shown | \
+         received: {problems:?}"
+    );
+    assert_eq!(
+        problems[0],
+        ("sync".to_owned(), "(database ~/work.kdbx): expected the key in memory".to_owned())
     );
     assert!(
-        problems[0].1.starts_with(&sentence(&weak)[..20]),
+        problems[1].1.starts_with(&sentence(&weak)[..20]),
         "(first warning): expected the weak settings named | received: {:?}",
-        problems[0]
+        problems[1]
+    );
+    assert_eq!(
+        (view.footer.vault.text.as_str(), view.footer.vault.detail.as_str()),
+        ("Vault unlocked", "reload failed")
     );
 }
 

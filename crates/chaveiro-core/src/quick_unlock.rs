@@ -14,6 +14,11 @@ use std::time::Duration;
 /// `chaveiro_platform::credentials::LEGACY_NAMESPACE` is this same value.
 pub const LEGACY_NAMESPACE: &str = "chaveiro";
 
+/// What the namespace of every test starts with, the credentials of a real install never do:
+/// a derived namespace is `chaveiro-` and 16 hex digits, and `t` is no hex digit.
+/// `chaveiro_platform::credentials::TEST_NAMESPACE_PREFIX` is this same value.
+pub const TEST_NAMESPACE_PREFIX: &str = "chaveiro-test-";
+
 /// Between a namespace and the account's id in the name of a system credential.
 const CREDENTIAL_INFIX: &str = "-quick-unlock-";
 
@@ -36,12 +41,23 @@ pub fn credential_name(namespace: &str, account_id: &str) -> String {
     format!("{namespace}{CREDENTIAL_INFIX}{account_id}")
 }
 
-/// Whether `name` has the shape [`credential_name`] gives, in the legacy namespace or a
-/// derived one. The dialog uses it to refuse the key of any program but chaveiro's: it
-/// checks the shape and not one namespace, so it needs no environment of its own, and a
-/// daemon and a dialog cannot disagree about a variable.
+/// Whether `name` has the shape [`credential_name`] gives, in the legacy namespace, a
+/// derived one or a test one ([`TEST_NAMESPACE_PREFIX`] and a label of `[a-z0-9-]`). The
+/// dialog uses it to refuse the key of any program but chaveiro's: it checks the shape and
+/// not one namespace, so it needs no environment of its own, and a daemon and a dialog
+/// cannot disagree about a variable.
 #[must_use]
 pub fn is_credential_name(name: &str) -> bool {
+    if let Some(test_name) = name.strip_prefix(TEST_NAMESPACE_PREFIX) {
+        return test_name.rsplit_once(CREDENTIAL_INFIX).is_some_and(|(label, id)| {
+            !label.is_empty()
+                && label
+                    .bytes()
+                    .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
+                && id.len() == ACCOUNT_ID_DIGITS
+                && is_lower_hex(id)
+        });
+    }
     let Some(after_app) = name.strip_prefix(LEGACY_NAMESPACE) else { return false };
     let after_namespace = after_app
         .strip_prefix('-')
@@ -131,6 +147,26 @@ mod tests {
             assert!(
                 is_credential_name(&name),
                 "(is_credential_name {name:?}): expected true | received: false"
+            );
+        }
+    }
+
+    #[test]
+    fn the_dialog_accepts_the_name_of_a_test_namespace_and_only_that_shape() {
+        let name = credential_name("chaveiro-test-4242-hello", "1f2e3d4c5b6a7980");
+        assert!(is_credential_name(&name), "(is_credential_name {name:?}): expected true");
+        for name in [
+            "chaveiro-test--quick-unlock-1f2e3d4c5b6a7980",
+            "chaveiro-test-Upper-quick-unlock-1f2e3d4c5b6a7980",
+            "chaveiro-test-a_b-quick-unlock-1f2e3d4c5b6a7980",
+            "chaveiro-test-a-quick-unlock-1f2e3d4c5b6a798",
+            "chaveiro-test-a-quick-unlock-1f2e3d4c5b6a7980-x",
+            "chaveiro-test-a",
+            "chaveiro-test-",
+        ] {
+            assert!(
+                !is_credential_name(name),
+                "(is_credential_name {name:?}): expected false | received: true"
             );
         }
     }

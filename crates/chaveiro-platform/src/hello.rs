@@ -143,9 +143,12 @@ pub fn prompt_rect() -> Option<crate::screen::ScreenRect> {
 ///
 /// # Errors
 ///
-/// [`HelloError::Failed`] for a name outside `[a-z0-9-]`, up to [`MAX_NAME_LENGTH`]; the
-/// others as the system or the user answered.
+/// [`HelloError::Failed`] for a name outside `[a-z0-9-]`, up to [`MAX_NAME_LENGTH`], and in
+/// a test run (see [`credentials::TEST_RUN_VARIABLE`](crate::credentials::TEST_RUN_VARIABLE))
+/// for one that is not a [`credentials::test_namespace`](crate::credentials::test_namespace)
+/// key; the others as the system or the user answered.
 pub fn create(name: &str, cancel: &HelloCancel) -> Result<HelloCredential, HelloError> {
+    refuse_real_name_in_a_test_run(name)?;
     check_name(name)?;
     #[cfg(windows)]
     {
@@ -165,6 +168,7 @@ pub fn create(name: &str, cancel: &HelloCancel) -> Result<HelloCredential, Hello
 /// [`HelloError::NotFound`] when there is none; [`HelloError::Failed`] for a name outside
 /// the rules of [`create`].
 pub fn open(name: &str) -> Result<HelloCredential, HelloError> {
+    refuse_real_name_in_a_test_run(name)?;
     check_name(name)?;
     #[cfg(windows)]
     {
@@ -184,6 +188,7 @@ pub fn open(name: &str) -> Result<HelloCredential, HelloError> {
 /// [`HelloError::Failed`] for a name outside the rules of [`create`], or when the
 /// credential is still there afterwards.
 pub fn forget(name: &str) -> Result<(), HelloError> {
+    refuse_real_name_in_a_test_run(name)?;
     check_name(name)?;
     #[cfg(windows)]
     {
@@ -309,6 +314,28 @@ impl fmt::Debug for HelloCancel {
 
 /// Names are `[a-z0-9-]+` up to [`MAX_NAME_LENGTH`] bytes: the credential names chaveiro
 /// makes, and nothing a typo or another program's name could turn into.
+/// What is wrong with asking Windows for the key `name` in a run that is (`under_test`) or
+/// is not a test run: a key of a real install, `chaveiro-quick-unlock-<id>` or
+/// `chaveiro-<16 hex>-quick-unlock-<id>`, is the user's, whatever test reaches for it.
+fn name_problem(name: &str, under_test: bool) -> Option<HelloError> {
+    (under_test && !name.starts_with(crate::credentials::TEST_NAMESPACE_PREFIX)).then(|| {
+        HelloError::Failed {
+            reason: format!(
+                "(Windows Hello credential name): expected one starting with {} in a test run | \
+                 received: {name:?}, which is a key of a real install",
+                crate::credentials::TEST_NAMESPACE_PREFIX
+            ),
+        }
+    })
+}
+
+/// Refuses a key that is not a test's own while this is a test run
+/// (`credentials::is_test_run`), before Windows is asked for it, so
+/// no test can sign with, replace or delete a real install's quick unlock key.
+fn refuse_real_name_in_a_test_run(name: &str) -> Result<(), HelloError> {
+    name_problem(name, crate::credentials::is_test_run()).map_or(Ok(()), Err)
+}
+
 fn check_name(name: &str) -> Result<(), HelloError> {
     let valid = !name.is_empty()
         && name.len() <= MAX_NAME_LENGTH
@@ -338,21 +365,57 @@ mod tests {
     #[test]
     fn names_outside_the_rules_are_refused_before_the_system_is_asked() {
         let long = "a".repeat(MAX_NAME_LENGTH + 1);
-        for name in ["", "Upper", "with space", "dots.are.out", "under_score", long.as_str()] {
-            let error = open(name).unwrap_err();
-            assert_eq!(
-                error,
-                HelloError::Failed {
-                    reason: format!(
-                        "(Windows Hello credential name): expected [a-z0-9-], 1 to 64 bytes | \
-                         received: {name:?}"
-                    )
-                }
-            );
-            assert_eq!(forget(name).unwrap_err(), error, "(forget {name:?})");
+        let expected = |name: &str| HelloError::Failed {
+            reason: format!(
+                "(Windows Hello credential name): expected [a-z0-9-], 1 to 64 bytes | received: \
+                 {name:?}"
+            ),
+        };
+        assert_eq!(check_name(""), Err(expected("")));
+        for name in ["Upper", "with space", "dots.are.out", "under_score", long.as_str()] {
+            assert_eq!(check_name(name), Err(expected(name)), "(check_name {name:?})");
+            // In a test run only a test's own key gets as far as the rules.
+            let marked = format!("{}{name}", crate::credentials::TEST_NAMESPACE_PREFIX);
+            assert_eq!(open(&marked).unwrap_err(), expected(&marked), "(open {marked:?})");
+            assert_eq!(forget(&marked).unwrap_err(), expected(&marked), "(forget {marked:?})");
         }
         assert_eq!(check_name(&"a".repeat(MAX_NAME_LENGTH)), Ok(()));
         assert_eq!(check_name("chaveiro-quick-unlock-0123456789abcdef"), Ok(()));
+    }
+
+    /// Regression for issue #109: the key of a real install,
+    /// `chaveiro[-<16 hex>]-quick-unlock-<id>`, was open to any test that built the name.
+    /// The check comes before Windows is asked, so these calls never reach a real key and
+    /// show no prompt, on any system.
+    #[test]
+    fn a_test_run_refuses_a_hello_key_that_is_not_a_test_one_before_asking_windows() {
+        let cancel = HelloCancel::new();
+        for name in [
+            "chaveiro-quick-unlock-0123456789abcdef",
+            "chaveiro-0123456789abcdef-quick-unlock-0123456789abcdef",
+            "chaveiro-testing-quick-unlock-0123456789abcdef",
+            "other",
+        ] {
+            let expected = name_problem(name, true).unwrap();
+            let HelloError::Failed { reason } = &expected else {
+                panic!("(name_problem {name:?}): expected Failed | received: {expected:?}");
+            };
+            assert!(
+                reason.contains("expected one starting with chaveiro-test-")
+                    && reason.contains(&format!("received: {name:?}")),
+                "(name_problem {name:?}): expected the prefix and the name | received: {reason}"
+            );
+            assert_eq!(open(name).unwrap_err(), expected, "(open {name:?})");
+            assert_eq!(forget(name).unwrap_err(), expected, "(forget {name:?})");
+            assert_eq!(create(name, &cancel).unwrap_err(), expected, "(create {name:?})");
+        }
+        // A test's own key passes the check, and outside a test run nothing is refused.
+        let own = format!(
+            "{}label-quick-unlock-0123456789abcdef",
+            crate::credentials::TEST_NAMESPACE_PREFIX
+        );
+        assert_eq!(name_problem(&own, true), None, "(name_problem {own:?}): expected none");
+        assert_eq!(name_problem("chaveiro-quick-unlock-0123456789abcdef", false), None);
     }
 
     #[test]

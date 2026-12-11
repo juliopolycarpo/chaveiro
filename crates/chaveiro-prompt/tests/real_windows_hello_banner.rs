@@ -142,9 +142,13 @@ fn real_windows_hello_banner_shows_above_the_prompt_and_gives_the_dialog_back() 
     if std::env::var_os("CHAVEIRO_TEST_WINDOWS_HELLO").as_deref() != Some("1".as_ref()) {
         return;
     }
-    // A namespace no real chaveiro setup has, so this key is nobody else's.
-    let name =
-        format!("chaveiro-ba2ee2ba2ee2ba2e-quick-unlock-{:016x}", u64::from(std::process::id()));
+    // A test namespace, which no real chaveiro setup has, so this key is nobody else's. Under
+    // nextest Windows Hello refuses any other name, and the dialog accepts this shape.
+    let name = format!(
+        "{}banner-check-quick-unlock-{:016x}",
+        chaveiro_platform::credentials::TEST_NAMESPACE_PREFIX,
+        u64::from(std::process::id())
+    );
     eprintln!("(setup) approve the Windows Hello prompt that creates the test key {name}");
     hello::create(&name, &HelloCancel::new()).unwrap_or_else(|error| {
         panic!("(create {name}): expected the key made | received: {error:?}")

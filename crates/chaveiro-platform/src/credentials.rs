@@ -92,7 +92,7 @@ pub const LEGACY_NAMESPACE: &str = chaveiro_core::quick_unlock::LEGACY_NAMESPACE
 /// Keychain service `chaveiro-test-<label>`, Windows Hello keys
 /// `chaveiro-test-<label>-quick-unlock-<id>`. A derived namespace is `chaveiro-` and 16
 /// hex digits, and `t` is no hex digit, so this never meets a real instance's names.
-pub const TEST_NAMESPACE_PREFIX: &str = "chaveiro-test-";
+pub const TEST_NAMESPACE_PREFIX: &str = chaveiro_core::quick_unlock::TEST_NAMESPACE_PREFIX;
 
 /// Set to `1` to make a plain `cargo test` a test run, as nextest is one by itself
 /// (`NEXTEST_RUN_ID`). Only a debug build reads it; release binaries ignore it, so a stray

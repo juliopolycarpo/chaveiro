@@ -77,7 +77,10 @@ use std::thread;
 use std::time::Duration;
 use std::{fmt, mem};
 
-pub use chaveiro_core::audit::{AuditAction, AuditEvent, AuditOutcome, AuditProcess, AuditRecord};
+pub use chaveiro_core::audit::{
+    AuditAction, AuditChainBreak, AuditChainProblem, AuditEvent, AuditOutcome, AuditProcess,
+    AuditRecord,
+};
 // A client that shows records reads their `time` back with the function the daemon writes
 // it with.
 pub use chaveiro_core::timestamp::{

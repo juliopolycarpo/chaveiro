@@ -13,7 +13,7 @@
 //! - [`requester`]: describing the process behind a connection.
 //! - [`keys`]: loading the configured keys.
 //! - [`check`]: `--check`, validating the configuration and the key files without serving.
-//! - [`audit_log`]: the audit log on disk.
+//! - [`audit_log`]: the audit log on disk, chained by hashes so that an edit shows.
 //! - [`diagnostics`]: the daemon's own log.
 //! - [`vault`]: the vault account and the SSH keys it holds.
 //! - [`hardening`]: keeping the daemon's memory to itself.
@@ -23,6 +23,7 @@
 
 mod acceptor;
 pub mod arguments;
+mod audit_chain;
 pub mod audit_log;
 pub mod check;
 mod control;

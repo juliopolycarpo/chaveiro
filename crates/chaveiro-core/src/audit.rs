@@ -199,6 +199,45 @@ pub struct AuditRecord {
     pub event: AuditEvent,
 }
 
+/// What is wrong where the hash chain of the audit log breaks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum AuditChainProblem {
+    /// The line carries the hash of a predecessor other than the line before it: a line
+    /// between them was edited or removed, or the line before it was edited or replaced.
+    Mismatch,
+    /// The line carries no hash of its predecessor, though the lines before it do: the field
+    /// was cut out.
+    Missing,
+    /// The newest line in the files is not the one the agent wrote last: the end of the log
+    /// was cut off, or replaced.
+    Tail,
+    /// A problem a newer agent reports and this reader does not know.
+    #[serde(other)]
+    Unknown,
+}
+
+/// One place where the audit log does not follow its hash chain. Each line of the log
+/// carries the SHA-256 of the line before it, so an edit or a removal shows at the next
+/// line.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AuditChainBreak {
+    /// The file: `audit.jsonl`, or a rotated `audit.jsonl.1`.
+    pub file: String,
+    /// The line, counted from 1 in its file. Absent for [`AuditChainProblem::Tail`], which
+    /// is about the end of the log and not about one line.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub line: Option<u64>,
+    /// What is wrong.
+    pub problem: AuditChainProblem,
+    /// The hash, in lowercase hex, that should have been there: the one of the line before.
+    pub expected: String,
+    /// The hash the line carries, or the hash of the newest line for a
+    /// [`AuditChainProblem::Tail`]. Absent when there is none to show.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub found: Option<String>,
+}
+
 /// Receives audit records. Implementations must not block for long: the agent calls this
 /// on the thread that serves the request.
 pub trait AuditSink: Send + Sync {
@@ -338,6 +377,28 @@ mod tests {
         // A record written before certificates existed has none.
         let older = r#"{"action":"sign","outcome":"allowed","subject":"work"}"#;
         assert_eq!(serde_json::from_str::<AuditEvent>(older).unwrap().certificate, None);
+    }
+
+    #[test]
+    fn a_chain_break_names_the_line_and_the_hash_it_expected() {
+        let broken = AuditChainBreak {
+            file: "audit.jsonl.1".into(),
+            line: Some(12),
+            problem: AuditChainProblem::Mismatch,
+            expected: "aa".into(),
+            found: Some("bb".into()),
+        };
+        let json = serde_json::to_string(&broken).unwrap();
+        assert_eq!(
+            json,
+            r#"{"file":"audit.jsonl.1","line":12,"problem":"mismatch","expected":"aa","found":"bb"}"#
+        );
+        assert_eq!(serde_json::from_str::<AuditChainBreak>(&json).unwrap(), broken);
+
+        // The end of the log has no line, and a newer agent may name a problem not known here.
+        let newer = r#"{"file":"audit.jsonl","problem":"reordered","expected":"aa"}"#;
+        let read: AuditChainBreak = serde_json::from_str(newer).unwrap();
+        assert_eq!((read.line, read.problem, read.found), (None, AuditChainProblem::Unknown, None));
     }
 
     #[test]

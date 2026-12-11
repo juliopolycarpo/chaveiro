@@ -947,6 +947,15 @@ origins = ["local"]
     }
 
     #[test]
+    fn a_key_may_allow_requests_from_a_container() {
+        let config: Config =
+            "[keys.dev]\npath = \"~/.ssh/id_ed25519\"\norigins = [\"local\", \"container\"]\n"
+                .parse()
+                .unwrap();
+        assert_eq!(file_policy(&config, "dev").origins, [OriginRule::Local, OriginRule::Container]);
+    }
+
+    #[test]
     fn empty_file_is_a_valid_local_only_configuration() {
         let config: Config = "".parse().unwrap();
         assert_eq!(config, Config::default());
@@ -1078,7 +1087,7 @@ prompt = "tty"
                 "(vault.relock_on[1]): expected screen-lock | suspend | logout | received: \"lid-close\"",
                 "(keys.bad.gate): expected none | confirm | passphrase | master | received: \"strict\"",
                 "(keys.bad.retain): expected never | session | a duration such as 15m or 8h | received: \"soon\"",
-                "(keys.bad.origins[1]): expected local | wsl | unknown | forwarded:<host pattern> | forwarded:SHA256:<fingerprint> | received: \"remote\"",
+                "(keys.bad.origins[1]): expected local | wsl | container | unknown | forwarded:<host pattern> | forwarded:SHA256:<fingerprint> | received: \"remote\"",
                 "(keys.bad.prompt): expected any | gui-only | received: \"tty\"",
             ]
         );

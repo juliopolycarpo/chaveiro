@@ -362,7 +362,7 @@ export component PolicyEditor inherits Rectangle {
                     origin-edit := LineEdit {
                         horizontal-stretch: 1;
                         text <=> App.editor-origin-text;
-                        placeholder-text: "local, wsl, unknown or forwarded:<host>";
+                        placeholder-text: "local, wsl, container, unknown or forwarded:<host>";
                         edited(text) => {
                             Actions.editor-text("origin", text);
                         }

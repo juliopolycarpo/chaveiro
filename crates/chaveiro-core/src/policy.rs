@@ -203,6 +203,10 @@ pub enum Origin {
     Local,
     /// A process inside WSL, through the relay.
     Wsl,
+    /// A process on this machine in another user, PID or mount namespace than the agent:
+    /// in a container the socket was shared with. Also a process whose namespaces could not
+    /// be read, which cannot be shown to be on the host.
+    Container,
     /// A remote host, through agent forwarding.
     Forwarded {
         /// `SHA256:...` fingerprint of the key of the host the request came through.
@@ -215,13 +219,14 @@ pub enum Origin {
 }
 
 impl Origin {
-    /// Short label for logs and the audit trail: `local`, `wsl`, `unknown`, or
+    /// Short label for logs and the audit trail: `local`, `wsl`, `container`, `unknown`, or
     /// `forwarded:<first name or fingerprint>`.
     #[must_use]
     pub fn label(&self) -> String {
         match self {
             Self::Local => "local".to_owned(),
             Self::Wsl => "wsl".to_owned(),
+            Self::Container => "container".to_owned(),
             Self::Unknown => "unknown".to_owned(),
             Self::Forwarded { host_key_fingerprint, host_names } => {
                 format!("forwarded:{}", host_names.first().unwrap_or(host_key_fingerprint))
@@ -237,6 +242,9 @@ pub enum OriginRule {
     Local,
     /// `wsl`.
     Wsl,
+    /// `container`: a process in another namespace than the agent, such as one in a
+    /// container that was handed the socket.
+    Container,
     /// `unknown`: clients that send no session bind.
     Unknown,
     /// `forwarded:<host pattern>`, with `*` and `?` wildcards. A host on a port other
@@ -253,6 +261,7 @@ impl OriginRule {
         match (self, origin) {
             (Self::Local, Origin::Local)
             | (Self::Wsl, Origin::Wsl)
+            | (Self::Container, Origin::Container)
             | (Self::Unknown, Origin::Unknown) => true,
             (
                 Self::ForwardedFingerprint(expected),
@@ -284,12 +293,13 @@ impl FromStr for OriginRule {
     fn from_str(text: &str) -> Result<Self, Self::Err> {
         let invalid = || {
             format!(
-                "expected local | wsl | unknown | forwarded:<host pattern> | forwarded:SHA256:<fingerprint> | received: {text:?}"
+                "expected local | wsl | container | unknown | forwarded:<host pattern> | forwarded:SHA256:<fingerprint> | received: {text:?}"
             )
         };
         match text {
             "local" => Ok(Self::Local),
             "wsl" => Ok(Self::Wsl),
+            "container" => Ok(Self::Container),
             "unknown" => Ok(Self::Unknown),
             _ => {
                 let target = text.strip_prefix("forwarded:").ok_or_else(invalid)?;
@@ -311,6 +321,7 @@ impl fmt::Display for OriginRule {
         match self {
             Self::Local => f.write_str("local"),
             Self::Wsl => f.write_str("wsl"),
+            Self::Container => f.write_str("container"),
             Self::Unknown => f.write_str("unknown"),
             Self::ForwardedHost(target) | Self::ForwardedFingerprint(target) => {
                 write!(f, "forwarded:{target}")
@@ -541,7 +552,14 @@ mod tests {
 
     #[test]
     fn origin_rules_parse_and_display() {
-        for text in ["local", "wsl", "unknown", "forwarded:*.example.com", "forwarded:SHA256:abc"] {
+        for text in [
+            "local",
+            "wsl",
+            "container",
+            "unknown",
+            "forwarded:*.example.com",
+            "forwarded:SHA256:abc",
+        ] {
             assert_eq!(text.parse::<OriginRule>().unwrap().to_string(), text);
         }
         assert_eq!(
@@ -565,6 +583,19 @@ mod tests {
         assert!(OriginRule::Wsl.allows(&Origin::Wsl));
         assert!(OriginRule::Unknown.allows(&Origin::Unknown));
         assert!(!OriginRule::Unknown.allows(&Origin::Local));
+    }
+
+    #[test]
+    fn the_container_rule_allows_containers_and_nothing_else_allows_them() {
+        assert!(OriginRule::Container.allows(&Origin::Container));
+        for rule in [OriginRule::Local, OriginRule::Wsl, OriginRule::Unknown] {
+            assert!(!rule.allows(&Origin::Container), "(rule {rule})");
+        }
+        for origin in [Origin::Local, Origin::Wsl, Origin::Unknown, forwarded(&["hop"])] {
+            assert!(!OriginRule::Container.allows(&origin), "(origin {})", origin.label());
+        }
+        // The default of a key is local only, which a container is not.
+        assert!(!KeyPolicy::vault_default().allows_origin(&Origin::Container));
     }
 
     #[test]
@@ -634,6 +665,7 @@ mod tests {
     fn origin_labels_are_short_and_stable() {
         assert_eq!(Origin::Local.label(), "local");
         assert_eq!(Origin::Wsl.label(), "wsl");
+        assert_eq!(Origin::Container.label(), "container");
         assert_eq!(Origin::Unknown.label(), "unknown");
         assert_eq!(forwarded(&["hop", "10.0.0.1"]).label(), "forwarded:hop");
         assert_eq!(forwarded(&[]).label(), "forwarded:SHA256:hostfp");

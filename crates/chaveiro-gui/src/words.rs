@@ -319,16 +319,26 @@ pub fn field_words(name: &str) -> String {
 }
 
 /// Where a request came from, in words: `Local`, `WSL Ubuntu-24.04`, `Forwarded from
-/// bastion.example.com`. An origin the window does not know is shown as written.
+/// bastion.example.com`, `Container docker-3f2a9c1d4e5b`. An origin the window does not know
+/// is shown as written.
 #[must_use]
 pub fn origin_words(origin: &str) -> String {
     match origin {
         "local" => "Local".to_owned(),
         "wsl" => "WSL".to_owned(),
+        "container" => "Container".to_owned(),
+        "container:unreadable" => "Container, namespaces unreadable".to_owned(),
         "unknown" => "Unknown origin".to_owned(),
-        other => match (other.strip_prefix("wsl:"), other.strip_prefix("forwarded:")) {
-            (Some(distribution), _) if !distribution.is_empty() => format!("WSL {distribution}"),
-            (_, Some(host)) if !host.is_empty() => format!("Forwarded from {host}"),
+        other => match (
+            other.strip_prefix("wsl:"),
+            other.strip_prefix("forwarded:"),
+            other.strip_prefix("container:"),
+        ) {
+            (Some(distribution), _, _) if !distribution.is_empty() => {
+                format!("WSL {distribution}")
+            }
+            (_, Some(host), _) if !host.is_empty() => format!("Forwarded from {host}"),
+            (_, _, Some(detail)) if !detail.is_empty() => format!("Container {detail}"),
             _ => other.to_owned(),
         },
     }
@@ -1019,6 +1029,11 @@ mod tests {
             ("wsl:Ubuntu-24.04", "WSL Ubuntu-24.04"),
             ("forwarded:bastion.example.com", "Forwarded from bastion.example.com"),
             ("unknown", "Unknown origin"),
+            ("container", "Container"),
+            ("container:docker-3f2a9c1d4e5b", "Container docker-3f2a9c1d4e5b"),
+            ("container:user:[4026532456]", "Container user:[4026532456]"),
+            ("container:unreadable", "Container, namespaces unreadable"),
+            ("container:", "container:"),
             ("wsl:", "wsl:"),
             ("somewhere-new", "somewhere-new"),
         ] {

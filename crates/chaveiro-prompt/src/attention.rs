@@ -21,13 +21,15 @@ pub const LINEAGE_LIMIT: usize = 32;
 /// A request out of WSL carries a Linux process id: following it on Windows would read
 /// whichever unrelated process has the same number. A forwarded request comes through the
 /// local `ssh`, but the host at the other end decides when: the user may be typing into that
-/// very session, a password included, so it never takes the keyboard either.
+/// very session, a password included, so it never takes the keyboard either. A request out of
+/// a container has an id of the host, but the program behind it has no window there to look
+/// at, so it is not followed.
 #[must_use]
 pub fn requester_to_follow(request: &PromptRequest) -> Option<u32> {
     match request.origin {
         // Unknown is a local peer whose client did not say; the id still comes from the pipe.
         Origin::Local | Origin::Unknown => request.process.as_ref().map(|process| process.pid),
-        Origin::Wsl { .. } | Origin::Forwarded { .. } => None,
+        Origin::Wsl { .. } | Origin::Container { .. } | Origin::Forwarded { .. } => None,
     }
 }
 
@@ -215,6 +217,19 @@ mod tests {
             through: Vec::new(),
         };
         assert_eq!(requester_to_follow(&request_from(forwarded, Some(SSH))), None);
+    }
+
+    #[test]
+    fn a_requester_in_a_container_is_not_followed() {
+        let container = Origin::Container {
+            container: Some("docker 3f2a9c1d4e5b".into()),
+            namespace: Some("user:[4026532456]".into()),
+        };
+        assert_eq!(
+            requester_to_follow(&request_from(container, Some(SSH))),
+            None,
+            "(origin container): expected no process to follow | received: its host process id"
+        );
     }
 
     #[test]

@@ -27,6 +27,28 @@ use windows as sys;
 #[cfg(unix)]
 pub(crate) use unix::{effective_user_id, prepare_private_directory};
 
+/// Whether a client the system reported as running as `peer_user_id` is the user this
+/// process runs as. Pass [`Peer::user_id`] of an accepted connection.
+///
+/// The directory of a Unix socket already keeps other users out, except root, which the
+/// permissions do not stop. This is the second check: a connection from another user,
+/// including root, is not served. A user the system did not report is no match.
+///
+/// On Windows the pipe's access list names the current user alone, so no other account
+/// can open it, and [`Peer::user_id`] has no user id to compare: this is always true.
+#[must_use]
+pub fn is_this_user(peer_user_id: Option<u32>) -> bool {
+    #[cfg(unix)]
+    {
+        peer_user_id == Some(effective_user_id())
+    }
+    #[cfg(windows)]
+    {
+        let _ = peer_user_id;
+        true
+    }
+}
+
 /// Accepts connections on an [`Endpoint`].
 #[derive(Debug)]
 pub struct Listener {
@@ -274,6 +296,39 @@ pub(crate) mod tests {
         server.write_all(b"pong").unwrap();
         assert_eq!(&client.join().unwrap(), b"pong");
         remove(&endpoint);
+    }
+
+    #[test]
+    fn the_peer_of_a_connection_to_this_process_is_this_user() {
+        let endpoint = unique_endpoint("same-user");
+        let listener = Listener::bind(&endpoint).unwrap();
+        let _client = Stream::connect(&endpoint).unwrap();
+        let server = listener.accept().unwrap();
+        let peer = server.peer().unwrap();
+        assert!(
+            is_this_user(peer.user_id()),
+            "(peer user): expected this user to match itself | received: {:?}",
+            peer.user_id()
+        );
+        remove(&endpoint);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn another_user_or_none_reported_is_not_this_user() {
+        let own = effective_user_id();
+        assert!(is_this_user(Some(own)));
+        // Root is refused too, unless this process is root.
+        for other in [own.wrapping_add(1), if own == 0 { 1 } else { 0 }] {
+            assert!(!is_this_user(Some(other)), "(user {other}): expected a refusal");
+        }
+        assert!(!is_this_user(None), "(no user reported): expected a refusal");
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn on_windows_the_pipes_access_list_decides_so_every_peer_it_admits_is_this_user() {
+        assert!(is_this_user(None));
     }
 
     #[test]

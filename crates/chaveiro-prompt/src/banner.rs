@@ -160,7 +160,7 @@ fn requester(request: &PromptRequest) -> Vec<Piece> {
                 None => vec![Piece::words("forwarded from an unknown host")],
             }
         }
-        Origin::Local | Origin::Wsl { .. } | Origin::Unknown => request
+        Origin::Local | Origin::Wsl { .. } | Origin::Container { .. } | Origin::Unknown => request
             .process
             .as_ref()
             .and_then(|process| Piece::name(program_name(&process.name), PROGRAM_COLUMNS))

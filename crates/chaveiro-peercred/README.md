@@ -24,6 +24,11 @@ inherited a recycled PID.
   process handle opened right away.
 - `Peer::process` returns a `ProcessInfo` (name, executable, arguments, parent, start time,
   session) checked against the pin, and fails once the peer has exited.
+- `Peer::isolation` (Linux) compares `/proc/<pid>/ns/{user,pid,mnt}` of the peer with this
+  process's, so a client in a container that was handed the socket is told from one on the
+  host, and reads the peer's cgroup to name the container (Docker, Podman, containerd,
+  CRI-O) when it can. A peer whose links cannot be read (it exited, `hidepid`, not
+  dumpable) is `Unreadable`, never `Shared`. It is `Shared` for every peer elsewhere.
 - `ProcessInfo::ancestors` walks the parent chain, stopping at a "parent" that started after
   its child, which is how a reused parent PID shows up on Windows.
 - `ProcessInfo::working_directory` reads the process's current directory when you ask for

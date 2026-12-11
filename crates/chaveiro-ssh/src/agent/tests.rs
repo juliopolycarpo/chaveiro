@@ -359,6 +359,19 @@ fn requester(pid: u32, name: &str, is_ssh_client: bool) -> Requester {
         is_ssh_client,
         distribution: None,
         working_directory: None,
+        container: None,
+    }
+}
+
+/// A requester like [`requester`] that runs in the container `name` (a Docker container
+/// whose user namespace is 4026532456), which the agent could read the namespaces of.
+fn requester_in_container(pid: u32, name: &str, is_ssh_client: bool) -> Requester {
+    Requester {
+        container: Some(ContainerPeer {
+            name: Some("docker 3f2a9c1d4e5b".to_owned()),
+            namespace: Some("user:[4026532456]".to_owned()),
+        }),
+        ..requester(pid, name, is_ssh_client)
     }
 }
 
@@ -1389,6 +1402,160 @@ fn a_named_wsl_distribution_reaches_the_dialog_and_the_audit_log() {
         proto::Origin::Wsl { distribution: Some("Ubuntu".into()) }
     );
     assert_eq!(harness.audit.last().origin.as_deref(), Some("wsl:Ubuntu"));
+}
+
+#[test]
+fn a_request_from_a_container_is_not_local_and_is_refused_unless_the_key_names_it() {
+    // The same unbound file signature `ssh-keygen -Y sign` makes, from a container.
+    let harness = Harness::with_key("id_ed25519", policy(Gate::Confirm, Retention::Session));
+    let from_container = requester_in_container(100, "ssh-keygen", false);
+    let mut connection = harness.agent.connect(Transport::Local, from_container);
+    assert_failure(&call(&mut connection, sign_request(&ed25519(), &sshsig_data("git"), 0)));
+
+    assert!(harness.approver.requests().is_empty(), "(dialog): expected none before the refusal");
+    let record = harness.audit.last();
+    assert_eq!(record.reason.as_deref(), Some("origin-not-allowed"));
+    assert_eq!(record.origin.as_deref(), Some("container:docker-3f2a9c1d4e5b"));
+}
+
+#[test]
+fn a_key_that_names_the_container_origin_signs_for_it_and_the_dialog_and_log_say_where() {
+    let mut key_policy = policy(Gate::Confirm, Retention::Session);
+    key_policy.origins = vec![OriginRule::Container];
+    let harness = Harness::with_key("id_ed25519", key_policy);
+    let mut connection =
+        harness.agent.connect(Transport::Local, requester_in_container(100, "ssh-keygen", false));
+    harness.approver.answer(Answer::secret(PASSPHRASE));
+    let data = sshsig_data("git");
+    assert_signed(&call(&mut connection, sign_request(&ed25519(), &data, 0)), &ed25519(), &data);
+
+    assert_eq!(
+        harness.approver.requests()[0].origin,
+        proto::Origin::Container {
+            container: Some("docker 3f2a9c1d4e5b".into()),
+            namespace: Some("user:[4026532456]".into()),
+        }
+    );
+    assert_eq!(harness.audit.last().origin.as_deref(), Some("container:docker-3f2a9c1d4e5b"));
+
+    // The same key does not answer a program on the host: `container` does not mean `local`.
+    let mut on_host = harness.local();
+    assert_failure(&call(&mut on_host, sign_request(&ed25519(), &data, 0)));
+    assert_eq!(harness.audit.last().reason.as_deref(), Some("origin-not-allowed"));
+}
+
+#[test]
+fn a_container_login_with_a_bind_is_a_container_request_not_a_local_one() {
+    // `ssh` in the container binds the session it logs in to, so its route is direct; where
+    // the process runs is what makes it a container request.
+    let mut harness = Harness::with_hosts(StaticHosts::default());
+    let entry = harness.entry("work", "id_ed25519", policy(Gate::Confirm, Retention::Session));
+    harness.agent.replace_keys(vec![entry]);
+    let mut connection =
+        harness.agent.connect(Transport::Local, requester_in_container(7, "ssh", true));
+    let bind = extension_request(
+        "session-bind@openssh.com",
+        &bind_contents("host_ed25519", b"session-1", false),
+    );
+    assert_eq!(call(&mut connection, bind), [SUCCESS]);
+    let login = login_data(b"session-1", "deploy", &ed25519(), None);
+    assert_failure(&call(&mut connection, sign_request(&ed25519(), &login, 0)));
+    assert_eq!(harness.audit.last().reason.as_deref(), Some("origin-not-allowed"));
+    assert_eq!(harness.audit.last().origin.as_deref(), Some("container:docker-3f2a9c1d4e5b"));
+}
+
+#[test]
+fn an_unbound_ssh_client_in_a_container_needs_unknown_as_well() {
+    // An `ssh` that sent no bind may be relaying a remote host's request: `container` alone
+    // does not cover that.
+    let signed_with = |origins: Vec<OriginRule>| {
+        let mut key_policy = policy(Gate::Confirm, Retention::Session);
+        key_policy.origins = origins;
+        let harness = Harness::with_key("id_ed25519", key_policy);
+        let mut connection =
+            harness.agent.connect(Transport::Local, requester_in_container(7, "ssh", true));
+        harness.approver.answer(Answer::secret(PASSPHRASE));
+        let reply = call(&mut connection, sign_request(&ed25519(), &sshsig_data("git"), 0));
+        (reply, harness.audit.last())
+    };
+    let (reply, record) = signed_with(vec![OriginRule::Container]);
+    assert_failure(&reply);
+    assert_eq!(record.reason.as_deref(), Some("origin-not-allowed"));
+
+    let (reply, record) = signed_with(vec![OriginRule::Container, OriginRule::Unknown]);
+    assert_eq!(reply[0], SIGN_RESPONSE);
+    assert_eq!(record.origin.as_deref(), Some("container:docker-3f2a9c1d4e5b"));
+}
+
+#[test]
+fn a_forwarded_request_carried_by_a_container_needs_the_container_origin_too() {
+    let hosts = StaticHosts::default().with("host_ed25519", &["hop.example.com"]);
+    let request = |origins: Vec<OriginRule>| {
+        let mut harness = Harness::with_hosts(hosts.clone());
+        let mut key_policy = policy(Gate::Confirm, Retention::Session);
+        key_policy.origins = origins;
+        let entry = harness.entry("work", "id_ed25519", key_policy);
+        harness.agent.replace_keys(vec![entry]);
+        let mut connection =
+            harness.agent.connect(Transport::Local, requester_in_container(7, "ssh", true));
+        let bind = extension_request(
+            "session-bind@openssh.com",
+            &bind_contents("host_ed25519", b"to-hop", true),
+        );
+        assert_eq!(call(&mut connection, bind), [SUCCESS]);
+        harness.approver.answer(Answer::secret(PASSPHRASE));
+        let reply = call(&mut connection, sign_request(&ed25519(), &sshsig_data("git"), 0));
+        (reply, harness.audit.last(), harness.approver.requests())
+    };
+    let hop = OriginRule::ForwardedHost("hop.example.com".into());
+
+    let (reply, record, shown) = request(vec![hop.clone()]);
+    assert_failure(&reply);
+    assert_eq!(record.reason.as_deref(), Some("origin-not-allowed"));
+    assert!(shown.is_empty());
+
+    let (reply, record, shown) = request(vec![hop, OriginRule::Container]);
+    assert_eq!(reply[0], SIGN_RESPONSE);
+    // The host that asked is what the dialog and the log show; the container only had to
+    // be allowed.
+    assert_eq!(record.origin.as_deref(), Some("forwarded:hop.example.com"));
+    assert!(matches!(shown[0].origin, proto::Origin::Forwarded { .. }), "received: {shown:?}");
+}
+
+#[test]
+fn a_requester_whose_namespaces_could_not_be_read_is_a_container_request() {
+    // Nothing shows it to be on the host, so `local` does not cover it.
+    let unreadable = || Requester {
+        container: Some(ContainerPeer::default()),
+        ..requester(100, "ssh-keygen", false)
+    };
+    let harness = Harness::with_key("id_ed25519", policy(Gate::Confirm, Retention::Session));
+    let mut connection = harness.agent.connect(Transport::Local, unreadable());
+    assert_failure(&call(&mut connection, sign_request(&ed25519(), &sshsig_data("git"), 0)));
+    assert_eq!(harness.audit.last().origin.as_deref(), Some("container:unreadable"));
+
+    let mut key_policy = policy(Gate::Confirm, Retention::Session);
+    key_policy.origins = vec![OriginRule::Container];
+    let harness = Harness::with_key("id_ed25519", key_policy);
+    let mut connection = harness.agent.connect(Transport::Local, unreadable());
+    harness.approver.answer(Answer::secret(PASSPHRASE));
+    let data = sshsig_data("git");
+    assert_signed(&call(&mut connection, sign_request(&ed25519(), &data, 0)), &ed25519(), &data);
+    assert_eq!(
+        harness.approver.requests()[0].origin,
+        proto::Origin::Container { container: None, namespace: None }
+    );
+}
+
+#[test]
+fn the_audit_label_of_a_container_prefers_its_name_then_the_namespace() {
+    let label = |name: Option<&str>, namespace: Option<&str>| {
+        ContainerPeer { name: name.map(Into::into), namespace: namespace.map(Into::into) }
+            .audit_detail()
+    };
+    assert_eq!(label(Some("podman 0a1b2c3d4e5f"), Some("user:[1]")), "podman-0a1b2c3d4e5f");
+    assert_eq!(label(None, Some("user:[4026532456]")), "user:[4026532456]");
+    assert_eq!(label(None, None), "unreadable");
 }
 
 #[test]

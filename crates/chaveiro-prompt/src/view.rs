@@ -231,6 +231,7 @@ impl ListReading {
 const FORWARDED_WARNING: &str = "This request comes from another machine through agent forwarding. Allow it only if you started it.";
 const UNKNOWN_ORIGIN_WARNING: &str =
     "The client did not say where this request comes from. It may come from another machine.";
+const CONTAINER_WARNING: &str = "This request comes from inside a container, not from a program on this computer. Allow it only if you started it.";
 const UNRECOGNIZED_WARNING: &str =
     "This is neither a login nor a file signature. Deny it unless you know what is asking.";
 const LOOSENING_WARNING: &str = "This change makes the key ask for less or answer more places. Save it only if you are changing this key's policy yourself, now.";
@@ -248,7 +249,10 @@ pub fn describe(request: &PromptRequest) -> PromptView {
 /// a folder under it can be shown as `~`.
 #[must_use]
 pub fn describe_for_home(request: &PromptRequest, home: Option<&str>) -> PromptView {
-    let unusual_origin = matches!(request.origin, Origin::Forwarded { .. } | Origin::Unknown);
+    let unusual_origin = matches!(
+        request.origin,
+        Origin::Container { .. } | Origin::Forwarded { .. } | Origin::Unknown
+    );
     let unrecognized = matches!(request.action, Action::SshUnrecognized);
     let loosening = match &request.action {
         Action::ChangePolicy { changes } => changes.iter().any(|change| change.loosens),
@@ -704,6 +708,7 @@ fn policy_value_words(setting: &str, value: &str) -> String {
             .map(|origin| match origin.as_str() {
                 "local" => "this computer".to_owned(),
                 "wsl" => "WSL".to_owned(),
+                "container" => "containers".to_owned(),
                 "unknown" => "clients that do not say".to_owned(),
                 other => other
                     .strip_prefix("forwarded:")
@@ -742,6 +747,7 @@ fn origin_fact(origin: &Origin) -> Fact {
             (format!("WSL \u{b7} {distribution}"), false)
         }
         Origin::Wsl { distribution: None } => ("WSL".to_owned(), false),
+        Origin::Container { container, namespace } => (container_text(container, namespace), true),
         Origin::Forwarded { host, host_key_fingerprint, through } => {
             let host = host
                 .as_deref()
@@ -755,6 +761,19 @@ fn origin_fact(origin: &Origin) -> Fact {
         Origin::Unknown => ("Unknown".to_owned(), true),
     };
     Fact { label: "From", value, caution }
+}
+
+/// What the dialog says of the container a request came from: its name and the namespace
+/// that sets it apart, as far as the daemon could read them. The daemon cleans neither: they
+/// are the runtime's name and the kernel's own text, with digits where an ID is.
+fn container_text(container: &Option<String>, namespace: &Option<String>) -> String {
+    match (container, namespace) {
+        (Some(container), Some(namespace)) => {
+            format!("Container \u{b7} {container} \u{b7} {namespace}")
+        }
+        (Some(only), None) | (None, Some(only)) => format!("Container \u{b7} {only}"),
+        (None, None) => "Container \u{b7} namespaces unreadable".to_owned(),
+    }
 }
 
 /// How many programs of the chain that started the requester are named. The nearest ones
@@ -822,7 +841,9 @@ fn folder_fact(process: &Process, origin: &Origin, home: Option<&str>) -> Option
     let distribution = match origin {
         Origin::Local => None,
         Origin::Wsl { distribution } => Some(distribution.as_deref()),
-        Origin::Forwarded { .. } | Origin::Unknown => return None,
+        // The directory is read through the host's `/proc`, which does not show a path as the
+        // container sees it.
+        Origin::Container { .. } | Origin::Forwarded { .. } | Origin::Unknown => return None,
     };
     // The agent cleans these too; the dialog does not rely on it.
     let directory = without_disguises(process.working_directory.as_deref()?);
@@ -1067,6 +1088,7 @@ fn warning(origin: &Origin, action: &Action, unrecognized: bool, loosening: bool
     let about_origin = match origin {
         Origin::Forwarded { .. } => Some(FORWARDED_WARNING),
         Origin::Unknown => Some(UNKNOWN_ORIGIN_WARNING),
+        Origin::Container { .. } => Some(CONTAINER_WARNING),
         Origin::Local | Origin::Wsl { .. } => None,
     };
     let about_action = if unrecognized {
@@ -1385,6 +1407,49 @@ mod tests {
         let view = describe(&request);
         assert_eq!(view.facts.first().map(|f| f.value.clone()), Some("WSL".into()));
         assert_eq!(view.emblem, Emblem::Key);
+    }
+
+    #[test]
+    fn container_origin_names_the_container_and_the_namespace_and_is_marked() {
+        let mut request = login_request();
+        for (container, namespace, shown) in [
+            (
+                Some("docker 3f2a9c1d4e5b"),
+                Some("user:[4026532456]"),
+                "Container \u{b7} docker 3f2a9c1d4e5b \u{b7} user:[4026532456]",
+            ),
+            (Some("podman 0a1b2c3d4e5f"), None, "Container \u{b7} podman 0a1b2c3d4e5f"),
+            (None, Some("pid:[4026532999]"), "Container \u{b7} pid:[4026532999]"),
+            (None, None, "Container \u{b7} namespaces unreadable"),
+        ] {
+            request.origin = Origin::Container {
+                container: container.map(Into::into),
+                namespace: namespace.map(Into::into),
+            };
+            let view = describe(&request);
+            let from = view.facts.first().expect("expected the origin fact first | received: none");
+            assert_eq!((from.label, from.value.as_str(), from.caution), ("From", shown, true));
+            assert_eq!(view.emblem, Emblem::Caution, "(origin {shown})");
+            assert_eq!(view.warning, CONTAINER_WARNING, "(origin {shown})");
+        }
+    }
+
+    #[test]
+    fn a_container_request_names_no_folder_even_when_the_process_has_one() {
+        let mut request = login_request();
+        request.action = Action::SshSignature { namespace: "git".into() };
+        let mut process = request.process.clone().unwrap();
+        process.working_directory = Some("/srv/app".into());
+        request.process = Some(process);
+        request.origin = Origin::Container { container: None, namespace: None };
+
+        let view = describe(&request);
+
+        assert!(
+            view.facts.iter().all(|fact| fact.label != FOLDER_LABEL),
+            "(facts): expected no folder line for a container | received: {:?}",
+            view.facts
+        );
     }
 
     #[test]
@@ -2329,6 +2394,21 @@ mod tests {
             ]
         );
         assert!(view.starts_on_deny(), "(loosening edit): expected Enter to cancel");
+    }
+
+    #[test]
+    fn a_policy_edit_that_lets_containers_in_says_containers() {
+        let view = describe(&policy_request(
+            Ask::Confirm,
+            vec![change("origins", "[local]", "[local, container]", true)],
+        ));
+
+        let answers = view.facts.iter().find(|fact| fact.label == "Answers");
+        assert_eq!(
+            answers.map(|fact| fact.value.as_str()),
+            Some("this computer → this computer, containers"),
+            "(origins of the edit): expected the container origin in words"
+        );
     }
 
     #[test]

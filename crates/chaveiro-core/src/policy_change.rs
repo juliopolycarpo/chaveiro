@@ -543,7 +543,7 @@ mod tests {
             [
                 "(keys.git-signing.retain): expected never | session | a duration such as 15m or 8h | received: \"8 hours\"",
                 "(keys.git-signing.relock_on[0]): expected screen-lock | suspend | logout | received: \"lid-close\"",
-                "(keys.git-signing.origins[0]): expected local | wsl | unknown | forwarded:<host pattern> | forwarded:SHA256:<fingerprint> | received: \"remote\"",
+                "(keys.git-signing.origins[0]): expected local | wsl | container | unknown | forwarded:<host pattern> | forwarded:SHA256:<fingerprint> | received: \"remote\"",
             ]
         );
         let empty: Vec<String> = text("8h", &[], &[])

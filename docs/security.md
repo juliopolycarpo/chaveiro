@@ -9,6 +9,10 @@ It does not defend a machine that is already compromised at a higher privilege.
   Every signature passes the key's gate, and the dialog names the program that asked.
 - Root on a remote host using your forwarded agent while you are connected. A key signs for
   a forwarded request only when its `origins` name that host, and then through the same gate.
+- A program in a container or another user namespace that was handed the agent's socket (a
+  dev container with `SSH_AUTH_SOCK` bind-mounted in) signing as if it ran on this machine.
+  On Linux it is a `container` request, which no key allows unless its `origins` say so:
+  see [Containers](#containers).
 - A key left open for days: retention has a ceiling, and screen lock, suspend and logout can
   lock it again.
 - A private key readable on disk without a passphrase. Such a file is refused unless its
@@ -243,6 +247,12 @@ Some copies remain out of reach:
 - The agent identifies the program on the other end from the kernel (`SO_PEERCRED` and a
   pidfd on Linux, the pipe's client process on Windows) and guards against a recycled
   process id.
+- On Unix the agent closes a connection whose client has another user id than its own, and
+  logs a warning. The directory keeps other users out, but not root and not a process that
+  was handed the socket. This does not catch a rootless container, which runs as your own
+  user id: see [Containers](#containers). On Windows nothing more is needed, as the pipe's
+  access list names your account alone and it rejects remote clients, so a client of another
+  user cannot open it. The agent's control socket was not changed.
 - Decrypted keys and passphrases sit in memory that is pinned out of swap and wiped when
   released.
 - On Linux the agent cannot be dumped or traced by your other programs
@@ -511,6 +521,51 @@ than `local`, which is why no key allows it unless its `origins` say so:
 
 Hanging up still works across the relay: when the program inside WSL gives up while the
 dialog is open, the relay drops its connection to the agent and the dialog closes.
+
+## Containers
+
+A socket that is bind-mounted into a container reaches the agent from a process the agent
+cannot see in its own process list, and a rootless container runs as your user id, so the
+user id of the client says nothing. On accept, the agent compares the client's user, PID and
+mount namespaces (`/proc/<pid>/ns/`) with its own. A client in a different one has the origin
+`container`, whatever `ssh` says about the connection it signs for:
+
+- No key allows it unless its `origins` list `container`. `local` does not stand in for it,
+  and a key that lists `container` alone answers containers only.
+- A client that does not say which connection it signs for (see `unknown`) in a container
+  needs both `container` and `unknown`. A request forwarded from a remote host and carried
+  by a container needs the host's `forwarded:` rule and `container`, as one carried by the
+  WSL relay needs `wsl`.
+- A client whose namespaces cannot be compared counts as a container: it exited before they
+  were read, `/proc` hides its process (`hidepid`), it is not dumpable and so its links are
+  closed to the agent, or this PID namespace cannot name it at all, which is what a client in
+  a parent or sibling PID namespace looks like. A process that could hide from the check
+  would pass for local, so the check fails the other way. The price is that a local program
+  that is not dumpable is refused by a key that allows `local` only; the audit origin says
+  `container:unreadable`, and `container` in the key's `origins` lets it through.
+- The dialog and the audit log say where the request came from: the container runtime and
+  the first 12 characters of its id when its control group names one (`docker`, `podman`,
+  `containerd` and `cri-o` scopes), and the first namespace that differs, as the kernel writes
+  it (`user:[4026532456]`). The name comes from the control group the process sits in, and
+  a process that may create control groups can give one any name, so treat it as a hint, as
+  with [the folder](#the-folder-in-a-signature-dialog). The decision never depends on it.
+- The dialog marks it like a forwarded request: a warning band, Enter denies, no folder.
+
+What it does not cover:
+
+- A container that shares all three namespaces with the agent: `--userns=host --pid=host`
+  with the host's `/proc` and the socket mounted looks like a process on the host, and is
+  one for the agent's purposes. Its other namespaces (network, IPC, UTS, cgroup) are not
+  compared, since they say nothing about who can reach the socket. A container that you
+  start with those options has already been given your session.
+- A process that joins the agent's namespaces before it connects (`setns`), which takes
+  privileges that already let it read the agent's memory.
+- The agent's own namespaces are the reference: an agent started inside a container sees
+  the programs of that container as local.
+- The WSL relay: a program inside WSL has the origin `wsl`, and what it does inside a
+  container there is not compared. Windows has no namespaces to compare.
+- macOS and other Unix systems have no `/proc` to read, and requests there are classified as
+  before.
 
 ## The vault
 

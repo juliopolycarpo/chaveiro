@@ -437,15 +437,15 @@ vault ~/work.kdbx
 ```
 
 `vault unlock`, `lock`, `list`, `get`, `ssh keys` and `ssh unlock` work as for an account.
-There is no `synced` line, because the agent reads the file again by itself when it
-changes, and no login to renew. A file that is missing or cannot be read shows as
+In place of `synced`, a `read` line says when the file was last read: the agent reads it
+again by itself when it changes, and a `reload` line says why when that failed. There is
+no login to renew. A file that is missing or cannot be read shows as
 `unavailable`, with the reason on a `why` line, not as `logged out`.
 
 The commands that need an account on a server are refused, in the same words as the
 agent's own refusal, with status 1 and before anything is typed: `vault login` (also
 `--api-key`), `logout`, `sync`, `add`, `edit`, `rm`, `restore`, `ssh new` and `ssh import`.
-`vault quick-unlock enable` is refused the same way when the agent says the database
-cannot use it.
+[Quick unlock](#quick-unlock) works as for an account.
 
 ```console
 $ chaveiro vault add Mail

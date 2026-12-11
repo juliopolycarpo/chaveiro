@@ -106,8 +106,8 @@ what it can do. The locked screen and the sidebar name the file (`KeePass databa
 ~/work.kdbx`), and the agent asks for the database password. There is no **Log in**, **Sync**
 (`Ctrl+R` does nothing in the vault), **New login** or its menu, **Edit**, trash button,
 **Restore**, **Trash** in the folder filter or **New key** (`N`): they are absent, not greyed.
-Quick unlock shows only when the agent says the database can use it. The agent reads the
-file again when it changes; add or edit items in your KeePass client. Reading, searching and
+[Quick unlock](security.md#quick-unlock) works as for an account. The agent reads the
+file again when it changes, and the list follows; add or edit items in your KeePass client. Reading, searching and
 copying fields, and the SSH keys of the file, work as for an account.
 
 **SSH keys.** Every key the agent serves: its name, type and fingerprint, whether it lives in
@@ -514,7 +514,7 @@ state:
 | `write-denied` | The `vault` fixture whose first write dialog is denied |
 | `quick-unlock` | A locked vault with quick unlock on |
 | `quick-unlock-unavailable` | Quick unlock where Windows Hello cannot run |
-| `keepass`, `keepass-locked` | A KeePass database, unlocked and locked: two logins (one with a one-time code), a note and two SSH keys. Read only: the window offers no login, sync, write or quick unlock, and the fixture refuses them as the agent does |
+| `keepass`, `keepass-locked` | A KeePass database, unlocked and locked: two logins (one with a one-time code), a note and two SSH keys. Read only: the window offers no login, sync or write, and the fixture refuses them as the agent does |
 | `keepass-missing` | A database file that does not exist: the unavailable screen with the agent's reason |
 
 The fixture plays the agent's part, dialogs included: an unlock or a field behind a

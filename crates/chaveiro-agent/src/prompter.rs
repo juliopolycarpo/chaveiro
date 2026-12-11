@@ -22,8 +22,19 @@ use chaveiro_ssh::agent::{Approver, AskOutcome};
 
 use crate::diagnostics;
 
-/// How often a waiting dialog checks whether its client is still there.
-const POLL_INTERVAL: Duration = Duration::from_millis(50);
+/// The longest a waiting dialog goes without checking whether its client is still there.
+/// The check is all this wait is for: an answer, and a prompter that exits, wake it at
+/// once. A client that hangs up closes the dialog this much later at most. Every 50 ms it
+/// cost 20 wakeups a second for as long as a dialog stayed open.
+const CLIENT_CHECK_EVERY: Duration = Duration::from_millis(250);
+
+/// The shortest wait for the clock, so a wait that falls on the end of the patience does
+/// not spin.
+const SHORTEST_WAIT: Duration = Duration::from_millis(1);
+
+/// How soon a prompter that answered is first looked at to see whether it exited. It does
+/// within a few milliseconds, and the waits double from here up to [`CLIENT_CHECK_EVERY`].
+const FIRST_REAP_LOOK: Duration = Duration::from_millis(10);
 
 /// Time a prompter gets, beyond the user's timeout, to start and to exit by itself before
 /// it is killed.
@@ -282,6 +293,19 @@ fn patience_for(request: &PromptRequest) -> Duration {
     Duration::from_millis(request.timeout_ms.saturating_add(extra)) + PROCESS_GRACE
 }
 
+/// How long the conversation waits for the prompter before it looks at the client and the
+/// clock: [`CLIENT_CHECK_EVERY`], or less when the patience ends sooner, so a prompter that
+/// never answers is stopped when its time is up, not a check later.
+fn wait_before_looking(elapsed: Duration, patience: Duration) -> Duration {
+    CLIENT_CHECK_EVERY.min(patience.saturating_sub(elapsed)).max(SHORTEST_WAIT)
+}
+
+/// The wait after `previous` between looks at a prompter that answered: twice as long, up
+/// to [`CLIENT_CHECK_EVERY`].
+fn next_reap_wait(previous: Duration) -> Duration {
+    previous.saturating_mul(2).min(CLIENT_CHECK_EVERY)
+}
+
 fn converse(
     responses: &Receiver<io::Result<PromptResponse>>,
     stdin: &mut PipeWriter,
@@ -291,7 +315,7 @@ fn converse(
 ) -> AskOutcome {
     let Clock { started, timeout, patience } = clock;
     loop {
-        match responses.recv_timeout(POLL_INTERVAL) {
+        match responses.recv_timeout(wait_before_looking(started.elapsed(), patience)) {
             Ok(Ok(response)) => {
                 let verdict = respond(response);
                 // A prompter may exit right after its answer; its verdict then has no
@@ -339,11 +363,13 @@ fn stop(mut child: ChildProcess) {
 fn reap_later(mut child: ChildProcess) {
     let reaper = thread::Builder::new().name("prompter-reaper".to_owned()).spawn(move || {
         let deadline = Instant::now() + PROCESS_GRACE;
+        let mut wait = FIRST_REAP_LOOK;
         while Instant::now() < deadline {
             if !matches!(child.try_wait(), Ok(None)) {
                 return;
             }
-            thread::sleep(POLL_INTERVAL);
+            thread::sleep(wait);
+            wait = next_reap_wait(wait);
         }
         stop(child);
     });
@@ -636,6 +662,74 @@ mod tests {
         assert_eq!(outcome, AskOutcome::Cancelled);
         assert!(seen.is_empty());
         assert!(started.elapsed() < Duration::from_secs(10), "received: {:?}", started.elapsed());
+    }
+
+    #[test]
+    fn a_waiting_dialog_asks_whether_its_client_is_there_a_few_times_a_second_not_twenty() {
+        let started = Instant::now();
+        let asked = Cell::new(0_u32);
+        let (outcome, _) = ask_with(
+            "silent",
+            60_000,
+            &|| {
+                asked.set(asked.get() + 1);
+                started.elapsed() > Duration::from_millis(1_000)
+            },
+            |_| Verdict::Accepted,
+        );
+        assert_eq!(
+            outcome,
+            AskOutcome::Cancelled,
+            "(silent prompter, client gone after 1 s): expected Cancelled | received: {outcome:?}"
+        );
+        // One second at CLIENT_CHECK_EVERY is four or five looks; at the old 50 ms, twenty.
+        assert!(
+            asked.get() <= 10,
+            "(client checks in a second of waiting): expected at most 10 | received: {}",
+            asked.get()
+        );
+    }
+
+    #[test]
+    fn the_wait_for_the_prompter_ends_at_the_patience_not_a_look_later() {
+        let patience = Duration::from_secs(70);
+        let ms = Duration::from_millis;
+        for (elapsed, expected) in [
+            (Duration::ZERO, CLIENT_CHECK_EVERY),
+            (Duration::from_secs(30), CLIENT_CHECK_EVERY),
+            (patience - ms(250), CLIENT_CHECK_EVERY),
+            (patience - ms(100), ms(100)),
+            (patience - ms(1), ms(1)),
+            (patience, SHORTEST_WAIT),
+            (patience + Duration::from_secs(9), SHORTEST_WAIT),
+        ] {
+            let received = wait_before_looking(elapsed, patience);
+            assert_eq!(
+                received, expected,
+                "(elapsed {elapsed:?} of {patience:?}): expected a wait of {expected:?} before the next look | received: {received:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_prompter_that_answered_is_looked_at_less_and_less_often() {
+        let mut wait = FIRST_REAP_LOOK;
+        let mut waits = vec![wait];
+        for _ in 0..7 {
+            wait = next_reap_wait(wait);
+            waits.push(wait);
+        }
+        let ms = Duration::from_millis;
+        let expected = [ms(10), ms(20), ms(40), ms(80), ms(160), ms(250), ms(250), ms(250)];
+        assert_eq!(
+            waits, expected,
+            "(waits between looks at an answered prompter): expected doubling up to 250 ms: {expected:?} | received: {waits:?}"
+        );
+        let capped = next_reap_wait(Duration::MAX);
+        assert_eq!(
+            capped, CLIENT_CHECK_EVERY,
+            "(longest wait doubled): expected the cap of {CLIENT_CHECK_EVERY:?}, not an overflow | received: {capped:?}"
+        );
     }
 
     #[test]

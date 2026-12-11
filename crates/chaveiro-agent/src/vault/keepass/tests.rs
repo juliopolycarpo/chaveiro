@@ -111,10 +111,19 @@ fn in_attachment(name: &str) -> String {
 /// A database under [`WRITTEN_PASSWORD`] with `entries` in its root group and `binaries`
 /// as its attachment pool.
 fn written_database(writer: &Kdbx4Writer, entries: Vec<TestEntry>) -> Vec<u8> {
+    written_database_under(writer, WRITTEN_PASSWORD, entries)
+}
+
+/// As [`written_database`], under `password`.
+fn written_database_under(
+    writer: &Kdbx4Writer,
+    password: &str,
+    entries: Vec<TestEntry>,
+) -> Vec<u8> {
     let root = TestGroup { uuid: [1; 16], name: "Root".into(), entries, groups: Vec::new() };
     let mut protector = writer.protector();
     let xml = database_xml("Written", None, &root, &mut protector);
-    writer.write(&CompositeKey::new(Some(WRITTEN_PASSWORD), None).unwrap(), &xml)
+    writer.write(&CompositeKey::new(Some(password), None).unwrap(), &xml)
 }
 
 /// An SSH key entry: `key_text` attached as `id_key`, with KeeAgent settings naming it.
@@ -810,8 +819,13 @@ mod quick_unlock {
 
         /// The account as the daemon opens it, over the same store each time.
         fn account(&self) -> KeePassAccount {
+            self.account_over(self.scratch.account())
+        }
+
+        /// `account` with quick unlock, over the same store each time.
+        fn account_over(&self, account: KeePassAccount) -> KeePassAccount {
             let forgotten = Arc::clone(&self.forgotten);
-            self.scratch.account().with_quick_unlock(
+            account.with_quick_unlock(
                 Box::new(self.tokens),
                 Arc::new(move |id: &str| forgotten.lock().unwrap().push(id.to_owned())),
             )
@@ -892,6 +906,69 @@ mod quick_unlock {
         quick.quick_unlock(&mut restarted, &LIMITS).unwrap();
         assert_eq!(restarted.ssh_keys().len(), 2);
         assert_eq!(*quick.forgotten.lock().unwrap(), [] as [String; 0]);
+    }
+
+    #[test]
+    fn a_quick_unlock_derives_a_key_only_when_the_database_key_holds_a_password() {
+        // A key made of nothing secret is a digest anyone who reads the file works out: a
+        // secret derived from it would be one a program of the user's can compute.
+        let empty_password = |scratch: &Scratch| {
+            scratch.hold_bytes(&written_database_under(&Kdbx4Writer::new(), "", Vec::new()));
+            (scratch.account_accepting_weak_kdf(), "")
+        };
+        let key_file_alone = |scratch: &Scratch| {
+            scratch.hold_fixture("kdbx3-keyfile-v2.kdbx");
+            (account_with_key_file(scratch), "")
+        };
+        let password_and_key_file = |scratch: &Scratch| {
+            scratch.hold_fixture("kdbx3-password-and-keyfile.kdbx");
+            (account_with_key_file(scratch), FIXTURE_PASSWORD)
+        };
+        let password_alone = |scratch: &Scratch| {
+            scratch.hold_fixture("kdbx3-password.kdbx");
+            (scratch.account(), FIXTURE_PASSWORD)
+        };
+
+        assert!(
+            !derived_after_quick_unlock("quick-derive-empty", empty_password),
+            "(an empty password and no key file, after a quick unlock): expected no derived key"
+        );
+        assert!(
+            !derived_after_quick_unlock("quick-derive-key-file", key_file_alone),
+            "(a key file alone, after a quick unlock): expected no derived key"
+        );
+        assert!(
+            derived_after_quick_unlock("quick-derive-both", password_and_key_file),
+            "(a password and a key file, after a quick unlock): expected a derived key"
+        );
+        assert!(
+            derived_after_quick_unlock("quick-derive-password", password_alone),
+            "(a password alone, after a quick unlock): expected a derived key"
+        );
+    }
+
+    fn account_with_key_file(scratch: &Scratch) -> KeePassAccount {
+        KeePassAccount::open(
+            KeePassLocation {
+                key_file: Some(kdbx_fixture("fixture-v2.keyx")),
+                ..scratch.location()
+            },
+            &scratch.cache(),
+        )
+    }
+
+    /// Turns quick unlock on for the account `prepare` makes, with the password it names,
+    /// unlocks with it, and says whether the account then offers a derived key.
+    fn derived_after_quick_unlock(
+        label: &str,
+        prepare: impl FnOnce(&Scratch) -> (KeePassAccount, &'static str),
+    ) -> bool {
+        let quick = QuickScratch::new(label);
+        let (account, password) = prepare(&quick.scratch);
+        let mut account = quick.account_over(account);
+        quick.enable(&mut account, password).unwrap();
+        quick.quick_unlock(&mut account, &LIMITS).unwrap();
+        account.derived_key(b"label").is_some()
     }
 
     #[test]

@@ -208,6 +208,18 @@ fn candidate_keys(
     Ok(keys)
 }
 
+/// Whether `key`, which opened the database at `location`, was made with a password
+/// somebody has to know. The key of a database with no password, or of one opened by its key
+/// file alone, is a digest anyone who can read the file works out, and derives no secret.
+///
+/// False too when that cannot be told, because the key file does not read now: a key is
+/// derived only from what is known to be secret.
+fn password_is_in_key(location: &KeePassLocation, key: &CompositeKey) -> bool {
+    candidate_keys(location, "").is_ok_and(|without_one| {
+        without_one.iter().all(|candidate| candidate.expose_digest() != key.expose_digest())
+    })
+}
+
 impl VaultAccount for KeePassAccount {
     fn state(&self) -> VaultState {
         if self.unlocked.is_some() {

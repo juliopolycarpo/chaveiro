@@ -119,6 +119,30 @@ impl Approver for ScriptedDialog {
     }
 }
 
+/// A directory in the system's temporary one that goes with the value. The name carries the
+/// process id and a label, so tests that run side by side do not share one.
+pub(crate) struct TestDirectory(PathBuf);
+
+impl TestDirectory {
+    pub(crate) fn new(label: &str) -> Self {
+        let directory = std::env::temp_dir()
+            .join(format!("chaveiro-agent-test-{label}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&directory);
+        std::fs::create_dir_all(&directory).unwrap();
+        Self(directory)
+    }
+
+    pub(crate) fn path(&self) -> &std::path::Path {
+        &self.0
+    }
+}
+
+impl Drop for TestDirectory {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
 /// A client's terminal that approves anything put to it, typing the fixture passphrase.
 pub(crate) struct ApprovingTerminal;
 

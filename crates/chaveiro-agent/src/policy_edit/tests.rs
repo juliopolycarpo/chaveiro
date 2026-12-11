@@ -33,6 +33,7 @@ fn start_with_account(
         window_launcher: None,
         quick_unlock_system: None,
         system_log: None,
+        display_finder: None,
     };
     Daemon::start_replacing(&sandbox.options, replacements).unwrap()
 }

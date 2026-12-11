@@ -3300,6 +3300,7 @@ mod tests {
                     window_launcher: None,
                     quick_unlock_system: None,
                     system_log: None,
+                    display_finder: None,
                 };
                 let daemon = Daemon::start_replacing(&sandbox.options, replacements).unwrap();
                 Self { sandbox, daemon, dialog, server }

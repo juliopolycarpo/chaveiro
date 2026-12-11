@@ -11,8 +11,8 @@
 //! another process, on Linux because it stays a zombie at worst, on Windows because the
 //! handle stays open.
 
-use std::path::PathBuf;
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use chaveiro_core::burst::ProcessIdentity;
 use chaveiro_peercred::ProcessInfo;
@@ -23,6 +23,7 @@ use chaveiro_ssh::agent::Requester;
 
 use crate::diagnostics;
 use crate::events::EventHub;
+use crate::helpers::HelperGuard;
 
 /// How the daemon starts its window.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -67,13 +68,30 @@ pub trait LaunchedWindow: Send {
 /// Starts `chaveiro-gui` from beside the daemon's executable, on the user's display.
 pub struct ProgramWindowLauncher {
     program: PathBuf,
+    /// What the daemon recorded about the program at its start. Without it the program is
+    /// started as it is found.
+    guard: Option<Arc<HelperGuard>>,
 }
 
 impl ProgramWindowLauncher {
     /// Starts `program`.
     #[must_use]
     pub const fn new(program: PathBuf) -> Self {
-        Self { program }
+        Self { program, guard: None }
+    }
+
+    /// Refuses to start the program when it is not what `guard` recorded, and starts the
+    /// file the check looked at.
+    #[must_use]
+    pub fn guarded(mut self, guard: Arc<HelperGuard>) -> Self {
+        self.guard = Some(guard);
+        self
+    }
+
+    /// The window program.
+    #[must_use]
+    pub fn program(&self) -> &Path {
+        &self.program
     }
 
     /// `chaveiro-gui` beside the running executable.
@@ -103,6 +121,13 @@ impl WindowLauncher for ProgramWindowLauncher {
         if !self.program.is_file() {
             return Err(self.failed("no such file"));
         }
+        // Checked before anything else, so a program that changed is refused, and audited,
+        // whether or not a session is there. The file the check looked at is the one
+        // started, where the system allows it.
+        let checked = match &self.guard {
+            Some(guard) => guard.open_for_launch().map_err(|error| self.failed(error))?,
+            None => None,
+        };
         let environment = display::display_environment();
         if !environment.is_present() {
             return Err(ControlError::new(
@@ -112,9 +137,12 @@ impl WindowLauncher for ProgramWindowLauncher {
         }
         // Null streams, and no console window on Windows. A daemon that started before the
         // graphical session tells the window where it is.
-        let request = ChildRequest::new(&self.program)
+        let mut request = ChildRequest::new(&self.program)
             .args(start.arguments())
             .envs(environment.variables().iter().map(|(name, value)| (name, value)));
+        if let Some(checked) = checked {
+            request = request.executing_file(checked);
+        }
         // Born with the daemon's restricted access lists on its process and first thread,
         // so no program of the user's can open the window before it hardens itself: the
         // agent answers the window's reads of vault fields without a dialog.
@@ -163,11 +191,24 @@ impl LaunchedWindow for ChildWindow {
 pub(crate) struct WindowSlot {
     launcher: Box<dyn WindowLauncher>,
     current: Mutex<Option<Box<dyn LaunchedWindow>>>,
+    /// Looks at what is attached to the window, when the window is the program it records.
+    watch: Option<Arc<HelperGuard>>,
+    /// The window whose attachment was written to the audit log last, so a window that is
+    /// attached to is reported once and not at every request it makes.
+    reported: Mutex<Option<ProcessIdentity>>,
 }
 
 impl WindowSlot {
     pub(crate) fn new(launcher: Box<dyn WindowLauncher>) -> Self {
-        Self { launcher, current: Mutex::new(None) }
+        Self { launcher, current: Mutex::new(None), watch: None, reported: Mutex::new(None) }
+    }
+
+    /// Takes a window that has another program attached to it for no window: see
+    /// [`HelperGuard::trace_refusal`]. The window hardens itself on start, so what is
+    /// attached to it when it makes a request was attached before.
+    pub(crate) fn watched_by(mut self, guard: Arc<HelperGuard>) -> Self {
+        self.watch = Some(guard);
+        self
     }
 
     /// The window, if one is open. One that ended is forgotten here.
@@ -215,10 +256,26 @@ impl WindowSlot {
         let Some(peer) = requester.lineage.as_ref().map(|lineage| lineage.process) else {
             return false;
         };
-        self.open_window().as_ref().is_some_and(|window| {
+        let is_the_process = self.open_window().as_ref().is_some_and(|window| {
             let identity = window.identity();
             identity.start_time.is_some() && identity == peer
-        })
+        });
+        is_the_process && self.is_not_attached_to(peer)
+    }
+
+    /// Whether nothing is attached to the window `window`: what lets it read vault fields
+    /// without a dialog. The refusal is audited once for each window.
+    fn is_not_attached_to(&self, window: ProcessIdentity) -> bool {
+        let Some(guard) = &self.watch else { return true };
+        let Some(refusal) = guard.trace_refusal(window.pid) else {
+            return true;
+        };
+        let mut reported = self.reported.lock().unwrap_or_else(PoisonError::into_inner);
+        if *reported != Some(window) {
+            guard.audit_trace_refusal(&refusal);
+            *reported = Some(window);
+        }
+        false
     }
 }
 
@@ -402,6 +459,114 @@ pub(crate) mod tests {
                 program.display()
             )
         );
+    }
+
+    #[test]
+    fn a_window_program_that_changed_since_the_start_is_refused_and_audited() {
+        use chaveiro_core::audit::AuditSink;
+
+        use crate::helpers::tests::CollectedAudit;
+        use crate::helpers::{HelperGuard, SystemHelperFiles};
+        use crate::test_support::TestDirectory;
+
+        let directory = TestDirectory::new("window-changed");
+        let program = directory.path().join("chaveiro-gui");
+        std::fs::write(&program, b"window A").unwrap();
+        let audit = Arc::new(CollectedAudit::default());
+        let guard = Arc::new(HelperGuard::record(
+            program.clone(),
+            Arc::new(SystemHelperFiles),
+            Arc::clone(&audit) as Arc<dyn AuditSink>,
+        ));
+        let launcher = ProgramWindowLauncher::new(program.clone()).guarded(Arc::clone(&guard));
+
+        // Swapped after the start. The launch stops at the check, before it asks for a
+        // session or starts anything: the file is not a program that could run.
+        std::fs::write(&program, b"window B").unwrap();
+        let refused = launcher.launch(WindowStart::default()).map(|_| ()).unwrap_err();
+        assert_eq!(refused.code, ErrorCode::Failed);
+        assert!(
+            refused.message.starts_with(&format!(
+                "(window {}): expected the window program to start | received: it changed since \
+                 the agent started (",
+                program.display()
+            )),
+            "(swapped window program): expected the refusal to say so | received: {}",
+            refused.message
+        );
+        assert_eq!(audit.events().len(), 1, "(swapped window program): expected one audit entry");
+        assert!(guard.problem().is_some(), "(swapped window program): expected a status problem");
+    }
+
+    /// A slot whose window is `WINDOW`, watched by a guard over `tracing`, and the audit log
+    /// the guard writes to.
+    fn watched_slot(
+        tracing: &Arc<crate::helpers::tests::FakeProcessTracing>,
+    ) -> (WindowSlot, Arc<crate::helpers::tests::CollectedAudit>) {
+        use chaveiro_core::audit::AuditSink;
+
+        use crate::helpers::tests::{CollectedAudit, FakeHelperFiles};
+        use crate::helpers::{HelperFiles, HelperGuard, ProcessTracing};
+
+        let audit = Arc::new(CollectedAudit::default());
+        let guard = HelperGuard::record(
+            PathBuf::from("/opt/chaveiro/chaveiro-gui"),
+            Arc::new(FakeHelperFiles::default()) as Arc<dyn HelperFiles>,
+            Arc::clone(&audit) as Arc<dyn AuditSink>,
+        )
+        .with_tracing(Arc::clone(tracing) as Arc<dyn ProcessTracing>);
+        let slot = WindowSlot::new(Box::new(FakeWindowLauncher::as_process(WINDOW)))
+            .watched_by(Arc::new(guard));
+        slot.open(&EventHub::default(), true).unwrap();
+        (slot, audit)
+    }
+
+    #[test]
+    fn a_window_with_a_program_attached_is_not_the_window_and_is_audited_once() {
+        use crate::helpers::tests::FakeProcessTracing;
+
+        let tracing = Arc::new(FakeProcessTracing::attached_by(777));
+        let (slot, audit) = watched_slot(&tracing);
+
+        for request in 1..=3 {
+            assert!(
+                !slot.is_window(&requester_as(WINDOW)),
+                "(request {request}): expected a window with a tracer to be no window"
+            );
+        }
+
+        let events = audit.events();
+        assert_eq!(events.len(), 1, "(three requests): expected one audit entry | {events:?}");
+        assert_eq!(events[0].reason.as_deref(), Some("helper-traced"));
+        assert_eq!(events[0].subject.as_deref(), Some("chaveiro-gui"));
+        assert_eq!(tracing.asked(), [4242; 3], "(three requests): expected a look at each");
+    }
+
+    #[test]
+    fn a_window_nothing_is_attached_to_is_the_window_and_nothing_is_audited() {
+        use crate::helpers::tests::FakeProcessTracing;
+
+        let tracing = Arc::new(FakeProcessTracing::nothing_attached());
+        let (slot, audit) = watched_slot(&tracing);
+
+        assert!(slot.is_window(&requester_as(WINDOW)));
+        assert_eq!(audit.events(), []);
+        // Another process is not asked about: it is no window either way.
+        let other = ProcessIdentity { pid: 1, start_time: Some(5) };
+        assert!(!slot.is_window(&requester_as(other)));
+        assert_eq!(tracing.asked(), [4242], "(other process): expected no look at it");
+    }
+
+    #[test]
+    fn a_window_whose_attachments_cannot_be_read_is_not_the_window() {
+        use crate::helpers::tests::FakeProcessTracing;
+
+        let tracing =
+            Arc::new(FakeProcessTracing::unreadable(std::io::ErrorKind::PermissionDenied));
+        let (slot, audit) = watched_slot(&tracing);
+
+        assert!(!slot.is_window(&requester_as(WINDOW)));
+        assert_eq!(audit.events()[0].reason.as_deref(), Some("helper-unchecked"));
     }
 
     #[test]

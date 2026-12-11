@@ -28,6 +28,11 @@ pub enum AuditAction {
     /// A write to the vault: a login item created, edited or moved to the trash. The
     /// purpose says which: `create`, `edit <fields>`, `trash`.
     Write,
+    /// A program the agent starts, the dialog or the window, that the agent would not
+    /// start or would not trust: it changed since the agent started, or another program was
+    /// attached to it. The subject is the program's file name; the reason, `helper-changed`
+    /// or `helper-traced`, and the purpose says what differs or who is attached.
+    Helper,
     /// An action a newer agent wrote and this reader does not know. It is read so that
     /// the rest of the log stays readable; written back, it says `unknown`.
     #[serde(other)]
@@ -48,6 +53,7 @@ impl AuditAction {
             Self::Mutate => "mutate",
             Self::Policy => "policy",
             Self::Write => "write",
+            Self::Helper => "helper",
             Self::Unknown => "unknown",
         }
     }
@@ -290,6 +296,7 @@ mod tests {
             AuditAction::Mutate,
             AuditAction::Policy,
             AuditAction::Write,
+            AuditAction::Helper,
             AuditAction::Unknown,
         ] {
             assert_eq!(

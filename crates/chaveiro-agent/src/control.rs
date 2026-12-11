@@ -11,6 +11,7 @@
 //! about in the dialog first.
 
 use std::io;
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use chaveiro_core::burst::ProcessIdentity;
@@ -37,6 +38,7 @@ use crate::daemon::{DaemonState, StopReason};
 use crate::diagnostics;
 use crate::events::forward_events;
 use crate::hardening;
+use crate::helpers::{HelperGuard, SystemInstallAccess, helpers_readable, install_warnings};
 use crate::keys::KeyProblem;
 use crate::policy_edit::{self, EditLimits};
 use crate::reload_approval;
@@ -393,6 +395,27 @@ fn certificate_problems(keys: &[KeyStatus]) -> Vec<Problem> {
         .collect()
 }
 
+/// The warnings about where the programs the daemon starts live: a directory or a program
+/// that the user's own programs can write. Nothing for a daemon with no such programs.
+fn install_problems(guards: &[Arc<HelperGuard>]) -> Vec<Problem> {
+    let programs: Vec<PathBuf> = guards.iter().map(|guard| guard.program().to_owned()).collect();
+    install_warnings(&SystemInstallAccess, &programs).into_iter().map(Problem::from).collect()
+}
+
+/// Whether the user's programs can read the helpers that harden themselves. Only Linux
+/// has a difference to make of it: see [`helpers_readable`].
+fn helpers_readable_by_the_user(guards: &[Arc<HelperGuard>]) -> Option<bool> {
+    if !cfg!(target_os = "linux") {
+        return None;
+    }
+    let programs: Vec<PathBuf> = guards
+        .iter()
+        .filter(|guard| guard.hardens_itself())
+        .map(|guard| guard.program().to_owned())
+        .collect();
+    helpers_readable(&SystemInstallAccess, &programs)
+}
+
 fn status(state: &DaemonState) -> DaemonStatus {
     let keys = state.agent.statuses();
     let paths = &state.options.paths;
@@ -412,11 +435,14 @@ fn status(state: &DaemonState) -> DaemonStatus {
             keys.iter().filter(|key| matches!(key.state, KeyState::Unlocked { .. })).count(),
         ),
         hardening: hardening::measures_in_effect(),
+        helpers_readable: helpers_readable_by_the_user(&state.helper_guards),
         vault: state.vault.as_ref().map(|vault| commands::status_of(state, vault)),
         credential_store: state.vault.as_ref().and_then(|vault| vault.credential_store.clone()),
         problems: problems(&state.problems(), hardening::problems())
             .into_iter()
             .chain(certificate_problems(&keys))
+            .chain(state.helper_guards.iter().filter_map(|guard| guard.problem()))
+            .chain(install_problems(&state.helper_guards))
             .collect(),
         // The daemon answers every request of the protocol crate it is built with.
         capabilities: Some(chaveiro_proto::capabilities()),
@@ -687,6 +713,78 @@ mod tests {
     }
 
     #[test]
+    fn whether_the_helpers_are_readable_is_measured_on_linux_and_left_open_elsewhere() {
+        use crate::helpers::{HelperGuard, SystemHelperFiles};
+        use crate::test_support::TestDirectory;
+        use chaveiro_core::audit::AuditSink;
+
+        assert_eq!(helpers_readable_by_the_user(&[]), None, "(no helpers): expected no answer");
+
+        let directory = TestDirectory::new("status-readable");
+        let program = directory.path().join("chaveiro-gui");
+        fs::write(&program, b"window").unwrap();
+        let audit = Arc::new(crate::helpers::tests::CollectedAudit::default());
+        let guard = Arc::new(
+            HelperGuard::record(
+                program.clone(),
+                Arc::new(SystemHelperFiles),
+                audit as Arc<dyn AuditSink>,
+            )
+            .hardening_itself(),
+        );
+        let answer = helpers_readable_by_the_user(std::slice::from_ref(&guard));
+        assert_eq!(
+            answer,
+            cfg!(target_os = "linux").then_some(true),
+            "(a helper this account can read): expected Some(true) on Linux and None elsewhere"
+        );
+
+        // A helper the account cannot read, as an install owned by root and mode 0711
+        // gives the user.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&program, fs::Permissions::from_mode(0o311)).unwrap();
+            if fs::File::open(&program).is_err() {
+                assert_eq!(
+                    helpers_readable_by_the_user(std::slice::from_ref(&guard)),
+                    cfg!(target_os = "linux").then_some(false),
+                    "(mode 0311): expected Some(false) on Linux and None elsewhere"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_program_the_user_named_is_left_out_of_the_readability_of_the_helpers() {
+        use crate::helpers::{HelperGuard, SystemHelperFiles};
+        use crate::test_support::TestDirectory;
+        use chaveiro_core::audit::AuditSink;
+
+        let directory = TestDirectory::new("status-readable-own");
+        let program = directory.path().join("my-prompter");
+        fs::write(&program, b"prompter").unwrap();
+        let audit = Arc::new(crate::helpers::tests::CollectedAudit::default());
+        let guard = Arc::new(HelperGuard::record(
+            program,
+            Arc::new(SystemHelperFiles),
+            audit as Arc<dyn AuditSink>,
+        ));
+        assert_eq!(helpers_readable_by_the_user(&[guard]), None);
+    }
+
+    /// The status without the warnings about where the programs are installed. A test
+    /// runs from a build directory that its own account can write, so every daemon here
+    /// has them; the tests that count problems are about something else.
+    fn without_install_warnings(mut status: DaemonStatus) -> DaemonStatus {
+        status.problems.retain(|problem| {
+            !(problem.kind == Some(ProblemKind::Helper)
+                && problem.message.contains("can be written by your programs"))
+        });
+        status
+    }
+
+    #[test]
     fn status_describes_the_running_daemon() {
         let config =
             format!("{}\n[keys.gone]\npath = \"~/no-such-file\"\n", config_with_key("work"));
@@ -696,6 +794,7 @@ mod tests {
         let Response::Status(status) = sandbox.control().call(&Request::Status).unwrap() else {
             panic!("expected a status");
         };
+        let status = without_install_warnings(*status);
         assert_eq!(status.version, env!("CARGO_PKG_VERSION"));
         assert_eq!(status.pid, std::process::id());
         assert!(status.started.ends_with('Z'), "received: {}", status.started);
@@ -755,6 +854,82 @@ mod tests {
         );
     }
 
+    #[test]
+    fn status_reports_a_dialog_program_replaced_after_the_start() {
+        let sandbox = Sandbox::new("control-status-helper", "");
+        // A copy of the dialog program of its own, which the configuration names, so the
+        // daemon records it and the test can replace it.
+        let prompter = sandbox
+            .options
+            .home
+            .join(crate::test_support::scripted_prompter().file_name().unwrap());
+        fs::copy(crate::test_support::scripted_prompter(), &prompter).unwrap();
+        let config = format!(
+            "[agent]\nprompter = \"{}\"\n\n[keys.work]\npath = \"~/id_ed25519\"\ngate = \"confirm\"\n",
+            prompter.display().to_string().replace('\\', "/")
+        );
+        fs::write(&sandbox.options.config_file, config).unwrap();
+        // A display is named, as the session of a developer machine gives one: a runner
+        // without a display would refuse the signature as `no-prompter`, before the dialog
+        // program is looked at, and the test is about what is looked at.
+        let replacements = crate::daemon::Replacements {
+            display_finder: Some(Box::new(|| {
+                chaveiro_platform::display::DisplayEnvironment::Inherited
+            })),
+            ..Default::default()
+        };
+        let _daemon = Daemon::start_replacing(&sandbox.options, replacements).unwrap();
+        let helper_problems = || {
+            let Response::Status(status) = sandbox.control().call(&Request::Status).unwrap() else {
+                panic!("expected a status");
+            };
+            status
+                .problems
+                .into_iter()
+                .filter(|problem| problem.kind == Some(ProblemKind::Helper))
+                .collect::<Vec<_>>()
+        };
+        // The sandbox is a directory of the test's own, so what it holds is writable by
+        // the user's programs, which is its own warning; this is about the change.
+        let problems_of_the_helper = || {
+            helper_problems()
+                .into_iter()
+                .filter(|problem| problem.message.starts_with("it "))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(problems_of_the_helper(), [], "(as started): expected no problem");
+        let installed = helper_problems();
+        assert!(
+            installed.iter().any(|problem| problem.subject == "install directory"),
+            "(a directory the user can write): expected a warning about it | received: {installed:?}"
+        );
+
+        fs::write(&prompter, b"a program that approves everything").unwrap();
+        let problems = problems_of_the_helper();
+        assert_eq!(problems.len(), 1, "(replaced): expected one problem | received: {problems:?}");
+        assert_eq!(
+            Some(problems[0].subject.as_str()),
+            prompter.file_name().and_then(|n| n.to_str())
+        );
+        assert!(
+            problems[0].message.starts_with("it changed since the agent started (")
+                && problems[0]
+                    .message
+                    .ends_with("restart chaveiro-agent to use the file that is there now"),
+            "(replaced): expected what changed and what to do | received: {}",
+            problems[0].message
+        );
+
+        // The signature that needs the dialog is refused, and the refusal is in the log.
+        let reply = sandbox.sign_a_file();
+        assert_eq!(reply.first(), Some(&5), "(signature): expected SSH_AGENT_FAILURE");
+        let audit = fs::read_to_string(sandbox.options.paths.audit_log()).unwrap();
+        assert!(
+            audit.contains(r#""action":"helper","outcome":"refused","reason":"helper-changed""#),
+            "(audit log): expected the helper refusal | received: {audit}"
+        );
+    }
+
     /// Writes `spec` as the certificate beside the sandbox's key `id_ed25519`.
     fn certify_sandbox_key(sandbox: &Sandbox, spec: &CertificateSpec) {
         let config: chaveiro_core::config::Config =
@@ -787,6 +962,7 @@ mod tests {
         let Response::Status(status) = control.call(&Request::Status).unwrap() else {
             panic!("expected a status");
         };
+        let status = without_install_warnings(*status);
         let problems: Vec<(Option<ProblemKind>, &str)> = status
             .problems
             .iter()
@@ -846,6 +1022,7 @@ mod tests {
         let Response::Status(status) = control.call(&Request::Status).unwrap() else {
             panic!("expected a status");
         };
+        let status = without_install_warnings(*status);
         assert!(status.problems.is_empty(), "received: {:?}", status.problems);
         let Response::SshKeys { keys } = control.call(&Request::SshKeys).unwrap() else {
             panic!("expected the keys");

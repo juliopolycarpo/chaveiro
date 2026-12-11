@@ -724,6 +724,13 @@ pub struct DaemonStatus {
     /// `process_access_restricted` and so on. Empty when none is in effect.
     #[serde(default)]
     pub hardening: Vec<String>,
+    /// Whether the user's own programs can read the dialog and the window programs the
+    /// daemon starts: `Some(true)` when any of them can, `Some(false)` when none can. On
+    /// Linux a program the user cannot read starts non-dumpable from its exec, which one
+    /// the user can read does only once it has hardened itself. `None` where the daemon
+    /// does not measure it (systems other than Linux), or from an older daemon.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub helpers_readable: Option<bool>,
     /// The vault, when the daemon has one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub vault: Option<VaultStatus>,
@@ -1981,6 +1988,9 @@ pub enum ProblemKind {
     Certificate,
     /// A protection of the daemon's own process that did not apply.
     Hardening,
+    /// A program the daemon starts, the dialog or the window, that it will not start: it
+    /// changed since the daemon started. The subject is the program's file name.
+    Helper,
     /// A kind from a newer daemon that this build does not know.
     #[serde(other)]
     Other,
@@ -4421,6 +4431,7 @@ mod tests {
             keys: 2,
             unlocked_keys: 1,
             hardening: vec!["not_dumpable".into()],
+            helpers_readable: Some(true),
             vault: Some(sample_vault()),
             credential_store: Some("Secret Service, collection \"Login\"".into()),
             problems: vec![Problem {
@@ -4440,6 +4451,7 @@ mod tests {
             (ProblemKind::Agent, "agent"),
             (ProblemKind::Certificate, "certificate"),
             (ProblemKind::Hardening, "hardening"),
+            (ProblemKind::Helper, "helper"),
         ];
         for (kind, word) in kinds {
             let problem = Problem { kind: Some(kind), subject: "s".into(), message: "m".into() };
@@ -4522,6 +4534,25 @@ mod tests {
         assert_eq!(read.capabilities, None);
         let none = DaemonStatus { capabilities: None, ..sample_status() };
         assert!(!serde_json::to_string(&none).unwrap().contains("capabilities"));
+    }
+
+    #[test]
+    fn whether_the_helpers_are_readable_is_left_out_when_not_measured() {
+        let json = serde_json::to_string(&sample_status()).unwrap();
+        assert!(
+            json.contains(r#""helpers_readable":true"#),
+            "(measured): expected the field | received: {json}"
+        );
+        let unmeasured = DaemonStatus { helpers_readable: None, ..sample_status() };
+        assert!(
+            !serde_json::to_string(&unmeasured).unwrap().contains("helpers_readable"),
+            "(not measured): expected no field"
+        );
+        // A status from a daemon older than the field reads as not measured.
+        let mut older: serde_json::Value = serde_json::from_str(&json).unwrap();
+        older.as_object_mut().unwrap().remove("helpers_readable");
+        let read: DaemonStatus = serde_json::from_value(older).unwrap();
+        assert_eq!(read.helpers_readable, None);
     }
 
     fn sample_quick_unlock() -> VaultQuickUnlock {

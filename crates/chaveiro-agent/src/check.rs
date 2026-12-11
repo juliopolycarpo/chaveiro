@@ -19,6 +19,7 @@ use chaveiro_ssh::agent::KeyEntry;
 use chaveiro_ssh::certificate::{CertificateReading, Validity};
 
 use crate::daemon::{read_configuration_silently, require_config_file};
+use crate::helpers::{InstallWarning, SystemInstallAccess, install_warnings};
 use crate::keys::load_file_keys;
 use crate::vault::keepass::KeePassAccount;
 
@@ -123,6 +124,31 @@ pub fn check_configuration(config_file: &Path, home: &Path, explicit: bool) -> R
         );
     }
     Report { text: report, passed: loaded.problems.is_empty() && vault_passed }
+}
+
+/// What `--check` adds about where the programs the agent starts live: the lines under
+/// `Install:` for a directory or a program that the user's own programs can write, and
+/// nothing when there is none. It is not part of the verdict: the agent runs from such an
+/// install, and the warning is there to be read. `config_file` names the prompter, which
+/// may be the user's own program; a file that cannot be read is left to
+/// [`check_configuration`] to report.
+#[must_use]
+pub fn install_report(config_file: &Path, home: &Path) -> String {
+    let config = read_configuration_silently(config_file).map(|(config, _)| config);
+    let programs = crate::daemon::helper_programs(&config.unwrap_or_default(), home);
+    install_lines(&install_warnings(&SystemInstallAccess, &programs))
+}
+
+/// The `Install:` block for `warnings`, empty for none.
+fn install_lines(warnings: &[InstallWarning]) -> String {
+    if warnings.is_empty() {
+        return String::new();
+    }
+    let mut report = "Install:\n".to_owned();
+    for warning in warnings {
+        let _ = writeln!(report, "  {}  {}", warning.subject, warning.message);
+    }
+    report
 }
 
 fn unix_now() -> u64 {
@@ -455,6 +481,51 @@ mod tests {
         let report = scratch.check(&file, false);
 
         assert!(!report.text.contains("Certificates"), "received: {}", report.text);
+    }
+
+    #[test]
+    fn an_install_nobody_can_write_adds_nothing_and_a_writable_one_is_listed() {
+        assert_eq!(install_lines(&[]), "");
+        let lines = install_lines(&[
+            InstallWarning {
+                subject: "install directory".to_owned(),
+                message: "/opt/chaveiro can be written by your programs".to_owned(),
+            },
+            InstallWarning {
+                subject: "chaveiro-gui".to_owned(),
+                message: "/opt/chaveiro/chaveiro-gui can be written by your programs".to_owned(),
+            },
+        ]);
+        assert_eq!(
+            lines,
+            "Install:\n  install directory  /opt/chaveiro can be written by your programs\n  \
+             chaveiro-gui  /opt/chaveiro/chaveiro-gui can be written by your programs\n"
+        );
+    }
+
+    #[test]
+    fn the_install_of_a_prompter_the_configuration_names_is_checked() {
+        let scratch = Scratch::new("install", &[]);
+        // A prompter in a directory this process can write: the scratch directory.
+        let prompter = scratch.0.join("my-prompter");
+        fs::write(&prompter, b"program").unwrap();
+        let file = scratch.config(&format!(
+            "[agent]\nprompter = \"{}\"\n",
+            prompter.display().to_string().replace('\\', "/")
+        ));
+
+        let report = install_report(&file, &scratch.0);
+
+        assert!(
+            report.starts_with("Install:\n  install directory  "),
+            "(prompter in a writable directory): expected the install warning | received: {report}"
+        );
+        assert!(
+            report.contains("so one of them can replace my-prompter;"),
+            "(prompter in a writable directory): expected its name among the replaceable programs | {report}"
+        );
+        // The verdict about the configuration itself is not touched by the install.
+        assert!(scratch.check(&file, true).passed);
     }
 
     #[test]

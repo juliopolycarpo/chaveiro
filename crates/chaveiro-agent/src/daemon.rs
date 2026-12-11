@@ -10,6 +10,7 @@ use std::sync::{Arc, Mutex, PoisonError, mpsc};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
+use chaveiro_core::audit::AuditSink;
 use chaveiro_core::config::{
     Config, ConfigErrors, VaultConfig, VaultSource, WindowConfig, expand_home,
 };
@@ -31,11 +32,12 @@ use crate::audit_log::{AuditLimits, AuditLog};
 use crate::control::serve_control;
 use crate::diagnostics;
 use crate::events::{EventHub, STOPPING_FLUSH};
+use crate::helpers::{HelperFiles, HelperGuard, SystemHelperFiles};
 use crate::keys::{
     KeyProblem, LoadedKeys, forwarded_host_candidates, in_configured_order, known_hosts_paths,
     load_file_keys,
 };
-use crate::prompter::ProcessApprover;
+use crate::prompter::{DisplayFinder, ProcessApprover};
 use crate::server::serve;
 use crate::vault::client::{ClientAccount, CredentialTokenStore};
 use crate::vault::keepass::{KeePassAccount, KeePassLocation};
@@ -219,6 +221,9 @@ pub(crate) struct DaemonState {
     pub(crate) events: Arc<EventHub>,
     /// The daemon's own window, when it started one.
     pub(crate) window: WindowSlot,
+    /// What the daemon recorded about the programs it starts, which it started with: the
+    /// dialog and the window, unless a test replaced them.
+    pub(crate) helper_guards: Vec<Arc<HelperGuard>>,
 }
 
 impl DaemonState {
@@ -386,7 +391,7 @@ impl DaemonState {
             let quick_unlock = Arc::new(VaultKeyQuickUnlock {
                 system: Arc::clone(&vault.quick_unlock),
                 settings: QuickUnlockSettings::of(config),
-                audit: Arc::clone(&self.audit) as Arc<dyn chaveiro_core::audit::AuditSink>,
+                audit: Arc::clone(&self.audit) as Arc<dyn AuditSink>,
                 server: vault.source.clone(),
             });
             let from_vault =
@@ -473,11 +478,16 @@ pub struct Replacements {
     /// Where each audit entry is copied to, out of reach of the user's programs. None by
     /// default, so that nothing but the agent program itself writes to the system's log.
     pub system_log: Option<Box<dyn SystemLog>>,
+    /// Finds the user's display for the prompter program, instead of looking for the
+    /// session of this system. Without a display the dialog cannot open, and a request
+    /// that needs one is refused before the program is started.
+    pub display_finder: Option<DisplayFinder>,
 }
 
 impl fmt::Debug for Replacements {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Replacements")
+            .field("display_finder", &self.display_finder.is_some())
             .field("approver", &self.approver.is_some())
             .field("vault_account", &self.vault_account.is_some())
             .field("window_launcher", &self.window_launcher.is_some())
@@ -798,6 +808,14 @@ fn start_window_in_tray(state: &DaemonState) {
     }
 }
 
+/// The programs the daemon starts and keeps a record of: the dialog and the window.
+pub(crate) fn helper_programs(config: &Config, home: &Path) -> Vec<PathBuf> {
+    vec![
+        prompter_program(config, home),
+        ProgramWindowLauncher::beside_this_executable().program().to_owned(),
+    ]
+}
+
 /// The prompter to run: the configured one, or `chaveiro-prompt` beside this executable.
 fn prompter_program(config: &Config, home: &Path) -> PathBuf {
     if let Some(configured) = &config.agent.prompter {
@@ -900,6 +918,7 @@ impl Daemon {
             window_launcher,
             quick_unlock_system,
             system_log,
+            display_finder,
         } = replacements;
         let (config, config_text) = read_configuration(&options.config_file)?;
 
@@ -916,6 +935,11 @@ impl Daemon {
         );
 
         let prompter = prompter_program(&config, &options.home);
+        // What the programs the daemon starts are, recorded now: a dialog or a window that
+        // is another file by the time it is started is refused.
+        let helper_files: Arc<dyn HelperFiles> = Arc::new(SystemHelperFiles);
+        let helper_audit = Arc::clone(&audit) as Arc<dyn AuditSink>;
+        let mut helper_guards = Vec::new();
         let approver = approver.unwrap_or_else(|| {
             if !prompter.is_file() {
                 diagnostics::warning(format_args!(
@@ -923,10 +947,41 @@ impl Daemon {
                     prompter.display()
                 ));
             }
-            let approver = ProcessApprover::new(prompter.clone());
             // Only a prompter that is not the configured one is chaveiro's own.
-            Box::new(if config.agent.prompter.is_none() { approver.bundled() } else { approver })
+            let bundled = config.agent.prompter.is_none();
+            let guard = HelperGuard::record(
+                prompter.clone(),
+                Arc::clone(&helper_files),
+                Arc::clone(&helper_audit),
+            );
+            let guard = Arc::new(if bundled { guard.hardening_itself() } else { guard });
+            helper_guards.push(Arc::clone(&guard));
+            let approver = match display_finder {
+                Some(find_display) => ProcessApprover::with_display(prompter.clone(), find_display),
+                None => ProcessApprover::new(prompter.clone()),
+            }
+            .guarded(guard);
+            Box::new(if bundled { approver.bundled() } else { approver })
         });
+        let mut window_guard = None;
+        let window_launcher = window_launcher.unwrap_or_else(|| {
+            let launcher = ProgramWindowLauncher::beside_this_executable();
+            let guard = Arc::new(
+                HelperGuard::record(
+                    launcher.program().to_owned(),
+                    Arc::clone(&helper_files),
+                    Arc::clone(&helper_audit),
+                )
+                .hardening_itself(),
+            );
+            helper_guards.push(Arc::clone(&guard));
+            window_guard = Some(Arc::clone(&guard));
+            Box::new(launcher.guarded(guard))
+        });
+        let mut window = WindowSlot::new(window_launcher);
+        if let Some(guard) = window_guard {
+            window = window.watched_by(guard);
+        }
         let hosts = Arc::new(KnownHostsFiles::new(
             known_hosts_paths(&options.home),
             Some(options.home.join(".ssh").join("config")),
@@ -971,10 +1026,8 @@ impl Daemon {
             started_at: Instant::now(),
             stop: Mutex::new(stop),
             events,
-            window: WindowSlot::new(
-                window_launcher
-                    .unwrap_or_else(|| Box::new(ProgramWindowLauncher::beside_this_executable())),
-            ),
+            window,
+            helper_guards,
         });
         state.apply(config, config_text);
         start_window_in_tray(&state);
@@ -1303,6 +1356,7 @@ pub(crate) mod tests {
             window_launcher: None,
             quick_unlock_system: None,
             system_log: None,
+            display_finder: None,
         };
         Daemon::start_replacing(&sandbox.options, replacements).unwrap()
     }
@@ -1495,6 +1549,7 @@ pub(crate) mod tests {
             window_launcher,
             quick_unlock_system: None,
             system_log: None,
+            display_finder: None,
         };
         Daemon::start_replacing(&sandbox.options, replacements).unwrap()
     }
@@ -1772,6 +1827,7 @@ pub(crate) mod tests {
             window_launcher: None,
             quick_unlock_system: None,
             system_log: None,
+            display_finder: None,
         };
         let daemon = Daemon::start_replacing(&sandbox.options, replacements).unwrap();
         let vault = daemon.state.vault.as_ref().unwrap();
@@ -1850,6 +1906,7 @@ pub(crate) mod tests {
             window_launcher: None,
             quick_unlock_system: None,
             system_log: None,
+            display_finder: None,
         };
         let _daemon = Daemon::start_replacing(&sandbox.options, replacements).unwrap();
         let mut control = sandbox.control();

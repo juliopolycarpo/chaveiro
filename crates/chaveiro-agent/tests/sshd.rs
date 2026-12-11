@@ -874,14 +874,21 @@ impl CertificateSetup {
         last_signature_with(&self.sandbox.audit_tail(), &self.sandbox.name).is_some()
     }
 
-    /// The status the daemon answers to `chaveiro status`.
+    /// The status the daemon answers to `chaveiro status`, without the warnings about a
+    /// writable install: the tests run the agent from a build directory the user can write,
+    /// so every daemon here carries them.
     fn status(&self) -> chaveiro_proto::DaemonStatus {
         let mut control =
             Client::new(Stream::connect(&self.sandbox.options.paths.control).unwrap());
-        match control.call(&Request::Status) {
+        let mut status = match control.call(&Request::Status) {
             Ok(Response::Status(status)) => *status,
             other => panic!("(status): expected the daemon status | received: {other:?}"),
-        }
+        };
+        status.problems.retain(|problem| {
+            !(problem.kind == Some(chaveiro_proto::ProblemKind::Helper)
+                && problem.message.contains("can be written by your programs"))
+        });
+        status
     }
 }
 

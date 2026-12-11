@@ -63,7 +63,14 @@ a certificate file that cannot be used, under `Certificates:`, with whether the 
 offer it now. That changes neither the verdict nor the exit status, since the agent serves a
 key whose certificate it cannot offer.
 
-It checks the configuration and the key files, and nothing else: not whether the endpoint
+It also looks at where the programs the agent starts are installed (`chaveiro-prompt`,
+`chaveiro-gui` and the configured `prompter`), and lists under `Install:` a directory or a
+program that your own programs can write, since one of them could replace it. That is a
+warning: it changes neither the verdict nor the exit status.
+[Replacing a program after the start](security.md#replacing-a-program-after-the-start)
+says what the agent does about it.
+
+It checks the configuration, the key files and that install, and nothing else: not whether the endpoint
 can be created, not whether another agent already runs (a start would then exit with
 status 3), not whether the audit log can be written, and not the vault, which it does not
 contact, so vault keys are not checked.
@@ -163,8 +170,11 @@ Each entry of `problems` has a `kind`: `key` (a configured key or vault key that
 served), `vault` (the vault did not open), `agent` (a setting a reload could not apply),
 `certificate` (a key's [SSH certificate](configuration.md#certificates) that the agent does
 not offer: expired, not yet valid, for another key, a host certificate or unreadable; the
-subject is the key, which is still served) or `hardening`, besides its `subject` and
-`message`. A key can be named like any subject, so count by `kind`. Certificate problems
+subject is the key, which is still served), `hardening` or `helper` (a program the agent
+starts, the dialog or the window, that it will not start because it changed since the agent
+started, or a warning that the install directory or a program in it can be written by
+your programs; the subject is the program's file name or `install directory`), besides its
+`subject` and `message`. A key can be named like any subject, so count by `kind`. Certificate problems
 come from the keys as they stand, not from a reload, so `chaveiro reload` does not list
 them and does not exit with 1 for one. The `problems` of the agent's answer to `reload`, which `chaveiro reload`
 prints as text, carry the same `kind`. `status --json`
@@ -176,6 +186,12 @@ tokens and API key are kept: Windows Credential Manager, the macOS login Keychai
 Service collection on Linux, or the files under the state directory with the reason the
 Secret Service was not used. An agent older than the field leaves it out.
 
+On Linux `status` has a `helpers` line, and `status --json` a `helpers_readable` field,
+that say whether your programs can read the dialog and the window the agent starts: `true`
+when any of them can, `false` when none can. An older agent, and any other system, leave it
+out. See [Installing the programs where you cannot
+read them](security.md#installing-the-programs-where-you-cannot-read-them).
+
 ```console
 $ chaveiro status
 chaveiro-agent 0.1.0 · pid 79497 · up 2h 14m
@@ -186,6 +202,7 @@ chaveiro-agent 0.1.0 · pid 79497 · up 2h 14m
   config    /home/ana/.config/chaveiro/config.toml
   prompter  /usr/bin/chaveiro-prompt
   hardened  2 measures in effect
+  helpers   readable by your programs (open to attach to until they harden themselves)
 
 problems
   old  (key file): expected a readable file at /home/ana/.ssh/id_old | received: No such file or directory (os error 2)
@@ -936,7 +953,7 @@ programs you run cannot change it, and carries the hash of the line before it: s
 | Field | Values |
 | --- | --- |
 | `prev` | The SHA-256 of the line before this one, 64 lowercase hex digits; zeros on the first line of a new log. Absent from lines written before the chain existed. Readers that do not know it ignore it. |
-| `action` | `sign`, `unlock`, `lock`, `login`, `logout`, `reveal` (a `vault get`), `write` (a `vault add`, `edit`, `rm` or `restore`), `mutate` (an `ssh-add` that tried to change the agent; always refused), `policy` (an edit of a key's policy from the window, or a `reload` that loosens: its `subject` names the loosened keys, and `settings` for loosened settings, and its `purpose` starts with `reload: `; or quick unlock turned on or off, with the `purpose` `quick-unlock on` or `quick-unlock off`) |
+| `action` | `sign`, `unlock`, `lock`, `login`, `logout`, `reveal` (a `vault get`), `write` (a `vault add`, `edit`, `rm` or `restore`), `mutate` (an `ssh-add` that tried to change the agent; always refused), `helper` (a dialog or window program the agent refused to start because it changed since the agent started, with the `reason` `helper-changed` and a `purpose` that says what differs: content, size, modification time or file; or, on Linux, one whose answer it did not trust because another program was attached to it, with the `reason` `helper-traced` and a `purpose` that names the attacher, or `helper-unchecked` when that could not be read; the `subject` is the file name), `policy` (an edit of a key's policy from the window, or a `reload` that loosens: its `subject` names the loosened keys, and `settings` for loosened settings, and its `purpose` starts with `reload: `; or quick unlock turned on or off, with the `purpose` `quick-unlock on` or `quick-unlock off`) |
 | `outcome` | `allowed`, `denied` (you said no or did not answer), `refused` (a rule said no before you were asked), `failed` |
 | `reason` | Why, for anything but a plain success: `origin-not-allowed`, `user-denied`, `recently-denied` (refused without a dialog because you said no to the same request from the same process a few seconds before; a loop of retries leaves one such record per refusal), `timeout`, `wrong-secret`, `sha1-refused`, `agent-is-read-only`, `ssh-private-key`, `unknown-item`, `ambiguous-item`, `unknown-field`, `field-absent`, `gate-tightened` (a sync made the key's gate ask for the master password after Windows Hello unlocked the vault for the signature), `not-asked` (a client read a field on its own, such as the window's next TOTP code, and the gate or a locked vault would have opened a dialog), `config-changed` (a policy edit found the configuration file edited since the agent loaded it), `beyond-item` (a policy edit would loosen what the vault item allows), `invalid-policy`, ... A `lock` always says why: `user` (`chaveiro ssh lock`, `vault lock`, the window's Lock), `expired` (the time to stay unlocked ran out), `idle` (the vault went unused), `screen-lock`, `suspend`, `logout`, `agent-stopped`. One lock is one record: it names the key when it locked one, and no key when it locked several. A lock that found nothing unlocked is not recorded. |
 | `approval` | `none`, `confirm`, `passphrase`, `master-password`, `master-password+code` (a login with a second step), `api-key+master-password` (a login with a personal API key), `quick-unlock` (an unlock approved by Windows Hello), `burst`, `window` (a field read in the agent's own window, where the click was the confirmation) |

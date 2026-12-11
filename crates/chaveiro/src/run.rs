@@ -2275,6 +2275,7 @@ mod tests {
             keys: 1,
             unlocked_keys: 0,
             hardening: Vec::new(),
+            helpers_readable: None,
             vault: None,
             credential_store: None,
             problems: Vec::new(),

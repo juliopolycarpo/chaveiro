@@ -402,6 +402,9 @@ pub fn reason_words(reason: &str) -> String {
         "user" => "Locked by you",
         "expired" => "Its time to stay unlocked ran out",
         "agent-stopped" => "The agent stopped",
+        "helper-changed" => "The program changed since the agent started",
+        "helper-traced" => "Another program is attached to it",
+        "helper-unchecked" => "The agent could not tell whether a program is attached to it",
         "config-changed" => "The configuration changed on disk meanwhile",
         "beyond-item" => "The vault item allows less than that",
         "invalid-policy" => "The policy is not one the configuration accepts",
@@ -467,6 +470,8 @@ pub fn activity_title(event: &AuditEvent) -> String {
             _ => format!("Edit {item}"),
         },
         (AuditAction::Write, None) => "Change the vault".to_owned(),
+        (AuditAction::Helper, Some(program)) => format!("Refuse {program}"),
+        (AuditAction::Helper, None) => "Refuse a helper program".to_owned(),
         // Written by a newer agent: what it did has no words here.
         (AuditAction::Unknown, Some(subject)) => format!("Something newer with {subject}"),
         (AuditAction::Unknown, None) => "Something this window does not know".to_owned(),
@@ -1140,6 +1145,34 @@ mod tests {
         assert_eq!(
             activity_title(&event_of(AuditAction::Mutate, AuditOutcome::Refused)),
             "Change the agent's keys"
+        );
+        let swapped = AuditEvent {
+            subject: Some("chaveiro-prompt".into()),
+            reason: Some("helper-changed".into()),
+            ..event_of(AuditAction::Helper, AuditOutcome::Refused)
+        };
+        assert_eq!(
+            (activity_title(&swapped), how_words(&swapped)),
+            (
+                "Refuse chaveiro-prompt".to_owned(),
+                "The program changed since the agent started".to_owned()
+            )
+        );
+        let traced = AuditEvent {
+            reason: Some("helper-traced".into()),
+            ..event_of(AuditAction::Helper, AuditOutcome::Refused)
+        };
+        assert_eq!(
+            (activity_title(&traced), how_words(&traced)),
+            ("Refuse a helper program".to_owned(), "Another program is attached to it".to_owned())
+        );
+        let unchecked = AuditEvent {
+            reason: Some("helper-unchecked".into()),
+            ..event_of(AuditAction::Helper, AuditOutcome::Refused)
+        };
+        assert_eq!(
+            how_words(&unchecked),
+            "The agent could not tell whether a program is attached to it"
         );
         let newer = AuditEvent {
             subject: Some("work".into()),

@@ -92,9 +92,16 @@ fn check_prints_a_verdict_on_standard_output_and_exits_0_for_a_valid_file() {
 
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert_eq!(output.status.code(), Some(0), "(exit status): expected 0 | stdout: {stdout}");
-    assert_eq!(
-        stdout,
-        format!("The configuration {} is valid: no keys would be served.\n", file.display())
+    let verdict =
+        format!("The configuration {} is valid: no keys would be served.\n", file.display());
+    // The programs run from the build directory, which the account that built them can
+    // write: the install warning follows the verdict, and does not change it.
+    let Some(rest) = stdout.strip_prefix(&verdict) else {
+        panic!("(stdout): expected the verdict first | received: {stdout}");
+    };
+    assert!(
+        rest.starts_with("Install:\n  install directory  "),
+        "(stdout): expected the writable build directory to be warned about | received: {rest}"
     );
 }
 

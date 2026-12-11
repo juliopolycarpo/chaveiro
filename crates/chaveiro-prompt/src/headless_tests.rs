@@ -1457,15 +1457,18 @@ fn the_clock_is_set_once_and_runs_down_to_the_end_of_the_dialog() {
         slint::platform::update_timers_and_animations();
         thread::sleep(Duration::from_millis(5));
     }
+    let ended = Instant::now();
     assert!(
         !CLOCK.with(Timer::running),
         "(1.2 s dialog, after {:?}): expected the clock stopped at the end of the time | received: running",
         started.elapsed()
     );
+    // The dialog's time counts from `shown_at`, taken before the window was set up, so
+    // measuring from the start of this loop would come out short by the setup.
+    let shown_for = ended.duration_since(shown_at);
     assert!(
-        started.elapsed() >= Duration::from_millis(1_150),
-        "(1.2 s dialog): expected the clock to run until its time of 1.2 s | received: {:?}",
-        started.elapsed()
+        shown_for >= Duration::from_millis(1_200),
+        "(1.2 s dialog): expected the clock to run until its time of 1.2 s after it was shown | received: {shown_for:?}"
     );
     assert!(
         !window.window().is_visible(),

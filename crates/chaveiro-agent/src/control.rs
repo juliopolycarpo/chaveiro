@@ -657,12 +657,13 @@ mod tests {
     use chaveiro_core::burst::ProcessIdentity;
 
     use crate::daemon::tests::{
-        PASSPHRASE_SCRIPT, Sandbox, VAULT_SECTION, config_with_key, headless, scripted,
-        start_headless_with_vault, start_with_vault, start_with_vault_and_window,
+        KEEPASS_VAULT_SECTION, PASSPHRASE_SCRIPT, Sandbox, VAULT_SECTION, config_with_key,
+        headless, scripted, start_headless_with_vault, start_with_vault,
+        start_with_vault_and_window,
     };
     use crate::vault::tests::{
         FAKE_API_CLIENT_ID, FAKE_API_CLIENT_SECRET, FAKE_TOTP_CODE, FakeVaultAccount, LOGIN_CODE,
-        MASTER_PASSWORD, login_item,
+        MASTER_PASSWORD, ReadOnlyFakeAccount, login_item,
     };
     use crate::vault::{CodeRequest, SyncError};
     use crate::window::WindowStart;
@@ -1314,6 +1315,89 @@ mod tests {
     }
 
     #[test]
+    fn a_vault_that_is_only_read_says_so_and_refuses_the_rest_unasked() {
+        let config = format!("{}{KEEPASS_VAULT_SECTION}", config_with_key("work"));
+        let sandbox = Sandbox::new("control-vault-read-only", &config);
+        // One answer in the script, for the unlock at the end: a refusal that asked the
+        // user first would use it up.
+        let script = format!("secret:{MASTER_PASSWORD}");
+        let account = ReadOnlyFakeAccount::new(account_with_a_key());
+        let _daemon = start_with_vault(&sandbox, &script, account);
+        let mut control = sandbox.control();
+
+        let status = vault_of(control.call(&Request::VaultStatus));
+        assert_eq!(status.server, "~/work.kdbx");
+        assert_eq!(status.kind, chaveiro_proto::VaultKind::Keepass);
+        assert_eq!(
+            status.supports,
+            chaveiro_proto::VaultSupport {
+                login: false,
+                sync: false,
+                write: false,
+                quick_unlock: false
+            }
+        );
+        assert_eq!((status.synced_seconds_ago, status.login_method), (None, None));
+
+        let secret = |text: &str| SecretText::new(text.to_owned());
+        let refused = [
+            (
+                Request::VaultLogin { email: None, accept_kdf_change: false },
+                "unsupported-by-vault",
+                "(vault ~/work.kdbx): expected a vault with an account on a server to log in | \
+                 received: a KeePass database file",
+            ),
+            (
+                Request::VaultLoginApiKey {
+                    client_id: secret(FAKE_API_CLIENT_ID),
+                    client_secret: secret(FAKE_API_CLIENT_SECRET),
+                    accept_kdf_change: false,
+                },
+                "unsupported-by-vault",
+                "(vault ~/work.kdbx): expected a vault with an account on a server to log in | \
+                 received: a KeePass database file",
+            ),
+            (
+                Request::VaultLogout,
+                "unsupported-by-vault",
+                "(vault ~/work.kdbx): expected a vault with an account on a server to log out | \
+                 received: a KeePass database file",
+            ),
+            (
+                Request::VaultSync,
+                "unsupported-by-vault",
+                "(vault ~/work.kdbx): expected a vault with a newer copy elsewhere to sync | \
+                 received: a KeePass database file",
+            ),
+            (
+                Request::VaultQuickUnlockEnable,
+                "unsupported-by-vault",
+                "(vault ~/work.kdbx): expected a vault that seals its key under a system \
+                 credential to turn quick unlock on | received: a KeePass database file",
+            ),
+            (
+                Request::VaultTrash { item: "deploy".into() },
+                "read-only-vault",
+                "(vault ~/work.kdbx): expected a vault chaveiro changes to write to it | \
+                 received: a KeePass database file",
+            ),
+        ];
+        for (request, reason, message) in refused {
+            let error = refusal(control.call(&request));
+            assert_eq!(
+                (error.code, error.reason.as_deref(), error.message.as_str()),
+                (ErrorCode::NotAllowed, Some(reason), message),
+                "{}",
+                request.name()
+            );
+        }
+
+        // What every vault does still works, and the script's one answer is still there.
+        let unlocked = vault_of(control.call(&Request::VaultUnlock));
+        assert_eq!(unlocked.state, VaultState::Unlocked);
+    }
+
+    #[test]
     fn a_weak_kdf_reaches_the_client_once_the_vault_unlocks_and_stays_after_a_lock() {
         let sandbox = Sandbox::new("control-vault-weak-kdf", &vault_config());
         let script = format!("secret:{MASTER_PASSWORD}");
@@ -1345,6 +1429,8 @@ mod tests {
             locked,
             VaultStatus {
                 server: "https://vault.example.com".into(),
+                kind: chaveiro_proto::VaultKind::Bitwarden,
+                supports: chaveiro_proto::VaultSupport::default(),
                 state: VaultState::Locked,
                 account: Some("ana@example.com".into()),
                 login_required: false,

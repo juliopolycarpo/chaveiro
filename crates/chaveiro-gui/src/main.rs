@@ -996,6 +996,7 @@ impl Shell {
             VaultScreen::AgentDown => ui::Screen::AgentDown,
             VaultScreen::NoVault => ui::Screen::NoVault,
             VaultScreen::LoggedOut => ui::Screen::LoggedOut,
+            VaultScreen::Unavailable => ui::Screen::Unavailable,
             VaultScreen::Locked => ui::Screen::Locked,
             VaultScreen::Loading => ui::Screen::Loading,
             VaultScreen::Unlocked => ui::Screen::Unlocked,
@@ -1004,6 +1005,8 @@ impl Shell {
         app.set_explanation(vault.explanation.as_str().into());
         app.set_account(vault.account.as_str().into());
         app.set_server(vault.server.as_str().into());
+        app.set_source(vault.source.as_str().into());
+        app.set_sync_offered(vault.sync_offered);
         app.set_ask_email(vault.ask_email);
         app.set_busy(vault.busy.is_some());
         app.set_syncing(vault.busy == Some(model::VaultAction::Sync));
@@ -1047,6 +1050,7 @@ impl Shell {
             sync_rows(&self.fields, Vec::new());
         }
         let writes = &vault.writes;
+        app.set_writes_offered(writes.offered);
         app.set_can_create(writes.can_create);
         let [note, card, identity] = writes.can_create_kinds;
         app.set_can_create_note(note);
@@ -1084,6 +1088,7 @@ impl Shell {
             (None, None) => None,
         };
         self.editor.show(&app, editor);
+        app.set_newkey_offered(keys.create_offered);
         app.set_newkey_can_open(keys.can_create);
         app.set_newkey_blocked(keys.create_blocked.as_str().into());
         self.new_key.show(&app, keys.creator.as_ref());

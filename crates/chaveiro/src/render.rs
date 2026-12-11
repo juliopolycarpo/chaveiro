@@ -9,6 +9,7 @@ use std::fmt::Write as _;
 use std::path::Path;
 use std::time::UNIX_EPOCH;
 
+use crate::offers::VaultOffers;
 use chaveiro_platform::autostart::AutostartState;
 use chaveiro_platform::local_time::UtcOffsets;
 use chaveiro_platform::paths::{Endpoint, System};
@@ -145,10 +146,12 @@ pub fn status(style: Style, status: &DaemonStatus) -> String {
     let mut rows = vec![("keys", keys)];
     if let Some(vault) = &status.vault {
         let (state, tone) = vault_state_word(vault);
-        let whose = vault.account.as_ref().map_or_else(
-            || vault.server.clone(),
-            |account| format!("{account} at {}", vault.server),
-        );
+        let whose = match (VaultOffers::of(vault).kind_name(), &vault.account) {
+            // A file is named by its path: its account is only the file's name.
+            (Some(kind), _) => format!("{kind} {}", vault.server),
+            (None, Some(account)) => format!("{account} at {}", vault.server),
+            (None, None) => vault.server.clone(),
+        };
         rows.push(("vault", format!("{} · {whose}", style.paint(tone, state))));
     }
     rows.push(("agent", status.agent_endpoint.clone()));
@@ -167,6 +170,10 @@ pub fn status(style: Style, status: &DaemonStatus) -> String {
 
 const fn vault_state_word(vault: &VaultStatus) -> (&'static str, Tone) {
     match vault.state {
+        // Nobody can log in to a file that is missing: it is not "logged out".
+        VaultState::LoggedOut if VaultOffers::of(vault).unavailable() => {
+            ("unavailable", Tone::Warning)
+        }
         VaultState::LoggedOut => ("logged out", Tone::Warning),
         VaultState::Locked => ("locked", Tone::Dim),
         VaultState::Unlocked => ("unlocked", Tone::Good),
@@ -185,28 +192,50 @@ fn ssh_keys_of_the_vault(count: u32) -> String {
 #[must_use]
 pub fn vault_status(style: Style, vault: &VaultStatus) -> String {
     let (state, tone) = vault_state_word(vault);
+    let offers = VaultOffers::of(vault);
     let mut rows = vec![("state", style.paint(tone, state))];
-    if let Some(account) = &vault.account {
+    if let Some(source) = offers.source_words() {
+        rows.push(("source", source));
+    }
+    // Only a source with an account has one to show, a login to describe and a sync to
+    // report on; a file's account is its name, which the heading carries.
+    if offers.login()
+        && let Some(account) = &vault.account
+    {
         rows.push(("account", account.clone()));
     }
-    if let Some(method) = vault.login_method {
+    if offers.login()
+        && let Some(method) = vault.login_method
+    {
         rows.push(("login", login_method_words(method).to_owned()));
     }
     if let Some(reason) = &vault.reason {
         rows.push(("why", reason.clone()));
     }
     rows.push(("ssh keys", format!("{} served", ssh_keys_of_the_vault(vault.ssh_keys))));
-    if let Some(seconds) = vault.synced_seconds_ago {
-        rows.push(("synced", format!("{} ago", human_duration(seconds))));
+    if offers.sync() {
+        if let Some(seconds) = vault.synced_seconds_ago {
+            rows.push(("synced", format!("{} ago", human_duration(seconds))));
+        }
+        if vault.login_required {
+            rows.push((
+                "sync",
+                style.paint(Tone::Warning, "the server wants a new login before it syncs again"),
+            ));
+        } else if let Some(problem) = &vault.sync_problem {
+            // The copy on the device stays usable, so this is a warning and not an error.
+            rows.push(("sync", style.paint(Tone::Warning, &format!("failed: {problem}"))));
+        }
     }
-    if vault.login_required {
-        rows.push((
-            "sync",
-            style.paint(Tone::Warning, "the server wants a new login before it syncs again"),
-        ));
-    } else if let Some(problem) = &vault.sync_problem {
-        // The copy on the device stays usable, so this is a warning and not an error.
-        rows.push(("sync", style.paint(Tone::Warning, &format!("failed: {problem}"))));
+    // A file is read, not synced, and by the agent itself when it changes.
+    if !offers.sync() && !offers.login() {
+        if let Some(seconds) = vault.synced_seconds_ago {
+            rows.push(("read", format!("{} ago", human_duration(seconds))));
+        }
+        if let Some(problem) = &vault.sync_problem {
+            // What was read before stays usable, so this is a warning and not an error.
+            rows.push(("reload", style.paint(Tone::Warning, &format!("failed: {problem}"))));
+        }
     }
     for warning in &vault.warnings {
         rows.push(("warning", style.paint(Tone::Warning, &warning.to_string())));
@@ -402,6 +431,9 @@ pub fn window_opened(already: bool) -> String {
 #[must_use]
 pub fn vault_locked(vault: &VaultStatus) -> String {
     match vault.state {
+        VaultState::LoggedOut if VaultOffers::of(vault).unavailable() => {
+            "The vault is unavailable: there is nothing to lock.\n".to_owned()
+        }
         VaultState::LoggedOut => "No account is logged in: there is nothing to lock.\n".to_owned(),
         VaultState::Locked | VaultState::Unlocked => "The vault is locked.\n".to_owned(),
     }
@@ -559,6 +591,8 @@ pub enum NoKeys {
     VaultLocked,
     /// The vault is configured and nobody is logged in to it.
     VaultLoggedOut,
+    /// The vault is a file the agent cannot read: there is nobody to log in to.
+    VaultUnavailable,
 }
 
 /// `chaveiro ssh keys` when no key is served.
@@ -581,6 +615,9 @@ pub fn no_keys_served(why: &NoKeys) -> String {
             .to_owned(),
         NoKeys::VaultLoggedOut => "No SSH keys are served yet: nobody is logged in to the \
               vault, and its keys appear after a login. Run `chaveiro vault login`.\n"
+            .to_owned(),
+        NoKeys::VaultUnavailable => "No SSH keys are served yet: the vault is unavailable, and \
+              its keys appear once the agent can read it. `chaveiro vault` says why.\n"
             .to_owned(),
     }
 }
@@ -918,6 +955,8 @@ mod tests {
     fn sample_vault(state: VaultState) -> VaultStatus {
         VaultStatus {
             server: "https://vault.example.com".into(),
+            kind: chaveiro_proto::VaultKind::Bitwarden,
+            supports: chaveiro_proto::VaultSupport::default(),
             state,
             account: (state != VaultState::LoggedOut).then(|| "ana@example.com".into()),
             login_required: false,
@@ -969,6 +1008,86 @@ mod tests {
         assert!(
             logged_out.contains("  vault     logged out · https://vault.example.com\n"),
             "received:\n{logged_out}"
+        );
+    }
+
+    /// A KeePass database the daemon opened: read only, with a name for an account.
+    fn sample_database(state: VaultState) -> VaultStatus {
+        VaultStatus {
+            server: "~/work.kdbx".into(),
+            kind: chaveiro_proto::VaultKind::Keepass,
+            supports: chaveiro_proto::VaultSupport {
+                login: false,
+                sync: false,
+                write: false,
+                quick_unlock: false,
+            },
+            account: (state != VaultState::LoggedOut).then(|| "work.kdbx".into()),
+            reason: (state == VaultState::LoggedOut).then(|| "the file does not exist".into()),
+            ..sample_vault(state)
+        }
+    }
+
+    #[test]
+    fn vault_status_names_a_database_by_its_path_and_says_when_it_was_read() {
+        // Whatever an odd daemon sends about a login, a source without one shows none; the
+        // age and the problem are the file's.
+        let odd = VaultStatus {
+            login_method: Some(VaultLoginMethod::Password),
+            synced_seconds_ago: Some(60),
+            login_required: true,
+            sync_problem: Some("offline".into()),
+            warnings: vec![VaultWarning::KdfWeak { settings: "AES-KDF with 60000 rounds".into() }],
+            ..sample_database(VaultState::Unlocked)
+        };
+        assert_eq!(
+            vault_status(Style::PLAIN, &odd),
+            "vault ~/work.kdbx\n\
+             \x20 state     unlocked\n\
+             \x20 source    KeePass database, read only\n\
+             \x20 ssh keys  2 SSH keys served\n\
+             \x20 read      1m ago\n\
+             \x20 reload    failed: offline\n\
+             \x20 warning   the database's key is derived with AES-KDF with 60000 rounds, weaker \
+             than recommended; raise it in the database's security settings with your KeePass \
+             client\n"
+        );
+    }
+
+    #[test]
+    fn a_database_that_cannot_be_read_is_unavailable_with_its_reason_not_logged_out() {
+        assert_eq!(
+            vault_status(Style::PLAIN, &sample_database(VaultState::LoggedOut)),
+            "vault ~/work.kdbx\n\
+             \x20 state     unavailable\n\
+             \x20 source    KeePass database, read only\n\
+             \x20 why       the file does not exist\n\
+             \x20 ssh keys  2 SSH keys served\n"
+        );
+        let with = |vault| DaemonStatus { vault: Some(vault), ..sample_status() };
+        let line = |vault| status(Style::PLAIN, &with(vault));
+        let missing = line(sample_database(VaultState::LoggedOut));
+        assert!(
+            missing.contains("  vault     unavailable · KeePass database ~/work.kdbx\n"),
+            "(status, missing file): expected unavailable and the source | received:\n{missing}"
+        );
+        let locked = line(sample_database(VaultState::Locked));
+        assert!(
+            locked.contains("  vault     locked · KeePass database ~/work.kdbx\n"),
+            "(status, locked file): expected the source, not an account | received:\n{locked}"
+        );
+        assert_eq!(
+            vault_locked(&sample_database(VaultState::LoggedOut)),
+            "The vault is unavailable: there is nothing to lock.\n"
+        );
+    }
+
+    #[test]
+    fn no_keys_from_a_vault_that_cannot_be_read_do_not_point_at_a_login() {
+        let text = no_keys_served(&NoKeys::VaultUnavailable);
+        assert!(
+            text.contains("the vault is unavailable") && !text.contains("login"),
+            "(no keys, unavailable vault): expected no login hint | received: {text}"
         );
     }
 

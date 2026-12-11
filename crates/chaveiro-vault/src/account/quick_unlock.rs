@@ -40,6 +40,13 @@
 //! password record only shortens the age window. Quick unlock replaces the typing of the
 //! master password at unlock and nothing else; approvals that ask for the master password
 //! keep asking for the typed one.
+//!
+//! The entries do not depend on the account: [`QuickUnlockEntries`] (the `entries` module)
+//! does everything that needs only a token store, a clock reading, a binding digest and the
+//! limits, and the account's flow (the `flow` module) adds the state checks around it. Any
+//! other source of a secret, a database file for one, seals its own key with the same
+//! envelope, record, limits and refusals through the same type, under a binding made with
+//! [`source_binding`] and a system credential named by [`source_credential_id`].
 
 use std::fmt;
 use std::sync::Mutex;
@@ -51,15 +58,19 @@ use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
 
 use super::cache::CacheIndex;
-use super::{TokenStore, TokenStoreError};
 use crate::crypto::encoding::{b64_decode, b64_encode};
 use crate::crypto::keys::SymmetricKey;
 use crate::crypto::{CryptoError, EncString};
 use rand_core::CryptoRng;
 
+mod entries;
 mod flow;
 mod proof;
 
+pub use entries::{
+    OpenedQuickUnlockKey, QuickUnlockEnrolment, QuickUnlockEntries, QuickUnlockOpenFailure,
+    QuickUnlockRefusal, QuickUnlockWording, QuickUnlockWriteError, SealedQuickUnlockKey,
+};
 pub use flow::{
     EnableQuickUnlockTicket, EnabledQuickUnlock, QuickUnlockAttempt, QuickUnlockTicket,
 };
@@ -84,6 +95,10 @@ const WRAPPING_INFO: &[u8] = b"chaveiro quick-unlock v1";
 const BINDING_LABEL: &[u8] = b"chaveiro quick-unlock account v1";
 /// Domain separation of the credential id.
 const CREDENTIAL_LABEL: &[u8] = b"chaveiro quick-unlock credential v1";
+/// Domain separation of the digest of a source that is not an account.
+const SOURCE_BINDING_LABEL: &[u8] = b"chaveiro quick-unlock source v1";
+/// Domain separation of the credential id of a source that is not an account.
+const SOURCE_CREDENTIAL_LABEL: &[u8] = b"chaveiro quick-unlock source credential v1";
 /// A master password checked without an unlock rewrites the record of the last one only
 /// when that record is at least this old: an hour.
 const PROOF_REFRESH_SECONDS: u64 = 60 * 60;
@@ -446,10 +461,6 @@ impl ParsedEnvelope {
 /// KDF settings, the salt and the wrapped user key. Each field is length-prefixed, so no
 /// two accounts hash the same bytes.
 pub(super) fn account_binding(index: &CacheIndex) -> [u8; 32] {
-    fn field(hash: &mut Sha256, bytes: &[u8]) {
-        hash.update((bytes.len() as u64).to_be_bytes());
-        hash.update(bytes);
-    }
     fn optional(hash: &mut Sha256, value: Option<u32>) {
         match value {
             Some(value) => {
@@ -460,14 +471,14 @@ pub(super) fn account_binding(index: &CacheIndex) -> [u8; 32] {
         }
     }
     let mut hash = Sha256::new();
-    field(&mut hash, BINDING_LABEL);
-    field(&mut hash, index.user_id.as_bytes());
+    hash_field(&mut hash, BINDING_LABEL);
+    hash_field(&mut hash, index.user_id.as_bytes());
     hash.update(index.kdf.kdf_type.to_be_bytes());
     hash.update(index.kdf.iterations.to_be_bytes());
     optional(&mut hash, index.kdf.memory);
     optional(&mut hash, index.kdf.parallelism);
-    field(&mut hash, index.salt.as_bytes());
-    field(&mut hash, index.wrapped_user_key.as_bytes());
+    hash_field(&mut hash, index.salt.as_bytes());
+    hash_field(&mut hash, index.wrapped_user_key.as_bytes());
     hash.finalize().into()
 }
 
@@ -475,10 +486,98 @@ pub(super) fn account_binding(index: &CacheIndex) -> [u8; 32] {
 /// the account's system credential that says nothing about the account to whoever lists
 /// the credentials, and stays the same across logins of the same account.
 pub(super) fn credential_id(index: &CacheIndex) -> String {
+    credential_name(CREDENTIAL_LABEL, &[index.server.as_bytes(), index.user_id.as_bytes()])
+}
+
+/// The binding of a source that is not an account: SHA-256 over a label of this use, the
+/// `kind` of source ("keepass-database") and the `fields` that make it what it is, each
+/// length-prefixed so that no two sources hash the same bytes. Put in the fields whatever,
+/// once changed, must stop the envelope from opening (for a database file: its identity and
+/// the digest of its key), and nothing that changes between two runs.
+///
+/// Another label than an account's, so a source never binds to the digest of an account.
+#[must_use]
+pub fn source_binding(kind: &str, fields: &[&[u8]]) -> [u8; 32] {
     let mut hash = Sha256::new();
-    for field in [CREDENTIAL_LABEL, index.server.as_bytes(), index.user_id.as_bytes()] {
-        hash.update((field.len() as u64).to_be_bytes());
-        hash.update(field);
+    hash_field(&mut hash, SOURCE_BINDING_LABEL);
+    hash_field(&mut hash, kind.as_bytes());
+    for field in fields {
+        hash_field(&mut hash, field);
+    }
+    hash.finalize().into()
+}
+
+/// The name of the system credential of a source that is not an account, from the same
+/// inputs as [`source_binding`]: 16 hex digits, as for an account's credential, that say
+/// nothing about the source to whoever lists the credentials and stay the same across runs.
+/// Put in the fields what names the source and not what changes it (a path, not a digest).
+///
+/// Another label than an account's, so a source never takes the credential of an account.
+#[must_use]
+pub fn source_credential_id(kind: &str, fields: &[&[u8]]) -> String {
+    let named: Vec<&[u8]> =
+        std::iter::once(kind.as_bytes()).chain(fields.iter().copied()).collect();
+    credential_name(SOURCE_CREDENTIAL_LABEL, &named)
+}
+
+/// Domain separation of the MAC half of [`source_sealed_key`].
+const SOURCE_KEY_LABEL: &[u8] = b"chaveiro quick-unlock source key v1";
+
+/// The MAC key that goes with a source's 32-byte secret: HKDF-SHA256 of it.
+fn source_mac_key(secret: &[u8; 32]) -> Zeroizing<[u8; 32]> {
+    let mut mac_key = Zeroizing::new([0u8; 32]);
+    // 32 bytes is within what HKDF-SHA256 expands to, so this cannot fail; a failure
+    // would leave zeros, which `source_secret` then refuses.
+    let _ = Hkdf::<Sha256>::new(None, secret).expand(SOURCE_KEY_LABEL, mac_key.as_mut_slice());
+    mac_key
+}
+
+/// The key the entries seal for a source whose own secret is 32 bytes, such as the digest
+/// of a database's composite key: the secret, then a MAC key made from it, so the
+/// envelope and the record of the last password are keyed as an account's are.
+///
+/// # Errors
+/// [`CryptoError`] when the key type refuses the bytes, which 64 bytes never are.
+pub fn source_sealed_key(secret: &[u8; 32]) -> Result<SymmetricKey, CryptoError> {
+    let mut bytes = Zeroizing::new([0u8; 64]);
+    let (first, second) = bytes.split_at_mut(32);
+    first.copy_from_slice(secret);
+    second.copy_from_slice(source_mac_key(secret).as_slice());
+    SymmetricKey::from_bytes(bytes.as_slice())
+}
+
+/// The secret [`source_sealed_key`] packed into `key`. `None` for a key it did not make:
+/// another size, or a MAC half that is not the secret's.
+#[must_use]
+pub fn source_secret(key: &SymmetricKey) -> Option<Zeroizing<[u8; 32]>> {
+    let bytes = key.to_bytes();
+    let (first, second) = bytes.split_at_checked(32)?;
+    let mut secret = Zeroizing::new([0u8; 32]);
+    if first.len() != 32 || second.len() != 32 {
+        return None;
+    }
+    secret.copy_from_slice(first);
+    let expected = source_mac_key(&secret);
+    let differing = second
+        .iter()
+        .zip(expected.iter())
+        .fold(0u8, |differing, (one, other)| differing | (one ^ other));
+    (differing == 0).then_some(secret)
+}
+
+/// Hashes `bytes` behind their length, so the end of one field is never the start of the
+/// next.
+fn hash_field(hash: &mut Sha256, bytes: &[u8]) {
+    hash.update((bytes.len() as u64).to_be_bytes());
+    hash.update(bytes);
+}
+
+/// The first 8 bytes of SHA-256 over `label` and `fields`, length-prefixed, as hex.
+fn credential_name(label: &[u8], fields: &[&[u8]]) -> String {
+    let mut hash = Sha256::new();
+    hash_field(&mut hash, label);
+    for field in fields {
+        hash_field(&mut hash, field);
     }
     let digest = hash.finalize();
     crate::crypto::encoding::hex_encode(digest.get(..8).unwrap_or_default())
@@ -511,14 +610,6 @@ pub(super) fn wrapping_key(
         CryptoError::malformed("quick unlock key", "a 64-byte HKDF output", "a refused length")
     })?;
     SymmetricKey::from_bytes(key.as_slice())
-}
-
-/// Deletes the envelope and the record of the last master password unlock, both even when
-/// the first delete fails. Returns the first failure.
-pub(super) fn delete_entries(tokens: &(impl TokenStore + ?Sized)) -> Result<(), TokenStoreError> {
-    let envelope = tokens.delete(ENTRY);
-    let record = tokens.delete(proof::ENTRY);
-    envelope.and(record)
 }
 
 /// Why a provider's secret is not usable, if it is not.
@@ -755,6 +846,98 @@ mod tests {
         moved.user_id = "user-1me".into();
         moved.salt = "@example.org".into();
         assert_ne!(account_binding(&moved), base, "(binding): expected length-prefixed fields");
+    }
+
+    /// The digest and the credential id of `index()`, as the first release computed them.
+    /// An envelope on a user's machine opens only while the digest is the same, and the
+    /// system credential is found only while the id is: changing either one locks every
+    /// enrolled user out of quick unlock, so a change here is a format change.
+    #[test]
+    fn the_account_binding_and_credential_id_keep_their_released_values() {
+        let digest = crate::crypto::encoding::hex_encode(&account_binding(&index()));
+        assert_eq!(
+            digest, "6628655f6151e8e3aa992e0706212e80e667a76a423215e44cebbf0a7f24a0a6",
+            "(account binding of the fixture index): expected the released digest"
+        );
+        assert_eq!(
+            credential_id(&index()),
+            "530c6ed75aceb97d",
+            "(credential id of the fixture index): expected the released id"
+        );
+    }
+
+    #[test]
+    fn a_source_binding_is_pinned_and_depends_on_its_kind_and_every_field() {
+        let base = source_binding("keepass-database", &[b"vault.kdbx", b"digest"]);
+        assert_eq!(
+            crate::crypto::encoding::hex_encode(&base),
+            "fecbeead560940a1d16f31443d0181acaf1354ee60b521fc829197b62e9c30b7",
+            "(source binding of a fixture): expected SHA-256 of the length-prefixed label, \
+             kind and fields"
+        );
+        let others = [
+            source_binding("other-kind", &[b"vault.kdbx", b"digest"]),
+            source_binding("keepass-database", &[b"other.kdbx", b"digest"]),
+            source_binding("keepass-database", &[b"vault.kdbx", b"other"]),
+            source_binding("keepass-database", &[b"vault.kdbx"]),
+            source_binding("keepass-database", &[b"vault.kdbx", b"digest", b""]),
+            // Moving a byte between two adjacent fields must not give the same digest.
+            source_binding("keepass-database", &[b"vault.kdbxd", b"igest"]),
+        ];
+        for (position, other) in others.into_iter().enumerate() {
+            assert_ne!(other, base, "(source binding variant {position}): expected another digest");
+        }
+        assert_eq!(base, source_binding("keepass-database", &[b"vault.kdbx", b"digest"]));
+    }
+
+    #[test]
+    fn a_source_secret_comes_back_from_the_key_it_was_sealed_as_and_from_no_other() {
+        let secret = [0x5a; 32];
+        let key = source_sealed_key(&secret).unwrap();
+        assert_eq!(source_secret(&key).as_deref(), Some(&secret));
+        // Stable across runs: an envelope sealed today opens after an update.
+        assert_eq!(
+            hex_of(key.to_bytes().get(32..).unwrap()),
+            "943e2c336e20765bc6ab275cb97a8948c337d6d4e1536aaa2cfad8bd927cd81b"
+        );
+        assert_ne!(key_bytes(&key), key_bytes(&source_sealed_key(&[0x5b; 32]).unwrap()));
+
+        // An account's key, or any 64 bytes, is not a source's secret.
+        assert!(source_secret(&user_key()).is_none());
+        let mut edited = key.to_bytes();
+        edited[40] ^= 1;
+        assert!(source_secret(&SymmetricKey::from_bytes(&edited).unwrap()).is_none());
+    }
+
+    #[test]
+    fn a_source_credential_id_is_pinned_and_never_an_accounts() {
+        let id = source_credential_id("keepass-database", &[b"vault.kdbx"]);
+        assert_eq!(
+            id, "2e9cd89ddfa54793",
+            "(source credential id of a fixture): expected the pinned id"
+        );
+        assert_eq!(id.len(), 16, "(credential id): expected 16 hex digits | received: {id}");
+        assert!(id.bytes().all(|byte| byte.is_ascii_hexdigit()), "(credential id): {id}");
+        for other in [
+            source_credential_id("other-kind", &[b"vault.kdbx"]),
+            source_credential_id("keepass-database", &[b"other.kdbx"]),
+            source_credential_id("keepass-database", &[b"vault.kdbx", b""]),
+            source_credential_id("keepass-database", &[b"vault.kd", b"bx"]),
+        ] {
+            assert_ne!(other, id, "(credential id variant): expected another id");
+        }
+        // The labels keep a source apart from an account with the same fields.
+        let account = index();
+        assert_ne!(
+            source_credential_id("", &[account.server.as_bytes(), account.user_id.as_bytes()]),
+            credential_id(&account),
+            "(source credential id): expected another label than an account's"
+        );
+        assert_ne!(
+            source_binding("", &[account.user_id.as_bytes(), account.salt.as_bytes()]),
+            account_binding(&account),
+            "(source binding): expected another label than an account's"
+        );
     }
 
     #[test]

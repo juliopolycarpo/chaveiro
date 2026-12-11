@@ -12,7 +12,7 @@ export enum ActivityScreen { loading, failed, empty, list }
 // What a record did, for its icon.
 export enum ActivityKind { sign, reveal, lock, account, caution }
 
-export enum Screen { connecting, agent-down, no-vault, logged-out, locked, loading, unlocked }
+export enum Screen { connecting, agent-down, no-vault, logged-out, unavailable, locked, loading, unlocked }
 
 export enum Kind { login, note, card, identity, ssh-key, bank, licence, passport, other }
 
@@ -179,6 +179,12 @@ export global App {
     in property <string> explanation;
     in property <string> account;
     in property <string> server;
+    // The source in full, for the screens that stand in for the vault: "ana@example.com ·
+    // server", or "KeePass database ~/work.kdbx".
+    in property <string> source;
+    // The source has a copy elsewhere to sync: Sync is shown. A source without one gets no
+    // button and no Ctrl+R.
+    in property <bool> sync-offered;
     in property <bool> ask-email;
     in property <bool> busy;
     in property <bool> syncing;
@@ -213,6 +219,9 @@ export global App {
     in property <bool> trash-shown;
     // The agent lists the trash: Ctrl+Shift+T may show it.
     in property <bool> trash-offered;
+    // The source takes writes at all. Without them the New menu, Edit, Trash and Restore are
+    // not shown, rather than shown off with a reason.
+    in property <bool> writes-offered;
 
     in property <bool> has-detail;
     // The id of the item shown, which changes with the item and not with its row.
@@ -312,6 +321,8 @@ export global App {
     // The form of a new SSH key, above the key list. Its policy uses the editor's
     // properties above, while `editor-key` stays -1.
     in property <bool> newkey-can-open;
+    // "New key" is shown at all: the source takes keys.
+    in property <bool> newkey-offered;
     // Why "New key" is off; empty when it is on.
     in property <string> newkey-blocked;
     in property <bool> newkey-open;

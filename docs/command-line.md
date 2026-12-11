@@ -145,6 +145,10 @@ chaveiro autostart enable    Start the agent at login, and now
 chaveiro autostart disable   Stop starting it at login (a running agent keeps running)
 ```
 
+A [KeePass database](#a-keepass-database) is read only and has no account: `vault login`,
+`logout`, `sync`, `add`, `edit`, `rm`, `restore`, `ssh new` and `ssh import` need an
+account on a server.
+
 `--json` prints machine-readable output for `status`, `ssh keys`, `ssh new`, `ssh import`,
 `vault`, `vault quick-unlock`, `vault list`, `vault get`, `vault add`, `vault edit`, `vault rm`, `vault restore`
 and `log`. Colour is used on a terminal only, and never when `NO_COLOR` is set.
@@ -383,7 +387,8 @@ the agent's own log say so and point to `chaveiro ssh unlock`.
 
 ### The vault
 
-These commands need a [`[vault]` section](configuration.md#vault) that names the server.
+These commands need a [`[vault]` section](configuration.md#vault) that names the server
+(or, [for a database file](#a-keepass-database), the file).
 The master password goes to the agent, never through the command's arguments: the agent
 opens its dialog, or asks in the terminal when no dialog can open, and the command waits
 for the outcome. Ctrl+C closes the dialog.
@@ -417,6 +422,35 @@ A login is refused before anything is sent when the server offers weaker key der
 settings than this device knows for the account: a server that lies about them would get
 a password hash that is cheap to guess. `--accept-kdf-change` goes on, for the case where
 you changed them in the web vault yourself.
+
+### A KeePass database
+
+When `[vault]` names a KeePass database file, the vault is read only and has no account.
+`chaveiro vault` says so, and shows the file where it shows a server otherwise:
+
+```console
+$ chaveiro vault
+vault ~/work.kdbx
+  state     locked
+  source    KeePass database, read only
+  ssh keys  2 SSH keys served
+```
+
+`vault unlock`, `lock`, `list`, `get`, `ssh keys` and `ssh unlock` work as for an account.
+In place of `synced`, a `read` line says when the file was last read: the agent reads it
+again by itself when it changes, and a `reload` line says why when that failed. There is
+no login to renew. A file that is missing or cannot be read shows as
+`unavailable`, with the reason on a `why` line, not as `logged out`.
+
+The commands that need an account on a server are refused, in the same words as the
+agent's own refusal, with status 1 and before anything is typed: `vault login` (also
+`--api-key`), `logout`, `sync`, `add`, `edit`, `rm`, `restore`, `ssh new` and `ssh import`.
+[Quick unlock](#quick-unlock) works as for an account.
+
+```console
+$ chaveiro vault add Mail
+chaveiro: (vault ~/work.kdbx): expected a vault chaveiro changes to write to it | received: a KeePass database file
+```
 
 ### Quick unlock
 

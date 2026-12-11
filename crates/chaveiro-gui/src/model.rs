@@ -30,6 +30,7 @@ use crate::fields::{FieldLook, FieldSource, FieldSpec, fields_of, item_type_word
 use crate::item_editor::{ItemEdit, ItemEditor, ItemKind};
 use crate::key_creator::{KeyCreator, NewKeyEdit};
 use crate::login_editor::{LoginEdit, LoginEditor};
+use crate::offers::{VaultOffers, source_line};
 use crate::policy_editor::{EditorPhase, PolicyEdit, PolicyEditor};
 use crate::view::{
     ActivityRowView, ConnectionView, DetailView, FieldView, FooterLine, FooterView, KeyView,
@@ -248,6 +249,9 @@ const WRITES_UNSUPPORTED: &str = "This agent is older than the window and cannot
 /// Why a write is off.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum WriteBlock {
+    /// The vault's source is only read, as a KeePass database is. The controls are absent,
+    /// so there is nothing to explain beside them.
+    ReadOnly,
     /// The agent is older than writes.
     Unsupported,
     /// An older agent is being asked whether it writes; the answer comes at once.
@@ -279,7 +283,7 @@ impl WriteBlock {
             }
             Self::Trashed => "This item is in the trash: restore it to change it.",
             Self::Unreadable => "This item could not be read; change it in the web vault.",
-            Self::Refused(_) | Self::Checking => "",
+            Self::Refused(_) | Self::Checking | Self::ReadOnly => "",
         }
     }
 }
@@ -426,6 +430,12 @@ impl AppModel {
 
     fn vault_state(&self) -> Option<VaultState> {
         self.vault().map(|vault| vault.state)
+    }
+
+    /// What the vault's source offers: the one place the model asks, so that a capability
+    /// the source lacks is absent from every button and every key at once.
+    fn offers(&self) -> VaultOffers {
+        VaultOffers::of(self.vault())
     }
 
     fn unlocked(&self) -> bool {
@@ -650,7 +660,11 @@ impl AppModel {
     /// a throwaway generated password, whether it knows the requests that came with writes:
     /// the window then never offers a write that fails only after a form is filled in.
     fn check_writes_if_due(&mut self) -> Vec<Effect> {
-        if self.writes != Writes::Unknown || self.capable("vault-create-login").is_some() {
+        // A source that is only read has no writes to check for.
+        if self.writes != Writes::Unknown
+            || self.capable("vault-create-login").is_some()
+            || !self.offers().write()
+        {
             return Vec::new();
         }
         self.writes = Writes::Checking;
@@ -774,7 +788,9 @@ impl AppModel {
     fn read_quick_unlock_if_due(&mut self) -> Vec<Effect> {
         let state = self
             .vault_state()
-            .filter(|state| *state != VaultState::LoggedOut && self.connection == Connection::Up);
+            .filter(|state| *state != VaultState::LoggedOut && self.connection == Connection::Up)
+            // A source that cannot seal its key has no toggle to read the state for.
+            .filter(|_| self.offers().quick_unlock());
         let Some(state) = state else {
             if matches!(self.quick_unlock, QuickUnlock::Known(_)) {
                 self.quick_unlock = QuickUnlock::Unknown;
@@ -873,7 +889,8 @@ impl AppModel {
     fn quick_unlock_switch_to(&self) -> Option<bool> {
         let QuickUnlock::Known(held) = &self.quick_unlock else { return None };
         let state = self.vault_state()?;
-        if self.connection != Connection::Up
+        if !self.offers().quick_unlock()
+            || self.connection != Connection::Up
             || self.vault_action.is_some()
             || state == VaultState::LoggedOut
         {
@@ -906,7 +923,9 @@ impl AppModel {
         let QuickUnlock::Known(held) = &self.quick_unlock else {
             return QuickUnlockView::default();
         };
-        let state = self.vault_state().filter(|_| self.connection == Connection::Up);
+        let state = self
+            .vault_state()
+            .filter(|_| self.connection == Connection::Up && self.offers().quick_unlock());
         let Some(state) = state.filter(|state| *state != VaultState::LoggedOut) else {
             return QuickUnlockView::default();
         };
@@ -1149,6 +1168,10 @@ impl AppModel {
 
     /// Why a new key cannot be made from the window now; `None` when it can.
     fn key_creation_block(&self) -> Option<&'static str> {
+        // Not a reason to show: a source that is only read has no "New key" to explain.
+        if !self.offers().write() {
+            return Some("");
+        }
         if self.key_creation_unsupported
             || self.writes == Writes::Unsupported
             || self.capable("vault-create-ssh-key") == Some(false)
@@ -1320,6 +1343,9 @@ impl AppModel {
     /// Why `item` cannot be edited (or, with `trash`, moved to the trash) from this window,
     /// or nothing at all when `item` is `None`; `None` when it can.
     fn write_block(&self, item: Option<&VaultItem>, trash: bool) -> Option<WriteBlock> {
+        if !self.offers().write() {
+            return Some(WriteBlock::ReadOnly);
+        }
         match self.writes {
             Writes::Unsupported => return Some(WriteBlock::Unsupported),
             Writes::Checking => return Some(WriteBlock::Checking),
@@ -1615,9 +1641,12 @@ impl AppModel {
         Vec::new()
     }
 
-    /// Whether the agent lists the trash and restores from it.
+    /// Whether the agent lists the trash and restores from it, and the source has writes to
+    /// undo: the trash of a read-only source is not shown.
     fn restores(&self) -> bool {
-        self.capable("vault-trashed") == Some(true) && self.capable("vault-restore") == Some(true)
+        self.offers().write()
+            && self.capable("vault-trashed") == Some(true)
+            && self.capable("vault-restore") == Some(true)
     }
 
     /// Lists the trash in place of the vault's items, or the vault's items again. The
@@ -1689,7 +1718,11 @@ impl AppModel {
     /// Brings the selected trashed item back. The daemon's dialog is the confirmation, and
     /// shows an SSH key's policy: the window asks nothing of its own.
     pub fn restore_selected(&mut self) -> Vec<Effect> {
-        if self.trash.is_none() || self.write_waiting() || !self.unlocked() {
+        if self.trash.is_none()
+            || self.write_waiting()
+            || !self.unlocked()
+            || !self.offers().write()
+        {
             return Vec::new();
         }
         let Some(item) = self.selected_item() else { return Vec::new() };
@@ -1911,6 +1944,7 @@ impl AppModel {
         let item_free = free && item.is_some();
         let can_create = self.can_open_new();
         WritesView {
+            offered: self.offers().write(),
             can_create,
             can_create_kinds: ItemKind::ALL.map(|kind| can_create && self.creates(kind)),
             can_edit: item_free && edit_block.is_none(),
@@ -2353,6 +2387,10 @@ impl AppModel {
 
     /// Logs in. `email` is what the user typed, empty for the configured account.
     pub fn login(&mut self, email: &str) -> Vec<Effect> {
+        // A database has no account: nothing to log in to, and no request to be refused.
+        if !self.offers().login() {
+            return Vec::new();
+        }
         let email = Some(email.trim().to_owned()).filter(|email| !email.is_empty());
         if self.ask_email && email.is_none() {
             self.vault_notice =
@@ -2382,7 +2420,7 @@ impl AppModel {
 
     /// Brings the vault from the server.
     pub fn sync(&mut self) -> Vec<Effect> {
-        if !self.unlocked() {
+        if !self.unlocked() || !self.offers().sync() {
             return Vec::new();
         }
         self.start_vault_action(VaultAction::Sync, Job::Sync)
@@ -2715,12 +2753,15 @@ impl AppModel {
                 ));
             }
             if let Some(vault) = &status.vault {
-                if vault.login_required {
+                // A source with no server has no login to renew and no sync to fail.
+                let syncs = VaultOffers::of(Some(vault)).sync();
+                if syncs && vault.login_required {
                     problems.push((
                         "vault".to_owned(),
                         "The server wants a new login before it syncs again.".to_owned(),
                     ));
                 } else if let Some(problem) = &vault.sync_problem {
+                    // For a file: why its latest change was not read.
                     problems.push(("sync".to_owned(), problem.clone()));
                 }
                 problems.extend(
@@ -2739,11 +2780,15 @@ impl AppModel {
 
     fn vault_view(&self, now: Instant) -> VaultView {
         let vault = self.vault();
+        let offers = self.offers();
         let screen = match (&self.connection, vault) {
             (Connection::Connecting, _) => VaultScreen::Connecting,
             (Connection::Down(_), _) => VaultScreen::AgentDown,
             (Connection::Up, None) => VaultScreen::NoVault,
             (Connection::Up, Some(vault)) => match vault.state {
+                // Nobody can log in to a file that is missing: the screen says why, and
+                // has no form.
+                VaultState::LoggedOut if offers.unavailable() => VaultScreen::Unavailable,
                 VaultState::LoggedOut => VaultScreen::LoggedOut,
                 VaultState::Locked => VaultScreen::Locked,
                 VaultState::Unlocked
@@ -2768,30 +2813,49 @@ impl AppModel {
                     |reason| format!("{reason}. The agent asks for the master password in its own dialog."),
                 ),
             ),
+            VaultScreen::Unavailable => (
+                format!("The {} is unavailable", offers.noun()),
+                // The reason is the daemon's, such as "the file does not exist".
+                match vault.and_then(|vault| vault.reason.as_deref()) {
+                    Some(reason) => capitalized(&format!(
+                        "{}. The agent reads the file again when it changes.",
+                        reason.trim_end_matches('.')
+                    ))
+                    .unwrap_or_default(),
+                    None => "The agent cannot read the file.".to_owned(),
+                },
+            ),
             VaultScreen::Locked if self.unlocks_with_windows_hello() => (
                 "The vault is locked".to_owned(),
-                "The agent asks for Windows Hello in its own dialog, or for the master password; this window never sees it.".to_owned(),
+                format!(
+                    "The agent asks for Windows Hello in its own dialog, or for the {}; this window never sees it.",
+                    offers.secret_name()
+                ),
             ),
             VaultScreen::Locked => (
                 "The vault is locked".to_owned(),
-                "The agent asks for the master password in its own dialog; this window never sees it.".to_owned(),
+                format!(
+                    "The agent asks for the {} in its own dialog; this window never sees it.",
+                    offers.secret_name()
+                ),
             ),
             _ => (String::new(), String::new()),
         };
         let busy_text = match self.vault_action {
             Some(VaultAction::Unlock) if self.unlocks_with_windows_hello() => {
-                "Confirm with Windows Hello in the chaveiro dialog."
+                "Confirm with Windows Hello in the chaveiro dialog.".to_owned()
             }
             Some(VaultAction::Login | VaultAction::Unlock) => {
-                "Type the master password in the chaveiro dialog."
+                format!("Type the {} in the chaveiro dialog.", offers.secret_name())
             }
-            Some(VaultAction::Sync) => "Syncing with the server…",
-            Some(VaultAction::Lock) => "Locking…",
-            Some(VaultAction::QuickUnlock(true)) => {
-                "Type the master password in the chaveiro dialog, then confirm with Windows Hello."
-            }
-            Some(VaultAction::QuickUnlock(false)) => "Turning quick unlock off…",
-            None => "",
+            Some(VaultAction::Sync) => "Syncing with the server…".to_owned(),
+            Some(VaultAction::Lock) => "Locking…".to_owned(),
+            Some(VaultAction::QuickUnlock(true)) => format!(
+                "Type the {} in the chaveiro dialog, then confirm with Windows Hello.",
+                offers.secret_name()
+            ),
+            Some(VaultAction::QuickUnlock(false)) => "Turning quick unlock off…".to_owned(),
+            None => String::new(),
         };
         let empty_text = if let Some(trash) = &self.trash {
             match (&trash.problem, trash.loading) {
@@ -2807,6 +2871,8 @@ impl AppModel {
             self.items_problem.clone().unwrap_or_default()
         } else if self.catalog.is_empty() && self.write_block(None, false).is_none() {
             "The vault has no items. New login (Ctrl+N) adds one.".to_owned()
+        } else if self.catalog.is_empty() && !offers.write() {
+            format!("The {} has no items. This window only reads it.", offers.noun())
         } else if self.catalog.is_empty() {
             "The vault has no items. Add some in the web vault; they show up after the next sync."
                 .to_owned()
@@ -2850,15 +2916,19 @@ impl AppModel {
                 .and_then(|vault| vault.account.clone().or_else(|| vault.configured_email.clone()))
                 .unwrap_or_default(),
             server: vault.map(|vault| vault.server.clone()).unwrap_or_default(),
+            source: vault.map(source_line).unwrap_or_default(),
+            sync_offered: offers.sync(),
             ask_email: self.ask_email,
             busy: self.vault_action,
-            busy_text: busy_text.to_owned(),
+            busy_text,
             notice: self
                 .vault_notice
                 .as_ref()
                 .filter(|notice| notice.live(now))
                 .map(|notice| (notice.tone, notice.text.clone())),
+            // Beside the Sync button, which a source that reads a file does not have.
             sync_words: vault
+                .filter(|_| self.offers().sync())
                 .and_then(|vault| vault.synced_seconds_ago)
                 .map(words::synced_words)
                 .unwrap_or_default(),
@@ -2949,6 +3019,7 @@ impl AppModel {
                 Some((index, editor.view()))
             }),
             creator: self.key_creator.as_ref().map(KeyCreator::view),
+            create_offered: self.offers().write(),
             can_create: self.key_creator.is_none()
                 && !self.policy_saving()
                 && self.key_creation_block().is_none(),
@@ -2989,6 +3060,9 @@ impl AppModel {
                 let vault = self.vault_state().map(|state| match state {
                     VaultState::Unlocked => "Vault unlocked".to_owned(),
                     VaultState::Locked => "Vault locked".to_owned(),
+                    VaultState::LoggedOut if self.offers().unavailable() => {
+                        "Vault unavailable".to_owned()
+                    }
                     VaultState::LoggedOut => "Vault logged out".to_owned(),
                 });
                 let keys = match (
@@ -3067,12 +3141,24 @@ fn sentence(words: &impl std::fmt::Display) -> String {
 }
 
 fn vault_footer(vault: &VaultStatus) -> FooterLine {
+    let offers = VaultOffers::of(Some(vault));
+    // A source with no account says where it is read from, not how fresh a copy is.
+    let source = offers.footer_detail(vault);
     match vault.state {
+        VaultState::LoggedOut if offers.unavailable() => {
+            FooterLine { tone: Tone::Caution, text: "Vault unavailable".to_owned(), detail: source }
+        }
         VaultState::LoggedOut => FooterLine::of(Tone::Caution, "Vault logged out"),
-        VaultState::Locked => FooterLine::of(Tone::Neutral, "Vault locked"),
+        VaultState::Locked => {
+            FooterLine { tone: Tone::Neutral, text: "Vault locked".to_owned(), detail: source }
+        }
         VaultState::Unlocked => {
-            let troubled = vault.sync_problem.is_some() || vault.login_required;
-            let freshness = if troubled {
+            let troubled = vault.sync_problem.is_some() || (offers.sync() && vault.login_required);
+            let freshness = if troubled && !offers.sync() {
+                "reload failed".to_owned()
+            } else if !offers.sync() {
+                source
+            } else if troubled {
                 "sync failed".to_owned()
             } else {
                 vault.synced_seconds_ago.map(words::synced_words).unwrap_or_default()

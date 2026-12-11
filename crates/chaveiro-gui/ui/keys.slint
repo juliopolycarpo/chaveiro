@@ -338,7 +338,7 @@ export component KeysPane inherits Rectangle {
                 Actions.edit-policy(root.active-key);
                 return accept;
             }
-            if (event.text == "n" || event.text == "N") {
+            if ((event.text == "n" || event.text == "N") && App.newkey-offered) {
                 Actions.new-key();
                 return accept;
             }
@@ -373,7 +373,8 @@ export component KeysPane inherits Rectangle {
                     }
                 }
 
-                VerticalLayout {
+                // A source that is only read takes no key: no button, not a disabled one.
+                if App.newkey-offered: VerticalLayout {
                     alignment: center;
                     FlatButton {
                         icon: Icons.plus;
@@ -457,7 +458,7 @@ export component KeysPane inherits Rectangle {
                     padding: Theme.gap-large;
 
                     Text {
-                        text: "The agent serves no SSH keys yet. Use New key to generate or import one, add a [keys.<name>] table to its configuration, or keep keys in the vault.";
+                        text: App.newkey-offered ? "The agent serves no SSH keys yet. Use New key to generate or import one, add a [keys.<name>] table to its configuration, or keep keys in the vault." : "The agent serves no SSH keys yet. Add a [keys.<name>] table to its configuration, or keep keys in the vault.";
                         color: Theme.muted;
                         font-size: Theme.secondary;
                         horizontal-alignment: center;
@@ -479,7 +480,7 @@ export component KeysPane inherits Rectangle {
 
                 Text {
                     text: "↑ ↓ choose a key · Enter copies its public key · Shift+Enter its fingerprint"
-                        + (App.any-key-can-unlock ? " · Space unlocks it" : "") + " · Delete locks it · E edits its policy · N new key";
+                        + (App.any-key-can-unlock ? " · Space unlocks it" : "") + " · Delete locks it · E edits its policy" + (App.newkey-offered ? " · N new key" : "");
                     color: Theme.faint;
                     font-size: Theme.caption;
                     vertical-alignment: center;

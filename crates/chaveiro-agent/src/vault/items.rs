@@ -385,7 +385,7 @@ pub(crate) fn get(
                     format!(
                         "(vault {}): expected an unlocked vault to read a field without asking \
                          | received: locked",
-                        vault.server
+                        vault.source
                     ),
                 ),
             };
@@ -588,7 +588,7 @@ fn list_from(
                 format!(
                     "(vault {}): expected an unlocked vault to list its items without asking \
                      | received: locked",
-                    vault.server
+                    vault.source
                 ),
             ));
         }

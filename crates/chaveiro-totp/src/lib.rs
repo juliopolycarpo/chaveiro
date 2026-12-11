@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: MIT OR Apache-2.0
 
 //! TOTP codes (RFC 6238) from what users store in a login's `totp` field: a base32 secret,
 //! an `otpauth://totp/…` URI, or a `steam://` secret for Steam Guard's 5-character codes.
@@ -8,22 +8,73 @@
 //! parameters that do not parse fall back to the defaults (SHA-1, 6 digits, 30 seconds).
 //!
 //! ```
-//! use chaveiro_vault::crypto::totp::Totp;
+//! use chaveiro_totp::Totp;
 //!
 //! // RFC 6238 appendix B, SHA-1 seed "12345678901234567890".
 //! let totp = Totp::parse("otpauth://totp/x?secret=GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ&digits=8")?;
 //! assert_eq!(totp.generate(59).as_str(), "94287082");
 //! assert_eq!(totp.seconds_remaining(59), 1);
-//! # Ok::<(), chaveiro_vault::crypto::CryptoError>(())
+//! # Ok::<(), chaveiro_totp::TotpError>(())
 //! ```
+
+#![forbid(unsafe_code)]
 
 use std::fmt;
 
-use chaveiro_core::secret::SecretBytes;
 use hmac::{Hmac, KeyInit, Mac};
 use zeroize::Zeroizing;
 
-use super::CryptoError;
+/// Why a stored value is not a TOTP secret. Describes the shape of what arrived, never the
+/// secret.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum TotpError {
+    /// A value with no secret in it.
+    Malformed {
+        /// What was being read.
+        what: &'static str,
+        /// The shape a TOTP secret has.
+        expected: &'static str,
+        /// What arrived instead.
+        received: String,
+    },
+    /// A well-formed URI for another kind of one-time code, such as `otpauth://hotp`.
+    Unsupported {
+        /// What was being read.
+        what: &'static str,
+        /// What this crate generates.
+        expected: &'static str,
+        /// What arrived.
+        received: String,
+    },
+}
+
+impl TotpError {
+    fn malformed(what: &'static str, expected: &'static str, received: impl Into<String>) -> Self {
+        Self::Malformed { what, expected, received: received.into() }
+    }
+
+    fn unsupported(
+        what: &'static str,
+        expected: &'static str,
+        received: impl Into<String>,
+    ) -> Self {
+        Self::Unsupported { what, expected, received: received.into() }
+    }
+}
+
+impl fmt::Display for TotpError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Malformed { what, expected, received }
+            | Self::Unsupported { what, expected, received } => {
+                write!(f, "({what}): expected {expected} | received: {received}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for TotpError {}
 
 const DEFAULT_DIGITS: u32 = 6;
 const DEFAULT_PERIOD: u32 = 30;
@@ -48,7 +99,7 @@ pub struct Totp {
     algorithm: TotpAlgorithm,
     digits: u32,
     period: u32,
-    secret: SecretBytes,
+    secret: Zeroizing<Vec<u8>>,
 }
 
 impl fmt::Debug for Totp {
@@ -66,9 +117,9 @@ impl Totp {
     /// Parses a login's `totp` value.
     ///
     /// # Errors
-    /// [`CryptoError::Malformed`] when there is no secret, [`CryptoError::Unsupported`] for
+    /// [`TotpError::Malformed`] when there is no secret, [`TotpError::Unsupported`] for
     /// an `otpauth://hotp` URI.
-    pub fn parse(value: &str) -> Result<Self, CryptoError> {
+    pub fn parse(value: &str) -> Result<Self, TotpError> {
         let value = value.trim();
         if let Some(rest) = strip_prefix_ignore_case(value, "otpauth://") {
             return Self::parse_otpauth(rest);
@@ -89,10 +140,10 @@ impl Totp {
         })
     }
 
-    fn parse_otpauth(rest: &str) -> Result<Self, CryptoError> {
+    fn parse_otpauth(rest: &str) -> Result<Self, TotpError> {
         let (kind, rest) = rest.split_once('/').unwrap_or((rest, ""));
         if !kind.eq_ignore_ascii_case("totp") {
-            return Err(CryptoError::unsupported(
+            return Err(TotpError::unsupported(
                 "otpauth URI",
                 "otpauth://totp/…",
                 format!("otpauth://{kind}/…"),
@@ -103,7 +154,7 @@ impl Totp {
             algorithm: TotpAlgorithm::Sha1,
             digits: DEFAULT_DIGITS,
             period: DEFAULT_PERIOD,
-            secret: SecretBytes::new(Vec::new()),
+            secret: Zeroizing::new(Vec::new()),
         };
         let mut secret = None;
         for pair in query.split('&') {
@@ -133,7 +184,7 @@ impl Totp {
             }
         }
         totp.secret = secret
-            .ok_or_else(|| CryptoError::malformed("otpauth URI", "a secret parameter", "none"))?;
+            .ok_or_else(|| TotpError::malformed("otpauth URI", "a secret parameter", "none"))?;
         Ok(totp)
     }
 
@@ -167,7 +218,7 @@ impl Totp {
     #[must_use]
     pub fn generate(&self, unix_seconds: u64) -> Zeroizing<String> {
         let counter = (unix_seconds / u64::from(self.period)).to_be_bytes();
-        let key = self.secret.expose();
+        let key = self.secret.as_slice();
         let digest = match self.algorithm {
             TotpAlgorithm::Sha1 | TotpAlgorithm::Steam => {
                 hmac_digest::<Hmac<sha1::Sha1>>(key, &counter)
@@ -248,7 +299,7 @@ fn percent_decode(text: &str) -> Zeroizing<Vec<u8>> {
 
 /// Lenient base32 (RFC 4648 alphabet): case-insensitive, skips anything outside the
 /// alphabet, drops trailing bits that do not make a whole byte.
-fn decode_base32(text: &[u8]) -> Result<SecretBytes, CryptoError> {
+fn decode_base32(text: &[u8]) -> Result<Zeroizing<Vec<u8>>, TotpError> {
     let mut out = Vec::with_capacity(text.len() * 5 / 8 + 1);
     let mut buffer: u32 = 0;
     let mut bits = 0u32;
@@ -267,9 +318,9 @@ fn decode_base32(text: &[u8]) -> Result<SecretBytes, CryptoError> {
         buffer &= (1 << bits) - 1;
     }
     if out.is_empty() {
-        return Err(CryptoError::malformed("TOTP secret", "at least 8 bits of base32", "none"));
+        return Err(TotpError::malformed("TOTP secret", "at least 8 bits of base32", "none"));
     }
-    Ok(SecretBytes::new(out))
+    Ok(Zeroizing::new(out))
 }
 
 #[cfg(test)]
@@ -367,7 +418,7 @@ mod tests {
         assert_eq!((totp.algorithm(), totp.digits(), totp.period()), (TotpAlgorithm::Sha1, 6, 1));
         assert_eq!(Totp::parse("otpauth://totp/x?secret=JBSW&digits=99").unwrap().digits(), 10);
         // %53 is 'S': the secret is JBSW, base32 of "He" plus 4 dropped bits.
-        assert_eq!(Totp::parse("otpauth://totp/x?secret=JB%53W").unwrap().secret.expose(), b"He");
+        assert_eq!(Totp::parse("otpauth://totp/x?secret=JB%53W").unwrap().secret.as_slice(), b"He");
     }
 
     #[test]

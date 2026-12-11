@@ -845,6 +845,7 @@ version = "0.1.0"
 dependencies = [
  "base64",
  "chaveiro-core",
+ "chaveiro-kdbx",
  "chaveiro-peercred",
  "chaveiro-platform",
  "chaveiro-prompt-proto",
@@ -852,6 +853,7 @@ dependencies = [
  "chaveiro-session",
  "chaveiro-ssh",
  "chaveiro-ssh-parse",
+ "chaveiro-totp",
  "chaveiro-vault",
  "getrandom 0.4.4",
  "rsa",
@@ -888,6 +890,24 @@ dependencies = [
  "slint-build",
  "windows-sys 0.101.0",
  "zbus",
+ "zeroize",
+]
+
+[[package]]
+name = "chaveiro-kdbx"
+version = "0.1.0"
+dependencies = [
+ "aes",
+ "argon2",
+ "base64",
+ "cbc",
+ "chacha20",
+ "crc32fast",
+ "hmac",
+ "miniz_oxide 0.9.1",
+ "salsa20",
+ "sha2",
+ "twofish",
  "zeroize",
 ]
 
@@ -983,6 +1003,16 @@ name = "chaveiro-ssh-parse"
 version = "0.1.0"
 
 [[package]]
+name = "chaveiro-totp"
+version = "0.1.0"
+dependencies = [
+ "hmac",
+ "sha1",
+ "sha2",
+ "zeroize",
+]
+
+[[package]]
 name = "chaveiro-vault"
 version = "0.1.0"
 dependencies = [
@@ -993,6 +1023,7 @@ dependencies = [
  "cbc",
  "chaveiro-core",
  "chaveiro-passgen",
+ "chaveiro-totp",
  "getrandom 0.4.4",
  "hkdf",
  "hmac",
@@ -4632,6 +4663,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cf54715a573b99ac80df0bc206da022bcd442c974952c7b9720069370852e21f"
 
 [[package]]
+name = "salsa20"
+version = "0.11.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2f874456e72520ff1375a06c588eaf074b0f01f9e9e1aada45bd9b7954a6e42c"
+dependencies = [
+ "cfg-if",
+ "cipher",
+]
+
+[[package]]
 name = "same-file"
 version = "1.0.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5616,6 +5657,15 @@ name = "ttf-parser"
 version = "0.25.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d2df906b07856748fa3f6e0ad0cbaa047052d4a7dd609e231c4f72cee8c36f31"
+
+[[package]]
+name = "twofish"
+version = "0.8.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0218ef702a91e18ba84dd516edf8df33a9f9fb4431d6ada13e6f9502c3bcb6fc"
+dependencies = [
+ "cipher",
+]
 
 [[package]]
 name = "typed-index-collections"

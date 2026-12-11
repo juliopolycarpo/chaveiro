@@ -9,14 +9,18 @@
 //! *finish* under the account that refuses the result when the account changed since the
 //! start (a lock, a logout, another unlock, a session that ended). The one-call forms
 //! ([`Account::quick_unlock`], [`Account::enable_quick_unlock`]) do the three in a row.
+//!
+//! The entries and the rules on them are [`QuickUnlockEntries`]'s; what stays here is what
+//! needs the account: its state and generation, the cache, the user key that unlocks it,
+//! and the system credential its envelope owns.
 
-use chaveiro_core::secret::SecretBytes;
 use rand_core::CryptoRng;
 
 use super::{
-    CHALLENGE_LEN, ENTRY, Envelope, PROOF_REFRESH_SECONDS, ParsedEnvelope, ProviderContext,
-    ProviderError, QuickUnlockError, QuickUnlockKeyProvider, QuickUnlockLimits, QuickUnlockStatus,
-    account_binding, check_secret, credential_id, delete_entries, proof,
+    CHALLENGE_LEN, OpenedQuickUnlockKey, ProviderContext, ProviderError, QuickUnlockEnrolment,
+    QuickUnlockEntries, QuickUnlockError, QuickUnlockKeyProvider, QuickUnlockLimits,
+    QuickUnlockOpenFailure, QuickUnlockRefusal, QuickUnlockStatus, QuickUnlockWording,
+    QuickUnlockWriteError, SealedQuickUnlockKey, account_binding, credential_id,
 };
 use crate::account::cache::CacheIndex;
 use crate::account::{
@@ -28,14 +32,23 @@ use crate::crypto::kdf::MasterKey;
 use crate::crypto::keys::SymmetricKey;
 use crate::crypto::unlock::decrypt_user_key;
 
+impl From<QuickUnlockWriteError> for AccountError {
+    fn from(error: QuickUnlockWriteError) -> Self {
+        match error {
+            QuickUnlockWriteError::Crypto(error) => Self::Crypto(error),
+            QuickUnlockWriteError::Unwritable { detail } => Self::Cache { detail },
+            QuickUnlockWriteError::Store(error) => Self::TokenStore(error),
+        }
+    }
+}
+
 /// A quick unlock started: what the account read, for [`QuickUnlockTicket::derive`]. It
 /// holds no secret, and is valid only for the account state it was started in.
 pub struct QuickUnlockTicket {
     generation: u64,
     binding: [u8; 32],
     limits: QuickUnlockLimits,
-    envelope: ParsedEnvelope,
-    proof: proof::ParsedProof,
+    sealed: SealedQuickUnlockKey,
 }
 
 impl std::fmt::Debug for QuickUnlockTicket {
@@ -50,8 +63,7 @@ pub struct QuickUnlockAttempt {
     generation: u64,
     binding: [u8; 32],
     limits: QuickUnlockLimits,
-    envelope: ParsedEnvelope,
-    outcome: Outcome,
+    outcome: Result<OpenedQuickUnlockKey, QuickUnlockOpenFailure>,
 }
 
 impl std::fmt::Debug for QuickUnlockAttempt {
@@ -60,22 +72,13 @@ impl std::fmt::Debug for QuickUnlockAttempt {
     }
 }
 
-enum Outcome {
-    /// The envelope opened and its password record verified.
-    Opened { user_key: SymmetricKey, secret: SecretBytes, proved_at: u64 },
-    /// The provider did not answer with a secret.
-    Provider(ProviderError),
-    /// The provider answered, and the envelope or the record cannot be used: the reason.
-    Unusable(String),
-}
-
 impl QuickUnlockTicket {
     /// The challenge the provider is asked to turn into its secret. Not a secret: the
     /// envelope stores it in the clear. A caller whose provider runs in another process
     /// sends it there, and hands the answer back through a provider that relays it.
     #[must_use]
     pub const fn challenge(&self) -> &[u8; CHALLENGE_LEN] {
-        &self.envelope.challenge
+        self.sealed.challenge()
     }
 
     /// Asks `provider` for the key, opens the envelope with it and checks the password
@@ -86,29 +89,9 @@ impl QuickUnlockTicket {
         provider: &dyn QuickUnlockKeyProvider,
         context: &ProviderContext,
     ) -> QuickUnlockAttempt {
-        let Self { generation, binding, limits, envelope, proof } = self;
-        let outcome = match provider
-            .derive(&envelope.challenge, context)
-            .and_then(|secret| check_secret(&secret).map(|()| secret))
-        {
-            Err(error) => Outcome::Provider(error),
-            Ok(secret) => match envelope.open(&secret, &binding) {
-                Err(_) => Outcome::Unusable(
-                    "the envelope did not open: the master password, the KDF or the account key \
-                     changed since it was made, or its system credential was replaced"
-                        .to_owned(),
-                ),
-                // The user key is what the record's MAC is keyed with, so this is where
-                // it can first be checked.
-                Ok(user_key) if !proof.verify(&user_key, &binding) => Outcome::Unusable(
-                    "the record of the last master password unlock did not verify: it was \
-                     edited, or written for another account"
-                        .to_owned(),
-                ),
-                Ok(user_key) => Outcome::Opened { user_key, secret, proved_at: proof.proved_at },
-            },
-        };
-        QuickUnlockAttempt { generation, binding, limits, envelope, outcome }
+        let Self { generation, binding, limits, sealed } = self;
+        let outcome = sealed.derive(provider, context, &binding, &QuickUnlockWording::ACCOUNT);
+        QuickUnlockAttempt { generation, binding, limits, outcome }
     }
 }
 
@@ -130,9 +113,7 @@ impl std::fmt::Debug for EnableQuickUnlockTicket {
 pub struct EnabledQuickUnlock {
     generation: u64,
     binding: [u8; 32],
-    user_key: SymmetricKey,
-    secret: SecretBytes,
-    challenge: [u8; CHALLENGE_LEN],
+    enrolment: QuickUnlockEnrolment,
 }
 
 impl std::fmt::Debug for EnabledQuickUnlock {
@@ -170,16 +151,12 @@ impl EnableQuickUnlockTicket {
         let kdf = self.index.kdf.to_kdf()?;
         let master_key = MasterKey::derive(password, &self.index.salt, &kdf)?;
         let user_key = decrypt_user_key(&master_key, &self.index.wrapped_user_key)?;
-        let secret = provider
-            .enrol(&self.challenge, context)
-            .and_then(|secret| check_secret(&secret).map(|()| secret))
+        let enrolment = QuickUnlockEnrolment::enrol(provider, self.challenge, context, user_key)
             .map_err(|error| provider_failure(&error))?;
         Ok(EnabledQuickUnlock {
             generation: self.generation,
             binding: account_binding(&self.index),
-            user_key,
-            secret,
-            challenge: self.challenge,
+            enrolment,
         })
     }
 }
@@ -224,8 +201,7 @@ where
             }
             State::Locked { index, .. } | State::Unlocked { index, .. } => index.clone(),
         };
-        let mut challenge = [0u8; CHALLENGE_LEN];
-        self.rng.fill_bytes(&mut challenge);
+        let challenge = QuickUnlockEnrolment::new_challenge(&mut self.rng);
         Ok(EnableQuickUnlockTicket { generation: self.generation, index, challenge })
     }
 
@@ -239,14 +215,16 @@ where
         &mut self,
         enabled: EnabledQuickUnlock,
     ) -> Result<(), AccountError> {
-        let EnabledQuickUnlock { generation, binding, user_key, secret, challenge } = enabled;
+        let EnabledQuickUnlock { generation, binding, enrolment } = enabled;
         self.require_generation(generation)?;
         let now = self.clock.now_unix();
-        let envelope =
-            Envelope::seal(&user_key, &secret, &challenge, &binding, now, 0, &mut self.rng)?;
-        // The record first: an envelope without one would only ever be refused.
-        self.store_proof(&user_key, &binding, now)?;
-        self.store_envelope(&envelope)
+        QuickUnlockEntries::new(&self.tokens).store_enrolment(
+            &enrolment,
+            &binding,
+            now,
+            &mut self.rng,
+        )?;
+        Ok(())
     }
 
     /// Turns quick unlock on, or replaces the envelope: proves `password`, asks `provider`
@@ -294,15 +272,17 @@ where
                 return Err(self.wrong_state("quick unlock", "locked"));
             }
         };
-        let envelope = self.read_envelope(limits)?;
-        let proof = self.read_proof(limits)?;
-        Ok(QuickUnlockTicket {
-            generation: self.generation,
-            binding,
-            limits: *limits,
-            envelope,
-            proof,
-        })
+        let now = self.clock.now_unix();
+        let read = QuickUnlockEntries::new(&self.tokens).read(limits, now);
+        match read {
+            Ok(sealed) => Ok(QuickUnlockTicket {
+                generation: self.generation,
+                binding,
+                limits: *limits,
+                sealed,
+            }),
+            Err(refusal) => Err(self.refused(refusal)),
+        }
     }
 
     /// Applies a quick unlock that came back, and unlocks as [`Account::unlock`] does.
@@ -327,15 +307,19 @@ where
         &mut self,
         attempt: QuickUnlockAttempt,
     ) -> Result<Report, AccountError> {
-        let QuickUnlockAttempt { generation, binding, limits, envelope, outcome } = attempt;
+        let QuickUnlockAttempt { generation, binding, limits, outcome } = attempt;
         self.require_generation(generation)?;
-        let (user_key, secret, proved_at) = match outcome {
-            Outcome::Opened { user_key, secret, proved_at } => (user_key, secret, proved_at),
-            Outcome::Provider(error) => return Err(self.provider_error(&error)),
-            Outcome::Unusable(reason) => return Err(self.invalidate(&reason)),
+        let opened = match outcome {
+            Ok(opened) => opened,
+            Err(QuickUnlockOpenFailure::Provider(error)) => {
+                return Err(self.provider_error(&error));
+            }
+            Err(QuickUnlockOpenFailure::Unusable { reason }) => {
+                return Err(self.invalidate(&reason));
+            }
         };
-        if let Some(reason) = proof::age_refusal(proved_at, &limits, self.clock.now_unix()) {
-            return Err(self.refuse_age(&reason, proved_at, &limits));
+        if let Err(refusal) = opened.check_age(&limits, self.clock.now_unix()) {
+            return Err(self.refused(refusal));
         }
         // A cache that is gone or unusable logs the account out and takes the envelope.
         let cached = self.load_locked_cache("quick unlock")?;
@@ -344,19 +328,13 @@ where
                 "the cache names another account, KDF or user key than the envelope was made for",
             ));
         }
-        if limits.max_unlocks.is_some() {
-            let counted = Envelope::seal(
-                &user_key,
-                &secret,
-                &envelope.challenge,
-                &binding,
-                envelope.created_at,
-                envelope.unlocks.saturating_add(1),
-                &mut self.rng,
-            )?;
-            self.store_envelope(&counted)?;
-        }
-        match self.unlock_with_user_key(user_key, cached) {
+        QuickUnlockEntries::new(&self.tokens).count_unlock(
+            &opened,
+            &limits,
+            &binding,
+            &mut self.rng,
+        )?;
+        match self.unlock_with_user_key(opened.into_user_key(), cached) {
             Err(AccountError::Crypto(error)) => {
                 // The user key opened the envelope but not the account: it is not this
                 // account's key any more.
@@ -395,32 +373,7 @@ where
         &self,
         limits: &QuickUnlockLimits,
     ) -> Result<QuickUnlockStatus, AccountError> {
-        let Some(stored) = self.tokens.get(ENTRY)? else {
-            return Ok(QuickUnlockStatus::NotEnrolled);
-        };
-        let unusable = |reason: String| Ok(QuickUnlockStatus::Unusable { reason });
-        let envelope = match Envelope::parse(&stored) {
-            Ok(envelope) => envelope,
-            Err(reason) => return unusable(reason),
-        };
-        if let Some(reason) = envelope.count_refusal(limits) {
-            return unusable(reason);
-        }
-        let Some(record) = self.tokens.get(proof::ENTRY)? else {
-            return unusable(MISSING_PROOF.to_owned());
-        };
-        let record = match proof::parse(&record) {
-            Ok(record) => record,
-            Err(reason) => return unusable(reason),
-        };
-        if let Some(reason) = proof::age_refusal(record.proved_at, limits, self.clock.now_unix()) {
-            return unusable(reason);
-        }
-        Ok(QuickUnlockStatus::Enrolled {
-            created_at: envelope.created_at,
-            unlocks: envelope.unlocks,
-            password_proved_at: record.proved_at,
-        })
+        Ok(QuickUnlockEntries::new(&self.tokens).status(limits, self.clock.now_unix())?)
     }
 
     /// Turns quick unlock off: deletes the envelope and its record and asks `provider` to
@@ -437,7 +390,7 @@ where
         provider: &dyn QuickUnlockKeyProvider,
     ) -> Result<(), AccountError> {
         self.generation = next_generation();
-        let deleted = delete_entries(&self.tokens);
+        let deleted = QuickUnlockEntries::new(&self.tokens).delete_entries();
         provider.forget();
         Ok(deleted?)
     }
@@ -450,117 +403,28 @@ where
         user_key: &SymmetricKey,
         binding: &[u8; 32],
     ) {
-        if matches!(self.tokens.get(ENTRY), Ok(Some(_))) {
-            let _ = self.store_proof(user_key, binding, self.clock.now_unix());
-        }
+        QuickUnlockEntries::new(&self.tokens).record_password_proof(
+            user_key,
+            binding,
+            self.clock.now_unix(),
+        );
     }
 
     /// Like [`Account::record_password_proof`], for a master password checked against the
     /// account without unlocking it ([`Account::check_password`]), which happens on every
     /// approval that asks for it. The record is written only when the stored one is older
-    /// than [`PROOF_REFRESH_SECONDS`], or does not verify: a Credential Manager write costs
-    /// about a quarter of a second, and a read nothing. The window this gives away is that
-    /// hour at most, and only ever shortens it.
+    /// than an hour, or does not verify: see
+    /// [`QuickUnlockEntries::refresh_password_proof`].
     pub(in crate::account) fn refresh_password_proof(
         &self,
         user_key: &SymmetricKey,
         binding: &[u8; 32],
     ) {
-        if !matches!(self.tokens.get(ENTRY), Ok(Some(_))) {
-            return;
-        }
-        let now = self.clock.now_unix();
-        let recent = self
-            .tokens
-            .get(proof::ENTRY)
-            .ok()
-            .flatten()
-            .and_then(|stored| proof::parse(&stored).ok())
-            .is_some_and(|record| {
-                record.proved_at <= now
-                    && now - record.proved_at < PROOF_REFRESH_SECONDS
-                    && record.verify(user_key, binding)
-            });
-        if !recent {
-            let _ = self.store_proof(user_key, binding, now);
-        }
-    }
-
-    fn store_proof(
-        &self,
-        user_key: &SymmetricKey,
-        binding: &[u8; 32],
-        proved_at: u64,
-    ) -> Result<(), AccountError> {
-        let record =
-            proof::seal(user_key, binding, proved_at).map_err(|error| AccountError::Cache {
-                detail: format!("the master password record could not be written ({error})"),
-            })?;
-        Ok(self.tokens.set(proof::ENTRY, &record)?)
-    }
-
-    /// Reads the envelope and checks its unlock count; one that is unreadable or over the
-    /// count is deleted.
-    fn read_envelope(
-        &mut self,
-        limits: &QuickUnlockLimits,
-    ) -> Result<ParsedEnvelope, AccountError> {
-        let Some(stored) = self.tokens.get(ENTRY)? else {
-            return Err(QuickUnlockError::NotEnrolled.into());
-        };
-        let envelope = match Envelope::parse(&stored) {
-            Ok(envelope) => envelope,
-            Err(reason) => return Err(self.invalidate(&reason)),
-        };
-        match envelope.count_refusal(limits) {
-            Some(reason) => Err(self.invalidate(&reason)),
-            None => Ok(envelope),
-        }
-    }
-
-    /// Reads the record of the last master password unlock and checks what can be checked
-    /// without the key. A record that is missing, unreadable, too old or dated ahead
-    /// deletes the envelope: no prompt can make it usable.
-    fn read_proof(
-        &mut self,
-        limits: &QuickUnlockLimits,
-    ) -> Result<proof::ParsedProof, AccountError> {
-        let Some(stored) = self.tokens.get(proof::ENTRY)? else {
-            return Err(self.invalidate(MISSING_PROOF));
-        };
-        let record = match proof::parse(&stored) {
-            Ok(record) => record,
-            Err(reason) => return Err(self.invalidate(&reason)),
-        };
-        match proof::age_refusal(record.proved_at, limits, self.clock.now_unix()) {
-            Some(reason) => Err(self.refuse_age(&reason, record.proved_at, limits)),
-            None => Ok(record),
-        }
-    }
-
-    /// Deletes the envelope of a password proved at `proved_at`, which `limits` refuse for
-    /// `reason`: [`QuickUnlockError::Expired`] when the age limit ran out, so the user can
-    /// be told quick unlock turned off, and [`QuickUnlockError::Invalidated`] for a record
-    /// dated ahead of the clock.
-    fn refuse_age(
-        &mut self,
-        reason: &str,
-        proved_at: u64,
-        limits: &QuickUnlockLimits,
-    ) -> AccountError {
-        if proof::is_expired(proved_at, limits, self.clock.now_unix()) {
-            let _ = self.drop_quick_unlock();
-            QuickUnlockError::Expired { max_age_seconds: limits.max_age_seconds }.into()
-        } else {
-            self.invalidate(reason)
-        }
-    }
-
-    fn store_envelope(&self, envelope: &Envelope) -> Result<(), AccountError> {
-        let json = envelope.to_json().map_err(|error| AccountError::Cache {
-            detail: format!("the quick unlock envelope could not be written ({error})"),
-        })?;
-        Ok(self.tokens.set(ENTRY, &json)?)
+        QuickUnlockEntries::new(&self.tokens).refresh_password_proof(
+            user_key,
+            binding,
+            self.clock.now_unix(),
+        );
     }
 
     /// Refuses a result whose start saw another account than this one.
@@ -572,6 +436,22 @@ where
             received: format!("the account {}, changed since", self.state.name()),
         }
         .into())
+    }
+
+    /// The account's error for what the entries refused, deleting the envelope and its
+    /// record where the refusal says it cannot be used again: [`QuickUnlockError::Expired`]
+    /// when the age limit ran out, so the user can be told quick unlock turned off, and
+    /// [`QuickUnlockError::Invalidated`] for the rest.
+    fn refused(&mut self, refusal: QuickUnlockRefusal) -> AccountError {
+        match refusal {
+            QuickUnlockRefusal::NotEnrolled => QuickUnlockError::NotEnrolled.into(),
+            QuickUnlockRefusal::Invalid { reason } => self.invalidate(&reason),
+            QuickUnlockRefusal::Expired { max_age_seconds } => {
+                let _ = self.drop_quick_unlock();
+                QuickUnlockError::Expired { max_age_seconds }.into()
+            }
+            QuickUnlockRefusal::Store(error) => error.into(),
+        }
     }
 
     /// Deletes the envelope and its record and says so. A store that fails to delete them
@@ -591,7 +471,7 @@ where
     /// # Errors
     /// The first failure to delete an entry; the hook is called either way.
     pub(in crate::account) fn drop_quick_unlock(&self) -> Result<(), TokenStoreError> {
-        let deleted = delete_entries(&self.tokens);
+        let deleted = QuickUnlockEntries::new(&self.tokens).delete_entries();
         if let (Some(forget), Some(credential)) =
             (&self.quick_unlock_forget, self.quick_unlock_credential_id())
         {
@@ -611,10 +491,6 @@ where
         }
     }
 }
-
-/// Why an envelope without a record is unusable.
-const MISSING_PROOF: &str =
-    "no record of the last master password unlock, which the age limit counts from";
 
 /// The account's error for a provider failure that keeps the envelope.
 fn provider_failure(error: &ProviderError) -> AccountError {

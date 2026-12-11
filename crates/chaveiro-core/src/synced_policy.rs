@@ -11,7 +11,7 @@ use std::fmt::Display;
 use std::str::FromStr;
 use std::time::Duration;
 
-use chaveiro_core::policy::{
+use crate::policy::{
     Gate, KeyPolicy, OriginRule, PolicyOverride, PromptMode, RelockEvent, Retention,
 };
 
@@ -22,7 +22,7 @@ const POLICY_FIELD_PREFIX: &str = "chaveiro.";
 /// The setting part of a policy field name, or `None` for any other field. The name is
 /// trimmed and the prefix matched without ASCII case: `Chaveiro.Gate ` is a misspelled
 /// policy field, and reading it as an unrelated field would give the looser default.
-pub(crate) fn policy_setting(name: &str) -> Option<&str> {
+pub fn policy_setting(name: &str) -> Option<&str> {
     let name = name.trim();
     let prefix = name.get(..POLICY_FIELD_PREFIX.len())?;
     prefix.eq_ignore_ascii_case(POLICY_FIELD_PREFIX).then(|| name[prefix.len()..].trim())
@@ -35,7 +35,7 @@ const CERTIFICATE_SETTING: &str = "certificate";
 
 /// Whether `setting`, the part of a field name that [`policy_setting`] returns, is the
 /// certificate field.
-pub(crate) fn is_certificate_setting(setting: &str) -> bool {
+pub fn is_certificate_setting(setting: &str) -> bool {
     setting.eq_ignore_ascii_case(CERTIFICATE_SETTING)
 }
 
@@ -94,10 +94,7 @@ fn strict_policy() -> KeyPolicy {
 ///
 /// Fields: `gate`, `retain`, `max_retain`, `origins` and `relock_on` (comma-separated),
 /// `prompt`, `burst` (`true` or `false`).
-pub(crate) fn policy_from_fields(
-    fields: &[(String, String)],
-    damaged: bool,
-) -> (KeyPolicy, Vec<String>) {
+pub fn policy_from_fields(fields: &[(String, String)], damaged: bool) -> (KeyPolicy, Vec<String>) {
     let mut warnings = Vec::new();
     if damaged {
         warnings.push(
@@ -212,7 +209,7 @@ pub fn ssh_key_policy(fields: &[(String, String)]) -> (KeyPolicy, Vec<String>) {
 /// of the two. For items owned by an organization, whose fields anyone who holds the
 /// organization key can write, including a server that added the user to an organization
 /// it controls.
-pub(crate) fn no_looser_than_default(synced: &KeyPolicy) -> KeyPolicy {
+pub fn no_looser_than_default(synced: &KeyPolicy) -> KeyPolicy {
     KeyPolicy::vault_default().tightened_by(&PolicyOverride {
         gate: Some(synced.gate),
         retain: Some(synced.retain),

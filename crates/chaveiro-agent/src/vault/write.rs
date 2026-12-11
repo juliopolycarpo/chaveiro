@@ -50,7 +50,8 @@ use chaveiro_vault::model::{
 use zeroize::Zeroizing;
 
 use super::commands::{
-    audit_outcome_of, judge_master_password, logged_out, not_answered, open_vault, vault_event,
+    audit_outcome_of, judge_master_password, logged_out, not_answered, not_for_this_vault,
+    open_vault, vault_event,
 };
 use super::items::{Refusal, find_item, shown_name};
 use super::{EditableItem, PlannedWrite, VaultItem, VaultSshKey, VaultState, WriteError};
@@ -1031,7 +1032,7 @@ pub(crate) fn create_ssh_key(
     let written = match written {
         Ok(written) => written,
         Err(error) => {
-            let (reason, failure) = write_failure(operation, &vault.server, &error);
+            let (reason, failure) = write_failure(operation, &vault.source, &error);
             state.audit.record(AuditEvent {
                 reason: Some(reason.to_owned()),
                 approval: Some(approval.to_owned()),
@@ -1525,7 +1526,7 @@ fn carry_out(
     let written = match written {
         Ok(written) => written,
         Err(error) => {
-            let (reason, failure) = write_failure(wanted.operation(), &vault.server, &error);
+            let (reason, failure) = write_failure(wanted.operation(), &vault.source, &error);
             state.audit.record(AuditEvent {
                 reason: Some(reason.to_owned()),
                 approval: Some(approval.to_owned()),
@@ -1557,6 +1558,13 @@ fn carry_out(
 /// unlocking is a step of its own first, rather than a dialog that asks for the master
 /// password about an item the daemon cannot read yet.
 fn check_unlocked(vault: &OpenVault) -> Result<(), Refusal> {
+    // Before the state: a vault that is only read says so locked or unlocked.
+    if !vault.service.capabilities().write {
+        return Err(Refusal {
+            reason: "read-only-vault",
+            error: not_for_this_vault(vault, "write to it", "a vault chaveiro changes"),
+        });
+    }
     match vault.service.state() {
         VaultState::Unlocked { .. } => Ok(()),
         VaultState::LoggedOut { .. } => {
@@ -1569,7 +1577,7 @@ fn check_unlocked(vault: &OpenVault) -> Result<(), Refusal> {
                 format!(
                     "(vault {}): expected an unlocked vault to write to it | received: locked; \
                      `chaveiro vault unlock` first",
-                    vault.server
+                    vault.source
                 ),
             ),
         }),

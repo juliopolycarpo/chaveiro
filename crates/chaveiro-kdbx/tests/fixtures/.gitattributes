@@ -1,0 +1,2 @@
+# Fixtures are byte-exact inputs: no end-of-line conversion, whatever the checkout setting.
+* -text

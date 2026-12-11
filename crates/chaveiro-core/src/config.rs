@@ -81,13 +81,56 @@ impl Default for WindowConfig {
     }
 }
 
-/// Settings of the vault client.
+/// Where the vault comes from: `kind` of `[vault]` and the settings only that kind has.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum VaultSource {
+    /// An account on a server that speaks the Bitwarden client API: `kind = "bitwarden"`,
+    /// and what a `[vault]` without `kind` means.
+    Bitwarden {
+        /// Base URL of the server, without a trailing slash.
+        server: String,
+        /// Account email, to prefill the login.
+        email: Option<String>,
+    },
+    /// A KeePass database file, read and never written: `kind = "keepass"`.
+    KeePass {
+        /// The `.kdbx` file as written: an absolute path, or one starting with `~/`. See
+        /// [`expand_home`].
+        path: String,
+        /// The key file that opens it with the password or in its place, as written.
+        key_file: Option<String>,
+        /// Open the file even when its key derivation is below the minimum
+        /// (`chaveiro_core::kdf::KdfLimits::FILE`).
+        accept_weak_kdf: bool,
+    },
+}
+
+impl VaultSource {
+    /// What names the vault in messages and in the status: the server's URL, or the path
+    /// of the database as the configuration writes it.
+    #[must_use]
+    pub fn label(&self) -> &str {
+        match self {
+            Self::Bitwarden { server, .. } => server,
+            Self::KeePass { path, .. } => path,
+        }
+    }
+
+    /// The account email the configuration names, for a source that has accounts.
+    #[must_use]
+    pub fn email(&self) -> Option<&str> {
+        match self {
+            Self::Bitwarden { email, .. } => email.as_deref(),
+            Self::KeePass { .. } => None,
+        }
+    }
+}
+
+/// Settings of the vault.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VaultConfig {
-    /// Base URL of the server, without a trailing slash.
-    pub server: String,
-    /// Account email, to prefill the login.
-    pub email: Option<String>,
+    /// Where the vault comes from.
+    pub source: VaultSource,
     /// Idle time after which the vault locks. `None` keeps it unlocked until an event or
     /// the user locks it.
     pub lock_after: Option<Duration>,
@@ -97,7 +140,8 @@ pub struct VaultConfig {
     pub cli_gate: Gate,
     /// How long a copied secret stays on the clipboard.
     pub clipboard_clear: Duration,
-    /// How often the vault syncs while unlocked.
+    /// How often the vault syncs while unlocked. A source that has no server to sync
+    /// with does not use it.
     pub sync_interval: Duration,
     /// How long quick unlock (Windows Hello) keeps working after the master password last
     /// opened the vault; past it, the master password is needed again.
@@ -247,15 +291,20 @@ pub fn expand_home(path: &str, home: &Path) -> PathBuf {
 /// with `~` and so names a place under the home folder. A relative path would depend on the
 /// directory the agent was started from, which nobody chooses.
 fn certificate_location(location: &str) -> Result<(), String> {
+    file_location(location, "a certificate file").map(|_| ())
+}
+
+/// Checks the path of a file the configuration names: absolute, or under the home folder.
+fn file_location(location: &str, what: &str) -> Result<String, String> {
     let starts_in_home =
         location == "~" || location.starts_with("~/") || location.starts_with("~\\");
     if location.is_empty() || (!starts_in_home && !Path::new(location).is_absolute()) {
         return Err(format!(
-            "expected an absolute path to a certificate file, or one starting with ~/ | \
-             received: {location:?}"
+            "expected an absolute path to {what}, or one starting with ~/ | received: \
+             {location:?}"
         ));
     }
-    Ok(())
+    Ok(location.to_owned())
 }
 
 #[derive(Deserialize)]
@@ -286,8 +335,12 @@ struct RawWindow {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawVault {
+    kind: Option<String>,
     server: Option<String>,
     email: Option<String>,
+    path: Option<String>,
+    key_file: Option<String>,
+    accept_weak_kdf: Option<bool>,
     lock_after: Option<String>,
     relock_on: Option<Vec<String>>,
     cli_gate: Option<String>,
@@ -409,18 +462,81 @@ fn validate_window(raw: RawWindow, problems: &mut Problems) -> WindowConfig {
     window
 }
 
+/// Reports a `[vault]` setting that belongs to another `kind` than the one in force.
+fn only_for_kind(problems: &mut Problems, setting: &str, set: bool, kind: &str, written: &str) {
+    if set {
+        problems.add(
+            format!("vault.{setting}"),
+            format!("expected it only with kind = \"{kind}\" | received: kind = \"{written}\""),
+        );
+    }
+}
+
+/// The source `[vault]` names, with every setting of the other kind reported.
+fn validate_vault_source(raw: &RawVault, problems: &mut Problems) -> VaultSource {
+    match raw.kind.as_deref() {
+        Some("keepass") => {
+            only_for_kind(problems, "server", raw.server.is_some(), "bitwarden", "keepass");
+            only_for_kind(problems, "email", raw.email.is_some(), "bitwarden", "keepass");
+            // Nothing to sync with: the file is read again when it changes.
+            let interval = raw.sync_interval.is_some();
+            only_for_kind(problems, "sync_interval", interval, "bitwarden", "keepass");
+            let path = match raw.path.as_deref().map(|path| file_location(path, "a .kdbx file")) {
+                Some(Ok(path)) => path,
+                Some(Err(message)) => {
+                    problems.add("vault.path", message);
+                    String::new()
+                }
+                None => {
+                    problems
+                        .add("vault.path", "expected the path of a .kdbx file | received: nothing");
+                    String::new()
+                }
+            };
+            let key_file = raw.key_file.as_deref().and_then(|key_file| {
+                file_location(key_file, "a key file")
+                    .map_err(|message| problems.add("vault.key_file", message))
+                    .ok()
+            });
+            VaultSource::KeePass {
+                path,
+                key_file,
+                accept_weak_kdf: raw.accept_weak_kdf.unwrap_or(false),
+            }
+        }
+        kind => {
+            let written = kind.unwrap_or("bitwarden");
+            if written != "bitwarden" {
+                problems.add(
+                    "vault.kind",
+                    format!("expected bitwarden | keepass | received: {written:?}"),
+                );
+            }
+            only_for_kind(problems, "path", raw.path.is_some(), "keepass", written);
+            only_for_kind(problems, "key_file", raw.key_file.is_some(), "keepass", written);
+            let weak = raw.accept_weak_kdf.is_some();
+            only_for_kind(problems, "accept_weak_kdf", weak, "keepass", written);
+            let server = match raw.server.as_deref().map(validate_server) {
+                Some(Ok(server)) => server,
+                Some(Err(message)) => {
+                    problems.add("vault.server", message);
+                    String::new()
+                }
+                None => {
+                    problems.add("vault.server", "expected a server URL | received: nothing");
+                    String::new()
+                }
+            };
+            VaultSource::Bitwarden {
+                server,
+                email: raw.email.clone().filter(|email| !email.is_empty()),
+            }
+        }
+    }
+}
+
 fn validate_vault(raw: RawVault, problems: &mut Problems) -> VaultConfig {
-    let server = match raw.server.as_deref().map(validate_server) {
-        Some(Ok(server)) => server,
-        Some(Err(message)) => {
-            problems.add("vault.server", message);
-            String::new()
-        }
-        None => {
-            problems.add("vault.server", "expected a server URL | received: nothing");
-            String::new()
-        }
-    };
+    let source = validate_vault_source(&raw, problems);
     let cli_gate = match problems.parse("vault.cli_gate", raw.cli_gate.as_deref(), Gate::from_str) {
         Some(Gate::Passphrase) => {
             problems.add(
@@ -475,8 +591,7 @@ fn validate_vault(raw: RawVault, problems: &mut Problems) -> VaultConfig {
             }
         });
     VaultConfig {
-        server,
-        email: raw.email.filter(|email| !email.is_empty()),
+        source,
         lock_after,
         relock_on: problems
             .parse_list("vault.relock_on", raw.relock_on.as_deref())
@@ -845,7 +960,7 @@ origins = ["local"]
         let config: Config = REFERENCE.parse().unwrap();
 
         let vault = config.vault.as_ref().unwrap();
-        assert_eq!(vault.server, "https://vault.example.com");
+        assert_eq!(vault.source.label(), "https://vault.example.com");
         assert_eq!(vault.lock_after, Some(Duration::from_secs(900)));
         assert_eq!(
             vault.relock_on,
@@ -997,7 +1112,7 @@ prompt = "tty"
             "http://[::1]:8222",
         ] {
             let config: Config = format!("[vault]\nserver = \"{server}\"\n").parse().unwrap();
-            assert_eq!(config.vault.unwrap().server, server.trim_end_matches('/'));
+            assert_eq!(config.vault.unwrap().source.label(), server.trim_end_matches('/'));
         }
         for server in [
             "http://vault.example.com",
@@ -1240,6 +1355,108 @@ prompt = "tty"
         assert_eq!(
             errors("[keys.a]\npath = \"a\"\norigins = []\n"),
             ["(keys.a.origins): expected at least one origin | received: []"]
+        );
+    }
+
+    #[test]
+    fn a_vault_without_a_kind_is_an_account_on_a_server() {
+        let implied: Config =
+            "[vault]\nserver = \"https://v\"\nemail = \"ana@example.com\"\n".parse().unwrap();
+        let named: Config = "[vault]\nkind = \"bitwarden\"\nserver = \"https://v\"\n\
+                             email = \"ana@example.com\"\n"
+            .parse()
+            .unwrap();
+        let source = VaultSource::Bitwarden {
+            server: "https://v".into(),
+            email: Some("ana@example.com".into()),
+        };
+        assert_eq!(implied.vault.as_ref().map(|vault| &vault.source), Some(&source));
+        assert_eq!(named.vault, implied.vault);
+        assert_eq!(source.label(), "https://v");
+        assert_eq!(source.email(), Some("ana@example.com"));
+    }
+
+    #[test]
+    fn a_keepass_vault_names_a_file_and_maybe_a_key_file() {
+        let bare: Config = "[vault]\nkind = \"keepass\"\npath = \"~/keys.kdbx\"\n".parse().unwrap();
+        let bare = bare.vault.unwrap();
+        assert_eq!(
+            bare.source,
+            VaultSource::KeePass {
+                path: "~/keys.kdbx".into(),
+                key_file: None,
+                accept_weak_kdf: false
+            }
+        );
+        assert_eq!(bare.source.label(), "~/keys.kdbx");
+        assert_eq!(bare.source.email(), None);
+        // What every vault has keeps its default.
+        assert_eq!(bare.lock_after, Some(VaultConfig::DEFAULT_LOCK_AFTER));
+        assert_eq!(bare.cli_gate, Gate::Confirm);
+
+        let full: Config = "[vault]\nkind = \"keepass\"\npath = \"~/keys.kdbx\"\n\
+                            key_file = \"~/keys.keyx\"\naccept_weak_kdf = true\n\
+                            lock_after = \"5m\"\n"
+            .parse()
+            .unwrap();
+        let full = full.vault.unwrap();
+        assert_eq!(
+            full.source,
+            VaultSource::KeePass {
+                path: "~/keys.kdbx".into(),
+                key_file: Some("~/keys.keyx".into()),
+                accept_weak_kdf: true
+            }
+        );
+        assert_eq!(full.lock_after, Some(Duration::from_secs(300)));
+    }
+
+    #[test]
+    fn a_vault_setting_of_the_other_kind_is_reported() {
+        assert_eq!(
+            errors(
+                "[vault]\nkind = \"keepass\"\npath = \"~/k.kdbx\"\nserver = \"https://v\"\n\
+                 email = \"a@b\"\nsync_interval = \"5m\"\n"
+            ),
+            [
+                "(vault.server): expected it only with kind = \"bitwarden\" | received: kind = \"keepass\"",
+                "(vault.email): expected it only with kind = \"bitwarden\" | received: kind = \"keepass\"",
+                "(vault.sync_interval): expected it only with kind = \"bitwarden\" | received: kind = \"keepass\"",
+            ]
+        );
+        assert_eq!(
+            errors(
+                "[vault]\nserver = \"https://v\"\npath = \"~/k.kdbx\"\nkey_file = \"~/k\"\n\
+                 accept_weak_kdf = false\n"
+            ),
+            [
+                "(vault.path): expected it only with kind = \"keepass\" | received: kind = \"bitwarden\"",
+                "(vault.key_file): expected it only with kind = \"keepass\" | received: kind = \"bitwarden\"",
+                "(vault.accept_weak_kdf): expected it only with kind = \"keepass\" | received: kind = \"bitwarden\"",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_keepass_vault_needs_a_path_that_does_not_depend_on_where_the_agent_started() {
+        assert_eq!(
+            errors("[vault]\nkind = \"keepass\"\n"),
+            ["(vault.path): expected the path of a .kdbx file | received: nothing"]
+        );
+        assert_eq!(
+            errors("[vault]\nkind = \"keepass\"\npath = \"keys.kdbx\"\nkey_file = \"k\"\n"),
+            [
+                "(vault.path): expected an absolute path to a .kdbx file, or one starting with ~/ | received: \"keys.kdbx\"",
+                "(vault.key_file): expected an absolute path to a key file, or one starting with ~/ | received: \"k\"",
+            ]
+        );
+    }
+
+    #[test]
+    fn an_unknown_vault_kind_is_reported() {
+        assert_eq!(
+            errors("[vault]\nkind = \"1password\"\nserver = \"https://v\"\n"),
+            ["(vault.kind): expected bitwarden | keepass | received: \"1password\""]
         );
     }
 

@@ -1,0 +1,31 @@
+[package]
+name = "chaveiro-kdbx"
+description = "Read-only, sans-I/O reader for KeePass KDBX 3.1 and 4.x databases"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+license.workspace = true
+publish = false
+
+[features]
+# A KDBX writer and fixture builders, for the tests of the crates that read databases. The
+# reader itself never writes a file; the writer is also compiled for this crate's own tests.
+test-support = []
+
+[dependencies]
+aes = { workspace = true, features = ["zeroize"] }
+argon2 = { workspace = true, features = ["alloc", "zeroize"] }
+base64 = { workspace = true, features = ["alloc"] }
+cbc = { workspace = true, features = ["block-padding", "zeroize"] }
+chacha20 = { workspace = true, features = ["cipher", "zeroize"] }
+crc32fast = { workspace = true }
+hmac = { workspace = true, features = ["zeroize"] }
+miniz_oxide = { workspace = true, features = ["with-alloc"] }
+salsa20 = { workspace = true, features = ["zeroize"] }
+sha2 = { workspace = true }
+twofish = { workspace = true, features = ["zeroize"] }
+zeroize = { workspace = true, features = ["alloc"] }
+
+[lints]
+workspace = true

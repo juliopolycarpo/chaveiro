@@ -60,13 +60,23 @@ pub(crate) fn status_of(daemon: &DaemonState, vault: &OpenVault) -> VaultStatus 
         }
     };
     let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |since| since.as_secs());
+    let capabilities = vault.service.capabilities();
     VaultStatus {
-        server: vault.server.clone(),
+        server: vault.source.clone(),
+        kind: vault.kind,
+        supports: chaveiro_proto::VaultSupport {
+            login: capabilities.login,
+            sync: capabilities.sync,
+            write: capabilities.write,
+            quick_unlock: capabilities.quick_unlock,
+        },
         state,
         account,
         login_required,
         reason,
         ssh_keys: u32::try_from(ssh_keys).unwrap_or(u32::MAX),
+        // Also for a source that follows its file by itself: a client tells from the age
+        // getting smaller that what it shows was read again.
         synced_seconds_ago: vault.service.last_sync().map(|synced| now.saturating_sub(synced)),
         sync_problem: vault.service.sync_problem(),
         configured_email: daemon.vault_email(),
@@ -190,20 +200,46 @@ pub(crate) fn judge_master_password(
     }
 }
 
+/// What a login and a logout need of the vault, for [`not_for_this_vault`].
+pub(super) const ACCOUNT_ON_A_SERVER: &str = "a vault with an account on a server";
+
 /// The answer to a request that needs an account on this device, when there is none.
 pub(super) fn logged_out(vault: &OpenVault, wanted: &str) -> ControlError {
-    ControlError::new(
-        ErrorCode::VaultLoggedOut,
-        format!(
+    let message = match vault.service.state() {
+        // A source without a login is not logged out: it cannot be read, and says why.
+        VaultState::LoggedOut { reason: Some(reason) } if !vault.service.capabilities().login => {
+            format!(
+                "(vault {}): expected a vault that can be read to {wanted} | received: {reason}",
+                vault.source
+            )
+        }
+        _ => format!(
             "(vault {}): expected a logged-in account to {wanted} | received: logged out",
-            vault.server
+            vault.source
+        ),
+    };
+    ControlError::new(ErrorCode::VaultLoggedOut, message)
+}
+
+/// The answer to a request for something the vault's source cannot do: `operation` needs
+/// a vault that is `needed`. Nothing was asked of the user.
+pub(super) fn not_for_this_vault(vault: &OpenVault, operation: &str, needed: &str) -> ControlError {
+    ControlError::new(
+        ErrorCode::NotAllowed,
+        format!(
+            "(vault {}): expected {needed} to {operation} | received: {}",
+            vault.source, vault.kind
         ),
     )
+    .with_reason("unsupported-by-vault")
 }
 
 /// Answers `vault-sync`: brings the vault from the server and serves what it holds now.
 pub(crate) fn sync(state: &DaemonState) -> Result<VaultStatus, ControlError> {
     let vault = open_vault(state)?;
+    if !vault.service.capabilities().sync {
+        return Err(not_for_this_vault(vault, "sync", "a vault with a newer copy elsewhere"));
+    }
     match vault.service.state() {
         VaultState::LoggedOut { .. } => return Err(logged_out(vault, "sync")),
         VaultState::Locked { .. } => {
@@ -213,7 +249,7 @@ pub(crate) fn sync(state: &DaemonState) -> Result<VaultStatus, ControlError> {
                 format!(
                     "(vault {}): expected an unlocked vault to sync | received: locked; \
                      `chaveiro vault unlock` first",
-                    vault.server
+                    vault.source
                 ),
             ));
         }
@@ -227,7 +263,7 @@ pub(crate) fn sync(state: &DaemonState) -> Result<VaultStatus, ControlError> {
             ),
             other => format!(
                 "(vault sync): expected the vault from {} | received: {other}",
-                vault.server
+                vault.source
             ),
         };
         ControlError::new(ErrorCode::Failed, message)
@@ -241,15 +277,30 @@ pub(crate) fn sync(state: &DaemonState) -> Result<VaultStatus, ControlError> {
 /// an unlocked vault whose session the server still accepts, and reports to the daemon's
 /// log; `vault-status` shows a failure until a sync works.
 pub(crate) fn sync_unattended(vault: &OpenVault) {
+    let watch = vault.service.newer_copy_watch();
+    if watch.is_none() && !vault.service.capabilities().sync {
+        return;
+    }
     if !matches!(vault.service.state(), VaultState::Unlocked { login_required: false, .. }) {
         return;
     }
+    // Asked last: the watch reports a change once, and only an unlocked vault can use it.
+    if watch.is_some_and(|watch| !watch.has_newer_copy()) {
+        return;
+    }
     match vault.service.sync() {
-        Ok(()) => diagnostics::info(format_args!("vault {}: synced", vault.server)),
+        Ok(()) if watch.is_some() => {
+            diagnostics::info(format_args!("vault {}: changed, read again", vault.source));
+        }
+        Ok(()) => diagnostics::info(format_args!("vault {}: synced", vault.source)),
         // The vault was locked or replaced meanwhile: there is nothing to report.
         Err(SyncError::Superseded(_)) => {}
+        Err(error) if watch.is_some() => diagnostics::warning(format_args!(
+            "vault {}: changed and not read again: {error}",
+            vault.source
+        )),
         Err(error) => {
-            diagnostics::warning(format_args!("vault {}: sync failed: {error}", vault.server));
+            diagnostics::warning(format_args!("vault {}: sync failed: {error}", vault.source));
         }
     }
 }
@@ -278,7 +329,7 @@ pub(crate) fn unlock(
     };
     let question = Question {
         ask: prompt::Ask::MasterPassword,
-        subject: prompt::Subject::Vault { account: account.clone(), server: vault.server.clone() },
+        subject: prompt::Subject::Vault { account: account.clone(), server: vault.source.clone() },
         action: prompt::Action::Unlock,
         origin: prompt::Origin::Local,
         process: caller.requester.process.clone(),
@@ -350,7 +401,7 @@ fn quick_unlock_offer<'vault>(
         &vault.service,
         &*vault.quick_unlock,
         &state.quick_unlock_settings(),
-        &vault.server,
+        &vault.source,
         give_up,
     )
 }
@@ -407,7 +458,7 @@ pub(crate) fn quick_unlock_status_of(
             ErrorCode::Failed,
             format!(
                 "(vault {}): expected to read the quick unlock record | received: {error}",
-                vault.server
+                vault.source
             ),
         )
     })?;
@@ -461,6 +512,13 @@ pub(crate) fn enable_quick_unlock(
     caller: &Caller<'_>,
 ) -> Result<VaultQuickUnlock, ControlError> {
     let vault = open_vault(state)?;
+    if !vault.service.capabilities().quick_unlock {
+        return Err(not_for_this_vault(
+            vault,
+            "turn quick unlock on",
+            "a vault that seals its key under a system credential",
+        ));
+    }
     let account = match vault.service.state() {
         VaultState::Unlocked { email, .. } => email,
         VaultState::Locked { .. } => {
@@ -469,7 +527,7 @@ pub(crate) fn enable_quick_unlock(
                 format!(
                     "(vault {}): expected an unlocked vault to turn quick unlock on | received: \
                      locked; unlock it first",
-                    vault.server
+                    vault.source
                 ),
             ));
         }
@@ -507,7 +565,7 @@ pub(crate) fn enable_quick_unlock(
         .map_err(|failure| refused(&failure.to_string()))?;
     let question = Question {
         ask: prompt::Ask::MasterPassword,
-        subject: prompt::Subject::Vault { account: account.clone(), server: vault.server.clone() },
+        subject: prompt::Subject::Vault { account: account.clone(), server: vault.source.clone() },
         action: prompt::Action::EnableQuickUnlock {
             max_age_seconds: settings.limits.max_age_seconds,
             password_after_restart: !settings.after_restart,
@@ -653,7 +711,7 @@ pub(crate) fn disable_quick_unlock(
             ErrorCode::Failed,
             format!(
                 "(vault {}): expected quick unlock turned off | received: {error}",
-                vault.server
+                vault.source
             ),
         )
     })?;
@@ -673,6 +731,9 @@ pub(crate) fn logout(
     caller: &Caller<'_>,
 ) -> Result<VaultStatus, ControlError> {
     let vault = open_vault(state)?;
+    if !vault.service.capabilities().login {
+        return Err(not_for_this_vault(vault, "log out", ACCOUNT_ON_A_SERVER));
+    }
     let account = match vault.service.state() {
         VaultState::LoggedOut { .. } => return Ok(status_of(state, vault)),
         VaultState::Locked { email, .. } | VaultState::Unlocked { email, .. } => email,
@@ -743,7 +804,7 @@ fn record_unattended_lock(state: &DaemonState, vault: &OpenVault, reason: &str) 
         reason: Some(reason.to_owned()),
         ..AuditEvent::new(AuditAction::Lock, AuditOutcome::Allowed)
     });
-    diagnostics::info(format_args!("vault {}: locked ({reason})", vault.server));
+    diagnostics::info(format_args!("vault {}: locked ({reason})", vault.source));
 }
 
 /// The email of the account `vault` holds, for the audit record of a lock that just
@@ -807,7 +868,8 @@ mod tests {
 
     fn open(service: Arc<VaultService>) -> OpenVault {
         OpenVault {
-            server: "https://vault.example.com".into(),
+            source: "https://vault.example.com".into(),
+            kind: chaveiro_proto::VaultKind::Bitwarden,
             service,
             quick_unlock: Arc::new(FakeQuickUnlockSystem::default()),
         }

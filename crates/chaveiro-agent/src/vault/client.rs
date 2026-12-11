@@ -29,7 +29,8 @@ use super::{
     ApiKeyUnlock, CodeRequest, EditableItem, FetchedLogin, FetchedVault, LoginCode, LoginError,
     LoginStep, PendingApiKeyLogin, QuickUnlockEnrolment, QuickUnlockFailure, QuickUnlockHandoff,
     QuickUnlockPrompt, RevealedSecret, SentWrite, SyncError, VaultAccount, VaultError, VaultFetch,
-    VaultItem, VaultSshKey, VaultState, VaultWarning, WriteDone, WriteError, WriteSend,
+    VaultItem, VaultLogin, VaultQuickUnlocking, VaultSshKey, VaultState, VaultSync, VaultWarning,
+    VaultWriting, WriteDone, WriteError, WriteSend,
 };
 
 /// Most parts one token is stored in: 40 KiB, several times the largest session a server
@@ -434,77 +435,6 @@ impl VaultAccount for ClientAccount {
         self.account.check_password(password).map_err(|error| vault_error(&error))
     }
 
-    fn start_quick_unlock(
-        &mut self,
-        limits: &QuickUnlockLimits,
-    ) -> Result<QuickUnlockPrompt, QuickUnlockFailure> {
-        let ticket = self
-            .account
-            .start_quick_unlock(limits)
-            .map_err(|error| quick_unlock_failure(&error))?;
-        Ok(QuickUnlockPrompt {
-            challenge: *ticket.challenge(),
-            derive: Box::new(move |provider, context| {
-                QuickUnlockHandoff::new(ticket.derive(provider, context))
-            }),
-        })
-    }
-
-    fn finish_quick_unlock(
-        &mut self,
-        answer: QuickUnlockHandoff,
-    ) -> Result<Vec<VaultWarning>, QuickUnlockFailure> {
-        let attempt: QuickUnlockAttempt = answer.into_inner().ok_or_else(foreign_handoff)?;
-        self.account
-            .finish_quick_unlock(attempt)
-            .map(vault_warnings)
-            .map_err(|error| quick_unlock_failure(&error))
-    }
-
-    fn start_enable_quick_unlock(&mut self) -> Result<QuickUnlockEnrolment, QuickUnlockFailure> {
-        let ticket = self
-            .account
-            .start_enable_quick_unlock()
-            .map_err(|error| quick_unlock_failure(&error))?;
-        Ok(QuickUnlockEnrolment {
-            challenge: *ticket.challenge(),
-            enrol: Box::new(move |password, provider, context| {
-                ticket
-                    .enrol(password, provider, context)
-                    .map(QuickUnlockHandoff::new)
-                    .map_err(|error| quick_unlock_failure(&error))
-            }),
-        })
-    }
-
-    fn finish_enable_quick_unlock(
-        &mut self,
-        enrolled: QuickUnlockHandoff,
-    ) -> Result<(), QuickUnlockFailure> {
-        let enabled: EnabledQuickUnlock = enrolled.into_inner().ok_or_else(foreign_handoff)?;
-        self.account
-            .finish_enable_quick_unlock(enabled)
-            .map_err(|error| quick_unlock_failure(&error))
-    }
-
-    fn disable_quick_unlock(
-        &mut self,
-        provider: &dyn QuickUnlockKeyProvider,
-    ) -> Result<(), VaultError> {
-        self.account.disable_quick_unlock(provider).map_err(|error| vault_error(&error))
-    }
-
-    fn quick_unlock_status(
-        &self,
-        limits: &QuickUnlockLimits,
-    ) -> Result<QuickUnlockStatus, VaultError> {
-        self.account.quick_unlock_status(limits).map_err(|error| vault_error(&error))
-    }
-
-    fn quick_unlock_credential_id(&self) -> Option<String> {
-        self.account.quick_unlock_credential_id()
-    }
-
     fn lock(&mut self) {
         self.account.lock();
     }
@@ -577,6 +507,24 @@ impl VaultAccount for ClientAccount {
         }
     }
 
+    fn login_capability(&mut self) -> Option<&mut dyn VaultLogin> {
+        Some(self)
+    }
+
+    fn sync_capability(&mut self) -> Option<&mut dyn VaultSync> {
+        Some(self)
+    }
+
+    fn write_capability(&mut self) -> Option<&mut dyn VaultWriting> {
+        Some(self)
+    }
+
+    fn quick_unlock_capability(&mut self) -> Option<&mut dyn VaultQuickUnlocking> {
+        Some(self)
+    }
+}
+
+impl VaultLogin for ClientAccount {
     fn start_login(
         &self,
         email: &str,
@@ -652,7 +600,9 @@ impl VaultAccount for ClientAccount {
     fn logout(&mut self) -> Result<(), VaultError> {
         self.account.logout().map_err(|error| vault_error(&error))
     }
+}
 
+impl VaultSync for ClientAccount {
     fn last_sync(&self) -> Option<u64> {
         self.account.last_sync()
     }
@@ -672,7 +622,9 @@ impl VaultAccount for ClientAccount {
         })?;
         self.account.finish_sync(fetched).map(vault_warnings).map_err(|error| sync_error(&error))
     }
+}
 
+impl VaultWriting for ClientAccount {
     fn editable_item(&self, item_id: &str) -> Result<EditableItem, VaultError> {
         let vault = self.account.vault().ok_or_else(|| locked("vault item"))?;
         editable_content(vault, item_id).map_err(|error| VaultError::Unavailable(error.to_string()))
@@ -696,6 +648,79 @@ impl VaultAccount for ClientAccount {
             item_id: outcome.item_id,
             synced: outcome.synced.map(vault_warnings).map_err(|error| sync_error(&error)),
         })
+    }
+}
+
+impl VaultQuickUnlocking for ClientAccount {
+    fn start_quick_unlock(
+        &mut self,
+        limits: &QuickUnlockLimits,
+    ) -> Result<QuickUnlockPrompt, QuickUnlockFailure> {
+        let ticket = self
+            .account
+            .start_quick_unlock(limits)
+            .map_err(|error| quick_unlock_failure(&error))?;
+        Ok(QuickUnlockPrompt {
+            challenge: *ticket.challenge(),
+            derive: Box::new(move |provider, context| {
+                QuickUnlockHandoff::new(ticket.derive(provider, context))
+            }),
+        })
+    }
+
+    fn finish_quick_unlock(
+        &mut self,
+        answer: QuickUnlockHandoff,
+    ) -> Result<Vec<VaultWarning>, QuickUnlockFailure> {
+        let attempt: QuickUnlockAttempt = answer.into_inner().ok_or_else(foreign_handoff)?;
+        self.account
+            .finish_quick_unlock(attempt)
+            .map(vault_warnings)
+            .map_err(|error| quick_unlock_failure(&error))
+    }
+
+    fn start_enable_quick_unlock(&mut self) -> Result<QuickUnlockEnrolment, QuickUnlockFailure> {
+        let ticket = self
+            .account
+            .start_enable_quick_unlock()
+            .map_err(|error| quick_unlock_failure(&error))?;
+        Ok(QuickUnlockEnrolment {
+            challenge: *ticket.challenge(),
+            enrol: Box::new(move |password, provider, context| {
+                ticket
+                    .enrol(password, provider, context)
+                    .map(QuickUnlockHandoff::new)
+                    .map_err(|error| quick_unlock_failure(&error))
+            }),
+        })
+    }
+
+    fn finish_enable_quick_unlock(
+        &mut self,
+        enrolled: QuickUnlockHandoff,
+    ) -> Result<(), QuickUnlockFailure> {
+        let enabled: EnabledQuickUnlock = enrolled.into_inner().ok_or_else(foreign_handoff)?;
+        self.account
+            .finish_enable_quick_unlock(enabled)
+            .map_err(|error| quick_unlock_failure(&error))
+    }
+
+    fn disable_quick_unlock(
+        &mut self,
+        provider: &dyn QuickUnlockKeyProvider,
+    ) -> Result<(), VaultError> {
+        self.account.disable_quick_unlock(provider).map_err(|error| vault_error(&error))
+    }
+
+    fn quick_unlock_status(
+        &self,
+        limits: &QuickUnlockLimits,
+    ) -> Result<QuickUnlockStatus, VaultError> {
+        self.account.quick_unlock_status(limits).map_err(|error| vault_error(&error))
+    }
+
+    fn quick_unlock_credential_id(&self) -> Option<String> {
+        self.account.quick_unlock_credential_id()
     }
 }
 

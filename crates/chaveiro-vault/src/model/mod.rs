@@ -29,17 +29,17 @@ pub(crate) mod card;
 pub(crate) mod identity;
 pub(crate) mod login;
 pub(crate) mod note;
-mod policy;
+
 pub(crate) mod ssh;
 mod summary;
 mod vault;
 pub(crate) mod wire;
 
 pub use card::CardItem;
+pub use chaveiro_core::synced_policy::ssh_key_policy;
 pub use identity::IdentityItem;
 pub use login::{CustomField, CustomValue, LoginItem, LoginUri, UriMatch};
 pub use note::NoteItem;
-pub use policy::ssh_key_policy;
 pub use ssh::SshKeyItem;
 pub(crate) use vault::{StoredItem, parse_sync};
 

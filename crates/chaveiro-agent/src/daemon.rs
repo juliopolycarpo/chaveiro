@@ -10,7 +10,9 @@ use std::sync::{Arc, Mutex, PoisonError, mpsc};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
-use chaveiro_core::config::{Config, ConfigErrors, VaultConfig, WindowConfig, expand_home};
+use chaveiro_core::config::{
+    Config, ConfigErrors, VaultConfig, VaultSource, WindowConfig, expand_home,
+};
 use chaveiro_core::policy::{Gate, RelockEvent};
 use chaveiro_platform::credentials;
 use chaveiro_platform::ipc::Listener;
@@ -34,7 +36,8 @@ use crate::keys::{
 };
 use crate::prompter::ProcessApprover;
 use crate::server::serve;
-use crate::vault::client::ClientAccount;
+use crate::vault::client::{ClientAccount, CredentialTokenStore};
+use crate::vault::keepass::{KeePassAccount, KeePassLocation};
 use crate::vault::quick_unlock::QuickUnlockSettings;
 use crate::vault::{
     QuickUnlockSystem, VaultAccount, VaultChange, VaultKeyQuickUnlock, VaultService,
@@ -172,8 +175,11 @@ impl fmt::Display for StopReason {
 
 /// The vault the daemon opened at start.
 pub(crate) struct OpenVault {
-    /// The server it belongs to, as the configuration named it then.
-    pub(crate) server: String,
+    /// What names it: the server's URL or the path of the database file, as the
+    /// configuration wrote it then.
+    pub(crate) source: String,
+    /// What kind of source it comes from.
+    pub(crate) kind: chaveiro_proto::VaultKind,
     pub(crate) service: Arc<VaultService>,
     /// Where the credential of quick unlock lives.
     pub(crate) quick_unlock: Arc<dyn QuickUnlockSystem>,
@@ -219,7 +225,7 @@ impl DaemonState {
     /// The account the configuration in effect names for the vault.
     pub(crate) fn vault_email(&self) -> Option<String> {
         let config = self.config.lock().unwrap_or_else(PoisonError::into_inner);
-        config.vault.as_ref().and_then(|vault| vault.email.clone())
+        config.vault.as_ref().and_then(|vault| vault.source.email().map(str::to_owned))
     }
 
     /// What a secret field read over the control channel requires, by the configuration
@@ -258,6 +264,16 @@ impl DaemonState {
             .vault
             .as_ref()
             .map_or(VaultConfig::DEFAULT_SYNC_INTERVAL, |vault| vault.sync_interval)
+    }
+
+    /// How long the daemon waits between two looks at whether `vault` should sync: the
+    /// configured interval, or a short one for a source that says cheaply whether it
+    /// changed.
+    fn vault_sync_look_interval(&self, vault: &OpenVault) -> Duration {
+        match vault.service.newer_copy_watch() {
+            Some(_) => crate::vault::WATCHED_SOURCE_LOOK_INTERVAL,
+            None => self.vault_sync_interval(),
+        }
     }
 
     /// How long an unlocked vault may go unused before it locks, by the configuration in
@@ -366,7 +382,7 @@ impl DaemonState {
                 system: Arc::clone(&vault.quick_unlock),
                 settings: QuickUnlockSettings::of(config),
                 audit: Arc::clone(&self.audit) as Arc<dyn chaveiro_core::audit::AuditSink>,
-                server: vault.server.clone(),
+                server: vault.source.clone(),
             });
             let from_vault =
                 load_vault_keys(&vault.service, config, &loaded.entries, Some(&quick_unlock));
@@ -395,16 +411,21 @@ impl DaemonState {
         if let Some(failure) = &self.vault_failure {
             problems.push(failure.problem.clone());
         }
-        let configured = config.vault.as_ref().map(|vault| vault.server.as_str());
+        let configured = config.vault.as_ref().map(|vault| vault.source.label());
         let at_start = self
             .vault
             .as_ref()
-            .map(|vault| vault.server.as_str())
-            .or_else(|| self.vault_failure.as_ref().map(|failure| failure.server.as_str()));
+            .map(|vault| vault.source.as_str())
+            .or_else(|| self.vault_failure.as_ref().map(|failure| failure.source.as_str()));
         if configured != at_start {
             problems.push(KeyProblem {
                 kind: ProblemKind::Agent,
-                name: "vault.server".to_owned(),
+                // The setting that names the source the file now asks for.
+                name: match config.vault.as_ref().map(|vault| &vault.source) {
+                    Some(VaultSource::KeePass { .. }) => "vault.path",
+                    Some(VaultSource::Bitwarden { .. }) | None => "vault.server",
+                }
+                .to_owned(),
                 message: format!(
                     "changed to {}; the daemon keeps {} until it is restarted",
                     configured.unwrap_or("no vault"),
@@ -418,7 +439,8 @@ impl DaemonState {
 
 /// A configured vault that could not be opened at start.
 struct VaultFailure {
-    server: String,
+    /// What names the vault that did not open, as [`OpenVault::source`].
+    source: String,
     problem: KeyProblem,
 }
 
@@ -465,27 +487,58 @@ fn open_vault(
     quick_unlock_system: Option<Arc<dyn QuickUnlockSystem>>,
 ) -> VaultAtStart {
     let Some(configured) = &config.vault else { return VaultAtStart::default() };
-    let server = configured.server.clone();
+    let source = configured.source.label().to_owned();
+    let kind = match configured.source {
+        VaultSource::Bitwarden { .. } => chaveiro_proto::VaultKind::Bitwarden,
+        VaultSource::KeePass { .. } => chaveiro_proto::VaultKind::Keepass,
+    };
     let quick_unlock: Arc<dyn QuickUnlockSystem> =
         quick_unlock_system.unwrap_or_else(|| Arc::new(WindowsHelloSystem));
-    let account: Result<Box<dyn VaultAccount>, _> = match replacement {
-        Some(account) => Ok(account),
-        None => ClientAccount::open(
-            &configured.server,
-            &options.paths.cache_dir.join("vault"),
-            credentials::default_store(
-                &options.paths.state_dir,
-                &options.paths.credential_namespace,
-            ),
-        )
-        .map(|mut account| {
-            // An envelope the account drops takes its system credential with it.
-            account.on_quick_unlock_dropped(forget_in_namespace(
-                Arc::clone(&quick_unlock),
-                &options.paths.credential_namespace,
-            ));
-            Box::new(account) as Box<dyn VaultAccount>
-        }),
+    let account: Result<Box<dyn VaultAccount>, String> = match (replacement, &configured.source) {
+        (Some(account), _) => Ok(account),
+        (None, VaultSource::Bitwarden { server, .. }) => {
+            ClientAccount::open(
+                server,
+                &options.paths.cache_dir.join("vault"),
+                credentials::default_store(
+                    &options.paths.state_dir,
+                    &options.paths.credential_namespace,
+                ),
+            )
+            .map(|mut account| {
+                // An envelope the account drops takes its system credential with it.
+                account.on_quick_unlock_dropped(forget_in_namespace(
+                    Arc::clone(&quick_unlock),
+                    &options.paths.credential_namespace,
+                ));
+                Box::new(account) as Box<dyn VaultAccount>
+            })
+            .map_err(|error| error.to_string())
+        }
+        (None, VaultSource::KeePass { path, key_file, accept_weak_kdf }) => {
+            let cache = options.paths.cache_dir.join("vault");
+            let account = KeePassAccount::open(
+                KeePassLocation {
+                    database: expand_home(path, &options.home),
+                    key_file: key_file.as_deref().map(|file| expand_home(file, &options.home)),
+                    accept_weak_kdf: *accept_weak_kdf,
+                },
+                &cache,
+            )
+            // Entries of its own, so a database never reads the envelope an account left
+            // in the same store.
+            .with_quick_unlock(
+                Box::new(CredentialTokenStore::new(
+                    credentials::default_store(
+                        &options.paths.state_dir,
+                        &options.paths.credential_namespace,
+                    ),
+                    &cache.join("keepass"),
+                )),
+                forget_in_namespace(Arc::clone(&quick_unlock), &options.paths.credential_namespace),
+            );
+            Ok(Box::new(account))
+        }
     };
     match account {
         Ok(account) => {
@@ -496,23 +549,31 @@ fn open_vault(
                 &options.paths.credential_namespace,
             );
             let state = service.state();
-            diagnostics::info(format_args!("vault {server}: {state}"));
+            match &state {
+                // A source without a login is not logged out: it cannot be read.
+                crate::vault::VaultState::LoggedOut { reason: Some(reason) }
+                    if !service.capabilities().login =>
+                {
+                    diagnostics::warning(format_args!("vault {source}: unavailable ({reason})"));
+                }
+                state => diagnostics::info(format_args!("vault {source}: {state}")),
+            }
             if let Some(note) =
-                empty_namespace_note(&server, &options.paths.credential_namespace, &state)
+                empty_namespace_note(&source, &options.paths.credential_namespace, &state)
             {
                 diagnostics::info(format_args!("{note}"));
             }
             VaultAtStart {
-                vault: Some(OpenVault { server, service, quick_unlock }),
+                vault: Some(OpenVault { source, kind, service, quick_unlock }),
                 changes: Some(changes),
                 failure: None,
             }
         }
         Err(error) => {
-            let message = format!("(vault {server}): expected to open it | received: {error}");
+            let message = format!("(vault {source}): expected to open it | received: {error}");
             let problem =
                 KeyProblem { kind: ProblemKind::Vault, name: "vault".to_owned(), message };
-            VaultAtStart { failure: Some(VaultFailure { server, problem }), ..Default::default() }
+            VaultAtStart { failure: Some(VaultFailure { source, problem }), ..Default::default() }
         }
     }
 }
@@ -938,7 +999,7 @@ impl Daemon {
                 .name("vault-sync".to_owned())
                 .spawn(move || {
                     let Some(vault) = &syncer.vault else { return };
-                    while sync_is_due(&sync_wake, syncer.vault_sync_interval()) {
+                    while sync_is_due(&sync_wake, syncer.vault_sync_look_interval(vault)) {
                         commands::sync_unattended(vault);
                     }
                 })
@@ -1102,7 +1163,9 @@ pub(crate) mod tests {
 
     use super::*;
     use crate::test_support::scripted_prompter;
-    use crate::vault::tests::{FakeVaultAccount, MASTER_PASSWORD};
+    use crate::vault::tests::{
+        FakeNewerCopyWatch, FakeVaultAccount, MASTER_PASSWORD, ReadOnlyFakeAccount,
+    };
 
     /// A daemon environment in a temporary directory: its own endpoints, a copy of one
     /// encrypted key fixture and a configuration that names the scripted prompter.
@@ -1387,11 +1450,15 @@ pub(crate) mod tests {
 
     pub(crate) const VAULT_SECTION: &str = "\n[vault]\nserver = \"https://vault.example.com\"\n";
 
+    /// A `[vault]` that is a database file. The tests put an account in its place.
+    pub(crate) const KEEPASS_VAULT_SECTION: &str =
+        "\n[vault]\nkind = \"keepass\"\npath = \"~/work.kdbx\"\n";
+
     /// Starts a daemon whose vault is `account` and whose prompter follows `script`.
     pub(crate) fn start_with_vault(
         sandbox: &Sandbox,
         script: &str,
-        account: FakeVaultAccount,
+        account: impl VaultAccount + 'static,
     ) -> Daemon {
         start_with_vault_and_window(sandbox, script, account, None)
     }
@@ -1400,7 +1467,7 @@ pub(crate) mod tests {
     pub(crate) fn start_with_vault_and_window(
         sandbox: &Sandbox,
         script: &str,
-        account: FakeVaultAccount,
+        account: impl VaultAccount + 'static,
         window_launcher: Option<Box<dyn WindowLauncher>>,
     ) -> Daemon {
         let replacements = Replacements {
@@ -1668,6 +1735,181 @@ pub(crate) mod tests {
 
         drop(ask);
         assert!(!sync_is_due(&wake, never), "(no vault left to ask): expected the loop to end");
+    }
+
+    #[test]
+    fn a_keepass_database_unlocks_and_its_keys_sign_through_the_agent() {
+        let config = format!("{}{KEEPASS_VAULT_SECTION}", config_with_key("work"));
+        let sandbox = Sandbox::new("keepass-sign", &config);
+        let fixtures =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../chaveiro-kdbx/tests/fixtures");
+        let database = sandbox.options.home.join("work.kdbx");
+        fs::copy(fixtures.join("kdbx4-aes-kdf-aes.kdbx"), &database).unwrap();
+        // No account in the vault's place: the daemon opens what the configuration names.
+        let replacements = Replacements {
+            approver: scripted("secret:fixture-password"),
+            vault_account: None,
+            window_launcher: None,
+            quick_unlock_system: None,
+        };
+        let daemon = Daemon::start_replacing(&sandbox.options, replacements).unwrap();
+        let vault = daemon.state.vault.as_ref().unwrap();
+        assert_eq!(vault.kind, chaveiro_proto::VaultKind::Keepass);
+        assert!(!vault.service.capabilities().login && !vault.service.capabilities().write);
+        let names = || -> Vec<String> {
+            listed_keys(&sandbox.request(&[11])).into_iter().map(|(_, name)| name).collect()
+        };
+        // Never unlocked on this device: the database says nothing of its keys yet.
+        assert_eq!(names(), ["work"]);
+
+        let mut control = sandbox.control();
+        match control.call(&chaveiro_proto::Request::VaultUnlock).unwrap() {
+            chaveiro_proto::Response::Vault(status) => {
+                assert_eq!(status.state, chaveiro_proto::VaultState::Unlocked);
+                assert_eq!(status.account.as_deref(), Some("work.kdbx"));
+                assert!(
+                    status.synced_seconds_ago.is_some_and(|seconds| seconds < 60),
+                    "(age of the reading): expected the unlock's | received: {:?}",
+                    status.synced_seconds_ago
+                );
+                assert!(
+                    matches!(
+                        status.warnings.as_slice(),
+                        [chaveiro_proto::VaultWarning::KdfWeak { .. }]
+                    ),
+                    "(warnings): expected AES-KDF named weak | received: {:?}",
+                    status.warnings
+                );
+            }
+            other => panic!("(vault-unlock): expected the vault's status | received: {other:?}"),
+        }
+        eventually("the keys of the database", || {
+            names() == ["work", "Deploy key", "Encrypted deploy key"]
+        });
+
+        // Each key signs: the one whose attachment has a passphrase opens with the
+        // password of its entry, and nobody is asked for it.
+        let keys = listed_keys(&sandbox.request(&[11]));
+        for (blob, name) in keys.iter().skip(1) {
+            let reply = sign_a_file_with(&sandbox, blob);
+            assert_eq!(reply[0], 14, "({name}): expected SIGN_RESPONSE 14 | received: {reply:?}");
+        }
+
+        // Locked, the keys stay listed, and using one asks for the master password.
+        assert!(vault.service.lock("test"));
+        eventually("the keys locked", || {
+            daemon.agent().statuses().iter().skip(1).all(|key| key.state == KeyState::Locked)
+        });
+        assert_eq!(names(), ["work", "Deploy key", "Encrypted deploy key"]);
+        assert_eq!(sign_a_file_with(&sandbox, &keys[1].0)[0], 14);
+        assert!(vault.service.state().is_unlocked());
+
+        // KeePassXC saves the database again: the daemon reads it by itself, with the
+        // key it holds, and goes on serving.
+        fs::copy(fixtures.join("kdbx4-aes-kdf-aes-resaved.kdbx"), &database).unwrap();
+        let read_before = vault.service.last_sync();
+        thread::sleep(Duration::from_millis(1100));
+        commands::sync_unattended(vault);
+        assert_eq!(vault.service.sync_problem(), None);
+        assert!(
+            vault.service.last_sync() > read_before,
+            "(reload): expected the file read again | received: the reading of {read_before:?}"
+        );
+        assert_eq!(sign_a_file_with(&sandbox, &keys[2].0)[0], 14);
+    }
+
+    #[test]
+    fn a_database_that_is_not_there_is_unavailable_and_nobody_is_told_to_log_in() {
+        let config = format!("{}{KEEPASS_VAULT_SECTION}", config_with_key("work"));
+        let sandbox = Sandbox::new("keepass-missing", &config);
+        let replacements = Replacements {
+            approver: scripted("secret:fixture-password"),
+            vault_account: None,
+            window_launcher: None,
+            quick_unlock_system: None,
+        };
+        let _daemon = Daemon::start_replacing(&sandbox.options, replacements).unwrap();
+        let mut control = sandbox.control();
+
+        match control.call(&chaveiro_proto::Request::VaultStatus).unwrap() {
+            chaveiro_proto::Response::Vault(status) => {
+                assert_eq!(status.state, chaveiro_proto::VaultState::LoggedOut);
+                assert!(
+                    status.reason.as_deref().is_some_and(|reason| reason.starts_with("(database ")),
+                    "(reason): expected the file named | received: {:?}",
+                    status.reason
+                );
+                assert!(!status.supports.login && status.supports.quick_unlock);
+            }
+            other => panic!("(vault-status): expected the status | received: {other:?}"),
+        }
+        for request in [
+            chaveiro_proto::Request::VaultUnlock,
+            chaveiro_proto::Request::VaultItems { search: None, prompt: true },
+        ] {
+            match control.call(&request) {
+                Err(chaveiro_proto::CallError::Refused(error)) => {
+                    assert_eq!(error.code, chaveiro_proto::ErrorCode::VaultLoggedOut);
+                    assert!(
+                        error.message.contains("expected a vault that can be read to ")
+                            && error.message.contains("received: (database ")
+                            && !error.message.contains("logged"),
+                        "({}): expected the unread file named and no login | received: {}",
+                        request.name(),
+                        error.message
+                    );
+                }
+                other => panic!("({}): expected a refusal | received: {other:?}", request.name()),
+            }
+        }
+
+        // The file comes back: the next request finds it, with no restart.
+        let fixtures =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../chaveiro-kdbx/tests/fixtures");
+        fs::copy(fixtures.join("kdbx4-aes-kdf-aes.kdbx"), sandbox.options.home.join("work.kdbx"))
+            .unwrap();
+        match control.call(&chaveiro_proto::Request::VaultUnlock).unwrap() {
+            chaveiro_proto::Response::Vault(status) => {
+                assert_eq!(status.state, chaveiro_proto::VaultState::Unlocked);
+                assert_eq!(status.ssh_keys, 2);
+            }
+            other => panic!("(vault-unlock): expected the vault's status | received: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_vault_that_watches_its_source_reads_it_again_when_it_changes_and_not_before() {
+        let config = format!("{}{KEEPASS_VAULT_SECTION}", config_with_key("work"));
+        let sandbox = Sandbox::new("vault-watched-source", &config);
+        let account =
+            FakeVaultAccount::locked().with_key("item-1", "deploy", KeyPolicy::vault_default());
+        let server = account.server();
+        let watch = Arc::new(FakeNewerCopyWatch::default());
+        let daemon = start_with_vault(
+            &sandbox,
+            "deny",
+            ReadOnlyFakeAccount::new(account).watched_by(&watch),
+        );
+        let served = || -> Vec<String> {
+            daemon.agent().statuses().into_iter().map(|key| key.name).collect()
+        };
+        let vault = daemon.state.vault.as_ref().unwrap();
+        assert_eq!(
+            daemon.state.vault_sync_look_interval(vault),
+            crate::vault::WATCHED_SOURCE_LOOK_INTERVAL
+        );
+
+        // Unlocked, and the source as it was read: the watch is asked and nothing is read.
+        vault.service.prove_password(MASTER_PASSWORD).unwrap();
+        eventually("a look at the source after the unlock", || watch.looks() >= 1);
+        assert_eq!(server.fetches(), 0);
+        assert_eq!(served(), ["work", "deploy"]);
+
+        // Another program replaced the key in the source.
+        server.hold_only_the_rsa_key("item-2", "backup", KeyPolicy::vault_default());
+        watch.announce_a_newer_copy();
+        eventually("the keys of the newer copy", || served() == ["work", "backup"]);
+        assert_eq!(server.fetches(), 1);
     }
 
     #[test]

@@ -17,6 +17,7 @@ use crate::worker::ItemWrite;
 use crate::worker::poll_once;
 
 mod quick_unlock;
+mod read_only;
 
 /// A fake clipboard the test keeps a handle on while the model owns it.
 #[derive(Clone, Default)]

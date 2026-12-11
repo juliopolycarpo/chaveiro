@@ -321,7 +321,7 @@ fn vault_item_of<'a>(
             "vault-locked",
             format!(
                 "(vault {}): expected an unlocked vault | received: locked; {VAULT_LOCKED}",
-                vault.server
+                vault.source
             ),
         ));
     }
@@ -339,7 +339,7 @@ fn vault_item_of<'a>(
                 "unknown-item",
                 format!(
                     "(vault {}): expected an item with key {} | received: none; sync the vault",
-                    vault.server, status.public.fingerprint
+                    vault.source, status.public.fingerprint
                 ),
             )
         })?;

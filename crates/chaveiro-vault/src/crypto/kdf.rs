@@ -5,6 +5,8 @@
 use std::fmt;
 
 use argon2::{Algorithm, Argon2, Params, Version};
+use chaveiro_core::kdf::{Argon2Variant, KdfCost, KdfLimits};
+pub use chaveiro_core::kdf::{KdfComparison, KdfShortfall};
 use hkdf::Hkdf;
 use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
@@ -12,62 +14,6 @@ use zeroize::Zeroizing;
 use super::CryptoError;
 use super::encoding::b64_encode_secret;
 use super::keys::SymmetricKey;
-
-/// PBKDF2 iteration count below which [`Kdf::is_below_recommended`] warns.
-pub const PBKDF2_RECOMMENDED_ITERATIONS: u32 = 600_000;
-
-// Lower bounds are the reference client's: below them derivation fails, and a prelogin
-// that offers less is refused before anything is derived or sent. Upper bounds are ours,
-// not the reference's: they stop a hostile server from making the client spend minutes or
-// gigabytes, and leave wide room above the defaults (600000; t=6, 32 MiB, p=4).
-
-/// Fewest PBKDF2-SHA256 iterations accepted.
-pub const PBKDF2_MIN_ITERATIONS: u32 = 5_000;
-const PBKDF2_MAX_ITERATIONS: u32 = 2_000_000;
-/// Fewest Argon2id passes accepted.
-pub const ARGON2_MIN_ITERATIONS: u32 = 2;
-const ARGON2_MAX_ITERATIONS: u32 = 10;
-/// Least Argon2id memory accepted, in MiB.
-pub const ARGON2_MIN_MEMORY_MIB: u32 = 16;
-const ARGON2_MAX_MEMORY_MIB: u32 = 1024;
-/// Fewest Argon2id lanes accepted.
-pub const ARGON2_MIN_PARALLELISM: u32 = 1;
-const ARGON2_MAX_PARALLELISM: u32 = 16;
-
-/// A KDF parameter below the accepted minimum.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct KdfShortfall {
-    /// The parameter, such as `PBKDF2 iterations`.
-    pub what: &'static str,
-    /// The value offered.
-    pub offered: u32,
-    /// The least value accepted.
-    pub minimum: u32,
-}
-
-impl fmt::Display for KdfShortfall {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            f,
-            "({}): expected at least {} | received: {}",
-            self.what, self.minimum, self.offered
-        )
-    }
-}
-
-/// How a KDF offer compares with the settings a client already knows.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum KdfComparison {
-    /// The same settings.
-    Same,
-    /// The same algorithm, at least as costly in every parameter and more costly in one.
-    Stronger,
-    /// The same algorithm, cheaper in some parameter.
-    Weaker,
-    /// Another algorithm. PBKDF2 iterations and Argon2id passes, memory and lanes have no
-    /// common measure, so neither is called stronger.
-    DifferentAlgorithm,
-}
 
 /// Validated KDF settings of an account.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -131,103 +77,49 @@ impl Kdf {
         })
     }
 
+    /// The settings as the limits every vault source shares judge them.
+    #[must_use]
+    pub fn cost(&self) -> KdfCost {
+        match *self {
+            Kdf::Pbkdf2 { iterations } => KdfCost::Pbkdf2 { iterations: u64::from(iterations) },
+            Kdf::Argon2id { iterations, memory_mib, parallelism } => KdfCost::Argon2 {
+                variant: Argon2Variant::Id,
+                iterations: u64::from(iterations),
+                memory_kib: u64::from(memory_mib) * 1024,
+                parallelism: u64::from(parallelism),
+            },
+        }
+    }
+
     /// The first parameter below the accepted minimum, if any.
     #[must_use]
     pub fn shortfall(&self) -> Option<KdfShortfall> {
-        let short = |what, offered, minimum| {
-            (offered < minimum).then_some(KdfShortfall { what, offered, minimum })
-        };
-        match *self {
-            Kdf::Pbkdf2 { iterations } => {
-                short("PBKDF2 iterations", iterations, PBKDF2_MIN_ITERATIONS)
-            }
-            Kdf::Argon2id { iterations, memory_mib, parallelism } => {
-                short("Argon2id iterations", iterations, ARGON2_MIN_ITERATIONS)
-                    .or_else(|| short("Argon2id memory MiB", memory_mib, ARGON2_MIN_MEMORY_MIB))
-                    .or_else(|| short("Argon2id parallelism", parallelism, ARGON2_MIN_PARALLELISM))
-            }
-        }
+        self.cost().shortfall(&KdfLimits::SERVER)
     }
 
     /// Compares `self`, as offered now, with `known`, the settings seen before.
     #[must_use]
     pub fn compare_with(&self, known: &Kdf) -> KdfComparison {
-        use std::cmp::Ordering::{Equal, Less};
-        // Every parameter compared one to one, within one algorithm.
-        let orders: Vec<std::cmp::Ordering> = match (*self, *known) {
-            (Kdf::Pbkdf2 { iterations: now }, Kdf::Pbkdf2 { iterations: before }) => {
-                vec![now.cmp(&before)]
-            }
-            (
-                Kdf::Argon2id { iterations, memory_mib, parallelism },
-                Kdf::Argon2id {
-                    iterations: iterations_before,
-                    memory_mib: memory_before,
-                    parallelism: parallelism_before,
-                },
-            ) => vec![
-                iterations.cmp(&iterations_before),
-                memory_mib.cmp(&memory_before),
-                parallelism.cmp(&parallelism_before),
-            ],
-            (Kdf::Argon2id { .. }, Kdf::Pbkdf2 { .. })
-            | (Kdf::Pbkdf2 { .. }, Kdf::Argon2id { .. }) => {
-                return KdfComparison::DifferentAlgorithm;
-            }
-        };
-        if orders.contains(&Less) {
-            KdfComparison::Weaker
-        } else if orders.iter().all(|order| *order == Equal) {
-            KdfComparison::Same
-        } else {
-            KdfComparison::Stronger
-        }
+        self.cost().compare_with(&known.cost())
     }
 
-    /// Checks every parameter against the accepted range.
+    /// Checks every parameter against the range accepted from a server.
     ///
     /// # Errors
     /// [`CryptoError::InvalidKdf`] naming the first parameter out of range.
     pub fn validate(&self) -> Result<(), CryptoError> {
-        match *self {
-            Kdf::Pbkdf2 { iterations } => check_range(
-                "PBKDF2 iterations",
-                "5000 to 2000000",
-                iterations,
-                PBKDF2_MIN_ITERATIONS,
-                PBKDF2_MAX_ITERATIONS,
-            ),
-            Kdf::Argon2id { iterations, memory_mib, parallelism } => {
-                check_range(
-                    "Argon2id iterations",
-                    "2 to 10",
-                    iterations,
-                    ARGON2_MIN_ITERATIONS,
-                    ARGON2_MAX_ITERATIONS,
-                )?;
-                check_range(
-                    "Argon2id memory",
-                    "16 to 1024 MiB",
-                    memory_mib,
-                    ARGON2_MIN_MEMORY_MIB,
-                    ARGON2_MAX_MEMORY_MIB,
-                )?;
-                check_range(
-                    "Argon2id parallelism",
-                    "1 to 16",
-                    parallelism,
-                    ARGON2_MIN_PARALLELISM,
-                    ARGON2_MAX_PARALLELISM,
-                )
-            }
-        }
+        self.cost().validate(&KdfLimits::SERVER).map_err(|error| CryptoError::InvalidKdf {
+            what: error.what,
+            expected: error.expected,
+            received: error.received,
+        })
     }
 
-    /// True for PBKDF2 under [`PBKDF2_RECOMMENDED_ITERATIONS`]. The account still unlocks;
-    /// the caller should suggest raising the count.
+    /// True for PBKDF2 under the recommended iterations. The account still unlocks; the
+    /// caller should suggest raising the count.
     #[must_use]
     pub fn is_below_recommended(&self) -> bool {
-        matches!(*self, Kdf::Pbkdf2 { iterations } if iterations < PBKDF2_RECOMMENDED_ITERATIONS)
+        self.cost().weakness(&KdfLimits::SERVER).is_some()
     }
 }
 
@@ -244,20 +136,10 @@ impl fmt::Display for Kdf {
 }
 
 fn missing(what: &'static str) -> CryptoError {
-    CryptoError::InvalidKdf { what, expected: "a number for Argon2id", received: "null".to_owned() }
-}
-
-fn check_range(
-    what: &'static str,
-    expected: &'static str,
-    value: u32,
-    low: u32,
-    high: u32,
-) -> Result<(), CryptoError> {
-    if (low..=high).contains(&value) {
-        Ok(())
-    } else {
-        Err(CryptoError::InvalidKdf { what, expected, received: value.to_string() })
+    CryptoError::InvalidKdf {
+        what,
+        expected: "a number for Argon2id".to_owned(),
+        received: "null".to_owned(),
     }
 }
 
@@ -297,14 +179,14 @@ impl MasterKey {
                 let params = Params::new(memory_mib * 1024, iterations, parallelism, Some(32))
                     .map_err(|error| CryptoError::InvalidKdf {
                         what: "Argon2id parameters",
-                        expected: "parameters the Argon2 implementation accepts",
+                        expected: "parameters the Argon2 implementation accepts".to_owned(),
                         received: error.to_string(),
                     })?;
                 Argon2::new(Algorithm::Argon2id, Version::V0x13, params)
                     .hash_password_into(password.as_bytes(), &salt_digest, bytes.as_mut_slice())
                     .map_err(|error| CryptoError::InvalidKdf {
                         what: "Argon2id input",
-                        expected: "a password and salt Argon2 accepts",
+                        expected: "a password and salt Argon2 accepts".to_owned(),
                         received: error.to_string(),
                     })?;
             }

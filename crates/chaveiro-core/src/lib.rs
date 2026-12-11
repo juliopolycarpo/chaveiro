@@ -9,16 +9,19 @@
 //!
 //! - [`config`]: the TOML file and its validation.
 //! - [`policy`]: gate, retention, origins and how a local entry tightens a synced policy.
+//! - [`synced_policy`]: the policy an SSH key item carries in its `chaveiro.*` custom fields.
 //! - [`policy_change`]: what a policy edit changes, and whether it loosens the key.
 //! - [`config_edit`]: a policy edit written into the configuration text, layout kept.
 //! - [`config_loosening`]: what a reload loosens beyond the policies of served keys.
 //! - [`engine`]: [`engine::decide`], the single place where "sign, ask or deny" is decided.
+//! - [`kdf`]: what a key derivation costs, and which costs a vault source accepts.
 //! - [`burst`]: grants behind "allow this process for 30 s".
 //! - [`refusal_pause`]: the short pause after the user refuses a dialog.
 //! - [`quick_unlock`]: the warning and the names quick unlock shares between its parts.
 //! - [`audit`]: the record written for every use and refusal.
 //! - [`display_text`]: the characters a name from another program may not carry into a dialog.
 //! - [`secret`]: buffers for key material.
+//! - [`vault_item`]: the kind of a vault item, its custom fields and the names of its secrets.
 //! - [`timestamp`]: the RFC 3339 times of the audit log, written and read back.
 //! - [`wsl_hello`]: how the WSL relay names the client a connection speaks for.
 
@@ -32,10 +35,13 @@ pub mod config_loosening;
 pub mod display_text;
 pub mod duration;
 pub mod engine;
+pub mod kdf;
 pub mod policy;
 pub mod policy_change;
 pub mod quick_unlock;
 pub mod refusal_pause;
 pub mod secret;
+pub mod synced_policy;
 pub mod timestamp;
+pub mod vault_item;
 pub mod wsl_hello;

@@ -683,6 +683,37 @@ dialog is open, the relay drops its connection to the agent and the dialog close
   refuses accounts at security version 2 or later, whose clients expect items in a format chaveiro does not write yet. After a write the vault syncs, and the copy on the device
   is replaced only if the vault was not locked or logged out in the meantime.
 
+### A KeePass database
+
+When the vault is a KeePass database file, the above holds with these differences:
+
+- The agent opens the file for reading and has no code that writes one. Every write
+  request is refused before a dialog, by the daemon and again by the clients.
+- The file is parsed by chaveiro's own reader, which does no I/O, bounds every length it
+  reads (128 MiB for the file) and is tested against mutated files. In a KDBX 4 file
+  nothing past the header is parsed before the header's HMAC verifies, which needs the
+  right key.
+- The key derivation settings come from the header, which the attacker who can write the
+  file controls. They are checked before any derivation: settings beyond the maximum are
+  refused, so a planted file cannot make the agent allocate gigabytes; settings below
+  the minimum are refused unless `accept_weak_kdf` says otherwise; weaker settings than
+  the last unlock saw are reported.
+- Clients draw new seeds at every save, so the key a derivation gives opens one save only.
+  To follow the file while it is unlocked the agent keeps the 32-byte digest of the
+  password and key file in memory, wiped when the vault locks, and derives again at each
+  reload. A reload that fails leaves what was read in place and says why.
+- A locked database lists its SSH keys from a record in the cache directory
+  (`vault/keepass.json`): the name, entry id and public key of each, and the settings of
+  the last key derivation. Nothing vouches for it, so it decides nothing, as with the
+  index of an account. It holds no secret.
+- The passphrase of an SSH key is the entry's password, read from the unlocked database.
+  The decrypted key stays in the agent's memory until the vault locks.
+- [Quick unlock](#quick-unlock) seals that digest instead of an account's key, bound to
+  the paths of the database and its key file. An envelope that no longer opens the
+  database, because its password changed, is deleted with its Windows Hello key.
+
+Not supported: writing, challenge-response keys, and more than one vault.
+
 ## Quick unlock
 
 On Windows, quick unlock opens the vault with Windows Hello (face, fingerprint or the

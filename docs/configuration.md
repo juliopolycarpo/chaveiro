@@ -212,12 +212,14 @@ name matches no host pattern, only a fingerprint rule.
 
 ## `[vault]`
 
-With this section the agent serves the SSH keys of one account on a server that speaks
-the Bitwarden client API, beside the key files. [`chaveiro vault login`](command-line.md#the-vault)
-puts the account on the device.
+With this section the agent serves the SSH keys of one vault, beside the key files. The
+vault is an account on a server that speaks the Bitwarden client API, or a
+[KeePass database file](#a-keepass-database). [`chaveiro vault login`](command-line.md#the-vault)
+puts an account on the device; a database needs no login.
 
 | Field | Default | Meaning |
 | --- | --- | --- |
+| `kind` | `bitwarden` | What the vault is: `bitwarden` or `keepass`. |
 | `server` | required | Base URL of the server. `http` is accepted for a loopback address only. The agent opens the vault when it starts: after changing the server, restart it. |
 | `email` | none | The account `chaveiro vault login` logs in to when it names none. |
 | `lock_after` | `15m` | How long an unlocked vault may go unused before it locks: a duration, or `never`. A use is an unlock, a typed master password that was right, a signature with one of its keys, or a field `chaveiro vault get` printed. |
@@ -238,6 +240,54 @@ in the audit log with its reason: `user`, `idle`, or the event.
 `clipboard_clear` (`30s`) is how long a client keeps a copied secret on the clipboard. The
 agent copies nothing itself: it reports the setting in `vault-status`, and the
 [password manager window](window.md#the-clipboard) clears a copied secret after that long.
+
+### A KeePass database
+
+```toml
+[vault]
+kind = "keepass"
+path = "~/work.kdbx"
+```
+
+The agent reads the file and never writes to it: keep editing it with your KeePass client.
+`server`, `email` and `sync_interval` belong to an account and are refused here; the other
+fields above work as for an account.
+
+| Field | Default | Meaning |
+| --- | --- | --- |
+| `path` | required | The database: a KDBX 4 or KDBX 3.1 file. `~` is your home directory. After changing it, restart the agent. |
+| `key_file` | none | The key file of the database, when it has one. A database opened by a key file alone takes an empty answer in the password dialog. |
+| `accept_weak_kdf` | `false` | Open a database whose key derivation is below the minimum: fewer than 60000 rounds of AES-KDF, or Argon2 over less than 1 MiB. |
+
+The key derivation settings are read from the file's header before the password is used.
+Settings above the maximum (1024 MiB or 1024 passes of Argon2, or the two together beyond
+what a client would pick) never open, with or without `accept_weak_kdf`: they would only
+keep the agent busy. Settings under the recommendation (AES-KDF, or Argon2 over less than
+16 MiB) open with a warning in `chaveiro vault` and the window. So do settings weaker
+than at the last unlock, once: if you did not change them, someone else wrote the file.
+[`chaveiro check`](command-line.md) reads the header and says whether the database would
+open.
+
+While the vault is unlocked the agent reads the file again within a few seconds of a
+change. A database saved under another password stays as it was read until you lock and
+unlock. A challenge-response key (YubiKey) is not supported.
+
+What the entries are to the agent:
+
+- An entry is an item, its group path the folder. Entries in the recycle bin are the trash.
+- `Password` and `Notes` are secrets, shown one at a time. Other strings are custom
+  fields, hidden when the database protects them.
+- A TOTP code comes from an `otp` string (KeePassXC), from `TimeOtp-Secret-Base32` and its
+  companions (KeePass 2), or from `TOTP Seed` and `TOTP Settings`. The seed is never shown.
+- An entry is an SSH key when it has the SSH agent settings of KeePassXC or KeeAgent, with
+  the key allowed for use and stored as an attachment in OpenSSH format. A passphrase of
+  the key is the entry's password, as in those clients. A key kept in a file outside the
+  database, or in the older PEM or PuTTY formats, is listed as a problem with the reason
+  and not served. The clients' own "add to agent" and confirmation settings are not read:
+  the policy is the one below.
+- The policy of a key is in the entry's strings named `chaveiro.gate`, `chaveiro.origins`
+  and so on, as [for an item of an account](#vault-keys). Add them under the entry's
+  additional attributes.
 
 ### Vault keys
 

@@ -1,0 +1,247 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+//! What the vault's source offers, read in one place from its status.
+//!
+//! The daemon says what a source can do ([`VaultStatus::supports`]) and what kind it is.
+//! The command line decides from [`VaultOffers`] alone, so that no command tests the flags
+//! or the kind itself, and a command that would make the user type a secret first can ask
+//! whether the daemon will take the request at all.
+
+use chaveiro_proto::{VaultKind, VaultState, VaultStatus};
+
+/// What a login and a logout need of the vault, as the daemon words it.
+const ACCOUNT_ON_A_SERVER: &str = "a vault with an account on a server";
+
+/// What a write needs of the vault, as the daemon words it.
+const A_VAULT_THAT_CHANGES: &str = "a vault chaveiro changes";
+
+/// What quick unlock needs of the vault, as the daemon words it.
+const A_KEY_SEALED_BY_THE_SYSTEM: &str = "a vault that seals its key under a system credential";
+
+/// What the vault's source offers. A daemon older than the flags says everything, which is
+/// what its only source does.
+#[derive(Debug, Clone, Copy)]
+pub struct VaultOffers<'v> {
+    vault: &'v VaultStatus,
+}
+
+impl<'v> VaultOffers<'v> {
+    /// What `vault` offers.
+    #[must_use]
+    pub const fn of(vault: &'v VaultStatus) -> Self {
+        Self { vault }
+    }
+
+    /// There is an account to log in to and out of.
+    #[must_use]
+    pub const fn login(self) -> bool {
+        self.vault.supports.login
+    }
+
+    /// A sync brings a newer copy.
+    #[must_use]
+    pub const fn sync(self) -> bool {
+        self.vault.supports.sync
+    }
+
+    /// Items and SSH keys can be created, edited, trashed and restored.
+    #[must_use]
+    pub const fn write(self) -> bool {
+        self.vault.supports.write
+    }
+
+    /// Quick unlock can be turned on.
+    #[must_use]
+    pub const fn quick_unlock(self) -> bool {
+        self.vault.supports.quick_unlock
+    }
+
+    /// The source cannot be opened and nobody can log in to fix that: a database file that
+    /// is missing or unreadable. A source with a login is "logged out" instead.
+    #[must_use]
+    pub const fn unavailable(self) -> bool {
+        matches!(self.vault.state, VaultState::LoggedOut) && !self.login()
+    }
+
+    /// What kind of source it is, in a word or two that go before its address; `None` for
+    /// the server the command line always spoke of, whose address says it.
+    #[must_use]
+    pub const fn kind_name(self) -> Option<&'static str> {
+        match self.vault.kind {
+            VaultKind::Bitwarden => None,
+            VaultKind::Keepass => Some("KeePass database"),
+            VaultKind::Other => Some("source of a kind this chaveiro does not know"),
+        }
+    }
+
+    /// The source in the line of `vault status` that names it: its kind, and that it is
+    /// only read when it is. `None` for the server the command line always spoke of.
+    #[must_use]
+    pub fn source_words(self) -> Option<String> {
+        let kind = self.kind_name()?;
+        Some(if self.write() { kind.to_owned() } else { format!("{kind}, read only") })
+    }
+
+    /// The noun the source goes by in a sentence: the thing the user keeps.
+    #[must_use]
+    pub const fn source_noun(self) -> &'static str {
+        match self.vault.kind {
+            VaultKind::Bitwarden => "account",
+            VaultKind::Keepass => "database",
+            VaultKind::Other => "vault",
+        }
+    }
+
+    /// The refusal of an operation the source cannot do, in the shape the daemon's own
+    /// refusal has, so that the user reads the same words whichever side said no:
+    /// `(vault <source>): expected <needed> to <operation> | received: <kind>`.
+    fn refusal(self, operation: &str, needed: &str) -> String {
+        format!(
+            "(vault {}): expected {needed} to {operation} | received: {}",
+            self.vault.server, self.vault.kind
+        )
+    }
+
+    /// The refusal of `vault login` and `vault login --api-key`; `None` when the source
+    /// has an account.
+    #[must_use]
+    pub fn login_refusal(self) -> Option<String> {
+        (!self.login()).then(|| self.refusal("log in", ACCOUNT_ON_A_SERVER))
+    }
+
+    /// The refusal of any write, `vault add` to `ssh import`; `None` when the source takes
+    /// writes.
+    #[must_use]
+    pub fn write_refusal(self) -> Option<String> {
+        (!self.write()).then(|| self.refusal("write to it", A_VAULT_THAT_CHANGES))
+    }
+
+    /// The refusal of turning quick unlock on; `None` when the source seals its key.
+    #[must_use]
+    pub fn quick_unlock_refusal(self) -> Option<String> {
+        (!self.quick_unlock())
+            .then(|| self.refusal("turn quick unlock on", A_KEY_SEALED_BY_THE_SYSTEM))
+    }
+
+    /// Why a source that [`Self::unavailable`] cannot be opened, in the house shape.
+    #[must_use]
+    pub fn unavailable_words(self) -> String {
+        format!(
+            "(vault {}): expected the {} to be readable | received: {}",
+            self.vault.server,
+            self.source_noun(),
+            self.vault.reason.as_deref().unwrap_or("unavailable")
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use chaveiro_proto::VaultSupport;
+
+    use super::*;
+
+    fn vault(kind: VaultKind, supports: VaultSupport, state: VaultState) -> VaultStatus {
+        VaultStatus {
+            server: if kind == VaultKind::Keepass {
+                "~/work.kdbx".into()
+            } else {
+                "https://vault.example.com".into()
+            },
+            kind,
+            supports,
+            state,
+            account: None,
+            login_required: false,
+            reason: None,
+            ssh_keys: 0,
+            synced_seconds_ago: None,
+            sync_problem: None,
+            configured_email: None,
+            cli_gate: None,
+            clipboard_clear_seconds: None,
+            login_method: None,
+            warnings: Vec::new(),
+        }
+    }
+
+    /// What a KeePass database the daemon opens says: read only, nobody to log in to.
+    const READ_ONLY: VaultSupport =
+        VaultSupport { login: false, sync: false, write: false, quick_unlock: false };
+
+    #[test]
+    fn a_server_account_offers_everything_and_refuses_nothing() {
+        let status = vault(VaultKind::Bitwarden, VaultSupport::default(), VaultState::LoggedOut);
+        let offers = VaultOffers::of(&status);
+        assert!(offers.login() && offers.sync() && offers.write() && offers.quick_unlock());
+        assert!(
+            !offers.unavailable(),
+            "(logged-out account): expected a login to be possible, not unavailable"
+        );
+        assert_eq!(
+            (offers.login_refusal(), offers.write_refusal(), offers.quick_unlock_refusal()),
+            (None, None, None),
+            "(server account): expected no refusal"
+        );
+        assert_eq!(offers.source_words(), None, "(server account): expected no source line");
+    }
+
+    #[test]
+    fn a_database_refuses_with_the_words_the_daemon_uses() {
+        let status = vault(VaultKind::Keepass, READ_ONLY, VaultState::Locked);
+        let offers = VaultOffers::of(&status);
+        assert!(!offers.login() && !offers.sync() && !offers.write() && !offers.quick_unlock());
+        assert_eq!(
+            offers.login_refusal().as_deref(),
+            Some(
+                "(vault ~/work.kdbx): expected a vault with an account on a server to log in | \
+                 received: a KeePass database file"
+            )
+        );
+        assert_eq!(
+            offers.write_refusal().as_deref(),
+            Some(
+                "(vault ~/work.kdbx): expected a vault chaveiro changes to write to it | \
+                 received: a KeePass database file"
+            )
+        );
+        assert_eq!(
+            offers.quick_unlock_refusal().as_deref(),
+            Some(
+                "(vault ~/work.kdbx): expected a vault that seals its key under a system \
+                 credential to turn quick unlock on | received: a KeePass database file"
+            )
+        );
+        assert_eq!(offers.source_words().as_deref(), Some("KeePass database, read only"));
+    }
+
+    #[test]
+    fn a_database_that_cannot_be_read_is_unavailable_with_its_reason() {
+        let mut status = vault(VaultKind::Keepass, READ_ONLY, VaultState::LoggedOut);
+        status.reason = Some("the file does not exist".into());
+        let offers = VaultOffers::of(&status);
+        assert!(offers.unavailable(), "(missing database): expected unavailable");
+        assert_eq!(
+            offers.unavailable_words(),
+            "(vault ~/work.kdbx): expected the database to be readable | received: the file does \
+             not exist"
+        );
+        let locked = VaultStatus { state: VaultState::Locked, ..status };
+        assert!(!VaultOffers::of(&locked).unavailable(), "(locked database): expected it readable");
+    }
+
+    #[test]
+    fn a_kind_from_a_newer_daemon_is_named_without_guessing_its_flags() {
+        let status = vault(
+            VaultKind::Other,
+            VaultSupport { login: true, sync: false, write: true, quick_unlock: true },
+            VaultState::Unlocked,
+        );
+        let offers = VaultOffers::of(&status);
+        assert_eq!(
+            offers.source_words().as_deref(),
+            Some("source of a kind this chaveiro does not know")
+        );
+        assert!(offers.login() && !offers.sync(), "(flags): expected them taken as sent");
+    }
+}

@@ -65,6 +65,9 @@ derivation warnings, under `kdf`, as `chaveiro vault` shows them.
   it; without one, the window asks for it first. The password goes in the agent's dialog.
 - an **Unlock** button, for a vault that is logged in and locked.
 - the items, beside the selected item's fields.
+- for a [KeePass database](configuration.md#vault) that the agent cannot read (the file is
+  missing or damaged), **The database is unavailable** and the agent's reason. There is no
+  button: no one can log in to a file.
 
 Favorites come first, marked with a star, then the rest by name. The list searches as you
 type, in the window: names, user names and websites, in any case, every word anywhere.
@@ -97,6 +100,15 @@ takes the master password; turning it off works locked too. Where Windows Hello 
 and its hint says why. While it is on, the hint says when it turns off; after that, the
 button shows it off until you turn it on again. An agent older than quick unlock shows no
 button.
+
+**A KeePass database** is read only and has no account or server, and the window shows only
+what it can do. The locked screen and the sidebar name the file (`KeePass database
+~/work.kdbx`), and the agent asks for the database password. There is no **Log in**, **Sync**
+(`Ctrl+R` does nothing in the vault), **New login** or its menu, **Edit**, trash button,
+**Restore**, **Trash** in the folder filter or **New key** (`N`): they are absent, not greyed.
+[Quick unlock](security.md#quick-unlock) works as for an account. The agent reads the
+file again when it changes, and the list follows; add or edit items in your KeePass client. Reading, searching and
+copying fields, and the SSH keys of the file, work as for an account.
 
 **SSH keys.** Every key the agent serves: its name, type and fingerprint, whether it lives in
 a key file or the vault, whether it is unlocked and for how long, what each use requires,
@@ -502,6 +514,8 @@ state:
 | `write-denied` | The `vault` fixture whose first write dialog is denied |
 | `quick-unlock` | A locked vault with quick unlock on |
 | `quick-unlock-unavailable` | Quick unlock where Windows Hello cannot run |
+| `keepass`, `keepass-locked` | A KeePass database, unlocked and locked: two logins (one with a one-time code), a note and two SSH keys. Read only: the window offers no login, sync or write, and the fixture refuses them as the agent does |
+| `keepass-missing` | A database file that does not exist: the unavailable screen with the agent's reason |
 
 The fixture plays the agent's part, dialogs included: an unlock or a field behind a
 confirmation takes a moment, as a click in the dialog would. Its audit log is moved in time

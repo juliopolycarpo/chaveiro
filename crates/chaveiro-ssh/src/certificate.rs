@@ -19,9 +19,9 @@ use std::fs;
 use std::io::{self, Read as _};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError, TryLockError};
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, Instant};
 
-use chaveiro_platform::file_identity::{self, FileIdentity};
+use chaveiro_platform::file_identity::FileStamp;
 use ssh_key::{Certificate, HashAlg, PublicKey};
 
 /// Largest certificate file read. Certificates are well under 4 KiB; this is the size
@@ -291,16 +291,6 @@ pub const RECHECK_INTERVAL: Duration = Duration::from_secs(2);
 /// old is read again whatever the stamp says.
 pub const MAX_READING_AGE: Duration = Duration::from_secs(5 * 60);
 
-/// What a file looked like when it was read: what changes when a certificate is renewed,
-/// and that a look at the open file gives without reading it. The identity catches a file
-/// replaced by a rename that has the size and the modification time of the old one.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct FileStamp {
-    modified: Option<SystemTime>,
-    length: u64,
-    identity: Option<FileIdentity>,
-}
-
 /// The outcome of the last look at a file.
 #[derive(Debug, Clone)]
 struct Look {
@@ -402,11 +392,7 @@ impl FileCertificate {
                 "a FIFO, socket, device or directory".to_owned(),
             ));
         }
-        let stamp = FileStamp {
-            modified: opened.modified().ok(),
-            length: opened.len(),
-            identity: file_identity::identity_of(&file).ok(),
-        };
+        let stamp = FileStamp::of(&file, &opened);
         Ok((file, stamp))
     }
 

@@ -16,6 +16,7 @@ base64 = { workspace = true, features = ["alloc"] }
 cbc = { workspace = true, features = ["block-padding", "zeroize"] }
 chaveiro-core = { workspace = true }
 chaveiro-passgen = { workspace = true }
+chaveiro-totp = { workspace = true }
 getrandom = { workspace = true, features = ["sys_rng"] }
 hkdf = { workspace = true }
 hmac = { workspace = true, features = ["zeroize"] }

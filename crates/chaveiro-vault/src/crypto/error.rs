@@ -59,7 +59,7 @@ pub enum CryptoError {
         /// The parameter at fault.
         what: &'static str,
         /// The accepted range.
-        expected: &'static str,
+        expected: String,
         /// The value received.
         received: String,
     },
@@ -118,11 +118,11 @@ impl fmt::Display for CryptoError {
             ),
             Self::Malformed { what, expected, received }
             | Self::Unsupported { what, expected, received }
-            | Self::InvalidKdf { what, expected, received }
             | Self::InconsistentAccount { what, expected, received } => {
                 write!(f, "({what}): expected {expected} | received: {received}")
             }
-            Self::WrongKey { what, expected, received } => {
+            Self::InvalidKdf { what, expected, received }
+            | Self::WrongKey { what, expected, received } => {
                 write!(f, "({what}): expected {expected} | received: {received}")
             }
         }

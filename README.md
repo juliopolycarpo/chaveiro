@@ -85,6 +85,15 @@ server = "https://vault.example.com"
 chaveiro vault login you@example.com   # the password goes in the dialog
 ```
 
+Or name a KeePass database, which the agent reads and never writes
+([configuration](docs/configuration.md#a-keepass-database)):
+
+```toml
+[vault]
+kind = "keepass"
+path = "~/work.kdbx"
+```
+
 Each key follows the policy its vault item carries, and asks for the master password when
 the vault is locked. The other items are read one field at a time, after a click in the
 dialog:
@@ -137,6 +146,7 @@ The pictures show the sample data in `crates/chaveiro-gui/fixtures` and
 | Lock on screen lock, suspend, logout | logind | yes |
 | Start at login | systemd | yes |
 | SSH keys of a vault: login, offline unlock, sync, idle lock | yes | yes |
+| A KeePass database (KDBX 4 and 3.1) as the vault, read only: SSH keys of KeePassXC and KeeAgent entries, items, TOTP | yes | yes |
 | SSH user certificates: next to a key file or in a vault field, checked for validity, renewed without a reload | yes | yes |
 | Items of a vault on the command line: list, one field at a time | yes | yes |
 | WSL relay: `ssh` inside WSL 2 through the Windows agent | n/a | yes |
@@ -207,7 +217,7 @@ leftover and safe to delete.
 | `chaveiro-vault` | The vault client: API, cryptography, item model, account state. |
 | `chaveiro-platform` | Paths, local IPC, memory pinning, process hardening, credentials. |
 | `chaveiro-proto` | The control channel between the daemon and its clients. |
-| `chaveiro-ssh-parse`, `chaveiro-peercred`, `chaveiro-session`, `chaveiro-prompt-proto`, `chaveiro-passgen` | Reusable libraries: the ssh-agent wire format, the identity of a socket peer, session lock events, the prompter contract, the password generator. |
+| `chaveiro-ssh-parse`, `chaveiro-peercred`, `chaveiro-session`, `chaveiro-prompt-proto`, `chaveiro-passgen`, `chaveiro-totp` | Reusable libraries: the ssh-agent wire format, the identity of a socket peer, session lock events, the prompter contract, the password generator, TOTP codes. |
 
 Commits follow [Conventional Commits](https://www.conventionalcommits.org). One that
 fixes something users of a release were exposed to ends with a `Security:` footer saying

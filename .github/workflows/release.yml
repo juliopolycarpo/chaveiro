@@ -136,7 +136,8 @@ jobs:
         with:
           persist-credentials: false
       # rust-toolchain.toml pins the version and components; rustup installs them on first use.
-      - run: rustup show active-toolchain || rustup toolchain install
+      # Also drops the image's own toolchains, which would otherwise key the cache.
+      - run: .github/scripts/prune-rust-toolchains.sh
       # The pinned toolchain ships only the host's standard library; the other macOS
       # architecture needs its own.
       - if: runner.os == 'macOS'

@@ -28,7 +28,9 @@ jobs:
         with:
           persist-credentials: false
       # rust-toolchain.toml pins the version and components; rustup installs them on first use.
-      - run: rustup show active-toolchain || rustup toolchain install
+      # Also drops the image's own toolchains, which would otherwise key the cache.
+      - run: .github/scripts/prune-rust-toolchains.sh
+        shell: bash
       # The dialog's toolkit links fontconfig; X11, Wayland and xkbcommon load at run time.
       - run: .github/scripts/apt-install.sh libfontconfig1-dev
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
@@ -52,7 +54,9 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - run: rustup show active-toolchain || rustup toolchain install
+      # Also drops the image's own toolchains, which would otherwise key the cache.
+      - run: .github/scripts/prune-rust-toolchains.sh
+        shell: bash
       # The tests bind sockets under the temporary directory, and a path in macOS's default
       # one (/var/folders/...) is too long for the 104 bytes of `sun_path`.
       - if: runner.os == 'macOS'
@@ -107,7 +111,9 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - run: rustup show active-toolchain || rustup toolchain install
+      # Also drops the image's own toolchains, which would otherwise key the cache.
+      - run: .github/scripts/prune-rust-toolchains.sh
+        shell: bash
       - if: runner.os == 'macOS'
         run: echo "TMPDIR=/tmp" >> "$GITHUB_ENV"
       - if: runner.os == 'Linux'

@@ -1668,6 +1668,113 @@ fn the_ages_in_the_list_are_written_again_every_half_minute_only_while_it_is_up(
 }
 
 #[test]
+fn a_minimized_window_runs_no_countdown_and_the_restored_one_runs_it_again() {
+    let (mut model, clipboard, now) = unlocked_model();
+    select_named(&mut model, "fastmail");
+    fetch_field(
+        &mut model,
+        "password",
+        FieldPurpose::Copy,
+        "fastmail-quiet-lake",
+        None,
+        Duration::ZERO,
+        now,
+    );
+    let window_up = model.next_deadline(now);
+    assert_eq!(
+        window_up,
+        Some(now + Duration::from_secs(1)),
+        "(copied, window up): expected a tick in 1 s for the seconds of the countdown | received: {window_up:?}"
+    );
+
+    model.set_minimized(true);
+    assert!(
+        model.minimized(),
+        "(set_minimized(true)): expected the model minimized | received: not minimized"
+    );
+    let minimized = model.next_deadline(now);
+    assert_eq!(
+        minimized,
+        Some(now + CLEAR_AFTER),
+        "(copied, minimized): expected only the moment the clipboard is cleared, {CLEAR_AFTER:?} on | received: {minimized:?}"
+    );
+    // The clear is exact: the one wake that is left does the work.
+    model.tick(now + CLEAR_AFTER);
+    assert_eq!(
+        clipboard.text(),
+        None,
+        "(minimized, time up): expected the clipboard cleared | received: {:?}",
+        clipboard.text()
+    );
+
+    model.set_minimized(false);
+    assert!(
+        !model.minimized(),
+        "(set_minimized(false)): expected the model restored | received: minimized"
+    );
+    model.tick(now + CLEAR_AFTER + PASSING_FOR);
+    let restored = model.next_deadline(now + CLEAR_AFTER + PASSING_FOR);
+    assert_eq!(
+        restored, None,
+        "(restored, nothing pending): expected no timer | received: {restored:?}"
+    );
+}
+
+#[test]
+fn a_minimized_window_still_hides_a_value_on_time_and_has_no_second_ticks_for_it() {
+    let (mut model, _, now) = unlocked_model();
+    select_named(&mut model, "fastmail");
+    // A code the agent answers just as the window goes to the taskbar, with a deadline in
+    // 17 s, shows until it expires or the reveal time is up.
+    fetch_field(&mut model, "totp", FieldPurpose::Reveal, "123456", Some(17), Duration::ZERO, now);
+    let window_up = model.next_deadline(now);
+    assert_eq!(
+        window_up,
+        Some(now + Duration::from_secs(1)),
+        "(code shown, window up): expected a tick in 1 s for the ring | received: {window_up:?}"
+    );
+
+    model.set_minimized(true);
+    let minimized = model.next_deadline(now);
+    assert_eq!(
+        minimized,
+        Some(now + Duration::from_secs(17)),
+        "(code shown, minimized): expected the code's expiry in 17 s and no second ticks | received: {minimized:?}"
+    );
+    model.tick(now + Duration::from_secs(17));
+    assert!(
+        !field(&model, "totp", now).shown,
+        "(code expired while minimized): expected it hidden at its deadline | received: still shown"
+    );
+}
+
+#[test]
+fn the_ages_in_the_activity_list_wait_for_the_window_to_be_seen() {
+    let (mut model, daemon, now) = polled_model();
+    model.select_section(Section::Activity);
+    finish_activity_fetch(&mut model, &daemon, now);
+    let window_up = model.next_deadline(now);
+    assert_eq!(
+        window_up,
+        Some(now + ACTIVITY_AGES_EVERY),
+        "(Activity list, window up): expected the ages' timer in {ACTIVITY_AGES_EVERY:?} | received: {window_up:?}"
+    );
+    model.set_minimized(true);
+    let minimized = model.next_deadline(now);
+    assert_eq!(
+        minimized, None,
+        "(Activity list, minimized): expected no timer for the ages | received: {minimized:?}"
+    );
+    model.set_minimized(false);
+    let restored = model.next_deadline(now);
+    assert_eq!(
+        restored,
+        Some(now + ACTIVITY_AGES_EVERY),
+        "(Activity list, restored): expected the ages' timer back | received: {restored:?}"
+    );
+}
+
+#[test]
 fn the_view_reads_ages_against_the_clock_it_is_given() {
     let (mut model, daemon, now) = polled_model();
     model.select_section(Section::Activity);

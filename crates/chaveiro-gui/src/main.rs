@@ -29,6 +29,7 @@ use chaveiro_gui::fixture::FixtureDaemon;
 use chaveiro_gui::item_editor::{ItemEdit, ItemEditorView, ItemKind};
 use chaveiro_gui::key_creator::{KeyCreatorView, NewKeyEdit};
 use chaveiro_gui::login_editor::{LoginEdit, LoginEditorView, SecretSlot};
+use chaveiro_gui::minimized::{WindowSignal, minimized_after};
 use chaveiro_gui::model::{self, AppModel, Effect, Section};
 use chaveiro_gui::policy_editor::{ChoiceView, PolicyEdit, PolicyEditorView};
 use chaveiro_gui::rows::FilteredRows;
@@ -138,11 +139,26 @@ fn open(fixture: Option<&Path>, scheme: Option<Scheme>, tray: TrayRequest) -> Re
         probe_tray_host()?;
     }
 
-    window.window().on_winit_window_event(|_, event| {
-        if let WindowEvent::Focused(focused) = event {
-            let focused = *focused;
-            with_shell(|shell| shell.focus_changed(focused));
-        }
+    window.window().on_winit_window_event(|window, event| {
+        let signal = match event {
+            WindowEvent::Focused(focused) => WindowSignal::Focused(*focused),
+            WindowEvent::Resized(size) => {
+                WindowSignal::Resized { width: size.width, height: size.height }
+            }
+            WindowEvent::Occluded(_) => WindowSignal::Occluded,
+            _ => WindowSignal::Other,
+        };
+        // Winit's own answer, not `slint::Window::is_minimized`: Slint writes that flag
+        // after this callback returns, so here it still holds the state before the event.
+        // `None` (Wayland) reads as not minimized. Asked only when a size or visibility
+        // event could have changed it, not on every pointer move.
+        let winit_minimized =
+            matches!(signal, WindowSignal::Resized { .. } | WindowSignal::Occluded)
+                && window
+                    .with_winit_window(|winit| winit.is_minimized())
+                    .flatten()
+                    .unwrap_or(false);
+        with_shell(|shell| shell.window_signal(signal, winit_minimized));
         EventResult::Propagate
     });
     window.window().on_close_requested(|| {
@@ -755,6 +771,28 @@ impl Shell {
         self.update(|model, _| model.focus_changed(focused));
     }
 
+    /// What the window's event hook does with `signal`: the keyboard, then the minimized
+    /// state it sets, if any. `winit_minimized` is winit's answer, read in the hook.
+    fn window_signal(&self, signal: WindowSignal, winit_minimized: bool) {
+        if let WindowSignal::Focused(focused) = signal {
+            self.focus_changed(focused);
+        }
+        if let Some(minimized) = minimized_after(signal, winit_minimized) {
+            self.minimized_changed(minimized);
+        }
+    }
+
+    /// The window went to the taskbar or came back. A resize event arrives for every step
+    /// of a drag, so a state that did not change costs nothing.
+    fn minimized_changed(&self, minimized: bool) {
+        if self.model.borrow().minimized() != minimized {
+            self.update(|model, _| {
+                model.set_minimized(minimized);
+                Vec::new()
+            });
+        }
+    }
+
     fn perform(&self, effects: Vec<Effect>) {
         for effect in effects {
             match effect {
@@ -812,6 +850,9 @@ impl Shell {
         let Some(window) = self.window.upgrade() else { return };
         // Out of the tray: polling and countdowns resume with the refresh that follows.
         self.model.borrow_mut().show_from_tray();
+        // Raised out of the taskbar: whatever the window believed, it is coming back, and
+        // a stale "minimized" would freeze its countdowns.
+        self.model.borrow_mut().set_minimized(false);
         self.never_shown.set(false);
         // Closed, but kept for a secret on the clipboard: the daemon still counts it as its
         // window, so `chaveiro gui` opens it again rather than a second one.

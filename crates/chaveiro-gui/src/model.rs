@@ -296,6 +296,10 @@ pub struct AppModel {
     focused: bool,
     /// The window is hidden in the tray: nothing revealed, no polling, no countdowns.
     hidden: bool,
+    /// The window is minimized to the taskbar: nobody sees it, so no countdown on screen
+    /// runs. Unlike `hidden` it still shows the model, and revealed values still go with the
+    /// keyboard focus, which Windows takes away on minimizing.
+    minimized: bool,
 
     catalog: Catalog,
     /// Bumped each time the catalog is replaced, so the window rebuilds its rows.
@@ -377,6 +381,7 @@ impl AppModel {
             section: Section::Vault,
             focused: true,
             hidden: false,
+            minimized: false,
             catalog: Catalog::default(),
             catalog_generation: 0,
             items_loading: false,
@@ -2259,6 +2264,18 @@ impl AppModel {
         self.hidden
     }
 
+    /// The window was minimized or brought back. Minimized, no countdown ticks, as in the
+    /// tray: the window's next refresh sets them going again.
+    pub const fn set_minimized(&mut self, minimized: bool) {
+        self.minimized = minimized;
+    }
+
+    /// Whether the window is minimized to the taskbar.
+    #[must_use]
+    pub const fn minimized(&self) -> bool {
+        self.minimized
+    }
+
     /// Locks the vault and every key: the tray's "Lock all". Only what is unlocked.
     pub fn lock_everything(&mut self) -> Vec<Effect> {
         let mut effects = self.lock();
@@ -2557,11 +2574,14 @@ impl AppModel {
     }
 
     /// When [`Self::tick`] has something to do next; `None` when nothing waits, so the
-    /// window runs no timer at all. A countdown on screen ticks every second.
+    /// window runs no timer at all. A countdown on screen ticks every second, and only while
+    /// the window can be seen: minimized, it wakes for the moments that matter (a value to
+    /// hide, the clipboard to clear) and for nothing a reader would have to see.
     #[must_use]
     pub fn next_deadline(&self, now: Instant) -> Option<Instant> {
-        // Hidden, only the clipboard has a time to keep; nothing on screen counts down, and
-        // notices that ran out meanwhile go at the first tick after the window shows.
+        // Hidden in the tray, only the clipboard has a time to keep; nothing on screen
+        // counts down, and notices that ran out meanwhile go at the first tick after the
+        // window shows again.
         if self.hidden {
             return self.clipboard_watch.deadline();
         }
@@ -2587,12 +2607,16 @@ impl AppModel {
         for notice in [&self.toast, &self.vault_notice, &self.keys_notice].into_iter().flatten() {
             deadlines.extend(notice.until);
         }
-        if counting {
-            deadlines.push(now + Duration::from_secs(1));
-        }
-        // The ages in the Activity list move on by the minute.
-        if self.section == Section::Activity && !self.activity.is_empty() {
-            deadlines.push(now + ACTIVITY_AGES_EVERY);
+        // The seconds of a countdown and the ages in the Activity list are for the eye. A
+        // minimized window shows neither; the refresh that follows its restoring writes them.
+        if !self.minimized {
+            if counting {
+                deadlines.push(now + Duration::from_secs(1));
+            }
+            // The ages in the Activity list move on by the minute.
+            if self.section == Section::Activity && !self.activity.is_empty() {
+                deadlines.push(now + ACTIVITY_AGES_EVERY);
+            }
         }
         deadlines.into_iter().min()
     }

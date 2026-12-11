@@ -925,6 +925,44 @@ fn a_code_counting_down_is_still_between_its_seconds() {
     );
 }
 
+/// The shell's reading of the window's signals: a minimize sets the state, a restore, the
+/// keyboard coming back and a raise from the daemon each clear it, so that a missed restore
+/// never leaves the countdowns frozen.
+#[test]
+fn the_shell_follows_the_minimized_state_and_every_sign_of_the_window_being_up_clears_it() {
+    use chaveiro_gui::minimized::WindowSignal;
+
+    let display = HeadlessDisplay::install().unwrap_or_else(|error| panic!("{error}"));
+    let window = unlocked_vault_window(&display);
+    let minimized = || window.shell.model.borrow().minimized();
+    let size = WindowSignal::Resized { width: 1040, height: 680 };
+    let nothing = WindowSignal::Resized { width: 0, height: 0 };
+    assert!(!minimized(), "(window opened): expected not minimized | received: minimized");
+
+    // Windows: the keyboard goes, the size goes to nothing; then the size comes back with
+    // winit reading the window as not minimized.
+    window.shell.window_signal(WindowSignal::Focused(false), true);
+    assert!(!minimized(), "(focus lost): expected no state change | received: minimized");
+    window.shell.window_signal(nothing, true);
+    assert!(minimized(), "(resized to nothing): expected minimized | received: not minimized");
+    window.shell.window_signal(size, false);
+    assert!(!minimized(), "(restored size): expected not minimized | received: minimized");
+
+    // A restore that sends no size, only the keyboard back.
+    window.shell.window_signal(nothing, true);
+    window.shell.window_signal(WindowSignal::Focused(true), true);
+    assert!(
+        !minimized(),
+        "(keyboard back after a minimize): expected not minimized | received: minimized"
+    );
+
+    // The daemon raises the window out of the taskbar.
+    window.shell.minimized_changed(true);
+    assert!(minimized(), "(minimized_changed(true)): expected minimized | received: not minimized");
+    window.shell.perform(vec![Effect::Raise]);
+    assert!(!minimized(), "(raised): expected not minimized | received: minimized");
+}
+
 /// The window's smallest size, from `min-width` and `min-height` in `ui/app.slint`.
 const MINIMUM_SIZE: (u32, u32) = (800, 480);
 

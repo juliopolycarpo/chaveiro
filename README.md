@@ -7,9 +7,10 @@ CI but not packaged yet.
 > chaveiro is an independent project. It is not affiliated with, endorsed by, or sponsored
 > by Bitwarden, Inc. "Bitwarden" is a trademark of Bitwarden, Inc.
 
-**Status:** early development. The SSH agent works end to end with key files and with the
-SSH keys of a vault; the password manager window is a first version that reads the vault and
-cannot edit it. Do not trust it with keys you cannot replace.
+**Status:** early development. The SSH agent works end to end with key files, the SSH keys
+of a server vault and those of a KeePass database; the password manager window reads both
+kinds of vault and edits logins, notes, cards and identities on a server one. Do not trust it
+with keys you cannot replace.
 
 ## Why
 
@@ -150,7 +151,7 @@ The pictures show the sample data in `crates/chaveiro-gui/fixtures` and
 | SSH user certificates: next to a key file or in a vault field, checked for validity, renewed without a reload | yes | yes |
 | Items of a vault on the command line: list, one field at a time | yes | yes |
 | WSL relay: `ssh` inside WSL 2 through the Windows agent | n/a | yes |
-| Password manager window: vault items, SSH keys, clipboard clearing | X11, XWayland | yes |
+| Password manager window: vault items, new and edited items, SSH keys, clipboard clearing | X11, XWayland | yes |
 
 **macOS** is experimental: it builds and passes the test suite in CI, and the release workflow
 builds unsigned archives for Apple silicon and Intel, but there is no app bundle or signed

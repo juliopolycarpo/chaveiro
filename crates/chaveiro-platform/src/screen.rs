@@ -9,7 +9,9 @@
 
 #[cfg(windows)]
 mod windows;
-// The Windows Hello prompt's window rectangle is read in `hello`.
+// Converts a Win32 `RECT` into a `ScreenRect` (or none for an empty or inverted one). Shared
+// with `hello::windows`, which reads the Windows Hello prompt's window rectangle; nothing
+// else outside this module needs it, hence the crate-only visibility.
 #[cfg(windows)]
 pub(crate) use windows::rect_of;
 
@@ -67,10 +69,80 @@ impl WorkArea {
         )]
         (self.x.saturating_add(left.round() as i32), self.y.saturating_add(top.round() as i32))
     }
+
+    /// The width of the area in logical pixels, the unit a dialog is laid out in.
+    #[must_use]
+    pub fn logical_width(&self) -> f32 {
+        self.width as f32 / self.scale
+    }
+
+    /// Where a banner of the given logical size goes so that it does not cover `prompt`, the
+    /// window it labels. Windows centers the prompt on the dialog's place, which is often
+    /// the middle of the screen, so the usual answer is [`WorkArea::banner_position`], the
+    /// top of the area, clear above it. A prompt that reaches up to the banner's place gets
+    /// the banner just below it, if that fits in the area. When neither is clear (a prompt
+    /// that fills the screen), the banner stays at the top and [`BannerPlace::clear`] is
+    /// false, for the caller to say so.
+    #[must_use]
+    pub fn banner_place(
+        &self,
+        logical_width: f32,
+        logical_height: f32,
+        prompt: Option<&ScreenRect>,
+    ) -> BannerPlace {
+        let (x, top) = self.banner_position(logical_width);
+        let Some(prompt) = prompt else { return BannerPlace { x, y: top, clear: true } };
+        #[expect(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "a banner is a few hundred pixels"
+        )]
+        let (width, height, gap) = (
+            (logical_width * self.scale).round() as u32,
+            (logical_height * self.scale).round() as u32,
+            (BANNER_TOP_GAP * self.scale).round() as i32,
+        );
+        // The banner with a margin of the gap all round: a prompt that only touches it
+        // would still look stacked on it.
+        let is_clear = |y: i32| {
+            let margin = u32::try_from(gap).unwrap_or(0);
+            let padded = ScreenRect {
+                x: x.saturating_sub(gap),
+                y: y.saturating_sub(gap),
+                width: width.saturating_add(margin * 2),
+                height: height.saturating_add(margin * 2),
+            };
+            padded.overlap_area(prompt) == 0
+        };
+        if is_clear(top) {
+            return BannerPlace { x, y: top, clear: true };
+        }
+        let below = i32::try_from(i64::from(prompt.y) + i64::from(prompt.height))
+            .unwrap_or(i32::MAX)
+            .saturating_add(gap);
+        let area_bottom = i64::from(self.y) + i64::from(self.height);
+        let fits = i64::from(below) + i64::from(height) <= area_bottom;
+        if fits && is_clear(below) {
+            return BannerPlace { x, y: below, clear: true };
+        }
+        BannerPlace { x, y: top, clear: false }
+    }
+}
+
+/// Where [`WorkArea::banner_place`] puts a banner.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BannerPlace {
+    /// Left edge, in desktop coordinates.
+    pub x: i32,
+    /// Top edge, in desktop coordinates.
+    pub y: i32,
+    /// False when the banner covers the prompt for lack of a place that does not.
+    pub clear: bool,
 }
 
 /// How far a banner sits below the top edge of the work area, in logical pixels: enough that
-/// it does not touch the edge of the screen or the taskbar.
+/// it does not touch the edge of the screen or the taskbar. It is also the margin the banner
+/// keeps from a prompt.
 pub const BANNER_TOP_GAP: f32 = 8.0;
 
 /// A rectangle on the desktop, in physical pixels.
@@ -435,6 +507,94 @@ mod tests {
     fn a_banner_wider_than_the_area_starts_at_its_left_edge() {
         let narrow = fake_monitor((-1000, 40), (800, 600), 0, 1.0, false);
         assert_eq!(narrow.work.banner_position(900.0), (-1000, 48));
+    }
+
+    fn place_of(monitor: &Monitor, prompt: Option<ScreenRect>) -> BannerPlace {
+        monitor.work.banner_place(700.0, 48.0, prompt.as_ref())
+    }
+
+    #[test]
+    fn a_banner_stays_at_the_top_when_the_prompt_leaves_room_above_it() {
+        let monitor = fake_monitor((0, 0), (1920, 1080), 0, 1.0, true);
+        let centered = rect(660, 300, 600, 400);
+        assert_eq!(
+            place_of(&monitor, Some(centered)),
+            BannerPlace { x: 610, y: 8, clear: true },
+            "(prompt centered, room above): expected the top of the area"
+        );
+        assert_eq!(
+            place_of(&monitor, None),
+            BannerPlace { x: 610, y: 8, clear: true },
+            "(no prompt): expected the top of the area"
+        );
+        // The strip and its 8 px margin end at y 64: a prompt at 64 is clear, one at 63 is not.
+        assert!(place_of(&monitor, Some(rect(660, 64, 600, 400))).clear);
+        assert_eq!(
+            place_of(&monitor, Some(rect(660, 63, 600, 400))),
+            BannerPlace { x: 610, y: 471, clear: true },
+            "(prompt 1 px inside the margin): expected the banner below it"
+        );
+    }
+
+    #[test]
+    fn a_banner_goes_below_a_prompt_that_leaves_no_room_above() {
+        let monitor = fake_monitor((0, 0), (1920, 1080), 0, 1.0, true);
+        let high = rect(660, 30, 600, 400);
+        assert_eq!(
+            place_of(&monitor, Some(high)),
+            BannerPlace { x: 610, y: 438, clear: true },
+            "(prompt from y 30 to 430): expected the banner 8 px under its bottom edge"
+        );
+    }
+
+    #[test]
+    fn a_prompt_beside_the_banner_does_not_move_it() {
+        let monitor = fake_monitor((0, 0), (1920, 1080), 0, 1.0, true);
+        let left = rect(0, 0, 300, 1080);
+        assert_eq!(
+            place_of(&monitor, Some(left)),
+            BannerPlace { x: 610, y: 8, clear: true },
+            "(prompt in the left strip of the screen): expected the top, clear of it"
+        );
+    }
+
+    #[test]
+    fn a_banner_covers_a_prompt_that_fills_the_screen_and_says_so() {
+        let monitor = fake_monitor((0, 0), (1920, 1080), 0, 1.0, true);
+        assert_eq!(
+            place_of(&monitor, Some(rect(0, 0, 1920, 1080))),
+            BannerPlace { x: 610, y: 8, clear: false },
+            "(full-screen prompt): expected the top of the area, not clear"
+        );
+        // Below it there is no room either: it reaches the bottom of the area.
+        assert_eq!(
+            place_of(&monitor, Some(rect(660, 30, 600, 1040))),
+            BannerPlace { x: 610, y: 8, clear: false },
+            "(prompt from y 30 to 1070 in a 1080 px area): expected the top, not clear"
+        );
+    }
+
+    #[test]
+    fn the_clear_place_counts_the_scale_and_the_origin_of_the_monitor() {
+        // 150 %: the banner is 1050 x 72 px with a 12 px margin, on a monitor whose origin is
+        // negative.
+        let monitor = fake_monitor((-2560, -200), (2560, 1440), 0, 1.5, false);
+        assert_eq!(
+            place_of(&monitor, Some(rect(-1800, -120, 900, 600))),
+            BannerPlace { x: -1805, y: 492, clear: true },
+            "(prompt reaching the banner at 150 %): expected the banner under it"
+        );
+        assert_eq!(
+            place_of(&monitor, Some(rect(-1800, 100, 900, 600))),
+            BannerPlace { x: -1805, y: -188, clear: true },
+            "(prompt with room above at 150 %): expected the top of the area"
+        );
+    }
+
+    #[test]
+    fn the_logical_width_divides_out_the_scale() {
+        let monitor = fake_monitor((0, 0), (1920, 1080), 0, 1.5, true);
+        assert_eq!(monitor.work.logical_width(), 1280.0);
     }
 
     #[test]

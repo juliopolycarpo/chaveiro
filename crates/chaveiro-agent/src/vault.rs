@@ -150,7 +150,7 @@ pub struct VaultItem {
     pub organization_id: Option<String>,
     /// Why the account would refuse to change the item's content, in `expected |
     /// received` words; `None` when it would not. Whether the content reads back is
-    /// [`VaultAccount::editable_item`]'s to say.
+    /// [`VaultWriting::editable_item`]'s to say.
     pub edit_refusal: Option<String>,
     /// Why the account would refuse to move the item to the trash; `None` when it would
     /// not.
@@ -351,6 +351,46 @@ fn quick_unlock_unsupported() -> QuickUnlockFailure {
     )
 }
 
+/// The quick unlock of `account`, or why it has none.
+fn quick_unlocking(
+    account: &mut dyn VaultAccount,
+) -> Result<&mut dyn VaultQuickUnlocking, QuickUnlockFailure> {
+    account.quick_unlock_capability().ok_or_else(quick_unlock_unsupported)
+}
+
+/// The login of `account`, or why it has none.
+fn logging_in(account: &mut dyn VaultAccount) -> Result<&mut dyn VaultLogin, LoginError> {
+    account.login_capability().ok_or_else(|| {
+        LoginError::Unavailable(
+            "(vault login): expected a vault with an account on a server | received: one \
+             that has none, such as a database file; unlock it instead"
+                .to_owned(),
+        )
+    })
+}
+
+/// The sync of `account`, or why it has none.
+fn syncing(account: &mut dyn VaultAccount) -> Result<&mut dyn VaultSync, SyncError> {
+    account.sync_capability().ok_or_else(|| {
+        SyncError::Unavailable(
+            "(vault sync): expected a vault with a newer copy to bring | received: one that \
+             has no other copy"
+                .to_owned(),
+        )
+    })
+}
+
+/// The writing of `account`, or why it has none.
+fn writing(account: &mut dyn VaultAccount) -> Result<&mut dyn VaultWriting, WriteError> {
+    account.write_capability().ok_or_else(|| {
+        WriteError::Refused(
+            "(vault write): expected a vault chaveiro changes | received: one it only reads, \
+             such as a KeePass database; change it with your KeePass client"
+                .to_owned(),
+        )
+    })
+}
+
 /// How often a quick unlock waiting for the turn asks whether its caller gave up.
 pub const QUICK_TURN_POLL: Duration = Duration::from_millis(50);
 
@@ -406,7 +446,9 @@ impl PendingQuickUnlock<'_> {
                         .to_owned(),
                 ));
             }
-            match account.finish_quick_unlock(answer) {
+            let finished = quick_unlocking(account.as_mut())
+                .and_then(|quick_unlock| quick_unlock.finish_quick_unlock(answer));
+            match finished {
                 Ok(reported) => service.kept_warnings().take(reported),
                 // Another unlock won: nothing to apply and nothing to announce.
                 Err(QuickUnlockFailure::Superseded(_)) if account.state().is_unlocked() => {
@@ -455,7 +497,7 @@ impl PendingQuickUnlockEnrolment<'_> {
         context: &ProviderContext,
     ) -> Result<(), QuickUnlockFailure> {
         let enrolled = (self.enrolment.enrol)(password, provider, context)?;
-        self.service.account().finish_enable_quick_unlock(enrolled)?;
+        quick_unlocking(self.service.account().as_mut())?.finish_enable_quick_unlock(enrolled)?;
         self.service.password_proved();
         Ok(())
     }
@@ -629,12 +671,12 @@ pub type LoginStep<T> = Box<dyn FnOnce() -> T + Send>;
 /// without the network. Implemented by what each account's own start hands over.
 pub trait ApiKeyUnlock: Send {
     /// Derives the master key from `password` and opens the download with it, for
-    /// [`VaultAccount::finish_login`]. `accept_kdf_change` goes past
+    /// [`VaultLogin::finish_login`]. `accept_kdf_change` goes past
     /// [`LoginError::KdfChanged`].
     fn unlock_vault(&self, password: &str, accept_kdf_change: bool) -> FetchedLogin;
 }
 
-/// An API key login halfway, from [`VaultAccount::start_api_key_login`]: the server took
+/// An API key login halfway, from [`VaultLogin::start_api_key_login`]: the server took
 /// the key; the master password has yet to open the vault. What is inside holds the key
 /// and is wiped when dropped.
 pub struct PendingApiKeyLogin {
@@ -669,7 +711,7 @@ impl fmt::Debug for PendingApiKeyLogin {
     }
 }
 
-/// The network half of a sync, from [`VaultAccount::start_sync`]. It runs without the
+/// The network half of a sync, from [`VaultSync::start_sync`]. It runs without the
 /// account, so the account is free while the server answers.
 pub type VaultFetch = Box<dyn FnOnce() -> FetchedVault + Send>;
 
@@ -734,16 +776,16 @@ impl fmt::Debug for SentWrite {
     }
 }
 
-/// The network half of a write, from [`VaultAccount::start_write`]. It runs without the
+/// The network half of a write, from [`VaultWriting::start_write`]. It runs without the
 /// account, so signatures go on while the server answers.
 pub type WriteSend = Box<dyn FnOnce() -> SentWrite + Send>;
 
-/// A write the server took, from [`VaultAccount::finish_write`].
+/// A write the server took, from [`VaultWriting::finish_write`].
 #[derive(Debug)]
 pub struct WriteDone {
     /// The item's id: the new one, for a create.
     pub item_id: String,
-    /// The sync that followed, with warnings as [`VaultAccount::finish_sync`] returns
+    /// The sync that followed, with warnings as [`VaultSync::finish_sync`] returns
     /// them. The write stands even when the sync failed.
     pub synced: Result<Vec<VaultWarning>, SyncError>,
 }
@@ -812,7 +854,13 @@ impl VaultChange {
     }
 }
 
-/// One account on one server, as much of it as the daemon needs.
+/// One vault, as much of it as the daemon needs whatever its source: its state, its SSH
+/// keys, its items and one secret at a time.
+///
+/// What only some sources do is a capability the source hands out or does not: logging in
+/// to a server ([`VaultLogin`]), bringing a newer copy ([`VaultSync`]), changing items
+/// ([`VaultWriting`]) and unlocking with a system credential ([`VaultQuickUnlocking`]). A
+/// source has a capability for as long as it lives or never: [`VaultService`] asks once.
 pub trait VaultAccount: Send {
     /// The state the account is in.
     fn state(&self) -> VaultState;
@@ -833,71 +881,6 @@ pub trait VaultAccount: Send {
 
     /// Checks the master password against an unlocked vault and changes nothing.
     fn verify_password(&self, password: &str) -> Result<(), VaultError>;
-
-    /// Starts a quick unlock of a locked vault: reads what the account holds and returns
-    /// the half that asks a provider for the key, which runs without the account and for as
-    /// long as the user takes. Hand what that returns to
-    /// [`VaultAccount::finish_quick_unlock`]. Without the network, as
-    /// [`VaultAccount::unlock`].
-    ///
-    /// An account that has no quick unlock says so, which is the default.
-    fn start_quick_unlock(
-        &mut self,
-        _limits: &QuickUnlockLimits,
-    ) -> Result<QuickUnlockPrompt, QuickUnlockFailure> {
-        Err(quick_unlock_unsupported())
-    }
-
-    /// Applies what the prompt of [`VaultAccount::start_quick_unlock`] brought back and
-    /// unlocks, with the warnings of [`VaultAccount::unlock`]. A result for an account that
-    /// changed since the start is [`QuickUnlockFailure::Superseded`], with nothing applied.
-    fn finish_quick_unlock(
-        &mut self,
-        _answer: QuickUnlockHandoff,
-    ) -> Result<Vec<VaultWarning>, QuickUnlockFailure> {
-        Err(quick_unlock_unsupported())
-    }
-
-    /// Starts turning quick unlock on, or replacing the envelope: returns the half that
-    /// proves the password and asks a provider for a new credential, which runs without the
-    /// account. Works locked or unlocked. Hand what that returns to
-    /// [`VaultAccount::finish_enable_quick_unlock`].
-    fn start_enable_quick_unlock(&mut self) -> Result<QuickUnlockEnrolment, QuickUnlockFailure> {
-        Err(quick_unlock_unsupported())
-    }
-
-    /// Stores what the enrolment of [`VaultAccount::start_enable_quick_unlock`] made. An
-    /// account that changed since the start is [`QuickUnlockFailure::Superseded`], with
-    /// nothing stored.
-    fn finish_enable_quick_unlock(
-        &mut self,
-        _enrolled: QuickUnlockHandoff,
-    ) -> Result<(), QuickUnlockFailure> {
-        Err(quick_unlock_unsupported())
-    }
-
-    /// Turns quick unlock off: deletes the envelope and the credential of `provider`. A
-    /// quick unlock or enrolment started before is discarded when it comes back.
-    fn disable_quick_unlock(
-        &mut self,
-        _provider: &dyn QuickUnlockKeyProvider,
-    ) -> Result<(), VaultError> {
-        Ok(())
-    }
-
-    /// What the account holds for quick unlock, judged by `limits` now.
-    fn quick_unlock_status(
-        &self,
-        _limits: &QuickUnlockLimits,
-    ) -> Result<QuickUnlockStatus, VaultError> {
-        Ok(QuickUnlockStatus::NotEnrolled)
-    }
-
-    /// What names the account's system credential: stable for one account on one server,
-    /// absent while logged out, and for an account that has no quick unlock.
-    fn quick_unlock_credential_id(&self) -> Option<String> {
-        None
-    }
 
     /// Drops the keys. Locking a vault that is not unlocked does nothing.
     fn lock(&mut self);
@@ -926,9 +909,33 @@ pub trait VaultAccount: Send {
         unix_seconds: u64,
     ) -> Result<Option<RevealedSecret>, VaultError>;
 
+    /// The login to a server, for a source that has an account on one. None is the
+    /// default: a source that is a file has nobody to log in to.
+    fn login_capability(&mut self) -> Option<&mut dyn VaultLogin> {
+        None
+    }
+
+    /// The way to a newer copy of the vault, for a source that has one elsewhere.
+    fn sync_capability(&mut self) -> Option<&mut dyn VaultSync> {
+        None
+    }
+
+    /// The changes to items, for a source that writes.
+    fn write_capability(&mut self) -> Option<&mut dyn VaultWriting> {
+        None
+    }
+
+    /// Quick unlock, for a source that can seal its key under a system credential.
+    fn quick_unlock_capability(&mut self) -> Option<&mut dyn VaultQuickUnlocking> {
+        None
+    }
+}
+
+/// What a vault with an account on a server adds: the login and the logout.
+pub trait VaultLogin {
     /// Starts a login with email and master password and returns its network half, which
     /// logs in to the server, downloads the vault and unlocks it. Run that without the
-    /// account, then hand what it returns to [`VaultAccount::finish_login`]. `code`
+    /// account, then hand what it returns to [`VaultLogin::finish_login`]. `code`
     /// answers an earlier [`LoginError::CodeRequired`]. `accept_kdf_change` goes past
     /// [`LoginError::KdfChanged`].
     fn start_login(
@@ -958,7 +965,7 @@ pub trait VaultAccount: Send {
     /// encrypted vault, without the account. Nothing on the device changes.
     /// [`LoginError::WrongCredentials`] means the server refused the key. The master
     /// password then goes to [`PendingApiKeyLogin::unlock`], and what that returns to
-    /// [`VaultAccount::finish_login`], which keeps the key to renew the session with.
+    /// [`VaultLogin::finish_login`], which keeps the key to renew the session with.
     fn start_api_key_login(
         &self,
         key: ApiKey,
@@ -976,31 +983,115 @@ pub trait VaultAccount: Send {
     /// Removes the account from this device: its offline copy and its session. The
     /// account is logged out afterwards even when something could not be removed.
     fn logout(&mut self) -> Result<(), VaultError>;
+}
 
+/// What a vault with a newer copy elsewhere adds: when its copy came, and how to bring
+/// another.
+pub trait VaultSync {
     /// When the offline copy last came from the server, in Unix seconds. `None` when
     /// logged out.
     fn last_sync(&self) -> Option<u64>;
 
     /// Starts a sync of an unlocked vault and returns its network half. Run that without
-    /// the account, then hand what it returns to [`VaultAccount::finish_sync`].
+    /// the account, then hand what it returns to [`VaultSync::finish_sync`].
     fn start_sync(&mut self) -> Result<VaultFetch, SyncError>;
 
     /// Checks what the network half of a sync brought back and makes it the vault.
     /// Returns warnings as [`VaultAccount::unlock`] does.
     fn finish_sync(&mut self, fetched: FetchedVault) -> Result<Vec<VaultWarning>, SyncError>;
+}
 
+/// What a vault that changes its items adds.
+pub trait VaultWriting {
     /// The content of item `item_id`, secrets included, as an edit starts from it: a
     /// login, secure note, card or identity. Needs an unlocked vault.
     fn editable_item(&self, item_id: &str) -> Result<EditableItem, VaultError>;
 
     /// Encrypts `write` under the unlocked keys and returns its network half, which sends
     /// it and syncs. Run that without the account, then hand what it returns to
-    /// [`VaultAccount::finish_write`].
+    /// [`VaultWriting::finish_write`].
     fn start_write(&mut self, write: VaultWrite<'_>) -> Result<WriteSend, WriteError>;
 
     /// Takes what the network half of a write brought back and applies the sync after it
-    /// as [`VaultAccount::finish_sync`] does.
+    /// as [`VaultSync::finish_sync`] does.
     fn finish_write(&mut self, sent: SentWrite) -> Result<WriteDone, WriteError>;
+}
+
+/// What a vault that seals its key under a system credential adds.
+pub trait VaultQuickUnlocking {
+    /// Starts a quick unlock of a locked vault: reads what the account holds and returns
+    /// the half that asks a provider for the key, which runs without the account and for as
+    /// long as the user takes. Hand what that returns to
+    /// [`VaultQuickUnlocking::finish_quick_unlock`]. Without the network, as
+    /// [`VaultAccount::unlock`].
+    fn start_quick_unlock(
+        &mut self,
+        limits: &QuickUnlockLimits,
+    ) -> Result<QuickUnlockPrompt, QuickUnlockFailure>;
+
+    /// Applies what the prompt of [`VaultQuickUnlocking::start_quick_unlock`] brought back and
+    /// unlocks, with the warnings of [`VaultAccount::unlock`]. A result for an account that
+    /// changed since the start is [`QuickUnlockFailure::Superseded`], with nothing applied.
+    fn finish_quick_unlock(
+        &mut self,
+        answer: QuickUnlockHandoff,
+    ) -> Result<Vec<VaultWarning>, QuickUnlockFailure>;
+
+    /// Starts turning quick unlock on, or replacing the envelope: returns the half that
+    /// proves the password and asks a provider for a new credential, which runs without the
+    /// account. Works locked or unlocked. Hand what that returns to
+    /// [`VaultQuickUnlocking::finish_enable_quick_unlock`].
+    fn start_enable_quick_unlock(&mut self) -> Result<QuickUnlockEnrolment, QuickUnlockFailure>;
+
+    /// Stores what the enrolment of [`VaultQuickUnlocking::start_enable_quick_unlock`] made. An
+    /// account that changed since the start is [`QuickUnlockFailure::Superseded`], with
+    /// nothing stored.
+    fn finish_enable_quick_unlock(
+        &mut self,
+        enrolled: QuickUnlockHandoff,
+    ) -> Result<(), QuickUnlockFailure>;
+
+    /// Turns quick unlock off: deletes the envelope and the credential of `provider`. A
+    /// quick unlock or enrolment started before is discarded when it comes back.
+    fn disable_quick_unlock(
+        &mut self,
+        provider: &dyn QuickUnlockKeyProvider,
+    ) -> Result<(), VaultError>;
+
+    /// What the account holds for quick unlock, judged by `limits` now.
+    fn quick_unlock_status(
+        &self,
+        limits: &QuickUnlockLimits,
+    ) -> Result<QuickUnlockStatus, VaultError>;
+
+    /// What names the account's system credential: stable for one account on one server,
+    /// absent while logged out.
+    fn quick_unlock_credential_id(&self) -> Option<String>;
+}
+
+/// Which capabilities a vault's source has, asked once when the service takes it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VaultCapabilities {
+    /// It logs in to a server and out of it: [`VaultLogin`].
+    pub login: bool,
+    /// It brings a newer copy from elsewhere: [`VaultSync`].
+    pub sync: bool,
+    /// It changes items: [`VaultWriting`].
+    pub write: bool,
+    /// It unlocks with a system credential: [`VaultQuickUnlocking`].
+    pub quick_unlock: bool,
+}
+
+impl VaultCapabilities {
+    /// What `account` hands out.
+    fn of(account: &mut dyn VaultAccount) -> Self {
+        Self {
+            login: account.login_capability().is_some(),
+            sync: account.sync_capability().is_some(),
+            write: account.write_capability().is_some(),
+            quick_unlock: account.quick_unlock_capability().is_some(),
+        }
+    }
 }
 
 /// The warnings that hold for the account, out of what its logins, unlocks and syncs
@@ -1103,6 +1194,8 @@ pub struct VaultService {
     /// Whether the master password opened or proved the account since the agent started:
     /// `quick_unlock_after_restart = false` offers quick unlock only once it did.
     password_since_start: std::sync::atomic::AtomicBool,
+    /// What the account's source can do besides being unlocked and read.
+    capabilities: VaultCapabilities,
 }
 
 impl fmt::Debug for VaultService {
@@ -1127,12 +1220,13 @@ impl VaultService {
     /// meets the Windows Hello key of the real one.
     #[must_use]
     pub fn in_credential_namespace(
-        account: Box<dyn VaultAccount>,
+        mut account: Box<dyn VaultAccount>,
         changed: mpsc::Sender<VaultChange>,
         namespace: &str,
     ) -> Arc<Self> {
+        let capabilities = VaultCapabilities::of(account.as_mut());
         // A store that failed at open is the first thing a sync would run into.
-        let sync_problem = account.token_store_problem();
+        let sync_problem = account.login_capability().and_then(|login| login.token_store_problem());
         Arc::new(Self {
             credential_namespace: namespace.to_owned(),
             account: Mutex::new(account),
@@ -1147,7 +1241,15 @@ impl VaultService {
             trashed: Mutex::new(std::collections::BTreeSet::new()),
             certificates: Mutex::new(BTreeMap::new()),
             password_since_start: std::sync::atomic::AtomicBool::new(false),
+            capabilities,
         })
+    }
+
+    /// What the vault's source can do besides being unlocked and read: what the clients
+    /// offer, and what a request for the rest is refused with.
+    #[must_use]
+    pub const fn capabilities(&self) -> VaultCapabilities {
+        self.capabilities
     }
 
     fn trashed(&self) -> MutexGuard<'_, std::collections::BTreeSet<String>> {
@@ -1196,7 +1298,7 @@ impl VaultService {
     /// When the offline copy last came from the server, in Unix seconds.
     #[must_use]
     pub fn last_sync(&self) -> Option<u64> {
-        self.account().last_sync()
+        self.account().sync_capability().and_then(|sync| sync.last_sync())
     }
 
     /// Brings the vault from the server. The account is held only to start and to finish:
@@ -1233,11 +1335,11 @@ impl VaultService {
             if !state.is_unlocked() {
                 return Err(SyncError::Superseded(not_unlocked_for_sync(&state)));
             }
-            account.start_sync()?
+            syncing(account.as_mut())?.start_sync()?
         };
         let fetched = fetch();
         let mut account = self.account();
-        let reported = account.finish_sync(fetched)?;
+        let reported = syncing(account.as_mut())?.finish_sync(fetched)?;
         // Kept under the account, as `lock` clears the change notice: a lock coming in
         // between would otherwise be undone by this sync's report.
         self.kept_warnings().take(reported);
@@ -1257,6 +1359,8 @@ impl VaultService {
         let _turn = self.sync_turn.lock().unwrap_or_else(PoisonError::into_inner);
         let send = {
             let mut account = self.account();
+            // Before the state: a source that never writes says so locked or unlocked.
+            writing(account.as_mut())?;
             let state = account.state();
             if !state.is_unlocked() {
                 return Err(WriteError::NotUnlocked(not_unlocked_for_write(&state)));
@@ -1282,29 +1386,30 @@ impl VaultService {
                      restored or a sync removed it since the write was asked for"
                 )));
             }
+            let writer = writing(account.as_mut())?;
             match plan {
-                PlannedWrite::Create(item) => account.start_write(item.create())?,
+                PlannedWrite::Create(item) => writer.start_write(item.create())?,
                 PlannedWrite::CreateSshKey(item) => {
-                    account.start_write(VaultWrite::CreateSshKey(item))?
+                    writer.start_write(VaultWrite::CreateSshKey(item))?
                 }
                 PlannedWrite::Edit { id, change } => {
-                    let current = account.editable_item(id).map_err(|error| match error {
+                    let current = writer.editable_item(id).map_err(|error| match error {
                         VaultError::WrongPassword => WriteError::Unavailable(error.to_string()),
                         VaultError::Unavailable(reason) => WriteError::Refused(reason),
                     })?;
                     // Wiped when dropped, at the end of this block: the encrypted request
                     // is all the network half takes.
                     let edited = change(current)?;
-                    account.start_write(edited.update(id))?
+                    writer.start_write(edited.update(id))?
                 }
-                PlannedWrite::Trash { id } => account.start_write(VaultWrite::Trash { id })?,
-                PlannedWrite::Restore { id } => account.start_write(VaultWrite::Restore { id })?,
+                PlannedWrite::Trash { id } => writer.start_write(VaultWrite::Trash { id })?,
+                PlannedWrite::Restore { id } => writer.start_write(VaultWrite::Restore { id })?,
             }
         };
         let sent = send();
         let done = {
             let mut account = self.account();
-            let done = account.finish_write(sent);
+            let done = writing(account.as_mut()).and_then(|writer| writer.finish_write(sent));
             // Kept under the account, as in `sync_once`.
             if let Ok(WriteDone { synced: Ok(reported), .. }) = &done {
                 self.kept_warnings().take(reported.clone());
@@ -1401,8 +1506,8 @@ impl VaultService {
         Ok(())
     }
 
-    /// Unlocks a locked vault with quick unlock, as [`VaultAccount::start_quick_unlock`]
-    /// and [`VaultAccount::finish_quick_unlock`], and announces the unlock.
+    /// Unlocks a locked vault with quick unlock, as [`VaultQuickUnlocking::start_quick_unlock`]
+    /// and [`VaultQuickUnlocking::finish_quick_unlock`], and announces the unlock.
     ///
     /// The account is held only to start and to finish: the system prompt can stay open
     /// as long as the user likes while the state, the key list and `lock` go on. One quick
@@ -1461,14 +1566,14 @@ impl VaultService {
         if account.state().is_unlocked() {
             return Ok(None);
         }
-        let prompt = account.start_quick_unlock(limits)?;
+        let prompt = quick_unlocking(account.as_mut())?.start_quick_unlock(limits)?;
         let lock_requests = self.lock_requests().count;
         drop(account);
         Ok(Some(PendingQuickUnlock { service: self, _turn: turn, prompt, lock_requests }))
     }
 
-    /// Turns quick unlock on, as [`VaultAccount::start_enable_quick_unlock`] and
-    /// [`VaultAccount::finish_enable_quick_unlock`]. The account is held only to start and
+    /// Turns quick unlock on, as [`VaultQuickUnlocking::start_enable_quick_unlock`] and
+    /// [`VaultQuickUnlocking::finish_enable_quick_unlock`]. The account is held only to start and
     /// to finish: the key derivation and the system prompt run without it, and a lock,
     /// logout or unlock in between discards the result ([`QuickUnlockFailure::Superseded`]).
     pub fn enable_quick_unlock(
@@ -1486,7 +1591,7 @@ impl VaultService {
         &self,
     ) -> Result<PendingQuickUnlockEnrolment<'_>, QuickUnlockFailure> {
         let turn = self.quick_turn.lock().unwrap_or_else(PoisonError::into_inner);
-        let enrolment = self.account().start_enable_quick_unlock()?;
+        let enrolment = quick_unlocking(self.account().as_mut())?.start_enable_quick_unlock()?;
         Ok(PendingQuickUnlockEnrolment { service: self, _turn: turn, enrolment })
     }
 
@@ -1495,7 +1600,8 @@ impl VaultService {
     #[must_use]
     pub fn quick_unlock_credential(&self) -> Option<String> {
         self.account()
-            .quick_unlock_credential_id()
+            .quick_unlock_capability()
+            .and_then(|quick_unlock| quick_unlock.quick_unlock_credential_id())
             .map(|id| chaveiro_core::quick_unlock::credential_name(&self.credential_namespace, &id))
     }
 
@@ -1510,20 +1616,27 @@ impl VaultService {
         self.password_since_start.store(true, std::sync::atomic::Ordering::Relaxed);
     }
 
-    /// Turns quick unlock off, as [`VaultAccount::disable_quick_unlock`].
+    /// Turns quick unlock off, as [`VaultQuickUnlocking::disable_quick_unlock`].
     pub fn disable_quick_unlock(
         &self,
         provider: &dyn QuickUnlockKeyProvider,
     ) -> Result<(), VaultError> {
-        self.account().disable_quick_unlock(provider)
+        // Nothing to turn off where there is no quick unlock.
+        match self.account().quick_unlock_capability() {
+            Some(quick_unlock) => quick_unlock.disable_quick_unlock(provider),
+            None => Ok(()),
+        }
     }
 
-    /// What the account holds for quick unlock, as [`VaultAccount::quick_unlock_status`].
+    /// What the account holds for quick unlock, as [`VaultQuickUnlocking::quick_unlock_status`].
     pub fn quick_unlock_status(
         &self,
         limits: &QuickUnlockLimits,
     ) -> Result<QuickUnlockStatus, VaultError> {
-        self.account().quick_unlock_status(limits)
+        match self.account().quick_unlock_capability() {
+            Some(quick_unlock) => quick_unlock.quick_unlock_status(limits),
+            None => Ok(QuickUnlockStatus::NotEnrolled),
+        }
     }
 
     /// Locks the vault for `reason` (the audit log's word for the cause). Returns whether
@@ -1572,7 +1685,7 @@ impl VaultService {
         self.lock_requests().applied_by_login.take()
     }
 
-    /// Logs in, as [`VaultAccount::start_login`] and [`VaultAccount::finish_login`]. The
+    /// Logs in, as [`VaultLogin::start_login`] and [`VaultLogin::finish_login`]. The
     /// account is held only to start and to finish: the key list, the status and
     /// signatures go on while the server answers and the master key is derived. One
     /// login runs at a time; another waits for it.
@@ -1585,8 +1698,9 @@ impl VaultService {
     ) -> Result<(), LoginError> {
         let _turn = self.login_turn();
         let (step, lock_requests) = {
-            let account = self.account();
-            let step = account.start_login(email, password, code, accept_kdf_change);
+            let mut account = self.account();
+            let step = logging_in(account.as_mut())
+                .and_then(|login| login.start_login(email, password, code, accept_kdf_change));
             (step, self.lock_requests().count)
         };
         self.logged_in(step.map(|step| step()), lock_requests)
@@ -1603,7 +1717,7 @@ impl VaultService {
         let mut locked_since = false;
         let result = fetched.and_then(|fetched| {
             let mut account = self.account();
-            let reported = account.finish_login(fetched)?;
+            let reported = logging_in(account.as_mut())?.finish_login(fetched)?;
             // Another account, or the same one anew: nothing kept from before applies.
             let mut kept = KeptWarnings::default();
             kept.take(reported);
@@ -1641,7 +1755,7 @@ impl VaultService {
         result
     }
 
-    /// Asks the server to email a login code, as [`VaultAccount::start_login_email`],
+    /// Asks the server to email a login code, as [`VaultLogin::start_login_email`],
     /// without holding the account while the server answers. It waits for a login under
     /// way, whose KDF the hash it sends must be checked against.
     pub fn send_login_email(
@@ -1651,20 +1765,24 @@ impl VaultService {
         accept_kdf_change: bool,
     ) -> Result<(), LoginError> {
         let _turn = self.login_turn();
-        let send = self.account().start_login_email(email, password, accept_kdf_change)?;
+        let send = logging_in(self.account().as_mut())?.start_login_email(
+            email,
+            password,
+            accept_kdf_change,
+        )?;
         send()
     }
 
-    /// Sends an API key, as [`VaultAccount::start_api_key_login`], without holding the
+    /// Sends an API key, as [`VaultLogin::start_api_key_login`], without holding the
     /// account while the server answers.
     pub fn start_api_key_login(&self, key: ApiKey) -> Result<PendingApiKeyLogin, LoginError> {
         let _turn = self.login_turn();
-        let start = self.account().start_api_key_login(key)?;
+        let start = logging_in(self.account().as_mut())?.start_api_key_login(key)?;
         start()
     }
 
     /// Finishes an API key login: unlocks what `pending` downloaded with the master
-    /// password without the account, then applies it as [`VaultAccount::finish_login`].
+    /// password without the account, then applies it as [`VaultLogin::finish_login`].
     /// After [`LoginError::WrongCredentials`], a wrong master password, `pending` can be
     /// finished again. A lock asked for while the key is derived wins, as for
     /// [`VaultService::login`].
@@ -1682,15 +1800,17 @@ impl VaultService {
         self.logged_in(Ok(pending.unlock(password, accept_kdf_change)), lock_requests)
     }
 
-    /// How the account logged in, as [`VaultAccount::login_method`].
+    /// How the account logged in, as [`VaultLogin::login_method`].
     #[must_use]
     pub fn login_method(&self) -> Option<LoginMethod> {
-        self.account().login_method()
+        self.account().login_capability().and_then(|login| login.login_method())
     }
 
-    /// Removes the account from this device, as [`VaultAccount::logout`].
+    /// Removes the account from this device, as [`VaultLogin::logout`].
     pub fn logout(&self) -> Result<(), VaultError> {
-        let result = self.account().logout();
+        let result = logging_in(self.account().as_mut())
+            .map_err(|error| VaultError::Unavailable(error.to_string()))
+            .and_then(|login| login.logout());
         self.certificates.lock().unwrap_or_else(PoisonError::into_inner).clear();
         self.set_sync_problem(None);
         *self.kept_warnings() = KeptWarnings::default();
@@ -1718,14 +1838,16 @@ impl VaultService {
     }
 
     /// The content of item `item_id` as an edit starts from it, as
-    /// [`VaultAccount::editable_item`]: read before the user is asked, so an edit it would
+    /// [`VaultWriting::editable_item`]: read before the user is asked, so an edit it would
     /// refuse is refused first, and so the dialog can show what an edit leaves as it is.
     /// Wiped when dropped.
     ///
     /// # Errors
     /// Why it does not read back.
     pub fn editable_item(&self, item_id: &str) -> Result<EditableItem, VaultError> {
-        self.account().editable_item(item_id)
+        writing(self.account().as_mut())
+            .map_err(|error| VaultError::Unavailable(error.to_string()))?
+            .editable_item(item_id)
     }
 
     /// One secret of item `item_id`, as [`VaultAccount::reveal`]; an empty value counts
@@ -2203,7 +2325,7 @@ pub(crate) mod tests {
         }
     }
 
-    /// What [`FakeVaultAccount::start_api_key_login`] hands over: the account the key
+    /// What [`FakeVaultLogin::start_api_key_login`] hands over: the account the key
     /// belongs to and what the server knows of it.
     struct FakePendingLogin {
         email: String,
@@ -2944,129 +3066,6 @@ pub(crate) mod tests {
             if password == MASTER_PASSWORD { Ok(()) } else { Err(VaultError::WrongPassword) }
         }
 
-        fn start_quick_unlock(
-            &mut self,
-            _limits: &QuickUnlockLimits,
-        ) -> Result<QuickUnlockPrompt, QuickUnlockFailure> {
-            if !self.logged_in || self.unlocked {
-                return Err(QuickUnlockFailure::Unavailable(
-                    "(quick unlock): expected a locked vault | received: not locked".into(),
-                ));
-            }
-            if !self.quick_unlock_enrolled {
-                return Err(QuickUnlockFailure::NotEnrolled);
-            }
-            if let Some(max_age_seconds) = self.quick_unlock_expired.take() {
-                self.quick_unlock_enrolled = false;
-                return Err(QuickUnlockFailure::Expired { max_age_seconds });
-            }
-            let generation = self.generation;
-            Ok(QuickUnlockPrompt {
-                challenge: FAKE_CHALLENGE,
-                derive: Box::new(move |provider, context| {
-                    let derived = provider.derive(&FAKE_CHALLENGE, context);
-                    QuickUnlockHandoff::new(FakePrompted { generation, derived: derived.map(drop) })
-                }),
-            })
-        }
-
-        fn finish_quick_unlock(
-            &mut self,
-            answer: QuickUnlockHandoff,
-        ) -> Result<Vec<VaultWarning>, QuickUnlockFailure> {
-            let FakePrompted { generation, derived } =
-                answer.into_inner().expect("the fake's own prompt");
-            if generation != self.generation {
-                return Err(QuickUnlockFailure::Superseded(
-                    "(quick unlock result): expected the account unchanged since the prompt \
-                     | received: changed; nothing applied"
-                        .into(),
-                ));
-            }
-            match derived {
-                Ok(()) => {}
-                Err(ProviderError::Cancelled) => {
-                    return Err(QuickUnlockFailure::Cancelled);
-                }
-                Err(ProviderError::CredentialGone { reason }) => {
-                    self.quick_unlock_enrolled = false;
-                    return Err(QuickUnlockFailure::Invalidated(reason));
-                }
-                Err(other) => return Err(QuickUnlockFailure::Unavailable(other.to_string())),
-            }
-            self.unlocked = true;
-            self.generation += 1;
-            Ok(self.warnings(false))
-        }
-
-        fn start_enable_quick_unlock(
-            &mut self,
-        ) -> Result<QuickUnlockEnrolment, QuickUnlockFailure> {
-            if !self.logged_in {
-                return Err(QuickUnlockFailure::Unavailable(
-                    "(enable quick unlock): expected a locked or unlocked vault | received: \
-                     logged out"
-                        .into(),
-                ));
-            }
-            let generation = self.generation;
-            Ok(QuickUnlockEnrolment {
-                challenge: FAKE_CHALLENGE,
-                enrol: Box::new(move |password, provider, context| {
-                    if password != MASTER_PASSWORD {
-                        return Err(QuickUnlockFailure::WrongPassword);
-                    }
-                    provider
-                        .enrol(&FAKE_CHALLENGE, context)
-                        .map_err(|error| QuickUnlockFailure::Unavailable(error.to_string()))?;
-                    Ok(QuickUnlockHandoff::new(FakeEnrolment { generation }))
-                }),
-            })
-        }
-
-        fn finish_enable_quick_unlock(
-            &mut self,
-            enrolled: QuickUnlockHandoff,
-        ) -> Result<(), QuickUnlockFailure> {
-            let FakeEnrolment { generation } =
-                enrolled.into_inner().expect("the fake's own enrolment");
-            if generation != self.generation {
-                return Err(QuickUnlockFailure::Superseded(
-                    "(enable quick unlock result): expected the account unchanged since the \
-                     prompt | received: changed; nothing stored"
-                        .into(),
-                ));
-            }
-            self.quick_unlock_enrolled = true;
-            Ok(())
-        }
-
-        fn disable_quick_unlock(
-            &mut self,
-            provider: &dyn QuickUnlockKeyProvider,
-        ) -> Result<(), VaultError> {
-            self.quick_unlock_enrolled = false;
-            // As the real account does: what a prompt brings back after this is stale.
-            self.generation += 1;
-            provider.forget();
-            Ok(())
-        }
-
-        fn quick_unlock_status(
-            &self,
-            _limits: &QuickUnlockLimits,
-        ) -> Result<QuickUnlockStatus, VaultError> {
-            Ok(if self.quick_unlock_enrolled {
-                QuickUnlockStatus::Enrolled { created_at: 0, unlocks: 0, password_proved_at: 0 }
-            } else {
-                QuickUnlockStatus::NotEnrolled
-            })
-        }
-
-        fn quick_unlock_credential_id(&self) -> Option<String> {
-            self.logged_in.then(|| FAKE_CREDENTIAL_ID.to_owned())
-        }
-
         fn lock(&mut self) {
             self.unlocked = false;
             self.generation += 1;
@@ -3156,6 +3155,24 @@ pub(crate) mod tests {
             }))
         }
 
+        fn login_capability(&mut self) -> Option<&mut dyn VaultLogin> {
+            Some(self)
+        }
+
+        fn sync_capability(&mut self) -> Option<&mut dyn VaultSync> {
+            Some(self)
+        }
+
+        fn write_capability(&mut self) -> Option<&mut dyn VaultWriting> {
+            Some(self)
+        }
+
+        fn quick_unlock_capability(&mut self) -> Option<&mut dyn VaultQuickUnlocking> {
+            Some(self)
+        }
+    }
+
+    impl VaultLogin for FakeVaultAccount {
         fn start_login(
             &self,
             email: &str,
@@ -3245,7 +3262,9 @@ pub(crate) mod tests {
             self.logouts += 1;
             Ok(())
         }
+    }
 
+    impl VaultSync for FakeVaultAccount {
         fn last_sync(&self) -> Option<u64> {
             // The year 2100, later than any test run: the daemon then reports a copy zero
             // seconds old, whenever the test runs. Each sync the server answered moves
@@ -3299,7 +3318,9 @@ pub(crate) mod tests {
                 }
             }
         }
+    }
 
+    impl VaultWriting for FakeVaultAccount {
         fn editable_item(&self, item_id: &str) -> Result<EditableItem, VaultError> {
             if !self.unlocked {
                 return Err(Self::locked_error());
@@ -3521,6 +3542,131 @@ pub(crate) mod tests {
             }
             let synced = self.finish_sync(FetchedVault::new(fetched));
             Ok(WriteDone { item_id, synced })
+        }
+    }
+
+    impl VaultQuickUnlocking for FakeVaultAccount {
+        fn start_quick_unlock(
+            &mut self,
+            _limits: &QuickUnlockLimits,
+        ) -> Result<QuickUnlockPrompt, QuickUnlockFailure> {
+            if !self.logged_in || self.unlocked {
+                return Err(QuickUnlockFailure::Unavailable(
+                    "(quick unlock): expected a locked vault | received: not locked".into(),
+                ));
+            }
+            if !self.quick_unlock_enrolled {
+                return Err(QuickUnlockFailure::NotEnrolled);
+            }
+            if let Some(max_age_seconds) = self.quick_unlock_expired.take() {
+                self.quick_unlock_enrolled = false;
+                return Err(QuickUnlockFailure::Expired { max_age_seconds });
+            }
+            let generation = self.generation;
+            Ok(QuickUnlockPrompt {
+                challenge: FAKE_CHALLENGE,
+                derive: Box::new(move |provider, context| {
+                    let derived = provider.derive(&FAKE_CHALLENGE, context);
+                    QuickUnlockHandoff::new(FakePrompted { generation, derived: derived.map(drop) })
+                }),
+            })
+        }
+
+        fn finish_quick_unlock(
+            &mut self,
+            answer: QuickUnlockHandoff,
+        ) -> Result<Vec<VaultWarning>, QuickUnlockFailure> {
+            let FakePrompted { generation, derived } =
+                answer.into_inner().expect("the fake's own prompt");
+            if generation != self.generation {
+                return Err(QuickUnlockFailure::Superseded(
+                    "(quick unlock result): expected the account unchanged since the prompt \
+                     | received: changed; nothing applied"
+                        .into(),
+                ));
+            }
+            match derived {
+                Ok(()) => {}
+                Err(ProviderError::Cancelled) => {
+                    return Err(QuickUnlockFailure::Cancelled);
+                }
+                Err(ProviderError::CredentialGone { reason }) => {
+                    self.quick_unlock_enrolled = false;
+                    return Err(QuickUnlockFailure::Invalidated(reason));
+                }
+                Err(other) => return Err(QuickUnlockFailure::Unavailable(other.to_string())),
+            }
+            self.unlocked = true;
+            self.generation += 1;
+            Ok(self.warnings(false))
+        }
+
+        fn start_enable_quick_unlock(
+            &mut self,
+        ) -> Result<QuickUnlockEnrolment, QuickUnlockFailure> {
+            if !self.logged_in {
+                return Err(QuickUnlockFailure::Unavailable(
+                    "(enable quick unlock): expected a locked or unlocked vault | received: \
+                     logged out"
+                        .into(),
+                ));
+            }
+            let generation = self.generation;
+            Ok(QuickUnlockEnrolment {
+                challenge: FAKE_CHALLENGE,
+                enrol: Box::new(move |password, provider, context| {
+                    if password != MASTER_PASSWORD {
+                        return Err(QuickUnlockFailure::WrongPassword);
+                    }
+                    provider
+                        .enrol(&FAKE_CHALLENGE, context)
+                        .map_err(|error| QuickUnlockFailure::Unavailable(error.to_string()))?;
+                    Ok(QuickUnlockHandoff::new(FakeEnrolment { generation }))
+                }),
+            })
+        }
+
+        fn finish_enable_quick_unlock(
+            &mut self,
+            enrolled: QuickUnlockHandoff,
+        ) -> Result<(), QuickUnlockFailure> {
+            let FakeEnrolment { generation } =
+                enrolled.into_inner().expect("the fake's own enrolment");
+            if generation != self.generation {
+                return Err(QuickUnlockFailure::Superseded(
+                    "(enable quick unlock result): expected the account unchanged since the \
+                     prompt | received: changed; nothing stored"
+                        .into(),
+                ));
+            }
+            self.quick_unlock_enrolled = true;
+            Ok(())
+        }
+
+        fn disable_quick_unlock(
+            &mut self,
+            provider: &dyn QuickUnlockKeyProvider,
+        ) -> Result<(), VaultError> {
+            self.quick_unlock_enrolled = false;
+            // As the real account does: what a prompt brings back after this is stale.
+            self.generation += 1;
+            provider.forget();
+            Ok(())
+        }
+
+        fn quick_unlock_status(
+            &self,
+            _limits: &QuickUnlockLimits,
+        ) -> Result<QuickUnlockStatus, VaultError> {
+            Ok(if self.quick_unlock_enrolled {
+                QuickUnlockStatus::Enrolled { created_at: 0, unlocks: 0, password_proved_at: 0 }
+            } else {
+                QuickUnlockStatus::NotEnrolled
+            })
+        }
+
+        fn quick_unlock_credential_id(&self) -> Option<String> {
+            self.logged_in.then(|| FAKE_CREDENTIAL_ID.to_owned())
         }
     }
 
@@ -3878,12 +4024,17 @@ pub(crate) mod tests {
         service.prove_password(MASTER_PASSWORD).unwrap();
         // The enrolment's prompt is the provider's `enrol`, which the gate does not hold;
         // the account's own start and finish are what the lock lands between.
-        let enrol = service.account().start_enable_quick_unlock().unwrap();
+        let enrol = quick_unlocking(service.account().as_mut())
+            .unwrap()
+            .start_enable_quick_unlock()
+            .unwrap();
         // The account is free while the enrolment runs.
         assert!(service.state().is_unlocked());
         let enrolled = (enrol.enrol)(MASTER_PASSWORD, &*provider, &quick_context()).unwrap();
         service.lock("test");
-        let finished = service.account().finish_enable_quick_unlock(enrolled);
+        let finished = quick_unlocking(service.account().as_mut())
+            .unwrap()
+            .finish_enable_quick_unlock(enrolled);
         assert!(matches!(finished, Err(QuickUnlockFailure::Superseded(_))), "{finished:?}");
         assert_eq!(
             service.quick_unlock_status(&QuickUnlockLimits::default()),
@@ -3930,30 +4081,39 @@ pub(crate) mod tests {
             fn state(&self) -> VaultState {
                 self.0.state()
             }
+
             fn ssh_keys(&self) -> Vec<VaultSshKey> {
                 self.0.ssh_keys()
             }
+
             fn unlock(&mut self, password: &str) -> Result<Vec<VaultWarning>, VaultError> {
                 self.0.unlock(password)
             }
+
             fn verify_password(&self, password: &str) -> Result<(), VaultError> {
                 self.0.verify_password(password)
             }
+
             fn lock(&mut self) {
                 self.0.lock();
             }
+
             fn ssh_private_key(&self, item_id: &str) -> Result<SecretBytes, VaultError> {
                 self.0.ssh_private_key(item_id)
             }
+
             fn items(&self) -> Result<Vec<VaultItem>, VaultError> {
                 self.0.items()
             }
+
             fn trashed_items(&self) -> Result<Vec<VaultItem>, VaultError> {
                 self.0.trashed_items()
             }
+
             fn trashed_ssh_key(&self, item_id: &str) -> Result<Option<VaultSshKey>, VaultError> {
                 self.0.trashed_ssh_key(item_id)
             }
+
             fn reveal(
                 &self,
                 item_id: &str,
@@ -3962,6 +4122,21 @@ pub(crate) mod tests {
             ) -> Result<Option<RevealedSecret>, VaultError> {
                 self.0.reveal(item_id, field, unix_seconds)
             }
+
+            fn login_capability(&mut self) -> Option<&mut dyn VaultLogin> {
+                Some(self)
+            }
+
+            fn sync_capability(&mut self) -> Option<&mut dyn VaultSync> {
+                Some(self)
+            }
+
+            fn write_capability(&mut self) -> Option<&mut dyn VaultWriting> {
+                Some(self)
+            }
+        }
+
+        impl VaultLogin for Plain {
             fn start_login(
                 &self,
                 email: &str,
@@ -3971,12 +4146,14 @@ pub(crate) mod tests {
             ) -> Result<LoginStep<FetchedLogin>, LoginError> {
                 self.0.start_login(email, password, code, accept_kdf_change)
             }
+
             fn finish_login(
                 &mut self,
                 fetched: FetchedLogin,
             ) -> Result<Vec<VaultWarning>, LoginError> {
                 self.0.finish_login(fetched)
             }
+
             fn start_login_email(
                 &self,
                 email: &str,
@@ -3985,39 +4162,53 @@ pub(crate) mod tests {
             ) -> Result<LoginStep<Result<(), LoginError>>, LoginError> {
                 self.0.start_login_email(email, password, accept_kdf_change)
             }
+
             fn start_api_key_login(
                 &self,
                 key: ApiKey,
             ) -> Result<LoginStep<Result<PendingApiKeyLogin, LoginError>>, LoginError> {
                 self.0.start_api_key_login(key)
             }
+
             fn login_method(&self) -> Option<LoginMethod> {
                 self.0.login_method()
             }
+
             fn token_store_problem(&self) -> Option<String> {
                 self.0.token_store_problem()
             }
+
             fn logout(&mut self) -> Result<(), VaultError> {
                 self.0.logout()
             }
+        }
+
+        impl VaultSync for Plain {
             fn last_sync(&self) -> Option<u64> {
                 self.0.last_sync()
             }
+
             fn start_sync(&mut self) -> Result<VaultFetch, SyncError> {
                 self.0.start_sync()
             }
+
             fn finish_sync(
                 &mut self,
                 fetched: FetchedVault,
             ) -> Result<Vec<VaultWarning>, SyncError> {
                 self.0.finish_sync(fetched)
             }
+        }
+
+        impl VaultWriting for Plain {
             fn editable_item(&self, item_id: &str) -> Result<EditableItem, VaultError> {
                 self.0.editable_item(item_id)
             }
+
             fn start_write(&mut self, write: VaultWrite<'_>) -> Result<WriteSend, WriteError> {
                 self.0.start_write(write)
             }
+
             fn finish_write(&mut self, sent: SentWrite) -> Result<WriteDone, WriteError> {
                 self.0.finish_write(sent)
             }

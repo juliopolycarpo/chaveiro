@@ -69,9 +69,11 @@ jobs:
       - run: cargo test --workspace --doc --locked
       # The step above skips these logins: they need the variable. Here `ssh` logs in to
       # an unprivileged sshd through the agent, once per key algorithm.
+      # `--workspace` with a filter, not `-p`: features resolve as for the step above, so
+      # nothing it built is compiled again. The macOS steps below do the same.
       - name: ssh logins through the agent against a local sshd
         if: runner.os == 'Linux'
-        run: cargo nextest run -p chaveiro-agent --test sshd --locked --profile ci
+        run: cargo nextest run --workspace --locked --profile ci -E 'binary_id(chaveiro-agent::sshd)'
         env:
           CHAVEIRO_TEST_SSHD: "1"
       # Loads uniquely labelled scratch agents from scratch plists into the runner's
@@ -79,7 +81,7 @@ jobs:
       # launchd about a gui domain with no session. It never touches ~/Library/LaunchAgents.
       - name: scratch LaunchAgents load into the real launchd
         if: runner.os == 'macOS'
-        run: cargo nextest run -p chaveiro-platform --locked --profile ci -E 'test(/^autostart::launch_agent::tests::a_real_launchd_/)' --no-capture
+        run: cargo nextest run --workspace --locked --profile ci -E 'binary_id(chaveiro-platform) & test(/^autostart::launch_agent::tests::a_real_launchd_/)' --no-capture
         env:
           CHAVEIRO_TEST_LAUNCHD: "1"
       # `pmset displaysleepnow` locks the runner's session for real, some of the time. When
@@ -88,7 +90,7 @@ jobs:
       # may stay locked, so this step comes last.
       - name: a real screen lock reaches the session monitor
         if: runner.os == 'macOS'
-        run: cargo nextest run -p chaveiro-session --locked --profile ci -E 'test(a_real_screen_lock_delivers_locked)' --no-capture
+        run: cargo nextest run --workspace --locked --profile ci -E 'binary_id(chaveiro-session) & test(a_real_screen_lock_delivers_locked)' --no-capture
         env:
           CHAVEIRO_TEST_SCREEN_LOCK: "1"
 

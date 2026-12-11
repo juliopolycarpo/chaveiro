@@ -1063,6 +1063,25 @@ pub fn deny_label(word: &str, remaining_seconds: u64) -> String {
 /// How long before the end the deny button starts counting down.
 pub const COUNTDOWN_SECONDS: u64 = 15;
 
+/// How long until the text of the button that refuses next changes, with `left` before the
+/// dialog closes by itself: until [`COUNTDOWN_SECONDS`] are left, then until the count drops a
+/// second. The count is `left` in seconds rounded up (what the window passes to
+/// [`deny_label`]), so it drops when `left` falls to the whole second below it, and its last
+/// step ends at the deadline.
+///
+/// The dialog wakes at these moments and at no others, so an hour-long dialog sits idle
+/// until its last quarter minute.
+#[must_use]
+pub fn label_changes_in(left: Duration) -> Duration {
+    let seconds = left.as_millis().div_ceil(1000);
+    if seconds > u128::from(COUNTDOWN_SECONDS) {
+        left.saturating_sub(Duration::from_secs(COUNTDOWN_SECONDS))
+    } else {
+        let next = u64::try_from(seconds.saturating_sub(1)).unwrap_or(0);
+        left.saturating_sub(Duration::from_secs(next))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use chaveiro_prompt_proto::{PROTOCOL_VERSION, RetentionChoices};
@@ -2702,5 +2721,60 @@ mod tests {
         assert_eq!(deny_label("Deny", 0), "Deny · 0 s");
         assert_eq!(deny_label("Cancel", 100), "Cancel");
         assert_eq!(deny_label("Cancel", 3), "Cancel · 3 s");
+    }
+
+    /// The label the window shows with `left` before the end: the seconds rounded up.
+    fn label_at(left: Duration) -> String {
+        let seconds = u64::try_from(left.as_millis().div_ceil(1000)).unwrap();
+        deny_label("Deny", seconds)
+    }
+
+    #[test]
+    fn the_label_changes_exactly_when_it_is_said_to() {
+        let millis = Duration::from_millis;
+        for (left, expected) in [
+            (millis(90_000), millis(75_000)),
+            (millis(15_001), millis(1)),
+            (millis(15_000), millis(1_000)),
+            (millis(14_250), millis(250)),
+            (millis(2_000), millis(1_000)),
+            (millis(1_001), millis(1)),
+            (millis(400), millis(400)),
+            (Duration::ZERO, Duration::ZERO),
+        ] {
+            let received = label_changes_in(left);
+            assert_eq!(
+                received, expected,
+                "(left {left:?}): expected the label to change in {expected:?} | received: {received:?}"
+            );
+        }
+    }
+
+    /// Walks the time left down in steps of 7 ms and checks the claim of `label_changes_in`
+    /// against the label itself: it holds for the whole wait and is another at its end.
+    #[test]
+    fn the_label_holds_until_the_wait_is_over_and_differs_after_it() {
+        let mut checked = 0;
+        for left_ms in (1..=40_000u64).step_by(7) {
+            let left = Duration::from_millis(left_ms);
+            let wait = label_changes_in(left);
+            let (now, then) = (label_at(left), label_at(left - wait));
+            assert_ne!(
+                now, then,
+                "(left {left:?}): expected the label to change after {wait:?} | received: {now:?} both times"
+            );
+            if wait > Duration::from_millis(1) {
+                let before_the_end = label_at(left - (wait - Duration::from_millis(1)));
+                assert_eq!(
+                    now, before_the_end,
+                    "(left {left:?}): expected the label to hold for the wait of {wait:?} | received: {before_the_end:?} 1 ms before its end instead of {now:?}"
+                );
+            }
+            checked += 1;
+        }
+        assert!(
+            checked > 5_000,
+            "(walk): expected thousands of times checked | received: {checked}"
+        );
     }
 }

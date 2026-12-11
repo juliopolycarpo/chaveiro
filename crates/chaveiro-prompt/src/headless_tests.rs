@@ -1361,6 +1361,132 @@ fn the_deny_button_counts_down_the_end_of_the_hold() {
     assert!(opened.window.window().is_visible(), "(request {name}, held): expected it shown");
 }
 
+/// The clock wakes a dialog with no Windows Hello for its countdown and its end only: not
+/// at all for the first minute of a long dialog, then once a second, and never after the
+/// time is up.
+#[test]
+fn the_clock_wakes_the_dialog_for_its_countdown_and_its_end_and_for_nothing_else() {
+    let display = HeadlessDisplay::install().unwrap_or_else(|error| panic!("{error}"));
+    let name = "git-signature-confirm.json";
+    let shown_at = hold_over();
+    let opened = open_dialog(&display, name, true, &FakeHello::new(), shown_at);
+    let timeout = opened.times_out_at.saturating_duration_since(shown_at);
+    let countdown = Duration::from_secs(view::COUNTDOWN_SECONDS);
+    let millis = Duration::from_millis;
+    let cases = [
+        (Duration::ZERO, Some(timeout - countdown)),
+        (millis(250), Some(timeout - countdown - millis(250))),
+        (timeout - countdown, Some(millis(1_000))),
+        (timeout - countdown + millis(400), Some(millis(600))),
+        (timeout - millis(1_500), Some(millis(500))),
+        (timeout - millis(1), Some(millis(1))),
+        (timeout, None),
+        (timeout + Duration::from_secs(60), None),
+    ];
+    for (after_shown, expected) in cases {
+        let woken = opened.dialog.wake_in(shown_at + after_shown);
+        assert_eq!(
+            woken, expected,
+            "(request {name}, {after_shown:?} into a {timeout:?} dialog): expected the next look at the clock in {expected:?} | received: {woken:?}"
+        );
+    }
+}
+
+/// While Windows Hello holds the time, nothing tells the dialog when the prompt leaves or
+/// the check returns, so the clock looks four times a second, and the countdown with it.
+#[test]
+fn the_clock_watches_windows_hello_four_times_a_second_while_it_holds_the_time() {
+    let display = HeadlessDisplay::install().unwrap_or_else(|error| panic!("{error}"));
+    let name = "vault-quick-unlock.json";
+    let (opened, _hello) = open_on_waiting_hello(&display, name);
+    for after_timeout in [Duration::ZERO, Duration::from_secs(30)] {
+        let now = opened.times_out_at + after_timeout;
+        let woken = opened.dialog.wake_in(now);
+        assert_eq!(
+            woken,
+            Some(HELLO_WATCH_EVERY),
+            "(request {name}, held, {after_timeout:?} past the timeout): expected a look in {HELLO_WATCH_EVERY:?} | received: {woken:?}"
+        );
+    }
+}
+
+/// A dialog whose clock was never started leaves the timer alone, and one whose clock
+/// runs sets it for `wake_in`, once, and again from what the timer does.
+#[test]
+fn the_clock_is_set_once_and_runs_down_to_the_end_of_the_dialog() {
+    let display = HeadlessDisplay::install().unwrap_or_else(|error| panic!("{error}"));
+    let name = "git-signature-confirm.json";
+    // A dialog 1.2 s long: in its countdown from the start, so it wakes once a second.
+    let shown_at = Instant::now();
+    let (window, prompt_view, request) =
+        open_armed_as(&display, name, view::dialog_height_limit(None), true)
+            .unwrap_or_else(|error| panic!("{error}"));
+    let (events, answers) = (QueuedEventLoop::default(), RecordedAnswers::default());
+    let dialog = Dialog::new(
+        &window,
+        &request,
+        &prompt_view,
+        Session::new(&request, Box::new(answers.clone()), true),
+        HelloSetup {
+            system: Arc::new(FakeHello::new()),
+            to_event_loop: events.handle(),
+            prompt_on_screen: FakePromptOnScreen::default().lookup(),
+            desktop: Arc::new(FakeDesktop::default()),
+        },
+        shown_at,
+        Deadline::new(shown_at, Duration::from_millis(1_200), Duration::ZERO),
+        true,
+    );
+    connect(&window, &dialog);
+    // The clock is a thread-local that holds the dialog; a test thread that is reused must
+    // not inherit it, whether the test passes or fails.
+    let _stop_the_clock = StopTheClock;
+    dialog.rearm_clock();
+    assert!(
+        !CLOCK.with(Timer::running),
+        "(clock not started): expected rearm_clock to leave the timer stopped | received: running"
+    );
+    dialog.start_clock();
+    assert!(
+        CLOCK.with(Timer::running),
+        "(clock started): expected the timer set | received: stopped"
+    );
+    // The timer runs the dialog down by itself: 1.2 s of its time, at most 1 s per step.
+    let started = Instant::now();
+    while CLOCK.with(Timer::running) && started.elapsed() < Duration::from_secs(5) {
+        slint::platform::update_timers_and_animations();
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert!(
+        !CLOCK.with(Timer::running),
+        "(1.2 s dialog, after {:?}): expected the clock stopped at the end of the time | received: running",
+        started.elapsed()
+    );
+    assert!(
+        started.elapsed() >= Duration::from_millis(1_150),
+        "(1.2 s dialog): expected the clock to run until its time of 1.2 s | received: {:?}",
+        started.elapsed()
+    );
+    assert!(
+        !window.window().is_visible(),
+        "(1.2 s dialog, time up): expected the window closed | received: still shown"
+    );
+    let answered = answers.responses().len();
+    assert_eq!(
+        answered, 0,
+        "(1.2 s dialog, time up): expected no answer, as the daemon reads the end as none | received: {answered}"
+    );
+}
+
+/// Stops the dialog's clock when dropped.
+struct StopTheClock;
+
+impl Drop for StopTheClock {
+    fn drop(&mut self) {
+        CLOCK.with(Timer::stop);
+    }
+}
+
 /// While Windows Hello is up, the timeout does not end the dialog. Once the user cancels
 /// Windows Hello without having refused, the password field is back, the time runs again,
 /// and deny ends the dialog.

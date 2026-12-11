@@ -75,9 +75,17 @@ use chaveiro_prompt::quick_unlock::HelloKey;
 
 const EXIT_USAGE: u8 = 2;
 
-/// How often the dialog looks at the clock: the countdown on the deny button, and the end
-/// of the time. Its whole seconds are shown at most this late.
-const CLOCK_TICK: Duration = Duration::from_millis(250);
+/// How often a dialog that waits for Windows Hello looks at the clock. Nothing tells it
+/// when the prompt leaves the screen or the check returns, and a hold that ends moves the
+/// deadline earlier, so it asks four times a second, and a deadline that moved is met at
+/// most this late. Otherwise the dialog wakes only for the moments in
+/// [`view::label_changes_in`].
+const HELLO_WATCH_EVERY: Duration = Duration::from_millis(250);
+
+thread_local! {
+    /// The dialog's clock, on the window's thread: see [`Dialog::rearm_clock`].
+    static CLOCK: Timer = Timer::default();
+}
 
 fn main() -> ExitCode {
     match arguments::parse(std::env::args_os().skip(1)) {
@@ -185,11 +193,7 @@ fn ask(request_file: Option<&Path>) -> Result<(), String> {
     // Shows the time left on the deny button and ends the dialog once it is up. The daemon
     // gives up at the same moment; closing here saves it from killing a window nobody can
     // answer any more. While Windows Hello is up the time waits: see `deadline`.
-    let clock = Timer::default();
-    clock.start(TimerMode::Repeated, CLOCK_TICK, {
-        let dialog = Arc::clone(&dialog);
-        move || dialog.tick(Instant::now())
-    });
+    dialog.start_clock();
     dialog.tick(Instant::now());
 
     // Approving input is held back for a moment after the window appears, and keys again
@@ -476,6 +480,9 @@ struct Dialog {
     hello: Option<HelloRun>,
     /// The window as a banner while Windows Hello is up; see [`banner_window`].
     banner: Banner,
+    /// The clock runs: [`Dialog::start_clock`] was called. The tests that drive the dialog
+    /// with a clock of their own never start it.
+    clock_started: std::sync::atomic::AtomicBool,
 }
 
 /// Work for the window's event loop, handed over from another thread.
@@ -581,6 +588,7 @@ impl Dialog {
                 checks: Mutex::new(Checks::new()),
             }),
             banner: Banner::new(desktop),
+            clock_started: std::sync::atomic::AtomicBool::new(false),
         })
     }
 
@@ -700,6 +708,8 @@ impl Dialog {
         };
         window.set_hello_cancel_stressed(false);
         self.show_time_left(left);
+        // The clock was set for a deadline that stood still; now it watches Windows Hello.
+        self.rearm_clock();
         // Windows Hello's prompt says nothing about who asked or why: the dialog turns into
         // a banner that does, until the check returns.
         self.show_banner(window, hello);
@@ -784,6 +794,7 @@ impl Dialog {
         let mut had_keyboard = None;
         if !pending {
             self.deadline().release(Instant::now());
+            self.rearm_clock();
             let left = self.window.upgrade().and_then(|window| self.banner.leave(&window));
             had_keyboard = left.map(|left| left.had_keyboard);
             if left.is_some_and(|left| left.was_strip) {
@@ -888,6 +899,46 @@ impl Dialog {
         } else {
             self.show_time_left(left);
         }
+    }
+
+    /// How long until the dialog next has something to look at, from `now`; `None` once its
+    /// time is up and nothing holds it, as it ends at its next tick.
+    ///
+    /// Deadlines come from timestamps, not from counting ticks, so the dialog ends at its
+    /// time whatever the timer does in between. The countdown on the deny button shows only
+    /// in the last [`view::COUNTDOWN_SECONDS`], so before that the one wake is for the
+    /// moment it starts; after it the wakes are those of its whole seconds. While Windows
+    /// Hello is up the time is not known ahead, and the clock looks every
+    /// [`HELLO_WATCH_EVERY`].
+    fn wake_in(&self, now: Instant) -> Option<Duration> {
+        let deadline = self.deadline();
+        if deadline.is_held() {
+            return Some(HELLO_WATCH_EVERY);
+        }
+        (!deadline.is_over(now)).then(|| view::label_changes_in(deadline.left(now)))
+    }
+
+    /// Starts the clock: the deny button's countdown and the end of the time. The window's
+    /// thread calls it once.
+    fn start_clock(self: &Arc<Self>) {
+        self.clock_started.store(true, std::sync::atomic::Ordering::Relaxed);
+        self.rearm_clock();
+    }
+
+    /// Sets the clock for the next moment the dialog has something to look at, replacing
+    /// whatever it was set for. Does nothing before [`Dialog::start_clock`].
+    fn rearm_clock(self: &Arc<Self>) {
+        if !self.clock_started.load(std::sync::atomic::Ordering::Relaxed) {
+            return;
+        }
+        let Some(wait) = self.wake_in(Instant::now()) else { return };
+        let dialog = Arc::clone(self);
+        CLOCK.with(|clock| {
+            clock.start(TimerMode::SingleShot, wait, move || {
+                dialog.tick(Instant::now());
+                dialog.rearm_clock();
+            });
+        });
     }
 
     fn grace(&self) -> std::sync::MutexGuard<'_, Grace> {

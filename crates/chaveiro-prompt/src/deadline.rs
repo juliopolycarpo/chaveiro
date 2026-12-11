@@ -57,6 +57,12 @@ impl Deadline {
         self.ends_at = self.ends_at.max(now + AFTER_HELLO).min(self.latest);
     }
 
+    /// True while Windows Hello is up and holds the time.
+    #[must_use]
+    pub const fn is_held(&self) -> bool {
+        self.held
+    }
+
     /// The time left at `now`: to the timeout, or while Windows Hello holds it, to the
     /// latest moment the daemon waits for.
     #[must_use]
@@ -99,6 +105,17 @@ mod tests {
             Duration::ZERO,
             "(long past the timeout): expected nothing left, not an underflow"
         );
+    }
+
+    #[test]
+    fn a_deadline_is_held_from_hold_to_release() {
+        let received = Instant::now();
+        let mut deadline = Deadline::new(received, TIMEOUT, EXTRA);
+        assert!(!deadline.is_held(), "(new): expected the deadline not held");
+        deadline.hold();
+        assert!(deadline.is_held(), "(after hold): expected the deadline held");
+        deadline.release(received + Duration::from_secs(5));
+        assert!(!deadline.is_held(), "(after release): expected the deadline not held");
     }
 
     #[test]

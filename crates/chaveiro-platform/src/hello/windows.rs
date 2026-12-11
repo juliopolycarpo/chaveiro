@@ -25,14 +25,14 @@ use ::windows::core::{
 use chaveiro_core::secret::SecretBytes;
 use chaveiro_peercred::ProcessInfo;
 use windows_future::IAsyncOperation;
-use windows_sys::Win32::Foundation::HWND;
+use windows_sys::Win32::Foundation::{HWND, RECT};
 use windows_sys::Win32::System::LibraryLoader::{
     GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
 };
 use windows_sys::Win32::System::SystemInformation::GetSystemWindowsDirectoryW;
 use windows_sys::Win32::System::Threading::GetCurrentProcessId;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    FindWindowExW, GetForegroundWindow, GetSystemMetrics, GetWindowThreadProcessId,
+    FindWindowExW, GetForegroundWindow, GetSystemMetrics, GetWindowRect, GetWindowThreadProcessId,
     IsWindowVisible, SM_REMOTESESSION, SetForegroundWindow,
 };
 
@@ -383,6 +383,19 @@ pub(super) fn prompt_on_screen() -> bool {
     system_root().is_some_and(|root| prompt_window(&root, &mut HashMap::new()).is_some())
 }
 
+/// See [`super::prompt_rect`].
+pub(super) fn prompt_rect() -> Option<crate::screen::ScreenRect> {
+    let root = system_root()?;
+    let window = prompt_window(&root, &mut HashMap::new())?;
+    let mut rect = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+    // SAFETY: `window` is a handle the system just reported, and `rect` is writable; a window
+    // that closed meanwhile makes the call fail, which leaves the zero rectangle unread.
+    if unsafe { GetWindowRect(window, &raw mut rect) } == 0 {
+        return None;
+    }
+    crate::screen::rect_of(rect)
+}
+
 /// A visible window of the prompt's class drawn by the credential program.
 fn prompt_window(system_root: &Path, is_prompt_program: &mut HashMap<u32, bool>) -> Option<HWND> {
     let class = wide(PROMPT_WINDOW_CLASS);
@@ -523,6 +536,30 @@ mod tests {
             "(prompt on screen): expected the answer of the window search, {found} | \
              received: the opposite"
         );
+    }
+
+    #[test]
+    fn the_prompt_has_a_rectangle_exactly_when_it_is_on_screen() {
+        // Another program's prompt could be up, so the two answers are compared: a prompt
+        // gives a rectangle with a size, and none gives nothing.
+        let rect = prompt_rect();
+        let on_screen = prompt_on_screen();
+        // A prompt that opened or closed between the two calls makes them differ; only a
+        // rectangle with no size, or one found without a prompt after a stable pair, is wrong.
+        if let Some(rect) = rect {
+            assert!(
+                rect.width > 0 && rect.height > 0,
+                "(prompt rectangle): expected a size | received: {rect:?}"
+            );
+        }
+        if rect.is_some() != on_screen {
+            let again = (prompt_rect().is_some(), prompt_on_screen());
+            assert_eq!(
+                again.0, again.1,
+                "(prompt rectangle, prompt on screen): expected the same answer twice | \
+                 received: {again:?}"
+            );
+        }
     }
 
     /// A process snapshot of a program named like the credential program, at `executable`.

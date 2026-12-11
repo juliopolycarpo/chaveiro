@@ -123,6 +123,21 @@ pub fn prompt_on_screen() -> bool {
     }
 }
 
+/// Where the Windows Hello prompt is on screen, when one is: the rectangle of the window
+/// [`prompt_on_screen`] finds, in desktop coordinates. Only reads windows, as it does. `None`
+/// when no prompt is up, and always elsewhere than Windows.
+#[must_use]
+pub fn prompt_rect() -> Option<crate::screen::ScreenRect> {
+    #[cfg(windows)]
+    {
+        windows::prompt_rect()
+    }
+    #[cfg(not(windows))]
+    {
+        None
+    }
+}
+
 /// Creates the credential `name`, replacing one that has the name already. Windows may show
 /// the Hello prompt for it.
 ///
@@ -405,6 +420,7 @@ mod tests {
             assert_eq!(availability, HelloAvailability::NotSupported);
             assert!(!in_remote_session());
             assert!(!prompt_on_screen(), "(prompt on screen): expected none without Windows");
+            assert_eq!(prompt_rect(), None, "(prompt rectangle): expected none without Windows");
         }
     }
 

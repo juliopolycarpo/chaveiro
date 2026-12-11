@@ -9,6 +9,9 @@
 
 #[cfg(windows)]
 mod windows;
+// The Windows Hello prompt's window rectangle is read in `hello`.
+#[cfg(windows)]
+pub(crate) use windows::rect_of;
 
 /// The part of one monitor that windows may cover, in physical pixels.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -47,6 +50,162 @@ impl WorkArea {
     #[must_use]
     pub fn logical_height(&self) -> f32 {
         self.height as f32 / self.scale
+    }
+
+    /// The top-left corner, in desktop coordinates, of a banner of the given logical width:
+    /// centered across the area, [`BANNER_TOP_GAP`] below its top edge. The area excludes a
+    /// taskbar docked at the top, so the banner sits under it rather than behind it. A banner
+    /// wider than the area is aligned with its left edge.
+    #[must_use]
+    pub fn banner_position(&self, logical_width: f32) -> (i32, i32) {
+        let free_width = self.width as f32 - logical_width * self.scale;
+        let left = (free_width / 2.0).max(0.0);
+        let top = BANNER_TOP_GAP * self.scale;
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "offsets inside one monitor are far below i32::MAX"
+        )]
+        (self.x.saturating_add(left.round() as i32), self.y.saturating_add(top.round() as i32))
+    }
+}
+
+/// How far a banner sits below the top edge of the work area, in logical pixels: enough that
+/// it does not touch the edge of the screen or the taskbar.
+pub const BANNER_TOP_GAP: f32 = 8.0;
+
+/// A rectangle on the desktop, in physical pixels.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ScreenRect {
+    /// Left edge, in desktop coordinates.
+    pub x: i32,
+    /// Top edge, in desktop coordinates.
+    pub y: i32,
+    /// Width in physical pixels.
+    pub width: u32,
+    /// Height in physical pixels.
+    pub height: u32,
+}
+
+impl ScreenRect {
+    /// The pixel in the middle of the rectangle. Computed in `i64`, so a window at the far
+    /// edge of a large desktop cannot overflow.
+    fn center(&self) -> (i64, i64) {
+        (
+            i64::from(self.x) + i64::from(self.width) / 2,
+            i64::from(self.y) + i64::from(self.height) / 2,
+        )
+    }
+
+    fn contains(&self, (x, y): (i64, i64)) -> bool {
+        let (left, top) = (i64::from(self.x), i64::from(self.y));
+        x >= left
+            && y >= top
+            && x < left + i64::from(self.width)
+            && y < top + i64::from(self.height)
+    }
+
+    /// The area `self` and `other` share, in square pixels.
+    fn overlap_area(&self, other: &Self) -> u64 {
+        let span = |start: i32, length: u32, other_start: i32, other_length: u32| {
+            let end = i64::from(start) + i64::from(length);
+            let other_end = i64::from(other_start) + i64::from(other_length);
+            u64::try_from(end.min(other_end) - i64::from(start.max(other_start))).unwrap_or(0)
+        };
+        span(self.x, self.width, other.x, other.width)
+            * span(self.y, self.height, other.y, other.height)
+    }
+}
+
+/// One monitor: the whole of it, and the part of it that windows may cover.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Monitor {
+    /// Everything the monitor shows, taskbar included.
+    pub bounds: ScreenRect,
+    /// What a taskbar leaves, with the monitor's scale.
+    pub work: WorkArea,
+    /// True for the monitor that holds the origin of the desktop.
+    pub primary: bool,
+}
+
+/// The monitors the desktop spans, in the order the system lists them. Empty on systems that
+/// do not say where the monitors are, and when they cannot be queried.
+#[must_use]
+pub fn monitors() -> Vec<Monitor> {
+    #[cfg(windows)]
+    {
+        windows::monitors()
+    }
+    #[cfg(not(windows))]
+    {
+        Vec::new()
+    }
+}
+
+/// The monitor a window belongs on, given where it is: `places` lists the rectangles to try,
+/// most telling first (the Windows Hello prompt, then the dialog itself).
+///
+/// The first place whose center lies on a monitor decides. A place that straddles two
+/// monitors with its center in a gap between them falls to the monitor it overlaps most.
+/// Without any overlap, which a window on a monitor that was just unplugged can have, the
+/// primary monitor, or else the first one listed. `None` for no monitors.
+#[must_use]
+pub fn monitor_for<'a>(monitors: &'a [Monitor], places: &[ScreenRect]) -> Option<&'a Monitor> {
+    let by_center = places.iter().find_map(|place| {
+        let center = place.center();
+        monitors.iter().find(|monitor| monitor.bounds.contains(center))
+    });
+    let by_overlap = || {
+        places
+            .iter()
+            .filter_map(|place| {
+                // Reversed because `max_by_key` keeps the last of equal areas: a tie goes to
+                // the monitor listed first.
+                monitors
+                    .iter()
+                    .rev()
+                    .map(|monitor| (monitor, monitor.bounds.overlap_area(place)))
+                    .filter(|&(_, area)| area > 0)
+                    .max_by_key(|&(_, area)| area)
+            })
+            .map(|(monitor, _)| monitor)
+            .next()
+    };
+    by_center
+        .or_else(by_overlap)
+        .or_else(|| monitors.iter().find(|monitor| monitor.primary))
+        .or_else(|| monitors.first())
+}
+
+/// Marks the window `window` (an `HWND`) so that neither a click nor the system makes it the
+/// active window, or clears the mark, and keeps it on top without activating it. Returns
+/// whether the window now has the state asked for; `false` when it has no such handle, and
+/// elsewhere than Windows.
+///
+/// A banner uses it so it never takes the keyboard from the Windows Hello prompt it labels.
+/// A click on a marked window still reaches the program, so its buttons work.
+#[must_use]
+pub fn set_no_activate(window: u64, no_activate: bool) -> bool {
+    #[cfg(windows)]
+    {
+        windows::set_no_activate(window, no_activate)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (window, no_activate);
+        false
+    }
+}
+
+/// True when the window this process has on screen is the one with the keyboard.
+#[must_use]
+pub fn has_keyboard() -> bool {
+    #[cfg(windows)]
+    {
+        windows::has_keyboard()
+    }
+    #[cfg(not(windows))]
+    {
+        false
     }
 }
 
@@ -185,6 +344,182 @@ mod tests {
         let small = WorkArea { x: 10, y: 20, width: 320, height: 240, scale: 2.0 };
 
         assert_eq!(small.dialog_position(460.0, 400.0), (10, 20));
+    }
+
+    /// A monitor of `width` x `height` at (`x`, `y`) whose work area starts `taskbar_top`
+    /// pixels down, as with a taskbar docked at the top.
+    fn fake_monitor(
+        (x, y): (i32, i32),
+        (width, height): (u32, u32),
+        taskbar_top: u32,
+        scale: f32,
+        primary: bool,
+    ) -> Monitor {
+        Monitor {
+            bounds: ScreenRect { x, y, width, height },
+            work: WorkArea {
+                x,
+                y: y + i32::try_from(taskbar_top).unwrap(),
+                width,
+                height: height - taskbar_top,
+                scale,
+            },
+            primary,
+        }
+    }
+
+    fn rect(x: i32, y: i32, width: u32, height: u32) -> ScreenRect {
+        ScreenRect { x, y, width, height }
+    }
+
+    /// Three monitors as a desk may have them: one to the left of the primary (so its
+    /// origin is negative), the primary, and one to its right with a taskbar at the top.
+    fn three_monitors() -> [Monitor; 3] {
+        [
+            fake_monitor((0, 0), (1920, 1080), 0, 1.0, true),
+            fake_monitor((-2560, -200), (2560, 1440), 0, 1.5, false),
+            fake_monitor((1920, 0), (1920, 1080), 48, 1.25, false),
+        ]
+    }
+
+    #[test]
+    fn the_prompts_monitor_wins_over_the_dialogs() {
+        let monitors = three_monitors();
+        let prompt = rect(700, 300, 400, 350);
+        let dialog = rect(2500, 300, 460, 400);
+        let chosen = monitor_for(&monitors, &[prompt, dialog]);
+        assert_eq!(chosen, Some(&monitors[0]), "(prompt on the primary, dialog on the right)");
+    }
+
+    #[test]
+    fn the_dialogs_monitor_is_used_while_no_prompt_is_on_screen() {
+        let monitors = three_monitors();
+        let dialog = rect(2500, 300, 460, 400);
+        let chosen = monitor_for(&monitors, &[dialog]);
+        assert_eq!(chosen, Some(&monitors[2]), "(no prompt, dialog on the right monitor)");
+    }
+
+    #[test]
+    fn a_monitor_left_of_the_primary_has_a_negative_origin() {
+        let monitors = three_monitors();
+        let left = rect(-1500, 100, 460, 400);
+        let chosen = monitor_for(&monitors, &[left]).expect("a monitor holds the window");
+        assert_eq!(chosen.bounds.x, -2560, "(window at x = -1500): expected the left monitor");
+        // 2560 px wide at 150 %: a 700 px banner takes 1050 px, 755 px free on each side.
+        assert_eq!(
+            chosen.work.banner_position(700.0),
+            (-2560 + 755, -200 + 12),
+            "(banner on the left monitor): expected (x, y) of its top-left corner"
+        );
+    }
+
+    #[test]
+    fn a_banner_sits_under_a_taskbar_at_the_top_not_behind_it() {
+        let monitor = fake_monitor((1920, 0), (1920, 1080), 48, 1.25, false);
+        // 1920 px at 125 %: a 640 px banner takes 800 px, 560 px free on each side. The taskbar
+        // takes the first 48 px; 8 logical px more is 10 physical ones.
+        assert_eq!(
+            monitor.work.banner_position(640.0),
+            (1920 + 560, 48 + 10),
+            "(taskbar at the top): expected the banner below the taskbar"
+        );
+        let bottom_taskbar = fake_monitor((0, 0), (1920, 1080), 0, 1.0, true);
+        assert_eq!(
+            bottom_taskbar.work.banner_position(640.0),
+            (640, 8),
+            "(no taskbar at the top): expected the banner 8 px below the edge"
+        );
+    }
+
+    #[test]
+    fn a_banner_wider_than_the_area_starts_at_its_left_edge() {
+        let narrow = fake_monitor((-1000, 40), (800, 600), 0, 1.0, false);
+        assert_eq!(narrow.work.banner_position(900.0), (-1000, 48));
+    }
+
+    #[test]
+    fn a_window_between_monitors_goes_to_the_one_it_overlaps_most() {
+        // Two monitors with a 100 px gap; the window's center falls in the gap.
+        let monitors = [
+            fake_monitor((0, 0), (1000, 800), 0, 1.0, true),
+            fake_monitor((1100, 0), (1000, 800), 0, 1.0, false),
+        ];
+        let window = rect(900, 100, 300, 300);
+        assert_eq!(window.center(), (1050, 250), "(window): expected its center in the gap");
+        let chosen = monitor_for(&monitors, &[window]);
+        // 100 px on the first, 100 px on the second: the first is kept on a tie.
+        assert_eq!(chosen, Some(&monitors[0]), "(window across a gap)");
+        // Center at 1090, still in the gap: 60 px on the first monitor, 140 px on the second.
+        let mostly_right = rect(940, 100, 300, 300);
+        assert_eq!(mostly_right.center(), (1090, 250));
+        assert_eq!(
+            monitor_for(&monitors, &[mostly_right]),
+            Some(&monitors[1]),
+            "(window across a gap, mostly on the right)"
+        );
+    }
+
+    #[test]
+    fn a_window_on_no_monitor_falls_back_to_the_primary_then_the_first() {
+        let off_screen = rect(9000, 9000, 460, 400);
+        let monitors = three_monitors();
+        assert_eq!(monitor_for(&monitors, &[off_screen]), Some(&monitors[0]));
+        let none_primary = [
+            fake_monitor((0, 0), (1920, 1080), 0, 1.0, false),
+            fake_monitor((1920, 0), (1920, 1080), 0, 1.0, false),
+        ];
+        assert_eq!(monitor_for(&none_primary, &[off_screen]), Some(&none_primary[0]));
+        assert_eq!(monitor_for(&monitors, &[]), Some(&monitors[0]), "(no places)");
+        assert_eq!(monitor_for(&[], &[off_screen]), None, "(no monitors)");
+    }
+
+    #[test]
+    fn the_edge_of_a_monitor_belongs_to_the_next_one() {
+        let monitors = three_monitors();
+        // x = 1920 is the first pixel of the right monitor, not the last of the primary.
+        let on_the_seam = rect(1920 - 5, 400, 10, 10);
+        assert_eq!(on_the_seam.center(), (1920, 405));
+        assert_eq!(monitor_for(&monitors, &[on_the_seam]), Some(&monitors[2]));
+    }
+
+    #[test]
+    fn rectangles_at_the_limits_of_the_desktop_do_not_overflow() {
+        let huge = rect(i32::MAX - 10, i32::MAX - 10, u32::MAX, u32::MAX);
+        assert_eq!(huge.overlap_area(&huge), u64::from(u32::MAX) * u64::from(u32::MAX));
+        assert!(monitor_for(&three_monitors(), &[huge]).is_some());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_lists_a_primary_monitor_whose_work_area_is_inside_it() {
+        let monitors = monitors();
+        let primary = monitors.iter().find(|monitor| monitor.primary);
+        assert!(
+            primary.is_some_and(|monitor| {
+                let (work, bounds) = (monitor.work, monitor.bounds);
+                work.x >= bounds.x
+                    && work.y >= bounds.y
+                    && work.width <= bounds.width
+                    && work.height <= bounds.height
+            }),
+            "(monitors): expected a primary monitor with its work area inside it | received: \
+             {monitors:?}"
+        );
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn other_systems_do_not_say_where_the_monitors_are() {
+        assert!(monitors().is_empty(), "(monitors): expected none | received: {:?}", monitors());
+    }
+
+    #[test]
+    fn a_handle_that_names_no_window_cannot_be_marked_and_no_window_has_the_keyboard() {
+        // 0 is no window: the call fails, and the state asked for is not reached.
+        assert!(!set_no_activate(0, true), "(set_no_activate on handle 0): expected false");
+        assert!(!set_no_activate(0, false), "(clear no_activate on handle 0): expected false");
+        // The test runner has no window of its own.
+        assert!(!has_keyboard(), "(has_keyboard): expected false for a process without a window");
     }
 
     #[cfg(windows)]

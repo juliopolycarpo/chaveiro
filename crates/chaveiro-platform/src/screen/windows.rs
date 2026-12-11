@@ -6,22 +6,24 @@
 
 use std::mem;
 
-use windows_sys::Win32::Foundation::{HWND, LPARAM, POINT};
+use windows_sys::Win32::Foundation::{HWND, LPARAM, POINT, RECT};
 use windows_sys::Win32::Graphics::Gdi::{
-    GetMonitorInfoW, HMONITOR, MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromPoint,
-    MonitorFromWindow,
+    EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITOR_DEFAULTTOPRIMARY, MONITORINFO,
+    MonitorFromPoint, MonitorFromWindow,
 };
 use windows_sys::Win32::System::Console::{AttachConsole, FreeConsole, GetConsoleWindow};
 use windows_sys::Win32::System::Threading::GetCurrentProcessId;
 use windows_sys::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{INPUT, INPUT_MOUSE, SendInput};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GA_ROOTOWNER, GetAncestor, GetClassNameW, GetCursorPos, GetForegroundWindow,
-    GetWindowThreadProcessId, IsWindowVisible, SetForegroundWindow,
+    EnumWindows, GA_ROOTOWNER, GWL_EXSTYLE, GetAncestor, GetClassNameW, GetCursorPos,
+    GetForegroundWindow, GetWindowLongPtrW, GetWindowThreadProcessId, HWND_TOPMOST, IsWindow,
+    IsWindowVisible, MONITORINFOF_PRIMARY, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+    SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, WS_EX_NOACTIVATE,
 };
 use windows_sys::core::BOOL;
 
-use super::WorkArea;
+use super::{Monitor, ScreenRect, WorkArea};
 
 /// Dots per inch at a scale of 100 %.
 const BASE_DPI: f32 = 96.0;
@@ -182,6 +184,12 @@ pub(super) fn active_work_area() -> Option<WorkArea> {
     if monitor.is_null() {
         return None;
     }
+    describe_monitor(monitor).map(|monitor| monitor.work)
+}
+
+/// The sizes of `monitor`, read from the system. `None` when it cannot be read, such as a
+/// monitor unplugged since it was listed.
+fn describe_monitor(monitor: HMONITOR) -> Option<Monitor> {
     // SAFETY: an all-zero MONITORINFO is a valid value of this plain C struct.
     let mut info: MONITORINFO = unsafe { mem::zeroed() };
     info.cbSize = u32::try_from(size_of::<MONITORINFO>()).ok()?;
@@ -190,14 +198,102 @@ pub(super) fn active_work_area() -> Option<WorkArea> {
     if unsafe { GetMonitorInfoW(monitor, &raw mut info) } == 0 {
         return None;
     }
-    let work = info.rcWork;
-    Some(WorkArea {
-        x: work.left,
-        y: work.top,
-        width: u32::try_from(work.right.checked_sub(work.left)?).ok()?,
-        height: u32::try_from(work.bottom.checked_sub(work.top)?).ok()?,
-        scale: scale_of(monitor),
+    let (bounds, work) = (rect_of(info.rcMonitor)?, rect_of(info.rcWork)?);
+    Some(Monitor {
+        bounds,
+        work: WorkArea {
+            x: work.x,
+            y: work.y,
+            width: work.width,
+            height: work.height,
+            scale: scale_of(monitor),
+        },
+        primary: info.dwFlags & MONITORINFOF_PRIMARY != 0,
     })
+}
+
+/// `rect` as a position and a size; `None` for one whose edges are reversed.
+pub(crate) fn rect_of(rect: RECT) -> Option<ScreenRect> {
+    Some(ScreenRect {
+        x: rect.left,
+        y: rect.top,
+        width: u32::try_from(rect.right.checked_sub(rect.left)?).ok()?,
+        height: u32::try_from(rect.bottom.checked_sub(rect.top)?).ok()?,
+    })
+}
+
+pub(super) fn monitors() -> Vec<Monitor> {
+    let mut found: Vec<Monitor> = Vec::new();
+    // SAFETY: `visit_monitor` matches the callback signature, and `found` outlives the call,
+    // which is the only time the callback runs. A null device context and clip rectangle
+    // list every monitor of the desktop.
+    unsafe {
+        EnumDisplayMonitors(
+            std::ptr::null_mut(),
+            std::ptr::null(),
+            Some(visit_monitor),
+            &raw mut found as LPARAM,
+        );
+    }
+    found
+}
+
+/// `EnumDisplayMonitors` callback: appends each monitor it can read, and goes on.
+unsafe extern "system" fn visit_monitor(
+    monitor: HMONITOR,
+    _context: HDC,
+    _area: *mut RECT,
+    parameter: LPARAM,
+) -> BOOL {
+    // SAFETY: `parameter` is the `Vec` that `monitors` passed, alive and not otherwise
+    // accessed for the duration of `EnumDisplayMonitors`.
+    let found = unsafe { &mut *(parameter as *mut Vec<Monitor>) };
+    found.extend(describe_monitor(monitor));
+    1
+}
+
+pub(super) fn has_keyboard() -> bool {
+    own_visible_window().is_some_and(is_in_front)
+}
+
+pub(super) fn set_no_activate(window: u64, no_activate: bool) -> bool {
+    let Ok(address) = usize::try_from(window) else { return false };
+    // An `HWND` is an opaque number the caller carried as an integer; nothing dereferences it
+    // here, and the system validates it.
+    let window: HWND = std::ptr::with_exposed_provenance_mut(address);
+    // SAFETY: the call takes a handle by value and answers whether it names a window.
+    if unsafe { IsWindow(window) } == 0 {
+        return false;
+    }
+    // The extended style is a 32-bit set of flags in a pointer-sized field.
+    // SAFETY: `window` names a window, and `GWL_EXSTYLE` is an index it has.
+    let style = unsafe { GetWindowLongPtrW(window, GWL_EXSTYLE) };
+    let flag = WS_EX_NOACTIVATE as isize;
+    let wanted = if no_activate { style | flag } else { style & !flag };
+    if wanted != style {
+        // SAFETY: as above; only the one flag changes.
+        unsafe { SetWindowLongPtrW(window, GWL_EXSTYLE, wanted) };
+    }
+    if no_activate {
+        // Topmost, without moving, resizing or activating it: the banner stays above the
+        // program the user is in, and the keyboard stays where it is.
+        // SAFETY: `window` names a window; the flags leave its place, size and activation
+        // alone, so only the z-order changes.
+        unsafe {
+            SetWindowPos(
+                window,
+                HWND_TOPMOST,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+            );
+        }
+    }
+    // SAFETY: as above.
+    let now = unsafe { GetWindowLongPtrW(window, GWL_EXSTYLE) };
+    (now & flag != 0) == no_activate
 }
 
 /// The monitor of the window with the keyboard, or of the pointer when no window has it.

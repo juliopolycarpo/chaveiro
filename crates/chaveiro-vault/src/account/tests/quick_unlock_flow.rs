@@ -927,7 +927,7 @@ fn a_result_from_before_a_lock_logout_or_unlock_is_thrown_away() {
     let error = quick_error(account.finish_quick_unlock(attempt).unwrap_err());
     assert_eq!(
         error.to_string(),
-        "(quick unlock result): expected the account as the prompt found it | received: the \
+        "(quick unlock result): expected the vault as the prompt found it | received: the \
          account logged out, changed since; nothing applied, try again"
     );
     assert_eq!(account.status(), AccountStatus::LoggedOut { reason: None });

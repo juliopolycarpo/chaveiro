@@ -103,7 +103,7 @@ button.
 
 **A KeePass database** is read only and has no account or server, and the window shows only
 what it can do. The locked screen and the sidebar name the file (`KeePass database
-~/work.kdbx`), and the agent asks for the database password. There is no **Log in**, **Sync**
+~/work.kdbx`), and the agent asks for its master password. There is no **Log in**, **Sync**
 (`Ctrl+R` does nothing in the vault), **New login** or its menu, **Edit**, trash button,
 **Restore**, **Trash** in the folder filter or **New key** (`N`): they are absent, not greyed.
 [Quick unlock](security.md#quick-unlock) works as for an account. The agent reads the

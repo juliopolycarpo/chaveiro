@@ -1779,7 +1779,7 @@ fn a_locked_database_names_its_source_and_a_missing_one_says_why_and_offers_no_l
         .unwrap_or_else(|error| panic!("{error}"));
     let app = window.window.global::<App>();
     assert_eq!(
-        (app.get_source().to_string(), app.get_explanation().contains("database password")),
+        (app.get_source().to_string(), app.get_explanation().contains("master password")),
         ("KeePass database ~/work.kdbx".to_owned(), true),
         "(locked database): expected its source and its password named | received: {:?}",
         app.get_explanation()

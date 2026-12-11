@@ -7,8 +7,8 @@ version = "0.1.0"
 edition = "2024"
 rust-version = "1.100"
 repository = "https://github.com/juliopolycarpo/chaveiro"
-# The app is GPL. The five reusable crates (chaveiro-passgen, chaveiro-peercred,
-# chaveiro-prompt-proto, chaveiro-session, chaveiro-ssh-parse) override this with
+# The app is GPL. The six reusable crates (chaveiro-passgen, chaveiro-peercred,
+# chaveiro-prompt-proto, chaveiro-session, chaveiro-ssh-parse, chaveiro-totp) override this with
 # "MIT OR Apache-2.0"; deny.toml enforces the boundary.
 license = "GPL-3.0-or-later"
 
@@ -43,6 +43,7 @@ chaveiro-proto = { path = "crates/chaveiro-proto", version = "0.1.0" }
 chaveiro-session = { path = "crates/chaveiro-session", version = "0.1.0" }
 chaveiro-ssh = { path = "crates/chaveiro-ssh", version = "0.1.0" }
 chaveiro-ssh-parse = { path = "crates/chaveiro-ssh-parse", version = "0.1.0" }
+chaveiro-totp = { path = "crates/chaveiro-totp", version = "0.1.0" }
 chaveiro-vault = { path = "crates/chaveiro-vault", version = "0.1.0" }
 
 # External crates. Features stay minimal; each crate turns on what it needs.

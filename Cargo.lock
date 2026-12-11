@@ -983,6 +983,16 @@ name = "chaveiro-ssh-parse"
 version = "0.1.0"
 
 [[package]]
+name = "chaveiro-totp"
+version = "0.1.0"
+dependencies = [
+ "hmac",
+ "sha1",
+ "sha2",
+ "zeroize",
+]
+
+[[package]]
 name = "chaveiro-vault"
 version = "0.1.0"
 dependencies = [
@@ -993,6 +1003,7 @@ dependencies = [
  "cbc",
  "chaveiro-core",
  "chaveiro-passgen",
+ "chaveiro-totp",
  "getrandom 0.4.4",
  "hkdf",
  "hmac",

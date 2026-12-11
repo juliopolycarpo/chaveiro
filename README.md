@@ -207,7 +207,7 @@ leftover and safe to delete.
 | `chaveiro-vault` | The vault client: API, cryptography, item model, account state. |
 | `chaveiro-platform` | Paths, local IPC, memory pinning, process hardening, credentials. |
 | `chaveiro-proto` | The control channel between the daemon and its clients. |
-| `chaveiro-ssh-parse`, `chaveiro-peercred`, `chaveiro-session`, `chaveiro-prompt-proto`, `chaveiro-passgen` | Reusable libraries: the ssh-agent wire format, the identity of a socket peer, session lock events, the prompter contract, the password generator. |
+| `chaveiro-ssh-parse`, `chaveiro-peercred`, `chaveiro-session`, `chaveiro-prompt-proto`, `chaveiro-passgen`, `chaveiro-totp` | Reusable libraries: the ssh-agent wire format, the identity of a socket peer, session lock events, the prompter contract, the password generator, TOTP codes. |
 
 Commits follow [Conventional Commits](https://www.conventionalcommits.org). One that
 fixes something users of a release were exposed to ends with a `Security:` footer saying

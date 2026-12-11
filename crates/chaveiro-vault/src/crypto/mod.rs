@@ -9,7 +9,7 @@
 //!   private key, for V1 and V2 accounts, and organization keys.
 //! - [`signing`]: the ML-DSA-44 signed objects of V2 accounts and their verification.
 //! - [`cipher`]: item key selection, field decryption and sealed item blobs.
-//! - [`totp`]: TOTP codes from a base32 secret, an `otpauth://` URI or a `steam://` secret.
+//! - [`totp`]: TOTP codes, re-exported from `chaveiro-totp`.
 //!
 //! Functions that need randomness take it as a [`rand_core::CryptoRng`] argument. Every
 //! error is a [`CryptoError`], which never carries key bytes or plaintext.
@@ -25,7 +25,7 @@ pub mod keys;
 mod primitives;
 pub(crate) use primitives::{hmac_sha256, hmac_sha256_verify};
 pub mod signing;
-pub mod totp;
+pub use chaveiro_totp as totp;
 pub mod unlock;
 
 #[cfg(test)]

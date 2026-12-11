@@ -1,0 +1,20 @@
+[package]
+name = "chaveiro-totp"
+description = "TOTP codes (RFC 6238) from a base32 secret, an otpauth:// URI or a steam:// secret"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+license = "MIT OR Apache-2.0"
+readme = "README.md"
+keywords = ["totp", "otp", "otpauth", "two-factor"]
+categories = ["cryptography", "authentication"]
+
+[dependencies]
+hmac = { workspace = true, features = ["zeroize"] }
+sha1 = { workspace = true }
+sha2 = { workspace = true }
+zeroize = { workspace = true, features = ["alloc"] }
+
+[lints]
+workspace = true

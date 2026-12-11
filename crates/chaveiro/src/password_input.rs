@@ -9,6 +9,7 @@
 
 use std::io::BufRead;
 
+use chaveiro_i18n::tr;
 use chaveiro_platform::terminal::{Echo, TerminalDevice, read_line};
 use chaveiro_proto::SecretText;
 
@@ -29,8 +30,8 @@ pub fn read_new_password(
         Ok(None) => Err("(password): expected it typed | received: end of input".to_owned()),
         Err(error) => Err(format!("(password): expected it typed | received: {error}")),
     };
-    let first = ask(&format!("Password for {item}: "))?;
-    let again = ask("The same password again: ")?;
+    let first = ask(&tr!("Password for {item}: ", item = item))?;
+    let again = ask(tr!("The same password again: "))?;
     if first.expose() != again.expose() {
         return Err(
             "(password): expected the same password twice | received: two different ones; \
@@ -71,6 +72,8 @@ pub fn read_password_line(source: &mut impl BufRead) -> Result<SecretText, Strin
 mod tests {
     use std::collections::VecDeque;
     use std::io::{self, Cursor};
+
+    use chaveiro_i18n::{Language, with_language};
 
     use super::*;
 
@@ -122,6 +125,16 @@ mod tests {
         assert_eq!(password.expose(), "correct horse");
         assert!(terminal.read_while_hidden.iter().all(|hidden| *hidden), "expected echo off");
         assert_eq!(terminal.shown, "Password for Mail: \nThe same password again: \n");
+    }
+
+    #[test]
+    fn the_prompts_for_a_new_password_follow_the_language() {
+        let mut terminal = TypingAtTheTerminal::typing("correct horse\ncorrect horse\n");
+        let password = with_language(Language::BrazilianPortuguese, || {
+            read_new_password(&mut terminal, "Mail")
+        });
+        assert_eq!(password.unwrap().expose(), "correct horse");
+        assert_eq!(terminal.shown, "Senha de Mail: \nA mesma senha de novo: \n");
     }
 
     #[test]

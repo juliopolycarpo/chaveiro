@@ -7,14 +7,30 @@
 //! question only keeps a user who did not read the documentation from finding the
 //! dialog without having been told.
 
+use chaveiro_i18n::{Language, language, tr};
 use chaveiro_platform::terminal::{Echo, TerminalDevice, read_line};
 use chaveiro_proto::VaultQuickUnlock;
 
 /// The question after the warning.
-pub const QUESTION: &str = "Turn quick unlock on? [y/N] ";
+#[must_use]
+pub fn question() -> &'static str {
+    tr!("Turn quick unlock on? [y/N] ")
+}
 
-/// Shows the warning of `held` at `device`, then asks [`QUESTION`]. True only for `y` or
-/// `yes`, in any case; anything else, and the end of input, is no.
+/// Whether `answer` says yes: `y` or `yes` in any case, and in Portuguese also `s` or
+/// `sim`, which the question's `[s/N]` offers. Anything else is no.
+fn says_yes(answer: &str) -> bool {
+    let answer = answer.trim();
+    let in_the_language = match language() {
+        Language::English => &[][..],
+        Language::BrazilianPortuguese => &["s", "sim"][..],
+    };
+    ["y", "yes"].iter().chain(in_the_language).any(|yes| answer.eq_ignore_ascii_case(yes))
+}
+
+/// Shows the warning of `held` at `device`, then asks [`question`]. True only for a yes
+/// (`y` or `yes`, and `s` or `sim` in Portuguese); anything else, and the end of input, is
+/// no.
 ///
 /// # Errors
 /// A message for a terminal that cannot be written or read.
@@ -26,17 +42,15 @@ pub fn confirm_quick_unlock(
         format!("(terminal): expected to ask whether to turn quick unlock on | received: {error}")
     };
     device.write_text(&warning_text(held)).map_err(failed)?;
-    let answer = read_line(device, QUESTION, Echo::Shown).map_err(failed)?;
-    Ok(answer.is_some_and(|answer| {
-        let answer = answer.trim();
-        answer.eq_ignore_ascii_case("y") || answer.eq_ignore_ascii_case("yes")
-    }))
+    let answer = read_line(device, question(), Echo::Shown).map_err(failed)?;
+    Ok(answer.is_some_and(|answer| says_yes(&answer)))
 }
 
-/// The warning of `held`, one point per line, for the terminal.
+/// The warning of `held`, one point per line, for the terminal. The points are the
+/// agent's own sentences, in English.
 #[must_use]
 pub fn warning_text(held: &VaultQuickUnlock) -> String {
-    let mut text = String::from("Quick unlock opens the vault with Windows Hello.\n");
+    let mut text = String::from(tr!("Quick unlock opens the vault with Windows Hello.\n"));
     for line in &held.warning {
         text.push_str("  - ");
         text.push_str(line);
@@ -49,6 +63,8 @@ pub fn warning_text(held: &VaultQuickUnlock) -> String {
 mod tests {
     use std::collections::VecDeque;
     use std::io;
+
+    use chaveiro_i18n::with_language;
 
     use super::*;
 
@@ -122,7 +138,41 @@ mod tests {
                 "(terminal): expected every warning line | received: {:?}",
                 terminal.shown
             );
-            assert!(terminal.shown.ends_with(QUESTION), "received: {:?}", terminal.shown);
+            assert!(terminal.shown.ends_with(question()), "received: {:?}", terminal.shown);
         }
+    }
+
+    #[test]
+    fn the_question_and_the_yes_follow_the_language() {
+        let ask = |language, typed: &str| {
+            with_language(language, || {
+                let mut terminal = AnsweringTerminal::typing(typed);
+                let answer = confirm_quick_unlock(&mut terminal, &held());
+                (answer, terminal.shown)
+            })
+        };
+
+        for (typed, english, portuguese) in [
+            ("y\n", true, true),
+            ("yes\n", true, true),
+            ("s\n", false, true),
+            ("SIM\n", false, true),
+            ("n\n", false, false),
+            ("nao\n", false, false),
+        ] {
+            let (answer, _) = ask(Language::English, typed);
+            assert_eq!(answer, Ok(english), "(English answer {typed:?}): expected {english}");
+            let (answer, _) = ask(Language::BrazilianPortuguese, typed);
+            assert_eq!(answer, Ok(portuguese), "(pt-BR answer {typed:?}): expected {portuguese}");
+        }
+        let (_, english) = ask(Language::English, "n\n");
+        let (_, portuguese) = ask(Language::BrazilianPortuguese, "n\n");
+        assert!(english.ends_with("[y/N] "), "received: {english:?}");
+        assert!(portuguese.ends_with("[s/N] "), "received: {portuguese:?}");
+        assert!(
+            english.starts_with("Quick unlock opens the vault with Windows Hello.\n"),
+            "received: {english:?}"
+        );
+        assert!(!portuguese.starts_with("Quick unlock opens"), "received: {portuguese:?}");
     }
 }

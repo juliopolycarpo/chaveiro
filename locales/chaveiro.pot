@@ -6,3 +6,1323 @@ msgstr ""
 "MIME-Version: 1.0\n"
 "Content-Type: text/plain; charset=UTF-8\n"
 "Content-Transfer-Encoding: 8bit\n"
+
+#: crates/chaveiro/src/api_key_input.rs
+msgid "API key client_id: "
+msgstr ""
+
+#: crates/chaveiro/src/api_key_input.rs
+msgid "API key client_secret: "
+msgstr ""
+
+#: crates/chaveiro/src/cli.rs
+msgid "chaveiro: talk to the chaveiro agent"
+msgstr ""
+
+#: crates/chaveiro/src/cli.rs
+msgid "Usage: chaveiro <command> [options]"
+msgstr ""
+
+#: crates/chaveiro/src/cli.rs
+msgid "Commands:"
+msgstr ""
+
+#: crates/chaveiro/src/cli.rs
+msgid "How the agent is doing: endpoints, keys, problems"
+msgstr ""
+
+#: crates/chaveiro/src/cli.rs
+msgid "The SSH keys with their state and policy"
+msgstr ""
+
+#: crates/chaveiro/src/cli.rs
+msgid "The same as ssh keys"
+msgstr ""
+
+#: crates/chaveiro/src/cli.rs
+msgid "Lock one SSH key, or all of them"
+msgstr ""
+
+#: crates/chaveiro/src/cli.rs
+msgid "Unlock an SSH key now and keep it as its policy allows; the\nagent asks for the passphrase"
+msgstr ""
+
+#: crates/chaveiro/src/cli.rs
+msgid "Make a new Ed25519 key in the vault, approved in the agent's\ndialog, and serve it now. RSA and ECDSA keys are imported instead"
+msgstr ""
+
+#: crates/chaveiro/src/cli.rs
+msgid "Save an OpenSSH private key file in the vault and serve it now.\nAn encrypted file is decrypted here, its passphrase typed without\necho; the vault keeps the key under its own encryption"
+msgstr ""
+
+#: crates/chaveiro/src/cli.rs
+msgid "How to point ssh at the agent"
+msgstr ""
+
+#: crates/chaveiro/src/cli.rs
+msgid "How the vault is doing: account, state, keys"
+msgstr ""
+
+#: crates/chaveiro/src/cli.rs
+msgid "The same as vault"
+msgstr ""
+
+#: crates/chaveiro/src/cli.rs
+msgid "Unlock the vault; the agent asks for the master password"
+msgstr ""
+
+#: crates/chaveiro/src/cli.rs
+msgid "Lock the vault and every key it holds"
+msgstr ""
+
+#: crates/chaveiro/src/cli.rs
+msgid "Bring the vault from the server now"
+msgstr ""
+
+#: crates/chaveiro/src/cli.rs
+msgid "The items of the vault, without their secrets; with --trash,\nthe items in the trash"
+msgstr ""
+
+#: crates/chaveiro/src/cli.rs
+msgid "Print one field of an item: password unless named. A secret\nfield is printed to a pipe or a file, and to a terminal only\nwith --show; --copy puts it on the clipboard instead"
+msgstr ""
+
+#: crates/chaveiro/src/cli.rs
+msgid "Save a new login; the agent asks you to approve it. The password\nis typed here without echo, unless given by --password-stdin or\n--generate. With --type, a secure note, card or identity"
+msgstr ""
+
+#: crates/chaveiro/src/cli.rs
+msgid "Change the fields given and keep the rest; asks as vault add.\nAn item other than a login needs its --type"
+msgstr ""
+
+#: crates/chaveiro/src/cli.rs
+msgid "Move an item to the trash"
+msgstr ""
+
+#: crates/chaveiro/src/cli.rs
+msgid "Bring an item back from the trash; asks as vault add"
+msgstr ""
+
+#: crates/chaveiro/src/cli.rs
+msgid "Print a new random password; needs no agent"
+msgstr ""
+
+#: crates/chaveiro/src/cli.rs
+msgid "Log in on this device; the agent asks for the master password"
+msgstr ""
+
+#: crates/chaveiro/src/cli.rs
+msgid "Log in with the account's personal API key, typed here or given\nas two lines on standard input; no second step is asked, the\nmaster password still is"
+msgstr ""
+
+#: crates/chaveiro/src/cli.rs
+msgid "Remove the account, its session and API key from this device"
+msgstr ""
+
+#: crates/chaveiro/src/cli.rs
+msgid "Whether the vault unlocks with Windows Hello, and why not"
+msgstr ""
+
+#: crates/chaveiro/src/cli.rs
+msgid "Unlock the vault with Windows Hello from now on; it turns off at\nquick_unlock_max_age. Says what that gives up and asks first;\nthe agent then asks for the master password. Windows only"
+msgstr ""
+
+#: crates/chaveiro/src/cli.rs
+msgid "Stop it and delete the Windows Hello key"
+msgstr ""
+
+#: crates/chaveiro/src/cli.rs
+msgid "Open the agent's password manager window, or bring it forward"
+msgstr ""
+
+#: crates/chaveiro/src/cli.rs
+msgid "The latest entries of the audit log"
+msgstr ""
+
+#: crates/chaveiro/src/cli.rs
+msgid "Read the configuration and the keys again"
+msgstr ""
+
+#: crates/chaveiro/src/cli.rs
+msgid "Lock every key and stop the agent"
+msgstr ""
+
+#: crates/chaveiro/src/cli.rs
+msgid "The same, and end the agent's process if it does not answer\nwithin 5s, or is still running 10s after it said it stops"
+msgstr ""
+
+#: crates/chaveiro/src/cli.rs
+msgid "Whether the agent starts at login"
+msgstr ""
+
+#: crates/chaveiro/src/cli.rs
+msgid "Start the agent at login, and now"
+msgstr ""
+
+#: crates/chaveiro/src/cli.rs
+msgid "Stop starting it at login (a running agent keeps running)"
+msgstr ""
+
+#: crates/chaveiro/src/cli.rs
+msgid "The agent asks in its dialog. With no graphical session it asks in this terminal\ninstead, for a passphrase, the master password or a login code."
+msgstr ""
+
+#: crates/chaveiro/src/cli.rs
+msgid "A KeePass database is read only and has no account: vault login, logout, sync, add,\nedit, rm, restore, ssh new and ssh import need an account on a server. The agent reads\nthe file again by itself when it changes."
+msgstr ""
+
+#: crates/chaveiro/src/cli.rs
+msgid "Options:"
+msgstr ""
+
+#: crates/chaveiro/src/cli.rs
+msgid "Print machine-readable JSON (status, ssh keys, ssh new, ssh import,\nvault, vault quick-unlock, vault list, vault get, vault add,\nvault edit, vault rm, vault restore, log)"
+msgstr ""
+
+#: crates/chaveiro/src/cli.rs
+msgid "Turn quick unlock on without asking here (vault quick-unlock\nenable); the agent's dialog still asks"
+msgstr ""
+
+#: crates/chaveiro/src/cli.rs
+msgid "List the items in the trash (vault list)"
+msgstr ""
+
+#: crates/chaveiro/src/cli.rs
+msgid "Put the field on the clipboard, out of its history where the\nsystem allows, instead of printing it; the command then waits\nand takes it off after clipboard_clear (vault get)"
+msgstr ""
+
+#: crates/chaveiro/src/cli.rs
+msgid "Print a secret field although standard output is a terminal,\nwhere it stays in the scrollback (vault get)"
+msgstr ""
+
+#: crates/chaveiro/src/cli.rs
+msgid "What vault add saves or vault edit changes: login (the default),\nnote, card or identity. For ssh new, the type of the key"
+msgstr ""
+
+#: crates/chaveiro/src/cli.rs
+msgid "Fields of the login (vault add, vault edit). --uri repeats; in\nan edit it replaces the list, and an empty value clears a field.\n--notes goes with every type, and with ssh new and ssh import;\nin vault add and vault edit, --notes alone, or followed by\nanother option, is typed here without echo"
+msgstr ""
+
+#: crates/chaveiro/src/cli.rs
+msgid "Fields of the card (--type card)"
+msgstr ""
+
+#: crates/chaveiro/src/cli.rs
+msgid "The card number and security code, typed here without echo\nunless given (--type card)"
+msgstr ""
+
+#: crates/chaveiro/src/cli.rs
+msgid "A field of the identity; repeats (--type identity). The fields:\ntitle, first-name, middle-name, last-name, address1, address2,\naddress3, city, state, postal-code, country, company, email,\nphone, ssn, username, passport-number, license-number. ssn,\npassport-number and license-number named alone are typed here\nwithout echo"
+msgstr ""
+
+#: crates/chaveiro/src/cli.rs
+msgid "The TOTP secret, base32 or an otpauth:// URI, typed here without\necho unless given (vault add, vault edit)"
+msgstr ""
+
+#: crates/chaveiro/src/cli.rs
+msgid "A custom field, shown or hidden; repeats (vault add, vault edit).\nA hidden field named alone is typed here without echo; in an\nedit a field keeps its kind. Values given as options show in the\nprocess list"
+msgstr ""
+
+#: crates/chaveiro/src/cli.rs
+msgid "Remove a custom field (vault edit)"
+msgstr ""
+
+#: crates/chaveiro/src/cli.rs
+msgid "The custom fields in their new order, one option per field,\neach once, new ones included (vault edit)"
+msgstr ""
+
+#: crates/chaveiro/src/cli.rs
+msgid "Rename the item (vault edit), or name the new key (ssh import;\ndefault: the key's comment, else the file name)"
+msgstr ""
+
+#: crates/chaveiro/src/cli.rs
+msgid "Mark the item as a favorite, or not (vault add, vault edit;\n--favorite also ssh new, ssh import)\n--field, --hidden-field, --remove-field, --field-order, --name\nand the favorite flags go with every type"
+msgstr ""
+
+#: crates/chaveiro/src/cli.rs
+msgid "Type a new password (vault edit; vault add asks unless told\notherwise)"
+msgstr ""
+
+#: crates/chaveiro/src/cli.rs
+msgid "Read the password from the first line of standard input\n(vault add, vault edit)"
+msgstr ""
+
+#: crates/chaveiro/src/cli.rs
+msgid "Make the password, to rules such as 32,no-symbols,avoid-ambiguous\n(vault add, vault edit)"
+msgstr ""
+
+#: crates/chaveiro/src/cli.rs
+msgid "Password rules (vault generate, --generate); by default 20\ncharacters of all four classes"
+msgstr ""
+
+#: crates/chaveiro/src/cli.rs
+msgid "Print the public keys as authorized_keys lines (ssh keys)"
+msgstr ""
+
+#: crates/chaveiro/src/cli.rs
+msgid "The new key's policy, saved in its item as chaveiro.* fields and\nread as the configuration reads them (ssh new, ssh import); a\nlist is comma-separated"
+msgstr ""
+
+#: crates/chaveiro/src/cli.rs
+msgid "How many log entries to show (log; default 20)"
+msgstr ""
+
+#: crates/chaveiro/src/cli.rs
+msgid "Keep the key unlocked this long at most: 15m, 8h, session\n(ssh unlock; default: as its policy says)"
+msgstr ""
+
+#: crates/chaveiro/src/cli.rs
+msgid "Log in although the server offers weaker key derivation\nsettings than this device knows (vault login)"
+msgstr ""
+
+#: crates/chaveiro/src/cli.rs
+msgid "Log in with a personal API key instead of the email (vault login)"
+msgstr ""
+
+#: crates/chaveiro/src/cli.rs
+msgid "End the agent's process if it does not stop when asked (stop)"
+msgstr ""
+
+#: crates/chaveiro/src/cli.rs
+msgid "Print the version"
+msgstr ""
+
+#: crates/chaveiro/src/cli.rs
+msgid "Print this help"
+msgstr ""
+
+#: crates/chaveiro/src/cli.rs
+msgid "Social security number for {item}: "
+msgstr ""
+
+#: crates/chaveiro/src/cli.rs
+msgid "Passport number for {item}: "
+msgstr ""
+
+#: crates/chaveiro/src/cli.rs
+msgid "License number for {item}: "
+msgstr ""
+
+#: crates/chaveiro/src/copy.rs
+msgid "Copied the {field} of {item}."
+msgstr ""
+
+#: crates/chaveiro/src/copy.rs
+msgid "Copied the {field} of {item}. It leaves the clipboard in {seconds} s: this command waits until then, and Ctrl+C takes it off now."
+msgstr ""
+
+#: crates/chaveiro/src/copy.rs
+msgid "Cleared the clipboard but could not confirm it: {reason}"
+msgstr ""
+
+#: crates/chaveiro/src/copy.rs
+msgid "Cleared the clipboard."
+msgstr ""
+
+#: crates/chaveiro/src/copy.rs
+msgid "Something else was copied since: the clipboard was left alone."
+msgstr ""
+
+#: crates/chaveiro/src/force_stop.rs crates/chaveiro/src/main.rs
+msgid "The agent is not running.\n"
+msgstr ""
+
+#: crates/chaveiro/src/force_stop.rs
+msgid "The agent locked its keys and stopped.\n"
+msgstr ""
+
+#: crates/chaveiro/src/force_stop.rs
+msgid "its process, pid {process_id}, exited by itself meanwhile"
+msgstr ""
+
+#: crates/chaveiro/src/force_stop.rs
+msgid "ended its process, pid {process_id}"
+msgstr ""
+
+#: crates/chaveiro/src/force_stop.rs
+msgid "ended its process, pid {process_id}, with SIGTERM"
+msgstr ""
+
+#: crates/chaveiro/src/force_stop.rs
+msgid "ended its process, pid {process_id}, with SIGKILL: it was still running {seconds}s after SIGTERM"
+msgstr ""
+
+#: crates/chaveiro/src/force_stop.rs
+msgid "The agent said it was stopping and was still running {seconds}s later: {ended}.\n"
+msgstr ""
+
+#: crates/chaveiro/src/force_stop.rs
+msgid "The agent did not answer within {seconds}s: {ended}. Its keys went with it.\n"
+msgstr ""
+
+#: crates/chaveiro/src/force_stop.rs
+msgid "The agent did not take the stop request ({answer}): {ended}.\n"
+msgstr ""
+
+#: crates/chaveiro/src/force_stop.rs
+msgid "The agent took no connection within {seconds}s; it was the only chaveiro-agent of yours from this install: {ended}. Its keys went with it.\n"
+msgstr ""
+
+#: crates/chaveiro/src/main.rs
+msgid "Run `chaveiro --help` for the commands."
+msgstr ""
+
+#: crates/chaveiro/src/main.rs
+msgid "{error}; if the agent hangs, `chaveiro stop --force` ends it"
+msgstr ""
+
+#: crates/chaveiro/src/offers.rs
+msgid "KeePass database"
+msgstr ""
+
+#: crates/chaveiro/src/offers.rs
+msgid "source of a kind this chaveiro does not know"
+msgstr ""
+
+#: crates/chaveiro/src/offers.rs
+msgid "{kind}, read only"
+msgstr ""
+
+#: crates/chaveiro/src/password_input.rs
+msgid "Password for {item}: "
+msgstr ""
+
+#: crates/chaveiro/src/password_input.rs
+msgid "The same password again: "
+msgstr ""
+
+#: crates/chaveiro/src/quick_unlock_input.rs
+msgid "Turn quick unlock on? [y/N] "
+msgstr ""
+
+#: crates/chaveiro/src/quick_unlock_input.rs
+msgid "Quick unlock opens the vault with Windows Hello.\n"
+msgstr ""
+
+#: crates/chaveiro/src/render.rs
+msgid "{seconds}s"
+msgstr ""
+
+#: crates/chaveiro/src/render.rs
+msgid "{minutes}m"
+msgstr ""
+
+#: crates/chaveiro/src/render.rs
+msgid "{hours}h"
+msgstr ""
+
+#: crates/chaveiro/src/render.rs
+msgid "{hours}h {minutes}m"
+msgstr ""
+
+#: crates/chaveiro/src/render.rs
+msgid "{days}d"
+msgstr ""
+
+#: crates/chaveiro/src/render.rs
+msgid "{days}d {hours}h"
+msgstr ""
+
+#: crates/chaveiro/src/render.rs
+msgid "problems"
+msgstr ""
+
+#: crates/chaveiro/src/render.rs
+msgid "{agent} {version} · pid {pid} · up {uptime}\n"
+msgstr ""
+
+#: crates/chaveiro/src/render.rs
+msgid "none served"
+msgstr ""
+
+#: crates/chaveiro/src/render.rs
+msgid "{served} served, all locked"
+msgstr ""
+
+#: crates/chaveiro/src/render.rs
+msgid "{served} served, {unlocked} unlocked"
+msgstr ""
+
+#: crates/chaveiro/src/render.rs
+msgid "(no dialog can open: signatures that need an approval are refused; `chaveiro ssh unlock <key>` asks in this terminal, and a key with gate = \"none\" then signs unattended)"
+msgstr ""
+
+#: crates/chaveiro/src/render.rs
+msgctxt "row label"
+msgid "keys"
+msgstr ""
+
+#: crates/chaveiro/src/render.rs
+msgid "{account} at {server}"
+msgstr ""
+
+#: crates/chaveiro/src/render.rs
+msgctxt "row label"
+msgid "vault"
+msgstr ""
+
+#: crates/chaveiro/src/render.rs
+msgctxt "row label"
+msgid "secrets"
+msgstr ""
+
+#: crates/chaveiro/src/render.rs
+msgctxt "row label"
+msgid "agent"
+msgstr ""
+
+#: crates/chaveiro/src/render.rs
+msgctxt "row label"
+msgid "wsl"
+msgstr ""
+
+#: crates/chaveiro/src/render.rs
+msgctxt "row label"
+msgid "config"
+msgstr ""
+
+#: crates/chaveiro/src/render.rs
+msgctxt "row label"
+msgid "prompter"
+msgstr ""
+
+#: crates/chaveiro/src/render.rs
+msgctxt "row label"
+msgid "hardened"
+msgstr ""
+
+#: crates/chaveiro/src/render.rs
+msgctxt "row label"
+msgid "helpers"
+msgstr ""
+
+#: crates/chaveiro/src/render.rs
+msgctxt "vault state"
+msgid "unavailable"
+msgstr ""
+
+#: crates/chaveiro/src/render.rs
+msgctxt "vault state"
+msgid "logged out"
+msgstr ""
+
+#: crates/chaveiro/src/render.rs
+msgctxt "vault state"
+msgid "locked"
+msgstr ""
+
+#: crates/chaveiro/src/render.rs
+msgctxt "vault state"
+msgid "unlocked"
+msgstr ""
+
+#: crates/chaveiro/src/render.rs
+msgid "no SSH keys"
+msgstr ""
+
+#: crates/chaveiro/src/render.rs
+msgid "{count} SSH key"
+msgid_plural "{count} SSH keys"
+msgstr[0] ""
+msgstr[1] ""
+
+#: crates/chaveiro/src/render.rs
+msgid "no SSH keys served"
+msgstr ""
+
+#: crates/chaveiro/src/render.rs
+msgid "{count} SSH key served"
+msgid_plural "{count} SSH keys served"
+msgstr[0] ""
+msgstr[1] ""
+
+#: crates/chaveiro/src/render.rs
+msgctxt "row label"
+msgid "state"
+msgstr ""
+
+#: crates/chaveiro/src/render.rs
+msgctxt "row label"
+msgid "source"
+msgstr ""
+
+#: crates/chaveiro/src/render.rs
+msgctxt "row label"
+msgid "account"
+msgstr ""
+
+#: crates/chaveiro/src/render.rs
+msgctxt "row label"
+msgid "login"
+msgstr ""
+
+#: crates/chaveiro/src/render.rs
+msgctxt "row label"
+msgid "why"
+msgstr ""
+
+#: crates/chaveiro/src/render.rs
+msgctxt "row label"
+msgid "ssh keys"
+msgstr ""
+
+#: crates/chaveiro/src/render.rs
+msgctxt "row label"
+msgid "synced"
+msgstr ""
+
+#: crates/chaveiro/src/render.rs
+msgid "{age} ago"
+msgstr ""
+
+#: crates/chaveiro/src/render.rs
+msgctxt "row label"
+msgid "sync"
+msgstr ""
+
+#: crates/chaveiro/src/render.rs
+msgid "the server wants a new login before it syncs again"
+msgstr ""
+
+#: crates/chaveiro/src/render.rs
+msgid "failed: {problem}"
+msgstr ""
+
+#: crates/chaveiro/src/render.rs
+msgctxt "row label"
+msgid "read"
+msgstr ""
+
+#: crates/chaveiro/src/render.rs
+msgctxt "row label"
+msgid "reload"
+msgstr ""
+
+#: crates/chaveiro/src/render.rs
+msgctxt "row label"
+msgid "warning"
+msgstr ""
+
+#: crates/chaveiro/src/render.rs
+msgid "vault"
+msgstr ""
+
+#: crates/chaveiro/src/render.rs
+msgid "The vault is already unlocked.\n"
+msgstr ""
+
+#: crates/chaveiro/src/render.rs
+msgid "Vault unlocked: {account}, {keys} at hand.\n"
+msgstr ""
+
+#: crates/chaveiro/src/render.rs
+msgid "Logged in as {account}: the vault is unlocked, {keys} at hand.\n"
+msgstr ""
+
+#: crates/chaveiro/src/render.rs
+msgid "Already logged in as {account}.\n"
+msgstr ""
+
+#: crates/chaveiro/src/render.rs
+msgid "Already logged in as {account}. The vault is locked; `chaveiro vault unlock` opens it.\n"
+msgstr ""
+
+#: crates/chaveiro/src/render.rs
+msgctxt "quick unlock state"
+msgid "off"
+msgstr ""
+
+#: crates/chaveiro/src/render.rs
+msgctxt "quick unlock state"
+msgid "on, unusable"
+msgstr ""
+
+#: crates/chaveiro/src/render.rs
+msgctxt "quick unlock state"
+msgid "on"
+msgstr ""
+
+#: crates/chaveiro/src/render.rs
+msgctxt "row label"
+msgid "expires"
+msgstr ""
+
+#: crates/chaveiro/src/render.rs
+msgid "in {time}; then it is off until turned on"
+msgstr ""
+
+#: crates/chaveiro/src/render.rs
+msgctxt "row label"
+msgid "password"
+msgstr ""
+
+#: crates/chaveiro/src/render.rs
+msgid "needed once since the agent started"
+msgstr ""
+
+#: crates/chaveiro/src/render.rs
+msgctxt "row label"
+msgid "max age"
+msgstr ""
+
+#: crates/chaveiro/src/render.rs
+msgctxt "row label"
+msgid "here"
+msgstr ""
+
+#: crates/chaveiro/src/render.rs
+msgid "Windows Hello is ready"
+msgstr ""
+
+#: crates/chaveiro/src/render.rs
+msgid "quick unlock"
+msgstr ""
+
+#: crates/chaveiro/src/render.rs
+msgid "Quick unlock is on: the vault unlocks with Windows Hello. It turns off in {time}; turn it on again with the master password.\n"
+msgstr ""
+
+#: crates/chaveiro/src/render.rs
+msgid "Quick unlock is off and its Windows Hello key is deleted.\n"
+msgstr ""
+
+#: crates/chaveiro/src/render.rs
+msgid "Vault synced: {keys} at hand.\n"
+msgstr ""
+
+#: crates/chaveiro/src/render.rs
+msgid "Saved the new {kind} {item} ({short_id})."
+msgstr ""
+
+#: crates/chaveiro/src/render.rs
+msgid "Saved the changes to {item} ({short_id})."
+msgstr ""
+
+#: crates/chaveiro/src/render.rs
+msgid "Moved {item} ({short_id}) to the trash; `{restore_command}` brings it back."
+msgstr ""
+
+#: crates/chaveiro/src/render.rs
+msgid "Brought {item} ({short_id}) back from the trash."
+msgstr ""
+
+#: crates/chaveiro/src/render.rs
+msgid " Its password was generated: `chaveiro vault get {short_id}` prints it."
+msgstr ""
+
+#: crates/chaveiro/src/render.rs
+msgid " Its password was generated: run `chaveiro vault sync`, then `chaveiro vault get {short_id}` prints it."
+msgstr ""
+
+#: crates/chaveiro/src/render.rs
+msgid "The server has it, but this device does not show it yet: {problem}. `chaveiro vault sync` brings it.\n"
+msgstr ""
+
+#: crates/chaveiro/src/render.rs
+msgid "Saved the new {algorithm} key {item} ({short_id}), {fingerprint}.\n"
+msgstr ""
+
+#: crates/chaveiro/src/render.rs
+msgid "The agent serves it now. Its public key:\n"
+msgstr ""
+
+#: crates/chaveiro/src/render.rs
+msgid "The server has it, but this device does not show it yet: {problem}. `chaveiro vault sync` brings it, and the agent serves it then. Its public key:\n"
+msgstr ""
+
+#: crates/chaveiro/src/render.rs
+msgid "`chaveiro status` says why"
+msgstr ""
+
+#: crates/chaveiro/src/render.rs
+msgid "The agent does not serve it: {why}. Its public key:\n"
+msgstr ""
+
+#: crates/chaveiro/src/render.rs
+msgid "Logged out: the account's offline copy, session and API key are off this device.\n"
+msgstr ""
+
+#: crates/chaveiro/src/render.rs
+msgid "email and master password"
+msgstr ""
+
+#: crates/chaveiro/src/render.rs
+msgid "personal API key, kept to renew the session"
+msgstr ""
+
+#: crates/chaveiro/src/render.rs
+msgid "another method"
+msgstr ""
+
+#: crates/chaveiro/src/render.rs
+msgid "The window is open already; the agent brought it forward.\n"
+msgstr ""
+
+#: crates/chaveiro/src/render.rs
+msgid "The agent opened its window.\n"
+msgstr ""
+
+#: crates/chaveiro/src/render.rs
+msgid "The vault is unavailable: there is nothing to lock.\n"
+msgstr ""
+
+#: crates/chaveiro/src/render.rs
+msgid "No account is logged in: there is nothing to lock.\n"
+msgstr ""
+
+#: crates/chaveiro/src/render.rs
+msgid "The vault is locked.\n"
+msgstr ""
+
+#: crates/chaveiro/src/render.rs
+msgctxt "item type"
+msgid "login"
+msgstr ""
+
+#: crates/chaveiro/src/render.rs
+msgctxt "item type"
+msgid "note"
+msgstr ""
+
+#: crates/chaveiro/src/render.rs
+msgctxt "item type"
+msgid "card"
+msgstr ""
+
+#: crates/chaveiro/src/render.rs
+msgctxt "item type"
+msgid "identity"
+msgstr ""
+
+#: crates/chaveiro/src/render.rs
+msgctxt "item type"
+msgid "ssh key"
+msgstr ""
+
+#: crates/chaveiro/src/render.rs
+msgctxt "item type"
+msgid "bank account"
+msgstr ""
+
+#: crates/chaveiro/src/render.rs
+msgctxt "item type"
+msgid "licence"
+msgstr ""
+
+#: crates/chaveiro/src/render.rs
+msgctxt "item type"
+msgid "passport"
+msgstr ""
+
+#: crates/chaveiro/src/render.rs
+msgctxt "item type"
+msgid "other"
+msgstr ""
+
+#: crates/chaveiro/src/render.rs
+msgid "No item of the vault matches \"{search}\".\n"
+msgstr ""
+
+#: crates/chaveiro/src/render.rs
+msgid "The vault has no items.\n"
+msgstr ""
+
+#: crates/chaveiro/src/render.rs
+msgid "No item in the trash matches \"{search}\".\n"
+msgstr ""
+
+#: crates/chaveiro/src/render.rs
+msgid "The trash is empty.\n"
+msgstr ""
+
+#: crates/chaveiro/src/render.rs
+msgctxt "column title"
+msgid "NAME"
+msgstr ""
+
+#: crates/chaveiro/src/render.rs
+msgctxt "column title"
+msgid "TYPE"
+msgstr ""
+
+#: crates/chaveiro/src/render.rs
+msgctxt "column title"
+msgid "SUBTITLE"
+msgstr ""
+
+#: crates/chaveiro/src/render.rs
+msgctxt "column title"
+msgid "ID"
+msgstr ""
+
+#: crates/chaveiro/src/render.rs
+msgid "no (other programs of yours can read the agent's memory)"
+msgstr ""
+
+#: crates/chaveiro/src/render.rs
+msgid "{count} measure in effect"
+msgid_plural "{count} measures in effect"
+msgstr[0] ""
+msgstr[1] ""
+
+#: crates/chaveiro/src/render.rs
+msgid "readable by your programs (open to attach to until they harden themselves)"
+msgstr ""
+
+#: crates/chaveiro/src/render.rs
+msgid "not readable by your programs (started non-dumpable)"
+msgstr ""
+
+#: crates/chaveiro/src/render.rs
+msgctxt "column title"
+msgid "STATE"
+msgstr ""
+
+#: crates/chaveiro/src/render.rs
+msgctxt "column title"
+msgid "GATE"
+msgstr ""
+
+#: crates/chaveiro/src/render.rs
+msgctxt "column title"
+msgid "RETAIN"
+msgstr ""
+
+#: crates/chaveiro/src/render.rs
+msgctxt "column title"
+msgid "ORIGINS"
+msgstr ""
+
+#: crates/chaveiro/src/render.rs
+msgctxt "column title"
+msgid "CERTIFICATE"
+msgstr ""
+
+#: crates/chaveiro/src/render.rs
+msgid "no passphrase"
+msgstr ""
+
+#: crates/chaveiro/src/render.rs
+msgctxt "key state"
+msgid "locked"
+msgstr ""
+
+#: crates/chaveiro/src/render.rs
+msgid "unlocked {time}"
+msgstr ""
+
+#: crates/chaveiro/src/render.rs
+msgctxt "key state"
+msgid "unlocked"
+msgstr ""
+
+#: crates/chaveiro/src/render.rs
+msgctxt "certificate"
+msgid "unusable"
+msgstr ""
+
+#: crates/chaveiro/src/render.rs
+msgid "any user"
+msgstr ""
+
+#: crates/chaveiro/src/render.rs
+msgid "no end"
+msgstr ""
+
+#: crates/chaveiro/src/render.rs
+msgid "{who} until {end}"
+msgstr ""
+
+#: crates/chaveiro/src/render.rs
+msgid "{who} expired {end}"
+msgstr ""
+
+#: crates/chaveiro/src/render.rs
+msgid "{who} from {start}"
+msgstr ""
+
+#: crates/chaveiro/src/render.rs
+msgid "No SSH keys are served. Add one to the configuration file as [keys.<name>] with a path, then run `chaveiro reload`. `chaveiro status` shows where the file is.\n"
+msgstr ""
+
+#: crates/chaveiro/src/render.rs
+msgid "No SSH keys are served: the agent reported {count} problem loading the configured keys. `chaveiro status` shows it.\n"
+msgid_plural "No SSH keys are served: the agent reported {count} problems loading the configured keys. `chaveiro status` shows them.\n"
+msgstr[0] ""
+msgstr[1] ""
+
+#: crates/chaveiro/src/render.rs
+msgid "No SSH keys are served yet: the vault is locked, and its keys appear once it is unlocked. Run `chaveiro vault unlock`.\n"
+msgstr ""
+
+#: crates/chaveiro/src/render.rs
+msgid "No SSH keys are served yet: nobody is logged in to the vault, and its keys appear after a login. Run `chaveiro vault login`.\n"
+msgstr ""
+
+#: crates/chaveiro/src/render.rs
+msgid "No SSH keys are served yet: the vault is unavailable, and its keys appear once the agent can read it. `chaveiro vault` says why.\n"
+msgstr ""
+
+#: crates/chaveiro/src/render.rs
+msgid "The audit log is empty.\n"
+msgstr ""
+
+#: crates/chaveiro/src/render.rs
+msgctxt "column title"
+msgid "TIME"
+msgstr ""
+
+#: crates/chaveiro/src/render.rs
+msgctxt "column title"
+msgid "RESULT"
+msgstr ""
+
+#: crates/chaveiro/src/render.rs
+msgctxt "column title"
+msgid "WHAT"
+msgstr ""
+
+#: crates/chaveiro/src/render.rs
+msgctxt "column title"
+msgid "KEY"
+msgstr ""
+
+#: crates/chaveiro/src/render.rs
+msgctxt "column title"
+msgid "FOR"
+msgstr ""
+
+#: crates/chaveiro/src/render.rs
+msgctxt "column title"
+msgid "FROM"
+msgstr ""
+
+#: crates/chaveiro/src/render.rs
+msgctxt "column title"
+msgid "HOW"
+msgstr ""
+
+#: crates/chaveiro/src/render.rs
+msgctxt "column title"
+msgid "BY"
+msgstr ""
+
+#: crates/chaveiro/src/render.rs
+msgid "{purpose} at {host}"
+msgstr ""
+
+#: crates/chaveiro/src/render.rs
+msgid "\nno-prompter: no dialog could open. `chaveiro ssh unlock <key>` asks for the passphrase in a terminal; a key with gate = \"none\" then signs unattended.\n"
+msgstr ""
+
+#: crates/chaveiro/src/render.rs
+msgid "The audit log was changed after it was written: its hash chain breaks in {count} place."
+msgid_plural "The audit log was changed after it was written: its hash chain breaks in {count} places."
+msgstr[0] ""
+msgstr[1] ""
+
+#: crates/chaveiro/src/render.rs
+msgid "{key} was already locked.\n"
+msgstr ""
+
+#: crates/chaveiro/src/render.rs
+msgid "Locked {key}.\n"
+msgstr ""
+
+#: crates/chaveiro/src/render.rs
+msgid "No key was unlocked.\n"
+msgstr ""
+
+#: crates/chaveiro/src/render.rs
+msgid "Locked {count} key.\n"
+msgid_plural "Locked {count} keys.\n"
+msgstr[0] ""
+msgstr[1] ""
+
+#: crates/chaveiro/src/render.rs
+msgid "{key} was already unlocked, for {time} more.\n"
+msgstr ""
+
+#: crates/chaveiro/src/render.rs
+msgid "{key} was already unlocked, until it is locked.\n"
+msgstr ""
+
+#: crates/chaveiro/src/render.rs
+msgid "The passphrase of {key} was right, but the dialog chose to keep it for no time: it is locked again.\n"
+msgstr ""
+
+#: crates/chaveiro/src/render.rs
+msgid "Unlocked {key} for {time}.\n"
+msgstr ""
+
+#: crates/chaveiro/src/render.rs
+msgid "Unlocked {key} until it is locked.\n"
+msgstr ""
+
+#: crates/chaveiro/src/render.rs
+msgid "Configuration reloaded: no keys served.\n{problems}"
+msgstr ""
+
+#: crates/chaveiro/src/render.rs
+msgid "Configuration reloaded: {count} key served.\n{problems}"
+msgid_plural "Configuration reloaded: {count} keys served.\n{problems}"
+msgstr[0] ""
+msgstr[1] ""
+
+#: crates/chaveiro/src/render.rs
+msgid "The agent does not start at login. Enable it with `chaveiro autostart enable`.\n"
+msgstr ""
+
+#: crates/chaveiro/src/render.rs
+msgid "The agent starts at login from {program}, not from {agent}.\nRun `chaveiro autostart enable` to start this one instead.\n"
+msgstr ""
+
+#: crates/chaveiro/src/render.rs
+msgid "The agent starts at login ({program}).\n"
+msgstr ""
+
+#: crates/chaveiro/src/render.rs
+msgid "The agent starts at login, and is running now.\n"
+msgstr ""
+
+#: crates/chaveiro/src/render.rs
+msgid "The agent starts at login, but it has not answered yet. `chaveiro status` shows whether it started.\n"
+msgstr ""
+
+#: crates/chaveiro/src/render.rs
+msgid "The agent is registered and starts at your next login. There is no login session to start it in now.\n"
+msgstr ""
+
+#: crates/chaveiro/src/render.rs
+msgid "The agent no longer starts at login. A running agent keeps running until `chaveiro stop`.\n"
+msgstr ""
+
+#: crates/chaveiro/src/render.rs
+msgid "The agent did not start at login; nothing changed.\n"
+msgstr ""
+
+#: crates/chaveiro/src/render.rs
+msgid "the agent is not running (nothing listens on {control}).\n"
+msgstr ""
+
+#: crates/chaveiro/src/render.rs
+msgid "Start it with `chaveiro-agent`, or with `systemctl --user start chaveiro-agent` once `chaveiro autostart enable` has installed its service.\n"
+msgstr ""
+
+#: crates/chaveiro/src/render.rs
+msgid "If it stops at once, its errors are in {log_file} and in `journalctl --user -u chaveiro-agent`. `chaveiro-agent --check` validates the configuration without starting it."
+msgstr ""
+
+#: crates/chaveiro/src/render.rs
+msgid "Start it with `chaveiro-agent`.\n"
+msgstr ""
+
+#: crates/chaveiro/src/render.rs
+msgid "If it stops at once, its errors are in {log_file}. `chaveiro-agent --check` validates the configuration without starting it."
+msgstr ""
+
+#: crates/chaveiro/src/render.rs
+msgid "\n{name} is set in this shell ({value}), so this looked for the agent started with it. Unset it to reach an agent started without."
+msgstr ""
+
+#: crates/chaveiro/src/render.rs
+msgid "Add to ~/.ssh/config, above any other Host block:"
+msgstr ""
+
+#: crates/chaveiro/src/render.rs
+msgid "ssh-add and other programs that only read the environment ignore IdentityAgent. For them:"
+msgstr ""
+
+#: crates/chaveiro/src/render.rs
+msgid "setx only reaches terminals opened after it: open a new one."
+msgstr ""
+
+#: crates/chaveiro/src/render.rs
+msgid "Git for Windows ships its own ssh and ssh-keygen, which cannot open a pipe. Make git use the Windows ones:"
+msgstr ""
+
+#: crates/chaveiro/src/render.rs
+msgid "To sign git commits with a key the agent serves:"
+msgstr ""
+
+#: crates/chaveiro/src/render.rs
+msgid "with one line of `chaveiro ssh keys --public` instead of the example. `git commit -S` then signs with the agent."
+msgstr ""
+
+#: crates/chaveiro/src/render.rs
+msgid "Then, with SSH_AUTH_SOCK set, `ssh-add -l` lists the keys the agent serves.\n"
+msgstr ""
+
+#: crates/chaveiro/src/run.rs
+msgid "{refusal}\nNothing was sent to the server. If your account uses these settings because you set them in the web vault, run `chaveiro vault login --accept-kdf-change`; if you did not, the server may not be the one you think it is."
+msgstr ""
+
+#: crates/chaveiro/src/run.rs
+msgid "{refusal}\nThe agent is older than this chaveiro. Restart it to use this command: `chaveiro stop`, then start `chaveiro-agent` again."
+msgstr ""
+
+#: crates/chaveiro/src/run.rs
+msgid "Type the master password in the chaveiro dialog."
+msgstr ""
+
+#: crates/chaveiro/src/run.rs
+msgid "Type the master password in the chaveiro dialog. It asks for a code next if the account needs one."
+msgstr ""
+
+#: crates/chaveiro/src/run.rs
+msgid "If the edit loosens a key or a setting, approve it in the chaveiro dialog."
+msgstr ""
+
+#: crates/chaveiro/src/run.rs
+msgid "The agent is older than the hash chain of the audit log, so the log was not checked for edits. Restart it to check: `chaveiro stop`, then start `chaveiro-agent` again.\n"
+msgstr ""
+
+#: crates/chaveiro/src/run.rs
+msgid "The code is good for {seconds} more second."
+msgid_plural "The code is good for {seconds} more seconds."
+msgstr[0] ""
+msgstr[1] ""
+
+#: crates/chaveiro/src/run.rs
+msgid "Type the passphrase of {key} in the chaveiro dialog."
+msgstr ""
+
+#: crates/chaveiro/src/run.rs
+msgid "Once the server takes the key, type the master password in the chaveiro dialog."
+msgstr ""
+
+#: crates/chaveiro/src/run.rs
+msgid "Approve the change in the chaveiro dialog."
+msgstr ""
+
+#: crates/chaveiro/src/run.rs
+msgid "TOTP secret for {item}: "
+msgstr ""
+
+#: crates/chaveiro/src/run.rs
+msgid "Value of hidden field {name} for {item}: "
+msgstr ""
+
+#: crates/chaveiro/src/run.rs
+msgid "Card number for {item}: "
+msgstr ""
+
+#: crates/chaveiro/src/run.rs
+msgid "Security code for {item}: "
+msgstr ""
+
+#: crates/chaveiro/src/run.rs
+msgid "Notes for {item}: "
+msgstr ""
+
+#: crates/chaveiro/src/run.rs
+msgid "Approve the new key in the chaveiro dialog."
+msgstr ""
+
+#: crates/chaveiro/src/run.rs
+msgid "Passphrase for {file}: "
+msgstr ""
+
+#: crates/chaveiro/src/run.rs
+msgctxt "kind of item"
+msgid "login"
+msgstr ""
+
+#: crates/chaveiro/src/run.rs
+msgctxt "kind of item"
+msgid "secure note"
+msgstr ""
+
+#: crates/chaveiro/src/run.rs
+msgctxt "kind of item"
+msgid "card"
+msgstr ""
+
+#: crates/chaveiro/src/run.rs
+msgctxt "kind of item"
+msgid "identity"
+msgstr ""
+
+#: crates/chaveiro/src/run.rs
+msgid "Type the master password in the chaveiro dialog, then pass Windows Hello."
+msgstr ""
+
+#: crates/chaveiro/src/run.rs
+msgid "The agent locked its keys and is stopping.\n"
+msgstr ""
+
+#: crates/chaveiro/src/terminal_prompt.rs
+msgid "The agent asks for something this chaveiro does not know how to ask. Update chaveiro, or answer in the agent's dialog.\n"
+msgstr ""
+
+#: crates/chaveiro/src/terminal_prompt.rs
+msgid "\nThe agent stopped waiting for this answer. Nothing typed was sent.\n"
+msgstr ""
+
+#: crates/chaveiro/src/terminal_prompt.rs
+msgid "Passphrase for SSH key {name} ({algorithm} {fingerprint}): "
+msgstr ""
+
+#: crates/chaveiro/src/terminal_prompt.rs
+msgid "Passphrase: "
+msgstr ""
+
+#: crates/chaveiro/src/terminal_prompt.rs
+msgid "Master password for {account} on {server}: "
+msgstr ""
+
+#: crates/chaveiro/src/terminal_prompt.rs
+msgid "Master password, to read the {field} of {item}: "
+msgstr ""
+
+#: crates/chaveiro/src/terminal_prompt.rs
+msgid "Master password, to save login {item}: "
+msgstr ""
+
+#: crates/chaveiro/src/terminal_prompt.rs
+msgid "Master password, to save SSH key {item}: "
+msgstr ""
+
+#: crates/chaveiro/src/terminal_prompt.rs
+msgid "Master password, to move {item} to the trash: "
+msgstr ""
+
+#: crates/chaveiro/src/terminal_prompt.rs
+msgid "Master password, to save {item}: "
+msgstr ""
+
+#: crates/chaveiro/src/terminal_prompt.rs
+msgid "Master password, to restore {item} from the trash: "
+msgstr ""
+
+#: crates/chaveiro/src/terminal_prompt.rs
+msgid "Master password, to restore SSH key {item} from the trash and serve it again: "
+msgstr ""
+
+#: crates/chaveiro/src/terminal_prompt.rs
+msgid "Master password, for {item}: "
+msgstr ""
+
+#: crates/chaveiro/src/terminal_prompt.rs
+msgid "Master password: "
+msgstr ""
+
+#: crates/chaveiro/src/terminal_prompt.rs
+msgid "Code from your authenticator app: "
+msgstr ""
+
+#: crates/chaveiro/src/terminal_prompt.rs
+msgid "Code from the email sent to {address}: "
+msgstr ""
+
+#: crates/chaveiro/src/terminal_prompt.rs
+msgid "Code from the email the server sent: "
+msgstr ""
+
+#: crates/chaveiro/src/terminal_prompt.rs
+msgid "Code from the email the server sent to confirm this device: "
+msgstr ""
+
+#: crates/chaveiro/src/terminal_prompt.rs
+msgid "Login code: "
+msgstr ""

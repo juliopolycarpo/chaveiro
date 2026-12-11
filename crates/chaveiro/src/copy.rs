@@ -21,6 +21,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use chaveiro_clipboard::{CLEAR_AFTER, ClearOutcome, ClipboardWatch, SecretClipboard};
+use chaveiro_i18n::tr;
 
 use crate::run::{FieldToCopy, is_plain_field};
 
@@ -136,11 +137,6 @@ pub fn keep_for(configured_seconds: Option<u64>) -> Duration {
     configured_seconds.map_or(CLEAR_AFTER, |seconds| Duration::from_secs(seconds.max(1)))
 }
 
-/// What a copy of `fetched` is called to the user: `the password of GitHub`.
-fn description_of(fetched: &FieldToCopy) -> String {
-    format!("the {} of {}", fetched.field.field, fetched.field.item)
-}
-
 /// Puts the field `fetched` on the clipboard of `guard`. A secret then stays until the
 /// agent's `clipboard_clear` is up, and the command waits for that; a field that is not
 /// secret is copied as it is and left.
@@ -157,24 +153,35 @@ pub fn copy_field(
     notice: &mut dyn FnMut(&str),
     time: &mut dyn Time,
 ) -> Result<(), String> {
-    let (label, description) = (fetched.field.field.as_str(), description_of(fetched));
+    let (label, item) = (fetched.field.field.as_str(), fetched.field.item.as_str());
     let secret = !is_plain_field(label);
     let keep = keep_for(fetched.keep_for_seconds);
     let copied = guard.put(fetched.field.value.expose(), secret, label, keep, time.now());
     let waited = copied.and_then(|()| {
+        // Whole sentences, with the field as the vault names it: a translation orders the
+        // field and the item as its grammar needs.
         if !secret {
-            notice(&format!("Copied {description}."));
+            notice(&tr!("Copied the {field} of {item}.", field = label, item = item));
             return Ok(());
         }
-        notice(&format!(
-            "Copied {description}. It leaves the clipboard in {} s: this command waits until \
-             then, and Ctrl+C takes it off now.",
-            keep.as_secs()
+        notice(&tr!(
+            "Copied the {field} of {item}. It leaves the clipboard in {seconds} s: this command \
+             waits until then, and Ctrl+C takes it off now.",
+            field = label,
+            item = item,
+            seconds = keep.as_secs()
         ));
         wait_and_clear(guard, notice, time)
     });
     guard.release();
     waited
+}
+
+/// What the command says when it emptied the clipboard but a look afterwards did not
+/// confirm it. `reason` is the clipboard's own diagnostic, which stays as it came.
+#[must_use]
+pub fn unconfirmed_clear_notice(reason: &str) -> String {
+    tr!("Cleared the clipboard but could not confirm it: {reason}", reason = reason)
 }
 
 /// Waits for the secret on `guard` to be due and takes it off.
@@ -192,16 +199,16 @@ fn wait_and_clear(
                 None => return Ok(()),
             },
             ClearOutcome::Cleared => {
-                notice("Cleared the clipboard.");
+                notice(tr!("Cleared the clipboard."));
                 return Ok(());
             }
             ClearOutcome::Replaced => {
-                notice("Something else was copied since: the clipboard was left alone.");
+                notice(tr!("Something else was copied since: the clipboard was left alone."));
                 return Ok(());
             }
             ClearOutcome::Failed(message) => return Err(message),
             ClearOutcome::Unconfirmed(message) => {
-                notice(&format!("Cleared the clipboard but could not confirm it: {message}"));
+                notice(&unconfirmed_clear_notice(&message));
                 return Ok(());
             }
         }
@@ -311,6 +318,43 @@ mod tests {
                  waits until then, and Ctrl+C takes it off now.",
                 "Cleared the clipboard.",
             ]
+        );
+    }
+
+    #[test]
+    fn the_notices_of_a_copy_come_in_portuguese_with_the_same_facts() {
+        use chaveiro_i18n::{Language, with_language};
+
+        let clipboard = SharedFakeClipboard::default();
+        let mut time = ManualTime::new();
+        let mut notices = Vec::new();
+
+        with_language(Language::BrazilianPortuguese, || {
+            copy_field(
+                &guard_over(&clipboard),
+                &fetched("password", "hunter2", Some(45)),
+                &mut |text| notices.push(text.to_owned()),
+                &mut time,
+            )
+            .unwrap();
+        });
+
+        assert_eq!(
+            notices,
+            [
+                "Copiado: password de GitHub. Ele sai da área de transferência em 45 s: este \
+                 comando espera até lá, e Ctrl+C o retira agora.",
+                "A área de transferência foi limpa.",
+            ]
+        );
+        let unconfirmed = with_language(Language::BrazilianPortuguese, || {
+            unconfirmed_clear_notice("(clipboard): expected it empty | received: unreadable")
+        });
+        assert_eq!(
+            unconfirmed,
+            "A área de transferência foi limpa, mas não foi possível confirmar: \
+             (clipboard): expected it empty | received: unreadable",
+            "(unconfirmed): expected the clipboard's diagnostic kept as it came"
         );
     }
 

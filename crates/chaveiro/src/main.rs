@@ -7,6 +7,9 @@
 use std::io::{self, IsTerminal, Write};
 use std::process::ExitCode;
 
+// The catalog `tr!` reads: it names `crate::CATALOG`, which in this executable is the
+// library's.
+use chaveiro::CATALOG;
 use chaveiro::api_key_input::{ApiKeyInput, read_api_key_from_terminal, read_api_key_lines};
 use chaveiro::cli::{self, Command, PasswordSource, QuickUnlockAction};
 use chaveiro::copy::{self, CopyGuard, RealTime};
@@ -16,6 +19,7 @@ use chaveiro::render::{self, Style};
 use chaveiro::terminal_prompt::TerminalPrompter;
 use chaveiro::{autostart, force_stop, hardening, run};
 use chaveiro_clipboard::{ClearOutcome, SystemClipboard};
+use chaveiro_i18n::tr;
 use chaveiro_platform::ipc::Stream;
 use chaveiro_platform::paths::{Paths, System};
 use chaveiro_platform::terminal::{self, ControllingTerminal};
@@ -44,7 +48,7 @@ fn end_cleanly_on_termination(copied: CopyGuard) -> io::Result<()> {
         match copied.clear_now() {
             ClearOutcome::Failed(message) => eprintln!("\nchaveiro: {message}"),
             ClearOutcome::Unconfirmed(message) => {
-                eprintln!("\nchaveiro: cleared the clipboard but could not confirm it: {message}");
+                eprintln!("\nchaveiro: {}", copy::unconfirmed_clear_notice(&message));
             }
             ClearOutcome::NotYet | ClearOutcome::Cleared | ClearOutcome::Replaced => {}
         }
@@ -157,10 +161,13 @@ fn print(text: &str) -> ExitCode {
 }
 
 fn main() -> ExitCode {
+    // First, so that `--help`, `--version` and a usage error come out in the language too.
+    chaveiro::language::select_process_language();
     let command = match cli::parse(std::env::args_os().skip(1)) {
         Ok(command) => command,
         Err(message) => {
-            eprintln!("chaveiro: {message}\n\nRun `chaveiro --help` for the commands.");
+            // `message` names the invalid value and the expected shape, in English.
+            eprintln!("chaveiro: {message}\n\n{}", tr!("Run `chaveiro --help` for the commands."));
             return ExitCode::from(EXIT_USAGE);
         }
     };
@@ -169,7 +176,7 @@ fn main() -> ExitCode {
     // programs, before any of it is typed or read. Best effort, as for the agent.
     let _hardening = hardening::harden_for(&command);
     match command {
-        Command::Help => return print(cli::USAGE),
+        Command::Help => return print(&cli::usage()),
         Command::Version => return print(&format!("chaveiro {}\n", env!("CARGO_PKG_VERSION"))),
         // Made here: no agent is needed, and the password crosses no channel.
         Command::VaultGenerate { rules } => {
@@ -241,7 +248,7 @@ fn main() -> ExitCode {
             ) =>
         {
             if command == Command::Stop {
-                return print("The agent is not running.\n");
+                return print(tr!("The agent is not running.\n"));
             }
             let system = System::current();
             let variable = render::endpoint_variable(system);
@@ -259,7 +266,10 @@ fn main() -> ExitCode {
             return ExitCode::from(EXIT_NOT_RUNNING);
         }
         Err(error) if error.kind() == io::ErrorKind::TimedOut => {
-            eprintln!("chaveiro: {error}; if the agent hangs, `chaveiro stop --force` ends it");
+            eprintln!(
+                "chaveiro: {}",
+                tr!("{error}; if the agent hangs, `chaveiro stop --force` ends it", error = error)
+            );
             return ExitCode::FAILURE;
         }
         Err(error) => {
@@ -324,7 +334,7 @@ fn main() -> ExitCode {
         // Only for a file that reads: otherwise no dialog opens and the notice misleads.
         // The file is the one the agent says it reads, which `--config` may have moved.
         match run::reload_notice_wanted(&mut client) {
-            Ok(true) => notice(run::RELOAD_NOTICE),
+            Ok(true) => notice(run::reload_notice()),
             Ok(false) => {}
             Err(failure) => {
                 eprintln!("chaveiro: {failure}");

@@ -7,6 +7,7 @@
 //! or the kind itself, and a command that would make the user type a secret first can ask
 //! whether the daemon will take the request at all.
 
+use chaveiro_i18n::tr;
 use chaveiro_proto::{SourceOperation, VaultKind, VaultState, VaultStatus};
 
 /// What the vault's source offers. A daemon older than the flags says everything, which is
@@ -57,11 +58,11 @@ impl<'v> VaultOffers<'v> {
     /// What kind of source it is, in a word or two that go before its address; `None` for
     /// the server the command line always spoke of, whose address says it.
     #[must_use]
-    pub const fn kind_name(self) -> Option<&'static str> {
+    pub fn kind_name(self) -> Option<&'static str> {
         match self.vault.kind {
             VaultKind::Bitwarden => None,
-            VaultKind::Keepass => Some("KeePass database"),
-            VaultKind::Other => Some("source of a kind this chaveiro does not know"),
+            VaultKind::Keepass => Some(tr!("KeePass database")),
+            VaultKind::Other => Some(tr!("source of a kind this chaveiro does not know")),
         }
     }
 
@@ -70,7 +71,7 @@ impl<'v> VaultOffers<'v> {
     #[must_use]
     pub fn source_words(self) -> Option<String> {
         let kind = self.kind_name()?;
-        Some(if self.write() { kind.to_owned() } else { format!("{kind}, read only") })
+        Some(if self.write() { kind.to_owned() } else { tr!("{kind}, read only", kind = kind) })
     }
 
     /// The noun the source goes by in a sentence: the thing the user keeps.
@@ -123,6 +124,7 @@ impl<'v> VaultOffers<'v> {
 
 #[cfg(test)]
 mod tests {
+    use chaveiro_i18n::{Language, with_language};
     use chaveiro_proto::VaultSupport;
 
     use super::*;
@@ -199,6 +201,24 @@ mod tests {
             )
         );
         assert_eq!(offers.source_words().as_deref(), Some("KeePass database, read only"));
+    }
+
+    #[test]
+    fn the_source_is_named_in_the_language_and_the_daemon_refusal_is_left_alone() {
+        let status = vault(VaultKind::Keepass, READ_ONLY, VaultState::Locked);
+        let offers = VaultOffers::of(&status);
+        with_language(Language::BrazilianPortuguese, || {
+            assert_eq!(offers.kind_name(), Some("banco de dados KeePass"));
+            assert_eq!(
+                offers.source_words().as_deref(),
+                Some("banco de dados KeePass, somente leitura")
+            );
+            // The refusal is the daemon's sentence, printed as it comes.
+            assert_eq!(
+                offers.login_refusal().as_deref(),
+                with_language(Language::English, || offers.login_refusal()).as_deref()
+            );
+        });
     }
 
     #[test]

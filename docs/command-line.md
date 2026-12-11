@@ -926,6 +926,10 @@ agent is not the one beside it. These commands work whether or not the agent run
   `HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Run`. No administrator
   rights are needed.
 
+### Language
+
+The help, the messages and the prompts of `chaveiro` come in English or Brazilian Portuguese, as [Language](configuration.md#language) says. `--json` output, the audit log and the diagnostics of the form `(context): expected … | received: …` stay in English, and so do the sentences the agent sends, such as the reason of a refusal. The examples in this document are in English.
+
 ### Exit status
 
 | Status | Meaning |

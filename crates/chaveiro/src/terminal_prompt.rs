@@ -13,6 +13,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::Duration;
 
+use chaveiro_i18n::tr;
 use chaveiro_platform::terminal::{Echo, TerminalDevice, is_read_cancelled, read_line};
 use chaveiro_proto::{
     DaemonGaveUp, SecretText, TerminalAction, TerminalAnswer, TerminalAsk, TerminalCodeSource,
@@ -49,18 +50,18 @@ impl<D: TerminalDevice> TerminalPrompter<D> {
             let _ = self.device.write_text(&format!("{line}\n"));
         }
         let Some(prompt) = prompt_for(ask) else {
-            let _ = self.device.write_text(
+            let _ = self.device.write_text(tr!(
                 "The agent asks for something this chaveiro does not know how to ask. \
-                 Update chaveiro, or answer in the agent's dialog.\n",
-            );
+                 Update chaveiro, or answer in the agent's dialog.\n"
+            ));
             return TerminalAnswer::Refused;
         };
         let echo = if ask.ask == TerminalSecret::Code { Echo::Shown } else { Echo::Hidden };
         match self.read_unless_given_up(&prompt, echo, gave_up) {
             Err(error) if is_read_cancelled(&error) => {
-                let _ = self.device.write_text(
-                    "\nThe agent stopped waiting for this answer. Nothing typed was sent.\n",
-                );
+                let _ = self.device.write_text(tr!(
+                    "\nThe agent stopped waiting for this answer. Nothing typed was sent.\n"
+                ));
                 TerminalAnswer::Refused
             }
             Ok(Some(mut line)) => {
@@ -119,43 +120,53 @@ fn prompt_for(ask: &TerminalAsk) -> Option<String> {
     let prompt = match (ask.ask, &ask.subject) {
         (TerminalSecret::Other, _) => return None,
         (TerminalSecret::Passphrase, TerminalSubject::SshKey { name, fingerprint, algorithm }) => {
-            format!("Passphrase for SSH key {name} ({algorithm} {fingerprint}): ")
+            tr!(
+                "Passphrase for SSH key {name} ({algorithm} {fingerprint}): ",
+                name = name,
+                algorithm = algorithm,
+                fingerprint = fingerprint
+            )
         }
-        (TerminalSecret::Passphrase, _) => "Passphrase: ".to_owned(),
+        (TerminalSecret::Passphrase, _) => tr!("Passphrase: ").to_owned(),
         (TerminalSecret::MasterPassword, TerminalSubject::Vault { account, server }) => {
-            format!("Master password for {account} on {server}: ")
+            tr!("Master password for {account} on {server}: ", account = account, server = server)
         }
         (TerminalSecret::MasterPassword, TerminalSubject::VaultField { item, field }) => {
-            format!("Master password, to read the {field} of {item}: ")
+            tr!("Master password, to read the {field} of {item}: ", field = field, item = item)
         }
         (TerminalSecret::MasterPassword, TerminalSubject::VaultItem { item }) => match ask.action {
-            TerminalAction::Save => format!("Master password, to save login {item}: "),
-            TerminalAction::SaveSshKey => format!("Master password, to save SSH key {item}: "),
-            TerminalAction::Trash => format!("Master password, to move {item} to the trash: "),
-            TerminalAction::SaveItem => format!("Master password, to save {item}: "),
-            TerminalAction::Restore => {
-                format!("Master password, to restore {item} from the trash: ")
+            TerminalAction::Save => tr!("Master password, to save login {item}: ", item = item),
+            TerminalAction::SaveSshKey => {
+                tr!("Master password, to save SSH key {item}: ", item = item)
             }
-            TerminalAction::RestoreSshKey => format!(
-                "Master password, to restore SSH key {item} from the trash and serve it again: "
+            TerminalAction::Trash => {
+                tr!("Master password, to move {item} to the trash: ", item = item)
+            }
+            TerminalAction::SaveItem => tr!("Master password, to save {item}: ", item = item),
+            TerminalAction::Restore => {
+                tr!("Master password, to restore {item} from the trash: ", item = item)
+            }
+            TerminalAction::RestoreSshKey => tr!(
+                "Master password, to restore SSH key {item} from the trash and serve it again: ",
+                item = item
             ),
-            _ => format!("Master password, for {item}: "),
+            _ => tr!("Master password, for {item}: ", item = item),
         },
-        (TerminalSecret::MasterPassword, _) => "Master password: ".to_owned(),
+        (TerminalSecret::MasterPassword, _) => tr!("Master password: ").to_owned(),
         (TerminalSecret::Code, _) => match &ask.code_source {
             Some(TerminalCodeSource::Authenticator) => {
-                "Code from your authenticator app: ".to_owned()
+                tr!("Code from your authenticator app: ").to_owned()
             }
             Some(TerminalCodeSource::Email { address: Some(address) }) => {
-                format!("Code from the email sent to {address}: ")
+                tr!("Code from the email sent to {address}: ", address = address)
             }
             Some(TerminalCodeSource::Email { address: None }) => {
-                "Code from the email the server sent: ".to_owned()
+                tr!("Code from the email the server sent: ").to_owned()
             }
             Some(TerminalCodeSource::NewDevice) => {
-                "Code from the email the server sent to confirm this device: ".to_owned()
+                tr!("Code from the email the server sent to confirm this device: ").to_owned()
             }
-            Some(TerminalCodeSource::Other) | None => "Login code: ".to_owned(),
+            Some(TerminalCodeSource::Other) | None => tr!("Login code: ").to_owned(),
         },
     };
     Some(prompt)
@@ -166,6 +177,7 @@ mod tests {
     use std::collections::VecDeque;
     use std::sync::{Arc, Condvar, Mutex};
 
+    use chaveiro_i18n::{Language, with_language};
     use chaveiro_platform::terminal::{ReadCanceller, read_cancelled};
 
     use super::*;
@@ -492,5 +504,67 @@ mod tests {
         for (asked, expected) in cases {
             assert_eq!(prompt_for(&asked).as_deref(), Some(expected), "received for {asked:?}");
         }
+    }
+
+    #[test]
+    fn the_prompts_read_in_each_language_around_the_name_of_what_they_ask_for() {
+        let item = |action| TerminalAsk {
+            action,
+            ..ask(
+                TerminalSecret::MasterPassword,
+                TerminalSubject::VaultItem { item: "GitHub".into() },
+            )
+        };
+        let email = TerminalAsk {
+            code_source: Some(TerminalCodeSource::Email {
+                address: Some("a***@example.com".into()),
+            }),
+            ..ask(TerminalSecret::Code, TerminalSubject::Other)
+        };
+        let asks = [
+            (ask(TerminalSecret::Passphrase, work_key()), "work"),
+            (ask(TerminalSecret::Passphrase, work_key()), "SHA256:abc"),
+            (item(TerminalAction::Save), "GitHub"),
+            (item(TerminalAction::Trash), "GitHub"),
+            (item(TerminalAction::Restore), "GitHub"),
+            (item(TerminalAction::SaveSshKey), "GitHub"),
+            (email, "a***@example.com"),
+            (ask(TerminalSecret::MasterPassword, TerminalSubject::Other), ": "),
+        ];
+        for (asked, name) in asks {
+            let english =
+                with_language(Language::English, || prompt_for(&asked)).unwrap_or_default();
+            for language in Language::ALL {
+                let prompt = with_language(language, || prompt_for(&asked)).unwrap_or_default();
+                assert!(
+                    prompt.contains(name) && prompt.ends_with(": ") && !prompt.contains('{'),
+                    "({tag}): expected a prompt ending in \": \" with {name:?} filled | received: {prompt:?}",
+                    tag = language.tag()
+                );
+                assert!(
+                    language == Language::English || prompt != english,
+                    "({tag}): expected words that differ from English | received: {prompt:?}",
+                    tag = language.tag()
+                );
+            }
+        }
+        let portuguese = with_language(Language::BrazilianPortuguese, || {
+            prompt_for(&item(TerminalAction::Trash))
+        });
+        assert_eq!(portuguese.as_deref(), Some("Senha mestra, para mover GitHub para a lixeira: "));
+    }
+
+    #[test]
+    fn an_unknown_ask_says_so_in_the_language_of_the_user() {
+        with_language(Language::BrazilianPortuguese, || {
+            let mut prompter = TerminalPrompter::new(ScriptedTerminal::typing("typed\n"));
+            let answer = prompter.answer(&ask(TerminalSecret::Other, work_key()), &still_waiting);
+            assert_eq!(answer, TerminalAnswer::Refused);
+            assert!(
+                prompter.device.shown.contains("Atualize o chaveiro"),
+                "(unknown ask, pt-BR): expected the advice in Portuguese | received: {}",
+                prompter.device.shown
+            );
+        });
     }
 }

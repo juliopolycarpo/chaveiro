@@ -10,6 +10,7 @@
 
 use std::io::{self, BufRead};
 
+use chaveiro_i18n::tr;
 use chaveiro_platform::terminal::{Echo, TerminalDevice, read_line};
 use chaveiro_proto::SecretText;
 use zeroize::Zeroizing;
@@ -37,8 +38,8 @@ pub fn read_api_key_from_terminal(device: &mut impl TerminalDevice) -> Result<Ap
         Ok(None) => Err(format!("({field}): expected it typed | received: end of input")),
         Err(error) => Err(format!("({field}): expected it typed | received: {error}")),
     };
-    let client_id = ask("API key client_id: ", "client_id")?;
-    let client_secret = ask("API key client_secret: ", "client_secret")?;
+    let client_id = ask(tr!("API key client_id: "), "client_id")?;
+    let client_secret = ask(tr!("API key client_secret: "), "client_secret")?;
     Ok(ApiKeyInput { client_id, client_secret })
 }
 
@@ -97,6 +98,8 @@ pub(crate) fn read_secret_line(
 mod tests {
     use std::collections::VecDeque;
     use std::io::Cursor;
+
+    use chaveiro_i18n::{Language, with_language};
 
     use super::*;
 
@@ -184,6 +187,20 @@ mod tests {
         assert_eq!(
             read_api_key_from_terminal(&mut ended).unwrap_err(),
             "(client_secret): expected it typed | received: end of input"
+        );
+    }
+
+    #[test]
+    fn the_prompts_for_the_api_key_follow_the_language() {
+        let mut terminal = ScriptedTerminal {
+            typed: b"user.1\nsecret\n".iter().copied().collect(),
+            ..Default::default()
+        };
+        with_language(Language::BrazilianPortuguese, || read_api_key_from_terminal(&mut terminal))
+            .unwrap();
+        assert_eq!(
+            terminal.shown,
+            "client_id da chave de API: \nclient_secret da chave de API: \n"
         );
     }
 }

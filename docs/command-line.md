@@ -185,7 +185,9 @@ prints the status after parsing it, so a `chaveiro` older than a kind prints `"k
 older than the field when it prints the status.
 The `baseline` row (`configuration` in `status --json`, with `verified` and `detail`) says
 whether the configuration in force was checked against the [record of what you
-approved](security.md#restarting): `verified`, or not and why (no record yet, waiting for the
+approved](security.md#restarting): `verified` against the last record this device kept (not
+necessarily the newest you approved: see [what this still does not
+stop](security.md#restarting)), or not and why (no record yet, waiting for the
 first unlock of a named key or the vault, nothing to check one with, a record that cannot be
 read or that fails its check, or a file you refused to load). A record that fails or is
 refused is also a `configuration` problem. An agent older than the field leaves it out.
@@ -208,7 +210,7 @@ chaveiro-agent 0.1.0 · pid 79497 · up 2h 14m
   secrets   Secret Service, collection "Login"
   agent     /run/user/1000/chaveiro/agent.sock
   config    /home/ana/.config/chaveiro/config.toml
-  baseline  verified against the baseline at an unlock
+  baseline  verified against the last baseline this device kept, at an unlock
   prompter  /usr/bin/chaveiro-prompt
   hardened  2 measures in effect
   helpers   readable by your programs (open to attach to until they harden themselves)

@@ -143,6 +143,33 @@ fn what_one_run_records_the_next_start_verifies_with_the_same_key() {
 }
 
 #[test]
+fn an_older_baseline_put_back_authenticates_and_the_status_does_not_call_it_the_newest() {
+    let directory = key_directory("baseline-replay");
+    let key = || mac_key("key-file:SHA256:work", 7);
+    // A baseline from when the key asked for nothing, kept by a program of the user's.
+    let old = recorded(&directory, &work_key("none"), key());
+    let old_text = old.text().unwrap();
+    // The user tightened the key since; the program puts the old baseline back, with the
+    // old file, and restarts the agent.
+    let restored = MemoryBaselineFile::holding(&old_text);
+    let baseline = baseline_over(
+        &restored,
+        &Arc::new(CollectedAudit::default()),
+        &config_of(&work_key("none")),
+        true,
+    );
+
+    assert_eq!(baseline.offer(key()), Offer::Verified, "(replayed baseline): known to verify");
+
+    let report = baseline.report();
+    assert!(
+        report.detail.contains("the last baseline this device kept"),
+        "(status): expected the claim limited to what the device kept | received: {}",
+        report.detail
+    );
+}
+
+#[test]
 fn a_key_the_baseline_does_not_name_verifies_nothing() {
     let directory = key_directory("baseline-other-key");
     let config_text = work_key("confirm");

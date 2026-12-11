@@ -723,6 +723,14 @@ What this still does not stop:
   restarts the agent, gets the file loaded: with no usable baseline there is nothing to hold
   it to. It shows in `chaveiro status` (not verified, and why), and a garbled baseline is
   also a problem there, but nothing asks.
+- An older baseline put back replays. The HMAC covers the content and the name of the key
+  and no generation, so a program that kept a copy from when your settings were looser can
+  restore it together with the old file and restart the agent: the baseline verifies,
+  nothing in the file loosens it, and the old configuration is loaded unasked. A counter
+  that the program cannot also roll back would need storage only the owner of the key can
+  write, and the vault accounts and key files the keys come from have none that works for
+  all of them. `chaveiro status` says "verified against the last baseline this device
+  kept", not that it is the newest.
 - A first run, and a start with no baseline where no key file has a passphrase and there is
   no vault, trust the file as it stands: there is nothing to hold it to.
 - Until the first unlock the baseline cannot be authenticated, so it is believed only for

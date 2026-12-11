@@ -29,6 +29,15 @@
 //! The baseline names the key it was signed with, so a start knows which unlock verifies
 //! it.
 //!
+//! # What it does not bind: replay
+//!
+//! The HMAC covers the content and the key name and no generation, so a copy of an older
+//! baseline, put back with the file it approved, authenticates as well as the newest one.
+//! A counter would need storage that only the owner of the key can write, and the vault
+//! accounts and key files the keys come from have none that works for all of them. The
+//! status therefore says "the last baseline this device kept", never that the baseline is
+//! the newest; `docs/security.md` lists it among what is still open.
+//!
 //! # What a start does with it
 //!
 //! Nothing can be verified until a key is held, so at start the agent serves with the
@@ -926,9 +935,15 @@ impl ConfigBaseline {
                 );
                 (false, detail.clone(), problem(&detail))
             }
-            Standing::Verified => {
-                (true, format!("verified against the baseline at an unlock{bundled_note}"), None)
-            }
+            // The MAC binds no generation, so "the last baseline this device kept" is as much
+            // as it can say: see the module docs on replay.
+            Standing::Verified => (
+                true,
+                format!(
+                    "verified against the last baseline this device kept, at an unlock{bundled_note}"
+                ),
+                None,
+            ),
             Standing::Recorded => (
                 false,
                 "not verified: the baseline was recorded in this run and checks the next start"
@@ -942,8 +957,8 @@ impl ConfigBaseline {
             ),
             Standing::Refused(summary) => {
                 let detail = format!(
-                    "verified, but the file loosens what you approved ({summary}) and it was not \
-                     loaded, so the stricter configuration is served; `chaveiro reload` asks \
+                    "matches the last baseline this device kept, but the file loosens what you \
+                     approved ({summary}) and it was not loaded, so the stricter configuration is served; `chaveiro reload` asks \
                      again{bundled_note}"
                 );
                 (true, detail.clone(), problem(&detail))

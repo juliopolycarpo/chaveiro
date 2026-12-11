@@ -21,6 +21,7 @@
 //! - [`audit`]: the record written for every use and refusal.
 //! - [`display_text`]: the characters a name from another program may not carry into a dialog.
 //! - [`secret`]: buffers for key material.
+//! - [`vault_item`]: the kind of a vault item, its custom fields and the names of its secrets.
 //! - [`timestamp`]: the RFC 3339 times of the audit log, written and read back.
 //! - [`wsl_hello`]: how the WSL relay names the client a connection speaks for.
 
@@ -42,4 +43,5 @@ pub mod refusal_pause;
 pub mod secret;
 pub mod synced_policy;
 pub mod timestamp;
+pub mod vault_item;
 pub mod wsl_hello;

@@ -3,12 +3,14 @@
 //! The dialog's window while it is a banner: where it goes, how it is kept from taking the
 //! keyboard, and how it comes back.
 //!
-//! While Windows Hello is up, the dialog is one slim strip at the top of the monitor of
-//! Windows Hello's prompt. The prompt carries no message and opens over the dialog, so the
-//! strip says who asked and why. The window is the dialog's own, not a second one: the same
-//! controls, the same refusal that waits for Windows Hello and wins over it. When Windows
-//! Hello returns, whatever it answered, the window gets back its size, its place and its
-//! frame, and the keyboard if it had it.
+//! While Windows Hello is up, the dialog is one slim strip on the monitor of Windows Hello's
+//! prompt, clear of the prompt. The prompt carries no message and opens over the dialog, so
+//! the strip says who asked and why. The window is the dialog's own, not a second one: the
+//! same controls, the same refusal that waits for Windows Hello and wins over it. It becomes
+//! a strip only once the prompt is on screen, because Windows centers the prompt on the
+//! window it is asked over and would open it over a strip. When Windows Hello returns,
+//! whatever it answered, the window gets back its size, its place and its frame, and the
+//! keyboard if it had it.
 //!
 //! The prompt needs the keyboard (face recognition and the PIN are typed or looked at in it),
 //! so the strip is non-activating: a click on its button reaches the dialog and activates
@@ -18,6 +20,8 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use chaveiro_platform::screen::{self, Monitor, ScreenRect};
+use chaveiro_prompt::banner as banner_words;
+use chaveiro_prompt_proto::{PromptRequest, QuickUnlockMode};
 use slint::{ComponentHandle, PhysicalPosition};
 
 use crate::ui::PromptWindow;
@@ -107,38 +111,93 @@ pub(crate) const FOLLOW_EVERY: Duration = Duration::from_millis(150);
 /// is where it was: Slint puts the frame back at its next frame, after the window was moved.
 pub(crate) const SETTLE_LOOKS: u32 = 4;
 
-/// How long the banner keeps looking for the prompt. It shows within a second or three; one
-/// that has not by now is not coming, and the banner stays where it is.
-const FOLLOW_FOR: Duration = Duration::from_secs(10);
+/// How long the banner waits for the prompt to show before it gives up and leaves the dialog
+/// as it is. Windows Hello's prompt shows within a second or three; a camera that is slow to
+/// start takes longer.
+const FOLLOW_FOR: Duration = Duration::from_secs(30);
 
-/// How long the banner keeps checking after it found the prompt: Slint applies the removal
-/// of the frame on its own schedule, and the system forgets the mark when it does.
-const FOLLOW_AFTER_FOUND: Duration = Duration::from_secs(1);
+/// How long the banner keeps checking after the dialog became a strip: Slint applies the
+/// removal of the frame on its own schedule, and the system forgets the mark when it does.
+const FOLLOW_AFTER_STRIP: Duration = Duration::from_secs(1);
 
-/// What the banner remembers to give the window back.
-#[derive(Debug, Clone, Copy)]
-struct Shown {
+/// The widest the strip is, in logical pixels, on a display that is wide enough. Matches the
+/// default of `banner-max-width` in the window.
+const WIDEST: f32 = 960.0;
+
+/// The strip's height in logical pixels: `banner-height` in the window.
+const HEIGHT: f32 = 48.0;
+
+/// What the window's controls around the line take, in logical pixels: `banner-chrome` in
+/// the window.
+const CHROME: f32 = 180.0;
+
+/// How many logical pixels a column of the line takes, for working out how many columns a
+/// strip holds. Wide enough for the fonts the dialog uses (Segoe UI takes about 6.3, DejaVu
+/// Sans about 7.2); the window elides what still does not fit.
+const PIXELS_PER_COLUMN: f32 = 7.5;
+
+/// What the banner says, as the request words it for a given number of columns.
+#[derive(Clone)]
+pub(crate) struct Words {
+    request: PromptRequest,
+    mode: QuickUnlockMode,
+}
+
+impl Words {
+    pub(crate) fn new(request: &PromptRequest, mode: QuickUnlockMode) -> Self {
+        Self { request: request.clone(), mode }
+    }
+
+    /// The line for a strip of `columns` columns.
+    fn text(&self, columns: usize) -> String {
+        banner_words::text_within(&self.request, self.mode, columns)
+    }
+}
+
+/// What the banner remembers of a check that waits, to give the window back.
+struct Check {
     /// Where the dialog was.
     restore_to: PhysicalPosition,
-    /// Whether the dialog had the keyboard when the banner took its place.
+    /// Whether the dialog had the keyboard when the check started.
     had_keyboard: bool,
-    /// The monitor the banner is on.
-    on_monitor: Option<ScreenRect>,
-    /// Where the banner belongs. Taking the frame off makes the system keep the window's
+    started: Instant,
+    words: Words,
+}
+
+/// The window while it is a strip.
+struct Strip {
+    /// Where the strip belongs. Taking the frame off makes the system keep the window's
     /// contents where they are, so the window moves by the frame's width; the banner puts
     /// itself back here at its next look.
     wanted: PhysicalPosition,
-    started: Instant,
-    /// When the prompt was first seen.
-    prompt_seen_at: Option<Instant>,
+    /// The monitor the strip is on, and the prompt it keeps clear of.
+    monitor: Option<Monitor>,
+    prompt: ScreenRect,
+    since: Instant,
 }
 
-/// The banner of one dialog: whether it is up and what it takes to put the dialog back.
+#[derive(Default)]
+struct Inner {
+    /// A check that waits, from its start to its end.
+    check: Option<Check>,
+    /// The strip, from the moment the prompt is on screen until the check ends.
+    strip: Option<Strip>,
+    /// A line that replaces the request's own: a refusal that waits for Windows Hello.
+    said: Option<String>,
+    /// Where the dialog goes when the frame is back, until it has been seen there.
+    settling: Option<PhysicalPosition>,
+}
+
+/// The banner of one dialog: what it knows of the check that waits, and what it takes to put
+/// the dialog back.
+///
+/// The dialog stays as it is, at its size and place, until Windows Hello's prompt is on
+/// screen: Windows centers the prompt on the window it is asked over, so a strip placed
+/// before that would have the prompt open over it. Only then does the window become a strip,
+/// clear of the prompt's rectangle.
 pub(crate) struct Banner {
     desktop: Arc<dyn Desktop>,
-    shown: Mutex<Option<Shown>>,
-    /// Where the dialog goes when the frame is back, until it has been seen there.
-    settling: Mutex<Option<PhysicalPosition>>,
+    inner: Mutex<Inner>,
 }
 
 /// What [`Banner::follow`] says about the next look.
@@ -150,122 +209,190 @@ pub(crate) enum Follow {
     Done,
 }
 
+/// What [`Banner::leave`] says about the check that ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Left {
+    /// Whether the dialog had the keyboard before the check started.
+    pub(crate) had_keyboard: bool,
+    /// Whether the window was a strip, and so had to be given back.
+    pub(crate) was_strip: bool,
+}
+
 impl Banner {
     pub(crate) fn new(desktop: Arc<dyn Desktop>) -> Self {
-        Self { desktop, shown: Mutex::new(None), settling: Mutex::new(None) }
+        Self { desktop, inner: Mutex::new(Inner::default()) }
     }
 
-    fn state(&self) -> std::sync::MutexGuard<'_, Option<Shown>> {
-        self.shown.lock().unwrap_or_else(PoisonError::into_inner)
+    fn state(&self) -> std::sync::MutexGuard<'_, Inner> {
+        self.inner.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// True while the window is a banner.
+    /// True while the window is a strip.
+    #[cfg(test)]
     pub(crate) fn is_shown(&self) -> bool {
-        self.state().is_some()
+        self.state().strip.is_some()
     }
 
-    /// Turns `window` into a banner saying `text`, at the top of the monitor of Windows
-    /// Hello's prompt, or of the dialog while there is no prompt yet. Returns whether it did
-    /// so just now: not when the window already is a banner, nor on a system that does not
-    /// show one.
-    pub(crate) fn enter(&self, window: &PromptWindow, text: &str, now: Instant) -> bool {
+    /// True from the start of a check, while the banner waits for its prompt or shows.
+    #[cfg(test)]
+    pub(crate) fn is_watching(&self) -> bool {
+        self.state().check.is_some()
+    }
+
+    /// Notes that a check starts: where the dialog is and whether it has the keyboard, which
+    /// [`Banner::leave`] gives back. Changes nothing on screen. Returns whether the banner
+    /// will look for the prompt: not when one is on already, nor on a system that shows no
+    /// banner.
+    pub(crate) fn start(&self, window: &PromptWindow, words: Words, now: Instant) -> bool {
         if !self.desktop.shows_banner() {
             return false;
         }
         let mut state = self.state();
-        if state.is_some() {
+        if state.check.is_some() {
             return false;
         }
-        // Read before the window changes: where the dialog was and whether it had the
-        // keyboard are what [`Banner::leave`] gives back.
-        let own = self.desktop.rect_of(window);
-        let restore_to = self.desktop.position_of(window);
-        let had_keyboard = self.desktop.has_keyboard();
-        window.set_banner_text(text.into());
-        window.set_banner_shown(true);
-        let (on_monitor, wanted) = self.place(window, own).unzip();
-        self.desktop.set_no_activate(window, true);
-        *state = Some(Shown {
-            restore_to,
-            had_keyboard,
-            on_monitor,
-            wanted: wanted.unwrap_or(restore_to),
+        // A look that was to put the dialog back after the last check has no business with
+        // this one.
+        state.settling = None;
+        state.said = None;
+        state.check = Some(Check {
+            restore_to: self.desktop.position_of(window),
+            had_keyboard: self.desktop.has_keyboard(),
             started: now,
-            prompt_seen_at: None,
+            words,
         });
         true
     }
 
-    /// Moves the banner to the top center of the work area of the monitor that holds the
-    /// prompt, or `own` when there is none. Returns that monitor's bounds and the place.
-    fn place(
-        &self,
-        window: &PromptWindow,
-        own: ScreenRect,
-    ) -> Option<(ScreenRect, PhysicalPosition)> {
-        let monitors = self.desktop.monitors();
-        let places: Vec<ScreenRect> = self.desktop.prompt_rect().into_iter().chain([own]).collect();
-        let monitor = screen::monitor_for(&monitors, &places)?;
-        let (x, y) = monitor.work.banner_position(window.get_banner_width());
-        let place = PhysicalPosition::new(x, y);
-        self.desktop.move_to(window, place);
-        Some((monitor.bounds, place))
-    }
-
-    /// One look while the banner settles: keeps the window non-activating, and moves it to
-    /// the prompt's monitor once the prompt shows up on another one than the banner's.
+    /// One look while a check waits. Before the prompt is on screen it looks for it, and
+    /// turns the window into a strip once it is. Afterwards it keeps the window
+    /// non-activating and in its place for a moment.
     pub(crate) fn follow(&self, window: &PromptWindow, now: Instant) -> Follow {
         let mut state = self.state();
-        let Some(shown) = state.as_mut() else { return Follow::Done };
+        let state = &mut *state;
+        let Some(check) = state.check.as_ref() else { return Follow::Done };
+        let Some(strip) = state.strip.as_mut() else {
+            if let Some(prompt) = self.desktop.prompt_rect() {
+                state.strip = Some(self.raise(window, check, state.said.as_deref(), prompt, now));
+                return Follow::Again;
+            }
+            let waited = now.saturating_duration_since(check.started);
+            return if waited >= FOLLOW_FOR { Follow::Done } else { Follow::Again };
+        };
         // Slint removes the window's frame at its next frame, and the system then forgets
         // the mark: set again, which changes nothing when it is still there.
         self.desktop.set_no_activate(window, true);
-        if shown.prompt_seen_at.is_none()
-            && let Some(prompt) = self.desktop.prompt_rect()
-        {
-            shown.prompt_seen_at = Some(now);
-            let monitors = self.desktop.monitors();
-            let own = self.desktop.rect_of(window);
-            let target =
-                screen::monitor_for(&monitors, &[prompt, own]).map(|monitor| monitor.bounds);
-            if target.is_some()
-                && target != shown.on_monitor
-                && let Some((monitor, place)) = self.place(window, own)
-            {
-                (shown.on_monitor, shown.wanted) = (Some(monitor), place);
-            }
+        if self.desktop.position_of(window) != strip.wanted {
+            self.desktop.move_to(window, strip.wanted);
         }
-        if self.desktop.position_of(window) != shown.wanted {
-            self.desktop.move_to(window, shown.wanted);
+        if now.saturating_duration_since(strip.since) >= FOLLOW_AFTER_STRIP {
+            Follow::Done
+        } else {
+            Follow::Again
         }
-        let since_start = now.saturating_duration_since(shown.started);
-        let found_and_checked = shown
-            .prompt_seen_at
-            .is_some_and(|seen| now.saturating_duration_since(seen) >= FOLLOW_AFTER_FOUND);
-        if found_and_checked || since_start >= FOLLOW_FOR { Follow::Done } else { Follow::Again }
     }
 
-    /// Gives `window` back its frame, its size and its place. Returns whether the dialog had
-    /// the keyboard before it was a banner, or `None` when it was not one.
-    pub(crate) fn leave(&self, window: &PromptWindow) -> Option<bool> {
-        let shown = self.state().take()?;
-        window.set_banner_shown(false);
-        self.desktop.set_no_activate(window, false);
-        self.desktop.move_to(window, shown.restore_to);
-        *self.settling.lock().unwrap_or_else(PoisonError::into_inner) = Some(shown.restore_to);
-        Some(shown.had_keyboard)
+    /// Turns `window` into a strip saying what `check` is for (or `said`), on the monitor
+    /// of `prompt`, clear of it.
+    fn raise(
+        &self,
+        window: &PromptWindow,
+        check: &Check,
+        said: Option<&str>,
+        prompt: ScreenRect,
+        now: Instant,
+    ) -> Strip {
+        let own = self.desktop.rect_of(window);
+        let monitors = self.desktop.monitors();
+        let monitor = screen::monitor_for(&monitors, &[prompt, own]).copied();
+        // No wider than the monitor's work area less a margin on each side.
+        let widest = monitor.map_or(WIDEST, |monitor| {
+            WIDEST.min((monitor.work.logical_width() - 2.0 * screen::BANNER_TOP_GAP).max(0.0))
+        });
+        let columns = ((widest - CHROME) / PIXELS_PER_COLUMN).max(0.0).floor();
+        #[expect(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "a few dozen columns, never negative"
+        )]
+        let columns = columns as usize;
+        window.set_banner_max_width(widest);
+        let text = said.map_or_else(|| check.words.text(columns), str::to_owned);
+        window.set_banner_text(text.as_str().into());
+        window.set_banner_shown(true);
+        let wanted = self.put(window, monitor.as_ref(), &prompt);
+        self.desktop.set_no_activate(window, true);
+        Strip { wanted, monitor, prompt, since: now }
+    }
+
+    /// Moves the strip to its place on `monitor`, clear of `prompt`, and returns the place.
+    /// Without a monitor to go by, it stays where it is.
+    fn put(
+        &self,
+        window: &PromptWindow,
+        monitor: Option<&Monitor>,
+        prompt: &ScreenRect,
+    ) -> PhysicalPosition {
+        let Some(monitor) = monitor else { return self.desktop.position_of(window) };
+        let place = monitor.work.banner_place(window.get_banner_width(), HEIGHT, Some(prompt));
+        if !place.clear {
+            // A prompt that fills the area leaves nowhere to go: the strip stays on top of it
+            // at the top of the area, where the line can still be read.
+            eprintln!(
+                "chaveiro-prompt: (banner): expected a place clear of the Windows Hello prompt \
+                 at {prompt:?} | received: none, so the banner stays at the top of {:?}",
+                monitor.work
+            );
+        }
+        let position = PhysicalPosition::new(place.x, place.y);
+        self.desktop.move_to(window, position);
+        position
+    }
+
+    /// Says `text` in place of the request's line: a refusal that waits for Windows Hello.
+    /// The strip's width follows its line, so it is centered again and marked again; a
+    /// strip that is not up yet says it when it is.
+    pub(crate) fn say(&self, window: &PromptWindow, text: &str) {
+        let mut state = self.state();
+        state.said = Some(text.to_owned());
+        let Some(strip) = state.strip.as_mut() else { return };
+        window.set_banner_text(text.into());
+        strip.wanted = self.put(window, strip.monitor.as_ref(), &strip.prompt);
+        // Resizing can have the system forget the mark, and the line is shorter now.
+        self.desktop.set_no_activate(window, true);
+    }
+
+    /// Ends the check's banner: gives `window` back its frame, its size and its place if it
+    /// was a strip. `None` when no check was waiting.
+    pub(crate) fn leave(&self, window: &PromptWindow) -> Option<Left> {
+        let mut state = self.state();
+        let check = state.check.take()?;
+        state.said = None;
+        let was_strip = state.strip.take().is_some();
+        if was_strip {
+            window.set_banner_shown(false);
+            self.desktop.set_no_activate(window, false);
+            self.desktop.move_to(window, check.restore_to);
+            state.settling = Some(check.restore_to);
+        }
+        Some(Left { had_keyboard: check.had_keyboard, was_strip })
     }
 
     /// One look after the dialog came back: puts it where it was if the frame, which Slint
-    /// puts back after the window was moved, shifted it. Returns whether to look again.
+    /// puts back after the window was moved, shifted it. Returns whether to look again. A
+    /// check that started since has the window to itself.
     pub(crate) fn settle(&self, window: &PromptWindow, looks_left: u32) -> Follow {
-        let mut settling = self.settling.lock().unwrap_or_else(PoisonError::into_inner);
-        let Some(place) = *settling else { return Follow::Done };
+        let mut state = self.state();
+        let Some(place) = state.settling else { return Follow::Done };
+        if state.check.is_some() {
+            state.settling = None;
+            return Follow::Done;
+        }
         if self.desktop.position_of(window) != place {
             self.desktop.move_to(window, place);
         }
-        if looks_left <= 1 || self.is_shown() {
-            *settling = None;
+        if looks_left <= 1 {
+            state.settling = None;
             return Follow::Done;
         }
         Follow::Again
@@ -281,8 +408,8 @@ impl Banner {
     }
 }
 
-/// A desktop the tests move windows on: one monitor unless a test lists others, a prompt that
-/// is not on screen unless a test puts it there, and a record of what the banner asked.
+/// A desktop the tests move windows on: one monitor unless a test lists others, a prompt in
+/// the middle of it unless a test takes it away, and a record of what the banner asked.
 #[cfg(test)]
 pub(crate) mod fake {
     use super::*;
@@ -322,7 +449,7 @@ pub(crate) mod fake {
             Self(Arc::new(Mutex::new(State {
                 shows_banner: true,
                 monitors: vec![monitor(0, 0, 1920, 1080, 1.0)],
-                prompt: None,
+                prompt: Some(ScreenRect { x: 660, y: 300, width: 600, height: 400 }),
                 position: PhysicalPosition::new(700, 300),
                 no_activate: false,
                 no_activate_asks: Vec::new(),

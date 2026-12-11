@@ -908,6 +908,7 @@ fn open_key_dialog_on_waiting_hello(
         "(request {name}, pressed): expected the check waiting on one signature | received: {:?}",
         hello.counts()
     );
+    show_strip(&opened);
     (opened, hello)
 }
 
@@ -1166,7 +1167,19 @@ fn open_on_waiting_hello(display: &HeadlessDisplay, name: &str) -> (OpenDialog, 
         "(request {name}): expected the check waiting on one signature | received: {:?}",
         hello.counts()
     );
+    show_strip(&opened);
     (opened, hello)
+}
+
+/// The Windows Hello prompt is on screen, as the fake desktop has it by default, and the
+/// banner's next look turns the dialog into the strip: what the dialog's timer does a
+/// moment after the check starts.
+fn show_strip(opened: &OpenDialog) {
+    opened.dialog.banner.follow(&opened.window, Instant::now());
+    assert!(
+        opened.dialog.banner.is_shown(),
+        "(Windows Hello prompt on screen): expected the dialog to be a strip | received: not"
+    );
 }
 
 /// What a dialog shows of Windows Hello and of its end: (waiting, cancel line stands out,
@@ -1474,6 +1487,7 @@ fn open_enrolling(display: &HeadlessDisplay, name: &str) -> (OpenDialog, FakeHel
         "(request {name}): expected the check waiting on one signature | received: {:?}",
         hello.counts()
     );
+    show_strip(&opened);
     (opened, hello)
 }
 

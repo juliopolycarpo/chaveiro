@@ -7,6 +7,7 @@
 //! in the parent module covers its three ways, with the strip up on its fake desktop.
 
 use chaveiro_platform::screen::{Monitor, ScreenRect};
+use chaveiro_prompt::banner as banner_words;
 use chaveiro_prompt::banner::MAX_COLUMNS;
 use chaveiro_prompt_proto::{Action, Origin};
 use slint::{LogicalPosition, PhysicalPosition};
@@ -158,8 +159,9 @@ fn the_strip_has_a_narrowest_and_a_widest_width() {
     );
 }
 
-/// The dialog open on the waiting line, on `desktop`, and what the test needs of it.
-fn open_waiting_on(
+/// The dialog open on the waiting line, on `desktop`, the check waiting on its signature, and
+/// the banner watching for the prompt, which is not on screen unless the desktop has it.
+fn open_pending_on(
     display: &HeadlessDisplay,
     name: &str,
     desktop: FakeDesktop,
@@ -175,64 +177,146 @@ fn open_waiting_on(
     (opened, hello)
 }
 
-/// Where a banner of `width` logical pixels goes on `monitor`: the top center of its work
-/// area, 8 logical pixels down.
+/// Like [`open_pending_on`], with the prompt on screen and the dialog already a strip.
+fn open_waiting_on(
+    display: &HeadlessDisplay,
+    name: &str,
+    desktop: FakeDesktop,
+) -> (OpenDialog, FakeHello) {
+    let (opened, hello) = open_pending_on(display, name, desktop);
+    show_strip(&opened);
+    (opened, hello)
+}
+
+/// Where a banner of `width` logical pixels goes at the top of `monitor`'s work area: the top
+/// center, 8 logical pixels down.
 fn expected_place(monitor: &Monitor, width: f32) -> PhysicalPosition {
     let scale = monitor.work.scale;
     let left = ((monitor.work.width as f32 - width * scale) / 2.0).max(0.0).round() as i32;
     PhysicalPosition::new(monitor.work.x + left, monitor.work.y + (8.0 * scale).round() as i32)
 }
 
-/// While Windows Hello is up the one window is a strip with the request's words at the top
-/// center of its monitor, and the system is told not to activate it.
+/// The prompt Windows Hello opens in the middle of the screen, as the fake desktop has it.
+const CENTERED_PROMPT: ScreenRect = ScreenRect { x: 660, y: 300, width: 600, height: 400 };
+
+/// The dialog of a key, which starts Windows Hello from a button and not as it opens, with
+/// the check waiting.
+fn open_key_pending_on(
+    display: &HeadlessDisplay,
+    name: &str,
+    desktop: FakeDesktop,
+) -> (OpenDialog, FakeHello) {
+    let hello = FakeHello::with_key(&credential_of(name));
+    hello.hold_signatures();
+    let opened = open_dialog_on(display, name, true, &hello, hold_over(), desktop);
+    opened.window.invoke_use_hello();
+    assert!(
+        wait_for(|| hello.counts() == (1, 0)),
+        "(request {name}): expected a signature asked | received: {:?}",
+        hello.counts()
+    );
+    (opened, hello)
+}
+
+/// The dialog keeps its size and place until Windows Hello's prompt is on screen, because
+/// Windows centers the prompt on the window it is asked over and would open it over a strip.
+/// Once the prompt shows, the window becomes the strip with the request's words, the system
+/// is told not to activate it, and it sits clear of the prompt.
 #[test]
-fn the_dialog_becomes_a_strip_at_the_top_of_its_monitor_while_windows_hello_is_up() {
+fn the_dialog_becomes_a_strip_only_once_the_prompt_is_on_screen() {
     let display = HeadlessDisplay::install().unwrap_or_else(|error| panic!("{error}"));
     let name = "git-signature-vault-quick-unlock.json";
     let desktop = FakeDesktop::default();
+    desktop.state().prompt = None;
+    let (opened, _hello) = open_key_pending_on(&display, name, desktop.clone());
+    let start = Instant::now();
     let before = {
-        // A key's dialog starts Windows Hello from a button, not as it opens.
-        let hello = FakeHello::with_key(&credential_of(name));
-        hello.hold_signatures();
-        let opened = open_dialog_on(&display, name, true, &hello, hold_over(), desktop.clone());
-        opened.window.invoke_use_hello();
-        assert!(
-            wait_for(|| hello.counts() == (1, 0)),
-            "(request {name}): expected a signature asked"
-        );
         let state = desktop.state();
-        let monitor = state.monitors[0];
-        let words = banner_words::text(
-            &example_request(name).unwrap_or_else(|e| panic!("{e}")),
-            QuickUnlockMode::Unlock,
-        );
-        let width = opened.window.get_banner_width();
-        let shown = (
+        (
             opened.window.get_banner_shown(),
-            opened.window.get_banner_text().to_string(),
-            opened.window.get_natural_height(),
+            opened.window.get_natural_width(),
             state.position,
-            state.no_activate,
-        );
-        let expected = (true, words, 48.0, expected_place(&monitor, width), true);
-        assert_eq!(
-            shown, expected,
-            "(request {name} while Windows Hello is up): expected (strip, its line, height, \
-             position, not activating) = {expected:?} | received: {shown:?}"
-        );
-        state.position
+            state.moves.len(),
+            state.no_activate_asks.len(),
+        )
     };
-    assert_ne!(
+    assert_eq!(
         before,
-        PhysicalPosition::new(700, 300),
-        "(request {name}): expected the strip away from where the dialog was"
+        (false, 460.0, PhysicalPosition::new(700, 300), 0, 0),
+        "(request {name}, check started, no prompt yet): expected the dialog as it was, \
+         unmoved and unmarked | received: {before:?}"
     );
+    let looked = opened.dialog.banner.follow(&opened.window, start);
+    assert!(
+        looked == Follow::Again && !opened.window.get_banner_shown(),
+        "(look with no prompt): expected the dialog unchanged and another look | received: \
+         {looked:?}, strip {}",
+        opened.window.get_banner_shown()
+    );
+
+    desktop.state().prompt = Some(CENTERED_PROMPT);
+    opened.dialog.banner.follow(&opened.window, start + Duration::from_millis(300));
+    let state = desktop.state();
+    let words = banner_words::text(
+        &example_request(name).unwrap_or_else(|error| panic!("{error}")),
+        QuickUnlockMode::Unlock,
+    );
+    let width = opened.window.get_banner_width();
+    let shown = (
+        opened.window.get_banner_shown(),
+        opened.window.get_banner_text().to_string(),
+        opened.window.get_natural_height(),
+        state.position,
+        state.no_activate,
+    );
+    let expected = (true, words, 48.0, expected_place(&state.monitors[0], width), true);
+    assert_eq!(
+        shown, expected,
+        "(request {name}, prompt on screen): expected (strip, its line, height, position, not \
+         activating) = {expected:?} | received: {shown:?}"
+    );
+}
+
+/// The strip keeps clear of the prompt's rectangle: at the top when the prompt leaves room
+/// above, under the prompt when it does not, and at the top all the same when the prompt
+/// covers the whole area, with nowhere clear to go.
+#[test]
+fn the_strip_keeps_clear_of_the_prompt_when_there_is_room() {
+    let display = HeadlessDisplay::install().unwrap_or_else(|error| panic!("{error}"));
+    let name = "vault-quick-unlock.json";
+    let top = |monitor: &Monitor, width: f32| expected_place(monitor, width);
+    let cases = [
+        ("room above", CENTERED_PROMPT, None),
+        ("no room above", ScreenRect { x: 660, y: 30, width: 600, height: 400 }, Some(438)),
+        (
+            "a prompt that fills the area",
+            ScreenRect { x: 0, y: 0, width: 1920, height: 1040 },
+            None,
+        ),
+    ];
+    for (case, prompt, below) in cases {
+        let desktop = FakeDesktop::default();
+        desktop.state().prompt = Some(prompt);
+        let (opened, _hello) = open_waiting_on(&display, name, desktop.clone());
+        let width = opened.window.get_banner_width();
+        let monitor = desktop.state().monitors[0];
+        let mut expected = top(&monitor, width);
+        if let Some(y) = below {
+            expected.y = y;
+        }
+        let received = desktop.state().position;
+        assert_eq!(
+            received, expected,
+            "({case}, prompt {prompt:?}): expected the strip at {expected:?} | received: \
+             {received:?}"
+        );
+    }
 }
 
 /// The strip goes where Windows Hello's prompt is: its monitor, with that monitor's scale,
 /// even when the dialog was on another.
 #[test]
-fn the_strip_follows_the_prompt_to_its_monitor() {
+fn the_strip_goes_to_the_monitor_of_the_prompt() {
     let display = HeadlessDisplay::install().unwrap_or_else(|error| panic!("{error}"));
     let name = "vault-quick-unlock.json";
     let desktop = FakeDesktop::default();
@@ -244,85 +328,281 @@ fn the_strip_follows_the_prompt_to_its_monitor() {
     }
     let (opened, _hello) = open_waiting_on(&display, name, desktop.clone());
     let width = opened.window.get_banner_width();
-    let (position, monitor) = (desktop.state().position, second);
+    let position = desktop.state().position;
     assert_eq!(
         position,
-        expected_place(&monitor, width),
+        expected_place(&second, width),
         "(prompt on the second monitor at 150 %): expected the strip at its top center | \
          received: {position:?}"
     );
 }
 
-/// Windows Hello's prompt opens a moment after the strip does: the strip then moves to the
-/// prompt's monitor once, keeps the system's mark on itself while it looks, and stops looking.
+/// A display narrower than the widest strip gets a strip no wider than its work area less a
+/// margin on each side, with a line cut to fit, so the strip is on the display and shows its
+/// line whole.
 #[test]
-fn the_strip_moves_to_a_prompt_that_shows_up_on_another_monitor_and_keeps_its_mark() {
+fn a_strip_on_a_narrow_display_fits_the_display() {
+    let display = HeadlessDisplay::install().unwrap_or_else(|error| panic!("{error}"));
+    let name = "git-signature-vault-quick-unlock.json";
+    let desktop = FakeDesktop::default();
+    // 1024 x 600 at 150 %: 682 logical pixels across, 16 of them margin.
+    let small = fake::monitor(0, 0, 1024, 600, 1.5);
+    {
+        let mut state = desktop.state();
+        state.monitors = vec![small];
+        state.prompt = Some(ScreenRect { x: 200, y: 150, width: 600, height: 300 });
+        state.position = PhysicalPosition::new(280, 100);
+    }
+    let (opened, _hello) = open_key_pending_on(&display, name, desktop.clone());
+    show_strip(&opened);
+    redraw(&display, &opened.window).unwrap_or_else(|error| panic!("{error}"));
+    let (width, fits, overflow) = (
+        opened.window.get_natural_width(),
+        opened.window.get_banner_text_fits(),
+        opened.window.get_banner_overflow(),
+    );
+    let limit = 1024.0 / 1.5 - 16.0;
+    assert!(
+        width <= limit + 0.5 && fits && overflow <= 0.5,
+        "(1024 x 600 display at 150 %): expected a strip of at most {limit} px with its line \
+         whole | received: {width} px, line whole {fits}, controls past the edge by {overflow} px, \
+         line {:?}",
+        opened.window.get_banner_text()
+    );
+    let position = desktop.state().position;
+    let right_edge = position.x + (width * 1.5).round() as i32;
+    assert!(
+        position.x >= 0 && right_edge <= 1024,
+        "(1024 x 600 display at 150 %): expected the strip inside the display | received: \
+         {position:?} and {width} px wide, ending at {right_edge}"
+    );
+}
+
+/// A refusal made before the prompt shows is said when the strip appears, and one made on
+/// the strip is said at once, with the strip centered again for its shorter line and marked
+/// again, as the system may have forgotten the mark when the window changed size.
+#[test]
+fn a_refusal_is_said_on_the_strip_and_the_strip_is_centered_and_marked_again() {
     let display = HeadlessDisplay::install().unwrap_or_else(|error| panic!("{error}"));
     let name = "vault-quick-unlock.json";
+
+    // Before the prompt.
     let desktop = FakeDesktop::default();
-    let second = fake::monitor(-2560, 0, 2560, 1440, 1.0);
-    desktop.state().monitors.push(second);
-    let (opened, _hello) = open_waiting_on(&display, name, desktop.clone());
-    let width = opened.window.get_banner_width();
-    let first_place = desktop.state().position;
-    let first = desktop.state().monitors[0];
-    assert_eq!(
-        first_place,
-        expected_place(&first, width),
-        "(no prompt yet): expected the strip on the dialog's monitor"
+    desktop.state().prompt = None;
+    let (opened, _hello) = open_pending_on(&display, name, desktop.clone());
+    opened.window.invoke_deny();
+    assert!(
+        !opened.window.get_banner_shown(),
+        "(refused before the prompt): expected no strip yet"
     );
+    desktop.state().prompt = Some(CENTERED_PROMPT);
+    opened.dialog.banner.follow(&opened.window, Instant::now());
+    let line = opened.window.get_banner_text().to_string();
+    assert_eq!(
+        (opened.window.get_banner_shown(), line.as_str()),
+        (true, quick_unlock::REFUSED_WAITING),
+        "(refused before the prompt, then the prompt shows): expected the strip saying so | \
+         received: {line:?}"
+    );
+
+    // On the strip.
+    let desktop = FakeDesktop::default();
+    let (opened, _hello) = open_waiting_on(&display, name, desktop.clone());
+    let wide = opened.window.get_banner_width();
+    desktop.state().no_activate = false;
+    let asks = desktop.state().no_activate_asks.len();
+    opened.window.invoke_deny();
+    let narrow = opened.window.get_banner_width();
+    let monitor = desktop.state().monitors[0];
+    let state = desktop.state();
+    let received = (state.position, state.no_activate, state.no_activate_asks.len() > asks);
+    let expected = (expected_place(&monitor, narrow), true, true);
+    assert!(
+        narrow < wide && received == expected,
+        "(refused on the strip, {wide} px then {narrow} px): expected (position, marked, asked \
+         again) = {expected:?} | received: {received:?}"
+    );
+}
+
+/// The banner gives up on a prompt that never shows, and leaves the dialog as it is.
+#[test]
+fn the_banner_gives_up_waiting_for_a_prompt_that_never_shows() {
+    let display = HeadlessDisplay::install().unwrap_or_else(|error| panic!("{error}"));
+    let desktop = FakeDesktop::default();
+    desktop.state().prompt = None;
+    let (opened, _hello) = open_pending_on(&display, "vault-quick-unlock.json", desktop.clone());
+    let start = Instant::now();
+    let looks = [
+        (Duration::from_secs(1), Follow::Again),
+        (Duration::from_secs(29), Follow::Again),
+        (Duration::from_secs(31), Follow::Done),
+    ];
+    for (after, expected) in looks {
+        let said = opened.dialog.banner.follow(&opened.window, start + after);
+        assert_eq!(
+            said, expected,
+            "(look {after:?} after the check started, no prompt): expected {expected:?} | \
+             received: {said:?}"
+        );
+    }
+    assert!(
+        !opened.window.get_banner_shown() && desktop.state().moves.is_empty(),
+        "(prompt never shown): expected the dialog untouched"
+    );
+}
+
+/// Once the strip is up, the banner keeps the system's mark on it for a moment, then stops
+/// looking.
+#[test]
+fn the_strip_keeps_its_mark_for_a_moment_and_then_stops_looking() {
+    let display = HeadlessDisplay::install().unwrap_or_else(|error| panic!("{error}"));
+    let desktop = FakeDesktop::default();
+    desktop.state().prompt = None;
+    let (opened, _hello) = open_pending_on(&display, "vault-quick-unlock.json", desktop.clone());
+    let start = Instant::now();
+    desktop.state().prompt = Some(CENTERED_PROMPT);
+    opened.dialog.banner.follow(&opened.window, start);
 
     // The system took the mark off when the frame went: the next look puts it back.
     desktop.state().no_activate = false;
-    let start = Instant::now();
-    let again = opened.dialog.banner.follow(&opened.window, start);
+    let again = opened.dialog.banner.follow(&opened.window, start + Duration::from_millis(300));
     assert!(
         desktop.state().no_activate && again == Follow::Again,
-        "(look with no prompt): expected the mark back and another look | received: marked \
-         {}, {again:?}",
+        "(look after the strip showed): expected the mark back and another look | received: \
+         marked {}, {again:?}",
         desktop.state().no_activate
-    );
-
-    // The prompt opens on the monitor to the left, where the negative origin is.
-    desktop.state().prompt = Some(ScreenRect { x: -1800, y: 300, width: 600, height: 400 });
-    let moved = opened.dialog.banner.follow(&opened.window, start + Duration::from_millis(300));
-    let place = desktop.state().position;
-    assert_eq!(
-        (place, moved),
-        (expected_place(&second, width), Follow::Again),
-        "(prompt on the monitor left of the first): expected the strip at its top center and one \
-         more look | received: {place:?}, {moved:?}"
     );
     let moves = desktop.state().moves.len();
     let settled = opened.dialog.banner.follow(&opened.window, start + Duration::from_secs(2));
     assert_eq!(
         (desktop.state().moves.len(), settled),
         (moves, Follow::Done),
-        "(a second after the prompt was found): expected no more moves and no more looks | \
+        "(two seconds after the strip showed): expected no more moves and no more looks | \
          received: {} moves, {settled:?}",
         desktop.state().moves.len()
     );
 }
 
-/// A prompt that never shows is looked for a while, then left alone.
+/// Whether the dialog is a strip, and whether the banner watches, at each step of a check.
 #[test]
-fn the_strip_stops_looking_for_a_prompt_that_never_shows() {
+fn the_banner_knows_whether_the_window_is_a_strip() {
     let display = HeadlessDisplay::install().unwrap_or_else(|error| panic!("{error}"));
-    let (opened, _hello) =
-        open_waiting_on(&display, "vault-quick-unlock.json", FakeDesktop::default());
-    let start = Instant::now();
-    let looks = [
-        (Duration::from_secs(1), Follow::Again),
-        (Duration::from_secs(9), Follow::Again),
-        (Duration::from_secs(11), Follow::Done),
-    ];
-    for (after, expected) in looks {
-        let said = opened.dialog.banner.follow(&opened.window, start + after);
-        assert_eq!(
-            said, expected,
-            "(look {after:?} after the strip, no prompt): expected {expected:?} | received: {said:?}"
-        );
-    }
+    let desktop = FakeDesktop::default();
+    desktop.state().prompt = None;
+    let name = "vault-quick-unlock.json";
+    let hello = FakeHello::with_key(&credential_of(name));
+    hello.hold_signatures();
+    let opened = open_dialog_on(&display, name, true, &hello, hold_over(), desktop.clone());
+    let banner = &opened.dialog.banner;
+    assert!(wait_for(|| hello.counts() == (1, 0)), "(request {name}): expected a signature asked");
+    let waiting = (banner.is_watching(), banner.is_shown());
+    desktop.state().prompt = Some(CENTERED_PROMPT);
+    banner.follow(&opened.window, Instant::now());
+    let strip = (banner.is_watching(), banner.is_shown());
+    hello.answer_held(Err(HelloError::Cancelled));
+    opened.events.run_when_queued();
+    let after = (banner.is_watching(), banner.is_shown());
+    assert_eq!(
+        (waiting, strip, after),
+        ((true, false), (true, true), (false, false)),
+        "(check waiting for its prompt, strip up, check ended): expected ((watching, strip), \
+         ...) = ((true, false), (true, true), (false, false))"
+    );
+}
+
+/// A banner starts watching once, and only where there is a banner to show.
+#[test]
+fn a_check_starts_one_banner_and_a_desktop_without_banners_starts_none() {
+    let display = HeadlessDisplay::install().unwrap_or_else(|error| panic!("{error}"));
+    let name = "vault-quick-unlock.json";
+    let (opened, _hello) = open_pending_on(&display, name, FakeDesktop::default());
+    let request = example_request(name).unwrap_or_else(|error| panic!("{error}"));
+    let words = || Words::new(&request, QuickUnlockMode::Unlock);
+    let twice = opened.dialog.banner.start(&opened.window, words(), Instant::now());
+    assert!(!twice, "(a second start while one watches): expected it refused");
+
+    let quiet = FakeDesktop::default();
+    quiet.state().shows_banner = false;
+    let banner = Banner::new(Arc::new(quiet.clone()));
+    assert!(
+        !banner.start(&opened.window, words(), Instant::now()) && !banner.is_watching(),
+        "(desktop without banners): expected nothing watched"
+    );
+}
+
+/// The real desktop shows banners on Windows only, and has no keyboard in a process with no
+/// window of its own.
+#[test]
+fn the_system_desktop_shows_banners_only_on_windows_and_has_no_keyboard_without_a_window() {
+    let _display = HeadlessDisplay::install().unwrap_or_else(|error| panic!("{error}"));
+    assert_eq!(
+        SystemDesktop.shows_banner(),
+        cfg!(windows),
+        "(system desktop): expected banners on Windows only"
+    );
+    assert!(
+        !SystemDesktop.has_keyboard(),
+        "(system desktop in a test process with no visible window): expected no keyboard"
+    );
+}
+
+/// Cancelling Windows Hello before its prompt showed leaves the dialog where it was, moves
+/// nothing, and still takes the keyboard back for a dialog that had it.
+#[test]
+fn cancelling_before_the_prompt_showed_changes_nothing_but_the_keyboard() {
+    let display = HeadlessDisplay::install().unwrap_or_else(|error| panic!("{error}"));
+    let desktop = FakeDesktop::default();
+    desktop.state().prompt = None;
+    let (opened, hello) = open_pending_on(&display, "vault-quick-unlock.json", desktop.clone());
+    hello.answer_held(Err(HelloError::Cancelled));
+    opened.events.run_when_queued();
+    let state = desktop.state();
+    let seen = (
+        opened.window.get_banner_shown(),
+        state.position,
+        state.moves.len(),
+        state.no_activate_asks.len(),
+        state.keyboard_taken,
+    );
+    assert_eq!(
+        seen,
+        (false, PhysicalPosition::new(700, 300), 0, 0, 1),
+        "(cancelled before the prompt showed): expected (strip, position, moves, marks, keyboard \
+         taken) = (false, (700, 300), 0, 0, 1) | received: {seen:?}"
+    );
+}
+
+/// A check that starts right after the last one ended has the window to itself: the looks
+/// that were to put the dialog back stop instead of moving it from under the new strip.
+#[test]
+fn a_new_check_stops_the_looks_that_put_the_last_dialog_back() {
+    let display = HeadlessDisplay::install().unwrap_or_else(|error| panic!("{error}"));
+    let name = "vault-quick-unlock.json";
+    let desktop = FakeDesktop::default();
+    let (opened, hello) = open_waiting_on(&display, name, desktop.clone());
+    hello.answer_held(Err(HelloError::Cancelled));
+    opened.events.run_when_queued();
+    // The frame coming back has shifted the dialog, and a new check starts before the
+    // looks have put it right.
+    desktop.state().position = PhysicalPosition::new(692, 269);
+    let request = example_request(name).unwrap_or_else(|error| panic!("{error}"));
+    let started = opened.dialog.banner.start(
+        &opened.window,
+        Words::new(&request, QuickUnlockMode::Unlock),
+        Instant::now(),
+    );
+    let moves = desktop.state().moves.len();
+    let look = opened.dialog.banner.settle(&opened.window, 4);
+    // Read under one lock: the fake desktop's lock is not reentrant.
+    let (after_moves, position) = {
+        let state = desktop.state();
+        (state.moves.len(), state.position)
+    };
+    assert_eq!(
+        (started, look, after_moves, position),
+        (true, Follow::Done, moves, PhysicalPosition::new(692, 269)),
+        "(new check within the settling looks): expected the look to end and move nothing"
+    );
 }
 
 /// What Windows Hello can answer.
@@ -402,6 +682,7 @@ fn turning_quick_unlock_on_shows_its_strip_and_gets_the_dialog_back() {
     let opened = open_dialog_on(&display, name, true, &hello, hold_over(), desktop.clone());
     opened.dialog.approve(&SharedString::from("open sesame"), false);
     assert!(wait_for(|| hello.counts() == (1, 0)), "(request {name}): expected a signature asked");
+    show_strip(&opened);
     let line = opened.window.get_banner_text().to_string();
     assert!(
         line.contains("turns on quick unlock") && line.ends_with("Cancel it to go back"),
@@ -503,7 +784,7 @@ fn without_a_desktop_that_shows_banners_the_dialog_stays_as_it_is() {
     let name = "vault-quick-unlock.json";
     let desktop = FakeDesktop::default();
     desktop.state().shows_banner = false;
-    let (opened, hello) = open_waiting_on(&display, name, desktop.clone());
+    let (opened, hello) = open_pending_on(&display, name, desktop.clone());
     opened.window.invoke_deny();
     let state = desktop.state();
     let seen = (

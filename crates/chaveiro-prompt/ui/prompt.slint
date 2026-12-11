@@ -240,7 +240,9 @@ export component PromptWindow inherits Window {
     in property <bool> banner-shown;
     in property <string> banner-text;
     // The strip's size: as wide as its line needs within a range, and one height.
-    out property <length> banner-width: clamp(banner-label.preferred-width + root.banner-chrome, root.banner-min-width, root.banner-max-width);
+    // The widest wins over the narrowest, so a display narrower than the narrowest still gets a
+    // strip that fits it.
+    out property <length> banner-width: min(max(banner-label.preferred-width + root.banner-chrome, root.banner-min-width), root.banner-max-width);
     out property <length> banner-height: 48px;
     // True when the line shows whole, without an ellipsis, for the tests.
     out property <bool> banner-text-fits: banner-label.preferred-width <= banner-label.width + 0.5px;
@@ -253,9 +255,10 @@ export component PromptWindow inherits Window {
     out property <bool> banner-deny-enabled: root.banner-shown && banner-deny.enabled;
     // The strip's narrowest and widest: a line cut to the host's column limit fits the
     // widest in the fonts the dialog uses; the narrowest keeps a short line from making a
-    // button with a stub of text beside it.
+    // button with a stub of text beside it. The host lowers the widest to the width of the
+    // monitor's work area less a margin, on a display that is narrower.
     out property <length> banner-min-width: 420px;
-    out property <length> banner-max-width: 960px;
+    in property <length> banner-max-width: 960px;
     // What around the line takes room: the key, the button, the padding, the border and the
     // gaps between them.
     private property <length> banner-chrome: 180px;

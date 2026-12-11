@@ -20,7 +20,6 @@ use chaveiro_platform::memory::{HardeningScope, harden_process};
 use chaveiro_platform::screen;
 use chaveiro_prompt::arguments::{self, Invocation};
 use chaveiro_prompt::attention;
-use chaveiro_prompt::banner as banner_words;
 use chaveiro_prompt::deadline::Deadline;
 use chaveiro_prompt::grace::{self, Grace, Input};
 use chaveiro_prompt::quick_unlock::{self, Checks, HelloSystem, WindowsHello};
@@ -58,7 +57,7 @@ mod ui {
 use ui::PromptWindow;
 
 mod banner_window;
-use banner_window::{Banner, Desktop, FOLLOW_EVERY, Follow, SETTLE_LOOKS, SystemDesktop};
+use banner_window::{Banner, Desktop, FOLLOW_EVERY, Follow, SETTLE_LOOKS, SystemDesktop, Words};
 
 // The display is chaveiro-gui's: both windows render headless the same way.
 #[cfg(test)]
@@ -526,7 +525,7 @@ struct HelloRun {
     prompt_on_screen: PromptLookup,
     checks: Mutex<Checks>,
     /// What the banner says while this check runs.
-    banner_text: String,
+    banner_words: Words,
 }
 
 impl HelloRun {
@@ -574,7 +573,7 @@ impl Dialog {
             starts_hello: prompt_view.opens_on_hello(opened_active),
             failure: Mutex::new(None),
             hello: request.quick_unlock.clone().map(|check| HelloRun {
-                banner_text: banner_words::text(request, check.mode),
+                banner_words: Words::new(request, check.mode),
                 check,
                 system: hello.system,
                 to_event_loop: hello.to_event_loop,
@@ -733,10 +732,10 @@ impl Dialog {
         }
     }
 
-    /// Turns the window into the banner of `hello`'s check, and keeps an eye on it while it
-    /// settles.
+    /// Has the banner watch for the Windows Hello prompt of `hello`'s check, which the
+    /// window becomes a strip for once it is on screen: see [`Banner`].
     fn show_banner(self: &Arc<Self>, window: &PromptWindow, hello: &HelloRun) {
-        if self.banner.enter(window, &hello.banner_text, Instant::now()) {
+        if self.banner.start(window, hello.banner_words.clone(), Instant::now()) {
             self.follow_banner();
         }
     }
@@ -785,8 +784,9 @@ impl Dialog {
         let mut had_keyboard = None;
         if !pending {
             self.deadline().release(Instant::now());
-            had_keyboard = self.window.upgrade().and_then(|window| self.banner.leave(&window));
-            if had_keyboard.is_some() {
+            let left = self.window.upgrade().and_then(|window| self.banner.leave(&window));
+            had_keyboard = left.map(|left| left.had_keyboard);
+            if left.is_some_and(|left| left.was_strip) {
                 self.settle_banner(SETTLE_LOOKS);
             }
         }
@@ -826,8 +826,9 @@ impl Dialog {
         if let Some(window) = self.window.upgrade() {
             window.set_hello_cancel_hint(quick_unlock::REFUSED_WAITING.into());
             window.set_hello_cancel_stressed(true);
-            // The same words on the banner, which has no line of its own for them.
-            window.set_banner_text(quick_unlock::REFUSED_WAITING.into());
+            // The same words on the banner, which has no line of its own for them; the strip
+            // is centered again for its shorter line.
+            self.banner.say(&window, quick_unlock::REFUSED_WAITING);
         }
         true
     }

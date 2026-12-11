@@ -1097,7 +1097,6 @@ pub(crate) mod tests {
     use chaveiro_core::policy::{Gate, KeyPolicy};
     use chaveiro_platform::display::DisplayEnvironment;
     use chaveiro_platform::ipc::Stream;
-    use chaveiro_platform::paths::System;
     use chaveiro_ssh::agent::KeyState;
     use chaveiro_ssh_parse::wire::{Reader, Writer};
 
@@ -1131,21 +1130,8 @@ pub(crate) mod tests {
             }
 
             let text = |path: &Path| path.display().to_string().replace('\\', "/");
-            let environment = [
-                ("CHAVEIRO_CONFIG_DIR", text(&directory.join("config"))),
-                ("CHAVEIRO_CACHE_DIR", text(&directory.join("cache"))),
-                ("CHAVEIRO_STATE_DIR", text(&directory.join("state"))),
-                ("CHAVEIRO_RUNTIME_DIR", text(&directory.join("run"))),
-                ("CHAVEIRO_PIPE_PREFIX", unique),
-            ];
-            let paths = Paths::resolve(
-                System::current(),
-                &|name| {
-                    environment.iter().find(|(key, _)| *key == name).map(|(_, value)| value.into())
-                },
-                "test",
-            )
-            .unwrap();
+            // A test namespace of its own: this daemon never meets a real install's entries.
+            let paths = Paths::sandboxed(&directory, &unique).unwrap();
             let config_file = paths.config_file();
             fs::create_dir_all(config_file.parent().unwrap()).unwrap();
             fs::write(&config_file, config.replace("{prompter}", &text(&scripted_prompter())))
@@ -1267,6 +1253,53 @@ pub(crate) mod tests {
                 )
             })
             .collect()
+    }
+
+    /// Regression for issue #109: every daemon a test starts got `chaveiro-<16 hex>`
+    /// from its overrides, and each run another one, so vault tokens it stored could not be
+    /// told from a real sandbox's. The sandbox every daemon test uses takes a test
+    /// namespace, which the daemon's store then accepts in a test run (`default_store`
+    /// refuses any other).
+    #[test]
+    fn the_sandbox_every_daemon_test_uses_has_a_test_namespace_of_its_own() {
+        let first = Sandbox::new("namespace-first", "");
+        let second = Sandbox::new("namespace-second", "");
+        for sandbox in [&first, &second] {
+            let namespace = &sandbox.options.paths.credential_namespace;
+            assert!(
+                namespace.starts_with(credentials::TEST_NAMESPACE_PREFIX),
+                "(credential namespace of a daemon test sandbox): expected it to start with {} | \
+                 received: {namespace}",
+                credentials::TEST_NAMESPACE_PREFIX
+            );
+            // What `open_vault` does with these paths; it panics on a real namespace in a
+            // test run, before it reads or writes an entry.
+            let _ = credentials::default_store(&sandbox.options.paths.state_dir, namespace);
+        }
+        assert_ne!(
+            first.options.paths.credential_namespace, second.options.paths.credential_namespace,
+            "(credential namespaces of two daemon test sandboxes): expected them to differ"
+        );
+    }
+
+    /// Under nextest the platform crate's guard must be on in the daemon's tests too, where
+    /// that crate is not itself under test: it keys on `NEXTEST_RUN_ID`, which nextest sets
+    /// in every test process. `cargo test` has no such variable, and a release build
+    /// ignores it, so this checks nothing there. Making a store touches no entry.
+    #[test]
+    fn nextest_makes_the_credential_store_refuse_the_legacy_namespace() {
+        if std::env::var_os("NEXTEST_RUN_ID").is_none() || !cfg!(debug_assertions) {
+            return;
+        }
+        let state_dir = std::env::temp_dir();
+        let made = std::panic::catch_unwind(|| {
+            let _ = credentials::default_store(&state_dir, credentials::LEGACY_NAMESPACE);
+        });
+        assert!(
+            made.is_err(),
+            "(default_store of the legacy namespace under nextest): expected a panic | received: \
+             a store"
+        );
     }
 
     #[test]

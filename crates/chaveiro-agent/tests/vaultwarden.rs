@@ -25,7 +25,7 @@ use chaveiro_agent::vault::client::CredentialTokenStore;
 use chaveiro_core::engine::Prompter;
 use chaveiro_platform::credentials;
 use chaveiro_platform::ipc::Stream;
-use chaveiro_platform::paths::{Paths, System};
+use chaveiro_platform::paths::Paths;
 use chaveiro_prompt_proto as prompt;
 use chaveiro_proto::{
     CallError, Client, ErrorCode, Request, Response, SecretText, SshKeyMaterial, VaultCard,
@@ -91,20 +91,9 @@ impl Sandbox {
         let directory = std::env::temp_dir().join(&unique);
         let home = directory.join("home");
         fs::create_dir_all(&home).unwrap();
-        let text = |path: &Path| path.display().to_string().replace('\\', "/");
-        let environment = [
-            ("CHAVEIRO_CONFIG_DIR", text(&directory.join("config"))),
-            ("CHAVEIRO_CACHE_DIR", text(&directory.join("cache"))),
-            ("CHAVEIRO_STATE_DIR", text(&directory.join("state"))),
-            ("CHAVEIRO_RUNTIME_DIR", text(&directory.join("run"))),
-            ("CHAVEIRO_PIPE_PREFIX", unique),
-        ];
-        let paths = Paths::resolve(
-            System::current(),
-            &|name| environment.iter().find(|(key, _)| *key == name).map(|(_, value)| value.into()),
-            "test",
-        )
-        .unwrap();
+        // A test namespace of its own: the vault tokens this daemon stores never mix with a
+        // real install's, and a run killed before its cleanup leaves recognisable entries.
+        let paths = Paths::sandboxed(&directory, &unique).unwrap();
         let config_file = paths.config_file();
         fs::create_dir_all(config_file.parent().unwrap()).unwrap();
         fs::write(&config_file, config).unwrap();
@@ -185,11 +174,15 @@ impl Drop for Sandbox {
     fn drop(&mut self) {
         // On Windows the tokens live in the user's Credential Manager, outside the
         // directory: delete this sandbox's own names, passed or failed, so no run leaves
-        // `chaveiro/vault.*` entries behind.
+        // entries behind. The names first, as the daemon's store reads them; then
+        // everything else under the sandbox's test namespace, such as a name this test
+        // never heard of. A run killed before this runs leaves entries under
+        // `chaveiro-test-*`, which the nextest setup script sweeps on the next run.
         let tokens = self.vault_tokens();
         for name in VAULT_TOKEN_NAMES {
             let _ = tokens.delete(name);
         }
+        let _ = credentials::delete_test_namespace(&self.options.paths.credential_namespace);
         let _ = fs::remove_dir_all(&self.directory);
     }
 }
@@ -224,6 +217,24 @@ fn vault_of(response: Result<Response, CallError>) -> VaultStatus {
 
 fn names(identities: &[(Vec<u8>, String)]) -> Vec<&str> {
     identities.iter().map(|(_, name)| name.as_str()).collect()
+}
+
+/// Regression for issue #109: vault tokens of earlier test runs piled up as
+/// `chaveiro/vault.<hash>.session.0` in the user's Credential Manager. This sandbox keeps
+/// them under a test namespace, and the store its daemon opens takes no other while a test
+/// run is on. Needs no server.
+#[test]
+fn the_sandbox_keeps_its_vault_tokens_in_a_test_namespace() {
+    let sandbox = Sandbox::new("");
+    let namespace = &sandbox.options.paths.credential_namespace;
+    assert!(
+        namespace.starts_with(credentials::TEST_NAMESPACE_PREFIX),
+        "(credential namespace of the sandbox): expected it to start with {} | received: \
+         {namespace}",
+        credentials::TEST_NAMESPACE_PREFIX
+    );
+    // The store the daemon opens with these paths, and so the one the tests read.
+    let _ = sandbox.vault_tokens();
 }
 
 #[test]

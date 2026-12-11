@@ -40,7 +40,7 @@ use chaveiro_agent::daemon::{Daemon, Options};
 use chaveiro_core::audit::{AuditAction, AuditEvent, AuditOutcome, AuditRecord};
 use chaveiro_core::engine::Prompter;
 use chaveiro_platform::ipc::Stream;
-use chaveiro_platform::paths::{Endpoint, Paths, System};
+use chaveiro_platform::paths::{Endpoint, Paths};
 use chaveiro_prompt_proto as prompt;
 use chaveiro_proto::{Client, Request, Response};
 use chaveiro_ssh::agent::{Approver, AskOutcome};
@@ -428,20 +428,8 @@ impl AgentSandbox {
         fs::set_permissions(&public_key_file, fs::Permissions::from_mode(0o644)).unwrap();
         let public_key = fs::read_to_string(&public_key_file).unwrap().trim().to_owned();
 
-        let text = |path: &Path| path.display().to_string();
-        let environment = [
-            ("CHAVEIRO_CONFIG_DIR", text(&directory.join("config"))),
-            ("CHAVEIRO_CACHE_DIR", text(&directory.join("cache"))),
-            ("CHAVEIRO_STATE_DIR", text(&directory.join("state"))),
-            ("CHAVEIRO_RUNTIME_DIR", text(&directory.join("run"))),
-            ("CHAVEIRO_PIPE_PREFIX", unique),
-        ];
-        let paths = Paths::resolve(
-            System::current(),
-            &|name| environment.iter().find(|(key, _)| *key == name).map(|(_, value)| value.into()),
-            "test",
-        )
-        .unwrap();
+        // A test namespace of its own, so the daemon never meets a real install's entries.
+        let paths = Paths::sandboxed(&directory, &unique).unwrap();
         let config_file = paths.config_file();
         fs::create_dir_all(config_file.parent().unwrap()).unwrap();
         fs::write(&config_file, format!("[keys.\"{name}\"]\npath = \"~/{fixture}\"\n{policy}"))

@@ -146,6 +146,11 @@ pub enum Request {
         /// How many records at most.
         limit: u32,
     },
+    /// Checks the hash chain of the whole audit log: each line carries the hash of the one
+    /// before it, and an edit or a removal breaks the chain at the next line. The daemon
+    /// reads every file it keeps, so ask when a person wants to know, not at every
+    /// [`Event::Audit`].
+    AuditVerify,
     /// How the vault is doing.
     VaultStatus,
     /// Unlocks the vault. The daemon asks the user for the master password in a dialog of
@@ -358,6 +363,7 @@ impl Request {
             Self::SshSetPolicy { .. } => "ssh-set-policy",
             Self::Reload => "reload",
             Self::AuditTail { .. } => "audit-tail",
+            Self::AuditVerify => "audit-verify",
             Self::VaultStatus => "vault-status",
             Self::VaultUnlock => "vault-unlock",
             Self::VaultLock => "vault-lock",
@@ -400,6 +406,7 @@ impl Request {
             | Self::SshKeys
             | Self::SshLock { .. }
             | Self::AuditTail { .. }
+            | Self::AuditVerify
             | Self::VaultStatus
             | Self::VaultLock
             | Self::VaultLogout
@@ -508,6 +515,11 @@ pub enum Response {
     AuditTail {
         /// The records, oldest first.
         records: Vec<AuditRecord>,
+    },
+    /// Answer to [`Request::AuditVerify`].
+    AuditChain {
+        /// Every place where the chain breaks, oldest first. Empty when it holds.
+        breaks: Vec<AuditChainBreak>,
     },
     /// Answer to the vault requests that change or show its state: the vault as the
     /// request left it.
@@ -2573,7 +2585,7 @@ fn decode_request(line: &[u8]) -> Result<IncomingRequest, ControlError> {
 }
 
 /// Every request name, for the error that answers an unknown one.
-const KNOWN_REQUESTS: [&str; 35] = [
+const KNOWN_REQUESTS: [&str; 36] = [
     "status",
     "ssh-keys",
     "ssh-lock",
@@ -2581,6 +2593,7 @@ const KNOWN_REQUESTS: [&str; 35] = [
     "ssh-set-policy",
     "reload",
     "audit-tail",
+    "audit-verify",
     "vault-status",
     "vault-unlock",
     "vault-lock",
@@ -3001,6 +3014,7 @@ mod tests {
             Request::SshSetPolicy { key: "work".into(), policy: sample_key().policy },
             Request::Reload,
             Request::AuditTail { limit: 20 },
+            Request::AuditVerify,
             Request::VaultStatus,
             Request::VaultUnlock,
             Request::VaultLock,
@@ -4556,6 +4570,16 @@ mod tests {
                     event: AuditEvent::new(AuditAction::Sign, AuditOutcome::Allowed),
                 }],
             },
+            Response::AuditChain { breaks: Vec::new() },
+            Response::AuditChain {
+                breaks: vec![AuditChainBreak {
+                    file: "audit.jsonl".into(),
+                    line: Some(3),
+                    problem: AuditChainProblem::Mismatch,
+                    expected: "ab".into(),
+                    found: Some("cd".into()),
+                }],
+            },
             Response::Vault(sample_vault()),
             Response::Vault(VaultStatus {
                 state: VaultState::LoggedOut,
@@ -4663,6 +4687,10 @@ mod tests {
         assert_eq!(
             request_line(&Request::AuditTail { limit: 5 }),
             "{\"version\":1,\"request\":\"audit-tail\",\"limit\":5}\n"
+        );
+        assert_eq!(
+            request_line(&Request::AuditVerify),
+            "{\"version\":1,\"request\":\"audit-verify\"}\n"
         );
         assert_eq!(
             request_line(&Request::SshUnlock { key: "work".into(), keep_for: Some("1h".into()) }),

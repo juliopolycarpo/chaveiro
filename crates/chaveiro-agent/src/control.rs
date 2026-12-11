@@ -249,6 +249,15 @@ pub(crate) fn respond(state: &DaemonState, request: &Request, caller: &Caller<'_
                 )),
             }
         }
+        Request::AuditVerify => match state.audit.verify_chain() {
+            Ok(breaks) => Response::AuditChain { breaks },
+            Err(error) => Response::Error(ControlError::new(
+                ErrorCode::Failed,
+                format!(
+                    "(audit log): expected files that can be read to check the chain | received: {error}"
+                ),
+            )),
+        },
         Request::Stop => Response::Stopping,
         // The connection serves it before it gets here: it takes the connection over.
         Request::Watch => Response::Error(ControlError::new(
@@ -1327,6 +1336,38 @@ mod tests {
             assert_eq!(record.event.approval.as_deref(), Some("none"));
             assert_eq!(record.event.subject.as_deref(), Some("work"));
         }
+    }
+
+    #[test]
+    fn audit_verify_reports_the_line_after_an_edited_one() {
+        let sandbox = Sandbox::new("control-audit-verify", &config_with_key("work"));
+        let _daemon = Daemon::start_with(&sandbox.options, scripted(PASSPHRASE_SCRIPT)).unwrap();
+        let mut control = sandbox.control();
+        for _ in 0..3 {
+            assert_eq!(sandbox.sign_a_file()[0], 14);
+        }
+        let Response::AuditChain { breaks } = control.call(&Request::AuditVerify).unwrap() else {
+            panic!("expected the state of the chain");
+        };
+        assert_eq!(breaks, [], "(chain of an untouched log)");
+
+        // Someone with the user's access rewrites the subject of the first record.
+        let audit_path = sandbox.options.paths.audit_log();
+        let text = fs::read_to_string(&audit_path).unwrap();
+        assert!(
+            text.lines().count() >= 3,
+            "(records written): expected at least 3 | received: {text}"
+        );
+        fs::write(&audit_path, text.replacen("\"work\"", "\"play\"", 1)).unwrap();
+
+        let Response::AuditChain { breaks } = control.call(&Request::AuditVerify).unwrap() else {
+            panic!("expected the state of the chain");
+        };
+        assert_eq!(breaks.len(), 1, "received: {breaks:?}");
+        assert_eq!(
+            (breaks[0].file.as_str(), breaks[0].line, breaks[0].problem),
+            ("audit.jsonl", Some(2), chaveiro_proto::AuditChainProblem::Mismatch)
+        );
     }
 
     fn vault_config() -> String {

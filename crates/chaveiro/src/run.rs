@@ -181,6 +181,60 @@ pub fn reload<S: Read + Write + Sync>(
     }
 }
 
+/// What `chaveiro log` prints, and whether the audit file still follows its hash chain.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Logged {
+    /// The entries, for standard output.
+    pub listing: String,
+    /// What the check of the hash chain found, for standard error: where it breaks, or that
+    /// the agent cannot check it. Empty when the chain holds.
+    pub findings: String,
+    /// True when the chain breaks: the command exits with status 1, as a script that checks
+    /// the log expects.
+    pub chain_broken: bool,
+}
+
+/// The note for an agent that started before the audit log was chained.
+const CHAIN_UNCHECKED_NOTE: &str = "The agent is older than the hash chain of the audit log, so \
+     the log was not checked for edits. Restart it to check: `chaveiro stop`, then start \
+     `chaveiro-agent` again.\n";
+
+/// Reads the last `lines` entries of the audit log, and asks the agent to check the log's hash
+/// chain: a line edited or removed afterwards breaks it at the next line.
+///
+/// # Errors
+///
+/// See [`Failure`]: the agent did not answer, or refused.
+pub fn log<S: Read + Write + Sync>(
+    client: &mut Client<S>,
+    style: Style,
+    lines: u32,
+    json: bool,
+) -> Result<Logged, Failure> {
+    let request = Request::AuditTail { limit: lines };
+    let Response::AuditTail { records } = send(client, &request, None)? else {
+        return Err(Failure::UnexpectedAnswer { request: request.name() });
+    };
+    let listing = if json {
+        render::audit_json_lines(&records)
+    } else {
+        render::audit_table(style, &records, &chaveiro_platform::local_time::SystemUtcOffsets)
+    };
+    match send(client, &Request::AuditVerify, None) {
+        Ok(Response::AuditChain { breaks }) => Ok(Logged {
+            listing,
+            findings: render::audit_chain_report(style, &breaks),
+            chain_broken: !breaks.is_empty(),
+        }),
+        Ok(_) => Err(Failure::UnexpectedAnswer { request: Request::AuditVerify.name() }),
+        // The entries are good; only the check is not on offer.
+        Err(Failure::OlderAgent(_)) => {
+            Ok(Logged { listing, findings: CHAIN_UNCHECKED_NOTE.to_owned(), chain_broken: false })
+        }
+        Err(failure) => Err(failure),
+    }
+}
+
 /// Answers the agent's questions in the terminal: see [`Client::call_answering`].
 pub struct TerminalAnswerer<'a, S> {
     /// Whether a read of the connection would return at once, which while a question is
@@ -1031,7 +1085,6 @@ pub fn execute<S: Read + Write + Sync>(
             announce_a_locked_vault(client, notice, offers_terminal)?;
             Request::VaultGet { item: item.clone(), field: field.clone(), prompt: true }
         }
-        Command::Log { lines, .. } => Request::AuditTail { limit: *lines },
         Command::Reload => {
             return reload(client, style).map(|reloaded| Zeroizing::new(reloaded.report));
         }
@@ -1044,6 +1097,7 @@ pub fn execute<S: Read + Write + Sync>(
         | Command::ForceStop
         | Command::VaultLoginApiKey { .. }
         | Command::VaultQuickUnlock(QuickUnlockAction::Enable { .. })
+        | Command::Log { .. }
         | Command::VaultAdd { .. }
         | Command::VaultEdit { .. }
         | Command::VaultAddItem { .. }
@@ -1119,12 +1173,6 @@ pub fn execute<S: Read + Write + Sync>(
             }
             return Ok(value_line(&field));
         }
-        (Command::Log { json: true, .. }, Response::AuditTail { records }) => {
-            render::audit_json_lines(&records)
-        }
-        (Command::Log { json: false, .. }, Response::AuditTail { records }) => {
-            render::audit_table(style, &records, &chaveiro_platform::local_time::SystemUtcOffsets)
-        }
         (Command::Stop, Response::Stopping) => {
             "The agent locked its keys and is stopping.\n".to_owned()
         }
@@ -1139,9 +1187,10 @@ mod tests {
     use std::io::{self, Cursor};
 
     use chaveiro_proto::{
-        ControlError, DaemonStatus, ErrorCode, Problem, SecretText, SshKey, SshKeyPolicy,
-        SshKeySource, TerminalAction, TerminalSecret, TerminalSubject, VaultItem, VaultItemType,
-        VaultLoginChanges, VaultStatus, VaultWritten, write_response, write_terminal_ask,
+        AuditChainBreak, AuditChainProblem, ControlError, DaemonStatus, ErrorCode, Problem,
+        SecretText, SshKey, SshKeyPolicy, SshKeySource, TerminalAction, TerminalSecret,
+        TerminalSubject, VaultItem, VaultItemType, VaultLoginChanges, VaultStatus, VaultWritten,
+        write_response, write_terminal_ask,
     };
 
     use super::*;
@@ -2252,11 +2301,6 @@ mod tests {
                 "{\"version\":1,\"request\":\"ssh-lock\",\"key\":\"work\"}\n",
             ),
             (
-                Command::Log { lines: 7, json: false },
-                Response::AuditTail { records: Vec::new() },
-                "{\"version\":1,\"request\":\"audit-tail\",\"limit\":7}\n",
-            ),
-            (
                 Command::Reload,
                 Response::Reloaded { keys: 0, problems: Vec::new() },
                 "{\"version\":1,\"request\":\"reload\"}\n",
@@ -2456,13 +2500,96 @@ mod tests {
             run(&Command::Gui, &Response::WindowOpened { already: true }).unwrap(),
             "The window is open already; the agent brought it forward.\n"
         );
+    }
+
+    /// `chaveiro log` against a daemon that gives `responses` in turn: what it printed, what
+    /// the daemon was sent, and the status.
+    fn logged_with(json: bool, responses: &[Response]) -> (Result<Logged, Failure>, String) {
+        let mut client = ScriptedDaemon::answering_each(responses);
+        let result = log(&mut client, Style::PLAIN, 7, json);
+        (result, String::from_utf8(client.into_inner().received).unwrap())
+    }
+
+    fn one_break() -> AuditChainBreak {
+        AuditChainBreak {
+            file: "audit.jsonl".into(),
+            line: Some(3),
+            problem: AuditChainProblem::Mismatch,
+            expected: "aa".into(),
+            found: Some("bb".into()),
+        }
+    }
+
+    #[test]
+    fn log_asks_for_the_entries_and_then_for_the_check_of_the_chain() {
+        let (result, sent) = logged_with(
+            true,
+            &[
+                Response::AuditTail { records: Vec::new() },
+                Response::AuditChain { breaks: Vec::new() },
+            ],
+        );
         assert_eq!(
-            run(
-                &Command::Log { lines: 5, json: true },
-                &Response::AuditTail { records: Vec::new() }
-            )
-            .unwrap(),
-            ""
+            result.unwrap(),
+            Logged { listing: String::new(), findings: String::new(), chain_broken: false }
+        );
+        assert_eq!(
+            sent,
+            "{\"version\":1,\"request\":\"audit-tail\",\"limit\":7}\n\
+             {\"version\":1,\"request\":\"audit-verify\"}\n"
+        );
+    }
+
+    #[test]
+    fn log_reports_a_broken_chain_and_still_lists_the_entries() {
+        let (result, _) = logged_with(
+            false,
+            &[
+                Response::AuditTail { records: Vec::new() },
+                Response::AuditChain { breaks: vec![one_break()] },
+            ],
+        );
+        let logged = result.unwrap();
+        assert_eq!(logged.listing, "The audit log is empty.\n");
+        assert!(logged.chain_broken, "(chain with a break): expected it reported as broken");
+        assert!(
+            logged
+                .findings
+                .contains("audit.jsonl line 3: expected the hash of the line before it to be aa"),
+            "received: {}",
+            logged.findings
+        );
+    }
+
+    #[test]
+    fn log_lists_the_entries_of_an_agent_that_cannot_check_the_chain() {
+        let older = Response::Error(ControlError::new(
+            ErrorCode::UnknownRequest,
+            "(request): expected one of the known | received: \"audit-verify\"",
+        ));
+        let (result, _) = logged_with(false, &[Response::AuditTail { records: Vec::new() }, older]);
+        let logged = result.unwrap();
+        assert_eq!(logged.listing, "The audit log is empty.\n");
+        assert!(!logged.chain_broken, "(an agent that cannot check): expected no verdict");
+        assert!(
+            logged.findings.starts_with("The agent is older than the hash chain"),
+            "received: {}",
+            logged.findings
+        );
+    }
+
+    #[test]
+    fn log_fails_on_an_answer_of_another_kind() {
+        let (result, _) = logged_with(false, &[Response::Stopping]);
+        assert!(
+            matches!(result, Err(Failure::UnexpectedAnswer { request: "audit-tail" })),
+            "received: {result:?}"
+        );
+        let (result, _) =
+            logged_with(false, &[Response::AuditTail { records: Vec::new() }, Response::Stopping]);
+        assert!(
+            matches!(result, Err(Failure::UnexpectedAnswer { request: "audit-verify" })),
+            "received: {result:?}"
         );
     }
 

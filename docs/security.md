@@ -862,7 +862,11 @@ What it does not cover:
   - The agent never shows a provider's prompt: it has no window to put it in, and a prompt
     nobody answers would hold a request. A keyring that is still locked when the agent
     starts (autologin that does not unlock it, a closed KeePassXC database) leaves the
-    agent on the files until its next start, and `chaveiro status` says why.
+    agent on the files until its next start, and `chaveiro status` says why. The login the
+    vault stored in the keyring is out of reach meanwhile: `chaveiro vault`, the window
+    and a failed `vault sync` or write then say the keyring was not in use, and to unlock
+    it and restart the agent or to log in again, instead of saying the server wants a new
+    login. A login made on the files in the meantime clears that.
   - Files an earlier version wrote move into the collection when each is first read, as on
     macOS: the entry is added without overwriting one that is there, read back and
     compared, and only then is the file deleted; if any step fails the file stays and the

@@ -264,8 +264,9 @@ fn old_agent_walk() -> Vec<Step> {
         .collect()
 }
 
-/// Every screen of an unlocked KeePass database: the list, an item, the keys and the log.
-/// The forms, the trash and the new key form are absent, so the walk has none.
+/// Every screen of an unlocked KeePass database an older agent only reads: the list, an
+/// item, the keys and the log. The forms, the trash and the new key form are absent, so the
+/// walk has none.
 fn keepass_walk() -> Vec<Step> {
     vec![
         step("database list", nothing, |app| {
@@ -290,6 +291,42 @@ fn keepass_walk() -> Vec<Step> {
             },
         ),
     ]
+}
+
+/// Every screen of an unlocked KeePass database the agent writes to: the login forms, the keys
+/// with the new key form, and the log. There is no policy editor in the walk (a database
+/// key's policy lives in its entry) and the log may be empty.
+fn writable_keepass_walk() -> Vec<Step> {
+    let from_the_vault_walk = ["vault list", "vault detail", "new login form", "generator"]
+        .into_iter()
+        .chain(["closing the login form", "edit login form"]);
+    let mut steps: Vec<Step> = UNLOCKED_WALK
+        .iter()
+        .filter(|step| from_the_vault_walk.clone().any(|name| name == step.screen))
+        .copied()
+        .collect();
+    steps.extend([
+        step(
+            "ssh keys",
+            |actions, _| actions.invoke_show_section(ui::Section::Keys),
+            |app| app.get_section() == ui::Section::Keys && app.get_keys().row_count() == 2,
+        ),
+        step("new key form", |actions, _| actions.invoke_new_key(), |app| app.get_newkey_open()),
+        close(
+            "closing the new key form",
+            |actions, _| actions.invoke_newkey_cancel(),
+            |app| !app.get_newkey_open(),
+        ),
+        step(
+            "activity",
+            |actions, _| actions.invoke_show_section(ui::Section::Activity),
+            |app| {
+                app.get_section() == ui::Section::Activity
+                    && app.get_activity_screen() != ui::ActivityScreen::Loading
+            },
+        ),
+    ]);
+    steps
 }
 
 /// The sections of a vault that is not open: its own screen, then the keys and the log.
@@ -325,7 +362,8 @@ fn walk_for(name: &str) -> Option<Vec<Step>> {
             Some(closed_walk("logged out", |app| app.get_screen() == ui::Screen::LoggedOut))
         }
         "no-vault" => Some(closed_walk("no vault", |app| app.get_screen() == ui::Screen::NoVault)),
-        "keepass" => Some(keepass_walk()),
+        "keepass" => Some(writable_keepass_walk()),
+        "keepass-read-only" => Some(keepass_walk()),
         "keepass-locked" => {
             Some(closed_walk("database locked", |app| app.get_screen() == ui::Screen::Locked))
         }
@@ -1466,6 +1504,7 @@ every_screen_renders_on! {
     every_screen_renders_on_keepass, every_screen_renders_on_keepass_in_portuguese => "keepass",
     every_screen_renders_on_keepass_locked, every_screen_renders_on_keepass_locked_in_portuguese => "keepass-locked",
     every_screen_renders_on_keepass_missing, every_screen_renders_on_keepass_missing_in_portuguese => "keepass-missing",
+    every_screen_renders_on_keepass_read_only, every_screen_renders_on_keepass_read_only_in_portuguese => "keepass-read-only",
     every_screen_renders_on_large, every_screen_renders_on_large_in_portuguese => "large",
     every_screen_renders_on_locked, every_screen_renders_on_locked_in_portuguese => "locked",
     every_screen_renders_on_logged_out, every_screen_renders_on_logged_out_in_portuguese => "logged-out",
@@ -1807,13 +1846,57 @@ fn database_window<'display>(
     (window, daemon)
 }
 
-/// An unlocked database shows no way to write, sync, log in or turn quick unlock on, and
-/// what the window's controls and keys would call for them reaches the daemon as nothing.
-/// What it does offer works: a field is revealed, and the two keys are listed.
+/// An unlocked database the agent writes to shows the controls that write, and none that
+/// log in or sync: the New menu, Edit, Trash and the new key form are on, and what a login
+/// or a sync would ask never reaches the daemon.
+#[test]
+fn an_unlocked_database_the_agent_writes_shows_the_write_controls_and_no_login_or_sync() {
+    let display = HeadlessDisplay::install().unwrap_or_else(|error| panic!("{error}"));
+    let (window, daemon) = database_window(&display, "keepass");
+    window
+        .settle("database list", |app| {
+            app.get_screen() == ui::Screen::Unlocked && app.get_item_count() == 5
+        })
+        .unwrap_or_else(|error| panic!("{error}"));
+    let app = window.window.global::<App>();
+    let actions = window.window.global::<Actions>();
+    assert!(
+        app.get_writes_offered() && app.get_can_create() && app.get_newkey_offered(),
+        "(database the agent writes): expected the New menu and the new key form offered"
+    );
+    assert!(
+        !app.get_sync_offered(),
+        "(database the agent writes): expected no sync, as it has no server"
+    );
+    actions.invoke_select_row(first_login(&app));
+    window
+        .settle("database detail", |app| app.get_has_detail())
+        .unwrap_or_else(|error| panic!("{error}"));
+    assert!(
+        app.get_can_edit() && app.get_can_trash(),
+        "(database detail): expected Edit and Trash usable on a login"
+    );
+    let failures = window.render_widths("database detail with writes");
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+    actions.invoke_login("".into());
+    actions.invoke_sync();
+    window.pump(Duration::from_millis(300));
+    let names: Vec<&str> = daemon.requests().iter().map(|(_, name)| *name).collect();
+    assert!(
+        !names.iter().any(|name| name.starts_with("vault-login") || *name == "vault-sync"),
+        "(database the agent writes): expected no login or sync asked of the daemon | \
+         received: {names:?}"
+    );
+}
+
+/// An unlocked database an older agent reads shows no way to write, sync, log in or turn
+/// quick unlock on, and what the window's controls and keys would call for them reaches the
+/// daemon as nothing. What it does offer works: a field is revealed, and the two keys are
+/// listed.
 #[test]
 fn an_unlocked_database_offers_no_write_sync_or_login_and_asks_the_daemon_for_none() {
     let display = HeadlessDisplay::install().unwrap_or_else(|error| panic!("{error}"));
-    let (window, daemon) = database_window(&display, "keepass");
+    let (window, daemon) = database_window(&display, "keepass-read-only");
     window
         .settle("database list", |app| {
             app.get_screen() == ui::Screen::Unlocked && app.get_item_count() == 5

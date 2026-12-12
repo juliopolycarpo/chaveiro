@@ -147,9 +147,10 @@ pub fn usage() -> String {
     ));
     out.push_str("\n\n");
     out.push_str(tr!(
-        "A KeePass database is read only and has no account: vault login, logout, sync, add,\n\
-         edit, rm, restore, ssh new and ssh import need an account on a server. The agent reads\n\
-         the file again by itself when it changes."
+        "A KeePass database has no account to log in to, so vault login and logout do not\n\
+         apply. vault add, edit, rm, restore, ssh new and ssh import write to the file. The\n\
+         agent reads it again by itself when it changes, and a save that meets another\n\
+         program's save keeps both or says why it cannot."
     ));
     out.push_str("\n\n");
     out.push_str(tr!("Options:"));

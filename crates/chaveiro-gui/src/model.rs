@@ -252,8 +252,8 @@ fn writes_unsupported_words() -> &'static str {
 /// Why a write is off.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum WriteBlock {
-    /// The vault's source is only read, as a KeePass database is. The controls are absent,
-    /// so there is nothing to explain beside them.
+    /// The vault's source is only read, as a KeePass database is for an older agent. The
+    /// controls are absent, so there is nothing to explain beside them.
     ReadOnly,
     /// The agent is older than writes.
     Unsupported,
@@ -1383,6 +1383,15 @@ impl AppModel {
         let blocked =
             if trash { item.item_type != VaultItemType::Login && !lists_refusals } else { !edited };
         if blocked {
+            // The generic words send the user to the web vault, which a database file has
+            // not: its own reason (an SSH key entry is changed in the KeePass client) says
+            // where to go.
+            if lists_refusals && !self.offers().holds_cards_and_identities() {
+                let listed = if trash { &item.trash_refusal } else { &item.edit_refusal };
+                if let Some(message) = listed {
+                    return Some(WriteBlock::Refused(words::agent_reason(message).to_owned()));
+                }
+            }
             let other_kinds = ItemKind::ALL.into_iter().any(|kind| self.edits(kind));
             return Some(if other_kinds { WriteBlock::OtherKind } else { WriteBlock::NotALogin });
         }
@@ -1455,12 +1464,21 @@ impl AppModel {
 
     /// Whether the agent creates items of `kind`, as the list of what it supports says.
     fn creates(&self, kind: ItemKind) -> bool {
-        self.capable(kind.create_request()) == Some(true)
+        self.holds(kind) && self.capable(kind.create_request()) == Some(true)
     }
 
     /// Whether the agent edits items of `kind`.
     fn edits(&self, kind: ItemKind) -> bool {
-        self.capable(kind.edit_request()) == Some(true)
+        self.holds(kind) && self.capable(kind.edit_request()) == Some(true)
+    }
+
+    /// Whether the vault's source has a place for items of `kind`: a database file has
+    /// notes, and no cards or identities.
+    fn holds(&self, kind: ItemKind) -> bool {
+        match kind {
+            ItemKind::Note => true,
+            ItemKind::Card | ItemKind::Identity => self.offers().holds_cards_and_identities(),
+        }
     }
 
     /// Opens the form on a new login. Nothing happens while another form is open, the

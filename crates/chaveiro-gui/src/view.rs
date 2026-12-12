@@ -254,8 +254,8 @@ pub struct QuickUnlockView {
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct WritesView {
     /// The vault's source takes writes at all. A source that does not, such as a KeePass
-    /// database, gets no New menu, no Edit, no Trash and no Restore: they are absent, not
-    /// disabled with a reason.
+    /// database an older agent only reads, gets no New menu, no Edit, no Trash and no
+    /// Restore: they are absent, not disabled with a reason.
     pub offered: bool,
     /// "New login" may open the form.
     pub can_create: bool,

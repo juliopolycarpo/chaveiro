@@ -1003,7 +1003,11 @@ agent is not the one beside it. These commands work whether or not the agent run
   `disable` output says so and names the `chaveiro` inside the app to run instead. The approval is a step CI cannot take, so this path has not run on a Mac
   ([checklist](macos-signing.md)). The agent writes its own log to the file above, so the
   property list sets none. Start at login has run only on CI runners so far, not on a Mac
-  in daily use (#51).
+  in daily use (#51). A runner loads the real agent through launchd and checks `enable` (twice),
+  a moved agent, `disable`, `launchctl disable`, a crash and `chaveiro stop`, a second agent and
+  an idle minute; logging out and in, Login Items and a quarantined binary need a Mac. A
+  `kill -SEGV` from a shell must be sent twice: Rust's runtime absorbs the first, since it
+  did not come from a fault, and restores the default action.
 - **Windows:** the value `chaveiro-agent` under
   `HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Run`. No administrator
   rights are needed.

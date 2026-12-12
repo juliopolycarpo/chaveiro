@@ -1970,6 +1970,10 @@ mod tests {
             "(vault sync): expected the keyring named, not the server | received: {sync}"
         );
 
+        // The server takes the new session from here on. Left failing, a sync the
+        // daemon starts after the login would mark the login as wanted again before
+        // the status is read (#155).
+        server.fail_syncs_with(None);
         control.call(&login_as("ana@example.com")).unwrap();
         let status = vault_of(control.call(&Request::VaultStatus));
         assert_eq!(

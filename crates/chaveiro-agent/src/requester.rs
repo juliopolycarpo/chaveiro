@@ -151,7 +151,7 @@ mod tests {
 
     use chaveiro_peercred::{Container, DifferingNamespace, NamespaceKind};
     use chaveiro_platform::ipc::{Listener, Stream};
-    use chaveiro_platform::paths::Endpoint;
+    use chaveiro_platform::paths::{Endpoint, Paths};
 
     use super::*;
 
@@ -352,7 +352,7 @@ mod tests {
             let endpoint = if cfg!(windows) {
                 Endpoint::NamedPipe(name)
             } else {
-                Endpoint::UnixSocket(std::env::temp_dir().join(name).join("test.sock"))
+                Endpoint::UnixSocket(Paths::sandbox_base_directory().join(name).join("test.sock"))
             };
             let listener = Listener::bind(&endpoint).unwrap();
             let client = Stream::connect(&endpoint).unwrap();

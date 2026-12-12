@@ -408,7 +408,11 @@ mod tests {
         if cfg!(windows) {
             Endpoint::NamedPipe(name)
         } else {
-            Endpoint::UnixSocket(std::env::temp_dir().join(name).join("control.sock"))
+            Endpoint::UnixSocket(
+                chaveiro_platform::paths::Paths::sandbox_base_directory()
+                    .join(name)
+                    .join("control.sock"),
+            )
         }
     }
 

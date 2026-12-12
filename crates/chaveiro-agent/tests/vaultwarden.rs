@@ -88,7 +88,7 @@ struct Sandbox {
 impl Sandbox {
     fn new(config: &str) -> Self {
         let unique = format!("chaveiro-daemon-vaultwarden-{}", seed::random_hex(6));
-        let directory = std::env::temp_dir().join(&unique);
+        let directory = Paths::sandbox_base_directory().join(&unique);
         let home = directory.join("home");
         fs::create_dir_all(&home).unwrap();
         // A test namespace of its own: the vault tokens this daemon stores never mix with a

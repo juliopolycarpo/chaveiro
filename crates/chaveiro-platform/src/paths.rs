@@ -366,6 +366,16 @@ impl Paths {
         }
     }
 
+    /// The directory a test makes its sandbox, or the directory of a socket, in: the
+    /// system's temporary directory, unless its path is too long to leave room for a socket
+    /// on Unix. macOS's is `/var/folders/xx/<30 characters>/T/`, about 50 bytes, and a socket
+    /// path may hold 103 there: with a test's name, `run/` and `agent.sock` added, it does
+    /// not fit. Such a system gets `/tmp`.
+    #[must_use]
+    pub fn sandbox_base_directory() -> PathBuf {
+        short_base_for(std::env::temp_dir())
+    }
+
     /// The locations of a test: every directory under `directory` (`config`, `cache`,
     /// `state` and `run`), the pipe prefix `unique` (Windows), and the credential namespace
     /// [`credentials::test_namespace`]`(unique)`. Every test that starts a daemon, or builds
@@ -413,6 +423,20 @@ impl Paths {
     #[must_use]
     pub fn config_baseline(&self) -> PathBuf {
         self.state_dir.join("config-baseline.json")
+    }
+}
+
+/// The longest temporary directory, in bytes, that [`Paths::sandbox_base_directory`] keeps.
+/// A sandbox adds its name (up to about 45 bytes), `/run/agent.sock` (15) to it, and macOS's
+/// `sun_path` takes 103 bytes of path.
+const LONGEST_KEPT_BASE: usize = 32;
+
+/// `temp_dir`, or `/tmp` on Unix when `temp_dir` is longer than [`LONGEST_KEPT_BASE`].
+fn short_base_for(temp_dir: PathBuf) -> PathBuf {
+    if cfg!(unix) && temp_dir.as_os_str().len() > LONGEST_KEPT_BASE {
+        PathBuf::from("/tmp")
+    } else {
+        temp_dir
     }
 }
 
@@ -986,6 +1010,32 @@ mod tests {
         assert_eq!(first.state_dir, root.join("one").join("state"));
         assert_eq!(first.cache_dir, root.join("one").join("cache"));
         assert_eq!(first.config_file(), root.join("one").join("config").join("config.toml"));
+    }
+
+    #[test]
+    fn the_sandbox_base_keeps_a_short_temporary_directory_and_replaces_a_long_one() {
+        let macos_style = PathBuf::from("/var/folders/gh/0q0kzs3n3_4pm1ng7yc8bw0000gn/T/");
+        let short = PathBuf::from("/tmp");
+        assert_eq!(short_base_for(short.clone()), short, "(short temporary directory)");
+        if cfg!(unix) {
+            assert_eq!(
+                short_base_for(macos_style),
+                PathBuf::from("/tmp"),
+                "(macOS-style temporary directory): expected /tmp"
+            );
+        } else {
+            // Windows binds no sockets by path: the directory is left as it is.
+            assert_eq!(short_base_for(macos_style.clone()), macos_style);
+        }
+        let base = Paths::sandbox_base_directory();
+        // The longest sandbox path a test builds must still fit macOS's sun_path.
+        let socket = base.join("x".repeat(45)).join("run").join("agent.sock");
+        assert!(
+            !cfg!(unix) || socket.as_os_str().len() < 104,
+            "(sandbox socket path): expected under 104 bytes | received: {} bytes, {}",
+            socket.as_os_str().len(),
+            socket.display()
+        );
     }
 
     #[test]

@@ -436,7 +436,7 @@ impl AgentSandbox {
     /// `policy`, lines of a `[keys.<name>]` table.
     fn new(label: &str, name: &str, fixture: &str, policy: &str) -> Self {
         let unique = format!("chaveiro-sshd-{label}-{}", std::process::id());
-        let directory = std::env::temp_dir().join(&unique);
+        let directory = Paths::sandbox_base_directory().join(&unique);
         let _ = fs::remove_dir_all(&directory);
         let home = directory.join("home");
         fs::create_dir_all(&home).unwrap();

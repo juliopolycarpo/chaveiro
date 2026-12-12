@@ -1414,7 +1414,8 @@ pub(crate) mod tests {
     impl Sandbox {
         pub(crate) fn new(label: &str, config: &str) -> Self {
             let unique = format!("chaveiro-daemon-{label}-{}", std::process::id());
-            let directory = std::env::temp_dir().join(&unique);
+            // The daemon binds its sockets under this directory: a path macOS can hold.
+            let directory = Paths::sandbox_base_directory().join(&unique);
             let _ = fs::remove_dir_all(&directory);
             let home = directory.join("home");
             fs::create_dir_all(&home).unwrap();

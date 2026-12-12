@@ -249,7 +249,9 @@ pub(crate) mod tests {
         if cfg!(windows) {
             Endpoint::NamedPipe(name)
         } else {
-            Endpoint::UnixSocket(std::env::temp_dir().join(name).join("test.sock"))
+            Endpoint::UnixSocket(
+                crate::paths::Paths::sandbox_base_directory().join(name).join("test.sock"),
+            )
         }
     }
 

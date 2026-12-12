@@ -214,7 +214,7 @@ mod unix {
 
         impl SocketDirectory {
             fn new(label: &str) -> Self {
-                let directory = std::env::temp_dir()
+                let directory = crate::paths::Paths::sandbox_base_directory()
                     .join(format!("chaveiro-display-{label}-{}", std::process::id()));
                 let _ = fs::remove_dir_all(&directory);
                 fs::create_dir_all(&directory).unwrap();

@@ -178,9 +178,7 @@ The toolchain is pinned in `rust-toolchain.toml`, rust-analyzer included. Tests 
 [cargo-nextest](https://nexte.st), licences and advisories with
 [cargo-deny](https://embarkstudios.github.io/cargo-deny/), and the changelog comes from
 [git-cliff](https://git-cliff.org). On Linux the dialog needs the fontconfig headers
-(`libfontconfig1-dev` on Debian and Ubuntu). On macOS, run the tests with `TMPDIR=/tmp`:
-they bind sockets under the temporary directory, and the default one is too long for a
-socket path.
+(`libfontconfig1-dev` on Debian and Ubuntu).
 
 ```sh
 cargo build --release             # the programs, in target/release

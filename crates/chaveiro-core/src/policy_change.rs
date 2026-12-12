@@ -174,7 +174,7 @@ fn burst_loosens(old: &KeyPolicy, new: &KeyPolicy) -> bool {
 /// setting: the stricter gate, the shorter retentions, the events of both, the origins both
 /// allow, `gui-only` if either says so, and a burst only when every side whose gate asks
 /// offers one. A side whose gate asks nothing has no say on the burst, since the flag does
-/// nothing there (see [`burst_loosens`]): without that, a file that turned the gate off
+/// nothing there (as `burst_loosens` judges it): without that, a file that turned the gate off
 /// would also turn the approved burst off, and putting the approved file back would read as
 /// a burst turned on.
 ///

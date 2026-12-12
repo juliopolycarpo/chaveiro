@@ -255,7 +255,10 @@ impl Stream {
         // Linux reports POLLHUP for a fully closed socket whatever is asked for. macOS's
         // poll reports nothing for an empty request, and sets POLLHUP only on the
         // direction asked about; the write direction is the one that ends when the peer
-        // closes, while a peer that only shut down its writing side leaves it open.
+        // closes, while a peer that only shut down its writing side leaves it open. A peer
+        // that shut down both directions but still holds the socket is not seen on macOS
+        // until it closes; Linux reports it. The hang-up tests pin each case, as measured
+        // on a macOS runner.
         let events = if cfg!(target_os = "macos") { libc::POLLOUT } else { 0 };
         let mut poll = libc::pollfd { fd: self.stream.as_raw_fd(), events, revents: 0 };
         // SAFETY: `poll` points to one valid pollfd for the duration of the call, and a
@@ -419,7 +422,7 @@ impl Write for Stream {
 mod tests {
     use super::*;
     use crate::ipc::CONNECT_WAIT;
-    use crate::ipc::tests::{remove, unique_endpoint};
+    use crate::ipc::tests::{remove, unique_endpoint, wait_until};
 
     fn path_of(endpoint: &Endpoint) -> &Path {
         socket_path(endpoint).unwrap()
@@ -521,9 +524,92 @@ mod tests {
         remove(&endpoint);
     }
 
+    /// A connected pair of streams on a fresh endpoint: `(endpoint, listener, client, server)`.
+    fn connected_pair(label: &str) -> (Endpoint, Listener, Stream, Stream) {
+        let endpoint = unique_endpoint(label);
+        let listener = Listener::bind(&endpoint).unwrap();
+        let client = Stream::connect(&endpoint, CONNECT_WAIT).unwrap();
+        let server = listener.accept().unwrap();
+        (endpoint, listener, client, server)
+    }
+
+    /// What `peer_has_hung_up` is expected to say about a peer that shut down both its
+    /// directions and still holds the socket open. Linux sets `POLLHUP` once both
+    /// directions of a socket are shut, whichever end shut them. macOS's `shutdown` on a
+    /// Unix socket tells the other end only that no more data comes (the write side), so
+    /// the answer stays false until the peer closes, which `hang_up_is_seen_without_reading`
+    /// covers. Measured on a macOS runner (#51).
+    const SHUT_BOTH_WAYS_IS_A_HANG_UP: bool = !cfg!(target_os = "macos");
+
+    #[test]
+    fn a_live_peer_is_not_a_hang_up_with_or_without_a_request_pending() {
+        let (endpoint, _listener, mut client, server) = connected_pair("live");
+        assert!(!server.peer_has_hung_up(), "(live peer, nothing sent): expected no hang-up");
+        client.write_all(b"request").unwrap();
+        wait_for_input(&server);
+        assert!(!server.peer_has_hung_up(), "(live peer, request pending): expected no hang-up");
+        assert!(!client.peer_has_hung_up(), "(live server, reply pending): expected no hang-up");
+        remove(&endpoint);
+    }
+
+    #[test]
+    fn a_peer_that_shut_down_only_one_direction_is_not_a_hang_up() {
+        for direction in [Shutdown::Write, Shutdown::Read] {
+            let (endpoint, _listener, mut client, server) = connected_pair("one-way");
+            client.write_all(b"request").unwrap();
+            client.stream.shutdown(direction).unwrap();
+            wait_for_input(&server);
+            assert!(
+                !server.peer_has_hung_up(),
+                "(peer that shut down {direction:?} only, request pending): expected no hang-up"
+            );
+            remove(&endpoint);
+        }
+    }
+
+    #[test]
+    fn a_peer_that_closed_is_a_hang_up_even_with_its_request_unread() {
+        let (endpoint, _listener, mut client, server) = connected_pair("closed-unread");
+        client.write_all(b"request").unwrap();
+        drop(client);
+        wait_for_hang_up(&server, "a closed peer with a request pending");
+        // The request is still there to read, ahead of the end of the stream.
+        assert!(server.input_waiting(), "(closed peer, request pending): expected input waiting");
+        remove(&endpoint);
+    }
+
+    #[test]
+    fn a_peer_that_shut_down_both_ways_and_stayed_open_is_seen_where_the_system_reports_it() {
+        let (endpoint, _listener, client, server) = connected_pair("shut-both");
+        client.stream.shutdown(Shutdown::Both).unwrap();
+        // Let the shutdown reach the other end, then ask: a late answer is the answer.
+        wait_for_input(&server);
+        std::thread::sleep(Duration::from_millis(100));
+        assert_eq!(
+            server.peer_has_hung_up(),
+            SHUT_BOTH_WAYS_IS_A_HANG_UP,
+            "(peer that shut down both ways but did not close, on {}): expected {}",
+            std::env::consts::OS,
+            SHUT_BOTH_WAYS_IS_A_HANG_UP
+        );
+        remove(&endpoint);
+    }
+
+    /// Waits up to five seconds for input to be waiting on `stream`, which a request, or
+    /// the end of the stream, makes so.
+    fn wait_for_input(stream: &Stream) {
+        wait_until("input to be waiting", || stream.input_waiting());
+    }
+
+    /// Waits up to five seconds for `stream` to see its peer hang up.
+    fn wait_for_hang_up(stream: &Stream, what: &str) {
+        wait_until(&format!("a hang-up for {what}"), || stream.peer_has_hung_up());
+    }
+
     // macOS does not make a connect to a full queue wait: with `listen(fd, 0)` it keeps
-    // accepting connections, and a connect past the limit is refused at once, so there is
-    // no wait for the timeout to bound. Linux's blocking connect is what these two cover.
+    // accepting connections, and with `listen(fd, 1)` a connect past the first is refused at
+    // once, so there is no wait for the timeout to bound. Linux's blocking connect is what
+    // the next two cover, and the two after them are what macOS does with the same queue.
     #[test]
     #[cfg(not(target_os = "macos"))]
     fn a_listener_whose_queue_stays_full_times_out_after_the_wait() {
@@ -582,6 +668,76 @@ mod tests {
             "(full queue): expected the socket named | received: {error}"
         );
         assert!(!queued.is_empty(), "(queue): expected a first connection to be queued");
+        remove(&endpoint);
+    }
+
+    /// The macOS side of the two tests above. With `listen(fd, 1)` the first connect
+    /// joins the queue and the next is refused at once with `ECONNREFUSED`, the error of a
+    /// socket nobody listens on, instead of waiting for room: the send timeout that bounds
+    /// Linux's wait never starts. The error is the system's, not a `TimedOut` that names
+    /// the socket and the wait.
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn a_full_queue_refuses_a_connect_at_once_where_linux_would_make_it_wait() {
+        let endpoint = unique_endpoint("full-queue-macos");
+        let listener = Listener::bind(&endpoint).unwrap();
+        // SAFETY: the descriptor is the listener's, open and listening.
+        assert_eq!(unsafe { libc::listen(listener.listener.as_raw_fd(), 1) }, 0);
+
+        // A wait far beyond the time a refusal takes: reaching it would fail the test below.
+        let wait = Duration::from_secs(30);
+        let mut queued = Vec::new();
+        let (error, took) = loop {
+            assert!(queued.len() < 16, "(full queue): expected a connect to fail within 16");
+            let started = std::time::Instant::now();
+            match connect_socket(path_of(&endpoint), wait) {
+                Ok(stream) => queued.push(stream),
+                Err(error) => break (error, started.elapsed()),
+            }
+        };
+
+        assert_eq!(
+            error.kind(),
+            io::ErrorKind::ConnectionRefused,
+            "(connect to a full queue on macOS): expected ConnectionRefused | received: {error:?}"
+        );
+        assert!(
+            took < Duration::from_secs(5),
+            "(connect to a full queue on macOS): expected a refusal at once | received: after {took:?}"
+        );
+        assert!(!queued.is_empty(), "(queue): expected a first connection to be queued");
+        remove(&endpoint);
+    }
+
+    /// The same through `Stream::connect`, which also checks who listens: a refusal comes
+    /// back before that check, as the system's error.
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn stream_connect_to_a_full_queue_is_refused_at_once_on_macos() {
+        let endpoint = unique_endpoint("full-queue-stream-macos");
+        let listener = Listener::bind(&endpoint).unwrap();
+        // SAFETY: the descriptor is the listener's, open and listening.
+        assert_eq!(unsafe { libc::listen(listener.listener.as_raw_fd(), 1) }, 0);
+
+        let mut streams = Vec::new();
+        let (error, took) = loop {
+            assert!(streams.len() < 16, "(full queue): expected a connect to fail within 16");
+            let started = std::time::Instant::now();
+            match Stream::connect(&endpoint, Duration::from_secs(30)) {
+                Ok(stream) => streams.push(stream),
+                Err(error) => break (error, started.elapsed()),
+            }
+        };
+
+        assert_eq!(
+            error.kind(),
+            io::ErrorKind::ConnectionRefused,
+            "(Stream::connect to a full queue on macOS): expected ConnectionRefused | received: {error:?}"
+        );
+        assert!(
+            took < Duration::from_secs(5),
+            "(Stream::connect to a full queue on macOS): expected a refusal at once | received: after {took:?}"
+        );
         remove(&endpoint);
     }
 

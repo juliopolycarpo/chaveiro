@@ -450,6 +450,7 @@ mod tests {
 
     use chaveiro_i18n::{Language, with_language};
     use chaveiro_platform::ipc::Listener;
+    use chaveiro_platform::paths::Paths;
     use chaveiro_proto::write_response;
 
     use super::*;
@@ -825,7 +826,7 @@ Nothing was ended: the agent at \\.\pipe\chaveiro-test-control took no connectio
         if cfg!(windows) {
             Endpoint::NamedPipe(name)
         } else {
-            Endpoint::UnixSocket(std::env::temp_dir().join(name).join("control.sock"))
+            Endpoint::UnixSocket(Paths::sandbox_base_directory().join(name).join("control.sock"))
         }
     }
 

@@ -78,6 +78,27 @@ impl HelperFiles for SystemHelperFiles {
     }
 }
 
+/// The helper `name` (`chaveiro-prompt`, `chaveiro-gui`) in the directory of `executable`,
+/// with the system's executable suffix. In the macOS app bundle that directory is
+/// `Chaveiro.app/Contents/MacOS`, which holds every program, so the lookup needs no case
+/// of its own. `None` when `executable` has no directory.
+pub(crate) fn helper_beside(executable: &Path, name: &str) -> Option<PathBuf> {
+    executable.parent().map(|directory| directory.join(program_file_name(name)))
+}
+
+/// The helper `name` beside the running executable, or the bare file name (looked up on
+/// the `PATH` when started) when the system cannot say where this program is.
+pub(crate) fn helper_beside_this_executable(name: &str) -> PathBuf {
+    std::env::current_exe()
+        .ok()
+        .and_then(|executable| helper_beside(&executable, name))
+        .unwrap_or_else(|| PathBuf::from(program_file_name(name)))
+}
+
+fn program_file_name(name: &str) -> String {
+    if cfg!(windows) { format!("{name}.exe") } else { name.to_owned() }
+}
+
 /// What the agent recorded about one program when it started, and the check that goes
 /// with it.
 pub struct HelperGuard {
@@ -541,6 +562,31 @@ pub(crate) mod tests {
                 Err(kind) => Err(io::Error::new(kind, "(fake): chosen by the test")),
             }
         }
+    }
+
+    #[test]
+    fn helpers_are_beside_the_agent_in_a_plain_directory_and_in_an_app_bundle() {
+        for directory in ["/opt/chaveiro", "/Applications/Chaveiro.app/Contents/MacOS"] {
+            let agent = Path::new(directory).join(program_file_name("chaveiro-agent"));
+            for helper in ["chaveiro-prompt", "chaveiro-gui"] {
+                assert_eq!(
+                    helper_beside(&agent, helper),
+                    Some(Path::new(directory).join(program_file_name(helper))),
+                    "(helper {helper} beside {})",
+                    agent.display()
+                );
+            }
+        }
+        assert_eq!(helper_beside(Path::new("/"), "chaveiro-prompt"), None);
+    }
+
+    #[test]
+    fn the_helpers_of_this_executable_are_in_its_directory() {
+        let directory = std::env::current_exe().unwrap().parent().unwrap().to_path_buf();
+        assert_eq!(
+            helper_beside_this_executable("chaveiro-gui"),
+            directory.join(program_file_name("chaveiro-gui"))
+        );
     }
 
     #[test]

@@ -35,7 +35,10 @@
 //! - A peer that exits and whose PID is reused before this module first reads the token is
 //!   pinned as the new process, when that process runs as the same user (a different user
 //!   fails the UID cross-check). The window is the time a connection waits in the
-//!   listener's queue; the same window exists on Linux before 6.5.
+//!   listener's queue; the same window exists on Linux before 6.5. A kqueue registration
+//!   (`EVFILT_PROC` with `NOTE_EXIT`) at accept time does not narrow it: it attaches to
+//!   whichever process holds the PID when it is made, which in this case is the new one,
+//!   so it could only report that process's own exit, which the pin already finds.
 //! - `last_pid` is the last process that used the socket, not the one that connected. When
 //!   the descriptor is shared (fork, `SCM_RIGHTS`) the token names whichever of the holders
 //!   used it last, and the UID cross-check only catches a holder of another user.

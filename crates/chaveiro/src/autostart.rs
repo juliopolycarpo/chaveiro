@@ -21,6 +21,24 @@ const AGENT_FILE_NAME: &str = if cfg!(windows) { "chaveiro-agent.exe" } else { "
 const START_ATTEMPTS: u32 = 30;
 const START_INTERVAL: Duration = Duration::from_millis(100);
 
+/// The running `chaveiro` with symlinks resolved, so the programs beside it are the ones of
+/// the install even when it was started through a link on the `PATH`, such as
+/// `~/.local/bin/chaveiro` pointing into `Chaveiro.app/Contents/MacOS`. Linux's
+/// `current_exe` resolves them already; macOS's gives the path as it was run. Left alone on
+/// Windows, where resolving gives a `\\?\` path that nothing else shows.
+///
+/// # Errors
+///
+/// The error of `current_exe` when the system cannot name the running program.
+pub fn running_executable() -> std::io::Result<PathBuf> {
+    std::env::current_exe().map(resolve_links)
+}
+
+/// `executable` with symlinks resolved on Unix; as given when it cannot be resolved.
+fn resolve_links(executable: PathBuf) -> PathBuf {
+    if cfg!(unix) { std::fs::canonicalize(&executable).unwrap_or(executable) } else { executable }
+}
+
 /// The agent in the directory of `executable`, the running `chaveiro`. The daemon finds
 /// `chaveiro-prompt` the same way.
 ///
@@ -66,7 +84,7 @@ pub fn wait_until(attempts: u32, interval: Duration, mut check: impl FnMut() -> 
 /// A message naming what failed: the agent missing beside this command, or the system
 /// refusing to read or change the registration.
 pub fn execute(action: AutostartAction, control: &Endpoint) -> Result<String, String> {
-    let executable = std::env::current_exe()
+    let executable = running_executable()
         .map_err(|error| format!("(current executable): expected its path | received: {error}"))?;
     match action {
         AutostartAction::Status => {
@@ -139,6 +157,39 @@ mod tests {
             error.ends_with(&format!("received: no file at {}", expected.display())),
             "(missing agent error): expected the path it looked at | received: {error}"
         );
+    }
+
+    /// `chaveiro` linked from a `bin` directory into an app bundle must find the agent
+    /// beside the bundle's copy, not beside the link.
+    #[cfg(unix)]
+    #[test]
+    fn a_link_to_the_command_resolves_to_the_install_the_agent_is_in() {
+        let install = ScratchInstallDirectory::new("link");
+        let bundle = install.0.join("Chaveiro.app").join("Contents").join("MacOS");
+        fs::create_dir_all(&bundle).unwrap();
+        fs::write(bundle.join("chaveiro"), b"").unwrap();
+        fs::write(bundle.join(AGENT_FILE_NAME), b"").unwrap();
+        let bin = install.0.join("bin");
+        fs::create_dir_all(&bin).unwrap();
+        std::os::unix::fs::symlink(bundle.join("chaveiro"), bin.join("chaveiro")).unwrap();
+
+        let resolved = resolve_links(bin.join("chaveiro"));
+        let expected = fs::canonicalize(bundle.join("chaveiro")).unwrap();
+        assert_eq!(resolved, expected, "(resolved link): expected the program in the bundle");
+        assert_eq!(
+            agent_beside(&resolved),
+            Ok(fs::canonicalize(bundle.join(AGENT_FILE_NAME)).unwrap()),
+            "(agent beside the resolved link): expected the bundle's agent"
+        );
+        // Without resolving, the agent is looked for beside the link, where it is not.
+        assert!(agent_beside(&bin.join("chaveiro")).is_err());
+    }
+
+    #[test]
+    fn a_path_that_cannot_be_resolved_is_kept_as_given() {
+        let install = ScratchInstallDirectory::new("unresolved");
+        let nowhere = install.0.join("no-such-chaveiro");
+        assert_eq!(resolve_links(nowhere.clone()), nowhere);
     }
 
     #[test]

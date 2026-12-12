@@ -249,7 +249,9 @@ pub(crate) mod tests {
         if cfg!(windows) {
             Endpoint::NamedPipe(name)
         } else {
-            Endpoint::UnixSocket(std::env::temp_dir().join(name).join("test.sock"))
+            Endpoint::UnixSocket(
+                crate::paths::Paths::sandbox_base_directory().join(name).join("test.sock"),
+            )
         }
     }
 
@@ -261,7 +263,7 @@ pub(crate) mod tests {
         }
     }
 
-    fn wait_until(what: &str, condition: impl Fn() -> bool) {
+    pub(crate) fn wait_until(what: &str, condition: impl Fn() -> bool) {
         let deadline = Instant::now() + Duration::from_secs(5);
         while !condition() {
             assert!(

@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use chaveiro_core::wsl_hello::Hello;
 use chaveiro_platform::ipc::{Listener, Stream};
-use chaveiro_platform::paths::Endpoint;
+use chaveiro_platform::paths::{Endpoint, Paths};
 use chaveiro_ssh_parse::read_frame;
 
 use crate::relay::Connector;
@@ -26,7 +26,7 @@ pub(crate) fn unique_endpoint(label: &str) -> Endpoint {
     if cfg!(windows) {
         Endpoint::NamedPipe(name)
     } else {
-        Endpoint::UnixSocket(std::env::temp_dir().join(name).join("test.sock"))
+        Endpoint::UnixSocket(Paths::sandbox_base_directory().join(name).join("test.sock"))
     }
 }
 

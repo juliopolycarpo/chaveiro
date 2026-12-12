@@ -930,9 +930,13 @@ agent is not the one beside it. These commands work whether or not the agent run
   `launchctl disable` override makes `chaveiro autostart` report it as not starting, and
   `enable` turns it back on. Over SSH with nobody logged in at the screen there is no
   session to load the agent into: `enable` keeps the file and says the agent starts at the
-  next login. This is a stopgap until the programs ship in a signed app bundle that registers itself
-  through `SMAppService` (#46, #48), and it has not yet been tried on a Mac in daily use
-  (#51).
+  next login. The agent it registers is the one beside the `chaveiro` you run, with a link
+  such as `~/.local/bin/chaveiro` followed to the real file first: from `Chaveiro.app`
+  that is `Chaveiro.app/Contents/MacOS/chaveiro-agent` ([the bundle](install.md#put-the-programs-in-place)).
+  A plain LaunchAgent is used rather than `SMAppService`: that waits for a Developer ID
+  signed bundle (#48), and its approval in System Settings is a step CI cannot take.
+  The agent writes its own log to the file above, so the property list sets none. Start
+  at login has run only on CI runners so far, not on a Mac in daily use (#51).
 - **Windows:** the value `chaveiro-agent` under
   `HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Run`. No administrator
   rights are needed.

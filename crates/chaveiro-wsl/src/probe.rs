@@ -184,7 +184,7 @@ mod tests {
 
         impl FakeListenerSocket {
             fn answering(label: &str, reply: &'static [u8]) -> Self {
-                let directory = std::env::temp_dir()
+                let directory = chaveiro_platform::paths::Paths::sandbox_base_directory()
                     .join(format!("chaveiro-wsl-probe-test-{}-{label}", std::process::id()));
                 fs::create_dir_all(&directory).unwrap();
                 let socket = directory.join("agent.sock");

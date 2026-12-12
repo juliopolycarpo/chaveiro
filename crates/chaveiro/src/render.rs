@@ -1054,6 +1054,45 @@ pub fn autostart_needs_approval() -> String {
     .to_owned()
 }
 
+/// The `chaveiro` inside `bundle`, the program that sees the login item the app registered.
+fn bundled_command(bundle: &Path) -> String {
+    // Written with `/`: an app bundle exists on macOS alone.
+    format!("{}/Contents/MacOS/chaveiro", bundle.display())
+}
+
+/// Appended to `chaveiro autostart` on macOS when this program is outside every app bundle
+/// and `bundle` holds an app that registers its own login item: macOS shows a registration
+/// only to the app that made it, so `status` cannot read it.
+#[must_use]
+pub fn autostart_status_beyond_reach(bundle: &Path) -> String {
+    tr!(
+        "{bundle} may hold a login item of its own, which this command cannot see.\nCheck System Settings > General > Login Items, or run `{command} autostart` instead.\n",
+        bundle = bundle.display(),
+        command = bundled_command(bundle),
+    )
+}
+
+/// Appended to `chaveiro autostart enable` in the same case: a LaunchAgent made here would
+/// start the agent beside the app's login item.
+#[must_use]
+pub fn autostart_enable_beyond_reach(bundle: &Path) -> String {
+    tr!(
+        "{bundle} may already register its own login item, and this adds a LaunchAgent beside it.\nTo keep one, run `{command} autostart enable` instead and `chaveiro autostart disable` here.\n",
+        bundle = bundle.display(),
+        command = bundled_command(bundle),
+    )
+}
+
+/// Appended to `chaveiro autostart disable` in the same case: the app's login item stays.
+#[must_use]
+pub fn autostart_disable_beyond_reach(bundle: &Path) -> String {
+    tr!(
+        "A login item registered by {bundle} stays: this command cannot remove it.\nSwitch it off in System Settings > General > Login Items, or run `{command} autostart disable`.\n",
+        bundle = bundle.display(),
+        command = bundled_command(bundle),
+    )
+}
+
 /// `chaveiro autostart disable`. `was_registered` says whether anything was removed.
 #[must_use]
 pub fn autostart_disabled(was_registered: bool) -> String {
@@ -1653,6 +1692,37 @@ mod tests {
                 && enabled.contains("`chaveiro autostart`"),
             "(enable of a registration waiting for approval): expected the pane and the command \
              to check | received: {enabled}"
+        );
+    }
+
+    #[test]
+    fn autostart_beyond_reach_names_the_app_and_where_to_look() {
+        let bundle = Path::new("/Applications/Chaveiro.app");
+        let command = "/Applications/Chaveiro.app/Contents/MacOS/chaveiro";
+        for (what, text, expected) in [
+            ("status", autostart_status_beyond_reach(bundle), format!("`{command} autostart`")),
+            (
+                "enable",
+                autostart_enable_beyond_reach(bundle),
+                format!("`{command} autostart enable`"),
+            ),
+            (
+                "disable",
+                autostart_disable_beyond_reach(bundle),
+                format!("`{command} autostart disable`"),
+            ),
+        ] {
+            assert!(
+                text.contains(&expected),
+                "(autostart {what} beyond reach): expected the command {expected} | received: \
+                 {text}"
+            );
+        }
+        let disable = autostart_disable_beyond_reach(bundle);
+        assert!(
+            disable.contains("cannot remove it") && disable.contains("Login Items"),
+            "(disable beyond reach): expected it to say the login item stays and where to \
+             switch it off | received: {disable}"
         );
     }
 

@@ -994,8 +994,13 @@ agent is not the one beside it. These commands work whether or not the agent run
   `enable` and `chaveiro autostart` then say the agent needs approval there, and
   `chaveiro autostart` reports it as starting at login once you have. `enable` removes a
   LaunchAgent an earlier version wrote, after the registration took; `disable` removes
-  both. A bundle signed ad hoc, a build from source and macOS 12 or earlier keep the
-  LaunchAgent. The approval is a step CI cannot take, so this path has not run on a Mac
+  both. `enable` on a registration that already exists starts the agent if it is not
+  running, and leaves a running one alone. A bundle signed ad hoc, a build from source
+  and macOS 12 or earlier keep the LaunchAgent. macOS shows a registration only to the
+  app that made it, so a `chaveiro` outside the bundle (a build from source, a copy on the
+  `PATH` that is not a link into the app) cannot read or remove it: with
+  `Chaveiro.app` in `/Applications` or `~/Applications`, its `status`, `enable` and
+  `disable` output says so and names the `chaveiro` inside the app to run instead. The approval is a step CI cannot take, so this path has not run on a Mac
   ([checklist](macos-signing.md)). The agent writes its own log to the file above, so the
   property list sets none. Start at login has run only on CI runners so far, not on a Mac
   in daily use (#51).

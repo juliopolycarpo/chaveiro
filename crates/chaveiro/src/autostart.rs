@@ -86,28 +86,46 @@ pub fn wait_until(attempts: u32, interval: Duration, mut check: impl FnMut() -> 
 pub fn execute(action: AutostartAction, control: &Endpoint) -> Result<String, String> {
     let executable = running_executable()
         .map_err(|error| format!("(current executable): expected its path | received: {error}"))?;
+    // A login item the app registered is out of this program's sight; say so where it matters.
+    let beyond_reach = autostart::bundle_beyond_reach();
+    let with_note = |text: String, note: fn(&Path) -> String| {
+        append_note(text, beyond_reach.as_deref().map(note))
+    };
     match action {
         AutostartAction::Status => {
             let state = autostart::status().map_err(|error| error.to_string())?;
-            Ok(render::autostart_status(&state, agent_beside(&executable).ok().as_deref()))
+            let text = render::autostart_status(&state, agent_beside(&executable).ok().as_deref());
+            Ok(with_note(text, render::autostart_status_beyond_reach))
         }
         AutostartAction::Enable => {
             let agent = agent_beside(&executable)?;
-            match autostart::enable(&agent).map_err(|error| error.to_string())? {
-                autostart::Enabled::AtNextLogin => Ok(render::autostart_enabled_at_next_login()),
-                autostart::Enabled::NeedsApproval => Ok(render::autostart_needs_approval()),
+            let text = match autostart::enable(&agent).map_err(|error| error.to_string())? {
+                autostart::Enabled::AtNextLogin => render::autostart_enabled_at_next_login(),
+                autostart::Enabled::NeedsApproval => render::autostart_needs_approval(),
                 autostart::Enabled::Now => {
                     let running = wait_until(START_ATTEMPTS, START_INTERVAL, || {
                         Stream::connect(control).is_ok()
                     });
-                    Ok(render::autostart_enabled(running))
+                    render::autostart_enabled(running)
                 }
-            }
+            };
+            Ok(with_note(text, render::autostart_enable_beyond_reach))
         }
         AutostartAction::Disable => {
             let removed = autostart::disable().map_err(|error| error.to_string())?;
-            Ok(render::autostart_disabled(removed))
+            Ok(with_note(
+                render::autostart_disabled(removed),
+                render::autostart_disable_beyond_reach,
+            ))
         }
+    }
+}
+
+/// `text` followed by `note`, when there is one.
+fn append_note(text: String, note: Option<String>) -> String {
+    match note {
+        Some(note) => format!("{text}{note}"),
+        None => text,
     }
 }
 
@@ -133,6 +151,12 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn a_note_follows_the_text_and_none_changes_nothing() {
+        assert_eq!(append_note("Done.\n".to_owned(), None), "Done.\n");
+        assert_eq!(append_note("Done.\n".to_owned(), Some("Note.\n".to_owned())), "Done.\nNote.\n");
     }
 
     #[test]

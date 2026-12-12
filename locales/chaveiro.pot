@@ -1115,6 +1115,18 @@ msgid "The agent is registered, but macOS needs your approval before it starts a
 msgstr ""
 
 #: crates/chaveiro/src/render.rs
+msgid "{bundle} may hold a login item of its own, which this command cannot see.\nCheck System Settings > General > Login Items, or run `{command} autostart` instead.\n"
+msgstr ""
+
+#: crates/chaveiro/src/render.rs
+msgid "{bundle} may already register its own login item, and this adds a LaunchAgent beside it.\nTo keep one, run `{command} autostart enable` instead and `chaveiro autostart disable` here.\n"
+msgstr ""
+
+#: crates/chaveiro/src/render.rs
+msgid "A login item registered by {bundle} stays: this command cannot remove it.\nSwitch it off in System Settings > General > Login Items, or run `{command} autostart disable`.\n"
+msgstr ""
+
+#: crates/chaveiro/src/render.rs
 msgid "The agent no longer starts at login. A running agent keeps running until `chaveiro stop`.\n"
 msgstr ""
 

@@ -857,6 +857,15 @@ msgstr "O agente está registrado e inicia no seu próximo login. Não há sess�
 msgid "The agent is registered, but macOS needs your approval before it starts at login.\nAllow Chaveiro in System Settings > General > Login Items, then run `chaveiro autostart` to check.\n"
 msgstr "O agente está registrado, mas o macOS precisa da sua aprovação para ele iniciar no login.\nPermita o Chaveiro em Ajustes do Sistema > Geral > Itens de Início e execute `chaveiro autostart` para conferir.\n"
 
+msgid "{bundle} may hold a login item of its own, which this command cannot see.\nCheck System Settings > General > Login Items, or run `{command} autostart` instead.\n"
+msgstr "O {bundle} pode ter um item de início próprio, que este comando não enxerga.\nConfira em Ajustes do Sistema > Geral > Itens de Início, ou execute `{command} autostart`.\n"
+
+msgid "{bundle} may already register its own login item, and this adds a LaunchAgent beside it.\nTo keep one, run `{command} autostart enable` instead and `chaveiro autostart disable` here.\n"
+msgstr "O {bundle} já pode registrar um item de início próprio, e isto adiciona um LaunchAgent ao lado dele.\nPara manter só um, execute `{command} autostart enable` e, aqui, `chaveiro autostart disable`.\n"
+
+msgid "A login item registered by {bundle} stays: this command cannot remove it.\nSwitch it off in System Settings > General > Login Items, or run `{command} autostart disable`.\n"
+msgstr "O item de início registrado pelo {bundle} continua: este comando não consegue removê-lo.\nDesative-o em Ajustes do Sistema > Geral > Itens de Início, ou execute `{command} autostart disable`.\n"
+
 msgid "The agent no longer starts at login. A running agent keeps running until `chaveiro stop`.\n"
 msgstr "O agente não inicia mais no login. Um agente em execução continua até `chaveiro stop`.\n"
 

@@ -194,6 +194,26 @@ pub fn disable() -> io::Result<bool> {
     }
 }
 
+/// An installed `Chaveiro.app` that may hold a login item this program cannot see or change,
+/// on macOS when the running program is outside every app bundle: `SMAppService` answers
+/// only for the bundle of the program that asks, so `status` reads nothing of what the app
+/// registered, `disable` cannot remove it and `enable` would add a LaunchAgent beside it.
+/// `None` on other systems, and for a program inside a bundle.
+#[must_use]
+pub fn bundle_beyond_reach() -> Option<PathBuf> {
+    #[cfg(target_os = "macos")]
+    {
+        let home = std::env::var_os("HOME").map(|home| PathBuf::from(home).join("Applications"));
+        let roots: Vec<PathBuf> =
+            std::iter::once(PathBuf::from("/Applications")).chain(home).collect();
+        service_management::bundle_beyond_reach(&running_executable(), &roots)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        None
+    }
+}
+
 /// The macOS registration of this user: `SMAppService` from a Developer ID signed bundle,
 /// the LaunchAgent otherwise (see `service_management`).
 #[cfg(target_os = "macos")]

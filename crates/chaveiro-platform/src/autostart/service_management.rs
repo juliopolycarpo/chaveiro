@@ -132,6 +132,26 @@ pub(crate) fn bundled_agent_of(executable: &Path) -> Option<BundledAgent> {
         .then(|| BundledAgent { app: app.to_path_buf(), program: programs.join(AGENT_PROGRAM) })
 }
 
+/// The app's name where it is installed.
+const APP_NAME: &str = "Chaveiro.app";
+
+/// An installed `Chaveiro.app` whose registration the running program cannot see or change.
+///
+/// `SMAppService` answers only for the bundle of the program that asks. A program outside
+/// any bundle, such as a build from source or a copy on the `PATH`, therefore reads
+/// nothing of a login item the app registered, and `enable` would add a LaunchAgent next
+/// to it. Looks in each of `roots` (`/Applications`, `~/Applications`) for an app that
+/// carries the bundled property list, which is what registers one. `None` for a program
+/// that is inside a bundle, as that one asks about its own.
+pub(crate) fn bundle_beyond_reach(executable: &Path, roots: &[PathBuf]) -> Option<PathBuf> {
+    if bundled_agent_of(executable).is_some() {
+        return None;
+    }
+    roots.iter().map(|root| root.join(APP_NAME)).find(|app| {
+        BundledAgent { app: app.clone(), program: app.join(AGENT_PROGRAM) }.plist_file().is_file()
+    })
+}
+
 /// Registers, reads and removes the agent's start at login, by `SMAppService` where a signed
 /// bundle allows it and by the LaunchAgent where it does not.
 pub(crate) struct Registrar<Services, Signing, Launch> {
@@ -498,6 +518,38 @@ TeamIdentifier=not set
                 "(bundle of {path:?}): expected none"
             );
         }
+    }
+
+    #[test]
+    fn an_installed_app_is_beyond_reach_of_a_program_outside_any_bundle() {
+        let install = ScratchInstall::new("beyond-reach").with_bundled_plist();
+        let roots = [PathBuf::from("/nonexistent/Applications"), install.0.clone()];
+        let outside = Path::new("/usr/local/bin/chaveiro");
+        assert_eq!(
+            bundle_beyond_reach(outside, &roots),
+            Some(install.app()),
+            "(app beyond reach of a program outside a bundle)"
+        );
+        // The app's own programs ask about their own registration.
+        assert_eq!(
+            bundle_beyond_reach(&install.command(), &roots),
+            None,
+            "(app beyond reach of its own program): expected none"
+        );
+    }
+
+    #[test]
+    fn an_app_without_the_bundled_property_list_is_not_beyond_reach() {
+        let install = ScratchInstall::new("no-plist");
+        assert_eq!(
+            bundle_beyond_reach(
+                Path::new("/usr/local/bin/chaveiro"),
+                std::slice::from_ref(&install.0)
+            ),
+            None,
+            "(app without the property list): expected none, it registers nothing"
+        );
+        assert_eq!(bundle_beyond_reach(Path::new("/usr/local/bin/chaveiro"), &[]), None);
     }
 
     #[test]

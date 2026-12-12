@@ -108,12 +108,7 @@ impl ProgramWindowLauncher {
     /// `chaveiro-gui` beside the running executable.
     #[must_use]
     pub fn beside_this_executable() -> Self {
-        let name = if cfg!(windows) { "chaveiro-gui.exe" } else { "chaveiro-gui" };
-        let program = std::env::current_exe()
-            .ok()
-            .and_then(|executable| executable.parent().map(|directory| directory.join(name)))
-            .unwrap_or_else(|| PathBuf::from(name));
-        Self::new(program)
+        Self::new(crate::helpers::helper_beside_this_executable("chaveiro-gui"))
     }
 
     fn failed(&self, received: impl std::fmt::Display) -> ControlError {

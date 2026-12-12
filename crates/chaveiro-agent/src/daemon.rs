@@ -936,11 +936,7 @@ fn prompter_program(config: &Config, home: &Path) -> PathBuf {
     if let Some(configured) = &config.agent.prompter {
         return expand_home(configured, home);
     }
-    let name = if cfg!(windows) { "chaveiro-prompt.exe" } else { "chaveiro-prompt" };
-    std::env::current_exe()
-        .ok()
-        .and_then(|executable| executable.parent().map(|directory| directory.join(name)))
-        .unwrap_or_else(|| PathBuf::from(name))
+    crate::helpers::helper_beside_this_executable("chaveiro-prompt")
 }
 
 fn listen(endpoint: &Endpoint) -> Result<Listener, StartError> {

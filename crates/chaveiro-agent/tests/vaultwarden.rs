@@ -773,8 +773,9 @@ fn notes_cards_and_identities_are_written_and_a_restored_key_is_served_again() {
 }
 
 /// Fails when a text field of any record of `audit` contains one of `secrets`. The
-/// record's time, the server's id and the calling process are left out: they come from
-/// elsewhere, and short digit runs turn up in them by chance.
+/// record's time, the server's id, the calling process and the hash of the record before
+/// (`prev`) are left out: they come from elsewhere, and short digit runs turn up in them
+/// by chance.
 fn assert_no_secret_in_audit(audit: &str, secrets: &[&str]) {
     fn texts<'a>(value: &'a Value, found: &mut Vec<(String, &'a str)>, at: &str) {
         match value {
@@ -782,7 +783,7 @@ fn assert_no_secret_in_audit(audit: &str, secrets: &[&str]) {
             Value::Array(items) => items.iter().for_each(|item| texts(item, found, at)),
             Value::Object(fields) => {
                 for (key, field) in fields {
-                    if !["time", "subject_id", "process"].contains(&key.as_str()) {
+                    if !["time", "subject_id", "process", "prev"].contains(&key.as_str()) {
                         texts(field, found, key);
                     }
                 }

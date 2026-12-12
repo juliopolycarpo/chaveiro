@@ -263,8 +263,8 @@ jobs:
           trap 'packaging/macos/remove-certificate.sh' EXIT
 
           export APPLE_TEAM_ID=TEST123456
-          # The certificate is not Apple's, so there is no timestamp to take.
-          export CHAVEIRO_SIGNING_TIMESTAMP=none
+          # The certificate is not Apple's, so there is no timestamp to take and no team in it.
+          export CHAVEIRO_SIGNING_TEST_CERTIFICATE=1
           echo "stand-in for a provisioning profile" > "$scratch/chaveiro.provisionprofile"
           export CHAVEIRO_PROVISIONING_PROFILE="$scratch/chaveiro.provisionprofile"
           .github/scripts/macos-bundle.sh target/debug "$version" "$scratch/package"

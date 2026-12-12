@@ -9,8 +9,9 @@
 # identity (import-certificate.sh makes it available), and then:
 #
 #   - every program is signed with the hardened runtime and a secure timestamp, which
-#     notarization requires (CHAVEIRO_SIGNING_TIMESTAMP=none skips the timestamp, for a
-#     test with a certificate Apple does not know);
+#     notarization requires, and the signature must name the team APPLE_TEAM_ID does.
+#     CHAVEIRO_SIGNING_TEST_CERTIFICATE=1 is for CI's own certificate, which Apple did not
+#     issue: it skips the timestamp and the team check, as such a certificate names no team;
 #   - when the bundle holds Contents/embedded.provisionprofile, every program and the
 #     bundle carry packaging/macos/chaveiro.entitlements with APPLE_TEAM_ID filled in. Those
 #     entitlements are restricted: macOS kills a program that claims them without a
@@ -46,14 +47,11 @@ fi
 entitlements=
 if [[ "$identity" != - ]]; then
   sign_options+=(--options runtime)
-  case "${CHAVEIRO_SIGNING_TIMESTAMP:-secure}" in
-    secure) sign_options+=(--timestamp) ;;
-    none) sign_options+=(--timestamp=none) ;;
-    *)
-      echo "::error::(CHAVEIRO_SIGNING_TIMESTAMP): expected secure or none | received: $CHAVEIRO_SIGNING_TIMESTAMP" >&2
-      exit 1
-      ;;
-  esac
+  if [[ -n "${CHAVEIRO_SIGNING_TEST_CERTIFICATE:-}" ]]; then
+    sign_options+=(--timestamp=none)
+  else
+    sign_options+=(--timestamp)
+  fi
   if [[ -f "$app/Contents/embedded.provisionprofile" ]]; then
     if [[ -z "${APPLE_TEAM_ID:-}" ]]; then
       echo "::error::(APPLE_TEAM_ID): expected the team identifier, for the entitlements of a bundle with a provisioning profile | received: nothing" >&2
@@ -79,8 +77,8 @@ codesign --verify --strict --verbose=2 "$app"
 if [[ "$identity" != - ]]; then
   report=$(codesign --display --verbose=2 "$app" 2>&1)
   team=$(sed -n 's/^TeamIdentifier=//p' <<< "$report")
-  if [[ -n "${APPLE_TEAM_ID:-}" && "$team" != "$APPLE_TEAM_ID" ]]; then
-    echo "::error::(signature team): expected $APPLE_TEAM_ID, APPLE_TEAM_ID | received: $team" >&2
+  if [[ -z "${CHAVEIRO_SIGNING_TEST_CERTIFICATE:-}" && -n "${APPLE_TEAM_ID:-}" && "$team" != "$APPLE_TEAM_ID" ]]; then
+    echo "::error::(TeamIdentifier of the signature): expected $APPLE_TEAM_ID (APPLE_TEAM_ID) | received: $team" >&2
     exit 1
   fi
   if [[ -n "$entitlements" ]]; then

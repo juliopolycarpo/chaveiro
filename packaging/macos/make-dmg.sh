@@ -50,7 +50,7 @@ if [[ "$identity" != - ]]; then
   if [[ -n "${CHAVEIRO_SIGNING_KEYCHAIN:-}" ]]; then
     sign_options+=(--keychain "$CHAVEIRO_SIGNING_KEYCHAIN")
   fi
-  if [[ "${CHAVEIRO_SIGNING_TIMESTAMP:-secure}" == none ]]; then
+  if [[ -n "${CHAVEIRO_SIGNING_TEST_CERTIFICATE:-}" ]]; then
     sign_options+=(--timestamp=none)
   else
     sign_options+=(--timestamp)

@@ -2353,7 +2353,7 @@ pub(crate) mod tests {
                 if let Endpoint::UnixSocket(path) = endpoint {
                     let mut lock = path.clone().into_os_string();
                     lock.push(".lock");
-                    let lock = std::path::PathBuf::from(lock);
+                    let lock = PathBuf::from(lock);
                     assert!(
                         !lock.exists(),
                         "(lock {}, round {round}): expected it released when wait returns | \

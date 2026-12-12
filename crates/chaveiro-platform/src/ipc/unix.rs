@@ -4,12 +4,12 @@
 
 #![allow(unsafe_code)]
 
-use std::fs::{self, DirBuilder, Permissions};
+use std::fs::{self, DirBuilder, File, OpenOptions, Permissions};
 use std::io::{self, Read, Write};
 use std::net::Shutdown;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -43,6 +43,9 @@ pub(super) struct Listener {
     identity: (u64, u64),
     /// Set by [`Listener::close`]; every `accept` from then on fails.
     closed: AtomicBool,
+    /// Held for the listener's lifetime: it is what tells a second `bind` that this
+    /// listener is alive. Declared last so it is released after `Drop` removed the socket.
+    lock: SocketLock,
 }
 
 impl Listener {
@@ -60,9 +63,17 @@ impl Listener {
             })?;
         prepare_private_directory(directory)?;
 
+        // Whether a listener is alive is settled by the lock, which the kernel drops the
+        // moment its holder dies, and not by a connect: macOS refuses a connect to a full
+        // queue exactly as it refuses one to a socket nobody listens on.
+        let lock = SocketLock::acquire(path)?;
+
         match fs::symlink_metadata(path) {
             Ok(metadata) if metadata.file_type().is_socket() => {
-                // A full queue is a listener too, one that hangs: not a socket left behind.
+                // Nobody holds the lock, so no listener of this program is alive. The
+                // connect is the second check, for one that bound the path without taking
+                // the lock. A full queue is a listener too, one that hangs: not a socket
+                // left behind.
                 let listening = match connect_within(path, super::CONNECT_WAIT) {
                     Ok(_) => true,
                     Err(error) => error.kind() == io::ErrorKind::WouldBlock,
@@ -102,6 +113,7 @@ impl Listener {
             path: path.to_owned(),
             identity: (metadata.dev(), metadata.ino()),
             closed: AtomicBool::new(false),
+            lock,
         })
     }
 
@@ -130,6 +142,8 @@ impl Listener {
         // limit while the queue is full, and close must never hang a stopping daemon.
         drop(connect_within(&self.path, Duration::from_millis(500)));
         self.remove_socket_if_ours();
+        // The path is free for a new listener, even in this process while this one lives.
+        self.lock.release();
     }
 
     /// Removes the socket file, unless a newer listener bound one at the same path.
@@ -147,6 +161,129 @@ impl Drop for Listener {
         // Nobody can be blocked in `accept` any more: removing the file is all there is.
         self.remove_socket_if_ours();
     }
+}
+
+/// How many times [`SocketLock::acquire`] retries after losing a race to a lock file's
+/// removal, before it gives up.
+const LOCK_ATTEMPTS: usize = 8;
+
+/// An exclusive `flock` on a file beside the socket, held while a listener lives.
+///
+/// The kernel releases it when its holder exits, however it exits, so a lock nobody holds
+/// means no listener is alive. A connect cannot say that: the answer for a listener whose
+/// queue is full differs between Linux (it waits) and macOS (it refuses, as for a dead
+/// socket).
+#[derive(Debug)]
+struct SocketLock {
+    file: File,
+    path: PathBuf,
+    /// Device and inode of the lock file this value locked, so releasing it never removes
+    /// a lock file a newer listener created at the same path.
+    identity: (u64, u64),
+}
+
+impl SocketLock {
+    /// The lock file of the socket at `socket`: the same name plus `.lock`, in the same
+    /// private directory.
+    fn path_beside(socket: &Path) -> PathBuf {
+        let mut name = socket.as_os_str().to_owned();
+        name.push(".lock");
+        PathBuf::from(name)
+    }
+
+    /// Takes the lock, creating its file.
+    ///
+    /// # Errors
+    ///
+    /// [`io::ErrorKind::AddrInUse`] when another holder has it, and
+    /// [`io::ErrorKind::PermissionDenied`] when the lock file is a symlink, not a regular
+    /// file, or not this user's.
+    fn acquire(socket: &Path) -> io::Result<Self> {
+        let path = Self::path_beside(socket);
+        for _ in 0..LOCK_ATTEMPTS {
+            // `O_NOFOLLOW`: a symlink planted at the lock path is refused, not opened.
+            let file = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .mode(0o600)
+                .custom_flags(libc::O_NOFOLLOW)
+                .open(&path)
+                .map_err(|error| {
+                    if error.raw_os_error() == Some(libc::ELOOP) {
+                        refuse_lock_file(&path, "a symbolic link")
+                    } else {
+                        error
+                    }
+                })?;
+            let metadata = file.metadata()?;
+            if !metadata.is_file() {
+                return Err(refuse_lock_file(&path, "something other than a regular file"));
+            }
+            if metadata.uid() != effective_user_id() {
+                return Err(refuse_lock_file(&path, &format!("owned by uid {}", metadata.uid())));
+            }
+            // SAFETY: the descriptor is open; a non-blocking exclusive lock takes no memory.
+            if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+                let error = io::Error::last_os_error();
+                if error.kind() == io::ErrorKind::WouldBlock {
+                    return Err(io::Error::new(
+                        io::ErrorKind::AddrInUse,
+                        format!(
+                            "(socket {}): expected no listener | received: another process holds {}",
+                            socket.display(),
+                            path.display()
+                        ),
+                    ));
+                }
+                return Err(error);
+            }
+            // The previous holder removes the file while it still holds the lock. If it did
+            // between the open and the lock, this is a lock on a file nobody can find: a
+            // second listener would lock the new file beside it.
+            let identity = (metadata.dev(), metadata.ino());
+            let at_path = fs::symlink_metadata(&path).map(|found| (found.dev(), found.ino()));
+            if at_path.is_ok_and(|found| found == identity) {
+                return Ok(Self { file, path, identity });
+            }
+        }
+        Err(io::Error::new(
+            io::ErrorKind::WouldBlock,
+            format!(
+                "(lock file {}): expected to lock it | received: it kept being replaced over {LOCK_ATTEMPTS} attempts",
+                path.display()
+            ),
+        ))
+    }
+
+    /// Removes the lock file, unless a newer one took its place, and then unlocks. In that
+    /// order: while the lock is held no `acquire` can succeed on the file being removed,
+    /// and one that opened it earlier finds the path empty or new and tries again.
+    fn release(&self) {
+        let still_ours = fs::symlink_metadata(&self.path)
+            .is_ok_and(|metadata| (metadata.dev(), metadata.ino()) == self.identity);
+        if still_ours {
+            let _ = fs::remove_file(&self.path);
+        }
+        // SAFETY: the descriptor is open for as long as `self.file` is.
+        unsafe { libc::flock(self.file.as_raw_fd(), libc::LOCK_UN) };
+    }
+}
+
+impl Drop for SocketLock {
+    fn drop(&mut self) {
+        self.release();
+    }
+}
+
+fn refuse_lock_file(path: &Path, received: &str) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::PermissionDenied,
+        format!(
+            "(lock file {}): expected a regular file of this user | received: {received}",
+            path.display()
+        ),
+    )
 }
 
 /// Creates `directory` for this user alone, or checks that an existing one is.
@@ -738,6 +875,198 @@ mod tests {
             took < Duration::from_secs(5),
             "(Stream::connect to a full queue on macOS): expected a refusal at once | received: after {took:?}"
         );
+        remove(&endpoint);
+    }
+
+    fn lock_path_of(endpoint: &Endpoint) -> PathBuf {
+        SocketLock::path_beside(path_of(endpoint))
+    }
+
+    #[test]
+    fn lock_file_is_private_and_goes_with_its_listener() {
+        let endpoint = unique_endpoint("lock-file");
+        let lock_path = lock_path_of(&endpoint);
+        let listener = Listener::bind(&endpoint).unwrap();
+        let metadata = fs::symlink_metadata(&lock_path).unwrap();
+        assert!(
+            metadata.is_file(),
+            "(lock file): expected a regular file | received: {metadata:?}"
+        );
+        assert_eq!(metadata.mode() & 0o777, 0o600, "(lock file mode): expected 0600");
+        assert_eq!(lock_path.parent(), path_of(&endpoint).parent(), "(lock file): same directory");
+
+        drop(listener);
+        assert!(!lock_path.exists(), "(lock file after drop): expected it removed");
+        remove(&endpoint);
+    }
+
+    #[test]
+    fn closing_a_listener_removes_its_lock_file_and_frees_the_lock() {
+        let endpoint = unique_endpoint("lock-close");
+        let listener = Listener::bind(&endpoint).unwrap();
+        listener.close();
+        assert!(!lock_path_of(&endpoint).exists(), "(lock file after close): expected it removed");
+        // The closed listener is still alive here; its lock must not outlast the close.
+        let next = Listener::bind(&endpoint);
+        assert!(next.is_ok(), "(bind after close): expected the lock free | received: {next:?}");
+        remove(&endpoint);
+    }
+
+    /// The lock, not a connect, says a listener is alive: a socket that refuses every
+    /// connect, as a dead one and a full queue on macOS do, is kept while the lock is held.
+    #[test]
+    fn a_held_lock_keeps_a_socket_that_refuses_connects() {
+        let endpoint = unique_endpoint("lock-held");
+        let path = path_of(&endpoint);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        drop(UnixListener::bind(path).unwrap());
+        let before = fs::symlink_metadata(path).unwrap();
+        let holder = SocketLock::acquire(path).unwrap();
+
+        let error = Listener::bind(&endpoint).unwrap_err();
+
+        assert_eq!(error.kind(), io::ErrorKind::AddrInUse, "(bind under a held lock): {error}");
+        assert!(
+            error.to_string().contains("another process holds"),
+            "(bind under a held lock): expected the lock named | received: {error}"
+        );
+        let after = fs::symlink_metadata(path).unwrap();
+        assert_eq!(
+            (after.dev(), after.ino()),
+            (before.dev(), before.ino()),
+            "(socket under a held lock): expected it left in place"
+        );
+        drop(holder);
+        let freed = Listener::bind(&endpoint);
+        assert!(freed.is_ok(), "(bind after the lock is released): received: {freed:?}");
+        remove(&endpoint);
+    }
+
+    #[test]
+    fn a_symlink_in_place_of_the_lock_file_is_refused_and_not_followed() {
+        let endpoint = unique_endpoint("lock-symlink");
+        let path = path_of(&endpoint);
+        let directory = path.parent().unwrap();
+        fs::create_dir_all(directory).unwrap();
+        let target = directory.join("target");
+        fs::write(&target, b"untouched").unwrap();
+        std::os::unix::fs::symlink(&target, lock_path_of(&endpoint)).unwrap();
+
+        let error = Listener::bind(&endpoint).unwrap_err();
+
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied, "(lock symlink): {error}");
+        assert!(
+            error.to_string().contains("received: a symbolic link"),
+            "(lock symlink): expected the symlink named | received: {error}"
+        );
+        assert_eq!(fs::read(&target).unwrap(), b"untouched");
+        assert!(!path.exists(), "(socket): expected none bound behind a refused lock");
+        remove(&endpoint);
+    }
+
+    /// Fills the accept queue of `listener`, which nobody accepts from, until a connect no
+    /// longer succeeds: it waits on Linux and is refused on macOS. The queued connections
+    /// are returned, to keep the queue full.
+    fn fill_accept_queue(listener: &Listener, path: &Path) -> (Vec<UnixStream>, io::Error) {
+        // SAFETY: the descriptor is the listener's, open and listening.
+        assert_eq!(unsafe { libc::listen(listener.listener.as_raw_fd(), 1) }, 0);
+        let mut queued = Vec::new();
+        loop {
+            assert!(queued.len() < 16, "(full queue): expected a connect to fail within 16");
+            match connect_within(path, Duration::from_millis(300)) {
+                Ok(stream) => queued.push(stream),
+                Err(error) => return (queued, error),
+            }
+        }
+    }
+
+    /// Regression test for #136: macOS refuses a connect to a full queue as it does one to
+    /// a dead socket, which made `bind` remove a live listener's socket.
+    #[test]
+    fn a_live_listener_with_a_full_queue_is_not_replaced() {
+        let endpoint = unique_endpoint("live-full-queue");
+        let path = path_of(&endpoint);
+        let listener = Listener::bind(&endpoint).unwrap();
+        let (_queued, refusal) = fill_accept_queue(&listener, path);
+        assert!(
+            matches!(refusal.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::ConnectionRefused),
+            "(connect to a full queue): expected WouldBlock | ConnectionRefused | received: {refusal:?}"
+        );
+        let before = fs::symlink_metadata(path).unwrap();
+
+        let error = Listener::bind(&endpoint).unwrap_err();
+
+        assert_eq!(error.kind(), io::ErrorKind::AddrInUse, "(second bind): received: {error}");
+        let after = fs::symlink_metadata(path)
+            .expect("(socket of the live listener): expected it still in place");
+        assert_eq!(
+            (after.dev(), after.ino()),
+            (before.dev(), before.ino()),
+            "(socket of the live listener): expected the same socket | received: a replaced one"
+        );
+        drop(listener);
+        remove(&endpoint);
+    }
+
+    /// Environment variable that turns the test below into the process that binds and waits
+    /// to be killed.
+    const SOCKET_TO_HOLD: &str = "CHAVEIRO_TEST_UNIX_SOCKET_TO_HOLD";
+    const HOLDER_READY: &str = "chaveiro-test-holder-ready";
+
+    /// Kills the child it holds when dropped, so a failed assertion leaves no process.
+    struct KillOnDrop(std::process::Child);
+
+    impl Drop for KillOnDrop {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    /// Runs twice: as the test, it starts this same test binary as a child that binds the
+    /// socket (the branch at the top) and kills it with SIGKILL, so nothing gets to clean up.
+    #[test]
+    fn a_socket_left_by_a_killed_process_is_replaced() {
+        if let Some(path) = std::env::var_os(SOCKET_TO_HOLD) {
+            let _listener = Listener::bind(&Endpoint::UnixSocket(path.into())).unwrap();
+            println!("{HOLDER_READY}");
+            std::thread::sleep(Duration::from_secs(120));
+            return;
+        }
+
+        let endpoint = unique_endpoint("killed");
+        let path = path_of(&endpoint);
+        let mut holder = KillOnDrop(
+            std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["a_socket_left_by_a_killed_process_is_replaced", "--nocapture"])
+                .env(SOCKET_TO_HOLD, path)
+                .stdout(std::process::Stdio::piped())
+                .spawn()
+                .unwrap(),
+        );
+        let output = holder.0.stdout.take().unwrap();
+        let mut lines = io::BufReader::new(output);
+        let mut line = String::new();
+        loop {
+            line.clear();
+            let read = io::BufRead::read_line(&mut lines, &mut line).unwrap();
+            assert!(read > 0, "(holder process): expected {HOLDER_READY} | received: its exit");
+            if line.trim() == HOLDER_READY {
+                break;
+            }
+        }
+        holder.0.kill().unwrap();
+        holder.0.wait().unwrap();
+        assert!(
+            fs::symlink_metadata(path).unwrap().file_type().is_socket(),
+            "(socket of the killed holder): expected it left behind"
+        );
+
+        let listener = Listener::bind(&endpoint)
+            .expect("(bind over a socket of a killed process): expected it replaced");
+
+        let _client = Stream::connect(&endpoint, CONNECT_WAIT).unwrap();
+        listener.accept().expect("(accept on the replacing listener): expected a client");
         remove(&endpoint);
     }
 

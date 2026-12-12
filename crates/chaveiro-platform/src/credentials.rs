@@ -319,11 +319,20 @@ pub struct SelectedStore {
     /// Manager`, `macOS login Keychain`, `Secret Service, collection "Login"`, or the
     /// files, with the reason the Secret Service was not used.
     pub description: String,
+    /// Why the Secret Service was tried and not used, when it was: a keyring that is
+    /// locked, no provider, no `default` collection. Secrets an earlier run kept in the
+    /// keyring are out of reach while this is set. `None` when the Secret Service is the
+    /// store, and where it is not an option (Windows, macOS, a test run).
+    pub keyring_problem: Option<String>,
 }
 
 impl std::fmt::Debug for SelectedStore {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.debug_struct("SelectedStore").field("description", &self.description).finish()
+        formatter
+            .debug_struct("SelectedStore")
+            .field("description", &self.description)
+            .field("keyring_problem", &self.keyring_problem)
+            .finish()
     }
 }
 
@@ -372,6 +381,7 @@ pub fn select_store(state_dir: &Path, namespace: &str) -> SelectedStore {
         SelectedStore {
             store: Box::new(CredentialManagerStore::in_namespace(namespace)),
             description: "Windows Credential Manager".to_owned(),
+            keyring_problem: None,
         }
     }
     #[cfg(target_os = "macos")]
@@ -382,6 +392,7 @@ pub fn select_store(state_dir: &Path, namespace: &str) -> SelectedStore {
                 FileCredentialStore::new(state_dir),
             )),
             description: "macOS login Keychain".to_owned(),
+            keyring_problem: None,
         }
     }
     #[cfg(all(unix, not(target_vendor = "apple"), not(target_os = "android")))]
@@ -412,6 +423,7 @@ fn files_selected(state_dir: &Path, reason: &str) -> SelectedStore {
             "files in {} (not the Secret Service: {reason})",
             state_dir.join("credentials").display()
         ),
+        keyring_problem: None,
     }
 }
 
@@ -432,9 +444,13 @@ fn secret_service_or_files<Calls: secret_service::SecretServiceCalls + 'static>(
                     FileCredentialStore::new(state_dir),
                 )),
                 description,
+                keyring_problem: None,
             }
         }
-        Err(reason) => files_selected(state_dir, &reason),
+        Err(reason) => SelectedStore {
+            keyring_problem: Some(reason.clone()),
+            ..files_selected(state_dir, &reason)
+        },
     }
 }
 
@@ -739,6 +755,46 @@ pub(crate) mod tests {
         );
         selected.store.set("api-key", b"kept in a file").unwrap();
         assert!(directory.join("api-key").exists(), "(file store): expected the secret in a file");
+    }
+
+    /// The agent tells a user whose tokens sit in a locked keyring why no session is found;
+    /// that needs the reason apart from the description, and only when the files are a
+    /// fallback.
+    #[test]
+    fn the_keyring_problem_is_set_only_when_the_secret_service_was_tried_and_failed() {
+        use secret_service::tests::FakeProvider;
+
+        let state_dir = file::tests::ScratchDirectory::new("select-keyring-problem");
+        let locked = FakeProvider::new();
+        {
+            let mut state = locked.state.lock().unwrap();
+            state.locked = true;
+            state.unlock_needs_prompt = true;
+        }
+        let fell_back =
+            secret_service_or_files(locked, state_dir.path(), &test_namespace("kp-locked"));
+        let problem = fell_back.keyring_problem.as_deref().unwrap_or("none");
+        assert!(
+            problem.contains("would unlock it only with a prompt")
+                && fell_back.description.contains(problem),
+            "(keyring problem of a locked collection): expected the reason the description gives | received: {problem}"
+        );
+
+        let used = secret_service_or_files(
+            FakeProvider::new(),
+            state_dir.path(),
+            &test_namespace("kp-usable"),
+        );
+        assert_eq!(
+            used.keyring_problem, None,
+            "(keyring problem of a usable collection): expected none"
+        );
+
+        let test_run = files_selected(state_dir.path(), "this is a test run");
+        assert_eq!(
+            test_run.keyring_problem, None,
+            "(keyring problem of files chosen without trying the keyring): expected none"
+        );
     }
 
     /// Where the stores are the user's own (Credential Manager, the Keychain), the state

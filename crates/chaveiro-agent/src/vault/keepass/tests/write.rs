@@ -838,6 +838,63 @@ fn a_program_that_saves_while_the_copy_is_written_is_not_overwritten() {
     assert_eq!(names_beside_database(&scratch), ["work.kdbx"]);
 }
 
+/// The real file system, but the rename stops half way as Windows does when another
+/// program holds the database (error 1176): the old file is gone and the copy is still
+/// under its temporary name, and the copy cannot be moved in either.
+struct LosesTheTargetForGood(SystemSteps);
+
+impl ReplaceSteps for LosesTheTargetForGood {
+    fn write_new(
+        &self,
+        path: &Path,
+        contents: &[u8],
+        permissions: Option<fs::Permissions>,
+    ) -> io::Result<()> {
+        self.0.write_new(path, contents, permissions)
+    }
+
+    fn rename(&self, _from: &Path, to: &Path) -> io::Result<()> {
+        fs::remove_file(to)?;
+        Err(io::Error::from_raw_os_error(1176))
+    }
+
+    fn move_after_failure(&self, _from: &Path, _to: &Path) -> io::Result<()> {
+        Err(io::Error::other("injected: the file is held open by another program"))
+    }
+
+    fn sync_directory(&self, directory: &Path) -> io::Result<()> {
+        self.0.sync_directory(directory)
+    }
+}
+
+#[test]
+fn a_replacement_that_stops_half_way_does_not_claim_the_file_is_unchanged() {
+    let scratch = Scratch::new("write-half-way");
+    scratch.hold_bytes(&written_database(&Kdbx4Writer::new(), Vec::new()));
+    let steps: Arc<dyn ReplaceSteps + Send + Sync> =
+        Arc::new(LosesTheTargetForGood(SystemSteps::new()));
+    let mut account = scratch.account_accepting_weak_kdf().with_replace_steps(steps);
+    account.unlock(WRITTEN_PASSWORD).unwrap();
+
+    match run(&mut account, VaultWrite::CreateLogin(&a_login("kept"))) {
+        Err(WriteError::Unavailable(reason)) => {
+            assert!(
+                !reason.contains("is unchanged"),
+                "(half-done replacement): expected no claim that the file is unchanged | \
+                 received: {reason}"
+            );
+            let kept = names_beside_database(&scratch);
+            assert_eq!(kept.len(), 1, "(files beside the database): expected the copy | {kept:?}");
+            assert!(
+                reason.contains(&kept[0]),
+                "(half-done replacement): expected the error to name {} | received: {reason}",
+                kept[0]
+            );
+        }
+        other => panic!("(half-done replacement): expected the save to fail | received: {other:?}"),
+    }
+}
+
 // ----- the vault around a write -----
 
 #[test]

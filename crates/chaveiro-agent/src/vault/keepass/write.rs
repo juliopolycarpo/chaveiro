@@ -36,7 +36,9 @@ use chaveiro_kdbx::{
     Applied, Change, CompositeKey, Context, EditError, Editor, Header, KdbxError, ParseLimits, Uuid,
 };
 use chaveiro_platform::file_identity::FileStamp;
-use chaveiro_platform::safe_replace::{ReplaceSteps, replace_file, resolve_link};
+use chaveiro_platform::safe_replace::{
+    ReplaceSteps, files_left_behind, replace_file, resolve_link,
+};
 use sha2::{Digest, Sha256};
 
 use super::entries::ReadEntries;
@@ -250,7 +252,13 @@ impl SaveJob {
             Ok(())
         });
         if let Err(error) = replaced {
-            let refused = format!("{error}; the database file is unchanged");
+            // A replacement that stopped half way says where the copies are; claiming the
+            // file is unchanged then would send the user to a path that holds nothing.
+            let refused = if files_left_behind(&error).is_some() {
+                error.to_string()
+            } else {
+                format!("{error}; the database file is unchanged")
+            };
             return Err(if error.kind() == io::ErrorKind::ResourceBusy {
                 WriteError::Conflict(refused)
             } else {

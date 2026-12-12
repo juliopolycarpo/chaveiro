@@ -1072,7 +1072,11 @@ than the agent understands. The rules, in the order a save follows them:
    was meant to be written. Only then does it replace the database, by a rename that
    keeps the file's permissions and, on Windows, its access list. A database that is a
    symbolic link is written at its target. Any failure leaves the database as it was and
-   says why; a leftover copy is removed.
+   says why; a leftover copy is removed. On Windows the replacement can stop half way when
+   another program holds the file (a virus scanner or a sync client): the old file is moved
+   aside under a backup name while the new one takes its place. The agent then moves the
+   new file in, or puts the old one back; if neither works it deletes nothing, and the
+   error names both files so you can copy the right one to the database's path.
 4. **No blind overwrite.** The agent keeps what it read of the file: its size, its
    modification time and a SHA-256 of its bytes. Before saving it reads the file again.
    - If the bytes are the same, the change goes on top of what the agent holds.

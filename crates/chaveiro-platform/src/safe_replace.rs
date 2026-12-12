@@ -10,6 +10,14 @@
 //! contents take over the old file's access list, so a list set on the file itself outlives
 //! the replacement.
 //!
+//! Windows can fail a replacement half way: the old file is moved aside under a backup name
+//! (`ERROR_UNABLE_TO_MOVE_REPLACEMENT`, 1176, and `ERROR_UNABLE_TO_MOVE_REPLACEMENT_2`,
+//! 1177) and the new one is not yet in its place, as a virus scanner or a synchronisation
+//! client holding the target can cause. Then the temporary file or the backup may be the
+//! only copy of the contents, so after a failed rename the files are looked at and nothing
+//! is deleted that is the only copy: the new file is moved into place, or else the old one
+//! is put back, or else both are left and named in the error ([`files_left_behind`]).
+//!
 //! Every step goes through [`ReplaceSteps`], so a test can fail one of them by name.
 
 #[cfg(windows)]
@@ -21,7 +29,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 #[cfg(windows)]
-pub(crate) use windows::rename_into_place;
+pub(crate) use windows::{move_replacing, rename_into_place};
 
 /// The operations a replacement is made of, which tests swap for ones that fail.
 pub trait ReplaceSteps {
@@ -43,8 +51,21 @@ pub trait ReplaceSteps {
     ///
     /// # Errors
     ///
-    /// What the system says; both files are as they were.
+    /// What the system says. Both files are as they were, except where the system lacks an
+    /// atomic replacement (Windows, which names the 1176 and 1177 codes): then the old file
+    /// may be gone from `to`, and it is under [`backup_beside`]`(from)` when it still
+    /// exists. [`replace_file`] looks at the files and settles it.
     fn rename(&self, from: &Path, to: &Path) -> io::Result<()>;
+
+    /// Moves `from` to `to`, replacing what is there, to finish or undo a replacement that
+    /// [`rename`](Self::rename) left half done.
+    ///
+    /// # Errors
+    ///
+    /// What the system says; both files are as they were.
+    fn move_after_failure(&self, from: &Path, to: &Path) -> io::Result<()> {
+        move_replacing(from, to)
+    }
 
     /// Makes a rename inside `directory` durable.
     ///
@@ -118,6 +139,46 @@ pub(crate) fn rename_into_place(from: &Path, to: &Path) -> io::Result<()> {
     fs::rename(from, to)
 }
 
+#[cfg(not(windows))]
+pub(crate) fn move_replacing(from: &Path, to: &Path) -> io::Result<()> {
+    fs::rename(from, to)
+}
+
+/// Where the old file waits while the temporary file `temporary` is being put in its place.
+/// The name is derived, so [`replace_file`] finds it again after a failed rename.
+#[must_use]
+pub fn backup_beside(temporary: &Path) -> PathBuf {
+    let mut name = temporary.as_os_str().to_owned();
+    name.push(".bak");
+    PathBuf::from(name)
+}
+
+/// The files a replacement that stopped half way left behind, which hold the only copies of
+/// the contents. The error's message says which is which.
+#[derive(Debug)]
+struct FilesLeftBehind {
+    message: String,
+    files: Vec<PathBuf>,
+}
+
+impl std::fmt::Display for FilesLeftBehind {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for FilesLeftBehind {}
+
+/// The files `error` left behind, when it comes from a replacement that stopped half way and
+/// could not finish or undo itself; `None` for a failure that left the old file in place.
+#[must_use]
+pub fn files_left_behind(error: &io::Error) -> Option<&[PathBuf]> {
+    error
+        .get_ref()
+        .and_then(|inner| inner.downcast_ref::<FilesLeftBehind>())
+        .map(|left| left.files.as_slice())
+}
+
 /// The file `path` stands for: itself, or the file a link there points to, so that a
 /// database kept in a synchronised folder through a link is replaced where it lives and the
 /// link stays. `None` when nothing is there.
@@ -144,7 +205,10 @@ pub fn resolve_link(path: &Path) -> io::Result<Option<PathBuf>> {
 /// # Errors
 ///
 /// A step failed or `before_rename` refused. The message names the step and the file. The
-/// old file is left as it was, and no temporary file stays behind.
+/// old file is left as it was, and no temporary file stays behind, except when Windows
+/// stopped the rename half way and neither finishing nor undoing it worked: then
+/// [`files_left_behind`] names the files that hold the only copies, and they are not
+/// deleted.
 pub fn replace_file(
     target: &Path,
     contents: &[u8],
@@ -167,18 +231,17 @@ pub fn replace_file(
         Err(error) if error.kind() == io::ErrorKind::NotFound => None,
         Err(error) => return Err(step_error("read the permissions", target, &error)),
     };
-    let written = steps
+    let existed = permissions.is_some();
+    let prepared = steps
         .write_new(&temporary, contents, permissions)
         .map_err(|error| step_error("write the new file", &temporary, &error))
-        .and_then(|()| before_rename(&temporary))
-        .and_then(|()| {
-            steps
-                .rename(&temporary, target)
-                .map_err(|error| step_error("put the new file in place", target, &error))
-        });
-    if let Err(error) = written {
+        .and_then(|()| before_rename(&temporary));
+    if let Err(error) = prepared {
         let _ = fs::remove_file(&temporary);
         return Err(error);
+    }
+    if let Err(error) = steps.rename(&temporary, target) {
+        settle_failed_rename(steps, &temporary, target, existed, &error)?;
     }
     // The rename is visible to every reader already; the flush only makes it durable, so
     // its failure is not the replacement's.
@@ -186,6 +249,69 @@ pub fn replace_file(
         let _ = steps.sync_directory(directory);
     }
     Ok(())
+}
+
+/// What to do once `rename` failed, judged by which files exist rather than by the code the
+/// system gave, since the codes only say how far it got.
+///
+/// `Ok` when the new contents ended up in place all the same; `Err` otherwise, with the old
+/// file back in place, or else with the files that hold the only copies left alone.
+fn settle_failed_rename(
+    steps: &dyn ReplaceSteps,
+    temporary: &Path,
+    target: &Path,
+    existed: bool,
+    error: &io::Error,
+) -> io::Result<()> {
+    let cause = step_error("put the new file in place", target, error);
+    let backup = backup_beside(temporary);
+    let target_there = target.try_exists();
+    let backup_there = backup.try_exists();
+    // Nothing was replaced: the old file (or, when there was none, nothing) is as it was.
+    if !existed || (matches!(target_there, Ok(true)) && matches!(backup_there, Ok(false))) {
+        let _ = fs::remove_file(temporary);
+        return Err(cause);
+    }
+    let left = |what: &str| left_behind(&cause, what, target, &[temporary, &backup]);
+    if !matches!(target_there, Ok(false)) {
+        // The old file and its backup both exist, or the disk cannot be asked: which of the
+        // two is the older is not for this code to guess.
+        return Err(left("the old file and its backup cannot be told apart"));
+    }
+    // The target is gone, so the new file or the backup holds the contents.
+    if temporary.exists() && steps.move_after_failure(temporary, target).is_ok() {
+        let _ = fs::remove_file(&backup);
+        return Ok(());
+    }
+    if matches!(backup_there, Ok(true)) {
+        return match steps.move_after_failure(&backup, target) {
+            Ok(()) => {
+                // The old file is back, so the new file is only a copy of what was refused.
+                let _ = fs::remove_file(temporary);
+                Err(io::Error::new(
+                    error.kind(),
+                    format!("{cause}; the old file was put back in place"),
+                ))
+            }
+            Err(_) => Err(left("neither the new file nor the old one could be put in place")),
+        };
+    }
+    Err(left("the new file could not be put in place and there is no backup of the old one"))
+}
+
+/// The error for a half-done replacement that was left as it is: `cause` and where the
+/// copies of the contents are, so that the user can put one of them back at `target`.
+fn left_behind(cause: &io::Error, what: &str, target: &Path, candidates: &[&Path]) -> io::Error {
+    let files: Vec<PathBuf> =
+        candidates.iter().filter(|path| path.exists()).map(|path| (*path).to_path_buf()).collect();
+    let listed: Vec<String> = files.iter().map(|path| path.display().to_string()).collect();
+    let message = format!(
+        "{cause}; {what}; the contents are kept in these files, which were not deleted: {}; \
+         put the right one at {}",
+        listed.join(", "),
+        target.display()
+    );
+    io::Error::new(cause.kind(), FilesLeftBehind { message, files })
 }
 
 /// `error` with the step and the file it concerned, of the same kind.
@@ -408,6 +534,213 @@ mod tests {
         replace_file(&target, b"new", &FailingFlush, &mut never_refuses).unwrap();
 
         assert_eq!(fs::read(&target).unwrap(), b"new");
+    }
+
+    /// How a [`HalfDoneRename`] stops.
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    enum HalfWay {
+        /// `ERROR_UNABLE_TO_MOVE_REPLACEMENT` without a backup: the old file is gone and
+        /// the new one is under its temporary name.
+        OldFileGone,
+        /// `ERROR_UNABLE_TO_MOVE_REPLACEMENT_2`: the old file waits under the backup name
+        /// and the new one is under its temporary name.
+        OldFileAside,
+    }
+
+    /// The real file system, but the rename stops half way as Windows does when another
+    /// program holds the file, and the moves that follow can be made to fail.
+    struct HalfDoneRename {
+        half_way: HalfWay,
+        /// How many of the moves that settle the failure fail before one works.
+        failing_moves: Cell<usize>,
+        real: SystemSteps,
+    }
+
+    impl HalfDoneRename {
+        fn new(half_way: HalfWay, failing_moves: usize) -> Self {
+            Self { half_way, failing_moves: Cell::new(failing_moves), real: SystemSteps::new() }
+        }
+    }
+
+    impl ReplaceSteps for HalfDoneRename {
+        fn write_new(
+            &self,
+            path: &Path,
+            contents: &[u8],
+            permissions: Option<fs::Permissions>,
+        ) -> io::Result<()> {
+            self.real.write_new(path, contents, permissions)
+        }
+
+        fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
+            match self.half_way {
+                HalfWay::OldFileGone => fs::remove_file(to)?,
+                HalfWay::OldFileAside => fs::rename(to, backup_beside(from))?,
+            }
+            Err(io::Error::from_raw_os_error(match self.half_way {
+                HalfWay::OldFileGone => 1176,
+                HalfWay::OldFileAside => 1177,
+            }))
+        }
+
+        fn move_after_failure(&self, from: &Path, to: &Path) -> io::Result<()> {
+            if self.failing_moves.get() > 0 {
+                self.failing_moves.set(self.failing_moves.get() - 1);
+                return Err(io::Error::other("injected: the file is locked by another program"));
+            }
+            self.real.move_after_failure(from, to)
+        }
+
+        fn sync_directory(&self, _: &Path) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn scratch_with_old_file(name: &str) -> (ScratchDirectory, PathBuf) {
+        let scratch = ScratchDirectory::new(name);
+        fs::create_dir_all(scratch.path()).unwrap();
+        let target = scratch.path().join("vault.kdbx");
+        fs::write(&target, b"old, whole").unwrap();
+        (scratch, target)
+    }
+
+    #[test]
+    fn a_rename_that_removed_the_old_file_is_finished_not_cleaned_up() {
+        let (scratch, target) = scratch_with_old_file("replace-gone");
+
+        replace_file(
+            &target,
+            b"new contents",
+            &HalfDoneRename::new(HalfWay::OldFileGone, 0),
+            &mut never_refuses,
+        )
+        .unwrap();
+
+        assert_eq!(
+            fs::read(&target).unwrap(),
+            b"new contents",
+            "(target after error 1176): expected the new contents moved into place"
+        );
+        assert_eq!(names_in(scratch.path()), ["vault.kdbx"]);
+    }
+
+    #[test]
+    fn a_rename_that_moved_the_old_file_aside_is_finished_and_the_backup_removed() {
+        let (scratch, target) = scratch_with_old_file("replace-aside");
+
+        replace_file(
+            &target,
+            b"new contents",
+            &HalfDoneRename::new(HalfWay::OldFileAside, 0),
+            &mut never_refuses,
+        )
+        .unwrap();
+
+        assert_eq!(
+            fs::read(&target).unwrap(),
+            b"new contents",
+            "(target after error 1177): expected the new contents moved into place"
+        );
+        assert_eq!(names_in(scratch.path()), ["vault.kdbx"]);
+    }
+
+    #[test]
+    fn a_new_file_that_cannot_be_moved_in_gives_the_old_file_back() {
+        let (scratch, target) = scratch_with_old_file("replace-restore");
+
+        let error = replace_file(
+            &target,
+            b"new contents",
+            &HalfDoneRename::new(HalfWay::OldFileAside, 1),
+            &mut never_refuses,
+        )
+        .unwrap_err();
+
+        assert_eq!(
+            fs::read(&target).unwrap(),
+            b"old, whole",
+            "(target after a failed move): expected the old file put back"
+        );
+        assert!(files_left_behind(&error).is_none(), "received: {error}");
+        assert!(error.to_string().contains("put back"), "received: {error}");
+        assert_eq!(names_in(scratch.path()), ["vault.kdbx"]);
+    }
+
+    #[test]
+    fn when_nothing_can_be_moved_both_copies_stay_and_the_error_names_them() {
+        let (scratch, target) = scratch_with_old_file("replace-both-kept");
+
+        let error = replace_file(
+            &target,
+            b"new contents",
+            &HalfDoneRename::new(HalfWay::OldFileAside, 2),
+            &mut never_refuses,
+        )
+        .unwrap_err();
+
+        let kept = files_left_behind(&error).unwrap_or_else(|| {
+            panic!("(error): expected the files left behind | received: {error}")
+        });
+        let mut contents: Vec<Vec<u8>> = kept.iter().map(|path| fs::read(path).unwrap()).collect();
+        contents.sort();
+        assert_eq!(
+            contents,
+            [b"new contents".to_vec(), b"old, whole".to_vec()],
+            "(kept files): expected the new contents and the old file"
+        );
+        for path in kept {
+            assert!(
+                error.to_string().contains(&path.display().to_string()),
+                "(error): expected it to name {} | received: {error}",
+                path.display()
+            );
+            assert!(path.exists(), "(kept file {}): expected it not deleted", path.display());
+        }
+        assert!(!target.exists(), "(target): expected it still missing");
+        assert_eq!(names_in(scratch.path()).len(), 2);
+    }
+
+    #[test]
+    fn the_only_copy_of_the_new_contents_is_never_deleted() {
+        let (_scratch, target) = scratch_with_old_file("replace-sole-copy");
+
+        let error = replace_file(
+            &target,
+            b"new contents",
+            &HalfDoneRename::new(HalfWay::OldFileGone, 1),
+            &mut never_refuses,
+        )
+        .unwrap_err();
+
+        let kept = files_left_behind(&error).unwrap_or_else(|| {
+            panic!("(error): expected the files left behind | received: {error}")
+        });
+        assert_eq!(kept.len(), 1, "(kept files): expected only the temporary file");
+        assert_eq!(fs::read(&kept[0]).unwrap(), b"new contents");
+    }
+
+    #[test]
+    fn a_rename_that_fails_for_a_new_file_removes_the_temporary_file() {
+        let scratch = ScratchDirectory::new("replace-new-fails");
+        fs::create_dir_all(scratch.path()).unwrap();
+        let target = scratch.path().join("fresh.kdbx");
+
+        let error = replace_file(
+            &target,
+            b"new contents",
+            &FailingSteps::at(FailAt::Rename),
+            &mut never_refuses,
+        )
+        .unwrap_err();
+
+        assert!(files_left_behind(&error).is_none(), "received: {error}");
+        assert_eq!(names_in(scratch.path()), Vec::<String>::new());
+    }
+
+    #[test]
+    fn the_backup_is_named_after_the_temporary_file_beside_it() {
+        let backup = backup_beside(Path::new("dir/.vault.kdbx.1.2.tmp"));
+        assert_eq!(backup, Path::new("dir/.vault.kdbx.1.2.tmp.bak"));
     }
 
     #[test]

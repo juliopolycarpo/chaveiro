@@ -244,6 +244,30 @@ jobs:
             echo "::error::(ad-hoc disk image): expected no signature | received: $signature"
             exit 1
           fi
+      # A certificate that cannot be imported must not leave an unlocked keychain on the
+      # runner, nor a search list that still names it.
+      - name: Clean up after a failed certificate import
+        run: |
+          set -euo pipefail
+          keychains() { security list-keychains -d user | tr -d '"' | tr -s ' ' | xargs; }
+          before=$(keychains)
+          scratch=$(mktemp -d)
+          garbage=$(echo "not a certificate" | base64)
+          if APPLE_DEVELOPER_ID_P12_BASE64="$garbage" APPLE_DEVELOPER_ID_P12_PASSWORD=unused \
+              RUNNER_TEMP="$scratch" packaging/macos/import-certificate.sh > /dev/null 2> "$scratch.log"; then
+            echo "::error::(import of a file that is no certificate): expected a failure | received: success"
+            exit 1
+          fi
+          after=$(keychains)
+          if [[ "$after" != "$before" ]]; then
+            echo "::error::(keychain search list after a failed import): expected $before | received: $after"
+            exit 1
+          fi
+          left=$(ls -A "$scratch")
+          if [[ -n "$left" ]]; then
+            echo "::error::(files after a failed import): expected none | received: $left"
+            exit 1
+          fi
       # The Developer ID path as far as CI can go without Apple's account: a self-signed
       # certificate named like one goes through the same import, signing and packing, with a
       # stand-in profile. macOS trusts none of it, so nothing here runs the programs or asks

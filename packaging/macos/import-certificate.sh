@@ -8,6 +8,9 @@
 # is a file in RUNNER_TEMP (or the system's temporary directory) that is put first in the
 # user's search list so codesign finds the identity; remove-certificate.sh deletes it.
 #
+# When any step fails the keychain is deleted and the user's search list put back: the
+# caller never got its path to clean up.
+#
 # Standard output carries the two variables the other scripts read, one `NAME=value` per
 # line: CHAVEIRO_SIGNING_IDENTITY (the certificate's hash) and CHAVEIRO_SIGNING_KEYCHAIN
 # (the keychain's path). Everything else goes to standard error, never a secret.
@@ -25,6 +28,22 @@ keychain="$scratch/chaveiro-signing.keychain-db"
 # Known to this script alone: nothing prints it, and the keychain goes with the job.
 password=$(openssl rand -hex 24)
 
+# The user's search list as it was, to put back if this script fails.
+existing=$(security list-keychains -d user | tr -d '"' | tr -s ' ' | xargs)
+succeeded=
+undo_on_failure() {
+  if [[ -z "$succeeded" ]]; then
+    if [[ -n "$existing" ]]; then
+      # shellcheck disable=SC2086 # the existing paths are the words to pass on
+      security list-keychains -d user -s $existing >&2 || true
+    fi
+    security delete-keychain "$keychain" >&2 || true
+    rm -rf "$scratch"
+  fi
+}
+# Set before the keychain is made, so no later step can leave it behind unlocked.
+trap undo_on_failure EXIT
+
 security create-keychain -p "$password" "$keychain" >&2
 # Six hours without locking: a notarization wait sits between two uses of the key.
 security set-keychain-settings -lut 21600 "$keychain" >&2
@@ -40,7 +59,6 @@ security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$password
 
 # The keychain first, then the ones the user had, so codesign sees the identity and the
 # system's chain.
-existing=$(security list-keychains -d user | tr -d '"' | tr -s ' ' | xargs)
 # shellcheck disable=SC2086 # the existing paths are the words to pass on
 security list-keychains -d user -s "$keychain" $existing >&2
 
@@ -69,10 +87,10 @@ fi
 if [[ -z "$identity" ]]; then
   security find-identity -p codesigning "$keychain" >&2 || true
   echo "::error::(signing identity): expected a Developer ID Application certificate in the .p12 | received: none" >&2
-  security delete-keychain "$keychain" >&2 || true
   exit 1
 fi
 echo "Signing identity: $identity" >&2
 
+succeeded=1
 echo "CHAVEIRO_SIGNING_IDENTITY=$identity"
 echo "CHAVEIRO_SIGNING_KEYCHAIN=$keychain"

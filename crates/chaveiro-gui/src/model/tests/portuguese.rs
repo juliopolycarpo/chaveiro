@@ -195,18 +195,27 @@ fn the_folder_choices_and_the_footer_read_in_portuguese() {
 fn what_blocks_a_write_reads_in_portuguese_and_keeps_the_agents_reason() {
     in_portuguese(|| {
         assert_eq!(
-            AppModel::write_block_words(Some(&WriteBlock::Trashed), None),
+            AppModel::write_block_words(Some(&WriteBlock::Trashed), None, false),
             "Este item está na lixeira: restaure-o para alterá-lo."
         );
         let refused = WriteBlock::Refused("use the web vault".to_owned());
         assert_eq!(
-            AppModel::write_block_words(Some(&refused), Some(&WriteBlock::Trashed)),
+            AppModel::write_block_words(Some(&refused), Some(&WriteBlock::Trashed), false),
             "O agente não vai alterar este item nem movê-lo para a lixeira aqui: use the web vault",
             "(refused edit and trash): expected one sentence that keeps the agent's reason"
         );
         assert_eq!(
-            AppModel::write_block_words(None, Some(&refused)),
+            AppModel::write_block_words(None, Some(&refused), false),
             "O agente não vai mover este item para a lixeira aqui: use the web vault"
+        );
+        // A vault with no trash to move the item to: the same refusals, as a delete.
+        assert_eq!(
+            AppModel::write_block_words(None, Some(&refused), true),
+            "O agente não vai apagar este item de vez aqui: use the web vault"
+        );
+        assert_eq!(
+            AppModel::write_block_words(Some(&refused), Some(&WriteBlock::Trashed), true),
+            "O agente não vai alterar este item nem apagá-lo de vez aqui: use the web vault"
         );
         assert_eq!(
             writes_unsupported_words(),

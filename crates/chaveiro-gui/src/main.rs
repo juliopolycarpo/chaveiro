@@ -1062,6 +1062,7 @@ impl Shell {
         app.set_can_create_identity(identity);
         app.set_can_edit(writes.can_edit);
         app.set_can_trash(writes.can_trash);
+        app.set_trash_deletes_for_good(writes.deletes_for_good);
         app.set_can_restore(writes.can_restore);
         app.set_trash_shown(vault.trash_shown);
         app.set_trash_offered(vault.trash_offered);

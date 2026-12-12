@@ -983,7 +983,15 @@ msgid "The agent will not change this item here: {reason}"
 msgstr ""
 
 #: crates/chaveiro-gui/src/model.rs
+msgid "The agent will not delete this item for good here: {reason}"
+msgstr ""
+
+#: crates/chaveiro-gui/src/model.rs
 msgid "The agent will not move this item to the trash here: {reason}"
+msgstr ""
+
+#: crates/chaveiro-gui/src/model.rs
+msgid "The agent will not change or delete this item here: {reason}"
 msgstr ""
 
 #: crates/chaveiro-gui/src/model.rs
@@ -996,6 +1004,10 @@ msgstr ""
 
 #: crates/chaveiro-gui/src/model.rs
 msgid "Withdrawn: nothing restored."
+msgstr ""
+
+#: crates/chaveiro-gui/src/model.rs
+msgid "Withdrawn: nothing deleted."
 msgstr ""
 
 #: crates/chaveiro-gui/src/model.rs
@@ -1043,11 +1055,19 @@ msgid "Type the master password in the chaveiro dialog to move {name} to the tra
 msgstr ""
 
 #: crates/chaveiro-gui/src/model.rs
+msgid "Type the master password in the chaveiro dialog to delete {name} for good…"
+msgstr ""
+
+#: crates/chaveiro-gui/src/model.rs
 msgid "Approve in the chaveiro dialog to restore {name}…"
 msgstr ""
 
 #: crates/chaveiro-gui/src/model.rs
 msgid "Approve in the chaveiro dialog to move {name} to the trash…"
+msgstr ""
+
+#: crates/chaveiro-gui/src/model.rs
+msgid "Approve in the chaveiro dialog to delete {name} for good…"
 msgstr ""
 
 #: crates/chaveiro-gui/src/model.rs
@@ -2088,6 +2108,10 @@ msgid "Move {item} to the trash"
 msgstr ""
 
 #: crates/chaveiro-gui/src/words.rs
+msgid "Delete {item} for good"
+msgstr ""
+
+#: crates/chaveiro-gui/src/words.rs
 msgid "Change the vault"
 msgstr ""
 
@@ -2120,6 +2144,10 @@ msgid "Not moved to the trash"
 msgstr ""
 
 #: crates/chaveiro-gui/src/words.rs
+msgid "Not deleted"
+msgstr ""
+
+#: crates/chaveiro-gui/src/words.rs
 msgid "Not restored"
 msgstr ""
 
@@ -2145,6 +2173,10 @@ msgstr ""
 
 #: crates/chaveiro-gui/src/words.rs
 msgid "move it to the trash"
+msgstr ""
+
+#: crates/chaveiro-gui/src/words.rs
+msgid "delete it for good"
 msgstr ""
 
 #: crates/chaveiro-gui/src/words.rs
@@ -2788,6 +2820,14 @@ msgstr ""
 
 #: crates/chaveiro-gui/ui/vault.slint
 msgid "Edit {}"
+msgstr ""
+
+#: crates/chaveiro-gui/ui/vault.slint
+msgid "Delete for good"
+msgstr ""
+
+#: crates/chaveiro-gui/ui/vault.slint
+msgid "Delete {} for good"
 msgstr ""
 
 #: crates/chaveiro-gui/ui/vault.slint

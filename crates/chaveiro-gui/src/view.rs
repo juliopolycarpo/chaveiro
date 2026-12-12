@@ -266,6 +266,10 @@ pub struct WritesView {
     pub can_edit: bool,
     /// The selected item may go to the trash.
     pub can_trash: bool,
+    /// The trash button deletes for good, as the agent's status says (a KeePass database
+    /// with its recycle bin off): its label, its spoken name and the lines about it say so
+    /// before the dialog opens.
+    pub deletes_for_good: bool,
     /// The selected item of the trash may be restored.
     pub can_restore: bool,
     /// Why the selected item cannot be changed here, or why nothing can; empty when it

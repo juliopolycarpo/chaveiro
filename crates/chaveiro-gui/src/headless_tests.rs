@@ -1889,6 +1889,74 @@ fn an_unlocked_database_the_agent_writes_shows_the_write_controls_and_no_login_o
     );
 }
 
+/// A database with its recycle bin off words its trash button and the line that waits for
+/// the dialog as a delete for good, in each language, and both still draw at every width.
+#[test]
+fn a_database_without_a_recycle_bin_words_its_trash_as_a_delete_for_good() {
+    in_each_language(
+        a_database_without_a_recycle_bin_words_its_trash_as_a_delete_for_good_in_one_language,
+    );
+}
+
+fn a_database_without_a_recycle_bin_words_its_trash_as_a_delete_for_good_in_one_language() {
+    let display = HeadlessDisplay::install().unwrap_or_else(|error| panic!("{error}"));
+    let daemon = RecordingDaemon::over_fixture(
+        "keepass",
+        |scenario| {
+            scenario.gate = Some("none".into());
+            // Long enough to look at the waiting line; the test withdraws the request.
+            scenario.dialog_ms = 60_000;
+            scenario.trash_deletes_for_good = true;
+        },
+        Duration::ZERO,
+    );
+    let window = FixtureWindow::open_over(
+        &display,
+        "keepass".to_owned(),
+        Arc::clone(&daemon) as Arc<dyn Daemon>,
+    )
+    .unwrap_or_else(|error| panic!("{error}"));
+    window
+        .settle("database list", |app| {
+            app.get_screen() == ui::Screen::Unlocked && app.get_item_count() == 5
+        })
+        .unwrap_or_else(|error| panic!("{error}"));
+    let app = window.window.global::<App>();
+    let actions = window.window.global::<Actions>();
+    actions.invoke_select_row(first_login(&app));
+    window
+        .settle("database detail", |app| app.get_has_detail())
+        .unwrap_or_else(|error| panic!("{error}"));
+    assert!(
+        app.get_trash_deletes_for_good() && app.get_can_trash(),
+        "(database without a recycle bin): expected the trash button on and worded as a delete"
+    );
+    let failures = window.render_widths("database detail, delete for good");
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+
+    actions.invoke_trash_item();
+    window
+        .settle("waiting for the dialog", |app| app.get_write_waiting())
+        .unwrap_or_else(|error| panic!("{error}"));
+    let waiting = app.get_write_wait_text().to_string();
+    let (says_delete, says_trash) = match chaveiro_i18n::language() {
+        chaveiro_i18n::Language::BrazilianPortuguese => ("de vez", "lixeira"),
+        _ => ("for good", "trash"),
+    };
+    assert!(
+        waiting.contains(says_delete) && !waiting.contains(says_trash),
+        "(waiting line, no recycle bin, {}): expected \"{says_delete}\" and no \"{says_trash}\" \
+         | received: {waiting}",
+        chaveiro_i18n::language().tag()
+    );
+    let failures = window.render_widths("waiting for the dialog, delete for good");
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+    actions.invoke_withdraw_write();
+    window
+        .settle("withdrawn", |app| !app.get_write_waiting())
+        .unwrap_or_else(|error| panic!("{error}"));
+}
+
 /// An unlocked database an older agent reads shows no way to write, sync, log in or turn
 /// quick unlock on, and what the window's controls and keys would call for them reaches the
 /// daemon as nothing. What it does offer works: a field is revealed, and the two keys are

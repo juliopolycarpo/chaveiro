@@ -754,8 +754,14 @@ msgstr "gerar uma senha"
 msgid "The agent will not change this item here: {reason}"
 msgstr "O agente não vai alterar este item aqui: {reason}"
 
+msgid "The agent will not delete this item for good here: {reason}"
+msgstr "O agente não vai apagar este item de vez aqui: {reason}"
+
 msgid "The agent will not move this item to the trash here: {reason}"
 msgstr "O agente não vai mover este item para a lixeira aqui: {reason}"
+
+msgid "The agent will not change or delete this item here: {reason}"
+msgstr "O agente não vai alterar este item nem apagá-lo de vez aqui: {reason}"
 
 msgid "The agent will not change or trash this item here: {reason}"
 msgstr "O agente não vai alterar este item nem movê-lo para a lixeira aqui: {reason}"
@@ -765,6 +771,9 @@ msgstr "Retirado: o diálogo fecha e nada é salvo. Se ele foi aprovado um insta
 
 msgid "Withdrawn: nothing restored."
 msgstr "Retirado: nada foi restaurado."
+
+msgid "Withdrawn: nothing deleted."
+msgstr "Retirado: nada foi apagado."
 
 msgid "Withdrawn: nothing moved to the trash."
 msgstr "Retirado: nada foi movido para a lixeira."
@@ -799,11 +808,17 @@ msgstr "Digite a senha mestra no diálogo do chaveiro para restaurar {name}…"
 msgid "Type the master password in the chaveiro dialog to move {name} to the trash…"
 msgstr "Digite a senha mestra no diálogo do chaveiro para mover {name} para a lixeira…"
 
+msgid "Type the master password in the chaveiro dialog to delete {name} for good…"
+msgstr "Digite a senha mestra no diálogo do chaveiro para apagar {name} de vez…"
+
 msgid "Approve in the chaveiro dialog to restore {name}…"
 msgstr "Aprove no diálogo do chaveiro para restaurar {name}…"
 
 msgid "Approve in the chaveiro dialog to move {name} to the trash…"
 msgstr "Aprove no diálogo do chaveiro para mover {name} para a lixeira…"
+
+msgid "Approve in the chaveiro dialog to delete {name} for good…"
+msgstr "Aprove no diálogo do chaveiro para apagar {name} de vez…"
 
 msgid "Type the master password in the chaveiro dialog to save…"
 msgstr "Digite a senha mestra no diálogo do chaveiro para salvar…"
@@ -1584,6 +1599,9 @@ msgstr "Criar {item}"
 msgid "Move {item} to the trash"
 msgstr "Mover {item} para a lixeira"
 
+msgid "Delete {item} for good"
+msgstr "Apagar {item} de vez"
+
 msgid "Change the vault"
 msgstr "Alterar o cofre"
 
@@ -1608,6 +1626,9 @@ msgstr "Não salvo"
 msgid "Not moved to the trash"
 msgstr "Não movido para a lixeira"
 
+msgid "Not deleted"
+msgstr "Não apagado"
+
 msgid "Not restored"
 msgstr "Não restaurado"
 
@@ -1628,6 +1649,9 @@ msgstr "salvar"
 
 msgid "move it to the trash"
 msgstr "mover para a lixeira"
+
+msgid "delete it for good"
+msgstr "apagar de vez"
 
 msgid "restore it"
 msgstr "restaurar"
@@ -2112,6 +2136,12 @@ msgstr "Editar"
 
 msgid "Edit {}"
 msgstr "Editar {}"
+
+msgid "Delete for good"
+msgstr "Apagar de vez"
+
+msgid "Delete {} for good"
+msgstr "Apagar {} de vez"
 
 msgid "Move {} to the trash"
 msgstr "Mover {} para a lixeira"

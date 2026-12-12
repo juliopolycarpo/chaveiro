@@ -126,6 +126,10 @@ pub struct Scenario {
     pub quick_unlock_unavailable: Option<String>,
     /// The user closes the dialog that turns quick unlock on without finishing it.
     pub deny_quick_unlock: bool,
+    /// The vault deletes an item for good when it is trashed, as a KeePass database with its
+    /// recycle bin off does: its status says so, and a trash removes the item with nothing
+    /// left in the trash and answers `deleted_for_good`.
+    pub trash_deletes_for_good: bool,
 }
 
 /// The requests of quick unlock, which an agent older than them does not know.
@@ -590,6 +594,7 @@ impl FixtureDaemon {
             vault.cli_gate = Some(self.scenario.gate.clone().unwrap_or_else(|| "confirm".into()));
             vault.clipboard_clear_seconds =
                 Some(self.scenario.clipboard_clear_seconds.unwrap_or(30));
+            vault.trash_deletes_for_good |= self.scenario.trash_deletes_for_good;
         }
         Ok(vault)
     }
@@ -2089,6 +2094,10 @@ impl FixtureDaemon {
                 ),
             ));
         }
+        // As the agent does for a database with no recycle bin: the item goes, nothing is
+        // kept to restore, and the log says `delete`.
+        let deletes_for_good =
+            self.scenario.trash_deletes_for_good && matches!(wanted, FixtureWrite::Trash { .. });
         let (item_name, item_id) = {
             let mut state = self.state();
             match (wanted, found) {
@@ -2187,7 +2196,9 @@ impl FixtureDaemon {
                 (FixtureWrite::Trash { .. }, Some(found)) => {
                     if let Some(at) = state.items.iter().position(|held| held.id == found.id) {
                         let trashed = state.items.remove(at);
-                        state.trash.push(trashed);
+                        if !deletes_for_good {
+                            state.trash.push(trashed);
+                        }
                     }
                     (found.name, found.id)
                 }
@@ -2280,7 +2291,7 @@ impl FixtureDaemon {
         self.record_audit(AuditEvent {
             subject: Some(item_name.clone()),
             subject_id: Some(item_id.clone()),
-            purpose: Some(wanted.purpose()),
+            purpose: Some(if deletes_for_good { "delete".to_owned() } else { wanted.purpose() }),
             approval: Some("confirm".to_owned()),
             ..AuditEvent::new(AuditAction::Write, AuditOutcome::Allowed)
         });
@@ -2288,7 +2299,7 @@ impl FixtureDaemon {
             item: item_name,
             item_id,
             sync_problem: self.scenario.sync_problem.clone(),
-            deleted_for_good: false,
+            deleted_for_good: deletes_for_good,
         }))
     }
 }

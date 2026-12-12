@@ -2367,6 +2367,127 @@ fn a_remove_that_deleted_for_good_says_so_and_does_not_point_to_a_restore() {
 }
 
 #[test]
+fn a_vault_that_deletes_for_good_says_delete_before_the_dialog_and_not_trash() {
+    let daemon = fixture_with(|scenario| scenario.trash_deletes_for_good = true);
+    let (mut model, now) = writing_model(&daemon);
+    model.set_query("git");
+    model.select_visible(1);
+    let removed = selected_name(&model, now);
+    assert!(
+        writes(&model, now).deletes_for_good,
+        "(status of a vault with no recycle bin): expected the trash button worded as a delete"
+    );
+
+    model.trash_selected();
+    let view = writes(&model, now);
+    assert!(view.waiting, "(rm asked): expected the window to wait for the dialog");
+    assert_eq!(
+        view.wait_text,
+        format!("Approve in the chaveiro dialog to delete {removed} for good…"),
+        "(waiting line, no recycle bin): expected a delete for good, not a move to the trash"
+    );
+
+    // Withdrawn before the answer: the line that says nothing was moved says nothing was deleted.
+    let withdrawn = model.withdraw_write();
+    assert_eq!(withdrawn.len(), 1, "(withdraw): expected one withdrawal | received: {withdrawn:?}");
+    let notice = model.view(now).vault.notice.map(|(_, text)| text);
+    assert_eq!(notice.as_deref(), Some("Withdrawn: nothing deleted."), "(withdrawn rm)");
+
+    // Asked again and approved: the answer says it was deleted, and the list drops it.
+    let effects = model.trash_selected();
+    settle(&mut model, &daemon, effects, now);
+    let notice = model.view(now).vault.notice.map(|(_, text)| text);
+    assert_eq!(
+        notice.as_deref(),
+        Some(format!("Deleted {removed} for good; it cannot be restored.").as_str()),
+        "(notice after rm, no recycle bin)"
+    );
+}
+
+#[test]
+fn a_vault_with_a_trash_and_an_older_agent_keep_the_words_about_the_trash() {
+    // The standard fixture's status never says the field: an agent older than it.
+    let daemon = fixture_with(|_| {});
+    let (mut model, now) = writing_model(&daemon);
+    model.set_query("git");
+    model.select_visible(1);
+    let moved = selected_name(&model, now);
+    assert!(
+        !writes(&model, now).deletes_for_good,
+        "(status without trash_deletes_for_good): expected a move to the trash"
+    );
+    model.trash_selected();
+    assert_eq!(
+        writes(&model, now).wait_text,
+        format!("Approve in the chaveiro dialog to move {moved} to the trash…")
+    );
+    model.withdraw_write();
+    let notice = model.view(now).vault.notice.map(|(_, text)| text);
+    assert_eq!(notice.as_deref(), Some("Withdrawn: nothing moved to the trash."));
+}
+
+#[test]
+fn a_delete_for_good_asked_with_the_master_password_says_so_in_its_waiting_line() {
+    let daemon = fixture_with(|scenario| {
+        scenario.trash_deletes_for_good = true;
+        scenario.gate = Some("master".into());
+    });
+    let (mut model, now) = writing_model(&daemon);
+    model.set_query("git");
+    model.select_visible(1);
+    let removed = selected_name(&model, now);
+    model.trash_selected();
+    assert_eq!(
+        writes(&model, now).wait_text,
+        format!("Type the master password in the chaveiro dialog to delete {removed} for good…"),
+        "(waiting line, master gate, no recycle bin)"
+    );
+}
+
+#[test]
+fn a_delete_for_good_denied_in_the_dialog_is_not_called_a_move_to_the_trash() {
+    let daemon = fixture_with(|scenario| {
+        scenario.trash_deletes_for_good = true;
+        scenario.write_answers = vec!["deny".into()];
+    });
+    let (mut model, now) = writing_model(&daemon);
+    model.set_query("git");
+    model.select_visible(1);
+    let effects = model.trash_selected();
+    settle(&mut model, &daemon, effects, now);
+    let notice = model.view(now).vault.notice.map(|(_, text)| text);
+    assert_eq!(
+        notice.as_deref(),
+        Some("Not deleted: denied in the dialog."),
+        "(denied rm, no recycle bin)"
+    );
+}
+
+#[test]
+fn a_refused_delete_for_good_is_worded_as_a_delete() {
+    let daemon = fixture_with(|scenario| scenario.trash_deletes_for_good = true);
+    let (mut model, now) = writing_model(&daemon);
+    let Ok(Response::VaultItems { mut items }) =
+        daemon.call(&Request::VaultItems { search: None, prompt: false })
+    else {
+        panic!("(vault-items): expected items");
+    };
+    for item in items.iter_mut().filter(|item| item.name == "GitLab") {
+        item.trash_refusal = Some("(vault rm \"GitLab\"): kept by a policy".into());
+    }
+    model.apply(
+        Event::Finished { job: Job::FetchItems, outcome: Ok(Response::VaultItems { items }) },
+        now,
+    );
+    select_named(&mut model, "gitlab");
+    assert_eq!(
+        writes(&model, now).blocked,
+        "The agent will not delete this item for good here: kept by a policy",
+        "(refused rm, no recycle bin)"
+    );
+}
+
+#[test]
 fn a_save_withdrawn_while_the_dialog_is_up_keeps_the_form_and_ignores_the_late_answer() {
     let daemon = fixture_with(|scenario| scenario.write_answers = vec!["deny".into()]);
     let (mut model, now) = writing_model(&daemon);

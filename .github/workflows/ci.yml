@@ -318,6 +318,16 @@ jobs:
           image_signature=$(codesign --display --verbose=2 "$scratch/out/chaveiro.dmg" 2>&1)
           grep -q '^Authority=Developer ID Application: Chaveiro CI Test (TEST123456)$' <<< "$image_signature" || { echo "::error::(disk image signature): expected the test Developer ID Application authority | received: $image_signature"; exit 1; }
 
+          # Notarization needs Apple, but the checks around it do not. An image whose app
+          # carries no ticket must fail the stapled-app check the release asks of a
+          # notarized one, and notarize.sh names the secret it lacks before any upload.
+          if CHAVEIRO_REQUIRE_STAPLED_APP=1 .github/scripts/macos-check-disk-image.sh "$scratch/out/chaveiro.dmg" "$scratch/image-stapled" "chaveiro chaveiro-agent chaveiro-gui chaveiro-prompt" > /dev/null 2>&1; then
+            echo "::error::(stapled app check on an unnotarized image): expected a failure | received: success"
+            exit 1
+          fi
+          refusal=$(env -u APPLE_NOTARY_KEY_ID -u APPLE_NOTARY_ISSUER_ID -u APPLE_NOTARY_KEY_P8_BASE64 packaging/macos/notarize.sh "$app" 2>&1 || true)
+          grep -q '(APPLE_NOTARY_KEY_ID): expected a value | received: nothing' <<< "$refusal" || { echo "::error::(notarize.sh without credentials): expected the missing secret named | received: $refusal"; exit 1; }
+
           # Without a profile the entitlements are left out: macOS would kill the programs.
           unset CHAVEIRO_PROVISIONING_PROFILE
           .github/scripts/macos-bundle.sh target/debug "$version" "$scratch/without-profile"

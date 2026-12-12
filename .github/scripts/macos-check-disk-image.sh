@@ -5,7 +5,9 @@
 #
 # The image must hold Chaveiro.app with exactly the listed programs in Contents/MacOS and a
 # seal that verifies, and a link named Applications to /Applications. <mount-point> is
-# created and the image is detached on the way out. The release workflow and the CI
+# created and the image is detached on the way out. With CHAVEIRO_REQUIRE_STAPLED_APP=1 the
+# app inside must carry its notarization ticket, the copy a user drags out of the image
+# being the one Gatekeeper checks. The release workflow and the CI
 # workflow both run it, on the images packaging/macos/make-dmg.sh made.
 set -euo pipefail
 
@@ -38,4 +40,7 @@ if [[ "$received" != "$expected" ]]; then
   exit 1
 fi
 codesign --verify --strict --verbose=2 "$app"
+if [[ -n "${CHAVEIRO_REQUIRE_STAPLED_APP:-}" ]]; then
+  xcrun stapler validate "$app"
+fi
 echo "$image holds Chaveiro.app with $received"

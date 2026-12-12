@@ -262,13 +262,13 @@ jobs:
           fi
           cp LICENSE README.md "$RUNNER_TEMP/notices/THIRD-PARTY-LICENSES.txt" "$staging/"
           if [[ "$TARGET" == *apple-darwin ]]; then
-            # The disk image holds what the archive does. Notarizing it covers the app inside,
-            # whose ticket is then stapled too, before the archive is made from it.
-            packaging/macos/make-dmg.sh "$staging" "dist/$NAME.dmg"
+            # The app is notarized and stapled before the image is made, so the copy dragged
+            # out of the image and the one in the archive both carry their ticket. The image
+            # is signed and notarized in turn.
+            notarize=
             if [[ -n "${CHAVEIRO_SIGNING_IDENTITY:-}" ]]; then
               if [[ -n "$APPLE_NOTARY_KEY_ID" && -n "$APPLE_NOTARY_ISSUER_ID" && -n "$APPLE_NOTARY_KEY_P8_BASE64" ]]; then
-                packaging/macos/notarize.sh "dist/$NAME.dmg" "$staging/Chaveiro.app"
-                echo "CHAVEIRO_NOTARIZED=true" >> "$GITHUB_ENV"
+                notarize=true
               elif [[ "$GITHUB_REF_TYPE" == tag ]]; then
                 # The check step refused this already; the packaging does not rely on it.
                 echo "::error::(notarization): expected APPLE_NOTARY_KEY_ID, APPLE_NOTARY_ISSUER_ID and APPLE_NOTARY_KEY_P8_BASE64 on a tag | received: at least one missing"
@@ -276,6 +276,14 @@ jobs:
               else
                 echo "::warning::(notarization): expected APPLE_NOTARY_KEY_ID, APPLE_NOTARY_ISSUER_ID and APPLE_NOTARY_KEY_P8_BASE64 | received: at least one missing; the image is signed and not notarized, and Gatekeeper will warn"
               fi
+            fi
+            if [[ -n "$notarize" ]]; then
+              packaging/macos/notarize.sh "$staging/Chaveiro.app"
+            fi
+            packaging/macos/make-dmg.sh "$staging" "dist/$NAME.dmg"
+            if [[ -n "$notarize" ]]; then
+              packaging/macos/notarize.sh "dist/$NAME.dmg"
+              echo "CHAVEIRO_NOTARIZED=true" >> "$GITHUB_ENV"
             fi
           fi
           if [[ "$TARGET" == *windows* ]]; then
@@ -342,6 +350,8 @@ jobs:
             codesign --verify --strict --verbose=2 "$app"
             # The bundled agent's property list, as `SMAppService` reads it.
             plutil -lint "$app/Contents/Library/LaunchAgents/io.github.juliopolycarpo.chaveiro.bundled-agent.plist"
+            # A notarized release stapled the app before the image was made.
+            if [[ "${CHAVEIRO_NOTARIZED:-}" == true ]]; then export CHAVEIRO_REQUIRE_STAPLED_APP=1; fi
             .github/scripts/macos-check-disk-image.sh "dist/$NAME.dmg" "$smoke/image" "$BINARIES"
             if [[ -n "${CHAVEIRO_SIGNING_IDENTITY:-}" ]]; then
               # The signature must name the team, and the bundle must pass what Gatekeeper

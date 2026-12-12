@@ -44,12 +44,15 @@ branch builds ad hoc and never reads the secrets, and neither does a pull reques
    `packaging/macos/chaveiro.entitlements`: `keychain-access-groups`
    `<TeamID>.io.github.juliopolycarpo.chaveiro`, and the two identifiers that go with it.
    Those entitlements are restricted, which is why they are signed in only with a profile.
-3. `packaging/macos/make-dmg.sh` makes the image and signs it, and
-   `packaging/macos/notarize.sh` sends it to `notarytool submit --wait`, then staples the
-   image and the app. The archive is made from the stapled app.
-4. The smoke test mounts the image, checks the signature and, when notarized, asks
-   `spctl` and `stapler validate`. It also runs every program from the signed bundle: a
-   program macOS refuses to start fails the job before a release is drafted.
+3. `packaging/macos/notarize.sh` sends the app to `notarytool submit --wait` and staples the
+   ticket to it. `packaging/macos/make-dmg.sh` then makes the image from the stapled app
+   and signs it, and `notarize.sh` notarizes and staples the image too. The app a user
+   drags out of the image and the one in the archive both carry their ticket, so Gatekeeper
+   accepts them offline.
+4. The smoke test mounts the image, checks the signature and that the app inside is
+   stapled, and asks `spctl` about the app and the image. It also runs every program from
+   the signed bundle: a program macOS refuses to start fails the job before a release is
+   drafted.
 
 ## What CI checks and what only a Mac can
 

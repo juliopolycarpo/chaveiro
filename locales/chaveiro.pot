@@ -444,7 +444,7 @@ msgid "{served} served, {unlocked} unlocked"
 msgstr ""
 
 #: crates/chaveiro/src/render.rs
-msgid "(no dialog can open: signatures that need an approval are refused; `chaveiro ssh unlock <key>` asks in this terminal, and a key with gate = \"none\" then signs unattended)"
+msgid "(no dialog can open: signatures that need an approval are refused; `chaveiro ssh unlock <key>` (a key file) or `chaveiro vault unlock` (a key of the vault) asks in this terminal, and a key with gate = \"none\" then signs unattended)"
 msgstr ""
 
 #: crates/chaveiro/src/render.rs
@@ -1017,7 +1017,7 @@ msgid "{purpose} at {host}"
 msgstr ""
 
 #: crates/chaveiro/src/render.rs
-msgid "\nno-prompter: no dialog could open. `chaveiro ssh unlock <key>` asks for the passphrase in a terminal; a key with gate = \"none\" then signs unattended.\n"
+msgid "\nno-prompter: no dialog could open. A key file: `chaveiro ssh unlock <key>` asks for the passphrase in a terminal; a key with gate = \"none\" then signs unattended. A key of the vault: `chaveiro vault unlock` asks for the master password in a terminal; a key whose item says `chaveiro.gate` = `none` then signs unattended.\n"
 msgstr ""
 
 #: crates/chaveiro/src/render.rs

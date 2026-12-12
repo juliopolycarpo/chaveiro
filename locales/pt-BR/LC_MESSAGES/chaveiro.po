@@ -335,8 +335,8 @@ msgstr "servidas: {served}, todas bloqueadas"
 msgid "{served} served, {unlocked} unlocked"
 msgstr "servidas: {served}, desbloqueadas: {unlocked}"
 
-msgid "(no dialog can open: signatures that need an approval are refused; `chaveiro ssh unlock <key>` asks in this terminal, and a key with gate = \"none\" then signs unattended)"
-msgstr "(nenhum diálogo pode abrir: assinaturas que precisam de aprovação são recusadas; `chaveiro ssh unlock <key>` pergunta neste terminal, e uma chave com gate = \"none\" então assina sem supervisão)"
+msgid "(no dialog can open: signatures that need an approval are refused; `chaveiro ssh unlock <key>` (a key file) or `chaveiro vault unlock` (a key of the vault) asks in this terminal, and a key with gate = \"none\" then signs unattended)"
+msgstr "(nenhum diálogo pode abrir: assinaturas que precisam de aprovação são recusadas; `chaveiro ssh unlock <key>` (uma chave em arquivo) ou `chaveiro vault unlock` (uma chave do cofre) pergunta neste terminal, e uma chave com gate = \"none\" então assina sem supervisão)"
 
 msgctxt "row label"
 msgid "keys"
@@ -782,8 +782,8 @@ msgstr "POR"
 msgid "{purpose} at {host}"
 msgstr "{purpose} em {host}"
 
-msgid "\nno-prompter: no dialog could open. `chaveiro ssh unlock <key>` asks for the passphrase in a terminal; a key with gate = \"none\" then signs unattended.\n"
-msgstr "\nno-prompter: nenhum diálogo pôde abrir. `chaveiro ssh unlock <key>` pede a frase secreta em um terminal; uma chave com gate = \"none\" então assina sem supervisão.\n"
+msgid "\nno-prompter: no dialog could open. A key file: `chaveiro ssh unlock <key>` asks for the passphrase in a terminal; a key with gate = \"none\" then signs unattended. A key of the vault: `chaveiro vault unlock` asks for the master password in a terminal; a key whose item says `chaveiro.gate` = `none` then signs unattended.\n"
+msgstr "\nno-prompter: nenhum diálogo pôde abrir. Uma chave em arquivo: `chaveiro ssh unlock <key>` pede a frase secreta em um terminal; uma chave com gate = \"none\" então assina sem supervisão. Uma chave do cofre: `chaveiro vault unlock` pede a senha mestra em um terminal; uma chave cujo item diz `chaveiro.gate` = `none` então assina sem supervisão.\n"
 
 msgid "The audit log was changed after it was written: its hash chain breaks in {count} place."
 msgid_plural "The audit log was changed after it was written: its hash chain breaks in {count} places."

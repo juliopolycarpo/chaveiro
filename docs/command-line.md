@@ -524,7 +524,10 @@ the dialog every write asks. What they do there:
   An edit adds the entry as it was to its history, within the database's
   `HistoryMaxItems` and `HistoryMaxSize`, and sets its modification time.
 - `rm` moves the entry to the recycle bin when the database has one turned on. Without
-  one, it deletes the entry and records it as deleted. `restore` takes an entry out of
+  one, it deletes the entry and records it as deleted, and `restore` cannot bring it back.
+  The agent knows which before it asks: the dialog and the terminal prompt then say
+  "Delete for good" instead of "Move to trash", the answer says the entry cannot be
+  restored, and `--json` has `"deleted_for_good": true`. `restore` takes an entry out of
   the bin. An entry already in the bin cannot be trashed again.
 - `ssh new` and `ssh import` store the key as an attachment named after its algorithm
   (`id_ed25519`), with a `KeeAgent.settings` attachment that allows its use and leaves it
@@ -784,6 +787,16 @@ Approve the change in the chaveiro dialog.
 Brought GitHub (0b9c1a6e) back from the trash.
 ```
 
+On a KeePass database whose recycle bin is turned off, `rm` deletes the entry for good, and
+says so in the dialog ("Delete “GitHub” for good?", with the button **Delete for good**)
+and in the answer:
+
+```console
+$ chaveiro vault rm 0b9c1a6e
+Approve the change in the chaveiro dialog.
+Deleted GitHub (0b9c1a6e) for good; it cannot be restored.
+```
+
 The password is never an option's value. `vault add` asks for it twice without echo,
 `--password-stdin` takes the first line of standard input instead, and `--generate` makes
 one. An empty password saves a login without one. `vault edit` changes the password only
@@ -1023,7 +1036,8 @@ A `reveal` entry names the item in `subject`, its id in `subject_id` and the fie
 
 A `write` entry names the item in `subject` and its id in `subject_id`, when known;
 `purpose` is `create` (a login), `create note`, `create card`, `create identity`,
-`trash`, `restore`, or `edit` and the names of the fields it changes:
+`trash`, `delete` (a remove from a KeePass database with no recycle bin), `restore`, or
+`edit` and the names of the fields it changes:
 `edit username, password`, with `field_order` for a new order of the custom fields.
 Reasons of its own are `vault-locked`, `logged-out`,
 `not-a-login`, `wrong-type` (an edit for another kind than the item's),

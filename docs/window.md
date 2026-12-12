@@ -111,7 +111,10 @@ account, and write to the file as [`chaveiro vault add`, `edit`, `rm` and
 limits: logins, notes and SSH keys, no favorite, folder, card or identity. An entry that
 holds an SSH key shows no **Edit**, and neither does one in the recycle bin. When a save
 meets another program's save of the same fields, the window shows the agent's reason and
-the file is as the other program left it.
+the file is as the other program left it. In a database whose recycle bin is turned off,
+the trash button deletes the entry for good: the agent's dialog says "Delete for good" and
+the notice after it says the entry cannot be restored. While the dialog is up, the item's
+place still reads as for a move to the trash.
 [Quick unlock](security.md#quick-unlock) works as for an account. The agent reads the
 file again when it changes, and the list follows. Reading, searching and copying fields,
 and the SSH keys of the file, work as for an account. With an agent that does not write

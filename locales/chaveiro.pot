@@ -708,6 +708,10 @@ msgid "Saved the changes to {item} ({short_id})."
 msgstr ""
 
 #: crates/chaveiro/src/render.rs
+msgid "Deleted {item} ({short_id}) for good; it cannot be restored."
+msgstr ""
+
+#: crates/chaveiro/src/render.rs
 msgid "Moved {item} ({short_id}) to the trash; `{restore_command}` brings it back."
 msgstr ""
 
@@ -1294,6 +1298,10 @@ msgstr ""
 
 #: crates/chaveiro/src/terminal_prompt.rs
 msgid "Master password, to move {item} to the trash: "
+msgstr ""
+
+#: crates/chaveiro/src/terminal_prompt.rs
+msgid "Master password, to delete {item} for good: "
 msgstr ""
 
 #: crates/chaveiro/src/terminal_prompt.rs

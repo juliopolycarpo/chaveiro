@@ -380,6 +380,13 @@ pub enum Action {
     /// Added in version 1 of the contract without a change of number: a prompter older
     /// than this action fails to read the request, which counts as a denial.
     TrashItem,
+    /// Delete the item in the subject for good: the vault has no trash to move it to (a
+    /// KeePass database with its recycle bin off), so nothing can restore it. The prompter
+    /// should say so plainly and mark the request as destructive.
+    ///
+    /// Added in version 1 of the contract without a change of number: a prompter older
+    /// than this action fails to read the request, which counts as a denial.
+    DeleteItem,
     /// Save a new SSH key item, named in the subject, to the vault. The agent serves the
     /// key once it is saved.
     ///
@@ -1588,6 +1595,13 @@ mod tests {
             serde_json::to_value(Action::TrashItem).unwrap(),
             serde_json::json!({ "type": "trash-item" })
         );
+        let deleted = serde_json::to_value(Action::DeleteItem).unwrap();
+        assert_eq!(
+            deleted,
+            serde_json::json!({ "type": "delete-item" }),
+            "(delete action): expected the kebab-case wire name"
+        );
+        assert_eq!(serde_json::from_value::<Action>(deleted).unwrap(), Action::DeleteItem);
     }
 
     #[test]

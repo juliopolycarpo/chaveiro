@@ -928,7 +928,10 @@ What it does not cover:
   personal logins, secure notes, cards and identities through the agent. Each write
   needs an unlocked vault and asks first, naming the item and the action ("Save the
   changes to login “GitHub”?", "Save the new card “Visa”?", "Move “GitHub” to the
-  trash?" or "Restore “GitHub” from the trash?"). A save lists what it writes: the new
+  trash?" or "Restore “GitHub” from the trash?"; on a KeePass database whose recycle bin
+  is off, a remove asks "Delete “GitHub” for good?", with a warning that it cannot be
+  restored, and opens with the keyboard on Deny, as a request marked for caution does).
+  A save lists what it writes: the new
   name, a login's user name and each URI added or removed, a card's brand, the last four
   digits of its number and its expiry, an identity's name and email. Every other secret
   (password, TOTP, notes, hidden fields, the security code, the social security,
@@ -948,7 +951,8 @@ What it does not cover:
   custom fields is named too. Every
   write that gets that far is in the audit log as `write`,
   allowed, denied or failed, with the item's name, its id, and `create` (with the kind
-  for a note, card or identity), `trash`, `restore` or `edit` and the names of the fields
+  for a note, card or identity), `trash`, `delete` (a remove that deletes for good),
+  `restore` or `edit` and the names of the fields
   it changed; never a value. The password and other
   secrets of the item cross the control channel as described
   [above](#the-control-channel). The command line takes a password from a prompt

@@ -542,6 +542,9 @@ msgstr "Novo item salvo ({kind}): {item} ({short_id})."
 msgid "Saved the changes to {item} ({short_id})."
 msgstr "Alterações em {item} ({short_id}) salvas."
 
+msgid "Deleted {item} ({short_id}) for good; it cannot be restored."
+msgstr "Apagado de vez: {item} ({short_id}); não pode ser restaurado."
+
 msgid "Moved {item} ({short_id}) to the trash; `{restore_command}` brings it back."
 msgstr "Movido para a lixeira: {item} ({short_id}); `{restore_command}` o restaura."
 
@@ -994,6 +997,9 @@ msgstr "Senha mestra, para salvar a chave SSH {item}: "
 
 msgid "Master password, to move {item} to the trash: "
 msgstr "Senha mestra, para mover {item} para a lixeira: "
+
+msgid "Master password, to delete {item} for good: "
+msgstr "Senha mestra, para apagar {item} de vez: "
 
 msgid "Master password, to save {item}: "
 msgstr "Senha mestra, para salvar {item}: "

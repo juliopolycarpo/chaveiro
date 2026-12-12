@@ -72,6 +72,15 @@ impl VaultWriting for KeePassAccount {
         }
     }
 
+    fn trash_deletes_for_good(&self) -> bool {
+        // The editor's own answer, the one `Change::Remove` acts on. A database that cannot
+        // be edited refuses the write, so nothing is deleted whatever this says.
+        self.unlocked
+            .as_ref()
+            .and_then(|unlocked| unlocked.editor.as_ref().ok())
+            .is_some_and(Editor::remove_deletes_for_good)
+    }
+
     fn start_write(&mut self, write: VaultWrite<'_>) -> Result<WriteSend, WriteError> {
         let Some(unlocked) = &self.unlocked else {
             return Err(WriteError::NotUnlocked(

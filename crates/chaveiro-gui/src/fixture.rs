@@ -2288,6 +2288,7 @@ impl FixtureDaemon {
             item: item_name,
             item_id,
             sync_problem: self.scenario.sync_problem.clone(),
+            deleted_for_good: false,
         }))
     }
 }

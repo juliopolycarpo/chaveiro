@@ -325,6 +325,14 @@ impl Editor {
         self.version
     }
 
+    /// Whether [`Change::Remove`] deletes an entry for good, which is what it does when the
+    /// database has its recycle bin turned off, instead of moving it to the bin. A restore
+    /// cannot bring such an entry back.
+    #[must_use]
+    pub fn remove_deletes_for_good(&self) -> bool {
+        !self.recycle_bin_enabled()
+    }
+
     /// Every attachment reference must name a binary of the pool: a save renumbers them.
     fn check_references(&self) -> Result<(), KdbxError> {
         for reference in crate::tree::attachment_references(&self.root) {
@@ -843,7 +851,7 @@ impl Editor {
                 "(entry {uuid}): expected an entry outside the recycle bin | received: one in it"
             )));
         }
-        if !self.recycle_bin_enabled() {
+        if self.remove_deletes_for_good() {
             let parent = self.element_at_mut(parent_path).ok_or_else(|| not_found_entry(uuid))?;
             parent.children.remove(index);
             self.record_deletion(uuid, context.now);

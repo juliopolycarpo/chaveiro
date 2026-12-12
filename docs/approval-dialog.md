@@ -60,7 +60,8 @@ fingerprint.
 ## How it behaves
 
 - The approving button says what approving does, in the verb of the question: **Log in**,
-  **Sign**, **Unlock**, **Reveal**, **Save**, **Load**, **Move to trash**, **Restore**.
+  **Sign**, **Unlock**, **Reveal**, **Save**, **Load**, **Move to trash**, **Delete for
+  good**, **Restore**.
 - `Enter` approves and `Esc` denies. On a request with a warning, `Enter` denies: approving
   takes a deliberate Tab or click. A muted line under the buttons says what the keys do
   where the keyboard starts ("Enter to log in · Esc to deny", "Enter or Esc to deny", "End

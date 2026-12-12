@@ -429,6 +429,13 @@ pub fn vault_written(written: Written, answer: &VaultWritten, generated: bool) -
         Written::Edited => {
             tr!("Saved the changes to {item} ({short_id}).", item = item, short_id = short_id)
         }
+        // A database with no recycle bin deletes: there is nothing to restore from, so the
+        // answer must not name `vault restore`.
+        Written::Trashed if answer.deleted_for_good => tr!(
+            "Deleted {item} ({short_id}) for good; it cannot be restored.",
+            item = item,
+            short_id = short_id
+        ),
         // The command is a placeholder: the catalog check refuses a message that names one
         // argument twice, and the command is not translated anyway.
         Written::Trashed => tr!(
@@ -2405,6 +2412,7 @@ mod tests {
             item: "Mail".into(),
             item_id: "3f1c2a9e-77aa-4c3e-9b0e-1d2c3b4a5f60".into(),
             sync_problem: sync_problem.map(str::to_owned),
+            deleted_for_good: false,
         };
         assert_eq!(
             vault_written(Written::Created("login"), &answer(None), true),
@@ -2430,6 +2438,35 @@ mod tests {
         assert_eq!(
             vault_written(Written::Restored, &answer(None), false),
             "Brought Mail (3f1c2a9e) back from the trash.\n"
+        );
+    }
+
+    #[test]
+    fn a_remove_that_deleted_for_good_does_not_promise_a_restore() {
+        let answer = VaultWritten {
+            item: "Doomed".into(),
+            item_id: "47899195-77aa-4c3e-9b0e-1d2c3b4a5f60".into(),
+            sync_problem: None,
+            deleted_for_good: true,
+        };
+        let text = vault_written(Written::Trashed, &answer, false);
+        assert_eq!(text, "Deleted Doomed (47899195) for good; it cannot be restored.\n");
+        assert!(
+            !text.contains("trash") && !text.contains("vault restore"),
+            "(rm answer, no recycle bin): expected no mention of the trash or a restore | \
+             received: {text}"
+        );
+        // The same answer in Portuguese keeps the name, the id and the finality.
+        let portuguese = rendered_in(Language::BrazilianPortuguese, || {
+            vault_written(Written::Trashed, &answer, false)
+        });
+        assert!(
+            portuguese.contains("Doomed")
+                && portuguese.contains("47899195")
+                && portuguese.contains("de vez")
+                && !portuguese.contains("lixeira"),
+            "(rm answer, no recycle bin, pt-BR): expected the item, its id and a deletion \
+             with no trash | received: {portuguese}"
         );
     }
 
@@ -2628,6 +2665,7 @@ mod tests {
             item: "Mail".into(),
             item_id: "3f1c2a9e-77aa-4c3e-9b0e-1d2c3b4a5f60".into(),
             sync_problem: None,
+            deleted_for_good: false,
         };
         for (what, written, generated) in [
             ("created", Written::Created("login"), true),

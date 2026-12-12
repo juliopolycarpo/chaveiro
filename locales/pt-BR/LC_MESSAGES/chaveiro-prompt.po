@@ -97,6 +97,9 @@ msgstr "Depois de restaurada, esta chave pede menos aprovação ou responde em m
 msgid "This key will ask for less or answer more places than a vault key does by default. Save it only if you are creating this key yourself, now."
 msgstr "Esta chave vai pedir menos aprovação ou responder em mais lugares do que uma chave do cofre por padrão. Salve somente se você mesmo estiver criando esta chave, agora."
 
+msgid "This database has its recycle bin turned off, so the item is deleted for good and cannot be restored."
+msgstr "Este banco de dados está com a lixeira desativada, então o item é apagado de vez e não pode ser restaurado."
+
 msgid "The configuration file was edited, and it makes these keys or settings ask for less or answer more places. Load it only if you edited it yourself, now. Cancel keeps the configuration in force."
 msgstr "O arquivo de configuração foi editado e faz estas chaves ou configurações pedirem menos aprovação ou responderem em mais lugares. Carregue somente se você mesmo o editou, agora. Cancelar mantém a configuração em vigor."
 
@@ -132,6 +135,9 @@ msgstr "Carregar"
 
 msgid "Move to trash"
 msgstr "Mover para a lixeira"
+
+msgid "Delete for good"
+msgstr "Apagar de vez"
 
 msgid "Restore"
 msgstr "Restaurar"
@@ -225,6 +231,12 @@ msgstr "Mover “{item}” para a lixeira?"
 
 msgid "Move an item to the trash?"
 msgstr "Mover um item para a lixeira?"
+
+msgid "Delete “{item}” for good?"
+msgstr "Apagar “{item}” de vez?"
+
+msgid "Delete an item for good?"
+msgstr "Apagar um item de vez?"
 
 msgid "Load a configuration that loosens {key}?"
 msgstr "Carregar uma configuração que afrouxa {key}?"

@@ -201,6 +201,7 @@ fn terminal_ask(request: &prompt::PromptRequest) -> Option<TerminalAsk> {
         prompt::Action::SaveLogin { .. } => TerminalAction::Save,
         prompt::Action::SaveSshKey { .. } => TerminalAction::SaveSshKey,
         prompt::Action::TrashItem => TerminalAction::Trash,
+        prompt::Action::DeleteItem => TerminalAction::Delete,
         prompt::Action::SaveItem { .. } => TerminalAction::SaveItem,
         prompt::Action::RestoreItem => TerminalAction::Restore,
         prompt::Action::RestoreSshKey { .. } => TerminalAction::RestoreSshKey,
@@ -622,6 +623,7 @@ mod tests {
         for (action, expected) in [
             (prompt::Action::SaveLogin { new: true, changes: Vec::new() }, TerminalAction::Save),
             (prompt::Action::TrashItem, TerminalAction::Trash),
+            (prompt::Action::DeleteItem, TerminalAction::Delete),
             (
                 prompt::Action::SaveItem {
                     kind: prompt::ItemKind::Card,

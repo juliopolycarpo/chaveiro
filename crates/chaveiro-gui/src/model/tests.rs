@@ -2343,6 +2343,30 @@ fn only_written_kinds_can_be_changed_and_a_trash_moves_the_selection_to_the_next
 }
 
 #[test]
+fn a_remove_that_deleted_for_good_says_so_and_does_not_point_to_a_restore() {
+    let daemon = fixture_with(|_| {});
+    let (mut model, now) = writing_model(&daemon);
+    model.set_query("git");
+    model.select_visible(1);
+    let removed = selected_name(&model, now);
+    let job = the_job(&model.trash_selected());
+    // The agent's answer for a database with no recycle bin.
+    let answer = VaultWritten {
+        item: removed.clone(),
+        item_id: "3f1c2a9e-77aa-4c3e-9b0e-1d2c3b4a5f60".into(),
+        sync_problem: None,
+        deleted_for_good: true,
+    };
+    model.apply(Event::Finished { job, outcome: Ok(Response::VaultWritten(answer)) }, now);
+    let notice = model.view(now).vault.notice.map(|(_, text)| text);
+    assert_eq!(
+        notice.as_deref(),
+        Some(format!("Deleted {removed} for good; it cannot be restored.").as_str()),
+        "(notice after rm, no recycle bin): expected a permanent delete said as such"
+    );
+}
+
+#[test]
 fn a_save_withdrawn_while_the_dialog_is_up_keeps_the_form_and_ignores_the_late_answer() {
     let daemon = fixture_with(|scenario| scenario.write_answers = vec!["deny".into()]);
     let (mut model, now) = writing_model(&daemon);

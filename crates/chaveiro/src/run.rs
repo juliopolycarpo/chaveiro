@@ -57,7 +57,7 @@ pub enum Failure {
     /// message says how to get one.
     VaultNotReady(String),
     /// The vault's source cannot do what the command asks (log in to a file, write to a
-    /// read-only database); nothing was typed or sent.
+    /// source that takes no writes); nothing was typed or sent.
     NotForThisVault(String),
     /// The key file to import could not be read or decrypted; nothing was sent.
     KeyInput(String),
@@ -1916,8 +1916,9 @@ mod tests {
         );
     }
 
-    /// A KeePass database the daemon opens: read only, with nobody to log in to. Missing or
-    /// unreadable, it is logged out with a reason.
+    /// A KeePass database an agent that does not write to it reports (as an older one does):
+    /// read only, with nobody to log in to. Missing or unreadable, it is logged out with a
+    /// reason.
     fn sample_database(state: VaultState) -> VaultStatus {
         VaultStatus {
             server: "~/work.kdbx".into(),

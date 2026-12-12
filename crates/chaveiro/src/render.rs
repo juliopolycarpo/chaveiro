@@ -1265,7 +1265,8 @@ mod tests {
         );
     }
 
-    /// A KeePass database the daemon opened: read only, with a name for an account.
+    /// A KeePass database an agent that does not write to it opened (as an older one
+    /// reports it): read only, with a name for an account.
     fn sample_database(state: VaultState) -> VaultStatus {
         VaultStatus {
             server: "~/work.kdbx".into(),
@@ -1305,6 +1306,25 @@ mod tests {
              \x20 warning   the database's key is derived with AES-KDF with 60000 rounds, weaker \
              than recommended; raise it in the database's security settings with your KeePass \
              client\n"
+        );
+    }
+
+    #[test]
+    fn a_database_the_agent_writes_to_is_named_without_read_only() {
+        let written = VaultStatus {
+            supports: chaveiro_proto::VaultSupport {
+                login: false,
+                sync: true,
+                write: true,
+                quick_unlock: true,
+            },
+            ..sample_database(VaultState::Unlocked)
+        };
+        let text = vault_status(Style::PLAIN, &written);
+        assert!(
+            text.contains("  source    KeePass database\n") && !text.contains("read only"),
+            "(vault status of a database the agent writes): expected the source without \
+             read only | received:\n{text}"
         );
     }
 

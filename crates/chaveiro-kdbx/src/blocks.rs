@@ -120,9 +120,8 @@ fn unreachable_end<T>() -> Result<T, KdbxError> {
     Err(KdbxError::limit("blocks", u64::from(u32::MAX), "more blocks"))
 }
 
-/// Splits `ciphertext` into HMAC blocks of `block_size` bytes plus the end block. Test
-/// support only.
-#[cfg(any(test, feature = "test-support"))]
+/// Splits `ciphertext` into HMAC blocks of `block_size` bytes plus the end block: the
+/// framing of [`read_hmac_blocks`], each block authenticated under its own index.
 pub(crate) fn write_hmac_blocks(
     ciphertext: &[u8],
     hmac_base: &[u8; 64],

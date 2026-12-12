@@ -48,6 +48,13 @@ impl VaultOffers {
         self.supports.write
     }
 
+    /// The source has a place for payment cards and identities. A KeePass entry has none,
+    /// so a window that offers a card there would only collect the refusal.
+    #[must_use]
+    pub const fn holds_cards_and_identities(self) -> bool {
+        !matches!(self.kind, VaultKind::Keepass)
+    }
+
     /// Quick unlock can be turned on.
     #[must_use]
     pub const fn quick_unlock(self) -> bool {
@@ -173,6 +180,22 @@ mod tests {
 
         let missing = status(VaultKind::Keepass, READ_ONLY, VaultState::LoggedOut);
         assert!(VaultOffers::of(Some(&missing)).unavailable());
+    }
+
+    #[test]
+    fn a_database_has_no_place_for_cards_and_identities_and_an_account_has() {
+        let writable = VaultSupport { write: true, ..READ_ONLY };
+        let database = status(VaultKind::Keepass, writable, VaultState::Unlocked);
+        let account = status(VaultKind::Bitwarden, VaultSupport::default(), VaultState::Unlocked);
+        assert!(
+            !VaultOffers::of(Some(&database)).holds_cards_and_identities(),
+            "(database): expected no place for cards and identities"
+        );
+        assert!(
+            VaultOffers::of(Some(&account)).holds_cards_and_identities()
+                && VaultOffers::of(None).holds_cards_and_identities(),
+            "(account, and no vault): expected a place for cards and identities"
+        );
     }
 
     #[test]

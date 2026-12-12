@@ -13,6 +13,8 @@
 //!   LaunchAgent on macOS and the per-user `Run` key on Windows; [`autostart::systemd`] installs other user
 //!   services the same way.
 //! - [`config_file`]: the configuration file, replaced in one step when the agent edits it.
+//! - [`safe_replace`]: replacing a file whole (the configuration, a password database) so a
+//!   failure at any step leaves the old one.
 //! - [`console`]: giving a Windows program without a console the one that started it, to
 //!   print `--help` and `--check` in.
 //! - [`credentials`]: the few named secrets kept across restarts, in Credential Manager on
@@ -50,6 +52,7 @@ pub mod memory;
 pub mod paths;
 pub mod process;
 pub mod process_tracing;
+pub mod safe_replace;
 pub mod screen;
 pub mod system_log;
 pub mod terminal;

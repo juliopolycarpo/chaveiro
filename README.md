@@ -9,8 +9,9 @@ CI but not packaged yet.
 
 **Status:** early development. The SSH agent works end to end with key files, the SSH keys
 of a server vault and those of a KeePass database; the password manager window reads both
-kinds of vault and edits logins, notes, cards and identities on a server one. Do not trust it
-with keys you cannot replace.
+kinds of vault and edits logins, notes, cards and identities on a server one, and logins,
+notes and SSH keys in a KeePass database. Do not trust it with keys you cannot replace, or
+with the only copy of a database.
 
 ## Why
 
@@ -86,7 +87,7 @@ server = "https://vault.example.com"
 chaveiro vault login you@example.com   # the password goes in the dialog
 ```
 
-Or name a KeePass database, which the agent reads and never writes
+Or name a KeePass database, which the agent reads and, for a KDBX 4 file, writes to
 ([configuration](docs/configuration.md#a-keepass-database)):
 
 ```toml
@@ -147,7 +148,7 @@ The pictures show the sample data in `crates/chaveiro-gui/fixtures` and
 | Lock on screen lock, suspend, logout | logind | yes |
 | Start at login | systemd | yes |
 | SSH keys of a vault: login, offline unlock, sync, idle lock | yes | yes |
-| A KeePass database (KDBX 4 and 3.1) as the vault, read only: SSH keys of KeePassXC and KeeAgent entries, items, TOTP | yes | yes |
+| A KeePass database as the vault (KDBX 4 and 3.1 read, KDBX 4 written): SSH keys of KeePassXC and KeeAgent entries, items, TOTP; add, edit, trash and restore logins and notes, create and import SSH keys | yes | yes |
 | SSH user certificates: next to a key file or in a vault field, checked for validity, renewed without a reload | yes | yes |
 | Items of a vault on the command line: list, one field at a time | yes | yes |
 | WSL relay: `ssh` inside WSL 2 through the Windows agent | n/a | yes |

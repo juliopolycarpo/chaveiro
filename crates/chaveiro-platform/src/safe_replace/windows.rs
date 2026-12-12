@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-//! Putting the rewritten configuration in place on Windows.
+//! Putting a replacement file in place on Windows.
 
 #![allow(unsafe_code)]
 
@@ -8,35 +8,67 @@ use std::os::windows::ffi::OsStrExt;
 use std::path::Path;
 use std::{fs, io, ptr};
 
-use windows_sys::Win32::Storage::FileSystem::ReplaceFileW;
+use windows_sys::Win32::Storage::FileSystem::{
+    MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW, ReplaceFileW,
+};
 
+use super::backup_beside;
 use crate::win32::last_error;
 
 /// Moves `from` to `to`, keeping the identity of a file already at `to`.
 ///
 /// A plain rename would leave the new file with the access list it was born with, the
-/// one its directory hands down, and drop a list the user set on the configuration
-/// itself. `ReplaceFileW` gives the new contents the old file's access list, attributes
-/// and creation time. It fails without touching the old file when it cannot do that.
-pub(super) fn rename_into_place(from: &Path, to: &Path) -> io::Result<()> {
+/// one its directory hands down, and drop a list the user set on the file itself.
+/// `ReplaceFileW` gives the new contents the old file's access list, attributes and
+/// creation time.
+///
+/// The old file is moved to [`backup_beside`]`(from)` while the new one takes its place, and
+/// the backup is deleted once that worked. Without a backup name a failure half way
+/// (`ERROR_UNABLE_TO_MOVE_REPLACEMENT`, 1176, say) leaves the old file deleted and the
+/// replacement under its temporary name; with one, the old file always survives under a
+/// name the caller knows, which is how `replace_file` puts things right after such a
+/// failure.
+pub(crate) fn rename_into_place(from: &Path, to: &Path) -> io::Result<()> {
     if !to.try_exists()? {
         return fs::rename(from, to);
     }
     let replaced = wide_path(to);
     let replacement = wide_path(from);
-    // SAFETY: both paths are NUL-terminated and outlive the call; no backup file is
-    // asked for, and the two reserved pointers must be null.
+    let backup_path = backup_beside(from);
+    let backup = wide_path(&backup_path);
+    // SAFETY: the paths are NUL-terminated and outlive the call; the two reserved pointers
+    // must be null.
     let replaced_it = unsafe {
         ReplaceFileW(
             replaced.as_ptr(),
             replacement.as_ptr(),
-            ptr::null(),
+            backup.as_ptr(),
             0,
             ptr::null(),
             ptr::null(),
         )
     };
-    if replaced_it == 0 { Err(last_error("ReplaceFileW")) } else { Ok(()) }
+    if replaced_it == 0 {
+        return Err(last_error("ReplaceFileW"));
+    }
+    // The old file has served; a backup that stays (a scanner holds it) is only clutter.
+    let _ = fs::remove_file(&backup_path);
+    Ok(())
+}
+
+/// Moves `from` to `to`, replacing what is there, and returns once the move is on disk.
+pub(crate) fn move_replacing(from: &Path, to: &Path) -> io::Result<()> {
+    let source = wide_path(from);
+    let destination = wide_path(to);
+    // SAFETY: both paths are NUL-terminated and outlive the call.
+    let moved = unsafe {
+        MoveFileExW(
+            source.as_ptr(),
+            destination.as_ptr(),
+            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+        )
+    };
+    if moved == 0 { Err(last_error("MoveFileExW")) } else { Ok(()) }
 }
 
 /// `path` as the NUL-terminated UTF-16 the system takes.
@@ -54,8 +86,9 @@ mod tests {
     };
     use windows_sys::Win32::Security::{DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR};
 
-    use super::super::ConfigFile;
+    use super::super::{SystemSteps, replace_file};
     use super::*;
+    use crate::config_file::ConfigFile;
     use crate::credentials::file::tests::ScratchDirectory;
     use crate::win32::{CurrentUser, LocalAllocation, from_wide_nul};
 
@@ -143,6 +176,63 @@ mod tests {
             restricted,
             "(access list after replace): expected the old file's own list"
         );
+    }
+
+    #[test]
+    fn a_replaced_file_keeps_the_access_list_it_had_before() {
+        let scratch = ScratchDirectory::new("replace-access-list");
+        fs::create_dir_all(scratch.path()).unwrap();
+        let path = scratch.path().join("vault.kdbx");
+        fs::write(&path, b"old").unwrap();
+        restrict_to_current_user(&path);
+        let restricted = access_list_of(&path);
+
+        replace_file(&path, b"new", &SystemSteps::new(), &mut |_| Ok(())).unwrap();
+
+        assert_eq!(fs::read(&path).unwrap(), b"new");
+        assert_eq!(
+            access_list_of(&path),
+            restricted,
+            "(access list after replace_file): expected the old file's own list"
+        );
+    }
+
+    #[test]
+    fn a_replacement_leaves_no_backup_of_the_old_file_behind() {
+        let scratch = ScratchDirectory::new("replace-no-backup");
+        fs::create_dir_all(scratch.path()).unwrap();
+        let from = scratch.path().join("new.tmp");
+        let to = scratch.path().join("vault.kdbx");
+        fs::write(&from, b"new").unwrap();
+        fs::write(&to, b"old").unwrap();
+
+        rename_into_place(&from, &to).unwrap();
+
+        assert_eq!(fs::read(&to).unwrap(), b"new");
+        let names: Vec<_> = fs::read_dir(scratch.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            names,
+            ["vault.kdbx"],
+            "(files after the replacement): expected only the target"
+        );
+    }
+
+    #[test]
+    fn a_move_replaces_a_file_already_at_the_destination() {
+        let scratch = ScratchDirectory::new("replace-move-over");
+        fs::create_dir_all(scratch.path()).unwrap();
+        let from = scratch.path().join("new.tmp");
+        let to = scratch.path().join("vault.kdbx");
+        fs::write(&from, b"new").unwrap();
+        fs::write(&to, b"old").unwrap();
+
+        move_replacing(&from, &to).unwrap();
+
+        assert_eq!(fs::read(&to).unwrap(), b"new");
+        assert!(!from.exists(), "(source after the move): expected it gone");
     }
 
     #[test]

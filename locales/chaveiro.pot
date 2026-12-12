@@ -168,7 +168,7 @@ msgid "The agent asks in its dialog. With no graphical session it asks in this t
 msgstr ""
 
 #: crates/chaveiro/src/cli.rs
-msgid "A KeePass database is read only and has no account: vault login, logout, sync, add,\nedit, rm, restore, ssh new and ssh import need an account on a server. The agent reads\nthe file again by itself when it changes."
+msgid "A KeePass database has no account to log in to, so vault login and logout do not\napply. vault add, edit, rm, restore, ssh new and ssh import write to the file. The\nagent reads it again by itself when it changes, and a save that meets another\nprogram's save keeps both or says why it cannot."
 msgstr ""
 
 #: crates/chaveiro/src/cli.rs

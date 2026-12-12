@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-//! A vault whose source is only read, as a KeePass database is: the window offers no login,
-//! sync, write or quick unlock for it, and the model does nothing when asked for one.
+//! A vault whose source is only read, as a KeePass database is for an agent that does not
+//! write to it: the window offers no login, sync, write or quick unlock for it, and the model
+//! does nothing when asked for one. A database the agent does write to offers writes and
+//! still no login.
 
 use chaveiro_proto::{VaultKind, VaultSupport, VaultWarning};
 
@@ -20,8 +22,69 @@ fn database_model(name: &str) -> (AppModel, SharedFakeClipboard, Instant) {
 }
 
 #[test]
-fn an_unlocked_database_offers_no_write_sync_login_or_quick_unlock() {
+fn an_unlocked_database_the_agent_writes_offers_writes_and_still_no_login_or_sync() {
     let (mut model, _, now) = database_model("keepass");
+    let view = model.view(now);
+    assert_eq!(view.vault.screen, VaultScreen::Unlocked);
+    assert_eq!(
+        (
+            view.vault.writes.offered,
+            view.vault.writes.can_create,
+            view.vault.trash_offered,
+            view.keys.create_offered,
+            view.vault.sync_offered,
+        ),
+        (true, true, true, true, false),
+        "(unlocked database the agent writes): expected the New menu, trash and new key offered \
+         and no sync | received: {:?}",
+        view.vault.writes
+    );
+    select_named(&mut model, "intranet");
+    let view = model.view(now);
+    assert!(
+        view.vault.writes.blocked.is_empty(),
+        "(login of a database the agent writes): expected no reason line | received: {:?}",
+        view.vault.writes.blocked
+    );
+    assert_eq!(
+        view.vault.writes.can_create_kinds,
+        ItemKind::ALL.map(|kind| kind == ItemKind::Note),
+        "(unlocked database the agent writes): expected a note offered, and no card or identity"
+    );
+    // A login has no place on a file.
+    assert!(model.login("").is_empty(), "(database): expected no login to start");
+    assert!(model.sync().is_empty(), "(database): expected no sync to start");
+    model.open_new_login();
+    assert!(
+        model.view(now).vault.editor.is_some(),
+        "(database the agent writes): expected the New login form to open"
+    );
+}
+
+/// An SSH key entry of a database is not rewritten, and the window says where to change it:
+/// the agent's reason, not the words that send an account's user to the web vault.
+#[test]
+fn an_ssh_key_entry_of_a_database_is_blocked_with_the_agents_reason_and_no_web_vault() {
+    let (mut model, _, now) = database_model("keepass");
+    select_named(&mut model, "deploy");
+    let view = model.view(now);
+    assert!(
+        view.vault.writes.blocked.contains("change it with your KeePass client")
+            && !view.vault.writes.blocked.contains("web vault"),
+        "(SSH key entry of a database): expected the agent's reason, without the web vault | \
+         received: {:?}",
+        view.vault.writes.blocked
+    );
+    assert!(
+        !view.vault.writes.can_edit,
+        "(SSH key entry of a database): expected Edit unusable | received: {:?}",
+        view.vault.writes
+    );
+}
+
+#[test]
+fn an_unlocked_database_an_older_agent_reads_offers_no_write_sync_login_or_quick_unlock() {
+    let (mut model, _, now) = database_model("keepass-read-only");
     let view = model.view(now);
     assert_eq!(view.vault.screen, VaultScreen::Unlocked);
     assert_eq!(

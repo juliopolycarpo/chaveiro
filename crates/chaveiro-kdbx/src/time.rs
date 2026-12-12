@@ -67,10 +67,10 @@ fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
     era * 146_097 + day_of_era - 719_468
 }
 
-/// The KDBX 4 spelling of `unix` seconds. Tests only.
-#[cfg(test)]
+/// The KDBX 4 spelling of `unix` seconds.
 pub(crate) fn format_binary(unix: i64) -> String {
-    base64::engine::general_purpose::STANDARD.encode((unix + EPOCH_OFFSET_SECONDS).to_le_bytes())
+    base64::engine::general_purpose::STANDARD
+        .encode(unix.saturating_add(EPOCH_OFFSET_SECONDS).to_le_bytes())
 }
 
 #[cfg(test)]

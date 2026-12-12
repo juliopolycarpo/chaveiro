@@ -153,9 +153,31 @@ mod tests {
         }
     }
 
-    /// What a KeePass database the daemon opens says: read only, nobody to log in to.
+    /// What an agent that only reads a KeePass database says of it, as an older one did:
+    /// nobody to log in to, nothing to write.
     const READ_ONLY: VaultSupport =
         VaultSupport { login: false, sync: false, write: false, quick_unlock: false };
+
+    /// What an agent says of a KeePass database it writes to: nobody to log in to, a file to
+    /// read again, the entries changed in place.
+    const WRITTEN_FILE: VaultSupport =
+        VaultSupport { login: false, sync: true, write: true, quick_unlock: true };
+
+    #[test]
+    fn a_database_the_agent_writes_to_is_not_called_read_only_and_refuses_only_a_login() {
+        let status = vault(VaultKind::Keepass, WRITTEN_FILE, VaultState::Unlocked);
+        let offers = VaultOffers::of(&status);
+        assert!(offers.write() && offers.sync() && !offers.login());
+        assert_eq!(
+            offers.write_refusal(),
+            None,
+            "(database the agent writes): expected no refusal"
+        );
+        assert_eq!(offers.source_words().as_deref(), Some("KeePass database"));
+        with_language(Language::BrazilianPortuguese, || {
+            assert_eq!(offers.source_words().as_deref(), Some("banco de dados KeePass"));
+        });
+    }
 
     #[test]
     fn a_server_account_offers_everything_and_refuses_nothing() {

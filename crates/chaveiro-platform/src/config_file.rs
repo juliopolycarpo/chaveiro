@@ -12,13 +12,11 @@
 //! new contents take over the old file's access list, so a list set on the file itself
 //! outlives the edit.
 
-#[cfg(windows)]
-mod windows;
-
-use std::fs::{self, File, OpenOptions};
-use std::io::{self, Write};
+use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+
+use crate::safe_replace::{SystemSteps, rename_into_place, replace_file};
 
 /// The configuration file at one path.
 #[derive(Debug)]
@@ -122,72 +120,14 @@ impl ConfigFile {
     /// file another user owns; or a write, flush or rename failed. In every case the old
     /// file is left as it was, and no temporary file stays behind.
     pub fn replace(&self, text: &str) -> io::Result<()> {
-        static TEMPORARY_COUNTER: AtomicU64 = AtomicU64::new(0);
-        let existing = self.target()?;
-        let target = existing.clone().unwrap_or_else(|| self.path.clone());
-        let directory = target.parent().filter(|parent| !parent.as_os_str().is_empty());
-        if let Some(directory) = directory {
+        let target = self.target()?.unwrap_or_else(|| self.path.clone());
+        if let Some(directory) = target.parent().filter(|parent| !parent.as_os_str().is_empty()) {
             fs::create_dir_all(directory)?;
         }
-        let name = target
-            .file_name()
-            .map_or_else(|| "config".to_owned(), |name| name.to_string_lossy().into_owned());
-        // A leading dot hides it; pid and counter keep concurrent writers apart.
-        let temporary = target.with_file_name(format!(
-            ".{name}.{}.{}.tmp",
-            std::process::id(),
-            TEMPORARY_COUNTER.fetch_add(1, Ordering::Relaxed)
-        ));
-        let permissions =
-            existing.as_ref().map(fs::metadata).transpose()?.map(|metadata| metadata.permissions());
-        let written = write_new_file(&temporary, text.as_bytes(), permissions)
-            .and_then(|()| (self.rename)(&temporary, &target));
-        if let Err(error) = written {
-            let _ = fs::remove_file(&temporary);
-            return Err(error);
-        }
-        // The rename is visible to every reader already; the flush only makes it durable,
-        // so its failure is not the edit's.
-        if let Some(directory) = directory {
-            let _ = sync_directory(directory);
-        }
-        Ok(())
+        replace_file(&target, text.as_bytes(), &SystemSteps::with_rename(self.rename), &mut |_| {
+            Ok(())
+        })
     }
-}
-
-/// Creates `path`, which must not exist, with `permissions` (private to the user when
-/// `None`), writes `contents` and flushes them to disk.
-fn write_new_file(
-    path: &Path,
-    contents: &[u8],
-    permissions: Option<fs::Permissions>,
-) -> io::Result<()> {
-    let mut options = OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
-    }
-    let mut file = options.open(path)?;
-    if let Some(permissions) = permissions {
-        file.set_permissions(permissions)?;
-    }
-    file.write_all(contents)?;
-    file.sync_all()
-}
-
-#[cfg(not(windows))]
-fn rename_into_place(from: &Path, to: &Path) -> io::Result<()> {
-    fs::rename(from, to)
-}
-
-#[cfg(windows)]
-use windows::rename_into_place;
-
-/// Makes a rename inside `directory` durable. Windows has no directory handle to flush.
-fn sync_directory(directory: &Path) -> io::Result<()> {
-    if cfg!(unix) { File::open(directory)?.sync_all() } else { Ok(()) }
 }
 
 #[cfg(test)]

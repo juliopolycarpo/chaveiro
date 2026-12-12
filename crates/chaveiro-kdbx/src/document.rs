@@ -471,7 +471,10 @@ fn parse_uuid(text: &str) -> Result<Uuid, KdbxError> {
 }
 
 /// Decodes base64, ignoring whitespace, into a wiped-on-drop buffer.
-fn decode_base64(what: &'static str, text: &str) -> Result<Zeroizing<Vec<u8>>, KdbxError> {
+pub(crate) fn decode_base64(
+    what: &'static str,
+    text: &str,
+) -> Result<Zeroizing<Vec<u8>>, KdbxError> {
     let compact;
     let input: &[u8] = if text.bytes().any(|byte| byte.is_ascii_whitespace()) {
         compact = Zeroizing::new(

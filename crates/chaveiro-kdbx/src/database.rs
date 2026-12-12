@@ -28,7 +28,76 @@ struct InnerHeader<'a> {
     stream_id: u32,
     stream_key: Zeroizing<Vec<u8>>,
     binaries: Vec<SecretBytes>,
+    /// The flags byte of each binary, in the order of `binaries`.
+    binary_flags: Vec<u8>,
     document: &'a [u8],
+}
+
+/// A file decrypted and decompressed, before the XML is read: what both the reader and the
+/// editor start from.
+pub(crate) struct Decrypted {
+    payload: Zeroizing<Vec<u8>>,
+    /// Where the XML document starts in `payload`; after the inner header for KDBX 4.
+    document_offset: usize,
+    pub(crate) stream_id: u32,
+    pub(crate) stream_key: Zeroizing<Vec<u8>>,
+    pub(crate) binaries: Vec<SecretBytes>,
+    pub(crate) binary_flags: Vec<u8>,
+}
+
+impl Decrypted {
+    /// The XML document.
+    pub(crate) fn xml(&self) -> Result<&str, KdbxError> {
+        let document = self.payload.get(self.document_offset..).unwrap_or_default();
+        std::str::from_utf8(document)
+            .map_err(|_| KdbxError::corrupt("XML document", "UTF-8 text", "other bytes"))
+    }
+}
+
+/// Verifies `bytes` against `header` and `key` and decrypts them, under `limits`.
+pub(crate) fn decrypt_file(
+    bytes: &[u8],
+    header: &Header,
+    key: &TransformedKey,
+    limits: &ParseLimits,
+) -> Result<Decrypted, KdbxError> {
+    let limits = limits.clamped();
+    if bytes.len() > limits.max_file_bytes {
+        return Err(KdbxError::limit(
+            "file bytes",
+            limits.max_file_bytes as u64,
+            bytes.len().to_string(),
+        ));
+    }
+    let body = bytes.strip_prefix(header.raw()).ok_or_else(|| {
+        KdbxError::corrupt("header", "the header parsed from these bytes", "different bytes")
+    })?;
+    let keys = DerivedKeys::new(&header.master_seed, key);
+    let payload = if header.is_v4() {
+        decrypt_v4(body, header, &keys, &limits)?
+    } else {
+        decrypt_v3(body, header, &keys, &limits)?
+    };
+    if header.is_v4() {
+        let inner = read_inner_header(&payload, &limits)?;
+        let document_offset = payload.len() - inner.document.len();
+        let (stream_id, stream_key, binaries, binary_flags) =
+            (inner.stream_id, inner.stream_key, inner.binaries, inner.binary_flags);
+        Ok(Decrypted { payload, document_offset, stream_id, stream_key, binaries, binary_flags })
+    } else {
+        let legacy = header
+            .legacy
+            .as_ref()
+            .ok_or_else(|| KdbxError::corrupt("header", "KDBX 3 fields", "none"))?;
+        Ok(Decrypted {
+            payload,
+            document_offset: 0,
+            stream_id: legacy.inner_stream_id,
+            stream_key: legacy.protected_stream_key.clone(),
+            binaries: Vec::new(),
+            binary_flags: Vec::new(),
+        })
+    }
 }
 
 impl Database {
@@ -62,41 +131,14 @@ impl Database {
         limits: &ParseLimits,
     ) -> Result<Self, KdbxError> {
         let limits = limits.clamped();
-        if bytes.len() > limits.max_file_bytes {
-            return Err(KdbxError::limit(
-                "file bytes",
-                limits.max_file_bytes as u64,
-                bytes.len().to_string(),
-            ));
-        }
-        let body = bytes.strip_prefix(header.raw()).ok_or_else(|| {
-            KdbxError::corrupt("header", "the header parsed from these bytes", "different bytes")
-        })?;
-        let keys = DerivedKeys::new(&header.master_seed, key);
-        let payload = if header.is_v4() {
-            decrypt_v4(body, header, &keys, &limits)?
-        } else {
-            decrypt_v3(body, header, &keys, &limits)?
-        };
-
-        let (document, stream_id, stream_key, binaries) = if header.is_v4() {
-            let inner = read_inner_header(&payload, &limits)?;
-            (inner.document, inner.stream_id, inner.stream_key, inner.binaries)
-        } else {
-            let legacy = header
-                .legacy
-                .as_ref()
-                .ok_or_else(|| KdbxError::corrupt("header", "KDBX 3 fields", "none"))?;
-            (
-                payload.as_slice(),
-                legacy.inner_stream_id,
-                legacy.protected_stream_key.clone(),
-                Vec::new(),
-            )
-        };
-        let xml = std::str::from_utf8(document)
-            .map_err(|_| KdbxError::corrupt("XML document", "UTF-8 text", "other bytes"))?;
-        let mut stream = InnerStream::new(InnerStreamKind::from_id(stream_id)?, &stream_key)?;
+        let mut decrypted = decrypt_file(bytes, header, key, &limits)?;
+        // The pool moves into the parser; the XML is read in place.
+        let binaries = std::mem::take(&mut decrypted.binaries);
+        let xml = decrypted.xml()?;
+        let mut stream = InnerStream::new(
+            InnerStreamKind::from_id(decrypted.stream_id)?,
+            &decrypted.stream_key,
+        )?;
         let parsed = parse_document(xml, &mut stream, binaries, &limits)?;
         // KDBX 4 authenticates the header with its HMAC; only KDBX 3 repeats its hash in the
         // XML, and KeePass checks it only when the element is there.
@@ -194,6 +236,7 @@ fn read_inner_header<'a>(
     let mut stream_id = None;
     let mut stream_key = None;
     let mut binaries = Vec::new();
+    let mut binary_flags = Vec::new();
     loop {
         let id = cursor.u8("inner header field id")?;
         let length =
@@ -214,7 +257,7 @@ fn read_inner_header<'a>(
             INNER_BINARY => {
                 // The first byte holds flags (bit 0: protect in memory); the content follows
                 // unencrypted, since the whole payload is already.
-                let (_flags, content) = data.split_first().ok_or_else(|| {
+                let (flags, content) = data.split_first().ok_or_else(|| {
                     KdbxError::corrupt("inner header binary", "a flags byte and content", "0 bytes")
                 })?;
                 if binaries.len() >= limits.max_binaries {
@@ -225,6 +268,7 @@ fn read_inner_header<'a>(
                     ));
                 }
                 binaries.push(SecretBytes::new(Zeroizing::new(content.to_vec())));
+                binary_flags.push(*flags);
             }
             _ => {}
         }
@@ -236,7 +280,7 @@ fn read_inner_header<'a>(
             "one of them missing",
         ));
     };
-    Ok(InnerHeader { stream_id, stream_key, binaries, document: cursor.rest() })
+    Ok(InnerHeader { stream_id, stream_key, binaries, binary_flags, document: cursor.rest() })
 }
 
 /// Marks the recycle bin and what lies under it, then builds the public database.

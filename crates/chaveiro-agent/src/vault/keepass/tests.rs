@@ -208,8 +208,16 @@ fn a_database_keepassxc_wrote_unlocks_and_lists_its_entries() {
         "(custom fields): expected the protected one hidden and the other shown | received: \
          {fields:?}"
     );
-    assert!(login.edit_refusal.as_deref().is_some_and(|why| why.contains("only reads")));
-    assert!(login.trash_refusal.is_some() && login.restore_refusal.is_some());
+    assert_eq!(
+        (&login.edit_refusal, &login.trash_refusal),
+        (&None, &None),
+        "(refusals of a login outside the recycle bin): expected none"
+    );
+    assert!(
+        login.restore_refusal.as_deref().is_some_and(|why| why.contains("in the recycle bin")),
+        "(restore of a login outside the bin): received {:?}",
+        login.restore_refusal
+    );
     assert_eq!(item_named(&items, "Build server").folder.as_deref(), Some("Work/Servers"));
     assert_eq!(item_named(&items, "Deploy key").item_type, ItemType::SshKey);
 
@@ -781,6 +789,8 @@ fn a_database_is_described_by_its_header_alone() {
     assert!(missing.unwrap_err().starts_with("(database /no/such/file.kdbx): expected a file"));
 }
 
+mod write;
+
 mod quick_unlock {
     use std::sync::{Arc, Mutex};
 
@@ -906,6 +916,35 @@ mod quick_unlock {
         quick.quick_unlock(&mut restarted, &LIMITS).unwrap();
         assert_eq!(restarted.ssh_keys().len(), 2);
         assert_eq!(*quick.forgotten.lock().unwrap(), [] as [String; 0]);
+    }
+
+    #[test]
+    fn the_system_credential_still_unlocks_the_database_after_chaveiro_saved_it() {
+        let quick = QuickScratch::new("quick-after-save");
+        let mut account = quick.account();
+        quick.enable(&mut account, FIXTURE_PASSWORD).unwrap();
+        quick.quick_unlock(&mut account, &LIMITS).unwrap();
+
+        // A save draws new seeds; what quick unlock sealed is the composite key, which they
+        // do not touch.
+        let before = fs::read(quick.scratch.database()).unwrap();
+        write::run_ok(
+            &mut account,
+            crate::vault::VaultWrite::CreateLogin(&write::a_login("added after enrolling")),
+        );
+        assert_ne!(fs::read(quick.scratch.database()).unwrap(), before);
+        account.lock();
+
+        let mut restarted = quick.account();
+        quick.quick_unlock(&mut restarted, &LIMITS).unwrap();
+        let items = restarted.items().unwrap();
+        assert_eq!(items.len(), 6, "(entries after a save and a quick unlock)");
+        assert!(items.iter().any(|item| item.name == "added after enrolling"));
+        assert!(quick.enrolled(&restarted));
+        assert_eq!(*quick.forgotten.lock().unwrap(), [] as [String; 0]);
+        // And the password still opens it, which the envelope's own proof of it relies on.
+        restarted.lock();
+        restarted.unlock(FIXTURE_PASSWORD).unwrap();
     }
 
     #[test]

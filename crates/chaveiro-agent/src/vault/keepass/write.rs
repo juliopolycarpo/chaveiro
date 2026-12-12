@@ -1,0 +1,436 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+//! Changes to the entries of a KeePass database, and how they reach the file.
+//!
+//! A write is one [`Change`] of the editor, made field by field (see `mapping`). It is
+//! planned under the account, which checks it applies to the entries held in memory, and
+//! sent without the account, because saving derives the key again and that takes as long as
+//! an unlock.
+//!
+//! What the send half does, in order, and what each step protects:
+//!
+//! 1. Reads the file as it is and hashes it. If the bytes are the ones the account read, the
+//!    change is applied to what the account holds. If they are not, another program saved
+//!    meanwhile: the file is opened with the same key and the change is replayed on *it*,
+//!    which keeps what the other program did. A change that touches what the other program
+//!    also changed is refused, with nothing written ([`Editor::apply_over`] has the rule).
+//! 2. Saves under new seeds, writes the result beside the database and flushes it.
+//! 3. Opens that copy again with the reader and checks it holds the entries it should.
+//! 4. Looks at the database file once more: if its size, time or identity moved since step 1
+//!    the write is refused, so a program that saved during the derivation is not overwritten
+//!    unseen.
+//! 5. Puts the copy in place by a rename that keeps the file's permissions and, on Windows,
+//!    its access list. Any failure before this leaves the database as it was.
+//!
+//! One gap stays: a program that saves between step 4 and the rename is overwritten. There is
+//! no lock to close it, because KeePass clients do not take one. The window is the time of a
+//! rename; the account reads the file back afterwards and says when it is not the one it
+//! wrote.
+
+use std::io;
+use std::path::Path;
+use std::sync::Arc;
+
+use chaveiro_core::vault_item::ItemType;
+use chaveiro_kdbx::{
+    Applied, Change, CompositeKey, Context, EditError, Editor, Header, KdbxError, ParseLimits, Uuid,
+};
+use chaveiro_platform::file_identity::FileStamp;
+use chaveiro_platform::safe_replace::{
+    ReplaceSteps, files_left_behind, replace_file, resolve_link,
+};
+use sha2::{Digest, Sha256};
+
+use super::entries::ReadEntries;
+use super::mapping::{
+    id_of_uuid, login_edit, login_of, new_login, new_note, new_ssh_key, note_edit, note_of,
+    uuid_of_id,
+};
+use super::{
+    FileRead, KeePassAccount, KeePassLocation, OpenedFile, accepted_cost, in_database,
+    open_transformed, read_database_file, read_only_reason, stamp_of, transform_limits, unix_now,
+};
+use crate::vault::{
+    EditableItem, SentWrite, SyncError, VaultError, VaultWrite, VaultWriting, WriteDone,
+    WriteError, WriteSend,
+};
+
+impl VaultWriting for KeePassAccount {
+    fn editable_item(&self, item_id: &str) -> Result<EditableItem, VaultError> {
+        let Some(unlocked) = &self.unlocked else {
+            return Err(VaultError::Unavailable(
+                "(vault item): expected an unlocked vault | received: locked".to_owned(),
+            ));
+        };
+        let (item_type, entry) = unlocked.entries.typed_entry(item_id)?;
+        match item_type {
+            ItemType::Login => Ok(EditableItem::Login(login_of(entry))),
+            ItemType::SecureNote => Ok(EditableItem::Note(note_of(entry))),
+            other => Err(VaultError::Unavailable(format!(
+                "(vault item {item_id}): expected a login or a secure note | received: {other:?}"
+            ))),
+        }
+    }
+
+    fn start_write(&mut self, write: VaultWrite<'_>) -> Result<WriteSend, WriteError> {
+        let Some(unlocked) = &self.unlocked else {
+            return Err(WriteError::NotUnlocked(
+                "(vault write): expected an unlocked vault | received: locked".to_owned(),
+            ));
+        };
+        // The file may have been made read-only since the controls were offered.
+        if let Some(reason) = read_only_reason(&self.location.database) {
+            return Err(WriteError::Refused(reason));
+        }
+        let base =
+            unlocked.editor.as_ref().map_err(|reason| WriteError::Refused(reason.clone()))?;
+        let (change, item_id) = plan(&unlocked.entries, write)?;
+        let context = Context { now: unix_seconds(), spare_uuid: random_uuid()? };
+        // Applied here as well as in the send half, so a change the entries do not take is
+        // refused now, before anything is derived.
+        let mut updated = base.clone();
+        let applied = updated.apply(&change, &context).map_err(edit_failure)?;
+        let job = SaveJob {
+            generation: self.generation,
+            location: self.location.clone(),
+            key: CompositeKey::from_digest(*unlocked.key.expose_digest()),
+            base: base.clone(),
+            updated: (applied == Applied::Changed).then_some(updated),
+            change,
+            context,
+            read: unlocked.file,
+            steps: Arc::clone(&self.replace_steps),
+            item_id,
+        };
+        Ok(Box::new(move || SentWrite::new(job.send())))
+    }
+
+    fn finish_write(&mut self, sent: SentWrite) -> Result<WriteDone, WriteError> {
+        let Some(SentSave { generation, item_id, landed }) = sent.into_inner::<SentSave>() else {
+            return Err(WriteError::Unavailable(
+                "(write result): expected what this database's own write sent | received: \
+                 something else"
+                    .to_owned(),
+            ));
+        };
+        let Landed { opened, notice } = landed?;
+        let synced = match (opened, notice) {
+            (_, Some(notice)) => Err(SyncError::Unavailable(notice)),
+            // Nothing was written, and the file is what the account holds.
+            (None, None) => Ok(Vec::new()),
+            (Some(opened), None) => match &self.unlocked {
+                Some(unlocked) if generation == self.generation => {
+                    let key = CompositeKey::from_digest(*unlocked.key.expose_digest());
+                    Ok(self.take(opened, key))
+                }
+                _ => Err(SyncError::Superseded(
+                    "(database write): expected the vault as it was when the write started | \
+                     received: locked or unlocked again since; the file holds the write"
+                        .to_owned(),
+                )),
+            },
+        };
+        Ok(WriteDone { item_id, synced })
+    }
+}
+
+/// What the account sends to the thread that saves.
+struct SaveJob {
+    generation: u64,
+    location: KeePassLocation,
+    key: CompositeKey,
+    /// The database as the account read it: what the change was made against.
+    base: Editor,
+    /// `base` with the change applied, when it changed anything.
+    updated: Option<Editor>,
+    change: Change,
+    context: Context,
+    /// What the file was when the account read it.
+    read: FileRead,
+    steps: Arc<dyn ReplaceSteps + Send + Sync>,
+    item_id: String,
+}
+
+/// What the send half brings back for [`VaultWriting::finish_write`].
+struct SentSave {
+    generation: u64,
+    item_id: String,
+    landed: Result<Landed, WriteError>,
+}
+
+/// How a write that did not fail ended.
+struct Landed {
+    /// The file as it is now, when it is not what the account holds: the one written, or a
+    /// newer one the change had nothing to add to.
+    opened: Option<OpenedFile>,
+    /// What the account says the write did not settle, when it did not.
+    notice: Option<String>,
+}
+
+impl SaveJob {
+    fn send(self) -> SentSave {
+        let landed = self.save();
+        SentSave { generation: self.generation, item_id: self.item_id, landed }
+    }
+
+    fn save(&self) -> Result<Landed, WriteError> {
+        let database = &self.location.database;
+        let unavailable = |reason: String| WriteError::Unavailable(reason);
+        let path = resolve_link(database)
+            .map_err(|error| {
+                unavailable(format!(
+                    "(database {}): expected a file that can be written | received: {error}; \
+                     nothing was written",
+                    database.display()
+                ))
+            })?
+            .ok_or_else(|| {
+                unavailable(format!(
+                    "(database {}): expected the file that was read | received: no file; \
+                     nothing was written",
+                    database.display()
+                ))
+            })?;
+        let (bytes, stamp) = read_database_file(&path)
+            .map_err(|reason| unavailable(format!("{reason}; nothing was written")))?;
+        let unchanged = <[u8; 32]>::from(Sha256::digest(&bytes)) == self.read.digest;
+
+        let to_save = if unchanged {
+            match &self.updated {
+                Some(updated) => updated.clone(),
+                // The change set what the entries already hold.
+                None => return Ok(Landed { opened: None, notice: None }),
+            }
+        } else {
+            match self.replay_on(&bytes, stamp)? {
+                Replayed::Merged(editor) => editor,
+                Replayed::NothingToAdd(opened) => {
+                    return Ok(Landed { opened: Some(*opened), notice: None });
+                }
+            }
+        };
+
+        let saved =
+            to_save.save(&self.key, &transform_limits(), &mut fill_random).map_err(|error| {
+                unavailable(format!("{}; nothing was written", in_database(database, &error)))
+            })?;
+        let written = <[u8; 32]>::from(Sha256::digest(&saved.bytes));
+        let mut checked: Option<OpenedFile> = None;
+        let replaced = replace_file(&path, &saved.bytes, self.steps.as_ref(), &mut |copy| {
+            // The copy as the disk holds it, opened by the same reader that opens the
+            // database: a save that cannot be read back is never put in place.
+            let (read_back, copy_stamp) = read_database_file(copy).map_err(io::Error::other)?;
+            if <[u8; 32]>::from(Sha256::digest(&read_back)) != written {
+                return Err(io::Error::other(
+                    "(saved copy): expected the bytes that were written | received: other bytes",
+                ));
+            }
+            let header = Header::parse(&read_back).map_err(io::Error::other)?;
+            let cost =
+                accepted_cost(&header, self.location.accept_weak_kdf).map_err(io::Error::other)?;
+            let opened =
+                open_transformed(&read_back, &header, &saved.transformed, cost, copy_stamp)
+                    .map_err(|error| io::Error::other(format!("(saved copy): {error}")))?;
+            let reread = opened.editor.as_ref().map_err(|reason| {
+                io::Error::other(format!(
+                    "(saved copy): expected a database to edit | received: {reason}"
+                ))
+            })?;
+            if reread.entry_uuids() != to_save.entry_uuids() {
+                return Err(io::Error::other(
+                    "(saved copy): expected the entries that were saved | received: others",
+                ));
+            }
+            // The last look at the file: nobody replaced it since it was read.
+            if stamp_of(&path) != Some(stamp) {
+                return Err(io::Error::new(
+                    io::ErrorKind::ResourceBusy,
+                    format!(
+                        "(database {}): expected the file as it was read | received: a file \
+                         another program saved meanwhile",
+                        database.display()
+                    ),
+                ));
+            }
+            checked = Some(opened);
+            Ok(())
+        });
+        if let Err(error) = replaced {
+            // A replacement that stopped half way says where the copies are; claiming the
+            // file is unchanged then would send the user to a path that holds nothing.
+            let refused = if files_left_behind(&error).is_some() {
+                error.to_string()
+            } else {
+                format!("{error}; the database file is unchanged")
+            };
+            return Err(if error.kind() == io::ErrorKind::ResourceBusy {
+                WriteError::Conflict(refused)
+            } else {
+                unavailable(refused)
+            });
+        }
+        let Some(mut opened) = checked else {
+            return Err(unavailable(
+                "(database write): expected the saved copy to be checked | received: it was not"
+                    .to_owned(),
+            ));
+        };
+        // The stamp of the file as it is now, with the bytes that are in it: the next write
+        // compares against those.
+        match read_database_file(&path) {
+            Ok((now, now_stamp)) if <[u8; 32]>::from(Sha256::digest(&now)) == written => {
+                opened.stamp = now_stamp;
+                Ok(Landed { opened: Some(opened), notice: None })
+            }
+            _ => Ok(Landed {
+                opened: None,
+                notice: Some(format!(
+                    "(database {}): expected the file chaveiro saved | received: another file; \
+                     another program saved right after, so the write may not be in it; \
+                     `chaveiro vault list` shows what is",
+                    database.display()
+                )),
+            }),
+        }
+    }
+
+    /// The change replayed on the file `bytes`, which another program saved after the
+    /// account read it.
+    fn replay_on(&self, bytes: &[u8], stamp: FileStamp) -> Result<Replayed, WriteError> {
+        let database = &self.location.database;
+        let unreadable = |error: KdbxError| newer_file_failure(database, &error);
+        let header = Header::parse(bytes).map_err(unreadable)?;
+        let cost = accepted_cost(&header, self.location.accept_weak_kdf)
+            .map_err(|reason| WriteError::Unavailable(format!("{reason}; nothing was written")))?;
+        let transformed = header.transform(&self.key, &transform_limits()).map_err(unreadable)?;
+        let mut theirs = Editor::open(bytes, &header, &transformed, &ParseLimits::default())
+            .map_err(unreadable)?;
+        match theirs.apply_over(&self.base, &self.change, &self.context) {
+            Ok(Applied::Changed) => Ok(Replayed::Merged(theirs)),
+            Ok(Applied::Unchanged) => {
+                let opened = open_transformed(bytes, &header, &transformed, cost, stamp)
+                    .map_err(unreadable)?;
+                Ok(Replayed::NothingToAdd(Box::new(opened)))
+            }
+            Err(EditError::Conflict(reason)) => Err(WriteError::Conflict(format!(
+                "(database {}): {reason}; nothing was written",
+                database.display()
+            ))),
+            Err(other) => Err(edit_failure(other)),
+        }
+    }
+}
+
+/// Why a file another program saved cannot be written over, in words that say nothing was.
+fn newer_file_failure(database: &Path, error: &KdbxError) -> WriteError {
+    if error.is_wrong_key() {
+        return WriteError::Unavailable(format!(
+            "(database {}): expected the file to open with the password that unlocked it | \
+             received: a file saved under another password or key file; nothing was written, \
+             lock the vault and unlock it with the new one",
+            database.display()
+        ));
+    }
+    WriteError::Unavailable(format!("{}; nothing was written", in_database(database, error)))
+}
+
+/// What replaying a change on a newer file gave.
+enum Replayed {
+    /// The newer file with the change made: to be saved.
+    Merged(Editor),
+    /// The newer file already holds what the change sets; it is adopted as it is.
+    NothingToAdd(Box<OpenedFile>),
+}
+
+/// The change a write is, and the id of the item it is about.
+fn plan(entries: &ReadEntries, write: VaultWrite<'_>) -> Result<(Change, String), WriteError> {
+    let created = |entry: chaveiro_kdbx::NewEntry| {
+        let id = id_of_uuid(entry.uuid);
+        (Change::Add(entry), id)
+    };
+    Ok(match write {
+        VaultWrite::CreateLogin(item) => created(new_login(random_uuid()?, item)?),
+        VaultWrite::CreateNote(item) => created(new_note(random_uuid()?, item)?),
+        VaultWrite::CreateSshKey(item) => created(new_ssh_key(random_uuid()?, item)?),
+        VaultWrite::UpdateLogin { id, item } => {
+            let (item_type, entry) = editable(entries, id)?;
+            expect_type(id, item_type, ItemType::Login)?;
+            let edit = login_edit(entry, &login_of(entry), item)?;
+            (Change::Edit { uuid: uuid_of_id(id)?, edit }, id.to_owned())
+        }
+        VaultWrite::UpdateNote { id, item } => {
+            let (item_type, entry) = editable(entries, id)?;
+            expect_type(id, item_type, ItemType::SecureNote)?;
+            let edit = note_edit(&note_of(entry), item)?;
+            (Change::Edit { uuid: uuid_of_id(id)?, edit }, id.to_owned())
+        }
+        VaultWrite::Trash { id } => (Change::Remove { uuid: uuid_of_id(id)? }, id.to_owned()),
+        VaultWrite::Restore { id } => (Change::Restore { uuid: uuid_of_id(id)? }, id.to_owned()),
+        VaultWrite::CreateCard(_)
+        | VaultWrite::UpdateCard { .. }
+        | VaultWrite::CreateIdentity(_)
+        | VaultWrite::UpdateIdentity { .. } => {
+            return Err(WriteError::Refused(
+                "(vault write): expected a login, a secure note or an SSH key | received: a card \
+                 or an identity, which a KeePass entry has no fields for"
+                    .to_owned(),
+            ));
+        }
+    })
+}
+
+/// Entry `id` and the type it lists as, when it may be changed: it is in the database and
+/// outside the recycle bin.
+fn editable<'a>(
+    entries: &'a ReadEntries,
+    id: &str,
+) -> Result<(ItemType, &'a chaveiro_kdbx::Entry), WriteError> {
+    // The daemon adds what to run next to an item that is missing.
+    let (item_type, entry) =
+        entries.typed_entry(id).map_err(|error| WriteError::ItemMissing(error.to_string()))?;
+    if entry.in_recycle_bin {
+        return Err(WriteError::Refused(
+            "(vault write): expected an item outside the recycle bin | received: an item in it; \
+             restore it first"
+                .to_owned(),
+        ));
+    }
+    Ok((item_type, entry))
+}
+
+fn expect_type(id: &str, found: ItemType, wanted: ItemType) -> Result<(), WriteError> {
+    if found == wanted {
+        return Ok(());
+    }
+    Err(WriteError::Refused(format!(
+        "(vault item {id}): expected {wanted:?} content | received: the entry is a {found:?}"
+    )))
+}
+
+fn edit_failure(error: EditError) -> WriteError {
+    match error {
+        EditError::NotFound(reason) => WriteError::ItemMissing(reason),
+        EditError::Conflict(reason) => WriteError::Conflict(reason),
+        EditError::Invalid(reason) => WriteError::Refused(reason),
+    }
+}
+
+fn unix_seconds() -> i64 {
+    i64::try_from(unix_now()).unwrap_or(i64::MAX)
+}
+
+/// Fills `buffer` from the system's random source.
+fn fill_random(buffer: &mut [u8]) -> io::Result<()> {
+    getrandom::fill(buffer).map_err(|error| io::Error::other(error.to_string()))
+}
+
+fn random_uuid() -> Result<Uuid, WriteError> {
+    let mut bytes = [0u8; 16];
+    fill_random(&mut bytes).map_err(|error| {
+        WriteError::Unavailable(format!(
+            "(random identifier): expected the system's random source to answer | received: \
+             {error}; nothing was written"
+        ))
+    })?;
+    Ok(Uuid::from_bytes(bytes))
+}

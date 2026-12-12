@@ -7,9 +7,10 @@
 //! each change with the events the daemon sends. Nothing is written back. The
 //! directories under `fixtures/` in this crate are the scenarios: a vault of some forty
 //! items, a locked and a logged-out one, a failing sync, an absent agent, and five
-//! thousand items for performance. The `keepass` scenarios are a read-only database file:
-//! the daemon refuses its login, logout, sync, quick unlock and every write with
-//! `not-allowed`, as the agent does for a source that lacks them.
+//! thousand items for performance. The `keepass` scenarios are a database file the agent
+//! writes to: it has no account, so the daemon refuses a login and a logout with
+//! `not-allowed`, as the agent does for a source that lacks them. `keepass-read-only` is
+//! the same file as an older agent reports it, which refuses every write too.
 //!
 //! A scenario directory holds `fixture.json` ([`Scenario`]) and any of these files; a
 //! file it lacks is read from the directory its `base` names:
@@ -53,7 +54,7 @@ use chaveiro_proto::{
     ErrorCode, Event, PasswordRules, Request, Response, SecretText, SshKey, SshKeyMaterial,
     SshKeyPolicy, SshKeyPolicyEdit, SshKeySource, SshKeyState, VaultCard, VaultCardChanges,
     VaultChange, VaultCustomField, VaultFieldKind, VaultFieldSummary, VaultFieldValue,
-    VaultIdentity, VaultIdentityChanges, VaultIdentityFields, VaultItem, VaultItemType,
+    VaultIdentity, VaultIdentityChanges, VaultIdentityFields, VaultItem, VaultItemType, VaultKind,
     VaultListedCard, VaultListedIdentity, VaultLogin, VaultLoginChanges, VaultLoginMethod,
     VaultNewSshKey, VaultNote, VaultNoteChanges, VaultQuickUnlock, VaultSshKeyCreated,
     VaultSshKeyPolicy, VaultState, VaultStatus, VaultWritten, parse_rfc3339_utc, rfc3339_utc,
@@ -555,6 +556,12 @@ impl FixtureDaemon {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    /// Whether the vault is a database file, from the `state` the caller already holds (the
+    /// lock is not reentrant).
+    fn is_database(state: &FixtureState) -> bool {
+        state.status.vault.as_ref().is_some_and(|vault| vault.kind == VaultKind::Keepass)
+    }
+
     /// Sends `event` to every subscription, as the daemon does after a change.
     fn publish(&self, event: &Event) {
         self.state().subscribers.retain(|subscriber| subscriber.send(event.clone()).is_ok());
@@ -1030,9 +1037,10 @@ impl FixtureDaemon {
         if !self.scenario.without_events && !trashed {
             let refusals = &self.scenario.write_refusals;
             let typed = !self.scenario.without_item_types;
+            let database = Self::is_database(&state);
             for item in &mut items {
                 let listed = |operation, trash| {
-                    listed_refusal(item, operation, trash, refusals, typed)
+                    listed_refusal(item, operation, trash, refusals, typed, database)
                         .map(|(_, message)| message)
                 };
                 let (edit, trash) = (listed("vault edit", false), listed("vault rm", true));
@@ -1686,13 +1694,25 @@ const fn edited(item_type: VaultItemType, typed: bool) -> bool {
 /// those and logins, each by its own request, and trashes them and SSH keys; an older one
 /// changes logins only, though an SSH key item may go to the trash. The scenario names the
 /// items the account cannot write. `None` when it would not.
+///
+/// A `database` edits logins and notes and refuses the content of an SSH key entry for a
+/// reason of its own, which the scenario gives, and which does not send anyone to a web
+/// vault.
 fn listed_refusal(
     item: &VaultItem,
     operation: &str,
     trash: bool,
     refusals: &HashMap<String, String>,
     typed: bool,
+    database: bool,
 ) -> Option<(&'static str, String)> {
+    if database && item.item_type == VaultItemType::SshKey {
+        // Its entry may go to the trash, and its content is not rewritten.
+        return refusals
+            .get(&item.id)
+            .filter(|_| !trash)
+            .map(|reason| ("refused", format!("({operation} {:?}): {reason}", item.name)));
+    }
     let trashed =
         trash && (item.item_type == VaultItemType::SshKey || edited(item.item_type, typed));
     if !edited(item.item_type, typed) && !trashed {
@@ -1866,7 +1886,14 @@ impl FixtureDaemon {
             ));
         }
         // What the list says is what a write refuses; a kind is refused before the name.
-        let listed = listed_refusal(item, operation, trash, &self.scenario.write_refusals, typed);
+        let listed = listed_refusal(
+            item,
+            operation,
+            trash,
+            &self.scenario.write_refusals,
+            typed,
+            Self::is_database(&self.state()),
+        );
         if let Some((reason @ ("not-a-login" | "wrong-type"), message)) = &listed {
             return Err(refusal_for(ErrorCode::Failed, reason, message.clone()));
         }
@@ -3533,8 +3560,26 @@ mod tests {
     }
 
     #[test]
-    fn a_database_refuses_what_its_source_cannot_do_in_the_agents_words() {
-        let daemon = open("keepass");
+    fn a_database_the_agent_writes_takes_a_trash_and_still_refuses_a_login() {
+        let database = open("keepass");
+        let daemon = FixtureDaemon {
+            scenario: Scenario { dialog_ms: 0, sync_ms: 0, ..database.scenario.clone() },
+            ..database
+        };
+        let done = written(daemon.call(&Request::VaultTrash { item: "Intranet".into() }));
+        assert_eq!(done.item, "Intranet");
+        assert!(
+            listed(&daemon).iter().all(|item| item.name != "Intranet"),
+            "(items after a trash): expected Intranet gone from the list"
+        );
+        let refusal =
+            refusal_of(daemon.call(&Request::VaultLogin { email: None, accept_kdf_change: false }));
+        assert_eq!(refusal.reason.as_deref(), Some("unsupported-by-vault"));
+    }
+
+    #[test]
+    fn a_database_an_older_agent_reads_refuses_what_its_source_cannot_do_in_the_agents_words() {
+        let daemon = open("keepass-read-only");
         let expect = |request: Request, reason: &str, message: &str| {
             let refusal = refusal_of(daemon.call(&request));
             assert_eq!(

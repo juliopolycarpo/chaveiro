@@ -272,7 +272,13 @@ kind = "keepass"
 path = "~/work.kdbx"
 ```
 
-The agent reads the file and never writes to it: keep editing it with your KeePass client.
+The agent reads the file, and writes to it when you add, edit, trash or restore an item or
+create or import an SSH key ([command line](command-line.md#a-keepass-database)): a KDBX 4
+file only. A KDBX 3.1 file is read and every write to it is refused; save it as KDBX 4 in
+your KeePass client to write to it. A file you made read-only is not written either: the
+status reports no writes, the window hides its write controls and a command that writes is
+refused until you make the file writable. Each save keeps what chaveiro does not use, and is
+checked before it replaces the file ([security](security.md#saving-a-keepass-database)).
 `server`, `email` and `sync_interval` belong to an account and are refused here; the other
 fields above work as for an account.
 
@@ -293,11 +299,18 @@ open.
 
 While the vault is unlocked the agent reads the file again within a few seconds of a
 change. A database saved under another password stays as it was read until you lock and
-unlock. A challenge-response key (YubiKey) is not supported.
+unlock, and no write goes to it meanwhile. A challenge-response key (YubiKey) is not supported.
 
 What the entries are to the agent:
 
 - An entry is an item, its group path the folder. Entries in the recycle bin are the trash.
+  Trashing an entry moves it to the recycle bin when the database has one turned on, and
+  deletes it (recording it among the deleted objects) when not. A new entry goes in the
+  root group.
+- A write keeps the key derivation (Argon2d, Argon2id or AES-KDF, at the file's own
+  cost), the cipher (AES-256, ChaCha20 or Twofish) and the inner stream cipher, and
+  draws new seeds and IVs every time. An edit adds the entry as it was to its history,
+  within the database's `HistoryMaxItems` and `HistoryMaxSize`.
 - `Password` and `Notes` are secrets, shown one at a time. Other strings are custom
   fields, hidden when the database protects them.
 - A TOTP code comes from an `otp` string (KeePassXC), from `TimeOtp-Secret-Base32` and its

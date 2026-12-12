@@ -1032,7 +1032,7 @@ pub(crate) fn create_ssh_key(
     let written = match written {
         Ok(written) => written,
         Err(error) => {
-            let (reason, failure) = write_failure(operation, &vault.source, &error);
+            let (reason, failure) = write_failure(operation, &vault.source, vault.kind, &error);
             state.audit.record(AuditEvent {
                 reason: Some(reason.to_owned()),
                 approval: Some(approval.to_owned()),
@@ -1526,7 +1526,8 @@ fn carry_out(
     let written = match written {
         Ok(written) => written,
         Err(error) => {
-            let (reason, failure) = write_failure(wanted.operation(), &vault.source, &error);
+            let (reason, failure) =
+                write_failure(wanted.operation(), &vault.source, vault.kind, &error);
             state.audit.record(AuditEvent {
                 reason: Some(reason.to_owned()),
                 approval: Some(approval.to_owned()),
@@ -1888,14 +1889,24 @@ fn approve(
 }
 
 /// The audit reason and the client's error for a write the server or the client refused.
-/// Each says what to do next.
+/// Each says what to do next, in the commands the source has: a database file has no
+/// `vault sync`, the agent follows the file by itself.
 fn write_failure(
     operation: &str,
     server: &str,
+    kind: chaveiro_proto::VaultKind,
     error: &WriteError,
 ) -> (&'static str, ControlError) {
     let failed = |message: String| ControlError::new(ErrorCode::Failed, message);
+    let is_file = kind == chaveiro_proto::VaultKind::Keepass;
     match error {
+        WriteError::Conflict(reason) if is_file => (
+            "conflict",
+            failed(format!(
+                "({operation}): {reason}; the agent reads the file again by itself, then run \
+                 the command again"
+            )),
+        ),
         WriteError::Conflict(reason) => (
             "conflict",
             failed(format!(
@@ -1905,7 +1916,10 @@ fn write_failure(
         ),
         WriteError::ItemMissing(reason) => (
             "item-missing",
-            failed(format!("({operation}): {reason}; `chaveiro vault sync` shows what is left")),
+            failed(format!(
+                "({operation}): {reason}; `chaveiro vault {}` shows what is left",
+                if is_file { "list" } else { "sync" }
+            )),
         ),
         // Locked or logged out while the user was being asked; nothing was sent.
         WriteError::NotUnlocked(reason) => (
@@ -1929,8 +1943,9 @@ fn write_failure(
         WriteError::Unavailable(reason) => (
             "unavailable",
             failed(format!(
-                "({operation}): {reason}; if the server may have taken the write, \
-                 `chaveiro vault sync` and look before trying again"
+                "({operation}): {reason}; if the write may have gone through, \
+                 `chaveiro vault {}` and look before trying again",
+                if is_file { "list" } else { "sync" }
             )),
         ),
     }
@@ -2685,7 +2700,12 @@ mod tests {
             ),
         ];
         for (error, reason, advice) in cases {
-            let (got, failure) = write_failure("vault edit", "https://vault.example.com", &error);
+            let (got, failure) = write_failure(
+                "vault edit",
+                "https://vault.example.com",
+                chaveiro_proto::VaultKind::Bitwarden,
+                &error,
+            );
             assert_eq!(got, reason);
             let code =
                 if reason == "vault-locked" { ErrorCode::VaultLocked } else { ErrorCode::Failed };
@@ -2693,6 +2713,28 @@ mod tests {
             assert!(
                 failure.message.starts_with("(vault edit)") && failure.message.contains(advice),
                 "({reason}): expected the operation and {advice:?} | received: {}",
+                failure.message
+            );
+        }
+    }
+
+    /// A database file has no `vault sync`: the advice names what the file does have.
+    #[test]
+    fn a_database_files_write_failures_do_not_send_the_user_to_a_sync_it_lacks() {
+        for error in [
+            WriteError::Conflict("(item x): newer".into()),
+            WriteError::ItemMissing("(vault write): gone".into()),
+            WriteError::Unavailable("timeout".into()),
+        ] {
+            let (_, failure) = write_failure(
+                "vault edit",
+                "~/work.kdbx",
+                chaveiro_proto::VaultKind::Keepass,
+                &error,
+            );
+            assert!(
+                !failure.message.contains("vault sync"),
+                "(advice for a database file): expected no `vault sync` | received: {}",
                 failure.message
             );
         }

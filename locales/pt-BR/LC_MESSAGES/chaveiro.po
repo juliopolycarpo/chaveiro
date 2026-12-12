@@ -128,8 +128,8 @@ msgstr "Deixa de iniciá-lo no login (um agente em execução continua)"
 msgid "The agent asks in its dialog. With no graphical session it asks in this terminal\ninstead, for a passphrase, the master password or a login code."
 msgstr "O agente pergunta no próprio diálogo. Sem sessão gráfica, ele pergunta neste\nterminal, para uma frase secreta, a senha mestra ou um código de login."
 
-msgid "A KeePass database is read only and has no account: vault login, logout, sync, add,\nedit, rm, restore, ssh new and ssh import need an account on a server. The agent reads\nthe file again by itself when it changes."
-msgstr "Um banco de dados KeePass é somente leitura e não tem conta: vault login, logout, sync,\nadd, edit, rm, restore, ssh new e ssh import exigem uma conta em um servidor. O agente\nlê o arquivo de novo sozinho quando ele muda."
+msgid "A KeePass database has no account to log in to, so vault login and logout do not\napply. vault add, edit, rm, restore, ssh new and ssh import write to the file. The\nagent reads it again by itself when it changes, and a save that meets another\nprogram's save keeps both or says why it cannot."
+msgstr "Um banco de dados KeePass não tem conta em que entrar, então vault login e logout não\nse aplicam. vault add, edit, rm, restore, ssh new e ssh import gravam no arquivo. O\nagente lê o arquivo de novo sozinho quando ele muda, e uma gravação que encontra a de\noutro programa mantém as duas ou diz por que não pode."
 
 msgid "Options:"
 msgstr "Opções:"

@@ -1995,7 +1995,8 @@ pub(crate) mod tests {
         let daemon = Daemon::start_replacing(&sandbox.options, replacements).unwrap();
         let vault = daemon.state.vault.as_ref().unwrap();
         assert_eq!(vault.kind, chaveiro_proto::VaultKind::Keepass);
-        assert!(!vault.service.capabilities().login && !vault.service.capabilities().write);
+        // A file has no account to log in to, and is written back.
+        assert!(!vault.service.capabilities().login && vault.service.capabilities().write);
         let names = || -> Vec<String> {
             listed_keys(&sandbox.request(&[11])).into_iter().map(|(_, name)| name).collect()
         };

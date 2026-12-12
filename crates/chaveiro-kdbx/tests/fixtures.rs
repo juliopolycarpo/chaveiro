@@ -8,8 +8,9 @@
 use std::path::PathBuf;
 
 use chaveiro_kdbx::{
-    Argon2Variant, Cipher, CompositeKey, Compression, Database, Entry, Header, KdbxError, Kdf,
-    KeeAgentLocation, TransformLimits,
+    Applied, Argon2Variant, Change, Cipher, CompositeKey, Compression, Context, Database, Editor,
+    Entry, EntryEdit, Header, KdbxError, Kdf, KeeAgentLocation, NewField, ParseLimits,
+    TransformLimits, Uuid,
 };
 
 const PASSWORD: &str = "fixture-password";
@@ -406,4 +407,157 @@ fn a_file_saved_again_by_keepassxc_needs_a_new_transform_but_the_same_composite_
             "current-password-3"
         );
     }
+}
+
+/// A database KeePassXC wrote, edited and saved by the editor: the edit lands, the entry's
+/// old state goes to its history, and what the editor does not touch (the other entries,
+/// the attachments, the custom data, the KDF and the ciphers) reads back as it was.
+#[test]
+fn the_editor_saves_every_kdbx4_fixture_with_the_edit_and_all_else_kept() {
+    for name in [
+        "kdbx4-aes-kdf-aes",
+        "kdbx4-argon2d-aes",
+        "kdbx4-argon2id-chacha20",
+        "kdbx4-aes-kdf-twofish",
+    ] {
+        let file = format!("{name}.kdbx");
+        let bytes = fixture(&file);
+        let header = Header::parse(&bytes).unwrap();
+        let composite = PASSWORD_ONLY.composite();
+        let transformed = header.transform(&composite, &TransformLimits::default()).unwrap();
+        let before = Database::open(&bytes, &header, &transformed).unwrap();
+        let mut editor =
+            Editor::open(&bytes, &header, &transformed, &ParseLimits::default()).unwrap();
+
+        let login = entry(&before, "Example login");
+        let history_before = editor.history_of(login.uuid).len();
+        let edit = EntryEdit {
+            set_fields: vec![NewField::new("Password", "edited-password").protected(true)],
+            ..EntryEdit::default()
+        };
+        let context = Context { now: EXAMPLE_EXPIRES, spare_uuid: Uuid::from_bytes([0x99; 16]) };
+        let applied = editor.apply(&Change::Edit { uuid: login.uuid, edit }, &context).unwrap();
+        assert_eq!(applied, Applied::Changed, "{file}: expected the edit to change the entry");
+
+        // A counter is a poor random source and a fine one here: the seeds only have to differ
+        // from the file's own.
+        let mut counter = 0x40_u8;
+        let mut fill = |buffer: &mut [u8]| {
+            for byte in buffer {
+                counter = counter.wrapping_add(1);
+                *byte = counter;
+            }
+            Ok(())
+        };
+        let saved = editor.save(&composite, &TransformLimits::default(), &mut fill).unwrap();
+
+        let saved_header = Header::parse(&saved.bytes).unwrap();
+        let after = Database::open(&saved.bytes, &saved_header, &saved.transformed).unwrap();
+        assert_eq!(
+            (saved_header.cipher(), saved_header.compression(), saved_header.version()),
+            (header.cipher(), header.compression(), header.version()),
+            "{file}: expected the cipher, compression and version of the original"
+        );
+        assert_eq!(
+            saved_header.kdf(),
+            header.kdf(),
+            "{file}: expected the key derivation of the original"
+        );
+        assert_ne!(
+            saved_header.kdf_digest(),
+            header.kdf_digest(),
+            "{file}: expected new seeds in the saved file"
+        );
+
+        let edited = entry(&after, "Example login");
+        assert_eq!(edited.password().unwrap().expose(), "edited-password", "{file}");
+        assert_eq!(
+            Editor::open(&saved.bytes, &saved_header, &saved.transformed, &ParseLimits::default())
+                .unwrap()
+                .history_of(login.uuid)
+                .len(),
+            history_before + 1,
+            "{file}: expected the old entry pushed to its history"
+        );
+        let attachments = |entry: &Entry| -> Vec<(String, Vec<u8>)> {
+            entry.attachments.iter().map(|a| (a.name.clone(), a.data.expose().to_vec())).collect()
+        };
+        assert_eq!(attachments(edited), attachments(login), "{file}: attachments");
+        assert_eq!(edited.tags, login.tags, "{file}: tags");
+        assert_eq!(edited.times.creation, login.times.creation, "{file}: creation time");
+        assert_eq!(edited.times.last_modification, Some(EXAMPLE_EXPIRES), "{file}: modified");
+        // Every other entry, the SSH key attachments included, is what it was.
+        for title in
+            ["TOTP example", "Build server", "Deleted entry", "Deploy key", "Encrypted deploy key"]
+        {
+            let (was, is) = (entry(&before, title), entry(&after, title));
+            let fields = |entry: &Entry| -> Vec<(String, String, bool)> {
+                entry
+                    .fields
+                    .iter()
+                    .map(|f| (f.key.clone(), f.value.expose().to_owned(), f.protected))
+                    .collect()
+            };
+            assert_eq!(fields(is), fields(was), "{file}: fields of {title}");
+            assert_eq!(attachments(is), attachments(was), "{file}: attachments of {title}");
+            assert_eq!(is.group_path, was.group_path, "{file}: group of {title}");
+            assert_eq!(is.in_recycle_bin, was.in_recycle_bin, "{file}: bin flag of {title}");
+        }
+        assert_eq!(after.name(), before.name(), "{file}: database name");
+        assert_eq!(after.recycle_bin_uuid(), before.recycle_bin_uuid(), "{file}: recycle bin");
+    }
+}
+
+/// The two `kdbx4-keepassxc-history-full` databases (see the README): KeePassXC wrote the first,
+/// with an entry whose history already holds `HistoryMaxItems` (3) items, an attachment,
+/// custom strings, entry and database custom data and tags. chaveiro edited it to make the
+/// second, and `keepassxc-cli` opened and exported both.
+#[test]
+fn a_database_chaveiro_edited_keeps_what_keepassxc_wrote_and_the_history_limit() {
+    let rich = Uuid::from_bytes([0x11; 16]);
+    let read = |name: &str| {
+        let bytes = fixture(name);
+        let header = Header::parse(&bytes).unwrap();
+        let transformed =
+            header.transform(&PASSWORD_ONLY.composite(), &TransformLimits::default()).unwrap();
+        let database = Database::open(&bytes, &header, &transformed).unwrap();
+        let editor = Editor::open(&bytes, &header, &transformed, &ParseLimits::default()).unwrap();
+        (database, editor)
+    };
+    let (original, original_editor) = read("kdbx4-keepassxc-history-full.kdbx");
+    let (edited, edited_editor) = read("kdbx4-keepassxc-history-full-edited-by-chaveiro.kdbx");
+
+    let (was, is) = (entry(&original, "Rich login"), entry(&edited, "Rich login"));
+    assert_eq!(
+        (was.password().unwrap().expose(), is.password().unwrap().expose()),
+        ("old-secret-1", "new-secret-2")
+    );
+    assert_eq!(
+        (was.url(), is.url()),
+        (Some("https://rich.example/v2"), Some("https://rich.example/v3"))
+    );
+    for kept in ["UserName", "Notes", "Account ID", "Security answer"] {
+        let field =
+            |entry: &Entry| entry.field(kept).map(|f| (f.value.expose().to_owned(), f.protected));
+        assert_eq!(field(is), field(was), "(edited entry): expected {kept} unchanged");
+    }
+    assert_eq!(is.tags, was.tags, "(edited entry): tags");
+    assert_eq!(
+        is.attachment("hello.txt").unwrap().data.expose(),
+        was.attachment("hello.txt").unwrap().data.expose(),
+        "(edited entry): the attachment"
+    );
+    assert_eq!(
+        entry(&edited, "Untouched").password().unwrap().expose(),
+        "untouched-secret",
+        "(other entry): expected it unchanged"
+    );
+    // The history was at its limit: the oldest item went, the replaced state came in, and
+    // the count stayed at the limit.
+    assert_eq!(original_editor.history_of(rich).len(), 3, "(history before): the limit");
+    assert_eq!(edited_editor.history_of(rich).len(), 3, "(history after): the limit");
+    assert!(
+        is.times.last_modification > was.times.last_modification,
+        "(edited entry): expected a later modification time"
+    );
 }

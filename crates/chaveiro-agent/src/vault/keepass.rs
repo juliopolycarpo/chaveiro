@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-//! A KeePass database file as the daemon's vault: read, and never written.
+//! A KeePass database file as the daemon's vault: read, and written back by the commands
+//! that change an entry.
 //!
 //! The file is opened with its master password, a key file or both. Its key derivation
 //! settings are read from the header and judged before anything is derived
@@ -14,8 +15,10 @@
 //! which is what lets the daemon follow the file ([`VaultSync`]) without asking again.
 //! Locking drops both.
 //!
-//! What only a server has is absent: there is no login, nothing is uploaded, and no
-//! request changes an entry. See `entries` for what an entry is here.
+//! What only a server has is absent: there is no login, and nothing is uploaded. See
+//! `entries` for what an entry is here, `mapping` for how an item becomes the strings of
+//! one, and `write` for how a change reaches the file: it is replayed on the file as it is
+//! on disk, written beside it, opened again and only then put in its place.
 
 use std::fs;
 use std::io::Read as _;
@@ -26,8 +29,13 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use chaveiro_core::kdf::{Argon2Variant, KdfComparison, KdfCost, KdfLimits};
 use chaveiro_core::secret::SecretBytes;
 use chaveiro_core::vault_item::SecretField;
-use chaveiro_kdbx::{CompositeKey, Database, Header, KdbxError, Kdf, ParseLimits, TransformLimits};
+use chaveiro_kdbx::{
+    CompositeKey, Database, Editor, Header, KdbxError, Kdf, ParseLimits, TransformLimits,
+    TransformedKey,
+};
 use chaveiro_platform::file_identity::FileStamp;
+use chaveiro_platform::safe_replace::{ReplaceSteps, SystemSteps};
+use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
 
 use self::entries::ReadEntries;
@@ -35,14 +43,16 @@ use self::remembered::Remembered;
 use crate::diagnostics;
 use crate::vault::{
     FetchedVault, NewerCopyWatch, RevealedSecret, SyncError, VaultAccount, VaultError, VaultFetch,
-    VaultItem, VaultQuickUnlocking, VaultSshKey, VaultState, VaultSync, VaultWarning,
+    VaultItem, VaultQuickUnlocking, VaultSshKey, VaultState, VaultSync, VaultWarning, VaultWriting,
 };
 use chaveiro_vault::account::{QuickUnlockForget, TokenStore};
 use std::collections::BTreeMap;
 
 mod entries;
+mod mapping;
 mod quick;
 mod remembered;
+mod write;
 
 /// The largest key file read. KeePass takes any file as a key file and hashes it; one
 /// larger than this is a mistake in the configuration more likely than a key.
@@ -63,8 +73,22 @@ pub struct KeePassLocation {
 struct Unlocked {
     key: CompositeKey,
     entries: ReadEntries,
+    /// The same file as an editor can change it, or why it cannot be changed.
+    editor: Result<Editor, String>,
+    /// What the file was when it was read: a write checks the file still is that before it
+    /// replaces it.
+    file: FileRead,
     /// When the file was read, in Unix seconds.
     read_at: u64,
+}
+
+/// What identifies the bytes of a database file that were read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FileRead {
+    /// The SHA-256 of the bytes.
+    digest: [u8; 32],
+    /// The file's size, modification time and identity at the read.
+    stamp: FileStamp,
 }
 
 /// One KeePass database file.
@@ -85,6 +109,8 @@ pub struct KeePassAccount {
     /// Counts the locks and unlocks, so a reload that comes back after one is not applied
     /// to another unlock than the one that started it.
     generation: u64,
+    /// How a saved database gets in place; the tests swap in one that fails.
+    replace_steps: Arc<dyn ReplaceSteps + Send + Sync>,
 }
 
 impl std::fmt::Debug for KeePassAccount {
@@ -118,7 +144,16 @@ impl KeePassAccount {
             password_in_key: false,
             quick_unlock: None,
             generation: 0,
+            replace_steps: Arc::new(SystemSteps::new()),
         }
+    }
+
+    /// The same database, put in place by `steps` when it is saved.
+    #[cfg(test)]
+    #[must_use]
+    fn with_replace_steps(mut self, steps: Arc<dyn ReplaceSteps + Send + Sync>) -> Self {
+        self.replace_steps = steps;
+        self
     }
 
     /// The same database, offering quick unlock: the envelope is kept in `tokens`, and
@@ -157,7 +192,7 @@ impl KeePassAccount {
     /// Takes a database that was read and opened: its entries, and what there is to
     /// remember and to warn about.
     fn take(&mut self, opened: OpenedFile, key: CompositeKey) -> Vec<VaultWarning> {
-        let OpenedFile { entries, cost, stamp } = opened;
+        let OpenedFile { entries, editor, cost, stamp, digest } = opened;
         for note in entries.notes() {
             diagnostics::warning(format_args!("vault {}: {note}", self.name));
         }
@@ -177,7 +212,13 @@ impl KeePassAccount {
             self.remembered = remembered;
         }
         self.watch.read(stamp);
-        self.unlocked = Some(Unlocked { key, entries, read_at: unix_now() });
+        self.unlocked = Some(Unlocked {
+            key,
+            entries,
+            editor,
+            file: FileRead { digest, stamp },
+            read_at: unix_now(),
+        });
         warnings
     }
 
@@ -330,7 +371,7 @@ impl VaultAccount for KeePassAccount {
         let unlocked = self.unlocked.as_ref().filter(|_| self.password_in_key)?;
         let mut key = Zeroizing::new([0u8; 32]);
         // A 32-byte output is far below the HKDF limit, so this cannot fail.
-        hkdf::Hkdf::<sha2::Sha256>::new(None, unlocked.key.expose_digest())
+        hkdf::Hkdf::<Sha256>::new(None, unlocked.key.expose_digest())
             .expand(label, key.as_mut_slice())
             .ok()?;
         Some(key)
@@ -367,6 +408,10 @@ impl VaultAccount for KeePassAccount {
 
     fn quick_unlock_capability(&mut self) -> Option<&mut dyn VaultQuickUnlocking> {
         self.quick_unlock.is_some().then_some(self as &mut dyn VaultQuickUnlocking)
+    }
+
+    fn write_capability(&mut self) -> Option<&mut dyn VaultWriting> {
+        Some(self)
     }
 }
 
@@ -586,8 +631,12 @@ fn transform_limits() -> TransformLimits {
 /// A database file opened with a key.
 struct OpenedFile {
     entries: ReadEntries,
+    /// The file as a write changes it, or why it cannot be written.
+    editor: Result<Editor, String>,
     cost: KdfCost,
     stamp: FileStamp,
+    /// The SHA-256 of the bytes read.
+    digest: [u8; 32],
 }
 
 /// Why a database did not open.
@@ -622,8 +671,31 @@ fn open_database(
         ))
     })?;
     let transformed = header.transform(key, &transform_limits()).map_err(failure)?;
-    let database = Database::open(bytes, &header, &transformed).map_err(failure)?;
-    Ok(OpenedFile { entries: ReadEntries::new(database), cost, stamp })
+    open_transformed(bytes, &header, &transformed, cost, stamp).map_err(failure)
+}
+
+/// Opens the database in `bytes` with the key `header` and the composite key made, for a
+/// reader and for an editor.
+fn open_transformed(
+    bytes: &[u8],
+    header: &Header,
+    transformed: &TransformedKey,
+    cost: KdfCost,
+    stamp: FileStamp,
+) -> Result<OpenedFile, KdbxError> {
+    let database = Database::open(bytes, header, transformed)?;
+    // A file that reads and cannot be rewritten (KDBX 3, an attachment stored in the entry)
+    // stays readable, and says why it is not written.
+    let editor = Editor::open(bytes, header, transformed, &ParseLimits::default())
+        .map_err(|error| error.to_string());
+    let write_refusal = editor.as_ref().err().cloned();
+    Ok(OpenedFile {
+        entries: ReadEntries::new(database, write_refusal),
+        editor,
+        cost,
+        stamp,
+        digest: Sha256::digest(bytes).into(),
+    })
 }
 
 /// What the key derivation of a database that just opened warrants a warning for:

@@ -385,8 +385,8 @@ fn syncing(account: &mut dyn VaultAccount) -> Result<&mut dyn VaultSync, SyncErr
 fn writing(account: &mut dyn VaultAccount) -> Result<&mut dyn VaultWriting, WriteError> {
     account.write_capability().ok_or_else(|| {
         WriteError::Refused(
-            "(vault write): expected a vault chaveiro changes | received: one it only reads, \
-             such as a KeePass database; change it with your KeePass client"
+            "(vault write): expected a vault chaveiro changes | received: one it only reads; \
+             change it with the program that owns it"
                 .to_owned(),
         )
     })
@@ -4395,8 +4395,7 @@ pub(crate) mod tests {
         );
         assert_eq!(service.last_sync(), None);
         let read_only = "(vault write): expected a vault chaveiro changes | received: one it \
-                         only reads, such as a KeePass database; change it with your KeePass \
-                         client";
+                         only reads; change it with the program that owns it";
         assert_eq!(
             service.write(&PlannedWrite::Trash { id: "item-1" }),
             Err(WriteError::Refused(read_only.into()))

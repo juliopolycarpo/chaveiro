@@ -35,17 +35,28 @@ use chaveiro_ssh::key::{
 use chaveiro_totp::Totp;
 use zeroize::Zeroizing;
 
+use super::mapping::id_of_uuid;
 use crate::vault::{PRIVATE_KEY_REFUSAL, RevealedSecret, VaultError, VaultItem, VaultSshKey};
 
-/// Why no write reaches an entry, as an item's refusals say it.
-const ONLY_READ: &str = "(vault write): expected a vault chaveiro changes | received: a KeePass \
-    database, which it only reads; change the entry with your KeePass client";
+/// Why an item in the recycle bin is not changed: it is brought back first.
+const IN_BIN: &str = "(vault write): expected an item outside the recycle bin | received: an item \
+    in it; restore it first";
+
+/// Why an item outside the recycle bin is not restored.
+const NOT_IN_BIN: &str = "(vault write): expected an item in the recycle bin | received: an item \
+    outside it";
+
+/// Why the content of an SSH key entry is not rewritten: the daemon has no form of it that
+/// keeps the key, its settings and its policy together.
+const KEY_ENTRY: &str = "(vault write): expected a login or a secure note | received: an SSH key \
+    entry, whose content chaveiro does not rewrite; change it with your KeePass client, or \
+    remove it and make a new key";
 
 /// The strings every entry has, which are not custom fields.
-const STANDARD_FIELDS: [&str; 5] = ["Title", "UserName", "Password", "URL", "Notes"];
+pub(super) const STANDARD_FIELDS: [&str; 5] = ["Title", "UserName", "Password", "URL", "Notes"];
 
 /// The string KeePassXC keeps an `otpauth://` URI in.
-const OTP_FIELD: &str = "otp";
+pub(super) const OTP_FIELD: &str = "otp";
 /// The strings of KeePass 2's own TOTP: the seed, and what differs from six digits every
 /// thirty seconds with SHA-1.
 const TIME_OTP_PREFIX: &str = "TimeOtp-";
@@ -88,6 +99,9 @@ pub(super) struct ReadEntries {
     /// What the reading found that the log should say: a `chaveiro.*` string that says
     /// nothing, a key that cannot be served.
     notes: Vec<String>,
+    /// Why no entry of this file is changed, when the file is one the daemon cannot write
+    /// (KDBX 3), in `expected | received` words.
+    write_refusal: Option<String>,
 }
 
 impl std::fmt::Debug for ReadEntries {
@@ -100,8 +114,9 @@ impl std::fmt::Debug for ReadEntries {
 }
 
 impl ReadEntries {
-    /// Works out the items and keys of `database`.
-    pub(super) fn new(database: Database) -> Self {
+    /// Works out the items and keys of `database`. `write_refusal` is why the file cannot
+    /// be written, when it cannot; every item then says so.
+    pub(super) fn new(database: Database, write_refusal: Option<String>) -> Self {
         let mut by_id = BTreeMap::new();
         let mut keys = BTreeMap::new();
         let mut notes = Vec::new();
@@ -119,7 +134,7 @@ impl ReadEntries {
             }
             keys.insert(index, key);
         }
-        Self { database, by_id, keys, notes }
+        Self { database, by_id, keys, notes, write_refusal }
     }
 
     /// What the log should say about the reading.
@@ -170,8 +185,15 @@ impl ReadEntries {
             .iter()
             .enumerate()
             .filter(|(_, entry)| entry.in_recycle_bin == trashed)
-            .map(|(index, entry)| item(entry, self.keys.get(&index)))
+            .map(|(index, entry)| item(entry, self.keys.get(&index), self.write_refusal.as_deref()))
             .collect()
+    }
+
+    /// The type of item `item_id` as the listing gives it, and the entry.
+    pub(super) fn typed_entry(&self, item_id: &str) -> Result<(ItemType, &Entry), VaultError> {
+        let entry = self.entry(item_id)?;
+        let key = self.by_id.get(item_id).and_then(|index| self.keys.get(index));
+        Ok((item_type_of(entry, key), entry))
     }
 
     /// One secret of item `item_id`; see [`crate::vault::VaultAccount::reveal`].
@@ -257,7 +279,7 @@ impl ReadEntries {
         })
     }
 
-    fn entry(&self, item_id: &str) -> Result<&Entry, VaultError> {
+    pub(super) fn entry(&self, item_id: &str) -> Result<&Entry, VaultError> {
         self.by_id.get(item_id).and_then(|index| self.database.entries().get(*index)).ok_or_else(
             || {
                 VaultError::Unavailable(format!(
@@ -278,11 +300,7 @@ impl ReadEntries {
 
 /// The id of an entry as an item: its UUID in 32 lowercase hex digits.
 fn item_id(entry: &Entry) -> String {
-    use std::fmt::Write as _;
-    entry.uuid.as_bytes().iter().fold(String::with_capacity(32), |mut id, byte| {
-        let _ = write!(id, "{byte:02x}");
-        id
-    })
+    id_of_uuid(entry.uuid)
 }
 
 fn name_of(entry: &Entry) -> String {
@@ -295,17 +313,25 @@ fn filled<'a>(entry: &'a Entry, key: &str) -> Option<&'a str> {
 }
 
 /// Whether a string is part of an entry's TOTP: the seed must never leave as a field.
-fn is_totp_field(key: &str) -> bool {
+pub(super) fn is_totp_field(key: &str) -> bool {
     key == OTP_FIELD
         || key.starts_with(TIME_OTP_PREFIX)
         || key == LEGACY_TOTP_SEED
         || key == LEGACY_TOTP_SETTINGS
 }
 
+/// Whether a string holds one of the addresses after the first: KeePassXC keeps them in
+/// strings of this name, which are the item's URIs and not custom fields.
+pub(super) fn is_extra_url(key: &str) -> bool {
+    key.starts_with("KP2A_URL")
+}
+
 /// The custom fields of an entry, in the order [`SecretField::CustomField`] numbers them.
-fn custom_fields(entry: &Entry) -> impl Iterator<Item = &Field> {
+pub(super) fn custom_fields(entry: &Entry) -> impl Iterator<Item = &Field> {
     entry.fields.iter().filter(|field| {
-        !STANDARD_FIELDS.contains(&field.key.as_str()) && !is_totp_field(&field.key)
+        !STANDARD_FIELDS.contains(&field.key.as_str())
+            && !is_totp_field(&field.key)
+            && !is_extra_url(&field.key)
     })
 }
 
@@ -468,31 +494,64 @@ fn ssh_key(entry: &Entry, key: &EntryKey) -> VaultSshKey {
     VaultSshKey { id: item_id(entry), name: name_of(entry), public_key, policy: Some(policy) }
 }
 
-fn item(entry: &Entry, key: Option<&EntryKey>) -> VaultItem {
-    let username = filled(entry, "UserName").map(str::to_owned);
-    let has_password = filled(entry, "Password").is_some();
-    let has_totp = totp_of(entry).is_some();
-    let uris: Vec<String> = filled(entry, "URL")
+/// The addresses of an entry: `URL`, then the strings KeePassXC keeps the others in.
+fn uris_of(entry: &Entry) -> Vec<String> {
+    filled(entry, "URL")
         .into_iter()
-        // KeePassXC keeps the other addresses of a login in strings of this name.
         .chain(
             entry
                 .fields
                 .iter()
-                .filter(|field| field.key.starts_with("KP2A_URL"))
+                .filter(|field| is_extra_url(&field.key))
                 .map(|field| field.value.expose())
                 .filter(|value| !value.is_empty()),
         )
         .map(str::to_owned)
-        .collect();
-    let item_type = if key.is_some() {
+        .collect()
+}
+
+/// The type of item `entry` is: an SSH key when its KeeAgent settings say so, a secure note
+/// when it has nothing to log in with, a login otherwise.
+fn item_type_of(entry: &Entry, key: Option<&EntryKey>) -> ItemType {
+    if key.is_some() {
         ItemType::SshKey
-    } else if username.is_none() && !has_password && !has_totp && uris.is_empty() {
+    } else if filled(entry, "UserName").is_none()
+        && filled(entry, "Password").is_none()
+        && totp_of(entry).is_none()
+        && uris_of(entry).is_empty()
+    {
         // Nothing to log in with: what a secure note is.
         ItemType::SecureNote
     } else {
         ItemType::Login
-    };
+    }
+}
+
+/// What the item refuses, by the state of its entry: `(edit, trash, restore)`.
+fn refusals_of(
+    entry: &Entry,
+    item_type: ItemType,
+    file: Option<&str>,
+) -> (Option<String>, Option<String>, Option<String>) {
+    let owned = |reason: &str| Some(reason.to_owned());
+    if let Some(reason) = file {
+        return (owned(reason), owned(reason), owned(reason));
+    }
+    if entry.in_recycle_bin {
+        return (owned(IN_BIN), owned(IN_BIN), None);
+    }
+    let edit = (item_type == ItemType::SshKey).then(|| KEY_ENTRY.to_owned());
+    (edit, None, owned(NOT_IN_BIN))
+}
+
+fn item(entry: &Entry, key: Option<&EntryKey>, file_refusal: Option<&str>) -> VaultItem {
+    let username = filled(entry, "UserName").map(str::to_owned);
+    let has_password = filled(entry, "Password").is_some();
+    let has_totp = totp_of(entry).is_some();
+    let uris = uris_of(entry);
+    let item_type = item_type_of(entry, key);
+    let (edit_refusal, trash_refusal, restore_refusal) =
+        refusals_of(entry, item_type, file_refusal);
     let mut stored_secrets = Vec::new();
     if has_password {
         stored_secrets.push(SecretField::Password);
@@ -522,7 +581,6 @@ fn item(entry: &Entry, key: Option<&EntryKey>) -> VaultItem {
         }
         _ => (None, None),
     };
-    let only_read = || Some(ONLY_READ.to_owned());
     VaultItem {
         id: item_id(entry),
         name: name_of(entry),
@@ -537,9 +595,9 @@ fn item(entry: &Entry, key: Option<&EntryKey>) -> VaultItem {
         folder: (!entry.group_path.is_empty()).then(|| entry.group_path.join("/")),
         stored_secrets,
         organization_id: None,
-        edit_refusal: only_read(),
-        trash_refusal: only_read(),
-        restore_refusal: only_read(),
+        edit_refusal,
+        trash_refusal,
+        restore_refusal,
         card: None,
         identity: None,
     }

@@ -23,6 +23,8 @@ chaveiro-ssh = { workspace = true }
 chaveiro-ssh-parse = { workspace = true }
 chaveiro-totp = { workspace = true }
 chaveiro-vault = { workspace = true }
+# The seeds of a database file the daemon saves, and the identifier of a new entry.
+getrandom = { workspace = true }
 # The key that authenticates the baseline of the configuration, and its MAC. Both are already
 # in the build through chaveiro-vault.
 hkdf = { workspace = true }

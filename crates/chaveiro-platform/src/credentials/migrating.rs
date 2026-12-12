@@ -69,6 +69,8 @@ impl<Current: MigrationTarget, Legacy: CredentialStore> MigratingStore<Current, 
     /// replaces the `current` copy with it, read back, and only then removes the legacy
     /// entry. A failed step keeps the legacy entry, returns the error and is tried again on
     /// the next read: the stale `current` copy is never served meanwhile.
+    // Only the Keychain layers on macOS use it; Linux builds this module for the Secret Service.
+    #[cfg(any(target_os = "macos", test))]
     pub(super) fn legacy_wins_conflicts(mut self) -> Self {
         self.legacy_wins = true;
         self

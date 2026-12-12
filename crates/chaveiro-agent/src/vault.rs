@@ -1060,6 +1060,14 @@ pub trait VaultWriting {
     /// login, secure note, card or identity. Needs an unlocked vault.
     fn editable_item(&self, item_id: &str) -> Result<EditableItem, VaultError>;
 
+    /// Whether a [`VaultWrite::Trash`] deletes an item for good in this vault now, so that
+    /// no restore brings it back: a KeePass database with its recycle bin turned off. The
+    /// dialog says so before the user approves. `false` is the default, for a vault whose
+    /// trash holds what it takes.
+    fn trash_deletes_for_good(&self) -> bool {
+        false
+    }
+
     /// Encrypts `write` under the unlocked keys and returns its network half, which sends
     /// it and syncs. Run that without the account, then hand what it returns to
     /// [`VaultWriting::finish_write`].
@@ -1964,6 +1972,13 @@ impl VaultService {
         writing(self.account().as_mut())
             .map_err(|error| VaultError::Unavailable(error.to_string()))?
             .editable_item(item_id)
+    }
+
+    /// Whether trashing an item of the unlocked vault deletes it for good, as
+    /// [`VaultWriting::trash_deletes_for_good`]: asked before the user is, so the dialog
+    /// does not promise a trash that is not there. `false` for a vault that is not written.
+    pub fn trash_deletes_for_good(&self) -> bool {
+        writing(self.account().as_mut()).is_ok_and(|writer| writer.trash_deletes_for_good())
     }
 
     /// One secret of item `item_id`, as [`VaultAccount::reveal`]; an empty value counts

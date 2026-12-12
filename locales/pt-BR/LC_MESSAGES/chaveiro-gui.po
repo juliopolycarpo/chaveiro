@@ -775,6 +775,9 @@ msgstr "listar a lixeira"
 msgid "The server took the change to {name}, but this device shows it only after the next sync: {problem}"
 msgstr "O servidor aceitou a alteração em {name}, mas este dispositivo só a mostra depois da próxima sincronização: {problem}"
 
+msgid "Deleted {name} for good; it cannot be restored."
+msgstr "{name} apagado de vez; não pode ser restaurado."
+
 msgid "Moved {name} to the trash; Trash in the list's filter can restore it."
 msgstr "{name} movido para a lixeira; Lixeira, no filtro da lista, pode restaurá-lo."
 

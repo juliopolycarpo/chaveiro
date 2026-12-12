@@ -305,7 +305,8 @@ What the entries are to the agent:
 
 - An entry is an item, its group path the folder. Entries in the recycle bin are the trash.
   Trashing an entry moves it to the recycle bin when the database has one turned on, and
-  deletes it (recording it among the deleted objects) when not. A new entry goes in the
+  deletes it (recording it among the deleted objects) when not; the agent asks "Delete for
+  good?" then, and `restore` cannot bring the entry back. A new entry goes in the
   root group.
 - A write keeps the key derivation (Argon2d, Argon2id or AES-KDF, at the file's own
   cost), the cipher (AES-256, ChaCha20 or Twofish) and the inner stream cipher, and

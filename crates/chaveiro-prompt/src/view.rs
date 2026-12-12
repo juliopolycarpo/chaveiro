@@ -282,6 +282,12 @@ fn loose_new_key_warning() -> &'static str {
     )
 }
 
+fn delete_for_good_warning() -> &'static str {
+    tr!(
+        "This database has its recycle bin turned off, so the item is deleted for good and cannot be restored."
+    )
+}
+
 fn reload_warning() -> &'static str {
     tr!(
         "The configuration file was edited, and it makes these keys or settings ask for less or answer more places. Load it only if you edited it yourself, now. Cancel keeps the configuration in force."
@@ -314,7 +320,9 @@ pub fn describe_for_home(request: &PromptRequest, home: Option<&str>) -> PromptV
         }
         _ => false,
     };
-    let emblem = if unusual_origin || unrecognized || loosening {
+    // Nothing brings a deleted item back: the dialog is read first, as one that loosens.
+    let deletes_for_good = matches!(request.action, Action::DeleteItem);
+    let emblem = if unusual_origin || unrecognized || loosening || deletes_for_good {
         Emblem::Caution
     } else if matches!(request.subject, Subject::SshKey { .. }) {
         Emblem::Key
@@ -408,6 +416,7 @@ pub fn describe_for_home(request: &PromptRequest, home: Option<&str>) -> PromptV
                 tr!("Save")
             }
             Action::TrashItem => tr!("Move to trash"),
+            Action::DeleteItem => tr!("Delete for good"),
             Action::RestoreItem | Action::RestoreSshKey { .. } => tr!("Restore"),
             Action::EnableQuickUnlock { .. } => tr!("Turn on"),
         },
@@ -550,6 +559,14 @@ fn headline(action: &Action, subject: &Subject) -> String {
             }
             Subject::SshKey { .. } | Subject::Vault { .. } | Subject::Configuration { .. } => {
                 tr!("Move an item to the trash?").into()
+            }
+        },
+        Action::DeleteItem => match subject {
+            Subject::VaultItem { item } | Subject::VaultField { item, .. } => {
+                tr!("Delete \u{201c}{item}\u{201d} for good?", item = item)
+            }
+            Subject::SshKey { .. } | Subject::Vault { .. } | Subject::Configuration { .. } => {
+                tr!("Delete an item for good?").into()
             }
         },
         Action::ReloadConfiguration { keys, settings, .. } => {
@@ -1337,6 +1354,8 @@ fn warning(origin: &Origin, action: &Action, unrecognized: bool, loosening: bool
             .chain(about_origin.map(str::to_owned))
             .collect::<Vec<_>>()
             .join(" ");
+    } else if matches!(action, Action::DeleteItem) {
+        Some(delete_for_good_warning())
     } else if matches!(action, Action::SaveSshKey { .. }) {
         loosening.then_some(loose_new_key_warning())
     } else if matches!(action, Action::RestoreSshKey { .. }) {
@@ -2206,6 +2225,35 @@ mod tests {
         assert_eq!((view.approve_label, view.decline_label), ("Move to trash", "Deny"));
         // Who asked is shown as for any request.
         assert!(view.facts.iter().any(|fact| fact.label == "From"), "received: {:?}", view.facts);
+    }
+
+    #[test]
+    fn deleting_an_item_for_good_says_so_and_is_read_before_it_is_approved() {
+        let view = describe(&vault_write_request(Ask::Confirm, Action::DeleteItem));
+        assert_eq!(view.headline, "Delete “GitHub” for good?");
+        assert_eq!((view.approve_label, view.decline_label), ("Delete for good", "Deny"));
+        assert!(
+            !view.headline.contains("trash") && !view.approve_label.contains("trash"),
+            "(delete for good): expected no promise of a trash | received: {:?} / {:?}",
+            view.headline,
+            view.approve_label
+        );
+        assert_eq!(view.warning, delete_for_good_warning());
+        assert!(
+            view.warning.contains("cannot be restored"),
+            "(delete for good): expected the warning to say it cannot be restored | received: {}",
+            view.warning
+        );
+        // Nothing brings it back, so Enter does not approve it unread.
+        assert_eq!(view.emblem, Emblem::Caution);
+        assert!(view.starts_on_deny(), "(delete for good): expected the keyboard on deny");
+        let trashed = describe(&vault_write_request(Ask::Confirm, Action::TrashItem));
+        assert_eq!((trashed.emblem, trashed.warning.as_str()), (Emblem::Vault, ""));
+        // A request that names no item still says it.
+        let mut nameless = vault_write_request(Ask::Confirm, Action::DeleteItem);
+        nameless.subject =
+            Subject::Vault { account: "ana@example.com".into(), server: "vault.example".into() };
+        assert_eq!(describe(&nameless).headline, "Delete an item for good?");
     }
 
     #[test]

@@ -3117,6 +3117,7 @@ mod tests {
             item: item.into(),
             item_id: "3f1c2a9e-77aa-4c3e-9b0e-1d2c3b4a5f60".into(),
             sync_problem: sync_problem.map(str::to_owned),
+            deleted_for_good: false,
         })
     }
 

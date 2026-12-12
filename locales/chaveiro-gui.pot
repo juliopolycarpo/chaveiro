@@ -1011,6 +1011,10 @@ msgid "The server took the change to {name}, but this device shows it only after
 msgstr ""
 
 #: crates/chaveiro-gui/src/model.rs
+msgid "Deleted {name} for good; it cannot be restored."
+msgstr ""
+
+#: crates/chaveiro-gui/src/model.rs
 msgid "Moved {name} to the trash; Trash in the list's filter can restore it."
 msgstr ""
 

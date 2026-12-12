@@ -1923,6 +1923,11 @@ impl AppModel {
             );
         }
         let text = match kind {
+            // A vault with no trash to move it to: nothing here or in the web vault brings
+            // it back, so the notice must not point to either.
+            WriteKind::Trash if written.deleted_for_good => {
+                tr!("Deleted {name} for good; it cannot be restored.", name = name)
+            }
             WriteKind::Trash if self.restores() => tr!(
                 "Moved {name} to the trash; Trash in the list's filter can restore it.",
                 name = name

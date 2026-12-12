@@ -142,6 +142,9 @@ fn prompt_for(ask: &TerminalAsk) -> Option<String> {
             TerminalAction::Trash => {
                 tr!("Master password, to move {item} to the trash: ", item = item)
             }
+            TerminalAction::Delete => {
+                tr!("Master password, to delete {item} for good: ", item = item)
+            }
             TerminalAction::SaveItem => tr!("Master password, to save {item}: ", item = item),
             TerminalAction::Restore => {
                 tr!("Master password, to restore {item} from the trash: ", item = item)
@@ -450,6 +453,16 @@ mod tests {
             ),
             (
                 TerminalAsk {
+                    action: TerminalAction::Delete,
+                    ..ask(
+                        TerminalSecret::MasterPassword,
+                        TerminalSubject::VaultItem { item: "GitHub".into() },
+                    )
+                },
+                "Master password, to delete GitHub for good: ",
+            ),
+            (
+                TerminalAsk {
                     action: TerminalAction::Restore,
                     ..ask(
                         TerminalSecret::MasterPassword,
@@ -526,6 +539,7 @@ mod tests {
             (ask(TerminalSecret::Passphrase, work_key()), "SHA256:abc"),
             (item(TerminalAction::Save), "GitHub"),
             (item(TerminalAction::Trash), "GitHub"),
+            (item(TerminalAction::Delete), "GitHub"),
             (item(TerminalAction::Restore), "GitHub"),
             (item(TerminalAction::SaveSshKey), "GitHub"),
             (email, "a***@example.com"),
@@ -552,6 +566,14 @@ mod tests {
             prompt_for(&item(TerminalAction::Trash))
         });
         assert_eq!(portuguese.as_deref(), Some("Senha mestra, para mover GitHub para a lixeira: "));
+        let deleted = with_language(Language::BrazilianPortuguese, || {
+            prompt_for(&item(TerminalAction::Delete))
+        });
+        assert_eq!(
+            deleted.as_deref(),
+            Some("Senha mestra, para apagar GitHub de vez: "),
+            "(delete prompt, pt-BR): expected the deletion in words"
+        );
     }
 
     #[test]

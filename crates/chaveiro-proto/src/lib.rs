@@ -1799,6 +1799,11 @@ pub struct VaultWritten {
     /// not go through. The write stands on the server; `chaveiro vault sync` brings it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sync_problem: Option<String>,
+    /// The write deleted the item for good: it was a remove from a vault with no trash to
+    /// move it to (a KeePass database with its recycle bin off), so `vault restore` cannot
+    /// bring it back. An older daemon never sets it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub deleted_for_good: bool,
 }
 
 /// An SSH key item to create, for [`Request::VaultCreateSshKey`].
@@ -2251,6 +2256,9 @@ pub enum TerminalAction {
     /// the policy in the ask's details. A client older than it reads
     /// [`TerminalAction::Other`].
     RestoreSshKey,
+    /// Delete an item of the vault for good, which a vault with no trash to move it to does
+    /// for a remove. A client older than it reads [`TerminalAction::Other`].
+    Delete,
     /// An action from a newer daemon.
     #[serde(other)]
     Other,
@@ -3992,11 +4000,28 @@ mod tests {
             item: "GitHub".into(),
             item_id: "0b9c1a6e-5f43-4d0a-9c1e-2a7f3b8d4e10".into(),
             sync_problem: None,
+            deleted_for_good: false,
         };
         assert_eq!(
             line(&Response::VaultWritten(written.clone())),
             "{\"response\":\"vault-written\",\"item\":\"GitHub\",\
              \"item_id\":\"0b9c1a6e-5f43-4d0a-9c1e-2a7f3b8d4e10\"}\n"
+        );
+        // Only a delete for good says so, and an answer from an older daemon reads as a move.
+        let deleted = VaultWritten { deleted_for_good: true, ..written.clone() };
+        let json = line(&Response::VaultWritten(deleted.clone()));
+        assert!(json.ends_with(",\"deleted_for_good\":true}\n"), "received: {json}");
+        let back: Response = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, Response::VaultWritten(deleted));
+        let older: Response = serde_json::from_str(
+            "{\"response\":\"vault-written\",\"item\":\"GitHub\",\
+             \"item_id\":\"0b9c1a6e-5f43-4d0a-9c1e-2a7f3b8d4e10\"}",
+        )
+        .unwrap();
+        assert_eq!(
+            older,
+            Response::VaultWritten(written.clone()),
+            "(older daemon's answer): expected deleted_for_good false"
         );
         let unsynced = VaultWritten { sync_problem: Some("server unreachable".into()), ..written };
         let json = line(&Response::VaultWritten(unsynced.clone()));
@@ -4029,6 +4054,11 @@ mod tests {
         assert_eq!(serde_json::from_str::<TerminalAsk>(&json).unwrap(), ask);
         let save: TerminalAction = serde_json::from_str("\"save\"").unwrap();
         assert_eq!(save, TerminalAction::Save);
+        assert_eq!(
+            serde_json::to_string(&TerminalAction::Delete).unwrap(),
+            "\"delete\"",
+            "(delete action): expected the kebab-case wire name"
+        );
     }
 
     #[test]

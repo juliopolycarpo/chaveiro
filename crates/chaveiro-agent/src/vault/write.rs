@@ -343,25 +343,41 @@ impl Wanted<'_> {
     }
 
     /// What the audit log records as its purpose: `create`, `create card`, `edit
-    /// <fields>`, `trash`, `restore`.
-    fn purpose(&self) -> String {
+    /// <fields>`, `trash`, `delete`, `restore`. `deletes_for_good` is whether a trash
+    /// deletes in this vault (see [`Wanted::deletes_for_good`]): the log says `delete`
+    /// then, as the dialog does.
+    fn purpose(&self, deletes_for_good: bool) -> String {
         match self {
             Self::Create(NewItem::Login(_)) => "create".to_owned(),
             Self::Create(NewItem::Note(_)) => "create note".to_owned(),
             Self::Create(NewItem::Card(_)) => "create card".to_owned(),
             Self::Create(NewItem::Identity(_)) => "create identity".to_owned(),
             Self::Edit { changes, .. } => format!("edit {}", changes.touched().join(", ")),
+            Self::Trash { .. } if deletes_for_good => "delete".to_owned(),
             Self::Trash { .. } => "trash".to_owned(),
             Self::Restore { .. } => "restore".to_owned(),
         }
     }
 
+    /// Whether this write deletes an item for good, with nothing to restore it from: a
+    /// trash in a vault that has none to move it to. Asked of the vault before the dialog,
+    /// so the user is told what the write does.
+    fn deletes_for_good(&self, vault: &OpenVault) -> bool {
+        matches!(self, Self::Trash { .. }) && vault.service.trash_deletes_for_good()
+    }
+
     /// What the dialog asks to do. `found` is the item an edit changes, as listed, and
-    /// `current` its content.
-    fn action(&self, found: Option<&VaultItem>, current: Option<&EditableItem>) -> prompt::Action {
+    /// `current` its content. `deletes_for_good` is [`Wanted::deletes_for_good`].
+    fn action(
+        &self,
+        found: Option<&VaultItem>,
+        current: Option<&EditableItem>,
+        deletes_for_good: bool,
+    ) -> prompt::Action {
         match self {
             Self::Create(new) => new.dialog(),
             Self::Edit { changes, .. } => changes.dialog(found, current),
+            Self::Trash { .. } if deletes_for_good => prompt::Action::DeleteItem,
             Self::Trash { .. } => prompt::Action::TrashItem,
             Self::Restore { .. } => prompt::Action::RestoreItem,
         }
@@ -1424,6 +1440,9 @@ fn carry_out(
     wanted: &Wanted<'_>,
 ) -> Result<VaultWritten, ControlError> {
     let vault = open_vault(state)?;
+    // Asked once, before the dialog and the audit record: the dialog, the log and the answer
+    // all say the same thing. `false` while the vault is locked, when no dialog follows.
+    let deletes_for_good = wanted.deletes_for_good(vault);
     let refuse = |target: &Target, refusal: Refusal| {
         state.audit.record(AuditEvent {
             reason: Some(refusal.reason.to_owned()),
@@ -1440,14 +1459,14 @@ fn carry_out(
             }
         },
         id: None,
-        purpose: wanted.purpose(),
+        purpose: wanted.purpose(deletes_for_good),
     };
     check_unlocked(vault).map_err(|refusal| refuse(&asked, refusal))?;
 
     let (target, action) = match wanted {
         Wanted::Create(new) => {
             check_new_item(new).map_err(|refusal| refuse(&asked, refusal))?;
-            (asked, wanted.action(None, None))
+            (asked, wanted.action(None, None, false))
         }
         Wanted::Edit { item, .. } | Wanted::Trash { item } | Wanted::Restore { item } => {
             // A restore looks among the trashed items only, every other write outside them.
@@ -1480,7 +1499,7 @@ fn carry_out(
                     )
                 })?);
             }
-            let mut action = wanted.action(Some(found), current.as_ref());
+            let mut action = wanted.action(Some(found), current.as_ref(), deletes_for_good);
             // Wiped now: the write reads the item again when it starts.
             drop(current);
             // A restored SSH key is served again at once, under the policy it carries: the
@@ -1565,6 +1584,7 @@ fn carry_out(
         item: done.name,
         item_id: written.item_id,
         sync_problem: written.sync_problem,
+        deleted_for_good: deletes_for_good,
     })
 }
 
@@ -3509,7 +3529,8 @@ mod tests {
                 VaultWritten {
                     item: "Mail".into(),
                     item_id: "new-login-1".into(),
-                    sync_problem: None
+                    sync_problem: None,
+                    deleted_for_good: false,
                 }
             );
             let shown = running.dialog.shown();

@@ -271,6 +271,10 @@ fn trash_moves_an_entry_to_the_recycle_bin_and_restore_brings_it_back() {
     scratch.hold_bytes(&database_of_two_logins_with_bin(&mut writer));
     let mut account = reopened(&scratch);
     let beta = item_named(&account.items().unwrap(), "beta").id.clone();
+    assert!(
+        !account.trash_deletes_for_good(),
+        "(database with a recycle bin): expected a trash to move the entry | received: a delete"
+    );
 
     run_ok(&mut account, VaultWrite::Trash { id: &beta });
     let account_cold = reopened(&scratch);
@@ -300,11 +304,163 @@ fn trash_deletes_the_entry_when_the_database_has_no_recycle_bin() {
     scratch.hold_bytes(&database_of_two_logins(&mut writer));
     let mut account = reopened(&scratch);
     let beta = item_named(&account.items().unwrap(), "beta").id.clone();
+    // What the dialog tells before the write is what the write then does.
+    assert!(
+        account.trash_deletes_for_good(),
+        "(database without a recycle bin): expected a trash to delete | received: a move"
+    );
 
     run_ok(&mut account, VaultWrite::Trash { id: &beta });
     let account = reopened(&scratch);
     assert!(account.trashed_items().unwrap().is_empty());
     assert_eq!(account.items().unwrap().len(), 1);
+    assert!(
+        account.trash_deletes_for_good(),
+        "(database without a recycle bin, read again): expected a trash to delete"
+    );
+}
+
+#[test]
+fn a_locked_database_does_not_claim_a_trash_deletes() {
+    let scratch = Scratch::new("write-trash-locked");
+    scratch.hold_bytes(&database_of_two_logins(&mut Kdbx4Writer::new()));
+    let account = scratch.account_accepting_weak_kdf();
+    assert!(
+        !account.trash_deletes_for_good(),
+        "(locked database): expected false, nothing is known of its bin"
+    );
+}
+
+/// `vault rm beta` through a daemon whose vault is a database of two logins, with the
+/// dialog approving: what it was asked, the daemon's answer and its audit log.
+mod through_the_daemon {
+    use chaveiro_prompt_proto as prompt;
+    use chaveiro_proto::{Request, Response};
+    use chaveiro_ssh::agent::Requester;
+
+    use super::*;
+    use crate::control::{Caller, respond};
+    use crate::daemon::tests::{KEEPASS_VAULT_SECTION, Sandbox, config_with_key};
+    use crate::daemon::{Daemon, Replacements};
+    use crate::test_support::{DialogAnswer, ScriptedDialog};
+
+    pub(super) struct Removed {
+        pub(super) dialog: Vec<prompt::PromptRequest>,
+        pub(super) answer: Response,
+        pub(super) audit: Vec<String>,
+        /// The database file as it is after the remove.
+        pub(super) database: PathBuf,
+        /// Keeps the daemon's directories until the test is done.
+        _sandbox: Sandbox,
+    }
+
+    pub(super) fn remove_beta(label: &str, with_bin: bool) -> Removed {
+        let config = format!("{}{KEEPASS_VAULT_SECTION}", config_with_key("work"));
+        let sandbox = Sandbox::new(label, &config);
+        let database = sandbox.options.home.join("work.kdbx");
+        let mut writer = Kdbx4Writer::new();
+        let bytes = if with_bin {
+            database_of_two_logins_with_bin(&mut writer)
+        } else {
+            database_of_two_logins(&mut writer)
+        };
+        fs::write(&database, bytes).unwrap();
+        let location =
+            KeePassLocation { database: database.clone(), key_file: None, accept_weak_kdf: true };
+        let mut account = KeePassAccount::open(location, &sandbox.options.paths.cache_dir);
+        account.unlock(WRITTEN_PASSWORD).unwrap();
+
+        let dialog = ScriptedDialog::answering(&[DialogAnswer::Approve]);
+        let replacements = Replacements {
+            approver: Some(Box::new(dialog.clone())),
+            vault_account: Some(Box::new(account)),
+            window_launcher: None,
+            quick_unlock_system: None,
+            system_log: None,
+            display_finder: None,
+        };
+        let daemon = Daemon::start_replacing(&sandbox.options, replacements).unwrap();
+        let requester = Requester::default();
+        let caller =
+            Caller { requester: &requester, hung_up: &|| false, terminal: None, window: false };
+        let answer = respond(daemon.state(), &Request::VaultTrash { item: "beta".into() }, &caller);
+        let audit = fs::read_to_string(sandbox.options.paths.audit_log())
+            .unwrap_or_default()
+            .lines()
+            .filter(|line| line.contains(r#""action":"write""#))
+            .map(str::to_owned)
+            .collect();
+        Removed { dialog: dialog.shown(), answer, audit, database, _sandbox: sandbox }
+    }
+}
+
+#[test]
+fn removing_from_a_database_without_a_bin_asks_to_delete_for_good_and_says_it_did() {
+    let removed = through_the_daemon::remove_beta("rm-no-bin-daemon", false);
+
+    let [asked] = removed.dialog.as_slice() else {
+        panic!("(dialog): expected one question | received: {:?}", removed.dialog);
+    };
+    assert_eq!(
+        asked.action,
+        chaveiro_prompt_proto::Action::DeleteItem,
+        "(dialog for rm, no recycle bin): expected the delete for good | received: {:?}",
+        asked.action
+    );
+    let chaveiro_proto::Response::VaultWritten(written) = &removed.answer else {
+        panic!("(answer): expected vault-written | received: {:?}", removed.answer);
+    };
+    assert!(
+        written.deleted_for_good && written.item == "beta",
+        "(answer for rm, no recycle bin): expected beta deleted for good | received: {written:?}"
+    );
+    assert!(
+        removed.audit.len() == 1 && removed.audit[0].contains(r#""purpose":"delete""#),
+        "(audit): expected one write with purpose delete | received: {:?}",
+        removed.audit
+    );
+    // And the file agrees: the entry is gone and nothing is in a bin to restore.
+    let account = {
+        let mut account = KeePassAccount::open(
+            KeePassLocation {
+                database: removed.database.clone(),
+                key_file: None,
+                accept_weak_kdf: true,
+            },
+            &removed.database.with_extension("cache"),
+        );
+        account.unlock(WRITTEN_PASSWORD).unwrap();
+        account
+    };
+    assert!(account.items().unwrap().iter().all(|item| item.name != "beta"));
+    assert!(account.trashed_items().unwrap().is_empty());
+}
+
+#[test]
+fn removing_from_a_database_with_a_bin_still_asks_to_move_to_the_trash() {
+    let removed = through_the_daemon::remove_beta("rm-bin-daemon", true);
+
+    let [asked] = removed.dialog.as_slice() else {
+        panic!("(dialog): expected one question | received: {:?}", removed.dialog);
+    };
+    assert_eq!(
+        asked.action,
+        chaveiro_prompt_proto::Action::TrashItem,
+        "(dialog for rm, with a recycle bin): expected the move to the trash | received: {:?}",
+        asked.action
+    );
+    let chaveiro_proto::Response::VaultWritten(written) = &removed.answer else {
+        panic!("(answer): expected vault-written | received: {:?}", removed.answer);
+    };
+    assert!(
+        !written.deleted_for_good,
+        "(answer for rm, with a recycle bin): expected a move | received: {written:?}"
+    );
+    assert!(
+        removed.audit.len() == 1 && removed.audit[0].contains(r#""purpose":"trash""#),
+        "(audit): expected one write with purpose trash | received: {:?}",
+        removed.audit
+    );
 }
 
 #[test]

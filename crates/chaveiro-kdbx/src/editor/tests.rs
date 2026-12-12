@@ -942,6 +942,25 @@ fn a_missing_recycle_bin_is_created_and_named_in_the_meta() {
 }
 
 #[test]
+fn remove_deletes_for_good_exactly_when_the_recycle_bin_is_off() {
+    let with_bin = fixture().editor();
+    assert!(
+        !with_bin.remove_deletes_for_good(),
+        "(remove with a bin): expected a move to the bin | received: a delete for good"
+    );
+    let without_bin =
+        Fixture::with(rich_writer(), "<RecycleBinEnabled>False</RecycleBinEnabled>").editor();
+    assert!(
+        without_bin.remove_deletes_for_good(),
+        "(remove without a bin): expected a delete for good | received: a move to the bin"
+    );
+    // What it says is what a remove does: the entry is gone, not in the bin.
+    let mut editor = without_bin;
+    editor.apply(&Change::Remove { uuid: uuid(BANK) }, &context()).unwrap();
+    assert!(editor.entry(uuid(BANK)).is_none());
+}
+
+#[test]
 fn a_database_without_a_recycle_bin_deletes_and_records_a_deleted_object() {
     let fixture = Fixture::with(rich_writer(), "<RecycleBinEnabled>False</RecycleBinEnabled>");
     let mut editor = fixture.editor();

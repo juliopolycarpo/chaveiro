@@ -124,6 +124,10 @@ msgid "This key will ask for less or answer more places than a vault key does by
 msgstr ""
 
 #: crates/chaveiro-prompt/src/view.rs
+msgid "This database has its recycle bin turned off, so the item is deleted for good and cannot be restored."
+msgstr ""
+
+#: crates/chaveiro-prompt/src/view.rs
 msgid "The configuration file was edited, and it makes these keys or settings ask for less or answer more places. Load it only if you edited it yourself, now. Cancel keeps the configuration in force."
 msgstr ""
 
@@ -169,6 +173,10 @@ msgstr ""
 
 #: crates/chaveiro-prompt/src/view.rs
 msgid "Move to trash"
+msgstr ""
+
+#: crates/chaveiro-prompt/src/view.rs
+msgid "Delete for good"
 msgstr ""
 
 #: crates/chaveiro-prompt/src/view.rs
@@ -293,6 +301,14 @@ msgstr ""
 
 #: crates/chaveiro-prompt/src/view.rs
 msgid "Move an item to the trash?"
+msgstr ""
+
+#: crates/chaveiro-prompt/src/view.rs
+msgid "Delete “{item}” for good?"
+msgstr ""
+
+#: crates/chaveiro-prompt/src/view.rs
+msgid "Delete an item for good?"
 msgstr ""
 
 #: crates/chaveiro-prompt/src/view.rs

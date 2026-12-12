@@ -383,6 +383,9 @@ fn syncing(account: &mut dyn VaultAccount) -> Result<&mut dyn VaultSync, SyncErr
 
 /// The writing of `account`, or why it has none.
 fn writing(account: &mut dyn VaultAccount) -> Result<&mut dyn VaultWriting, WriteError> {
+    if let Some(reason) = account.write_unavailable() {
+        return Err(WriteError::Refused(reason));
+    }
     account.write_capability().ok_or_else(|| {
         WriteError::Refused(
             "(vault write): expected a vault chaveiro changes | received: one it only reads; \
@@ -940,8 +943,16 @@ pub trait VaultAccount: Send {
         None
     }
 
-    /// The changes to items, for a source that writes.
+    /// The changes to items, for a source that writes. A source that writes but cannot
+    /// right now (a database file the user made read-only) hands none out, and says why in
+    /// [`write_unavailable`](Self::write_unavailable).
     fn write_capability(&mut self) -> Option<&mut dyn VaultWriting> {
+        None
+    }
+
+    /// Why a source that writes does not now, in `expected | received` words; `None` for a
+    /// source that only reads, or that writes.
+    fn write_unavailable(&self) -> Option<String> {
         None
     }
 

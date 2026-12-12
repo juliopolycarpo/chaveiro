@@ -275,7 +275,9 @@ path = "~/work.kdbx"
 The agent reads the file, and writes to it when you add, edit, trash or restore an item or
 create or import an SSH key ([command line](command-line.md#a-keepass-database)): a KDBX 4
 file only. A KDBX 3.1 file is read and every write to it is refused; save it as KDBX 4 in
-your KeePass client to write to it. Each save keeps what chaveiro does not use, and is
+your KeePass client to write to it. A file you made read-only is not written either: the
+status reports no writes, the window hides its write controls and a command that writes is
+refused until you make the file writable. Each save keeps what chaveiro does not use, and is
 checked before it replaces the file ([security](security.md#saving-a-keepass-database)).
 `server`, `email` and `sync_interval` belong to an account and are refused here; the other
 fields above work as for an account.

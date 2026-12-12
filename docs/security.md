@@ -1061,7 +1061,10 @@ than the agent understands. The rules, in the order a save follows them:
    is written back as it was read. The key derivation (Argon2d, Argon2id or AES-KDF, at
    the file's cost), the cipher (AES-256, ChaCha20 or Twofish) and the inner stream cipher
    stay the file's own. A KDBX 3 file, or one that keeps binaries inline in the XML, is
-   refused for writing instead of being rewritten into something else.
+   refused for writing instead of being rewritten into something else. So is a file you
+   made read-only: a rename would replace it all the same, so the agent checks the file's
+   permission (the read-only attribute on Windows) before it derives anything, and reports
+   no writes while it is set.
 2. **Fresh randomness.** Every save draws a new master seed, encryption IV, KDF seed and
    inner stream key from the system's random source, and writes the KDBX 4 header
    hash, header HMAC and per-block HMACs that go with them. A random source that fails

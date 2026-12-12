@@ -48,7 +48,7 @@ use super::mapping::{
 };
 use super::{
     FileRead, KeePassAccount, KeePassLocation, OpenedFile, accepted_cost, in_database,
-    open_transformed, read_database_file, stamp_of, transform_limits, unix_now,
+    open_transformed, read_database_file, read_only_reason, stamp_of, transform_limits, unix_now,
 };
 use crate::vault::{
     EditableItem, SentWrite, SyncError, VaultError, VaultWrite, VaultWriting, WriteDone,
@@ -78,6 +78,10 @@ impl VaultWriting for KeePassAccount {
                 "(vault write): expected an unlocked vault | received: locked".to_owned(),
             ));
         };
+        // The file may have been made read-only since the controls were offered.
+        if let Some(reason) = read_only_reason(&self.location.database) {
+            return Err(WriteError::Refused(reason));
+        }
         let base =
             unlocked.editor.as_ref().map_err(|reason| WriteError::Refused(reason.clone()))?;
         let (change, item_id) = plan(&unlocked.entries, write)?;

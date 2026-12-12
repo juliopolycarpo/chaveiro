@@ -536,8 +536,10 @@ the dialog every write asks. What they do there:
 - Refused, naming the reason, with the file untouched: a favorite, a folder choice, a
   checkbox or linked custom field, a card or identity, a field name that is empty,
   repeated or one of the entry's own (`Title`, `UserName`, `Password`, `URL`, `Notes`,
-  `otp`), a KDBX 3 file (it is read, and a client can save it as KDBX 4), and a file
-  whose binaries sit inline in the XML instead of its header.
+  `otp`), a KDBX 3 file (it is read, and a client can save it as KDBX 4), a file
+  whose binaries sit inline in the XML instead of its header, and a file you made
+  read-only (no write permission, or the read-only attribute on Windows): make it
+  writable and run the command again.
 
 Each save is atomic and checked, and meets another program's save the way
 [the security notes](security.md#saving-a-keepass-database) describe: it keeps both changes, or it

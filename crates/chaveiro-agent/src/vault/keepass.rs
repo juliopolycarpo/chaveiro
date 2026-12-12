@@ -411,8 +411,32 @@ impl VaultAccount for KeePassAccount {
     }
 
     fn write_capability(&mut self) -> Option<&mut dyn VaultWriting> {
+        // A file the user made read-only is not written, whatever the replacement could do:
+        // a rename over it would succeed on Unix, and leave a copy behind on Windows.
+        if read_only_reason(&self.location.database).is_some() {
+            return None;
+        }
         Some(self)
     }
+
+    fn write_unavailable(&self) -> Option<String> {
+        read_only_reason(&self.location.database)
+    }
+}
+
+/// Why the database file is not written: the user made it read-only (no write permission
+/// on Unix, the read-only attribute on Windows, which the file's link points to as well).
+/// `None` when it can be written, and when it cannot be looked at, which a write reports
+/// in its own words.
+fn read_only_reason(database: &Path) -> Option<String> {
+    let metadata = fs::metadata(database).ok()?;
+    metadata.permissions().readonly().then(|| {
+        format!(
+            "(database {}): expected a file that is not read-only | received: a read-only file; \
+             make it writable to change it from here",
+            database.display()
+        )
+    })
 }
 
 /// What reading the file again brought back, for [`VaultSync::finish_sync`].

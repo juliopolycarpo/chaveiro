@@ -920,6 +920,81 @@ fn a_replacement_that_stops_half_way_does_not_claim_the_file_is_unchanged() {
     }
 }
 
+// ----- a database the user made read-only -----
+
+/// A file made read-only for a test, writable again when it ends so that the scratch
+/// directory can be removed.
+struct ReadOnlyFile(PathBuf);
+
+impl ReadOnlyFile {
+    fn make(path: PathBuf) -> Self {
+        let mut permissions = fs::metadata(&path).unwrap().permissions();
+        permissions.set_readonly(true);
+        fs::set_permissions(&path, permissions).unwrap();
+        Self(path)
+    }
+
+    fn make_writable(&self) {
+        #[allow(clippy::permissions_set_readonly_false, reason = "a test's own scratch file")]
+        {
+            let mut permissions = fs::metadata(&self.0).unwrap().permissions();
+            permissions.set_readonly(false);
+            fs::set_permissions(&self.0, permissions).unwrap();
+        }
+    }
+}
+
+impl Drop for ReadOnlyFile {
+    fn drop(&mut self) {
+        self.make_writable();
+    }
+}
+
+#[test]
+fn a_database_the_user_made_read_only_is_refused_before_anything_is_derived() {
+    let scratch = Scratch::new("write-read-only");
+    let mut writer = Kdbx4Writer::new();
+    scratch.hold_bytes(&database_of_two_logins(&mut writer));
+    let mut account = reopened(&scratch);
+    assert!(account.write_capability().is_some(), "(setup): expected a writable database");
+    let guard = ReadOnlyFile::make(scratch.database());
+    let before = file_bytes(&scratch);
+
+    assert!(
+        account.write_capability().is_none(),
+        "(write capability of a read-only file): expected none, so the window hides its controls"
+    );
+    // What the status reports, which the window's write controls follow.
+    assert!(
+        !crate::vault::VaultCapabilities::of(&mut account).write,
+        "(status of a read-only file): expected `write` false"
+    );
+    let reason = account.write_unavailable().unwrap_or_default();
+    assert!(
+        reason.contains("expected a file that is not read-only")
+            && reason.contains("received: a read-only file"),
+        "(reason): expected the file's state named | received: {reason:?}"
+    );
+    match crate::vault::writing(&mut account) {
+        Err(WriteError::Refused(text)) => assert_eq!(text, reason),
+        Err(other) => panic!("(vault write): expected a refusal | received: {other:?}"),
+        Ok(_) => panic!("(vault write): expected a refusal | received: a writing vault"),
+    }
+    // A write that was already on its way is refused too, before a seed is drawn.
+    match account.start_write(VaultWrite::CreateLogin(&a_login("never"))) {
+        Err(WriteError::Refused(text)) => assert_eq!(text, reason),
+        Err(other) => panic!("(start of a write): expected a refusal | received: {other:?}"),
+        Ok(_) => panic!("(start of a write): expected a refusal | received: a write"),
+    }
+    assert_eq!(file_bytes(&scratch), before, "(file): expected it untouched");
+    assert_eq!(names_beside_database(&scratch), ["work.kdbx"], "(files): expected no leftover");
+
+    // The user makes it writable again: writes are offered and work.
+    guard.make_writable();
+    assert!(crate::vault::VaultCapabilities::of(&mut account).write);
+    run_ok(&mut account, VaultWrite::CreateLogin(&a_login("later")));
+}
+
 // ----- the vault around a write -----
 
 #[test]

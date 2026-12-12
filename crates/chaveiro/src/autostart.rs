@@ -95,6 +95,7 @@ pub fn execute(action: AutostartAction, control: &Endpoint) -> Result<String, St
             let agent = agent_beside(&executable)?;
             match autostart::enable(&agent).map_err(|error| error.to_string())? {
                 autostart::Enabled::AtNextLogin => Ok(render::autostart_enabled_at_next_login()),
+                autostart::Enabled::NeedsApproval => Ok(render::autostart_needs_approval()),
                 autostart::Enabled::Now => {
                     let running = wait_until(START_ATTEMPTS, START_INTERVAL, || {
                         Stream::connect(control).is_ok()

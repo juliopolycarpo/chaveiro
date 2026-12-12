@@ -836,6 +836,9 @@ msgstr[1] "Configuração recarregada: {count} chaves servidas.\n{problems}"
 msgid "The agent does not start at login. Enable it with `chaveiro autostart enable`.\n"
 msgstr "O agente não inicia no login. Ative com `chaveiro autostart enable`.\n"
 
+msgid "The agent is registered for {program}, but macOS has not allowed it to start at login.\nAllow Chaveiro in System Settings > General > Login Items, then run `chaveiro autostart` again.\n"
+msgstr "O agente está registrado para {program}, mas o macOS não permitiu que ele inicie no login.\nPermita o Chaveiro em Ajustes do Sistema > Geral > Itens de Início e execute `chaveiro autostart` de novo.\n"
+
 msgid "The agent starts at login from {program}, not from {agent}.\nRun `chaveiro autostart enable` to start this one instead.\n"
 msgstr "O agente inicia no login a partir de {program}, e não de {agent}.\nExecute `chaveiro autostart enable` para iniciar este.\n"
 
@@ -850,6 +853,9 @@ msgstr "O agente inicia no login, mas ainda não respondeu. `chaveiro status` mo
 
 msgid "The agent is registered and starts at your next login. There is no login session to start it in now.\n"
 msgstr "O agente está registrado e inicia no seu próximo login. Não há sessão de login para iniciá-lo agora.\n"
+
+msgid "The agent is registered, but macOS needs your approval before it starts at login.\nAllow Chaveiro in System Settings > General > Login Items, then run `chaveiro autostart` to check.\n"
+msgstr "O agente está registrado, mas o macOS precisa da sua aprovação para ele iniciar no login.\nPermita o Chaveiro em Ajustes do Sistema > Geral > Itens de Início e execute `chaveiro autostart` para conferir.\n"
 
 msgid "The agent no longer starts at login. A running agent keeps running until `chaveiro stop`.\n"
 msgstr "O agente não inicia mais no login. Um agente em execução continua até `chaveiro stop`.\n"

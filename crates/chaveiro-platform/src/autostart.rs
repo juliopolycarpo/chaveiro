@@ -64,6 +64,13 @@ pub enum AutostartState {
         /// The program the registration runs.
         program: PathBuf,
     },
+    /// macOS registered `program` through `SMAppService`, but the user has not allowed it in
+    /// System Settings > General > Login Items, or switched it off there. Nothing starts
+    /// the agent at login until they do.
+    NeedsApproval {
+        /// The program the registration runs once it is allowed.
+        program: PathBuf,
+    },
 }
 
 impl fmt::Display for AutostartState {
@@ -71,6 +78,9 @@ impl fmt::Display for AutostartState {
         match self {
             Self::NotRegistered => f.write_str("not registered"),
             Self::Registered { program } => write!(f, "registered for {}", program.display()),
+            Self::NeedsApproval { program } => {
+                write!(f, "registered for {}, waiting for approval", program.display())
+            }
         }
     }
 }
@@ -83,6 +93,9 @@ pub enum Enabled {
     /// The agent starts at the next login, but there was no login session to start it in
     /// now: macOS over SSH with nobody logged in at the screen.
     AtNextLogin,
+    /// macOS registered the agent through `SMAppService`, and it starts at login only once
+    /// the user allows it in System Settings > General > Login Items.
+    NeedsApproval,
 }
 
 /// Whether the agent starts at login.
@@ -196,6 +209,8 @@ mod tests {
         assert_eq!(AutostartState::NotRegistered.to_string(), "not registered");
         let registered = AutostartState::Registered { program: PathBuf::from("agent") };
         assert_eq!(registered.to_string(), "registered for agent");
+        let waiting = AutostartState::NeedsApproval { program: PathBuf::from("agent") };
+        assert_eq!(waiting.to_string(), "registered for agent, waiting for approval");
     }
 
     #[test]

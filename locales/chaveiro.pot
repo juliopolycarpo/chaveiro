@@ -1087,6 +1087,10 @@ msgid "The agent does not start at login. Enable it with `chaveiro autostart ena
 msgstr ""
 
 #: crates/chaveiro/src/render.rs
+msgid "The agent is registered for {program}, but macOS has not allowed it to start at login.\nAllow Chaveiro in System Settings > General > Login Items, then run `chaveiro autostart` again.\n"
+msgstr ""
+
+#: crates/chaveiro/src/render.rs
 msgid "The agent starts at login from {program}, not from {agent}.\nRun `chaveiro autostart enable` to start this one instead.\n"
 msgstr ""
 
@@ -1104,6 +1108,10 @@ msgstr ""
 
 #: crates/chaveiro/src/render.rs
 msgid "The agent is registered and starts at your next login. There is no login session to start it in now.\n"
+msgstr ""
+
+#: crates/chaveiro/src/render.rs
+msgid "The agent is registered, but macOS needs your approval before it starts at login.\nAllow Chaveiro in System Settings > General > Login Items, then run `chaveiro autostart` to check.\n"
 msgstr ""
 
 #: crates/chaveiro/src/render.rs

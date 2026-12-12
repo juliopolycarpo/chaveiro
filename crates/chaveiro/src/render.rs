@@ -152,8 +152,9 @@ pub fn status(style: Style, status: &DaemonStatus) -> String {
             style.paint(
                 Tone::Warning,
                 tr!("(no dialog can open: signatures that need an approval are refused; \
-                     `chaveiro ssh unlock <key>` asks in this terminal, and a key with \
-                     gate = \"none\" then signs unattended)")
+                     `chaveiro ssh unlock <key>` (a key file) or `chaveiro vault unlock` (a \
+                     key of the vault) asks in this terminal, and a key with gate = \"none\" \
+                     then signs unattended)")
             )
         )
     };
@@ -851,8 +852,13 @@ pub fn audit_table(style: Style, records: &[AuditRecord], offsets: &dyn UtcOffse
     if refused_for_want_of_a_dialog {
         out.push_str(&style.paint(
             Tone::Dim,
-            tr!("\nno-prompter: no dialog could open. `chaveiro ssh unlock <key>` asks for the \
-                 passphrase in a terminal; a key with gate = \"none\" then signs unattended.\n"),
+            tr!(
+                "\nno-prompter: no dialog could open. A key file: `chaveiro ssh unlock <key>` asks \
+                 for the passphrase in a terminal; a key with gate = \"none\" then signs \
+                 unattended. A key of the vault: `chaveiro vault unlock` asks for the master \
+                 password in a terminal; a key whose item says `chaveiro.gate` = `none` then \
+                 signs unattended.\n"
+            ),
         ));
     }
     out
@@ -1739,7 +1745,8 @@ mod tests {
         assert!(
             text.contains(
                 "(no dialog can open: signatures that need an approval are refused; \
-                 `chaveiro ssh unlock <key>` asks in this terminal"
+                 `chaveiro ssh unlock <key>` (a key file) or `chaveiro vault unlock` (a key of \
+                 the vault) asks in this terminal"
             ),
             "received:\n{text}"
         );
@@ -2045,10 +2052,18 @@ mod tests {
         let text = audit_table(Style::PLAIN, &with_headless, &SummerTimeAtSix);
         assert!(
             text.ends_with(
-                "\nno-prompter: no dialog could open. `chaveiro ssh unlock <key>` asks for the \
-                 passphrase in a terminal; a key with gate = \"none\" then signs unattended.\n"
+                "\nno-prompter: no dialog could open. A key file: `chaveiro ssh unlock <key>` \
+                 asks for the passphrase in a terminal; a key with gate = \"none\" then signs \
+                 unattended. A key of the vault: `chaveiro vault unlock` asks for the master \
+                 password in a terminal; a key whose item says `chaveiro.gate` = `none` then \
+                 signs unattended.\n"
             ),
             "received:\n{text}"
+        );
+        // `ssh unlock` refuses a key of the vault (live run, issue 119): the hint names both.
+        assert!(
+            text.contains("A key of the vault: `chaveiro vault unlock`"),
+            "(no-prompter footer): expected the way for a vault key | received:\n{text}"
         );
         assert!(!audit_table(Style::PLAIN, &records(), &SummerTimeAtSix).contains("no-prompter:"));
     }

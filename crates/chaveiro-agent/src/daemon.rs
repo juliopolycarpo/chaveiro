@@ -1332,15 +1332,24 @@ impl Daemon {
         // pipe instances. Each close runs on a thread of its own, so a slow one neither
         // delays the others nor escapes the budget below: a listener whose close hangs
         // shows up as a serving thread that has not ended.
+        //
+        // The close threads are joined too, not only the serving ones: a serving thread
+        // ends as soon as the close's connection wakes its `accept`, while the close still
+        // has the socket to remove and the endpoint's lock to release. A daemon started
+        // right after this returns would otherwise find that lock held, "already running".
         let mut threads = Vec::new();
         for served in self.listeners {
             let listener = Arc::clone(&served.listener);
-            let _ = thread::Builder::new()
+            if let Ok(closing) = thread::Builder::new()
                 .name(format!("{}-close", served.name))
-                .spawn(move || listener.close());
+                .spawn(move || listener.close())
+            {
+                threads.push((served.name, closing));
+            }
             threads.push((served.name, served.thread));
         }
-        let left_behind = join_within(threads, LISTENER_CLOSE_BUDGET);
+        let mut left_behind = join_within(threads, LISTENER_CLOSE_BUDGET);
+        left_behind.dedup();
         if !left_behind.is_empty() {
             diagnostics::warning(format_args!(
                 "stopping: ({}) expected to close within {LISTENER_CLOSE_BUDGET:?} | received: still running, left behind",
@@ -2326,6 +2335,39 @@ pub(crate) mod tests {
             restarted.err()
         );
         assert_eq!(sandbox.sign_a_file()[0], 14, "(second daemon): expected a signature");
+    }
+
+    /// Found as flaky restarts in CI: `wait` returned once the serving threads ended, which
+    /// can be before the close releases the socket's lock, and the next daemon in the same
+    /// process was "already running". Release removes the lock file before it unlocks, so
+    /// a lock file left after `wait` is a lock maybe still held.
+    #[cfg(unix)]
+    #[test]
+    fn a_stopped_daemon_has_released_its_socket_locks_when_wait_returns() {
+        let sandbox = Sandbox::new("wait-releases", &config_with_key("work"));
+        for round in 1..=20 {
+            let daemon = Daemon::start_with(&sandbox.options, scripted(PASSPHRASE_SCRIPT))
+                .unwrap_or_else(|error| {
+                    panic!(
+                        "(start, round {round}): expected the endpoints free | received: {error}"
+                    )
+                });
+            daemon.stopper().stop(StopReason::Requested);
+            drop(daemon.wait());
+            for endpoint in [&sandbox.options.paths.agent, &sandbox.options.paths.control] {
+                if let Endpoint::UnixSocket(path) = endpoint {
+                    let mut lock = path.clone().into_os_string();
+                    lock.push(".lock");
+                    let lock = PathBuf::from(lock);
+                    assert!(
+                        !lock.exists(),
+                        "(lock {}, round {round}): expected it released when wait returns | \
+                         received: still there",
+                        lock.display()
+                    );
+                }
+            }
+        }
     }
 
     /// A listener thread whose accept never wakes: it runs until the test releases it.

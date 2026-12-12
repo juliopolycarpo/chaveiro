@@ -626,6 +626,31 @@ fn another_program_removing_the_entry_is_a_conflict_not_a_resurrection() {
 }
 
 #[test]
+fn another_program_trashing_the_entry_is_a_conflict_not_an_edit_inside_the_bin() {
+    let scratch = Scratch::new("write-trashed-meanwhile");
+    let mut writer = Kdbx4Writer::new();
+    scratch.hold_bytes(&database_of_two_logins_with_bin(&mut writer));
+    let mut account = reopened(&scratch);
+    let beta = item_named(&account.items().unwrap(), "beta").id.clone();
+    let mut login = editable_login(&account, &beta);
+    login.username = Some("late".to_owned());
+
+    // Moving an entry to the bin leaves what it holds as it was, so only its place says so.
+    let mut other = reopened(&scratch);
+    run_ok(&mut other, VaultWrite::Trash { id: &beta });
+    let theirs_bytes = file_bytes(&scratch);
+
+    match run(&mut account, VaultWrite::UpdateLogin { id: &beta, item: &login }) {
+        Err(WriteError::Conflict(reason)) => assert!(
+            reason.contains("moved to the recycle bin"),
+            "(edit of a trashed entry): expected the bin named | received: {reason}"
+        ),
+        other => panic!("(edit of a trashed entry): expected a conflict | received: {other:?}"),
+    }
+    assert_eq!(file_bytes(&scratch), theirs_bytes, "(file after a conflict): expected it as is");
+}
+
+#[test]
 fn a_file_saved_under_another_password_is_not_written_over() {
     let scratch = Scratch::new("write-other-password");
     scratch.hold_bytes(&written_database(&Kdbx4Writer::new(), Vec::new()));

@@ -469,6 +469,26 @@ impl Editor {
         self.entry_path(uuid).and_then(|path| self.element_at(&path))
     }
 
+    /// Whether the entry `uuid` is in the recycle bin, or in a group under it.
+    fn entry_is_in_bin(&self, uuid: Uuid) -> bool {
+        self.entry_path(uuid)
+            .zip(self.recycle_bin())
+            .is_some_and(|(path, bin)| self.path_is_in_bin(&path, bin))
+    }
+
+    /// The conflict for a change made on `base` to an entry another program has since moved
+    /// to the recycle bin: an edit would land in the bin, out of the user's sight, and a
+    /// removal has nothing left to do. `None` when the entry is not newly binned.
+    fn trashed_since(&self, base: &Editor, uuid: Uuid) -> Option<EditError> {
+        (self.entry_is_in_bin(uuid) && !base.entry_is_in_bin(uuid)).then(|| {
+            EditError::Conflict(format!(
+                "(entry {uuid}): expected it outside the recycle bin as when the file was read | \
+                 received: an entry another program moved to the recycle bin since; restore it, \
+                 then repeat the change"
+            ))
+        })
+    }
+
     fn pool_digest(&self, reference: &str) -> [u8; 32] {
         let data = reference.parse::<usize>().ok().and_then(|index| self.pool.get(index));
         Sha256::digest(data.map_or(&[][..], |binary| binary.data.expose())).into()
@@ -575,6 +595,9 @@ impl Editor {
                  entry; another program deleted it after the file was read"
             )));
         };
+        if let Some(trashed) = self.trashed_since(base, uuid) {
+            return Err(trashed);
+        }
         let (was, is) = (base.content_of(read), self.content_of(now));
         let mut changed_elsewhere: BTreeSet<String> = BTreeSet::new();
         // A field the other client changed is only in the way when it does not already hold
@@ -628,6 +651,9 @@ impl Editor {
                  entry; another program deleted it after the file was read"
             )));
         };
+        if let Some(trashed) = self.trashed_since(base, uuid) {
+            return Err(trashed);
+        }
         if base.content_of(read) != self.content_of(now) {
             return Err(EditError::Conflict(format!(
                 "(entry {}): expected it as it was when the file was read | received: an entry \

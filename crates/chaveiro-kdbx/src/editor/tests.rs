@@ -1210,6 +1210,58 @@ fn an_edit_of_an_entry_the_other_client_deleted_is_a_conflict() {
 }
 
 #[test]
+fn an_edit_is_refused_when_the_other_client_moved_the_entry_to_the_recycle_bin() {
+    let fixture = fixture();
+    let base = fixture.editor();
+    // Moving an entry to the bin changes where it is, not what it holds.
+    let mut theirs = base.clone();
+    theirs.apply(&Change::Remove { uuid: uuid(MAIL) }, &context()).unwrap();
+    assert!(theirs.entry_is_in_bin(uuid(MAIL)), "(setup): expected the entry in the bin");
+    let before = theirs.clone();
+
+    let error = theirs.apply_over(&base, &password_edit("my-pw"), &context()).unwrap_err();
+
+    assert!(
+        matches!(&error, EditError::Conflict(text)
+            if text.contains("another program moved to the recycle bin")),
+        "(edit of a binned entry): expected a conflict naming the bin | received: {error:?}"
+    );
+    assert_eq!(theirs.root, before.root, "(document after a refused change): expected no change");
+}
+
+#[test]
+fn a_removal_is_refused_when_the_other_client_already_moved_the_entry_to_the_bin() {
+    let fixture = fixture();
+    let base = fixture.editor();
+    let mut theirs = base.clone();
+    theirs.apply(&Change::Remove { uuid: uuid(MAIL) }, &context()).unwrap();
+
+    let error = theirs.apply_over(&base, &Change::Remove { uuid: uuid(MAIL) }, &context());
+
+    assert!(
+        matches!(&error, Err(EditError::Conflict(text))
+            if text.contains("another program moved to the recycle bin")),
+        "(removal of a binned entry): expected a conflict naming the bin | received: {error:?}"
+    );
+}
+
+#[test]
+fn an_edit_of_an_entry_that_was_in_the_bin_when_the_file_was_read_is_not_a_conflict() {
+    let fixture = fixture();
+    let base = fixture.editor();
+    assert!(base.entry_is_in_bin(uuid(OLD)), "(setup): expected the entry in the bin");
+    let mut theirs = base.clone();
+
+    let edit = Change::Edit {
+        uuid: uuid(OLD),
+        edit: EntryEdit { set_fields: vec![NewField::new("Notes", "n")], ..EntryEdit::default() },
+    };
+    let applied = theirs.apply_over(&base, &edit, &context()).unwrap();
+
+    assert_eq!(applied, Applied::Changed);
+}
+
+#[test]
 fn a_removal_is_refused_when_the_other_client_edited_the_entry_and_goes_ahead_when_not() {
     let fixture = fixture();
     let base = fixture.editor();

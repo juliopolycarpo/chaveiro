@@ -1084,7 +1084,8 @@ than the agent understands. The rules, in the order a save follows them:
      opens the new file with the same key and applies the change **to it**, so what the
      other program did is kept. It stops, writes nothing and names the fields when the
      other program changed what this change also touches: a string, an attachment or the
-     tags of the entry, or when it deleted, edited or restored the entry itself. A
+     tags of the entry, or when it deleted, edited, moved to the recycle bin or restored
+     the entry itself. A
      file saved under another password is never written over.
    - Just before the rename it compares the file's stamp once more, and refuses if it
      moved.

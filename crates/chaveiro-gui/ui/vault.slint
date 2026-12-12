@@ -292,8 +292,9 @@ component FieldLine inherits Rectangle {
 }
 
 // The selected item: its kind, name and fields. With the keyboard, arrows move between
-// fields, Enter copies, Space shows or hides, Delete moves the item to the trash, and
-// Escape goes back to the search. In the trash, Enter restores the item.
+// fields, Enter copies, Space shows or hides, Delete moves the item to the trash (or deletes
+// it for good, where the vault has no trash), and Escape goes back to the search. In the
+// trash, Enter restores the item.
 component DetailPane inherits Rectangle {
     callback back();
     in-out property <int> active-field;
@@ -423,11 +424,13 @@ component DetailPane inherits Rectangle {
                             }
                             FlatButton {
                                 icon: Icons.trash;
-                                label: @tr("Trash");
+                                // A vault with no trash to move it to deletes: the label and the
+                                // spoken name say so, as the dialog does.
+                                label: App.trash-deletes-for-good ? @tr("Delete for good") : @tr("Trash");
                                 show-label: root.width > 560px;
                                 hint: "Del";
                                 enabled: App.can-trash;
-                                spoken: @tr("Move {} to the trash", App.detail-name);
+                                spoken: App.trash-deletes-for-good ? @tr("Delete {} for good", App.detail-name) : @tr("Move {} to the trash", App.detail-name);
                                 clicked => {
                                     Actions.trash-item();
                                 }

@@ -240,6 +240,8 @@ export global App {
     in property <bool> can-create-identity;
     in property <bool> can-edit;
     in property <bool> can-trash;
+    // The trash button deletes for good: the vault has no trash to move the item to.
+    in property <bool> trash-deletes-for-good;
     in property <bool> can-restore;
     // Why the selected item, or anything, cannot be changed here; empty when it can.
     in property <string> write-blocked;

@@ -1707,6 +1707,7 @@ mod tests {
                 login_method: Some(VaultLoginMethod::Password),
                 warnings: Vec::new(),
                 keyring_problem: None,
+                trash_deletes_for_good: false,
             }
         );
         assert_eq!(vault_key_gate(&mut control), (SshKeyState::Locked, "confirm".to_owned()));

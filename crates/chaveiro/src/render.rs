@@ -1239,6 +1239,7 @@ mod tests {
             login_method: None,
             warnings: Vec::new(),
             keyring_problem: None,
+            trash_deletes_for_good: false,
         }
     }
 

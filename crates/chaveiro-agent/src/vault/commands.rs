@@ -88,6 +88,9 @@ pub(crate) fn status_of(daemon: &DaemonState, vault: &OpenVault) -> VaultStatus 
         }),
         warnings: vault.service.warnings(),
         keyring_problem: vault.service.keyring_problem(),
+        // The answer a trash asks for before its dialog (`Wanted::deletes_for_good`), so the
+        // window words its button and its waiting line as the dialog will.
+        trash_deletes_for_good: vault.service.trash_deletes_for_good(),
     }
 }
 

@@ -508,6 +508,7 @@ pub fn activity_title(event: &AuditEvent) -> String {
         (AuditAction::Write, Some(item)) => match event.purpose.as_deref() {
             Some("create") => tr!("Create {item}", item = item),
             Some("trash") => tr!("Move {item} to the trash", item = item),
+            Some("delete") => tr!("Delete {item} for good", item = item),
             _ => tr!("Edit {item}", item = item),
         },
         (AuditAction::Write, None) => tr!("Change the vault").to_owned(),
@@ -551,6 +552,8 @@ pub enum WriteKind {
     Save,
     /// A move to the trash.
     Trash,
+    /// A removal the vault does for good, with no trash to move the item to.
+    Delete,
     /// A trashed item brought back.
     Restore,
     /// A new SSH key, generated or imported.
@@ -564,6 +567,7 @@ pub fn write_failure_words(kind: WriteKind, error: &DaemonError) -> (Tone, Strin
     let not_done = match kind {
         WriteKind::Save => tr!("Not saved"),
         WriteKind::Trash => tr!("Not moved to the trash"),
+        WriteKind::Delete => tr!("Not deleted"),
         WriteKind::Restore => tr!("Not restored"),
         WriteKind::NewKey => tr!("Not created"),
     };
@@ -571,13 +575,14 @@ pub fn write_failure_words(kind: WriteKind, error: &DaemonError) -> (Tone, Strin
     // Portuguese.
     let again = match kind {
         WriteKind::Save => tr!("save again"),
-        WriteKind::Trash | WriteKind::Restore => tr!("try again"),
+        WriteKind::Trash | WriteKind::Delete | WriteKind::Restore => tr!("try again"),
         WriteKind::NewKey => tr!("create it again"),
     };
     let DaemonError::Refused(refusal) = error else {
         let doing = match kind {
             WriteKind::Save => tr!("save"),
             WriteKind::Trash => tr!("move it to the trash"),
+            WriteKind::Delete => tr!("delete it for good"),
             WriteKind::Restore => tr!("restore it"),
             WriteKind::NewKey => tr!("create the key"),
         };
@@ -718,6 +723,12 @@ mod tests {
                 refused(ErrorCode::NotApproved, None),
                 Tone::Neutral,
                 "Not moved to the trash: denied in the dialog.",
+            ),
+            (
+                WriteKind::Delete,
+                refused(ErrorCode::NotApproved, None),
+                Tone::Neutral,
+                "Not deleted: denied in the dialog.",
             ),
             (
                 WriteKind::Save,
@@ -1307,6 +1318,8 @@ mod tests {
         assert_eq!(activity_title(&write("create")), "Create GitHub");
         assert_eq!(activity_title(&write("edit username, password")), "Edit GitHub");
         assert_eq!(activity_title(&write("trash")), "Move GitHub to the trash");
+        // A remove from a vault with no trash: the log says `delete`, and so does the line.
+        assert_eq!(activity_title(&write("delete")), "Delete GitHub for good");
         assert_eq!(
             activity_title(&event_of(AuditAction::Write, AuditOutcome::Refused)),
             "Change the vault"

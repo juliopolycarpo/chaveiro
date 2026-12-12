@@ -227,6 +227,10 @@ struct Moving {
     then_select: Option<String>,
     /// A restore out of the trash, rather than a move into it.
     restore: bool,
+    /// The vault deleted for good when the move was asked ([`AppModel::trash_deletes_for_good`]):
+    /// the line that waits for the dialog says so, as the dialog does. The agent's answer
+    /// has the last word on the notice after it.
+    for_good: bool,
 }
 
 /// The trash, while the list shows it in place of the vault's items.
@@ -1411,14 +1415,25 @@ impl AppModel {
     }
 
     /// Why the selected item, or anything, cannot be changed, in words; empty when it can.
-    fn write_block_words(edit: Option<&WriteBlock>, trash: Option<&WriteBlock>) -> String {
+    fn write_block_words(
+        edit: Option<&WriteBlock>,
+        trash: Option<&WriteBlock>,
+        deletes_for_good: bool,
+    ) -> String {
         // The agent's reason ends by naming the web vault. Each refusal is a whole sentence,
         // so a language can place the reason where it reads best.
         let edit_refused = |reason: &str| {
             tr!("The agent will not change this item here: {reason}", reason = reason)
         };
         let trash_refused = |reason: &str| {
-            tr!("The agent will not move this item to the trash here: {reason}", reason = reason)
+            if deletes_for_good {
+                tr!("The agent will not delete this item for good here: {reason}", reason = reason)
+            } else {
+                tr!(
+                    "The agent will not move this item to the trash here: {reason}",
+                    reason = reason
+                )
+            }
         };
         match (edit, trash) {
             (None, None) => String::new(),
@@ -1426,6 +1441,9 @@ impl AppModel {
                 if edit != trash =>
             {
                 format!("{}\n{}", edit_refused(edit), trash_refused(trash))
+            }
+            (Some(WriteBlock::Refused(reason)), Some(_)) if deletes_for_good => {
+                tr!("The agent will not change or delete this item here: {reason}", reason = reason)
             }
             (Some(WriteBlock::Refused(reason)), Some(_)) => {
                 tr!("The agent will not change or trash this item here: {reason}", reason = reason)
@@ -1666,6 +1684,8 @@ impl AppModel {
         if let Some(moving) = self.moving.take() {
             let text = if moving.restore {
                 tr!("Withdrawn: nothing restored.")
+            } else if moving.for_good {
+                tr!("Withdrawn: nothing deleted.")
             } else {
                 tr!("Withdrawn: nothing moved to the trash.")
             };
@@ -1673,6 +1693,13 @@ impl AppModel {
             return vec![Effect::Withdraw(moving.write)];
         }
         Vec::new()
+    }
+
+    /// The vault deletes an item for good when it is moved to the trash, as the agent's
+    /// status says: a KeePass database with its recycle bin off. An agent older than the
+    /// field does not say, and reads as a move to the trash.
+    fn trash_deletes_for_good(&self) -> bool {
+        self.vault().is_some_and(|vault| vault.trash_deletes_for_good)
     }
 
     /// Whether the agent lists the trash and restores from it, and the source has writes to
@@ -1764,8 +1791,13 @@ impl AppModel {
         let Some(item) = self.selected_item() else { return Vec::new() };
         let item_id = item.id.clone();
         let write = self.next_request();
-        self.moving =
-            Some(Moving { write, item_id: item_id.clone(), then_select: None, restore: true });
+        self.moving = Some(Moving {
+            write,
+            item_id: item_id.clone(),
+            then_select: None,
+            restore: true,
+            for_good: false,
+        });
         self.vault_notice = None;
         vec![Effect::Run(Job::WriteItem { write, what: ItemWrite::Restore { item_id } })]
     }
@@ -1787,7 +1819,13 @@ impl AppModel {
             next.or(before).and_then(|index| self.catalog.get(*index)).map(|item| item.id.clone())
         });
         let write = self.next_request();
-        self.moving = Some(Moving { write, item_id: item_id.clone(), then_select, restore: false });
+        self.moving = Some(Moving {
+            write,
+            item_id: item_id.clone(),
+            then_select,
+            restore: false,
+            for_good: self.trash_deletes_for_good(),
+        });
         self.vault_notice = None;
         vec![Effect::Run(Job::WriteItem { write, what: ItemWrite::Trash { item_id } })]
     }
@@ -1827,7 +1865,11 @@ impl AppModel {
         outcome: Result<Response, DaemonError>,
         now: Instant,
     ) -> Vec<Effect> {
+        // What the move was worded as when it was asked, for the words of a failure.
+        let asked_to_delete =
+            self.moving.as_ref().is_some_and(|moving| moving.write == write && moving.for_good);
         let kind = match what {
+            ItemWrite::Trash { .. } if asked_to_delete => WriteKind::Delete,
             ItemWrite::Trash { .. } => WriteKind::Trash,
             ItemWrite::Restore { .. } => WriteKind::Restore,
             _ => WriteKind::Save,
@@ -1850,7 +1892,7 @@ impl AppModel {
                 effects.extend(self.fetch_items_now());
                 self.vault_notice = Some(self.written_notice(kind, &written, now));
                 match kind {
-                    WriteKind::Trash => {
+                    WriteKind::Trash | WriteKind::Delete => {
                         self.drop_listed(&written.item_id);
                         if then_select.is_some() {
                             self.select_id(then_select);
@@ -1925,14 +1967,14 @@ impl AppModel {
         let text = match kind {
             // A vault with no trash to move it to: nothing here or in the web vault brings
             // it back, so the notice must not point to either.
-            WriteKind::Trash if written.deleted_for_good => {
+            WriteKind::Trash | WriteKind::Delete if written.deleted_for_good => {
                 tr!("Deleted {name} for good; it cannot be restored.", name = name)
             }
-            WriteKind::Trash if self.restores() => tr!(
+            WriteKind::Trash | WriteKind::Delete if self.restores() => tr!(
                 "Moved {name} to the trash; Trash in the list's filter can restore it.",
                 name = name
             ),
-            WriteKind::Trash => {
+            WriteKind::Trash | WriteKind::Delete => {
                 tr!("Moved {name} to the trash; the web vault can restore it.", name = name)
             }
             WriteKind::Restore => tr!("Restored {name}.", name = name),
@@ -1963,21 +2005,30 @@ impl AppModel {
                     .position_of(&moving.item_id)
                     .and_then(|index| self.catalog.get(index))
                     .map_or_else(|| tr!("the item").to_owned(), display_name);
-                match (master, moving.restore) {
-                    (true, true) => tr!(
+                match (master, moving.restore, moving.for_good) {
+                    (true, true, _) => tr!(
                         "Type the master password in the chaveiro dialog to restore {name}…",
                         name = name
                     ),
-                    (true, false) => tr!(
+                    (true, false, false) => tr!(
                         "Type the master password in the chaveiro dialog to move {name} to the \
                          trash…",
                         name = name
                     ),
-                    (false, true) => {
+                    (true, false, true) => tr!(
+                        "Type the master password in the chaveiro dialog to delete {name} for \
+                         good…",
+                        name = name
+                    ),
+                    (false, true, _) => {
                         tr!("Approve in the chaveiro dialog to restore {name}…", name = name)
                     }
-                    (false, false) => tr!(
+                    (false, false, false) => tr!(
                         "Approve in the chaveiro dialog to move {name} to the trash…",
+                        name = name
+                    ),
+                    (false, false, true) => tr!(
+                        "Approve in the chaveiro dialog to delete {name} for good…",
                         name = name
                     ),
                 }
@@ -1998,6 +2049,7 @@ impl AppModel {
         let free = unlocked && !waiting && !self.form_open();
         let item_free = free && item.is_some();
         let can_create = self.can_open_new();
+        let deletes_for_good = self.trash_deletes_for_good();
         WritesView {
             offered: self.offers().write(),
             can_create,
@@ -2005,7 +2057,12 @@ impl AppModel {
             can_edit: item_free && edit_block.is_none(),
             can_trash: item_free && trash_block.is_none(),
             can_restore: item_free && self.trash.is_some(),
-            blocked: Self::write_block_words(edit_block.as_ref(), trash_block.as_ref()),
+            deletes_for_good,
+            blocked: Self::write_block_words(
+                edit_block.as_ref(),
+                trash_block.as_ref(),
+                deletes_for_good,
+            ),
             waiting,
             wait_text: if waiting { self.write_wait_words() } else { String::new() },
         }

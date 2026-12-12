@@ -60,7 +60,8 @@ impl std::fmt::Debug for Saved {
 impl Editor {
     /// Writes the database as a new KDBX 4 file under `key`.
     ///
-    /// `fill_random` fills the buffer it is given with random bytes. It is called for the
+    /// `fill_random` fills the buffer it is given with random bytes, or says why it
+    /// cannot: a save never goes ahead on seeds that are not random. It is called for the
     /// master seed, the IV, the KDF seed and the inner stream key, each of the length the
     /// format needs. The key derivation runs again here, with the new seed and the cost the
     /// file already had, so a save takes about as long as an unlock; `limits` bounds that
@@ -72,21 +73,30 @@ impl Editor {
     /// # Errors
     /// [`KdbxError::LimitExceeded`] for a KDF cost above `limits`; [`KdbxError::Corrupt`]
     /// when the parts cannot form a file (an inner stream key the cipher rejects, an
-    /// attachment reference outside the pool).
+    /// attachment reference outside the pool) or `fill_random` failed.
     pub fn save(
         &self,
         key: &CompositeKey,
         limits: &TransformLimits,
-        fill_random: &mut dyn FnMut(&mut [u8]),
+        fill_random: &mut dyn FnMut(&mut [u8]) -> std::io::Result<()>,
     ) -> Result<Saved, KdbxError> {
+        let mut draw = |buffer: &mut [u8]| {
+            fill_random(buffer).map_err(|error| {
+                KdbxError::corrupt(
+                    "random bytes for the new seeds",
+                    "the system's random source to answer",
+                    error.to_string(),
+                )
+            })
+        };
         let mut master_seed = [0u8; 32];
-        fill_random(&mut master_seed);
+        draw(&mut master_seed)?;
         let mut encryption_iv = vec![0u8; self.cipher.iv_length()];
-        fill_random(&mut encryption_iv);
+        draw(&mut encryption_iv)?;
         let mut kdf_seed = vec![0u8; self.kdf_dictionary.require_bytes("S")?.len()];
-        fill_random(&mut kdf_seed);
+        draw(&mut kdf_seed)?;
         let mut inner_key = Zeroizing::new(vec![0u8; self.inner_key_length]);
-        fill_random(&mut inner_key);
+        draw(&mut inner_key)?;
 
         // The KDF with the new seed: the one slow step, so it runs before anything else is
         // built.

@@ -241,12 +241,13 @@ impl SequentialFill {
         Self { next: start, lengths: Vec::new() }
     }
 
-    fn fill(&mut self, buffer: &mut [u8]) {
+    fn fill(&mut self, buffer: &mut [u8]) -> std::io::Result<()> {
         self.lengths.push(buffer.len());
         for byte in buffer {
             *byte = self.next;
             self.next = self.next.wrapping_add(1);
         }
+        Ok(())
     }
 }
 
@@ -551,6 +552,22 @@ fn a_kdf_above_the_limits_is_refused_before_anything_is_written() {
         error.to_string(),
         "(AES-KDF rounds): expected at most 1 | received: 2",
         "(save with a KDF above the limits)"
+    );
+}
+
+#[test]
+fn a_random_source_that_fails_stops_the_save_and_is_named() {
+    let fixture = fixture();
+    let error = fixture
+        .editor()
+        .save(&fixture.key, &TransformLimits::HARD, &mut |_| {
+            Err(std::io::Error::other("injected: the random source is closed"))
+        })
+        .unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "(random bytes for the new seeds): expected the system's random source to answer | \
+         received: injected: the random source is closed"
     );
 }
 

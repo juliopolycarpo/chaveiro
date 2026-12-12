@@ -265,13 +265,15 @@ pub fn vault_status(style: Style, vault: &VaultStatus) -> String {
             ));
         }
         if vault.login_required {
-            rows.push((
-                tr!("row label" => "sync"),
-                style.paint(
-                    Tone::Warning,
-                    tr!("the server wants a new login before it syncs again"),
-                ),
-            ));
+            // The server asked for nothing when the agent could not read its tokens from
+            // the keyring: the words must not blame it.
+            let words = if vault.keyring_problem.is_some() {
+                tr!("the keyring was not in use when the agent started, so its stored login was \
+                     not read; unlock the keyring and restart the agent, or log in again")
+            } else {
+                tr!("the server wants a new login before it syncs again")
+            };
+            rows.push((tr!("row label" => "sync"), style.paint(Tone::Warning, words)));
         } else if let Some(problem) = &vault.sync_problem {
             // The copy on the device stays usable, so this is a warning and not an error.
             rows.push((
@@ -1447,6 +1449,36 @@ mod tests {
              \x20 state     logged out\n\
              \x20 why       the server ended the session\n\
              \x20 ssh keys  no SSH keys served\n"
+        );
+    }
+
+    /// The agent could not read its tokens from a keyring it did not use: the server asked
+    /// for nothing, so the row must not say it did.
+    #[test]
+    fn a_login_wanted_for_a_keyring_that_was_not_in_use_does_not_blame_the_server() {
+        let keyring = VaultStatus {
+            login_required: true,
+            keyring_problem: Some("(secret service collection \"Login\"): locked".into()),
+            ..sample_vault(VaultState::Locked)
+        };
+        assert_eq!(
+            vault_status(Style::PLAIN, &keyring),
+            "vault https://vault.example.com\n\
+             \x20 state     locked\n\
+             \x20 account   ana@example.com\n\
+             \x20 ssh keys  2 SSH keys served\n\
+             \x20 sync      the keyring was not in use when the agent started, so its stored \
+             login was not read; unlock the keyring and restart the agent, or log in again\n"
+        );
+        // A status from a daemon that does not know the keyring keeps the old words.
+        let server = VaultStatus { keyring_problem: None, ..keyring.clone() };
+        assert!(vault_status(Style::PLAIN, &server).contains("the server wants a new login"));
+        let portuguese =
+            rendered_in(Language::BrazilianPortuguese, || vault_status(Style::PLAIN, &keyring));
+        assert!(
+            portuguese.contains("o keyring do sistema não estava em uso quando o agente iniciou")
+                && !portuguese.contains("servidor"),
+            "(vault status with a keyring problem, pt-BR): expected the keyring and not the server | received:\n{portuguese}"
         );
     }
 

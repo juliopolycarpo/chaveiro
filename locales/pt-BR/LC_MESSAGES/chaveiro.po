@@ -444,12 +444,15 @@ msgstr "sincronizado"
 msgid "{age} ago"
 msgstr "há {age}"
 
-msgctxt "row label"
-msgid "sync"
-msgstr "sincronia"
+msgid "the keyring was not in use when the agent started, so its stored login was not read; unlock the keyring and restart the agent, or log in again"
+msgstr "o keyring do sistema não estava em uso quando o agente iniciou, então o login guardado não foi lido; desbloqueie o keyring e reinicie o agente, ou entre de novo"
 
 msgid "the server wants a new login before it syncs again"
 msgstr "o servidor exige que você entre de novo antes de sincronizar outra vez"
+
+msgctxt "row label"
+msgid "sync"
+msgstr "sincronia"
 
 msgid "failed: {problem}"
 msgstr "falhou: {problem}"

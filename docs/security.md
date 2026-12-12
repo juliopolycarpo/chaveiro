@@ -264,7 +264,8 @@ Some copies remain out of reach:
   an access list that keeps your other programs from reading its memory, and it is left out
   of crash reports. These slow a same-user attacker down; they do not stop one with
   administrator rights.
-- macOS (built and tested in CI, packaged as an app bundle signed ad hoc only): the agent
+- macOS (built and tested in CI, packaged as an app bundle signed ad hoc, or with a
+  Developer ID when the release has the Apple secrets): the agent
   identifies its peer with
   `getpeereid`, `LOCAL_PEERPID` and the peer's audit token (`LOCAL_PEERTOKEN`), and refuses
   a peer whose token names another process id or user than the other two. It pins the peer
@@ -286,7 +287,8 @@ Some copies remain out of reach:
   attaching with `ptrace`, the
   core size is zero, and secrets are pinned with `mlock`. Reading the agent's memory through
   its Mach task port is governed by code signing (the hardened runtime, no
-  `get-task-allow`), which builds from source and these unpackaged binaries do not have: a
+  `get-task-allow`), which a Developer ID signed release has and builds from source, the
+  ad-hoc bundle and unpackaged binaries do not: a
   same-user program is still refused by the system's own `task_for_pid` rules, but one
   holding the debugger entitlement is not. Not covered either: a root process, a debugger
   attached before the agent starts (the agent then exits). On macOS, `suspend`
@@ -314,26 +316,46 @@ Some copies remain out of reach:
   its own, which is narrower than `Restart=on-failure` on Linux) and `ProcessType`
   `Interactive`; no environment and no other program. Anything running as you, and root, can rewrite that file or the agent it
   points at and have it run at your next login, as with the systemd unit on Linux and the
-  `Run` key on Windows; the file adds no path that was not open before. A signed bundle registering
-  through `SMAppService` replaces it once signing lands (#46, #48).
+  `Run` key on Windows; the file adds no path that was not open before.
+  From a Developer ID signed `Chaveiro.app` on macOS 13 or later, `enable` registers the
+  agent with `SMAppService` instead, from a property list inside the bundle
+  (`Contents/Library/LaunchAgents`, label `io.github.juliopolycarpo.chaveiro.bundled-agent`,
+  the program named relative to the bundle). The signature protects that file: changing it
+  breaks the bundle's seal. macOS lists the item under Chaveiro in System Settings >
+  General > Login Items and starts it only once you allow it, which `chaveiro autostart`
+  reports. The decision (bundle layout, the property list, `codesign` naming a Developer
+  ID Application authority and a team, `SMAppService` present) is unit-tested; the
+  registration itself and its approval need a signed bundle on a Mac and have not run on
+  CI ([checklist](macos-signing.md)). A LaunchAgent an earlier version wrote is removed when
+  the registration succeeds, and its job keeps running until you log out.
 - On macOS the few named secrets kept across restarts (the API key and the refresh token)
-  are generic passwords in your login Keychain, service `chaveiro`, and no longer files.
+  are generic passwords in the Keychain, service `chaveiro`, and no longer files.
   An instance run with its own `CHAVEIRO_STATE_DIR` uses the service
   `chaveiro-<16 hex>` instead ([how](configuration.md#credentials-of-a-second-instance)), so
   a sandbox never reads, overwrites or deletes the real install's items.
-  Each item asks for `AfterFirstUnlockThisDeviceOnly` and is marked not synchronizable,
-  but the login keychain ignores the accessibility class: only the data protection
-  keychain honours it, and that needs a signed binary with a keychain access group
-  entitlement, which waits for Developer ID signing (#48). So the class states intent and
-  protects nothing today. Login keychain items are encrypted with your login password;
-  they are included in Time Machine backups and move to another Mac with Migration
-  Assistant. Files that an earlier version wrote move into the Keychain when each is
-  first read: the entry is added without overwriting one that is there, read back and
-  compared, and only then is the file deleted; if any step fails the file stays, the
-  error names the entry, and the next read of that entry in a new process tries to remove
-  the file again. The Keychain's own access control applies: the items are bound to the
-  program that created them, so a rebuilt, unsigned binary may be asked by the system for
-  permission to read an item it did not make.
+  Each item asks for `AfterFirstUnlockThisDeviceOnly` and is marked not synchronizable.
+  Which keychain holds it depends on the binary: the login keychain ignores the
+  accessibility class, and only the data protection keychain honours it, which needs a
+  keychain access group entitlement. A Developer ID build with an embedded provisioning
+  profile carries `keychain-access-groups` (`<TeamID>.io.github.juliopolycarpo.chaveiro`);
+  the agent asks the system for it (`SecTaskCopyValueForEntitlement` on its own task) and
+  stores in the data protection keychain when it is there. Any other binary, such as a
+  build from source or the ad-hoc bundle, stays in the login keychain, where the class
+  states intent and protects nothing. `chaveiro status` names which one is in use. Login
+  keychain items are encrypted with your login password, are included in Time Machine
+  backups and move to another Mac with Migration Assistant; a data protection item with
+  the this-device-only class does not move to another device in a backup. Items an
+  earlier version left in the login keychain move into the data
+  protection keychain, and files into the login keychain on the way, when each is first
+  read, by the same steps: the entry is added without overwriting one that is there, read
+  back and compared, and only then is the old one deleted; if any step fails the old
+  entry stays, the error names the entry, and the next read of that entry in a new process
+  tries again. The new signature may be asked by the system for permission to read a
+  login keychain item the old build made (the Keychain binds items to the program that
+  created them); denying it makes that read fail until the item is allowed or removed. The
+  entitlement path cannot run on CI, whose binaries are unsigned: tests cover the choice
+  and the migration against fakes, and that the data protection flag reaches the system, not
+  that a signed binary can use it ([checklist](macos-signing.md)).
 - On Windows that access list lets your other programs query the agent's basic state,
   wait for it and end it, nothing more. `Stop-Process` and `taskkill /F` ask for more
   than the right to end a process, so without elevation they fail with "access denied"
@@ -839,8 +861,9 @@ What it does not cover:
   where the master password dialog would open.
 - A private key of the vault is decrypted in the agent's memory when it is first used and
   dropped when the vault locks. It is never written to disk outside the encrypted copy.
-- The session tokens are kept by Credential Manager on Windows, in the login Keychain on
-  macOS, and on Linux in the Secret Service's default collection, or in files only you can
+- The session tokens are kept by Credential Manager on Windows, in the Keychain on
+  macOS (the data protection keychain for a Developer ID build, the login keychain
+  otherwise), and on Linux in the Secret Service's default collection, or in files only you can
   read when no provider can be used (next bullet). They let the agent sync; they
   do not open the vault, which takes the
   master password every time. On Windows each change is made under a per-user lock and

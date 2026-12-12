@@ -13,18 +13,21 @@ below use `<version>` for the number of the release you download.
 | Windows, ARM64 | `chaveiro-<version>-aarch64-pc-windows-msvc.zip` |
 | Linux, x86-64 | `chaveiro-<version>-x86_64-unknown-linux-gnu.tar.gz` |
 | Linux, ARM64 | `chaveiro-<version>-aarch64-unknown-linux-gnu.tar.gz` |
-| macOS, Apple silicon | `chaveiro-<version>-aarch64-apple-darwin.tar.gz` |
-| macOS, Intel | `chaveiro-<version>-x86_64-apple-darwin.tar.gz` |
+| macOS, Apple silicon | `chaveiro-<version>-aarch64-apple-darwin.tar.gz`, `.dmg` |
+| macOS, Intel | `chaveiro-<version>-x86_64-apple-darwin.tar.gz`, `.dmg` |
 
 The macOS archives are experimental. The code builds and its tests pass on macOS in CI,
-and the archives hold the programs in an app bundle, `Chaveiro.app`, signed ad hoc: that
-seals the bundle against damage and names no developer, so it is neither Developer ID
-signed nor notarized (see [macOS: Gatekeeper](#macos-gatekeeper)). Start at login is a
-plain LaunchAgent rather than a registration through `SMAppService`, which needs a
-Developer ID signed bundle. The window, the dialog and start at login have not been run
-under a real macOS login session in daily use. The Intel build is cross-compiled and its
-programs are not run in CI. If anything misbehaves, build from source with `cargo build
---release`.
+and the archives hold the programs in an app bundle, `Chaveiro.app`; the `.dmg` of the
+same name holds the app and a link to `/Applications`. A release is signed with a
+Developer ID and its `.dmg` is notarized when the maintainer has set the Apple secrets
+([Signing the macOS release](macos-signing.md)); without them the bundle is signed ad hoc,
+which seals it against damage and names no developer (see [macOS:
+Gatekeeper](#macos-gatekeeper)). Start at login registers through `SMAppService` from a
+Developer ID signed bundle on macOS 13 or later, and as a LaunchAgent from any other. The
+window, the dialog and start at login have not been run under a real macOS login session
+in daily use, and neither has the Developer ID path. The Intel build is cross-compiled and
+its programs are not run in CI. If anything misbehaves, build from source with `cargo
+build --release`.
 
 Each archive holds one directory with the five programs, `LICENSE`, `README.md` and
 `THIRD-PARTY-LICENSES.txt`, the licences of the libraries built into them. The macOS
@@ -77,8 +80,14 @@ Unblock-File chaveiro-<version>-x86_64-pc-windows-msvc.zip
 
 ### macOS: Gatekeeper
 
-The bundle is signed ad hoc, not with a Developer ID, and is not notarized, so Gatekeeper
-blocks a downloaded copy on its first start. A browser marks its downloads with the
+`codesign --display --verbose=2 Chaveiro.app` says how the bundle is signed: an
+`Authority=Developer ID Application` line and a `TeamIdentifier` mean a Developer ID, and
+`Signature=adhoc` means none. A Developer ID signed bundle from a notarized `.dmg` opens
+without any of this; `spctl --assess --type execute --verbose Chaveiro.app` says whether
+Gatekeeper accepts it.
+
+A bundle signed ad hoc, not with a Developer ID, and not notarized, is blocked by
+Gatekeeper on the first start of a downloaded copy. A browser marks its downloads with the
 `com.apple.quarantine` attribute; `gh release download` does not, and an archive fetched
 that way needs none of this. After the checks above, either clear the mark on the archive
 before unpacking it, so the programs do not inherit it:
@@ -121,6 +130,9 @@ sudo mv chaveiro-<version>-aarch64-apple-darwin/Chaveiro.app /Applications/
 mkdir -p ~/.local/bin
 ln -s /Applications/Chaveiro.app/Contents/MacOS/chaveiro ~/.local/bin/chaveiro
 ```
+
+From the `.dmg`, drag `Chaveiro.app` onto the `Applications` link in place of the first two
+commands, then link `chaveiro` as shown.
 
 Link `chaveiro` only. The agent and the programs it starts stay in the bundle, and the
 command finds them through the link: it follows the link to the bundle before it looks
@@ -215,11 +227,14 @@ chaveiro autostart enable
 
 It registers the agent beside `chaveiro`: a systemd user unit on Linux, a LaunchAgent in
 `~/Library/LaunchAgents` on macOS, a `Run` entry under the current user on Windows. Run it
-again after moving the programs. On macOS, the LaunchAgent runs the agent inside
+again after moving the programs. On macOS, the agent that starts is the one inside
 `Chaveiro.app` when you run `chaveiro` from the bundle, directly or through the link above.
 Clear the quarantine mark first (see [macOS: Gatekeeper](#macos-gatekeeper)): nobody is
 there to choose Open Anyway when launchd starts the agent at login. Run `enable` again
-after moving `Chaveiro.app`.
+after moving `Chaveiro.app`. From a Developer ID signed `Chaveiro.app` on macOS 13 or
+later, `enable` registers a login item with `SMAppService` instead of the LaunchAgent, and
+macOS holds it back until you allow Chaveiro in System Settings > General > Login Items;
+`enable` and `chaveiro autostart` say so while it is waiting.
 [Starting at login](command-line.md#starting-at-login) has the details.
 
 For WSL, put the Linux `chaveiro-wsl` on the `PATH` inside the distribution and run

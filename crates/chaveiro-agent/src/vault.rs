@@ -1234,6 +1234,10 @@ pub struct VaultService {
     /// Why the latest sync brought nothing. A sync that works, a login and a logout
     /// clear it.
     sync_problem: Mutex<Option<String>>,
+    /// Why a login is wanted that the server did not ask for: the tokens may be in a
+    /// keyring this run could not use. See [`VaultService::note_keyring_problem`]. A login
+    /// and a logout clear it.
+    keyring_problem: Mutex<Option<String>>,
     /// What the account's key derivation warrants a warning for. A logout clears it.
     warnings: Mutex<KeptWarnings>,
     /// When the vault's secrets were last asked for with success: an unlock, a login, a
@@ -1298,6 +1302,7 @@ impl VaultService {
             quick_turn: Mutex::new(()),
             lock_requests: Mutex::new(LockRequests::default()),
             sync_problem: Mutex::new(sync_problem),
+            keyring_problem: Mutex::new(None),
             warnings: Mutex::new(KeptWarnings::default()),
             last_used: Mutex::new(Instant::now()),
             trashed: Mutex::new(std::collections::BTreeSet::new()),
@@ -1363,6 +1368,30 @@ impl VaultService {
     #[must_use]
     pub fn sync_problem(&self) -> Option<String> {
         self.sync_problem.lock().unwrap_or_else(PoisonError::into_inner).clone()
+    }
+
+    /// Records why the keyring was passed over for files when the account's token store
+    /// was chosen, if that can be why the account has no session: it was found needing a
+    /// login as the agent started, which an empty file store explains as well as a server
+    /// that ended the session. An account that found its tokens keeps nothing: the files
+    /// hold what it uses, and a login the server wants later is the server's. Until the
+    /// next login or logout, [`VaultService::keyring_problem`] says it.
+    pub fn note_keyring_problem(&self, problem: Option<String>) {
+        let login_wanted = matches!(
+            self.state(),
+            VaultState::Locked { login_required: true, .. }
+                | VaultState::Unlocked { login_required: true, .. }
+        );
+        *self.keyring_problem.lock().unwrap_or_else(PoisonError::into_inner) =
+            problem.filter(|_| login_wanted);
+    }
+
+    /// Why the keyring may hold the session this account lacks, if
+    /// [`VaultService::note_keyring_problem`] was given a reason and no login or logout
+    /// came since.
+    #[must_use]
+    pub fn keyring_problem(&self) -> Option<String> {
+        self.keyring_problem.lock().unwrap_or_else(PoisonError::into_inner).clone()
     }
 
     /// When the offline copy last came from the server, in Unix seconds.
@@ -1828,6 +1857,8 @@ impl VaultService {
         });
         if result.is_ok() {
             self.set_sync_problem(None);
+            // The login's tokens are in the store this run uses.
+            self.note_keyring_problem(None);
             self.password_proved();
             self.mark_used();
         }
@@ -1897,6 +1928,7 @@ impl VaultService {
             .and_then(|login| login.logout());
         self.certificates.lock().unwrap_or_else(PoisonError::into_inner).clear();
         self.set_sync_problem(None);
+        self.note_keyring_problem(None);
         *self.kept_warnings() = KeptWarnings::default();
         self.announce(VaultChange::Replaced);
         result
@@ -4547,6 +4579,51 @@ pub(crate) mod tests {
         service.prove_password(MASTER_PASSWORD).unwrap();
         service.sync().unwrap();
         assert_eq!(service.sync_problem(), None, "(after a sync): expected no problem");
+    }
+
+    const KEYRING_PROBLEM: &str = "(secret service collection \"Login\"): expected it unlocked | \
+                                   received: locked, and the provider would unlock it only \
+                                   with a prompt";
+
+    /// The tokens may be in a keyring this run could not use: an account that finds no
+    /// session says so, until a login puts one in the store this run uses.
+    #[test]
+    fn a_login_wanted_while_the_keyring_was_passed_over_is_blamed_on_the_keyring_until_a_login() {
+        let account = FakeVaultAccount::locked().with_login_required();
+        let (service, _changes) = service(account);
+        assert_eq!(service.keyring_problem(), None, "(before it is noted): expected none");
+
+        service.note_keyring_problem(Some(KEYRING_PROBLEM.to_owned()));
+        assert_eq!(
+            service.keyring_problem().as_deref(),
+            Some(KEYRING_PROBLEM),
+            "(keyring problem of an account that needs a login)"
+        );
+
+        service.login("ana@example.com", MASTER_PASSWORD, None, false).unwrap();
+        assert_eq!(service.keyring_problem(), None, "(after a login): expected none");
+    }
+
+    #[test]
+    fn a_logout_forgets_the_keyring_problem() {
+        let account = FakeVaultAccount::locked().with_login_required();
+        let (service, _changes) = service(account);
+        service.note_keyring_problem(Some(KEYRING_PROBLEM.to_owned()));
+        service.logout().unwrap();
+        assert_eq!(service.keyring_problem(), None, "(after a logout): expected none");
+    }
+
+    /// An account that found its tokens in the files has them: a login it wants later is
+    /// the server's doing, whatever the keyring was at start.
+    #[test]
+    fn an_account_that_found_its_tokens_is_never_blamed_on_the_keyring() {
+        let (service, _changes) = service(FakeVaultAccount::locked());
+        service.note_keyring_problem(Some(KEYRING_PROBLEM.to_owned()));
+        assert_eq!(
+            service.keyring_problem(),
+            None,
+            "(keyring problem of an account that needs no login): expected none"
+        );
     }
 
     #[test]

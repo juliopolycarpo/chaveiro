@@ -1229,6 +1229,7 @@ mod tests {
             clipboard_clear_seconds: None,
             login_method: None,
             warnings: Vec::new(),
+            keyring_problem: None,
         }
     }
 

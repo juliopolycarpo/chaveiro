@@ -850,6 +850,13 @@ pub struct VaultStatus {
     /// nothing, and from a daemon older than the field.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<VaultWarning>,
+    /// Why the keyring was not in use when the daemon started, set only while
+    /// [`login_required`](Self::login_required) is true and the daemon keeps its tokens in
+    /// files for that reason. The session the account needs may then be in the keyring,
+    /// out of reach, and the server asked for nothing: a client says so instead of blaming
+    /// the server. Absent otherwise, and from a daemon older than the field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keyring_problem: Option<String>,
 }
 
 /// The kinds of source a vault comes from.
@@ -4071,6 +4078,7 @@ mod tests {
             clipboard_clear_seconds: None,
             login_method: None,
             warnings: Vec::new(),
+            keyring_problem: None,
         }
     }
 
@@ -4103,6 +4111,32 @@ mod tests {
             serde_json::from_str::<VaultStatus>(newer).unwrap().warnings,
             [VaultWarning::Other]
         );
+    }
+
+    #[test]
+    fn a_vault_status_carries_a_keyring_problem_only_when_there_is_one() {
+        let blamed = VaultStatus {
+            login_required: true,
+            keyring_problem: Some(
+                "(secret service collection \"Login\"): expected it unlocked".into(),
+            ),
+            ..sample_vault()
+        };
+        let line = serde_json::to_string(&blamed).unwrap();
+        assert!(
+            line.ends_with(
+                "\"ssh_keys\":2,\"keyring_problem\":\"(secret service collection \\\"Login\\\"): \
+                 expected it unlocked\"}"
+            ),
+            "(keyring problem on the wire): expected it last, as a string | received: {line}"
+        );
+        assert_eq!(serde_json::from_str::<VaultStatus>(&line).unwrap(), blamed);
+        assert!(!serde_json::to_string(&sample_vault()).unwrap().contains("keyring_problem"));
+
+        // A daemon older than the field says nothing, and the client keeps its old words.
+        let old = "{\"server\":\"https://vault.example.com\",\"state\":\"locked\",\
+                   \"login_required\":true,\"ssh_keys\":2}";
+        assert_eq!(serde_json::from_str::<VaultStatus>(old).unwrap().keyring_problem, None);
     }
 
     #[test]

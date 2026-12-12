@@ -630,6 +630,7 @@ fn open_vault(
         quick_unlock_system.unwrap_or_else(|| Arc::new(WindowsHelloSystem));
     // Set where an account is built on a store, to tell `chaveiro status` which one.
     let mut credential_store: Option<String> = None;
+    let mut keyring_problem: Option<String> = None;
     let account: Result<Box<dyn VaultAccount>, String> = match (replacement, &configured.source) {
         (Some(account), _) => Ok(account),
         (None, VaultSource::Bitwarden { server, .. }) => {
@@ -638,6 +639,7 @@ fn open_vault(
                 &options.paths.credential_namespace,
             );
             credential_store = Some(selected.description);
+            keyring_problem = selected.keyring_problem;
             ClientAccount::open(server, &options.paths.cache_dir.join("vault"), selected.store)
                 .map(|mut account| {
                     // An envelope the account drops takes its system credential with it.
@@ -683,6 +685,9 @@ fn open_vault(
                 changed,
                 &options.paths.credential_namespace,
             );
+            // Files stand in for a keyring this run could not use: a session the keyring
+            // holds is not found, and a client should not blame the server for it.
+            service.note_keyring_problem(keyring_problem);
             let state = service.state();
             match &state {
                 // A source without a login is not logged out: it cannot be read.

@@ -263,7 +263,7 @@ pub(crate) mod tests {
         }
     }
 
-    fn wait_until(what: &str, condition: impl Fn() -> bool) {
+    pub(crate) fn wait_until(what: &str, condition: impl Fn() -> bool) {
         let deadline = Instant::now() + Duration::from_secs(5);
         while !condition() {
             assert!(

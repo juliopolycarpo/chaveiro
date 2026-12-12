@@ -645,6 +645,17 @@ pub fn write_failure_words(kind: WriteKind, error: &DaemonError) -> (Tone, Strin
                 again = again
             ),
         ),
+        // The server asked for nothing: the agent could not read its tokens from the keyring.
+        (_, Some("keyring-unavailable")) => (
+            Tone::Caution,
+            tr!(
+                "{not_done}: the keyring was not in use when the agent started, so its stored \
+                 login was not read. Unlock the keyring and restart the agent, or log in again, \
+                 then {again}.",
+                not_done = not_done,
+                again = again
+            ),
+        ),
         (_, Some("refused" | "not-a-login")) => (
             Tone::Caution,
             tr!(
@@ -743,6 +754,20 @@ mod tests {
                 refused(ErrorCode::Failed, Some("refused")),
                 Tone::Caution,
                 "expected a personal item",
+            ),
+            (
+                WriteKind::Save,
+                refused(ErrorCode::Failed, Some("login-required")),
+                Tone::Caution,
+                "the server wants a new login",
+            ),
+            (
+                WriteKind::Save,
+                refused(ErrorCode::Failed, Some("keyring-unavailable")),
+                Tone::Caution,
+                "the keyring was not in use when the agent started, so its stored login was \
+                 not read. Unlock the keyring and restart the agent, or log in again, then \
+                 save again.",
             ),
             (
                 WriteKind::Save,

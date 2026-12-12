@@ -2809,10 +2809,16 @@ impl AppModel {
                 // A source with no server has no login to renew and no sync to fail.
                 let syncs = VaultOffers::of(Some(vault)).sync();
                 if syncs && vault.login_required {
-                    problems.push((
-                        "vault".to_owned(),
-                        tr!("The server wants a new login before it syncs again.").to_owned(),
-                    ));
+                    // The server asked for nothing when the agent could not read its tokens
+                    // from the keyring: the words must not blame it.
+                    let words = if vault.keyring_problem.is_some() {
+                        tr!("The keyring was not in use when the agent started, so its stored \
+                             login was not read. Unlock the keyring and restart the agent, or \
+                             log in again.")
+                    } else {
+                        tr!("The server wants a new login before it syncs again.")
+                    };
+                    problems.push(("vault".to_owned(), words.to_owned()));
                 } else if let Some(problem) = &vault.sync_problem {
                     // For a file: why its latest change was not read.
                     problems.push(("sync".to_owned(), problem.clone()));

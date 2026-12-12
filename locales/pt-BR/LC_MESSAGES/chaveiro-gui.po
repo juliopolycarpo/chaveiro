@@ -901,6 +901,9 @@ msgstr "Sem cofre configurado"
 msgid "The agent cannot show its dialog, so requests that need an approval are refused."
 msgstr "O agente não consegue mostrar o diálogo, então as solicitações que precisam de aprovação são recusadas."
 
+msgid "The keyring was not in use when the agent started, so its stored login was not read. Unlock the keyring and restart the agent, or log in again."
+msgstr "O keyring do sistema não estava em uso quando o agente iniciou, então o login guardado não foi lido. Desbloqueie o keyring e reinicie o agente, ou entre de novo."
+
 msgid "The server wants a new login before it syncs again."
 msgstr "O servidor quer um novo login antes de sincronizar de novo."
 
@@ -1655,6 +1658,9 @@ msgstr "{not_done}: o item não está mais no cofre. Sincronize (Ctrl+R) para ve
 
 msgid "{not_done}: the server wants a new login. Log in again, then {again}."
 msgstr "{not_done}: o servidor pede um novo login. Entre de novo antes de {again}."
+
+msgid "{not_done}: the keyring was not in use when the agent started, so its stored login was not read. Unlock the keyring and restart the agent, or log in again, then {again}."
+msgstr "{not_done}: o keyring do sistema não estava em uso quando o agente iniciou, então o login guardado não foi lido. Desbloqueie o keyring e reinicie o agente, ou entre de novo antes de {again}."
 
 msgid "{not_done}: the account cannot change this item here.\n{message}"
 msgstr "{not_done}: a conta não pode alterar este item aqui.\n{message}"

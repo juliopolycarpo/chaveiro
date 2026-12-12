@@ -4,10 +4,11 @@
 //!
 //! - Linux: a systemd user unit, `~/.config/systemd/user/chaveiro-agent.service`, enabled
 //!   and started with `systemctl --user`.
-//! - macOS: a LaunchAgent,
+//! - macOS: from a Developer ID signed `Chaveiro.app` on macOS 13 or later, a login item
+//!   registered with `SMAppService`, which the user allows in
+//!   System Settings > General > Login Items. Otherwise a LaunchAgent,
 //!   `~/Library/LaunchAgents/io.github.juliopolycarpo.chaveiro.agent.plist`, loaded into
-//!   the login session with `launchctl bootstrap`. `SMAppService` replaces it once the
-//!   programs ship in a signed app bundle.
+//!   the login session with `launchctl bootstrap`.
 //! - Windows: the value `chaveiro-agent` under the per-user `Run` key, which needs no
 //!   elevation. Enabling also starts the agent now, detached and without a window.
 //! - Other systems: [`io::ErrorKind::Unsupported`].
@@ -24,6 +25,11 @@ use std::path::{Path, PathBuf};
 mod launch_agent;
 #[cfg(windows)]
 mod run_key;
+// The decisions are built under test everywhere; the system's side is in `smappservice`.
+#[cfg(any(target_os = "macos", test))]
+mod service_management;
+#[cfg(target_os = "macos")]
+mod smappservice;
 pub mod systemd;
 
 /// The name of the agent's systemd user unit.
@@ -117,7 +123,7 @@ pub fn status() -> io::Result<AutostartState> {
     }
     #[cfg(target_os = "macos")]
     {
-        launch_agent::LaunchAgents::for_current_user()?.status(launch_agent::AGENT_LABEL)
+        macos_registrar()?.status(&running_executable())
     }
     #[cfg(windows)]
     {
@@ -148,8 +154,7 @@ pub fn enable(program: &Path) -> io::Result<Enabled> {
     #[cfg(target_os = "macos")]
     {
         // As on Linux, a running agent keeps running with its unlocked keys.
-        launch_agent::LaunchAgents::for_current_user()?
-            .install(&launch_agent::agent_launch_agent(program))
+        macos_registrar()?.enable(program)
     }
     #[cfg(windows)]
     {
@@ -177,7 +182,7 @@ pub fn disable() -> io::Result<bool> {
     }
     #[cfg(target_os = "macos")]
     {
-        launch_agent::LaunchAgents::for_current_user()?.remove(launch_agent::AGENT_LABEL)
+        macos_registrar()?.disable(&running_executable())
     }
     #[cfg(windows)]
     {
@@ -187,6 +192,31 @@ pub fn disable() -> io::Result<bool> {
     {
         Err(unsupported())
     }
+}
+
+/// The macOS registration of this user: `SMAppService` from a Developer ID signed bundle,
+/// the LaunchAgent otherwise (see `service_management`).
+#[cfg(target_os = "macos")]
+fn macos_registrar() -> io::Result<
+    service_management::Registrar<
+        smappservice::SystemServiceManagement,
+        smappservice::SystemCodeSigning,
+        launch_agent::SystemLaunchctl,
+    >,
+> {
+    Ok(service_management::Registrar::new(
+        smappservice::SystemServiceManagement,
+        smappservice::SystemCodeSigning,
+        launch_agent::LaunchAgents::for_current_user()?,
+    ))
+}
+
+/// The running program with symlinks resolved, so a link such as `~/.local/bin/chaveiro`
+/// into `Chaveiro.app` still says which bundle it belongs to. An empty path when it cannot
+/// be named, which belongs to no bundle.
+#[cfg(target_os = "macos")]
+fn running_executable() -> PathBuf {
+    std::env::current_exe().and_then(std::fs::canonicalize).unwrap_or_default()
 }
 
 #[cfg(any(not(any(target_os = "linux", target_os = "macos", windows)), test))]

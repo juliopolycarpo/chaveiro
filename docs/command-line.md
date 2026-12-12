@@ -154,9 +154,9 @@ chaveiro autostart enable    Start the agent at login, and now
 chaveiro autostart disable   Stop starting it at login (a running agent keeps running)
 ```
 
-A [KeePass database](#a-keepass-database) is read only and has no account: `vault login`,
-`logout`, `sync`, `add`, `edit`, `rm`, `restore`, `ssh new` and `ssh import` need an
-account on a server.
+A [KeePass database](#a-keepass-database) has no account: `vault login`, `logout` and
+`sync` do not apply to it. `add`, `edit`, `rm`, `restore`, `ssh new` and `ssh import`
+write to the file.
 
 `--json` prints machine-readable output for `status`, `ssh keys`, `ssh new`, `ssh import`,
 `vault`, `vault quick-unlock`, `vault list`, `vault get`, `vault add`, `vault edit`, `vault rm`, `vault restore`
@@ -484,16 +484,19 @@ those settings because you set them in the web vault.
 
 ### A KeePass database
 
-When `[vault]` names a KeePass database file, the vault is read only and has no account.
-`chaveiro vault` says so, and shows the file where it shows a server otherwise:
+When `[vault]` names a KeePass database file, the vault has no account. `chaveiro vault`
+says so, and shows the file where it shows a server otherwise:
 
 ```console
 $ chaveiro vault
 vault ~/work.kdbx
   state     locked
-  source    KeePass database, read only
+  source    KeePass database
   ssh keys  2 SSH keys served
 ```
+
+An agent older than the writes names the source `KeePass database, read only` and refuses
+them.
 
 `vault unlock`, `lock`, `list`, `get`, `ssh keys` and `ssh unlock` work as for an account.
 In place of `synced`, a `read` line says when the file was last read: the agent reads it
@@ -503,13 +506,43 @@ no login to renew. A file that is missing or cannot be read shows as
 
 The commands that need an account on a server are refused, in the same words as the
 agent's own refusal, with status 1 and before anything is typed: `vault login` (also
-`--api-key`), `logout`, `sync`, `add`, `edit`, `rm`, `restore`, `ssh new` and `ssh import`.
-[Quick unlock](#quick-unlock) works as for an account.
+`--api-key`), `logout` and `sync`. [Quick unlock](#quick-unlock) works as for an account.
 
 ```console
-$ chaveiro vault add Mail
-chaveiro: (vault ~/work.kdbx): expected a vault chaveiro changes to write to it | received: a KeePass database file
+$ chaveiro vault login
+chaveiro: (vault ~/work.kdbx): expected a vault with an account on a server to log in | received: a KeePass database file
 ```
+
+`vault add`, `edit`, `rm`, `restore`, `ssh new` and `ssh import` change the file, after
+the dialog every write asks. What they do there:
+
+- `add` and `edit` take logins and secure notes. The name is the entry's title, the
+  user name, password and notes its own strings, the first address its `URL` and the
+  others `KP2A_URL`, `KP2A_URL_1` and so on, a one-time code its `otp` string, and a
+  custom field a string, protected when it is hidden. Everything else on the entry
+  (attachments, history, icons, custom data, settings of other clients) is left as it was.
+  An edit adds the entry as it was to its history, within the database's
+  `HistoryMaxItems` and `HistoryMaxSize`, and sets its modification time.
+- `rm` moves the entry to the recycle bin when the database has one turned on. Without
+  one, it deletes the entry and records it as deleted. `restore` takes an entry out of
+  the bin. An entry already in the bin cannot be trashed again.
+- `ssh new` and `ssh import` store the key as an attachment named after its algorithm
+  (`id_ed25519`), with a `KeeAgent.settings` attachment that allows its use and leaves it
+  out of the clients' own "add at open" and "remove at close" handling, which the
+  agent's policy replaces. The key is stored in OpenSSH format without a passphrase, since
+  the database is what encrypts it: an imported key file is decrypted with its passphrase
+  first, and the passphrase is not kept. Like every new entry, it goes in the database's
+  root group. An entry like that cannot be edited here: edit it in the KeePass client.
+- Refused, naming the reason, with the file untouched: a favorite, a folder choice, a
+  checkbox or linked custom field, a card or identity, a field name that is empty,
+  repeated or one of the entry's own (`Title`, `UserName`, `Password`, `URL`, `Notes`,
+  `otp`), a KDBX 3 file (it is read, and a client can save it as KDBX 4), and a file
+  whose binaries sit inline in the XML instead of its header.
+
+Each save is atomic and checked, and meets another program's save the way
+[the security notes](security.md#saving-a-keepass-database) describe: it keeps both changes, or it
+stops, writes nothing and names the fields both touched. The agent reads the file again
+by itself, so look at the entry and run the command again.
 
 ### Quick unlock
 

@@ -101,14 +101,21 @@ and its hint says why. While it is on, the hint says when it turns off; after th
 button shows it off until you turn it on again. An agent older than quick unlock shows no
 button.
 
-**A KeePass database** is read only and has no account or server, and the window shows only
-what it can do. The locked screen and the sidebar name the file (`KeePass database
-~/work.kdbx`), and the agent asks for its master password. There is no **Log in**, **Sync**
-(`Ctrl+R` does nothing in the vault), **New login** or its menu, **Edit**, trash button,
-**Restore**, **Trash** in the folder filter or **New key** (`N`): they are absent, not greyed.
+**A KeePass database** has no account or server, and the window shows only what it can do.
+The locked screen and the sidebar name the file (`KeePass database ~/work.kdbx`), and the
+agent asks for its master password. There is no **Log in** or **Sync** (`Ctrl+R` does
+nothing in the vault): they are absent, not greyed. **New login**, **Edit**, the trash
+button, **Restore**, **Trash** in the folder filter and **New key** (`N`) work as for an
+account, and write to the file as [`chaveiro vault add`, `edit`, `rm` and
+`restore`](command-line.md#a-keepass-database) do, with the same dialog and the same
+limits: logins, notes and SSH keys, no favorite, folder, card or identity. An entry that
+holds an SSH key shows no **Edit**, and neither does one in the recycle bin. When a save
+meets another program's save of the same fields, the window shows the agent's reason and
+the file is as the other program left it.
 [Quick unlock](security.md#quick-unlock) works as for an account. The agent reads the
-file again when it changes, and the list follows; add or edit items in your KeePass client. Reading, searching and
-copying fields, and the SSH keys of the file, work as for an account.
+file again when it changes, and the list follows. Reading, searching and copying fields,
+and the SSH keys of the file, work as for an account. With an agent that does not write
+to databases yet, the window offers none of the writes.
 
 **SSH keys.** Every key the agent serves: its name, type and fingerprint, whether it lives in
 a key file or the vault, whether it is unlocked and for how long, what each use requires,
@@ -530,7 +537,8 @@ state:
 | `write-denied` | The `vault` fixture whose first write dialog is denied |
 | `quick-unlock` | A locked vault with quick unlock on |
 | `quick-unlock-unavailable` | Quick unlock where Windows Hello cannot run |
-| `keepass`, `keepass-locked` | A KeePass database, unlocked and locked: two logins (one with a one-time code), a note and two SSH keys. Read only: the window offers no login, sync or write, and the fixture refuses them as the agent does |
+| `keepass`, `keepass-locked` | A KeePass database, unlocked and locked: two logins (one with a one-time code), a note and two SSH keys. The window offers writes and no login or sync, and the fixture refuses a login as the agent does |
+| `keepass-read-only` | The same database as an agent that does not write to databases reports it: no login, sync or write, and the fixture refuses them |
 | `keepass-missing` | A database file that does not exist: the unavailable screen with the agent's reason |
 
 The fixture plays the agent's part, dialogs included: an unlock or a field behind a

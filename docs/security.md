@@ -1022,8 +1022,9 @@ What it does not cover:
 
 When the vault is a KeePass database file, the above holds with these differences:
 
-- The agent opens the file for reading and has no code that writes one. Every write
-  request is refused before a dialog, by the daemon and again by the clients.
+- A write to the file is an ordinary write request: it asks its dialog first, like one to
+  an account, and the daemon refuses what the file cannot hold before the dialog (see
+  [save safety](#saving-a-keepass-database) below).
 - The file is parsed by chaveiro's own reader, which does no I/O, bounds every length it
   reads (128 MiB for the file), and is tested against mutated files and fuzzed
   (`crates/chaveiro-kdbx/fuzz`). In a KDBX 4 file nothing past the header is parsed
@@ -1047,7 +1048,52 @@ When the vault is a KeePass database file, the above holds with these difference
   the paths of the database and its key file. An envelope that no longer opens the
   database, because its password changed, is deleted with its Windows Hello key.
 
-Not supported: writing, challenge-response keys, and more than one vault.
+Not supported: challenge-response keys, and more than one vault.
+
+#### Saving a KeePass database
+
+A save is the one place the agent writes a file it does not own, and the file holds more
+than the agent understands. The rules, in the order a save follows them:
+
+1. **Nothing is lost that the agent does not use.** The file is edited as a document: the
+   entry changes field by field, and every other element and attribute (unknown XML,
+   custom data, binaries, history, icons, deleted objects, the metadata of other clients)
+   is written back as it was read. The key derivation (Argon2d, Argon2id or AES-KDF, at
+   the file's cost), the cipher (AES-256, ChaCha20 or Twofish) and the inner stream cipher
+   stay the file's own. A KDBX 3 file, or one that keeps binaries inline in the XML, is
+   refused for writing instead of being rewritten into something else.
+2. **Fresh randomness.** Every save draws a new master seed, encryption IV, KDF seed and
+   inner stream key from the system's random source, and writes the KDBX 4 header
+   hash, header HMAC and per-block HMACs that go with them. A random source that fails
+   stops the save.
+3. **A copy first.** The new file is written beside the database (same directory, so the
+   final rename stays on one volume), flushed to disk, and opened again with the
+   reader. It must open with the key in use, hold the entries it should, and match what
+   was meant to be written. Only then does it replace the database, by a rename that
+   keeps the file's permissions and, on Windows, its access list. A database that is a
+   symbolic link is written at its target. Any failure leaves the database as it was and
+   says why; a leftover copy is removed.
+4. **No blind overwrite.** The agent keeps what it read of the file: its size, its
+   modification time and a SHA-256 of its bytes. Before saving it reads the file again.
+   - If the bytes are the same, the change goes on top of what the agent holds.
+   - If they are not (KeePassXC, KeePass or a sync tool saved meanwhile), the agent
+     opens the new file with the same key and applies the change **to it**, so what the
+     other program did is kept. It stops, writes nothing and names the fields when the
+     other program changed what this change also touches: a string, an attachment or the
+     tags of the entry, or when it deleted, edited or restored the entry itself. A
+     file saved under another password is never written over.
+   - Just before the rename it compares the file's stamp once more, and refuses if it
+     moved.
+   After the rename it reads the file back: if it is not the bytes it wrote, it says so.
+5. **What stays open.** There is no lock to take, because the KeePass clients take none:
+   a program that saves between that last comparison and the rename, a window of a
+   rename's length, is overwritten.
+
+The edited entry is added to its history first, within the database's `HistoryMaxItems`
+and `HistoryMaxSize`, and its modification time is set. An SSH key created here is an
+unencrypted OpenSSH attachment in the encrypted database, as for an account. The key
+file, the password and [quick unlock](#quick-unlock) work after a save as before it:
+the key they derive is the composite key, not the file's seeds.
 
 ## Quick unlock
 

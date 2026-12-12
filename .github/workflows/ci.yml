@@ -358,6 +358,29 @@ jobs:
           .github/scripts/macos-bundle.sh "$scratch/programs" 0.1.0 "$scratch/out"
           codesign --verify --strict --verbose=2 "$scratch/out/Chaveiro.app"
 
+  # The built `chaveiro` and `chaveiro-agent` through the runner's own launchd: `autostart
+  # enable` and `disable`, `launchctl disable`, a crash and a stop, a second agent, and a
+  # minute of idling. The script lists what it proves and what still needs a person at a
+  # Mac. It loads the job into the runner's gui/<uid> session and writes
+  # ~/Library/LaunchAgents, so a job of its own keeps it away from the other macOS jobs.
+  macos-start-at-login:
+    runs-on: macos-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # Also drops the image's own toolchains, which would otherwise key the cache.
+      - run: .github/scripts/prune-rust-toolchains.sh
+        shell: bash
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Build the programs
+        run: cargo build --locked -p chaveiro -p chaveiro-agent
+      - name: Start at login with the real agent
+        run: .github/scripts/macos-start-at-login.sh target/debug
+        env:
+          CHAVEIRO_TEST_LAUNCHD: "1"
+
   deny:
     runs-on: ubuntu-latest
     timeout-minutes: 10

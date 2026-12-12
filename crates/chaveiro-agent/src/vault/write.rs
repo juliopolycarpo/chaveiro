@@ -3418,13 +3418,12 @@ mod tests {
         }
 
         /// Fails the test when `line` holds a secret the test wrote or the vault holds.
+        /// Field by field, so the `1234` among them is not found in a time or a hash.
         fn assert_no_secret(line: &str) {
-            for secret in [STORED_PASSWORD, NEW_PASSWORD, "1234", MASTER_PASSWORD] {
-                assert!(
-                    !line.contains(secret),
-                    "(audit record): expected no secret | received: {line}"
-                );
-            }
+            assert_no_secret_in_audit(
+                &[line.to_owned()],
+                &[STORED_PASSWORD, NEW_PASSWORD, "1234", MASTER_PASSWORD],
+            );
         }
 
         #[test]
@@ -3729,8 +3728,9 @@ mod tests {
         }
 
         /// Fails when a text field of any audit record in `records` contains one of
-        /// `secrets`. The record's time, the server's id and the calling process are left
-        /// out: they come from elsewhere, and short digit runs turn up in them by chance.
+        /// `secrets`. The record's time, the server's id, the calling process and the hash
+        /// of the record before (`prev`) are left out: they come from elsewhere, and short
+        /// digit runs turn up in them by chance, as `4444` did in a `prev` on CI.
         fn assert_no_secret_in_audit(records: &[String], secrets: &[&str]) {
             fn texts<'a>(
                 value: &'a serde_json::Value,
@@ -3744,7 +3744,7 @@ mod tests {
                     }
                     serde_json::Value::Object(fields) => {
                         for (key, field) in fields {
-                            if !["time", "subject_id", "process"].contains(&key.as_str()) {
+                            if !["time", "subject_id", "process", "prev"].contains(&key.as_str()) {
                                 texts(field, found, key);
                             }
                         }
@@ -3769,6 +3769,19 @@ mod tests {
                     }
                 }
             }
+        }
+
+        /// Found as a flaky card test on CI: the `prev` hash of a record held `4444`, the
+        /// card's last digits. The check looks at what a record says, not at its chain.
+        #[test]
+        fn the_audit_secret_check_ignores_the_chain_hash_but_not_the_subject() {
+            let chained = r#"{"time":"2026-12-12T08:00:05.134Z","action":"write","subject":"Card","prev":"4444a34e37f85525"}"#;
+            assert_no_secret_in_audit(&[chained.to_owned()], &["4444"]);
+            let leaked = r#"{"action":"write","subject":"Card 4444"}"#;
+            let caught = std::panic::catch_unwind(|| {
+                assert_no_secret_in_audit(&[leaked.to_owned()], &["4444"]);
+            });
+            assert!(caught.is_err(), "(subject with the secret): expected the check to fail");
         }
 
         #[test]

@@ -112,9 +112,12 @@ limits: logins, notes and SSH keys, no favorite, folder, card or identity. An en
 holds an SSH key shows no **Edit**, and neither does one in the recycle bin. When a save
 meets another program's save of the same fields, the window shows the agent's reason and
 the file is as the other program left it. In a database whose recycle bin is turned off,
-the trash button deletes the entry for good: the agent's dialog says "Delete for good" and
-the notice after it says the entry cannot be restored. While the dialog is up, the item's
-place still reads as for a move to the trash.
+the trash button deletes the entry for good, and the window says so before it asks: the
+button reads **Delete for good**, the line that waits for the dialog reads "Approve in the
+chaveiro dialog to delete … for good…", withdrawing it says nothing was deleted, and the
+agent's dialog and the notice after it say the entry cannot be restored. The agent reports
+this in `vault-status` (`trash_deletes_for_good`), so an older agent reads as a move to the
+trash.
 [Quick unlock](security.md#quick-unlock) works as for an account. The agent reads the
 file again when it changes, and the list follows. Reading, searching and copying fields,
 and the SSH keys of the file, work as for an account. With an agent that does not write
@@ -444,7 +447,7 @@ copies the same way and clears after the same time, and the notes below hold for
 | `Ctrl+U`, `Ctrl+P`, `Ctrl+T` | Copy the user name, password, one-time code |
 | `Ctrl+N` / `Ctrl+E` | New login / edit the selected item in the form of its kind |
 | `Ctrl+Shift+N` | Open the New menu: Login, Secure note, Card, Identity |
-| `Delete` in the fields | Move the item to the trash, after the agent's dialog |
+| `Delete` in the fields | Move the item to the trash (delete it for good, in a database with no recycle bin), after the agent's dialog |
 | `Ctrl+Shift+T` | Show the trash, or go back to the vault's items |
 | `Ctrl+Shift+R`, `Enter` in a trashed item's details | Restore the selected item, after the agent's dialog |
 | `Enter` / `Esc` in the login form | Save / cancel; while the dialog is up, `Esc` withdraws |

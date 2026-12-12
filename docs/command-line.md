@@ -527,8 +527,10 @@ the dialog every write asks. What they do there:
   one, it deletes the entry and records it as deleted, and `restore` cannot bring it back.
   The agent knows which before it asks: the dialog and the terminal prompt then say
   "Delete for good" instead of "Move to trash", the answer says the entry cannot be
-  restored, and `--json` has `"deleted_for_good": true`. `restore` takes an entry out of
-  the bin. An entry already in the bin cannot be trashed again.
+  restored, and `--json` has `"deleted_for_good": true`. `vault status --json` has
+  `"trash_deletes_for_good": true` while the database is unlocked, which is how the window
+  words its trash button and its waiting line before the dialog opens. `restore` takes an
+  entry out of the bin. An entry already in the bin cannot be trashed again.
 - `ssh new` and `ssh import` store the key as an attachment named after its algorithm
   (`id_ed25519`), with a `KeeAgent.settings` attachment that allows its use and leaves it
   out of the clients' own "add at open" and "remove at close" handling, which the
@@ -882,7 +884,9 @@ another kind than the `--type` given, or one whose content does not read back as
 
 The item of `edit`, `rm` and `restore` is named as for `vault get`: id, start of the id,
 or name, with a name several items share refused. `restore` looks among the items in the
-trash only. chaveiro does not delete an item for good; the web vault's trash does that. A write the server refuses says why and what to
+trash only. chaveiro does not delete an item of an account for good; the web vault's trash
+does that. (A KeePass database with its recycle bin off is the exception: `rm` there deletes, as
+[described above](#a-keepass-database).) A write the server refuses says why and what to
 run: an item changed elsewhere since the last sync is not overwritten, and `chaveiro vault
 sync` then brings the newer one to edit. A write the server took whose sync did not go
 through says so; `chaveiro vault sync` shows it.

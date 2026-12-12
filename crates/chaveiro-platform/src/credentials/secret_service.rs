@@ -693,6 +693,11 @@ pub(super) mod tests {
                 io::ErrorKind::PermissionDenied,
                 "({operation} on a locked collection): expected PermissionDenied | received: {error}"
             );
+            // security.md promises the collection by name for this case.
+            assert!(
+                error.to_string().contains("\"Login\""),
+                "({operation} on a locked collection): expected the collection \"Login\" named | received: {error}"
+            );
         }
         // The secret is still there once the user unlocks the keyring.
         provider.state.lock().unwrap().locked = false;

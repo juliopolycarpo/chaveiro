@@ -350,7 +350,13 @@ Some copies remain out of reach:
   read, by the same steps: the entry is added without overwriting one that is there, read
   back and compared, and only then is the old one deleted; if any step fails the old
   entry stays, the error names the entry, and the next read of that entry in a new process
-  tries again. The new signature may be asked by the system for permission to read a
+  tries again. When an item is in both keychains, the login one wins: a build without
+  the entitlement keeps writing to the login keychain after an entitled build moved the
+  items, so that copy is the newer, and it replaces the data protection one the same
+  way. The reverse mix has a limit: a build without the entitlement cannot reach the data
+  protection keychain, so logging out from it cannot clear a copy an entitled build made,
+  and the entitled build serves that copy again. Log out with the build that logged in.
+  The new signature may be asked by the system for permission to read a
   login keychain item the old build made (the Keychain binds items to the program that
   created them); denying it makes that read fail until the item is allowed or removed. The
   entitlement path cannot run on CI, whose binaries are unsigned: tests cover the choice

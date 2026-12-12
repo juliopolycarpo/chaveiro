@@ -61,6 +61,11 @@ pub(super) fn choose_keychain(entitlements: &dyn KeychainEntitlements) -> Keycha
 /// - Data protection: `data_protection`, with the `login` keychain moving in, and through it
 ///   the `files`. A file therefore passes the login keychain on its way, and a `set` or a
 ///   `delete` clears all three places, so no older copy of a secret outlives a newer one.
+///   An item in both keychains is the login one's, which replaces the data protection copy:
+///   a build without the entitlement keeps logging in and out in the login keychain, so
+///   what it holds was written after an entitled build moved the item. That build cannot
+///   reach the data protection keychain, so a logout from it cannot clear that copy, and an
+///   entitled build serves it again. Logging out from the build that logged in avoids this.
 ///
 /// Both keychain stores are passed so the caller builds them the same way whatever the
 /// choice; the one `kind` does not name is dropped unused.
@@ -78,7 +83,9 @@ where
     let from_files = MigratingStore::new(login, files);
     match kind {
         KeychainKind::Login => Box::new(from_files),
-        KeychainKind::DataProtection => Box::new(MigratingStore::new(data_protection, from_files)),
+        KeychainKind::DataProtection => {
+            Box::new(MigratingStore::new(data_protection, from_files).legacy_wins_conflicts())
+        }
     }
 }
 
@@ -189,15 +196,49 @@ mod tests {
     }
 
     #[test]
-    fn an_item_already_in_the_data_protection_keychain_wins_over_an_older_copy() {
+    fn an_item_in_the_login_keychain_replaces_a_stale_data_protection_copy() {
+        // An entitled build moved the item; a build without the entitlement then logged in
+        // again, which only reaches the login keychain.
         let layers = layers(KeychainKind::DataProtection);
-        layers.data_protection.set("api-key", b"fresh").unwrap();
-        layers.login.set("api-key", b"stale").unwrap();
-        assert_eq!(secret_of(&*layers.store, "api-key").as_deref(), Some(&b"fresh"[..]));
+        layers.data_protection.set("api-key", b"stale").unwrap();
+        layers.login.set("api-key", b"newer").unwrap();
+        assert_eq!(secret_of(&*layers.store, "api-key").as_deref(), Some(&b"newer"[..]));
         assert!(
             !layers.login.holds("api-key"),
-            "(login keychain): expected the stale copy swept on the first read"
+            "(login keychain): expected the item moved on the first read"
         );
+        assert_eq!(
+            secret_of(&layers.data_protection, "api-key").as_deref(),
+            Some(&b"newer"[..]),
+            "(data protection keychain): expected the newer item to replace the stale one"
+        );
+    }
+
+    #[test]
+    fn a_data_protection_item_alone_is_served_and_kept() {
+        let layers = layers(KeychainKind::DataProtection);
+        layers.data_protection.set("api-key", b"only copy").unwrap();
+        assert_eq!(secret_of(&*layers.store, "api-key").as_deref(), Some(&b"only copy"[..]));
+        assert!(
+            layers.data_protection.holds("api-key"),
+            "(data protection keychain): expected it kept"
+        );
+    }
+
+    #[test]
+    fn a_failed_replacement_keeps_the_login_item_and_serves_nothing_stale() {
+        let layers = layers(KeychainKind::DataProtection);
+        layers.data_protection.set("api-key", b"stale").unwrap();
+        layers.login.set("api-key", b"newer").unwrap();
+        layers.data_protection.fail_writes();
+        let error = layers.store.get("api-key").unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("(credential replacement of api-key): expected to write the newer entry"),
+            "(replacement error): expected it to name the step | received: {error}"
+        );
+        assert!(layers.login.holds("api-key"), "(login keychain): expected the newer item kept");
     }
 
     #[test]

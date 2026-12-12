@@ -869,8 +869,12 @@ What it does not cover:
     error names the entry. An entry found in both places is read from the collection and
     the file is deleted, so a login made on the files while the keyring was locked gives
     way to the older one in the keyring. `chaveiro vault login` makes a new one.
-  - A collection that locks while the agent runs fails the calls that need it, with an
-    error that names the collection. The agent does not switch stores mid-run.
+  - A collection that locks while the agent runs fails the calls that need it. When the
+    provider is still there and would unlock it only with a prompt, the error names the
+    collection. When the provider itself stopped answering (a keyring manager that quit),
+    the error names the failing call and `org.freedesktop.secrets` instead:
+    `(secret service Locked): expected a reply from org.freedesktop.secrets | received: ...`
+    ending in `ServiceUnknown`. The agent does not switch stores mid-run.
   - The secrets cross the session bus unencrypted (the `plain` session algorithm), on a
     socket only you can open. The store protects the copy at rest, in backups and in
     dotfile syncs. It does not stop a program running as you while the collection is
